@@ -251,6 +251,10 @@ func (m *Manager) writePolicyScopedMovement(ctx context.Context, token, sessionI
 			ctx = modsession.WithSelfBodyInput(ctx)
 		}
 		origin.MovementAttempt = attempt
+	} else if movement.idleBound && op.capability == "travel_to" || op.capability == "release_interaction" && movement.stop {
+		// Keep the exact identity on a strictly scoped ground step or owed
+		// STOP. This does not qualify its source to advance before writing.
+		origin.MovementAttempt = attempt
 	}
 	registry.mu.Unlock()
 	err := m.session.SendScopedPacket(modsession.WithWriteOrigin(ctx, origin), code, append([]byte(nil), payload...), proto.Clone(scope).(*modv1.TransportScope))

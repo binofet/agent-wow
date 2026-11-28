@@ -12,8 +12,10 @@ import (
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/metadata"
+	"strings"
 )
 
 func TestFlightmasterWorldCountMatchesTheActualOrderedSubscriber(t *testing.T) {
@@ -116,4 +118,21 @@ func TestFlightmasterWorldCountMatchesTheActualOrderedSubscriber(t *testing.T) {
 	if writes != 3 {
 		t.Fatal(writes)
 	}
+	approach := func(observed context.Context) error {
+		md, _ := metadata.FromIncomingContext(observed)
+		ctx := modcb.WithRouteBodyInput(modcb.WithMovementAttempt(metadata.NewOutgoingContext(context.Background(), md.Copy()), strings.Repeat("a", 64)), false)
+		out, _ := metadata.FromOutgoingContext(ctx)
+		frame, err := movementinfo.MoverFrame(99, movementinfo.Info{Flags: 1, Time: 500, X: 4, Y: 5, Z: 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return write(metadata.NewIncomingContext(context.Background(), out), opcode.MSGMoveStartForward, frame, scope)
+	}
+	if err := approach(old); !modcb.PacketWasNotDispatched(err) {
+		t.Fatal("obsolete flightmaster observation started approach", err)
+	}
+	if err := approach(current); err != nil || writes != 4 {
+		t.Fatal("current exact flightmaster observation lost", writes, err)
+	}
+
 }

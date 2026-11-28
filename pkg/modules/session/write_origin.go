@@ -110,6 +110,13 @@ func WithFlightpathWorldCheck(ctx context.Context, current func() bool) context.
 	return context.WithValue(ctx, flightpathWorldCheckKey{}, current)
 }
 
+// A tagged approach uses the exact NPC/party observation after body continuity
+// has handled unrelated earlier packets. Other routes have no such dependency.
+func FlightpathObservationChanged(ctx context.Context) bool {
+	current, supplied := ctx.Value(flightpathWorldCheckKey{}).(func() bool)
+	return supplied && (current == nil || !current())
+}
+
 func FlightpathWorldCurrent(ctx context.Context) bool {
 	current, ok := ctx.Value(flightpathWorldCheckKey{}).(func() bool)
 	return ok && current != nil && current()

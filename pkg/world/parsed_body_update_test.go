@@ -103,6 +103,9 @@ func (c *bodyContinuitySession) deliver(p *modv1.WorldPacket) string {
 	if _, err := c.w.OnPacket(ctx, p); err != nil {
 		c.t.Fatal(err)
 	}
+	if rows := tr.md.Get(modcb.KnockbackPoseTrailer); len(rows) == 1 {
+		c.e.s.recordOwnPose(p.TransportScope, []byte(rows[0]))
+	}
 	result := modcb.BodyUpdateResult(tr.md.Get(modcb.BodyInputUpdateTrailer), tr.md.Get(modcb.BodyInputBarrierTrailer))
 	if _, relevant := movementinfo.RouteHullSubject(p.Opcode, p.Payload); relevant {
 		c.e.s.recordRouteHulls(p.TransportScope, tr.md.Get(modcb.RouteHullTrailer))
@@ -239,6 +242,12 @@ func (c *bodyContinuitySession) InvokeModule(ctx context.Context, r *modv1.Invok
 		q := &worldv1.ClientMovementRequest{}
 		if err = r.Request.UnmarshalTo(q); err == nil {
 			response, err = c.w.ObserveClientMovement(ctx, q)
+		}
+	case r.Module == "session" && r.Method == modcb.OwnMovementReportMethod:
+		if p := c.e.s.OwnMovementReport(); p != nil {
+			response = p
+		} else {
+			return nil, status.Error(codes.FailedPrecondition, "no current physical own report")
 		}
 	case r.Module == "session" && (r.Method == modcb.BodyInputReportMethod || r.Method == modcb.SelfBodyInputReportMethod || r.Method == modcb.SettledBodyInputReportMethod):
 		if r.Method == modcb.SettledBodyInputReportMethod {
@@ -724,6 +733,100 @@ func TestCopiedMeasuredInputRespectsPhysicalCapabilitiesAtSelection(t *testing.T
 			out, err := a.MoveBody(metadata.NewIncomingContext(ctx, md), &actionsv1.BodyMovementRequest{SessionId: "physical-capability", SelfGuid: 99, VisitId: 1, SequenceId: 37, DurationMs: 120, Landing: mode})
 			if err != nil || (conn.writes > 0) != tc.allowed || (out.GetBodyMovement().GetPhase() == "body_input_written") != tc.allowed {
 				t.Fatal(err, conn.opcodes, out)
+			}
+		})
+	}
+}
+
+// Separate the two reported timings: traffic before START, or after START
+// while its original physical receipt is the only source for the next step.
+type idleGroundTripSession struct {
+	*bodyContinuitySession
+	beforeStart func()
+}
+
+func (c *idleGroundTripSession) GetClock(ctx context.Context, r *emptypb.Empty, opts ...grpc.CallOption) (*modv1.ClockResponse, error) {
+	if c.beforeStart != nil {
+		f := c.beforeStart
+		c.beforeStart = nil
+		f()
+	}
+	return c.bodyContinuitySession.GetClock(ctx, r, opts...)
+}
+func (c *idleGroundTripSession) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	in := metadata.NewIncomingContext(ctx, md)
+	if follows, route, _ := modcb.IncomingRouteBodyInput(in); route {
+		ctx = modsession.WithRouteBodyInput(ctx, follows)
+	}
+	ctx = modsession.WithWriteOrigin(ctx, modsession.WriteOrigin{Module: "buddy-actions", Writer: "module", MovementAttempt: modcb.IncomingMovementAttempt(in)})
+	_, _, err := c.e.writeContext(ctx, r.Opcode, r.Payload, r.TransportScope)
+	if err == nil && c.afterWrite != nil {
+		c.afterWrite(r.Opcode)
+	}
+	return &emptypb.Empty{}, err
+}
+
+func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) {
+	root := os.Getenv("BUDDY_NAV_POOL_TEST_DATA_DIR")
+	if root == "" {
+		t.Skip("set BUDDY_NAV_POOL_TEST_DATA_DIR to the copied navigation assets")
+	}
+	for _, timing := range []string{"before_start", "after_start", "own_death_before_start"} {
+		t.Run(timing, func(t *testing.T) {
+			base, conn := newBodyContinuitySession(t)
+			c := &idleGroundTripSession{bodyContinuitySession: base}
+			const sid = "ground-travel-receipt"
+			a := actions.NewService(c, 99, sid)
+			a.SetNavigationDataDir(root)
+			ctx := context.Background()
+			const x, y, z, o = -5421.91, -2920.91, 347.645, 1
+			for _, p := range []struct {
+				op   uint16
+				body []byte
+			}{
+				{opcode.SMSGLoginVerifyWorld, positionBody(0, x, y, z, o)}, {opcode.SMSGUpdateObject, bodyPlayerCreate(99, x, y, z, o)},
+				{opcode.SMSGUpdateObject, bodyPlayerCreate(23, x, y+12, z, o)},
+			} {
+				_, p := c.observe(p.op, p.body)
+				if _, err := a.OnPacket(ctx, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lease, err := a.AcquireIdleInteraction(ctx, &actionsv1.IdleInteractionRequest{SessionId: sid, SelfGuid: 99, VisitId: 1, Owner: "exploration", LeaseMs: 30000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bystander := func() {
+				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(23, 0x18, 87)))
+			}
+			switch timing {
+			case "before_start":
+				c.beforeStart = bystander
+			case "after_start":
+				c.afterWrite = func(op uint32) {
+					if op == opcode.MSGMoveStartForward {
+						bystander()
+					}
+				}
+			case "own_death_before_start":
+				c.beforeStart = func() {
+					c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x18, 0), bodyValuesBlock(99, 0x18, 100)))
+				}
+			}
+			state, err := a.TravelTo(ctx, &actionsv1.TravelToRequest{Token: lease.Token, MapId: 0, X: -5424.85, Y: -2929.87, Z: 347.645, ArrivalDistance: 3})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if timing == "own_death_before_start" {
+				if len(conn.opcodes) != 0 || state.GetMotionUnconfirmed() {
+					t.Fatal("disproved starting body wrote movement", state, conn.opcodes)
+				}
+				return
+			}
+			if len(conn.opcodes) < 3 || conn.opcodes[0] != opcode.MSGMoveStartForward || !slices.Contains(conn.opcodes, opcode.MSGMoveHeartbeat) ||
+				conn.opcodes[len(conn.opcodes)-1] != opcode.MSGMoveStop || state.GetMoving() || state.GetMotionUnconfirmed() || state.GetReason() != "exploration_within_distance" {
+				t.Fatal("ordinary leased ground trip did not finish at rest", state, conn.opcodes)
 			}
 		})
 	}

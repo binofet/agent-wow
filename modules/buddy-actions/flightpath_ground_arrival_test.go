@@ -232,3 +232,42 @@ func TestFlightpathGroundArrivalLearningStillNeedsNoticeAndExactNodeReply(t *tes
 		t.Fatal(op, x.f.packets)
 	}
 }
+
+func TestFreeFlightmasterAtReceivedStationaryPositionWithoutMovement(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		x := newFlightpathRig(t)
+		f, w := x.f, x.f.world
+		seedSyntheticPortalWorldScope(f, 9)
+		self, npc := w.Self, w.NearbyCreatures[0]
+		self.PositionAgeMs, npc.PositionAgeMs, npc.ObservationAgeMs = 12000, 12000, 12000
+		w.ObservedPackets, w.RequestedCreatureStationaryPositionKnown = 4, true
+		f.lookupCreatures = map[uint64]*worldv1.CreatureState{x.npc: npc}
+		frame := movementPacket(self.Guid, 400, playerPosition(self), false)
+		w.SelfMovementFacts = &worldv1.OwnMovementFacts{Known: true, SelfGuid: self.Guid, MapKnown: true, MapId: self.MapId,
+			VisitRevision: w.VisitRevision, Revision: 1, SourceOpcode: opcode.SMSGUpdateObject, WireImage: frame[len(packedGUID(self.Guid)):],
+			TransportScope: clonePortalScope(f.portalCoreScope)}
+		if changed {
+			x.client.beforeWorld = func() {
+				if x.client.worldReads == 2 {
+					w.SelfMovementFacts.TransportScope.MotionRevision++
+				}
+			}
+		}
+		result, _ := x.query(t, "status")
+		if changed {
+			if result.Operation.Phase != "not_dispatched" || len(f.packets) != 0 {
+				t.Fatal("changed received image authorized a query", result)
+			}
+			continue
+		}
+		if !result.Operation.TransportWritten || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGTaxinodeStatusQuery ||
+			!proto.Equal(f.packets[0].TransportScope, w.SelfMovementFacts.TransportScope) {
+			t.Fatal(result, f.packets)
+		}
+		x.packet(t, opcode.SMSGTaxinodeStatus, flightpathStatusPayload(x.npc, 0))
+		menu, _ := x.query(t, "discover")
+		if !menu.Operation.TransportWritten || len(f.packets) != 2 || f.packets[1].Opcode != opcode.CMSGTaxiqueryavailablenodes {
+			t.Fatal(menu, f.packets)
+		}
+	}
+}
