@@ -146,6 +146,60 @@ func (x *finitePortalIntentFixture) arrive(t *testing.T) {
 	x.s.Tick(context.Background())
 }
 
+func TestFiniteFollowStandingInEntranceRetainsSightingUntilDisappearance(t *testing.T) {
+	for _, moving := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moving=%t", moving), func(t *testing.T) {
+			s, f, advance := portalEntryRig(t)
+			ground := position{x: -6791.865, y: -2890.4573, z: 8.9065}
+			portal, ok := witnessedPortal(1, ground)
+			if !ok || portal.trigger != 924 {
+				t.Fatal("recorded point does not identify the unique dungeon entrance", portal)
+			}
+			putAtPortal(f.world.Owner, 1, ground)
+			putAtPortal(f.world.Self, 1, position{x: -6804, y: -2891, z: 9})
+			s.navDataDir = "/client/finite-portal-fixture"
+			s.formation.runtime = healthyServiceTravelRuntime(t)
+			activateEncounterWriter(t, s, f)
+			seedSyntheticPortalWorldScope(f, 9)
+			x := finitePortalIntentFixture{s: s, f: f, ctx: encounterHostContext(testEncounterKey, 1), advance: advance, portal: portal}
+			x.admitFormation(t)
+			s.Tick(context.Background())
+			witness := s.followPortal.witness
+			if witness == 0 || s.state.Following {
+				t.Fatal("finite formation did not witness the visible owner inside the entrance")
+			}
+			advance(time.Minute)
+			f.world.Owner.PositionAgeMs = 60000
+			if moving {
+				f.world.Owner.MovementFlags = 1
+			}
+			x.admitFormation(t)
+			s.Tick(context.Background())
+			if moving {
+				if s.followPortal.witness != 0 {
+					t.Fatal("old moving pose became a stationary entrance sighting")
+				}
+				return
+			}
+			if s.followPortal.witness != witness || !s.followPortal.seenAt.Equal(s.now()) {
+				t.Fatal("unchanged visible stationary owner lost its entrance sighting", s.followPortal.witness, witness)
+			}
+			x.disappear()
+			// The source-map observer now has the missing owner's party map.
+			f.world.Owner.MapKnown, f.world.Owner.MapId = true, portal.destination
+			for i := 0; i < 30 && !s.followPortal.notified; i++ {
+				x.renew(t)
+				s.Tick(context.Background())
+				advance(250 * time.Millisecond)
+			}
+			if countPackets(f, opcode.MSGMoveStartForward) == 0 || countPackets(f, opcode.MSGMoveStop) == 0 ||
+				countPackets(f, opcode.CMSGAreatrigger) != 1 || !portal.contains(1, s.pos, 0) || !s.followPortal.notified {
+				t.Fatal("did not reach, stop and notify the witnessed entrance once", s.pos, s.state.Reason, f.packets)
+			}
+		})
+	}
+}
+
 func TestFinitePortalIntentNearAndFarUseVerifiedRoutesAndOneActualTrigger(t *testing.T) {
 	for _, far := range []bool{false, true} {
 		t.Run(fmt.Sprintf("far=%t", far), func(t *testing.T) {
