@@ -27,16 +27,27 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		}
 		// The socket owner has drained ready packets. Its latest known STOP
 		// and the complete World observation must both still be current here.
-		stop := e.ownMovementReport
-		if stop.GetOpcode() != opcode.MSGMoveStop || !proto.Equal(stop.GetTransportScope(), requested) ||
-			e.transport.exhausted || e.impulse != nil && !e.impulse.finished ||
-			e.s.bodyProof(modsession.WithSettledBodySource(ctx), requested, e.transport.scope) != "" ||
-			!modsession.FlightpathWorldCurrent(ctx) {
+		source := e.ownMovementReport
+		proof := modsession.WithSettledBodySource(ctx)
+		if source.GetOpcode() != opcode.MSGMoveStop || !proto.Equal(source.GetTransportScope(), requested) {
+			if !modcb.FlightpathQueryPacket(op, body) || e.taxiBody.active() ||
+				sameBodyScope(source.GetTransportScope(), requested) && source.TransportScope.MotionRevision >= requested.MotionRevision {
+				return modcb.PacketNotDispatchedError("flightmaster requires the current stationary body")
+			}
+			// This is the last complete self MovementInfo received and parsed by
+			// World. A newer movement attempt cannot authorize reuse of this frame.
+			e.s.mu.RLock()
+			source = e.s.parsedOwnPose
+			e.s.mu.RUnlock()
+			proof = modsession.WithSelfBodyInput(ctx)
+		}
+		if source == nil || !proto.Equal(source.TransportScope, requested) || e.transport.exhausted ||
+			e.impulse != nil && !e.impulse.finished || e.s.bodyProof(proof, requested, e.transport.scope) != "" || !modsession.FlightpathWorldCurrent(ctx) {
 			return modcb.PacketNotDispatchedError("flightmaster observation or stationary body changed before write")
 		}
-		i, ok := movementinfo.OwnFrame(stop.Payload, requested.SelfGuid)
+		i, ok := movementinfo.OwnFrame(source.Payload, requested.SelfGuid)
 		if !ok || !movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.Flags&0xff != 0 || i.FallTime != 0 {
-			return modcb.PacketNotDispatchedError("flightmaster interaction requires a written stationary ground STOP")
+			return modcb.PacketNotDispatchedError("flightmaster interaction requires a stationary ground source")
 		}
 		return nil
 	}
@@ -66,6 +77,9 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		}
 	}
 	if route {
+		if modsession.FlightpathObservationChanged(ctx) {
+			return modcb.PacketNotDispatchedError("selected flightmaster observation changed before approach")
+		}
 		if !qualified || !buddynav.RouteBodyFrame(op, body, requested.SelfGuid) {
 			return modcb.PacketNotDispatchedError("invalid normal route body frame")
 		}

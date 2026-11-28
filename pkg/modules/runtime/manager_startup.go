@@ -18,6 +18,7 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/modules/session"
 	"github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
+	worldOpcode "github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
@@ -142,8 +143,10 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 		if scope.TaxiArrivalQueryRevision != 0 && (module != actionsModule || !modcb.FlightpathMenuPacket(opcode, payload)) {
 			return modcb.PacketNotDispatchedError("natural landing scope is restricted to the free flightmaster menu")
 		}
+		followsOwner, route, marked := modcb.IncomingRouteBodyInput(ctx)
 		if count, valid, supplied := modcb.IncomingFlightpathWorldPackets(ctx); supplied || flightmaster {
-			if module != actionsModule || !flightmaster || !valid || count == math.MaxUint64 || !routeScopeBound(scope) {
+			groundApproach := route && !followsOwner && (opcode == worldOpcode.MSGMoveStartForward || opcode == worldOpcode.MSGMoveSetFacing)
+			if module != actionsModule || !flightmaster && !groundApproach || !valid || count == math.MaxUint64 || !routeScopeBound(scope) {
 				return modcb.PacketNotDispatchedError("current native flightmaster observation required")
 			}
 			ctx = modsession.WithFlightpathWorldCheck(ctx, func() bool {
@@ -154,7 +157,6 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 					m.instances["buddy-world"] != nil && m.worldPackets == count
 			})
 		}
-		followsOwner, route, marked := modcb.IncomingRouteBodyInput(ctx)
 		if marked && (!route || module != actionsModule || modcb.IncomingMovementAttempt(ctx) == "" || ctx.Err() != nil || !buddynav.RouteBodyFrame(opcode, payload, scope.SelfGuid)) {
 			return modcb.PacketNotDispatchedError("invalid scoped route body frame")
 		}

@@ -70,7 +70,7 @@ func (s *Service) flightpathQueryBodyReasonLocked(r *actionsv1.FlightpathQueryRe
 		return ""
 	}
 	flags := w.GetSelf().GetUnitFlags()
-	if r.Opportunity != nil && (r.Mode == "status" || r.Mode == "discover") {
+	if r.Mode == "status" || r.Mode == "discover" {
 		// A stationary ordinary rider can speak to a currently witnessed
 		// flightmaster. Paid departures still require an ordinary unmounted body.
 		flags = s.groundTravelUnitFlags(w.GetSelf())
@@ -78,7 +78,8 @@ func (s *Service) flightpathQueryBodyReasonLocked(r *actionsv1.FlightpathQueryRe
 	return safeQuestCharacterFlags(w, r.SelfGuid, movementflags.GroundCompatible, flags)
 }
 
-func (s *Service) flightpathQueryGuardLocked(ctx context.Context, r *actionsv1.FlightpathQueryRequest, w *worldv1.SnapshotResponse, now time.Time, stop *modv1.WorldPacket) string {
+func (s *Service) flightpathQueryGuardLocked(ctx context.Context, r *actionsv1.FlightpathQueryRequest, w *worldv1.SnapshotResponse, now time.Time, ground flightpathGroundProof) string {
+	stop := ground.stop
 	if ctx.Err() != nil {
 		return "flightpath_query_canceled"
 	}
@@ -105,12 +106,15 @@ func (s *Service) flightpathQueryGuardLocked(ctx context.Context, r *actionsv1.F
 	}
 	self := w.Self
 	natural := r.NaturalLandingRevision != 0
-	if !natural && (stop == nil && self.PositionAgeMs > 2000 || self.MovementFlags&0xff != 0) || !self.ChannelSpellKnown ||
+	if !natural && (ground.source == nil && self.PositionAgeMs > 2000 || self.MovementFlags&0xff != 0) || !self.ChannelSpellKnown ||
 		!self.ChannelObjectKnown || self.ChannelSpellId != 0 || self.ChannelObjectGuid != 0 {
 		return "flightpath_stationary_current_unchanneled_body_required"
 	}
 	if !natural && (!s.posKnown || !finite(s.pos) || s.posMap != self.MapId || s.positionRevision != self.PositionRevision) {
 		return "flightpath_client_position_changed"
+	}
+	if ground.source != nil && stop == nil && (s.posEstimated || s.pos != playerPosition(self)) {
+		return "flightpath_received_stationary_position_changed"
 	}
 	if stop != nil {
 		npc := w.GetRequestedCreature()
@@ -137,7 +141,7 @@ func (s *Service) flightpathQueryGuardLocked(ctx context.Context, r *actionsv1.F
 			}
 			p := position{npc.X, npc.Y, npc.Z, npc.Orientation}
 			if npc.Entry != entry || !npc.Present || !npc.MapKnown || npc.MapId != self.MapId || !npc.PositionKnown ||
-				!natural && stop == nil && (npc.PositionAgeMs > 2000 || npc.ObservationAgeMs > 2000) || npc.PositionRevision == 0 || !finite(p) ||
+				!natural && ground.source == nil && (npc.PositionAgeMs > 2000 || npc.ObservationAgeMs > 2000) || npc.PositionRevision == 0 || !finite(p) ||
 				!npc.AliveKnown || !npc.Alive || !npc.HealthKnown || npc.Health == 0 || !npc.UnitFlagsKnown ||
 				npc.NpcFlags&0x2000 == 0 || npc.UnitFlags&0x80000 != 0 || npc.MovementFlags&0x080000ff != 0 ||
 				npc.Trajectory != nil && npc.Trajectory.Known && (!npc.Trajectory.Stopped || npc.Trajectory.TransportRelative) {
@@ -166,31 +170,92 @@ func (s *Service) flightpathQueryGuardLocked(ctx context.Context, r *actionsv1.F
 	return ""
 }
 
+type flightpathGroundProof struct {
+	source *modv1.TransportScope
+	stop   *modv1.WorldPacket
+}
+
+// A received stationary image is a distinct possible source for a free query.
+// It supplies no estimated position, movement receipt or paid departure.
+func (s *Service) receivedFlightmasterGround(r *actionsv1.FlightpathQueryRequest, w *worldv1.SnapshotResponse) *modv1.TransportScope {
+	if r.Mode != "status" && r.Mode != "discover" || s.state.Moving || s.state.MotionUnconfirmed ||
+		!s.matchesCurrentEncounterVisitLocked(w) || w.VisitRevision != r.VisitId ||
+		w.GetRequestedCreature().GetGuid() != r.NpcGuid || !w.RequestedCreatureStationaryPositionKnown {
+		return nil
+	}
+	self, raw := w.Self, w.GetSelfMovementFacts()
+	current := portalObservedWorldScope(w, r.SelfGuid)
+	if self == nil || !self.PositionKnown || self.PositionInferred || s.posEstimated && s.posMap == self.MapId && s.positionRevision == self.PositionRevision || !raw.GetKnown() || raw.Revision == 0 ||
+		raw.SelfGuid != r.SelfGuid || raw.VisitRevision != r.VisitId || !raw.MapKnown || raw.MapId != self.MapId ||
+		!samePortalCoreVisit(raw.TransportScope, current) || raw.TransportScope.MotionRevision == 0 || raw.TransportScope.MotionRevision > current.MotionRevision {
+		return nil
+	}
+	i, n, err := movementinfo.DecodePrefix(raw.WireImage)
+	if err != nil || n != len(raw.WireImage) || !i.AllFinite() || !movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.Flags&0xff != 0 || i.FallTime != 0 ||
+		(position{i.X, i.Y, i.Z, i.Orientation}) != playerPosition(self) {
+		return nil
+	}
+	return raw.TransportScope
+}
+
 // The realm need not echo ordinary ground movement or refresh a stationary
 // spawn. A departure can use the body's last written STOP and a final World
 // read of that exact NPC. Arrival settlement has its own observed spline proof.
-func (s *Service) flightpathGroundObservationLocked(ctx context.Context, r *actionsv1.FlightpathQueryRequest, w *worldv1.SnapshotResponse) (context.Context, *worldv1.SnapshotResponse, *modv1.WorldPacket, string) {
-	npc := w.GetRequestedCreature()
-	if r.Mode == "arrival" || npc.GetGuid() != r.NpcGuid || !w.GetRequestedCreatureStationaryPositionKnown() ||
-		w.GetSelf().GetPositionAgeMs() <= 2000 && npc.PositionAgeMs <= 2000 && npc.ObservationAgeMs <= 2000 {
-		return ctx, w, nil, ""
+func (s *Service) flightpathGroundObservationLocked(ctx context.Context, r *actionsv1.FlightpathQueryRequest, w *worldv1.SnapshotResponse) (context.Context, *worldv1.SnapshotResponse, flightpathGroundProof, string) {
+	if r.Mode == "arrival" {
+		return ctx, w, flightpathGroundProof{}, ""
 	}
-	stop, err := modcb.ReadSettledBodySource(ctx, s.session, r.SessionId, r.SelfGuid)
-	if err != nil {
-		return ctx, nil, nil, "flightpath_written_ground_stop_unavailable"
+	npc := w.GetRequestedCreature()
+	surface := s.hasSurfaceBodyAt(w)
+	if npc.GetGuid() != r.NpcGuid || !w.GetRequestedCreatureStationaryPositionKnown() {
+		if surface {
+			return ctx, nil, flightpathGroundProof{}, "flightpath_ground_arrival_or_flightmaster_changed"
+		}
+		return ctx, w, flightpathGroundProof{}, ""
+	}
+	if !surface && w.GetSelf().GetPositionAgeMs() <= 2000 && npc.PositionAgeMs <= 2000 && npc.ObservationAgeMs <= 2000 {
+		return ctx, w, flightpathGroundProof{}, ""
+	}
+	var stop *modv1.WorldPacket
+	var err error
+	if surface {
+		stop, err = s.currentSurfaceReportLocked(ctx, w)
+	} else {
+		stop, err = modcb.ReadSettledBodySource(ctx, s.session, r.SessionId, r.SelfGuid)
+	}
+	if err != nil && (surface || status.Code(err) != codes.FailedPrecondition || s.receivedFlightmasterGround(r, w) == nil) {
+		return ctx, nil, flightpathGroundProof{}, "flightpath_written_ground_stop_unavailable"
 	}
 	final, err := s.snapshot(ctx, r.NpcGuid)
 	if err != nil {
-		return ctx, nil, nil, "flightpath final world observation unavailable"
+		return ctx, nil, flightpathGroundProof{}, "flightpath final world observation unavailable"
+	}
+	if surface && !s.surfaceInteractionStopMatches(final, stop) {
+		return ctx, nil, flightpathGroundProof{}, "flightpath_written_ground_stop_does_not_match_client_position"
+	}
+	ground := flightpathGroundProof{stop: stop, source: stop.GetTransportScope()}
+	if stop == nil {
+		ground.source = s.receivedFlightmasterGround(r, final)
+		if ground.source == nil || !proto.Equal(ground.source, w.GetSelfMovementFacts().GetTransportScope()) {
+			return ctx, nil, flightpathGroundProof{}, "flightpath_received_stationary_body_changed"
+		}
 	}
 	ctx, reason := flightpathCountedWorld(ctx, final)
-	return ctx, final, stop, reason
+	return ctx, final, ground, reason
+}
+
+func flightpathWorldPacketCount(final *worldv1.SnapshotResponse) uint64 {
+	n, overflow := bits.Add64(final.ObservedPackets, final.IgnoredPackets, 0)
+	n, overflow2 := bits.Add64(n, final.MalformedPackets, 0)
+	if overflow != 0 || overflow2 != 0 || n == math.MaxUint64 {
+		return 0
+	}
+	return n
 }
 
 func flightpathCountedWorld(ctx context.Context, final *worldv1.SnapshotResponse) (context.Context, string) {
-	n, overflow := bits.Add64(final.ObservedPackets, final.IgnoredPackets, 0)
-	n, overflow2 := bits.Add64(n, final.MalformedPackets, 0)
-	if overflow != 0 || overflow2 != 0 || n == 0 || n == math.MaxUint64 {
+	n := flightpathWorldPacketCount(final)
+	if n == 0 {
 		return ctx, "flightpath_world_packet_sequence_unavailable"
 	}
 	return modcb.WithFlightpathWorldPackets(ctx, n), ""
@@ -277,7 +342,7 @@ func (s *Service) QueryFlightpath(ctx context.Context, request *actionsv1.Flight
 	if err != nil {
 		return refuse("flightpath world observations unavailable: " + err.Error())
 	}
-	ctx, w, stop, reason := s.flightpathGroundObservationLocked(ctx, r, w)
+	ctx, w, ground, reason := s.flightpathGroundObservationLocked(ctx, r, w)
 	if reason != "" {
 		return refuse(reason)
 	}
@@ -291,7 +356,7 @@ func (s *Service) QueryFlightpath(ctx context.Context, request *actionsv1.Flight
 		return refuse("flightpath_client_position_changed")
 	}
 	now := s.now()
-	if reason := s.flightpathQueryGuardLocked(ctx, r, w, now, stop); reason != "" {
+	if reason := s.flightpathQueryGuardLocked(ctx, r, w, now, ground); reason != "" {
 		return refuse(reason)
 	}
 	if r.Mode == "arrival" {
@@ -320,7 +385,7 @@ func (s *Service) QueryFlightpath(ctx context.Context, request *actionsv1.Flight
 	if r.Mode == "discover" || r.Mode == "arrival" {
 		opcodeID = opcode.CMSGTaxiqueryavailablenodes
 	}
-	packetScope := stop.GetTransportScope()
+	packetScope := ground.source
 	if r.NaturalLandingRevision != 0 {
 		packetScope = cloneFlightpathScope(op.TransportScope)
 		packetScope.TaxiArrivalQueryRevision = op.Revision
