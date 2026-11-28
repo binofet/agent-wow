@@ -141,7 +141,7 @@ func TestExplicitCastTargetRefusalReturnsOriginalRequestAndReleasesMovement(t *t
 	observeFriendlyEncounter(t, m, p)
 	command := behavior.Event{Kind: "command", Value: map[string]any{
 		"task": "cast_spell", "id": "poly-sheep", "spellId": 118,
-		"targets": map[string]any{"targetGuid": "17379390985712176566"},
+		"targets":      map[string]any{"targetGuid": "17379390985712176566"},
 		"requirements": map[string]any{"stationary": true},
 	}}
 	if _, err := p.Enqueue(command); err != nil {
