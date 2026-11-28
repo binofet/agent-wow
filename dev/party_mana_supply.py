@@ -301,6 +301,14 @@ def maintain_supply(rpc,observations,state,*,bridge=None,now_ms=None,persist=Non
         # Admission/schema failures above commit no proposal and send nothing.
         # A failed write keeps the Lua-issued private uncertainty, never replay.
         if reserved and not rpc_entered:_not_dispatched(state,'supply_admission_changed_before_dispatch')
+        pending=state.get('memory',{}).get('pending',{});last=state.get('last',{})
+        if (reserved and rpc_entered and pending.get('kind')=='gift' and pending.get('stage')=='receiver'
+                and last.get('id')==pending.get('actionId') and last.get('outcome')=='transport_unconfirmed'):
+            last['rpcError']=dict(type=type(error).__name__[:80],message=str(error)[:1024])
+            rejected=error if isinstance(error,runtime.RPCRejected) else error.__cause__
+            if (isinstance(rejected,runtime.RPCRejected) and rejected.method==action['method']
+                    and rejected.url==f'http://127.0.0.1:{port}/rpc' and type(rejected.code) is int):
+                last['rpcError']['code']=rejected.code
         state['error']=str(error);state['phase']='water_supply_rpc_unconfirmed' if (state.get('last') or {}).get('outcome')=='transport_unconfirmed' else 'water_supply_unavailable'
         if reserved:
             try:_persist(persist,state) # The failed-write outcome remains unknown.
