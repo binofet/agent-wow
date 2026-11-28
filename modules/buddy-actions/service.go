@@ -698,9 +698,11 @@ func (s *Service) snapshot(ctx context.Context, creatureGUID ...uint64) (*worldv
 	if s.priorPassengerMovingLocked() {
 		s.reconcileSurfaceMotionLocked(out)
 	}
-	if s.state.Following && s.navDataDir != "" {
-		s.swimTrail.observe(out, s.selfGUID)
-		s.rememberFollowDestinationLocked(out)
+	if s.navDataDir != "" {
+		s.rememberFollowDestinationLocked(out, s.state.Following)
+		if s.state.Following {
+			s.swimTrail.observe(out, s.selfGUID)
+		}
 	}
 	s.lastWorld = out
 	s.observeRecoveryLifeLocked(out)

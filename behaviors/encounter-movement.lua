@@ -193,6 +193,20 @@ function M.follow_formation(frame, obs, sequence)
         local surface,active=surface_follow_goal(obs,sequence,owner)
         if active then return surface end
     end
+    if following and nav.followFormationSupported==true and nav.groundNavigationConfigured==true and
+       follow_goal and follow_goal.active and follow_goal.lastKnownOnline==true and (not owner or owner.present~=true) then
+        local last=follow_goal.lastSeen
+        if last and last.sessionId==obs.sessionId and last.visitId==obs.visitId and last.mapId==obs.mapId and
+           (not owner or owner.mapKnown~=true or owner.mapId==last.mapId) and nav.motionUnconfirmed~=true and
+           self and self.present and self.aliveKnown and self.alive and self.mapKnown and self.mapId==last.mapId and
+           self.positionKnown and self.movementKnown then
+            local dx,dy,dz=(self.x or 0)-last.x,(self.y or 0)-last.y,(self.z or 0)-last.z
+            return {sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,observationSequence=sequence,
+                ownerGuid=follow_goal.targetGuid,ownerPositionRevision=last.positionRevision,followRevision=nav.followRevision,
+                x=last.x,y=last.y,z=last.z,orientation=0,startDistance=1.5,stopDistance=1.5,ready=true,
+                hold=dx*dx+dy*dy+dz*dz<=1.5*1.5,phase="following_last_seen_position"}
+        end
+    end
     if not encounter_formation or nav.followFormationSupported ~= true or not following or
        not owner or not self or owner.present ~= true or owner.aliveKnown ~= true or owner.alive ~= true or
        owner.positionKnown ~= true or owner.mapKnown ~= true or owner.mapId ~= obs.mapId or

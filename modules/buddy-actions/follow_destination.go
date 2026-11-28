@@ -9,31 +9,48 @@ import (
 )
 
 type followObservation struct {
-	target                position
-	guid, visit, revision uint64
-	mapID                 uint32
+	target                                        position
+	guid, visit, followRevision, positionRevision uint64
+	worldRevision                                 uint64
+	mapID                                         uint32
 }
 
-func (s *Service) rememberFollowDestinationLocked(w *worldv1.SnapshotResponse) {
+const lastSeenFormationPhase = "following_last_seen_position"
+
+func (s *Service) rememberFollowDestinationLocked(w *worldv1.SnapshotResponse, observedForFollow bool) {
 	o := w.GetOwner()
-	if !s.matchesCurrentEncounterVisitLocked(w) || !o.GetPresent() {
+	prior := s.lastSeenFollow
+	if !s.matchesCurrentEncounterVisitLocked(w) || !o.GetPresent() ||
+		prior.visit == w.VisitRevision && w.ObservedPackets < prior.worldRevision {
 		return
 	}
+	// The Lua goal binds to the exact sighting it received. A concurrent
+	// native read can disprove that sighting's eligibility, but cannot move
+	// the Lua-selected destination to a point the policy never received.
 	if o.GetGuid() != ownerGUID || !o.GetAliveKnown() || !o.GetAlive() || !o.GetMapKnown() || o.MapId != w.Self.MapId || !o.GetPositionKnown() || o.GetPositionInferred() || !finite(playerPosition(o)) || !o.GetMovementFlagsKnown() || !swimFollowCompatible(o.MovementFlags, o.ExtraMovementFlags) {
-		s.lastSeenFollow = followObservation{}
+		s.lastSeenFollow = followObservation{visit: w.VisitRevision, worldRevision: w.ObservedPackets}
 		return
 	}
-	s.lastSeenFollow = followObservation{playerPosition(o), o.Guid, w.VisitRevision, s.followRevision, o.MapId}
+	if observedForFollow {
+		s.lastSeenFollow = followObservation{target: playerPosition(o), guid: o.Guid, visit: w.VisitRevision,
+			followRevision: s.followRevision, positionRevision: o.PositionRevision, mapID: o.MapId, worldRevision: w.ObservedPackets}
+	}
 }
+
+func (o followObservation) ownerAbsent(w *worldv1.SnapshotResponse) bool {
+	p := w.GetOwner()
+	return !p.GetPresent() && (p.GetGuid() == 0 || p.Guid == o.guid) && (!p.GetMapKnown() || p.MapId == o.mapID)
+}
+
 func (s *Service) lastSeenCurrentLocked(ctx context.Context, d destinationOwner, w *worldv1.SnapshotResponse) bool {
 	o := s.lastSeenFollow
-	if !d.lastSeen || o.guid == 0 || d.guid != o.guid || o.target != d.target || o.revision != s.followRevision {
+	if !d.lastSeen || o.guid == 0 || d.guid != o.guid || o.target != d.target || o.followRevision != s.followRevision {
 		return false
 	}
 	current := func(view *worldv1.SnapshotResponse) bool {
-		me, owner := view.GetSelf(), view.GetOwner()
+		me := view.GetSelf()
 		if !d.localCurrent(s, s.now()) || !s.matchesCurrentEncounterVisitLocked(view) || view.VisitRevision != o.visit || me.MapId != o.mapID ||
-			owner.GetPresent() || owner.GetGuid() != 0 && owner.Guid != d.guid ||
+			!o.ownerAbsent(view) || d.formation && (!s.boundFollowFormationGoalLocked(s.followGoal, view) || s.followGoal.lastSeenRevision != o.positionRevision) ||
 			d.mountedLastSeen != (me.UnitFlags&movementflags.Mounted != 0) || d.mountedLastSeen && s.swimming {
 			return false
 		}
@@ -52,18 +69,21 @@ func (s *Service) lastSeenCurrentLocked(ctx context.Context, d destinationOwner,
 func (s *Service) followLastSeenLocked(ctx context.Context, w *worldv1.SnapshotResponse, now time.Time) bool {
 	mounted := w.GetSelf().GetUnitFlags()&movementflags.Mounted != 0
 	if w.GetOwner().GetPresent() {
-		// Resume ordinary mounted formation as soon as the owner reappears.
-		// The old last-seen ground path is not a current visible swim route.
-		if s.swimFollow.owner.lastSeen && (s.swimFollow.owner.mountedLastSeen || mounted) {
+		// A dry last-seen leg ends at reacquisition. An ongoing water or
+		// airborne transition retains its normal physical custody.
+		if s.swimFollow.owner.lastSeen && (s.swimFollow.owner.mountedLastSeen || mounted || s.swimFollow.owner.formation && !s.swimming && s.swimFollow.motion == nil) {
 			s.swimFollow = swimFollowRoute{}
 		}
 		return false
 	}
-	if !s.state.Following || s.navDataDir == "" || s.lastSeenFollow.guid == 0 {
+	last := s.lastSeenFollow
+	goal := s.followGoal
+	owned := last.positionRevision != 0 && goal.lastSeenRevision == last.positionRevision && goal.owner == last.guid &&
+		goal.target.Position == last.target && s.boundFollowFormationGoalLocked(goal, w)
+	if !s.state.Following && !owned || s.navDataDir == "" || last.guid == 0 {
 		return false
 	}
-	last := s.lastSeenFollow
-	d := destinationOwner{lastSeen: true, mountedLastSeen: mounted, guid: last.guid, followRevision: last.revision, target: last.target}
+	d := destinationOwner{lastSeen: true, formation: owned, mountedLastSeen: mounted, guid: last.guid, followRevision: last.followRevision, target: last.target}
 	if !s.lastSeenCurrentLocked(ctx, d, w) || !s.refreshPositionLocked(w) {
 		return false
 	}
@@ -86,6 +106,7 @@ func (s *Service) followLastSeenLocked(ctx context.Context, w *worldv1.SnapshotR
 		path, err := s.mapNavigationPath(planCtx, s.navDataDir, s.posMap, s.pos, last.target)
 		if err == nil && !s.swimming {
 			r.path, r.wet = path, make([]bool, len(path))
+			s.state.NavReason = "client_ground_navmesh_last_seen"
 		} else {
 			if mounted || !waterMovementAllowed(w) {
 				s.stopLocked(ctx)
@@ -100,6 +121,7 @@ func (s *Service) followLastSeenLocked(ctx context.Context, w *worldv1.SnapshotR
 				return true
 			}
 			r.path, r.wet, r.drop = next.path, next.wet, next.drop
+			s.state.NavReason = "client_mixed_ground_swim_last_seen"
 		}
 		s.state.NavAvailable = true
 		if ctx.Err() != nil {
@@ -109,7 +131,7 @@ func (s *Service) followLastSeenLocked(ctx context.Context, w *worldv1.SnapshotR
 	}
 	s.lastStep = now
 	if s.advanceDestinationLocked(ctx, r, now.Sub(s.posAt).Seconds()) {
-		s.state.Reason = "following_last_seen_position"
+		s.state.Reason = lastSeenFormationPhase
 	}
 	return true
 }
