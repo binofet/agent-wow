@@ -439,6 +439,30 @@ class SupplyTest(unittest.TestCase):
                 else:self.arlen['trade']['lastJunkDisposal']=dict(status='UNCONFIRMED_NO_RETRY')
                 self.turn(state);self.assertIn('pending',state['memory']);self.assertEqual(len(self.calls),1)
 
+    def test_unknown_receiver_original_error_survives_later_pending_decisions(self):
+        for wrapped in (False,True):
+            with self.subTest(wrapped=wrapped):
+                self.setUp();carried(self.mira,2136,8);state={};original=self.rpc
+                def failed(port,method,params):
+                    if method=='buddy-trade.water_gift':
+                        self.calls.append((port,method,copy.deepcopy(params)))
+                        error=supply.runtime.RPCRejected(method,f'http://127.0.0.1:{port}/rpc','fake',-32000,
+                            'synthetic receiver refusal',{})
+                        if wrapped:
+                            try:raise error
+                            except supply.runtime.RPCRejected as cause:raise OSError('wrapped receiver failure') from cause
+                        raise error
+                    return original(port,method,params)
+                self.rpc=failed
+                self.assertEqual(self.turn(state),'water_supply_rpc_unconfirmed')
+                retained=copy.deepcopy(state['last'])
+                self.assertEqual(retained['rpcError']['code'],-32000)
+                self.assertEqual(retained['outcome'],'transport_unconfirmed')
+                self.assertEqual(self.turn(state),'recipient_reservation_unconfirmed')
+                self.assertEqual(state['last'],retained)
+                self.assertNotIn('error',state);self.assertEqual(len(self.calls),1)
+                self.rpc=original
+
     def anonymous_receiver_arm(self):
         carried(self.mira,2136,8);self.arlen['trade']['revision']='0';state={}
         self.assertEqual(self.turn(state),'recipient_water_reservation_requested')

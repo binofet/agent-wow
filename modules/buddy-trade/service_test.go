@@ -31,6 +31,7 @@ type fakeSession struct {
 	leases, releases int
 	leaseChange      func()
 	toolkitChange    func()
+	beforeCancel     func()
 }
 
 func fixture() (*Service, *fakeSession) {
@@ -49,6 +50,9 @@ func (f *fakeSession) SendPacket(_ context.Context, r *modv1.SendPacketRequest, 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.packets = append(f.packets, proto.Clone(r).(*modv1.SendPacketRequest))
+	if r.Opcode == opcode.CMSGCancelTrade && f.beforeCancel != nil {
+		f.beforeCancel()
+	}
 	if r.Opcode == f.fail {
 		return nil, errors.New("ambiguous write")
 	}
@@ -395,4 +399,85 @@ func FuzzTradePackets(f *testing.F) {
 		_, _ = parseExtended(data)
 		_, _, _ = parseItemName(data)
 	})
+}
+
+func TestServerCanceledTradeRetainsReceiptAfterCleanup(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	packet(s, opcode.SMSGTradeStatusExtended, extended(true, 3772, 8, 0, 0))
+	statusPacket(s, 4)
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "ACCEPT_SENT" || !st.AcceptTransportWritten {
+		t.Fatal(st)
+	}
+	statusPacket(s, 3)
+	f.beforeCancel = func() {
+		if st := s.snapshot(); st.Phase != "CANCEL_SENT" || st.Reason != "server_cancel_indicated_cleanup_pending" {
+			t.Fatal("unwritten cleanup looked settled", st)
+		}
+	}
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "CLOSED" || st.LastServerStatus != 3 || st.Reason != "server_cancel_indicated_cleanup_written" || st.CompletedTrades != 0 || st.PartnerGuid != 3 || !st.AcceptTransportWritten || st.PartnerAccepted || len(st.PartnerItems) != 1 || st.PartnerItems[0].Entry != 3772 {
+		t.Fatal(st)
+	}
+	// The realm may return another 3 after the normal cleanup.
+	statusPacket(s, 3)
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "CLOSED" || st.Reason != "server_cancel_indicated_cleanup_written" || f.count(opcode.CMSGCancelTrade) != 1 || f.releases != 1 {
+		t.Fatal(st, f.packets, f.releases)
+	}
+	// A new OPEN_WINDOW requires its own cleanup even if another code 3 follows.
+	statusPacket(s, 2)
+	statusPacket(s, 3)
+	if st := s.snapshot(); st.Reason == cancelIndicatedAndWritten {
+		t.Fatal("new window retained the previous cleanup", st)
+	}
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Reason != cancelIndicatedAndWritten || f.count(opcode.CMSGCancelTrade) != 2 || s.pendingCancel {
+		t.Fatal(st, f.packets)
+	}
+}
+
+func TestServerCanceledTradeWithUncertainCleanupStaysUnconfirmed(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	statusPacket(s, 3)
+	f.fail = opcode.CMSGCancelTrade
+	s.Tick(context.Background())
+	s.Tick(context.Background())
+	statusPacket(s, 3)
+	packet(s, opcode.SMSGTradeStatus, append(u32(12), make([]byte, 9)...))
+	old := s.snapshot()
+	bound := &tradev1.BoundRequest{SessionId: old.SessionId, Revision: old.Revision}
+	if _, err := s.Open(context.Background(), bound); err == nil {
+		t.Fatal("unconfirmed cleanup was replaced by a new outbound trade")
+	}
+	if _, err := s.Cancel(context.Background(), bound); err != nil {
+		t.Fatal(err)
+	}
+	st := s.snapshot()
+	if st.LastServerStatus != 12 || st.Phase != "CANCEL_SENT" || st.Reason != "transport_unconfirmed_no_retry" || f.count(opcode.CMSGCancelTrade) != 1 {
+		t.Fatal(st, f.packets)
+	}
+	// A new invitation may still start its own trade.
+	packet(s, opcode.SMSGTradeStatus, append(u32(1), u64(ownerGUID)...))
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "INVITED" || f.count(opcode.CMSGBeginTrade) != 2 || f.count(opcode.CMSGCancelTrade) != 1 {
+		t.Fatal("a new realm invitation could not begin", st, f.packets)
+	}
+}
+
+func TestNewRealmInvitationSupersedesQueuedCleanup(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	statusPacket(s, 3)
+	old := s.snapshot()
+	if _, err := s.Open(context.Background(), &tradev1.BoundRequest{SessionId: old.SessionId, Revision: old.Revision}); err == nil || f.count(opcode.CMSGInitiateTrade) != 0 {
+		t.Fatal("outbound request overtook the queued realm cleanup", err)
+	}
+	packet(s, opcode.SMSGTradeStatus, append(u32(1), u64(ownerGUID)...))
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "INVITED" || f.count(opcode.CMSGBeginTrade) != 2 || f.count(opcode.CMSGCancelTrade) != 0 {
+		t.Fatal("old cleanup canceled the current realm invitation", st, f.packets)
+	}
 }
