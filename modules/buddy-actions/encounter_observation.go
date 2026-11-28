@@ -200,6 +200,9 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 		identity.Reason = "encounter_observation_bounds"
 		return identity, nil
 	}
+	if s.navDataDir != "" {
+		s.rememberFollowDestinationLocked(w, true)
+	}
 	return out, nil
 }
 

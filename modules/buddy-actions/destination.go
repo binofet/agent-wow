@@ -59,7 +59,8 @@ func (d destinationOwner) voluntaryCurrent(s *Service, now time.Time) bool {
 	if d.token != "" {
 		return s.ownsExploration(d.token) && s.state.Traveling && !s.state.InteractionHarvest && now.Before(s.interactionUntil)
 	}
-	formation := d.formation && s.followGoal.target.Valid && !s.followGoal.target.Hold && s.followGoal.owner == d.guid && s.followGoal.followRevision == d.followRevision && s.hostEncounterActiveLocked() && now.Before(s.followGoal.until)
+	holdingAtSighting := d.lastSeen && s.posKnown && distance(s.pos, d.target) <= 1.5
+	formation := d.formation && s.followGoal.target.Valid && (!s.followGoal.target.Hold || holdingAtSighting) && s.followGoal.owner == d.guid && s.followGoal.followRevision == d.followRevision && s.hostEncounterActiveLocked() && now.Before(s.followGoal.until)
 	return d.guid != 0 && (s.state.Following && now.Before(s.followUntil) || formation) && s.followRevision == d.followRevision && s.state.InteractionOwner == "" && !s.state.Traveling
 }
 func (d destinationOwner) surfaceCurrent(ctx context.Context, s *Service, w *worldv1.SnapshotResponse) bool {

@@ -16,6 +16,7 @@ type followFormationGoal struct {
 	sessionID                               string
 	self                                    uint64
 	visit, owner, followRevision, hostEpoch uint64
+	lastSeenRevision                        uint64
 	until                                   time.Time
 	target                                  formationTarget
 }
@@ -47,19 +48,32 @@ func (s *Service) SetFollowFormation(ctx context.Context, r *actionsv1.FollowFor
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	if err != nil || !current() || !s.matchesCurrentEncounterVisitLocked(w) || owner.GetGuid() != r.OwnerGuid || !owner.GetPresent() ||
-		!owner.GetAliveKnown() || !owner.GetAlive() || !owner.GetMapKnown() || owner.MapId != w.Self.MapId || !owner.PositionKnown ||
-		owner.PositionRevision != r.OwnerPositionRevision || !finite(playerPosition(owner)) {
-		return nil, status.Error(codes.FailedPrecondition, "current living followed owner pose required")
-	}
-	if r.SurfaceMode != "" {
-		return s.setSurfaceFormationLocked(ctx, r, w)
+	if err != nil || !current() || !s.matchesCurrentEncounterVisitLocked(w) {
+		return nil, status.Error(codes.FailedPrecondition, "current owned World visit required")
 	}
 	target := position{r.X, r.Y, r.Z, r.Orientation}
-	// This caps a caller's physical destination envelope. The role and
-	// spacing within it come entirely from Lua.
-	if distance(target, playerPosition(owner)) > 16 {
-		return nil, status.Error(codes.FailedPrecondition, "formation destination exceeds the observed owner envelope")
+	var lastSeenRevision uint64
+	if r.Phase == lastSeenFormationPhase {
+		last := s.lastSeenFollow
+		if r.SurfaceMode != "" || !r.Ready || last.guid != r.OwnerGuid || last.mapID != w.Self.MapId ||
+			last.visit != r.VisitId || last.followRevision != r.FollowRevision || !last.ownerAbsent(w) ||
+			last.positionRevision != r.OwnerPositionRevision || distance(target, last.target) != 0 {
+			return nil, status.Error(codes.FailedPrecondition, "last observed same-visit owner destination required")
+		}
+		// Use only the sighting actually observed by this client.
+		target, lastSeenRevision = last.target, last.positionRevision
+	} else {
+		if owner.GetGuid() != r.OwnerGuid || !owner.GetPresent() || !owner.GetAliveKnown() || !owner.GetAlive() ||
+			!owner.GetMapKnown() || owner.MapId != w.Self.MapId || !owner.PositionKnown ||
+			owner.PositionRevision != r.OwnerPositionRevision || !finite(playerPosition(owner)) {
+			return nil, status.Error(codes.FailedPrecondition, "current living followed owner pose required")
+		}
+		if r.SurfaceMode != "" {
+			return s.setSurfaceFormationLocked(ctx, r, w)
+		}
+		if distance(target, playerPosition(owner)) > 16 {
+			return nil, status.Error(codes.FailedPrecondition, "formation destination exceeds the observed owner envelope")
+		}
 	}
 	phase := "formation_reaction_delay"
 	if r.Ready {
@@ -68,7 +82,7 @@ func (s *Service) SetFollowFormation(ctx context.Context, r *actionsv1.FollowFor
 	if r.Phase != "" {
 		switch r.Phase {
 		case "formation_reaction_delay", "within_personal_follow_space", "within_follow_distance",
-			"follow_target_too_far_or_vertical", "following_formation":
+			"follow_target_too_far_or_vertical", "following_formation", lastSeenFormationPhase:
 			phase = r.Phase
 		default:
 			return nil, status.Error(codes.InvalidArgument, "known formation phase required")
@@ -76,7 +90,7 @@ func (s *Service) SetFollowFormation(ctx context.Context, r *actionsv1.FollowFor
 	}
 	s.surfaceFollow.goal = nil
 	s.followGoal = followFormationGoal{sessionID: r.SessionId, self: r.SelfGuid, visit: r.VisitId, owner: r.OwnerGuid,
-		followRevision: r.FollowRevision, hostEpoch: s.hostEncounterEpoch,
+		followRevision: r.FollowRevision, hostEpoch: s.hostEncounterEpoch, lastSeenRevision: lastSeenRevision,
 		until: s.now().Add(encounterLeaseDuration), target: formationTarget{
 			Position: target, StartDistance: r.StartDistance, StopDistance: r.StopDistance, Ready: r.Ready, Hold: r.Hold, Phase: phase, Valid: true}}
 	return &emptypb.Empty{}, nil
@@ -84,12 +98,16 @@ func (s *Service) SetFollowFormation(ctx context.Context, r *actionsv1.FollowFor
 
 // A finite exact goal is voluntary movement authority, separate from the
 // legacy Follow toggle. Every packet rechecks this after dependency callbacks.
-func (s *Service) currentFollowFormationGoalLocked(goal followFormationGoal, w *worldv1.SnapshotResponse) bool {
-	owner := w.GetOwner()
+func (s *Service) boundFollowFormationGoalLocked(goal followFormationGoal, w *worldv1.SnapshotResponse) bool {
 	return goal == s.followGoal && goal.target.Valid && s.now().Before(goal.until) && !s.independent &&
 		goal.sessionID == s.sessionID && goal.self == s.selfGUID &&
 		goal.hostEpoch == s.hostEncounterEpoch && goal.followRevision == s.followRevision &&
-		goal.visit == s.encounterVisit.revision && s.hostEncounterActiveLocked() && s.matchesCurrentEncounterVisitLocked(w) &&
+		goal.visit == s.encounterVisit.revision && s.hostEncounterActiveLocked() && s.matchesCurrentEncounterVisitLocked(w)
+}
+
+func (s *Service) currentFollowFormationGoalLocked(goal followFormationGoal, w *worldv1.SnapshotResponse) bool {
+	owner := w.GetOwner()
+	return goal.lastSeenRevision == 0 && s.boundFollowFormationGoalLocked(goal, w) &&
 		goal.owner == owner.GetGuid() && owner.GetPresent() && owner.GetAliveKnown() && owner.GetAlive() &&
 		owner.GetMapKnown() && owner.GetMapId() == w.GetSelf().GetMapId() && owner.GetPositionKnown() && finite(playerPosition(owner))
 }
