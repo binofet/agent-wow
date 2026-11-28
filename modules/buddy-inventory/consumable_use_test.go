@@ -7,6 +7,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
+	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -36,6 +37,11 @@ func (f *consumableTestSession) InvokeModule(ctx context.Context, r *modv1.Invok
 
 func exactConsumableFixture(t *testing.T, spell uint32) (*Service, *consumableTestSession, *inventoryv1.DrinkRequest) {
 	t.Helper()
+	return exactConsumableItemFixture(t, 60001, spell)
+}
+
+func exactConsumableItemFixture(t *testing.T, entry, spell uint32) (*Service, *consumableTestSession, *inventoryv1.DrinkRequest) {
+	t.Helper()
 	s, f := fixtureInventory()
 	f.a.SessionId, f.a.SelfGuid = "body", 6
 	f.a.Following, f.a.Assisting = true, true
@@ -43,7 +49,7 @@ func exactConsumableFixture(t *testing.T, spell uint32) (*Service, *consumableTe
 	f.w.Self.LevelKnown, f.w.Self.Level = true, 30
 	f.w.Self.PowerKnown, f.w.Self.Power, f.w.Self.MaxPower = true, 5, 150
 	item := f.w.InventoryBags[0].Slots[0]
-	item.Entry = 60001
+	item.Entry = entry
 	s.metadata[item.Entry] = itemMetadata{known: true, entry: item.Entry, class: 0, subclass: 5, onUseSpells: [5]uint32{spell}}
 	s.queried[item.Entry] = true
 	peer := &consumableTestSession{fakeInventory: f, auras: &actionsv1.PlayerAuras{TargetGuid: 6, Complete: true, Revision: 1}}
@@ -202,5 +208,48 @@ func TestConsumableUnknownWriteNeverReplaysAndFoodLocationRemainsLuaPolicy(t *te
 	food, err := s.EatBuffFood(context.Background(), &inventoryv1.EatBuffFoodRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, Source: r.Source, SpellId: r.SpellId, ExpectedInventoryRevision: r.ExpectedInventoryRevision, RequestId: "chosen_food"})
 	if err != nil || !food.TransportWritten || food.FoodAuraSpellId != 19705 || food.TimeUntilBuffMs != 10000 || len(f.packets) != 1 {
 		t.Fatal("native code retained food location/refresh policy", food, err)
+	}
+}
+
+func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
+	const closed = "server_confirmed_trade_canceled"
+	for _, tc := range []struct {
+		name, phase, reason string
+		status              uint32
+		ready               bool
+	}{
+		{"written_cleanup", "CLOSED", closed, 3, true},
+		{"deployed_written_cleanup", "CANCEL_SENT", "server_closed_or_rejected_trade", 3, true},
+		{"before_cleanup", "CLOSED", "server_closed_or_rejected_trade", 3, false},
+		{"different_server_rejection", "CANCEL_SENT", "server_closed_or_rejected_trade", 10, false},
+		{"ambiguous_cleanup", "CANCEL_SENT", "transport_unconfirmed_no_retry", 3, false},
+		{"new_request_with_previous_status", "CANCEL_SENT", "", 3, false},
+		{"active_accept", "ACCEPT_SENT", closed, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, r := exactConsumableItemFixture(t, 3772, 1133) // Conjured Spring Water
+			f.w.InventoryBags[0].Slots[0].StackCount = 8
+			r.Source.StackCount = 8
+			f.trade = &tradev1.State{SessionId: r.SessionId, Phase: tc.phase, Reason: tc.reason, LastServerStatus: tc.status,
+				PartnerGuid: 4, AcceptTransportWritten: true, PartnerItems: []*tradev1.Item{{Entry: 3772, Count: 8}}}
+			original := proto.Clone(f.trade)
+			if got := stateInventory(t, s).GetConsumableContext().GetBodyReady(); got != tc.ready {
+				t.Fatalf("bodyReady=%t, want %t", got, tc.ready)
+			}
+			receipt, err := s.Drink(context.Background(), r)
+			if tc.ready {
+				if err != nil || !receipt.GetTransportWritten() || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGUseItem || binary.LittleEndian.Uint32(f.packets[0].Payload[3:]) != 1133 || binary.LittleEndian.Uint64(f.packets[0].Payload[7:]) != r.Source.ItemGuid {
+					t.Fatal(receipt, err, f.packets)
+				}
+				if again, err := s.Drink(context.Background(), r); err != nil || !proto.Equal(receipt, again) || len(f.packets) != 1 {
+					t.Fatal("repeated use", again, err, f.packets)
+				}
+			} else if err == nil || len(f.packets) != 0 {
+				t.Fatal("unsettled trade authorized item use", receipt, err, f.packets)
+			}
+			if !proto.Equal(original, f.trade) {
+				t.Fatal("consumption changed trade receipt", f.trade)
+			}
+		})
 	}
 }

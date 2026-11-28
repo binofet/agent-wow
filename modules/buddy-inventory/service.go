@@ -364,6 +364,12 @@ func settledTrade(t *tradev1.State) bool {
 	if t == nil || t.LastJunkDisposal != nil && t.LastJunkDisposal.Status != "SERVER_SLOT_REMOVAL_CONFIRMED" {
 		return false
 	}
+	if t.LastServerStatus == 3 && t.PartnerGuid != 0 && !t.PartnerAccepted {
+		// Older Trade retains CANCEL_SENT after writing cleanup for a received
+		// cancellation. A new request clears that reason. Offers remain historical.
+		return t.Phase == "CLOSED" && t.Reason == "server_confirmed_trade_canceled" ||
+			t.Phase == "CANCEL_SENT" && t.Reason == "server_closed_or_rejected_trade"
+	}
 	if t.Phase == "COMPLETE" {
 		return t.PartnerGuid != 0 && t.LastServerStatus == 8 && t.Reason == "server_confirmed_trade_complete" && t.CompletedTrades > 0
 	}

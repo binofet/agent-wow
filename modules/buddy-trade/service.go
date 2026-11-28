@@ -20,6 +20,7 @@ import (
 )
 
 const ownerGUID = 3
+const serverCanceledTrade = "server_confirmed_trade_canceled"
 
 type sessionAPI interface {
 	SendPacket(context.Context, *modv1.SendPacketRequest, ...grpc.CallOption) (*emptypb.Empty, error)
@@ -374,14 +375,30 @@ func (s *Service) OfferGold(ctx context.Context, r *tradev1.GoldRequest) (*trade
 	return s.snapshot(), nil
 }
 func (s *Service) cancelTrade(ctx context.Context) error {
-	err := s.send(ctx, opcode.CMSGCancelTrade, nil)
 	s.mu.Lock()
+	if s.state.Phase == "CLOSED" && s.state.LastServerStatus == 3 && s.state.Reason == serverCanceledTrade {
+		s.mu.Unlock()
+		s.release(ctx)
+		return nil
+	}
+	// Reserve before the write so a concurrent realm reply or new invitation wins.
 	s.state.Phase = "CANCEL_SENT"
 	s.state.PartnerAccepted = false
 	s.state.Revision++
 	s.pendingBegin = false
 	s.pendingCancel = false
 	s.mu.Unlock()
+	err := s.send(ctx, opcode.CMSGCancelTrade, nil)
+	if err == nil {
+		s.mu.Lock()
+		// Status 3 can also be sent when accept rejects an untradeable item.
+		// Keep the ordinary cleanup write and the original offers in the receipt.
+		if s.state.Phase == "CANCEL_SENT" && s.state.LastServerStatus == 3 && s.state.Reason == "server_closed_or_rejected_trade" {
+			s.state.Phase, s.state.Reason = "CLOSED", serverCanceledTrade
+			s.state.Revision++
+		}
+		s.mu.Unlock()
+	}
 	s.release(ctx)
 	return err
 }
@@ -606,6 +623,13 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			} else {
 				s.state.Reason = "unexpected_completion_status"
 			}
+		case 3:
+			if s.state.Phase == "CANCEL_SENT" && s.state.Reason != "transport_unconfirmed_no_retry" ||
+				s.state.Phase == "CLOSED" && s.state.Reason == serverCanceledTrade {
+				s.state.Phase, s.state.Reason = "CLOSED", serverCanceledTrade
+				break
+			}
+			fallthrough
 		default:
 			// Several server rejection paths only tell the normal client to
 			// close its window; they leave TradeData allocated until the client

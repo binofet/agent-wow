@@ -396,3 +396,38 @@ func FuzzTradePackets(f *testing.F) {
 		_, _, _ = parseItemName(data)
 	})
 }
+
+func TestServerCanceledTradeRetainsReceiptAfterCleanup(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	packet(s, opcode.SMSGTradeStatusExtended, extended(true, 3772, 8, 0, 0))
+	statusPacket(s, 4)
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "ACCEPT_SENT" || !st.AcceptTransportWritten {
+		t.Fatal(st)
+	}
+	statusPacket(s, 3)
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "CLOSED" || st.LastServerStatus != 3 || st.Reason != "server_confirmed_trade_canceled" || st.CompletedTrades != 0 || st.PartnerGuid != 3 || !st.AcceptTransportWritten || st.PartnerAccepted || len(st.PartnerItems) != 1 || st.PartnerItems[0].Entry != 3772 {
+		t.Fatal(st)
+	}
+	// The realm may return another 3 after the normal cleanup.
+	statusPacket(s, 3)
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "CLOSED" || st.Reason != "server_confirmed_trade_canceled" || f.count(opcode.CMSGCancelTrade) != 1 || f.releases != 1 {
+		t.Fatal(st, f.packets, f.releases)
+	}
+}
+
+func TestServerCanceledTradeWithUncertainCleanupStaysUnconfirmed(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	statusPacket(s, 3)
+	f.fail = opcode.CMSGCancelTrade
+	s.Tick(context.Background())
+	s.Tick(context.Background())
+	st := s.snapshot()
+	if st.LastServerStatus != 3 || st.Phase != "CANCEL_SENT" || st.Reason != "transport_unconfirmed_no_retry" || f.count(opcode.CMSGCancelTrade) != 1 {
+		t.Fatal(st, f.packets)
+	}
+}
