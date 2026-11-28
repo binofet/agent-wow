@@ -446,6 +446,7 @@ func TestServerCanceledTradeWithUncertainCleanupStaysUnconfirmed(t *testing.T) {
 	s.Tick(context.Background())
 	s.Tick(context.Background())
 	statusPacket(s, 3)
+	packet(s, opcode.SMSGTradeStatus, append(u32(12), make([]byte, 9)...))
 	old := s.snapshot()
 	bound := &tradev1.BoundRequest{SessionId: old.SessionId, Revision: old.Revision}
 	if _, err := s.Open(context.Background(), bound); err == nil {
@@ -455,8 +456,14 @@ func TestServerCanceledTradeWithUncertainCleanupStaysUnconfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := s.snapshot()
-	if st.LastServerStatus != 3 || st.Phase != "CANCEL_SENT" || st.Reason != "transport_unconfirmed_no_retry" || f.count(opcode.CMSGCancelTrade) != 1 {
+	if st.LastServerStatus != 12 || st.Phase != "CANCEL_SENT" || st.Reason != "transport_unconfirmed_no_retry" || f.count(opcode.CMSGCancelTrade) != 1 {
 		t.Fatal(st, f.packets)
+	}
+	// A new invitation may still start its own trade.
+	packet(s, opcode.SMSGTradeStatus, append(u32(1), u64(ownerGUID)...))
+	s.Tick(context.Background())
+	if st := s.snapshot(); st.Phase != "INVITED" || f.count(opcode.CMSGBeginTrade) != 2 || f.count(opcode.CMSGCancelTrade) != 1 {
+		t.Fatal("a new realm invitation could not begin", st, f.packets)
 	}
 }
 

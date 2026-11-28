@@ -589,6 +589,11 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 		}
 		s.state.LastServerStatus = code
 		s.state.Revision++
+		// A later status remains observable. Only a fresh invitation or open
+		// window identifies work distinct from an uncertain cancellation.
+		if !s.pendingCancel && s.cancelUnconfirmedLocked() && code != 1 && code != 2 {
+			break
+		}
 		// A current invitation, open or participating window supersedes a prior cleanup.
 		if code == 1 || code == 2 || code == 4 || code == 7 {
 			s.cancelWritten = false
@@ -652,9 +657,6 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 				s.state.Reason = "unexpected_completion_status"
 			}
 		case 3:
-			if !s.pendingCancel && s.cancelUnconfirmedLocked() {
-				break
-			}
 			if s.cancelWritten && !s.pendingCancel && (s.state.Phase == "CANCEL_SENT" ||
 				s.state.Phase == "CLOSED" && s.state.Reason == cancelIndicatedAndWritten) {
 				s.state.Phase, s.state.Reason = "CLOSED", cancelIndicatedAndWritten
