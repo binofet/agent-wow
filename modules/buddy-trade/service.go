@@ -20,6 +20,8 @@ import (
 )
 
 const ownerGUID = 3
+const cancelIndicatedAndWritten = "server_cancel_indicated_cleanup_written"
+const cancelWritePending = "server_cancel_indicated_cleanup_pending"
 
 type sessionAPI interface {
 	SendPacket(context.Context, *modv1.SendPacketRequest, ...grpc.CallOption) (*emptypb.Empty, error)
@@ -37,6 +39,7 @@ type Service struct {
 	deadline, renewAt           time.Time
 	token                       string // protected by opMu, never returned through status
 	pendingBegin, pendingCancel bool
+	cancelWritten               bool
 	partnerSpell                uint32
 	serviceItem                 tradeServiceItem
 	pickLock                    tradePickLock
@@ -113,6 +116,9 @@ func (s *Service) boundLocked(session string, revision uint64) error {
 }
 func active(phase string) bool {
 	return phase == "REQUESTED" || phase == "INVITED" || phase == "OPEN" || phase == "ACCEPT_SENT"
+}
+func (s *Service) cancelUnconfirmedLocked() bool {
+	return (s.state.Phase == "CANCEL_SENT" || s.state.Phase == "CLOSED") && s.state.Reason == "transport_unconfirmed_no_retry"
 }
 func (s *Service) world(ctx context.Context) (*worldv1.SnapshotResponse, error) {
 	w := &worldv1.SnapshotResponse{}
@@ -219,6 +225,7 @@ func (s *Service) nearby(ctx context.Context) error {
 	return nil
 }
 func (s *Service) resetLocked(phase string) {
+	s.pendingBegin, s.pendingCancel, s.cancelWritten = false, false, false
 	s.state.Phase = phase
 	s.state.PartnerGuid = ownerGUID
 	s.state.PartnerAccepted = false
@@ -242,7 +249,7 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 	}
 	s.mu.Lock()
 	err := s.boundLocked(r.SessionId, r.Revision)
-	busy := active(s.state.Phase) || s.junkPending != nil
+	busy := active(s.state.Phase) || s.pendingCancel || s.cancelUnconfirmedLocked() || s.junkPending != nil
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -260,6 +267,11 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 		return nil, err
 	}
 	s.mu.Lock()
+	if err := s.boundLocked(r.SessionId, r.Revision); err != nil {
+		s.mu.Unlock()
+		s.release(call)
+		return nil, err
+	}
 	s.resetLocked("REQUESTED")
 	s.deadline = s.now().Add(20 * time.Second)
 	s.mu.Unlock()
@@ -373,15 +385,44 @@ func (s *Service) OfferGold(ctx context.Context, r *tradev1.GoldRequest) (*trade
 	}
 	return s.snapshot(), nil
 }
-func (s *Service) cancelTrade(ctx context.Context) error {
-	err := s.send(ctx, opcode.CMSGCancelTrade, nil)
+func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 	s.mu.Lock()
+	if queued && !s.pendingCancel {
+		s.mu.Unlock()
+		return nil
+	}
+	if !s.pendingCancel && (s.cancelUnconfirmedLocked() ||
+		s.cancelWritten && s.state.Phase == "CLOSED" && s.state.LastServerStatus == 3 && s.state.Reason == cancelIndicatedAndWritten) {
+		s.mu.Unlock()
+		s.release(ctx)
+		return nil
+	}
+	// Reserve before the write so a concurrent realm reply or new invitation wins.
 	s.state.Phase = "CANCEL_SENT"
+	if s.state.LastServerStatus == 3 && s.state.Reason == "server_closed_or_rejected_trade" {
+		s.state.Reason = cancelWritePending
+	}
+	s.cancelWritten = false
 	s.state.PartnerAccepted = false
 	s.state.Revision++
 	s.pendingBegin = false
 	s.pendingCancel = false
 	s.mu.Unlock()
+	err := s.send(ctx, opcode.CMSGCancelTrade, nil)
+	if err == nil {
+		s.mu.Lock()
+		// Status 3 can also be sent when accept rejects an untradeable item.
+		// Keep the ordinary cleanup write and the original offers in the receipt.
+		indicated := s.state.LastServerStatus == 3 && (s.state.Reason == cancelWritePending || s.state.Reason == "server_closed_or_rejected_trade")
+		if !s.pendingCancel && (s.state.Phase == "CANCEL_SENT" || s.state.Phase == "CLOSED" && indicated) {
+			s.cancelWritten = true
+			if indicated {
+				s.state.Phase, s.state.Reason = "CLOSED", cancelIndicatedAndWritten
+				s.state.Revision++
+			}
+		}
+		s.mu.Unlock()
+	}
 	s.release(ctx)
 	return err
 }
@@ -399,7 +440,7 @@ func (s *Service) Cancel(ctx context.Context, r *tradev1.BoundRequest) (*tradev1
 	}
 	call, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_ = s.cancelTrade(call)
+	_ = s.cancelTrade(call, false)
 	return s.snapshot(), nil
 }
 func (s *Service) Run(ctx context.Context) {
@@ -423,7 +464,7 @@ func (s *Service) Tick(ctx context.Context) {
 	phase, pendingBegin, pendingCancel, accepted, deadline := s.state.Phase, s.pendingBegin, s.pendingCancel, s.state.PartnerAccepted, s.deadline
 	s.mu.Unlock()
 	if pendingCancel {
-		_ = s.cancelTrade(call)
+		_ = s.cancelTrade(call, true)
 		return
 	}
 	if !active(phase) {
@@ -432,18 +473,18 @@ func (s *Service) Tick(ctx context.Context) {
 	}
 	if s.independent {
 		s.fail("trading_disabled_independent")
-		_ = s.cancelTrade(call)
+		_ = s.cancelTrade(call, false)
 		return
 	}
 	if !deadline.IsZero() && !s.now().Before(deadline) {
 		s.fail("trade_timed_out")
-		_ = s.cancelTrade(call)
+		_ = s.cancelTrade(call, false)
 		return
 	}
 	if pendingBegin || s.token == "" || !s.now().Before(s.renewAt) {
 		if err := s.acquire(call); err != nil {
 			s.fail("trade_pause_unavailable")
-			_ = s.cancelTrade(call)
+			_ = s.cancelTrade(call, false)
 			return
 		}
 	}
@@ -452,13 +493,13 @@ func (s *Service) Tick(ctx context.Context) {
 	wCombat, err := s.world(call)
 	if err != nil || !wCombat.Self.AliveKnown || !wCombat.Self.Alive || wCombat.Self.UnitFlags&0x80000 != 0 || (wCombat.Owner != nil && wCombat.Owner.UnitFlags&0x80000 != 0) {
 		s.fail("trade_preempted_by_combat_or_unknown_state")
-		_ = s.cancelTrade(call)
+		_ = s.cancelTrade(call, false)
 		return
 	}
 	if pendingBegin {
 		if err := s.nearby(call); err != nil {
 			s.fail("trade_partner_not_nearby")
-			_ = s.cancelTrade(call)
+			_ = s.cancelTrade(call, false)
 			return
 		}
 		s.mu.Lock()
@@ -548,6 +589,15 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 		}
 		s.state.LastServerStatus = code
 		s.state.Revision++
+		// A later status remains observable. Only a fresh invitation or open
+		// window identifies work distinct from an uncertain cancellation.
+		if !s.pendingCancel && s.cancelUnconfirmedLocked() && code != 1 && code != 2 {
+			break
+		}
+		// A current invitation, open or participating window supersedes a prior cleanup.
+		if code == 1 || code == 2 || code == 4 || code == 7 {
+			s.cancelWritten = false
+		}
 		if s.independent {
 			s.state.Phase = "CLOSED"
 			s.state.PartnerGuid = 0
@@ -606,6 +656,13 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			} else {
 				s.state.Reason = "unexpected_completion_status"
 			}
+		case 3:
+			if s.cancelWritten && !s.pendingCancel && (s.state.Phase == "CANCEL_SENT" ||
+				s.state.Phase == "CLOSED" && s.state.Reason == cancelIndicatedAndWritten) {
+				s.state.Phase, s.state.Reason = "CLOSED", cancelIndicatedAndWritten
+				break
+			}
+			fallthrough
 		default:
 			// Several server rejection paths only tell the normal client to
 			// close its window; they leave TradeData allocated until the client
@@ -710,7 +767,7 @@ func (s *Service) BeforeLogout(ctx context.Context, _ *emptypb.Empty) (*emptypb.
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if active(s.snapshot().Phase) {
-		_ = s.cancelTrade(ctx)
+		_ = s.cancelTrade(ctx, false)
 	} else {
 		s.release(ctx)
 	}
