@@ -427,6 +427,18 @@ function M.plan(frame,disposal,gear)
             return result(m,uncertain and 'conjure_outcome_unconfirmed' or 'conjure_pending')
         end
         if p.stage=='receiver' then
+            -- This stage has never proposed a donor write. A later explicit
+            -- native expiry can retire only its effect-free receiver arm.
+            local t=peer.trade
+            if p.kind=='gift' and last.id==p.actionId and last.outcome=='transport_unconfirmed'
+                and t.phase=='IDLE' and t.reason=='water_gift_reservation_expired'
+                and t.waterGiftArmed~=true and (id(t.partnerGuid)=='' or id(t.partnerGuid)=='0')
+                and after(t.revision,p.recipientRevision) and free(peer,p.recipientGuid)
+                and body(peer.world.self,p.recipientGuid) then
+                m.lastReceiverExpiry={actionId=p.actionId,outcome=last.outcome,recipientSession=p.recipientSession,
+                    recipientGuid=p.recipientGuid,revision=id(t.revision),reason=t.reason}
+                m.pending=nil;m.nextAtMs=now;return result(m,'recipient_reservation_ended_before_offer')
+            end
             if last.id~=p.actionId then return result(m,'awaiting_recipient_reservation') end
             if last.outcome~='rpc_result' then return result(m,'recipient_reservation_unconfirmed') end
             local receipt=last.result or {}
