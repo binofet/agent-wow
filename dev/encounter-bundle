@@ -45,6 +45,7 @@ def main():
         ("encounter_party_summon", behaviors / "party-summon.lua"),
         ("encounter_flightpoint", behaviors / "nearby-flightpoint.lua"),
         ("encounter_tasks", behaviors / "encounter-tasks.lua"),
+        ("encounter_loot_roll", behaviors / "loot-roll.lua"),
     ]
     if args.intent:
         modules.append(("encounter_intent", args.intent))

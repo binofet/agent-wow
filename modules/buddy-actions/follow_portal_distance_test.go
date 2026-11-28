@@ -114,9 +114,13 @@ func TestPortalDistanceEditReplacesModeWitnessAndClearsAdmittedGoal(t *testing.T
 }
 
 func TestPortalDistanceEditStopsAndResumesDirectRouteOnSameAbsentWitness(t *testing.T) {
-	s, f, advance := portalDistanceFixture(t, position{y: -40})
+	s, f, advance := portalDistanceScene(t, position{y: -40})
 	host := newFollowPolicySession(t, s, f)
 	s.UseHostFollowPolicy()
+	s.observeDungeonPortalLocked(f.world, s.now())
+	if s.followPortal.portal.trigger != dungeonEntrances[2].trigger || s.followPortal.witness == 0 || s.formation.sourceRevision != host.runtime.Status().Revision {
+		t.Fatal("the host policy did not observe the owner at the actual entrance", s.followPortal, s.formation.lastFailure)
+	}
 	f.world.Owner.Present, f.world.Owner.MapKnown, f.world.Owner.PositionKnown = false, false, false
 	s.observeDungeonPortalLocked(f.world, s.now())
 	advance(time.Second)
