@@ -132,8 +132,17 @@ func (s *Service) NotifyAreaTrigger(ctx context.Context, request *actionsv1.Noti
 	if r.ExpectedRevision != f.revision {
 		return nil, status.Error(codes.Aborted, "area trigger operation revision changed")
 	}
-	if f.operation.GetPending() || s.followPortal.notified {
+	if s.followPortal.notified {
 		return nil, status.Error(codes.FailedPrecondition, "a previous normal entry attempt remains unresolved")
+	}
+	if previous := f.operation; previous.GetPending() {
+		if r.VisitId <= previous.VisitId || r.VisitId != s.encounterVisit.revision {
+			return nil, status.Error(codes.FailedPrecondition, "a previous normal entry attempt remains unresolved")
+		}
+		w, err := s.readWorldSnapshot(ctx)
+		if err != nil || !s.areaTriggerSourceVisitEndedLocked(previous, w) {
+			return nil, status.Error(codes.FailedPrecondition, "a previous normal entry attempt remains unresolved")
+		}
 	}
 	if f.revision == math.MaxUint64 {
 		return nil, status.Error(codes.ResourceExhausted, "area trigger operation revision exhausted")
@@ -195,6 +204,28 @@ func (s *Service) observeAreaTriggerDestinationLocked(op *actionsv1.AreaTriggerO
 		return
 	}
 	s.observeScopedTriggerDestinationLocked(op, w)
+	if op.GetPending() && s.areaTriggerSourceVisitEndedLocked(op, w) {
+		op.Phase = "source_visit_ended_transfer_unconfirmed"
+	}
+}
+
+// The source visit owns motion while the trigger is outstanding. A received
+// position in a later visit can release that hold independently of whether the
+// original transfer sequence can ever be correlated.
+func (s *Service) areaTriggerSourceVisitEndedLocked(op *actionsv1.AreaTriggerOperation, w *worldv1.SnapshotResponse) bool {
+	if op == nil || !op.TransportWritten && !op.TransportUnknown || s.closed || op.SessionId != s.sessionID ||
+		op.SelfGuid != s.selfGUID || op.VisitId == 0 || w.GetVisitRevision() <= op.VisitId || !s.matchesCurrentEncounterVisitLocked(w) {
+		return false
+	}
+	p, source, current := w.Self, op.SourceScope, portalObservedWorldScope(w, op.SelfGuid)
+	return p.PositionKnown && !p.PositionInferred && p.PositionRevision != 0 && finite(playerPosition(p)) &&
+		source.GetVisitBound() && source.SelfGuid == op.SelfGuid && source.VisitRevision != 0 && current != nil &&
+		current.ConnectionId == source.ConnectionId && current.VisitRevision > source.VisitRevision && current.MotionRevision > source.MotionRevision
+}
+
+func (s *Service) areaTriggerHoldsVisitLocked(w *worldv1.SnapshotResponse) bool {
+	op := s.areaTrigger.operation
+	return op.GetPending() && !s.areaTriggerSourceVisitEndedLocked(op, w)
 }
 
 // Shared factual transfer reconciliation; callers retain their own operation custody.
