@@ -38,6 +38,8 @@ local prior_requested_spell
 local shot_proposal
 local task_support_action
 local optional_buff_action, idle_recovery_action
+local unmounted_combat_actions={approach_target=true,melee_start=true,offense=true,cast_spell=true,
+    heal=true,cleanse=true,interrupt=true,resurrect=true,sap=true,polymorph=true}
 -- Existing interactions yield to observed needs chosen here, never a native
 -- emergency controller. Loot closes its actual window through corpse-loot.
 local interaction_tuning = {yield_for_healing=true, yield_for_engagement=true}
@@ -1104,7 +1106,19 @@ local function decide(frame)
                 ownMovement,task_support_action or protectedMovement or task_view and (task_view.hold or task_view.action) or out.consumable and out.consumable.hold)
         end
     end
-    if (not flightpoint or not flightpoint.active()) and out.encounterOwnership and movement and movement.follow_mount and current and current_visit(current) and
+    local mount=current and (current.navigation or {}).groundMount
+    local waitingForMount=mount and (mount.lastPhase=="transport_unknown" or mount.lastPhase=="waiting_for_aura")
+    if out.encounterOwnership and out.action and (out.focusGuid or task_support_action) and
+       unmounted_combat_actions[out.action.capability] and mount and #frame.pending==0 and
+       (mount.selfMounted==true and (mount.selfGroundSpell or 0)>0 or
+        waitingForMount and (mount.selfMounted==true or (mount.selfGroundSpell or 0)>0)) then
+        -- Keep the selected combat task. Its next turn uses the received dismount.
+        out.action=nil;out.followFormation=nil;out.portalCatchup=nil
+        if not waitingForMount then
+            out.action={capability="dismount_ground",sessionId=current.sessionId,selfGuid=current.selfGuid,
+                visitId=current.visitId,observationSequence=state.sequence,spellId=mount.selfGroundSpell}
+        end
+    elseif (not flightpoint or not flightpoint.active()) and out.encounterOwnership and movement and movement.follow_mount and current and current_visit(current) and
        current.sessionId==frame.session_id and frame.input.observationSequence==state.sequence and
        state.settledAt~=state.sequence and #frame.pending==0 and
        (not out.action or out.action==optional_buff_action or out.action==idle_recovery_action) and not out.focusGuid and
