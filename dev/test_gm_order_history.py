@@ -83,6 +83,63 @@ class OwnerOrderHistoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(direct_model.ModelError,reason): enter(104,text,[])
             self.assertEqual(len(rig.rpc.commands),105)
 
+    def test_ordinary_companion_prior_turns_archive_without_gm_schema(self):
+        functions = [direct_tools.context_tool_schema(), dict(type="function", function=dict(
+            name="policy_show", parameters=dict(type="object", properties=dict(path=dict(type="string")),
+                required=["path"])))]
+        archive = {}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/"companion.json"
+            for i in range(8):
+                text = f"Completed earlier goal {i}: " + "goal detail "*100
+                client = model.LocalPromptBudgetTests.Transport(
+                    [model.chat(("read", "policy_show", {"path":"encounter.lua"})), model.ActiveContextTests.text()],
+                    local_prompt_token_limit=40960,
+                    local_token_counter=lambda p:32768+len(direct_tools.packed(p))//4)
+                client.generate("Ordinary companion instructions", [dict(role="user",content=text)], None,
+                    functions, lambda name,args: dict(ok=True,source="return true"), natural=True,
+                    transcript_path=path, conversation_key="companion", request_id=f"turn-{i}",
+                    read_only_tools={"context_read","policy_show"}, archive_read=lambda *args: None,
+                    archive_history=lambda value: archive.update(copy.deepcopy(value)))
+                self.assertEqual(client.sent[0]["messages"][-1],dict(role="user",content=text))
+            saved=json.loads(path.read_text())
+            self.assertEqual(len(saved["requests"]),8)
+            self.assertEqual(len(saved["messages"]),32)
+            self.assertTrue(archive["turns"]["0"]["wholeTurnPaged"])
+            self.assertEqual(archive["messages"]["0"],saved["messages"][0])
+            self.assertEqual(archive["messages"]["2"],saved["messages"][2])
+            self.assertNotIn(saved["messages"][0],client.sent[0]["messages"])
+            # The two latest tool batches and current goal stay in their original roles.
+            self.assertIn(saved["messages"][26],client.sent[0]["messages"])
+            self.assertIn("context_read",json.dumps(client.sent[0]))
+
+    def test_ordinary_archive_keeps_unfinished_mutation_and_unknown_custody(self):
+        history=[]
+        requests={}
+        for i,(name,args,result,closed) in enumerate([
+            ("policy_show",{"path":"a"},{"ok":True},True),
+            ("policy_show",{"path":"a","save_as":"snapshot"},{"ok":True},True),
+            ("cast",{}, {"outcomeUnknown":True,"replayAllowed":False},True),
+            ("policy_show",{"path":"a"},{"ok":True},False),
+            ("policy_show",{"path":"a"},{"ok":True},True),
+            ("policy_show",{"path":"a"},{"ok":True},True)]):
+            first=len(history)
+            history.extend([dict(role="user",content=f"goal-{i}"),
+                model.chat((f"call-{i}",name,args))["choices"][0]["message"],
+                dict(role="tool",tool_call_id=f"call-{i}",content=json.dumps(result))])
+            if closed: history.append(dict(role="assistant",content="Finished."))
+            requests[str(i)]=dict(firstMessage=first,endMessage=len(history))
+        keep,archive,_=direct_model._gm_history_window(history,len(history),requests,
+            {"policy_show","context_read"},{},[dict(role="user",content="new goal")],100000)
+        self.assertTrue(archive["turns"]["0"]["wholeTurnPaged"])
+        for turn in ("1","2","3"):
+            first=requests[turn]["firstMessage"]
+            self.assertIn(first,keep)  # Never hide unfinished owner intent or mutation custody.
+            if turn != "3":
+                self.assertIn(first+1,keep)
+                self.assertIn(first+2,keep)
+        self.assertFalse(archive["turns"][str(requests["3"]["firstMessage"])]["wholeTurnPaged"])
+
     def test_newer_unknown_identical_order_supersedes_the_location_of_a_prior_written_one(self):
         text=dict(role="user",content="Give Joel two more.")
         args=dict(command=".additem Joel 1234 2")
