@@ -145,8 +145,6 @@ func (s *Service) observeDungeonPortalLocked(w *worldv1.SnapshotResponse, now ti
 	remote := !found
 	if remote {
 		portal, ground, found = nearbyDungeonEntrance(owner.MapId, ground)
-	} else if owner.PositionAgeMs > 2000 {
-		return
 	}
 	if found {
 		sourceScope := clonePortalScope(portalObservedWorldScope(w, s.selfGUID))
@@ -163,23 +161,25 @@ func (s *Service) observeDungeonPortalLocked(w *worldv1.SnapshotResponse, now ti
 			witness = s.portalWitnessRevision
 			s.portalGoal = portalCatchupGoal{}
 		}
+		// A present, observed stationary owner still occupies its received
+		// position. Only a moving in-volume sighting ages from its movement
+		// packet. safePlayers already rejects stale or unknown movement.
+		seenAt := now
+		if !remote && owner.MovementFlags&(0xff|swimAscendingFlag|swimDescendingFlag) != 0 {
+			seenAt = now.Add(-time.Duration(owner.PositionAgeMs) * time.Millisecond)
+		}
 		s.followPortal = dungeonPortalFollow{
 			portal:            portal,
 			ground:            ground,
 			requiresPartyZone: remote,
-			seenAt:            now.Add(-time.Duration(owner.PositionAgeMs) * time.Millisecond),
+			seenAt:            seenAt,
 			catchingUp:        catchingUp,
 			sourceSession:     s.sessionID, sourceSelf: s.selfGUID,
 			sourceVisit: w.VisitRevision, followRevision: s.followRevision, ownerPoseRevision: owner.PositionRevision, witness: witness,
 			sourceScope: clonePortalScope(sourceScope),
 		}
-		// A visible stationary player may have held the same coordinate for
-		// minutes. This nearby sighting still requires a separate later map.
-		if remote {
-			s.followPortal.seenAt = now
-			if s.currentFollowFormationGoalLocked(s.followGoal, w) {
-				s.followPortal.formationEpoch = s.hostEncounterEpoch
-			}
+		if remote && s.currentFollowFormationGoalLocked(s.followGoal, w) {
+			s.followPortal.formationEpoch = s.hostEncounterEpoch
 		}
 		return
 	}
