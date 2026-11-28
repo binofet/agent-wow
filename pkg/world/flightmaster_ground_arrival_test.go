@@ -141,3 +141,25 @@ func TestFlightmasterSocketDrainsAlreadyReceivedTargetMovementOrDespawn(t *testi
 		})
 	}
 }
+
+func TestFreeFlightmasterUsesOriginalReceivedBodyAtSocket(t *testing.T) {
+	c, conn := newBodyContinuitySession(t)
+	c.observe(opcode.SMSGLoginVerifyWorld, positionBody(1, 8, 9, 10, 0))
+	c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(23, 4, 5, 6, 0))
+	_, own := c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 8, 9, 10, 0))
+	c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(23, 0x18, 75)))
+	ctx := modsession.WithFlightpathWorldCheck(context.Background(), func() bool { return true })
+	npc := binary.LittleEndian.AppendUint64(nil, flightmasterTestGUID)
+	buy := binary.LittleEndian.AppendUint32(append([]byte(nil), npc...), 6)
+	buy = binary.LittleEndian.AppendUint32(buy, 8)
+	if _, _, err := c.e.writeContext(ctx, opcode.CMSGActivatetaxi, buy, own.TransportScope); !modcb.PacketWasNotDispatched(err) || conn.writes != 0 {
+		t.Fatal("received body authorized a fare", err)
+	}
+	if _, _, err := c.e.writeContext(ctx, opcode.CMSGTaxinodeStatusQuery, npc, own.TransportScope); err != nil || conn.writes != 1 {
+		t.Fatal("stationary received body did not reach free query", err, conn.opcodes)
+	}
+	c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x18, 0), bodyValuesBlock(99, 0x18, 100)))
+	if _, _, err := c.e.writeContext(ctx, opcode.CMSGTaxiqueryavailablenodes, npc, own.TransportScope); !modcb.PacketWasNotDispatched(err) || conn.writes != 1 {
+		t.Fatal("disproved old source authorized free discovery", err, conn.opcodes)
+	}
+}
