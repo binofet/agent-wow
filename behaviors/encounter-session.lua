@@ -13,6 +13,7 @@ local starter_spells = encounter_starter_spells
 local self_mana = encounter_self_mana
 local support_policy = encounter_support
 local control_recovery = encounter_control_recovery
+local loot_roll = encounter_loot_roll
 local consumables = encounter_consumables
 local auto_equipment = encounter_auto_equipment
 local corpse_loot = encounter_corpse_loot
@@ -76,6 +77,7 @@ local function on_event(event)
     if self_mana and not self_mana.on_event(event) then return false end
     if support_policy and support_policy.on_event and not support_policy.on_event(event) then return false end
     if auto_equipment and not auto_equipment.on_event(event) then return false end
+    if loot_roll and not loot_roll.on_event(event) then return false end
     if consumables and not consumables.on_event(event) then return false end
     if corpse_loot and not corpse_loot.on_event(event) then return false end
     if buffs and not buffs.on_event(event) then return false end
@@ -133,6 +135,7 @@ local function export_state()
                             spellInvocation=spell_invocation and spell_invocation.export_state(),
                             support=support_policy and support_policy.export_state and support_policy.export_state(),
                             autoEquipment=auto_equipment and auto_equipment.export_state(),
+                            lootRoll=loot_roll and loot_roll.export_state(),
                             consumables=consumables and consumables.export_state(),
                             corpseLoot=corpse_loot and corpse_loot.export_state(),
                             movement=movement and movement.export_state and movement.export_state()}}
@@ -166,6 +169,7 @@ local function import_state(checkpoint)
     if checkpoint.data.controlRecovery and (not control_recovery or not control_recovery.import_state(checkpoint.data.controlRecovery)) then return false end
     if checkpoint.data.support and (not support_policy or not support_policy.import_state or not support_policy.import_state(checkpoint.data.support)) then return false end
     if checkpoint.data.autoEquipment and (not auto_equipment or not auto_equipment.import_state(checkpoint.data.autoEquipment)) then return false end
+    if checkpoint.data.lootRoll and (not loot_roll or not loot_roll.import_state(checkpoint.data.lootRoll)) then return false end
     if checkpoint.data.consumables and (not consumables or not consumables.import_state(checkpoint.data.consumables)) then return false end
     if checkpoint.data.corpseLoot and (not corpse_loot or not corpse_loot.import_state(checkpoint.data.corpseLoot)) then return false end
     if checkpoint.data.movement and (not movement or not movement.import_state or
@@ -884,6 +888,13 @@ local function decide_policy(frame)
            (not formation.hold or formation.phase=="formation_reaction_delay")) then out.action=nil end
     end
     if transient_tasks and not task_support_action and not transient_tasks.allow(task_view,policy_observation or observation or {},out.action) then out.action=nil end
+    if loot_roll and not out.action and #frame.pending == 0 then
+        local expected = frame.input.kind == "loot_roll" and frame.input.observationSequence or
+            (frame.input.observationSequences or {}).loot_roll
+        local roll = loot_roll.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending,
+            input={kind="loot_roll", observationSequence=expected}},encounter_gear)
+        if roll.action then out.action=roll.action end
+    end
     if consumables and (policy_observation or observation) then
         local resting=consumables.decide(frame,policy_observation or observation,out.action==nil and #frame.pending==0)
         out.consumable=resting
@@ -1150,6 +1161,7 @@ local function decide(frame)
         commands.body_input(frame,current,out,task_view and (task_view.task or task_view.hold) or
             spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active() or out.corpseLoot and out.corpseLoot.corpseGuid)
     end
+    if loot_roll then loot_roll.commit(out.action) end
     return out
 end
 
