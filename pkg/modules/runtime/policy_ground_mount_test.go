@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strconv"
 	"testing"
 
 	buddyactions "github.com/agent-wow/agent-wow/modules/buddy-actions"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
@@ -33,6 +36,84 @@ func mountEncounterStep(t *testing.T, m *Manager, p *SessionPolicy) (*behavior.A
 		t.Fatal(out, err)
 	}
 	return receipt, out
+}
+
+func TestMountedCompanionDismountsForItsSelectedDefense(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		unknown bool
+	}{{"written", false}, {"unknown", true}} {
+		t.Run(tc.name, func(t *testing.T) { mountedDefense(t, tc.unknown) })
+	}
+}
+
+func mountedDefense(t *testing.T, unknown bool) {
+	t.Helper()
+	m, native, cb := friendlyEncounterManager(t)
+	me := cb.world.Self
+	me.SpeedsKnown, me.RunSpeed, me.WalkSpeed = true, 14, 2.5
+	me.UnitFlags = movementflags.Mounted
+	owner := proto.CloneOf(me)
+	owner.Guid, owner.X = 3, 3
+	cb.world.Owner, cb.world.ObservedPackets = owner, 10
+	cb.party = &partyv1.StateResponse{SessionId: friendlyEncounterSession, Group: &partyv1.Group{
+		Known: true, InGroup: true, GroupGuid: 77, LeaderGuid: owner.Guid,
+		Members: []*partyv1.Member{{Guid: me.Guid, Online: true, Self: true}, {Guid: owner.Guid, Online: true}},
+	}}
+	runtimeControlBook(t, native, fixtureSmite, 23238)
+	groundMountAura(native, me.Guid, 23238)
+	groundMountAura(native, owner.Guid, 23240)
+	p, err := m.StartPolicy(context.Background(), followFallbackBundle(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	mountEncounterStep(t, m, p)
+	mountEncounterStep(t, m, p)
+	enemy := &worldv1.CreatureState{Guid: policyWolfGUID, Entry: 555, Present: true, MapKnown: true,
+		PositionKnown: true, PositionRevision: 1, X: 45, AliveKnown: true, Alive: true, HealthKnown: true,
+		Health: 100, MaxHealth: 100, UnitFlagsKnown: true, DynamicFlagsKnown: true,
+		AttackVictimKnown: true, AttackVictimGuid: me.Guid, TargetKnown: true, TargetGuid: me.Guid}
+	cb.world.NearbyCreatures, cb.world.RequestedCreature = []*worldv1.CreatureState{enemy}, enemy
+	me.UnitFlags |= 0x80000
+	want := behavior.ActionSettledUnverified
+	if unknown {
+		want = behavior.ActionUnknown
+		send := m.session.SendPacket
+		m.session.SendPacket = func(ctx context.Context, code uint32, body []byte) error {
+			if err := send(ctx, code, body); err != nil {
+				return err
+			}
+			if code == opcode.CMSGCancelMountAura {
+				return errors.New("unconfirmed dismount delivery")
+			}
+			return nil
+		}
+	}
+	receipt, out := mountEncounterStep(t, m, p)
+	if receipt == nil || receipt.Outcome != want || len(cb.writes) != 1 ||
+		cb.writes[0].Opcode != opcode.CMSGCancelMountAura || len(cb.writes[0].Payload) != 0 {
+		t.Fatal("defender did not release its own mount", out["phase"], out["action"], receipt, len(cb.writes))
+	}
+	if _, err := p.Reload(context.Background(), followFallbackBundle(t)+"\n-- same defense", p.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	me.UnitFlags &^= movementflags.Mounted
+	me.RunSpeed = 7
+	if _, out = mountEncounterStep(t, m, p); len(cb.writes) != 1 || out["action"] != nil {
+		t.Fatal("partial dismount proof resumed or replayed input", out["action"], cb.writes)
+	}
+	groundMountAura(native, me.Guid, 0)
+	_, out = mountEncounterStep(t, m, p)
+	action, _ := out["action"].(map[string]any)
+	if action["capability"] != "approach_target" || action["targetGuid"] != strconv.FormatUint(policyWolfGUID, 10) {
+		t.Fatal("did not return to the original defense", out["phase"], action)
+	}
+	view, err := native.EncounterObservation(context.Background(), &emptypb.Empty{})
+	mount := view.GetNavigation().GetGroundMount()
+	if err != nil || mount.GetLastPhase() != "observed_ground_mount_state" || mount.GetEffectObserved() == unknown || len(cb.writes) != 1 {
+		t.Fatal("own dismount observation lost transport uncertainty or emitted another packet", mount, err, len(cb.writes))
+	}
 }
 
 func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
