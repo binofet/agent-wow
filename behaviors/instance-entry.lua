@@ -81,6 +81,11 @@ local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
+local unlinked_phase="source_visit_ended_transfer_unconfirmed"
+local function ended_source(r,visit)
+    return r and r.phase==unlinked_phase and r.pending==true and (r.transportWritten==true or r.transportUnknown==true) and
+        later_visit(visit,r.visitId)
+end
 local function retire_absent_lease(task,refusal)
     task.lastLease={token=task.token,visitId=task.leaseVisit,absentOrReplacedObserved=true,releaseRefusal=refusal}
     task.token,task.leaseVisit=nil,nil
@@ -98,7 +103,7 @@ local function observe_operation(task,r)
         elseif r.notDispatched==true and r.pending~=true then
             task.error=r.error or "trigger_not_dispatched";task.blocked=true
         else task.stage="observe_trigger" end
-    elseif r.pending==true then task.error="another_trigger_attempt_pending";task.blocked=true
+    elseif r.pending==true and not ended_source(r,task.visitId) then task.error="another_trigger_attempt_pending";task.blocked=true
     else task.stage="prepare" end
 end
 function M.on_event(task,event)
@@ -119,7 +124,7 @@ function M.on_event(task,event)
         if op.capability=="release_interaction" then
             -- Actions checks the exact token before attempting its physical STOP.
             -- A new exploration lease can have the same public owner label.
-            if task.finishing=="canceled" and task.canceledApproach and task.token and op.token==task.token and
+            if (task.finishing=="canceled" and task.canceledApproach or ended_source(task.native,op.visitId)) and task.token and op.token==task.token and
                op.owner=="exploration" and op.sessionId==task.sessionId and op.selfGuid==task.selfGuid and
                p.self_guid==op.selfGuid and p.visit_id==op.visitId and
                outcome=="not_dispatched" and p.phase=="admission_rejected" and p.transport_written==false and
@@ -259,6 +264,16 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
     if task.notifyId and not task.destinationVisit and not (task.native and task.native.notDispatched==true) then
+        if ended_source(task.native,obs.visitId) and self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId and
+           type(frame.pending)=="table" and next(frame.pending)==nil then
+            local a,done=cleanup(task,obs)
+            if not done then return propose("reconciling_old_visit_custody",a) end
+            -- The native one-shot remains pending. Archive its exact receipt and
+            -- yield the new visit without claiming that this trigger caused it.
+            task.finishing=task.finishing or unlinked_phase
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=unlinked_phase,reason=task.finishing,
+                clientRequestId=task.notifyId}}
+        end
         return propose("observing_trigger_delivery",request(task,obs,"area_trigger_observation"))
     end
     if task.destinationVisit or task.canceledApproach then

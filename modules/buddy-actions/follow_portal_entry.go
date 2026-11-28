@@ -195,7 +195,7 @@ func (s *Service) enterWitnessedPortalLocked(ctx context.Context, w *worldv1.Sna
 	current := areaTriggerAdmission(func(w *worldv1.SnapshotResponse, revision uint64, now time.Time) bool {
 		return s.areaTriggerPoseCurrentLocked(ctx, p, w, revision, now) && s.portalIntentCurrentAtLocked(intent, w, now) &&
 			samePortalCoreVisit(p.worldScope, s.followPortal.sourceScope) && p.worldScope.MotionRevision >= s.followPortal.sourceScope.MotionRevision &&
-			s.state.InteractionOwner == "" && !s.areaTrigger.operation.GetPending() && s.followPortal.portal.contains(p.mapID, p.pose, .03)
+			s.state.InteractionOwner == "" && !s.areaTriggerHoldsVisitLocked(w) && s.followPortal.portal.contains(p.mapID, p.pose, .03)
 	})
 	qualify := func(w *worldv1.SnapshotResponse) bool {
 		policy := s.portalPolicyLocked(w, s.now())

@@ -24,8 +24,8 @@ local function witnessed_position(player,map)
     if player and player.positionEstimated~=true and player.positionInferred~=true then return position(player,map) end
 end
 local function finish(task,reason) task.finishing=task.finishing or reason end
-local function pop(task)
-    state.last={id=task.id,kind=task.kind,phase="complete",reason=task.finishing}
+local function pop(task,status)
+    state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing}
     if task.kind=="enter_instance" then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
@@ -132,7 +132,7 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if task.kind=="enter_instance" then
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
         if not view then return {status={phase="instance_entry_handler_unavailable"},hold=true,task=task} end
-        if view.done then pop(task) end
+        if view.done then pop(task,view.status) end
         return view
     end
     local players=obs.players or {}
