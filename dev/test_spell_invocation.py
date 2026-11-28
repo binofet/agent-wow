@@ -25,7 +25,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
             spellbookKnown=True,spells={},targets={},players={'4':dict(guid='4',present=True,
             aliveKnown=True,alive=True,mapKnown=True,mapId=0,positionKnown=True,x=1,y=2,z=3)})
 
-    def run_policy(self,events=None,checkpoint=None,obs=None,pending=None,select=True,composed=False,sequence="2",clock_ms=1000):
+    def run_policy(self,events=None,checkpoint=None,obs=None,pending=None,select=True,composed=False,sequence="2",clock_ms=1000,observation_sequences=None):
         if composed:
             if checkpoint:
                 checkpoint=copy.deepcopy(checkpoint)
@@ -44,7 +44,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
             body+='return {output={action=a,spellInvocation=s},checkpoint=p.export_state()}'
         value=dict(events=events or [],checkpoint=checkpoint,obs=obs or self.obs(),select=select,
             frame=dict(session_id='spell-body',cursor=sequence,pending=pending or [],
-                input=dict(kind='encounter',observationSequence=sequence),clock=dict(monotonicMs=clock_ms,unixMs=clock_ms)))
+                input=dict(kind='encounter',observationSequence=sequence,observationSequences=observation_sequences or {}),clock=dict(monotonicMs=clock_ms,unixMs=clock_ms)))
         return self.bridge.evaluate(setup+'return {decide=function(input) '+body+' end}',value)
 
     def events(self,spell=2120,**fields):
@@ -80,6 +80,11 @@ class SpellInvocationPolicyTests(unittest.TestCase):
     def encounter_event(self,obs,sequence='2'):
         return dict(kind='encounter_observation',sequence=sequence,value=obs)
 
+    def cast_transport(self,request,spell,action_id):
+        return dict(kind='action_result',receipt=dict(action_id=action_id,outcome='transport_accepted',
+            payload=dict(capability='cast_spell',spell_id=spell,policy_request_id='spell:cast:'+request,
+                phase='transport_written',transport_written=True)))
+
     def spell_request(self,id='owner-seal'):
         return dict(kind='command',sequence='3',value=dict(task='cast_spell',id=id,spellId=21084))
 
@@ -114,7 +119,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         self.assertEqual(chosen['output']['action']['capability'],'cast_spell')
         self.assertEqual(chosen['output']['action']['spellId'],21084)
         unknown=dict(kind='action_result',sequence='6',receipt=dict(action_id='72',outcome='unknown',
-            payload=dict(capability='cast_spell',spell_id=21084)))
+            payload=dict(capability='cast_spell',spell_id=21084,policy_request_id='spell:cast:owner-seal')))
         held=self.run_policy([unknown,self.encounter_event(obs,'7')],checkpoint=chosen['checkpoint'],
             pending=[dict(action_id='72',outcome='unknown')],composed=True,sequence='7')
         self.assertNotIn('action',held['output'])
@@ -126,7 +131,8 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         first=self.run_policy([self.encounter_event(obs),self.spell_request()],composed=True)
         failure=dict(kind='action_result',sequence='4',receipt=dict(action_id='72',outcome='failed',
             payload=dict(capability='cast_spell',spell_id=21084,phase='server_rejected_no_replay',failure=85)))
-        resumed=self.run_policy([failure,self.encounter_event(obs,'5')],checkpoint=first['checkpoint'],composed=True,sequence='5')
+        resumed=self.run_policy([self.cast_transport('owner-seal',21084,'72'),failure,self.encounter_event(obs,'5')],
+            checkpoint=first['checkpoint'],composed=True,sequence='5')
         self.assertEqual(resumed['output']['action']['capability'],'heal')
         self.assertNotIn('current',resumed['checkpoint']['data']['spellInvocation']['data'])
         next_request=self.spell_request('owner-seal-after-full-mana')
@@ -317,7 +323,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
     def test_channel_pending_renews_finite_lease_and_end_releases_without_replaying(self):
         cast=self.prepared_cast();pending=[dict(action_id='51',outcome='unknown')]
         obs=self.stationary_obs(remaining=1000)
-        renew=self.run_policy([self.encounter_event(obs,'5')],checkpoint=cast['checkpoint'],pending=pending,
+        renew=self.run_policy([self.cast_transport('stationary-1',8427,'51'),self.encounter_event(obs,'5')],checkpoint=cast['checkpoint'],pending=pending,
             composed=True,sequence='5',clock_ms=3000)
         self.assertEqual(renew['output']['action']['capability'],'movement_owner')
         self.assertEqual(renew['output']['action']['mode'],'renew')
@@ -344,11 +350,42 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         self.assertNotIn('action',done['output'])
         self.assertNotIn('releasing',done['checkpoint']['data']['spellInvocation']['data'])
 
+    def test_canceled_unreceipted_legacy_cast_releases_only_its_preparation(self):
+        old=self.prepared_cast()['checkpoint']
+        task=old['data']['spellInvocation']['data']['current']
+        task.pop('requestId',None)  # Historical issued checkpoint, before request correlation.
+        cancel=dict(kind='command',value=dict(task='cancel_spell_request',id='stationary-1'))
+        obs=self.stationary_obs(remaining=1000)
+        body=dict(sessionId='spell-body',selfGuid='4',visitId='1',
+            actions=dict(sessionId='spell-body',selfGuid='4'),
+            self=dict(guid='4',present=True,channelSpellKnown=True,channelObjectKnown=True))
+        native=dict(kind='corpse_loot_observation',sequence='4',value=body)
+        events=[cancel,native,self.encounter_event(obs,'5')]
+        turn=dict(composed=True,sequence='5',observation_sequences={'corpse_loot':'4'})
+        held=self.run_policy(events,checkpoint=old,pending=[dict(action_id='51',outcome='unknown')],**turn)
+        self.assertEqual(held['output']['action']['mode'],'renew')
+        self.assertNotIn('actionId',held['checkpoint']['data']['spellInvocation']['data']['current'])
+        body['self']['channelSpellId']=8427
+        self.assertEqual(self.run_policy(events,checkpoint=old,**turn)['output']['action']['mode'],'renew')
+        del body['self']['channelSpellId']
+        released=self.run_policy(events,checkpoint=old,**turn)
+        self.assertEqual(released['output']['action']['mode'],'release')
+        self.assertEqual(released['output']['action']['token'],'exact-finite-token')
+        later=self.run_policy([self.prep_receipt('release',action_id='53'),self.stationary_request(),
+            self.encounter_event(self.stationary_obs(),'6')],checkpoint=released['checkpoint'],
+            composed=True,sequence='6')
+        data=later['checkpoint']['data']['spellInvocation']['data']
+        self.assertTrue(data['current']['issued'])
+        self.assertEqual(data['seen']['stationary-1'],'issued')
+        self.assertNotIn('receipt',data['current'])
+        self.assertNotIn('action',later['output'])
+
     def test_rejection_and_cancel_before_cast_release_only_the_owned_token(self):
         cast=self.prepared_cast();obs=self.stationary_obs(remaining=2500)
         rejection=dict(kind='action_result',receipt=dict(action_id='51',outcome='failed',
             payload=dict(capability='cast_spell',spell_id=8427,phase='server_rejected_no_replay')))
-        release=self.run_policy([rejection,self.encounter_event(obs,'5')],checkpoint=cast['checkpoint'],composed=True,sequence='5')
+        release=self.run_policy([self.cast_transport('stationary-1',8427,'51'),rejection,self.encounter_event(obs,'5')],
+            checkpoint=cast['checkpoint'],composed=True,sequence='5')
         self.assertEqual(release['output']['action']['mode'],'release')
         self.assertEqual(release['output']['action']['token'],'exact-finite-token')
         # Cancellation after a grant but before dispatch has the same finite cleanup.
@@ -371,7 +408,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         prep=chosen['checkpoint']['data']['spellInvocation']['data']['current']['preparation']
         self.assertNotIn('operation',prep) # Preempted renewal is not privately reserved.
         receipt=dict(kind='action_result',receipt=dict(action_id='52',outcome='settled_unverified',
-            payload=dict(capability='cancel_spell',spell_id=8427,phase='cancel_transport_written')))
+            payload=dict(capability='cancel_spell',spell_id=8427,policy_request_id='spell:cancel:cancel-pending',phase='cancel_transport_written')))
         held=self.run_policy([receipt,self.encounter_event(obs,'6')],checkpoint=chosen['checkpoint'],pending=pending,composed=True,sequence='6')
         self.assertEqual(held['output']['action']['mode'],'renew')
         self.assertTrue(held['checkpoint']['data']['spellInvocation']['data']['current']['issued'])
@@ -472,10 +509,14 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         self.assertNotIn('issued',requested['checkpoint']['data']['current'])
         issued=self.run_policy(checkpoint=requested['checkpoint'])
         self.assertTrue(issued['checkpoint']['data']['current']['issued'])
-        waiting=self.run_policy(checkpoint=issued['checkpoint'],pending=[dict(action_id='71',outcome='unknown')])
+        foreign=dict(kind='action_result',receipt=dict(action_id='70',outcome='not_dispatched',
+            payload=dict(capability='cast_spell',policy_request_id='spell:cast:another-request',
+                admissionRejected=True,transport_written=False)))
+        waiting=self.run_policy([foreign],checkpoint=issued['checkpoint'],pending=[dict(action_id='71',outcome='unknown')])
         self.assertNotIn('action',waiting['output'])
+        self.assertNotIn('actionId',waiting['checkpoint']['data']['current'])
         receipt=dict(kind='action_result',sequence='4',receipt=dict(action_id='71',outcome='unknown',
-            payload=dict(capability='cast_spell',spell_id=10,phase='transport_unknown')))
+            payload=dict(capability='cast_spell',spell_id=10,policy_request_id='spell:cast:explicit-1',phase='transport_unknown')))
         unknown=self.run_policy([receipt],checkpoint=waiting['checkpoint'])
         self.assertEqual(unknown['checkpoint']['data']['current']['phase'],'outcome_unknown')
         duplicate=self.run_policy(self.events(10),checkpoint=unknown['checkpoint'])
@@ -488,7 +529,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         first=self.run_policy(self.events(1449))
         receipt=dict(kind='action_result',receipt=dict(action_id='8',outcome='settled_unverified',
             payload=dict(capability='cast_spell',spell_id=1449,phase='server_cast_go',server_cast_go=True,effect_observed=False)))
-        done=self.run_policy([receipt],checkpoint=first['checkpoint'])
+        done=self.run_policy([self.cast_transport('explicit-1',1449,'8'),receipt],checkpoint=first['checkpoint'])
         last=done['checkpoint']['data']['last']
         self.assertEqual(last['receipt']['outcome'],'settled_unverified')
         self.assertNotIn('effectConfirmed',last)
@@ -518,7 +559,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         original=issued['checkpoint']['data']['spellInvocation']['data']['current']
         self.assertTrue(original['issued']);self.assertEqual(original['spellId'],10)
         receipt=dict(kind='action_result',sequence='5',receipt=dict(action_id='23',outcome='settled_unverified',
-            payload=dict(capability='cancel_spell',spell_id=10,phase='cancel_transport_written')))
+            payload=dict(capability='cancel_spell',spell_id=10,policy_request_id='spell:cancel:cancel-1',phase='cancel_transport_written')))
         settled=self.run_policy([receipt,cancel],checkpoint=issued['checkpoint'],pending=pending,composed=True)
         self.assertNotIn('action',settled['output'])
         data=settled['checkpoint']['data']['spellInvocation']['data']
