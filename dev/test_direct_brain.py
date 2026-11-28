@@ -118,6 +118,27 @@ class PublicRPC:
 
 
 class DirectBrainIntegrationTests(unittest.TestCase):
+    def test_ordinary_owner_turn_archive_is_reachable_through_direct_brain(self):
+        first="Mira, remember this completed ordinary request."
+        responses=[spoken(),spoken(),chat(("past","context_read",dict(
+            path=["conversationArchive","messages","0"],offset=0,limit=1000))),spoken()]
+        with self.rig(responses,client_options=dict(local_prompt_budget_bytes=120000)) as (loop,brain,state,http):
+            for text in (first,"A second completed request.","Read the earlier request by reference."):
+                state["current_request"].update(channel="PARTY",conversationScope="PARTY",
+                    messages=[dict(speaker="Joel",text=text)])
+                loop.generate_reply([dict(speaker="Joel",text=text)],state)
+            payload=http.requests[2]["body"]
+            self.assertNotIn("gm_execute",[tool["function"]["name"] for tool in payload["tools"]])
+            self.assertNotIn(first,[row.get("content") for row in payload["messages"] if row["role"]=="user"])
+            returned=next(row for row in http.requests[3]["body"]["messages"] if row.get("tool_call_id")=="past")
+            self.assertIn(first,returned["content"])
+            journals=list((self.state/"api-conversations").glob("*.json"))
+            self.assertEqual(len(journals),1)
+            canonical=json.loads(journals[0].read_text())
+            self.assertEqual(canonical["messages"][0],dict(role="user",content=first))
+            self.assertEqual(len(canonical["requests"]),3)
+            self.assertFalse(self.rpc.commands)
+
     def test_actor_policy_show_reads_fit_budget_without_archiving_snapshot_write(self):
         responses=[chat(('snapshot','policy_show',dict(save_as='owned.lua',expected_sha256='')))]+[chat((f'read{i}','policy_show',dict(first_line=1+i*20))) for i in range(18)]+[spoken()]
         with self.rig(responses,client_options=dict(local_prompt_budget_bytes=120000)) as (loop,brain,state,http):
