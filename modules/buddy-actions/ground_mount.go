@@ -197,7 +197,12 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 			}
 		}
 	}
-	if len(w.NearbyCreatures) > 32 || s.hasObservedSelfAttackerLocked(w) || me.GetPositionInferred() || s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() || s.clientControlLost || s.clientControlRestoring ||
+	// After a finite fear spline, World retains the inferred endpoint while
+	// ordinary movement tracks the current body. The mount targets self.
+	if me.GetPositionInferred() && (!s.hasCurrentClientPoseLocked(w) || s.swimming || s.paidTaxiBodyHeld(w)) {
+		return v
+	}
+	if len(w.NearbyCreatures) > 32 || s.hasObservedSelfAttackerLocked(w) || s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() || s.clientControlLost || s.clientControlRestoring ||
 		(me.UnitFlags|owner.UnitFlags)&0x80000 != 0 || (me.UnitFlags_2|owner.UnitFlags_2)&movementflags.ForcedOrFeign != 0 ||
 		safePlayerMovementFlags(w, s.selfGUID, movementflags.GroundCompatible, ownerMode, s.groundTravelUnitFlags) != "" ||
 		v.SelfRunSpeed == nil || v.OwnerRunSpeed == nil || !me.HealthKnown || me.Health == 0 || !channelstate.Idle(me) {
