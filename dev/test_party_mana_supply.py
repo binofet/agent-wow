@@ -402,6 +402,43 @@ class SupplyTest(unittest.TestCase):
         self.observations[8086]=saved
         self.assertEqual(self.turn(state),'recipient_reservation_unconfirmed');self.assertEqual(len(self.calls),1)
 
+    def test_unknown_receiver_arm_explicit_expiry_replans_without_donor_replay(self):
+        carried(self.mira,2136,8);state={};self.fail_method='buddy-trade.water_gift'
+        self.assertEqual(self.turn(state),'water_supply_rpc_unconfirmed')
+        original=copy.deepcopy(state['last'])
+        self.arlen['trade'].update(phase='IDLE',reason='water_gift_reservation_expired',
+            waterGiftArmed=False,revision='4')
+        self.assertEqual(self.turn(state),'recipient_reservation_ended_before_offer')
+        self.assertNotIn('pending',state['memory']);self.assertEqual(state['last'],original)
+        self.assertEqual(state['memory']['lastReceiverExpiry'],dict(actionId=original['id'],
+            outcome='transport_unconfirmed',recipientSession='aw-1',recipientGuid='1',revision='4',
+            reason='water_gift_reservation_expired'))
+        self.assertEqual(len(self.calls),1)
+        retained=copy.deepcopy(state['memory']['lastReceiverExpiry'])
+        self.fail_method=None
+        self.assertEqual(self.turn(state),'recipient_water_reservation_requested')
+        self.assertEqual([call[0] for call in self.calls],[8086,8086])
+        self.assertEqual(state['memory']['lastReceiverExpiry'],retained)
+
+    def test_unknown_receiver_expiry_cannot_retire_other_custody(self):
+        for fault in ('reason','revision','armed','partner','body','session','action','offered','moving','junk'):
+            with self.subTest(fault=fault):
+                self.setUp();carried(self.mira,2136,8);state={};self.fail_method='buddy-trade.water_gift'
+                self.turn(state)
+                self.arlen['trade'].update(phase='IDLE',reason='water_gift_reservation_expired',
+                    waterGiftArmed=False,revision='4')
+                if fault=='reason':self.arlen['trade']['reason']='transport_unconfirmed'
+                elif fault=='revision':self.arlen['trade']['revision']='2'
+                elif fault=='armed':self.arlen['trade']['waterGiftArmed']=True
+                elif fault=='partner':self.arlen['trade']['partnerGuid']='4'
+                elif fault=='body':self.arlen['world']['self']['aliveKnown']=False
+                elif fault=='session':self.arlen['inventory']['sessionId']='other'
+                elif fault=='action':state['last']['id']='other-action'
+                elif fault=='offered':state['memory']['pending']['stage']='offered'
+                elif fault=='moving':self.arlen['actions']['moving']=True
+                else:self.arlen['trade']['lastJunkDisposal']=dict(status='UNCONFIRMED_NO_RETRY')
+                self.turn(state);self.assertIn('pending',state['memory']);self.assertEqual(len(self.calls),1)
+
     def anonymous_receiver_arm(self):
         carried(self.mira,2136,8);self.arlen['trade']['revision']='0';state={}
         self.assertEqual(self.turn(state),'recipient_water_reservation_requested')
