@@ -272,7 +272,7 @@ func (s *Service) portalCatchUpTarget(ctx context.Context, ground position, cand
 // Disappearance at the portal is a cue to try the normal transfer once. The
 // realm decides eligibility and which copy this party is allowed to enter.
 func (s *Service) followDungeonPortalLocked(ctx context.Context, w *worldv1.SnapshotResponse, now time.Time) bool {
-	if s.areaTrigger.operation.GetPending() {
+	if s.areaTriggerHoldsVisitLocked(w) {
 		s.state.Reason = "area_trigger_waiting_for_destination_observation"
 		return true
 	}

@@ -191,6 +191,20 @@ func setAreaTriggerDestinationFacts(t *testing.T, s *Service, f *fakeSession, op
 	// a realm accepted this trigger or admitted the same party instance copy.
 }
 
+func setUnlinkedAreaTriggerDestination(t *testing.T, s *Service, f *fakeSession, op *actionsv1.AreaTriggerOperation) {
+	t.Helper()
+	setAreaTriggerDestinationFacts(t, s, f, op)
+	// Four observed 924 transfers had one intervening motion revision before
+	// NEW_WORLD and a written ACK. Its packet contents and causality are unknown.
+	scope := f.world.SelfMotionAuthority.TransportScope
+	edge := scope.WorldTransfer
+	edge.Known, edge.Phase, edge.Reason = false, "incomplete", "intervening_motion_superseded_transfer"
+	edge.EntryMotionRevision++
+	edge.WorldportAckMotionRevision++
+	scope.MotionRevision = edge.WorldportAckMotionRevision
+	f.portalCoreScope = clonePortalScope(scope)
+}
+
 func TestAreaTriggerUnknownRequiresActualAdjacentDestinationAndKeepsHistory(t *testing.T) {
 	s, f, r, advance, _ := newAreaTriggerFixture(t)
 	f.failSend, f.failSendOpcode = true, opcode.CMSGAreatrigger
@@ -232,6 +246,10 @@ func TestAreaTriggerUnknownRequiresActualAdjacentDestinationAndKeepsHistory(t *t
 		if err != nil || !seen.Pending || seen.DestinationObserved {
 			t.Fatal("unsupported facts settled the physical operation", kind, seen, err)
 		}
+		if (kind == "World ahead of Actions" || kind == "foreign connection" || kind == "inferred pose") &&
+			!s.followDungeonPortalLocked(context.Background(), f.world, s.now()) {
+			t.Fatal("unbound or inferred position released the old movement hold", kind)
+		}
 	}
 	f.world = valid
 	s.encounterVisit = encounterVisit{revision: 2, mapID: op.DestinationMapId, bound: true}
@@ -239,6 +257,50 @@ func TestAreaTriggerUnknownRequiresActualAdjacentDestinationAndKeepsHistory(t *t
 	if err != nil || seen.Pending || !seen.DestinationObserved || seen.ObservedVisitId != 2 || !seen.TransportUnknown || seen.TransportWritten ||
 		seen.Error != op.Error || !proto.Equal(seen.SourceScope, op.SourceScope) || countPackets(f, opcode.CMSGAreatrigger) != 1 {
 		t.Fatal("actual adjacent observation erased original uncertainty or caused replay", seen, err, f.packets)
+	}
+}
+
+func TestPendingAreaTriggerYieldsMovementOnlyAfterAnObservedNewVisit(t *testing.T) {
+	for _, delivery := range []string{"written", "unknown"} {
+		t.Run(delivery, func(t *testing.T) {
+			ctx := context.Background()
+			s, f, request, advance, _ := newAreaTriggerFixture(t)
+			f.failSend, f.failSendOpcode = delivery == "unknown", opcode.CMSGAreatrigger
+			original, err := s.NotifyAreaTrigger(ctx, request)
+			if err != nil || !original.GetPending() || original.TransportUnknown != f.failSend {
+				t.Fatal("entry was not recorded", original, err)
+			}
+			f.failSend = false
+			advance(time.Minute)
+			toggle(t, s, true)
+			s.Tick(ctx)
+			starts := countPackets(f, opcode.MSGMoveStartForward)
+			if s.state.Reason != "area_trigger_waiting_for_destination_observation" || starts != 0 {
+				t.Fatal("source visit lost its movement hold", s.state.Reason, starts)
+			}
+			setUnlinkedAreaTriggerDestination(t, s, f, original)
+			owner, self := f.world.Owner, f.world.Self
+			owner.Present, owner.MapKnown, owner.PositionKnown = true, true, true
+			putAtPortal(owner, self.MapId, position{x: self.X + 20, y: self.Y, z: self.Z})
+			owner.PositionRevision++
+			for range 8 {
+				advance(250 * time.Millisecond)
+				s.Tick(ctx)
+			}
+			if !s.state.Following || countPackets(f, opcode.MSGMoveStartForward) <= starts {
+				t.Fatal("old trigger kept the new visit from following its visible owner", s.state.Reason, s.state.Following)
+			}
+			observed, err := s.AreaTriggerObservation(ctx, &emptypb.Empty{})
+			if err != nil || !observed.GetPending() || observed.DestinationObserved || observed.ObservedVisitId != 0 ||
+				observed.TransportWritten != original.TransportWritten || observed.TransportUnknown != original.TransportUnknown ||
+				observed.Error != original.Error || !proto.Equal(observed.SourceScope, original.SourceScope) {
+				t.Fatal("current movement changed the original unresolved delivery", observed, err)
+			}
+			replayed, err := s.NotifyAreaTrigger(ctx, request)
+			if err != nil || !proto.Equal(replayed, observed) || countPackets(f, opcode.CMSGAreatrigger) != 1 {
+				t.Fatal("old entry identity rebound or replayed", replayed, err)
+			}
+		})
 	}
 }
 
