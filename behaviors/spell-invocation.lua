@@ -27,6 +27,7 @@ local state={seen={}}
 local proposed
 local proposed_cancel
 local proposed_preparation
+local idleCastSequence
 local function id(s) return type(s)=="string" and #s>0 and #s<=128 end
 local function uint32(n) return type(n)=="number" and n>0 and n<=4294967295 and n%1==0 end
 local function copy(value)
@@ -45,8 +46,25 @@ local function finish(reason,receipt)
     local task=state.current
     state.seen[task.id]=reason
     state.last={id=task.id,spellId=task.spellId,phase=reason,receipt=receipt}
+    if receipt and receipt.admissionPhase then
+        state.last.targets=task.targets;state.last.trajectory=task.trajectory
+    end
     if task.preparation then state.releasing={binding=task.binding,preparation=task.preparation} end
     state.current=nil;state.error=nil
+end
+
+local function matches_spell_receipt(task,capability,r)
+    local p=r.payload or {}
+    if p.capability~=capability or not id(r.action_id) or task.actionId and task.actionId~=r.action_id then return false end
+    if p.policy_request_id~=nil then
+        if p.policy_request_id~=task.requestId then return false end
+        -- Typed resolution may reject the whole request before it has a spell_id.
+        if p.admissionRejected==true and p.transport_written==false and r.outcome=="not_dispatched" then return true end
+    elseif not task.actionId and (task.requestId or task.cancelRequested) then
+        return false
+    end
+    -- Subsequent native effect receipts carry the original action ID and spell.
+    return p.spell_id==task.spellId
 end
 
 function M.on_event(event)
@@ -56,6 +74,18 @@ function M.on_event(event)
     end
     local task=state.current
     local cancel=state.cancel
+    if event.kind=="corpse_loot_observation" then
+        -- This normal feed includes the same body's current Actions status and World channel fields.
+        idleCastSequence=nil
+        local o=event.value or {}
+        local a,s=o.actions or {},o.self or {}
+        if task and task.issued and task.preparation and o.sessionId==task.binding.sessionId and
+           o.selfGuid==task.binding.selfGuid and o.visitId==task.binding.visitId and
+           a.sessionId==o.sessionId and a.selfGuid==o.selfGuid and not a.castPending and
+           not a.moving and not a.motionUnconfirmed and s.guid==o.selfGuid and s.present==true and
+           s.channelSpellKnown==true and (s.channelSpellId or 0)==0 and s.channelObjectKnown==true and
+           (s.channelObjectGuid or "0")=="0" then idleCastSequence=event.sequence end
+    end
     local holder=task and task.preparation and task or state.releasing
     local prep=holder and holder.preparation
     if prep and prep.operation and event.receipt then
@@ -94,10 +124,9 @@ function M.on_event(event)
     if cancel and cancel.issued and event.receipt then
         local r=event.receipt
         local p=r.payload or {}
-        if p.capability=="cancel_spell" and p.spell_id==cancel.spellId and id(r.action_id) and
-           (not cancel.actionId or cancel.actionId==r.action_id) then
+        if matches_spell_receipt(cancel,"cancel_spell",r) then
             cancel.actionId=r.action_id
-            cancel.receipt={actionId=r.action_id,outcome=r.outcome,phase=p.phase}
+            cancel.receipt={actionId=r.action_id,outcome=r.outcome,phase=p.phase,admissionPhase=p.admissionPhase,error=p.error}
             if r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" then
                 state.lastCancel={id=cancel.id,spellId=cancel.spellId,phase="cancel_transport_receipt",receipt=cancel.receipt}
                 state.cancel=nil
@@ -107,11 +136,11 @@ function M.on_event(event)
     if task and task.issued and event.receipt then
         local receipt=event.receipt
         local p=receipt.payload or {}
-        if p.capability=="cast_spell" and p.spell_id==task.spellId and
-           id(receipt.action_id) and (not task.actionId or task.actionId==receipt.action_id) then
+        if matches_spell_receipt(task,"cast_spell",receipt) then
             task.actionId=receipt.action_id
             local actual={actionId=receipt.action_id,outcome=receipt.outcome,phase=p.phase,grpcStatus=p.grpc_status,
-                          grpcMessage=p.grpc_message}
+                          grpcMessage=p.grpc_message,admissionPhase=p.admissionPhase,error=p.error,
+                          prerequisiteOutcomeUnverified=p.prerequisiteOutcomeUnverified}
             if receipt.outcome=="confirmed" or receipt.outcome=="failed" or
                receipt.outcome=="not_dispatched" or receipt.outcome=="settled_unverified" then
                 -- A receipt outcome is not an invented damage/aura/channel
@@ -345,6 +374,16 @@ function M.maintain(frame,obs,sequence)
     end
     if not task.issued or proposed or proposed_preparation then return nil,status(task) end
     if reason then prep.phase=reason;return nil,status(task) end
+    -- An older issued request can lack a reservation and receipt. With no
+    -- outstanding native action, its caller can withdraw only its movement grant.
+    if task.cancelRequested and not task.actionId and not task.receipt and #frame.pending==0 and
+       idleCastSequence and idleCastSequence==((frame.input or {}).observationSequences or {}).corpse_loot and stopped(obs) then
+        if prep.token and owner.active==true and owner.owner==prep.owner then
+            prep.phase="releasing_unreceipted_cast_preparation"
+            return prepare_action(task,obs,sequence,now,"release"),status(task)
+        end
+        return nil,status(task)
+    end
     if prep.token and owner.active==true and owner.owner==prep.owner and
        (tonumber(owner.remainingMs) or 0)<=M.preparation.renew_below_ms then
         prep.phase="renewing_pending_cast_movement"
@@ -353,15 +392,9 @@ function M.maintain(frame,obs,sequence)
     return nil,status(task)
 end
 
-function M.capture(frame)
+function M.capture()
     proposed_preparation=nil
-    local task=state.current
-    -- The scheduler selected exactly one action from an empty pending lane.
-    -- Retain its native reservation ID whenever the next frame observes it.
-    if task and task.issued and not task.actionId and not (state.cancel and state.cancel.issued) and
-       #frame.pending==1 and id(frame.pending[1].action_id) then
-        task.actionId=frame.pending[1].action_id
-    end
+    -- A pending row has only an ID and outcome. on_event binds the actual spell receipt.
 end
 
 function M.cancel_action(frame,obs,sequence)
@@ -383,6 +416,7 @@ end
 -- Only the final scheduler winner reserves this script's request. A heal,
 -- window-close or ownership release can preempt a proposal without losing it.
 function M.commit(action)
+    local request
     local selected=proposed_preparation
     if selected and action==selected.action then
         local a=selected.action
@@ -392,14 +426,19 @@ function M.commit(action)
     if proposed and action==proposed and state.current then
         state.current.issued=true;state.current.phase="awaiting_cast_receipt"
         state.seen[state.current.id]="issued"
+        request="spell:cast:"..state.current.id
+        state.current.requestId=request
     end
     if proposed_cancel and action==proposed_cancel and state.cancel then
         state.cancel.issued=true;state.cancel.phase="awaiting_cancel_transport"
         state.seen[state.cancel.id]="cancel_issued"
+        request="spell:cancel:"..state.cancel.id
+        state.cancel.requestId=request
     end
     proposed=nil
     proposed_cancel=nil
     proposed_preparation=nil
+    return request
 end
 
 function M.export_state() return {version=1,data=copy(state)} end
@@ -435,14 +474,15 @@ function M.import_state(checkpoint)
     local task=checkpoint.data.current
     if task and (not id(task.id) or not uint32(task.spellId) or type(task.binding)~="table" or
        not id(task.binding.sessionId) or not id(task.binding.selfGuid) or not id(task.binding.visitId) or
+       task.requestId~=nil and task.requestId~="spell:cast:"..task.id or
        task.issued~=nil and type(task.issued)~="boolean" or
        task.positionDeadline~=nil and not number(task.positionDeadline) or
        task.requirements~=nil and (type(task.requirements)~="table" or not positioning(task.requirements.position))) then return false end
     if not valid_preparation(task) or not valid_preparation(checkpoint.data.releasing) then return false end
     local cancel=checkpoint.data.cancel
     if cancel and (not id(cancel.id) or not uint32(cancel.spellId) or type(cancel.binding)~="table" or
-       not id(cancel.expectedOperationRevision)) then return false end
-    state=copy(checkpoint.data);proposed=nil;proposed_preparation=nil
+       not id(cancel.expectedOperationRevision) or cancel.requestId~=nil and cancel.requestId~="spell:cancel:"..cancel.id) then return false end
+    state=copy(checkpoint.data);proposed=nil;proposed_preparation=nil;idleCastSequence=nil
     return true
 end
 return M

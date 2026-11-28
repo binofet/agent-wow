@@ -78,11 +78,11 @@ type followMountState struct {
 	last                     *followMountAttempt
 }
 type followMountAttempt struct {
-	visit, revision, baseline uint64
-	spell                     uint32
-	dismount, written, effect bool
-	phase                     string
-	cast                      *supportAttempt
+	visit, revision, baseline              uint64
+	spell                                  uint32
+	dismount, ownDismount, written, effect bool
+	phase                                  string
+	cast                                   *supportAttempt
 }
 
 func (s *Service) observedMountLocked(p *worldv1.PlayerState) (*bool, uint8, observedBuffAura) {
@@ -184,8 +184,8 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 		return v
 	}
 	if op := st.last; op != nil {
-		v.AttemptedForOwnerState = op.visit == st.visit && op.revision == st.revision
-		if op.phase == "transport_unknown" {
+		v.AttemptedForOwnerState = !op.ownDismount && op.visit == st.visit && op.revision == st.revision
+		if op.phase == "transport_unknown" || op.ownDismount && op.phase == "waiting_for_aura" {
 			return v
 		}
 		if op.phase == "waiting_for_aura" {
@@ -257,8 +257,8 @@ func (s *Service) startFollowMountLocked(spell uint32, dismount bool) *followMou
 }
 
 func (s *Service) DismountGround(ctx context.Context, r *actionsv1.DismountGroundRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetSpellId() == 0 || r.GetFollowMount() == nil {
-		return nil, status.Error(codes.InvalidArgument, "exact body, visit, ground mount and follow revision required")
+	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetSpellId() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "exact body, visit and ground mount required")
 	}
 	r = proto.Clone(r).(*actionsv1.DismountGroundRequest)
 	s.mu.Lock()
@@ -270,13 +270,25 @@ func (s *Service) DismountGround(ctx context.Context, r *actionsv1.DismountGroun
 	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.VisitRevision != r.VisitId || modcb.PolicySpellToken(ctx) == "" || !s.admitsPolicyEncounterLocked(ctx, w) {
 		return nil, status.Error(codes.FailedPrecondition, "current body, visit and Lua writer required")
 	}
-	if err = s.admitFollowMountLocked(ctx, w, r.FollowMount, r.SpellId, true, false); err != nil {
-		return nil, err
+	if r.FollowMount != nil {
+		if err := s.admitFollowMountLocked(ctx, w, r.FollowMount, r.SpellId, true, false); err != nil {
+			return nil, err
+		}
+	} else {
+		w = s.surfaceMovementWorldLocked(ctx, w)
+		own := w.GetSelf()
+		mount := s.followMountObservationLocked(ctx, w)
+		if !mount.GetSelfMounted() || mount.SelfGroundSpell != r.SpellId || !s.surfaceOwnMotionAllowed(w) ||
+			!movementflags.GroundCompatible(own.MovementFlags, own.ExtraMovementFlags) || !own.HealthKnown || own.Health == 0 ||
+			!channelstate.Idle(own) || s.traversalOccupiedForMountLocked() || mount.LastPhase == "transport_unknown" || mount.LastPhase == "waiting_for_aura" {
+			return nil, status.Error(codes.FailedPrecondition, "current controllable own ground mount with no unsettled operation required")
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 	op := s.startFollowMountLocked(r.SpellId, true)
+	op.ownDismount = r.FollowMount == nil
 	op.cast = &supportAttempt{
 		view:             actionsv1.SpellOperation{SpellId: r.SpellId, VisitId: r.VisitId, Capability: "dismount_ground", Phase: op.phase},
 		policySpellToken: modcb.PolicySpellToken(ctx),
