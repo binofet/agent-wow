@@ -129,6 +129,59 @@ func TestPolicyGenericSpellExactCallbackTargetsAndUnknownNoReplay(t *testing.T) 
 	}
 }
 
+func TestExplicitCastTargetRefusalReturnsOriginalRequestAndReleasesMovement(t *testing.T) {
+	m, native, wire := friendlyEncounterManager(t)
+	runtimeControlBook(t, native, 118)
+	ctx := context.Background()
+	p, err := m.StartPolicy(ctx, followFallbackBundle(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	observeFriendlyEncounter(t, m, p)
+	command := behavior.Event{Kind: "command", Value: map[string]any{
+		"task": "cast_spell", "id": "poly-sheep", "spellId": 118,
+		"targets":      map[string]any{"targetGuid": "17379390985712176566"},
+		"requirements": map[string]any{"stationary": true},
+	}}
+	if _, err := p.Enqueue(command); err != nil {
+		t.Fatal(err)
+	}
+	step := func() (map[string]any, *behavior.ActionReceipt, error) {
+		at, sequence := observeFriendlyEncounter(t, m, p)
+		return p.Step(at, map[string]any{"kind": "encounter", "observationSequence": sequence}, nil)
+	}
+	if out, receipt, err := step(); err != nil || receipt != nil || out["encounterOwnership"] == nil {
+		t.Fatal("ordinary encounter writer did not acquire its initial lease", out, receipt, err)
+	}
+	if out, lease, err := step(); err != nil || lease == nil || lease.Outcome != behavior.ActionConfirmed || lease.Payload["mode"] != "acquire" {
+		t.Fatal("normal stationary preparation did not acquire movement", out, lease, err)
+	}
+	out, denied, err := step()
+	if err == nil || !strings.Contains(err.Error(), "targetGuid") || denied == nil || !denied.NeverDispatched ||
+		denied.Outcome != behavior.ActionNotDispatched || denied.Payload["policy_request_id"] != "spell:cast:poly-sheep" ||
+		out["actionRequestId"] != denied.Payload["policy_request_id"] || len(wire.writes) != 0 {
+		t.Fatal("typed refusal did not return to its original request", out["action"], denied, err, len(wire.writes))
+	}
+	if out, released, err := step(); err != nil || released == nil || released.Outcome != behavior.ActionConfirmed ||
+		released.Payload["mode"] != "release" || released.Payload["owner"] != "spell:poly-sheep" {
+		t.Fatal("refused cast still owned movement", out, released, err)
+	}
+	// Redelivery of the same command cannot reacquire the grant or retry the cast.
+	if _, err := p.Enqueue(command); err != nil {
+		t.Fatal(err)
+	}
+	out, _, err = step()
+	last, _ := out["spellInvocation"].(map[string]any)
+	receipt, _ := last["receipt"].(map[string]any)
+	targets, _ := last["targets"].(map[string]any)
+	if err != nil || last["id"] != "poly-sheep" || receipt["outcome"] != "not_dispatched" ||
+		receipt["admissionPhase"] != "resolve" || targets["targetGuid"] != "17379390985712176566" ||
+		len(wire.writes) != 0 || p.vm.Status().Pending != 0 {
+		t.Fatal("original refusal was lost or repeated", last, err, len(wire.writes), p.vm.Status().Pending)
+	}
+}
+
 func TestPolicyGenericCancelWireForms(t *testing.T) {
 	for _, channel := range []bool{false, true} {
 		r := &actionsv1.CancelSpellRequest{SpellId: 10, Channel: channel}
