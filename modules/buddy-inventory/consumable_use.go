@@ -7,6 +7,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
+	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/channelstate"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // This bounds one admission/write, not resting duration or a retry policy.
@@ -41,10 +43,22 @@ func consumableActionSafe(a *actionsv1.State, sid string, self uint64) bool {
 		!a.CastPending && !a.AutoAttacking && !a.AutoAttackRequested && !a.AutoAttackUnconfirmed && !a.Practicing
 }
 
+// The server can close the client window while it still expects cleanup. The
+// older producer retains CANCEL_SENT and the original close reason after its
+// successful write. Neither receipt establishes that any offered item moved.
+func consumableAfterTradeCancel(t *tradev1.State) bool {
+	if t.GetLastServerStatus() != 3 || t.GetPartnerGuid() == 0 || t.PartnerAccepted ||
+		t.LastJunkDisposal != nil && t.LastJunkDisposal.Status != "SERVER_SLOT_REMOVAL_CONFIRMED" {
+		return false
+	}
+	return t.Phase == "CLOSED" && t.Reason == "server_cancel_indicated_cleanup_written" ||
+		t.Phase == "CANCEL_SENT" && t.Reason == "server_closed_or_rejected_trade"
+}
+
 func (s *Service) consumableReadyLocked() bool {
 	return s.known && !s.closed && s.active == nil && consumableBodySafe(s.view.w) &&
 		consumableActionSafe(s.actions, s.state.SessionId, s.selfGUID) && s.actions.InteractionOwner == "" &&
-		settledTrade(s.trade) && s.loot.GetPendingCorpseGuid() == 0 && s.loot.GetPendingGameObjectGuid() == 0 &&
+		(settledTrade(s.trade) || consumableAfterTradeCancel(s.trade)) && s.loot.GetPendingCorpseGuid() == 0 && s.loot.GetPendingGameObjectGuid() == 0 &&
 		!s.prof.GetActive() && !s.prof.GetClosing()
 }
 
@@ -126,7 +140,7 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 		s.mu.Unlock()
 		return nil, 0, fail("exact_usable_consumable_and_ready_stationary_body_required")
 	}
-	baseline := s.view
+	baseline, baselineTrade := s.view, s.trade
 	baselineAura := s.state.GetConsumableContext().GetSelfAuras().GetRevision()
 	baselineAurasKnown := s.consumableAurasAvailable
 	s.mu.Unlock()
@@ -145,6 +159,13 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	if consumableAfterTradeCancel(baselineTrade) {
+		current := &tradev1.State{}
+		if s.invoke(ctx, "buddy-trade", "state", &emptypb.Empty{}, current) != nil || current.SessionId != sid ||
+			current.PartnerGuid != baselineTrade.PartnerGuid || current.Revision < baselineTrade.Revision || !consumableAfterTradeCancel(current) {
+			return nil, 0, fail("consumable_trade_changed_during_lease")
+		}
+	}
 	w := &worldv1.SnapshotResponse{}
 	if s.invoke(ctx, "buddy-world", "snapshot", &worldv1.SnapshotRequest{}, w) != nil {
 		return nil, 0, fail("fresh_owned_consumable_inventory_required")

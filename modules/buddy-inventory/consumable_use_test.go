@@ -212,7 +212,7 @@ func TestConsumableUnknownWriteNeverReplaysAndFoodLocationRemainsLuaPolicy(t *te
 }
 
 func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
-	const closed = "server_confirmed_trade_canceled"
+	const closed = "server_cancel_indicated_cleanup_written"
 	for _, tc := range []struct {
 		name, phase, reason string
 		status              uint32
@@ -221,6 +221,7 @@ func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
 		{"written_cleanup", "CLOSED", closed, 3, true},
 		{"deployed_written_cleanup", "CANCEL_SENT", "server_closed_or_rejected_trade", 3, true},
 		{"before_cleanup", "CLOSED", "server_closed_or_rejected_trade", 3, false},
+		{"pending_write", "CANCEL_SENT", "server_cancel_indicated_cleanup_pending", 3, false},
 		{"different_server_rejection", "CANCEL_SENT", "server_closed_or_rejected_trade", 10, false},
 		{"ambiguous_cleanup", "CANCEL_SENT", "transport_unconfirmed_no_retry", 3, false},
 		{"new_request_with_previous_status", "CANCEL_SENT", "", 3, false},
@@ -251,5 +252,17 @@ func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
 				t.Fatal("consumption changed trade receipt", f.trade)
 			}
 		})
+	}
+}
+
+func TestNewTradeDuringDrinkLeaseWithholdsItem(t *testing.T) {
+	s, f, r := exactConsumableItemFixture(t, 3772, 1133)
+	f.trade = &tradev1.State{SessionId: r.SessionId, Revision: 45, Phase: "CANCEL_SENT", LastServerStatus: 3, Reason: "server_closed_or_rejected_trade", PartnerGuid: 4, AcceptTransportWritten: true}
+	f.afterLease = func() {
+		f.trade = &tradev1.State{SessionId: r.SessionId, Revision: 46, Phase: "INVITED", LastServerStatus: 1, PartnerGuid: 3}
+	}
+	receipt, err := s.Drink(context.Background(), r)
+	if err == nil || receipt.GetTransportWritten() || len(f.packets) != 0 || f.leases != 1 || f.releases != 1 {
+		t.Fatal("new trade failed to revoke the original drink admission", receipt, err, f.packets, f.releases)
 	}
 }
