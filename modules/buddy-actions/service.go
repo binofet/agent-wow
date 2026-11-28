@@ -953,7 +953,11 @@ func (s *Service) sendPacketLocked(ctx context.Context, op uint32, payload []byt
 			}
 		} else if motion != nil && (!modcb.PacketWasNotDispatched(err) || motion.writes > 0) {
 			motion.broken = true
-			s.state.MotionUnconfirmed = true
+			// A typed pre-write refusal invalidates this captured scope, not
+			// knowledge of the preceding written body. Never erase an older UNKNOWN.
+			if !modcb.PacketWasNotDispatched(err) {
+				s.state.MotionUnconfirmed = true
+			}
 		}
 		s.lastTransportError = err
 		s.state.LastTransportFailure = &actionsv1.TransportFailure{Sequence: s.transportSequence, Opcode: op, Error: err.Error(), OutcomeUnknown: !modcb.PacketWasNotDispatched(err)}
