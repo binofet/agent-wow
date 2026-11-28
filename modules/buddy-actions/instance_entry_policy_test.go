@@ -417,6 +417,62 @@ func (p *instanceEntryPolicyFixture) freshOwner(distance float32) {
 	p.f.world.Owner.PositionRevision++
 }
 
+func TestInstanceEntryPolicyReturnsToFollowWithUnlinkedTriggerInHistory(t *testing.T) {
+	p := newInstanceEntryPolicyFixture(t)
+	learn(p.s)
+	action := p.prepareNotify()
+	id := p.reserve()
+	p.f.failSend, p.f.failSendOpcode = true, opcode.CMSGAreatrigger
+	op := p.native(action).(*actionsv1.AreaTriggerOperation)
+	p.f.failSend = false
+	p.receipt(id, action, op, false)
+	setUnlinkedAreaTriggerDestination(t, p.s, p.f, op)
+	p.freshOwner(25)
+	p.dispatch("area_trigger_observation")
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	out := p.step()
+	if p.currentTask() != nil || out["task"].(map[string]any)["phase"] != "source_visit_ended_transfer_unconfirmed" {
+		t.Fatal("unlinked entrance kept control or reported successful entry", out["task"], p.currentTask())
+	}
+	retired := p.taskState()["retired"].(map[string]any)["mara-entry-1"].(map[string]any)["task"].(map[string]any)
+	native := retired["native"].(map[string]any)
+	if retired["notifyId"] != op.ClientRequestId || retired["destinationVisit"] != nil || native["pending"] != true ||
+		native["transportUnknown"] != true || native["error"] != op.Error || p.s.interactionToken != "" ||
+		countPackets(p.f, opcode.CMSGAreatrigger) != 1 {
+		t.Fatal("old entry history, uncertainty or handback lost", retired, p.f.packets)
+	}
+	reused := instanceEntryPolicyCommand()
+	reused["destinationMapId"], reused["allowedTriggerIds"], reused["triggerId"] = 1, []any{3126}, 3126
+	p.command(reused) // A different valid goal cannot rebind the retired ID.
+	if next := p.step(); p.currentTask() != nil || next["followFormation"] == nil {
+		t.Fatal("same-ID command replayed or ordinary formation remained blocked", next["task"], next["followFormation"])
+	}
+	// A separate, current request at the return portal can use its own slot.
+	exit, _ := areaTriggerReference(3126)
+	putAtPortal(p.f.world.Self, exit.SourceMap, portalReference(exit).center)
+	p.f.world.Self.PositionRevision++
+	p.f.world.SelfMotionAuthority.TransportScope.MotionRevision++
+	p.f.portalCoreScope = clonePortalScope(p.f.world.SelfMotionAuthority.TransportScope)
+	p.f.ownMovementReport = nil
+	p.s.Tick(context.Background())
+	reused["id"] = "separate-return"
+	p.command(reused)
+	for _, cap := range []string{"instance_entry_status", "area_trigger_reference", "area_trigger_observation", "acquire_idle_interaction", "notify_area_trigger"} {
+		p.dispatch(cap)
+	}
+	latest, err := p.s.AreaTriggerObservation(context.Background(), &emptypb.Empty{})
+	if err != nil || latest.TriggerId != exit.ID || latest.VisitId != 2 || !latest.TransportWritten ||
+		latest.ClientRequestId == op.ClientRequestId || countPackets(p.f, opcode.CMSGAreatrigger) != 2 {
+		t.Fatal("subsequent physical entrance lost visit or request identity", latest, err)
+	}
+	old := p.native(action).(*actionsv1.AreaTriggerOperation)
+	if old.ClientRequestId != op.ClientRequestId || !old.TransportUnknown || !old.Pending || old.DestinationObserved ||
+		old.Error != op.Error || countPackets(p.f, opcode.CMSGAreatrigger) != 2 {
+		t.Fatal("a new visit's entry overwrote or replayed the first", old)
+	}
+}
+
 func TestInstanceEntryPolicyExpiredOrRefusedReleaseReadsWithoutRepeatingWrites(t *testing.T) {
 	for _, mode := range []string{"expired lease", "known release refusal", "unknown release"} {
 		t.Run(mode, func(t *testing.T) {
