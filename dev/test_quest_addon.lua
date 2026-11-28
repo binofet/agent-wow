@@ -225,12 +225,13 @@ assert(widgets[1].name=="WarcraftBuddyTeamButton" and widgets[1].text=="Team")
 widgets[1].scripts.OnClick()
 local teamWindow=widgets[2]
 assert(teamWindow.name=="WarcraftBuddyTeamFrame" and teamWindow:IsShown())
-local resetButtons,unstuckButtons={},{}
+local resetButtons,unstuckButtons,recoverButtons={},{},{}
 for _,w in ipairs(widgets) do
     if w.text=="Reset" then resetButtons[#resetButtons+1]=w end
     if w.text=="Unstuck" then unstuckButtons[#unstuckButtons+1]=w end
+    if w.text=="Reset to Joel" then recoverButtons[#recoverButtons+1]=w end
 end
-assert(#resetButtons==4 and #unstuckButtons==4,"four named rows each need both controls")
+assert(#resetButtons==4 and #unstuckButtons==4 and #recoverButtons==4,"four named rows each need all three controls")
 for _,b in ipairs(resetButtons) do assert(not b.enabled,"no fresh host must not permit a request") end
 assert(T.View(8).connection=="Offline" and T.View(8).activity=="No host status")
 local epoch="ABCDEF123456"
@@ -264,6 +265,10 @@ pending=assert(T.pending['8'])
 assert(teamSent[2]:match("|8|UNSTUCK$") and status(8,"UNSTUCK_ROUTING",pending.nonce,pending.sequence))
 assert(status(8,"NEEDS_GM_HELP",pending.nonce,pending.sequence) and not T.pending['8'])
 assert(T.View(8).request:find("no safe route",1,true),"route failure never implies teleport or successful recovery")
+recoverButtons[2].scripts.OnClick()
+pending=assert(T.pending['4'])
+assert(teamSent[#teamSent]:match("|4|RECOVER_TO_OWNER$") and not T.Request(4,"RECOVER_TO_OWNER"))
+assert(status(4,"COMPLETE",pending.nonce,pending.sequence) and not T.pending['4'])
 local before=#teamSent
 for _,bad in ipairs({"S|ABCDEF123456|99|5|MADE_UP|-|0|15","S|ABCDEF123456|99|5|ONLINE|-|0|16",
     "S|ABCDEF123456|99|99|ONLINE|-|0|15","S|ABCDEF123456|99|5|ONLINE|bad|1|15",

@@ -36,6 +36,7 @@ CONTROLS = (('assist', 'buddy-actions.assist', 'assisting'),
             ('buff', 'buddy-actions.buffs', 'buffing'), ('loot', 'buddy-loot.enable', 'enabled'),
             ('recovery', 'buddy-actions.recovery', 'enabled'), ('follow', 'buddy-actions.follow', 'following'))
 TERMINAL = {'COMPLETE', 'FAILED', 'OUTCOME_UNCONFIRMED', 'NEEDS_GM_HELP'}
+TEAM_ACTIONS = ('RESET', 'UNSTUCK', 'RECOVER_TO_OWNER')
 SSH = ['ssh', '-i', str(Path.home()/'.ssh/id_ed5519_quasar'), '-o', 'IdentitiesOnly=yes',
        '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'quasar']
 MAIN_ADAPTER = '/home/jmax/dev/warcraft_buddy/dev/team-body'
@@ -434,19 +435,19 @@ def public_server_rescue(guid):
 
 
 class Supervisor:
-    def __init__(self, data=None, save=lambda value: None, rpcs=None, adapter=None, controllers=None, reader=scene, now=time.monotonic, rescue=None):
+    def __init__(self, data=None, save=lambda value: None, rpcs=None, adapter=None, controllers=None, reader=scene, now=time.monotonic, rescue=None, recovery=None):
         self.data = data or dict(identity=IDENTITY, requests={}, relays={}, ownerNonce='', lastOwnerSeq=0, retiredNonces=[])
         check(self.data.get('identity') == IDENTITY and isinstance(self.data.get('requests'), dict)
               and len(self.data['requests']) <= 256 and isinstance(self.data.get('relays'), dict), 'Team ledger identity or bounds changed')
         self.save, self.rpcs, self.adapter, self.controllers = save, rpcs or {g: RPC(g) for g in ROSTER}, adapter or Adapter(), controllers or Controllers()
         self.reader, self.now, self.lock = reader, now, threading.RLock()
-        self.rescue = rescue
+        self.rescue, self.recovery = rescue, recovery
         self.owner_generation, self.halt, self.worker = 0, False, None
         check(isinstance(self.data.get('retiredNonces'), list) and len(self.data['retiredNonces']) <= 16
               and all(isinstance(n, str) and re.fullmatch('[0-9a-f]{12}', n) for n in self.data['retiredNonces']), 'Retired owner nonce bound changed')
         # A prior in-flight reservation is never resumed across host restart.
         for key, row in self.data['requests'].items():
-            check(isinstance(row, dict) and row.get('guid') in ROSTER and row.get('action') in ('RESET', 'UNSTUCK')
+            check(isinstance(row, dict) and row.get('guid') in ROSTER and row.get('action') in TEAM_ACTIONS
                   and key == row.get('requestId') and key == f"{row.get('nonce')}.{row.get('sequence')}"
                   and isinstance(row.get('writes'), list) and len(row['writes']) <= 40, 'Saved request binding invalid')
             check(str(uuid.UUID(row.get('lifecycleOperationId', ''))) == row['lifecycleOperationId'], 'Saved lifecycle UUID invalid')
@@ -474,7 +475,7 @@ class Supervisor:
         nonce, seq = request.get('addonSession'), number(request.get('requestSequence', 0))
         check(isinstance(nonce, str) and re.fullmatch('[0-9a-f]{12}', nonce) and 0 < seq < 2**31, 'Malformed owner request')
         guid, action = number(request.get('subjectGuid', 0)), request.get('action')
-        check(guid in ROSTER and action in ('RESET', 'UNSTUCK') and request.get('requestId') == f'{nonce}.{seq}', 'Unrecognized owner request')
+        check(guid in ROSTER and action in TEAM_ACTIONS and request.get('requestId') == f'{nonce}.{seq}', 'Unrecognized owner request')
         key = f'{nonce}.{seq}'
         with self.lock:
             if key in self.data['requests']:
@@ -685,7 +686,17 @@ class Supervisor:
 
     def execute(self, row):
         try:
-            if row['action']=='RESET': self.reset(row)
+            if row['action']=='RECOVER_TO_OWNER':
+                check(self.recovery is not None, 'Companion recovery launcher unavailable')
+                sid = token(self.rpcs[row['guid']].call('buddy-party.state', {}).get('sessionId'))
+                self.reserve(row, 'recover_to_owner', dict(sessionId=sid,operationId=row['lifecycleOperationId']))
+                self.mark(row, 'STOPPING')
+                receipt = self.recovery(row['guid'], sid, row['lifecycleOperationId'])
+                check(receipt.get('operationId') == row['lifecycleOperationId'] and receipt.get('complete') is True
+                      and receipt.get('oldSessionId') == sid and receipt.get('newSessionId') != sid
+                      and receipt.get('evidence',{}).get('ownerSeenByBoth') is True, 'Recovery has no receiving-body proof')
+                self.mark(row, 'COMPLETE', 'Reconnected beside Joel with ordinary follow')
+            elif row['action']=='RESET': self.reset(row)
             elif self.rescue is not None: self.server_rescue(row)
             else: self.unstuck(row)
         except Exception as exc:
@@ -723,7 +734,7 @@ class Supervisor:
                        for other in self.data['requests'].values()):
                     self.mark(row, 'FAILED', 'Prior reserved operation remains unconfirmed; no new lifecycle or movement'); continue
                 try:
-                    if row['action']=='UNSTUCK' and self.rescue is not None:
+                    if row['action']=='RECOVER_TO_OWNER' or row['action']=='UNSTUCK' and self.rescue is not None:
                         self.worker=threading.Thread(target=self.execute,args=(row,),daemon=True);self.worker.start();break
                     s = self.read(row['guid'], guard=False)
                     if combat(s): self.mark(row, 'DEFERRED_COMBAT'); continue
@@ -769,6 +780,7 @@ def main(argv=None):
     parser.add_argument('--state-dir', type=Path, default=ROOT/'data/team-control')
     parser.add_argument('--max-hours', type=float, default=8)
     parser.add_argument('--nix-adapter', default=NIX_ADAPTER, help='Exact reviewed Uther JSON adapter path')
+    parser.add_argument('--settings', type=Path, default=ROOT/'config/companions.toml', help='Existing companion launcher settings')
     args = parser.parse_args(argv); check(0 < args.max_hours <= 8, 'Finite eight-hour limit required')
     check(args.state_dir.resolve() == (ROOT/'data/team-control').resolve(), 'Fixed roster requires its single canonical host lock')
     folder = c.ensure_state(args.state_dir)
@@ -782,7 +794,14 @@ def main(argv=None):
             return
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         record = dict(identity=IDENTITY, instance=uuid.uuid4().hex, pid=os.getpid(), phase='running', startedAt=time.time())
-        supervisor = Supervisor(load_json(folder/'operations.json') or None, save=lambda value: save_json(folder/'operations.json', value), adapter=Adapter(args.nix_adapter),rescue=public_server_rescue)
+        def recovery(guid, sid, operation):
+            output = subprocess.check_output([sys.executable, '-B', str(ROOT/'dev/companions'), 'recover-to-owner',
+                '--settings', str(args.settings), '--actor', ROSTER[guid][0].lower(), '--expected-guid', str(guid),
+                '--expected-session', sid, '--recovery-id', operation], text=True)
+            rows = json.loads(output)
+            check(isinstance(rows,list) and len(rows)==1, 'Selected companion receipt missing')
+            return rows[0]
+        supervisor = Supervisor(load_json(folder/'operations.json') or None, save=lambda value: save_json(folder/'operations.json', value), adapter=Adapter(args.nix_adapter),rescue=public_server_rescue,recovery=recovery)
         def halt(*_): supervisor.halt = True
         signal.signal(signal.SIGINT, halt); signal.signal(signal.SIGTERM, halt)
         deadline = time.monotonic()+args.max_hours*3600

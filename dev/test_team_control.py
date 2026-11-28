@@ -107,6 +107,23 @@ class FakeControllers:
 
 
 class TeamTests(unittest.TestCase):
+    def test_recover_to_owner_uses_distinct_launcher_and_exact_request_once(self):
+        host,rpc,_,_,_,_=self.rig()
+        action=request(seq=2,action='RECOVER_TO_OWNER')
+        rpc.requests.append(action)
+        row=host.accept(action,1,rpc.epoch)
+        calls=[]
+        def recover(guid,sid,operation):
+            calls.append((guid,sid,operation))
+            return dict(operationId=operation,oldSessionId=sid,newSessionId="aw-999",complete=True,
+                        evidence=dict(ownerSeenByBoth=True))
+        host.recovery=recover
+        host.execute(row)
+        self.assertEqual(row['phase'],'COMPLETE',row)
+        self.assertIsNone(host.accept(action,1,rpc.epoch))
+        self.assertEqual(calls,[(1,'aw-111',row['lifecycleOperationId'])])
+        self.assertEqual([w['kind'] for w in row['writes']],['recover_to_owner'])
+
     def rig(self):
         rpc=FakeRPC();saved=[];controllers=FakeControllers();adapter=FakeAdapter(rpc)
         def reader(r,g):s=copy.deepcopy(r.scene);s['observedAt']=time.monotonic();return s

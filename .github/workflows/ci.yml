@@ -36,7 +36,9 @@ jobs:
           REALM_DB_ROOT_PASSWORD=ci-validation-only docker compose --file dev/realm.compose.yaml config --quiet
 
       - name: Test buddy launcher lifecycle
-        run: python3 -B dev/test_buddy.py
+        run: |
+          python3 -B dev/test_buddy.py
+          python3 -B dev/test_companion_recovery.py
 
       - name: Build evaluator and test shared quest reward policy
         run: |

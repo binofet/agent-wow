@@ -192,6 +192,7 @@ const (
 	TeamAction_TEAM_ACTION_UNSPECIFIED TeamAction = 0
 	TeamAction_RESET                   TeamAction = 1
 	TeamAction_UNSTUCK                 TeamAction = 2
+	TeamAction_RECOVER_TO_OWNER        TeamAction = 3
 )
 
 // Enum value maps for TeamAction.
@@ -200,11 +201,13 @@ var (
 		0: "TEAM_ACTION_UNSPECIFIED",
 		1: "RESET",
 		2: "UNSTUCK",
+		3: "RECOVER_TO_OWNER",
 	}
 	TeamAction_value = map[string]int32{
 		"TEAM_ACTION_UNSPECIFIED": 0,
 		"RESET":                   1,
 		"UNSTUCK":                 2,
+		"RECOVER_TO_OWNER":        3,
 	}
 )
 
@@ -2143,12 +2146,13 @@ const file_modules_buddy_chat_chat_proto_rawDesc = "" +
 	"\x11EMOTE_UNSPECIFIED\x10\x00\x12\a\n" +
 	"\x03BOW\x10\x11\x12\t\n" +
 	"\x05CHEER\x10\x15\x12\b\n" +
-	"\x04WAVE\x10e*A\n" +
+	"\x04WAVE\x10e*W\n" +
 	"\n" +
 	"TeamAction\x12\x1b\n" +
 	"\x17TEAM_ACTION_UNSPECIFIED\x10\x00\x12\t\n" +
 	"\x05RESET\x10\x01\x12\v\n" +
-	"\aUNSTUCK\x10\x02*\x88\x03\n" +
+	"\aUNSTUCK\x10\x02\x12\x14\n" +
+	"\x10RECOVER_TO_OWNER\x10\x03*\x88\x03\n" +
 	"\tTeamPhase\x12\x1a\n" +
 	"\x16TEAM_PHASE_UNSPECIFIED\x10\x00\x12\n" +
 	"\n" +

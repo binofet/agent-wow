@@ -65,12 +65,18 @@ def containers_gone(sid):
     return not any(n.startswith(sid+'-') for n in names)
 
 class Body:
-    def __init__(self,guid,buddy):
-        need(guid in ROSTER,'fixed_main_party_only');self.guid,self.b=guid,buddy
-        name,profile,self.port=ROSTER[guid]
-        buddy.configure(types.SimpleNamespace(profile=profile,character_name=name if guid!=1 else None,
-            character_guid=guid if guid!=1 else None,rpc_port=self.port if guid!=1 else None,
-            config=None,config_dir=None,data_dir=None,module_dir=None))
+    core = CORE
+    def __init__(self,guid,buddy,*,configured_core=None):
+        self.guid,self.b=guid,buddy
+        if configured_core is None:
+            need(guid in ROSTER,'fixed_main_party_only')
+            name,profile,self.port=ROSTER[guid]
+            buddy.configure(types.SimpleNamespace(profile=profile,character_name=name if guid!=1 else None,
+                character_guid=guid if guid!=1 else None,rpc_port=self.port if guid!=1 else None,
+                config=None,config_dir=None,data_dir=None,module_dir=None))
+        else:
+            need(guid==buddy.CHARACTER_GUID and re.fullmatch('[0-9a-f]{64}',configured_core),'selected_profile_required')
+            self.port,self.core=buddy.RPC_PORT,configured_core
         self.folder=ROOT/'data/team-body'/str(guid)
     def record(self):
         try:raw=private_read(self.b.PID_FILE,8192)
@@ -110,18 +116,18 @@ class Body:
         return False,info
     def status(self):
         r,record_sha=self.record()
-        out={'guid':self.guid,'rpcPort':self.port,'ownedProfile':True,'coreSha256':CORE,'ready':False,'online':False,'state':'notTracked'}
+        out={'guid':self.guid,'rpcPort':self.port,'ownedProfile':True,'coreSha256':self.core,'ready':False,'online':False,'state':'notTracked'}
         if r is None:return out
         info=self.b.process_info(r['pid'])
         if info is None:return out
         need(all(info[k]==r[k] for k in ('argv','start_ticks','exe_device','exe_inode')),'process_identity_mismatch')
-        need(digest(Path('/proc')/str(r['pid'])/'exe')==CORE and digest(self.b.BINARY)==CORE,'core_identity_mismatch')
+        need(digest(Path('/proc')/str(r['pid'])/'exe')==self.core and digest(self.b.BINARY)==self.core,'core_identity_mismatch')
         ready,log=self.ready(r)
         party=rpc(self.port,'buddy-party.state');world=rpc(self.port,'buddy-world.snapshot');last=rpc(self.port,'buddy-party.state')
         sid=party.get('sessionId');need(isinstance(sid,str) and re.fullmatch('[A-Za-z0-9._-]{1,128}',sid) and last.get('sessionId')==sid,'current_session_identity_unknown')
         own=world.get('self') or {};need(int(own.get('guid',0))==self.guid and own.get('present') is True,'current_character_identity_unknown')
         identity={k:r[k] for k in ('pid','start_ticks','exe_device','exe_inode','log_device','log_inode')}
-        fingerprint=hashlib.sha256(canonical(dict(recordSHA256=record_sha,sessionId=sid,identity=identity,coreSha256=CORE))).hexdigest()
+        fingerprint=hashlib.sha256(canonical(dict(recordSHA256=record_sha,sessionId=sid,identity=identity,coreSha256=self.core))).hexdigest()
         out.update(state='trackedReady' if ready else 'trackedRunningNotReady',ready=ready,online=True,
             fingerprint=fingerprint,sessionId=sid,pid=r['pid'],startTicks=r['start_ticks'],exeDevice=r['exe_device'],exeInode=r['exe_inode'],
             logDevice=log.st_dev,logInode=log.st_ino,logOffset=log.st_size)
@@ -135,7 +141,7 @@ class Body:
         need(row.get('phase')=='stopped' and row.get('outcome')=='stopped' and all(row.get(k) is True for k in ('normalLogoutObserved','oldPidGone','rpcClosed','sessionContainersGone')),'positive_stop_receipt_required')
         need(self.b.process_info(row['old']['pid']) is None and port_closed(self.port) and containers_gone(row['old']['sessionId']),'old_body_not_retired')
         record,_=self.record();need(record is not None and record['pid']==row['old']['pid'],'old_tracking_record_changed')
-        need(digest(self.b.BINARY)==CORE,'core_identity_mismatch')
+        need(digest(self.b.BINARY)==self.core==row['old'].get('coreSha256',CORE),'core_identity_mismatch')
         need(self.b.requested_independent() is False,'companion_operating_mode_required')
     def mutate(self,kind,value):
         need(kind in ('stop','start') and isinstance(value,dict),'fixed_operation_required')
