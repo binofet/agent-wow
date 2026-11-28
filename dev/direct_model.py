@@ -1178,7 +1178,7 @@ class DirectModel:
                 archived_turns = None
                 enabled = self.provider == "local" and (self.local_prompt_budget_bytes is not None or
                     self.local_prompt_token_limit is not None)
-                if (enabled and archive_history is not None and archive_read is not None and "gm_execute" in functions
+                if (enabled and archive_history is not None and archive_read is not None
                         and "context_read" in functions and "context_read" in read_only_tools and not state["pending"]):
                     plan = _gm_history_window(conversation,owner_turn_start,state["requests"],read_only_tools,
                         state["unknown"],incoming,self.max_request_bytes)
