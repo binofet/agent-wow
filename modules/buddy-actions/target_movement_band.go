@@ -102,7 +102,7 @@ func targetBandPathValid(path []position, from, target position, minimum, maximu
 	}
 	return true
 }
-func (s *Service) targetBandPathLocked(ctx context.Context, target position, minimum, maximum float64, requireLos bool, hazards []position, clearance float64) []position {
+func (s *Service) targetBandPathLocked(ctx context.Context, target position, minimum, maximum float64, requireLos bool, hazards []position, clearance float64, plan func(position, position) []position) []position {
 	margin := min(.5, (maximum-minimum)/4)
 	heading := math.Atan2(float64(s.pos.y-target.y), float64(s.pos.x-target.x))
 	for _, offset := range []float64{0, -math.Pi / 4, math.Pi / 4, -math.Pi / 2, math.Pi / 2, -3 * math.Pi / 4, 3 * math.Pi / 4, math.Pi} {
@@ -111,8 +111,8 @@ func (s *Service) targetBandPathLocked(ctx context.Context, target position, min
 				return nil
 			}
 			goal := position{x: target.x + float32(radius*math.Cos(heading+offset)), y: target.y + float32(radius*math.Sin(heading+offset)), z: target.z}
-			path, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, s.pos, goal)
-			if err == nil && targetBandPathValid(path, s.pos, target, minimum, maximum, hazards, clearance) && (!requireLos || s.crowdControlLineOfSightLocked(ctx, path[len(path)-1], target)) {
+			path := plan(s.pos, goal)
+			if targetBandPathValid(path, s.pos, target, minimum, maximum, hazards, clearance) && (!requireLos || s.crowdControlLineOfSightLocked(ctx, path[len(path)-1], target)) {
 				return path
 			}
 		}

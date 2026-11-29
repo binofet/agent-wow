@@ -1138,6 +1138,17 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	}
 	_, destination := ctx.Value(destinationOwnerKey{}).(destinationOwner)
 	if moving && (swim == nil || destination) && !s.recoveryOwnsLocked() && w.GetSelf().GetAliveKnown() && w.GetSelf().GetAlive() {
+		if regions := s.routeClearances(ctx, w); len(regions) != 0 {
+			next := p
+			if distance(s.pos, next) < .001 {
+				next.x += float32(math.Cos(float64(p.o)) * .25)
+				next.y += float32(math.Sin(float64(p.o)) * .25)
+			}
+			if _, err := routeAroundCreatures(ctx, s.navDataDir, s.posMap, []position{s.pos, next}, regions, false); err != nil {
+				s.state.Reason = "creature_clearance_changed_before_write"
+				return false
+			}
+		}
 		if points := s.currentMovementPointsLocked(); len(points) != 0 {
 			leg := p
 			if distance(s.pos, leg) < .001 {

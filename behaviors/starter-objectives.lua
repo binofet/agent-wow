@@ -1036,6 +1036,8 @@ function M.decide(input)
         if input.workflow then return M.fargodeep_lifecycle(input) end
         return fargodeep_readiness(input)
     end
+    local routine,a=input.routine,input.actions
+    if routine~=nil and type(routine)~="table" or a~=nil and type(a)~="table" then return invalid() end
     local active,desired,confirmed=ids(input.activeQuestIds,25),ids(input.desiredQuestIds,25),ids(input.confirmedQuestIds,3)
     if not active or not desired or not confirmed or not decimal(input.selfGuid) or type(input.autonomous)~="boolean" then return invalid() end
     local missing,exact={},true
@@ -1043,8 +1045,6 @@ function M.decide(input)
     local complete=input.wolfComplete==true
     local known,level=input.levelKnown==true,input.level
     if known and (type(level)~="number" or level<1 or level>80 or level%1~=0) then return invalid() end
-    local routine,a=input.routine,input.actions
-    if routine~=nil and type(routine)~="table" or a~=nil and type(a)~="table" then return invalid() end
     if input.stage=="quest_route" then
         return quest_route(input,active,missing,confirmed,known,level,complete)
     end

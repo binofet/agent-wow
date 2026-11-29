@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"maps"
 	"math"
 	"sort"
 	"time"
@@ -19,6 +20,7 @@ type movementPointInput struct {
 	mapID       uint32
 	revision    uint64
 	points      []*actionsv1.MovementPoint
+	creatures   map[uint64]float32
 	reason      string
 }
 
@@ -29,6 +31,12 @@ func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 	// No spell-specific lifetime: Lua owns the effect duration. Milliseconds must
 	// fit the signed time domain; already expired entries are harmlessly omitted.
 	r = proto.Clone(r).(*actionsv1.MovementPointsRequest)
+	for guid, radius := range r.CreatureClearances {
+		if guid == 0 || !(radius > 0) || math.IsInf(float64(radius), 0) {
+			return nil, status.Error(codes.InvalidArgument, "creature GUID and finite positive route clearance required")
+		}
+	}
+	hasInput := len(r.Points) != 0 || len(r.CreatureClearances) != 0
 	points := make([]*actionsv1.MovementPoint, 0, len(r.Points))
 	for _, p := range r.Points {
 		if p == nil || !finite(position{x: p.X, y: p.Y, z: p.Z}) || math.IsNaN(float64(p.RadiusYards)) || math.IsInf(float64(p.RadiusYards), 0) || p.RadiusYards <= 0 || p.ExpiresAtUnixMs == 0 || p.ExpiresAtUnixMs > math.MaxInt64 {
@@ -45,11 +53,11 @@ func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 		return nil, status.FromContextError(err).Err()
 	}
 	// Clearing data grants no movement; source reload may occur after its lease expires.
-	if s.closed || len(points) != 0 && !s.hasPolicyEncounterAccessLocked(ctx) || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || r.MapId != s.encounterVisit.mapID {
+	if s.closed || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || r.MapId != s.encounterVisit.mapID {
 		return nil, status.Error(codes.FailedPrecondition, "current authenticated body, map and visit required")
 	}
 	w, err := s.readWorldSnapshot(ctx)
-	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.GetSelf().GetMapId() != r.MapId || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || len(points) != 0 && !s.hasPolicyEncounterAccessLocked(ctx) {
+	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.GetSelf().GetMapId() != r.MapId || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) {
 		return nil, status.Error(codes.FailedPrecondition, "current World body and visit required")
 	}
 	if err := ctx.Err(); err != nil {
@@ -88,7 +96,7 @@ func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 		return a.ExpiresAtUnixMs < b.ExpiresAtUnixMs
 	})
 	previous := s.rawMovementPointsLocked()
-	changed := s.movementPoints.revision == 0 || len(previous) != len(points)
+	changed := s.movementPoints.revision == 0 || len(previous) != len(points) || !maps.Equal(s.movementPoints.creatures, r.CreatureClearances)
 	if !changed {
 		for i := range points {
 			if !proto.Equal(previous[i], points[i]) {
@@ -101,7 +109,7 @@ func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 	if changed {
 		revision++
 	}
-	s.movementPoints = movementPointInput{session: r.SessionId, self: r.SelfGuid, visit: r.VisitId, mapID: r.MapId, revision: revision, points: points, reason: "observed_input_only"}
+	s.movementPoints = movementPointInput{session: r.SessionId, self: r.SelfGuid, visit: r.VisitId, mapID: r.MapId, revision: revision, points: points, creatures: r.CreatureClearances, reason: "observed_input_only"}
 	return s.stateLocked(), nil
 }
 
@@ -171,6 +179,7 @@ func (s *Service) movementPointsStateLocked() *actionsv1.MovementPointsState {
 		return nil
 	}
 	p := s.currentMovementPointsLocked()
+	creatures := uint32(len(s.routeClearances(context.Background(), s.lastWorld)))
 	reason := s.movementPoints.reason
 	if reason == "observed_input_only" && s.posKnown {
 		reason = "clear"
@@ -180,6 +189,8 @@ func (s *Service) movementPointsStateLocked() *actionsv1.MovementPointsState {
 	}
 	if s.movementPointObservedUnknownLocked() {
 		reason = "observed_effect_clearance_unknown"
+	} else if len(p) == 0 && creatures > 0 {
+		reason = "observed_creature_route_clearances"
 	} else if len(p) == 0 {
 		reason = "no_current_unexpired_points"
 	} else if s.state.CastPending {
@@ -187,7 +198,7 @@ func (s *Service) movementPointsStateLocked() *actionsv1.MovementPointsState {
 	} else if s.state.MotionUnconfirmed {
 		reason = "motion_unknown"
 	}
-	return &actionsv1.MovementPointsState{Revision: s.movementPoints.revision, PointCount: uint32(len(p)), Active: len(p) > 0, Reason: reason}
+	return &actionsv1.MovementPointsState{Revision: s.movementPoints.revision, PointCount: uint32(len(p)), CreatureCount: creatures, Active: len(p) > 0, Reason: reason}
 }
 
 func pointClearance(p position, points []*actionsv1.MovementPoint) float64 {

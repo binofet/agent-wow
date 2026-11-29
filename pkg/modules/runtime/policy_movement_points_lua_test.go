@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -628,5 +629,75 @@ func TestMovementPointsExplicitActorProviderRetainsObservedSphereTag(t *testing.
 				t.Fatal("explicit provider did not select its requested geometry", decision.Output)
 			}
 		})
+	}
+}
+
+func TestAcceptedLuaBuildsCreatureClearancesFromObservedRelationships(t *testing.T) {
+	source := strings.TrimPrefix(acceptedMovementPointsSource(t), retainedPointProvider)
+	rig := newMovementPointsActorRig(t, source, "4")
+	vm := rig.host.vm
+	obs := pointActorObservation("4")
+	obs["sessionId"] = vm.Status().SessionID
+	obs["navigation"].(map[string]any)["creatureClearancesSupported"] = true
+	own := obs["players"].(map[string]any)["4"].(map[string]any)
+	own["level"], own["levelKnown"] = 45, true
+	targets := obs["targets"].(map[string]any)
+	enemy := targets["100"].(map[string]any)
+	enemy["level"], enemy["levelKnown"], enemy["factionTemplateHostileToSelf"] = 48, true, true
+	add := func(id string, level int) map[string]any {
+		out := map[string]any{"guid": id, "entry": 83, "levelKnown": true, "level": level, "factionTemplateHostileToSelf": true, "present": true, "aliveKnown": true, "alive": true, "attackable": true, "mapKnown": true, "mapId": 349, "positionKnown": true, "x": 6, "y": 12, "z": 34}
+		targets[id] = out
+		return out
+	}
+	add("17379391050321231957", 48)
+	add("102", 4)
+	add("103", 95)
+	add("104", 48)["factionTemplateHostileToSelf"] = false
+	add("105", 48)["levelKnown"] = false
+	add("106", 48)["templateEntry"] = 83
+	obs["creatureTemplates"] = map[string]any{"83": map[string]any{"creatureType": 12}}
+	pet := add("107", 48)
+	pet["unitFlagsKnown"], pet["unitFlags"] = true, 8
+	add("108", 48)["mapId"] = 1
+	add("109", 48)["detectRangeAuraBaseYards"] = 10
+	add("110", 48)["detectRangeAuraBaseYards"] = -10
+	asleep := add("111", 48)
+	asleep["attackObservation"] = map[string]any{"victimKnown": true, "victimGuid": "4"}
+	obs["controlObserved"] = map[string]any{"111": map[string]any{"active": true}}
+	out := pointObserve(t, vm, obs, "encounter").Output
+	got := out["movementPoints"].(map[string]any)["creatureClearances"].(map[string]any)
+	expected := map[string]float64{"17379391050321231957": 23, "102": 5, "103": 45, "109": 33, "110": 23, "111": 23}
+	if len(got) != len(expected) {
+		t.Fatal(got)
+	}
+	for k, v := range expected {
+		if got[k] != v {
+			t.Fatalf("GUID %s range %v, want %v", k, got[k], v)
+		}
+	}
+	if a, _ := out["action"].(map[string]any); a["capability"] != "offense" || a["targetGuid"] != "100" {
+		t.Fatal("the witnessed current target was not fought", a)
+	}
+	if allow, err := rig.host.deliverDecisionMovementPoints(context.Background(), out, nil, false); err != nil || !allow {
+		t.Fatal("ordinary native setter", err)
+	}
+	if len(rig.updates) != 1 {
+		t.Fatal("missing typed native geometry", rig.callOrder)
+	}
+	wire, ok := rig.updates[0]["creatureClearances"].(map[string]any)
+	if !ok || wire["17379391050321231957"] != 23.0 || wire["100"] != nil {
+		t.Fatal("typed update changed exact 64-bit identity or selection", wire)
+	}
+	rig.setterError = errors.New("data update not delivered")
+	out["followFormation"] = map[string]any{"visitId": "1"}
+	if allow, err := rig.host.deliverDecisionMovementPoints(context.Background(), out, map[string]any{"capability": "heal"}, false); err != nil || allow {
+		t.Fatal("failed geometry blocked urgent care or refreshed formation", allow, err)
+	}
+	if _, err := rig.host.deliverDecisionMovementPoints(context.Background(), out, map[string]any{"capability": "approach_target"}, false); err == nil {
+		t.Fatal("dependent approach allowed after failed input replacement")
+	}
+	own["detectedRangeAuraBaseYards"] = 10
+	if points := pointObserve(t, vm, obs, "movement_points").Output["movementPoints"].(map[string]any); points["creatureClearances"].(map[string]any)["17379391050321231957"] != 33.0 {
+		t.Fatal(points)
 	}
 }

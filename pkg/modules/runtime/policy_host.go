@@ -191,10 +191,7 @@ func (p *SessionPolicy) Step(ctx context.Context, input map[string]any, resolve 
 	}
 	action, ok := decision.Output["action"].(map[string]any)
 	if !ok {
-		err = p.renewEncounterWriter(ctx, decision.Output, nil, PolicyDispatch{})
-		if err == nil {
-			err = p.deliverDecisionMovementPoints(ctx, decision.Output, nil)
-		}
+		err = p.renewEncounterWriter(ctx, decision.Output, nil, PolicyDispatch{}, false)
 		p.advance.Unlock()
 		return decision.Output, nil, err
 	}
@@ -206,13 +203,9 @@ func (p *SessionPolicy) Step(ctx context.Context, input map[string]any, resolve 
 		defer p.advance.Unlock()
 		return p.rejectUnenteredAction(ctx, decision, action, "resolve", errors.Join(err, errors.New("policy action cannot be dispatched")))
 	}
-	if err := p.renewEncounterWriter(ctx, decision.Output, action, dispatch); err != nil {
+	if err := p.renewEncounterWriter(ctx, decision.Output, action, dispatch, false); err != nil {
 		defer p.advance.Unlock()
 		return p.rejectUnenteredAction(ctx, decision, action, "encounter_admission", err)
-	}
-	if err := p.deliverDecisionMovementPoints(ctx, decision.Output, action); err != nil {
-		defer p.advance.Unlock()
-		return p.rejectUnenteredAction(ctx, decision, action, "point_delivery", err)
 	}
 	s := p.vm.Status()
 	id, err := p.reserve(decision)

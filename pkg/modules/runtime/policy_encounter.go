@@ -30,10 +30,11 @@ func (m *Manager) renewPolicyEncounterLease(ctx context.Context, visit uint64) e
 	return modcb.RenewPolicyEncounterLease(ctx, inst.conn, inst.launch.Environment[modcb.PolicyEncounterKeyEnv], visit)
 }
 
-func (p *SessionPolicy) renewEncounterWriter(ctx context.Context, decision, action map[string]any, dispatch PolicyDispatch) error {
+func (p *SessionPolicy) renewEncounterWriter(ctx context.Context, decision, action map[string]any, dispatch PolicyDispatch, advisory bool) error {
 	current, observing := ctx.Value(policyEncounterVisitKey{}).(policyEncounterObservation)
 	if !observing {
-		return nil
+		_, err := p.deliverDecisionMovementPoints(ctx, decision, action, advisory)
+		return err
 	}
 	hostile := dispatch.spell != nil && dispatch.spell.hostile()
 	claim, _ := decision["encounterOwnership"].(map[string]any)
@@ -48,7 +49,8 @@ func (p *SessionPolicy) renewEncounterWriter(ctx context.Context, decision, acti
 		if hostile {
 			return status.Error(codes.FailedPrecondition, "hostile policy action and ownership must match the current encounter observation")
 		}
-		return nil
+		_, err := p.deliverDecisionMovementPoints(ctx, decision, action, advisory)
+		return err
 	}
 	resurrection, _ := claim["resurrection"].(bool)
 	interrupts, _ := claim["interrupts"].(bool)
@@ -57,8 +59,16 @@ func (p *SessionPolicy) renewEncounterWriter(ctx context.Context, decision, acti
 		return err
 	}
 	p.encounterLeaseHeld = true
-	if err := p.refreshFollowFormation(ctx, decision, current); err != nil {
+	// Publish the geometry from this same observation before making its
+	// formation goal available to the independently ticking movement writer.
+	allowFormation, err := p.deliverDecisionMovementPoints(ctx, decision, action, advisory)
+	if err != nil {
 		return err
+	}
+	if allowFormation {
+		if err := p.refreshFollowFormation(ctx, decision, current); err != nil {
+			return err
+		}
 	}
 	if err := p.refreshPortalCatchup(ctx, decision, current); err != nil {
 		return err

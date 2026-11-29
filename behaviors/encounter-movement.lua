@@ -454,7 +454,8 @@ function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHol
         end
     end
     out.action={capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
-        observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,durationMs=200,jump=false}
+        observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,durationMs=200,jump=false,
+        respectCreatureClearances=(obs.navigation or {}).creatureClearancesSupported==true or nil}
     out.followFormation=nil;out.portalCatchup=nil
     out.cloudAdjustment={phase="local_point_repulsion",effectVerified=false,referencePoseEstimated=self.positionEstimated==true,
         point=contributor,distanceYards=math.sqrt(nearest),clearanceYards=math.sqrt(nearest)-5,existingRoleWriter=owns==true}
@@ -513,7 +514,7 @@ local function recovery_probe(obs,sequence,key,phase,goal,rear)
     while bearing > 3.1415926536 do bearing=bearing-6.2831853072 end
     while bearing < -3.1415926536 do bearing=bearing+6.2831853072 end
     recovery.index,recovery.probeSequence = recovery.index+1,sequence
-    return {capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+    return {respectCreatureClearances=(obs.navigation or {}).creatureClearancesSupported==true or nil,capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
         observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,
         durationMs=probe[2] and 0 or M.recovery_tuning.step_ms,jump=probe[2]}
 end
@@ -534,6 +535,7 @@ local function action(obs,sequence,target,options,stop)
         selfGuid=obs.selfGuid,targetGuid=target,visitId=obs.visitId,observationSequence=sequence,
         rangeYards=options.rangeYards,minRangeYards=options.minRangeYards,clearanceTargetGuids=options.clearanceTargetGuids,clearanceYards=options.clearanceYards,requireLos=options.requireLos == true,behind=options.behind == true}
 end
+local clearance_melee
 function M.decide(obs,sequence,target,options)
     options = options or {}
     local radius = options.rangeYards
@@ -541,6 +543,17 @@ function M.decide(obs,sequence,target,options)
         return {ready=false,phase="movement_intent_invalid"}
     end
     local self = (obs.players or {})[obs.selfGuid]
+    if options.preferBehind then
+        local view=obs.targetMovement or {}
+        local here=obs.sessionId..":"..obs.visitId..":"..target
+        if view.visitId==obs.visitId and view.targetGuid==target and view.behind==true and
+           (view.phase=="rear_route_blocked_by_creature_clearance" or view.phase=="creature_clearance_route_unavailable") then
+            clearance_melee=here
+        elseif clearance_melee~=here or (((obs.navigation or {}).movementPoints or {}).creatureCount or 0)==0 then
+            clearance_melee=nil
+        end
+        options.behind=clearance_melee~=here
+    end
     local unit = options.target or (obs.targets or {})[target] or (obs.players or {})[target]
     local from,to = pose(self),pose(unit)
     local geometric = false

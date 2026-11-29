@@ -723,7 +723,7 @@ local function decide_encounter(frame)
             elseif movement and obs.worldObservationRevision then
             local approach = movement.decide(obs, state.sequence, active_melee,
                 {rangeYards=intent.meleeRange or 3.5, requireLos=true,
-                 behind=self.classKnown == true and self.classId == 4})
+                 preferBehind=self.classKnown == true and self.classId == 4})
             out.action = approach.action
             end
         end
@@ -819,7 +819,7 @@ local function decide_encounter(frame)
             elseif obs.meleeKnown == true and movement and obs.worldObservationRevision then
                 local step = movement.decide(obs, state.sequence, out.focusGuid,
                     {rangeYards=intent.meleeRange or 3.5, requireLos=true,
-                     behind=self.classKnown == true and self.classId == 4})
+                     preferBehind=self.classKnown == true and self.classId == 4})
                 out.action = step.action or (step.ready and focus.meleeReady == true and proposal(obs, "melee_start", out.focusGuid) or nil)
             elseif focus.meleeReady == true then
                 out.action = proposal(obs, "melee_start", out.focusGuid)
@@ -989,6 +989,7 @@ local function authored_points(frame,current)
         local scope=current.sessionId..":"..current.selfGuid..":"..current.visitId..":"..tostring(current.mapId)
         return encounter_movement_points.bind_visible(intent.cloud_points(frame.clock.unixMs,scope,sightings),sightings)
     end
+    return {}
 end
 
 local function movement_points(frame)
@@ -997,7 +998,23 @@ local function movement_points(frame)
        frame.input.observationSequence~=state.sequence or not host_can_decide(current) or not current_visit(current) then return nil end
     local input=encounter_movement_points.project(frame,current,authored_points(frame,current))
     if input then
-        for _,p in ipairs(pulse_points(frame,current)) do
+        if (current.navigation or {}).creatureClearancesSupported==true then
+            local engaged={}
+            local members={}
+            local group=(current.party or {}).group or {}
+            if group.known and group.inGroup then
+                for _,member in ipairs(group.members or {}) do members[member.guid]=member.online==true end
+            end
+            for id,npc in pairs(current.targets or {}) do
+                engaged[id]=witnessed_attack(current,id,npc,members) or
+                    state.visitId==current.visitId and state.mapId==current.mapId and (state.engaged or {})[id]==true
+                if state.controls[id] or (current.controlObserved or {})[id] and current.controlObserved[id].active then engaged[id]=false end
+            end
+            for _,aura in ipairs(current.protectedAuras or {}) do engaged[aura.targetGuid]=false end
+            input.creatureClearances=encounter_movement_points.creature_clearances(current,engaged)
+        end
+        local authored=type(intent.cloud_points)=="function" or type(intent.movement_points)=="function"
+        for _,p in ipairs(authored and pulse_points(frame,current) or {}) do
             -- Native ordinary points are level disks. Project the pulse's
             -- sphere onto this body's current elevation; the source NPC is
             -- never labeled as a stationary World ground object.
@@ -1108,12 +1125,12 @@ local function decide(frame)
     if encounter_movement_points and current and (type(intent.cloud_points)=="function" or type(intent.movement_points)=="function") and current.groundEffectsSupported~=true then
         out.movementPointStatus={phase="ground_effect_input_unavailable",gameEffectClaimed=false}
     end
-    if encounter_movement_points and current and (type(intent.cloud_points)=="function" or type(intent.movement_points)=="function") and (current.navigation or {}).movementPointsSupported==true then
+    if encounter_movement_points and current and (pointProvider or (current.navigation or {}).creatureClearancesSupported==true) and (current.navigation or {}).movementPointsSupported==true then
         out.movementPoints=movement_points(frame)
         if not out.movementPoints and current.groundEffectsSupported==true then
             out.movementPointStatus={phase="movement_point_input_unavailable",inputAvailable=false,gameEffectClaimed=false}
         end
-        if state.settledAt~=state.sequence then
+        if pointProvider and state.settledAt~=state.sequence then
             local ownMovement,protectedMovement
             if commands and commands.movement_point_owner then ownMovement,protectedMovement=commands.movement_point_owner(current,frame) end
             encounter_movement_points.prioritize(frame,current,state.sequence,out,out.movementPoints,prior_requested_spell,
@@ -1175,6 +1192,7 @@ end
 
 return {decide=decide, on_event=on_event, export_state=export_state, import_state=import_state,
         movement_points=(type(intent.movement_points)=="function" or type(intent.cloud_points)=="function") and movement_points or nil,
+        creature_clearances=encounter_movement_points and encounter_movement_points.creature_clearances,
         mission_repair=encounter_mission_repair and encounter_mission_repair.decide,
         follow_formation=encounter_formation and encounter_formation.decide,
         service_destination=encounter_formation and encounter_formation.service_destination,

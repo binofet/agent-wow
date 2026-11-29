@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
@@ -72,7 +73,13 @@ end}`},
 		t.Run(test.name, func(t *testing.T) {
 			input := map[string]any{"child": map[string]any{"value": 7}}
 			original := map[string]any{"child": map[string]any{"value": 7}}
-			out, err := evaluate(runtimePhasePolicy(t, test.source), input)
+			var out map[string]any
+			var err error
+			// Freeze the clock while checking the deliberately raised Lua fault.
+			// The runaway cases above exercise the default watchdog in real time.
+			synctest.Test(t, func(t *testing.T) {
+				out, err = evaluate(runtimePhasePolicy(t, test.source), input)
+			})
 			var cause *lua.ApiError
 			if out != nil || err == nil || !errors.As(err, &cause) ||
 				errors.Is(err, ErrExecutionBudget) || errors.Is(err, context.DeadlineExceeded) {

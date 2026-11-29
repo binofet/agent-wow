@@ -21,11 +21,13 @@ import (
 const movementPointsHook = "movement_points"
 
 func (p *SessionPolicy) movementPointsAvailable() bool {
-	if !p.vm.HasExport(movementPointsHook) {
+	legacy := p.vm.HasExport(movementPointsHook)
+	if !legacy && !p.vm.HasExport("creature_clearances") {
 		return false
 	}
 	_, method, err := p.manager.lookup(actionsModule, "set_movement_points", true)
-	return err == nil && method.Path() == "/warcraftbuddy.actions.v1.BuddyActions/SetMovementPoints"
+	return err == nil && method.Path() == "/warcraftbuddy.actions.v1.BuddyActions/SetMovementPoints" &&
+		(legacy || method.Descriptor().Input().Fields().ByName("creature_clearances") != nil)
 }
 
 // This is an observation-only pass through the SAME persistent VM. Ingress
@@ -41,7 +43,7 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 	if !waiting {
 		return nil
 	}
-	if !p.vm.HasExport(movementPointsHook) {
+	if !p.movementPointsAvailable() {
 		return nil
 	}
 	before := p.vm.Status()
@@ -55,7 +57,7 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 	p.advance.Lock()
 	defer p.advance.Unlock()
 	current := p.vm.Status()
-	if p.lifetime != nil && p.lifetime.Err() != nil || current.Revision != before.Revision || current.Epoch != before.Epoch || !p.vm.HasExport(movementPointsHook) {
+	if p.lifetime != nil && p.lifetime.Err() != nil || current.Revision != before.Revision || current.Epoch != before.Epoch || !p.movementPointsAvailable() {
 		return errors.New("movement points source changed")
 	}
 	// Only an actual in-flight dispatch needs the advisory pass. Normal Step
@@ -82,32 +84,33 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 		return errors.New("current advisory visit required")
 	}
 	currentContext := context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: strconv.FormatUint(sequence, 10)})
-	if err := p.renewEncounterWriter(currentContext, decision.Output, nil, PolicyDispatch{}); err != nil {
-		return err
-	}
-	return p.refreshMovementPoints(currentContext, decision.Output)
+	return p.renewEncounterWriter(currentContext, decision.Output, nil, PolicyDispatch{}, true)
 }
 
 // Source-owned geometry is installed only after this observation renews its
 // existing writer. A chosen escape requires a successful current update; other
 // urgent actions do not depend on this optional data channel.
-func (p *SessionPolicy) deliverDecisionMovementPoints(ctx context.Context, output, action map[string]any) error {
-	escape := action != nil && action["capability"] == "movement_points_step"
-	_, data := output["movementPoints"].(map[string]any)
+func (p *SessionPolicy) deliverDecisionMovementPoints(ctx context.Context, output, action map[string]any, advisory bool) (allowFormation bool, err error) {
+	escape := action["capability"] == "movement_points_step"
+	value, data := output["movementPoints"].(map[string]any)
 	if escape && (!p.vm.HasExport(movementPointsHook) || !data) {
-		return errors.New("movement points step requires current source-owned point input")
+		return false, errors.New("movement points step requires current source-owned point input")
 	}
-	if !p.vm.HasExport(movementPointsHook) {
-		return nil
+	if !data || !p.movementPointsAvailable() {
+		return true, nil
 	}
-	err := p.refreshMovementPoints(ctx, output)
-	if err != nil {
+	if err := p.refreshMovementPoints(ctx, output); err != nil {
 		p.manager.logger.Warn("Lua movement points delivery failed", "error", err)
-		if escape {
-			return err
+		_, routeInput := value["creatureClearances"]
+		routeAction := action["capability"] == "approach_target" || action["capability"] == "travel_to" || action["capability"] == "move_body" && action["respectCreatureClearances"] == true
+		if escape || advisory || routeInput && (routeAction || action == nil && output["followFormation"] != nil) {
+			return false, err
 		}
+		// A heal or interrupt can still dispatch. Withhold a formation
+		// refresh that depended on the failed replacement in this decision.
+		return !routeInput, nil
 	}
-	return nil
+	return true, nil
 }
 
 // The native setter accepts declarative geometry only. It has no packet or

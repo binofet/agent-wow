@@ -65,6 +65,13 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 		"bearing_radians": protoreflect.ValueOfFloat32(float32(bearing)), "duration_ms": protoreflect.ValueOfUint32(uint32(duration)), "jump": protoreflect.ValueOfBool(jump),
 	}
 	landing := false
+	if raw, supplied := action["respectCreatureClearances"]; supplied {
+		enabled, ok := raw.(bool)
+		if !ok {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "body input route constraint must be boolean")
+		}
+		values["respect_creature_clearances"] = protoreflect.ValueOfBool(enabled)
+	}
 	if raw, supplied := action["landing"]; supplied {
 		mode, ok := raw.(string)
 		if !ok || mode != "ground_or_water" && mode != "follow_water" || mode == "follow_water" && (jump || action["idleToken"] != nil) {
