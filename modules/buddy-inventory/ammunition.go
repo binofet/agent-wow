@@ -95,5 +95,5 @@ func ammoPacket(entry uint32) []byte {
 	return binary.LittleEndian.AppendUint32(nil, entry)
 }
 func passiveInventoryOperation(kind string) bool {
-	return kind == "equip_gear" || kind == "select_ammo" || kind == "apply_item_enhancement"
+	return kind == "sell" || kind == "equip_gear" || kind == "select_ammo" || kind == "apply_item_enhancement"
 }

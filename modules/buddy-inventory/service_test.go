@@ -252,17 +252,45 @@ func TestInventoryEquipObservedBagExpansion(t *testing.T) {
 }
 func TestInventorySaleActualWalletAndRemovalDespiteCallbackError(t *testing.T) {
 	s, f := fixtureInventory()
+	f.loot = &lootv1.State{SessionId: "body", Enabled: true, Phase: "idle", InventoryPaused: true}
+	discovery, err := s.Discover(context.Background(), &inventoryv1.DiscoverRequest{VendorGuid: vendorGUID})
+	if err != nil || len(discovery.GetNearby()) != 1 || !discovery.Nearby[0].Interactable {
+		t.Fatalf("idle loot hid the vendor: %v, %v", discovery.GetNearby(), err)
+	}
+	f.a.Following, f.a.Assisting = true, true
 	r := sellRequest(t, s)
 	actualProof(s, f, true)
 	f.sendError = true
 	s.Sell(context.Background(), r)
 	st := waitInventory(t, s)
-	if st.Operation.Status != "CONFIRMED" || st.Operation.TransportWritten || !st.Operation.InventoryConfirmed || !st.Operation.CopperConfirmed || st.Operation.ExpectedCreditCopper != 15 || st.Copper != 115 {
+	if st.Operation.Status != "CONFIRMED" || st.Operation.TransportWritten || !st.Operation.InventoryConfirmed || !st.Operation.CopperConfirmed || st.Operation.ExpectedCreditCopper != 15 || st.Copper != 115 ||
+		!st.Operation.LeaseReleased || f.leases != 1 || f.renewals != 1 || f.releases != 1 || len(f.packets) != 1 {
 		t.Fatal(st)
 	}
 	p := f.packets[0]
 	if p.Opcode != opcode.CMSGSellItem || len(p.Payload) != 20 || binary.LittleEndian.Uint32(p.Payload[16:]) != 3 {
 		t.Fatal(p)
+	}
+}
+func TestInventorySaleRechecksBusyLootAfterLease(t *testing.T) {
+	for _, phase := range []string{"window_ready", "loot_mutation_unconfirmed"} {
+		t.Run(phase, func(t *testing.T) {
+			s, f := fixtureInventory()
+			f.loot = &lootv1.State{SessionId: "body", Enabled: true, Phase: "idle"}
+			f.afterLease = func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				f.loot.Phase = phase
+			}
+			if _, err := s.Sell(context.Background(), sellRequest(t, s)); err != nil {
+				t.Fatal(err)
+			}
+			op := waitInventory(t, s).Operation
+			if op.Status != "BLOCKED" || op.Reason != "loot_or_profession_operation_busy" || op.TransportAttempted ||
+				!op.LeaseReleased || f.leases != 1 || f.releases != 1 || len(f.packets) != 0 {
+				t.Fatal(op, f.leases, f.releases, f.packets)
+			}
+		})
 	}
 }
 func TestInventoryAmbiguousWriteNeverRetriesAndLateProofResolves(t *testing.T) {
