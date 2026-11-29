@@ -19,12 +19,12 @@ local function aura(set,id,caster)
        (a.durationKnown~=true or value(a.remainingMs)>0) then return a end
   end
 end
-local function quiet(obs)
+local function quiet(obs,keep_drinking)
   local self=(obs.players or {})[obs.selfGuid]
   if not alive(self) or self.inCombat==true then return false end
   for _,npc in pairs(obs.targets or {}) do if alive(npc) and npc.engaged==true then return false end end
   local owner=(obs.players or {})[(obs.navigation or {}).ownerGuid]
-  if owner and owner.present==true and (owner.inCombat==true or owner.movementKnown~=true or owner.moving==true) then return false end
+  if owner and owner.present==true and (owner.inCombat==true or not keep_drinking and (owner.movementKnown~=true or owner.moving==true)) then return false end
   return true
 end
 local function source_before(a,b)
@@ -141,6 +141,24 @@ function M.on_event(event)
   return true
 end
 
+-- Protect only this body's positively observed, ongoing drink. Unknown item
+-- outcomes alone grant no extra priority and retain their original custody.
+function M.active_drink(frame,obs)
+  local attempt,view=state.attempt,inventory
+  local owner=(obs.navigation or {}).movementOwner or {}
+  if not attempt or attempt.kind~="drink" or not attempt.sent or state.finished or state.restAbandoned or
+     state.session~=frame.session_id or state.self~=obs.selfGuid or attempt.visit~=obs.visitId or
+     not view or view.sessionId~=frame.session_id or view.selfGuid~=obs.selfGuid or
+     inventory_sequence~=(frame.input.observationSequences or {}).inventory or not quiet(obs,true) or
+     owner.active~=true or not (state.token and owner.owner==state.owner or attempt.waitOwner and owner.owner==attempt.waitOwner) then return false end
+  local receipt,set=view.lastConsumableUse,(view.consumableContext or {}).selfAuras
+  local self=(obs.players or {})[obs.selfGuid] or {}
+  return receipt and receipt.requestId==attempt.id and receipt.serverRejected~=true and
+    receipt.inventoryConfirmed==true and receipt.auraObserved==true and set and set.targetGuid==obs.selfGuid and
+    aura(set,attempt.spellId,obs.selfGuid)~=nil and self.powerKnown==true and self.powerType==0 and
+    value(self.maxPower)>0 and value(self.power)*100<value(self.maxPower)*tuning.drink_until_percent or false
+end
+
 function M.decide(frame,obs,available,wait_owner)
   local view=inventory
   if not view or view.sessionId~=frame.session_id or view.selfGuid~=obs.selfGuid then return {phase="inventory_context_unavailable"} end
@@ -175,7 +193,7 @@ function M.decide(frame,obs,available,wait_owner)
   if attempt and attempt.waitOwner and attempt.waitOwner~=held_wait and not attempt.sent then
     return release(frame,obs,available,"wait_anchor_released",true)
   end
-  if attempt and (not quiet(obs) or attempt.visit~=obs.visitId) then
+  if attempt and (not quiet(obs,M.active_drink(frame,obs)) or attempt.visit~=obs.visitId) then
     return release(frame,obs,available,"rest_interrupted",not attempt.sent)
   end
   if attempt and attempt.sent then
