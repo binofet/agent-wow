@@ -6,6 +6,7 @@ semantically; it never treats a cast launch or a sampled HP delta as damage/heal
 import collections
 import functools
 import json
+import os
 from pathlib import Path
 import time
 
@@ -34,7 +35,8 @@ def decimal(value):
 
 
 class CombatContext:
-    def __init__(self, guid, *, prompt_bytes=10000, review_seconds=60, clock=time.monotonic, spell_names=None):
+    def __init__(self, guid, *, prompt_bytes=10000, review_seconds=60, clock=time.monotonic, spell_names=None,
+                 state_dir=None, character_name=None):
         self.guid = decimal(guid)
         self.prompt_bytes = prompt_bytes
         self.review_seconds = review_seconds
@@ -70,6 +72,10 @@ class CombatContext:
         self.damage_members = {self.guid}
         self.party_membership_known = False
         self.spell_names = dict(spell_names) if spell_names is not None else None
+        self.recount = None
+        if os.environ.get('BUDDY_RECOUNT_ADDON_DIR') and (state_dir or os.environ.get('BUDDY_RECOUNT_STATE_DIR')):
+            from recount_host import RecountHost
+            self.recount = RecountHost(self.guid, state_dir, character_name)
 
     def bind(self, sid):
         if not isinstance(sid, str) or not sid:
@@ -78,6 +84,7 @@ class CombatContext:
             return
         # A replacement body has a new cursor domain; never reuse its old cursor.
         self.session, self.cursor = sid, 0
+        if self.recount: self.recount.bind(sid)
         self.tail_bound, self.coverage_start = False, 0
         self.available = False
         self.reason = 'new_body_awaiting_combat_feed'
@@ -228,11 +235,12 @@ class CombatContext:
 
     def unavailable(self, reason):
         self.available, self.reason = False, reason
+        if self.recount: self.recount.unavailable(reason)
 
     def poll(self, rpc, actions, party=None):
         sid = actions.get('sessionId')
         if not sid or str(actions.get('selfGuid')) != self.guid:
-            self.available, self.reason = False, 'current_owned_body_unavailable'
+            self.unavailable('current_owned_body_unavailable')
             return
         self.bind(sid)
         now = self.clock()
@@ -240,7 +248,10 @@ class CombatContext:
             return
         self.next_poll = now + 1
         try:
-            self.observe(rpc.call('buddy-world.snapshot', {}), actions, party)
+            before_ms = time.time_ns()//1_000_000
+            world = rpc.call('buddy-world.snapshot', {})
+            party_state = party if isinstance(party,dict) and 'sessionId' in party else {}
+            self.observe(world, actions, party_state.get('group',{}) if party_state else party)
             if not self.tail_bound:
                 head = rpc.call('buddy-world.combat_events',
                     {'sessionId':sid,'afterSequence':'0','limit':1})
@@ -251,16 +262,19 @@ class CombatContext:
                 self.gaps.extend(head.get('gaps', []))
                 self.tail_bound = True
                 self.available, self.reason = True, ''
+                if self.recount: self.recount.update(rpc, world, party_state, head, before_ms, time.time_ns()//1_000_000)
                 return
             # Time-bounded cursor paging catches up on later ticks without gaps.
             until = self.clock() + .25
             while True:
-                more = self.ingest(rpc.call('buddy-world.combat_events',
-                    {'sessionId':sid, 'afterSequence':str(self.cursor), 'limit':128}))
+                page = rpc.call('buddy-world.combat_events',
+                    {'sessionId':sid, 'afterSequence':str(self.cursor), 'limit':128})
+                more = self.ingest(page)
+                if self.recount: self.recount.update(rpc, world, party_state, page, before_ms, time.time_ns()//1_000_000)
                 if not more or self.clock() >= until:
                     break
         except Exception as error:
-            self.available, self.reason = False, 'combat_feed_unavailable: '+str(error)[:240]
+            self.unavailable('combat_feed_unavailable: '+str(error)[:240])
 
     def incoming_damage(self, window, coverage, raw):
         """Aggregate actual incoming DAMAGE before the general event list clips.
@@ -346,6 +360,7 @@ class CombatContext:
                 result['events'].pop()
                 break
         result['omittedGroups'] = len(groups)-len(result['events'])
+        if self.recount: result['recount']=self.recount.view
         return result
 
     def review_candidate(self):

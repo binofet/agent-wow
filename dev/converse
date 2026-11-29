@@ -3482,7 +3482,8 @@ class BuddyControls:
         self.character_class = character_class
         self.owner_quest_context = owner_quest_context
         self.character_guid = character_guid
-        self.combat_context = combat_context.CombatContext(character_guid)
+        self.combat_context = combat_context.CombatContext(character_guid, state_dir=supply_state_dir,
+                                                          character_name=(profile_identity or {}).get("name"))
         self.party, self.actions = {}, {}
         self.party_available = self.actions_available = False
         self.attempted_invites = set()
@@ -3788,7 +3789,7 @@ class BuddyControls:
     def poll_combat(self):
         if self.actions_available:
             self.combat_context.poll(self.rpc, self.actions,
-                self.party.get("group", {}) if self.party_available else {})
+                self.party if self.party_available else {})
         else:
             self.combat_context.unavailable("current_actions_unavailable")
 

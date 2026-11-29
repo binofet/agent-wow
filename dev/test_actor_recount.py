@@ -6,8 +6,11 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from actor_recount import Scene, command, replay
+from combat_context import CombatContext
+from direct_context import ordinary_context
 from recount_events import damage_args, hex_guid
 
 
@@ -91,3 +94,49 @@ class RecountTest(unittest.TestCase):
         proc = subprocess.run([LUA,"-e",hook,str(Path(__file__).with_name("recount_collector.lua")),
                                ADDON,hex_guid("1")],input=wire,text=True,capture_output=True,check=True)
         self.assertEqual(proc.stderr.splitlines(), ["Glancing","Crushing"])
+
+    @unittest.skipUnless(LUA and ADDON, "configure installed public Recount and Lua 5.1")
+    def test_live_host_reads_own_meter_and_recovers_once_without_rewriting_history(self):
+        source = capture()
+        class RPC:
+            phase = 0
+            def call(self,method,args):
+                if method == "buddy-world.snapshot":
+                    return source["samples"][self.phase]["world"]
+                if method != "buddy-world.combat_events":
+                    raise AssertionError(method)
+                graph = source["samples"][self.phase]["head"]
+                after = int(args["afterSequence"])
+                if after == 0:
+                    return dict(graph,nextSequence="1",events=[dict(sequence="1",kind="cast_go")])
+                rows = [r for r in source["pages"][0]["events"] if int(r["sequence"])>after]
+                return dict(graph,nextSequence=graph["latestSequence"],events=rows)
+        rpc = RPC()
+        actions = dict(sessionId=SID,selfGuid="1")
+        ticks = [99.5]
+        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ,{"BUDDY_RECOUNT_STATE_DIR":state}), \
+                patch("combat_context.time.time_ns",side_effect=lambda:int(ticks[0]*1e9)):
+            def attach():
+                return CombatContext("1",state_dir=state,character_name="Priest",clock=lambda:ticks[0])
+            def poll(host):
+                host.poll(rpc,actions,source["samples"][rpc.phase]["party"])
+                return host.context()["recount"]
+            host = attach()
+            self.assertEqual(poll(host)["throughSequence"], "7")
+            rpc.phase, ticks[0] = 1, 112.0
+            observed = poll(host)
+            self.assertEqual(observed["sets"]["LastFightData"][0]["damage"], 150)
+            full = dict(combat=host.context(),irrelevant="x"*28000)
+            projected, _ = ordinary_context(full)
+            brief = projected["combat"]["recount"]
+            self.assertEqual(brief["contextPath"], ["combat","recount"])
+            self.assertEqual(brief["dataset"], "LastFightData")
+            self.assertEqual(brief["party"][0],dict(guid="1",name="Priest",hasRecountRow=False))
+            self.assertEqual(brief["party"][1]["dps"], 150/6.5)
+            host.recount.close()
+            fresh = attach()
+            restored = poll(fresh)
+            self.assertEqual(restored["sets"], observed["sets"])
+            self.assertEqual(restored["inputCounts"]["SWING_DAMAGE"],2)
+            self.assertEqual(restored["afterSequence"],"7")
+            fresh.recount.close()
