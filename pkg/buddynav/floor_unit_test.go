@@ -330,6 +330,43 @@ func TestPhysicalFloorGapRequiresCompleteLayerQuery(t *testing.T) {
 	}
 }
 
+func TestRerouteKeepsEndpointPolygonsAndOriginalFloorFailure(t *testing.T) {
+	start, dest := Point{-8898, -98, 90}, Point{-8898, -87, 90}
+	for _, tc := range []struct {
+		name  string
+		at    Point
+		calls int
+	}{
+		{"starting_polygon", start, 1},
+		{"destination_polygon", dest, 1},
+		{"interior_polygon", Point{-8898, -92, 90}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testMesh(t)
+			p.filter.SetIncludeFlags(1 | 8)
+			p.filter.SetExcludeFlags(^(uint16(1 | 8)))
+			edge := &physicalDiscontinuity{from: tc.at, floorFrom: tc.at, floorTo: Point{tc.at.X, tc.at.Y, tc.at.Z - 1.23}}
+			calls := 0
+			var alternate error
+			path, err := rerouteBounded(context.Background(), p, func() ([]Point, error) {
+				calls++
+				if _, e := p.findPath(start, dest); e != nil {
+					alternate = e
+					return nil, e
+				}
+				return nil, edge
+			})
+			if len(path) != 0 || calls != tc.calls || !errors.Is(err, edge) ||
+				tc.calls == 2 && (alternate == nil || !errors.Is(err, alternate)) {
+				t.Fatalf("candidate calls=%d, path=%v, original=%v, alternate=%v, reported=%v", calls, path, edge, alternate, err)
+			}
+			if _, err := p.findPath(start, dest); err != nil {
+				t.Fatalf("reroute changed the original corridor: %v", err)
+			}
+		})
+	}
+}
+
 func TestPhysicalFloorDetourDoesNotRetryUnknownAssetsOrUnsafeRoute(t *testing.T) {
 	for _, mode := range []string{"missing_asset", "wall", "missing_terrain"} {
 		t.Run(mode, func(t *testing.T) {
