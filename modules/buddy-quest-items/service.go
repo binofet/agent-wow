@@ -57,6 +57,11 @@ type Service struct {
 	requests               map[string]*operation
 	bindings               map[string]bool
 	castCount              byte
+	objectUses             map[string]*objectItemAttempt
+	objectLast             *objectItemAttempt
+	objectEpoch            uint64
+	objectTransfer         bool
+	itemTemplateCache      map[uint32][]itemUseSpell
 	closed                 bool
 	queryGO, queryItem     int
 	queryGOAt, queryItemAt time.Time
@@ -102,7 +107,7 @@ func (s *Service) send(ctx context.Context, op uint32, p []byte) error {
 }
 func (s *Service) snapshotLocked() *qv1.State {
 	r := proto.Clone(s.state).(*qv1.State)
-	r.Active = s.active != nil
+	r.Active = s.active != nil || s.objectBusyLocked()
 	r.Closing = s.closed
 	if s.last != nil {
 		r.Operation = proto.Clone(s.last.receipt).(*qv1.Operation)
@@ -332,7 +337,7 @@ func (s *Service) Attempt(ctx context.Context, r *qv1.AttemptRequest) (*qv1.Stat
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || r.SessionId != s.state.SessionId || s.active != nil {
+	if s.closed || r.SessionId != s.state.SessionId || s.active != nil || s.objectBusyLocked() {
 		return nil, status.Error(codes.FailedPrecondition, "quest-item operation unavailable or busy")
 	}
 	if old := s.requests[r.RequestId]; old != nil {
@@ -562,6 +567,7 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	bad := func() { s.state.MalformedPackets++ }
+	s.observeObjectUsePacketLocked(p)
 	switch p.Opcode {
 	case opcode.SMSGGameobjectQueryResponse:
 		if len(p.Payload) >= 4 && (uint32(p.Payload[0])|uint32(p.Payload[1])<<8|uint32(p.Payload[2])<<16|uint32(p.Payload[3])<<24)&0x7fffffff != barrelEntry {

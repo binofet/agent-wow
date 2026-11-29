@@ -92,9 +92,38 @@ message AttemptRequest {
   uint64 expected_inventory_revision = 8;
   uint64 expected_item_guid = 9;
 }
+message UseItemOnObjectRequest {
+  string session_id = 1;
+  string request_id = 2;
+  uint64 self_guid = 3;
+  uint64 visit_revision = 4;
+  ItemBinding source = 5;
+  uint64 expected_inventory_revision = 6;
+  uint32 spell_id = 7;
+  uint64 object_guid = 8;
+  uint32 object_entry = 9;
+  uint64 expected_object_position_revision = 10;
+}
+message ItemOnObjectReceiptRequest { string session_id = 1; uint64 self_guid = 2; string request_id = 3; }
+message ItemOnObjectReceipt {
+  UseItemOnObjectRequest request = 1;
+  string phase = 2;
+  uint32 cast_count = 3;
+  bool transport_attempted = 4;
+  bool transport_written = 5;
+  bool write_unconfirmed = 6;
+  bool own_cast_start_observed = 7;
+  bool own_cast_go_observed = 8;
+  bool inventory_consumed_observed = 9;
+  uint64 observed_inventory_revision = 10;
+  optional uint32 server_failure_code = 11;
+  string reason = 12;
+}
 message CancelRequest { string session_id = 1; string operation_id = 2; }
 service BuddyQuestItems {
   rpc GetState(google.protobuf.Empty) returns (State);
+  rpc UseItemOnObject(UseItemOnObjectRequest) returns (.warcraftbuddy.questitems.v1.ItemOnObjectReceipt);
+  rpc ItemOnObjectReceipt(ItemOnObjectReceiptRequest) returns (.warcraftbuddy.questitems.v1.ItemOnObjectReceipt);
   rpc Attempt(AttemptRequest) returns (State);
   rpc Cancel(CancelRequest) returns (State);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
