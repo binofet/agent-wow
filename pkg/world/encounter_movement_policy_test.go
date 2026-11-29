@@ -65,6 +65,88 @@ func TestEncounterMovementRecoversOnlyAfterActualStallAndRechecksRouteBetweenPro
 	}
 }
 
+func TestRearRouteRecoveryKeepsHazardAndTargetConstraints(t *testing.T) {
+	for _, condition := range []string{"clear", "distant effect", "close flank", "other floor", "authored point", "observed ground effect", "unknown effects", "unknown motion", "held movement", "previous range band", "different visit"} {
+		t.Run(condition, func(t *testing.T) {
+			vm := movementPolicy(t)
+			obs := movementObservation()
+			obs["groundEffectsSupported"] = true
+			self := obs["players"].(map[string]any)["5"].(map[string]any)
+			target := obs["targets"].(map[string]any)["99"].(map[string]any)
+			self["mapKnown"], self["mapId"], self["groundRunSpeed"] = true, float64(0), float64(7)
+			target["aliveKnown"], target["alive"] = true, true
+			self["combatReachKnown"], self["combatReach"] = true, 1.5
+			nav := map[string]any{"bodyMovementSupported": true}
+			view := map[string]any{"targetGuid": "99", "visitId": "1", "rangeYards": 4.5, "behind": true, "requireLos": true, "phase": "positioning_route_unavailable"}
+			obs["navigation"], obs["targetMovement"] = nav, view
+			switch condition {
+			case "close flank":
+				target["x"] = float64(11)
+			case "other floor":
+				target["z"] = float64(-15)
+			case "authored point":
+				nav["movementPoints"] = map[string]any{"active": true}
+			case "distant effect":
+				obs["groundEffects"] = []any{map[string]any{"radiusYards": float64(3), "x": float64(60), "y": float64(0)}}
+			case "observed ground effect":
+				obs["groundEffects"] = []any{map[string]any{"radiusYards": float64(3), "x": float64(2), "y": float64(0)}}
+			case "unknown effects":
+				obs["groundEffectsSupported"] = false
+			case "unknown motion":
+				nav["motionUnconfirmed"] = true
+			case "held movement":
+				nav["movementOwner"] = map[string]any{"active": true}
+			case "previous range band":
+				view["minRangeYards"] = float64(2)
+			case "different visit":
+				view["visitId"] = "2"
+			}
+			decide := func(seq int) (behavior.Decision, map[string]any) {
+				t.Helper()
+				out, err := vm.Decide(context.Background(), map[string]any{"obs": obs, "target": "99", "sequence": strconv.Itoa(seq),
+					"options": map[string]any{"rangeYards": 4.5, "behind": true, "requireLos": true}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out, out.Output["action"].(map[string]any)
+			}
+			for seq := 1; seq <= 3; seq++ {
+				_, a := decide(seq)
+				want := "approach_target"
+				if (condition == "clear" || condition == "distant effect") && seq == 3 {
+					want = "move_body"
+				}
+				if a["capability"] != want || want == "move_body" && (a["jump"] != true || a["bearingRadians"] != float64(0)) {
+					t.Fatalf("observation %d: got %v, want %s", seq, a, want)
+				}
+			}
+			if condition == "clear" {
+				// The previous proposal lost priority. Only an actual matching
+				// body result can consume this exact input at this pose.
+				d, a := decide(4)
+				if a["capability"] != "move_body" {
+					t.Fatal("unissued proposal consumed recovery", a)
+				}
+				id, err := vm.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: "move", ActionID: id, Outcome: behavior.ActionNotDispatched,
+					Payload: map[string]any{"capability": "move_body", "sequence_id": "4", "phase": "local_physics_refused"}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for seq := 5; seq <= 7; seq++ {
+					_, a := decide(seq)
+					if a["capability"] != "approach_target" {
+						t.Fatal("repeated unchanged physical refusal", a)
+					}
+				}
+			}
+		})
+	}
+}
+
 func movementPolicy(t *testing.T) *behavior.Session {
 	t.Helper()
 	source, err := os.ReadFile(filepath.Join("..", "..", "behaviors", "encounter-movement.lua"))

@@ -6,10 +6,27 @@ import (
 	"math"
 )
 
+func (p *planner) groundRoute(ctx context.Context, contains func(Point) bool, name string, start, dest Point) ([]Point, error) {
+	ordinary := func(a, b Point) ([]Point, error) { return p.ordinaryGroundRoute(ctx, contains, name, a, b) }
+	path, err := ordinary(start, dest)
+	var lip *physicalDiscontinuity
+	if !errors.As(err, &lip) || ctx.Err() != nil {
+		return path, err
+	}
+	alternate := p.turnAroundEndpointLedge(ctx, start, dest, lip, contains, ordinary)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if alternate != nil {
+		return alternate, nil
+	}
+	return nil, err
+}
+
 // At a MAP hole the actual floor belongs to collision geometry. The mesh
 // can run directly over static furniture on that same layer. Check the full
 // body along the path and try a short walk beside a measured obstruction.
-func (p *planner) groundRoute(ctx context.Context, contains func(Point) bool, name string, start, dest Point) ([]Point, error) {
+func (p *planner) ordinaryGroundRoute(ctx context.Context, contains func(Point) bool, name string, start, dest Point) ([]Point, error) {
 	plan := func(a, b Point) ([]Point, error) {
 		return rerouteBounded(ctx, p, func() ([]Point, error) { return planWithin(ctx, p, contains, name, a, b) })
 	}
@@ -88,9 +105,16 @@ func (p *planner) clearGroundSweep(ctx context.Context, s groundSweep, clearRay 
 
 func (p *planner) clearInteriorGround(ctx context.Context, path []Point, dest Point, contains func(Point) bool,
 	plan func(Point, Point) ([]Point, error), clear bodyClear) ([]Point, error) {
+	return detourBodyCollision(ctx, path, dest, contains, plan, func(a, b Point) error {
+		return p.clearGroundSweep(ctx, groundSweep{a, b, true}, clear)
+	})
+}
+
+func detourBodyCollision(ctx context.Context, path []Point, dest Point, contains func(Point) bool,
+	plan func(Point, Point) ([]Point, error), check func(Point, Point) error) ([]Point, error) {
 	firstBlocked := func(route []Point) (int, error) {
 		for i := 1; i < len(route); i++ {
-			err := p.clearGroundSweep(ctx, groundSweep{route[i-1], route[i], true}, clear)
+			err := check(route[i-1], route[i])
 			if errors.Is(err, errBodyCollision) {
 				return i, nil
 			}

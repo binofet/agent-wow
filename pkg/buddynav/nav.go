@@ -476,19 +476,28 @@ func (p *planner) findPath(a, b Point) (*pathfinding.PathResult, error) {
 	return p.findPathBetween(a, b, start, end)
 }
 
+func (p *planner) groundStrip(a, b Point, start, end detour.DtPolyRef, polys []detour.DtPolyRef) (int, error) {
+	x, y := recast(a), recast(b)
+	var count int
+	st := p.query.FindPath(start, end, x[:], y[:], p.filter, polys, &count, len(polys))
+	if st != detour.DT_SUCCESS || count == 0 || polys[count-1] != end {
+		return 0, errors.New("navigation polygon path is partial, exhausted, or unavailable")
+	}
+	return count, nil
+}
+
 func (p *planner) findPathBetween(a, b Point, start, end detour.DtPolyRef) (*pathfinding.PathResult, error) {
 	x, y := recast(a), recast(b)
 	var polys [512]detour.DtPolyRef
-	var count int
-	st := p.query.FindPath(start, end, x[:], y[:], p.filter, polys[:], &count, len(polys))
-	if st != detour.DT_SUCCESS || count == 0 || polys[count-1] != end {
-		return nil, errors.New("navigation polygon path is partial, exhausted, or unavailable")
+	count, err := p.groundStrip(a, b, start, end, polys[:])
+	if err != nil {
+		return nil, err
 	}
 	var positions [MaxPoints * 3]float32
 	var flags [MaxPoints]detour.DtStraightPathFlags
 	var refs [MaxPoints]detour.DtPolyRef
 	var n int
-	st = p.query.FindStraightPath(x[:], y[:], polys[:], count, positions[:], flags[:], refs[:], &n, MaxPoints, detour.DT_STRAIGHTPATH_ALL_CROSSINGS)
+	st := p.query.FindStraightPath(x[:], y[:], polys[:], count, positions[:], flags[:], refs[:], &n, MaxPoints, detour.DT_STRAIGHTPATH_ALL_CROSSINGS)
 	if st != detour.DT_SUCCESS || n < 2 || flags[n-1]&detour.DT_STRAIGHTPATH_END == 0 {
 		return nil, errors.New("navigation straight path is partial or unavailable")
 	}
