@@ -211,7 +211,7 @@ return {action={capability="consume",sessionId=f.session_id,selfGuid="6",kind=c.
 	if effect["phase"] != "confirmed_consumption_and_aura" || effect["inventoryConfirmed"] != true || effect["auraObserved"] != true {
 		t.Fatal("actual native effects were lost", effect)
 	}
-	if _, err = host.Reload(context.Background(), strings.Replace(source, "drink_below_percent=70", "drink_below_percent=40", 1), host.vm.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), strings.Replace(source, "drink_below_percent=95", "drink_below_percent=40", 1), host.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out, _, err := host.Step(context.Background(), map[string]any{"inventory": view, "encounter": obs}, nil)

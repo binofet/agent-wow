@@ -374,7 +374,13 @@ func settledTrade(t *tradev1.State) bool {
 		return false
 	}
 	if t.Phase == "COMPLETE" {
-		return t.PartnerGuid != 0 && t.LastServerStatus == 8 && t.Reason == "server_confirmed_trade_complete" && t.CompletedTrades > 0
+		// Reservation housekeeping can change Reason after a completed trade.
+		// Keep explicit contradictory completion or write evidence binding.
+		switch t.Reason {
+		case "unexpected_completion_status", "completion_unconfirmed", "accept_trade_write_unconfirmed", "transport_unconfirmed_no_retry":
+			return false
+		}
+		return t.PartnerGuid != 0 && t.LastServerStatus == 8 && t.CompletedTrades > 0
 	}
 	return t.Phase == "IDLE" && t.PartnerGuid == 0 && !t.PartnerAccepted && !t.AcceptTransportWritten && len(t.OwnRequestedItems) == 0 && len(t.PartnerItems) == 0 && t.OwnRequestedCopper == 0 && t.PartnerCopper == 0
 }

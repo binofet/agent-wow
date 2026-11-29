@@ -133,7 +133,7 @@ func TestConsumableLuaChoosesItemsAndThresholdsThroughSameSessionReload(t *testi
 	if choice := out.Output["choice"].(map[string]any); choice["spellId"] != float64(431) {
 		t.Fatal("Lua did not rank actual item-use metadata", choice)
 	}
-	changed := strings.Replace(source, "drink_below_percent=70", "drink_below_percent=40", 1)
+	changed := strings.Replace(source, "drink_below_percent=95", "drink_below_percent=40", 1)
 	if _, err = host.Reload(context.Background(), changed, host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}

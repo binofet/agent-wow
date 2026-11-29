@@ -102,11 +102,25 @@ end}
         return use['action']
 
     def test_real_lua_lease_use_effect_release_leaves_follow_intent_untouched(self):
+        player = self.observation['players']['1']
+        water = self.inventory['items'][0]
+        water['item']['entry'] = 8766
+        water['consumable']['spells'][0]['spellId'] = 1137
+        player['power'] = 95
+        self.assertNotIn('action', self.lua())
+        player.update(power=71, inCombat=True)
+        self.assertNotIn('action', self.lua())
+        player['inCombat'] = False
         use = self.acquire()
+        self.assertEqual((use['kind'], use['source']['entry'], use['spellId']), ('drink', 8766, 1137))
         self.inventory['lastConsumableUse'] = dict(requestId=use['requestId'], inventoryConfirmed=True, auraObserved=True)
-        self.inventory['consumableContext']['selfAuras']['auras'] = [dict(spellId=430, positive=True)]
-        self.observation['players']['1']['power'] = 100
+        self.inventory['consumableContext']['selfAuras']['auras'] = [dict(spellId=1137, positive=True)]
+        player['power'] = 95
         result = self.lua([self.receipt(use, 'settled_unverified')])
+        self.assertTrue(result['hold'])
+        self.assertNotIn('action', result)
+        player['power'] = 100
+        result = self.lua()
         self.assertEqual(result['phase'], 'mana_restored')
         self.assertEqual(result['action']['mode'], 'release')
         self.observe()
@@ -117,7 +131,7 @@ end}
         self.assertEqual({method for method, _ in self.calls}, {'session.policy_state', 'session.attach'})
 
     def test_same_body_accepted_lua_tuning_is_only_rest_threshold(self):
-        self.lua(source=self.source.replace('drink_below_percent=70', 'drink_below_percent=40'))
+        self.lua(source=self.source.replace('drink_below_percent=95', 'drink_below_percent=40'))
         self.assertEqual(self.observe(), 'no_consumable_needed_or_available')
         self.assertNotIn(8086, self.rests)
         self.lua()
