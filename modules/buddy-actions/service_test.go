@@ -248,12 +248,18 @@ func TestFollowStopCorrectionAndLease(t *testing.T) {
 	for _, mode := range []string{"explicit", "correction", "healer_correction", "lease", "lost"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, advance := rig(t)
+			s.sessionID = f.party.SessionId
+			newFollowPolicySession(t, s, f)
+			s.UseHostFollowPolicy()
 			if mode == "healer_correction" {
 				f.world.Owner.Health = 100
 				learn(s)
 			}
 			toggle(t, s, true)
 			s.Tick(context.Background())
+			if !s.state.Moving || len(f.packets) != 1 || f.packets[0].Opcode != opcode.MSGMoveStartForward {
+				t.Fatalf("expected a written START before %s: %v, packets=%v", mode, s.stateLocked(), f.packets)
+			}
 			switch mode {
 			case "explicit":
 				toggle(t, s, false)
