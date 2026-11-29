@@ -99,15 +99,19 @@ func planWithReroutes(ctx context.Context, p *planner, start, dest Point) ([]Poi
 	name, _ := p.region.name()
 	return p.groundRoute(ctx, p.region.contains, name, start, dest)
 }
-func rerouteBounded(ctx context.Context, p *planner, attemptPath func() ([]Point, error)) ([]Point, error) {
+func rerouteBounded(ctx context.Context, p *planner, attemptPath func() ([]Point, error)) (points []Point, err error) {
 	restore := make(map[detour.DtPolyRef]uint16, 2)
+	var original error
 	defer func() {
 		for ref, flags := range restore {
 			p.mesh.SetPolyFlags(ref, flags)
 		}
+		if original != nil && err != nil && ctx.Err() == nil {
+			err = fmt.Errorf("%w (alternative Detour route: %w)", original, err)
+		}
 	}()
 	for attempt := 0; attempt < 3; attempt++ {
-		points, err := attemptPath()
+		points, err = attemptPath()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -132,6 +136,17 @@ func rerouteBounded(ctx context.Context, p *planner, attemptPath func() ([]Point
 		if e != nil {
 			return nil, err
 		}
+		// A physical obstacle inside an endpoint polygon does not mean the
+		// body or destination is off mesh. Removing its only supporting
+		// polygon cannot produce an alternative route to the same endpoint.
+		if route := p.routeSurfaces; len(route) != 0 {
+			if ref == route[0].ref {
+				return nil, fmt.Errorf("%w (obstruction lies on the route's starting polygon)", err)
+			}
+			if ref == route[len(route)-1].ref {
+				return nil, fmt.Errorf("%w (obstruction lies on the route's destination polygon)", err)
+			}
+		}
 		if _, already := restore[ref]; already {
 			return nil, err
 		}
@@ -141,6 +156,9 @@ func rerouteBounded(ctx context.Context, p *planner, attemptPath func() ([]Point
 		}
 		if st := p.mesh.SetPolyFlags(ref, 0); detour.DtStatusFailed(st) {
 			return nil, err
+		}
+		if original == nil {
+			original = err
 		}
 		restore[ref] = flags
 	}
