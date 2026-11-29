@@ -21,6 +21,7 @@ import (
 // General barriers are deliberately conservative; only World can qualify its
 // complete parser's current spline against the separately retained source.
 type transportScopeState struct {
+	guildSetup                         modcb.GuildSetupReads
 	taxiMenu                           naturalTaxiMenu
 	uncertainTaxiMotion                *modv1.TransportScope
 	summon                             pendingSummon
@@ -150,6 +151,7 @@ func scopeWorldEntry(body []byte) (uint32, bool) {
 }
 
 func (t *transportScopeState) observe(op uint16, body []byte) {
+	t.guildSetup.Observe(uint32(op), body)
 	if op == opcode.SMSGSummonRequest || op == opcode.SMSGSummonCancel {
 		t.observeSummon(op, body)
 		return
@@ -277,6 +279,16 @@ func outboundTransportMotion(op uint32) bool {
 func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv1.TransportScope) error {
 	if op == opcode.CMSGSummonResponse {
 		return t.reserveSummonResponse(payload, requested)
+	}
+	if requested != nil {
+		switch op {
+		case opcode.CMSGGuildInfo, opcode.CMSGGuildQuery, opcode.CMSGGuildRoster, opcode.MSGGuildPermissions,
+			opcode.CMSGGuildBankerActivate, opcode.CMSGGuildRank, opcode.CMSGGuildBankBuyTab:
+			if t.exhausted || !sameTransferVisit(t.scope, requested) {
+				return modcb.PacketNotDispatchedError("the selected guild operation's body or visit changed")
+			}
+			return nil
+		}
 	}
 	if requested != nil && op == opcode.CMSGUseItem {
 		// Item ownership and its selected target are checked by the caller and realm.

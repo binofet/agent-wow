@@ -18,6 +18,13 @@ import (
 // the owner loop writes it. World/Actions queues can lag a same-map entry.
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
+	if requested != nil && modcb.GuildSetupMutation(op) {
+		expected, supplied := modcb.IncomingGuildSetup(ctx)
+		current, known := e.transport.guildSetup.Digest(op == opcode.CMSGGuildBankBuyTab)
+		if !supplied || !known || expected != current {
+			return modcb.PacketNotDispatchedError("the selected guild's received setup changed before write")
+		}
+	}
 	if e.taxiBody.active() && voluntaryTaxiBodyFrame(op) && !e.taxiBodyFrameCurrent(body) {
 		return modcb.PacketNotDispatchedError("ordinary movement requires the current post-taxi body origin")
 	}
