@@ -708,6 +708,7 @@ func (s *Service) snapshot(ctx context.Context, creatureGUID ...uint64) (*worldv
 	}
 	s.lastWorld = out
 	s.observeRecoveryLifeLocked(out)
+	s.retireMeleeOnDeathLocked(out)
 	s.updateClassLocked()
 	return out, nil
 }
@@ -1469,7 +1470,8 @@ func (s *Service) tickLocked(ctx context.Context) {
 		return
 	}
 	s.expirePendingCastLocked(ctx)
-	if s.encounterSwing.target != 0 && !s.reconcileEncounterSwingLocked(ctx) {
+	s.reconcileEncounterSwingLocked(ctx)
+	if s.encounterSwing.target != 0 {
 		s.lastStep = s.now()
 		return
 	}

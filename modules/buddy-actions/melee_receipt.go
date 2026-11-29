@@ -5,6 +5,7 @@ import (
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
@@ -37,10 +38,10 @@ func (s *Service) observeOwnMeleeActivityLocked(target uint64) {
 // A body can still see the owner's portal while an attack prevents movement.
 // A fresh exact corpse proves the original victim cannot keep fighting. It
 // never establishes a successful START or resolves a different pending STOP.
-func (s *Service) reconcileEncounterSwingLocked(ctx context.Context) bool {
+func (s *Service) reconcileEncounterSwingLocked(ctx context.Context) {
 	swing, op := s.encounterSwing, s.meleeOp
-	if s.closed {
-		return false
+	if s.closed || swing.target == 0 && !s.state.AutoAttackUnconfirmed {
+		return
 	}
 	unacknowledged := op != nil && op.view.Enabled && op.view.TransportWritten && op.view.Phase == "outcome_unconfirmed_no_retry" &&
 		op.view.SelfGuid == s.selfGUID && op.view.VisitId == swing.visit && op.view.TargetGuid == swing.target &&
@@ -48,23 +49,40 @@ func (s *Service) reconcileEncounterSwingLocked(ctx context.Context) bool {
 		!s.state.AutoAttacking && s.state.AutoAttackTargetGuid == 0 && !s.state.AutoAttackUnconfirmed &&
 		!s.autoStopping && !swing.stopIssued && swing.otherVictim == 0
 	now := s.now()
-	if !unacknowledged && !s.legacyPortalIntentLocked(now) && !now.Before(s.followGoal.until) && s.followPortal.witness == 0 {
-		return false
+	if !s.state.AutoAttackUnconfirmed && !unacknowledged && !s.legacyPortalIntentLocked(now) && !now.Before(s.followGoal.until) && s.followPortal.witness == 0 {
+		return
 	}
 	w, err := s.readWorldSnapshot(ctx, swing.target)
-	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || swing.visit != w.VisitRevision {
-		return false
+	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) {
+		return
+	}
+	if s.retireMeleeOnDeathLocked(w) || swing.visit != w.VisitRevision {
+		return
 	}
 	s.observeDungeonPortalLocked(w, s.now())
 	if !unacknowledged {
-		return false
+		return
 	}
 	self, c := w.Self, w.GetRequestedCreature()
 	if !self.AliveKnown || !self.Alive || !self.HealthKnown || self.Health == 0 || !self.UnitFlagsKnown || self.UnitFlags&0x80000 != 0 ||
 		c.GetGuid() != swing.target || !c.GetPresent() || !c.GetMapKnown() || c.GetMapId() != self.MapId ||
 		!c.GetAliveKnown() || c.GetAlive() || !c.GetHealthKnown() || c.GetMaxHealth() == 0 || c.GetHealth() != 0 {
+		return
+	}
+	s.encounterSwing = encounterMeleeSwing{}
+	s.clearAutoAttackLocked()
+}
+
+// Death stops the realm's own melee swing. It cannot acknowledge a particular
+// outbound START or STOP. Use World reads made under the Actions lock so a
+// later attack cannot be retired by an older, in-flight observation.
+func (s *Service) retireMeleeOnDeathLocked(w *worldv1.SnapshotResponse) bool {
+	p := w.GetSelf()
+	if !p.GetAliveKnown() || p.GetAlive() || !p.GetHealthKnown() || p.GetMaxHealth() == 0 || p.GetHealth() > p.GetMaxHealth() ||
+		p.GetHealth() != 0 && p.GetPlayerFlags()&ghostFlag == 0 || !s.matchesCurrentEncounterVisitLocked(w) {
 		return false
 	}
+	s.endMeleeOperationLocked()
 	s.encounterSwing = encounterMeleeSwing{}
 	s.clearAutoAttackLocked()
 	return true

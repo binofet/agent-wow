@@ -44,12 +44,7 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	}
 	s.expireInteractionLocked()
 	var requested []uint64
-	if r.Stop {
-		// A legacy own server-acknowledged attack can also be stopped exactly.
-		if !s.state.AutoAttacking || s.state.AutoAttackTargetGuid != target || s.autoTarget != target || s.meleeAcknowledgedVisit != r.VisitId || s.encounterSwing.stopIssued {
-			return nil, status.Error(codes.FailedPrecondition, "exact active own melee target is not acknowledged")
-		}
-	} else {
+	if !r.Stop {
 		if s.encounterSwing.target != 0 || !s.exactMeleeStartAvailableLocked(target) {
 			return nil, status.Error(codes.FailedPrecondition, "current body and available melee custody required")
 		}
@@ -62,7 +57,12 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 		self.GetGuid() != s.selfGUID || !self.GetPresent() || !self.GetMapKnown() || self.GetMapId() != visit.mapID {
 		return nil, status.Error(codes.FailedPrecondition, "current own world visit is not established")
 	}
-	if !r.Stop && !s.exactMeleeStartObservedLocked(w, target) {
+	if r.Stop {
+		// The World read may retire an attack on an observed dead body.
+		if !s.state.AutoAttacking || s.state.AutoAttackTargetGuid != target || s.autoTarget != target || s.meleeAcknowledgedVisit != r.VisitId || s.encounterSwing.stopIssued {
+			return nil, status.Error(codes.FailedPrecondition, "exact active own melee target is not acknowledged")
+		}
+	} else if !s.exactMeleeStartObservedLocked(w, target) {
 		return nil, status.Error(codes.FailedPrecondition, "living controllable caster and selected current attackable creature required")
 	}
 	if !s.admitsPolicyEncounterLocked(ctx, w) {
