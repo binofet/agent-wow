@@ -60,6 +60,17 @@ def capture(timed=False):
 
 
 class RecountTest(unittest.TestCase):
+    def test_projected_party_rows_keep_their_observed_input_coverage(self):
+        coverage = dict(inputCounts={"SWING_DAMAGE":27,"effect_missing_observed_unit_or_reaction":16},
+                        inputCoverage="classified effects only",petOwnership="unavailable",timeSource="receive clock")
+        row = dict(guid="3",name="Warrior",damage=4082,dps=103.0)
+        recount = dict(available=True,completedFights=1,sets={"LastFightData":[row]},
+                       party=[dict(guid="3",name="Warrior")],**coverage)
+        state = dict(combat=dict(recount=recount),irrelevant="x"*28000)
+        brief = ordinary_context(state)[0]["combat"]["recount"]
+        self.assertEqual(brief["party"], [row])
+        self.assertEqual({key:brief[key] for key in coverage}, coverage)
+
     @unittest.skipUnless(LUA and ADDON, "configure installed public Recount and Lua 5.1")
     def test_restart_before_pending_rows_restores_last_npc_sample_and_its_absence(self):
         for present in (True,False):
