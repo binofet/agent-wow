@@ -277,6 +277,14 @@ func outboundTransportMotion(op uint32) bool {
 // Its attempt key is independent of the general barrier: fetching a fresh
 // scope after the write can never make the same spline replayable.
 func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv1.TransportScope) error {
+	if requested.GetExpectedSelectionGuid() != 0 {
+		wanted := requested.ExpectedSelectionGuid
+		if op != opcode.CMSGMessagechat || wanted>>48 != 0 || t.exhausted || !sameTransferVisit(t.scope, requested) ||
+			!t.selectionAttempted || !t.selectionKnown || t.selectedGUID != wanted {
+			return modcb.PacketNotDispatchedError("the selected player command input changed")
+		}
+		return nil
+	}
 	if op == opcode.CMSGSummonResponse {
 		return t.reserveSummonResponse(payload, requested)
 	}

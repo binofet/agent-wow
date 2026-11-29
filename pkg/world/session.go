@@ -135,7 +135,7 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 	startup, endStartup := context.WithTimeout(ctx, opts.ModuleTimeout)
 	stopStartup := context.AfterFunc(lifetime, endStartup)
 	err = s.modules.Start(startup, modsession.Session{Identity: modsession.Identity{CharacterGUID: character.GUID, CharacterName: character.Name, RealmID: realm.ID, RealmName: realm.Name}, SendPacket: s.SendPacket, Clock: s.Clock,
-		SendScopedPacket: s.SendScopedPacket, TransportScope: s.TransportScope, OwnMovementReport: s.OwnMovementReport, OwnMovementAttempt: s.OwnMovementAttempt, BodyInputReport: s.bodyInputReport, ParsedBodyUpdate: s.recordParsedBodyUpdate,
+		SelectedCommandScopeSupported: true, SendScopedPacket: s.SendScopedPacket, TransportScope: s.TransportScope, OwnMovementReport: s.OwnMovementReport, OwnMovementAttempt: s.OwnMovementAttempt, BodyInputReport: s.bodyInputReport, ParsedBodyUpdate: s.recordParsedBodyUpdate,
 		ParsedOwnPose: s.recordOwnPose, ParsedTaxiBodyOrigin: s.recordTaxiBodyOrigin, ParsedRouteHulls: s.recordRouteHulls,
 		KnockbackReport: s.readKnockback, MeasuredKnockback: s.acceptKnockbackContact})
 	endStartup()

@@ -17,6 +17,8 @@ func TestTransportScopePacketDescriptorAcceptsLegacyAndRejectsShadowedContracts(
 		ok   bool
 	}{
 		{"current", func(_, _ *descriptorpb.DescriptorProto) {}, true},
+		{"preceding taxi scope", func(_, s *descriptorpb.DescriptorProto) { s.Field = s.Field[:16] }, true},
+		{"noncanonical command scope", func(_, s *descriptorpb.DescriptorProto) { s.Field[16].Name = proto.String("wrong_selected_target") }, false},
 		{"preceding selection scope", func(_, s *descriptorpb.DescriptorProto) { s.Field = s.Field[:15] }, true},
 		{"noncanonical selection scope", func(_, s *descriptorpb.DescriptorProto) {
 			s.Field = s.Field[:15]
