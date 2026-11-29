@@ -137,6 +137,8 @@ type Service struct {
 	meleeAcknowledgedVisit                     uint64
 	hostResurrectionOwned, hostInterruptOwned  bool
 	resurrectionBindings                       map[uint64]bool
+	corpsePatientVisit                         uint64
+	queriedCorpsePatients                      map[uint64]uint64
 	resurrectionOffer                          *resurrectionOffer
 	resurrectionOfferSequence                  uint64
 	behavior                                   *behavior.Runtime
@@ -1569,6 +1571,7 @@ func (s *Service) tickLocked(ctx context.Context) {
 	// A fresh exact Lua movement request owns its route. Standing support above
 	// may still act; native formation must not steer back toward the owner.
 	if s.targetMovementActiveLocked() {
+		s.requestSelectedCorpsePatientLocked(ctx, snapshot)
 		s.lastStep = now
 		return
 	}

@@ -28,6 +28,11 @@ func (m Member) HasZone() bool { return m.Flags&zone != 0 }
 func (m Member) Unavailable() bool {
 	return m.Flags&status != 0 && (m.Status&1 == 0 || m.Status&12 != 0) || m.Flags&health != 0 && m.Health == 0
 }
+
+// A received party stats STATUS distinguishes living from DEAD/GHOST.
+// A roster's online byte does not have this meaning. Ghosts may have health.
+func (m Member) LivingStatus() bool { return m.Flags&status != 0 && !m.Unavailable() }
+
 func (m Member) ConfirmsLife() bool {
 	return m.Flags&(status|health) == status|health && !m.Unavailable()
 }

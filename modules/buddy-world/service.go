@@ -34,6 +34,7 @@ type observed struct {
 	positionInferred, stationaryPosition                         bool
 	positionAt, vitalsAt, observedAt                             time.Time
 	groundEffectFirstSeen                                        time.Time
+	corpseLivingOwner                                            uint64
 	passenger                                                    *receivedPassenger
 	transport                                                    *receivedHull
 	transportFraction                                            *receivedPathFraction
@@ -258,10 +259,19 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	}
 	if isPartyLocationOpcode(packet.Opcode) {
 		scope, current := packet.TransportScope, s.motion.scope
-		// Only a location-relevant group packet advances the physical source.
-		// Ignore stale or unchanged envelopes before cloning World.
-		if !sameMotionVisit(scope, current) || scope.MotionRevision <= current.MotionRevision {
+		if !sameMotionVisit(scope, current) || scope.MotionRevision < current.MotionRevision {
 			s.ignored++
+			return &emptypb.Empty{}, nil
+		}
+		retired := s.state.observePartyCorpseLife(packet)
+		// Third-party status can arrive on the same body motion revision.
+		// It supplies no new owner location or movement authority.
+		if scope.MotionRevision == current.MotionRevision {
+			if retired {
+				s.observed++
+			} else {
+				s.ignored++
+			}
 			return &emptypb.Empty{}, nil
 		}
 	}

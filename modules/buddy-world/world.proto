@@ -389,6 +389,9 @@ message CorpseState {
   uint32 dynamic_flags = 17;
   bool race_known = 18;
   uint32 race_id = 19;
+  // Positive life evidence for this owner received after this exact corpse
+  // was observed on this visit. The corpse itself may still be present.
+  bool owner_observed_alive_after_creation = 20;
 }
 
 message EquippedWeapon {

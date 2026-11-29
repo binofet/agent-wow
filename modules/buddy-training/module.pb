@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-™Í
+çÍ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"‚
 PlayerState
 guid (Rguid
@@ -389,7 +389,7 @@ durability%
 enhancements_known
  (RenhancementsKnown)
 has_enhancements (RhasEnhancements]
-enhancement_details (2,.warcraftbuddy.world.v1.ItemEnhancementStateRenhancementDetails"È
+enhancement_details (2,.warcraftbuddy.world.v1.ItemEnhancementStateRenhancementDetails"–
 CorpseState
 guid (Rguid
 
@@ -413,7 +413,8 @@ flagsKnown
 dynamic_flags (RdynamicFlags
 
 race_known (R	raceKnown
-race_id (RraceId"û
+race_id (RraceIdL
+#owner_observed_alive_after_creation (RownerObservedAliveAfterCreation"û
 EquippedWeapon
 
 slot_known (R	slotKnown
