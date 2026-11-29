@@ -57,13 +57,27 @@ def relation(a, b):
 
 class Scene:
     def __init__(self, observer, sid, sample, factions, own_name=None):
-        world, party = sample["world"], sample.get("party", {})
-        own = world["self"]
+        encounter = sample.get("encounter")
+        if encounter is not None:
+            if encounter.get("sessionId") != sid or guid(encounter.get("selfGuid")) != observer:
+                raise ValueError("Recount encounter observation from another body")
+            all_players = encounter["players"]
+            own = all_players[observer]
+            players = {guid(g): p for g,p in all_players.items()
+                       if str(p.get("guid")) == g and p.get("present") is True}
+            creatures = [c for g,c in encounter.get("targets", {}).items() if str(c.get("guid")) == g]
+            group = encounter.get("party", {}).get("group", {})
+        else:
+            world, party = sample["world"], sample.get("party", {})
+            own = world["self"]
+            if party and party.get("sessionId") != sid:
+                raise ValueError("Recount Party sample from another session")
+            group = party.get("group", {})
+            players = {str(p.get("guid")): p for p in [own, world.get("owner", {}), *world.get("nearbyPlayers", [])]
+                       if p.get("present") is True}
+            creatures = world.get("nearbyCreatures", [])
         if guid(own["guid"]) != observer or own.get("present") is not True:
             raise ValueError("Recount World sample lacks its observer")
-        if party and party.get("sessionId") != sid:
-            raise ValueError("Recount Party sample from another session")
-        group = party.get("group", {})
         if group.get("known") and group.get("inGroup"):
             roster = {guid(p["guid"]): p for p in group.get("members", [])}
             if not roster.get(observer, {}).get("self") or len(roster) > 5 or group.get("typeFlags", 0)&2:
@@ -73,13 +87,14 @@ class Scene:
         self.units = {}
         self.known_combat = bool(group.get("known"))
         members = [observer] + [g for g in roster if g != observer]
-        players = {str(p.get("guid")): p for p in [own, world.get("owner", {}), *world.get("nearbyPlayers", [])]
-                   if p.get("present") is True}
         self.commands = command("ROSTER", len(members)-1)
         for index, g in enumerate(members):
             unit, member = players.get(g, {}), roster.get(g, {})
             name = member.get("name") or (own_name if g == observer else None) or hex_guid(g)
-            combat = bool(unit.get("unitFlags", 0)&0x80000) if unit.get("unitFlagsKnown") is True else None
+            if encounter is not None:
+                combat = bool(unit.get("inCombat")) if unit.get("combatKnown") is True else None
+            else:
+                combat = bool(unit.get("unitFlags", 0)&0x80000) if unit.get("unitFlagsKnown") is True else None
             if combat is None and (g == observer or member.get("online") is True):
                 self.known_combat = False
             self.units[g] = [hex_guid(g), name, 0x510 | (1 if g == observer else 2)]
@@ -87,16 +102,21 @@ class Scene:
                 name, CLASSES.get(unit.get("classId")) if unit.get("classKnown") else None,
                 unit.get("level") if unit.get("levelKnown") else None, True, True, combat)
         own_faction = factions.get(own.get("factionTemplate"))
-        for npc in world.get("nearbyCreatures", []):
+        for npc in creatures:
             if npc.get("present") is not True or not npc.get("guid"): continue
             g = guid(npc["guid"])
             # Never assign a guardian/pet to a party member from an entry or name.
             if int(g)>>48 != 0xf130 or not npc.get("unitFlagsKnown") or npc.get("unitFlags", 0)&8: continue
             rx = relation(own_faction, factions.get(npc.get("factionTemplate"))) if npc.get("factionTemplateKnown") else None
-            if rx is None and npc.get("attackVictimKnown") and str(npc.get("attackVictimGuid")) in members:
+            attack = npc.get("attackObservation", {})
+            victim = (attack.get("victimGuid") if attack.get("victimKnown") else None) if encounter is not None else (
+                npc.get("attackVictimGuid") if npc.get("attackVictimKnown") else None)
+            if rx is None and str(victim) in members:
                 rx = 0x40
             if rx is not None:
-                self.units[g] = [hex_guid(g), hex_guid(g), 0xa08 | rx]
+                template = (encounter or {}).get("creatureTemplates", {}).get(str(npc.get("templateEntry")), {})
+                name = template.get("name") if template.get("entry") == npc.get("entry") == npc.get("templateEntry") else None
+                self.units[g] = [hex_guid(g), name or hex_guid(g), 0xa08 | rx]
         for g, player in players.items():
             if g in self.units or not group.get("known"): continue
             rx = relation(own_faction, factions.get(player.get("factionTemplate")))
@@ -106,9 +126,16 @@ class Scene:
 
 class StockRecount:
     def __init__(self, lua, addon, observer):
-        self.manifest = {f: hashlib.sha256((Path(addon)/f).read_bytes()).hexdigest() for f in FILES}
-        self.p = subprocess.Popen([str(lua), str(Path(__file__).with_name("recount_collector.lua")), str(addon), hex_guid(observer)],
+        files = {f:(Path(addon)/f).read_bytes() for f in FILES}
+        self.manifest = {f:hashlib.sha256(data).hexdigest() for f,data in files.items()}
+        self.p = subprocess.Popen([str(lua), str(Path(__file__).with_name("recount_collector.lua")), str(addon),
+                                   hex_guid(observer), "--source-stdin"],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        # Execute exactly the bytes identified in the view, including old DOS
+        # line endings. Updating an installed addon cannot split this read from its hash.
+        for name,data in files.items():
+            self.p.stdin.buffer.write(f"{name}\t{len(data)}\n".encode() + data)
+        self.p.stdin.buffer.flush()
         startup = self.p.stdout.readline().strip().split("\t")
         if len(startup) != 2 or startup[0] != "READY":
             self.close()
@@ -158,23 +185,26 @@ class ObserverMeter:
         self.scene, self.cursor = None, int(decimal(after))
         self.first, self.clock = self.cursor, 0
         self.counts = Counter()
-        self.db = None
+        self.db, self.input_id = None, 0
         if state_dir:
             Path(state_dir).mkdir(parents=True, exist_ok=True)
             filename = hashlib.sha256((self.observer + "\0" + sid).encode()).hexdigest() + ".sqlite3"
             self.db = sqlite3.connect(Path(state_dir)/filename)
-            self.db.executescript("CREATE TABLE IF NOT EXISTS header (body TEXT NOT NULL);"
+            self.db.executescript("CREATE TABLE IF NOT EXISTS header (single INTEGER PRIMARY KEY CHECK(single=1), body TEXT NOT NULL);"
                 "CREATE TABLE IF NOT EXISTS input (id INTEGER PRIMARY KEY, cursor INTEGER, clock INTEGER, commands TEXT, stats TEXT);")
-            binding = [self.observer, sid, self.lua.manifest]
+            adapter = {f: hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
+                       for f in ("actor_recount.py","recount_events.py","recount_collector.lua")}
+            binding = [self.observer, sid, self.lua.manifest, adapter]
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 h = self.db.execute("SELECT body FROM header").fetchone()
                 if h:
                     old = json.loads(h[0])
-                    if old[:3] != binding: raise ValueError("stored Recount observer/addon mismatch")
-                    self.first = self.cursor = old[3]
+                    if old[:-1] != binding: raise ValueError("stored Recount observer/addon/adapter mismatch")
+                    self.first = self.cursor = old[-1]
                 else:
-                    self.db.execute("INSERT INTO header VALUES (?)", (json.dumps([*binding, self.first]),))
-            for self.cursor, self.clock, commands, stats in self.db.execute("SELECT cursor,clock,commands,stats FROM input ORDER BY id"):
+                    self.db.execute("INSERT INTO header VALUES (1,?)", (json.dumps([*binding, self.first]),))
+            for self.input_id, self.cursor, self.clock, commands, stats in self.db.execute("SELECT id,cursor,clock,commands,stats FROM input ORDER BY id"):
                 self.lua.write(commands)
                 self.counts.update(json.loads(stats))
         self.last_scene_input = None
@@ -183,34 +213,48 @@ class ObserverMeter:
         if self.db:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                head = self.db.execute("SELECT cursor FROM input ORDER BY id DESC LIMIT 1").fetchone()
-                if (head[0] if head else self.first) != self.cursor:
+                head = self.db.execute("SELECT COALESCE(MAX(id),0) FROM input").fetchone()
+                if head[0] != self.input_id:
                     raise ValueError("another reader advanced this observer's Recount cursor")
-                self.db.execute("INSERT INTO input(cursor,clock,commands,stats) VALUES(?,?,?,?)",
-                                (cursor, clock, commands, json.dumps(counts)))
+                written = self.db.execute("INSERT INTO input(cursor,clock,commands,stats) VALUES(?,?,?,?)",
+                                          (cursor, clock, commands, json.dumps(counts)))
+            self.input_id = written.lastrowid
         self.lua.write(commands)
         self.counts.update(counts)
         self.cursor, self.clock = cursor, clock
 
     def observe(self, sample):
-        head = sample["head"]
-        self.check_body(head)
-        if int(decimal(head.get("latestSequence", 0))) != self.cursor:
-            raise ValueError("World/Party observations must be applied at their actual combat journal head")
+        if "head" in sample:
+            head = sample["head"]
+            self.check_body(head)
+            if int(decimal(head.get("latestSequence", 0))) != self.cursor:
+                raise ValueError("World/Party observations must be applied at their actual combat journal head")
+        elif "encounter" not in sample:
+            raise ValueError("a headless historical sample requires a scoped Actions encounter observation")
         scene = Scene(self.observer, self.sid, sample, self.factions, self.own_name)
-        at = int(decimal(sample["afterUnixMs"]))
-        if at < self.clock:
-            raise ValueError("observation precedes already delivered combat time")
+        before = int(decimal(sample["beforeUnixMs"]))
+        after = int(decimal(sample["afterUnixMs"]))
+        if before > after:
+            raise ValueError("invalid World/Party observation interval")
+        # An RPC may receive H+1 after its journal head H was sampled, but
+        # before the response reaches the host. Never advance past H's lower
+        # sampling bound, or backwards past the last event actually delivered.
+        at = max(self.clock, before if "head" in sample else after)
         self.scene = scene
         # Store a timer tick when needed to close an actual fight, or a changed
         # Unit* sample. An idle host need not append a record every second.
         if self.last_scene_input != scene.commands or self.lua_in_combat():
-            self.save(scene.commands + command("TICK", at, scene.known_combat),
-                      self.cursor, at, {"partySamples":1})
+            source = "timedEncounterSamples" if "head" not in sample else "partySamples"
+            self.save(scene.commands + command("TICK", at, scene.known_combat), self.cursor, at, {source:1})
             self.last_scene_input = scene.commands
 
     def lua_in_combat(self):
-        return self.lua.read()["inCombat"]
+        self.lua.write("ACTIVE\n")
+        self.lua.p.stdin.flush()
+        value = self.lua.p.stdout.readline().strip()
+        if value not in ("0", "1"):
+            raise ValueError("installed Recount failed to report combat state")
+        return value == "1"
 
     def check_body(self, response):
         if response.get("sessionId") != self.sid or guid(response.get("selfGuid")) != self.observer:
@@ -232,9 +276,12 @@ class ObserverMeter:
                 counts["effect_missing_observed_unit_or_reaction"] += 1
                 continue
             at = int(decimal(row.get("receivedAtUnixMs", 0)))
-            if not at or at < clock:
-                counts["effect_clock_unavailable_or_out_of_order"] += 1
+            if not at:
+                counts["effect_clock_unavailable"] += 1
                 continue
+            if at < clock:
+                counts["monotonicReceiveClockAdjustments"] += 1
+                at = clock
             mode, args = result
             commands.append(command("EVENT", at, mode, *units[src], *units[dst], *args))
             counts[mode] += 1
@@ -262,17 +309,25 @@ def replay(capture, lua, addon, factions):
         samples = iter(capture["samples"])
         sample = next(samples, None)
         end = int(decimal(capture["frozenThroughSequence"]))
-        if not sample or int(decimal(sample["head"].get("latestSequence", 0))) != meter.cursor:
+        if not sample or ("head" in sample and int(decimal(sample["head"].get("latestSequence", 0))) != meter.cursor):
             raise ValueError("observer capture lacks its starting boundary")
+        def due(s, next_ms=None):
+            if "head" in s:
+                return int(decimal(s["head"].get("latestSequence", 0))) == meter.cursor
+            return next_ms is None or int(decimal(s["afterUnixMs"])) < next_ms
         for page in capture["pages"]:
             meter.check_body(page)
-            rows = [r for r in page.get("events", []) if int(decimal(r["sequence"])) <= end]
+            raw = page.get("events", [])
+            nxt = int(decimal(page.get("nextSequence", meter.cursor)))
+            if nxt > int(decimal(page.get("latestSequence", 0))) or (raw and int(decimal(raw[-1]["sequence"])) != nxt):
+                raise ValueError("inconsistent native Recount page tail")
+            rows = [r for r in raw if int(decimal(r["sequence"])) <= end]
             for row in rows:
-                while sample and int(decimal(sample["head"].get("latestSequence", 0))) == meter.cursor:
+                while sample and due(sample, int(decimal(row["receivedAtUnixMs"]))):
                     meter.observe(sample)
                     sample = next(samples, None)
                 meter.events([row])
-        while sample and int(decimal(sample["head"].get("latestSequence", 0))) == meter.cursor:
+        while sample and due(sample):
             meter.observe(sample)
             sample = next(samples, None)
         if meter.cursor != end or sample:

@@ -69,7 +69,7 @@ def damage_args(row, spell_names):
                 p.read("I")
             ev, expected = "SWING_DAMAGE", "melee_damage"
             args = [amount, over, school, resisted, blocked, absorbed,
-                    bool(flags & 0x200), bool(flags & 0x4000), bool(flags & 0x8000)]
+                    bool(flags & 0x200), bool(flags & 0x10000), bool(flags & 0x20000)]
             if not amount:
                 miss = ("MISS" if flags & 0x10 else {2:"DODGE", 3:"PARRY", 5:"BLOCK",
                         6:"EVADE", 7:"IMMUNE", 8:"DEFLECT"}.get(state))

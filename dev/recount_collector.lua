@@ -41,8 +41,16 @@ bit={band=function(a,b) return b and bits(a,b,false) or a end,
 COMBATLOG_OBJECT_TYPE_PET=4096
 
 local function addon(file)
-    local handle=assert(io.open(root.."/"..file,"rb"))
-    local body=handle:read("*a");handle:close()
+    local body
+    if arg[3]=="--source-stdin" then
+        local name,size=assert(io.read("*l")):match("^(.-)\t(%d+)$")
+        assert(name==file and size,"Recount source member mismatch")
+        body=assert(io.read(tonumber(size)))
+        assert(#body==tonumber(size),"incomplete Recount source member")
+    else
+        local handle=assert(io.open(root.."/"..file,"rb"))
+        body=handle:read("*a");handle:close()
+    end
     if body:sub(1,3)==string.char(239,187,191) then body=body:sub(4) end
     assert(loadstring(body,"@"..file))()
 end
@@ -115,6 +123,8 @@ for line in io.lines() do
         clock(args[2])
         combatSampleKnown=args[3]
         if combatSampleKnown and Recount.InCombat then Recount:CheckCombat(time()) end
+    elseif op=="ACTIVE" then
+        print(Recount.InCombat and "1" or "0")
     elseif op=="READ" then
         print("VIEW\t"..Recount.Version.."\t"..Recount.db2.FightNum.."\t"..(Recount.InCombat and "1" or "0")
             .."\t"..(profile.MergePets and "1" or "0"))
