@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	maxCreatures       = 128
 	maxItems           = 256
 	maxCreatureResults = 64
 	objectEntry        = 3
@@ -161,13 +160,15 @@ func (s *observations) remove(guid uint64, now time.Time) {
 func creatureGUID(guid uint64) bool { return guid>>48 == 0xf130 && guid&0xffffff != 0 }
 func itemGUID(guid uint64) bool     { return guid>>48 == 0x4000 && uint32(guid) != 0 }
 
+const maxUnreflectedUnits = 128
+
 // A public UNIT can also be a pet or vehicle. Missing rows deny a complete
 // creature enumeration until a full CREATE, removal, or the next visit.
 func (s *observations) noteUnreflectedUnit(guid uint64) {
 	if s.unreflectedUnits[guid] || s.creatureCoverageLost {
 		return
 	}
-	if guid == 0 || len(s.unreflectedUnits) >= maxCreatures {
+	if guid == 0 || len(s.unreflectedUnits) >= maxUnreflectedUnits {
 		s.creatureCoverageLost = true
 		return
 	}
@@ -186,16 +187,6 @@ func (s *observations) noteUnitWithoutCreate(guid uint64) {
 	}
 }
 
-func (s *observations) reference() observed {
-	if p, known := s.clientDiscoveryReference(); known {
-		return p
-	}
-	p := s.players[1]
-	if p.present && p.mapKnown && p.positionKnown {
-		return p
-	}
-	return s.players[0]
-}
 func observedDistance(a, b observed) (float64, bool) {
 	if !a.present || !b.present || !a.mapKnown || !b.mapKnown || a.mapID != b.mapID || !a.positionKnown || !b.positionKnown {
 		return 0, false
@@ -203,59 +194,11 @@ func observedDistance(a, b observed) (float64, bool) {
 	dx, dy, dz := float64(a.x-b.x), float64(a.y-b.y), float64(a.z-b.z)
 	return math.Sqrt(dx*dx + dy*dy + dz*dz), true
 }
-func interesting(p *observed) bool {
-	return p.fields[unitNPCFlags]&2 != 0 || p.fields[unitDynamicFlags]&1 != 0 || p.attackVictimKnown
-}
 func (s *observations) putCreature(p *observed) {
+	// The realm can send health, target and combat updates without another
+	// CREATE until this creature leaves visibility. Rank the bounded query
+	// results in appendSnapshot, while retaining each actual visible object.
 	delete(s.unreflectedUnits, p.guid)
-	if s.creatures[p.guid] == nil && len(s.creatures) >= maxCreatures {
-		s.creatureCoverageLost = true
-		var worst *observed
-		ref := s.reference()
-		for _, candidate := range s.creatures {
-			if worst == nil {
-				worst = candidate
-				continue
-			}
-			if s.attackerPriority(candidate) != s.attackerPriority(worst) {
-				if s.attackerPriority(candidate) < s.attackerPriority(worst) {
-					worst = candidate
-				}
-				continue
-			}
-			if interesting(candidate) != interesting(worst) {
-				if !interesting(candidate) {
-					worst = candidate
-				}
-				continue
-			}
-			d, known := observedDistance(*candidate, ref)
-			old, oldKnown := observedDistance(*worst, ref)
-			if known && oldKnown && d != old {
-				if d > old {
-					worst = candidate
-				}
-				continue
-			}
-			if candidate.observedAt.Before(worst.observedAt) || candidate.observedAt.Equal(worst.observedAt) && candidate.guid < worst.guid {
-				worst = candidate
-			}
-		}
-		if s.attackerPriority(p) < s.attackerPriority(worst) {
-			return
-		}
-		if s.attackerPriority(p) == s.attackerPriority(worst) && !interesting(p) && interesting(worst) {
-			return
-		}
-		if s.attackerPriority(p) == s.attackerPriority(worst) && interesting(p) == interesting(worst) {
-			d, k := observedDistance(*p, ref)
-			old, ok := observedDistance(*worst, ref)
-			if k && ok && d > old {
-				return
-			}
-		}
-		delete(s.creatures, worst.guid)
-	}
 	s.creatures[p.guid] = p
 	s.edited[p.guid] = true
 }

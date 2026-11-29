@@ -62,15 +62,16 @@ func TestDiscoveryUsesClientWriteWithoutChangingServerObservations(t *testing.T)
 	}
 }
 
-func TestDiscoveryCacheAdmissionAndAttackersCannotBeHidden(t *testing.T) {
+func TestCrowdedDiscoveryPrioritizesCurrentAttackers(t *testing.T) {
 	s, req := discoveryRig(t)
-	for i := 1; i <= maxCreatures; i++ {
+	const ordinaryCrowd = 128
+	for i := 1; i <= ordinaryCrowd; i++ {
 		discoveryNPC(s, i, float32(i))
 	}
 	publishDiscovery(t, s, req)
 	near := discoveryNPC(s, 900, 202)
-	if s.state.creatures[near.guid] == nil || len(s.state.creatures) != maxCreatures {
-		t.Fatal("cache admitted using old server pose")
+	if s.state.creatures[near.guid] == nil || len(s.state.creatures) != ordinaryCrowd+1 {
+		t.Fatal("a new arrival displaced a still-visible creature")
 	}
 	attacker := discoveryNPC(s, 901, 1000)
 	// An actual incoming damage/ATTACKSTART event establishes the relation.
@@ -94,7 +95,7 @@ func TestDiscoveryCacheAdmissionAndAttackersCannotBeHidden(t *testing.T) {
 	}
 }
 
-func TestNearbyCreatureCoverageReflectsMissingRowsAndCacheEviction(t *testing.T) {
+func TestNearbyCreatureCoverageReflectsMissingRowsAndTruncatedResults(t *testing.T) {
 	s, _ := discoveryRig(t)
 	complete := func(want bool) {
 		t.Helper()
@@ -114,13 +115,13 @@ func TestNearbyCreatureCoverageReflectsMissingRowsAndCacheEviction(t *testing.T)
 	last = discoveryNPC(s, 33, 33)
 	last.known[objectEntry] = false
 	complete(false)
-	for i := 34; i <= maxCreatures+1; i++ {
+	for i := 34; i <= 129; i++ {
 		discoveryNPC(s, i, float32(i))
 	}
 	for guid := range s.state.creatures {
 		s.state.remove(guid, s.now())
 	}
-	complete(false) // The evicted observation can still be in this visit.
+	complete(true) // All 129 actual units have now left visibility.
 	packet(t, s, opcode.SMSGNewWorld, login())
 	complete(true)
 }
