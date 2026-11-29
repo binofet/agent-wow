@@ -8,6 +8,7 @@ import (
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -179,5 +180,64 @@ func TestEncounterLeaseWithoutLuaSupportPreservesExactResurrectionCapability(t *
 	}
 	if _, err := requestResurrection(s); err != nil || lastCast(f) != 2006 {
 		t.Fatal("an unrelated Lua policy suppressed the exact resurrection capability", err, s.stateLocked())
+	}
+}
+
+func TestRetiredPartyCorpseNoLongerOffersResurrectionOrAnApproach(t *testing.T) {
+	s, f, _ := resRig(t)
+	learnSpells(s, 2006)
+	s.sessionID = f.party.SessionId
+	f.world.Self.RaceKnown, f.world.Self.RaceId = true, 1
+	f.world.Owner.Alive, f.world.Owner.Health = true, 100
+	f.party.Group.Members = append(f.party.Group.Members, &partyv1.Member{Guid: 5, Online: true})
+	// A real non-bones corpse remains visible after its owner has left the scene.
+	c := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, MapId: f.world.Self.MapId, PositionKnown: true, X: f.world.Self.X + 54, FlagsKnown: true, Flags: 4, RaceKnown: true, RaceId: 1}
+	f.world.PlayerCorpses = []*worldv1.CorpseState{c}
+	options := func() []*actionsv1.ResurrectionOption {
+		w, err := s.snapshot(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.encounterSupportLocked(context.Background(), w, s.currentHealPartyLocked(context.Background())).Resurrections
+	}
+	if list := options(); len(list) != 1 || list[0].Ready || !list[0].CanApproach || list[0].CastTargetGuid != c.Guid {
+		t.Fatal("unknown patient lost valid corpse approach", list)
+	}
+	c.OwnerObservedAliveAfterCreation = true
+	if list := options(); len(list) != 0 {
+		t.Fatal("revived patient still prioritizes corpse approach", list)
+	}
+	if _, ok := targetMovementPosition(f.world, c.Guid, c.MapId); ok {
+		t.Fatal("stale selected corpse still accepted for walking")
+	}
+	c.X = f.world.Self.X + 2
+	_, err := s.ResurrectOnce(supportPolicyContext(), &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: 5, SpellId: 2006})
+	if status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
+		t.Fatal("cast on old corpse", err)
+	}
+}
+
+func TestSelectedRemoteCorpseRequestsItsPartyOwnerOnce(t *testing.T) {
+	s, f, req, policy, _ := targetMovementFixture(t)
+	c := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, MapKnown: true, Present: true, PositionKnown: true, X: 54, FlagsKnown: true, Flags: 4}
+	f.world.PlayerCorpses = []*worldv1.CorpseState{c}
+	req.TargetGuid = c.Guid
+	if _, err := s.ApproachTarget(policy, req); err != nil {
+		t.Fatal(err)
+	}
+	s.Tick(context.Background())
+	if countPackets(f, opcode.CMSGRequestPartyMemberStats) != 0 {
+		t.Fatal("queried a player outside the observed group")
+	}
+	f.party.Group.Members = append(f.party.Group.Members, &partyv1.Member{Guid: c.OwnerGuid, Online: true})
+	s.Tick(context.Background())
+	s.Tick(context.Background())
+	if n := countPackets(f, opcode.CMSGRequestPartyMemberStats); n != 1 {
+		t.Fatalf("wanted one ordinary party read for the selected corpse, got %d", n)
+	}
+	for _, pkt := range f.packets {
+		if pkt.Opcode == opcode.CMSGRequestPartyMemberStats && (len(pkt.Payload) != 8 || binary.LittleEndian.Uint64(pkt.Payload) != c.OwnerGuid) {
+			t.Fatal("wrong requested patient", pkt)
+		}
 	}
 }

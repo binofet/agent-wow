@@ -68,6 +68,42 @@ func (s *Service) resurrectionTargetLocked(w *worldv1.SnapshotResponse, owner ui
 	return 0
 }
 
+// An already-selected corpse can outlive an out-of-sight party member's
+// death. Request the ordinary party stats once for this observed body, even
+// when the member was already alive before this observer joined the visit.
+func (s *Service) requestSelectedCorpsePatientLocked(ctx context.Context, w *worldv1.SnapshotResponse) {
+	movement := &s.targetMovement.view
+	if movement.TargetGuid>>48 != 0xf101 || movement.Phase == "stopped" || !s.matchesCurrentEncounterVisitLocked(w) {
+		return
+	}
+	for _, c := range w.PlayerCorpses {
+		if c.GetGuid() != movement.TargetGuid || c.OwnerGuid == 0 || c.OwnerGuid == s.selfGUID || !c.Present ||
+			!c.MapKnown || c.MapId != w.Self.MapId || !c.FlagsKnown || c.Flags&1 != 0 || c.OwnerObservedAliveAfterCreation {
+			continue
+		}
+		if s.corpsePatientVisit == w.VisitRevision && s.queriedCorpsePatients[c.Guid] == c.OwnerGuid {
+			return
+		}
+		p := observedHealingPlayer(w, c.OwnerGuid)
+		if p.GetPresent() && p.GetAliveKnown() || !s.currentHealPartyLocked(ctx)[c.OwnerGuid] {
+			return
+		}
+		// Retain only requests for exact bodies still observed in this visit.
+		requested := make(map[uint64]uint64)
+		if s.corpsePatientVisit == w.VisitRevision {
+			for _, body := range w.PlayerCorpses {
+				if owner := body.GetOwnerGuid(); owner != 0 && s.queriedCorpsePatients[body.Guid] == owner {
+					requested[body.Guid] = owner
+				}
+			}
+		}
+		requested[c.Guid] = c.OwnerGuid
+		s.corpsePatientVisit, s.queriedCorpsePatients = w.VisitRevision, requested
+		_ = s.sendPacketLocked(ctx, opcode.CMSGRequestPartyMemberStats, binary.LittleEndian.AppendUint64(nil, c.OwnerGuid))
+		return
+	}
+}
+
 // Resolve the real player/body independently of spell range. Lua can use the
 // resulting observed body to approach before requesting an exact resurrection.
 func (s *Service) resurrectionBodyLocked(w *worldv1.SnapshotResponse, owner uint64, team uint8) (uint64, position, bool) {
@@ -84,7 +120,7 @@ func (s *Service) resurrectionBodyLocked(w *worldv1.SnapshotResponse, owner uint
 	}
 	var body *worldv1.CorpseState
 	for _, c := range w.PlayerCorpses {
-		if c != nil && c.OwnerGuid == owner && c.Present && c.Guid>>48 == 0xf101 && c.FlagsKnown && c.Flags&1 == 0 && c.MapKnown && c.MapId == w.Self.MapId && c.PositionKnown && finite(position{c.X, c.Y, c.Z, c.Orientation}) {
+		if c != nil && c.OwnerGuid == owner && !c.OwnerObservedAliveAfterCreation && c.Present && c.Guid>>48 == 0xf101 && c.FlagsKnown && c.Flags&1 == 0 && c.MapKnown && c.MapId == w.Self.MapId && c.PositionKnown && finite(position{c.X, c.Y, c.Z, c.Orientation}) {
 			if body != nil {
 				return 0, position{}, false
 			}
