@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	qv1 "github.com/agent-wow/agent-wow/modules/buddy-quest-items/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -27,9 +28,20 @@ type objectItemTestSession struct {
 	beforeReturn   func()
 	writes         []*modv1.SendPacketRequest
 	writeErr       error
+	templateEntry  uint32
+	templateSpell  uint32
+	talents        *actionsv1.TalentStateResponse
 }
 
 func (f *objectItemTestSession) InvokeModule(ctx context.Context, in *modv1.InvokeModuleRequest, opts ...grpc.CallOption) (*modv1.InvokeModuleResponse, error) {
+	if in.Module == "buddy-actions" && in.Method == "talent_state" && f.talents != nil {
+		var q actionsv1.TalentStateRequest
+		if err := in.Request.UnmarshalTo(&q); err != nil || q.SessionId != "body" || q.SelfGuid != 4 {
+			return nil, errors.New("incorrect talent body")
+		}
+		body, err := anypb.New(f.talents)
+		return &modv1.InvokeModuleResponse{Result: body}, err
+	}
 	if in.Module == "buddy-world" && in.Method == "snapshot" {
 		var query worldv1.SnapshotRequest
 		if err := in.Request.UnmarshalTo(&query); err != nil || query.CreatureEntry != 0 || query.GameObjectEntry != 0 && query.GameObjectEntry != 148418 {
@@ -46,13 +58,13 @@ func (f *objectItemTestSession) InvokeModule(ctx context.Context, in *modv1.Invo
 func (f *objectItemTestSession) SendPacket(ctx context.Context, in *modv1.SendPacketRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	switch in.Opcode {
 	case opcode.CMSGItemQuerySingle:
-		if !bytes.Equal(in.Payload, u32(10460)) {
+		if !bytes.Equal(in.Payload, u32(f.templateEntry)) {
 			return nil, errors.New("incorrect template query")
 		}
 		p := bucketFixture()
-		binary.LittleEndian.PutUint32(p, 10460)
+		binary.LittleEndian.PutUint32(p, f.templateEntry)
 		at := 16 + len("Water Bucket") + 4 + 22*4 + 8 + 24 + 28 + 12
-		binary.LittleEndian.PutUint32(p[at:], 12253)
+		binary.LittleEndian.PutUint32(p[at:], f.templateSpell)
 		f.emit(opcode.SMSGItemQuerySingleResponse, p)
 		if f.afterQuery != nil {
 			f.afterQuery()
@@ -84,7 +96,7 @@ func objectItemRig(t *testing.T) (*Service, *objectItemTestSession, *qv1.UseItem
 	f.w.SelfMotionAuthority = &worldv1.OwnMotionAuthority{SelfGuid: 4, VisitRevision: 2, TransportScope: &modv1.TransportScope{SelfGuid: 4, ConnectionId: "socket", MapId: 109, VisitBound: true, VisitRevision: 9}}
 	f.w.RequestedGameObjects = []*worldv1.GameObjectState{{Guid: q.ObjectGuid, Entry: q.ObjectEntry, MapId: 109, MapKnown: true, Present: true, PositionKnown: true, PositionRevision: 7, TypeKnown: true, GameObjectType: 10, FlagsKnown: true, Flags: 32, StateKnown: true, State: 1}}
 	f.w.InventoryBags[0].Slots[5] = &worldv1.BackpackSlot{Slot: 5, ItemGuid: itemGUID, Entry: 10460, StackCount: 1, MetadataKnown: true}
-	session := &objectItemTestSession{fixture: f}
+	session := &objectItemTestSession{fixture: f, templateEntry: q.Source.Entry, templateSpell: q.SpellId}
 	s.session = session
 	return s, session, q
 }

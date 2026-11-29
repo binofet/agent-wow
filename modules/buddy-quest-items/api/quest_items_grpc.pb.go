@@ -24,6 +24,8 @@ const (
 	BuddyQuestItems_GetState_FullMethodName            = "/warcraftbuddy.questitems.v1.BuddyQuestItems/GetState"
 	BuddyQuestItems_UseItemOnObject_FullMethodName     = "/warcraftbuddy.questitems.v1.BuddyQuestItems/UseItemOnObject"
 	BuddyQuestItems_ItemOnObjectReceipt_FullMethodName = "/warcraftbuddy.questitems.v1.BuddyQuestItems/ItemOnObjectReceipt"
+	BuddyQuestItems_ApplyGlyph_FullMethodName          = "/warcraftbuddy.questitems.v1.BuddyQuestItems/ApplyGlyph"
+	BuddyQuestItems_GlyphReceipt_FullMethodName        = "/warcraftbuddy.questitems.v1.BuddyQuestItems/GlyphReceipt"
 	BuddyQuestItems_Attempt_FullMethodName             = "/warcraftbuddy.questitems.v1.BuddyQuestItems/Attempt"
 	BuddyQuestItems_Cancel_FullMethodName              = "/warcraftbuddy.questitems.v1.BuddyQuestItems/Cancel"
 	BuddyQuestItems_OnPacket_FullMethodName            = "/warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket"
@@ -37,6 +39,8 @@ type BuddyQuestItemsClient interface {
 	GetState(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*State, error)
 	UseItemOnObject(ctx context.Context, in *UseItemOnObjectRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error)
 	ItemOnObjectReceipt(ctx context.Context, in *ItemOnObjectReceiptRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error)
+	ApplyGlyph(ctx context.Context, in *ApplyGlyphRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error)
+	GlyphReceipt(ctx context.Context, in *ItemOnObjectReceiptRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error)
 	Attempt(ctx context.Context, in *AttemptRequest, opts ...grpc.CallOption) (*State, error)
 	Cancel(ctx context.Context, in *CancelRequest, opts ...grpc.CallOption) (*State, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -75,6 +79,26 @@ func (c *buddyQuestItemsClient) ItemOnObjectReceipt(ctx context.Context, in *Ite
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ItemOnObjectReceipt)
 	err := c.cc.Invoke(ctx, BuddyQuestItems_ItemOnObjectReceipt_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyQuestItemsClient) ApplyGlyph(ctx context.Context, in *ApplyGlyphRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ItemOnObjectReceipt)
+	err := c.cc.Invoke(ctx, BuddyQuestItems_ApplyGlyph_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyQuestItemsClient) GlyphReceipt(ctx context.Context, in *ItemOnObjectReceiptRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ItemOnObjectReceipt)
+	err := c.cc.Invoke(ctx, BuddyQuestItems_GlyphReceipt_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +152,8 @@ type BuddyQuestItemsServer interface {
 	GetState(context.Context, *emptypb.Empty) (*State, error)
 	UseItemOnObject(context.Context, *UseItemOnObjectRequest) (*ItemOnObjectReceipt, error)
 	ItemOnObjectReceipt(context.Context, *ItemOnObjectReceiptRequest) (*ItemOnObjectReceipt, error)
+	ApplyGlyph(context.Context, *ApplyGlyphRequest) (*ItemOnObjectReceipt, error)
+	GlyphReceipt(context.Context, *ItemOnObjectReceiptRequest) (*ItemOnObjectReceipt, error)
 	Attempt(context.Context, *AttemptRequest) (*State, error)
 	Cancel(context.Context, *CancelRequest) (*State, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
@@ -150,6 +176,12 @@ func (UnimplementedBuddyQuestItemsServer) UseItemOnObject(context.Context, *UseI
 }
 func (UnimplementedBuddyQuestItemsServer) ItemOnObjectReceipt(context.Context, *ItemOnObjectReceiptRequest) (*ItemOnObjectReceipt, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ItemOnObjectReceipt not implemented")
+}
+func (UnimplementedBuddyQuestItemsServer) ApplyGlyph(context.Context, *ApplyGlyphRequest) (*ItemOnObjectReceipt, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ApplyGlyph not implemented")
+}
+func (UnimplementedBuddyQuestItemsServer) GlyphReceipt(context.Context, *ItemOnObjectReceiptRequest) (*ItemOnObjectReceipt, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GlyphReceipt not implemented")
 }
 func (UnimplementedBuddyQuestItemsServer) Attempt(context.Context, *AttemptRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Attempt not implemented")
@@ -234,6 +266,42 @@ func _BuddyQuestItems_ItemOnObjectReceipt_Handler(srv interface{}, ctx context.C
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BuddyQuestItemsServer).ItemOnObjectReceipt(ctx, req.(*ItemOnObjectReceiptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyQuestItems_ApplyGlyph_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyGlyphRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestItemsServer).ApplyGlyph(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuestItems_ApplyGlyph_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestItemsServer).ApplyGlyph(ctx, req.(*ApplyGlyphRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyQuestItems_GlyphReceipt_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ItemOnObjectReceiptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestItemsServer).GlyphReceipt(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuestItems_GlyphReceipt_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestItemsServer).GlyphReceipt(ctx, req.(*ItemOnObjectReceiptRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -328,6 +396,14 @@ var BuddyQuestItems_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ItemOnObjectReceipt",
 			Handler:    _BuddyQuestItems_ItemOnObjectReceipt_Handler,
+		},
+		{
+			MethodName: "ApplyGlyph",
+			Handler:    _BuddyQuestItems_ApplyGlyph_Handler,
+		},
+		{
+			MethodName: "GlyphReceipt",
+			Handler:    _BuddyQuestItems_GlyphReceipt_Handler,
 		},
 		{
 			MethodName: "Attempt",
