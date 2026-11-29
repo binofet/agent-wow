@@ -9,6 +9,7 @@ import (
 
 	qv1 "github.com/agent-wow/agent-wow/modules/buddy-quest-items/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
@@ -121,6 +122,11 @@ func TestOwnedItemOnObservedGameObjectThroughNormalModule(t *testing.T) {
 		if r = get(); !r.OwnCastGoObserved || r.InventoryConsumedObserved {
 			t.Fatal(r)
 		}
+		again := proto.Clone(q).(*qv1.UseItemOnObjectRequest)
+		again.RequestId = "new_id_same_expendable"
+		if _, err := s.UseItemOnObject(ctx, again); err == nil || len(f.writes) != 1 {
+			t.Fatal("spent charge could be replayed before inventory confirmation")
+		}
 		f.w.InventoryRevision++
 		f.w.InventoryBags[0].Slots[5] = &worldv1.BackpackSlot{Slot: 5}
 		if r = get(); !r.InventoryConsumedObserved || r.Phase != "own_cast_and_consumption_observed" {
@@ -128,6 +134,20 @@ func TestOwnedItemOnObservedGameObjectThroughNormalModule(t *testing.T) {
 		}
 		if r, err = s.UseItemOnObject(ctx, q); err != nil || !r.OwnCastGoObserved || len(f.writes) != 1 {
 			t.Fatal(r, err, len(f.writes))
+		}
+	})
+	t.Run("known socket refusal cannot acquire later inventory evidence", func(t *testing.T) {
+		s, f, q := objectItemRig(t)
+		f.writeErr = modcb.PacketNotDispatchedError("visit changed before write")
+		r, err := s.UseItemOnObject(context.Background(), q)
+		if err != nil || r.Phase != "not_dispatched" || r.TransportWritten || r.WriteUnconfirmed {
+			t.Fatal(r, err)
+		}
+		f.w.InventoryRevision++
+		f.w.InventoryBags[0].Slots[5] = &worldv1.BackpackSlot{Slot: 5}
+		r, err = s.ItemOnObjectReceipt(context.Background(), &qv1.ItemOnObjectReceiptRequest{SessionId: "body", SelfGuid: 4, RequestId: q.RequestId})
+		if err != nil || r.InventoryConsumedObserved || r.Phase != "not_dispatched" {
+			t.Fatal(r, err)
 		}
 	})
 	t.Run("slot removed during template read", func(t *testing.T) {

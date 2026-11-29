@@ -19,6 +19,7 @@ import (
 )
 
 type objectItemAttempt struct {
+	consumesItem  bool
 	receipt       *qv1.ItemOnObjectReceipt
 	epoch         uint64
 	templateReady chan struct{}
@@ -131,7 +132,7 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	}
 	for _, prior := range s.objectUses {
 		r := prior.receipt
-		if r.Request.Source.ItemGuid == q.Source.ItemGuid && r.TransportAttempted && !r.OwnCastGoObserved && r.ServerFailureCode == nil && r.Phase != "not_dispatched" {
+		if r.Request.Source.ItemGuid == q.Source.ItemGuid && r.TransportAttempted && (!r.OwnCastGoObserved || prior.consumesItem && !r.InventoryConsumedObserved) && r.ServerFailureCode == nil && r.Phase != "not_dispatched" {
 			s.mu.Unlock()
 			return nil, status.Error(codes.FailedPrecondition, "previous use of the selected item remains unconfirmed")
 		}
@@ -176,10 +177,10 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 			s.mu.Unlock()
 		}
 	}
-	allowed := false
+	allowed, consumesItem := false, false
 	for _, use := range uses {
 		if use.id == q.SpellId {
-			allowed = true
+			allowed, consumesItem = true, use.charges == -1
 			break
 		}
 	}
@@ -198,6 +199,7 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	s.castCount++
 	current := w.GetSelfMotionAuthority().GetTransportScope()
 	op.scope = &modv1.TransportScope{ConnectionId: current.ConnectionId, SelfGuid: current.SelfGuid, VisitBound: true, VisitRevision: current.VisitRevision, MapId: current.MapId}
+	op.consumesItem = consumesItem
 	op.receipt.CastCount = uint32(s.castCount)
 	body, _ := useItemOnObject(q.Source.Bag, q.Source.Slot, q.Source.ItemGuid, s.castCount, q.SpellId, q.ObjectGuid)
 	op.receipt.TransportAttempted = true
@@ -236,7 +238,7 @@ func (s *Service) ItemOnObjectReceipt(ctx context.Context, q *qv1.ItemOnObjectRe
 		return nil, status.Error(codes.NotFound, "unknown item-use request")
 	}
 	r := op.receipt
-	if !r.TransportAttempted || r.InventoryConsumedObserved || r.ServerFailureCode != nil || op.epoch != s.objectEpoch {
+	if r.Phase == "not_dispatched" || !r.TransportAttempted || r.InventoryConsumedObserved || r.ServerFailureCode != nil || op.epoch != s.objectEpoch {
 		out := op.result()
 		s.mu.Unlock()
 		return out, nil
