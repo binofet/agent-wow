@@ -66,10 +66,12 @@ local function range_allows_cast(spell, distance)
     (distance == nil or distance >= spell.minRange and distance <= spell.maxRange)
 end
 
-local function can_heal(patient, selfGuid, spells)
+local function can_heal(patient, selfGuid, spells, stationary)
   if patient.guid == selfGuid then return true end
   for _, spell in ipairs(spells) do
-    if not spell.selfOnly and spell.maxRange > 0 and
+    if stationary then
+      if patient.distance~=nil and range_allows_cast(spell,patient.distance) then return true end
+    elseif not spell.selfOnly and spell.maxRange > 0 and
         (patient.distance == nil or patient.distance >= spell.minRange) then return true end
   end
   return false
@@ -134,7 +136,7 @@ local function hold_refusal(guid, reason)
   end
 end
 
-local function choose_cast(view, explicit, allow_busy)
+local function choose_cast(view, explicit, allow_busy, stationary)
   local caster = view.caster
   if type(caster) ~= "table" or not allow_busy and caster.ready ~= true or
       type(caster.guid) ~= "string" or type(caster.mana) ~= "number" or caster.mana < 0 or
@@ -149,7 +151,7 @@ local function choose_cast(view, explicit, allow_busy)
         not (position_unknown(view, patient) and requires_measurement(patient.guid)) and
         (patient.guid == caster.guid or patient.distance == nil or
           type(patient.distance) == "number" and patient.distance >= 0 and patient.distance < math.huge) and
-        prefer_patient(patient, target, caster.guid) and can_heal(patient, caster.guid, spells) then
+        prefer_patient(patient, target, caster.guid) and can_heal(patient, caster.guid, spells, stationary) then
       target = patient
     end
   end
@@ -282,7 +284,7 @@ return {
     local view = observation
     observation, sequence = nil, nil
     if #frame.pending ~= 0 then return {} end
-    local target, rank = choose_cast(view, request_pending)
+    local target, rank = choose_cast(view, request_pending, false, input.stationary)
     if view.caster and view.caster.ready == true then request_pending = false end
     if not target then return {} end
     proposed = {target=target.guid, spell=rank.spellId}

@@ -1691,7 +1691,7 @@ class OwnerControlToolTests(unittest.TestCase):
         self.assertEqual(specs['follow']['parameters']['properties'],dict(enabled=dict(type='boolean')))
         self.assertEqual(specs['request_buffs']['parameters']['properties'],{})
         guidance=specs['gameplay_command']['description']
-        for task in ('engage','control','focus','kill_order','wait_for_pull','cancel_task','cast_spell','cancel_spell'):
+        for task in ('engage','control','focus','kill_order','wait_here','resume_follow','wait_for_pull','cancel_task','cast_spell','cancel_spell'):
             self.assertIn(task,guidance)
         self.owner=False
         self.assertFalse({'follow','gameplay_command','request_buffs','spell_inspect'} &
@@ -1760,10 +1760,13 @@ class OwnerControlToolTests(unittest.TestCase):
         self.assertEqual(len(self.rpc.writes),2)
 
     def test_lua_command_and_buff_use_fixed_installed_routes_with_delivery_only(self):
-        value=dict(task='wait_for_pull',id='wait-1',ownerGuid='3',responseYards=10)
+        value=dict(task='wait_here',id='wait-1')
         result=self.tools.dispatch('gameplay_command',dict(value=value))
         self.assertTrue(result['ok'],result);self.assertTrue(result['result']['deliveryOnly'])
         self.assertFalse(result['result']['gameEffectClaimed'])
+        self.assertEqual(result['result']['application'],dict(known=False,reason='queued_delivery_only',
+            observePath='latestDecision.output.task',expectedTaskId='wait-1',expectedPhase='waiting_here',
+            nativeMethod='buddy-actions.status',expectedMovementOwner='task:wait-1'))
         self.assertEqual(result['result']['observe']['arguments'],dict(method='session.policy_state',params={}))
         self.assertEqual(self.rpc.writes,[('session.send_event',dict(sessionId='aw-123',characterGuid='4',kind='command',value=value))])
         buffs=self.tools.dispatch('request_buffs',{})
