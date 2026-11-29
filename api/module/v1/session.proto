@@ -52,6 +52,9 @@ message TransportScope {
   // Set only on a natural-landing menu request and a matching menu physically
   // received after that request was written. Not an acknowledgement of arrival.
   uint64 taxi_arrival_query_revision = 16;
+  // Require the last known written UI selection on this connection/visit.
+  // It proves ordered client input, never a server target acknowledgement.
+  uint64 expected_selection_guid = 17;
 }
 
 // Flat owner-ordered protocol observations, not a route or a visit history.

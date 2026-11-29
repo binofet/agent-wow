@@ -367,9 +367,9 @@ func compatibleWorldPacket(packet protoreflect.MessageDescriptor) bool {
 		return true
 	}
 	// Subsequent published revisions append the transfer, summon-offer,
-	// selection and taxi-menu witnesses. Match each exact canonical prefix.
+	// selection, taxi-menu and selected-command witnesses. Match each exact canonical prefix.
 	switch len(actual.Field) {
-	case 13, 14, 15, 16:
+	case 13, 14, 15, 16, 17:
 		expected.Field = expected.Field[:len(actual.Field)]
 	default:
 		return false

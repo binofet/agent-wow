@@ -252,7 +252,7 @@ class SessionTransport:
         if not isinstance(prefix,list) or not all(isinstance(x,str) and '\0' not in x for x in prefix):
             raise ValueError('transport prefix must be an argv list')
         self.prefix=prefix
-    def send(self, opcode, payload, expected_session, *, final_check=None):
+    def send(self, opcode, payload, expected_session, *, final_check=None, selection_scope=None):
         attempted=False
         try:
             live=self.rpc.call('buddy-actions.status',{})
@@ -262,6 +262,9 @@ class SessionTransport:
                     or not isinstance(sid,str) or not re.fullmatch(r'aw-[0-9]+',sid)):
                 raise ValueError('authenticated Lotharen body changed before packet write')
             message=b'\x08'+_varint(opcode)+b'\x12'+_varint(len(payload))+payload
+            if selection_scope is not None:
+                encoded=_selection_scope_wire(selection_scope)
+                message+=b'\x1a'+_varint(len(encoded))+encoded
             wire=struct.pack('>BI',0,len(message))+message
             socket=self.config.get('socketTemplate','/tmp/{session}/0/session.sock').format(session=sid)
             curl=[self.config.get('curl','curl'),'--silent','--show-error','--fail','--max-time','5',
@@ -302,8 +305,13 @@ class SessionTransport:
         result['targetAdmission']=last[0]
         result['targetEffect']=selected_target_effect(self.rpc,sid,expected)
         return result
-    def select(self,guid,sid):
-        return self.send(0x13d,struct.pack('<Q',int(guid)),sid)
+    def select(self,guid,sid,*,selection_scope=None):
+        return self.send(0x13d,struct.pack('<Q',int(guid)),sid,selection_scope=selection_scope)
+
+    def gm_selected_player(self,command,sid,scope):
+        if not _selected_player_skill_command(command):raise ValueError('exact supported player skill command required')
+        payload=struct.pack('<II',1,7)+command.encode('ascii')+b'\0'
+        return self.send(0x95,payload,sid,selection_scope=scope)
 
 
 
@@ -346,7 +354,38 @@ def selection_evidence(rpc,sid,requested=None):
         observedSelectedObjectKind='unit' if selected in local_units else 'corpse' if selected in local else None,
         resolutionEvidence='client_observation_only_not_realm_command_receipt',
         unresolvedSelectionMayUseSelf=True,realmCommandTargetKnown=False,
-        rawSelf=own,actionsPosition=actions.get('position'))
+        rawSelf=own,actionsPosition=actions.get('position'),
+        requestedPlayerPresent=target in {str(p.get('guid')) for p in [own,world.get('owner',{}),*world.get('nearbyPlayers',[])] if str(p.get('guid')) in local},
+        physicalVisit=world.get('selfMotionAuthority'))
+
+
+
+def _selected_player_skill_command(command):
+    if not isinstance(command,str):return False
+    m=re.fullmatch(r'\.setskill ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,4}) ([1-9][0-9]{0,4})',command,re.I)
+    return bool(m and int(m[1])<2**32 and int(m[2])<=int(m[3])<=65535)
+
+
+def _selection_input_scope(evidence,guid):
+    if not evidence.get('requestedPlayerPresent') or not re.fullmatch(r'[1-9][0-9]{0,14}',guid) or int(guid)>=2**48:
+        raise ValueError('exact currently visible same-map player required')
+    physical=evidence.get('physicalVisit') or {};scope=physical.get('transportScope') or {}
+    def positive(value):
+        return isinstance(value,(str,int)) and not isinstance(value,bool) and re.fullmatch(r'[1-9][0-9]{0,19}',str(value)) and int(value)<2**64
+    if str(physical.get('selfGuid'))!='87' or not positive(evidence.get('worldVisitRevision')) or str(physical.get('visitRevision'))!=str(evidence['worldVisitRevision']) or \
+       str(scope.get('selfGuid'))!='87' or scope.get('visitBound') is not True or not positive(scope.get('visitRevision')) or \
+       not isinstance(scope.get('connectionId'),str) or not 0<len(scope['connectionId'])<=256 or \
+       (scope.get('mapId',0)!=(evidence.get('rawSelf') or {}).get('mapId',0)):
+        raise ValueError('current physical player-command visit required')
+    return dict(connectionId=scope['connectionId'],selfGuid='87',visitBound=True,visitRevision=str(scope['visitRevision']),mapId=scope.get('mapId',0))
+
+
+def _selection_scope_wire(scope):
+    connection=scope['connectionId'].encode('utf-8')
+    out=b'\x0a'+_varint(len(connection))+connection
+    for field,key in ((2,'selfGuid'),(3,'visitBound'),(4,'visitRevision'),(5,'mapId'),(17,'expectedSelectionGuid')):
+        if scope.get(key):out+=_varint(field<<3)+_varint(int(scope[key]))
+    return out
 
 
 def _feedback_cursor(value):
@@ -378,6 +417,11 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
         out=dict(sessionId=sid,selectedGuid=select_guid,command=command,transportWritten=False,
             selectionTransportWritten=False,commandTransportWritten=False,gameEffectClaimed=False)
         target_expected=None
+        player_scope=None
+        if select_guid is not None and _selected_player_skill_command(command):
+            catalog=rpc.call('session.describe',{})
+            if catalog.get('sessionId')!=sid or str(catalog.get('characterGuid'))!='87' or catalog.get('selectedCommandScopeSupported') is not True:
+                out['completion']='selected_player_scope_unsupported; no packet sent or queued';return out
         if _selected_target_command_mode(command) is not None:
             if _selected_target_command_mode(command)!='exact':
                 out.update(completion='die_target_not_dispatched',targetAdmission=dict(allowed=False,
@@ -393,14 +437,19 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
         except Exception as error:
             if select_guid is not None:raise
             out['selection']=dict(available=False,error=str(error),realmCommandTargetKnown=False)
+        if select_guid is not None and _selected_player_skill_command(command):
+            player_scope=_selection_input_scope(out['selection'],select_guid)
+            out['inputSelectionBinding']=dict(expectedPlayerGuid=select_guid,evidence='ordered_client_input_not_server_echo')
         if command is not None and command_guard is not None:
             admitted=command_guard(out,'before_selection')
             if admitted is not None:
                 out.update(completion='same_request_command_unsettled; no packet sent or queued',repeatAdmission=admitted)
                 return out
         if select_guid is not None:
-            if not out['selection']['selectionMatches']:
-                try:transport.select(select_guid,sid)
+            if player_scope is not None or not out['selection']['selectionMatches']:
+                try:
+                    if player_scope is not None:transport.select(select_guid,sid,selection_scope=player_scope)
+                    else:transport.select(select_guid,sid)
                 except Exception as error:
                     if getattr(error,'packet_dispatched',None) is False:
                         out.update(completion='selection_not_dispatched',selectionError=str(error))
@@ -426,7 +475,7 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
                     except Exception as error:
                         out.update(completion='selection_written_evidence_unavailable; no command was sent or queued',selectionEvidenceError=str(error))
                         return out
-            if not out['selection']['selectionMatches']:
+            if player_scope is None and not out['selection']['selectionMatches']:
                 if target_expected is not None:
                     out['targetAdmission']=dict(out['targetAdmission'],allowed=False,knownNotDispatched=True,
                         knownNoCommand=True,selectionConfirmed=False,reason='gm_target_intended_selection_not_observed',
@@ -453,14 +502,20 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
             except Exception as error:
                 out.update(completion='selection_evidence_unavailable; no command was sent or queued',selectionEvidenceError=str(error))
                 return out
-            if not out['selection']['selectionMatches']:
+            if player_scope is not None:
+                if _selection_input_scope(out['selection'],select_guid)!=player_scope:
+                    out['completion']='player_visit_changed_before_command; no command was sent or queued';return out
+            elif not out['selection']['selectionMatches']:
                 out['completion']='selection_changed_before_command; no command was sent or queued'
                 return out
         def final_command_guard(code,payload):
             if code!=0x95:return
             if select_guid is not None:
                 out['selection']=selection_evidence(rpc,sid,select_guid)
-                if not out['selection']['selectionMatches']:
+                if player_scope is not None:
+                    if _selection_input_scope(out['selection'],select_guid)!=player_scope:
+                        raise ValueError('selected player visit changed at final command boundary')
+                elif not out['selection']['selectionMatches']:
                     if target_expected is not None:
                         raise TargetNotDispatched(dict(out['targetAdmission'],allowed=False,
                             knownNotDispatched=True,knownNoCommand=True,reason='gm_target_selection_changed_at_boundary',
@@ -474,7 +529,8 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
                     raise ValueError('same request command is unsettled; no command packet sent')
         transport.before_packet=final_command_guard
         try:
-            receipt=(transport.gm(command,sid,expected_target=target_expected,owner_guid=target_owner_guid)
+            receipt=(transport.gm_selected_player(command,sid,dict(player_scope,expectedSelectionGuid=select_guid)) if player_scope is not None else
+                transport.gm(command,sid,expected_target=target_expected,owner_guid=target_owner_guid)
                 if target_expected is not None else transport.gm(command,sid))
         except Exception as error:
             if isinstance(error,TargetNotDispatched):out['targetAdmission']=error.admission
