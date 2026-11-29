@@ -36,22 +36,22 @@ func (s *Service) objectBusyLocked() bool {
 		return false
 	}
 	r := op.receipt
-	return r.Phase != "not_dispatched" && r.ServerFailureCode == nil && !r.OwnCastGoObserved
+	return r.Phase != "not_dispatched" && r.ServerFailureCode == nil &&
+		(!r.OwnCastGoObserved || r.GlyphSocket != nil && !r.RequestedGlyphObserved)
 }
 
-func validObjectItem(q *qv1.UseItemOnObjectRequest) bool {
+func validCarriedItem(q *qv1.UseItemOnObjectRequest) bool {
 	if q.GetSource().GetEntry() == 0 || q.Source.Count == 0 || q.SelfGuid == 0 || q.SelfGuid>>48 != 0 ||
-		q.SpellId == 0 || q.VisitRevision == 0 || q.ExpectedInventoryRevision == 0 || q.ExpectedObjectPositionRevision == 0 ||
-		q.ObjectEntry == 0 || uint32(q.ObjectGuid>>24&0xffffff) != q.ObjectEntry || !requestPattern.MatchString(q.RequestId) {
+		q.SpellId == 0 || q.VisitRevision == 0 || q.ExpectedInventoryRevision == 0 || !requestPattern.MatchString(q.RequestId) {
 		return false
 	}
-	_, err := useItemOnObject(q.Source.Bag, q.Source.Slot, q.Source.ItemGuid, 0, q.SpellId, q.ObjectGuid)
+	_, err := useItemHeader(q.Source.Bag, q.Source.Slot, q.Source.ItemGuid, 0, q.SpellId, 0)
 	return err == nil
 }
 
 // World provides both sides of the binding in one observation. The GUID, slot
 // and stack are supplied by the caller; a different copy is never substituted.
-func (s *Service) observeObjectItem(ctx context.Context, q *qv1.UseItemOnObjectRequest) (*worldv1.SnapshotResponse, error) {
+func (s *Service) observeCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequest, glyph *qv1.GlyphSocket) (*worldv1.SnapshotResponse, error) {
 	a := &actionsv1.State{}
 	if err := s.invoke(ctx, "buddy-actions", "status", &emptypb.Empty{}, a); err != nil {
 		return nil, err
@@ -81,6 +81,16 @@ func (s *Service) observeObjectItem(ctx context.Context, q *qv1.UseItemOnObjectR
 	if !proto.Equal(bag.items[q.Source.ItemGuid], q.Source) {
 		return nil, errors.New("selected carried item, slot or stack changed")
 	}
+	if glyph != nil {
+		rev, value, err := s.readGlyphSlot(ctx, q, glyph)
+		if err != nil {
+			return nil, err
+		}
+		if rev != glyph.ExpectedTalentRevision || value != glyph.GetExpectedPreviousGlyph() {
+			return nil, errors.New("active talent revision or selected glyph socket changed")
+		}
+		return w, nil
+	}
 	var found bool
 	for _, g := range w.RequestedGameObjects {
 		if g.GetGuid() != q.ObjectGuid {
@@ -108,9 +118,14 @@ func (s *Service) itemNotDispatched(op *objectItemAttempt, reason string) (*qv1.
 // A cold normal item-template query is read-only. Recheck the actual item,
 // object and current visit after its reply and before admitting the use.
 func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectRequest) (*qv1.ItemOnObjectReceipt, error) {
-	if !validObjectItem(q) {
+	if !validCarriedItem(q) || q.ExpectedObjectPositionRevision == 0 || q.ObjectEntry == 0 ||
+		uint32(q.ObjectGuid>>24&0xffffff) != q.ObjectEntry || q.ObjectGuid>>48 != 0xf110 || q.ObjectGuid&0xffffff == 0 {
 		return nil, status.Error(codes.InvalidArgument, "exact body, visit, item, object, spell, revisions and request ID required")
 	}
+	return s.useCarriedItem(ctx, q, nil)
+}
+
+func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequest, glyph *qv1.GlyphSocket) (*qv1.ItemOnObjectReceipt, error) {
 	q = proto.Clone(q).(*qv1.UseItemOnObjectRequest)
 	s.mu.Lock()
 	if q.SessionId != s.state.SessionId || q.SelfGuid != s.self {
@@ -118,7 +133,7 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 		return nil, status.Error(codes.FailedPrecondition, "current session and body required")
 	}
 	if prior := s.objectUses[q.RequestId]; prior != nil {
-		if !proto.Equal(prior.receipt.Request, q) {
+		if !proto.Equal(prior.receipt.Request, q) || !proto.Equal(prior.receipt.GlyphSocket, glyph) {
 			s.mu.Unlock()
 			return nil, status.Error(codes.AlreadyExists, "request ID already bound to a different item use")
 		}
@@ -132,6 +147,12 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	}
 	for _, prior := range s.objectUses {
 		r := prior.receipt
+		if glyph != nil && r.GlyphSocket != nil && glyph.GetSpecIndex() == r.GlyphSocket.GetSpecIndex() &&
+			glyph.GetSlotIndex() == r.GlyphSocket.GetSlotIndex() && r.TransportAttempted && !r.RequestedGlyphObserved &&
+			r.ServerFailureCode == nil && r.Phase != "not_dispatched" {
+			s.mu.Unlock()
+			return nil, status.Error(codes.FailedPrecondition, "previous use of the selected glyph socket remains unconfirmed")
+		}
 		if r.Request.Source.ItemGuid == q.Source.ItemGuid && r.TransportAttempted && (!r.OwnCastGoObserved || prior.consumesItem && !r.InventoryConsumedObserved) && r.ServerFailureCode == nil && r.Phase != "not_dispatched" {
 			s.mu.Unlock()
 			return nil, status.Error(codes.FailedPrecondition, "previous use of the selected item remains unconfirmed")
@@ -144,7 +165,7 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	if s.objectUses == nil {
 		s.objectUses = make(map[string]*objectItemAttempt)
 	}
-	op := &objectItemAttempt{receipt: &qv1.ItemOnObjectReceipt{Request: q, Phase: "reserved"}, epoch: s.objectEpoch}
+	op := &objectItemAttempt{receipt: &qv1.ItemOnObjectReceipt{Request: q, GlyphSocket: glyph, Phase: "reserved"}, epoch: s.objectEpoch}
 	s.objectUses[q.RequestId], s.objectLast = op, op
 	uses, known := s.itemTemplateCache[q.Source.Entry]
 	s.mu.Unlock()
@@ -152,7 +173,7 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	call, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	if !known {
-		if _, err := s.observeObjectItem(call, q); err != nil {
+		if _, err := s.observeCarriedItem(call, q, glyph); err != nil {
 			return s.itemNotDispatched(op, err.Error())
 		}
 		s.mu.Lock()
@@ -187,7 +208,7 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	if !allowed {
 		return s.itemNotDispatched(op, "selected spell is not an on-use spell on the observed item template")
 	}
-	w, err := s.observeObjectItem(call, q)
+	w, err := s.observeCarriedItem(call, q, glyph)
 	if err != nil {
 		return s.itemNotDispatched(op, err.Error())
 	}
@@ -201,7 +222,13 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	op.scope = &modv1.TransportScope{ConnectionId: current.ConnectionId, SelfGuid: current.SelfGuid, VisitBound: true, VisitRevision: current.VisitRevision, MapId: current.MapId}
 	op.consumesItem = consumesItem
 	op.receipt.CastCount = uint32(s.castCount)
-	body, _ := useItemOnObject(q.Source.Bag, q.Source.Slot, q.Source.ItemGuid, s.castCount, q.SpellId, q.ObjectGuid)
+	var body []byte
+	if glyph != nil {
+		body, _ = useItemHeader(q.Source.Bag, q.Source.Slot, q.Source.ItemGuid, s.castCount, q.SpellId, glyphTargetMask)
+		binary.LittleEndian.PutUint32(body[15:], glyph.GetSlotIndex())
+	} else {
+		body, _ = useItemOnObject(q.Source.Bag, q.Source.Slot, q.Source.ItemGuid, s.castCount, q.SpellId, q.ObjectGuid)
+	}
 	op.receipt.TransportAttempted = true
 	op.receipt.Phase = "outcome_unconfirmed"
 	s.mu.Unlock()
@@ -226,40 +253,63 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	return op.result(), nil
 }
 
-func (s *Service) canObserveItemConsumptionLocked(op *objectItemAttempt) bool {
+func (s *Service) canObserveItemOutcomeLocked(op *objectItemAttempt) bool {
 	r := op.receipt
 	return op.epoch == s.objectEpoch && (r.TransportWritten || r.WriteUnconfirmed) &&
-		r.Phase != "not_dispatched" && r.ServerFailureCode == nil && !r.InventoryConsumedObserved
+		r.Phase != "not_dispatched" && r.ServerFailureCode == nil
 }
 
 func (s *Service) ItemOnObjectReceipt(ctx context.Context, q *qv1.ItemOnObjectReceiptRequest) (*qv1.ItemOnObjectReceipt, error) {
+	return s.readItemReceipt(ctx, q, false)
+}
+
+func (s *Service) GlyphReceipt(ctx context.Context, q *qv1.ItemOnObjectReceiptRequest) (*qv1.ItemOnObjectReceipt, error) {
+	return s.readItemReceipt(ctx, q, true)
+}
+
+func (s *Service) readItemReceipt(ctx context.Context, q *qv1.ItemOnObjectReceiptRequest, glyph bool) (*qv1.ItemOnObjectReceipt, error) {
 	s.mu.Lock()
 	if q.GetSessionId() != s.state.SessionId || q.GetSelfGuid() != s.self || !requestPattern.MatchString(q.GetRequestId()) {
 		s.mu.Unlock()
 		return nil, status.Error(codes.InvalidArgument, "original body, session and request required")
 	}
 	op := s.objectUses[q.RequestId]
-	if op == nil {
+	if op == nil || (op.receipt.GlyphSocket != nil) != glyph {
 		s.mu.Unlock()
 		return nil, status.Error(codes.NotFound, "unknown item-use request")
 	}
 	r := op.receipt
-	if !s.canObserveItemConsumptionLocked(op) {
+	wantGlyph := glyph && !r.RequestedGlyphObserved
+	if !s.canObserveItemOutcomeLocked(op) || r.InventoryConsumedObserved && !wantGlyph {
 		out := op.result()
 		s.mu.Unlock()
 		return out, nil
 	}
-	req := r.Request
+	req, socket := r.Request, r.GlyphSocket
 	s.mu.Unlock()
+	var talentRevision string
+	if wantGlyph {
+		rev, value, err := s.readGlyphSlot(ctx, req, socket)
+		if err == nil && value == socket.GlyphId && laterTalentRevision(socket.ExpectedTalentRevision, rev) {
+			talentRevision = rev
+		}
+	}
 	w := &worldv1.SnapshotResponse{}
-	err := s.invoke(ctx, "buddy-world", "snapshot", &worldv1.SnapshotRequest{}, w)
+	worldErr := s.invoke(ctx, "buddy-world", "snapshot", &worldv1.SnapshotRequest{}, w)
 	var bag view
-	if err == nil {
-		err = bag.readCarriedItems(w)
+	var bagErr error
+	if worldErr == nil {
+		bagErr = bag.readCarriedItems(w)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil && s.canObserveItemConsumptionLocked(op) && w.GetSelf().GetPresent() && w.Self.Guid == s.self && w.VisitRevision == req.VisitRevision && w.InventoryRevision > req.ExpectedInventoryRevision &&
+	if worldErr != nil || !s.canObserveItemOutcomeLocked(op) || !w.GetSelf().GetPresent() || w.Self.Guid != s.self || w.VisitRevision != req.VisitRevision {
+		return op.result(), nil
+	}
+	if talentRevision != "" && !r.RequestedGlyphObserved && sameGlyphVisit(w, op.scope) {
+		r.RequestedGlyphObserved, r.ObservedTalentRevision = true, talentRevision
+	}
+	if bagErr == nil && !r.InventoryConsumedObserved && w.InventoryRevision > req.ExpectedInventoryRevision &&
 		w.InventoryRevision >= r.ObservedInventoryRevision {
 		r.ObservedInventoryRevision = w.InventoryRevision
 		cur := bag.items[req.Source.ItemGuid]
@@ -316,7 +366,7 @@ func (s *Service) observeObjectUsePacketLocked(p *modv1.WorldPacket) {
 	}
 	switch p.Opcode {
 	case opcode.SMSGSpellStart, opcode.SMSGSpellGo, opcode.SMSGCastFailed, opcode.SMSGSpellFailure:
-		e, err := decodeCast(p.Opcode, p.Payload)
+		e, err := decodeItemCast(p.Opcode, p.Payload, r.GlyphSocket != nil)
 		if err != nil || e.spell != req.SpellId || uint32(e.count) != r.CastCount || e.caster != 0 && e.caster != s.self {
 			return
 		}
@@ -326,7 +376,14 @@ func (s *Service) observeObjectUsePacketLocked(p *modv1.WorldPacket) {
 			r.Reason = "matching cast failure"
 			return
 		}
-		if e.caster != s.self || e.item != req.Source.ItemGuid || e.mask != objectTargetMask || e.object != req.ObjectGuid {
+		if e.caster != s.self || e.item != req.Source.ItemGuid {
+			return
+		}
+		if r.GlyphSocket != nil {
+			if e.mask != glyphTargetMask {
+				return
+			}
+		} else if e.mask != objectTargetMask || e.object != req.ObjectGuid {
 			return
 		}
 		if e.kind == "start" {

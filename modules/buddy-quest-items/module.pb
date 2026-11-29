@@ -823,7 +823,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ª+
+ñ3
 +modules/buddy-quest-items/quest_items.protowarcraftbuddy.questitems.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto"|
 ItemBinding
 bag (Rbag
@@ -928,7 +928,29 @@ objectGuid!
 session_id (	R	sessionId
 	self_guid (RselfGuid
 
-request_id (	R	requestId"ñ
+request_id (	R	requestId"¡
+GlyphSocket8
+expected_talent_revision (	RexpectedTalentRevision"
+
+spec_index (H R	specIndexˆ"
+
+slot_index (HR	slotIndexˆ;
+expected_previous_glyph (HRexpectedPreviousGlyphˆ
+glyph_id (RglyphIdB
+_spec_indexB
+_slot_indexB
+_expected_previous_glyph"ô
+ApplyGlyphRequest
+
+session_id (	R	sessionId
+
+request_id (	R	requestId
+	self_guid (RselfGuid%
+visit_revision (RvisitRevision@
+source (2(.warcraftbuddy.questitems.v1.ItemBindingRsource>
+expected_inventory_revision (RexpectedInventoryRevision
+spell_id (RspellId@
+socket (2(.warcraftbuddy.questitems.v1.GlyphSocketRsocket"²
 ItemOnObjectReceiptM
 request (23.warcraftbuddy.questitems.v1.UseItemOnObjectRequestRrequest
 phase (	Rphase
@@ -943,7 +965,10 @@ cast_count (R	castCount/
 observed_inventory_revision
  (RobservedInventoryRevision3
 server_failure_code (H RserverFailureCodeˆ
-reason (	RreasonB
+reason (	RreasonK
+glyph_socket (2(.warcraftbuddy.questitems.v1.GlyphSocketRglyphSocket8
+requested_glyph_observed (RrequestedGlyphObserved8
+observed_talent_revision (	RobservedTalentRevisionB
 _server_failure_code"Q
 CancelRequest
 
@@ -962,11 +987,14 @@ session_id (	R	sessionId!
 	CANCELLED
 OUTCOME_UNCONFIRMED
 BLOCKED
-NO_CREDIT_OBSERVED2‘
+NO_CREDIT_OBSERVED2ü
 BuddyQuestItemsF
 GetState.google.protobuf.Empty".warcraftbuddy.questitems.v1.Statex
 UseItemOnObject3.warcraftbuddy.questitems.v1.UseItemOnObjectRequest0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt€
-ItemOnObjectReceipt7.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest0.warcraftbuddy.questitems.v1.ItemOnObjectReceiptZ
+ItemOnObjectReceipt7.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest0.warcraftbuddy.questitems.v1.ItemOnObjectReceiptn
+
+ApplyGlyph..warcraftbuddy.questitems.v1.ApplyGlyphRequest0.warcraftbuddy.questitems.v1.ItemOnObjectReceipty
+GlyphReceipt7.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest0.warcraftbuddy.questitems.v1.ItemOnObjectReceiptZ
 Attempt+.warcraftbuddy.questitems.v1.AttemptRequest".warcraftbuddy.questitems.v1.StateX
 Cancel*.warcraftbuddy.questitems.v1.CancelRequest".warcraftbuddy.questitems.v1.StateC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>

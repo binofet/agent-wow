@@ -268,6 +268,10 @@ type castEvent struct {
 }
 
 func decodeCast(op uint32, p []byte) (castEvent, error) {
+	return decodeItemCast(op, p, false)
+}
+
+func decodeItemCast(op uint32, p []byte, glyph bool) (castEvent, error) {
 	r := reader{data: p}
 	e := castEvent{}
 	switch op {
@@ -296,7 +300,7 @@ func decodeCast(op uint32, p []byte) (castEvent, error) {
 			}
 		}
 		e.mask = r.u32()
-		if e.mask&^uint32(0x42|objectTargetMask) != 0 {
+		if e.mask&^uint32(0x42|objectTargetMask) != 0 && !(glyph && e.mask == glyphTargetMask) {
 			return e, malformed
 		}
 		if e.mask&objectTargetMask != 0 {

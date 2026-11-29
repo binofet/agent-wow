@@ -1023,6 +1023,182 @@ func (x *ItemOnObjectReceiptRequest) GetRequestId() string {
 	return ""
 }
 
+type GlyphSocket struct {
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	ExpectedTalentRevision string                 `protobuf:"bytes,1,opt,name=expected_talent_revision,json=expectedTalentRevision,proto3" json:"expected_talent_revision,omitempty"`
+	SpecIndex              *uint32                `protobuf:"varint,2,opt,name=spec_index,json=specIndex,proto3,oneof" json:"spec_index,omitempty"`
+	SlotIndex              *uint32                `protobuf:"varint,3,opt,name=slot_index,json=slotIndex,proto3,oneof" json:"slot_index,omitempty"`                                       // Zero-based client glyph socket, 0 through 5.
+	ExpectedPreviousGlyph  *uint32                `protobuf:"varint,4,opt,name=expected_previous_glyph,json=expectedPreviousGlyph,proto3,oneof" json:"expected_previous_glyph,omitempty"` // GlyphProperties ID; zero means observed empty.
+	GlyphId                uint32                 `protobuf:"varint,5,opt,name=glyph_id,json=glyphId,proto3" json:"glyph_id,omitempty"`                                                   // GlyphProperties ID from the selected item's apply-glyph spell.
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *GlyphSocket) Reset() {
+	*x = GlyphSocket{}
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GlyphSocket) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GlyphSocket) ProtoMessage() {}
+
+func (x *GlyphSocket) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GlyphSocket.ProtoReflect.Descriptor instead.
+func (*GlyphSocket) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *GlyphSocket) GetExpectedTalentRevision() string {
+	if x != nil {
+		return x.ExpectedTalentRevision
+	}
+	return ""
+}
+
+func (x *GlyphSocket) GetSpecIndex() uint32 {
+	if x != nil && x.SpecIndex != nil {
+		return *x.SpecIndex
+	}
+	return 0
+}
+
+func (x *GlyphSocket) GetSlotIndex() uint32 {
+	if x != nil && x.SlotIndex != nil {
+		return *x.SlotIndex
+	}
+	return 0
+}
+
+func (x *GlyphSocket) GetExpectedPreviousGlyph() uint32 {
+	if x != nil && x.ExpectedPreviousGlyph != nil {
+		return *x.ExpectedPreviousGlyph
+	}
+	return 0
+}
+
+func (x *GlyphSocket) GetGlyphId() uint32 {
+	if x != nil {
+		return x.GlyphId
+	}
+	return 0
+}
+
+type ApplyGlyphRequest struct {
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId                 string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId                 string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	SelfGuid                  uint64                 `protobuf:"varint,3,opt,name=self_guid,json=selfGuid,proto3" json:"self_guid,omitempty"`
+	VisitRevision             uint64                 `protobuf:"varint,4,opt,name=visit_revision,json=visitRevision,proto3" json:"visit_revision,omitempty"`
+	Source                    *ItemBinding           `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
+	ExpectedInventoryRevision uint64                 `protobuf:"varint,6,opt,name=expected_inventory_revision,json=expectedInventoryRevision,proto3" json:"expected_inventory_revision,omitempty"`
+	SpellId                   uint32                 `protobuf:"varint,7,opt,name=spell_id,json=spellId,proto3" json:"spell_id,omitempty"`
+	Socket                    *GlyphSocket           `protobuf:"bytes,8,opt,name=socket,proto3" json:"socket,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
+}
+
+func (x *ApplyGlyphRequest) Reset() {
+	*x = ApplyGlyphRequest{}
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplyGlyphRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplyGlyphRequest) ProtoMessage() {}
+
+func (x *ApplyGlyphRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplyGlyphRequest.ProtoReflect.Descriptor instead.
+func (*ApplyGlyphRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ApplyGlyphRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ApplyGlyphRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *ApplyGlyphRequest) GetSelfGuid() uint64 {
+	if x != nil {
+		return x.SelfGuid
+	}
+	return 0
+}
+
+func (x *ApplyGlyphRequest) GetVisitRevision() uint64 {
+	if x != nil {
+		return x.VisitRevision
+	}
+	return 0
+}
+
+func (x *ApplyGlyphRequest) GetSource() *ItemBinding {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *ApplyGlyphRequest) GetExpectedInventoryRevision() uint64 {
+	if x != nil {
+		return x.ExpectedInventoryRevision
+	}
+	return 0
+}
+
+func (x *ApplyGlyphRequest) GetSpellId() uint32 {
+	if x != nil {
+		return x.SpellId
+	}
+	return 0
+}
+
+func (x *ApplyGlyphRequest) GetSocket() *GlyphSocket {
+	if x != nil {
+		return x.Socket
+	}
+	return nil
+}
+
 type ItemOnObjectReceipt struct {
 	state                     protoimpl.MessageState  `protogen:"open.v1"`
 	Request                   *UseItemOnObjectRequest `protobuf:"bytes,1,opt,name=request,proto3" json:"request,omitempty"`
@@ -1037,13 +1213,18 @@ type ItemOnObjectReceipt struct {
 	ObservedInventoryRevision uint64                  `protobuf:"varint,10,opt,name=observed_inventory_revision,json=observedInventoryRevision,proto3" json:"observed_inventory_revision,omitempty"`
 	ServerFailureCode         *uint32                 `protobuf:"varint,11,opt,name=server_failure_code,json=serverFailureCode,proto3,oneof" json:"server_failure_code,omitempty"`
 	Reason                    string                  `protobuf:"bytes,12,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// For apply_glyph, request records the common item/body binding and the
+	// object target is absent. The received active-spec slot is a separate fact.
+	GlyphSocket            *GlyphSocket `protobuf:"bytes,13,opt,name=glyph_socket,json=glyphSocket,proto3" json:"glyph_socket,omitempty"`
+	RequestedGlyphObserved bool         `protobuf:"varint,14,opt,name=requested_glyph_observed,json=requestedGlyphObserved,proto3" json:"requested_glyph_observed,omitempty"`
+	ObservedTalentRevision string       `protobuf:"bytes,15,opt,name=observed_talent_revision,json=observedTalentRevision,proto3" json:"observed_talent_revision,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *ItemOnObjectReceipt) Reset() {
 	*x = ItemOnObjectReceipt{}
-	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[6]
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1055,7 +1236,7 @@ func (x *ItemOnObjectReceipt) String() string {
 func (*ItemOnObjectReceipt) ProtoMessage() {}
 
 func (x *ItemOnObjectReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[6]
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1068,7 +1249,7 @@ func (x *ItemOnObjectReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ItemOnObjectReceipt.ProtoReflect.Descriptor instead.
 func (*ItemOnObjectReceipt) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{6}
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ItemOnObjectReceipt) GetRequest() *UseItemOnObjectRequest {
@@ -1155,6 +1336,27 @@ func (x *ItemOnObjectReceipt) GetReason() string {
 	return ""
 }
 
+func (x *ItemOnObjectReceipt) GetGlyphSocket() *GlyphSocket {
+	if x != nil {
+		return x.GlyphSocket
+	}
+	return nil
+}
+
+func (x *ItemOnObjectReceipt) GetRequestedGlyphObserved() bool {
+	if x != nil {
+		return x.RequestedGlyphObserved
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetObservedTalentRevision() string {
+	if x != nil {
+		return x.ObservedTalentRevision
+	}
+	return ""
+}
+
 type CancelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -1165,7 +1367,7 @@ type CancelRequest struct {
 
 func (x *CancelRequest) Reset() {
 	*x = CancelRequest{}
-	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[7]
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1177,7 +1379,7 @@ func (x *CancelRequest) String() string {
 func (*CancelRequest) ProtoMessage() {}
 
 func (x *CancelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[7]
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1190,7 +1392,7 @@ func (x *CancelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRequest.ProtoReflect.Descriptor instead.
 func (*CancelRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{7}
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CancelRequest) GetSessionId() string {
@@ -1315,7 +1517,29 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
 	"\tself_guid\x18\x02 \x01(\x04R\bselfGuid\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\x03 \x01(\tR\trequestId\"\xf1\x04\n" +
+	"request_id\x18\x03 \x01(\tR\trequestId\"\xa1\x02\n" +
+	"\vGlyphSocket\x128\n" +
+	"\x18expected_talent_revision\x18\x01 \x01(\tR\x16expectedTalentRevision\x12\"\n" +
+	"\n" +
+	"spec_index\x18\x02 \x01(\rH\x00R\tspecIndex\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"slot_index\x18\x03 \x01(\rH\x01R\tslotIndex\x88\x01\x01\x12;\n" +
+	"\x17expected_previous_glyph\x18\x04 \x01(\rH\x02R\x15expectedPreviousGlyph\x88\x01\x01\x12\x19\n" +
+	"\bglyph_id\x18\x05 \x01(\rR\aglyphIdB\r\n" +
+	"\v_spec_indexB\r\n" +
+	"\v_slot_indexB\x1a\n" +
+	"\x18_expected_previous_glyph\"\xf4\x02\n" +
+	"\x11ApplyGlyphRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tself_guid\x18\x03 \x01(\x04R\bselfGuid\x12%\n" +
+	"\x0evisit_revision\x18\x04 \x01(\x04R\rvisitRevision\x12@\n" +
+	"\x06source\x18\x05 \x01(\v2(.warcraftbuddy.questitems.v1.ItemBindingR\x06source\x12>\n" +
+	"\x1bexpected_inventory_revision\x18\x06 \x01(\x04R\x19expectedInventoryRevision\x12\x19\n" +
+	"\bspell_id\x18\a \x01(\rR\aspellId\x12@\n" +
+	"\x06socket\x18\b \x01(\v2(.warcraftbuddy.questitems.v1.GlyphSocketR\x06socket\"\xb2\x06\n" +
 	"\x13ItemOnObjectReceipt\x12M\n" +
 	"\arequest\x18\x01 \x01(\v23.warcraftbuddy.questitems.v1.UseItemOnObjectRequestR\arequest\x12\x14\n" +
 	"\x05phase\x18\x02 \x01(\tR\x05phase\x12\x1d\n" +
@@ -1330,7 +1554,10 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"\x1bobserved_inventory_revision\x18\n" +
 	" \x01(\x04R\x19observedInventoryRevision\x123\n" +
 	"\x13server_failure_code\x18\v \x01(\rH\x00R\x11serverFailureCode\x88\x01\x01\x12\x16\n" +
-	"\x06reason\x18\f \x01(\tR\x06reasonB\x16\n" +
+	"\x06reason\x18\f \x01(\tR\x06reason\x12K\n" +
+	"\fglyph_socket\x18\r \x01(\v2(.warcraftbuddy.questitems.v1.GlyphSocketR\vglyphSocket\x128\n" +
+	"\x18requested_glyph_observed\x18\x0e \x01(\bR\x16requestedGlyphObserved\x128\n" +
+	"\x18observed_talent_revision\x18\x0f \x01(\tR\x16observedTalentRevisionB\x16\n" +
 	"\x14_server_failure_code\"Q\n" +
 	"\rCancelRequest\x12\x1d\n" +
 	"\n" +
@@ -1349,11 +1576,14 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"\tCANCELLED\x10\x05\x12\x17\n" +
 	"\x13OUTCOME_UNCONFIRMED\x10\x06\x12\v\n" +
 	"\aBLOCKED\x10\a\x12\x16\n" +
-	"\x12NO_CREDIT_OBSERVED\x10\b2\x91\x05\n" +
+	"\x12NO_CREDIT_OBSERVED\x10\b2\xfc\x06\n" +
 	"\x0fBuddyQuestItems\x12F\n" +
 	"\bGetState\x12\x16.google.protobuf.Empty\x1a\".warcraftbuddy.questitems.v1.State\x12x\n" +
 	"\x0fUseItemOnObject\x123.warcraftbuddy.questitems.v1.UseItemOnObjectRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12\x80\x01\n" +
-	"\x13ItemOnObjectReceipt\x127.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12Z\n" +
+	"\x13ItemOnObjectReceipt\x127.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12n\n" +
+	"\n" +
+	"ApplyGlyph\x12..warcraftbuddy.questitems.v1.ApplyGlyphRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12y\n" +
+	"\fGlyphReceipt\x127.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12Z\n" +
 	"\aAttempt\x12+.warcraftbuddy.questitems.v1.AttemptRequest\x1a\".warcraftbuddy.questitems.v1.State\x12X\n" +
 	"\x06Cancel\x12*.warcraftbuddy.questitems.v1.CancelRequest\x1a\".warcraftbuddy.questitems.v1.State\x12C\n" +
 	"\bOnPacket\x12\x1f.agentwow.module.v1.WorldPacket\x1a\x16.google.protobuf.Empty\x12>\n" +
@@ -1372,7 +1602,7 @@ func file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP() []byte {
 }
 
 var file_modules_buddy_quest_items_quest_items_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_modules_buddy_quest_items_quest_items_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_modules_buddy_quest_items_quest_items_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_modules_buddy_quest_items_quest_items_proto_goTypes = []any{
 	(Action)(0),                        // 0: warcraftbuddy.questitems.v1.Action
 	(Status)(0),                        // 1: warcraftbuddy.questitems.v1.Status
@@ -1382,43 +1612,52 @@ var file_modules_buddy_quest_items_quest_items_proto_goTypes = []any{
 	(*AttemptRequest)(nil),             // 5: warcraftbuddy.questitems.v1.AttemptRequest
 	(*UseItemOnObjectRequest)(nil),     // 6: warcraftbuddy.questitems.v1.UseItemOnObjectRequest
 	(*ItemOnObjectReceiptRequest)(nil), // 7: warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest
-	(*ItemOnObjectReceipt)(nil),        // 8: warcraftbuddy.questitems.v1.ItemOnObjectReceipt
-	(*CancelRequest)(nil),              // 9: warcraftbuddy.questitems.v1.CancelRequest
-	(*api.GameObjectState)(nil),        // 10: warcraftbuddy.world.v1.GameObjectState
-	(*api.CreatureState)(nil),          // 11: warcraftbuddy.world.v1.CreatureState
-	(*emptypb.Empty)(nil),              // 12: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),             // 13: agentwow.module.v1.WorldPacket
+	(*GlyphSocket)(nil),                // 8: warcraftbuddy.questitems.v1.GlyphSocket
+	(*ApplyGlyphRequest)(nil),          // 9: warcraftbuddy.questitems.v1.ApplyGlyphRequest
+	(*ItemOnObjectReceipt)(nil),        // 10: warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	(*CancelRequest)(nil),              // 11: warcraftbuddy.questitems.v1.CancelRequest
+	(*api.GameObjectState)(nil),        // 12: warcraftbuddy.world.v1.GameObjectState
+	(*api.CreatureState)(nil),          // 13: warcraftbuddy.world.v1.CreatureState
+	(*emptypb.Empty)(nil),              // 14: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),             // 15: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_quest_items_quest_items_proto_depIdxs = []int32{
 	0,  // 0: warcraftbuddy.questitems.v1.Operation.action:type_name -> warcraftbuddy.questitems.v1.Action
 	1,  // 1: warcraftbuddy.questitems.v1.Operation.status:type_name -> warcraftbuddy.questitems.v1.Status
 	2,  // 2: warcraftbuddy.questitems.v1.Operation.item:type_name -> warcraftbuddy.questitems.v1.ItemBinding
-	10, // 3: warcraftbuddy.questitems.v1.State.barrels:type_name -> warcraftbuddy.world.v1.GameObjectState
-	11, // 4: warcraftbuddy.questitems.v1.State.fires:type_name -> warcraftbuddy.world.v1.CreatureState
+	12, // 3: warcraftbuddy.questitems.v1.State.barrels:type_name -> warcraftbuddy.world.v1.GameObjectState
+	13, // 4: warcraftbuddy.questitems.v1.State.fires:type_name -> warcraftbuddy.world.v1.CreatureState
 	2,  // 5: warcraftbuddy.questitems.v1.State.bucket:type_name -> warcraftbuddy.questitems.v1.ItemBinding
 	3,  // 6: warcraftbuddy.questitems.v1.State.operation:type_name -> warcraftbuddy.questitems.v1.Operation
 	0,  // 7: warcraftbuddy.questitems.v1.AttemptRequest.action:type_name -> warcraftbuddy.questitems.v1.Action
 	2,  // 8: warcraftbuddy.questitems.v1.UseItemOnObjectRequest.source:type_name -> warcraftbuddy.questitems.v1.ItemBinding
-	6,  // 9: warcraftbuddy.questitems.v1.ItemOnObjectReceipt.request:type_name -> warcraftbuddy.questitems.v1.UseItemOnObjectRequest
-	12, // 10: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:input_type -> google.protobuf.Empty
-	6,  // 11: warcraftbuddy.questitems.v1.BuddyQuestItems.UseItemOnObject:input_type -> warcraftbuddy.questitems.v1.UseItemOnObjectRequest
-	7,  // 12: warcraftbuddy.questitems.v1.BuddyQuestItems.ItemOnObjectReceipt:input_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest
-	5,  // 13: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:input_type -> warcraftbuddy.questitems.v1.AttemptRequest
-	9,  // 14: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:input_type -> warcraftbuddy.questitems.v1.CancelRequest
-	13, // 15: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	12, // 16: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:input_type -> google.protobuf.Empty
-	4,  // 17: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:output_type -> warcraftbuddy.questitems.v1.State
-	8,  // 18: warcraftbuddy.questitems.v1.BuddyQuestItems.UseItemOnObject:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
-	8,  // 19: warcraftbuddy.questitems.v1.BuddyQuestItems.ItemOnObjectReceipt:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
-	4,  // 20: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:output_type -> warcraftbuddy.questitems.v1.State
-	4,  // 21: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:output_type -> warcraftbuddy.questitems.v1.State
-	12, // 22: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:output_type -> google.protobuf.Empty
-	12, // 23: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:output_type -> google.protobuf.Empty
-	17, // [17:24] is the sub-list for method output_type
-	10, // [10:17] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	2,  // 9: warcraftbuddy.questitems.v1.ApplyGlyphRequest.source:type_name -> warcraftbuddy.questitems.v1.ItemBinding
+	8,  // 10: warcraftbuddy.questitems.v1.ApplyGlyphRequest.socket:type_name -> warcraftbuddy.questitems.v1.GlyphSocket
+	6,  // 11: warcraftbuddy.questitems.v1.ItemOnObjectReceipt.request:type_name -> warcraftbuddy.questitems.v1.UseItemOnObjectRequest
+	8,  // 12: warcraftbuddy.questitems.v1.ItemOnObjectReceipt.glyph_socket:type_name -> warcraftbuddy.questitems.v1.GlyphSocket
+	14, // 13: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:input_type -> google.protobuf.Empty
+	6,  // 14: warcraftbuddy.questitems.v1.BuddyQuestItems.UseItemOnObject:input_type -> warcraftbuddy.questitems.v1.UseItemOnObjectRequest
+	7,  // 15: warcraftbuddy.questitems.v1.BuddyQuestItems.ItemOnObjectReceipt:input_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest
+	9,  // 16: warcraftbuddy.questitems.v1.BuddyQuestItems.ApplyGlyph:input_type -> warcraftbuddy.questitems.v1.ApplyGlyphRequest
+	7,  // 17: warcraftbuddy.questitems.v1.BuddyQuestItems.GlyphReceipt:input_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest
+	5,  // 18: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:input_type -> warcraftbuddy.questitems.v1.AttemptRequest
+	11, // 19: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:input_type -> warcraftbuddy.questitems.v1.CancelRequest
+	15, // 20: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	14, // 21: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:input_type -> google.protobuf.Empty
+	4,  // 22: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:output_type -> warcraftbuddy.questitems.v1.State
+	10, // 23: warcraftbuddy.questitems.v1.BuddyQuestItems.UseItemOnObject:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	10, // 24: warcraftbuddy.questitems.v1.BuddyQuestItems.ItemOnObjectReceipt:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	10, // 25: warcraftbuddy.questitems.v1.BuddyQuestItems.ApplyGlyph:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	10, // 26: warcraftbuddy.questitems.v1.BuddyQuestItems.GlyphReceipt:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	4,  // 27: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:output_type -> warcraftbuddy.questitems.v1.State
+	4,  // 28: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:output_type -> warcraftbuddy.questitems.v1.State
+	14, // 29: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:output_type -> google.protobuf.Empty
+	14, // 30: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:output_type -> google.protobuf.Empty
+	22, // [22:31] is the sub-list for method output_type
+	13, // [13:22] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_quest_items_quest_items_proto_init() }
@@ -1427,13 +1666,14 @@ func file_modules_buddy_quest_items_quest_items_proto_init() {
 		return
 	}
 	file_modules_buddy_quest_items_quest_items_proto_msgTypes[6].OneofWrappers = []any{}
+	file_modules_buddy_quest_items_quest_items_proto_msgTypes[8].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_quest_items_quest_items_proto_rawDesc), len(file_modules_buddy_quest_items_quest_items_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   8,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
