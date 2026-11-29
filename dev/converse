@@ -537,6 +537,7 @@ session.policy_state latestDecision.output.task for the matching ID, waiting_her
 Check buddy-actions.status for active movementOwner.owner="task:<id>", stopped motion and your
 position at the anchor. Report any missing evidence. After resume, verify the lease was released.
 If your accepted source lacks a handler, inspect it and use the existing Lua edit/test path.
+Joel does not need to separately request development or approve that task's code.
 Use the finite movement lease for holds so casts remain available. Scope custom tasks to the
 current body and visit and preserve the shared targeting queue, pending operations and cleanup.
 For spatial tactics, share a Lua plan with a cleared anchor/area, uncleared
