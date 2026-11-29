@@ -286,6 +286,9 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	s.followNav = movement.nav
 	ok := s.followFormationStepLocked(ctx, goal, .25)
 	movement.nav = s.followNav
+	if movement.nav.legVisit != 0 {
+		movement.constraintTarget = movement.nav.legAnchor
+	}
 	s.followNav = previous
 	movement.view.Phase = "approaching"
 	if !ok {

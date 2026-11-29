@@ -1008,7 +1008,13 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	// an old map's coordinates.
 	var w *worldv1.SnapshotResponse
 	var snapshotErr error
-	w, snapshotErr = s.snapshot(ctx)
+	var routeTarget uint64
+	if moving && s.targetMovementExecuting && s.followNav.legVisit != 0 {
+		// Include an explicitly requested NPC in the same final World read.
+		request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
+		routeTarget = request.GetTargetGuid()
+	}
+	w, snapshotErr = s.snapshot(ctx, routeTarget)
 	if s.paidTaxiBodyHeld(w) {
 		s.state.Reason = "waiting_for_post_taxi_body_position"
 		return false
