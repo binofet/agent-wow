@@ -16,6 +16,8 @@ import uuid
 import gm_tasks
 import policy_binding as files
 
+MISSING_SUMMON_CURSOR = "Named summon requires the current GM Chat feedback cursor"
+
 
 def require(condition, reason):
     if not condition:
@@ -202,6 +204,8 @@ class Recovery:
         prior_operation=old.get("lifecycleOperation")
         require(not prior_operation or prior_operation.get("phase")=="complete", "Earlier lifecycle operation is unsettled")
         gm = identity(self.gm, 87)
+        self.transport_config()
+        self.chat_poll(dict(after_sequence="0",limit=1),latest_baseline=True)
         source = self.rpc.call("session.policy_source", who)
         state = self.rpc.call("session.policy_state", who)
         raw = source["source"].encode("utf-8")
@@ -238,15 +242,23 @@ class Recovery:
         result = self.gm.call("buddy-chat.poll", params)
         if latest_baseline:
             require(isinstance(result.get("sessionId"), str) and result["sessionId"], "Current GM Chat required")
+            gm_tasks._feedback_cursor(result)
             self.gm_chat = result["sessionId"]
         require(result.get("sessionId") == self.gm_chat, "GM Chat session changed")
         return result
 
-    def gm_command(self, text, guard):
+    def transport_config(self):
         config_path = Path(gm_tasks.tools(self.root, 87, self.gm.url)["transportConfig"])
-        config = files.object_json(self.tools.private_read(config_path))
-        return gm_tasks.execute_command(self.gm, config, text, root=self.root,
-            expected_session=self.state["gm"]["sessionId"], feedback_reader=self.chat_poll, final_authorise=guard)
+        return files.object_json(release_bytes(config_path))
+
+    def gm_command(self, text, guard):
+        self.gm_chat = None
+        def before_write():
+            if text==".summon "+self.actor["name"]:
+                require(self.gm_chat, MISSING_SUMMON_CURSOR)
+            guard()
+        return gm_tasks.execute_command(self.gm, self.transport_config(), text, root=self.root,
+            expected_session=self.state["gm"]["sessionId"], feedback_reader=self.chat_poll, final_authorise=before_write)
 
     def party_witness(self, online, wanted=None):
         target = self.state["body"]["characterGuid"]
@@ -421,6 +433,16 @@ class Recovery:
         step("listenerStop",stop_chat,check_stopped)
         step("logout",self.stop,lambda r: all(r.get(k) is True for k in
              ("normalLogoutObserved","oldPidGone","rpcClosed","sessionContainersGone")))
+        previous=state["steps"].get("summon",{})
+        receipt=previous.get("receipt") or {}
+        if (previous.get("phase")=="returned" and receipt.get("completion")=="command_not_dispatched"
+                and receipt.get("commandTransportWritten") is False and receipt.get("commandError")==MISSING_SUMMON_CURSOR):
+            # A new invocation may continue this exact unentered step once a
+            # cursor is available. Keep the original native failure receipt.
+            self.chat_poll(dict(after_sequence="0",limit=1),latest_baseline=True)
+            observe_offline()
+            state.setdefault("unenteredSummons",[]).append(state["steps"].pop("summon"))
+            save()
         step("summon",lambda:self.gm_command(".summon "+self.actor["name"],summon_guard),
              summon_reply,observe_offline)
         step("start",self.pin_and_start,start_ready,lambda:wait_read(self.offline))

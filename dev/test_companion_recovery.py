@@ -161,6 +161,23 @@ class ReturnToOwner(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unconfirmed"):self.perform()
         self.assertEqual(self.events,["stop",".summon Mira"])
 
+    def test_missing_gm_chat_before_departure_and_at_summon_sends_no_command(self):
+        self.gm_x=2
+        original=self.r.gm.call
+        def missing(method,params):
+            if method=="buddy-chat.poll":raise ValueError("GM Chat unavailable")
+            return original(method,params)
+        with patch.object(self.r.gm,"call",missing):
+            with self.assertRaisesRegex(ValueError,"GM Chat unavailable"):self.r.capture(self.r.folder,"aw-4")
+            self.assertEqual(self.events,[])
+            with self.assertRaisesRegex(ValueError,"summon was refused"):self.perform()
+        self.assertEqual(self.events,["stop"])
+        self.assertIs(self.r.state["steps"]["summon"]["receipt"]["commandTransportWritten"],False)
+        self.r.state=json.loads(self.saved.read_bytes())
+        self.perform()
+        self.assertEqual(self.events,["stop",".summon Mira","start"])
+        self.assertIs(self.r.state["unenteredSummons"][0]["receipt"]["commandTransportWritten"],False)
+
     def test_offline_message_requires_named_server_observation(self):
         text="You are summoning |Hplayer:Mira|h[Mira]|h (offline)."
         self.assertTrue(recovery.named_offline(dict(text=text),"Mira"))
