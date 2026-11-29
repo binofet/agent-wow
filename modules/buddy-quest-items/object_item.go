@@ -226,6 +226,12 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	return op.result(), nil
 }
 
+func (s *Service) canObserveItemConsumptionLocked(op *objectItemAttempt) bool {
+	r := op.receipt
+	return op.epoch == s.objectEpoch && (r.TransportWritten || r.WriteUnconfirmed) &&
+		r.Phase != "not_dispatched" && r.ServerFailureCode == nil && !r.InventoryConsumedObserved
+}
+
 func (s *Service) ItemOnObjectReceipt(ctx context.Context, q *qv1.ItemOnObjectReceiptRequest) (*qv1.ItemOnObjectReceipt, error) {
 	s.mu.Lock()
 	if q.GetSessionId() != s.state.SessionId || q.GetSelfGuid() != s.self || !requestPattern.MatchString(q.GetRequestId()) {
@@ -238,7 +244,7 @@ func (s *Service) ItemOnObjectReceipt(ctx context.Context, q *qv1.ItemOnObjectRe
 		return nil, status.Error(codes.NotFound, "unknown item-use request")
 	}
 	r := op.receipt
-	if r.Phase == "not_dispatched" || !r.TransportAttempted || r.InventoryConsumedObserved || r.ServerFailureCode != nil || op.epoch != s.objectEpoch {
+	if !s.canObserveItemConsumptionLocked(op) {
 		out := op.result()
 		s.mu.Unlock()
 		return out, nil
@@ -253,7 +259,7 @@ func (s *Service) ItemOnObjectReceipt(ctx context.Context, q *qv1.ItemOnObjectRe
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil && w.GetSelf().GetPresent() && w.Self.Guid == s.self && op.epoch == s.objectEpoch && w.VisitRevision == req.VisitRevision && w.InventoryRevision > req.ExpectedInventoryRevision &&
+	if err == nil && s.canObserveItemConsumptionLocked(op) && w.GetSelf().GetPresent() && w.Self.Guid == s.self && w.VisitRevision == req.VisitRevision && w.InventoryRevision > req.ExpectedInventoryRevision &&
 		w.InventoryRevision >= r.ObservedInventoryRevision {
 		r.ObservedInventoryRevision = w.InventoryRevision
 		cur := bag.items[req.Source.ItemGuid]

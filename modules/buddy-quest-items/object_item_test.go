@@ -22,9 +22,11 @@ import (
 // The action does not require the holiday quest or an out-of-combat owner.
 type objectItemTestSession struct {
 	*fixture
-	afterQuery func()
-	writes     []*modv1.SendPacketRequest
-	writeErr   error
+	afterQuery     func()
+	beforeSnapshot func()
+	beforeReturn   func()
+	writes         []*modv1.SendPacketRequest
+	writeErr       error
 }
 
 func (f *objectItemTestSession) InvokeModule(ctx context.Context, in *modv1.InvokeModuleRequest, opts ...grpc.CallOption) (*modv1.InvokeModuleResponse, error) {
@@ -32,6 +34,9 @@ func (f *objectItemTestSession) InvokeModule(ctx context.Context, in *modv1.Invo
 		var query worldv1.SnapshotRequest
 		if err := in.Request.UnmarshalTo(&query); err != nil || query.CreatureEntry != 0 || query.GameObjectEntry != 0 && query.GameObjectEntry != 148418 {
 			return nil, errors.New("incorrect current object lookup")
+		}
+		if f.beforeSnapshot != nil {
+			f.beforeSnapshot()
 		}
 		body, err := anypb.New(f.w)
 		return &modv1.InvokeModuleResponse{Result: body}, err
@@ -54,6 +59,9 @@ func (f *objectItemTestSession) SendPacket(ctx context.Context, in *modv1.SendPa
 		}
 	case opcode.CMSGUseItem:
 		f.writes = append(f.writes, proto.Clone(in).(*modv1.SendPacketRequest))
+		if f.beforeReturn != nil {
+			f.beforeReturn()
+		}
 		return &emptypb.Empty{}, f.writeErr
 	default:
 		return nil, errors.New("unexpected packet")
@@ -139,6 +147,14 @@ func TestOwnedItemOnObservedGameObjectThroughNormalModule(t *testing.T) {
 	t.Run("known socket refusal cannot acquire later inventory evidence", func(t *testing.T) {
 		s, f, q := objectItemRig(t)
 		f.writeErr = modcb.PacketNotDispatchedError("visit changed before write")
+		f.beforeReturn = func() {
+			f.w.InventoryRevision++
+			f.w.InventoryBags[0].Slots[5] = &worldv1.BackpackSlot{Slot: 5}
+			during, err := s.ItemOnObjectReceipt(context.Background(), &qv1.ItemOnObjectReceiptRequest{SessionId: "body", SelfGuid: 4, RequestId: q.RequestId})
+			if err != nil || during.InventoryConsumedObserved {
+				t.Fatal("credited inventory before transport returned", during, err)
+			}
+		}
 		r, err := s.UseItemOnObject(context.Background(), q)
 		if err != nil || r.Phase != "not_dispatched" || r.TransportWritten || r.WriteUnconfirmed {
 			t.Fatal(r, err)
@@ -147,6 +163,25 @@ func TestOwnedItemOnObservedGameObjectThroughNormalModule(t *testing.T) {
 		f.w.InventoryBags[0].Slots[5] = &worldv1.BackpackSlot{Slot: 5}
 		r, err = s.ItemOnObjectReceipt(context.Background(), &qv1.ItemOnObjectReceiptRequest{SessionId: "body", SelfGuid: 4, RequestId: q.RequestId})
 		if err != nil || r.InventoryConsumedObserved || r.Phase != "not_dispatched" {
+			t.Fatal(r, err)
+		}
+	})
+	t.Run("realm refusal during inventory read", func(t *testing.T) {
+		s, f, q := objectItemRig(t)
+		ctx := context.Background()
+		r, err := s.UseItemOnObject(ctx, q)
+		if err != nil || !r.TransportWritten {
+			t.Fatal(r, err)
+		}
+		f.beforeSnapshot = func() {
+			body := append([]byte{byte(r.CastCount)}, u32(q.SpellId)...)
+			body = append(body, 97)
+			_, _ = s.OnPacket(ctx, &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: body, TransportScope: f.writes[0].TransportScope})
+			f.w.InventoryRevision++
+			f.w.InventoryBags[0].Slots[5] = &worldv1.BackpackSlot{Slot: 5}
+		}
+		r, err = s.ItemOnObjectReceipt(ctx, &qv1.ItemOnObjectReceiptRequest{SessionId: "body", SelfGuid: 4, RequestId: q.RequestId})
+		if err != nil || r.GetServerFailureCode() != 97 || r.InventoryConsumedObserved {
 			t.Fatal(r, err)
 		}
 	})
