@@ -32,7 +32,7 @@ type followNavigation struct {
 	groundAccess                        bool
 	intermediateLeg                     bool
 	legVisit                            uint64
-	legOwner                            position
+	legAnchor                           position
 	expected                            position
 	selfRevision                        uint64
 	mapID                               uint32
@@ -327,9 +327,18 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	if s.state.MotionUnconfirmed {
 		return fail("motion_unconfirmed_explicit_stop_required", errors.New("movement stop is unconfirmed"))
 	}
-	if f.legVisit != 0 && (distance(f.target, target) > 1.5 || len(ownerFallback) != 1 || distance(f.legOwner, ownerFallback[0]) > 1.5) {
-		// A leg belongs to its planned owner/slot, not whichever owner pose
-		// happens to be visible on a later tick inside the replan throttle.
+	request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
+	var anchor position
+	var anchored bool
+	plainApproach := s.targetMovementExecuting && request != nil && !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0
+	if len(ownerFallback) == 1 {
+		anchor, anchored = ownerFallback[0], finite(ownerFallback[0])
+	} else if plainApproach {
+		// Rear and minimum-range approaches have their own complete path proofs.
+		anchor, anchored = targetMovementPosition(s.lastWorld, request.TargetGuid, s.posMap)
+	}
+	if f.legVisit != 0 && (!anchored || distance(f.target, target) > 1.5 || distance(f.legAnchor, anchor) > 1.5) {
+		// A previously verified leg belongs to the original observed destination.
 		f.path, f.arrivalKnown = nil, false
 	}
 	ownerArrivalValid := (!f.ownerArrival || len(ownerFallback) == 1 && distance(f.arrival, ownerFallback[0]) <= .25 &&
@@ -400,12 +409,10 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 				legVisit, groundAccess, err = s.lastWorld.GetVisitRevision(), true, nil
 			}
 		}
-		if err != nil && len(ownerFallback) == 1 && followRouteLengthExceeded(err) &&
-			finite(ownerFallback[0]) && distance(s.pos, ownerFallback[0]) <= 200 && s.planLegPath != nil && planCtx.Err() == nil &&
-			s.lastWorld.GetVisitRevision() != 0 && s.safeFollowPlayers(s.lastWorld, s.selfGUID, true) == "" {
-			// Only ordinary observed-owner following supplies this argument.
-			// Reuse the complete-corridor planner, never a straight-line prefix
-			// or a partial result from the failed normal route.
+		if followRouteLengthExceeded(err) && anchored && s.planLegPath != nil && planCtx.Err() == nil && s.lastWorld.GetVisitRevision() != 0 &&
+			(plainApproach || len(ownerFallback) == 1 && distance(s.pos, anchor) <= 200 && s.safeFollowPlayers(s.lastWorld, s.selfGUID, true) == "") {
+			// The long corridor must reach the requested goal. Only its separately
+			// sampled physical leg may enter the normal movement writer.
 			path, err = s.planLegPath(planCtx, s.navDataDir, s.posMap, s.pos, target)
 			if err == nil {
 				if _, valid := validRouteLeg(path, s.pos, target); !valid {
@@ -442,7 +449,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		f.intermediateLeg = intermediate
 		f.legVisit = legVisit
 		if legVisit != 0 {
-			f.legOwner = playerPosition(s.lastWorld.GetOwner())
+			f.legAnchor = anchor
 		}
 		validCached = true
 		s.state.NavAvailable = true
@@ -467,10 +474,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	}
 	if f.legVisit != 0 {
 		// The existing movement writer refreshes World after its clock RPC.
-		// Bind that final boundary too: planning is not follow authority and an
-		// owner's changed pose must not continue an old winding-route leg.
+		// Bind each leg to the current observed owner or original approach target.
 		visit, revision, sid, guid, groundAccess := f.legVisit, s.followRevision, s.sessionID, s.selfGUID, f.groundAccess
-		owner, speed := f.legOwner, observedRunSpeed(s.lastWorld.GetSelf())
+		boundAnchor, speed := f.legAnchor, observedRunSpeed(s.lastWorld.GetSelf())
 		previous, _ := ctx.Value(movementPrewriteGuardKey{}).(movementPrewriteGuard)
 		ctx = context.WithValue(ctx, movementPrewriteGuardKey{}, movementPrewriteGuard(func(call context.Context, w *worldv1.SnapshotResponse) (*worldv1.SnapshotResponse, bool) {
 			if previous != nil {
@@ -480,13 +486,24 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 					return w, false
 				}
 			}
-			allowed := !s.closed && !s.independent && s.sessionID == sid && s.selfGUID == guid && s.followRevision == revision &&
-				(s.state.Following || s.followGoalExecuting != nil && s.currentFollowFormationGoalLocked(*s.followGoalExecuting, w)) &&
-				(!groundAccess || !w.GetOwner().GetPositionInferred()) &&
-				w.GetVisitRevision() == visit && s.safeFollowPlayers(w, guid, true) == "" && speed != 0 && observedRunSpeed(w.GetSelf()) == speed && !s.state.MotionUnconfirmed &&
-				distance(playerPosition(w.GetOwner()), owner) <= 1.5 && !s.state.CastPending && s.state.InteractionOwner == "" && !s.recovery.state.Active
+			var allowed bool
+			reason := "follow_route_leg_context_changed"
+			if plainApproach {
+				reason = "target_route_leg_context_changed"
+				at, known := targetMovementPosition(w, request.TargetGuid, s.posMap)
+				allowed = known && !s.bodyMoving && !s.state.Traveling && distance(at, boundAnchor) <= 1.5 && safeSelfCombat(w, guid) == "" &&
+					s.matchesCurrentEncounterVisitLocked(w) && s.admitsPolicyEncounterLocked(call, w) && s.targetMovementActiveLocked()
+			} else {
+				allowed = !s.independent && s.followRevision == revision &&
+					(s.state.Following || s.followGoalExecuting != nil && s.currentFollowFormationGoalLocked(*s.followGoalExecuting, w)) &&
+					(!groundAccess || !w.GetOwner().GetPositionInferred()) && s.safeFollowPlayers(w, guid, true) == "" &&
+					distance(playerPosition(w.GetOwner()), boundAnchor) <= 1.5
+			}
+			allowed = allowed && !s.closed && s.sessionID == sid && s.selfGUID == guid && w.GetVisitRevision() == visit &&
+				speed != 0 && observedRunSpeed(w.GetSelf()) == speed && !s.state.MotionUnconfirmed && !s.state.CastPending &&
+				s.state.InteractionOwner == "" && !s.recovery.state.Active
 			if !allowed {
-				s.state.Reason = "follow_route_leg_context_changed"
+				s.state.Reason = reason
 			}
 			return w, allowed
 		}))
@@ -503,7 +520,6 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		remaining := append([]position{s.pos}, f.path[f.index:]...)
 		// A strict flank or range band was already solved with both sets of
 		// constraints. On new risk, let that same solver choose its next leg.
-		request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
 		replan := !request.GetBehind() && request.GetMinRangeYards() == 0 && len(request.GetClearanceTargetGuids()) == 0
 		route, err := routeAroundCreatures(ctx, s.navDataDir, s.posMap, remaining, regions, replan)
 		if err != nil {
