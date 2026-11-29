@@ -139,6 +139,15 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 		if scope == nil || m.session.SendScopedPacket == nil {
 			return modcb.PacketNotDispatchedError("transport scope is unsupported by this host")
 		}
+		if modcb.GuildSetupMutation(opcode) {
+			_, supplied := modcb.IncomingGuildSetup(ctx)
+			m.mu.Lock()
+			current := m.currentRouteSessionLocked(sessionID, scope.SelfGuid)
+			m.mu.Unlock()
+			if module != "buddy-guild" || !supplied || !current || !scope.VisitBound || scope.VisitRevision == 0 || scope.ConnectionId == "" || scope.SelfGuid == 0 {
+				return modcb.PacketNotDispatchedError("current guild module, body, visit and guild observation required")
+			}
+		}
 		flightmaster := modcb.FlightpathGroundPacket(opcode, payload)
 		if scope.TaxiArrivalQueryRevision != 0 && (module != actionsModule || !modcb.FlightpathMenuPacket(opcode, payload)) {
 			return modcb.PacketNotDispatchedError("natural landing scope is restricted to the free flightmaster menu")
@@ -221,6 +230,9 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 
 func (m *Manager) modulePacketWriter(sessionID, module string) func(context.Context, uint32, []byte) error {
 	return func(ctx context.Context, opcode uint32, payload []byte) error {
+		if modcb.GuildSetupMutation(opcode) {
+			return modcb.PacketNotDispatchedError("guild setup requires its physical visit and guild observation")
+		}
 		if _, _, selected := modcb.IncomingSurfaceBodySelection(ctx); selected {
 			return modcb.PacketNotDispatchedError("selected surface input requires its physical hull scope")
 		}

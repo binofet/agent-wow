@@ -1,0 +1,62 @@
+syntax = "proto3";
+package warcraftbuddy.guild.v1;
+option go_package = "github.com/agent-wow/agent-wow/modules/buddy-guild/api;guildv1";
+import "api/module/v1/session.proto";
+import "google/protobuf/empty.proto";
+
+message Actor { string session_id = 1; uint64 self_guid = 2; uint32 guild_id = 3; uint64 visit_revision = 4; }
+message Vault { uint64 guid = 1; uint32 entry = 2; uint64 position_revision = 3; }
+message InspectRequest { Actor actor = 1; Vault vault = 2; }
+message TabRights { uint32 flags = 1; uint32 withdrawal_stacks_per_day = 2; }
+message Rank { uint32 index = 1; string name = 2; uint32 guild_flags = 3; uint32 money_withdrawal_limit = 4; repeated TabRights tabs = 5; }
+message Member { uint64 guid = 1; uint32 rank_index = 2; }
+message Observation {
+  Actor actor = 1;
+  string revision = 2;
+  string guild_name = 3;
+  uint32 self_rank = 4;
+  repeated Rank ranks = 5;
+  repeated Member members = 6;
+  uint32 purchased_tabs = 7;
+  // A full realm bank list was observed while this particular vault was selected.
+  // The bank-list response itself does not contain a vault GUID.
+  Vault vault = 8;
+  optional uint32 self_copper = 9;
+  uint64 copper_revision = 10;
+}
+message SetDepositAccessRequest {
+  Actor actor = 1; string request_id = 2; string expected_revision = 3;
+  optional uint32 rank_index = 4; optional uint32 tab_index = 5;
+  // Exact current membership of the rank to which the access change applies.
+  repeated uint64 rank_members = 6;
+  // Omit to preserve the observed limit. An explicit positive value grants
+  // that many daily stack withdrawals on this tab as well as deposit access.
+  optional uint32 daily_item_withdrawals = 7;
+  // Setting zero explicitly disables rank money withdrawals. Omit to preserve.
+  optional uint32 money_withdrawal_limit = 8;
+}
+message BuyTabRequest {
+  Actor actor = 1; string request_id = 2; string expected_revision = 3;
+  Vault vault = 4; optional uint32 next_tab_index = 5;
+  optional uint32 expected_copper = 6; uint64 expected_copper_revision = 7;
+}
+message ReceiptRequest { Actor actor = 1; string request_id = 2; }
+message Operation {
+  string request_id = 1;
+  oneof request { SetDepositAccessRequest deposit_access = 2; BuyTabRequest purchase = 3; }
+  string phase = 4;
+  string reason = 5;
+  bool transport_written = 6;
+  bool transport_outcome_unknown = 7;
+  bool requested_state_observed = 8;
+  optional uint32 observed_wallet_decrease = 9;
+  optional uint32 observed_command_error = 10;
+}
+service BuddyGuild {
+  rpc Inspect(InspectRequest) returns (Observation);
+  rpc SetDepositAccess(SetDepositAccessRequest) returns (Operation);
+  rpc BuyTab(BuyTabRequest) returns (Operation);
+  rpc Receipt(ReceiptRequest) returns (Operation);
+  rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
+  rpc BeforeLogout(google.protobuf.Empty) returns (google.protobuf.Empty);
+}
