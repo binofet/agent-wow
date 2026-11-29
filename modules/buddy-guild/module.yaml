@@ -1,0 +1,32 @@
+api_version: 1
+enabled: true
+description: Own guild roster, bank tabs and rank deposit access through ordinary guild controls
+requires: [buddy-world]
+compose:
+  file: compose.yaml
+  service: module
+grpc:
+  descriptor_set: module.pb
+rpc:
+  inspect: /warcraftbuddy.guild.v1.BuddyGuild/Inspect
+  set_deposit_access: /warcraftbuddy.guild.v1.BuddyGuild/SetDepositAccess
+  buy_tab: /warcraftbuddy.guild.v1.BuddyGuild/BuyTab
+  receipt: /warcraftbuddy.guild.v1.BuddyGuild/Receipt
+script_api:
+  inspect: {effect: query, description: "Read your own guild identity, current roster, rank rights and purchased tab count. An optional observed guild vault also requests its full bank list and your wallet."}
+  set_deposit_access: {effect: mutation, description: "As an observed guildmaster, add View and Put to one purchased tab for a rank's exact current membership. Optional dailyItemWithdrawals sets the selected tab's daily stack allowance. Optional moneyWithdrawalLimit zero disables money withdrawals. Other rank settings are preserved. One ID identifies one attempt."}
+  buy_tab: {effect: mutation, description: "As an observed guildmaster at a selected vault, purchase the next tab with your own current wallet at the realm's configured price. The protocol has no server price quote. One ID identifies one attempt."}
+  receipt: {effect: query, description: "Read the original guild change and check actual current rank or tab state. A written packet, later matching state and observed wallet decrease are separate evidence."}
+packets:
+  SMSG_GUILD_INFO: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_GUILD_QUERY_RESPONSE: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_GUILD_ROSTER: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  MSG_GUILD_PERMISSIONS: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_GUILD_BANK_LIST: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_GUILD_COMMAND_RESULT: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_GUILD_EVENT: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_TRANSFER_PENDING: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_NEW_WORLD: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+  SMSG_LOGIN_VERIFY_WORLD: /warcraftbuddy.guild.v1.BuddyGuild/OnPacket
+lifecycle:
+  before_logout: /warcraftbuddy.guild.v1.BuddyGuild/BeforeLogout
