@@ -66,59 +66,73 @@ func ownView(w *worldv1.SnapshotResponse, a *actionsv1.State, self uint64) (view
 			}
 		}
 	}
+	if err := v.readCarriedItems(w); err != nil {
+		return v, err
+	}
+	for _, item := range v.items {
+		if item.Entry == bucketEntry {
+			if v.bucket != nil || item.Count != 1 {
+				return v, bad
+			}
+			v.bucket = item
+		}
+	}
+	return v, nil
+}
+
+func (v *view) readCarriedItems(w *worldv1.SnapshotResponse) error {
+	bad := errors.New("complete current carried inventory required")
+	if !w.GetInventoryKnown() || w.InventoryRevision == 0 || len(w.InventoryBags) != 5 {
+		return bad
+	}
+	v.items = make(map[uint64]*qv1.ItemBinding)
 	var bags [5]bool
 	containers := map[uint64]bool{}
 	for _, b := range w.InventoryBags {
 		if b == nil || b.Bag > 4 || bags[b.Bag] || !b.SlotKnown {
-			return v, bad
+			return bad
 		}
 		bags[b.Bag] = true
 		if b.Bag > 0 && b.ContainerGuid == 0 {
 			if b.Entry != 0 || b.SlotCount != 0 || len(b.Slots) != 0 {
-				return v, bad
+				return bad
 			}
 			continue
 		}
 		if b.Bag == 0 {
 			if b.SlotCount != 16 {
-				return v, bad
+				return bad
 			}
 		} else {
 			if b.ContainerGuid>>48 != 0x4000 || b.ContainerGuid&0xffffffffffff == 0 || !b.MetadataKnown || b.Entry == 0 || b.SlotCount == 0 || b.SlotCount > 36 || containers[b.ContainerGuid] {
-				return v, bad
+				return bad
 			}
 			containers[b.ContainerGuid] = true
 		}
 		if !b.ContentsKnown || uint32(len(b.Slots)) != b.SlotCount {
-			return v, bad
+			return bad
 		}
 		seen := map[uint32]bool{}
 		for _, i := range b.Slots {
 			if i == nil || i.Bag != b.Bag || i.Slot >= b.SlotCount || seen[i.Slot] {
-				return v, bad
+				return bad
 			}
 			seen[i.Slot] = true
 			if i.ItemGuid == 0 {
 				if i.Entry != 0 || i.StackCount != 0 || i.MetadataKnown {
-					return v, bad
+					return bad
 				}
 				v.free++
 				continue
 			}
 			if i.ItemGuid>>48 != 0x4000 || i.ItemGuid&0xffffffffffff == 0 || !i.MetadataKnown || i.Entry == 0 || i.StackCount == 0 || v.items[i.ItemGuid] != nil {
-				return v, bad
+				return bad
 			}
 			bind := &qv1.ItemBinding{Bag: i.Bag, Slot: i.Slot, ItemGuid: i.ItemGuid, Entry: i.Entry, Count: i.StackCount}
 			v.items[i.ItemGuid] = bind
-			if i.Entry == bucketEntry {
-				if v.bucket != nil || i.StackCount != 1 {
-					return v, bad
-				}
-				v.bucket = bind
-			}
 		}
 	}
-	return v, nil
+	return nil
 }
 func safe(v view) string {
 	if v.world == nil || v.world.Self == nil || v.actions == nil {

@@ -11,6 +11,11 @@ rpc:
   state: /warcraftbuddy.questitems.v1.BuddyQuestItems/GetState
   attempt: /warcraftbuddy.questitems.v1.BuddyQuestItems/Attempt
   cancel: /warcraftbuddy.questitems.v1.BuddyQuestItems/Cancel
+  use_item_on_object: /warcraftbuddy.questitems.v1.BuddyQuestItems/UseItemOnObject
+  item_on_object_receipt: /warcraftbuddy.questitems.v1.BuddyQuestItems/ItemOnObjectReceipt
+script_api:
+  use_item_on_object: {effect: mutation, description: "Use an exact carried item and its observed on-use spell on a visible GameObject in this visit. One request ID identifies one attempt. A written packet alone does not confirm a cast or dungeon effect."}
+  item_on_object_receipt: {effect: read, description: "Read the original item-use attempt by ID with separate own spell launch, inventory consumption and server refusal observations."}
 packets:
   SMSG_GAMEOBJECT_QUERY_RESPONSE: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
   SMSG_ITEM_QUERY_SINGLE_RESPONSE: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
@@ -20,6 +25,8 @@ packets:
   SMSG_SPELL_FAILURE: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
   SMSG_ITEM_PUSH_RESULT: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
   SMSG_INVENTORY_CHANGE_FAILURE: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
+  SMSG_LOGIN_VERIFY_WORLD: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
+  SMSG_TRANSFER_PENDING: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
   SMSG_NEW_WORLD: /warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket
 lifecycle:
   before_logout: /warcraftbuddy.questitems.v1.BuddyQuestItems/BeforeLogout

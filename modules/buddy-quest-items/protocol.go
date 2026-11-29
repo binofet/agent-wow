@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/spellcast"
 )
 
 var malformed = errors.New("malformed quest-item packet")
@@ -118,24 +119,46 @@ func goQuery(guid uint64) []byte {
 // https://github.com/azerothcore/azerothcore-wotlk/blob/master/src/server/game/Handlers/SpellHandler.cpp
 // https://github.com/azerothcore/azerothcore-wotlk/blob/master/src/server/game/Spells/Spell.cpp
 func useBucket(bag, slot uint32, item uint64, count byte, dst point) ([]byte, error) {
-	if bag > 4 || bag == 0 && slot >= 16 || bag > 0 && slot >= 36 || item>>48 != 0x4000 || item&0xffffffffffff == 0 || !finite(dst.x) || !finite(dst.y) || !finite(dst.z) {
+	if !finite(dst.x) || !finite(dst.y) || !finite(dst.z) {
 		return nil, malformed
 	}
-	p := make([]byte, 37)
-	p[0] = byte(18 + bag)
-	p[1] = byte(slot)
-	if bag == 0 {
-		p[0] = 255
-		p[1] = byte(23 + slot)
+	p, err := useItemHeader(bag, slot, item, count, throwSpell, 0x40)
+	if err != nil {
+		return nil, err
 	}
-	p[2] = count
-	binary.LittleEndian.PutUint32(p[3:], throwSpell)
-	binary.LittleEndian.PutUint64(p[7:], item)
-	binary.LittleEndian.PutUint32(p[20:], 0x40)
+	p = append(p, make([]byte, 13)...)
 	for i, v := range []float32{dst.x, dst.y, dst.z} {
 		binary.LittleEndian.PutUint32(p[25+i*4:], math.Float32bits(v))
 	}
 	return p, nil
+}
+
+func useItemHeader(bag, slot uint32, item uint64, count byte, spell, mask uint32) ([]byte, error) {
+	if bag > 4 || bag == 0 && slot >= 16 || bag > 0 && slot >= 36 || item>>48 != 0x4000 || item&0xffffffffffff == 0 || spell == 0 {
+		return nil, malformed
+	}
+	p := make([]byte, 24)
+	p[0], p[1], p[2] = byte(18+bag), byte(slot), count
+	if bag == 0 {
+		p[0], p[1] = 255, byte(23+slot)
+	}
+	binary.LittleEndian.PutUint32(p[3:], spell)
+	binary.LittleEndian.PutUint64(p[7:], item)
+	binary.LittleEndian.PutUint32(p[20:], mask)
+	return p, nil
+}
+
+const objectTargetMask = 0x800 // TARGET_FLAG_GAMEOBJECT on the client wire.
+
+func useItemOnObject(bag, slot uint32, item uint64, count byte, spell uint32, object uint64) ([]byte, error) {
+	if object>>48 != 0xf110 || object&0xffffff == 0 {
+		return nil, malformed
+	}
+	p, err := useItemHeader(bag, slot, item, count, spell, objectTargetMask)
+	if err != nil {
+		return nil, err
+	}
+	return spellcast.AppendPackedGUID(p, object), nil
 }
 
 // Full normal query framing is required before static metadata authorizes use.
@@ -180,61 +203,68 @@ func barrelTemplate(p []byte) (bool, error) {
 // scaling/damage/resistance/weapon words, five six-word spell records, bonding,
 // description and29 fixed trailing words. Signed charges are retained.
 // https://github.com/azerothcore/azerothcore-wotlk/blob/master/src/server/game/Handlers/ItemHandler.cpp
-func bucketTemplate(p []byte) (bool, error) {
+type itemUseSpell struct {
+	id      uint32
+	charges int32
+}
+
+func itemTemplateSpells(p []byte, wanted uint32) ([]itemUseSpell, error) {
 	if len(p) > 20000 {
-		return false, malformed
+		return nil, malformed
 	}
 	r := reader{data: p}
 	entry := r.u32()
 	if entry&0x80000000 != 0 {
-		if len(p) == 4 && entry&0x7fffffff == bucketEntry {
-			return false, nil
+		if len(p) == 4 && entry&0x7fffffff == wanted {
+			return nil, nil
 		}
-		return false, malformed
+		return nil, malformed
 	}
 	r.take(12)
 	r.str(255)
 	if z := r.take(3); len(z) != 3 || z[0]|z[1]|z[2] != 0 {
-		return false, malformed
+		return nil, malformed
 	}
 	var prefix [22]uint32
 	for i := range prefix {
 		prefix[i] = r.u32()
 	}
 	if prefix[21] > 10 {
-		return false, malformed
+		return nil, malformed
 	}
 	r.take(int(prefix[21])*8 + 8 + 24 + 28 + 12)
-	onUse := 0
-	matching := false
+	var onUse []itemUseSpell
 	for range 5 {
 		spell, trigger, charges := r.u32(), r.u32(), int32(r.u32())
 		r.take(12)
 		if spell != 0 && trigger == 0 {
-			onUse++
-			matching = spell == throwSpell && charges == -1
+			onUse = append(onUse, itemUseSpell{spell, charges})
 		}
 	}
 	r.u32()
 	r.str(4096)
 	r.take(29 * 4)
 	if err := r.done(); err != nil {
-		return false, err
+		return nil, err
 	}
-	if entry != bucketEntry {
-		return false, malformed
+	if entry != wanted {
+		return nil, malformed
 	}
-	return onUse == 1 && matching, nil
+	return onUse, nil
+}
+func bucketTemplate(p []byte) (bool, error) {
+	uses, err := itemTemplateSpells(p, bucketEntry)
+	return err == nil && len(uses) == 1 && uses[0].id == throwSpell && uses[0].charges == -1, err
 }
 
 type castEvent struct {
-	kind         string
-	item, caster uint64
-	count        byte
-	spell        uint32
-	failure      byte
-	mask         uint32
-	dst          point
+	kind                 string
+	item, caster, object uint64
+	count                byte
+	spell                uint32
+	failure              byte
+	mask                 uint32
+	dst                  point
 }
 
 func decodeCast(op uint32, p []byte) (castEvent, error) {
@@ -266,8 +296,14 @@ func decodeCast(op uint32, p []byte) (castEvent, error) {
 			}
 		}
 		e.mask = r.u32()
-		if e.mask&^uint32(0x42) != 0 {
+		if e.mask&^uint32(0x42|objectTargetMask) != 0 {
 			return e, malformed
+		}
+		if e.mask&objectTargetMask != 0 {
+			if e.mask != objectTargetMask {
+				return e, malformed
+			}
+			e.object = r.guid()
 		}
 		if e.mask&2 != 0 {
 			target := r.guid()
