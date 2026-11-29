@@ -591,7 +591,7 @@ local function decide_encounter(frame)
             ranged_config and ranged_config.origin=="learned_prior" and not travel_safe)
         task_view.rangedTravelSafe=travel_safe
         out.task=task_view.status
-        if current and not alive(self) and task_view.action then
+        if current and (task_view.stationary or not alive(self)) and task_view.action then
             out.action=task_view.action;return out
         end
     end
@@ -649,7 +649,7 @@ local function decide_encounter(frame)
     if healing and
        state.healingSequence and heal_sequence == state.healingSequence then
         local result = healing.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending,
-            input={kind="healing", observationSequence=state.healingSequence}})
+            input={kind="healing", observationSequence=state.healingSequence,stationary=task_view and task_view.stationary}})
         support = result.action
     end
     local active_melee = guid(obs.activeMeleeTargetGuid)
@@ -887,7 +887,8 @@ local function decide_policy(frame)
         if optional_buff_action and (out.portalCatchup or formation and
            (not formation.hold or formation.phase=="formation_reaction_delay")) then out.action=nil end
     end
-    if transient_tasks and not task_support_action and not transient_tasks.allow(task_view,policy_observation or observation or {},out.action) then out.action=nil end
+    if transient_tasks and (not task_support_action or task_view and task_view.stationary) and
+       not transient_tasks.allow(task_view,policy_observation or observation or {},out.action) then out.action=nil end
     if loot_roll and not out.action and #frame.pending == 0 then
         local expected = frame.input.kind == "loot_roll" and frame.input.observationSequence or
             (frame.input.observationSequences or {}).loot_roll
@@ -1165,6 +1166,10 @@ local function decide(frame)
         local proposal,request=flightpoint.decide(frame,current,quiet,available,defaultFollow)
         if proposal then out.action,out.actionRequestId=proposal,request end
         if quiet and flightpoint.active() then out.followFormation=nil end
+    end
+    if task_view and task_view.stationary then
+        out.followFormation,out.portalCatchup=nil,nil
+        if not transient_tasks.allow(task_view,current,out.action) then out.action=nil;out.actionRequestId=nil end
     end
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end

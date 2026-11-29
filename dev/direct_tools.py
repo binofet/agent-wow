@@ -1113,6 +1113,11 @@ end}
                             result['requestedDirective']=copy.deepcopy(args['value'])
                             result['application']=dict(known=False,reason='queued_delivery_only',
                                 observePath='latestDecision.output.rangedStance',expectedTaskId=args['value'].get('id'))
+                        elif args['value']['task']=='wait_here' and isinstance(args['value'].get('id'),str):
+                            task_id=args['value']['id']
+                            result['application']=dict(known=False,reason='queued_delivery_only',
+                                observePath='latestDecision.output.task',expectedTaskId=task_id,expectedPhase='waiting_here',
+                                nativeMethod='buddy-actions.status',expectedMovementOwner='task:'+task_id)
                     else:
                         method = 'buddy-actions.follow' if name == 'follow' else 'buddy-actions.buffs'
                         result = self.rpc.call(method, dict(enabled=args['enabled'] if name == 'follow' else True))
@@ -1878,10 +1883,11 @@ end}
         if self.owner_allowed() is True:
             specs += [
                 ('gameplay_command', 'Send structured intent to your current accepted Lua: value is an object with task. '
-                 'Stock handlers: engage/control/cancel_control/focus/kill_order; wait_for_pull/cancel_task; cast_spell/cancel_spell. '
+                 'Stock handlers: engage/control/cancel_control/focus/kill_order; wait_here/resume_follow/wait_for_pull/cancel_task; cast_spell/cancel_spell. '
                  'Examples: {task:"engage",targetGuid:"123"}; {task:"control",technique:"polymorph",mark:"moon",maintain:true}; '
                  '{task:"focus",targetGuid:"123"}; {task:"kill_order",order:["skull","123"]}; '
-                 '{task:"wait_for_pull",id:"wait-1",ownerGuid:"3",responseYards:10}; {task:"cancel_task",id:"wait-1"}; '
+                 'For “wait here” use {task:"wait_here",id:"unique-id"}. Confirm the matching session.policy_state task phase waiting_here, stationary anchor and active buddy-actions.status movementOwner.owner="task:<id>" before claiming a hold. A later explicit follow uses {task:"resume_follow"} even if following is already enabled. '
+                 'For an explicit wait until the pull arrives use {task:"wait_for_pull",id:"wait-1",ownerGuid:"3",responseYards:10}; {task:"cancel_task",id:"wait-1"}; '
                  '{task:"cast_spell",id:"cast-1",spellId:1449}; {task:"cancel_spell",id:"cancel-1",spellId:10,expectedOperationRevision:"observed",channel:true}. '
                  'Optional requirements.position={minRangeYards:15,maxRangeYards:25} requests finite unit LoS/facing preparation on an observed exact unit with a positive stand-off; omitted keeps explicit try-now. Requires the installed attested range-band actuator and existing movement custody; unknown/refused geometry never proves arrival or permits a cast. Use your observed spell range and hazard-safe minimum, not these example distances as a universal safe radius. Use learned IDs from spell_inspect; ground casts pass targets:{mask:64,destination:{x,y,z}} with observed coordinates. '
                  'ranged_only accepts id, creatureEntry, mapId, visitId, minRangeYards, maxRangeYards, clearanceYards, durationMs, enabled:true; '
@@ -1913,7 +1919,7 @@ end}
             if callable(self.follow_prepare):
                 specs.append(('follow', 'Set ordinary owner-follow intent after the maintained mission/task handoff. '
                     'enabled=true follows; false stops following. Unsettled task cleanup can block it. '
-                    'A returned controller state is not physical arrival. Use Lua wait_for_pull for a temporary hold that preserves defense.',
+                    'A returned controller state does not verify physical arrival. Resume a Lua wait with gameplay_command {task:"resume_follow"}.',
                     {'enabled': {'type':'boolean'}}, ['enabled']))
             specs.append(('party_invite', 'Send one normal party invitation to the explicitly supplied local character name. '
                 'No GM privilege, position, selection, workspace or Lua edit is required. Exact installed native route/schema '
