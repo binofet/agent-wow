@@ -10,7 +10,7 @@
 EmptyB}
 com.google.protobufB
 EmptyProtoPZ.google.golang.org/protobuf/types/known/emptypb¯¢GPB™Google.Protobuf.WellKnownTypesbproto3
-æ
+ˆ
 api/module/v1/session.protoagentwow.module.v1google/protobuf/any.protogoogle/protobuf/empty.proto"å
 WorldPacket
 opcode (Ropcode
@@ -19,7 +19,7 @@ EmptyProtoPZ.google.golang.org/protobuf/types/known/emptypb¯¢GPB™Google.P
 SendPacketRequest
 opcode (Ropcode
 payload (RpayloadK
-transport_scope (2".agentwow.module.v1.TransportScopeRtransportScope"’
+transport_scope (2".agentwow.module.v1.TransportScopeRtransportScope"ç
 TransportScope#
 connection_id (	RconnectionId
 	self_guid (RselfGuid
@@ -38,7 +38,8 @@ visitBound%
 world_transfer (2).agentwow.module.v1.ObservedWorldTransferRworldTransfer2
 summon_offer_sequence (RsummonOfferSequence9
 meeting_stone_target_guid (RmeetingStoneTargetGuid=
-taxi_arrival_query_revision (RtaxiArrivalQueryRevision"†	
+taxi_arrival_query_revision (RtaxiArrivalQueryRevision6
+expected_selection_guid (RexpectedSelectionGuid"†	
 ObservedWorldTransfer
 revision (Rrevision
 phase (	Rphase

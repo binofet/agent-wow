@@ -80,7 +80,7 @@ func TestWorldTransferDescriptorKeepsPriorScopeAndRejectsShadowedWitness(t *test
 					}
 				}
 			}
-			if scope == nil || transfer == nil || len(scope.Field) != 16 || scope.Field[15].GetName() != "taxi_arrival_query_revision" {
+			if scope == nil || transfer == nil || len(scope.Field) != 17 || scope.Field[15].GetName() != "taxi_arrival_query_revision" || scope.Field[16].GetName() != "expected_selection_guid" {
 				t.Fatal("fixture lacks current transfer witness contract")
 			}
 			tc.edit(scope, transfer)

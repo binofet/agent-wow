@@ -178,8 +178,11 @@ type TransportScope struct {
 	// Set only on a natural-landing menu request and a matching menu physically
 	// received after that request was written. Not an acknowledgement of arrival.
 	TaxiArrivalQueryRevision uint64 `protobuf:"varint,16,opt,name=taxi_arrival_query_revision,json=taxiArrivalQueryRevision,proto3" json:"taxi_arrival_query_revision,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Require the last known written UI selection on this connection/visit.
+	// It proves ordered client input, never a server target acknowledgement.
+	ExpectedSelectionGuid uint64 `protobuf:"varint,17,opt,name=expected_selection_guid,json=expectedSelectionGuid,proto3" json:"expected_selection_guid,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *TransportScope) Reset() {
@@ -320,6 +323,13 @@ func (x *TransportScope) GetMeetingStoneTargetGuid() uint64 {
 func (x *TransportScope) GetTaxiArrivalQueryRevision() uint64 {
 	if x != nil {
 		return x.TaxiArrivalQueryRevision
+	}
+	return 0
+}
+
+func (x *TransportScope) GetExpectedSelectionGuid() uint64 {
+	if x != nil {
+		return x.ExpectedSelectionGuid
 	}
 	return 0
 }
@@ -735,7 +745,7 @@ const file_api_module_v1_session_proto_rawDesc = "" +
 	"\x11SendPacketRequest\x12\x16\n" +
 	"\x06opcode\x18\x01 \x01(\rR\x06opcode\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12K\n" +
-	"\x0ftransport_scope\x18\x03 \x01(\v2\".agentwow.module.v1.TransportScopeR\x0etransportScope\"\xd5\x05\n" +
+	"\x0ftransport_scope\x18\x03 \x01(\v2\".agentwow.module.v1.TransportScopeR\x0etransportScope\"\x8d\x06\n" +
 	"\x0eTransportScope\x12#\n" +
 	"\rconnection_id\x18\x01 \x01(\tR\fconnectionId\x12\x1b\n" +
 	"\tself_guid\x18\x02 \x01(\x04R\bselfGuid\x12\x1f\n" +
@@ -754,7 +764,8 @@ const file_api_module_v1_session_proto_rawDesc = "" +
 	"\x0eworld_transfer\x18\r \x01(\v2).agentwow.module.v1.ObservedWorldTransferR\rworldTransfer\x122\n" +
 	"\x15summon_offer_sequence\x18\x0e \x01(\x04R\x13summonOfferSequence\x129\n" +
 	"\x19meeting_stone_target_guid\x18\x0f \x01(\x04R\x16meetingStoneTargetGuid\x12=\n" +
-	"\x1btaxi_arrival_query_revision\x18\x10 \x01(\x04R\x18taxiArrivalQueryRevision\"\xa0\t\n" +
+	"\x1btaxi_arrival_query_revision\x18\x10 \x01(\x04R\x18taxiArrivalQueryRevision\x126\n" +
+	"\x17expected_selection_guid\x18\x11 \x01(\x04R\x15expectedSelectionGuid\"\xa0\t\n" +
 	"\x15ObservedWorldTransfer\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12\x14\n" +
 	"\x05phase\x18\x02 \x01(\tR\x05phase\x12\x14\n" +
