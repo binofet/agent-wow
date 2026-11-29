@@ -2829,8 +2829,11 @@ type CorpseState struct {
 	DynamicFlags      uint32                 `protobuf:"varint,17,opt,name=dynamic_flags,json=dynamicFlags,proto3" json:"dynamic_flags,omitempty"`
 	RaceKnown         bool                   `protobuf:"varint,18,opt,name=race_known,json=raceKnown,proto3" json:"race_known,omitempty"`
 	RaceId            uint32                 `protobuf:"varint,19,opt,name=race_id,json=raceId,proto3" json:"race_id,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Positive life evidence for this owner received after this exact corpse
+	// was observed on this visit. The corpse itself may still be present.
+	OwnerObservedAliveAfterCreation bool `protobuf:"varint,20,opt,name=owner_observed_alive_after_creation,json=ownerObservedAliveAfterCreation,proto3" json:"owner_observed_alive_after_creation,omitempty"`
+	unknownFields                   protoimpl.UnknownFields
+	sizeCache                       protoimpl.SizeCache
 }
 
 func (x *CorpseState) Reset() {
@@ -2994,6 +2997,13 @@ func (x *CorpseState) GetRaceId() uint32 {
 		return x.RaceId
 	}
 	return 0
+}
+
+func (x *CorpseState) GetOwnerObservedAliveAfterCreation() bool {
+	if x != nil {
+		return x.OwnerObservedAliveAfterCreation
+	}
+	return false
 }
 
 type EquippedWeapon struct {
@@ -6768,7 +6778,7 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\x12enhancements_known\x18\n" +
 	" \x01(\bR\x11enhancementsKnown\x12)\n" +
 	"\x10has_enhancements\x18\v \x01(\bR\x0fhasEnhancements\x12]\n" +
-	"\x13enhancement_details\x18\f \x01(\v2,.warcraftbuddy.world.v1.ItemEnhancementStateR\x12enhancementDetails\"\xc8\x04\n" +
+	"\x13enhancement_details\x18\f \x01(\v2,.warcraftbuddy.world.v1.ItemEnhancementStateR\x12enhancementDetails\"\x96\x05\n" +
 	"\vCorpseState\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x1d\n" +
 	"\n" +
@@ -6792,7 +6802,8 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\rdynamic_flags\x18\x11 \x01(\rR\fdynamicFlags\x12\x1d\n" +
 	"\n" +
 	"race_known\x18\x12 \x01(\bR\traceKnown\x12\x17\n" +
-	"\arace_id\x18\x13 \x01(\rR\x06raceId\"\xfb\x01\n" +
+	"\arace_id\x18\x13 \x01(\rR\x06raceId\x12L\n" +
+	"#owner_observed_alive_after_creation\x18\x14 \x01(\bR\x1fownerObservedAliveAfterCreation\"\xfb\x01\n" +
 	"\x0eEquippedWeapon\x12\x1d\n" +
 	"\n" +
 	"slot_known\x18\x01 \x01(\bR\tslotKnown\x12\x1b\n" +

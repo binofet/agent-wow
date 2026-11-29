@@ -729,8 +729,19 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 				if typ == 0 && protected {
 					restricted = state
 				}
-				if err := values(c, p, now, typ == 2 || typ == 3, restricted, source); err != nil {
+				patient := len(state.corpses) != 0 && p != nil && p.present && guid != players[0].guid && publicPlayerGUID(guid)
+				wasAlive := false
+				if patient {
+					_, _, wasAlive = p.life()
+				}
+				healthReceived, err := values(c, p, now, typ == 2 || typ == 3, restricted, source)
+				if err != nil {
 					return err
+				}
+				if patient && (healthReceived || !wasAlive) {
+					if _, _, alive := p.life(); alive {
+						state.retireCorpsesOfLivingPlayer(guid)
+					}
 				}
 				if p != nil && p.cast.spell != 0 && observedCreatureDead(p) {
 					p.cast = observedCreatureCast{}
@@ -972,7 +983,7 @@ func (s *observations) recordBodyField(p *observed, field int, value uint32) {
 	s.bodyInputFields = append(s.bodyInputFields, row)
 }
 
-func values(c *cursor, p *observed, now time.Time, create bool, restricted *observations, source transportSource) error {
+func values(c *cursor, p *observed, now time.Time, create bool, restricted *observations, source transportSource) (bool, error) {
 	n := int(c.u8())
 	masks := make([]uint32, n)
 	total := 0
@@ -981,7 +992,7 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 		total += bits.OnesCount32(masks[i])
 	}
 	if total > (len(c.b)-c.off)/4 {
-		return errShort
+		return false, errShort
 	}
 	for block, mask := range masks {
 		for bit := 0; bit < 32; bit++ {
@@ -1003,7 +1014,7 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 				}
 			}
 			if p != nil && p.isContainer && field == containerSlots && v > maxBagSlots {
-				return errBounds
+				return false, errBounds
 			}
 			if p != nil && p.isSelf {
 				// A level-only delta cannot make old-level XP a current fact.
@@ -1081,6 +1092,9 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 				if field == gameObjectDynamic && movingTransportGUID(p.guid) {
 					p.transportFraction = &receivedPathFraction{source: source, at: now}
 				}
+				if p.corpseLivingOwner != 0 && (field == corpseOwner || field == corpseOwner+1) && p.fields[field] != v {
+					p.corpseLivingOwner = 0
+				}
 				p.fields[field] = v
 				p.known[field] = true
 				p.observedAt = now
@@ -1095,5 +1109,6 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 			}
 		}
 	}
-	return c.err
+	healthReceived := unitHealth/32 < len(masks) && masks[unitHealth/32]&(1<<(unitHealth%32)) != 0
+	return healthReceived, c.err
 }

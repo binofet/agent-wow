@@ -5,6 +5,9 @@ import (
 	"time"
 
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/partystats"
 )
 
 func (s *observations) appendPlayerCorpses(r *worldv1.SnapshotResponse, now time.Time) {
@@ -22,7 +25,8 @@ func (s *observations) appendPlayerCorpses(r *worldv1.SnapshotResponse, now time
 			Guid: p.guid, OwnerGuid: owner, Present: true, MapKnown: true, MapId: p.mapID, PositionKnown: p.positionKnown,
 			X: p.x, Y: p.y, Z: p.z, Orientation: p.orientation, PositionRevision: p.positionRevision,
 			FlagsKnown: true, Flags: p.fields[corpseFlags], ObservationAgeMs: age(now, p.observedAt),
-			RaceKnown: p.known[corpseBytes1] && race >= 1 && race <= 11 && race != 9, RaceId: race,
+			OwnerObservedAliveAfterCreation: p.corpseLivingOwner == owner,
+			RaceKnown:                       p.known[corpseBytes1] && race >= 1 && race <= 11 && race != 9, RaceId: race,
 		})
 	}
 	sort.Slice(r.PlayerCorpses, func(i, j int) bool { return r.PlayerCorpses[i].Guid < r.PlayerCorpses[j].Guid })
@@ -46,6 +50,33 @@ func ownReclaimableCorpse(p *observed, self uint64) bool {
 	return self != 0 && p != nil && p.present && corpseGUID(p.guid) && p.known[corpseOwner] && p.known[corpseOwner+1] &&
 		uint64(p.fields[corpseOwner])|uint64(p.fields[corpseOwner+1])<<32 == self &&
 		p.known[corpseFlags] && p.fields[corpseFlags]&1 == 0
+}
+
+// Retirement belongs to this observed corpse lifetime. A new death can have
+// its own body even while the earlier object is still visible in the instance.
+func (s *observations) retireCorpsesOfLivingPlayer(owner uint64) bool {
+	if owner == 0 || owner == s.players[0].guid {
+		return false
+	}
+	changed := false
+	for id, corpse := range s.corpses {
+		if corpse.corpseLivingOwner != owner && ownReclaimableCorpse(corpse, owner) {
+			updated := *corpse
+			updated.corpseLivingOwner = owner
+			s.corpses[id] = &updated
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (s *observations) observePartyCorpseLife(p *modv1.WorldPacket) bool {
+	if len(s.corpses) == 0 || (p.Opcode != opcode.SMSGPartyMemberStats && p.Opcode != opcode.SMSGPartyMemberStatsFull) ||
+		!scopeMatchesSelf(p.TransportScope, s.players[0], s.visitRevision) {
+		return false
+	}
+	m, complete := partystats.Decode(p.Opcode, p.Payload)
+	return complete && m.LivingStatus() && s.retireCorpsesOfLivingPlayer(m.GUID)
 }
 
 func (s *observations) putCorpse(p *observed) {

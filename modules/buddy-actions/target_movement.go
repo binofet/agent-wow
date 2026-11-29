@@ -330,7 +330,7 @@ func targetMovementPosition(w *worldv1.SnapshotResponse, guid uint64, mapID uint
 		}
 	}
 	for _, c := range append([]*worldv1.CorpseState{w.GetOwnCorpse()}, w.GetPlayerCorpses()...) {
-		if c.GetGuid() == guid && c.GetPresent() && c.GetMapKnown() && c.GetMapId() == mapID && c.GetPositionKnown() {
+		if c.GetGuid() == guid && !c.GetOwnerObservedAliveAfterCreation() && c.GetPresent() && c.GetMapKnown() && c.GetMapId() == mapID && c.GetPositionKnown() {
 			pos := position{c.X, c.Y, c.Z, c.Orientation}
 			return pos, finite(pos)
 		}
