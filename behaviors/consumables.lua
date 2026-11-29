@@ -1,7 +1,7 @@
 -- Item choice, reserves, resting and retry timing belong to this editable policy.
 -- Inventory supplies exact owned slots, catalog facts and observed use effects.
 local M={}
-local tuning={drink_below_percent=70,drink_until_percent=100,drink_reserve=0,
+local tuning={drink_below_percent=95,drink_until_percent=100,drink_reserve=0,
               food_reserve=0,automatic_buff_food=true,food_only_in_dungeons=true,
               lease_ms=2000,renew_below_ms=1000,retry_ms=5000,stat_weights={}}
 local state={}
