@@ -63,6 +63,12 @@ func TestTeamManagementLiteralLuaWireAndGeneratedRPC(t *testing.T) {
 	if err != nil || r.SelfGuid != 1 || len(r.Requests) != 1 || r.Requests[0].SubjectGuid != 5 || r.Requests[0].RequestId != "a1b2c3d4e5f6.1" || r.Requests[0].Action != chatv1.TeamAction_RESET || !r.Requests[0].Available || len(recorder.packets) != 0 {
 		t.Fatal(r, err)
 	}
+	ingestTeam(t, s, teamBody(s, "a1b2c3d4e5f6", 2, 4, "RECOVER_TO_OWNER"))
+	recoveries, err := client.ManagementRequests(context.Background(), &chatv1.ManagementRequestsRequest{SessionId: s.sessionID, AfterSequence: 1})
+	if err != nil || len(recoveries.GetRequests()) != 1 || recoveries.Requests[0].Action != chatv1.TeamAction_RECOVER_TO_OWNER ||
+		recoveries.Requests[0].SubjectGuid != 4 || len(recorder.packets) != 0 {
+		t.Fatal(recoveries, err)
+	}
 	// Subject5 need not be this receiving character: the host can hear an
 	// offline peer request through any actual online fixed companion.
 	out, err := client.PublishTeamStatus(context.Background(), &chatv1.TeamStatusRequest{SessionId: s.sessionID, SubjectGuid: 5, Phase: chatv1.TeamPhase_MANAGING_SKILLS})

@@ -591,12 +591,16 @@ def dry_plan(actor, action, continue_owner_whisper=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("start", "stop", "status", "models", "restart-chat"))
+    parser.add_argument("command", choices=("start", "stop", "status", "models", "restart-chat", "recover-to-owner"))
     parser.add_argument("--settings", type=Path, default=ROOT / "config/companions.toml")
     parser.add_argument("--actor", action="append", default=[], help="Configured actor name; repeat to select several")
     parser.add_argument("--dry-run", action="store_true", help="Print exact plans without files, subprocesses, network or credentials")
     parser.add_argument("--settings-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--on-host", help=argparse.SUPPRESS)
+    parser.add_argument("--recovery-id", help="Continue the original recovery receipt for one selected companion")
+    parser.add_argument("--gm-rpc", help="Registered authenticated GM endpoint for recovery")
+    parser.add_argument("--expected-session", help=argparse.SUPPRESS)
+    parser.add_argument("--expected-guid", type=int, help=argparse.SUPPRESS)
     parser.add_argument('--continue-owner-whisper', nargs=4, metavar=('CORE_SESSION','CHAT_SESSION','SEQUENCE','ORIGINAL_REQUEST_ID'),
                         help='Explicit one-actor chat restart continuing one genuine retained owner whisper')
     args = parser.parse_args(argv)
@@ -622,13 +626,23 @@ def main(argv=None):
         selected = [row for row in actors if row["id"] in requested or not requested and row["enabled"]]
         if not selected:
             raise Error("No enabled/selected actors")
+        recovery = args.command == "recover-to-owner"
+        if recovery and (not requested or any(p["guid"] == 87 for p in selected)):
+            raise Error("Choose the companion(s) to recover explicitly with --actor")
+        if args.recovery_id or args.expected_session or args.expected_guid:
+            if not recovery or len(selected) != 1 or args.expected_guid and selected[0]["guid"] != args.expected_guid:
+                raise Error("Recovery receipt and subject must match one selected companion")
+        if args.gm_rpc and not recovery:
+            raise Error("--gm-rpc applies to recover-to-owner")
         continuation = continuation_arguments(args.continue_owner_whisper)
         if continuation is not None and (args.command != 'restart-chat' or len(selected) != 1):
             raise Error('Owner continuation requires restart-chat with exactly one selected actor')
         for actor in selected:
             actor["roster"] = [dict(name=p["name"], guid=p["guid"]) for p in actors if p["guid"] != actor["guid"]]
         if args.dry_run:
-            result = [dict(actor=row["id"], host=row["host"], commands=dry_plan(row, args.command, continuation),
+            result = [dict(actor=row["id"], host=row["host"], commands=(["verify GM beside Joel", "normal logout",
+                "verify offline", "named offline summon", "restore current policy and reconnect", "verify same-copy follow"]
+                if recovery else dry_plan(row, args.command, continuation)),
                            nativeEnv=row["native_env"], model=row["model"], network=False, mutation=False) for row in selected]
         else:
             result = []
@@ -639,7 +653,12 @@ def main(argv=None):
                 if not local_host(actor["host"]):
                     remote.setdefault(actor["host"]["id"], []).append(actor)
                     continue
-                result.append(models(actor["model"]) if args.command == "models" else operate(actor, args.command, continue_owner_whisper=continuation))
+                if recovery:
+                    import companion_recovery
+                    result.append(companion_recovery.recover(sys.modules[__name__], actor, actors,
+                        args.recovery_id, args.expected_session, args.gm_rpc))
+                else:
+                    result.append(models(actor["model"]) if args.command == "models" else operate(actor, args.command, continue_owner_whisper=continuation))
             for host_id, group in remote.items():
                 if args.on_host:
                     raise Error("Configured host does not match this machine; no recursive SSH")
@@ -650,6 +669,9 @@ def main(argv=None):
                 for row in group:
                     command += ["--actor", row["id"]]
                 if continuation is not None:command += ['--continue-owner-whisper', *continuation]
+                for flag, value in (("--recovery-id", args.recovery_id), ("--gm-rpc", args.gm_rpc),
+                                    ("--expected-session", args.expected_session), ("--expected-guid", args.expected_guid)):
+                    if recovery and value is not None:command += [flag, str(value)]
                 child = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
                                         target, shlex.join(command)], input=json.dumps(raw), capture_output=True, text=True)
                 if child.returncode:

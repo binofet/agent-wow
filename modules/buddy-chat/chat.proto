@@ -178,6 +178,7 @@ enum TeamAction {
   TEAM_ACTION_UNSPECIFIED = 0;
   RESET = 1;
   UNSTUCK = 2;
+  RECOVER_TO_OWNER = 3;
 }
 
 // Fixed host observations, never arbitrary UI text or a command interpreter.

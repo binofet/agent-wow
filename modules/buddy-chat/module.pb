@@ -80,7 +80,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-œ0
+²0
 modules/buddy-chat/chat.protowarcraftbuddy.chat.v1api/module/v1/session.protogoogle/protobuf/empty.proto"c
 EmoteRequest2
 emote (2.warcraftbuddy.chat.v1.EmoteRemote
@@ -258,12 +258,13 @@ session_id (	R	sessionId!
 EMOTE_UNSPECIFIED 
 BOW	
 CHEER
-WAVEe*A
+WAVEe*W
 
 TeamAction
 TEAM_ACTION_UNSPECIFIED 	
 RESET
-UNSTUCK*ˆ
+UNSTUCK
+RECOVER_TO_OWNER*ˆ
 	TeamPhase
 TEAM_PHASE_UNSPECIFIED 
 

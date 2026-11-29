@@ -102,6 +102,8 @@ func decodeTeamRequest(p []byte) (*teamWireRequest, bool, error) {
 		action = chatv1.TeamAction_RESET
 	case "UNSTUCK":
 		action = chatv1.TeamAction_UNSTUCK
+	case "RECOVER_TO_OWNER":
+		action = chatv1.TeamAction_RECOVER_TO_OWNER
 	default:
 		return nil, true, bad
 	}

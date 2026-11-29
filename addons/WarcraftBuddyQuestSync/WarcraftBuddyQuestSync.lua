@@ -684,6 +684,7 @@ local labels={ONLINE="Online",OFFLINE="Offline",FOLLOWING="Following",FIGHTING="
     NEEDS_GM_HELP="Needs help: no safe route",FAILED="Request failed",OUTCOME_UNCONFIRMED="Outcome unconfirmed",
     COMPLETE="Request completed"}
 local window,entry,render,lastTick=nil,nil,function() end,-1
+local actionLabels={RESET="Reset",UNSTUCK="Unstuck",RECOVER_TO_OWNER="Reset to Joel"}
 local function integer(text,low,high)
     if type(text)~="string" or not text:match("^%d+$") or #text>10 then return end
     local value=tonumber(text)
@@ -717,7 +718,7 @@ local function relay()
 end
 function T.Request(subject,kind)
     subject=tostring(subject)
-    if not isJoel() or not byGuid[subject] or (kind~="RESET" and kind~="UNSTUCK") or T.pending[subject] then return false end
+    if not isJoel() or not byGuid[subject] or not actionLabels[kind] or T.pending[subject] then return false end
     local current=relay()
     if not current or T.sequence>=2147483647 then return false end
     T.sequence=T.sequence+1
@@ -769,16 +770,16 @@ function T.View(subject)
     local activity=fresh and labels[row.phase] or row and ("Stale: "..labels[row.phase]) or "No host status"
     local request=""
     if pending then
-        request=(pending.kind=="RESET" and "Reset: " or "Unstuck: ")..labels[pending.phase]
+        request=actionLabels[pending.kind]..": "..labels[pending.phase]
         if GetTime()-pending.at>15 and pending.phase=="REQUESTED" then request=request.." — awaiting reply" end
-    elseif ack then request=(ack.kind=="RESET" and "Reset: " or "Unstuck: ")..labels[ack.phase] end
+    elseif ack then request=actionLabels[ack.kind]..": "..labels[ack.phase] end
     return {name=byGuid[subject].name,online=online,connection=connection,activity=activity,age=age,request=request,
         canRequest=isJoel() and not pending and relay()~=nil and T.sequence<2147483647}
 end
 local function makeWindow()
     if window then return end
     window=CreateFrame("Frame","WarcraftBuddyTeamFrame",UIParent)
-    window:SetWidth(590);window:SetHeight(330);window:SetPoint("CENTER");window:SetFrameStrata("DIALOG")
+    window:SetWidth(685);window:SetHeight(330);window:SetPoint("CENTER");window:SetFrameStrata("DIALOG")
     window:EnableMouse(true);window:SetMovable(true);window:RegisterForDrag("LeftButton")
     window:SetScript("OnDragStart",window.StartMoving);window:SetScript("OnDragStop",window.StopMovingOrSizing)
     window:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",edgeFile="Interface\\DialogFrame\\UI-DialogBox-Border",tile=true,tileSize=32,edgeSize=32,insets={left=10,right=10,top=10,bottom=10}})
@@ -787,17 +788,17 @@ local function makeWindow()
         value:SetPoint("TOPLEFT",x,y);value:SetWidth(width);value:SetJustifyH("LEFT");return value
     end
     text(window,22,-20,500,"GameFontNormalLarge"):SetText("Companions")
-    text(window,22,-46,540):SetText("Reset restarts a companion safely. Unstuck requests normal recovery.")
+    text(window,22,-46,635):SetText("Reset to Joel reconnects the companion beside you through the nearby GM.")
     local close=CreateFrame("Button",nil,window,"UIPanelCloseButton");close:SetPoint("TOPRIGHT",-5,-5)
     local widgets={}
     for i,person in ipairs(roster) do
         local subject,y=person.guid,-76-(i-1)*54
         local row={name=text(window,22,y,80,"GameFontNormal"),connection=text(window,105,y,95),activity=text(window,205,y,205),
             request=text(window,105,y-19,340),age=text(window,410,y,45)}
-        for n,kind in ipairs({"RESET","UNSTUCK"}) do
+        for n,kind in ipairs({"RESET","UNSTUCK","RECOVER_TO_OWNER"}) do
             local action=kind;local button=CreateFrame("Button",nil,window,"UIPanelButtonTemplate")
-            button:SetWidth(75);button:SetHeight(23);button:SetPoint("TOPLEFT",465,y-(n-1)*25)
-            button:SetText(action=="RESET" and "Reset" or "Unstuck");button:SetScript("OnClick",function() T.Request(subject,action) end)
+            button:SetWidth(n==3 and 108 or 75);button:SetHeight(23);button:SetPoint("TOPLEFT",n==3 and 548 or 465,n==2 and y-25 or y)
+            button:SetText(actionLabels[action]);button:SetScript("OnClick",function() T.Request(subject,action) end)
             row[action]=button
         end
         widgets[subject]=row
@@ -808,7 +809,7 @@ local function makeWindow()
             local view,row=T.View(person.guid),widgets[person.guid]
             row.name:SetText(view.name);row.connection:SetText(view.connection);row.activity:SetText(view.activity)
             row.age:SetText(view.age and (view.age.."s") or "—");row.request:SetText(view.request)
-            for _,kind in ipairs({"RESET","UNSTUCK"}) do if view.canRequest then row[kind]:Enable() else row[kind]:Disable() end end
+            for kind in pairs(actionLabels) do if view.canRequest then row[kind]:Enable() else row[kind]:Disable() end end
         end
     end
     window:Hide();render()
