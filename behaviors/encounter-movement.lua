@@ -311,6 +311,10 @@ function M.on_event(event)
         water_probe.uncertain = payload.reconciliationRequired == true or receipt.outcome == "unknown"
     end
     if capability == "move_body" and recovery and payload.sequence_id == recovery.probeSequence then
+        if recovery.rearProposal and (receipt.outcome~="not_dispatched" or payload.phase=="local_physics_refused") then
+            recovery.rearAttempt=recovery.rearProposal
+        end
+        recovery.rearProposal=nil
         if payload.phase == "body_settled_written" then
             -- Falling consumed the input; retry this caller-selected probe
             -- after checking the normal route from the supported position.
@@ -459,7 +463,7 @@ end
 
 local rejected_route = {follow_navigation_unavailable=true,follow_navigation_invalid_step=true,
     follow_navigation_invalid_target=true}
-local function recovery_probe(obs,sequence,key,phase,goal)
+local function recovery_probe(obs,sequence,key,phase,goal,rear)
     local nav = obs.navigation or {}
     if nav.bodyMovementSupported ~= true or nav.motionUnconfirmed == true then return end
     local self = (obs.players or {})[obs.selfGuid]
@@ -470,7 +474,7 @@ local function recovery_probe(obs,sequence,key,phase,goal)
         recovery = {identity=identity,serverRevision=self.positionRevision,index=1,stalled=0}
     end
     if recovery.checkRoute then recovery.checkRoute=false; return end
-    if not rejected_route[phase] then
+    if not rejected_route[phase] and not rear then
         if phase == "within_follow_formation" or
            phase == "within_personal_follow_space" or phase == "in_position" then recovery=nil end
         return
@@ -495,6 +499,16 @@ local function recovery_probe(obs,sequence,key,phase,goal)
     end
     local probes = M.recovery_tuning.probes
     local probe = probes[(recovery.index-1)%#probes+1]
+    recovery.rearProposal=nil
+    if rear then
+        -- A failed flank gives no side passage. Try just the forward hop and
+        -- recheck the ground route; do not repeat an unchanged physical input.
+        local last=recovery.rearAttempt
+        if last and last.x==from.x and last.y==from.y and last.z==from.z and last.o==from.o and
+           last.bearing==toward and last.speed==self.groundRunSpeed then return end
+        recovery.rearProposal={x=from.x,y=from.y,z=from.z,o=from.o,bearing=toward,speed=self.groundRunSpeed}
+        probe={0,true}
+    end
     local bearing = toward+probe[1]
     while bearing > 3.1415926536 do bearing=bearing-6.2831853072 end
     while bearing < -3.1415926536 do bearing=bearing+6.2831853072 end
@@ -562,7 +576,32 @@ function M.decide(obs,sequence,target,options)
         return {ready=true,phase="in_position"}
     end
     if not options.minRangeYards and not options.clearanceTargetGuids and to and view.targetGuid == target and view.visitId == obs.visitId then
-        local probe = recovery_probe(obs,sequence,target,view.phase,to)
+        local rear=view.phase=="positioning_route_unavailable" and options.behind==true and view.behind==true and
+            view.rangeYards==radius and (view.requireLos==true)==(options.requireLos==true) and
+            (view.minRangeYards or 0)==0 and (view.clearanceYards or 0)==0 and #(view.clearanceTargetGuids or {})==0 and
+            from and self.mapKnown==true and self.mapId==obs.mapId and self.positionInferred~=true and
+            unit.mapKnown==true and unit.mapId==obs.mapId and unit.aliveKnown==true and unit.alive==true and
+            unit.positionInferred~=true and number(self.groundRunSpeed) and self.groundRunSpeed>0
+        if rear then
+            local nav=obs.navigation or {}
+            local points=nav.movementPoints or {}
+            -- Even a full native 1.1s short hop must end outside the requested
+            -- melee radius. The final flank still requires an ordinary route.
+            local stride=1.1*self.groundRunSpeed
+            -- An enemy on another floor still needs the connected ground route.
+            rear=math.abs(from.z-to.z)<=radius and (from.x-to.x)^2+(from.y-to.y)^2>(radius+stride)^2 and
+                (nav.movementOwner or {}).active~=true and
+                points.active~=true and points.reason~="observed_effect_clearance_unknown" and
+                obs.groundEffectsSupported==true and obs.groundEffectsOverflow~=true
+            for _,effect in ipairs(obs.groundEffects or {}) do
+                if not rear then break end
+                local bodyReach=self.combatReach or 0
+                rear=self.combatReachKnown==true and number(bodyReach) and bodyReach>=0 and
+                    number(effect.x) and number(effect.y) and number(effect.radiusYards) and effect.radiusYards>0 and
+                    (from.x-effect.x)^2+(from.y-effect.y)^2>(stride+bodyReach+effect.radiusYards)^2
+            end
+        end
+        local probe = recovery_probe(obs,sequence,target,view.phase,to,rear)
         if probe then return {ready=false,phase="probing_route_recovery",action=probe} end
     end
     -- If already within range, request the same mechanic once to stop/face
