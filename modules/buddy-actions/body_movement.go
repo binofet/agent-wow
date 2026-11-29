@@ -345,15 +345,26 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 			stopGrounded()
 			return false
 		}
-		if ctx.Value(bodyRouteClearanceKey{}) == true && (code == opcode.MSGMoveSetFacing || code == opcode.MSGMoveStartForward || code == opcode.MSGMoveJump) {
+		// Check each voluntary ground step against the World obtained after
+		// GetClock. A launched fall still owes its physical landing and STOP.
+		if ctx.Value(bodyRouteClearanceKey{}) == true && !ownFalling && code != opcode.MSGMoveStop {
 			if regions := s.routeClearances(ctx, w); len(regions) > 0 {
-				path := make([]buddynav.Point, len(points))
-				for i, p := range points {
-					path[i] = p.Point
+				path := []buddynav.Point{surfacePoint(s.pos), surfacePoint(p)}
+				if code == opcode.MSGMoveSetFacing || code == opcode.MSGMoveStartForward || code == opcode.MSGMoveJump {
+					path = make([]buddynav.Point, len(points))
+					for i, sample := range points {
+						path[i] = sample.Point
+					}
 				}
 				if _, err := buddynav.RouteWithClearances(ctx, s.navDataDir, s.posMap, path, regions, false); err != nil {
-					stopGrounded()
-					view.Phase, view.Detail = "local_physics_refused", navigationDiagnostic(err, s.navDataDir)
+					if view.TransportWritten && s.state.Moving && !write(opcode.MSGMoveStop, s.pos, 0, false, false) {
+						return false // Preserve the cleanup's own failure or UNKNOWN.
+					}
+					view.Phase = "local_physics_refused"
+					if view.TransportWritten {
+						view.Phase = "creature_clearance_stopped"
+					}
+					view.Detail = navigationDiagnostic(err, s.navDataDir)
 					return false
 				}
 			}

@@ -178,3 +178,67 @@ func TestApproachAroundObservedSunkenTemplePack(t *testing.T) {
 	}
 
 }
+
+func TestRecoveryInputRechecksRiskAfterStartWithoutInterruptingGravity(t *testing.T) {
+	dir := os.Getenv("BUDDY_NAV_MAP_TEST_DATA_DIR")
+	if dir == "" {
+		t.Skip("set BUDDY_NAV_MAP_TEST_DATA_DIR to copied map 109 and client DBC data")
+	}
+	for _, mode := range []string{"ground stop", "unknown stop", "already jumping"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, r, ctx, _ := idleBodyFixture(t, false)
+			self := f.world.Self
+			self.MapId, self.X, self.Y, self.Z, self.FactionTemplate = 109, -463, -82, -90.82747, 1
+			s.encounterVisit.mapID, s.navDataDir, s.bodyMotionPlan = 109, dir, nil
+			mob := &worldv1.CreatureState{Guid: enemyGUID, Present: true, AliveKnown: true, Alive: true, MapKnown: true, MapId: 109, PositionKnown: true, X: self.X + 45, Y: self.Y, Z: self.Z, FactionTemplateKnown: true, FactionTemplate: 37}
+			f.world.NearbyCreatures = []*worldv1.CreatureState{mob}
+			r.RespectCreatureClearances, r.Jump, r.DurationMs = true, mode == "already jumping", 200
+			if _, err := s.SetMovementPoints(ctx, &actionsv1.MovementPointsRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, MapId: 109, VisitId: 1, CreatureClearances: map[uint64]float32{enemyGUID: 20}}); err != nil {
+				t.Fatal(err)
+			}
+			if len(s.routeClearances(ctx, f.world)) != 1 {
+				t.Fatal("actual hostile body relation unavailable")
+			}
+			after := uint32(opcode.MSGMoveStartForward)
+			if r.Jump {
+				after = opcode.MSGMoveJump
+			}
+			changed := false
+			f.onClock = func() {
+				if countPackets(f, after) == 0 {
+					return
+				}
+				f.onClock = nil
+				changed = true
+				mob.X = self.X + 2
+				mob.PositionRevision++
+				if mode == "unknown stop" {
+					f.failSend, f.failSendOpcode = true, opcode.MSGMoveStop
+				}
+			}
+			out, err := s.MoveBody(ctx, r)
+			if err != nil || !changed || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveStop) != 1 || !out.GetBodyMovement().GetTransportWritten() {
+				t.Fatalf("%s: %v %+v; frames %d", mode, err, out.GetBodyMovement(), len(f.packets))
+			}
+			switch mode {
+			case "already jumping":
+				if countPackets(f, opcode.MSGMoveFallLand) != 1 || out.MotionUnconfirmed || out.GetBodyMovement().GetPhase() != "body_input_written" {
+					t.Fatal("committed jump lost its grounded landing", out.BodyMovement)
+				}
+			case "ground stop":
+				if countPackets(f, opcode.MSGMoveHeartbeat) != 0 || out.MotionUnconfirmed || out.Moving || out.GetBodyMovement().GetPhase() != "creature_clearance_stopped" {
+					t.Fatal("walk advanced past the updated mob or its known STOP was lost", out.BodyMovement)
+				}
+			case "unknown stop":
+				n := len(f.packets)
+				if !out.MotionUnconfirmed || out.GetBodyMovement().GetPhase() != "transport_unconfirmed_no_retry" {
+					t.Fatal("ambiguous STOP receipt overwritten", out.BodyMovement)
+				}
+				_, _ = s.MoveBody(ctx, r)
+				if len(f.packets) != n {
+					t.Fatal("uncertain STOP replayed")
+				}
+			}
+		})
+	}
+}
