@@ -193,7 +193,7 @@ func TestQuestLogOwnCreateZeroBaselineAndStrideFive(t *testing.T) {
 	}
 }
 
-func TestBoundedNPCPopulationAndNearestResults(t *testing.T) {
+func TestVisibleNPCPopulationAndBoundedNearestResults(t *testing.T) {
 	s := NewService(1)
 	packet(t, s, opcode.SMSGLoginVerifyWorld, login())
 	packet(t, s, opcode.SMSGUpdateObject, createFixture(1, vitalFields()))
@@ -207,7 +207,7 @@ func TestBoundedNPCPopulationAndNearestResults(t *testing.T) {
 		packet(t, s, opcode.SMSGUpdateObject, b)
 	}
 	r, _ := s.Snapshot(context.Background(), nil)
-	if len(s.state.creatures) != 128 || len(r.QuestGivers) != 64 {
+	if len(s.state.creatures) != 180 || len(r.QuestGivers) != 64 {
 		t.Fatalf("cache%d results%d", len(s.state.creatures), len(r.QuestGivers))
 	}
 	for i := 1; i < len(r.QuestGivers); i++ {
@@ -287,8 +287,8 @@ func TestBoundedItemsAndConcurrentMixedWorldSnapshots(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if len(s.state.creatures) > 128 || len(s.state.items) > maxItems {
-		t.Fatal("unbounded cache")
+	if len(s.state.creatures) != 1 || len(s.state.items) != maxItems {
+		t.Fatal("repeated same-GUID CREATE changed the retained population")
 	}
 }
 

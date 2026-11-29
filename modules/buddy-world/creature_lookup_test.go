@@ -154,6 +154,47 @@ func TestRequestedCreatureRetainsObservedDeath(t *testing.T) {
 	}
 }
 
+func TestCrowdedCreatureCreateRetainsLaterHealthAndPartyAttack(t *testing.T) {
+	s := NewService(1)
+	packet(t, s, opcode.SMSGLoginVerifyWorld, login())
+	packet(t, s, opcode.SMSGUpdateObject, createFixture(1, vitalFields()))
+	packet(t, s, opcode.SMSGUpdateObject, objectFixture(OwnerGUID, 4, vitalFields()))
+
+	// These still-visible questgivers used to outrank every ordinary CREATE
+	// in the backing store, even an enemy about to hit the observed owner.
+	const questgivers = 128
+	batch := binary.LittleEndian.AppendUint32(nil, questgivers)
+	for i := range questgivers {
+		row := independentCreature(npcGUID+uint64(i), 1)
+		batch = append(batch, row[4:]...)
+	}
+	packet(t, s, opcode.SMSGUpdateObject, batch)
+	const attacker uint64 = 0xf1300022bc000240
+	fields := npcFields(0)
+	fields[objectEntry] = uint32((attacker >> 24) & 0xffffff)
+	packet(t, s, opcode.SMSGUpdateObject, objectFixture(attacker, 3, fields))
+	created := creatureLookup(t, s, attacker).GetRequestedCreature()
+	packet(t, s, opcode.SMSGUpdateObject, deltaFixture(attacker, map[int]uint32{unitHealth: 47}))
+	hit := incomingMeleeFixture(attacker, OwnerGUID, 57, 0)
+	packet(t, s, opcode.SMSGAttackerstateupdate, hit)
+	after := creatureLookup(t, s, attacker)
+	c := after.GetRequestedCreature()
+	if created.GetHealth() != 100 || c.GetHealth() != 47 || !c.GetAttackVictimKnown() || c.GetAttackVictimGuid() != OwnerGUID {
+		t.Fatalf("received fresh CREATE health=%d, later VALUES health=%d, actual attack victim=%d, malformed=%d",
+			created.GetHealth(), c.GetHealth(), c.GetAttackVictimGuid(), after.MalformedPackets)
+	}
+	if after.MalformedPackets != 0 || len(after.NearbyCreatures) != 32 || after.NearbyCreaturesComplete ||
+		!proto.Equal(after.NearbyCreatures[0], c) || len(after.QuestGivers) != maxCreatureResults {
+		t.Fatal("bounded discovery did not prioritize the actual attacker")
+	}
+
+	packet(t, s, opcode.SMSGDestroyObject, append(binary.LittleEndian.AppendUint64(nil, attacker), 0))
+	packet(t, s, opcode.SMSGAttackerstateupdate, hit)
+	if creatureLookup(t, s, attacker).RequestedCreature != nil {
+		t.Fatal("combat alone restored a removed creature")
+	}
+}
+
 func TestRequestedCreatureAbsentAfterServerRemovalOrTransfer(t *testing.T) {
 	for _, name := range []string{"destroy", "out of range", "transfer pending", "new world"} {
 		t.Run(name, func(t *testing.T) {
@@ -186,23 +227,28 @@ func TestRequestedCreatureAbsentAfterServerRemovalOrTransfer(t *testing.T) {
 	}
 }
 
-func TestRequestedCreatureLookupDoesNotPinAgainstCacheEviction(t *testing.T) {
+func TestRequestedCreatureOutlivesDiscoveryRankingUntilRemoval(t *testing.T) {
 	s := NewIndependentService(1)
 	s.now = func() time.Time { return time.Unix(1000, 0) }
 	packet(t, s, opcode.SMSGLoginVerifyWorld, login())
 	packet(t, s, opcode.SMSGUpdateObject, createFixture(1, vitalFields()))
 	packet(t, s, opcode.SMSGUpdateObject, independentCreature(npcGUID, 300))
-	for i := 1; i < maxCreatures; i++ {
+	const crowd = 128
+	for i := 1; i < crowd; i++ {
 		packet(t, s, opcode.SMSGUpdateObject, independentCreature(npcGUID+uint64(i), float32(i)))
 	}
 	for range 3 {
-		if r := creatureLookup(t, s, npcGUID); r.RequestedCreature == nil || len(s.state.creatures) != maxCreatures {
-			t.Fatal("retained creature missing before eviction", r)
+		if r := creatureLookup(t, s, npcGUID); r.RequestedCreature == nil || len(s.state.creatures) != crowd {
+			t.Fatal("retained creature missing before another CREATE")
 		}
 	}
-	packet(t, s, opcode.SMSGUpdateObject, independentCreature(npcGUID+maxCreatures, 0))
-	if r := creatureLookup(t, s, npcGUID); r.RequestedCreature != nil || len(s.state.creatures) != maxCreatures || s.state.creatures[npcGUID] != nil {
-		t.Fatal("lookup pinned or resurrected evicted creature", r)
+	packet(t, s, opcode.SMSGUpdateObject, independentCreature(npcGUID+crowd, 0))
+	if r := creatureLookup(t, s, npcGUID); r.RequestedCreature == nil || len(s.state.creatures) != crowd+1 {
+		t.Fatal("another CREATE retired an existing object")
+	}
+	packet(t, s, opcode.SMSGDestroyObject, append(binary.LittleEndian.AppendUint64(nil, npcGUID), 0))
+	if r := creatureLookup(t, s, npcGUID); r.RequestedCreature != nil || len(s.state.creatures) != crowd {
+		t.Fatal("an exact lookup pinned the creature past its removal")
 	}
 }
 

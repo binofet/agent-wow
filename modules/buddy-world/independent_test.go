@@ -113,9 +113,9 @@ func TestIndependentWorldRetainsAndRanksCreaturesNearSelf(t *testing.T) {
 	s := NewIndependentService(1)
 	packet(t, s, opcode.SMSGLoginVerifyWorld, login())
 	packet(t, s, opcode.SMSGUpdateObject, createFixture(1, vitalFields()))
-	// GUID3 is visible but cannot move the retention or ranking reference.
+	// GUID3 is visible but cannot move the independent character's ranking reference.
 	packet(t, s, opcode.MSGMoveHeartbeat, independentMovement(t, 3, 1000))
-	// Insert distant creatures first to exercise replacement at capacity.
+	// Insert distant creatures first to exercise the bounded nearest results.
 	for i := 179; i >= 0; i-- {
 		packet(t, s, opcode.SMSGUpdateObject, independentCreature(npcGUID+uint64(i), float32(i+1)))
 	}
@@ -123,12 +123,12 @@ func TestIndependentWorldRetainsAndRanksCreaturesNearSelf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.state.creatures) != maxCreatures || len(r.QuestGivers) != maxCreatureResults || len(r.NearbyCreatures) != 32 {
+	if len(s.state.creatures) != 180 || len(r.QuestGivers) != maxCreatureResults || len(r.NearbyCreatures) != 32 {
 		t.Fatalf("independent population bounds: %v", r)
 	}
 	for i := 0; i < 180; i++ {
 		_, retained := s.state.creatures[npcGUID+uint64(i)]
-		if retained != (i < maxCreatures) {
+		if !retained {
 			t.Fatalf("creature at self distance %d retained=%v", i, retained)
 		}
 	}
