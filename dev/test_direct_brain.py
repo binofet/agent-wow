@@ -1509,6 +1509,30 @@ end}
             self.assertTrue(returned[1]['deliveryOnly']);self.assertTrue(returned[2]['deliveryOnly'])
             self.assertTrue(brain.last_development_result['mutationToolEntered'])
 
+    def test_validated_legacy_follow_uses_owner_journal_without_a_synthetic_model_call(self):
+        with self.ordinary_control_rpc() as native,self.rig([],developer=False) as (loop,brain,state,http):
+            native.state.update(following=True,movementOwner=dict(active=True,owner='task:still'))
+            original=native.call
+            def call(method,params,**kwargs):
+                if method=='session.policy_state':
+                    return dict(sessionId=native.sid,characterGuid=native.guid,revision=hashlib.sha256(native.source.encode()).hexdigest(),cursor='18',
+                        checkpoint=dict(data=dict(tasks=dict(data=dict(current=dict(kind='wait_here',id='still'))))))
+                return original(method,params,**kwargs)
+            native.call=call
+            controls=converse.BuddyControls(self.rpc,character_guid=4,character_class='mage')
+            controls.actions_available=True;controls.actions=copy.deepcopy(native.state);loop.controls=controls
+            with patch.object(brain.client,'generate',return_value=dict(REPLY,action='FOLLOW')), \
+                 patch.object(converse,'mission_control_snapshot',return_value=dict(known=True,runtimes={})), \
+                 patch.object(converse,'party_town_snapshot',return_value={}),patch.object(converse,'area_quest_snapshot',return_value={}), \
+                 patch.object(converse,'quest_task_snapshot',return_value={}):
+                reply=loop.generate_reply([],state)
+            self.assertEqual(reply['action'],'NONE');self.assertIn('lease',reply['text'])
+            self.assertEqual([(name,args.get('value')) for name,args in native.writes],
+                             [('session.send_event',dict(task='resume_follow'))])
+            self.assertEqual(http.requests,[])
+            progress=[s['brainProgress'] for s in self.statuses if s.get('brainProgress')]
+            self.assertTrue(any((v.get('lastTool') or {}).get('type')=='legacy_reply_action' for v in progress),progress[-1:])
+
     def test_ordinary_follow_preserves_pending_mission_and_never_sends_follow(self):
         with self.ordinary_control_rpc() as native,self.rig([
                 chat(('follow','follow',dict(enabled=True))),spoken()],developer=False) as (loop,_,state,http):

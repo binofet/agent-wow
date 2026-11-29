@@ -1023,6 +1023,34 @@ end}
         require(after['revision'] == catalog['revision'], 'catalog_changed_during_control_binding')
         return (after['revision'], revision, methods.get('session.policy_state', {}).get('effect') == 'read'), status
 
+    def _follow_wait(self, readable, actions, resume=None):
+        """Read the accepted task checkpoint. The native lease alone does not identify a wait."""
+        lease=actions.get('movementOwner') or {}
+        owner=lease.get('owner','') if lease.get('active') is True else ''
+        if readable:
+            state=self.rpc.call('session.policy_state',dict(sessionId=self.session_id,characterGuid=self.self_guid))
+            require(isinstance(state,dict) and state.get('sessionId')==self.session_id and
+                    str(state.get('characterGuid'))==self.self_guid,'follow_wait_body_changed')
+            tasks=(((state.get('checkpoint') or {}).get('data') or {}).get('tasks') or {}).get('data')
+            if state.get('fault') or state.get('swapping') is True: return dict(phase='policy_unavailable')
+            if resume is not None and (not isinstance(tasks,dict) or state.get('revision')!=resume.get('policyRevision')):
+                return dict(phase='policy_unavailable')
+            if isinstance(tasks,dict):
+                for key in ('next','current'):
+                    task=tasks.get(key) or {}
+                    if task.get('kind') in ('wait_here','wait_for_pull'):
+                        return dict(id=task.get('id'),policyRevision=state.get('revision'),phase='releasing' if task.get('finishing') else 'held')
+                if resume is None and state.get('bufferedEvents',0)>0:
+                    # A wait command may already be in this body's ordered Lua input queue.
+                    return dict(phase='buffered')
+            if resume is not None and resume.get('sequence') is not None:
+                cursor=state.get('cursor')
+                if not isinstance(cursor,str) or not re.fullmatch(r'[0-9]{1,20}',cursor) or int(cursor)<int(resume['sequence']):
+                    return dict(phase='queued')
+        elif resume is not None: return dict(phase='policy_unavailable')
+        if owner.startswith('task:'): return dict(phase='native_task_lease',owner=owner)
+        return None
+
     def _ordinary_control(self, name, args, operation_id):
         self._authorise_owner()
         require(isinstance(self.request_id, str) and 0 < len(self.request_id) <= 512, 'host_request_identity_required')
@@ -1048,6 +1076,19 @@ end}
             require(now == binding, 'control_binding_changed_before_dispatch')
             self._authorise_owner()  # After the last body/source read.
             return status
+        def receipt(row, historical=False):
+            result=dict(row)
+            if historical: result['historicalReceipt']=True
+            resume=result.get('waitResume')
+            if resume is not None:
+                active=current()
+                wait=self._follow_wait(binding[2],active,resume)
+                active=current()
+                lease=active.get('movementOwner') or {}
+                clear=wait is None and lease.get('active') is not True and active.get('motionUnconfirmed') is not True
+                result.update(state=active,waitCleared=clear,waitReleaseObserved=clear and resume['leasePreviouslyObserved'],
+                    completion='wait_cleared; physical_movement_unverified' if clear else 'waiting_for_lua_or_native_lease_release')
+            return result
         runtime = self._helper('task_runtime')
         identity = dict(sessionId=self.session_id, guid=self.self_guid, rpcUrl=self.rpc.url)
         target = self.receipt_root / 'owner-controls' / sha(packed([self.session_id, self.self_guid, name]))
@@ -1075,20 +1116,20 @@ end}
             # intent, while retrying an exact operation can only read its receipt.
             latest = max(accepted, key=lambda row:row.get('order', 0), default=None)
             if exact is not None:
-                return dict(exact['result'], historicalReceipt=True, superseded=exact is not latest)
+                return dict(receipt(exact['result'],True),superseded=exact is not latest)
             same_latest = (latest is not None and latest.get('order', 0) > 0
                 and latest.get('requestId') == self.request_id and latest.get('argumentsSHA256') == arguments_hash)
             if same_latest and (type(actions.get('following', False)) is bool
                     and actions.get('following', False) == args['enabled'] if name == 'follow'
                     else latest['result'].get('policyRevision') == binding[1]):
-                result = dict(latest['result'], historicalReceipt=True)
-                if name == 'follow': result['state'] = dict(actions, following=actions.get('following', False))
+                result = receipt(latest['result'],True)
+                if name == 'follow' and 'waitResume' not in result: result['state'] = dict(actions, following=actions.get('following', False))
                 return result
             with runtime.Store(operation) as store:
                 record = dict(identity=identity, key=key, requestId=self.request_id, operationId=operation_id,
                               arguments=copy.deepcopy(args), argumentsSHA256=arguments_hash, order=order+1)
                 store.save(record)
-                entered, preparing = False, False
+                entered, preparing, resume_entered = False, False, False
                 try:
                     actions = current()
                     if name == 'follow':
@@ -1100,9 +1141,27 @@ end}
                                           gameEffectClaimed=False)
                             store.save(dict(record, knownNotDispatched=True, result=result))
                             return result
-                    current()
-                    entered = True
+                    actions=current()
+                    resume=None
+                    if name=='follow' and args['enabled']:
+                        wait=self._follow_wait(binding[2],actions)
+                        if wait and wait['phase'] in ('native_task_lease','policy_unavailable'):
+                            result=dict(followDispatched=False,heldBy=wait.get('owner'),gameEffectClaimed=False,
+                                completion='current_task_unverified; inspect_current_task_before_following')
+                            store.save(dict(record,knownNotDispatched=True,result=result));return result
+                        if wait:
+                            lease=actions.get('movementOwner') or {}
+                            resume=dict(taskId=wait.get('id'),policyRevision=wait.get('policyRevision'),alreadyReleasing=wait['phase']=='releasing',
+                                leasePreviouslyObserved=lease.get('active') is True and lease.get('owner')=='task:'+str(wait.get('id')))
+                            if not resume['alreadyReleasing']:
+                                # Use the same durable structured-command custody as an ordinary model tool call.
+                                resume_entered=True
+                                sent=self._ordinary_control('gameplay_command',dict(value=dict(task='resume_follow')),operation_id)
+                                resume.update(sequence=sent['result']['sequence'],policyRevision=sent['policyRevision'])
+                                store.save(dict(record,queuedWaitResume=resume))
+                            actions=current()
                     if name == 'gameplay_command':
+                        entered = True
                         result = self.rpc.call('session.send_event', dict(sessionId=self.session_id,
                             characterGuid=self.self_guid, kind='command', value=copy.deepcopy(args['value'])))
                         require(isinstance(result, dict) and result.get('status') == 'queued' and
@@ -1120,19 +1179,22 @@ end}
                                 nativeMethod='buddy-actions.status',expectedMovementOwner='task:'+task_id)
                     else:
                         method = 'buddy-actions.follow' if name == 'follow' else 'buddy-actions.buffs'
-                        result = self.rpc.call(method, dict(enabled=args['enabled'] if name == 'follow' else True))
+                        toggle_needed=resume is None or (actions.get('following') is not True and actions.get('motionUnconfirmed') is not True)
+                        entered=toggle_needed
+                        result = self.rpc.call(method, dict(enabled=args['enabled'] if name == 'follow' else True)) if toggle_needed else actions
                         require(isinstance(result, dict) and result.get('sessionId') == self.session_id and
                                 str(result.get('selfGuid')) == self.self_guid, 'control_result_body_changed')
                         if name == 'follow':
                             require(type(result.get('following', False)) is bool, 'follow_result_unconfirmed')
                             # Canonical proto3 State omits a false scalar on the wire.
                             result = dict(result, following=result.get('following', False))
-                            result = dict(state=result, requestedEnabled=args['enabled'], followDispatched=True,
+                            result = dict(state=result, requestedEnabled=args['enabled'], followDispatched=toggle_needed,
                                 completion='controller_state_returned; physical_movement_unverified', gameEffectClaimed=False)
+                            if resume is not None: result=receipt(dict(result,waitResume=resume))
                         else:
                             require(str(result.get('reason', '')).startswith('lua_buff_request_queued:'), 'lua_buff_delivery_unconfirmed')
                             result = dict(state=result, policyRevision=binding[1], deliveryOnly=True, gameEffectClaimed=False)
-                    if name != 'follow' and binding[2]:
+                    if (name != 'follow' or resume is not None) and binding[2]:
                         result['observe'] = dict(tool='read_observation', arguments=dict(method='session.policy_state', params={}))
                     require(len(packed(result)) <= self.max_bytes, 'control_result_size_bound')
                     store.save(dict(record, returned=result))
@@ -1143,9 +1205,9 @@ end}
                     store.save(dict(record, result=result))
                     return result
                 except BaseException as error:
-                    if entered or preparing:
+                    if entered or preparing or resume_entered:
                         self._unknown(name, dict(stateDir=str(operation), controlDispatched=entered,
-                            preparationUnconfirmed=preparing, valueSHA256=arguments_hash), error)
+                            preparationUnconfirmed=preparing,resumeCommandEntered=resume_entered, valueSHA256=arguments_hash), error)
                     store.save(dict(record, knownNotDispatched=True))
                     raise
 

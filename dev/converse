@@ -3047,7 +3047,7 @@ class DirectBrain(AgentBrain):
             archive[str(reference['transcriptMessage'])] = dict(reference=reference, content=content,
                 semantics='Original historical tool result. Its receipt and authority belong to the original call.')
             publish_archive()
-        def dispatch(name, arguments):
+        def dispatch(name, arguments, *, legacy_action=None):
             if interrupted():
                 raise OwnerInputPending("Fresh owner input is waiting")
             entered()
@@ -3056,7 +3056,8 @@ class DirectBrain(AgentBrain):
                 mutation_entered[0] = True
                 record["mutationToolEntered"] = True
             identity = (self._generation['toolCustodyRequestId'] if literal_command is not None else self.last_request_id) + ":" + str(serial[0])
-            row = dict(itemId=identity, type="direct_function", name=name, status="unknown")
+            row = dict(itemId=identity, type="legacy_reply_action" if legacy_action else "direct_function", name=name, status="unknown")
+            if legacy_action: row['action']=legacy_action
             record["pendingTools"].append(identity)
             record["tools"].append(row)
             if len(record["tools"]) > 16:
@@ -3148,6 +3149,23 @@ class DirectBrain(AgentBrain):
             if mutation_entered[0] and (value.get("action", "NONE") != "NONE" or value.get("gm_command")):
                 raise ConversationError("A mutation tool already entered; a second reply action was refused")
             reply = validate_reply(value, emotes, allow_silent=allow_silent, allow_gm=allow_gm, natural=True)
+            if reply['action']=='FOLLOW':
+                reply['action']='NONE'  # The legacy reply must never perform a second, unjournaled toggle.
+                if tools is None or not owner_authorised() or not callable(tools.follow_prepare):
+                    reply['text']="I couldn't verify this follow request against my current owner and body."
+                else:
+                    delivery=dispatch('follow',dict(enabled=True),legacy_action='FOLLOW')
+                    result=delivery.get('result') or {}
+                    if result.get('waitResume') is not None and not result.get('waitCleared'):
+                        reply['text']="My follow request is pending. I haven't verified that the movement lease is clear yet."
+                    elif result.get('heldBy') or result.get('completion','').startswith('current_task_unverified'):
+                        reply['text']="I couldn't verify the current movement task. Following is still unconfirmed."
+                    elif result.get('reason'):
+                        reply['text']=result['reason']
+                    elif delivery.get('ok') and (result.get('state') or {}).get('following') is True and not (result.get('state') or {}).get('motionUnconfirmed'):
+                        reply['text']="I've enabled following. I haven't verified movement yet."
+                    else:
+                        reply['text']="I couldn't verify that following is enabled."
             record.update(outcome="completed", streamComplete=True, turnCompleted=True,
                           childPhase="api.completed", actionOutcome="not_inferred_from_model_reply")
             self.last_api_receipt = self.client.last_receipt
@@ -4627,7 +4645,7 @@ class BuddyControls:
         if not self.actions_available:
             return "That ability isn't ready yet."
         commands = {
-            "FOLLOW": ("buddy-actions.follow", {"enabled": True}, "I'll follow you across nearby open ground."),
+            "FOLLOW": ("buddy-actions.follow", {"enabled": True}, "I've enabled following. I haven't verified movement yet."),
             "STOP_FOLLOWING": ("buddy-actions.follow", {"enabled": False}, "I've turned following off."),
             "ENABLE_ASSIST": ("buddy-actions.assist", {"enabled": True}, "I'll assist your observed combat target when it's safe."),
             "DISABLE_ASSIST": ("buddy-actions.assist", {"enabled": False}, "Combat assistance is off."),
@@ -4638,6 +4656,14 @@ class BuddyControls:
         if action in ('FOLLOW','STOP_FOLLOWING'):
             handoff=self.mission_follow_recheck()
             if handoff: return handoff
+        if action=='FOLLOW':
+            try: before=self.rpc.call('buddy-actions.status',{})
+            except ConversationError: return "I couldn't verify my current movement for following."
+            if before.get('sessionId')!=self.actions.get('sessionId') or str(before.get('selfGuid'))!=str(self.character_guid):
+                return "I couldn't verify my current body for following."
+            lease=before.get('movementOwner') or {}
+            if lease.get('active') is True and str(lease.get('owner','')).startswith('task:'):
+                return "A Lua task still owns my movement. The owner-bound follow tool can resume a wait and check its release."
         if action in ("ENABLE_ASSIST", "DISABLE_ASSIST", "ENABLE_BUFFS", "DISABLE_BUFFS"):
             party_town_snapshot(self.character_guid, revoke_control=method.removeprefix("buddy-actions."))
         try:
@@ -4645,12 +4671,17 @@ class BuddyControls:
         except ConversationError:
             # Never retry a control after an ambiguous transport result.
             return "I couldn't confirm that request. Try again in a moment."
+        if action=='FOLLOW' and (self.actions.get('sessionId')!=before.get('sessionId') or
+                str(self.actions.get('selfGuid'))!=str(self.character_guid)):
+            return "My character connection changed before I could confirm following."
         if self.actions.get("motionUnconfirmed") is True:
             return "I couldn't confirm a movement stop. Tell me to stop following before we try moving or casting again."
         if action == "DISABLE_ASSIST" and (self.actions.get("autoAttackUnconfirmed") is True or self.actions.get("autoAttacking") is True):
             return "I've disabled new combat assistance and am waiting for the server to confirm the attack stop."
         if action == "FOLLOW" and self.actions.get("following") is not True:
             return "I couldn't enable following yet. Stay nearby and try again."
+        if action=='FOLLOW' and (self.actions.get('movementOwner') or {}).get('active') is True:
+            return "Following is enabled, but another task still holds my movement."
         if action == "ENABLE_ASSIST" and self.actions.get("assisting") is not True:
             return "I couldn't enable combat assistance yet."
         if action == "ENABLE_BUFFS" and self.actions.get("reason", "").startswith("lua_buff_request_queued:"):
