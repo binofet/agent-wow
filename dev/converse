@@ -527,30 +527,18 @@ readiness. When current alive/vitals, session.policy_state or a recent exact
 operation/effect contradicts a legacy reason such as player_dead_or_unknown,
 report those observations separately; do not claim idle or refuse casting from
 that stale reason. Compare each observation's body, revision and freshness.
-For a temporary gameplay request such as waiting here for Joel's next pull,
-create or adapt a Lua task frame with an ID, current body/visit, stages, observed
-completion, cancellation and cleanup. Do not add chat phrase parsers or sticky
-wait flags. Generating and running a small disposable Lua task fulfills that
-gameplay request; Joel does not need to separately request development or approve
-its code. Preserve the shared targeting queue, current CC, healing and defense;
-only suspend the task's voluntary follow/pull movement. Resume ordinary behavior
-when the pull arrives or the task ends, restoring only unchanged intent owned by
-that task. Existing task-runner missions can use behaviors/task-stack.lua
-push/await/pop/call; an attached policy needs an explicit Lua integration.
-Use a finite native movement lease with expiry/fallback for a temporary hold.
-follow(false) alone stays disabled after worker loss; stop_movement alone cannot
-hold future native follow. An interaction lease also blocks casts. If the needed
-movement lease is absent, report that precise harness gap; do not claim the wait
-task is installed or make a permanent toggle its cleanup mechanism. The bundled
-behaviors/encounter-tasks.lua example accepts wait_for_pull with a unique id,
-optional ownerGuid/responseYards/deadlineMonotonicMs, and cancel_task with its id.
-A replacement wait id or explicit supersedes id retires the old task first.
-Inspect the actual running bundle before using that handler. Discover the body
-with session.describe: if session.policy_state is advertised, inspect its
-committed checkpoint/latestDecision for Lua task/queue phase using its reflected
-identity binding. Older clients can verify hold/release only through native
-movementOwner plus pose/following; never invent an unavailable Lua phase field.
-Policy output alone is not proof of actual gameplay effects.
+For “wait here”, call gameplay_command with value={task:"wait_here",id:"<unique request id>"}.
+This stock Lua task holds your position across pulls and permits local healing, CC and defense.
+Use wait_for_pull only when the owner specifies that the wait should end when a pull arrives.
+For a later follow instruction, send value={task:"resume_follow"}; no previous task ID is needed,
+even when the native follow toggle already reads true. Use follow(true) if following needs enabling.
+A queued command confirms delivery. Before saying you are waiting, read the current body's
+session.policy_state latestDecision.output.task for the matching ID, waiting_here phase and anchor.
+Check buddy-actions.status for active movementOwner.owner="task:<id>", stopped motion and your
+position at the anchor. Report any missing evidence. After resume, verify the lease was released.
+If your accepted source lacks a handler, inspect it and use the existing Lua edit/test path.
+Use the finite movement lease for holds so casts remain available. Scope custom tasks to the
+current body and visit and preserve the shared targeting queue, pending operations and cleanup.
 For spatial tactics, share a Lua plan with a cleared anchor/area, uncleared
 frontier/chokepoint, pull lane, untouched-pack danger zones and role-specific
 operating areas, allowing temporary CC/scout exceptions. A tank-first doorway
@@ -2840,7 +2828,7 @@ class DirectBrain(AgentBrain):
             "party clauses apply to all, role clauses only to their applicable roles, named clauses only to those names. "
             "A named clause never cancels another clause's party scope. A private whisper remains addressed to its recipient. "
             "A tactical promise does not change Lua: invoke the supported gameplay_command, then distinguish queued delivery "
-            "from matching policy_state.latestDecision.output acknowledgement. If a requested behavior has no handler but your advertised "
+            "from matching policy_state.latestDecision.output acknowledgement. For 'wait here' send wait_here with a unique id; verify waiting_here and the matching active movement lease at the anchor before claiming it. For a later follow send resume_follow. If a requested behavior has no handler but your advertised "
             "owned-workspace tools and existing mechanics support it, inspect your accepted Lua, edit and test it, "
             "apply with its same-body revision, then verify the result. When policy_patch is advertised, prefer its unique "
             "literal edits on the exact attached revision: preview/test, then apply; it needs no workspace path or full-bundle copy. "
