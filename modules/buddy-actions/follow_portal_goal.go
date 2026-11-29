@@ -86,10 +86,14 @@ func (s *Service) portalIntentCurrentLocked(intent portalIntent, w *worldv1.Snap
 
 // Require the controller's current pose revision as well as World's baseline.
 // Own successful movement writes need not be echoed by the realm.
-func (s *Service) portalStartLocked(w *worldv1.SnapshotResponse) *actionsv1.ClientPosition {
+func (s *Service) hasCurrentClientPoseLocked(w *worldv1.SnapshotResponse) bool {
 	p := w.GetSelf()
-	if !s.posKnown || !finite(s.pos) || !p.GetPositionKnown() || !p.GetMapKnown() || p.GetGuid() != s.selfGUID ||
-		s.posMap != p.MapId || s.positionRevision != p.PositionRevision || s.posRevision == 0 || s.state.MotionUnconfirmed {
+	return s.posKnown && finite(s.pos) && p.GetPositionKnown() && p.GetMapKnown() && p.GetGuid() == s.selfGUID &&
+		s.posMap == p.MapId && s.positionRevision == p.PositionRevision && s.posRevision != 0 && !s.state.MotionUnconfirmed
+}
+
+func (s *Service) portalStartLocked(w *worldv1.SnapshotResponse) *actionsv1.ClientPosition {
+	if !s.hasCurrentClientPoseLocked(w) {
 		return nil
 	}
 	return &actionsv1.ClientPosition{Known: true, MapKnown: true, MapId: s.posMap,

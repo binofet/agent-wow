@@ -157,7 +157,7 @@ func TestOwnerDismountDoesNotCancelNewOwnMount(t *testing.T) {
 }
 
 func TestFollowMountRevalidatesTheBodyAndActualOwner(t *testing.T) {
-	for _, reason := range []string{"speed_only", "bare_flag", "foreign_aura", "owner_taxi", "self_swim", "owner_flight", "passenger_mount", "self_control", "intervening_stop", "cast_unknown", "stale_owner", "foreign_visit", "unlearned", "flight_spell"} {
+	for _, reason := range []string{"speed_only", "bare_flag", "foreign_aura", "owner_taxi", "self_swim", "owner_flight", "passenger_mount", "self_control", "intervening_stop", "cast_unknown", "stale_owner", "new_inferred_pose", "foreign_visit", "unlearned", "flight_spell"} {
 		t.Run(reason, func(t *testing.T) {
 			s, f, _, ctx, _ := targetMovementFixture(t)
 			learnSpells(s, 23238, 32235)
@@ -191,6 +191,10 @@ func TestFollowMountRevalidatesTheBodyAndActualOwner(t *testing.T) {
 			case "stale_owner":
 				owner.MovementFlags = 1
 				owner.PositionAgeMs = 3000
+			case "new_inferred_pose":
+				s.refreshPositionLocked(f.world)
+				self.PositionInferred = true
+				self.PositionRevision++
 			case "foreign_visit":
 				r.VisitId++
 			case "unlearned":

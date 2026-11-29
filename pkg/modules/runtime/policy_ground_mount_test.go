@@ -3,13 +3,16 @@ package modrt
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	buddyactions "github.com/agent-wow/agent-wow/modules/buddy-actions"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
+	buddyworld "github.com/agent-wow/agent-wow/modules/buddy-world"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -232,5 +235,98 @@ func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
 		if p.vm.Status().Pending != 0 || view.GetNavigation().GetGroundMount().GetEffectObserved() != (ambiguous != "dismount") || view.GetNavigation().GetGroundMount().LastPhase != "observed_ground_mount_state" {
 			t.Fatal(p.vm.Status(), view.GetNavigation().GetGroundMount())
 		}
+	}
+}
+
+func TestFollowMountAfterFearControlReturnsAndOrdinaryWalk(t *testing.T) {
+	m, native, cb := friendlyEncounterManager(t)
+	native.SetNavigationDataDir(gatherStopNavigation(t))
+	me := cb.world.Self
+	me.X, me.Y, me.Z = 100, 100, 30
+	me.SpeedsKnown, me.RunSpeed, me.WalkSpeed = true, 7, 2.5
+	owner := proto.CloneOf(me)
+	owner.Guid, owner.X = 3, 111
+	cb.world.Owner = owner
+	runtimeControlBook(t, native, 458, 23229)
+	ctx := context.Background()
+	if _, err := native.Follow(ctx, &actionsv1.ToggleRequest{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	p, err := m.StartPolicy(ctx, followFallbackBundle(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	world := buddyworld.NewService(me.Guid)
+	if _, err := world.OnPacket(ctx, &modv1.WorldPacket{Opcode: opcode.SMSGLoginVerifyWorld, Payload: make([]byte, 20)}); err != nil {
+		t.Fatal(err)
+	}
+	receive := func(op uint32, payload []byte) {
+		t.Helper()
+		packet := &modv1.WorldPacket{Opcode: op, Payload: append(spellFixturePackedGUID(me.Guid), payload...)}
+		if _, err := world.OnPacket(ctx, packet); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := native.OnPacket(ctx, packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readMotion := func() {
+		t.Helper()
+		w, err := world.Snapshot(ctx, nil)
+		if err != nil || w.GetMalformedPackets() != 0 || w.GetSelf().GetGuid() != me.Guid || w.GetVisitRevision() != cb.world.VisitRevision {
+			t.Fatalf("self movement observation: %v %v", w, err)
+		}
+		raw := w.Self
+		me.PositionKnown, me.PositionInferred, me.PositionRevision = raw.PositionKnown, raw.PositionInferred, raw.PositionRevision
+		me.X, me.Y, me.Z = raw.X, raw.Y, raw.Z
+		me.MovementFlagsKnown, me.MovementFlags = raw.MovementFlagsKnown, raw.MovementFlags
+	}
+	// Linear SMSG_MONSTER_MOVE from (99,100,30) to (100,100,30), duration 1 ms.
+	path, err := hex.DecodeString("000000c6420000c8420000f0414d000000000000000001000000010000000000c8420000c8420000f041")
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive(opcode.SMSGClientControlUpdate, []byte{0})
+	receive(opcode.SMSGMonsterMove, path)
+	readMotion()
+	if me.PositionKnown || me.MovementFlagsKnown {
+		t.Fatal("server-owned spline already reported a controllable pose", me)
+	}
+	native.Tick(ctx)
+	receive(opcode.SMSGClientControlUpdate, []byte{1})
+	native.Tick(ctx)
+	if len(cb.writes) != 0 {
+		t.Fatal("server-owned movement produced a client input", cb.writes)
+	}
+	time.Sleep(time.Millisecond)
+	readMotion()
+	if !me.PositionKnown || !me.PositionInferred || !me.MovementFlagsKnown || me.MovementFlags != 0 || me.X != 100 {
+		t.Fatal("completed spline and returned control did not yield an inferred ground pose", me)
+	}
+	var st *actionsv1.State
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		native.Tick(ctx)
+		st, err = native.Status(ctx, &emptypb.Empty{})
+		if err != nil || st.GetMoving() && st.GetPosition().GetX() > me.X {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if err != nil || !st.GetMoving() || !st.GetPosition().GetEstimated() || st.Position.X <= me.X ||
+		len(cb.writes) == 0 || cb.writes[0].Opcode != opcode.MSGMoveStartForward {
+		t.Fatalf("ordinary walk did not advance from the returned endpoint: %v, state=%v, writes=%v", err, st, cb.writes)
+	}
+	first := len(cb.writes)
+	owner.UnitFlags, owner.RunSpeed = movementflags.Mounted, 14
+	groundMountAura(native, owner.Guid, 23229)
+	for range 4 {
+		mountEncounterStep(t, m, p)
+	}
+	writes := cb.writes[first:]
+	if len(writes) != 2 || writes[0].Opcode != opcode.MSGMoveStop || writes[1].Opcode != opcode.CMSGCastSpell ||
+		binary.LittleEndian.Uint32(writes[1].Payload[1:]) != 23229 || !me.PositionInferred {
+		view, _ := native.EncounterObservation(ctx, &emptypb.Empty{})
+		t.Fatalf("default follow mount after walking: writes=%v, mount=%v", writes, view.GetNavigation().GetGroundMount())
 	}
 }
