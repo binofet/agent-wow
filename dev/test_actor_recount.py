@@ -114,10 +114,16 @@ class RecountTest(unittest.TestCase):
         rpc = RPC()
         actions = dict(sessionId=SID,selfGuid="1")
         ticks = [99.5]
-        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ,{"BUDDY_RECOUNT_STATE_DIR":state}), \
+        with tempfile.TemporaryDirectory() as state, patch.dict(os.environ), \
+                patch("combat_context.__file__",str(Path(state)/"host/dev/combat_context.py")), \
                 patch("combat_context.time.time_ns",side_effect=lambda:int(ticks[0]*1e9)):
+            config = Path(state)/"host/data/recount/config.json"
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps(dict(lua=LUA,addonDir=ADDON)))
+            for key in ("BUDDY_RECOUNT_STATE_DIR","BUDDY_RECOUNT_LUA","BUDDY_RECOUNT_ADDON_DIR","BUDDY_RECOUNT_FACTIONS"):
+                os.environ.pop(key, None)
             def attach():
-                return CombatContext("1",state_dir=state,character_name="Priest",clock=lambda:ticks[0])
+                return CombatContext("1",state_dir=Path(state)/"own-profile",character_name="Priest",clock=lambda:ticks[0])
             def poll(host):
                 host.poll(rpc,actions,source["samples"][rpc.phase]["party"])
                 return host.context()["recount"]

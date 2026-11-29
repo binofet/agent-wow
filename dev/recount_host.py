@@ -1,5 +1,6 @@
 """Feed the optional, actor-local Recount from the existing combat poll."""
 import os
+import json
 from pathlib import Path
 
 from actor_recount import ObserverMeter, faction_rows
@@ -7,14 +8,30 @@ from combat_context import decimal
 
 
 class RecountHost:
-    def __init__(self, guid, state_dir, name):
+    def __init__(self, guid, state_dir, name, config):
         self.guid, self.name = str(guid), name
         self.state_dir = Path(os.environ.get("BUDDY_RECOUNT_STATE_DIR") or state_dir)/"recount"
-        self.lua = os.environ.get("BUDDY_RECOUNT_LUA")
-        self.addon = os.environ["BUDDY_RECOUNT_ADDON_DIR"]
-        self.faction_path = os.environ.get("BUDDY_RECOUNT_FACTIONS")
         self.meter, self.sid = None, None
         self.view = dict(available=False, addon="Recount", reason="awaiting_owned_body")
+        self.config_error = None
+        try:
+            options = json.loads(config.read_text()) if config.is_file() else {}
+            if not isinstance(options, dict):
+                raise ValueError("Recount config must contain an object")
+            def binding(key, env):
+                if os.environ.get(env): return os.environ[env]
+                value = options.get(key)
+                if value is None: return None
+                if not isinstance(value,str) or not value: raise ValueError("invalid Recount config binding: "+key)
+                return str(config.parent / value)
+            self.lua = binding("lua", "BUDDY_RECOUNT_LUA")
+            self.addon = binding("addonDir", "BUDDY_RECOUNT_ADDON_DIR")
+            self.faction_path = binding("factions", "BUDDY_RECOUNT_FACTIONS")
+            if not self.lua or not self.addon:
+                raise ValueError("Recount requires lua and addonDir bindings")
+        except (OSError, ValueError) as error:
+            self.config_error = str(error)[:200]
+            self.unavailable(self.config_error)
 
     def bind(self, sid):
         if sid != self.sid:
@@ -33,8 +50,8 @@ class RecountHost:
 
     def update(self, rpc, world, party, response, before_ms, after_ms):
         try:
-            if not self.lua:
-                raise ValueError("BUDDY_RECOUNT_LUA is required")
+            if self.config_error:
+                raise ValueError(self.config_error)
             sid = self.sid
             if response.get("sessionId") != sid or decimal(response.get("selfGuid", 0)) != self.guid:
                 raise ValueError("combat page from another body")

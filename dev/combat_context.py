@@ -73,9 +73,10 @@ class CombatContext:
         self.party_membership_known = False
         self.spell_names = dict(spell_names) if spell_names is not None else None
         self.recount = None
-        if os.environ.get('BUDDY_RECOUNT_ADDON_DIR') and (state_dir or os.environ.get('BUDDY_RECOUNT_STATE_DIR')):
+        config = Path(__file__).resolve().parent.parent/'data/recount/config.json'
+        if (state_dir or os.environ.get('BUDDY_RECOUNT_STATE_DIR')) and (os.environ.get('BUDDY_RECOUNT_ADDON_DIR') or config.is_file()):
             from recount_host import RecountHost
-            self.recount = RecountHost(self.guid, state_dir, character_name)
+            self.recount = RecountHost(self.guid, state_dir, character_name, config)
 
     def bind(self, sid):
         if not isinstance(sid, str) or not sid:
