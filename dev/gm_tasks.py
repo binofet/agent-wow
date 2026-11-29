@@ -330,7 +330,7 @@ def claim_writer(store,state_dir=None):
     return data
 
 
-def selection_evidence(rpc,sid,requested=None):
+def selection_evidence(rpc,sid,requested=None,*,player_input=False):
     actions=rpc.call('buddy-actions.status',{});world=rpc.call('buddy-world.snapshot',{})
     own=world.get('self',{})
     if actions.get('sessionId')!=sid or str(actions.get('selfGuid'))!='87' or str(own.get('guid'))!='87' or own.get('present') is not True:
@@ -346,7 +346,7 @@ def selection_evidence(rpc,sid,requested=None):
     selected=str(own.get('targetGuid',0)) if known else None
     target=None if requested is None else str(requested)
     local_units={str(row.get('guid')) for row in units if str(row.get('guid')) in local}
-    return dict(sessionId=sid,selfGuid='87',worldVisitRevision=world.get('visitRevision'),
+    evidence=dict(sessionId=sid,selfGuid='87',worldVisitRevision=world.get('visitRevision'),
         observedTargetKnown=known,observedTargetGuid=selected,requestedGuid=target,
         requestedLocallyPresent=target=='0' or target in local if target is not None else None,
         selectionMatches=known and selected==target if target is not None else None,
@@ -354,15 +354,19 @@ def selection_evidence(rpc,sid,requested=None):
         observedSelectedObjectKind='unit' if selected in local_units else 'corpse' if selected in local else None,
         resolutionEvidence='client_observation_only_not_realm_command_receipt',
         unresolvedSelectionMayUseSelf=True,realmCommandTargetKnown=False,
-        rawSelf=own,actionsPosition=actions.get('position'),
-        requestedPlayerPresent=target in {str(p.get('guid')) for p in [own,world.get('owner',{}),*world.get('nearbyPlayers',[])] if str(p.get('guid')) in local},
-        physicalVisit=world.get('selfMotionAuthority'))
+        rawSelf=own,actionsPosition=actions.get('position'))
+    if player_input:
+        physical=world.get('selfMotionAuthority') or {};scope=physical.get('transportScope') or {}
+        evidence.update(requestedPlayerPresent=target in {str(p.get('guid')) for p in [own,world.get('owner',{}),*world.get('nearbyPlayers',[])] if str(p.get('guid')) in local},
+            physicalVisit=dict(selfGuid=physical.get('selfGuid'),visitRevision=physical.get('visitRevision'),
+                transportScope={key:scope[key] for key in ('connectionId','selfGuid','visitBound','visitRevision','mapId') if key in scope}))
+    return evidence
 
 
 
 def _selected_player_skill_command(command):
     if not isinstance(command,str):return False
-    m=re.fullmatch(r'\.setskill ([1-9][0-9]{0,9}) (0|[1-9][0-9]{0,4}) ([1-9][0-9]{0,4})',command,re.I)
+    m=re.fullmatch(r'\.setskill ([1-9][0-9]{0,9}) ([1-9][0-9]{0,4}) ([1-9][0-9]{0,4})',command,re.I)
     return bool(m and int(m[1])<2**32 and int(m[2])<=int(m[3])<=65535)
 
 
@@ -418,7 +422,10 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
             selectionTransportWritten=False,commandTransportWritten=False,gameEffectClaimed=False)
         target_expected=None
         player_scope=None
-        if select_guid is not None and _selected_player_skill_command(command):
+        player_input=select_guid is not None and _selected_player_skill_command(command)
+        def read_selection():
+            return selection_evidence(rpc,sid,select_guid,player_input=True) if player_input else selection_evidence(rpc,sid,select_guid)
+        if player_input:
             catalog=rpc.call('session.describe',{})
             if catalog.get('sessionId')!=sid or str(catalog.get('characterGuid'))!='87' or catalog.get('selectedCommandScopeSupported') is not True:
                 out['completion']='selected_player_scope_unsupported; no packet sent or queued';return out
@@ -433,11 +440,11 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
             if not admitted['allowed']:
                 out['completion']='die_target_not_dispatched';return out
             target_expected=admitted['target']
-        try:out['selection']=selection_evidence(rpc,sid,select_guid)
+        try:out['selection']=read_selection()
         except Exception as error:
             if select_guid is not None:raise
             out['selection']=dict(available=False,error=str(error),realmCommandTargetKnown=False)
-        if select_guid is not None and _selected_player_skill_command(command):
+        if player_input:
             player_scope=_selection_input_scope(out['selection'],select_guid)
             out['inputSelectionBinding']=dict(expectedPlayerGuid=select_guid,evidence='ordered_client_input_not_server_echo')
         if command is not None and command_guard is not None:
@@ -458,7 +465,7 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
                     error.gm_receipt=out
                     raise
                 out.update(transportWritten=True,selectionTransportWritten=True)
-                try:out['selection']=selection_evidence(rpc,sid,select_guid)
+                try:out['selection']=read_selection()
                 except Exception as error:
                     out.update(completion='selection_written_evidence_unavailable; no command was sent or queued',selectionEvidenceError=str(error))
                     return out
@@ -471,7 +478,7 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
                         out.update(completion='selection_written_observation_interrupted; no command was sent or queued',selectionEvidenceError=str(error))
                         return out
                     time.sleep(min(COMMAND_FEEDBACK_POLL_SECONDS,max(0,deadline-time.monotonic())))
-                    try:out['selection']=selection_evidence(rpc,sid,select_guid)
+                    try:out['selection']=read_selection()
                     except Exception as error:
                         out.update(completion='selection_written_evidence_unavailable; no command was sent or queued',selectionEvidenceError=str(error))
                         return out
@@ -498,12 +505,15 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
                 out['feedback'].update(chatSessionId=view['sessionId'],afterSequence=baseline,status='no_reply_yet')
             except Exception as error:out['feedback']['error']=str(error)
         if select_guid is not None:
-            try:out['selection']=selection_evidence(rpc,sid,select_guid)
+            try:out['selection']=read_selection()
             except Exception as error:
                 out.update(completion='selection_evidence_unavailable; no command was sent or queued',selectionEvidenceError=str(error))
                 return out
             if player_scope is not None:
-                if _selection_input_scope(out['selection'],select_guid)!=player_scope:
+                try:current_scope=_selection_input_scope(out['selection'],select_guid)
+                except ValueError as error:
+                    out.update(completion='selection_input_unavailable; no command was sent or queued',selectionEvidenceError=str(error));return out
+                if current_scope!=player_scope:
                     out['completion']='player_visit_changed_before_command; no command was sent or queued';return out
             elif not out['selection']['selectionMatches']:
                 out['completion']='selection_changed_before_command; no command was sent or queued'
@@ -511,7 +521,7 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
         def final_command_guard(code,payload):
             if code!=0x95:return
             if select_guid is not None:
-                out['selection']=selection_evidence(rpc,sid,select_guid)
+                out['selection']=read_selection()
                 if player_scope is not None:
                     if _selection_input_scope(out['selection'],select_guid)!=player_scope:
                         raise ValueError('selected player visit changed at final command boundary')
