@@ -810,6 +810,8 @@ message BodyMovementRequest {
   // first safe solid or deep-water contact. follow_water requires a verified
   // crossing toward the currently observed lower follow destination.
   string landing = 9;
+  // An ordinary Lua route-recovery input can constrain its physical trajectory.
+  bool respect_creature_clearances = 10;
 }
 message BodyMovementState {
   uint64 sequence_id = 1;
@@ -875,6 +877,7 @@ message NavigationObservation {
   // Independent sessions have no followed owner, even with a default Lua formation.
   bool independent = 24;
   MovingSurfaceObservation moving_surface = 25;
+  bool creature_clearances_supported = 26;
 }
 message MovingSurfaceObservation {
   bool supported = 1;
@@ -972,6 +975,9 @@ message EncounterPlayer {
   optional float ground_run_speed = 41;
   optional uint64 selected_target_guid = 42;
   bool swimming = 43;
+  // Static DBC detection modifier on a received current own aura.
+  // Effective server spell amounts may differ from catalog base points.
+  int32 detected_range_aura_base_yards = 44;
 }
 // Static tooltip facts from SMSG_CREATURE_QUERY_RESPONSE, never a sighting or a level.
 message EncounterCreatureTemplate {
@@ -1034,6 +1040,10 @@ message EncounterCreature {
   // Exact entry key into creature_templates when this GUID and its observed entry agree.
   optional uint32 template_entry = 41;
   warcraftbuddy.world.v1.VisibleCreatureAuras visible_auras = 42;
+  // Directional hostility in the observed NPC and body FactionTemplate.dbc rows.
+  // Personal reputation, AI behavior and a future attack are not observations.
+  optional bool faction_template_hostile_to_self = 43;
+  int32 detect_range_aura_base_yards = 44;
 }
 message EncounterFlightmaster {
   bool stationary_position_known = 1;
@@ -1619,9 +1629,13 @@ message MovementPoint {
 message MovementPointsRequest {
   string session_id = 1; uint64 self_guid = 2; uint32 map_id = 3;
   uint64 visit_id = 4; repeated MovementPoint points = 5;
+  // Lua-selected approximate clearance in yards, keyed by observed creature GUID.
+  // Only affects routes. Centers come from current World facts in this visit.
+  map<uint64, float> creature_clearances = 6;
 }
 message MovementPointsState {
   uint64 revision = 1; uint32 point_count = 2; bool active = 3; string reason = 4;
+  uint32 creature_count = 5;
 }
 
 message MovementPointsStepRequest {

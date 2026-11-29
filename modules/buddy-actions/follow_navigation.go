@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"errors"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"math"
 	"strings"
 	"time"
@@ -497,6 +498,21 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		ok := s.stopLocked(ctx)
 		s.state.Reason = "follow_navigation_replan_wait"
 		return ok
+	}
+	if regions := s.routeClearances(ctx, s.lastWorld); len(regions) != 0 {
+		remaining := append([]position{s.pos}, f.path[f.index:]...)
+		// A strict flank or range band was already solved with both sets of
+		// constraints. On new risk, let that same solver choose its next leg.
+		request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
+		replan := !request.GetBehind() && request.GetMinRangeYards() == 0 && len(request.GetClearanceTargetGuids()) == 0
+		route, err := routeAroundCreatures(ctx, s.navDataDir, s.posMap, remaining, regions, replan)
+		if err != nil {
+			return fail("creature_clearance_route_unavailable", err)
+		}
+		if &route[0] != &remaining[0] {
+			f.path, f.index = route, 1
+			s.state.NavReason = "client_ground_navmesh_creature_clearance"
+		}
 	}
 	if len(s.currentMovementPointsLocked()) != 0 {
 		// Apply current Lua exclusions to this already-admitted ordinary route.

@@ -216,6 +216,16 @@ func PlanMapWithGroundAccessContext(ctx context.Context, dataDir string, mapID u
 }
 
 func planMapContext(ctx context.Context, dataDir string, mapID uint32, start, dest Point, groundAccess bool) (points []Point, err error) {
+	return withGroundPlanner(ctx, dataDir, mapID, start, dest, func(ctx context.Context, p *planner, w mapWindow) ([]Point, error) {
+		name := fmt.Sprintf("map %d tile window", mapID)
+		if groundAccess {
+			return p.groundAccessRoute(ctx, w, name, start, dest)
+		}
+		return p.groundRoute(ctx, w.contains, name, start, dest)
+	})
+}
+
+func withGroundPlanner(ctx context.Context, dataDir string, mapID uint32, start, dest Point, visit func(context.Context, *planner, mapWindow) ([]Point, error)) (points []Point, err error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	defer func() {
@@ -245,11 +255,7 @@ func planMapContext(ctx context.Context, dataDir string, mapID uint32, start, de
 	if err != nil {
 		return nil, err
 	}
-	name := fmt.Sprintf("map %d tile window", mapID)
-	if groundAccess {
-		return p.groundAccessRoute(ctx, w, name, start, dest)
-	}
-	return p.groundRoute(ctx, w.contains, name, start, dest)
+	return visit(ctx, p, w)
 }
 
 func mapDataDirectory(root string) (string, error) {

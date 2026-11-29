@@ -919,7 +919,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-óÚ
+Õß
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1799,7 +1799,7 @@ flightpath|
 value (23.warcraftbuddy.actions.v1.EncounterCreatureTemplateRvalue:8B	
 _map_idB
 _host_ownedB
-_host_requested"¤
+_host_requested"ä
 BodyMovementRequest
 
 session_id (	R	sessionId
@@ -1813,7 +1813,9 @@ durationMs
 jump (Rjump
 
 idle_token (	R	idleToken
-landing	 (	Rlanding"ƒ
+landing	 (	Rlanding>
+respect_creature_clearances
+ (RrespectCreatureClearances"ƒ
 BodyMovementState
 sequence_id (R
 sequenceId
@@ -1847,7 +1849,7 @@ owner_guid (R	ownerGuid6
 surface_mode (	RsurfaceMode%
 transport_guid (RtransportGuid8
 owner_passenger_revision (RownerPassengerRevision
-jump (Rjump" 
+jump (Rjump"ä
 
 NavigationObservation6
 body_movement_supported (RbodyMovementSupported
@@ -1877,7 +1879,8 @@ goal_known (R	goalKnown
 body_landing_supported (RbodyLandingSupportedS
 ground_mount (20.warcraftbuddy.actions.v1.FollowMountObservationRgroundMount 
 independent (RindependentY
-moving_surface (22.warcraftbuddy.actions.v1.MovingSurfaceObservationRmovingSurface"“
+moving_surface (22.warcraftbuddy.actions.v1.MovingSurfaceObservationRmovingSurfaceB
+creature_clearances_supported (RcreatureClearancesSupported"“
 MovingSurfaceObservation
 	supported (R	supportedB
 self (2..warcraftbuddy.world.v1.PassengerMovementFactsRselfD
@@ -1933,7 +1936,7 @@ candidates"­
 EncounterParty3
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
-revision (Rrevision"Ñ
+revision (Rrevision"•
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -1986,7 +1989,8 @@ comboKnown*
 combat_reach( (RcombatReach-
 ground_run_speed) (HRgroundRunSpeedˆ5
 selected_target_guid* (HRselectedTargetGuidˆ
-swimming+ (RswimmingB	
+swimming+ (RswimmingB
+detected_range_aura_base_yards, (RdetectedRangeAuraBaseYardsB	
 _map_idB
 _aliveB
 _ground_run_speedB
@@ -2002,7 +2006,7 @@ type_flags (H R	typeFlagsˆ
 rank (HRrankˆB
 _type_flagsB	
 _familyB
-_rank"¡
+_rank"Ó
 EncounterCreature
 guid (Rguid
 entry (Rentry
@@ -2058,7 +2062,9 @@ unitFlags2ˆ(
 RdistanceToOwnerObservedˆ4
 faction_template_known( (RfactionTemplateKnown*
 template_entry) (HRtemplateEntryˆQ
-visible_auras* (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAurasB	
+visible_auras* (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAurasK
+ faction_template_hostile_to_self+ (HRfactionTemplateHostileToSelfˆ>
+detect_range_aura_base_yards, (RdetectRangeAuraBaseYardsB	
 _map_idB
 _aliveB
 _combat_reachB
@@ -2071,7 +2077,8 @@ _npc_flagsB
 _position_age_msB
 _distance_to_self_observedB
 _distance_to_owner_observedB
-_template_entry"Œ
+_template_entryB#
+!_faction_template_hostile_to_self"Œ
 EncounterFlightmaster:
 stationary_position_known (RstationaryPositionKnown&
 position_age_ms (RpositionAgeMs,
@@ -2565,20 +2572,25 @@ trigger_id (R	triggerId<
 z (Rz!
 radius_yards (RradiusYards+
 expires_at_unix_ms (RexpiresAtUnixMs,
-ground_effect_guid (RgroundEffectGuid"Æ
+ground_effect_guid (RgroundEffectGuid"‡
 MovementPointsRequest
 
 session_id (	R	sessionId
 	self_guid (RselfGuid
 map_id (RmapId
 visit_id (RvisitId?
-points (2'.warcraftbuddy.actions.v1.MovementPointRpoints"‚
+points (2'.warcraftbuddy.actions.v1.MovementPointRpointsx
+creature_clearances (2G.warcraftbuddy.actions.v1.MovementPointsRequest.CreatureClearancesEntryRcreatureClearancesE
+CreatureClearancesEntry
+key (Rkey
+value (Rvalue:8"©
 MovementPointsState
 revision (Rrevision
 point_count (R
 pointCount
 active (Ractive
-reason (	Rreason"Ø
+reason (	Rreason%
+creature_count (RcreatureCount"Ø
 MovementPointsStepRequest
 
 session_id (	R	sessionId

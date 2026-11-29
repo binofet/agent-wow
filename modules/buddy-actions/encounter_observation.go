@@ -170,7 +170,7 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	s.supportSnapshotLocked(w)
 	s.encounterPlayers(w, online, out)
 	out.TargetMovement = s.targetMovementSnapshotLocked()
-	out.Navigation = &actionsv1.NavigationObservation{Independent: s.independent, MovementPointsSupported: true, MovementPoints: s.movementPointsStateLocked(), FollowRevision: s.followRevision, GroundNavigationConfigured: s.navDataDir != "", FollowFormationSupported: true, OwnerArrival: s.followNav.ownerArrival, FollowOwner: encounterFollowOwner(w.GetOwner()), BodyMovementSupported: true, BodyLandingSupported: true, Following: s.state.Following,
+	out.Navigation = &actionsv1.NavigationObservation{Independent: s.independent, MovementPointsSupported: true, CreatureClearancesSupported: true, MovementPoints: s.movementPointsStateLocked(), FollowRevision: s.followRevision, GroundNavigationConfigured: s.navDataDir != "", FollowFormationSupported: true, OwnerArrival: s.followNav.ownerArrival, FollowOwner: encounterFollowOwner(w.GetOwner()), BodyMovementSupported: true, BodyLandingSupported: true, Following: s.state.Following,
 		MovementOwner: s.movementOwnerStateLocked(), OwnerGuid: w.GetOwner().GetGuid(), Phase: s.state.Reason, Detail: s.state.NavReason, RouteAvailable: s.state.NavAvailable,
 		MotionUnconfirmed: s.state.MotionUnconfirmed, GoalKnown: s.navigationGoalKnown,
 		GoalX: s.navigationGoal.x, GoalY: s.navigationGoal.y, GoalZ: s.navigationGoal.z}
@@ -284,6 +284,7 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 			view.SelectedTargetGuid = proto.Uint64(p.TargetGuid)
 		}
 		if guid == s.selfGUID {
+			view.DetectedRangeAuraBaseYards = s.ownDetectedRangeBase()
 			view.ComboKnown, view.ComboTargetGuid, view.ComboPoints = s.weaponCombo.known, s.weaponCombo.target, s.weaponCombo.points
 			if p.MovementFlagsKnown && movementflags.GroundCompatible(p.MovementFlags, p.ExtraMovementFlags) &&
 				!s.swimming && !s.clientControlLost && !s.clientControlRestoring && observedRunSpeed(p) > 0 {
@@ -346,6 +347,13 @@ func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1
 			}
 			if c.LevelKnown {
 				view.Level = proto.Uint32(c.Level)
+			}
+			view.DetectRangeAuraBaseYards = visibleDetectRangeBase(c.VisibleAuras)
+			if c.FactionTemplateKnown {
+				if self, npc, known := s.observedFactionTemplates(w.Self.FactionTemplate, c.FactionTemplate); known {
+					_, hostile := templateRelation(npc, self)
+					view.FactionTemplateHostileToSelf = proto.Bool(npc[0] != self[0] && hostile)
+				}
 			}
 			if c.NpcFlagsKnown {
 				view.NpcFlags = proto.Uint32(c.NpcFlags)

@@ -206,11 +206,18 @@ func (s *Service) TravelTo(ctx context.Context, r *actionsv1.TravelToRequest) (r
 		s.mu.Unlock()
 		return nil, nil
 	}
+	regions := s.routeClearances(call, s.lastWorld)
 	s.mu.Unlock()
 	var mixed *swimFollowRoute
 	path, planErr := s.mapNavigationPath(call, root, mapID, from, to)
+	if planErr == nil {
+		path, planErr = routeAroundCreatures(call, root, mapID, path, regions, true)
+	}
 	if allowWater && (planErr != nil || swimming) && call.Err() == nil {
 		r, e := s.planMixedDestination(call, root, mapID, from, to, intervalSpeed, swimming, gravity, nil)
+		if e == nil && len(regions) > 0 {
+			_, e = routeAroundCreatures(call, root, mapID, r.path, regions, false)
+		}
 		if e == nil {
 			r.owner, r.revision = destinationOwner{token: token, target: to, gravity: r.owner.gravity}, revision
 			mixed, path, planErr = &r, r.path, nil

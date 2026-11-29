@@ -284,6 +284,9 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		}
 		return fresh, true
 	}
+	if r.RespectCreatureClearances && !points[0].Settling {
+		ctx = context.WithValue(ctx, bodyRouteClearanceKey{}, true)
+	}
 	ctx = modcb.ForwardPolicySpell(ctx)
 	if s.executeBodyTrajectoryLocked(ctx, from, points, bearing, speed, r.Jump, r.Landing != "", w.Self.MovementFlags&movementflags.PassiveModifiers, view, motion, check) && r.Landing == "follow_water" && !s.swimming {
 		s.state.Reason = "follow_water_approach_written"
@@ -341,6 +344,19 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 		if f := s.destinationFlight; f != nil && f.release && !f.airborne && code != opcode.MSGMoveStop {
 			stopGrounded()
 			return false
+		}
+		if ctx.Value(bodyRouteClearanceKey{}) == true && (code == opcode.MSGMoveSetFacing || code == opcode.MSGMoveStartForward || code == opcode.MSGMoveJump) {
+			if regions := s.routeClearances(ctx, w); len(regions) > 0 {
+				path := make([]buddynav.Point, len(points))
+				for i, p := range points {
+					path[i] = p.Point
+				}
+				if _, err := buddynav.RouteWithClearances(ctx, s.navDataDir, s.posMap, path, regions, false); err != nil {
+					stopGrounded()
+					view.Phase, view.Detail = "local_physics_refused", navigationDiagnostic(err, s.navDataDir)
+					return false
+				}
+			}
 		}
 		if guard, ok := ctx.Value(movementPointsBodyGuardKey{}).(func(position, bool) bool); ok && !guard(p, moving) {
 			view.Phase = "movement_points_prewrite_changed"

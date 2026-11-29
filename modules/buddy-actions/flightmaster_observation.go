@@ -12,7 +12,7 @@ import (
 )
 
 // Wrath FactionTemplate.dbc has fourteen little-endian uint32 fields. These
-// template facts are only used for choosing an opportunity. The realm still
+// template facts describe client-side reactions and opportunities. The realm still
 // owns reputation, interaction eligibility and all learned-node evidence.
 type flightFactionTemplates struct {
 	dir  string
@@ -66,6 +66,14 @@ func templateRelation(a, b [14]uint32) (friendly, hostile bool) {
 	return a[1] == b[1] || a[4]&b[3] != 0 || a[3]&b[4] != 0, a[5]&b[3] != 0
 }
 
+func (s *Service) observedFactionTemplates(self, npc uint32) (a, b [14]uint32, known bool) {
+	if s.flightFactions.dir != s.navDataDir {
+		s.flightFactions = flightFactionTemplates{dir: s.navDataDir, rows: readFlightFactionTemplates(s.navDataDir)}
+	}
+	a, b = s.flightFactions.rows[self], s.flightFactions.rows[npc]
+	return a, b, a[0] != 0 && b[0] != 0
+}
+
 func (s *Service) flightmasterFriendlyLocked(self, npc uint32) bool {
 	if self == 0 || npc == 0 {
 		return false
@@ -73,11 +81,8 @@ func (s *Service) flightmasterFriendlyLocked(self, npc uint32) bool {
 	if self == npc {
 		return true
 	}
-	if s.flightFactions.dir != s.navDataDir {
-		s.flightFactions = flightFactionTemplates{dir: s.navDataDir, rows: readFlightFactionTemplates(s.navDataDir)}
-	}
-	a, b := s.flightFactions.rows[self], s.flightFactions.rows[npc]
-	if a[0] == 0 || b[0] == 0 {
+	a, b, known := s.observedFactionTemplates(self, npc)
+	if !known {
 		return false
 	}
 	ab, ah := templateRelation(a, b)

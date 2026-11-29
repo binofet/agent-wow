@@ -472,3 +472,37 @@ func TestEncounterIdleRecoveryRequiresObservedOnlineOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestMeleeRearPreferenceYieldsOnlyToAnObservedRouteExposure(t *testing.T) {
+	vm := movementPolicy(t)
+	obs := movementObservation()
+	obs["navigation"] = map[string]any{"movementPoints": map[string]any{"creatureCount": 2}}
+	choose := func(options map[string]any) map[string]any {
+		options["rangeYards"] = 3.5
+		d, e := vm.Decide(context.Background(), map[string]any{"obs": obs, "target": "99", "sequence": "8", "options": options})
+		if e != nil {
+			t.Fatal(e)
+		}
+		a, ok := d.Output["action"].(map[string]any)
+		if !ok || a["capability"] != "approach_target" || a["targetGuid"] != "99" {
+			t.Fatal(d.Output)
+		}
+		return a
+	}
+	prefer := map[string]any{"preferBehind": true}
+	if choose(prefer)["behind"] != true {
+		t.Fatal("lost ordinary rogue preference")
+	}
+	obs["targetMovement"] = map[string]any{"visitId": "1", "targetGuid": "99", "behind": true, "phase": "rear_route_blocked_by_creature_clearance"}
+	if choose(prefer)["behind"] != false || choose(map[string]any{"behind": true})["behind"] != true {
+		t.Fatal("Lua changed a hard rear requirement or failed to permit safe melee")
+	}
+	obs["targetMovement"] = map[string]any{"visitId": "1", "targetGuid": "99", "phase": "approaching"}
+	if choose(prefer)["behind"] != false {
+		t.Fatal("front/side route interrupted while its pack was still present")
+	}
+	obs["navigation"] = map[string]any{"movementPoints": map[string]any{}}
+	if choose(prefer)["behind"] != true {
+		t.Fatal("old pack remained after its observation disappeared")
+	}
+}

@@ -3,11 +3,13 @@ package buddyactions
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"math"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
@@ -72,6 +74,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		return nil, status.Error(codes.FailedPrecondition, "current controllable own ground position required")
 	}
 	ctx = modcb.ForwardPolicySpell(ctx)
+	ctx = context.WithValue(ctx, routeTargetKey{}, r)
 	s.targetMovementExecuting = true
 	defer func() { s.targetMovementExecuting = false }()
 	movement := &s.targetMovement
@@ -141,13 +144,27 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		return s.stateLocked(), nil
 	}
 	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind, los)
+	regions := s.routeClearances(ctx, w)
+	clearanceBlocked := false
+	plan := func(from, to position) []position {
+		path, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, from, to)
+		if err != nil {
+			return nil
+		}
+		path, err = routeAroundCreatures(ctx, s.navDataDir, s.posMap, path, regions, true)
+		if err != nil {
+			clearanceBlocked = clearanceBlocked || errors.Is(err, buddynav.ErrGroundClearance)
+			return nil
+		}
+		return path
+	}
 	if constrained {
 		remaining := append([]position{s.pos}, movement.nav.path[min(movement.nav.index, len(movement.nav.path)):]...)
 		valid := len(remaining) > 1 && movement.nav.selfRevision == s.positionRevision && movement.nav.mapID == s.posMap && distance(movement.nav.expected, s.pos) <= .05 && distance(movement.constraintTarget, target) <= .05 &&
 			targetBandPathValid(remaining, s.pos, target, float64(r.MinRangeYards), float64(r.RangeYards), hazards, float64(r.ClearanceYards)) &&
 			(!r.RequireLos || s.crowdControlLineOfSightLocked(ctx, remaining[len(remaining)-1], target))
 		if !valid {
-			path := s.targetBandPathLocked(ctx, target, float64(r.MinRangeYards), float64(r.RangeYards), r.RequireLos, hazards, float64(r.ClearanceYards))
+			path := s.targetBandPathLocked(ctx, target, float64(r.MinRangeYards), float64(r.RangeYards), r.RequireLos, hazards, float64(r.ClearanceYards), plan)
 			if len(path) < 2 {
 				movement.nav.Reset()
 				movement.view.Phase = "range_band_route_unavailable"
@@ -163,7 +180,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	}
 	// Solve the caller's geometric constraints using the existing physical
 	// route/LoS primitives. This chooses no target, spell or cast timing.
-	if !constrained && (r.Behind || r.RequireLos && !los) {
+	if !constrained && (r.Behind || r.RequireLos && !los || len(regions) > 0) {
 		path := movement.nav.path
 		valid := len(path) > 0 && movement.nav.selfRevision == s.positionRevision && movement.nav.mapID == s.posMap &&
 			distance(movement.constraintTarget, target) <= 1.5 &&
@@ -171,15 +188,15 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		if valid {
 			goal = movement.nav.target
 		} else {
-			plan := func(from, to position) []position {
-				path, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, from, to)
-				if err != nil {
-					return nil
-				}
-				return path
-			}
 			if r.Behind {
 				path = sapFlankPath(s.pos, target, plan)
+			} else if len(regions) > 0 && los {
+				path = plan(s.pos, goal)
+				if len(path) == 0 {
+					// The nearest melee point can be inside a different pack.
+					// Try the other ordinary reachable positions in the same band.
+					path = s.targetBandPathLocked(ctx, target, 0, float64(r.RangeYards), r.RequireLos, nil, 0, plan)
+				}
 			} else {
 				path = s.rangedPositionPathLocked(ctx, float64(r.RangeYards), target, plan)
 			}
@@ -194,6 +211,14 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 				// along its ordinary verified route and re-observe LoS.
 				movement.nav.Reset()
 				movement.view.Phase = "positioning_route_unavailable"
+				if clearanceBlocked {
+					movement.view.Phase = "rear_route_blocked_by_creature_clearance"
+				}
+				s.stopLocked(ctx)
+				return s.stateLocked(), nil
+			} else if clearanceBlocked {
+				movement.nav.Reset()
+				movement.view.Phase = "creature_clearance_route_unavailable"
 				s.stopLocked(ctx)
 				return s.stateLocked(), nil
 			}

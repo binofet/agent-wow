@@ -16,6 +16,35 @@ end
 -- overrides remain supported, including an explicit false override.
 M.reference_spells={["21070"]=true}
 M.reference_duration_ms=20000
+-- AzerothCore Creature::CanStartAttack uses GetAggroRange (Creature.cpp at
+-- b8c2e189). Per-creature AI detection/combat distance, the realm rate and
+-- effective aura amounts are not sent as a proximity radius by the client.
+M.aggro_tuning={detection_yards=20,realm_rate=1}
+function M.creature_clearances(obs,engaged)
+    local result={}
+    local own=(obs.players or {})[obs.selfGuid]
+    if not own or own.present~=true or own.alive~=true or own.aliveKnown~=true or own.mapKnown~=true or
+       own.mapId~=obs.mapId or own.levelKnown~=true or (not number(own.level) or own.level<=0) then return result end
+    for id,unit in pairs(obs.targets or {}) do
+        local template=(obs.creatureTemplates or {})[tostring(unit.templateEntry or "")]
+        local playerControlled=unit.unitFlagsKnown and math.floor((unit.unitFlags or 0)/8)%2==1
+        if unit.factionTemplateHostileToSelf==true and unit.present==true and unit.aliveKnown==true and unit.alive==true and
+           unit.attackable==true and unit.positionKnown==true and unit.mapKnown==true and unit.mapId==obs.mapId and
+           unit.levelKnown==true and number(unit.level) and unit.level>0 and not playerControlled and
+           (not template or template.creatureType~=11 and template.creatureType~=12) and
+           (unit.protected==true or not engaged[id]) then
+            local tuning=M.aggro_tuning
+            if tuning.detection_yards>=1 and tuning.realm_rate>0 then
+                local delta=math.max(-25,own.level-unit.level)
+                -- A route can outlive a beneficial Soothe. Only widen its
+                -- clearance for a currently witnessed catalog modifier.
+                local adjustment=math.max(0,own.detectedRangeAuraBaseYards or 0)+math.max(0,unit.detectRangeAuraBaseYards or 0)
+                result[id]=math.max(5,math.min(45,tuning.detection_yards-delta+adjustment))*tuning.realm_rate
+            end
+        end
+    end
+    return result
+end
 function M.ground_sightings(obs)
     if obs.groundEffectsSupported~=true or obs.groundEffectsOverflow==true then return nil end
     local rows={}
