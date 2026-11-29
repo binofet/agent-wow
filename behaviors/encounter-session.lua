@@ -684,12 +684,17 @@ local function decide_encounter(frame)
         end
         return out
     end
-    local resurrection = support_policy and support_policy.resurrect(obs,frame)
+    -- Explicit spells, control recovery and useful healing/cleansing above
+    -- may interrupt rest. Routine resurrection, combat setup and buffs wait
+    -- for this exact positively observed drink to finish.
+    local drinking=consumables and consumables.active_drink and consumables.active_drink(frame,obs)
+    local resurrection = support_policy and support_policy.resurrect(obs,frame,drinking)
     if resurrection then
         resurrection.observationSequence = state.sequence
         out.action = resurrection
         return out
     end
+    if drinking then return out end
     if task_view and task_view.action then
         out.action=task_view.action;return out
     end
@@ -901,7 +906,7 @@ local function decide_policy(frame)
             task_view.task.observationSequence==frame.input.observationSequence and "task:"..task_view.task.id
         local resting=consumables.decide(frame,policy_observation or observation,out.action==nil and #frame.pending==0,wait_owner)
         out.consumable=resting
-        if resting.hold then out.followFormation=nil end
+        if resting.hold then out.followFormation=nil;out.portalCatchup=nil end
         if not out.action and #frame.pending==0 then out.action=resting.action end
         if resting.hold then return out end
     end

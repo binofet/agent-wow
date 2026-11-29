@@ -57,11 +57,12 @@ local function resurrection_ready(option,frame)
   return true
 end
 
-local function resurrect(obs,frame)
+local function resurrect(obs,frame,requested_only)
   if not current(obs) or obs.support.casterInCombat == true then return end
   local best, leader = nil, (((obs.party or {}).group or {}).leaderGuid)
   for _, option in ipairs(obs.support.resurrections or {}) do
-    if guid(option.patientGuid) and guid(option.castTargetGuid) and option.patientGuid ~= obs.selfGuid and
+    if (not requested_only or option.patientGuid==state.requestedPatient) and
+       guid(option.patientGuid) and guid(option.castTargetGuid) and option.patientGuid ~= obs.selfGuid and
        party_online(obs, option.patientGuid) and type(option.spellId) == "number" and option.spellId > 0 and
        (option.ready == true or option.canApproach == true) and resurrection_ready(option,frame) then
       local patient = (obs.players or {})[option.patientGuid]
