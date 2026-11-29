@@ -144,20 +144,16 @@ func TestGearReadDoesNotEnterAdvanceAndRejectsUnpublishedRevisionsAndReplacedBod
 		t.Fatal(err)
 	}
 	defer host.close()
-	host.advance.Lock()
-	done := make(chan *inventoryv1.State, 1)
-	go func() { done <- readGearState(t, m) }()
-	select {
-	case state := <-done:
-		if state.GearContext.PolicyRevision == "" {
-			host.advance.Unlock()
-			t.Fatal("pure callback unavailable")
+	t.Run("cold gear read while dispatch is held", func(t *testing.T) {
+		host.advance.Lock()
+		defer host.advance.Unlock()
+		// A successful cold RPC with this lock continuously held proves
+		// the read can publish the accepted revision during persistent dispatch.
+		state := readGearState(t, m)
+		if got := state.GetGearContext().GetPolicyRevision(); got == "" || got != host.vm.Status().Revision {
+			t.Fatalf("cold gear read did not publish the current Lua revision: %q", got)
 		}
-	case <-time.After(time.Second):
-		host.advance.Unlock()
-		t.Fatal("gear callback waited on persistent dispatch")
-	}
-	host.advance.Unlock()
+	})
 	// The VM commit-to-cache publication gap must never reuse the previous source.
 	tuned := strings.Replace(source, "allow_enhanced_comparison=false", "allow_enhanced_comparison=true", 1)
 	if _, err = host.vm.Reload(context.Background(), tuned, host.vm.Status().Revision); err != nil {
