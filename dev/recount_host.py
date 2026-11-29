@@ -1,6 +1,7 @@
 """Feed the optional, actor-local Recount from the existing combat poll."""
 import os
 import json
+import sqlite3
 from pathlib import Path
 
 from actor_recount import ObserverMeter, faction_rows
@@ -45,7 +46,12 @@ class RecountHost:
             self.meter = None
 
     def unavailable(self, reason):
-        if self.meter is not None: self.meter.scene = None
+        if self.meter is not None:
+            try:
+                self.meter.forget_scene()
+            except (OSError, ValueError, sqlite3.Error) as error:
+                reason = reason + "; prior scene invalidation unconfirmed: " + str(error)[:120]
+                self.close()
         self.view = dict(available=False, addon="Recount", selfGuid=self.guid, sessionId=self.sid, reason=reason)
 
     def update(self, rpc, world, party, response, before_ms, after_ms):
@@ -65,8 +71,8 @@ class RecountHost:
             if meter.cursor < head:
                 rows = response.get("events", [])
                 if not rows or int(decimal(rows[0].get("sequence",0))) != meter.cursor+1:
-                    # Recover at most one saved-position page per normal poll. A
-                    # replacement worker has no newly observed roster in a gap.
+                    # Recover at most one saved-position page per normal poll
+                    # using the last sampled scene of this exact observer.
                     response = rpc.call("buddy-world.combat_events",
                         dict(sessionId=sid, afterSequence=str(meter.cursor), limit=min(128,head-meter.cursor)))
                     meter.check_body(response)
@@ -83,5 +89,5 @@ class RecountHost:
         except Exception as error:
             # These observers can fail independently of all gameplay/control and
             # the legacy combat read. Replay durable inputs after a partial send.
-            self.close()
             self.unavailable(str(error)[:200])
+            self.close()

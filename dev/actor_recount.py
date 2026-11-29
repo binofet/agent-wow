@@ -56,6 +56,15 @@ def relation(a, b):
 
 
 class Scene:
+    def stored(self):
+        return json.dumps([self.commands, self.known_combat, self.units], sort_keys=True, separators=(",",":"))
+
+    @classmethod
+    def restore(cls, data):
+        scene = cls.__new__(cls)
+        scene.commands, scene.known_combat, scene.units = json.loads(data)
+        return scene
+
     def __init__(self, observer, sid, sample, factions, own_name=None):
         encounter = sample.get("encounter")
         if encounter is not None:
@@ -183,6 +192,7 @@ class ObserverMeter:
         self.factions = factions or {}
         self.lua = StockRecount(lua, addon, self.observer)
         self.scene, self.cursor = None, int(decimal(after))
+        self.last_scene_input = None
         self.first, self.clock = self.cursor, 0
         self.counts = Counter()
         self.db, self.input_id = None, 0
@@ -191,7 +201,7 @@ class ObserverMeter:
             filename = hashlib.sha256((self.observer + "\0" + sid).encode()).hexdigest() + ".sqlite3"
             self.db = sqlite3.connect(Path(state_dir)/filename)
             self.db.executescript("CREATE TABLE IF NOT EXISTS header (single INTEGER PRIMARY KEY CHECK(single=1), body TEXT NOT NULL);"
-                "CREATE TABLE IF NOT EXISTS input (id INTEGER PRIMARY KEY, cursor INTEGER, clock INTEGER, commands TEXT, stats TEXT);")
+                "CREATE TABLE IF NOT EXISTS input (id INTEGER PRIMARY KEY, cursor INTEGER, clock INTEGER, commands TEXT, stats TEXT, scene TEXT);")
             adapter = {f: hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
                        for f in ("actor_recount.py","recount_events.py","recount_collector.lua")}
             binding = [self.observer, sid, self.lua.manifest, adapter]
@@ -204,24 +214,32 @@ class ObserverMeter:
                     self.first = self.cursor = old[-1]
                 else:
                     self.db.execute("INSERT INTO header VALUES (1,?)", (json.dumps([*binding, self.first]),))
-            for self.input_id, self.cursor, self.clock, commands, stats in self.db.execute("SELECT id,cursor,clock,commands,stats FROM input ORDER BY id"):
+            for self.input_id, self.cursor, self.clock, commands, stats, projection in self.db.execute(
+                    "SELECT id,cursor,clock,commands,stats,scene FROM input ORDER BY id"):
                 self.lua.write(commands)
                 self.counts.update(json.loads(stats))
-        self.last_scene_input = None
+                if projection is not None: self.last_scene_input = projection or None
+            if self.last_scene_input:
+                self.scene = Scene.restore(self.last_scene_input)
 
-    def save(self, commands, cursor, clock, counts):
+    def save(self, commands, cursor, clock, counts, projection=None):
         if self.db:
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 head = self.db.execute("SELECT COALESCE(MAX(id),0) FROM input").fetchone()
                 if head[0] != self.input_id:
                     raise ValueError("another reader advanced this observer's Recount cursor")
-                written = self.db.execute("INSERT INTO input(cursor,clock,commands,stats) VALUES(?,?,?,?)",
-                                          (cursor, clock, commands, json.dumps(counts)))
+                written = self.db.execute("INSERT INTO input(cursor,clock,commands,stats,scene) VALUES(?,?,?,?,?)",
+                                          (cursor, clock, commands, json.dumps(counts), projection))
             self.input_id = written.lastrowid
-        self.lua.write(commands)
         self.counts.update(counts)
         self.cursor, self.clock = cursor, clock
+        self.lua.write(commands)
+
+    def forget_scene(self):
+        if self.scene is not None:
+            self.save("", self.cursor, self.clock, {}, projection="")
+            self.scene = self.last_scene_input = None
 
     def observe(self, sample):
         if "head" in sample:
@@ -240,13 +258,16 @@ class ObserverMeter:
         # before the response reaches the host. Never advance past H's lower
         # sampling bound, or backwards past the last event actually delivered.
         at = max(self.clock, before if "head" in sample else after)
-        self.scene = scene
+        projection = scene.stored()
+        changed = self.last_scene_input != projection
         # Store a timer tick when needed to close an actual fight, or a changed
         # Unit* sample. An idle host need not append a record every second.
-        if self.last_scene_input != scene.commands or self.lua_in_combat():
+        if changed or self.lua_in_combat():
             source = "timedEncounterSamples" if "head" not in sample else "partySamples"
-            self.save(scene.commands + command("TICK", at, scene.known_combat), self.cursor, at, {source:1})
-            self.last_scene_input = scene.commands
+            self.save(scene.commands + command("TICK", at, scene.known_combat), self.cursor, at, {source:1},
+                      projection if changed else None)
+            self.last_scene_input = projection
+        self.scene = scene
 
     def lua_in_combat(self):
         self.lua.write("ACTIVE\n")

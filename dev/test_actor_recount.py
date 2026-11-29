@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from actor_recount import Scene, command, replay
+from actor_recount import ObserverMeter, Scene, command, replay
 from combat_context import CombatContext
 from direct_context import ordinary_context
 from recount_events import damage_args, hex_guid
@@ -60,6 +60,34 @@ def capture(timed=False):
 
 
 class RecountTest(unittest.TestCase):
+    @unittest.skipUnless(LUA and ADDON, "configure installed public Recount and Lua 5.1")
+    def test_restart_before_pending_rows_restores_last_npc_sample_and_its_absence(self):
+        for present in (True,False):
+            with self.subTest(present=present), tempfile.TemporaryDirectory() as directory:
+                def attach(): return ObserverMeter("1",SID,7,LUA,ADDON,{},directory)
+                def sighting(sees):
+                    s = sample(7,99500,99999,True)
+                    if not sees: s["world"]["nearbyCreatures"] = []
+                    return s
+                old = attach()
+                old.observe(sighting(not present))
+                old.observe(sighting(present))  # Same journal head and every party UNIT call unchanged.
+                old.close()
+                restored = attach()
+                try:
+                    restored.events(capture()["pages"][0]["events"])
+                    restored.observe(sample(9,112000,112000,False))
+                    result = restored.snapshot()
+                    self.assertEqual(result["throughSequence"],"9")
+                    if present:
+                        self.assertEqual(result["sets"]["LastFightData"],
+                                         [dict(guid="3",name="Warrior",damage=150,dps=150/6.5)])
+                    else:
+                        self.assertEqual(result["sets"]["LastFightData"],[])
+                        self.assertEqual(result["inputCounts"]["effect_missing_observed_unit_or_reaction"],2)
+                finally:
+                    restored.close()
+
     def test_raw_effect_fields_declared_and_known(self):
         for flags, expected in ((0x10000, [False,True,False]), (0x20000,[False,False,True]), (0x200,[True,False,False])):
             (event, args), reason = damage_args(swing(1,10000,30,flags), {})
