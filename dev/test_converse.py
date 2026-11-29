@@ -900,8 +900,14 @@ class ControlsTests(unittest.TestCase):
         self.assertEqual(controls.execute("FOLLOW"), "That ability isn't ready yet.")
         self.assertEqual(rpc.calls, [])
         controls.actions_available = True
-        controls.execute("FOLLOW")
-        self.assertEqual(rpc.calls, [("buddy-actions.follow", {"enabled": True})])
+        controls.actions = {"sessionId": "own", "selfGuid": "1"}
+        self.assertIn("couldn't verify", controls.execute("FOLLOW"))
+        self.assertEqual(rpc.calls, [("buddy-actions.status", {})])
+        with patch.object(rpc, "call", side_effect=[
+                dict(controls.actions), dict(controls.actions, following=True)]) as bound:
+            self.assertIn("enabled following", controls.execute("FOLLOW"))
+            self.assertEqual([call.args for call in bound.call_args_list], [
+                ("buddy-actions.status", {}), ("buddy-actions.follow", {"enabled": True})])
         with self.assertRaises(converse.ConversationError):
             converse.validate_reply({"text": "hello", "emote": "NONE", "action": "session.logout"})
 
