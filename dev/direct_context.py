@@ -348,6 +348,16 @@ def ordinary_context(state):
             result['combat_review']={key:copy.deepcopy(value) for key,value in source['combat_review'].items()
                 if not isinstance(value,(dict,list))}
             result['combat_review']['contextPath']=['combat_review']
+    combat = source.get('combat')
+    recount = combat.get('recount') if isinstance(combat, dict) else None
+    if isinstance(recount,dict):
+        view = _fields(recount,('available','reason','addon','addonRevision','sessionId','selfGuid',
+                                'inCombat','completedFights','afterSequence','throughSequence','pendingJournalEvents'))
+        which = 'CurrentFightData' if recount.get('inCombat') else 'LastFightData' if recount.get('completedFights') else 'OverallData'
+        rows = {row['guid']:row for row in recount.get('sets',{}).get(which,[])}
+        view.update(dataset=which,party=[rows.get(p['guid'],dict(p,hasRecountRow=False)) for p in recount.get('party',[])],
+                    contextPath=['combat','recount'])
+        result.setdefault('combat',dict(contextPath=['combat']))['recount']=view
     world = source.get("observations")
     if isinstance(world, dict):
         view = result.setdefault("observations", {})
