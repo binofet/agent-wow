@@ -192,6 +192,99 @@ func TestEncounterTemporaryWaitCanceledQueuedIntentCannotStartLater(t *testing.T
 func boolPointer(value bool) *bool          { return &value }
 func float64Pointer(value float64) *float64 { return &value }
 
+func TestEncounterWaitHereHoldsThroughPullAndKeepsReachableHealing(t *testing.T) {
+	p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
+	const owner = "task:here"
+	obs.Navigation.FollowRevision = 5
+	obs.Spells["133"].Available, obs.Spells["133"].MaxRange = true, 30
+	addFallbackTarget(obs, fallbackNPC, 3, 500)
+	npc := obs.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 11, 10, 10
+	obs.ObservedOwnerFocus = fallbackNPC
+	waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "here"})
+	turn := p.decide(p.observe(obs))
+	action, _ := turn.Output["action"].(map[string]any)
+	if action["mode"] != "acquire" || action["owner"] != owner || action["leaseMs"] != float64(3000) {
+		t.Fatal("ongoing pull prevented finite wait acquisition", turn.Output)
+	}
+	settleWaitOwnership(t, p, turn, behavior.ActionConfirmed, "acquire", owner, "here-token")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: owner, RemainingMs: 3000, Revision: 1}
+	obs.Engagement[fallbackGUID(fallbackNPC)].VictimGuid = fallbackSelf
+	turn = p.expectOffense(p.observe(obs), "engaged_defense", fallbackNPC, 133)
+	if turn.Output["task"].(map[string]any)["phase"] != "waiting_here" {
+		t.Fatal("a nearby pull released the anchor", turn.Output)
+	}
+	heal := positionedHealObservation()
+	heal.Navigation = obs.Navigation
+	heal.Players["3"] = fallbackPlayer(3)
+	heal.Players["3"].X, heal.Players["3"].PositionKnown = 65, true
+	heal.Healing.Patients = append(heal.Healing.Patients, &actionsv1.HealingPatient{
+		Guid: 3, Health: 1, MaxHealth: 100, UnderAttack: true, Distance: float64Pointer(55)})
+	observe := func() map[string]any { return p.decide(observeSparseEncounter(t, p, heal)).Output }
+	out := observe()
+	action, _ = out["action"].(map[string]any)
+	if action["capability"] != "heal" || action["targetGuid"] != "8" {
+		t.Fatal("unreachable owner displaced the reachable patient", out)
+	}
+	heal.Healing.Patients = heal.Healing.Patients[1:]
+	out = observe()
+	if out["action"] != nil || out["followFormation"] != nil || out["task"].(map[string]any)["phase"] != "waiting_here" {
+		t.Fatal("wait chased an injured owner", out)
+	}
+	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- held task", p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	heal.Players[fallbackGUID(fallbackSelf)].X += 20
+	heal.Navigation.MovementOwner.RemainingMs = 500
+	out = observe()
+	s := out["task"].(map[string]any)
+	action, _ = out["action"].(map[string]any)
+	if s["phase"] != "displaced_from_anchor" || s["anchor"].(map[string]any)["x"] != float64(10) ||
+		action["mode"] != "renew" || action["token"] != "here-token" || out["followFormation"] != nil {
+		t.Fatal("displacement or reload lost the anchor or renewal", out)
+	}
+}
+
+func TestEncounterWaitHereResumesOnlyOnLaterIntentAfterOwnedCleanup(t *testing.T) {
+	for _, via := range []string{"command", "native_revision"} {
+		t.Run(via, func(t *testing.T) {
+			p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
+			obs.Navigation.FollowRevision = 5
+			waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "stay"})
+			d := p.decide(p.observe(obs))
+			settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:stay", "stay-token")
+			obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:stay", RemainingMs: 3000}
+			if out := p.decide(p.observe(obs)).Output; out["task"].(map[string]any)["phase"] != "waiting_here" {
+				t.Fatal(out)
+			}
+			if via == "command" {
+				waitTaskCommand(t, p, map[string]any{"task": "resume_follow"})
+			} else {
+				obs.Navigation.FollowRevision++
+			}
+			d = p.decide(p.observe(obs))
+			action, _ := d.Output["action"].(map[string]any)
+			if action["mode"] != "release" || action["token"] != "stay-token" || d.Output["followFormation"] != nil {
+				t.Fatal(d.Output)
+			}
+			if via == "command" {
+				settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "release", "task:stay", "")
+				obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+				out := p.decide(p.observe(obs)).Output
+				if task := out["task"].(map[string]any); task["phase"] != "complete" || task["reason"] != "follow_requested" {
+					t.Fatal("confirmed token release did not retire the original wait", out)
+				}
+				return
+			}
+			settleWaitOwnership(t, p, d, behavior.ActionSettledUnverified, "release", "task:stay", "")
+			out := p.decide(p.observe(obs)).Output
+			if out["action"] != nil || out["followFormation"] != nil || out["task"].(map[string]any)["phase"] != "reconciling_movement_ownership" {
+				t.Fatal("ambiguous release replayed or resumed follow", out)
+			}
+		})
+	}
+}
+
 func TestEncounterRallyWalksToVisibleGuideUntilDestinationIsObserved(t *testing.T) {
 	p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
 	obs.Players["87"] = fallbackPlayer(87)

@@ -12,6 +12,7 @@ local function guid(s)
     if #s<20 or s<="18446744073709551615" then return s end
 end
 local function alive(p) return p and p.present==true and p.aliveKnown==true and p.alive==true end
+local function revision(s) return s=="0" or guid(s) end
 local function position(p,map)
     if not p or p.present~=true or p.positionKnown~=true or p.mapKnown~=true or p.mapId~=map then return end
     local x,y,z=p.x or 0,p.y or 0,p.z or 0
@@ -40,6 +41,10 @@ local function request(v)
         return {id=v.id,kind=v.task,guideGuid=v.guideGuid,destinationGuid=v.destinationGuid,
                 responseYards=v.responseYards or 5,deadline=v.deadlineMonotonicMs}
     end
+    if v.task=="wait_here" then
+        if v.deadlineMonotonicMs~=nil then return end
+        return {id=v.id,kind=v.task}
+    end
     return {id=v.id,kind="wait_for_pull",ownerGuid=v.ownerGuid,responseYards=v.responseYards,
             deadline=v.deadlineMonotonicMs,stage="requested"}
 end
@@ -47,7 +52,8 @@ end
 function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
-        state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId}
+        state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
+                        followRevision=(o.navigation or {}).followRevision}
     end
     local task=state.current
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
@@ -74,7 +80,12 @@ function M.on_event(event)
     end
     if event.kind~="command" or type(event.value)~="table" then return true end
     local v=event.value
-    if v.task=="cancel_task" or v.task=="wait_for_pull" and v.cancel==true then
+    if v.task=="resume_follow" then
+        if task and (task.kind=="wait_here" or task.kind=="wait_for_pull") then finish(task,"follow_requested") end
+        if state.next and (state.next.kind=="wait_here" or state.next.kind=="wait_for_pull") then
+            state.retired[state.next.id]="follow_requested";state.next=nil
+        end
+    elseif v.task=="cancel_task" or v.task=="wait_for_pull" and v.cancel==true then
         if task and (v.id==nil or v.id==task.id) then
             finish(task,"canceled")
             if not task.sessionId and not task.operation then pop(task) end
@@ -82,7 +93,7 @@ function M.on_event(event)
         if state.next and (v.id==nil or v.id==state.next.id) then
             state.retired[state.next.id]="canceled";state.next=nil
         end
-    elseif v.task=="wait_for_pull" or v.task=="enter_instance" or v.task=="rally_to" or v.task=="party_summon" then
+    elseif v.task=="wait_here" or v.task=="wait_for_pull" or v.task=="enter_instance" or v.task=="rally_to" or v.task=="party_summon" then
         local next_task
         if v.task=="party_summon" then next_task=summoning and summoning.request(v)
         elseif v.task=="enter_instance" then next_task=instance_entry and instance_entry.request(v,state.observed)
@@ -120,7 +131,7 @@ end
 
 -- Called once per current observation. Proposals do not reserve an operation:
 -- commit() is called only if the encounter scheduler actually selects it.
-function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
     if not task then return {status=state.inputError and {phase=state.inputError} or state.last} end
@@ -151,12 +162,23 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if type(owner)~="table" then return {status=status(task,"movement_owner_unavailable")} end
     if bound and (bound.visitId~=obs.visitId or bound.mapId~=obs.mapId) then finish(task,"visit_changed") end
     if self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
+    local here=task.kind=="wait_here"
+    if here and revision(nav.followRevision) then
+        local previous=task.followRevision or (task.requested or {}).followRevision
+        if not revision(previous) then task.followRevision=nav.followRevision
+        elseif #nav.followRevision>#previous or #nav.followRevision==#previous and nav.followRevision>previous then
+            if nav.following==true then finish(task,"follow_requested") end
+            task.followRevision=nav.followRevision
+        end
+    end
     if task.deadline and now>=task.deadline then finish(task,"deadline") end
     if task.ownerGuid and players[task.ownerGuid] and players[task.ownerGuid].aliveKnown==true and
        players[task.ownerGuid].alive==false then finish(task,"owner_dead") end
     if task.uncertain then
         task.uncertainUntil=task.uncertainUntil or now+M.tuning.lease_ms
-        if now<task.uncertainUntil or owner.active==true then
+        if now<task.uncertainUntil or owner.active==true or here and
+           (type(frame.pending)~="table" or #frame.pending~=0 or nav.motionUnconfirmed==true or
+            not self or self.movementKnown~=true or self.moving==true) then
             return {status=status(task,"reconciling_movement_ownership"),hold=true,task=task}
         end
         task.uncertain,task.uncertainUntil,task.token,task.granted=nil,nil,nil,nil
@@ -190,7 +212,7 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if task.token and (owner.active~=true or owner.owner~="task:"..task.id) then
         task.token,task.granted=nil,nil
     end
-    if task.anchor and not task.finishing then
+    if not here and task.anchor and not task.finishing then
         local current=position(self,obs.mapId)
         if current and not near(task.anchor,current,M.tuning.anchor_yards) then finish(task,"anchor_abandoned")
         elseif pulled_to_anchor(obs,task,targets) then finish(task,"pull_arrived") end
@@ -236,14 +258,17 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return {status=status(task,"waiting_for_body_observation"),task=task,hold=true}
     end
     if not task.sessionId then
-        if in_combat then return {status=status(task,"waiting_for_current_encounter")} end
-        if not rally then
+        if in_combat and not here then return {status=status(task,"waiting_for_current_encounter")} end
+        if not rally and not here then
             task.ownerGuid=task.ownerGuid or guid(nav.ownerGuid)
             if not task.ownerGuid then return {status=status(task,"waiting_for_owner_observation")} end
         end
         if not alive(self) or not position(self,obs.mapId) then return {status=status(task,"waiting_for_body_observation")} end
         task.sessionId,task.selfGuid,task.visitId,task.mapId=obs.sessionId,obs.selfGuid,obs.visitId,obs.mapId
         task.responseYards=task.responseYards or M.tuning.response_yards
+        if here and self.movementKnown==true and self.moving~=true and nav.motionUnconfirmed~=true then
+            task.anchor=position(self,obs.mapId)
+        end
     end
     if owner.active==true and owner.owner~="task:"..task.id then
         return {status=status(task,"movement_owned_elsewhere"),task=task}
@@ -272,22 +297,37 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         end
         return view
     end
-    if not task.anchor then
-        if self.movementKnown~=true or self.moving==true then
+    if not task.anchor or here then
+        if self.movementKnown~=true or self.moving==true or here and nav.motionUnconfirmed==true then
             local target=(obs.targetMovement or {}).targetGuid
-            local stop=can_act and guid(target) and {capability="stop_movement",sessionId=obs.sessionId,
+            local stop=can_act and (not here or nav.motionUnconfirmed~=true and not task.stopIssued) and guid(target) and {capability="stop_movement",sessionId=obs.sessionId,
                 selfGuid=obs.selfGuid,visitId=obs.visitId,observationSequence=sequence,targetGuid=target,rangeYards=0} or nil
+            if here and not stop and can_act and nav.motionUnconfirmed~=true and
+               (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then stop=action(obs,task,"renew") end
             return {status=status(task,"waiting_for_stopped_anchor"),task=task,hold=true,action=stop}
         end
-        task.anchor=position(self,obs.mapId)
+        task.anchor=task.anchor or position(self,obs.mapId)
     end
     local remaining=tonumber(owner.remainingMs)
     local renew=not number(remaining) or remaining<=M.tuning.renew_below_ms
-    return {status=status(task,"waiting_for_owner_pull"),task=task,hold=true,
+    local phase="waiting_for_owner_pull"
+    if here then phase=near(task.anchor,position(self,obs.mapId),M.tuning.anchor_yards) and "waiting_here" or "displaced_from_anchor" end
+    return {status=status(task,phase),task=task,hold=true,
             action=can_act and renew and action(obs,task,"renew") or nil}
 end
 
+function M.step(...)
+    local view=step(...)
+    if state.current and state.current.kind=="wait_here" then
+        view.stationary,view.hold,view.task=true,true,state.current
+    end
+    return view
+end
+
 function M.commit(view,chosen)
+    if view and view.stationary and chosen and chosen==view.action and chosen.capability=="stop_movement" then
+        view.task.stopIssued=true
+    end
     if view and view.task and view.task.kind=="party_summon" and summoning then
         return summoning.commit(view,chosen)
     end
@@ -309,6 +349,11 @@ end
 function M.allow(view,obs,proposed)
     if not proposed or not view or not view.hold then return true end
     local cap=proposed.capability
+    if view.stationary then
+        if proposed==view.action then return true end
+        if cap=="movement_owner" then return proposed.mode=="release" end
+        return cap~="approach_target" and cap~="move_body" and cap~="movement_points_step" and cap~="travel_to"
+    end
     if view.task and view.task.kind=="party_summon" then return view.action==proposed end
     if view.task and view.task.kind=="rally_to" and
        (view.action==proposed or view.task.pausedForEncounter and view.rangedWithdrawal==proposed) then return true end
@@ -356,8 +401,9 @@ function M.import_state(checkpoint)
             (task.destinationGuid==nil or guid(task.destinationGuid)) and number(task.responseYards) and
             task.responseYards>0 and number(task.deadline)
         local summon=summoning and summoning.validate(task)
-        if type(task)~="table" or not id(task.id) or (task.kind~="wait_for_pull" and not rally and not summon and (not instance_entry or not instance_entry.validate(task))) or
+        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not summon and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
+           task.kind=="wait_here" and (task.deadline~=nil or task.followRevision~=nil and not revision(task.followRevision)) or
            task.token~=nil and (type(task.token)~="string" or #task.token==0) or
            task.deadline~=nil and (not number(task.deadline) or task.deadline<0) then return false end
     end
