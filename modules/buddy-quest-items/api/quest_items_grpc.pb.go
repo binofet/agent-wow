@@ -21,11 +21,13 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	BuddyQuestItems_GetState_FullMethodName     = "/warcraftbuddy.questitems.v1.BuddyQuestItems/GetState"
-	BuddyQuestItems_Attempt_FullMethodName      = "/warcraftbuddy.questitems.v1.BuddyQuestItems/Attempt"
-	BuddyQuestItems_Cancel_FullMethodName       = "/warcraftbuddy.questitems.v1.BuddyQuestItems/Cancel"
-	BuddyQuestItems_OnPacket_FullMethodName     = "/warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket"
-	BuddyQuestItems_BeforeLogout_FullMethodName = "/warcraftbuddy.questitems.v1.BuddyQuestItems/BeforeLogout"
+	BuddyQuestItems_GetState_FullMethodName            = "/warcraftbuddy.questitems.v1.BuddyQuestItems/GetState"
+	BuddyQuestItems_UseItemOnObject_FullMethodName     = "/warcraftbuddy.questitems.v1.BuddyQuestItems/UseItemOnObject"
+	BuddyQuestItems_ItemOnObjectReceipt_FullMethodName = "/warcraftbuddy.questitems.v1.BuddyQuestItems/ItemOnObjectReceipt"
+	BuddyQuestItems_Attempt_FullMethodName             = "/warcraftbuddy.questitems.v1.BuddyQuestItems/Attempt"
+	BuddyQuestItems_Cancel_FullMethodName              = "/warcraftbuddy.questitems.v1.BuddyQuestItems/Cancel"
+	BuddyQuestItems_OnPacket_FullMethodName            = "/warcraftbuddy.questitems.v1.BuddyQuestItems/OnPacket"
+	BuddyQuestItems_BeforeLogout_FullMethodName        = "/warcraftbuddy.questitems.v1.BuddyQuestItems/BeforeLogout"
 )
 
 // BuddyQuestItemsClient is the client API for BuddyQuestItems service.
@@ -33,6 +35,8 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type BuddyQuestItemsClient interface {
 	GetState(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*State, error)
+	UseItemOnObject(ctx context.Context, in *UseItemOnObjectRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error)
+	ItemOnObjectReceipt(ctx context.Context, in *ItemOnObjectReceiptRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error)
 	Attempt(ctx context.Context, in *AttemptRequest, opts ...grpc.CallOption) (*State, error)
 	Cancel(ctx context.Context, in *CancelRequest, opts ...grpc.CallOption) (*State, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -51,6 +55,26 @@ func (c *buddyQuestItemsClient) GetState(ctx context.Context, in *emptypb.Empty,
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(State)
 	err := c.cc.Invoke(ctx, BuddyQuestItems_GetState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyQuestItemsClient) UseItemOnObject(ctx context.Context, in *UseItemOnObjectRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ItemOnObjectReceipt)
+	err := c.cc.Invoke(ctx, BuddyQuestItems_UseItemOnObject_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyQuestItemsClient) ItemOnObjectReceipt(ctx context.Context, in *ItemOnObjectReceiptRequest, opts ...grpc.CallOption) (*ItemOnObjectReceipt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ItemOnObjectReceipt)
+	err := c.cc.Invoke(ctx, BuddyQuestItems_ItemOnObjectReceipt_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +126,8 @@ func (c *buddyQuestItemsClient) BeforeLogout(ctx context.Context, in *emptypb.Em
 // for forward compatibility.
 type BuddyQuestItemsServer interface {
 	GetState(context.Context, *emptypb.Empty) (*State, error)
+	UseItemOnObject(context.Context, *UseItemOnObjectRequest) (*ItemOnObjectReceipt, error)
+	ItemOnObjectReceipt(context.Context, *ItemOnObjectReceiptRequest) (*ItemOnObjectReceipt, error)
 	Attempt(context.Context, *AttemptRequest) (*State, error)
 	Cancel(context.Context, *CancelRequest) (*State, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
@@ -118,6 +144,12 @@ type UnimplementedBuddyQuestItemsServer struct{}
 
 func (UnimplementedBuddyQuestItemsServer) GetState(context.Context, *emptypb.Empty) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetState not implemented")
+}
+func (UnimplementedBuddyQuestItemsServer) UseItemOnObject(context.Context, *UseItemOnObjectRequest) (*ItemOnObjectReceipt, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method UseItemOnObject not implemented")
+}
+func (UnimplementedBuddyQuestItemsServer) ItemOnObjectReceipt(context.Context, *ItemOnObjectReceiptRequest) (*ItemOnObjectReceipt, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ItemOnObjectReceipt not implemented")
 }
 func (UnimplementedBuddyQuestItemsServer) Attempt(context.Context, *AttemptRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Attempt not implemented")
@@ -166,6 +198,42 @@ func _BuddyQuestItems_GetState_Handler(srv interface{}, ctx context.Context, dec
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BuddyQuestItemsServer).GetState(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyQuestItems_UseItemOnObject_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UseItemOnObjectRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestItemsServer).UseItemOnObject(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuestItems_UseItemOnObject_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestItemsServer).UseItemOnObject(ctx, req.(*UseItemOnObjectRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyQuestItems_ItemOnObjectReceipt_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ItemOnObjectReceiptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestItemsServer).ItemOnObjectReceipt(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuestItems_ItemOnObjectReceipt_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestItemsServer).ItemOnObjectReceipt(ctx, req.(*ItemOnObjectReceiptRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -252,6 +320,14 @@ var BuddyQuestItems_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetState",
 			Handler:    _BuddyQuestItems_GetState_Handler,
+		},
+		{
+			MethodName: "UseItemOnObject",
+			Handler:    _BuddyQuestItems_UseItemOnObject_Handler,
+		},
+		{
+			MethodName: "ItemOnObjectReceipt",
+			Handler:    _BuddyQuestItems_ItemOnObjectReceipt_Handler,
 		},
 		{
 			MethodName: "Attempt",

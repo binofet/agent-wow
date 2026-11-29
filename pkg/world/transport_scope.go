@@ -278,6 +278,14 @@ func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv
 	if op == opcode.CMSGSummonResponse {
 		return t.reserveSummonResponse(payload, requested)
 	}
+	if requested != nil && op == opcode.CMSGUseItem {
+		// Item ownership and its selected target are checked by the caller and realm.
+		// The socket owns the final connection/body/visit boundary.
+		if t.exhausted || !sameTransferVisit(t.scope, requested) {
+			return modcb.PacketNotDispatchedError("the selected item-use visit changed")
+		}
+		return nil
+	}
 	if requested != nil && (op == opcode.CMSGSetSelection || op == opcode.CMSGGameobjUse) {
 		if t.exhausted || !sameTransferVisit(t.scope, requested) {
 			return modcb.PacketNotDispatchedError("the selected character visit changed")

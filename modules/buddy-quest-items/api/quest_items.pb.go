@@ -847,6 +847,314 @@ func (x *AttemptRequest) GetExpectedItemGuid() uint64 {
 	return 0
 }
 
+type UseItemOnObjectRequest struct {
+	state                          protoimpl.MessageState `protogen:"open.v1"`
+	SessionId                      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId                      string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	SelfGuid                       uint64                 `protobuf:"varint,3,opt,name=self_guid,json=selfGuid,proto3" json:"self_guid,omitempty"`
+	VisitRevision                  uint64                 `protobuf:"varint,4,opt,name=visit_revision,json=visitRevision,proto3" json:"visit_revision,omitempty"`
+	Source                         *ItemBinding           `protobuf:"bytes,5,opt,name=source,proto3" json:"source,omitempty"`
+	ExpectedInventoryRevision      uint64                 `protobuf:"varint,6,opt,name=expected_inventory_revision,json=expectedInventoryRevision,proto3" json:"expected_inventory_revision,omitempty"`
+	SpellId                        uint32                 `protobuf:"varint,7,opt,name=spell_id,json=spellId,proto3" json:"spell_id,omitempty"`
+	ObjectGuid                     uint64                 `protobuf:"varint,8,opt,name=object_guid,json=objectGuid,proto3" json:"object_guid,omitempty"`
+	ObjectEntry                    uint32                 `protobuf:"varint,9,opt,name=object_entry,json=objectEntry,proto3" json:"object_entry,omitempty"`
+	ExpectedObjectPositionRevision uint64                 `protobuf:"varint,10,opt,name=expected_object_position_revision,json=expectedObjectPositionRevision,proto3" json:"expected_object_position_revision,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
+}
+
+func (x *UseItemOnObjectRequest) Reset() {
+	*x = UseItemOnObjectRequest{}
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UseItemOnObjectRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UseItemOnObjectRequest) ProtoMessage() {}
+
+func (x *UseItemOnObjectRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UseItemOnObjectRequest.ProtoReflect.Descriptor instead.
+func (*UseItemOnObjectRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *UseItemOnObjectRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *UseItemOnObjectRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *UseItemOnObjectRequest) GetSelfGuid() uint64 {
+	if x != nil {
+		return x.SelfGuid
+	}
+	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetVisitRevision() uint64 {
+	if x != nil {
+		return x.VisitRevision
+	}
+	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetSource() *ItemBinding {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *UseItemOnObjectRequest) GetExpectedInventoryRevision() uint64 {
+	if x != nil {
+		return x.ExpectedInventoryRevision
+	}
+	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetSpellId() uint32 {
+	if x != nil {
+		return x.SpellId
+	}
+	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetObjectGuid() uint64 {
+	if x != nil {
+		return x.ObjectGuid
+	}
+	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetObjectEntry() uint32 {
+	if x != nil {
+		return x.ObjectEntry
+	}
+	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetExpectedObjectPositionRevision() uint64 {
+	if x != nil {
+		return x.ExpectedObjectPositionRevision
+	}
+	return 0
+}
+
+type ItemOnObjectReceiptRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	SelfGuid      uint64                 `protobuf:"varint,2,opt,name=self_guid,json=selfGuid,proto3" json:"self_guid,omitempty"`
+	RequestId     string                 `protobuf:"bytes,3,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ItemOnObjectReceiptRequest) Reset() {
+	*x = ItemOnObjectReceiptRequest{}
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ItemOnObjectReceiptRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ItemOnObjectReceiptRequest) ProtoMessage() {}
+
+func (x *ItemOnObjectReceiptRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ItemOnObjectReceiptRequest.ProtoReflect.Descriptor instead.
+func (*ItemOnObjectReceiptRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ItemOnObjectReceiptRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ItemOnObjectReceiptRequest) GetSelfGuid() uint64 {
+	if x != nil {
+		return x.SelfGuid
+	}
+	return 0
+}
+
+func (x *ItemOnObjectReceiptRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+type ItemOnObjectReceipt struct {
+	state                     protoimpl.MessageState  `protogen:"open.v1"`
+	Request                   *UseItemOnObjectRequest `protobuf:"bytes,1,opt,name=request,proto3" json:"request,omitempty"`
+	Phase                     string                  `protobuf:"bytes,2,opt,name=phase,proto3" json:"phase,omitempty"`
+	CastCount                 uint32                  `protobuf:"varint,3,opt,name=cast_count,json=castCount,proto3" json:"cast_count,omitempty"`
+	TransportAttempted        bool                    `protobuf:"varint,4,opt,name=transport_attempted,json=transportAttempted,proto3" json:"transport_attempted,omitempty"`
+	TransportWritten          bool                    `protobuf:"varint,5,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	WriteUnconfirmed          bool                    `protobuf:"varint,6,opt,name=write_unconfirmed,json=writeUnconfirmed,proto3" json:"write_unconfirmed,omitempty"`
+	OwnCastStartObserved      bool                    `protobuf:"varint,7,opt,name=own_cast_start_observed,json=ownCastStartObserved,proto3" json:"own_cast_start_observed,omitempty"`
+	OwnCastGoObserved         bool                    `protobuf:"varint,8,opt,name=own_cast_go_observed,json=ownCastGoObserved,proto3" json:"own_cast_go_observed,omitempty"`
+	InventoryConsumedObserved bool                    `protobuf:"varint,9,opt,name=inventory_consumed_observed,json=inventoryConsumedObserved,proto3" json:"inventory_consumed_observed,omitempty"`
+	ObservedInventoryRevision uint64                  `protobuf:"varint,10,opt,name=observed_inventory_revision,json=observedInventoryRevision,proto3" json:"observed_inventory_revision,omitempty"`
+	ServerFailureCode         *uint32                 `protobuf:"varint,11,opt,name=server_failure_code,json=serverFailureCode,proto3,oneof" json:"server_failure_code,omitempty"`
+	Reason                    string                  `protobuf:"bytes,12,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
+}
+
+func (x *ItemOnObjectReceipt) Reset() {
+	*x = ItemOnObjectReceipt{}
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ItemOnObjectReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ItemOnObjectReceipt) ProtoMessage() {}
+
+func (x *ItemOnObjectReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ItemOnObjectReceipt.ProtoReflect.Descriptor instead.
+func (*ItemOnObjectReceipt) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ItemOnObjectReceipt) GetRequest() *UseItemOnObjectRequest {
+	if x != nil {
+		return x.Request
+	}
+	return nil
+}
+
+func (x *ItemOnObjectReceipt) GetPhase() string {
+	if x != nil {
+		return x.Phase
+	}
+	return ""
+}
+
+func (x *ItemOnObjectReceipt) GetCastCount() uint32 {
+	if x != nil {
+		return x.CastCount
+	}
+	return 0
+}
+
+func (x *ItemOnObjectReceipt) GetTransportAttempted() bool {
+	if x != nil {
+		return x.TransportAttempted
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetWriteUnconfirmed() bool {
+	if x != nil {
+		return x.WriteUnconfirmed
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetOwnCastStartObserved() bool {
+	if x != nil {
+		return x.OwnCastStartObserved
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetOwnCastGoObserved() bool {
+	if x != nil {
+		return x.OwnCastGoObserved
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetInventoryConsumedObserved() bool {
+	if x != nil {
+		return x.InventoryConsumedObserved
+	}
+	return false
+}
+
+func (x *ItemOnObjectReceipt) GetObservedInventoryRevision() uint64 {
+	if x != nil {
+		return x.ObservedInventoryRevision
+	}
+	return 0
+}
+
+func (x *ItemOnObjectReceipt) GetServerFailureCode() uint32 {
+	if x != nil && x.ServerFailureCode != nil {
+		return *x.ServerFailureCode
+	}
+	return 0
+}
+
+func (x *ItemOnObjectReceipt) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
 type CancelRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -857,7 +1165,7 @@ type CancelRequest struct {
 
 func (x *CancelRequest) Reset() {
 	*x = CancelRequest{}
-	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[4]
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -869,7 +1177,7 @@ func (x *CancelRequest) String() string {
 func (*CancelRequest) ProtoMessage() {}
 
 func (x *CancelRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[4]
+	mi := &file_modules_buddy_quest_items_quest_items_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -882,7 +1190,7 @@ func (x *CancelRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelRequest.ProtoReflect.Descriptor instead.
 func (*CancelRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{4}
+	return file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CancelRequest) GetSessionId() string {
@@ -986,7 +1294,44 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"\x14target_creature_guid\x18\x06 \x01(\x04R\x12targetCreatureGuid\x12=\n" +
 	"\x1bexpected_quest_log_revision\x18\a \x01(\x04R\x18expectedQuestLogRevision\x12>\n" +
 	"\x1bexpected_inventory_revision\x18\b \x01(\x04R\x19expectedInventoryRevision\x12,\n" +
-	"\x12expected_item_guid\x18\t \x01(\x04R\x10expectedItemGuid\"Q\n" +
+	"\x12expected_item_guid\x18\t \x01(\x04R\x10expectedItemGuid\"\xc6\x03\n" +
+	"\x16UseItemOnObjectRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tself_guid\x18\x03 \x01(\x04R\bselfGuid\x12%\n" +
+	"\x0evisit_revision\x18\x04 \x01(\x04R\rvisitRevision\x12@\n" +
+	"\x06source\x18\x05 \x01(\v2(.warcraftbuddy.questitems.v1.ItemBindingR\x06source\x12>\n" +
+	"\x1bexpected_inventory_revision\x18\x06 \x01(\x04R\x19expectedInventoryRevision\x12\x19\n" +
+	"\bspell_id\x18\a \x01(\rR\aspellId\x12\x1f\n" +
+	"\vobject_guid\x18\b \x01(\x04R\n" +
+	"objectGuid\x12!\n" +
+	"\fobject_entry\x18\t \x01(\rR\vobjectEntry\x12I\n" +
+	"!expected_object_position_revision\x18\n" +
+	" \x01(\x04R\x1eexpectedObjectPositionRevision\"w\n" +
+	"\x1aItemOnObjectReceiptRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
+	"\tself_guid\x18\x02 \x01(\x04R\bselfGuid\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x03 \x01(\tR\trequestId\"\xf1\x04\n" +
+	"\x13ItemOnObjectReceipt\x12M\n" +
+	"\arequest\x18\x01 \x01(\v23.warcraftbuddy.questitems.v1.UseItemOnObjectRequestR\arequest\x12\x14\n" +
+	"\x05phase\x18\x02 \x01(\tR\x05phase\x12\x1d\n" +
+	"\n" +
+	"cast_count\x18\x03 \x01(\rR\tcastCount\x12/\n" +
+	"\x13transport_attempted\x18\x04 \x01(\bR\x12transportAttempted\x12+\n" +
+	"\x11transport_written\x18\x05 \x01(\bR\x10transportWritten\x12+\n" +
+	"\x11write_unconfirmed\x18\x06 \x01(\bR\x10writeUnconfirmed\x125\n" +
+	"\x17own_cast_start_observed\x18\a \x01(\bR\x14ownCastStartObserved\x12/\n" +
+	"\x14own_cast_go_observed\x18\b \x01(\bR\x11ownCastGoObserved\x12>\n" +
+	"\x1binventory_consumed_observed\x18\t \x01(\bR\x19inventoryConsumedObserved\x12>\n" +
+	"\x1bobserved_inventory_revision\x18\n" +
+	" \x01(\x04R\x19observedInventoryRevision\x123\n" +
+	"\x13server_failure_code\x18\v \x01(\rH\x00R\x11serverFailureCode\x88\x01\x01\x12\x16\n" +
+	"\x06reason\x18\f \x01(\tR\x06reasonB\x16\n" +
+	"\x14_server_failure_code\"Q\n" +
 	"\rCancelRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12!\n" +
@@ -1004,9 +1349,11 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"\tCANCELLED\x10\x05\x12\x17\n" +
 	"\x13OUTCOME_UNCONFIRMED\x10\x06\x12\v\n" +
 	"\aBLOCKED\x10\a\x12\x16\n" +
-	"\x12NO_CREDIT_OBSERVED\x10\b2\x94\x03\n" +
+	"\x12NO_CREDIT_OBSERVED\x10\b2\x91\x05\n" +
 	"\x0fBuddyQuestItems\x12F\n" +
-	"\bGetState\x12\x16.google.protobuf.Empty\x1a\".warcraftbuddy.questitems.v1.State\x12Z\n" +
+	"\bGetState\x12\x16.google.protobuf.Empty\x1a\".warcraftbuddy.questitems.v1.State\x12x\n" +
+	"\x0fUseItemOnObject\x123.warcraftbuddy.questitems.v1.UseItemOnObjectRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12\x80\x01\n" +
+	"\x13ItemOnObjectReceipt\x127.warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest\x1a0.warcraftbuddy.questitems.v1.ItemOnObjectReceipt\x12Z\n" +
 	"\aAttempt\x12+.warcraftbuddy.questitems.v1.AttemptRequest\x1a\".warcraftbuddy.questitems.v1.State\x12X\n" +
 	"\x06Cancel\x12*.warcraftbuddy.questitems.v1.CancelRequest\x1a\".warcraftbuddy.questitems.v1.State\x12C\n" +
 	"\bOnPacket\x12\x1f.agentwow.module.v1.WorldPacket\x1a\x16.google.protobuf.Empty\x12>\n" +
@@ -1025,44 +1372,53 @@ func file_modules_buddy_quest_items_quest_items_proto_rawDescGZIP() []byte {
 }
 
 var file_modules_buddy_quest_items_quest_items_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_modules_buddy_quest_items_quest_items_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_modules_buddy_quest_items_quest_items_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_modules_buddy_quest_items_quest_items_proto_goTypes = []any{
-	(Action)(0),                 // 0: warcraftbuddy.questitems.v1.Action
-	(Status)(0),                 // 1: warcraftbuddy.questitems.v1.Status
-	(*ItemBinding)(nil),         // 2: warcraftbuddy.questitems.v1.ItemBinding
-	(*Operation)(nil),           // 3: warcraftbuddy.questitems.v1.Operation
-	(*State)(nil),               // 4: warcraftbuddy.questitems.v1.State
-	(*AttemptRequest)(nil),      // 5: warcraftbuddy.questitems.v1.AttemptRequest
-	(*CancelRequest)(nil),       // 6: warcraftbuddy.questitems.v1.CancelRequest
-	(*api.GameObjectState)(nil), // 7: warcraftbuddy.world.v1.GameObjectState
-	(*api.CreatureState)(nil),   // 8: warcraftbuddy.world.v1.CreatureState
-	(*emptypb.Empty)(nil),       // 9: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),      // 10: agentwow.module.v1.WorldPacket
+	(Action)(0),                        // 0: warcraftbuddy.questitems.v1.Action
+	(Status)(0),                        // 1: warcraftbuddy.questitems.v1.Status
+	(*ItemBinding)(nil),                // 2: warcraftbuddy.questitems.v1.ItemBinding
+	(*Operation)(nil),                  // 3: warcraftbuddy.questitems.v1.Operation
+	(*State)(nil),                      // 4: warcraftbuddy.questitems.v1.State
+	(*AttemptRequest)(nil),             // 5: warcraftbuddy.questitems.v1.AttemptRequest
+	(*UseItemOnObjectRequest)(nil),     // 6: warcraftbuddy.questitems.v1.UseItemOnObjectRequest
+	(*ItemOnObjectReceiptRequest)(nil), // 7: warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest
+	(*ItemOnObjectReceipt)(nil),        // 8: warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	(*CancelRequest)(nil),              // 9: warcraftbuddy.questitems.v1.CancelRequest
+	(*api.GameObjectState)(nil),        // 10: warcraftbuddy.world.v1.GameObjectState
+	(*api.CreatureState)(nil),          // 11: warcraftbuddy.world.v1.CreatureState
+	(*emptypb.Empty)(nil),              // 12: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),             // 13: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_quest_items_quest_items_proto_depIdxs = []int32{
 	0,  // 0: warcraftbuddy.questitems.v1.Operation.action:type_name -> warcraftbuddy.questitems.v1.Action
 	1,  // 1: warcraftbuddy.questitems.v1.Operation.status:type_name -> warcraftbuddy.questitems.v1.Status
 	2,  // 2: warcraftbuddy.questitems.v1.Operation.item:type_name -> warcraftbuddy.questitems.v1.ItemBinding
-	7,  // 3: warcraftbuddy.questitems.v1.State.barrels:type_name -> warcraftbuddy.world.v1.GameObjectState
-	8,  // 4: warcraftbuddy.questitems.v1.State.fires:type_name -> warcraftbuddy.world.v1.CreatureState
+	10, // 3: warcraftbuddy.questitems.v1.State.barrels:type_name -> warcraftbuddy.world.v1.GameObjectState
+	11, // 4: warcraftbuddy.questitems.v1.State.fires:type_name -> warcraftbuddy.world.v1.CreatureState
 	2,  // 5: warcraftbuddy.questitems.v1.State.bucket:type_name -> warcraftbuddy.questitems.v1.ItemBinding
 	3,  // 6: warcraftbuddy.questitems.v1.State.operation:type_name -> warcraftbuddy.questitems.v1.Operation
 	0,  // 7: warcraftbuddy.questitems.v1.AttemptRequest.action:type_name -> warcraftbuddy.questitems.v1.Action
-	9,  // 8: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:input_type -> google.protobuf.Empty
-	5,  // 9: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:input_type -> warcraftbuddy.questitems.v1.AttemptRequest
-	6,  // 10: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:input_type -> warcraftbuddy.questitems.v1.CancelRequest
-	10, // 11: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	9,  // 12: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:input_type -> google.protobuf.Empty
-	4,  // 13: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:output_type -> warcraftbuddy.questitems.v1.State
-	4,  // 14: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:output_type -> warcraftbuddy.questitems.v1.State
-	4,  // 15: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:output_type -> warcraftbuddy.questitems.v1.State
-	9,  // 16: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:output_type -> google.protobuf.Empty
-	9,  // 17: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:output_type -> google.protobuf.Empty
-	13, // [13:18] is the sub-list for method output_type
-	8,  // [8:13] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	2,  // 8: warcraftbuddy.questitems.v1.UseItemOnObjectRequest.source:type_name -> warcraftbuddy.questitems.v1.ItemBinding
+	6,  // 9: warcraftbuddy.questitems.v1.ItemOnObjectReceipt.request:type_name -> warcraftbuddy.questitems.v1.UseItemOnObjectRequest
+	12, // 10: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:input_type -> google.protobuf.Empty
+	6,  // 11: warcraftbuddy.questitems.v1.BuddyQuestItems.UseItemOnObject:input_type -> warcraftbuddy.questitems.v1.UseItemOnObjectRequest
+	7,  // 12: warcraftbuddy.questitems.v1.BuddyQuestItems.ItemOnObjectReceipt:input_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceiptRequest
+	5,  // 13: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:input_type -> warcraftbuddy.questitems.v1.AttemptRequest
+	9,  // 14: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:input_type -> warcraftbuddy.questitems.v1.CancelRequest
+	13, // 15: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	12, // 16: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:input_type -> google.protobuf.Empty
+	4,  // 17: warcraftbuddy.questitems.v1.BuddyQuestItems.GetState:output_type -> warcraftbuddy.questitems.v1.State
+	8,  // 18: warcraftbuddy.questitems.v1.BuddyQuestItems.UseItemOnObject:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	8,  // 19: warcraftbuddy.questitems.v1.BuddyQuestItems.ItemOnObjectReceipt:output_type -> warcraftbuddy.questitems.v1.ItemOnObjectReceipt
+	4,  // 20: warcraftbuddy.questitems.v1.BuddyQuestItems.Attempt:output_type -> warcraftbuddy.questitems.v1.State
+	4,  // 21: warcraftbuddy.questitems.v1.BuddyQuestItems.Cancel:output_type -> warcraftbuddy.questitems.v1.State
+	12, // 22: warcraftbuddy.questitems.v1.BuddyQuestItems.OnPacket:output_type -> google.protobuf.Empty
+	12, // 23: warcraftbuddy.questitems.v1.BuddyQuestItems.BeforeLogout:output_type -> google.protobuf.Empty
+	17, // [17:24] is the sub-list for method output_type
+	10, // [10:17] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_quest_items_quest_items_proto_init() }
@@ -1070,13 +1426,14 @@ func file_modules_buddy_quest_items_quest_items_proto_init() {
 	if File_modules_buddy_quest_items_quest_items_proto != nil {
 		return
 	}
+	file_modules_buddy_quest_items_quest_items_proto_msgTypes[6].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_quest_items_quest_items_proto_rawDesc), len(file_modules_buddy_quest_items_quest_items_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   5,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
