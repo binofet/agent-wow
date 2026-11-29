@@ -24,9 +24,10 @@ local function ids(v,max)
 end
 local function decimal(v)
     if v=="0" then return true end
-    if type(v)~="string" or #v==0 or #v>20 or #v>1 and byte_at(v,1)==48 or
+    -- ':' follows '9' in ASCII. This range checks the first digit once.
+    if type(v)~="string" or #v>20 or v<"1" or v>=":" or
        #v==20 and v>"18446744073709551615" then return false end
-    for i=1,#v do local c=byte_at(v,i); if c<48 or c>57 then return false end end
+    for i=2,#v do local c=byte_at(v,i); if c<48 or c>57 then return false end end
     return true
 end
 local function number(v) return type(v)=="number" and v>=-9007199254740991 and v<=9007199254740991 end
