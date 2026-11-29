@@ -1,0 +1,292 @@
+"""Run one installed Wrath Recount on one observer's received combat feed."""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import subprocess
+from urllib.parse import quote, unquote
+
+from combat_context import public_spell_names, decimal
+from recount_events import damage_args, guid, hex_guid
+
+
+CLASSES = {1:"WARRIOR", 2:"PALADIN", 3:"HUNTER", 4:"ROGUE", 5:"PRIEST",
+           6:"DEATHKNIGHT", 7:"SHAMAN", 8:"MAGE", 9:"WARLOCK", 11:"DRUID"}
+FILES = ("Libs/LibStub/LibStub.lua", "Libs/AceAddon-3.0/AceAddon-3.0.lua",
+         "Libs/AceLocale-3.0/AceLocale-3.0.lua", "Libs/LibBossIDs-1.0/LibBossIDs-1.0.lua",
+         "locales/Recount-enUS.lua", "Recount.lua", "Fights.lua", "Recount_Modes.lua",
+         "Tracker.lua", "roster.lua", "LazySync.lua")
+
+
+def command(op, *args):
+    def atom(v):
+        if v is None: return "-"
+        if type(v) is bool: return "t" if v else "f"
+        if type(v) is int: return "n" + str(v)
+        return "s" + quote(v, safe="")
+    return "\t".join([op, *(atom(v) for v in args)]) + "\n"
+
+
+def faction_rows(path):
+    if not path:
+        return {}
+    data = Path(path).read_bytes()
+    magic, count, fields, size, strings = struct.unpack_from("<4sIIII", data)
+    if magic != b"WDBC" or fields != 14 or size != 56 or len(data) != 20+count*size+strings:
+        raise ValueError("invalid FactionTemplate.dbc")
+    return {row[0]: row for row in struct.iter_unpack("<14I", data[20:20+size*count])}
+
+
+def relation(a, b):
+    if not a or not b:
+        return None
+    def flags(x, y):
+        if y[1] and y[1] in x[6:10]: return False, True
+        if y[1] and y[1] in x[10:14]: return True, False
+        return x[1] == y[1] or bool(x[4]&y[3] or x[3]&y[4]), bool(x[5]&y[3])
+    friendly, hostile = flags(a, b)
+    friend2, hostile2 = flags(b, a)
+    if hostile or hostile2: return 0x40
+    if friendly or friend2: return 0x10
+    return None  # Personal reputation can decide an otherwise neutral template.
+
+
+class Scene:
+    def __init__(self, observer, sid, sample, factions, own_name=None):
+        world, party = sample["world"], sample.get("party", {})
+        own = world["self"]
+        if guid(own["guid"]) != observer or own.get("present") is not True:
+            raise ValueError("Recount World sample lacks its observer")
+        if party and party.get("sessionId") != sid:
+            raise ValueError("Recount Party sample from another session")
+        group = party.get("group", {})
+        if group.get("known") and group.get("inGroup"):
+            roster = {guid(p["guid"]): p for p in group.get("members", [])}
+            if not roster.get(observer, {}).get("self") or len(roster) > 5 or group.get("typeFlags", 0)&2:
+                raise ValueError("Recount requires this observer's party or solo roster")
+        else:
+            roster = {}
+        self.units = {}
+        self.known_combat = bool(group.get("known"))
+        members = [observer] + [g for g in roster if g != observer]
+        players = {str(p.get("guid")): p for p in [own, world.get("owner", {}), *world.get("nearbyPlayers", [])]
+                   if p.get("present") is True}
+        self.commands = command("ROSTER", len(members)-1)
+        for index, g in enumerate(members):
+            unit, member = players.get(g, {}), roster.get(g, {})
+            name = member.get("name") or (own_name if g == observer else None) or hex_guid(g)
+            combat = bool(unit.get("unitFlags", 0)&0x80000) if unit.get("unitFlagsKnown") is True else None
+            if combat is None and (g == observer or member.get("online") is True):
+                self.known_combat = False
+            self.units[g] = [hex_guid(g), name, 0x510 | (1 if g == observer else 2)]
+            self.commands += command("UNIT", "player" if not index else f"party{index}", hex_guid(g),
+                name, CLASSES.get(unit.get("classId")) if unit.get("classKnown") else None,
+                unit.get("level") if unit.get("levelKnown") else None, True, True, combat)
+        own_faction = factions.get(own.get("factionTemplate"))
+        for npc in world.get("nearbyCreatures", []):
+            if npc.get("present") is not True or not npc.get("guid"): continue
+            g = guid(npc["guid"])
+            # Never assign a guardian/pet to a party member from an entry or name.
+            if int(g)>>48 != 0xf130 or not npc.get("unitFlagsKnown") or npc.get("unitFlags", 0)&8: continue
+            rx = relation(own_faction, factions.get(npc.get("factionTemplate"))) if npc.get("factionTemplateKnown") else None
+            if rx is None and npc.get("attackVictimKnown") and str(npc.get("attackVictimGuid")) in members:
+                rx = 0x40
+            if rx is not None:
+                self.units[g] = [hex_guid(g), hex_guid(g), 0xa08 | rx]
+        for g, player in players.items():
+            if g in self.units or not group.get("known"): continue
+            rx = relation(own_faction, factions.get(player.get("factionTemplate")))
+            if rx is not None:
+                self.units[g] = [hex_guid(g), hex_guid(g), 0x508 | rx]
+
+
+class StockRecount:
+    def __init__(self, lua, addon, observer):
+        self.manifest = {f: hashlib.sha256((Path(addon)/f).read_bytes()).hexdigest() for f in FILES}
+        self.p = subprocess.Popen([str(lua), str(Path(__file__).with_name("recount_collector.lua")), str(addon), hex_guid(observer)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
+        startup = self.p.stdout.readline().strip().split("\t")
+        if len(startup) != 2 or startup[0] != "READY":
+            self.close()
+            raise ValueError("stock Recount startup failed")
+        self.revision = int(startup[1])
+
+    def write(self, input_commands):
+        self.p.stdin.write(input_commands)
+
+    def read(self):
+        self.write("READ\n")
+        self.p.stdin.flush()
+        header = self.p.stdout.readline().strip().split("\t")
+        if len(header) != 5 or header[0] != "VIEW":
+            raise ValueError("stock Recount did not provide a view")
+        sets = {k: [] for k in ("CurrentFightData", "LastFightData", "OverallData")}
+        for line in self.p.stdout:
+            fields = line.rstrip("\n").split("\t")
+            if fields == ["END"]: break
+            if len(fields) != 6 or fields[0] != "ROW" or fields[1] not in sets:
+                raise ValueError("invalid stock Recount row")
+            _, which, g, name, damage, dps = fields
+            sets[which].append(dict(guid=str(int(unquote(g), 16)), name=unquote(name),
+                                    damage=int(damage), dps=float(dps)))
+        else:
+            raise ValueError("stock Recount worker exited before end of view")
+        for rows in sets.values():
+            rows.sort(key=lambda row: (-row["damage"], row["guid"]))
+        return dict(available=True, addon="Recount", addonRevision=int(header[1]), completedFights=int(header[2]),
+                    inCombat=header[3]=="1", mergePets=header[4]=="1", sets=sets)
+
+    def close(self):
+        if self.p.stdin:
+            try: self.p.stdin.close()
+            except BrokenPipeError: pass
+        self.p.stdout.close()
+        self.p.wait()
+
+
+class ObserverMeter:
+    def __init__(self, observer, sid, after, lua, addon, factions=None, state_dir=None, own_name=None):
+        self.observer, self.sid, self.own_name = guid(observer), sid, own_name
+        if not isinstance(sid, str) or not sid:
+            raise ValueError("missing observer session")
+        self.factions = factions or {}
+        self.lua = StockRecount(lua, addon, self.observer)
+        self.scene, self.cursor = None, int(decimal(after))
+        self.first, self.clock = self.cursor, 0
+        self.counts = Counter()
+        self.db = None
+        if state_dir:
+            Path(state_dir).mkdir(parents=True, exist_ok=True)
+            filename = hashlib.sha256((self.observer + "\0" + sid).encode()).hexdigest() + ".sqlite3"
+            self.db = sqlite3.connect(Path(state_dir)/filename)
+            self.db.executescript("CREATE TABLE IF NOT EXISTS header (body TEXT NOT NULL);"
+                "CREATE TABLE IF NOT EXISTS input (id INTEGER PRIMARY KEY, cursor INTEGER, clock INTEGER, commands TEXT, stats TEXT);")
+            binding = [self.observer, sid, self.lua.manifest]
+            with self.db:
+                h = self.db.execute("SELECT body FROM header").fetchone()
+                if h:
+                    old = json.loads(h[0])
+                    if old[:3] != binding: raise ValueError("stored Recount observer/addon mismatch")
+                    self.first = self.cursor = old[3]
+                else:
+                    self.db.execute("INSERT INTO header VALUES (?)", (json.dumps([*binding, self.first]),))
+            for self.cursor, self.clock, commands, stats in self.db.execute("SELECT cursor,clock,commands,stats FROM input ORDER BY id"):
+                self.lua.write(commands)
+                self.counts.update(json.loads(stats))
+        self.last_scene_input = None
+
+    def save(self, commands, cursor, clock, counts):
+        if self.db:
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                head = self.db.execute("SELECT cursor FROM input ORDER BY id DESC LIMIT 1").fetchone()
+                if (head[0] if head else self.first) != self.cursor:
+                    raise ValueError("another reader advanced this observer's Recount cursor")
+                self.db.execute("INSERT INTO input(cursor,clock,commands,stats) VALUES(?,?,?,?)",
+                                (cursor, clock, commands, json.dumps(counts)))
+        self.lua.write(commands)
+        self.counts.update(counts)
+        self.cursor, self.clock = cursor, clock
+
+    def observe(self, sample):
+        head = sample["head"]
+        self.check_body(head)
+        if int(decimal(head.get("latestSequence", 0))) != self.cursor:
+            raise ValueError("World/Party observations must be applied at their actual combat journal head")
+        scene = Scene(self.observer, self.sid, sample, self.factions, self.own_name)
+        at = int(decimal(sample["afterUnixMs"]))
+        if at < self.clock:
+            raise ValueError("observation precedes already delivered combat time")
+        self.scene = scene
+        # Store a timer tick when needed to close an actual fight, or a changed
+        # Unit* sample. An idle host need not append a record every second.
+        if self.last_scene_input != scene.commands or self.lua_in_combat():
+            self.save(scene.commands + command("TICK", at, scene.known_combat),
+                      self.cursor, at, {"partySamples":1})
+            self.last_scene_input = scene.commands
+
+    def lua_in_combat(self):
+        return self.lua.read()["inCombat"]
+
+    def check_body(self, response):
+        if response.get("sessionId") != self.sid or guid(response.get("selfGuid")) != self.observer:
+            raise ValueError("foreign Recount combat response")
+
+    def events(self, rows):
+        counts, commands, clock, seq = Counter(), [], self.clock, self.cursor
+        for row in rows:
+            if int(decimal(row["sequence"])) != seq + 1:
+                raise ValueError("Recount sequence gap or duplicate")
+            seq += 1
+            result, reason = damage_args(row, public_spell_names())
+            if reason:
+                counts[reason] += 1
+                continue
+            src, dst = str(row["sourceGuid"]), str(row["targetGuid"])
+            units = self.scene.units if self.scene else {}
+            if src not in units or dst not in units:
+                counts["effect_missing_observed_unit_or_reaction"] += 1
+                continue
+            at = int(decimal(row.get("receivedAtUnixMs", 0)))
+            if not at or at < clock:
+                counts["effect_clock_unavailable_or_out_of_order"] += 1
+                continue
+            mode, args = result
+            commands.append(command("EVENT", at, mode, *units[src], *units[dst], *args))
+            counts[mode] += 1
+            clock = at
+        if seq != self.cursor:
+            self.save("".join(commands), seq, clock, counts)
+
+    def snapshot(self):
+        return dict(self.lua.read(), sessionId=self.sid, selfGuid=self.observer,
+            afterSequence=str(self.first), throughSequence=str(self.cursor), inputCounts=dict(self.counts),
+            timeSource="observer packet receive timestamps and observed party combat polls",
+            inputCoverage="decoded melee, spell, periodic, shield and healing effects with observed identity and reaction",
+            petOwnership="unavailable from these World/Party fields",
+            rawEvidence=dict(method="buddy-world.combat_events", sessionId=self.sid, afterSequence=str(self.first)))
+
+    def close(self):
+        self.lua.close()
+        if self.db: self.db.close()
+
+
+def replay(capture, lua, addon, factions):
+    meter = ObserverMeter(capture["selfGuid"], capture["sessionId"], capture["startAfterSequence"], lua, addon,
+                          factions, own_name=capture.get("actor"))
+    try:
+        samples = iter(capture["samples"])
+        sample = next(samples, None)
+        end = int(decimal(capture["frozenThroughSequence"]))
+        if not sample or int(decimal(sample["head"].get("latestSequence", 0))) != meter.cursor:
+            raise ValueError("observer capture lacks its starting boundary")
+        for page in capture["pages"]:
+            meter.check_body(page)
+            rows = [r for r in page.get("events", []) if int(decimal(r["sequence"])) <= end]
+            for row in rows:
+                while sample and int(decimal(sample["head"].get("latestSequence", 0))) == meter.cursor:
+                    meter.observe(sample)
+                    sample = next(samples, None)
+                meter.events([row])
+        while sample and int(decimal(sample["head"].get("latestSequence", 0))) == meter.cursor:
+            meter.observe(sample)
+            sample = next(samples, None)
+        if meter.cursor != end or sample:
+            raise ValueError("Recount capture has missing or unordered samples/events")
+        return dict(meter.snapshot(), addonSourceHashes=meter.lua.manifest)
+    finally:
+        meter.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, type=argparse.FileType("r"))
+    parser.add_argument("--lua", required=True)
+    parser.add_argument("--addon-dir", required=True)
+    parser.add_argument("--factions", help="stock FactionTemplate.dbc")
+    args = parser.parse_args()
+    print(json.dumps(replay(json.load(args.input), args.lua, args.addon_dir, faction_rows(args.factions))))
