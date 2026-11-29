@@ -352,7 +352,8 @@ def ordinary_context(state):
     recount = combat.get('recount') if isinstance(combat, dict) else None
     if isinstance(recount,dict):
         view = _fields(recount,('available','reason','addon','addonRevision','sessionId','selfGuid',
-                                'inCombat','completedFights','afterSequence','throughSequence','pendingJournalEvents'))
+                                'inCombat','completedFights','afterSequence','throughSequence','pendingJournalEvents',
+                                'inputCounts','inputCoverage','petOwnership','timeSource'))
         which = 'CurrentFightData' if recount.get('inCombat') else 'LastFightData' if recount.get('completedFights') else 'OverallData'
         rows = {row['guid']:row for row in recount.get('sets',{}).get(which,[])}
         view.update(dataset=which,party=[rows.get(p['guid'],dict(p,hasRecountRow=False)) for p in recount.get('party',[])],
