@@ -19,6 +19,9 @@ const BodyGravity = 19.29110527038574
 // an unrelated distance cap. The owned action has a longer finite deadline.
 const BodyMotionHorizon = 1100 * time.Millisecond
 
+// A regular forward input can change support by this much at a ground sample.
+const bodyGroundStep = .5
+
 type BodyMotionSample struct {
 	At       time.Duration
 	Point    Point
@@ -312,14 +315,14 @@ func planBodyInput(ctx context.Context, start Point, bearing, speed float64, dur
 		if jump {
 			q.Z = start.Z + float32(BodyJumpVelocity*seconds-BodyGravity*seconds*seconds/2)
 		}
-		above, below := float32(.5), float32(1)
+		above, below := float32(bodyGroundStep), float32(1)
 		if jump {
 			// Search to the lowest landing reachable during this finite
 			// flight. A fixed depth from the apex can hide valid support.
 			below = float32(math.Max(0, float64(q.Z-minimumLanding)))
 		}
 		h, known, err = floor(q, above, below)
-		if water != nil && !jump && err == nil && (!known || finite(h) && h < previous.Z-.5) {
+		if water != nil && !jump && err == nil && (!known || finite(h) && h < previous.Z-bodyGroundStep) {
 			return traceBodyLanding(ctx, points, bearing, speed, 0, floor, clear, water)
 		}
 		if err != nil || !known || !finite(h) {
@@ -327,7 +330,7 @@ func planBodyInput(ctx context.Context, start Point, bearing, speed float64, dur
 		}
 		landed := jump && BodyJumpVelocity-BodyGravity*seconds < 0 && q.Z <= h+.025
 		if !jump {
-			if math.Abs(float64(h-previous.Z)) > .5 {
+			if math.Abs(float64(h-previous.Z)) > bodyGroundStep {
 				return nil, errors.New("body ground probe intersects an unsupported step")
 			}
 			q.Z = h

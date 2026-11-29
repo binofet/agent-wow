@@ -155,6 +155,37 @@ func TestInteriorGroundDetourRequiresClearConnectedLegs(t *testing.T) {
 	}
 }
 
+func TestMeasuredGroundStepNeedsClearFeetSidesAndHead(t *testing.T) {
+	a, b := Point{}, Point{X: 1, Z: .35}
+	for _, obstacle := range []string{"riser", "sidewall", "ceiling"} {
+		t.Run(obstacle, func(t *testing.T) {
+			ray := func(from, to Point) (bool, error) {
+				// A .35-yd riser starts at x=.4. Its vertical face hits the
+				// ankle when the body follows a straight diagonal up the step.
+				if from.X < .4 && to.X >= .4 {
+					z := from.Z + (to.Z-from.Z)*(.4-from.X)/(to.X-from.X)
+					if z <= b.Z || obstacle == "sidewall" && from.Y > .2 && z <= 1.3 {
+						return false, nil
+					}
+				}
+				// A low ceiling above the foot of the step prevents lifting.
+				if obstacle == "ceiling" && from.X < .4 && from.Z < 1.85 && to.Z >= 1.85 {
+					return false, nil
+				}
+				return true, nil
+			}
+			p := new(planner)
+			if err := p.clearGroundSweep(context.Background(), groundSweep{a, b, true}, ray); !errors.Is(err, errBodyCollision) {
+				t.Fatal("fixture missed the riser", err)
+			}
+			err := p.clearMeasuredGroundStep(context.Background(), a, b, ray)
+			if obstacle == "riser" && err != nil || obstacle != "riser" && !errors.Is(err, errBodyCollision) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestCollisionTriangleBlockBoundsPreserveExactHits(t *testing.T) {
 	var group floorGeometry
 	for i := 0; i < 3*floorBlockSize; i++ {
