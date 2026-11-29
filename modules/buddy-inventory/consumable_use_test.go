@@ -255,14 +255,42 @@ func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
 	}
 }
 
-func TestNewTradeDuringDrinkLeaseWithholdsItem(t *testing.T) {
-	s, f, r := exactConsumableItemFixture(t, 3772, 1133)
-	f.trade = &tradev1.State{SessionId: r.SessionId, Revision: 45, Phase: "CANCEL_SENT", LastServerStatus: 3, Reason: "server_closed_or_rejected_trade", PartnerGuid: 4, AcceptTransportWritten: true}
-	f.afterLease = func() {
-		f.trade = &tradev1.State{SessionId: r.SessionId, Revision: 46, Phase: "INVITED", LastServerStatus: 1, PartnerGuid: 3}
+func TestDrinkAfterCompletedWaterGiftReservationExpires(t *testing.T) {
+	s, f, r := exactConsumableItemFixture(t, 8766, 1137)
+	f.w.Self.Level = 45
+	f.trade = completedWaterTrade(4)
+	f.trade.CompletedTrades = 2
+	if !stateInventory(t, s).GetConsumableContext().GetBodyReady() {
+		t.Fatal("completed trade blocked a quiet body")
 	}
+	f.trade.Revision++
+	f.trade.Reason = "water_gift_reservation_expired"
+	if !stateInventory(t, s).GetConsumableContext().GetBodyReady() {
+		t.Fatal("expiring the reservation made the completed trade busy")
+	}
+	original := proto.Clone(f.trade)
 	receipt, err := s.Drink(context.Background(), r)
-	if err == nil || receipt.GetTransportWritten() || len(f.packets) != 0 || f.leases != 1 || f.releases != 1 {
-		t.Fatal("new trade failed to revoke the original drink admission", receipt, err, f.packets, f.releases)
+	if err != nil || !receipt.GetTransportWritten() || receipt.GetItemEntry() != 8766 || receipt.GetSpellId() != 1137 ||
+		len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGUseItem || !proto.Equal(original, f.trade) {
+		t.Fatal(receipt, err, f.packets, f.trade)
+	}
+}
+
+func TestNewTradeDuringDrinkLeaseWithholdsItem(t *testing.T) {
+	for _, prior := range []*tradev1.State{
+		{SessionId: "body", Revision: 45, Phase: "CANCEL_SENT", LastServerStatus: 3, Reason: "server_closed_or_rejected_trade", PartnerGuid: 4, AcceptTransportWritten: true},
+		{SessionId: "body", Revision: 45, Phase: "COMPLETE", LastServerStatus: 8, Reason: "water_gift_reservation_expired", CompletedTrades: 2, PartnerGuid: 4, AcceptTransportWritten: true},
+	} {
+		t.Run(prior.Phase, func(t *testing.T) {
+			s, f, r := exactConsumableItemFixture(t, 3772, 1133)
+			f.trade = prior
+			f.afterLease = func() {
+				f.trade = &tradev1.State{SessionId: r.SessionId, Revision: 46, Phase: "INVITED", LastServerStatus: 1, PartnerGuid: 3}
+			}
+			receipt, err := s.Drink(context.Background(), r)
+			if err == nil || receipt.GetTransportWritten() || len(f.packets) != 0 || f.leases != 1 || f.releases != 1 {
+				t.Fatal("new trade failed to revoke the original drink admission", receipt, err, f.packets, f.releases)
+			}
+		})
 	}
 }

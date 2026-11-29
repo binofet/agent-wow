@@ -159,10 +159,12 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 	}
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	if consumableAfterTradeCancel(baselineTrade) {
+	if complete := baselineTrade.GetPhase() == "COMPLETE"; complete || consumableAfterTradeCancel(baselineTrade) {
 		current := &tradev1.State{}
 		if s.invoke(ctx, "buddy-trade", "state", &emptypb.Empty{}, current) != nil || current.SessionId != sid ||
-			current.PartnerGuid != baselineTrade.PartnerGuid || current.Revision < baselineTrade.Revision || !consumableAfterTradeCancel(current) {
+			current.PartnerGuid != baselineTrade.PartnerGuid || current.Revision < baselineTrade.Revision ||
+			complete && (current.CompletedTrades != baselineTrade.CompletedTrades || !settledTrade(current)) ||
+			!complete && !consumableAfterTradeCancel(current) {
 			return nil, 0, fail("consumable_trade_changed_during_lease")
 		}
 	}
