@@ -1715,6 +1715,46 @@ class OwnerControlToolTests(unittest.TestCase):
         self.assertTrue(result['ok'],result);self.assertFalse(result['result']['followDispatched'])
         self.assertIn('uncertain',result['result']['reason']);self.assertEqual(self.rpc.writes,[])
 
+    def test_follow_hands_current_wait_to_lua_and_reads_its_release(self):
+        task=dict(kind='wait_here',id='here')
+        view=dict(sessionId=self.rpc.sid,characterGuid=self.rpc.guid,revision=checksum(self.rpc.source),cursor='28',
+                  checkpoint=dict(data=dict(tasks=dict(data=dict(current=task)))))
+        original=self.rpc.call
+        def call(method,params,**kwargs):
+            if method=='session.policy_state': return copy.deepcopy(view)
+            return original(method,params,**kwargs)
+        self.rpc.call=call
+        self.rpc.state.update(following=True,movementOwner=dict(active=True,owner='task:here'))
+        def follow(): return self.tools.dispatch('follow',dict(enabled=True),operation_id='resume')['result']
+        queued=follow()
+        self.assertFalse(queued['waitReleaseObserved']);self.assertFalse(queued['followDispatched'])
+        self.assertEqual(queued['waitResume']['sequence'],'29');self.assertFalse(queued['gameEffectClaimed'])
+        self.assertEqual(self.rpc.writes,[('session.send_event',dict(sessionId=self.rpc.sid,characterGuid=self.rpc.guid,
+            kind='command',value=dict(task='resume_follow')))])
+        task.update(finishing='follow_requested',uncertain=True)
+        self.assertFalse(follow()['waitReleaseObserved'])
+        view['checkpoint']['data']['tasks']['data'].clear();self.rpc.state['movementOwner']={}
+        self.assertFalse(follow()['waitReleaseObserved'])  # The queued event has not been consumed.
+        view['cursor']='29'
+        released=follow();self.assertTrue(released['waitReleaseObserved']);self.assertTrue(released['historicalReceipt'])
+        self.assertEqual(len(self.rpc.writes),1)
+
+    def test_follow_preserves_unknown_resume_before_native_toggle(self):
+        self.rpc.state.update(following=False,movementOwner=dict(active=True,owner='task:hold'))
+        original=self.rpc.call
+        def call(method,params,**kwargs):
+            if method=='session.policy_state':
+                return dict(sessionId=self.rpc.sid,characterGuid=self.rpc.guid,revision=checksum(self.rpc.source),
+                            checkpoint=dict(data=dict(tasks=dict(data=dict(current=dict(kind='wait_for_pull',id='hold'))))))
+            return original(method,params,**kwargs)
+        self.rpc.call=call;self.rpc.fail_method='session.send_event'
+        with self.assertRaises(ToolOutcomeUnknown) as first:
+            self.tools.dispatch('follow',dict(enabled=True),operation_id='one')
+        self.assertFalse(first.exception.receipt['controlDispatched']);self.assertTrue(first.exception.receipt['resumeCommandEntered'])
+        with self.assertRaises(ToolOutcomeUnknown):
+            self.make_tools().dispatch('follow',dict(enabled=True),operation_id='two')
+        self.assertEqual([m for m,_ in self.rpc.writes],['session.send_event'])
+
     def test_fresh_follow_intent_a_b_a_does_not_return_first_stale_receipt(self):
         for operation,enabled in (('one',True),('two',False),('three',True)):
             result=self.tools.dispatch('follow',dict(enabled=enabled),operation_id=operation)

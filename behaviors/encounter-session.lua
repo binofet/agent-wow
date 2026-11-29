@@ -897,7 +897,9 @@ local function decide_policy(frame)
         if roll.action then out.action=roll.action end
     end
     if consumables and (policy_observation or observation) then
-        local resting=consumables.decide(frame,policy_observation or observation,out.action==nil and #frame.pending==0)
+        local wait_owner=task_view and task_view.stationary and task_view.status.phase=="waiting_here" and
+            task_view.task.observationSequence==frame.input.observationSequence and "task:"..task_view.task.id
+        local resting=consumables.decide(frame,policy_observation or observation,out.action==nil and #frame.pending==0,wait_owner)
         out.consumable=resting
         if resting.hold then out.followFormation=nil end
         if not out.action and #frame.pending==0 then out.action=resting.action end
@@ -1184,6 +1186,7 @@ local function decide(frame)
             spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active() or out.corpseLoot and out.corpseLoot.corpseGuid)
     end
     if loot_roll then loot_roll.commit(out.action) end
+    if consumables and consumables.commit_wait_use then consumables.commit_wait_use(out.action) end
     return out
 end
 

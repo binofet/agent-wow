@@ -15,7 +15,7 @@ func TestEncounterUsesWaterOnlyOnceWhileObservedDrinkIsEffective(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"stocked_drink", "last_bottle", "aura_arrives_during_acquire"} {
+	for _, mode := range []string{"stocked_drink", "last_bottle", "aura_arrives_during_acquire", "wait_here"} {
 		t.Run(mode, func(t *testing.T) {
 			p := newFallbackPolicyTest(t, "local encounter_consumables=(function()\n"+string(module)+"\nend)()\n")
 			obs := standingHealObservation()
@@ -61,6 +61,51 @@ func TestEncounterUsesWaterOnlyOnceWhileObservedDrinkIsEffective(t *testing.T) {
 			action := func(d behavior.Decision) map[string]any {
 				a, _ := d.Output["action"].(map[string]any)
 				return a
+			}
+			if mode == "wait_here" {
+				self.PositionKnown, self.MovementKnown = true, true
+				waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "rest-here"})
+				d := step()
+				const holder = "task:rest-here"
+				if a := action(d); a["mode"] != "acquire" || a["owner"] != holder {
+					t.Fatal(d.Output)
+				}
+				settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", holder, "parent-token")
+				obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: holder, RemainingMs: 2900}
+				d = step()
+				a := action(d)
+				if a["capability"] != "consume" || a["kind"] != "drink" || a["source"].(map[string]any)["itemGuid"] != item["itemGuid"] ||
+					d.Output["task"].(map[string]any)["phase"] != "waiting_here" {
+					t.Fatal(d.Output)
+				}
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+					Payload: map[string]any{"capability": "consume", "requestId": a["requestId"]}}}); err != nil {
+					t.Fatal(err)
+				}
+				if action(step()) != nil {
+					t.Fatal("unconfirmed drink reused the item or released the wait")
+				}
+				obs.Navigation.MovementOwner.RemainingMs = 500
+				d = step()
+				if a := action(d); a["mode"] != "renew" || a["owner"] != holder || a["token"] != "parent-token" {
+					t.Fatal(d.Output)
+				}
+				settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "renew", holder, "parent-token")
+				waitTaskCommand(t, p, map[string]any{"task": "resume_follow"})
+				d = step()
+				if a := action(d); a["mode"] != "release" || a["token"] != "parent-token" {
+					t.Fatal(d.Output)
+				}
+				settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "release", holder, "")
+				obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+				if d = step(); action(d) != nil || d.Output["consumable"].(map[string]any)["phase"] != "awaiting_consumption_and_aura" {
+					t.Fatal(d.Output)
+				}
+				return
 			}
 			if mode == "aura_arrives_during_acquire" {
 				d := step()

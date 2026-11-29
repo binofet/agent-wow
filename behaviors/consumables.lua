@@ -125,7 +125,7 @@ function M.on_event(event)
   end
   local r=event.receipt
   local p=r and r.payload or {}
-  if p.capability=="movement_owner" and p.owner==state.owner then
+  if state.owner and p.capability=="movement_owner" and p.owner==state.owner then
     if r.outcome=="confirmed" then
       if p.mode=="release" then
         state.token=nil;state.leaseUnknown=nil
@@ -141,7 +141,7 @@ function M.on_event(event)
   return true
 end
 
-function M.decide(frame,obs,available)
+function M.decide(frame,obs,available,wait_owner)
   local view=inventory
   if not view or view.sessionId~=frame.session_id or view.selfGuid~=obs.selfGuid then return {phase="inventory_context_unavailable"} end
   if not frame.clock or not number(frame.clock.monotonicMs) or type((obs.navigation or {}).movementOwner)~="table" then
@@ -168,6 +168,13 @@ function M.decide(frame,obs,available)
     return release(frame,obs,available,state.phase or "finished")
   end
   local attempt=state.attempt
+  local held_wait=owner.active==true and wait_owner==owner.owner and wait_owner or nil
+  if attempt and attempt.waitOwner and attempt.issued and not attempt.sent then
+    return {phase="awaiting_item_receipt",hold=held_wait==attempt.waitOwner}
+  end
+  if attempt and attempt.waitOwner and attempt.waitOwner~=held_wait and not attempt.sent then
+    return release(frame,obs,available,"wait_anchor_released",true)
+  end
   if attempt and (not quiet(obs) or attempt.visit~=obs.visitId) then
     return release(frame,obs,available,"rest_interrupted",not attempt.sent)
   end
@@ -203,7 +210,7 @@ function M.decide(frame,obs,available)
   end
   if not available then return {phase=state.phase} end
   if not attempt then
-    if owner.active==true then return {phase="other_movement_owner"} end
+    if owner.active==true and not held_wait then return {phase="other_movement_owner"} end
     if state.retryAt and now<state.retryAt then return {phase="retry_wait"} end
     local choice,reason=M.choose(view,obs,state.requested)
     if not choice then
@@ -213,10 +220,12 @@ function M.decide(frame,obs,available)
     choice.id="consume_"..tostring(frame.cursor).."_"..tostring(now)
     choice.visit=obs.visitId
     choice.requested=state.requested
-    state.restAbandoned=nil;state.attempt=choice;state.owner="consumable:"..choice.id;state.requested=nil;attempt=choice
+    choice.waitOwner=held_wait
+    state.restAbandoned=nil;state.attempt=choice;state.requested=nil;attempt=choice
+    if not held_wait then state.owner="consumable:"..choice.id end
   end
   if state.leaseUnknown then return {phase="movement_lease_unconfirmed",hold=true} end
-  if not state.token then
+  if not state.token and not held_wait then
     if owner.active==true then return {phase="other_movement_owner"} end
     return {phase="acquiring_rest_position",hold=true,selectedKind=attempt.kind,requestId=attempt.id,action=custody(frame,obs,"acquire")}
   end
@@ -227,9 +236,17 @@ function M.decide(frame,obs,available)
   local selected,reason=M.choose(view,obs,attempt.requested)
   if not selected then return release(frame,obs,available,reason or "rest_no_longer_needed",true) end
   selected.id,selected.visit,selected.requested=attempt.id,attempt.visit,attempt.requested
+  selected.waitOwner=attempt.waitOwner
   state.attempt=selected;attempt=selected
   return {phase="using_selected_item",hold=true,action={capability="consume",sessionId=frame.session_id,selfGuid=obs.selfGuid,
     kind=attempt.kind,requestId=attempt.id,source=attempt.source,spellId=attempt.spellId,expectedInventoryRevision=attempt.inventoryRevision}}
+end
+
+function M.commit_wait_use(action)
+  local attempt=state.attempt
+  if attempt and attempt.waitOwner and action and action.capability=="consume" and action.requestId==attempt.id then
+    attempt.issued=true
+  end
 end
 
 function M.export_state() return {version=1,data=state} end
