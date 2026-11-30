@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	lua "github.com/yuin/gopher-lua"
 )
 
 // EvaluateSourceContext performs one stateless evaluation. Compilation remains
@@ -30,13 +32,16 @@ func EvaluateSourceContext(ctx context.Context, source string, input map[string]
 		return nil, err
 	}
 	L := newVM()
+	defer L.Close()
 	fn, err := L.Load(strings.NewReader(source), "policy")
-	L.Close()
 	if err != nil {
 		return nil, fmt.Errorf("invalid behavior policy: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return evaluateWithLimits(ctx, &policy{proto: fn.Proto}, input, byteLimit, inputNodes, outputNodes, r.evaluationBudget())
+	// Load only compiled this chunk. Its sandbox is still fresh for the one
+	// budgeted initialization and decision.
+	return evaluateInVM(ctx, L, func() *lua.LFunction { return fn },
+		input, byteLimit, inputNodes, outputNodes, r.evaluationBudget())
 }

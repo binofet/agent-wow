@@ -32,7 +32,7 @@ func itemEnchantEffect(spell spellcatalog.Spell) (slot, id uint32, ok bool) {
 }
 
 func (m itemMetadata) enhancementUse() (*inventoryv1.ItemEnhancementUse, int32) {
-	if !m.known || m.class != 0 || m.inventoryType != 0 {
+	if !m.known || m.inventoryType != 0 {
 		return nil, 0
 	}
 	var use *inventoryv1.ItemEnhancementUse

@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
@@ -17,10 +18,15 @@ import (
 // original JSON and node bounds.
 const maxSessionFrameBytes = DefaultSessionValueBytes + maxPendingActions*512
 
+// Keep just the last accepted session's immutable bytecode. Each load still
+// creates its own Lua state, runs the chunk and validates every callback.
+var lastSessionChunk atomic.Pointer[policy]
+
 // sessionVM owns a Lua state and its persistent policy closures.
 type sessionVM struct {
 	mu             sync.Mutex
 	state          *lua.LState
+	compiled       *policy
 	callbacks      map[string]*lua.LFunction
 	exports        map[string]bool // immutable load-time Lua function facts, retained after close
 	executionLimit time.Duration
@@ -53,9 +59,15 @@ func (v *sessionVM) load(parent context.Context, source string) error {
 		return err
 	}
 	state := v.state
-	// Load parses and compiles bounded source synchronously. Gopher Lua only
-	// consults its context when executing bytecode.
-	chunk, err := state.Load(strings.NewReader(source), "session policy")
+	revision := sourceRevision(source)
+	compiled := lastSessionChunk.Load()
+	var chunk *lua.LFunction
+	var err error
+	if compiled != nil && compiled.revision == revision {
+		chunk = state.NewFunctionFromProto(compiled.proto)
+	} else {
+		chunk, err = state.Load(strings.NewReader(source), "session policy")
+	}
 	if parent.Err() != nil {
 		return parent.Err()
 	}
@@ -88,6 +100,7 @@ func (v *sessionVM) load(parent context.Context, source string) error {
 			v.exports[string(name)] = true
 		}
 	})
+	v.compiled = &policy{revision: revision, proto: chunk.Proto}
 	return parent.Err()
 }
 
@@ -110,7 +123,7 @@ func (v *sessionVM) close() {
 	defer v.mu.Unlock()
 	if v.state != nil {
 		v.state.Close()
-		v.state, v.callbacks = nil, nil
+		v.state, v.callbacks, v.compiled = nil, nil, nil
 	}
 }
 
