@@ -20,6 +20,15 @@ NAMES = {'3': 'Joel', '1': 'Arlen', '4': 'Mira', '5': 'Rook', '8': 'Nixwick'}
 PORTS = {'87': 8090, '1': 8086, '4': 8087, '5': 8088, '8': 8402}
 
 
+class RecoveryOriginRefusal(ValueError):
+    """A positively observed displaced/ongoing GM origin, before a recovery cast."""
+
+
+def require_origin(value, message):
+    if not value:
+        raise RecoveryOriginRefusal(message)
+
+
 def require(value, message):
     if not value:
         raise ValueError(message)
@@ -154,13 +163,14 @@ class Recovery:
     def guard(self):
         anchor, a, w = self.validate_anchor()
         if self.origin_required:
-            require(close(point(w['self'], True), anchor['position'], 1), 'GM physical origin changed; no cast from an unverified point')
+            require(not a.get('motionUnconfirmed'), 'GM movement must settle at the saved point; transport remains unconfirmed')
+            require_origin(close(point(w['self'], True), anchor['position'], 1), 'GM physical origin changed; no cast from an unverified point')
             # The finite recovery interaction holds the physical casting origin.
-            require(not (a.get('moving') or a.get('traveling') or a.get('motionUnconfirmed')),
+            require_origin(not (a.get('moving') or a.get('traveling')),
                     'GM movement must settle at the saved point')
             pose = a.get('position') or {}
             if pose.get('estimated'):
-                require(close(point(pose), anchor['position'], 1), 'GM written movement left the saved point')
+                require_origin(close(point(pose), anchor['position'], 1), 'GM written movement left the saved point')
         if self.lease:
             self.lease_call(self.lease)
         return anchor
@@ -270,6 +280,7 @@ class Recovery:
         self.lease = None  # Restore only the original journaled token below.
         self.receipt['phase'] = 'running'
         self.persist()
+        known_origin_refusal = False
         try:
             self.wait(lambda: not self.frame()[0].get('castPending'), 'Existing GM cast is still pending')
             # Lease writes retain their original identity as well as spell writes.
@@ -362,6 +373,7 @@ class Recovery:
             self.receipt['arrivalsObserved'] = True
             self.persist()
         except Exception as error:
+            known_origin_refusal = isinstance(error, RecoveryOriginRefusal)
             self.receipt['phase'] = 'held'
             self.receipt['error'] = str(error)
             self.persist()
@@ -373,9 +385,11 @@ class Recovery:
             # Only a local refusal with every entered RPC returned, and no
             # recovery spell ever entered, can close without effect ambiguity.
             # Keep every original step/receipt; a later whisper is a NEW intent.
-            if (self.receipt.get('phase') == 'held'
+            if (known_origin_refusal and self.receipt.get('phase') == 'held'
                     and not any(k.startswith('recover-') for k in self.receipt['steps'])
-                    and all(v.get('phase') == 'returned' for v in self.receipt['steps'].values())):
+                    and all(v.get('phase') == 'returned' for v in self.receipt['steps'].values())
+                    and all(self.receipt['steps'].get('release-' + k, {}).get('phase') == 'returned'
+                            for k in self.receipt['steps'] if k.startswith('lease-'))):
                 self.receipt['phase'] = 'failed_before_recovery_cast'
                 self.persist()
                 save(self.folder/'last-result.json', {'id': rid})

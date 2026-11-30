@@ -193,7 +193,7 @@ class RecoveryTests(unittest.TestCase):
         m.save(self.r.folder/'pending.json', {'id':'old'})
         self.r.rpc = Mock()
         self.r.rpc.call.return_value = {}
-        self.r.guard = Mock(side_effect=ValueError('GM written movement left the saved point'))
+        self.r.guard = Mock(side_effect=m.RecoveryOriginRefusal('GM written movement left the saved point'))
         with self.assertRaisesRegex(ValueError, 'left the saved point'):
             self.r.recover('fresh-whisper')
         self.assertEqual(self.r.receipt['steps']['revive-3'], steps['revive-3'])
@@ -218,5 +218,38 @@ class RecoveryTests(unittest.TestCase):
     def test_returned_recovery_cast_is_not_effect_confirmation(self):
         self.assertTrue(self.failed_recovery(recovery_cast=True).exists())
         self.assertEqual(self.r.receipt['phase'], 'held')
+
+    def test_read_errors_before_and_after_lease_restore_keep_original_pending(self):
+        for after_restore in (False, True):
+            with self.subTest(after_restore=after_restore), tempfile.TemporaryDirectory() as directory:
+                self.r.folder = Path(directory)
+                self.r.anchor()
+                anchor, _, _ = self.r.validate_anchor()
+                self.r.receipt = dict(id='prior', anchor=anchor, gmSession='aw-10',
+                    leaseType='interaction', leaseOwner='recovery', steps={
+                        'lease-0': dict(phase='returned', receipt={'token':'original'}),
+                        'revive-3': dict(phase='returned', receipt={'commandTransportWritten':True})})
+                self.r.persist()
+                pending = self.r.folder/'pending.json'
+                m.save(pending, {'id':'prior'})
+                self.r.rpc = Mock()
+                if after_restore:
+                    def call(method, args):
+                        if method.endswith('spell_toolkit'):
+                            raise ConnectionError('toolkit unavailable')
+                        self.assertEqual(args['token'], 'original')
+                        return {'token':'original'}
+                    self.r.rpc.call.side_effect = call
+                else:
+                    self.r.wait = Mock(side_effect=ConnectionError('status unavailable'))
+                with self.assertRaises(ConnectionError):
+                    self.r.recover('new-whisper')
+                self.assertTrue(pending.exists())
+                self.assertEqual(self.r.receipt['phase'], 'held')
+                if after_restore:
+                    self.assertEqual(self.r.receipt['steps']['release-lease-0']['phase'], 'returned')
+                else:
+                    self.r.rpc.call.assert_not_called()
+                    del self.r.wait
 
 if __name__=='__main__': unittest.main()
