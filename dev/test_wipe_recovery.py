@@ -70,7 +70,7 @@ class RecoveryTests(unittest.TestCase):
         a['recovery']['resurrectionOffer']=dict(revision='9',deathEpoch='3',responseWritten=True,outcomeUnknown=True)
         self.assertIsNone(self.r.dead_target('4','Mira',w))
 
-    def test_reviving_owner_keeps_movement_custody_when_encounter_needs_healing(self):
+    def test_reviving_owner_keeps_recovery_interaction_custody(self):
         self.r.anchor()
         self.owner.update(alive=False,x=50.)
         self.r.root, self.r.config = self.r.folder, {}
@@ -93,7 +93,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(command, '.revive Joel')
             self.owner['alive'] = True
             # The shipped encounter policy releases an interaction to heal.
-            active.pop('interaction', None)
+            self.assertEqual(active.get('interaction'), 'interaction-token')
             busy_reads = 7
             return {'commandTransportWritten': True}
 
@@ -128,7 +128,7 @@ class RecoveryTests(unittest.TestCase):
             self.r.recover('fixture')
         self.assertTrue(self.r.receipt['complete'])
         self.assertEqual((self.r.gm.execute_command.call_count, len(casts), active), (1, 1, {}))
-        self.assertFalse(any('interaction' in entry.args[0] for entry in self.r.rpc.call.call_args_list))
+        self.assertTrue(any(entry.args[0].endswith('acquire_interaction') and entry.args[1].get('owner') == 'recovery' for entry in self.r.rpc.call.call_args_list))
 
     def test_legacy_uncertain_interaction_cleanup_keeps_original_recovery(self):
         self.r.anchor()
@@ -163,9 +163,10 @@ class RecoveryTests(unittest.TestCase):
         def call(method, args):
             if method.endswith('spell_toolkit'):
                 return {'spells': [{'spellId': 72423, 'known': True}]}
-            if method.endswith('acquire_movement'):
-                return {'token': 'movement'}
-            if method.endswith('release_movement'):
+            if method.endswith('acquire_interaction'):
+                self.assertEqual(args['owner'], 'recovery')
+                return {'token': 'interaction'}
+            if method.endswith('release_interaction'):
                 return {}
             self.fail('Unexpected operation: ' + method)
 
@@ -175,5 +176,47 @@ class RecoveryTests(unittest.TestCase):
             self.r.recover('written-pose')
         self.assertTrue(self.r.receipt['complete'])
         self.r.gm.execute_command.assert_called_once()
+
+    def failed_recovery(self, unknown=False, recovery_cast=False):
+        self.r.anchor()
+        anchor, _, _ = self.r.validate_anchor()
+        steps = {'lease-0': {'phase': 'returned', 'receipt': {'token': 'original'}},
+                 'return-to-point': {'phase': 'returned', 'receipt': {'commandTransportWritten': True}},
+                 'revive-3': {'phase': 'returned', 'receipt': {'commandTransportWritten': True}}}
+        if unknown:
+            steps['revive-3']['phase'] = 'unknown_or_rejected'
+        if recovery_cast:
+            steps['recover-3'] = {'phase': 'returned', 'receipt': {'castPending': True}}
+        self.r.receipt = dict(id='old', anchor=anchor, gmSession='aw-10', steps=steps,
+                              leaseType='movement', phase='running')
+        self.r.persist()
+        m.save(self.r.folder/'pending.json', {'id':'old'})
+        self.r.rpc = Mock()
+        self.r.rpc.call.return_value = {}
+        self.r.guard = Mock(side_effect=ValueError('GM written movement left the saved point'))
+        with self.assertRaisesRegex(ValueError, 'left the saved point'):
+            self.r.recover('fresh-whisper')
+        self.assertEqual(self.r.receipt['steps']['revive-3'], steps['revive-3'])
+        self.assertEqual(self.r.rpc.call.call_count, 1)  # original exact release only
+        self.assertTrue(self.r.rpc.call.call_args.args[0].endswith('release_movement'))
+        return self.r.folder/'pending.json'
+
+    def test_local_origin_refusal_closes_only_before_any_recovery_cast(self):
+        pending = self.failed_recovery()
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.r.receipt['phase'], 'failed_before_recovery_cast')
+        self.assertIn('no pending', self.r.status_message())
+        original = (self.r.folder/'requests'/'old.json').read_bytes()
+        self.r.anchor()  # a genuinely new request/anchor is no longer silently blocked
+        self.assertEqual(original, (self.r.folder/'requests'/'old.json').read_bytes())
+
+    def test_unknown_revive_keeps_pending_and_exact_error_feedback(self):
+        self.assertTrue(self.failed_recovery(unknown=True).exists())
+        self.assertEqual(self.r.receipt['phase'], 'held')
+        self.assertIn('left the saved point', self.r.status_message())
+
+    def test_returned_recovery_cast_is_not_effect_confirmation(self):
+        self.assertTrue(self.failed_recovery(recovery_cast=True).exists())
+        self.assertEqual(self.r.receipt['phase'], 'held')
 
 if __name__=='__main__': unittest.main()

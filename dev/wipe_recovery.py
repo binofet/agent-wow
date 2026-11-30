@@ -143,7 +143,7 @@ class Recovery:
             args = dict(sessionId=self.receipt['gmSession'], selfGuid='87',
                         owner='wipe-recovery:' + self.receipt['id'])
         else:
-            args = dict(owner='exploration')
+            args = dict(owner=self.receipt.get('leaseOwner', 'exploration'))
         if token is not None:
             args['token'] = token
         if not release:
@@ -155,7 +155,7 @@ class Recovery:
         anchor, a, w = self.validate_anchor()
         if self.origin_required:
             require(close(point(w['self'], True), anchor['position'], 1), 'GM physical origin changed; no cast from an unverified point')
-            # A movement lease holds follow. Explicit combat approaches stay available.
+            # The finite recovery interaction holds the physical casting origin.
             require(not (a.get('moving') or a.get('traveling') or a.get('motionUnconfirmed')),
                     'GM movement must settle at the saved point')
             pose = a.get('position') or {}
@@ -262,12 +262,14 @@ class Recovery:
             require(self.receipt['gmSession'] == a['sessionId'] and self.receipt['anchor'] == anchor, 'Original recovery body or anchor changed; no replay')
         else:
             self.receipt = dict(id=rid, at=time.time(), gmSession=a['sessionId'], anchor=anchor, steps={}, complete=False,
-                                leaseType='movement')
+                                leaseType='interaction', leaseOwner='recovery', phase='running')
             self.receipt['partyBefore'] = self.groups()
             self.persist()
             save(pending, dict(id=rid))
         self.origin_required = False
         self.lease = None  # Restore only the original journaled token below.
+        self.receipt['phase'] = 'running'
+        self.persist()
         try:
             self.wait(lambda: not self.frame()[0].get('castPending'), 'Existing GM cast is still pending')
             # Lease writes retain their original identity as well as spell writes.
@@ -359,14 +361,36 @@ class Recovery:
             self.receipt['partySameObserved'] = before == after if known else None
             self.receipt['arrivalsObserved'] = True
             self.persist()
+        except Exception as error:
+            self.receipt['phase'] = 'held'
+            self.receipt['error'] = str(error)
+            self.persist()
+            raise
         finally:
             if self.lease:
                 self.once('release-' + self.lease_label, lambda: self.lease_call(self.lease, release=True))
                 self.lease = None
+            # Only a local refusal with every entered RPC returned, and no
+            # recovery spell ever entered, can close without effect ambiguity.
+            # Keep every original step/receipt; a later whisper is a NEW intent.
+            if (self.receipt.get('phase') == 'held'
+                    and not any(k.startswith('recover-') for k in self.receipt['steps'])
+                    and all(v.get('phase') == 'returned' for v in self.receipt['steps'].values())):
+                self.receipt['phase'] = 'failed_before_recovery_cast'
+                self.persist()
+                pending.unlink(missing_ok=True)
         self.receipt['complete'] = True
         self.persist()
         pending.unlink()
         return 'Recovery verified: Joel and all four companions alive at the saved point. No party changes issued.'
+
+    def status_message(self):
+        pending = self.folder / 'pending.json'
+        if pending.exists():
+            rid = json.loads(pending.read_text())['id']
+            receipt = json.loads((self.folder/'requests'/(rid+'.json')).read_text())
+            return 'Recovery pending ' + rid + ': ' + receipt.get('error', receipt.get('phase', 'original receipts retained; no replay'))
+        return 'Recovery point saved; no pending operation.' if (self.folder/'anchor.json').exists() else 'No recovery point saved. Whisper wb anchor while alive.'
 
     def reply(self, text):
         self.rpc.call('buddy-chat.send', dict(channel='WHISPER', language='COMMON', recipient='Joel', text=text[:250]))
@@ -397,7 +421,7 @@ class Recovery:
                         elif text == 'wb recover':
                             message = self.recover(page['sessionId'] + '-' + str(row['sequence']))
                         else:
-                            message = 'Recovery point saved.' if (self.folder/'anchor.json').exists() else 'No recovery point saved. Whisper wb anchor while alive.'
+                            message = self.status_message()
                         self.reply(message)
                     except Exception as error:
                         self.reply('Recovery stopped: ' + str(error))

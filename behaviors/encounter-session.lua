@@ -1014,7 +1014,7 @@ local function interaction_access(frame, obs, out)
     local held = obs and obs.interaction
     local self = obs and (obs.players or {})[obs.selfGuid]
     if type(held) ~= "table" or type(held.owner) ~= "string" or held.owner == "" or
-       held.owner == "loot" or type(held.token) ~= "string" or held.token == "" or
+       held.owner == "loot" or held.owner == "recovery" or type(held.token) ~= "string" or held.token == "" or
        #frame.pending ~= 0 or not alive(self) or not current_visit(obs) or
        not host_can_decide(obs) or frame.input.observationSequence ~= state.sequence or
        state.settledAt == state.sequence or (obs.navigation or {}).motionUnconfirmed == true then return end
