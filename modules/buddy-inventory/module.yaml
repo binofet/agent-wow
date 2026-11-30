@@ -15,6 +15,7 @@ rpc:
   discover: /warcraftbuddy.inventory.v1.BuddyInventory/Discover
   move: /warcraftbuddy.inventory.v1.BuddyInventory/Move
   equip: /warcraftbuddy.inventory.v1.BuddyInventory/Equip
+  socket_gems: /warcraftbuddy.inventory.v1.BuddyInventory/SocketGems
   select_ammo: /warcraftbuddy.inventory.v1.BuddyInventory/SelectAmmo
   equip_gear: /warcraftbuddy.inventory.v1.BuddyInventory/EquipGear
   apply_item_enhancement: /warcraftbuddy.inventory.v1.BuddyInventory/ApplyItemEnhancement
@@ -22,6 +23,7 @@ rpc:
   drink: /warcraftbuddy.inventory.v1.BuddyInventory/Drink
   eat_buff_food: /warcraftbuddy.inventory.v1.BuddyInventory/EatBuffFood
 script_api:
+  socket_gems: {effect: mutation, description: 'Socket explicit carried ordinary singleton gems into an exact equipped item; current revisions, old socket IDs and newer target enchant plus complete gem-removal evidence required; uncertain outcome never retries'}
   select_ammo: {effect: mutation, description: 'Select an ammo entry after verifying an exact carried compatible source stack and observed ranged weapon; current body/skill/revisions and newer private ammo-field evidence required'}
   rolls: {effect: read, description: "Observe current group roll offers, item and equipment facts, and exact vote receipts"}
   roll: {effect: mutation, description: Submit one explicitly chosen vote for the exact current roll offer}
