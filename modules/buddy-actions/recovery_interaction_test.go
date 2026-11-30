@@ -13,6 +13,9 @@ import (
 
 func TestRecoveryInteractionHoldsPolicyMovementWithoutBlockingExplicitCast(t *testing.T) {
 	x := newCombatExecutionFixture(t, combatReplayCatalog, 585)
+	if _, err := x.s.AcquireIdleInteraction(x.ctx, &actionsv1.IdleInteractionRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, VisitId: 1, Owner: "recovery", LeaseMs: 30000}); status.Code(err) != codes.InvalidArgument {
+		t.Fatal("idle path acquired operator hold", err)
+	}
 	if _, err := x.s.AcquireInteraction(x.ctx, &actionsv1.InteractionRequest{Owner: "recovery", LeaseMs: 30000}); status.Code(err) != codes.PermissionDenied {
 		t.Fatal("policy acquired operator hold", err)
 	}
