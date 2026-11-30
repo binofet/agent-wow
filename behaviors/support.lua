@@ -1,7 +1,8 @@
 -- Shared support decisions. Go supplies observed bodies, active casts and
 -- mechanical spell eligibility; all ordering and movement choices live here.
 local state={blocked={},resurrections={}}
-local resurrection_tuning={retry_ms=500}
+local resurrection_tuning={enabled=true,retry_ms=500}
+local landing_check
 local cleanse_tuning={aura_weights={[3]=2,[5]=5,[6]=5,[7]=5,[12]=4,[26]=3,[27]=4},spell_weights={}}
 local function guid(value)
   if type(value) ~= "string" or #value == 0 or #value > 20 or byte_at(value, 1) == 48 then return false end
@@ -57,8 +58,105 @@ local function resurrection_ready(option,frame)
   return true
 end
 
-local function resurrect(obs,frame,requested_only)
-  if not current(obs) or obs.support.casterInCombat == true then return end
+local function occupied_friendly_spot(obs,here,patient,movement)
+  local function at_spot(id)
+    local p=id and obs.players[id]
+    if not p or id==obs.selfGuid or not patient or patient.levelKnown~=true or p.levelKnown~=true or
+       (p.level or 0)<=0 or p.level>(patient.level or 0) or (p.factionTemplate or 0)==0 or p.factionTemplate~=patient.factionTemplate or
+       p.aliveKnown~=true or p.alive~=true or p.combatKnown~=true or p.inCombat==true or
+       p.movementKnown~=true or p.moving==true or p.mapKnown~=true or p.mapId~=obs.mapId or
+       p.positionInferred==true or p.positionEstimated==true or not p.positionAgeKnown then return false end
+    local age=tonumber(p.positionAgeMs or "0")
+    local point=movement.current_pose(p)
+    return point and age and age>=0 and age<=5000 and
+      (here.x-point.x)^2+(here.y-point.y)^2+(here.z-point.z)^2<=25
+  end
+  if at_spot((obs.navigation or {}).ownerGuid) then return true end
+  local group=(obs.party or {}).group or {}
+  if group.known and group.inGroup then
+    for _,member in ipairs(group.members or {}) do if member.online and at_spot(member.guid) then return true end end
+  end
+  return false
+end
+
+-- The realm offers the caster's position to the patient. A caster can be
+-- immune to aggro even while a normal player would be attacked at that spot.
+local function resurrection_position(obs,option,movement,aggro)
+  local own=obs.players[obs.selfGuid]
+  local here=movement.current_pose(own)
+  local range=option.rangeYards
+  local nav=obs.navigation or {}
+  local floor=(nav.movementPoints or {}).reason
+  if not here or own.guid~=obs.selfGuid or own.mapKnown~=true or own.mapId~=obs.mapId or own.positionInferred==true or
+     own.movementKnown~=true or not guid(own.positionRevision) or obs.hostTargetRangeBandSupported==false or
+     nav.motionUnconfirmed==true or floor=="inside" or floor=="observed_effect_clearance_unknown" or type(range)~="number" or range<=0 then
+    landing_check=nil
+    return nil,false,"caster_position_unavailable"
+  end
+  local patient=obs.players[option.patientGuid]
+  local faction=patient and patient.factionTemplate or 0
+  local hazards,clearance={},0
+  for id,npc in pairs(obs.targets or {}) do
+    -- A negative reaction against the caster says nothing about a patient
+    -- whose faction is unknown or different. The older adapter exposes no
+    -- directional reaction at all. Keep those potential attackers clear.
+    local friendly=faction>0 and (npc.factionTemplate==faction or
+      own.factionTemplate==faction and npc.factionTemplateHostileToSelf==false)
+    local attack=npc.attackObservation or {}
+    local age=tonumber(attack.ageMs or "0")
+    local attacking_patient=attack.victimKnown==true and attack.victimGuid==option.patientGuid and
+      age and age>=0 and age<=5000 and (attack.targetKnown~=true or attack.targetGuid==option.patientGuid)
+    if npc.present==true and not (npc.aliveKnown==true and npc.alive~=true) and
+       (npc.engaged==true or attacking_patient or not friendly) then
+      if not guid(id) or npc.mapKnown~=true or npc.mapId~=obs.mapId or not movement.current_pose(npc) then
+        landing_check=nil
+        return nil,false,"threat_position_unavailable"
+      end
+      local radius=45
+      if patient and patient.levelKnown==true and (patient.level or 0)>0 and npc.levelKnown==true and (npc.level or 0)>0 then
+        local modifier=math.max(0,patient.detectedRangeAuraBaseYards or 0)+math.max(0,npc.detectRangeAuraBaseYards or 0)
+        radius=math.max(5,math.min(45,(aggro and aggro.detection_yards or 20)-math.max(-25,patient.level-npc.level)+modifier))
+      end
+      clearance=math.max(clearance,radius*(aggro and aggro.realm_rate or 1))
+      local i=#hazards+1
+      while i>1 and hazards[i-1]>id do hazards[i]=hazards[i-1];i=i-1 end
+      hazards[i]=id
+    end
+  end
+  -- Some clients omit completeness. An empty partial list alone cannot
+  -- authorize a landing. A nearby living, comparable friendly is evidence
+  -- for this particular standing spot, not a claim about the whole area.
+  if #hazards==0 and obs.nearbyCreaturesComplete~=true and not occupied_friendly_spot(obs,here,patient,movement) then
+    landing_check=nil
+    return nil,false,"partial_nearby_view_without_standing_witness"
+  end
+  local options={rangeYards=range,minRangeYards=range*.75,requireLos=true}
+  if #hazards>0 then options.clearanceTargetGuids=hazards;options.clearanceYards=clearance end
+  local target=option.castTargetGuid
+  local result=movement.decide(obs,nil,target,options)
+  local view=obs.targetMovement or {}
+  local existing=view.targetGuid==target and view.visitId==obs.visitId and view.ready==true and view.phase=="in_position"
+  if result.ready and existing then
+    local check=landing_check
+    if check and check.session==obs.sessionId and check.self==obs.selfGuid and check.visit==obs.visitId and
+       check.patient==option.patientGuid and check.target==target and check.range==range and check.revision==own.positionRevision and
+       check.x==here.x and check.y==here.y and check.z==here.z then return nil,true,"observed_origin_checked" end
+    -- A cached ready view has no origin coordinates. Invalidate it through
+    -- ordinary STOP before requesting the band at this new standing point.
+    landing_check=nil
+    return movement.stop(obs,nil,target),false,"rechecking_cached_origin"
+  end
+  landing_check=not existing and {session=obs.sessionId,self=obs.selfGuid,visit=obs.visitId,patient=option.patientGuid,
+    target=target,range=range,revision=own.positionRevision,x=here.x,y=here.y,z=here.z} or nil
+  return result.action,false,"positioning_in_outer_band"
+end
+
+local function resurrect(obs,frame,requested_only,movement,aggro)
+  if resurrection_tuning.enabled==false then landing_check=nil;return nil,{phase="policy_paused"} end
+  if not current(obs) or obs.support.casterInCombat == true then
+    landing_check=nil
+    return
+  end
   local best, leader = nil, (((obs.party or {}).group or {}).leaderGuid)
   for _, option in ipairs(obs.support.resurrections or {}) do
     if (not requested_only or option.patientGuid==state.requestedPatient) and
@@ -81,12 +179,18 @@ local function resurrect(obs,frame,requested_only)
       end
     end
   end
-  if not best then return end
+  if not best then landing_check=nil;return end
   if obs.activeMeleeTargetGuid and obs.activeMeleeTargetGuid ~= "0" then
     return action(obs, "melee_stop", obs.activeMeleeTargetGuid)
   end
   local prior=state.resurrections[best.patientGuid]
-  if prior and prior.reposition then
+  local landing
+  if movement then
+    local move,ready,phase=resurrection_position(obs,best,movement,aggro)
+    landing={phase=phase,patientGuid=best.patientGuid,castTargetGuid=best.castTargetGuid,
+      nearbyCreaturesComplete=obs.nearbyCreaturesComplete==true}
+    if not ready then return move,landing end
+  elseif prior and prior.reposition then
     local position=obs.targetMovement or {}
     if prior.castTarget~=best.castTargetGuid then prior.checked=nil;prior.castTarget=best.castTargetGuid end
     if not prior.checked or position.targetGuid~=best.castTargetGuid or position.visitId~=obs.visitId or
@@ -94,13 +198,17 @@ local function resurrect(obs,frame,requested_only)
       return approach(obs,best.castTargetGuid,best.rangeYards)
     end
   end
-  if best.ready ~= true then return approach(obs, best.castTargetGuid, best.rangeYards) end
+  if best.ready ~= true then
+    if not movement then return approach(obs, best.castTargetGuid, best.rangeYards) end
+    return nil,landing
+  end
   -- Merely proposing a cast is not dispatch evidence. The receipt below owns
   -- the no-replay binding; definite rejection permits a fresh Lua decision.
+  landing_check=nil
   state.resurrections[best.patientGuid]={spell=best.spellId,castTarget=best.castTargetGuid}
   local request = action(obs, "resurrect", best.patientGuid, best.spellId)
   request.castTargetGuid = best.castTargetGuid
-  return request
+  return request,landing
 end
 
 local function interrupt(obs)
