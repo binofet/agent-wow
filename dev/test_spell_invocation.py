@@ -67,6 +67,7 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         obs['targetMovement']=dict(targetGuid='1',visitId='1',rangeYards=30,requireLos=True,
             ready=False,phase='follow_navigation_unavailable')
         if mode=='resurrect':
+            obs['players']['4']['positionRevision']='7'
             obs['spells']={'7328':dict(known=True,ready=True,metadataKnown=True,capability='resurrect',maxRange=30)}
             obs['support']=dict(casterInCombat=False,resurrections=[dict(patientGuid='1',castTargetGuid='1',
                 spellId=7328,rangeYards=30,ready=False,canApproach=True)])
@@ -98,6 +99,9 @@ class SpellInvocationPolicyTests(unittest.TestCase):
                 self.assertEqual(auto['targetGuid'],'1')
                 if mode!='near_heal':
                     self.assertEqual(auto['rangeYards'],30);self.assertTrue(auto['requireLos'])
+                if mode=='resurrect':
+                    self.assertEqual(auto['minRangeYards'],22.5)
+                    self.assertEqual(auto['clearanceTargetGuids'],['77'])
                 requested=self.run_policy([self.encounter_event(obs),self.spell_request()],composed=True)
                 self.assertEqual(requested['output']['action']['capability'],'cast_spell')
                 self.assertEqual(requested['output']['action']['spellId'],21084)
