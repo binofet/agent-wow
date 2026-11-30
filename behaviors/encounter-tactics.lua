@@ -11,6 +11,18 @@ local function guid(v)
     end
     if #v < 20 or v <= "18446744073709551615" then return v end
 end
+-- Keep only the current field's validated identifier strings. The same keys
+-- are used for classification and queueing. Unit state always comes from
+-- the supplied observation, including when an identifier reappears.
+local previous_ids={}
+local function target_ids(targets)
+    local current={}
+    for key in pairs(targets or {}) do
+        current[key]=previous_ids[key] or guid(key)
+    end
+    previous_ids=current
+    return current
+end
 local function wait(phase, bindings, defeated, protected)
     return {phase=phase, bindings=bindings or {}, defeated=defeated or {}, protected=protected or {}}
 end
@@ -33,6 +45,30 @@ local function target_guid_before(a, b)
     return #a < #b or #a == #b and a < b
 end
 
+-- The policy sandbox has no table.sort. Keep tied rows in their original
+-- order and avoid shifting the entire queue for each visible creature.
+local function stable_sort(rows,before)
+    local n,width=#rows,1
+    if n<2 then return rows end
+    local nextRows={}
+    while width<n do
+        for first=1,n,2*width do
+            local split,limit=math.min(first+width,n+1),math.min(first+2*width,n+1)
+            local left,right=first,split
+            for out=first,limit-1 do
+                if right<limit and (left==split or before(rows[right],rows[left])) then
+                    nextRows[out]=rows[right];right=right+1
+                else nextRows[out]=rows[left];left=left+1 end
+            end
+        end
+        local previous=rows
+        rows=nextRows
+        nextRows=previous
+        width=width*2
+    end
+    return rows
+end
+
 -- Emergency overrides use observed health/cast facts, never invented DPS or
 -- kill time. These thresholds are Lua tuning and may be changed while live.
 local queue_tuning = {finish_health_fraction=0.20, finish_seconds=2,
@@ -49,8 +85,9 @@ local function combat_queue(input)
            (key ~= "finish_health_fraction" or value <= 1) then tuning[key] = value end
     end
     local measured_rate, measured_count = 0, 0
+    local ids=target_ids(input.targets)
     for key, npc in pairs(input.targets or {}) do
-        local target = guid(key)
+        local target = ids[key]
         if target and type(npc) == "table" and alive(npc) and npc.attackable == true then
             local seconds = npc.killSeconds
             if not positive_number(seconds) and positive_number(npc.health) then
@@ -94,18 +131,9 @@ local function combat_queue(input)
             end
         end
     end
-    -- The Lua harness supplies no table library. Visible candidates are
-    -- bounded by the observation feed, and GUIDs remain exact decimal strings.
-    for i=2,#rows do
-        local row, j = rows[i], i-1
-        while j >= 1 do
-            local other = rows[j]
-            if row.score < other.score or row.score == other.score and
-               not target_guid_before(row.targetGuid, other.targetGuid) then break end
-            rows[j+1], j = other, j-1
-        end
-        rows[j+1] = row
-    end
+    rows=stable_sort(rows,function(a,b)
+        return a.score>b.score or a.score==b.score and target_guid_before(a.targetGuid,b.targetGuid)
+    end)
 
     local result, added = {queue={}}, {}
     local function append(target)
@@ -128,13 +156,7 @@ local function combat_queue(input)
         local urgent = {}
         for _, row in ipairs(rows) do if row.urgency == tier then urgent[#urgent+1] = row end end
         if tier == 2 then
-            for i=2,#urgent do
-                local row, j = urgent[i], i-1
-                while j >= 1 and row.npc.healingCastRemainingMs < urgent[j].npc.healingCastRemainingMs do
-                    urgent[j+1], j = urgent[j], j-1
-                end
-                urgent[j+1] = row
-            end
+            urgent=stable_sort(urgent,function(a,b) return a.npc.healingCastRemainingMs<b.npc.healingCastRemainingMs end)
         end
         for _, row in ipairs(urgent) do append(row.targetGuid) end
     end
@@ -440,4 +462,4 @@ local function decide(input)
     return out
 end
 
-return {decide=decide}
+return {decide=decide,target_ids=target_ids}
