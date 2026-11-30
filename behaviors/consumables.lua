@@ -193,16 +193,14 @@ function M.decide(frame,obs,available,wait_owner)
   if attempt and attempt.waitOwner and attempt.waitOwner~=held_wait and not attempt.sent then
     return release(frame,obs,available,"wait_anchor_released",true)
   end
-  if attempt and (not quiet(obs,M.active_drink(frame,obs)) or attempt.visit~=obs.visitId) then
-    return release(frame,obs,available,"rest_interrupted",not attempt.sent)
-  end
+  local interrupted=attempt and (attempt.visit~=obs.visitId or not quiet(obs,M.active_drink(frame,obs)))
   if attempt and attempt.sent then
     local receipt=view.lastConsumableUse
-    local active_use=aura((view.consumableContext or {}).selfAuras,attempt.spellId)
-    if receipt and receipt.requestId==attempt.id then
+    local set=(view.consumableContext or {}).selfAuras
+    local use_aura=aura(set,attempt.spellId)
+    -- A terminal receipt for this item survives the original rest position.
+    if receipt and receipt.requestId==attempt.id and inventory_sequence==(frame.input.observationSequences or {}).inventory then
       if receipt.serverRejected==true then state.retryAt=now+tuning.retry_ms;return release(frame,obs,available,"server_rejected",true) end
-      local set=(view.consumableContext or {}).selfAuras
-      local use_aura=aura(set,attempt.spellId)
       attempt.sawUseAura=attempt.sawUseAura or use_aura~=nil
       if receipt.inventoryConfirmed==true and receipt.auraObserved==true then
         if attempt.kind=="eat_buff_food" then return release(frame,obs,available,"food_buff_observed",true) end
@@ -210,22 +208,24 @@ function M.decide(frame,obs,available,wait_owner)
         if self.powerKnown==true and value(self.maxPower)>0 and value(self.power)*100>=value(self.maxPower)*tuning.drink_until_percent then
           return release(frame,obs,available,"mana_restored",true)
         end
-        if attempt.sawUseAura and set and set.complete==true and not use_aura then return release(frame,obs,available,"drink_aura_ended",true) end
+        if set and set.targetGuid==obs.selfGuid and set.complete==true and not use_aura then return release(frame,obs,available,"drink_aura_ended",true) end
       end
-      if receipt.inventoryConfirmed==true and set and set.complete==true and
+      if not interrupted and receipt.inventoryConfirmed==true and set and set.complete==true and
          newer(set.revision,receipt.baselineAuraRevision) and not use_aura and not aura(set,attempt.auraId) then
         state.retryAt=now+tuning.retry_ms
         return release(frame,obs,available,"consumed_rest_interrupted",true)
       end
     end
+    if interrupted then return release(frame,obs,available,"rest_interrupted",false) end
     -- An ambiguous write remains this exact private intent across reload. It
     -- never monopolizes the global action ledger or repeats the item use.
     if state.token and available and value(owner.remainingMs)<=tuning.renew_below_ms then
-      if active_use then return {phase=state.phase,hold=true,action=custody(frame,obs,"renew")} end
+      if use_aura then return {phase=state.phase,hold=true,action=custody(frame,obs,"renew")} end
       return release(frame,obs,available,"consumable_effect_unverified",false)
     end
     return {phase=state.phase,hold=state.token~=nil and not state.restAbandoned}
   end
+  if interrupted then return release(frame,obs,available,"rest_interrupted",true) end
   if not available then return {phase=state.phase} end
   if not attempt then
     if owner.active==true and not held_wait then return {phase="other_movement_owner"} end
