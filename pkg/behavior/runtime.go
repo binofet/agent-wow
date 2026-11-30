@@ -327,11 +327,16 @@ func (b *executionBudget) call(L *lua.LState, fn func() error) error {
 func evaluateWithLimits(parent context.Context, p *policy, input map[string]any, byteLimit, inputNodes, outputNodes int, executionLimit time.Duration) (map[string]any, error) {
 	L := newVM()
 	defer L.Close()
+	return evaluateInVM(parent, L, func() *lua.LFunction { return L.NewFunctionFromProto(p.proto) },
+		input, byteLimit, inputNodes, outputNodes, executionLimit)
+}
+
+func evaluateInVM(parent context.Context, L *lua.LState, chunk func() *lua.LFunction, input map[string]any, byteLimit, inputNodes, outputNodes int, executionLimit time.Duration) (map[string]any, error) {
 	watchdog := newExecutionBudget(parent, executionLimit)
 	var fn *lua.LFunction
 	err := watchdog.call(L, func() error {
 		var err error
-		fn, err = decisionFunction(L, L.NewFunctionFromProto(p.proto))
+		fn, err = decisionFunction(L, chunk())
 		return err
 	})
 	if err != nil {
