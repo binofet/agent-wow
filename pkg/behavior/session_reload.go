@@ -51,7 +51,7 @@ func (s *Session) reload(ctx context.Context, source, expectedRevision string, a
 			candidate.close()
 		}
 	}()
-	version := sourceRevision(source)
+	version := candidate.compiled.revision
 
 	if err := s.enter(ctx); err != nil {
 		return s.Status().Revision, err
@@ -126,6 +126,7 @@ func (s *Session) reload(ctx context.Context, source, expectedRevision string, a
 		if consumed == len(s.queue) || recovering && consumed > 0 && window.Err() != nil {
 			old := s.vm
 			s.vm, s.state, s.rev, s.fault = candidate, state, version, nil
+			lastSessionChunk.Store(candidate.compiled)
 			s.latest = nil // the replacement has not made a decision yet
 			s.commitEvents(consumed)
 			s.swapping = false
