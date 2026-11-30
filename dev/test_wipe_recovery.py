@@ -205,7 +205,7 @@ class RecoveryTests(unittest.TestCase):
         pending = self.failed_recovery()
         self.assertFalse(pending.exists())
         self.assertEqual(self.r.receipt['phase'], 'failed_before_recovery_cast')
-        self.assertIn('no pending', self.r.status_message())
+        self.assertIn('Recovery failed old: GM written movement left the saved point', self.r.status_message())
         original = (self.r.folder/'requests'/'old.json').read_bytes()
         self.r.anchor()  # a genuinely new request/anchor is no longer silently blocked
         self.assertEqual(original, (self.r.folder/'requests'/'old.json').read_bytes())

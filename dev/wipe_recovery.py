@@ -378,9 +378,12 @@ class Recovery:
                     and all(v.get('phase') == 'returned' for v in self.receipt['steps'].values())):
                 self.receipt['phase'] = 'failed_before_recovery_cast'
                 self.persist()
+                save(self.folder/'last-result.json', {'id': rid})
                 pending.unlink(missing_ok=True)
         self.receipt['complete'] = True
+        self.receipt['phase'] = 'complete'
         self.persist()
+        save(self.folder/'last-result.json', {'id': rid})
         pending.unlink()
         return 'Recovery verified: Joel and all four companions alive at the saved point. No party changes issued.'
 
@@ -390,6 +393,12 @@ class Recovery:
             rid = json.loads(pending.read_text())['id']
             receipt = json.loads((self.folder/'requests'/(rid+'.json')).read_text())
             return 'Recovery pending ' + rid + ': ' + receipt.get('error', receipt.get('phase', 'original receipts retained; no replay'))
+        last = self.folder/'last-result.json'
+        if last.exists():
+            rid = json.loads(last.read_text())['id']
+            receipt = json.loads((self.folder/'requests'/(rid+'.json')).read_text())
+            if receipt.get('phase') == 'failed_before_recovery_cast':
+                return 'Recovery failed ' + rid + ': ' + receipt['error'] + '; original receipts retained. A new wb recover is a new request.'
         return 'Recovery point saved; no pending operation.' if (self.folder/'anchor.json').exists() else 'No recovery point saved. Whisper wb anchor while alive.'
 
     def reply(self, text):

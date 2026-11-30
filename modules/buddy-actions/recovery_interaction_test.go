@@ -21,9 +21,10 @@ func TestRecoveryInteractionHoldsPolicyMovementWithoutBlockingExplicitCast(t *te
 		t.Fatal(err)
 	}
 	before := len(x.f.packets)
+	x.f.world.Owner.Health = 20 // useful healing must not delay operator recovery casts
 	d := x.decide()
 	action, _ := d.Output["action"].(map[string]any)
-	if action["capability"] == "release_interaction" {
+	if action != nil || d.Output["followFormation"] != nil || d.Output["portalCatchup"] != nil || d.Output["phase"] != "operator_recovery_hold" {
 		t.Fatal("policy surrendered operator origin", d.Output)
 	}
 	if _, err = x.s.ReleaseInteraction(x.ctx, &actionsv1.InteractionRelease{Owner: "recovery", Token: lease.Token}); status.Code(err) != codes.PermissionDenied {

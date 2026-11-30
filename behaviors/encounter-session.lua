@@ -1093,6 +1093,9 @@ local function movement_points(frame)
 end
 
 local function decide(frame)
+    if observation and (observation.interaction or {}).owner=="recovery" then
+        return {phase="operator_recovery_hold"}
+    end
     if frame.input.kind=="movement_points" then
         local data=movement_points(frame)
         local phase=data and "observation_only" or observation and observation.groundEffectsSupported==true and "movement_point_input_unavailable" or "ground_effect_input_unavailable"
