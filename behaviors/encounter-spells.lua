@@ -327,9 +327,13 @@ function M.pack_spell(obs,focus,targets,reserved,pose)
     local units={}
     for id,unit in pairs(targets) do
         if unit.present and not (unit.aliveKnown and unit.alive==false) then
+            local protected=unit.protected==true or reserved[id]
             local admitted=unit.engaged==true and unit.attackable==true and unit.aliveKnown==true and
-                unit.alive==true and unit.protected~=true and not reserved[id]
+                unit.alive==true and not protected
             local point=settled_target(unit,pose)
+            local reach=number(unit.combatReach)
+            -- Keep active control reservations until their full footprint can be excluded.
+            if protected and (not point or not reach) then return end
             local destination
             if not admitted and not point and unit.positionKnown then
                 -- A travelling bystander still has a received position. Include
@@ -340,7 +344,7 @@ function M.pack_spell(obs,focus,targets,reserved,pose)
                     destination=pose({present=true,positionKnown=true,x=t.destinationX,y=t.destinationY,z=t.destinationZ})
                 end
             end
-            if point then units[#units+1]={point=point,destination=destination,admitted=admitted,reach=number(unit.combatReach) or 0} end
+            if point then units[#units+1]={point=point,destination=destination,admitted=admitted,reach=reach or 0} end
         end
     end
     local best,bestHits

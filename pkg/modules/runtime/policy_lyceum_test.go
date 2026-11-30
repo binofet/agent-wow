@@ -196,7 +196,15 @@ func TestLyceumPushKeepsFormationAndProtectsBystanders(t *testing.T) {
 	if out := decide(); isPackCast(out) {
 		t.Fatal("protected pack member was hit", out)
 	}
-	row["x"] = 80
+	row["positionKnown"] = false
+	if out := decide(); isPackCast(out) {
+		t.Fatal("loss of a protected member's position cleared its footprint", out)
+	}
+	row["x"], row["positionKnown"], row["combatReach"] = 80, true, nil
+	if out := decide(); isPackCast(out) {
+		t.Fatal("a protected member's unknown reach cleared its footprint", out)
+	}
+	row["combatReach"] = 1.5
 	requireAction := func(out map[string]any, capability, target string) {
 		t.Helper()
 		action, _ := out["action"].(map[string]any)
