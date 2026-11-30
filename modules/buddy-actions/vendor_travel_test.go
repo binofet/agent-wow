@@ -7,10 +7,12 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
+	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -133,6 +135,123 @@ func TestVendorTravelUsesObservedVendorWithoutQuestFlagOrOwner(t *testing.T) {
 	}
 	if distance(s.pos, position{x: -9435, y: 70, z: 58}) > 3 || len(f.lookups) == 0 {
 		t.Fatal("not at an actually observed vendor", s.pos, f.lookups)
+	}
+}
+
+func TestVendorTravelUsesObservedGroundPaceAndFullCreatureFeed(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		speed          float32
+		otherCreatures int
+	}{{"enchanted", 7.5600004, 0}, {"crowded", 7, 64}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _, r := vendorTravelRig(t)
+			f.world.Self.RunSpeed = tc.speed
+			vendor := f.world.NearbyCreatures[0]
+			f.world.NearbyCreatures = nil
+			for i := range tc.otherCreatures {
+				other := proto.Clone(vendor).(*worldv1.CreatureState)
+				other.Guid += uint64(i + 1)
+				other.NpcFlags = 0
+				f.world.NearbyCreatures = append(f.world.NearbyCreatures, other)
+			}
+			f.world.NearbyCreatures = append(f.world.NearbyCreatures, vendor)
+			got, err := s.TravelVendor(context.Background(), r)
+			if err != nil || got.GetReason() != "vendor_travel_within_distance" || got.Moving || got.MotionUnconfirmed || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveStop) != 1 {
+				t.Fatal(got, err)
+			}
+			previous := playerPosition(f.world.Self)
+			fullStride := false
+			for _, packet := range f.packets {
+				if packet.Opcode == opcode.MSGMoveHeartbeat {
+					next := explorationPacketPosition(t, packet.Payload)
+					stride := distance(previous, next)
+					limit := float64(tc.speed) * .2
+					if stride > limit+.002 {
+						t.Fatalf("stride %.5f exceeds observed 200ms travel %.5f", stride, limit)
+					}
+					fullStride = fullStride || math.Abs(stride-limit) < .002
+					previous = next
+				}
+			}
+			if !fullStride {
+				t.Fatal("no heartbeat used the observed ground pace")
+			}
+		})
+	}
+}
+
+func TestVendorTravelRejectsUnsupportedGroundPaceAndMode(t *testing.T) {
+	for name, change := range map[string]func(*worldv1.PlayerState){
+		"unknown":   func(p *worldv1.PlayerState) { p.SpeedsKnown = false },
+		"zero":      func(p *worldv1.PlayerState) { p.RunSpeed = 0 },
+		"negative":  func(p *worldv1.PlayerState) { p.RunSpeed = -1 },
+		"nan":       func(p *worldv1.PlayerState) { p.RunSpeed = float32(math.NaN()) },
+		"infinite":  func(p *worldv1.PlayerState) { p.RunSpeed = float32(math.Inf(1)) },
+		"mounted":   func(p *worldv1.PlayerState) { p.UnitFlags |= movementflags.Mounted },
+		"transport": func(p *worldv1.PlayerState) { p.MovementFlags = 0x200 },
+		"falling":   func(p *worldv1.PlayerState) { p.MovementFlags = 0x1000 },
+		"swimming":  func(p *worldv1.PlayerState) { p.MovementFlags = swimMovementFlag },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, f, _, r := vendorTravelRig(t)
+			change(f.world.Self)
+			got, err := s.TravelVendor(context.Background(), r)
+			if err != nil || got.GetReason() == "vendor_travel_within_distance" || got.Moving || len(f.packets) != 0 {
+				t.Fatal(got, err, f.packets)
+			}
+		})
+	}
+}
+
+func TestVendorTravelPaceIncreaseStartsAtNextCheckpoint(t *testing.T) {
+	s, f, advance, r := vendorTravelRig(t)
+	s.approachDelay = func(ctx context.Context, d time.Duration) error {
+		advance(d)
+		f.world.Self.RunSpeed = 7.5600004
+		return ctx.Err()
+	}
+	got, err := s.TravelVendor(context.Background(), r)
+	if err != nil || got.GetReason() != "vendor_travel_within_distance" {
+		t.Fatal(got, err)
+	}
+	previous := playerPosition(f.world.Self)
+	var strides []float64
+	for _, p := range f.packets {
+		if p.Opcode == opcode.MSGMoveHeartbeat {
+			next := explorationPacketPosition(t, p.Payload)
+			strides = append(strides, distance(previous, next))
+			previous = next
+		}
+	}
+	if len(strides) < 2 || math.Abs(strides[0]-7*.2) > .002 || math.Abs(strides[1]-7.5600004*.2) > .002 {
+		t.Fatalf("unexpected checkpoint distances %v", strides)
+	}
+}
+
+func TestVendorTravelFinalReadRejectsPaceOrBodyChange(t *testing.T) {
+	for name, change := range map[string]func(*worldv1.SnapshotResponse){
+		"slower":  func(w *worldv1.SnapshotResponse) { w.Self.RunSpeed = 3.5 },
+		"unknown": func(w *worldv1.SnapshotResponse) { w.Self.SpeedsKnown = false },
+		"mounted": func(w *worldv1.SnapshotResponse) { w.Self.UnitFlags |= movementflags.Mounted },
+		"visit":   func(w *worldv1.SnapshotResponse) { w.VisitRevision++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, f, advance, r := vendorTravelRig(t)
+			f.world.VisitRevision = 1
+			s.approachDelay = func(ctx context.Context, d time.Duration) error {
+				advance(d)
+				f.onClock = func() {
+					f.onClock = nil
+					change(f.world)
+				}
+				return ctx.Err()
+			}
+			got, err := s.TravelVendor(context.Background(), r)
+			if err != nil || got.GetReason() == "vendor_travel_within_distance" || got.Moving || got.MotionUnconfirmed || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveHeartbeat) != 0 || countPackets(f, opcode.MSGMoveStop) != 1 {
+				t.Fatal(got, err, f.packets)
+			}
+		})
 	}
 }
 
@@ -261,7 +380,7 @@ func TestVendorTravelRequiresSafeStationaryConsistentActualVendor(t *testing.T) 
 			case "invalid_position":
 				c.X = 40001
 			case "speed":
-				f.world.Self.RunSpeed = 14
+				f.world.Self.RunSpeed = 14.1
 			case "views":
 				other := proto.Clone(c).(*worldv1.CreatureState)
 				other.X++
