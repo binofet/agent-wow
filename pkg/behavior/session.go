@@ -128,9 +128,10 @@ func NewSessionWithOptions(ctx context.Context, sessionID, source string, option
 		vm.close()
 		return nil, fmt.Errorf("initial policy export: %w", err)
 	}
+	lastSessionChunk.Store(vm.compiled)
 	clockStart, clockNow := newSessionClock()
 	return &Session{
-		id: sessionID, options: options, step: make(chan struct{}, 1), vm: vm, state: state, rev: sourceRevision(source), epoch: 1,
+		id: sessionID, options: options, step: make(chan struct{}, 1), vm: vm, state: state, rev: vm.compiled.revision, epoch: 1,
 		pending: make(map[uint64]pendingAction), clockStart: clockStart, clockNow: clockNow,
 	}, nil
 }

@@ -4,25 +4,23 @@ import (
 	"math"
 )
 
-// These ordinary weapon families have one supported destination: mainhand.
-// Staff eligibility additionally requires the actual offhand to be empty, so
-// the existing single displaced-item receipt remains complete.
+// Indexed by weapon subclass, in the protocol order used by ItemTemplate::GetSkill.
+var weaponSkills = [...]uint32{
+	44, 172, 45, 46, 54, 160, 229, 43, 55, // axes, bows, guns, maces, polearms, swords
+	0, 136, 0, 0, 473, 0, 173, 176, 253, 226, 228, 356, // staves through fishing poles
+}
+
 func (m itemMetadata) weaponProficiency() uint32 {
-	if m.class == 2 && m.subclass == 4 && (m.inventoryType == 13 || m.inventoryType == 21) {
-		return 54 // Item::GetSkill / SharedDefines: one-handed maces.
-	}
-	if m.class == 2 && m.subclass == 15 && (m.inventoryType == 13 || m.inventoryType == 21) {
-		return 173 // Item::GetSkill / SharedDefines: daggers.
-	}
-	if m.class == 2 && m.subclass == 10 && m.inventoryType == 17 {
-		return 136 // Staves.
+	if m.class == 2 && m.subclass < uint32(len(weaponSkills)) {
+		return weaponSkills[m.subclass]
 	}
 	return 0
 }
 
 func (m itemMetadata) ordinaryMainhandWeapon() bool {
 	_, damageKnown := m.physicalWeaponDPS()
-	return m.known && m.entry != 0 && m.weaponProficiency() != 0 && damageKnown && m.quality <= 4 &&
+	return m.known && m.entry != 0 && (m.inventoryType == 13 || m.inventoryType == 17 || m.inventoryType == 21) &&
+		m.weaponProficiency() != 0 && damageKnown && m.quality <= 4 &&
 		m.flags == 0 && m.flags2 == 0 && m.containerSlots == 0 && !m.hasSpell && m.bonding <= 2 &&
 		m.startQuest == 0 && m.lockID == 0 && m.pageText == 0 && m.bagFamily == 0 && m.duration == 0 &&
 		m.maxCount == 0 && m.stackable == 1 && m.itemLimitCategory == 0 && m.itemSet == 0 &&
