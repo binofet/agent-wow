@@ -24,8 +24,9 @@ func TestLyceumPackagedPolicyCastsAtObservedPack(t *testing.T) {
 		class, spell, lower uint32
 		selfX               float32
 		unknown             bool
-	}{{"fire on tank", 8, 10215, 2120, 0, false}, {"rain on tank", 9, 11677, 5740, 0, true},
-		{"implicit explosion", 8, 10201, 1449, 18, false}} {
+		advancing           bool
+	}{{"fire on tank", 8, 10215, 2120, 0, false, false}, {"rain on tank", 9, 11677, 5740, 0, true, false},
+		{"implicit explosion", 8, 10201, 1449, 18, false, false}, {"moving tank and distant patrol", 8, 10215, 2120, 0, false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			m, native, cb := friendlyEncounterManager(t)
@@ -41,6 +42,16 @@ func TestLyceumPackagedPolicyCastsAtObservedPack(t *testing.T) {
 			for i := 0; i < 3; i++ {
 				w.NearbyCreatures = append(w.NearbyCreatures, &worldv1.CreatureState{Guid: 0xf1300022be000001 + uint64(i), Entry: 8894, Present: true, AliveKnown: true, Alive: true, HealthKnown: true, Health: 800, MaxHealth: 1000, MapId: 230, MapKnown: true, UnitFlagsKnown: true, DynamicFlagsKnown: true, UnitFlags: 0x80000,
 					PositionKnown: true, PositionRevision: 1, X: float32(19 + i), CombatReachKnown: true, CombatReach: 1.5, AttackVictimKnown: true, AttackVictimGuid: 3, TargetKnown: true, TargetGuid: 3})
+			}
+			if tc.advancing {
+				w.Owner.X, w.Owner.MovementFlags = 29, 1
+				w.NearbyCreaturesComplete = false
+				patrol := proto.Clone(w.NearbyCreatures[0]).(*worldv1.CreatureState)
+				patrol.Guid, patrol.X = patrol.Guid+8, 90
+				patrol.AttackVictimKnown, patrol.AttackVictimGuid = false, 0
+				patrol.CombatReachKnown, patrol.CombatReach = false, 0
+				patrol.Trajectory = &worldv1.CreatureTrajectory{Known: true, Cyclic: true, DurationMs: 3000}
+				w.NearbyCreatures = append(w.NearbyCreatures, patrol)
 			}
 			runtimeControlBook(t, native, 133, tc.lower, tc.spell)
 			p, err := m.StartPolicy(ctx, source)
@@ -94,8 +105,14 @@ func TestLyceumPackagedPolicyCastsAtObservedPack(t *testing.T) {
 				if mask != 0 || len(body) != 10 {
 					t.Fatalf("caster-centered packet %x", body)
 				}
-			} else if mask != 64 || len(body) != 23 || math.Float32frombits(binary.LittleEndian.Uint32(body[11:])) != 20 {
-				t.Fatalf("ground packet did not use the observed tank position: %x", body)
+			} else {
+				if mask != 64 || len(body) != 23 {
+					t.Fatalf("invalid destination cast: %x", body)
+				}
+				x := math.Float32frombits(binary.LittleEndian.Uint32(body[11:]))
+				if tc.advancing && (x < 19 || x > 21) || !tc.advancing && x != 20 {
+					t.Fatalf("ground packet missed the observed pack: %x", body)
+				}
 			}
 			if tc.unknown {
 				if receipt.Outcome != behavior.ActionUnknown {
@@ -160,6 +177,21 @@ func TestLyceumPushKeepsFormationAndProtectsBystanders(t *testing.T) {
 		t.Fatal("untouched bystander within radius plus reach", out)
 	}
 	row := targets["103"].(map[string]any)
+	o["nearbyCreaturesComplete"], owner["moving"] = false, true
+	row["x"], row["combatReach"] = 22, nil
+	row["trajectory"] = map[string]any{"known": true, "cyclic": true, "durationMs": 3000}
+	row["attackObservation"] = map[string]any{"targetKnown": true, "targetGuid": "3"}
+	if out := decide(); isPackCast(out) {
+		t.Fatal("moving bystander inside the footprint was counted as engaged", out)
+	}
+	row["x"] = 10
+	row["trajectory"] = map[string]any{"known": true, "durationMs": 3000, "ageMs": "200",
+		"destinationKnown": true, "destinationX": 40, "destinationY": 0, "destinationZ": 0}
+	if out := decide(); isPackCast(out) {
+		t.Fatal("a bystander's observed travel segment crossed the spell footprint", out)
+	}
+	o["nearbyCreaturesComplete"], owner["moving"] = true, false
+	row["x"], row["combatReach"], row["trajectory"] = 25.5, 1.5, nil
 	row["attackObservation"], row["protected"] = map[string]any{"victimKnown": true, "victimGuid": "3"}, true
 	if out := decide(); isPackCast(out) {
 		t.Fatal("protected pack member was hit", out)
