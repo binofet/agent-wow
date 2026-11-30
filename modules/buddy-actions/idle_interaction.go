@@ -29,7 +29,7 @@ type idleInteractionBinding struct {
 // changes an outstanding action in order to make that body available.
 func (s *Service) AcquireIdleInteraction(ctx context.Context, request *actionsv1.IdleInteractionRequest) (*actionsv1.InteractionLease, error) {
 	if request == nil || request.SessionId == "" || len(request.SessionId) > 128 || request.SelfGuid == 0 || request.VisitId == 0 ||
-		!validInteractionOwner(request.Owner) || len(request.Token) > 128 {
+		request.Owner == "recovery" || !validInteractionOwner(request.Owner) || len(request.Token) > 128 {
 		return nil, status.Error(codes.InvalidArgument, "exact session body visit and interaction owner required")
 	}
 	r := proto.Clone(request).(*actionsv1.IdleInteractionRequest)

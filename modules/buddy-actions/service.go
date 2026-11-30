@@ -272,7 +272,7 @@ func (s *Service) stateLocked() *actionsv1.State {
 }
 
 func validInteractionOwner(owner string) bool {
-	return owner == "loot" || owner == "quests" || owner == "trade" || owner == "training" || owner == "mail" || owner == "professions" || owner == "exploration"
+	return owner == "loot" || owner == "quests" || owner == "trade" || owner == "training" || owner == "mail" || owner == "professions" || owner == "exploration" || owner == "recovery"
 }
 func (s *Service) expireInteractionLocked() {
 	if s.state.InteractionOwner != "" && !s.now().Before(s.interactionUntil) {
@@ -291,7 +291,10 @@ func (s *Service) expireInteractionLocked() {
 
 func (s *Service) AcquireInteraction(ctx context.Context, r *actionsv1.InteractionRequest) (*actionsv1.InteractionLease, error) {
 	if r == nil || !validInteractionOwner(r.Owner) {
-		return nil, status.Error(codes.InvalidArgument, "interaction owner must be loot, quests, trade, training, mail, professions, or exploration")
+		return nil, status.Error(codes.InvalidArgument, "interaction owner must be loot, quests, trade, training, mail, professions, exploration, or recovery")
+	}
+	if _, supplied := modcb.IncomingPolicySpell(ctx); supplied && r.Owner == "recovery" {
+		return nil, status.Error(codes.PermissionDenied, "operator recovery hold cannot be acquired by policy")
 	}
 	if r.Harvest && r.Owner != "exploration" && r.Owner != "professions" {
 		return nil, status.Error(codes.InvalidArgument, "harvest guard only supports exploration and professions")
@@ -449,6 +452,11 @@ func (s *Service) ReleaseInteraction(ctx context.Context, r *actionsv1.Interacti
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireInteractionLocked()
+	// Recovery is an external operator hold, not a policy-owned detour.
+	// An observed token must not let Lua surrender the saved casting origin.
+	if _, supplied := modcb.IncomingPolicySpell(ctx); supplied && s.state.InteractionOwner == "recovery" {
+		return nil, status.Error(codes.PermissionDenied, "operator recovery hold cannot be released by policy")
+	}
 	if r.SessionId != "" || r.SelfGuid != 0 || r.VisitId != 0 {
 		if s.closed || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId == 0 {
 			return nil, status.Error(codes.FailedPrecondition, "current interaction body and visit required")

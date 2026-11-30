@@ -1,5 +1,6 @@
 from pathlib import Path
 import tempfile
+import itertools
 import unittest
 from unittest.mock import Mock, patch
 import wipe_recovery as m
@@ -70,7 +71,7 @@ class RecoveryTests(unittest.TestCase):
         a['recovery']['resurrectionOffer']=dict(revision='9',deathEpoch='3',responseWritten=True,outcomeUnknown=True)
         self.assertIsNone(self.r.dead_target('4','Mira',w))
 
-    def test_reviving_owner_keeps_movement_custody_when_encounter_needs_healing(self):
+    def test_reviving_owner_keeps_recovery_interaction_custody(self):
         self.r.anchor()
         self.owner.update(alive=False,x=50.)
         self.r.root, self.r.config = self.r.folder, {}
@@ -93,7 +94,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(command, '.revive Joel')
             self.owner['alive'] = True
             # The shipped encounter policy releases an interaction to heal.
-            active.pop('interaction', None)
+            self.assertEqual(active.get('interaction'), 'interaction-token')
             busy_reads = 7
             return {'commandTransportWritten': True}
 
@@ -128,7 +129,9 @@ class RecoveryTests(unittest.TestCase):
             self.r.recover('fixture')
         self.assertTrue(self.r.receipt['complete'])
         self.assertEqual((self.r.gm.execute_command.call_count, len(casts), active), (1, 1, {}))
-        self.assertFalse(any('interaction' in entry.args[0] for entry in self.r.rpc.call.call_args_list))
+        self.assertTrue(self.r.receipt['revivalObserved']['3']['alive'])
+        self.assertTrue(self.r.receipt['returnObserved'])
+        self.assertTrue(any(entry.args[0].endswith('acquire_interaction') and entry.args[1].get('owner') == 'recovery' for entry in self.r.rpc.call.call_args_list))
 
     def test_legacy_uncertain_interaction_cleanup_keeps_original_recovery(self):
         self.r.anchor()
@@ -163,9 +166,10 @@ class RecoveryTests(unittest.TestCase):
         def call(method, args):
             if method.endswith('spell_toolkit'):
                 return {'spells': [{'spellId': 72423, 'known': True}]}
-            if method.endswith('acquire_movement'):
-                return {'token': 'movement'}
-            if method.endswith('release_movement'):
+            if method.endswith('acquire_interaction'):
+                self.assertEqual(args['owner'], 'recovery')
+                return {'token': 'interaction'}
+            if method.endswith('release_interaction'):
                 return {}
             self.fail('Unexpected operation: ' + method)
 
@@ -175,5 +179,127 @@ class RecoveryTests(unittest.TestCase):
             self.r.recover('written-pose')
         self.assertTrue(self.r.receipt['complete'])
         self.r.gm.execute_command.assert_called_once()
+
+    def failed_recovery(self, unknown=False, recovery_cast=False):
+        self.r.anchor()
+        anchor, _, _ = self.r.validate_anchor()
+        steps = {'lease-0': {'phase': 'returned', 'receipt': {'token': 'original'}},
+                 'return-to-point': {'phase': 'returned', 'receipt': {'commandTransportWritten': True}},
+                 'revive-3': {'phase': 'returned', 'receipt': {'commandTransportWritten': True}}}
+        if unknown:
+            steps['revive-3']['phase'] = 'unknown_or_rejected'
+        if recovery_cast:
+            steps['recover-3'] = {'phase': 'returned', 'receipt': {'castPending': True}}
+        self.r.receipt = dict(id='old', anchor=anchor, gmSession='aw-10', steps=steps,
+                              leaseType='movement', phase='running')
+        self.r.persist()
+        m.save(self.r.folder/'pending.json', {'id':'old'})
+        self.r.rpc = Mock()
+        self.r.rpc.call.return_value = {}
+        self.r.guard = Mock(side_effect=m.RecoveryOriginRefusal('GM written movement left the saved point'))
+        with self.assertRaisesRegex(ValueError, 'left the saved point'):
+            self.r.recover('fresh-whisper')
+        self.assertEqual(self.r.receipt['steps']['revive-3'], steps['revive-3'])
+        self.assertEqual(self.r.rpc.call.call_count, 1)  # original exact release only
+        self.assertTrue(self.r.rpc.call.call_args.args[0].endswith('release_movement'))
+        return self.r.folder/'pending.json'
+
+    def test_local_origin_refusal_closes_only_before_any_recovery_cast(self):
+        pending = self.failed_recovery()
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.r.receipt['phase'], 'failed_before_recovery_cast')
+        self.assertIn('Recovery failed old: GM written movement left the saved point', self.r.status_message())
+        original = (self.r.folder/'requests'/'old.json').read_bytes()
+        self.r.anchor()  # a genuinely new request/anchor is no longer silently blocked
+        self.assertEqual(original, (self.r.folder/'requests'/'old.json').read_bytes())
+
+    def test_unknown_revive_keeps_pending_and_exact_error_feedback(self):
+        self.assertTrue(self.failed_recovery(unknown=True).exists())
+        self.assertEqual(self.r.receipt['phase'], 'held')
+        self.assertIn('left the saved point', self.r.status_message())
+
+    def test_returned_recovery_cast_is_not_effect_confirmation(self):
+        self.assertTrue(self.failed_recovery(recovery_cast=True).exists())
+        self.assertEqual(self.r.receipt['phase'], 'held')
+
+    def test_read_errors_before_and_after_lease_restore_keep_original_pending(self):
+        for after_restore in (False, True):
+            with self.subTest(after_restore=after_restore), tempfile.TemporaryDirectory() as directory:
+                self.r.folder = Path(directory)
+                self.r.anchor()
+                anchor, _, _ = self.r.validate_anchor()
+                self.r.receipt = dict(id='prior', anchor=anchor, gmSession='aw-10',
+                    leaseType='interaction', leaseOwner='recovery', steps={
+                        'lease-0': dict(phase='returned', receipt={'token':'original'}),
+                        'revive-3': dict(phase='returned', receipt={'commandTransportWritten':True})})
+                self.r.persist()
+                pending = self.r.folder/'pending.json'
+                m.save(pending, {'id':'prior'})
+                self.r.rpc = Mock()
+                if after_restore:
+                    def call(method, args):
+                        if method.endswith('spell_toolkit'):
+                            raise ConnectionError('toolkit unavailable')
+                        self.assertEqual(args['token'], 'original')
+                        return {'token':'original'}
+                    self.r.rpc.call.side_effect = call
+                else:
+                    self.r.wait = Mock(side_effect=ConnectionError('status unavailable'))
+                with self.assertRaises(ConnectionError):
+                    self.r.recover('new-whisper')
+                self.assertTrue(pending.exists())
+                self.assertEqual(self.r.receipt['phase'], 'held')
+                if after_restore:
+                    self.assertEqual(self.r.receipt['steps']['release-lease-0']['phase'], 'returned')
+                else:
+                    self.r.rpc.call.assert_not_called()
+                    del self.r.wait
+
+    def unobserved_command(self, kind):
+        self.r.anchor()
+        self.r.groups = Mock(return_value={})
+        self.r.root, self.r.config = self.r.folder, {}
+        self.r.rpc, self.r.gm = Mock(), Mock()
+        issued, lease = [], [None]
+        def displace():
+            self.actions['position'] = dict(self.pos, known=True, mapKnown=True, estimated=True, x=46.)
+        if kind == 'revive':
+            self.owner.update(alive=False, x=50.)
+        else:
+            displace()
+        def command(rpc, config, text, **kwargs):
+            issued.append(text)
+            if kind == 'revive':
+                displace()
+            return dict(commandTransportWritten=True, completion='effect_not_yet_verified')
+        def call(method, args):
+            if method.endswith('acquire_interaction'):
+                lease[0] = lease[0] or 'original'
+                return dict(token=lease[0])
+            if method.endswith('release_interaction'):
+                self.assertEqual(args['token'], lease[0])
+                lease[0] = None
+                return {}
+            if method.endswith('spell_toolkit'):
+                return {'spells':[{'spellId':72423,'known':True},{'spellId':21463,'known':True}]}
+            self.fail('Unexpected operation ' + method)
+        self.r.rpc.call.side_effect = call
+        self.r.gm.execute_command.side_effect = command
+        with patch.dict(m.NAMES, {'3':'Joel'}, clear=True), patch.object(m.time, 'monotonic', side_effect=itertools.count()), patch.object(m.time, 'sleep'):
+            for request in ('original-whisper', 'next-whisper'):
+                if kind == 'revive':
+                    self.actions.pop('position', None)
+                with self.assertRaises(ValueError):
+                    self.r.recover(request)
+        self.assertEqual(len(issued), 1, issued)
+        self.assertEqual(self.r.receipt['id'], 'original-whisper')
+        self.assertTrue((self.r.folder/'pending.json').exists())
+        self.assertEqual(self.r.receipt['phase'], 'held')
+
+    def test_unobserved_return_never_repeats_on_new_whisper(self):
+        self.unobserved_command('return')
+
+    def test_unobserved_named_revive_never_repeats_on_new_whisper(self):
+        self.unobserved_command('revive')
 
 if __name__=='__main__': unittest.main()
