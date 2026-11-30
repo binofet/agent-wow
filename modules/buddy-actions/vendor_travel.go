@@ -38,10 +38,10 @@ func (s *Service) vendorTravelContextLocked(ctx context.Context, r *actionsv1.Ap
 	if !s.refreshPositionLocked(w) {
 		return nil, "vendor_travel_authoritative_position_changed"
 	}
-	if !w.Self.SpeedsKnown || math.Abs(float64(w.Self.RunSpeed)-7) > 0.01 || math.IsNaN(float64(w.Self.RunSpeed)) {
+	if observedRunSpeed(w.Self) == 0 {
 		return nil, "vendor_travel_supported_normal_ground_required"
 	}
-	if len(w.QuestGivers) > 64 || len(w.NearbyCreatures) > 32 || len(w.LootableCorpses) > 64 {
+	if len(w.QuestGivers) > 64 || len(w.LootableCorpses) > 64 {
 		return nil, "vendor_travel_observations_exceed_bounds"
 	}
 	entry := uint32(r.NpcGuid >> 24 & 0xffffff)
@@ -129,6 +129,7 @@ func (s *Service) TravelVendor(ctx context.Context, r *actionsv1.ApproachQuestRe
 		return nil, nil
 	}
 	from, to, revision, baseRevision, root, mapID := s.pos, target.position, target.revision, s.positionRevision, s.navDataDir, s.posMap
+	intervalSpeed := observedRunSpeed(s.lastWorld.GetSelf())
 	arrived, why := false, ""
 	if s.state.Reason != phase || s.state.Moving != moving {
 		why = "vendor_travel_interrupted_by_controller_change"
@@ -186,6 +187,11 @@ func (s *Service) TravelVendor(ctx context.Context, r *actionsv1.ApproachQuestRe
 	s.state.NavAvailable, s.state.NavReason = true, "client_navmesh_route_verified"
 	s.mu.Unlock()
 	expected, index := from, 0
+	stepCtx := withMovementPrewriteGuard(call, func(_ context.Context, w *worldv1.SnapshotResponse) (*worldv1.SnapshotResponse, bool) {
+		speed := observedRunSpeed(w.GetSelf())
+		return w, w.GetVisitRevision() == target.visit && safeQuestCharacter(w, s.selfGUID) == "" &&
+			speed > 0 && (!s.state.Moving || speed >= intervalSpeed)
+	})
 	for step := 0; step < 150; step++ {
 		s.mu.Lock()
 		if !s.ownsVendorTravel(r) {
@@ -204,6 +210,9 @@ func (s *Service) TravelVendor(ctx context.Context, r *actionsv1.ApproachQuestRe
 		}
 		if why == "" && s.posMap != mapID {
 			why = "vendor_travel_map_changed"
+		}
+		if why == "" && current.visit != target.visit {
+			why = "vendor_travel_visit_changed"
 		}
 		if why == "" && (s.positionRevision != baseRevision || distance(s.pos, expected) > 0.05) {
 			why = "vendor_travel_position_changed_during_planning"
@@ -239,7 +248,11 @@ func (s *Service) TravelVendor(ctx context.Context, r *actionsv1.ApproachQuestRe
 			}
 			return nil, nil
 		}
-		if !s.mapNavigationStepLocked(call, path, &index) {
+		// A speed update has no position in the elapsed interval. Apply a
+		// faster pace only after a checkpoint has actually been written.
+		intervalSpeed = math.Min(intervalSpeed, observedRunSpeed(s.lastWorld.GetSelf()))
+		before := s.posAt
+		if !s.navigationStepAtSpeedLocked(stepCtx, path, &index, finite, intervalSpeed) {
 			s.state.Reason = "vendor_travel_step_or_transport_failed"
 			if call.Err() != nil {
 				s.state.Reason = "vendor_travel_canceled_or_time_limit"
@@ -250,13 +263,16 @@ func (s *Service) TravelVendor(ctx context.Context, r *actionsv1.ApproachQuestRe
 			}
 			return nil, nil
 		}
+		if !moving || !s.posAt.Equal(before) {
+			intervalSpeed = observedRunSpeed(s.lastWorld.GetSelf())
+		}
 		expected = s.pos
 		stepPhase, stepMoving := s.state.Reason, s.state.Moving
 		current, why = s.vendorTravelContextLocked(call, r)
 		if why == "" && (s.state.Reason != stepPhase || s.state.Moving != stepMoving) {
 			why = "vendor_travel_interrupted_by_controller_change"
 		}
-		if why == "" && (s.posMap != mapID || s.positionRevision != baseRevision || s.pos != expected || current.position != to || current.revision != revision) {
+		if why == "" && (s.posMap != mapID || s.positionRevision != baseRevision || s.pos != expected || current.visit != target.visit || current.position != to || current.revision != revision) {
 			why = "vendor_travel_policy_observation_changed"
 		}
 		if why == "" {

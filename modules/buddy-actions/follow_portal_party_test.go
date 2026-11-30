@@ -83,8 +83,15 @@ func TestOrdinaryFollowFromOutsideEntranceRequiresPartyDestination(t *testing.T)
 			s.encounterVisit.mapID = 0
 			seedSyntheticPortalWorldScope(f, 9)
 			ctx := context.Background()
+			// Exercise the party-destination decision with the shipped policy
+			// on the same host used for its initial entrance sighting.
+			host := newFollowPolicySession(t, s, f)
+			s.UseHostFollowPolicy()
 			toggle(t, s, true)
 			s.Tick(ctx)
+			if s.followPortal.witness == 0 || !s.followPortal.requiresPartyZone || s.followPortal.portal.trigger != 286 || s.formation.sourceRevision != host.runtime.Status().Revision {
+				t.Fatalf("expected a current exterior sighting before owner loss: %+v, policy=%v", s.followPortal, s.formation.lastFailure)
+			}
 			f.world.Owner.Present, f.world.Owner.MapKnown, f.world.Owner.PositionKnown = false, false, false
 			for range 4 {
 				advance(250 * time.Millisecond)
