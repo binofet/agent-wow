@@ -225,6 +225,72 @@ func testConsumableUnknownAcrossReload(t *testing.T, food bool) {
 	if out.Output["action"] != nil || out.Output["hold"] == true || host.Status().Pending != 0 {
 		t.Fatal("unknown use replayed or blocked ordinary policy after reload", out.Output, host.Status())
 	}
+	if food {
+		return
+	}
+	t.Run("later_visit_receipt", func(t *testing.T) {
+		original := action["requestId"]
+		set := view["consumableContext"].(map[string]any)["selfAuras"].(map[string]any)
+		set["targetGuid"] = obs["selfGuid"]
+		receipt := map[string]any{"requestId": original, "kind": "drink", "spellId": wantSpell}
+		view["lastConsumableUse"] = receipt
+		set["auras"] = []any{map[string]any{"spellId": wantSpell, "casterGuid": obs["selfGuid"], "positive": true}}
+		if d := step(true); d.Output["action"] != nil {
+			t.Fatal("active drink replayed", d.Output)
+		}
+		obs["visitId"] = "2"
+		self := obs["players"].(map[string]any)["6"].(map[string]any)
+		self["inCombat"] = true
+		set["auras"] = []any{}
+		assertUnresolved := func() {
+			t.Helper()
+			d := step(true)
+			mem, err := host.State(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, _ := mem.Checkpoint["data"].(map[string]any)["attempt"].(map[string]any)
+			if d.Output["action"] != nil || d.Output["hold"] == true || attempt["id"] != original || attempt["sent"] != true {
+				t.Fatal("unresolved drink lost or replayed", d.Output, attempt)
+			}
+		}
+		assertUnresolved()
+		receipt["inventoryConfirmed"], receipt["baselineAuraRevision"], set["revision"] = true, "1", "2"
+		assertUnresolved()
+		receipt["requestId"], receipt["inventoryConfirmed"], receipt["auraObserved"] = "different-use", true, true
+		assertUnresolved()
+		receipt["requestId"] = original
+		set["auras"] = []any{map[string]any{"spellId": wantSpell, "casterGuid": obs["selfGuid"], "positive": true}}
+		assertUnresolved()
+		set["auras"], set["complete"] = []any{}, false
+		assertUnresolved()
+		set["complete"] = true
+		if d := step(false); d.Output["phase"] != "drink_aura_ended" || d.Output["action"] != nil || d.Output["hold"] == true {
+			t.Fatal("exact completed drink remained stuck after changing visit", d.Output)
+		}
+		if d := step(true); d.Output["action"] != nil {
+			t.Fatal("started another rest during combat", d.Output)
+		}
+		self["inCombat"] = false
+		fresh := step(true)
+		lease, _ := fresh.Output["action"].(map[string]any)
+		if lease["mode"] != "acquire" || fresh.Output["requestId"] == original {
+			t.Fatal("quiet receiving visit did not start a distinct rest", fresh.Output)
+		}
+		receive(fresh, map[string]any{"capability": "movement_owner", "mode": "acquire", "owner": lease["owner"], "result": map[string]any{"token": "next-rest"}}, behavior.ActionConfirmed)
+		obs["navigation"].(map[string]any)["movementOwner"] = map[string]any{"active": true, "owner": lease["owner"], "remainingMs": "2000"}
+		next := step(true)
+		use, _ := next.Output["action"].(map[string]any)
+		if use["capability"] != "consume" || use["spellId"] != wantSpell || use["requestId"] != fresh.Output["requestId"] {
+			t.Fatal("fresh owned rest did not produce its exact new item use", next.Output)
+		}
+		receive(next, map[string]any{"capability": "consume", "requestId": use["requestId"]}, behavior.ActionSettledUnverified)
+		view["lastConsumableUse"] = map[string]any{"requestId": use["requestId"], "serverRejected": true}
+		obs["visitId"] = "3"
+		if d := step(true); d.Output["phase"] != "server_rejected" || d.Output["action"].(map[string]any)["token"] != "next-rest" {
+			t.Fatal("late rejection did not release the outstanding rest lease", d.Output)
+		}
+	})
 }
 
 func TestConsumableLuaRequiresClockLeaseAndAvoidsActiveFoodBuff(t *testing.T) {
