@@ -33,6 +33,25 @@ local function request_id(value)
     return value.technique .. ":" .. (value.targetGuid or value.mark or "auto")
 end
 
+-- A push is an explicit order for this body and this visit. Losing the
+-- order never settles a previously issued spell.
+local function lyceum_push(obs)
+    local push=state.lyceumPush
+    if push and obs.sessionId==push.sessionId and obs.selfGuid==push.selfGuid and
+       obs.visitId==push.visitId and obs.mapId==230 and not (obs.navigation or {}).independent then return push end
+end
+
+local function commit_pack_cast(action,sequence,now,gcd)
+    local request="lyceum:"..state.visitId..":"..sequence
+    state.pushCast={request=request,spell=action.spellId,sequence=sequence,at=now,gcd=gcd}
+    return request
+end
+
+local function pack_cast_available(sequence,now)
+    local cast=state.pushCast
+    return not cast or cast.resolved==true and cast.sequence~=sequence and now>=cast.at+(cast.gcd or 0)
+end
+
 local function cancel(value, stop_movement)
     local requests = {}
     for _, row in ipairs(state.requests) do
@@ -89,6 +108,16 @@ local function on_event(event)
     if event.receipt and terminal[event.receipt.outcome] then state.settledAt = state.sequence end
     if event.receipt then
         local payload, outcome = event.receipt.payload or {}, event.receipt.outcome
+        local cast=state.pushCast
+        if cast and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
+           (not cast.actionId or cast.actionId==event.receipt.action_id) and
+           (payload.policy_request_id==cast.request or not payload.policy_request_id and cast.actionId==event.receipt.action_id) and
+           (payload.spell_id==cast.spell or outcome=="not_dispatched" and payload.admissionRejected and payload.transport_written==false) then
+            cast.actionId=event.receipt.action_id
+            cast.resolved=outcome=="confirmed" or outcome=="not_dispatched" and payload.transport_written==false or
+                outcome=="failed" and payload.phase=="server_rejected_no_replay" or
+                terminal[outcome] and (payload.server_cast_go==true or payload.phase=="channel_ended_effect_unverified")
+        end
         local r=state.bodyInput
         if r and r.sequence and payload.capability=="move_body" and payload.policy_request_id=="move_body:"..r.id and
            guid(event.receipt.action_id) and (not r.receipt or r.receipt.action_id==event.receipt.action_id) and
@@ -161,11 +190,23 @@ local function on_event(event)
         local obs=event.value or {}
         if state.session and state.session~=obs.sessionId then state.pull=nil end
         local self=(obs.players or {})[obs.selfGuid]
+        state.canStartPush=obs.mapId==230 and self and self.present and self.aliveKnown and self.alive and
+            not (obs.navigation or {}).independent or nil
+        if not lyceum_push(obs) or self and self.aliveKnown and not self.alive then state.lyceumPush=nil end
         if self and self.aliveKnown==true and self.alive==false then state.pull=nil end
         state.session,state.visitId,state.selfGuid,state.mapId=obs.sessionId,obs.visitId,obs.selfGuid,obs.mapId
     end
     if event.kind ~= "command" or type(event.value) ~= "table" then return true end
     local value = event.value
+    if value.task=="lyceum_push" then
+        if state.session and state.mapId==230 and guid(value.selfGuid) and value.selfGuid==state.selfGuid and
+           guid(value.visitId) and value.visitId==state.visitId and type(value.enabled)=="boolean" then
+            if value.enabled and state.canStartPush then
+                state.lyceumPush=state.lyceumPush or {sessionId=state.session,selfGuid=value.selfGuid,visitId=value.visitId}
+            elseif not value.enabled then state.lyceumPush=nil end
+        end
+        return true
+    end
     if value.task=="move_body" then
         if not valid_body_input(value) or value.selfGuid~=state.selfGuid or value.visitId~=state.visitId or not state.session then return true end
         state.bodyInputSeen=state.bodyInputSeen or {}
@@ -297,7 +338,9 @@ local function refresh(obs)
         end
         row.controlActive = row.visitId == obs.visitId and observed_control(obs, row) or false
         if row.controlActive then row.controlPending = nil end
-        if not dead and not (row.controlActive and row.maintain == false) then requests[#requests+1] = row end
+        local unused_default=lyceum_push(obs) and row.id=="automatic:polymorph" and
+            not row.controlActive and not row.controlPending and not row.stealthPending
+        if not dead and not unused_default and not (row.controlActive and row.maintain == false) then requests[#requests+1] = row end
     end
     state.requests = requests
 end
@@ -423,7 +466,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         else return nil,{pending=true,phase="waiting_for_control_stop",targetGuid=stop.targetGuid} end
     end
     if planned_control then cancel({id="automatic:polymorph"}) end
-    if not planned_control and #state.requests == 0 and state.autoPolymorph ~= false and highest_spell(obs,"polymorph") then
+    if not planned_control and not lyceum_push(obs) and #state.requests == 0 and state.autoPolymorph ~= false and highest_spell(obs,"polymorph") then
         local automatic = {id="automatic:polymorph",technique="polymorph",auto=true,maintain=true,behind=false}
         local target = automatic_target(obs,automatic,focusGuid)
         if target then
@@ -548,6 +591,12 @@ end
 local function import_state(saved)
     if saved.version ~= 1 or type(saved.data) ~= "table" or type(saved.data.requests) ~= "table" or
        #saved.data.requests > 8 then return false end
+    local push,cast=saved.data.lyceumPush,saved.data.pushCast
+    if push and (type(push)~="table" or type(push.sessionId)~="string" or
+        not guid(push.selfGuid) or not guid(push.visitId)) then return false end
+    if cast and (type(cast)~="table" or type(cast.request)~="string" or not spell_id(cast.spell) or
+        not guid(cast.sequence) or type(cast.at)~="number" or type(cast.gcd)~="number" or
+        cast.actionId and not guid(cast.actionId)) then return false end
     local body=saved.data.bodyInput
     if saved.data.bodyInputSeen~=nil and type(saved.data.bodyInputSeen)~="table" or body and
        (not valid_body_input(body) or type(body.sessionId)~="string" or type(body.phase)~="string" or
@@ -1456,4 +1505,5 @@ local function ranged_finish(selected)
 end
 
 return {on_event=on_event, export_state=export_state, import_state=import_state, body_input=body_input,
+        lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}

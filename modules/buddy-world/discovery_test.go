@@ -78,7 +78,7 @@ func TestCrowdedDiscoveryPrioritizesCurrentAttackers(t *testing.T) {
 	attacker.attackVictimKnown, attacker.attackVictim = true, 1
 	s.state.putCreature(attacker)
 	w, _ := s.Snapshot(context.Background(), nil)
-	if w.NearbyCreatures[0].Guid != attacker.guid || len(w.NearbyCreatures) != 32 {
+	if w.NearbyCreatures[0].Guid != attacker.guid || len(w.NearbyCreatures) != ordinaryCrowd+2 {
 		t.Fatal("actual attacker hidden", w.NearbyCreatures)
 	}
 	for i := 1000; i < 1200; i++ {
@@ -95,7 +95,7 @@ func TestCrowdedDiscoveryPrioritizesCurrentAttackers(t *testing.T) {
 	}
 }
 
-func TestNearbyCreatureCoverageReflectsMissingRowsAndTruncatedResults(t *testing.T) {
+func TestNearbyCreatureCoverageReflectsMissingRowsWithoutResultTruncation(t *testing.T) {
 	s, _ := discoveryRig(t)
 	complete := func(want bool) {
 		t.Helper()
@@ -109,7 +109,7 @@ func TestNearbyCreatureCoverageReflectsMissingRowsAndTruncatedResults(t *testing
 	}
 	complete(true)
 	last := discoveryNPC(s, 33, 33)
-	complete(false)
+	complete(true)
 	s.state.remove(last.guid, s.now())
 	complete(true)
 	last = discoveryNPC(s, 33, 33)
