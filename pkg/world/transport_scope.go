@@ -298,7 +298,7 @@ func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv
 			return nil
 		}
 	}
-	if requested != nil && op == opcode.CMSGUseItem {
+	if requested != nil && (op == opcode.CMSGUseItem || op == opcode.CMSGSocketGems) {
 		// Item ownership and its selected target are checked by the caller and realm.
 		// The socket owns the final connection/body/visit boundary.
 		if t.exhausted || !sameTransferVisit(t.scope, requested) {

@@ -63,6 +63,7 @@ message Operation {
   uint32 baseline_ammo_entry = 32;
   bool ammo_confirmed = 33;
   ItemEnhancementApplication enhancement = 34;
+  GemSocketApplication socketing = 35;
 }
 message State {
   string session_id = 1;
@@ -274,6 +275,21 @@ message RollRequest {
   uint64 visit_id = 6;
   uint32 expected_loot_slot = 7;
 }
+// Zero-based native socket index. Each selected gem is an exact carried singleton.
+message SocketGem { uint32 socket_index = 1; ItemRef source = 2; }
+message GemSocketEffect { uint32 socket_index = 1; ItemRef source = 2; uint32 enchantment_id = 3; }
+message GemSocketApplication {
+  uint64 visit_revision = 1; uint64 equipped_item_guid = 2; uint32 equipped_entry = 3;
+  repeated GemSocketEffect gems = 4; repeated uint32 previous_socket_enchantment_ids = 5;
+  bool effect_confirmed = 6;
+}
+message SocketGemsRequest {
+  string session_id = 1; string request_id = 2; uint64 self_guid = 3; uint64 visit_revision = 4;
+  uint64 expected_revision = 5; uint64 expected_inventory_revision = 6; uint64 expected_equipment_revision = 7;
+  uint32 equipment_slot = 8; uint64 equipped_item_guid = 9; uint32 equipped_entry = 10;
+  repeated uint32 expected_socket_enchantment_ids = 11; repeated SocketGem gems = 12;
+}
+
 service BuddyInventory {
   rpc Rolls(google.protobuf.Empty) returns (RollState);
   rpc Roll(RollRequest) returns (RollState);
@@ -284,6 +300,7 @@ service BuddyInventory {
   rpc Equip(EquipRequest) returns (State);
   rpc EquipGear(EquipGearRequest) returns (State);
   rpc ApplyItemEnhancement(ApplyItemEnhancementRequest) returns (State);
+  rpc SocketGems(SocketGemsRequest) returns (State);
   rpc SelectAmmo(SelectAmmoRequest) returns (State);
   rpc Sell(SellRequest) returns (State);
   rpc Drink(DrinkRequest) returns (DrinkReceipt);

@@ -132,6 +132,9 @@ func exactVector(expected, actual view) bool {
 	return true
 }
 func expectedAfter(before view, r *inventoryv1.Operation, bag itemMetadata) (view, error) {
+	if r.Kind == "socket_gems" {
+		return expectedSocketAfter(before, r)
+	}
 	if r.Kind == "equip_gear" {
 		return expectedGearAfter(before, r)
 	}
