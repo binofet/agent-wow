@@ -243,7 +243,9 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 			players[member] = p
 		}
 	}
-	for _, patient := range w.NearbyPlayers {
+	// World keeps the observed owner outside NearbyPlayers. A friendly owner
+	// need not belong to this observer's party to remain a factual patient.
+	for _, patient := range append([]*worldv1.PlayerState{w.GetOwner()}, w.NearbyPlayers...) {
 		if patient.GetPresent() && patient.GetMapKnown() && patient.MapId == w.Self.MapId &&
 			observedHealingPlayer(w, patient.Guid) == patient && s.healingAllyLocked(w, patient, online) {
 			players[patient.Guid] = patient

@@ -103,15 +103,18 @@ end}`, "decide:"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := standalonePolicyFile(t, `return {decide=function(input)return {kind="previous_success"}end}`)
+			// Isolate semantic fault classification from the separate default-5ms
+			// watchdog proof above; budget exhaustion must still fail this test.
+			args := []string{"--source", path, "--execution-ms", "100"}
 			var previous bytes.Buffer
-			if err := run([]string{"--source", path}, strings.NewReader(`{}`), &previous); err != nil || !strings.Contains(previous.String(), "previous_success") {
+			if err := run(args, strings.NewReader(`{}`), &previous); err != nil || !strings.Contains(previous.String(), "previous_success") {
 				t.Fatal("healthy preceding stateless invocation failed", err, previous.String())
 			}
 			if err := os.WriteFile(path, []byte(test.source), 0600); err != nil {
 				t.Fatal(err)
 			}
 			var stdout bytes.Buffer
-			err := run([]string{"--source", path}, strings.NewReader(`{}`), &stdout)
+			err := run(args, strings.NewReader(`{}`), &stdout)
 			if err == nil || errors.Is(err, behavior.ErrExecutionBudget) || !strings.Contains(err.Error(), test.diagnostic) || stdout.Len() != 0 {
 				t.Fatal("fault published an intermediate/old result or lost its actual cause", err, stdout.String())
 			}
