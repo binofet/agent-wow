@@ -78,6 +78,11 @@ func (s *Service) encounterSupportLocked(ctx context.Context, w *worldv1.Snapsho
 		}
 	}
 	if s.interruptCasterAvailableLocked(w) {
+		caster := playerPosition(self)
+		if s.matchesCurrentEncounterVisitLocked(w) && s.hasCurrentClientPoseLocked(w) {
+			// The realm need not echo the movement that brought this body into range.
+			caster = s.pos
+		}
 		seen := map[uint64]bool{}
 		for _, rows := range [][]*worldv1.CreatureState{w.NearbyCreatures, {w.OwnerTarget, w.RequestedCreature}} {
 			for _, enemy := range rows {
@@ -95,11 +100,10 @@ func (s *Service) encounterSupportLocked(ctx context.Context, w *worldv1.Snapsho
 						continue
 					}
 					reach := interruptRange(rank, self, enemy)
-					d := distance(playerPosition(self), position{enemy.X, enemy.Y, enemy.Z, enemy.Orientation})
 					out.Interrupts = append(out.Interrupts, &actionsv1.InterruptOption{
 						TargetGuid: enemy.Guid, SpellId: rank.ID, EnemySpellId: cast.SpellId, CastRevision: cast.Revision,
 						RemainingMs: uint32(min(cast.RemainingMs, math.MaxUint32)), Healing: healing,
-						CanApproach: true, Ready: d >= rank.MinHostile && d <= reach, RangeYards: float32(reach),
+						CanApproach: true, Ready: interruptInRange(caster, enemy, rank.MinHostile, reach), RangeYards: float32(reach),
 					})
 				}
 			}
@@ -156,7 +160,7 @@ func (s *Service) interruptRankAvailableLocked(r spellcatalog.Spell, self *world
 
 func interruptRange(r spellcatalog.Spell, self *worldv1.PlayerState, enemy *worldv1.CreatureState) float64 {
 	reach := r.MaxHostile
-	if self.CombatReachKnown && enemy.CombatReachKnown {
+	if self.GetCombatReachKnown() && enemy.GetCombatReachKnown() {
 		reach = math.Max(reach, float64(self.CombatReach+enemy.CombatReach)+4.0/3.0)
 	}
 	return reach
