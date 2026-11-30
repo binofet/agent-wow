@@ -10,6 +10,7 @@ import (
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/maps"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -36,17 +37,19 @@ type sessionAPI interface {
 	InvokeModule(context.Context, *modv1.InvokeModuleRequest, ...grpc.CallOption) (*modv1.InvokeModuleResponse, error)
 }
 type operation struct {
-	request                 proto.Message
-	receipt                 *inventoryv1.Operation
-	baseline                view
-	expected                view
-	token                   string
-	ctx                     context.Context
-	cancel                  context.CancelFunc
-	attempted               bool
-	useCount                byte
-	multiCharge             bool
-	enhancementVisitRetired bool
+	request                                                     proto.Message
+	receipt                                                     *inventoryv1.Operation
+	baseline                                                    view
+	expected                                                    view
+	token                                                       string
+	ctx                                                         context.Context
+	cancel                                                      context.CancelFunc
+	attempted                                                   bool
+	useCount                                                    byte
+	multiCharge                                                 bool
+	enhancementVisitRetired                                     bool
+	socketVisitRetired, socketSendReturned, socketNotDispatched bool
+	socketConnection                                            string
 }
 type Service struct {
 	inventoryv1.UnimplementedBuddyInventoryServer
@@ -528,6 +531,8 @@ func (s *Service) gateLocked(op *operation, leased bool) string {
 		}
 	case "apply_item_enhancement":
 		return s.enhancementGateLocked(op, source)
+	case "socket_gems":
+		return s.socketGateLocked(op)
 	case "sell":
 		if !m.disposable() || m.sellPrice == 0 || m.sellPrice != r.UnitSellPriceCopper {
 			return "exact_safe_gray_junk_positive_price_required"
@@ -769,6 +774,9 @@ func (s *Service) run(op *operation) {
 		op.useCount = s.itemUseCount
 		code = opcode.CMSGUseItem
 		payload = equippedItemUsePayload(r.Source, r.Enhancement.SpellId, op.useCount, r.Enhancement.EquippedItemGuid)
+	case "socket_gems":
+		code = opcode.CMSGSocketGems
+		payload = socketPacket(r.Socketing)
 	case "sell":
 		code = opcode.CMSGSellItem
 		payload = sellPacket(r.VendorGuid, r.Source.ItemGuid, r.Source.StackCount)
@@ -784,14 +792,26 @@ func (s *Service) run(op *operation) {
 	r.Reason = "awaiting_actual_server_inventory_evidence"
 	s.state.Revision++
 	s.mu.Unlock()
-	_, sendErr := s.session.SendPacket(op.ctx, &modv1.SendPacketRequest{Opcode: code, Payload: payload})
+	packet := &modv1.SendPacketRequest{Opcode: code, Payload: payload}
+	if r.Kind == "socket_gems" {
+		packet.TransportScope = proto.Clone(w.GetSelfMotionAuthority().GetTransportScope()).(*modv1.TransportScope)
+	}
+	_, sendErr := s.session.SendPacket(op.ctx, packet)
 	s.mu.Lock()
 	r.TransportWritten = sendErr == nil
+	if r.Kind == "socket_gems" {
+		op.socketSendReturned = true
+		op.socketNotDispatched = modcb.PacketWasNotDispatched(sendErr)
+	}
 	if sendErr == nil {
 		s.state.TransportWrites++
 	}
 	s.mu.Unlock()
 	unlockWrite()
+	if op.socketNotDispatched {
+		s.finish(op, "BLOCKED", "socket_packet_known_not_dispatched")
+		return
+	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -829,6 +849,10 @@ func (s *Service) evidenceLocked(v view) {
 	r.ObservedEquipmentRevision = v.w.SelfEquipmentRevision
 	r.ObservedCopperRevision = v.w.SelfCopperRevision
 	r.ObservedCopper = v.w.SelfCopper
+	if r.Kind == "socket_gems" {
+		s.socketEvidenceLocked(op, v)
+		return
+	}
 	if r.Kind == "apply_item_enhancement" {
 		s.enhancementEvidenceLocked(op, v)
 		return
@@ -881,6 +905,7 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.observeEnhancementBoundaryLocked(p.Opcode)
+	s.observeSocketBoundaryLocked(p.Opcode)
 	s.observeConsumableErrorLocked(p)
 	defer s.reportRollEffectsLocked(ctx)
 	if s.observeRollPacketLocked(p) {
@@ -899,13 +924,17 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 		return &emptypb.Empty{}, nil
 	}
 	op := s.active
-	if op == nil && s.last != nil && s.last.receipt.Enhancement != nil && s.last.receipt.Status == "OUTCOME_UNCONFIRMED" {
+	if op == nil && s.last != nil && (s.last.receipt.Enhancement != nil || s.last.receipt.Socketing != nil) && s.last.receipt.Status == "OUTCOME_UNCONFIRMED" {
 		op = s.last
 	}
 	if op == nil || !op.attempted {
 		return &emptypb.Empty{}, nil
 	}
 	r := op.receipt
+	if r.Kind == "socket_gems" {
+		s.observeSocketErrorLocked(op, p)
+		return &emptypb.Empty{}, nil
+	}
 	if r.Enhancement != nil && (op.enhancementVisitRetired || !s.known || s.state.WorldVisitRevision != r.Enhancement.VisitRevision ||
 		r.Status == "CONFIRMED" || r.Status == "SERVER_REJECTED") {
 		return &emptypb.Empty{}, nil
@@ -917,7 +946,7 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 		r.Status, r.Reason = "SERVER_REJECTED", "matching_server_enhancement_spell_rejection"
 		s.state.Revision++
 	}
-	if p.Opcode == opcode.SMSGInventoryChangeFailure {
+	if p.Opcode == opcode.SMSGInventoryChangeFailure && r.Kind != "socket_gems" {
 		f, e := parseInventoryChangeFailure(p.Payload)
 		if e != nil {
 			s.state.MalformedPackets++

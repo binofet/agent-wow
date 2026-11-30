@@ -7,6 +7,8 @@ import (
 )
 
 type itemMetadata struct {
+	socketColors                                                                                          [3]uint32
+	socketBonus, gemProperties                                                                            uint32
 	name                                                                                                  string
 	known                                                                                                 bool
 	sellPrice                                                                                             uint32
@@ -197,6 +199,8 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 	m.pageText, m.startQuest, m.lockID = tail[0], tail[3], tail[4]
 	m.maxDurability, m.bagFamily, m.duration = tail[11], tail[14], tail[26]
 	m.itemSet, m.itemLimitCategory = tail[10], tail[27]
+	m.socketColors = [3]uint32{tail[16], tail[18], tail[20]}
+	m.socketBonus, m.gemProperties = tail[22], tail[23]
 	for _, index := range []int{7, 8, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 28} {
 		m.specialArmor = m.specialArmor || tail[index] != 0
 	}

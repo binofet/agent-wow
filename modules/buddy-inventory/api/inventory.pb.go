@@ -318,6 +318,7 @@ type Operation struct {
 	BaselineAmmoEntry         uint32                      `protobuf:"varint,32,opt,name=baseline_ammo_entry,json=baselineAmmoEntry,proto3" json:"baseline_ammo_entry,omitempty"`
 	AmmoConfirmed             bool                        `protobuf:"varint,33,opt,name=ammo_confirmed,json=ammoConfirmed,proto3" json:"ammo_confirmed,omitempty"`
 	Enhancement               *ItemEnhancementApplication `protobuf:"bytes,34,opt,name=enhancement,proto3" json:"enhancement,omitempty"`
+	Socketing                 *GemSocketApplication       `protobuf:"bytes,35,opt,name=socketing,proto3" json:"socketing,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
 }
@@ -586,6 +587,13 @@ func (x *Operation) GetAmmoConfirmed() bool {
 func (x *Operation) GetEnhancement() *ItemEnhancementApplication {
 	if x != nil {
 		return x.Enhancement
+	}
+	return nil
+}
+
+func (x *Operation) GetSocketing() *GemSocketApplication {
+	if x != nil {
+		return x.Socketing
 	}
 	return nil
 }
@@ -3937,6 +3945,335 @@ func (x *RollRequest) GetExpectedLootSlot() uint32 {
 	return 0
 }
 
+// Zero-based native socket index. Each selected gem is an exact carried singleton.
+type SocketGem struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SocketIndex   uint32                 `protobuf:"varint,1,opt,name=socket_index,json=socketIndex,proto3" json:"socket_index,omitempty"`
+	Source        *ItemRef               `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SocketGem) Reset() {
+	*x = SocketGem{}
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SocketGem) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SocketGem) ProtoMessage() {}
+
+func (x *SocketGem) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SocketGem.ProtoReflect.Descriptor instead.
+func (*SocketGem) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_inventory_inventory_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *SocketGem) GetSocketIndex() uint32 {
+	if x != nil {
+		return x.SocketIndex
+	}
+	return 0
+}
+
+func (x *SocketGem) GetSource() *ItemRef {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+type GemSocketEffect struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SocketIndex   uint32                 `protobuf:"varint,1,opt,name=socket_index,json=socketIndex,proto3" json:"socket_index,omitempty"`
+	Source        *ItemRef               `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	EnchantmentId uint32                 `protobuf:"varint,3,opt,name=enchantment_id,json=enchantmentId,proto3" json:"enchantment_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GemSocketEffect) Reset() {
+	*x = GemSocketEffect{}
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GemSocketEffect) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GemSocketEffect) ProtoMessage() {}
+
+func (x *GemSocketEffect) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GemSocketEffect.ProtoReflect.Descriptor instead.
+func (*GemSocketEffect) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_inventory_inventory_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *GemSocketEffect) GetSocketIndex() uint32 {
+	if x != nil {
+		return x.SocketIndex
+	}
+	return 0
+}
+
+func (x *GemSocketEffect) GetSource() *ItemRef {
+	if x != nil {
+		return x.Source
+	}
+	return nil
+}
+
+func (x *GemSocketEffect) GetEnchantmentId() uint32 {
+	if x != nil {
+		return x.EnchantmentId
+	}
+	return 0
+}
+
+type GemSocketApplication struct {
+	state                        protoimpl.MessageState `protogen:"open.v1"`
+	VisitRevision                uint64                 `protobuf:"varint,1,opt,name=visit_revision,json=visitRevision,proto3" json:"visit_revision,omitempty"`
+	EquippedItemGuid             uint64                 `protobuf:"varint,2,opt,name=equipped_item_guid,json=equippedItemGuid,proto3" json:"equipped_item_guid,omitempty"`
+	EquippedEntry                uint32                 `protobuf:"varint,3,opt,name=equipped_entry,json=equippedEntry,proto3" json:"equipped_entry,omitempty"`
+	Gems                         []*GemSocketEffect     `protobuf:"bytes,4,rep,name=gems,proto3" json:"gems,omitempty"`
+	PreviousSocketEnchantmentIds []uint32               `protobuf:"varint,5,rep,packed,name=previous_socket_enchantment_ids,json=previousSocketEnchantmentIds,proto3" json:"previous_socket_enchantment_ids,omitempty"`
+	EffectConfirmed              bool                   `protobuf:"varint,6,opt,name=effect_confirmed,json=effectConfirmed,proto3" json:"effect_confirmed,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
+}
+
+func (x *GemSocketApplication) Reset() {
+	*x = GemSocketApplication{}
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GemSocketApplication) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GemSocketApplication) ProtoMessage() {}
+
+func (x *GemSocketApplication) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GemSocketApplication.ProtoReflect.Descriptor instead.
+func (*GemSocketApplication) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_inventory_inventory_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *GemSocketApplication) GetVisitRevision() uint64 {
+	if x != nil {
+		return x.VisitRevision
+	}
+	return 0
+}
+
+func (x *GemSocketApplication) GetEquippedItemGuid() uint64 {
+	if x != nil {
+		return x.EquippedItemGuid
+	}
+	return 0
+}
+
+func (x *GemSocketApplication) GetEquippedEntry() uint32 {
+	if x != nil {
+		return x.EquippedEntry
+	}
+	return 0
+}
+
+func (x *GemSocketApplication) GetGems() []*GemSocketEffect {
+	if x != nil {
+		return x.Gems
+	}
+	return nil
+}
+
+func (x *GemSocketApplication) GetPreviousSocketEnchantmentIds() []uint32 {
+	if x != nil {
+		return x.PreviousSocketEnchantmentIds
+	}
+	return nil
+}
+
+func (x *GemSocketApplication) GetEffectConfirmed() bool {
+	if x != nil {
+		return x.EffectConfirmed
+	}
+	return false
+}
+
+type SocketGemsRequest struct {
+	state                        protoimpl.MessageState `protogen:"open.v1"`
+	SessionId                    string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId                    string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	SelfGuid                     uint64                 `protobuf:"varint,3,opt,name=self_guid,json=selfGuid,proto3" json:"self_guid,omitempty"`
+	VisitRevision                uint64                 `protobuf:"varint,4,opt,name=visit_revision,json=visitRevision,proto3" json:"visit_revision,omitempty"`
+	ExpectedRevision             uint64                 `protobuf:"varint,5,opt,name=expected_revision,json=expectedRevision,proto3" json:"expected_revision,omitempty"`
+	ExpectedInventoryRevision    uint64                 `protobuf:"varint,6,opt,name=expected_inventory_revision,json=expectedInventoryRevision,proto3" json:"expected_inventory_revision,omitempty"`
+	ExpectedEquipmentRevision    uint64                 `protobuf:"varint,7,opt,name=expected_equipment_revision,json=expectedEquipmentRevision,proto3" json:"expected_equipment_revision,omitempty"`
+	EquipmentSlot                uint32                 `protobuf:"varint,8,opt,name=equipment_slot,json=equipmentSlot,proto3" json:"equipment_slot,omitempty"`
+	EquippedItemGuid             uint64                 `protobuf:"varint,9,opt,name=equipped_item_guid,json=equippedItemGuid,proto3" json:"equipped_item_guid,omitempty"`
+	EquippedEntry                uint32                 `protobuf:"varint,10,opt,name=equipped_entry,json=equippedEntry,proto3" json:"equipped_entry,omitempty"`
+	ExpectedSocketEnchantmentIds []uint32               `protobuf:"varint,11,rep,packed,name=expected_socket_enchantment_ids,json=expectedSocketEnchantmentIds,proto3" json:"expected_socket_enchantment_ids,omitempty"`
+	Gems                         []*SocketGem           `protobuf:"bytes,12,rep,name=gems,proto3" json:"gems,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
+}
+
+func (x *SocketGemsRequest) Reset() {
+	*x = SocketGemsRequest{}
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SocketGemsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SocketGemsRequest) ProtoMessage() {}
+
+func (x *SocketGemsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_inventory_inventory_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SocketGemsRequest.ProtoReflect.Descriptor instead.
+func (*SocketGemsRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_inventory_inventory_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *SocketGemsRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *SocketGemsRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *SocketGemsRequest) GetSelfGuid() uint64 {
+	if x != nil {
+		return x.SelfGuid
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetVisitRevision() uint64 {
+	if x != nil {
+		return x.VisitRevision
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetExpectedRevision() uint64 {
+	if x != nil {
+		return x.ExpectedRevision
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetExpectedInventoryRevision() uint64 {
+	if x != nil {
+		return x.ExpectedInventoryRevision
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetExpectedEquipmentRevision() uint64 {
+	if x != nil {
+		return x.ExpectedEquipmentRevision
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetEquipmentSlot() uint32 {
+	if x != nil {
+		return x.EquipmentSlot
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetEquippedItemGuid() uint64 {
+	if x != nil {
+		return x.EquippedItemGuid
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetEquippedEntry() uint32 {
+	if x != nil {
+		return x.EquippedEntry
+	}
+	return 0
+}
+
+func (x *SocketGemsRequest) GetExpectedSocketEnchantmentIds() []uint32 {
+	if x != nil {
+		return x.ExpectedSocketEnchantmentIds
+	}
+	return nil
+}
+
+func (x *SocketGemsRequest) GetGems() []*SocketGem {
+	if x != nil {
+		return x.Gems
+	}
+	return nil
+}
+
 var File_modules_buddy_inventory_inventory_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
@@ -3972,7 +4309,7 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"gear_facts\x18\x0f \x01(\v2).warcraftbuddy.inventory.v1.GearItemFactsR\tgearFacts\x120\n" +
 	"\x14ammo_select_eligible\x18\x10 \x01(\bR\x12ammoSelectEligible\x12.\n" +
 	"\x13ammo_blocked_reason\x18\x11 \x01(\tR\x11ammoBlockedReason\x12W\n" +
-	"\x0fenhancement_use\x18\x12 \x01(\v2..warcraftbuddy.inventory.v1.ItemEnhancementUseR\x0eenhancementUse\"\xcd\f\n" +
+	"\x0fenhancement_use\x18\x12 \x01(\v2..warcraftbuddy.inventory.v1.ItemEnhancementUseR\x0eenhancementUse\"\x9d\r\n" +
 	"\tOperation\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x12\n" +
@@ -4011,7 +4348,8 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"ammo_entry\x18\x1f \x01(\rR\tammoEntry\x12.\n" +
 	"\x13baseline_ammo_entry\x18  \x01(\rR\x11baselineAmmoEntry\x12%\n" +
 	"\x0eammo_confirmed\x18! \x01(\bR\rammoConfirmed\x12X\n" +
-	"\venhancement\x18\" \x01(\v26.warcraftbuddy.inventory.v1.ItemEnhancementApplicationR\venhancement\"\xa6\f\n" +
+	"\venhancement\x18\" \x01(\v26.warcraftbuddy.inventory.v1.ItemEnhancementApplicationR\venhancement\x12N\n" +
+	"\tsocketing\x18# \x01(\v20.warcraftbuddy.inventory.v1.GemSocketApplicationR\tsocketing\"\xa6\f\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -4379,8 +4717,37 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\x17expected_offer_revision\x18\x04 \x01(\x04R\x15expectedOfferRevision\x12\x16\n" +
 	"\x06choice\x18\x05 \x01(\tR\x06choice\x12\x19\n" +
 	"\bvisit_id\x18\x06 \x01(\x04R\avisitId\x12,\n" +
-	"\x12expected_loot_slot\x18\a \x01(\rR\x10expectedLootSlot2\xa3\n" +
+	"\x12expected_loot_slot\x18\a \x01(\rR\x10expectedLootSlot\"k\n" +
+	"\tSocketGem\x12!\n" +
+	"\fsocket_index\x18\x01 \x01(\rR\vsocketIndex\x12;\n" +
+	"\x06source\x18\x02 \x01(\v2#.warcraftbuddy.inventory.v1.ItemRefR\x06source\"\x98\x01\n" +
+	"\x0fGemSocketEffect\x12!\n" +
+	"\fsocket_index\x18\x01 \x01(\rR\vsocketIndex\x12;\n" +
+	"\x06source\x18\x02 \x01(\v2#.warcraftbuddy.inventory.v1.ItemRefR\x06source\x12%\n" +
+	"\x0eenchantment_id\x18\x03 \x01(\rR\renchantmentId\"\xc5\x02\n" +
+	"\x14GemSocketApplication\x12%\n" +
+	"\x0evisit_revision\x18\x01 \x01(\x04R\rvisitRevision\x12,\n" +
+	"\x12equipped_item_guid\x18\x02 \x01(\x04R\x10equippedItemGuid\x12%\n" +
+	"\x0eequipped_entry\x18\x03 \x01(\rR\requippedEntry\x12?\n" +
+	"\x04gems\x18\x04 \x03(\v2+.warcraftbuddy.inventory.v1.GemSocketEffectR\x04gems\x12E\n" +
+	"\x1fprevious_socket_enchantment_ids\x18\x05 \x03(\rR\x1cpreviousSocketEnchantmentIds\x12)\n" +
+	"\x10effect_confirmed\x18\x06 \x01(\bR\x0feffectConfirmed\"\xc0\x04\n" +
+	"\x11SocketGemsRequest\x12\x1d\n" +
 	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tself_guid\x18\x03 \x01(\x04R\bselfGuid\x12%\n" +
+	"\x0evisit_revision\x18\x04 \x01(\x04R\rvisitRevision\x12+\n" +
+	"\x11expected_revision\x18\x05 \x01(\x04R\x10expectedRevision\x12>\n" +
+	"\x1bexpected_inventory_revision\x18\x06 \x01(\x04R\x19expectedInventoryRevision\x12>\n" +
+	"\x1bexpected_equipment_revision\x18\a \x01(\x04R\x19expectedEquipmentRevision\x12%\n" +
+	"\x0eequipment_slot\x18\b \x01(\rR\requipmentSlot\x12,\n" +
+	"\x12equipped_item_guid\x18\t \x01(\x04R\x10equippedItemGuid\x12%\n" +
+	"\x0eequipped_entry\x18\n" +
+	" \x01(\rR\requippedEntry\x12E\n" +
+	"\x1fexpected_socket_enchantment_ids\x18\v \x03(\rR\x1cexpectedSocketEnchantmentIds\x129\n" +
+	"\x04gems\x18\f \x03(\v2%.warcraftbuddy.inventory.v1.SocketGemR\x04gems2\x83\v\n" +
 	"\x0eBuddyInventory\x12F\n" +
 	"\x05Rolls\x12\x16.google.protobuf.Empty\x1a%.warcraftbuddy.inventory.v1.RollState\x12V\n" +
 	"\x04Roll\x12'.warcraftbuddy.inventory.v1.RollRequest\x1a%.warcraftbuddy.inventory.v1.RollState\x12E\n" +
@@ -4391,6 +4758,8 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\x05Equip\x12(.warcraftbuddy.inventory.v1.EquipRequest\x1a!.warcraftbuddy.inventory.v1.State\x12\\\n" +
 	"\tEquipGear\x12,.warcraftbuddy.inventory.v1.EquipGearRequest\x1a!.warcraftbuddy.inventory.v1.State\x12r\n" +
 	"\x14ApplyItemEnhancement\x127.warcraftbuddy.inventory.v1.ApplyItemEnhancementRequest\x1a!.warcraftbuddy.inventory.v1.State\x12^\n" +
+	"\n" +
+	"SocketGems\x12-.warcraftbuddy.inventory.v1.SocketGemsRequest\x1a!.warcraftbuddy.inventory.v1.State\x12^\n" +
 	"\n" +
 	"SelectAmmo\x12-.warcraftbuddy.inventory.v1.SelectAmmoRequest\x1a!.warcraftbuddy.inventory.v1.State\x12R\n" +
 	"\x04Sell\x12'.warcraftbuddy.inventory.v1.SellRequest\x1a!.warcraftbuddy.inventory.v1.State\x12[\n" +
@@ -4411,7 +4780,7 @@ func file_modules_buddy_inventory_inventory_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_inventory_inventory_proto_rawDescData
 }
 
-var file_modules_buddy_inventory_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
+var file_modules_buddy_inventory_inventory_proto_msgTypes = make([]protoimpl.MessageInfo, 40)
 var file_modules_buddy_inventory_inventory_proto_goTypes = []any{
 	(*ItemRef)(nil),                     // 0: warcraftbuddy.inventory.v1.ItemRef
 	(*ItemEligibility)(nil),             // 1: warcraftbuddy.inventory.v1.ItemEligibility
@@ -4448,17 +4817,21 @@ var file_modules_buddy_inventory_inventory_proto_goTypes = []any{
 	(*RollReceipt)(nil),                 // 32: warcraftbuddy.inventory.v1.RollReceipt
 	(*RollState)(nil),                   // 33: warcraftbuddy.inventory.v1.RollState
 	(*RollRequest)(nil),                 // 34: warcraftbuddy.inventory.v1.RollRequest
-	nil,                                 // 35: warcraftbuddy.inventory.v1.GearContext.TemplatesEntry
-	(*api.InventoryBag)(nil),            // 36: warcraftbuddy.world.v1.InventoryBag
-	(*api.EquipmentSlotState)(nil),      // 37: warcraftbuddy.world.v1.EquipmentSlotState
-	(*api.ItemEnhancementState)(nil),    // 38: warcraftbuddy.world.v1.ItemEnhancementState
-	(*api1.PlayerAuras)(nil),            // 39: warcraftbuddy.actions.v1.PlayerAuras
-	(*api.CreatureState)(nil),           // 40: warcraftbuddy.world.v1.CreatureState
-	(*api.PlayerState)(nil),             // 41: warcraftbuddy.world.v1.PlayerState
-	(*api.SkillState)(nil),              // 42: warcraftbuddy.world.v1.SkillState
-	(*api2.ItemDetails)(nil),            // 43: warcraftbuddy.trade.v1.ItemDetails
-	(*emptypb.Empty)(nil),               // 44: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),              // 45: agentwow.module.v1.WorldPacket
+	(*SocketGem)(nil),                   // 35: warcraftbuddy.inventory.v1.SocketGem
+	(*GemSocketEffect)(nil),             // 36: warcraftbuddy.inventory.v1.GemSocketEffect
+	(*GemSocketApplication)(nil),        // 37: warcraftbuddy.inventory.v1.GemSocketApplication
+	(*SocketGemsRequest)(nil),           // 38: warcraftbuddy.inventory.v1.SocketGemsRequest
+	nil,                                 // 39: warcraftbuddy.inventory.v1.GearContext.TemplatesEntry
+	(*api.InventoryBag)(nil),            // 40: warcraftbuddy.world.v1.InventoryBag
+	(*api.EquipmentSlotState)(nil),      // 41: warcraftbuddy.world.v1.EquipmentSlotState
+	(*api.ItemEnhancementState)(nil),    // 42: warcraftbuddy.world.v1.ItemEnhancementState
+	(*api1.PlayerAuras)(nil),            // 43: warcraftbuddy.actions.v1.PlayerAuras
+	(*api.CreatureState)(nil),           // 44: warcraftbuddy.world.v1.CreatureState
+	(*api.PlayerState)(nil),             // 45: warcraftbuddy.world.v1.PlayerState
+	(*api.SkillState)(nil),              // 46: warcraftbuddy.world.v1.SkillState
+	(*api2.ItemDetails)(nil),            // 47: warcraftbuddy.trade.v1.ItemDetails
+	(*emptypb.Empty)(nil),               // 48: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),              // 49: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_inventory_inventory_proto_depIdxs = []int32{
 	0,  // 0: warcraftbuddy.inventory.v1.ItemEligibility.item:type_name -> warcraftbuddy.inventory.v1.ItemRef
@@ -4467,78 +4840,85 @@ var file_modules_buddy_inventory_inventory_proto_depIdxs = []int32{
 	4,  // 3: warcraftbuddy.inventory.v1.ItemEligibility.enhancement_use:type_name -> warcraftbuddy.inventory.v1.ItemEnhancementUse
 	0,  // 4: warcraftbuddy.inventory.v1.Operation.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
 	5,  // 5: warcraftbuddy.inventory.v1.Operation.enhancement:type_name -> warcraftbuddy.inventory.v1.ItemEnhancementApplication
-	36, // 6: warcraftbuddy.inventory.v1.State.inventory_bags:type_name -> warcraftbuddy.world.v1.InventoryBag
-	2,  // 7: warcraftbuddy.inventory.v1.State.operation:type_name -> warcraftbuddy.inventory.v1.Operation
-	1,  // 8: warcraftbuddy.inventory.v1.State.items:type_name -> warcraftbuddy.inventory.v1.ItemEligibility
-	37, // 9: warcraftbuddy.inventory.v1.State.equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
-	13, // 10: warcraftbuddy.inventory.v1.State.last_group_roll:type_name -> warcraftbuddy.inventory.v1.GroupRollReceipt
-	18, // 11: warcraftbuddy.inventory.v1.State.last_consumable_use:type_name -> warcraftbuddy.inventory.v1.ConsumableUse
-	17, // 12: warcraftbuddy.inventory.v1.State.consumable_context:type_name -> warcraftbuddy.inventory.v1.ConsumableContext
-	12, // 13: warcraftbuddy.inventory.v1.State.gear_context:type_name -> warcraftbuddy.inventory.v1.GearContext
-	0,  // 14: warcraftbuddy.inventory.v1.ApplyItemEnhancementRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	7,  // 15: warcraftbuddy.inventory.v1.GearTemplate.stats:type_name -> warcraftbuddy.inventory.v1.GearStat
-	8,  // 16: warcraftbuddy.inventory.v1.GearTemplate.damages:type_name -> warcraftbuddy.inventory.v1.GearDamage
-	10, // 17: warcraftbuddy.inventory.v1.GearItemFacts.destinations:type_name -> warcraftbuddy.inventory.v1.GearDestination
-	38, // 18: warcraftbuddy.inventory.v1.GearItemFacts.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
-	35, // 19: warcraftbuddy.inventory.v1.GearContext.templates:type_name -> warcraftbuddy.inventory.v1.GearContext.TemplatesEntry
-	14, // 20: warcraftbuddy.inventory.v1.ConsumableSpell.food_effects:type_name -> warcraftbuddy.inventory.v1.ConsumableAuraEffect
-	15, // 21: warcraftbuddy.inventory.v1.ConsumableMetadata.spells:type_name -> warcraftbuddy.inventory.v1.ConsumableSpell
-	39, // 22: warcraftbuddy.inventory.v1.ConsumableContext.self_auras:type_name -> warcraftbuddy.actions.v1.PlayerAuras
-	0,  // 23: warcraftbuddy.inventory.v1.ConsumableUse.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	40, // 24: warcraftbuddy.inventory.v1.Vendor.creature:type_name -> warcraftbuddy.world.v1.CreatureState
-	3,  // 25: warcraftbuddy.inventory.v1.Discovery.state:type_name -> warcraftbuddy.inventory.v1.State
-	20, // 26: warcraftbuddy.inventory.v1.Discovery.nearby:type_name -> warcraftbuddy.inventory.v1.Vendor
-	0,  // 27: warcraftbuddy.inventory.v1.MoveRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	0,  // 28: warcraftbuddy.inventory.v1.EquipRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	0,  // 29: warcraftbuddy.inventory.v1.SellRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	0,  // 30: warcraftbuddy.inventory.v1.EquipGearRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	0,  // 31: warcraftbuddy.inventory.v1.SelectAmmoRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	0,  // 32: warcraftbuddy.inventory.v1.DrinkRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	18, // 33: warcraftbuddy.inventory.v1.DrinkReceipt.operation:type_name -> warcraftbuddy.inventory.v1.ConsumableUse
-	0,  // 34: warcraftbuddy.inventory.v1.EatBuffFoodRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
-	18, // 35: warcraftbuddy.inventory.v1.EatBuffFoodReceipt.operation:type_name -> warcraftbuddy.inventory.v1.ConsumableUse
-	31, // 36: warcraftbuddy.inventory.v1.RollState.offers:type_name -> warcraftbuddy.inventory.v1.RollOffer
-	32, // 37: warcraftbuddy.inventory.v1.RollState.receipts:type_name -> warcraftbuddy.inventory.v1.RollReceipt
-	41, // 38: warcraftbuddy.inventory.v1.RollState.player:type_name -> warcraftbuddy.world.v1.PlayerState
-	37, // 39: warcraftbuddy.inventory.v1.RollState.equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
-	42, // 40: warcraftbuddy.inventory.v1.RollState.skills:type_name -> warcraftbuddy.world.v1.SkillState
-	43, // 41: warcraftbuddy.inventory.v1.RollState.metadata:type_name -> warcraftbuddy.trade.v1.ItemDetails
-	9,  // 42: warcraftbuddy.inventory.v1.GearContext.TemplatesEntry.value:type_name -> warcraftbuddy.inventory.v1.GearTemplate
-	44, // 43: warcraftbuddy.inventory.v1.BuddyInventory.Rolls:input_type -> google.protobuf.Empty
-	34, // 44: warcraftbuddy.inventory.v1.BuddyInventory.Roll:input_type -> warcraftbuddy.inventory.v1.RollRequest
-	44, // 45: warcraftbuddy.inventory.v1.BuddyInventory.GetState:input_type -> google.protobuf.Empty
-	44, // 46: warcraftbuddy.inventory.v1.BuddyInventory.RawGearFacts:input_type -> google.protobuf.Empty
-	19, // 47: warcraftbuddy.inventory.v1.BuddyInventory.Discover:input_type -> warcraftbuddy.inventory.v1.DiscoverRequest
-	22, // 48: warcraftbuddy.inventory.v1.BuddyInventory.Move:input_type -> warcraftbuddy.inventory.v1.MoveRequest
-	23, // 49: warcraftbuddy.inventory.v1.BuddyInventory.Equip:input_type -> warcraftbuddy.inventory.v1.EquipRequest
-	25, // 50: warcraftbuddy.inventory.v1.BuddyInventory.EquipGear:input_type -> warcraftbuddy.inventory.v1.EquipGearRequest
-	6,  // 51: warcraftbuddy.inventory.v1.BuddyInventory.ApplyItemEnhancement:input_type -> warcraftbuddy.inventory.v1.ApplyItemEnhancementRequest
-	26, // 52: warcraftbuddy.inventory.v1.BuddyInventory.SelectAmmo:input_type -> warcraftbuddy.inventory.v1.SelectAmmoRequest
-	24, // 53: warcraftbuddy.inventory.v1.BuddyInventory.Sell:input_type -> warcraftbuddy.inventory.v1.SellRequest
-	27, // 54: warcraftbuddy.inventory.v1.BuddyInventory.Drink:input_type -> warcraftbuddy.inventory.v1.DrinkRequest
-	29, // 55: warcraftbuddy.inventory.v1.BuddyInventory.EatBuffFood:input_type -> warcraftbuddy.inventory.v1.EatBuffFoodRequest
-	45, // 56: warcraftbuddy.inventory.v1.BuddyInventory.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	44, // 57: warcraftbuddy.inventory.v1.BuddyInventory.BeforeLogout:input_type -> google.protobuf.Empty
-	33, // 58: warcraftbuddy.inventory.v1.BuddyInventory.Rolls:output_type -> warcraftbuddy.inventory.v1.RollState
-	33, // 59: warcraftbuddy.inventory.v1.BuddyInventory.Roll:output_type -> warcraftbuddy.inventory.v1.RollState
-	3,  // 60: warcraftbuddy.inventory.v1.BuddyInventory.GetState:output_type -> warcraftbuddy.inventory.v1.State
-	3,  // 61: warcraftbuddy.inventory.v1.BuddyInventory.RawGearFacts:output_type -> warcraftbuddy.inventory.v1.State
-	21, // 62: warcraftbuddy.inventory.v1.BuddyInventory.Discover:output_type -> warcraftbuddy.inventory.v1.Discovery
-	3,  // 63: warcraftbuddy.inventory.v1.BuddyInventory.Move:output_type -> warcraftbuddy.inventory.v1.State
-	3,  // 64: warcraftbuddy.inventory.v1.BuddyInventory.Equip:output_type -> warcraftbuddy.inventory.v1.State
-	3,  // 65: warcraftbuddy.inventory.v1.BuddyInventory.EquipGear:output_type -> warcraftbuddy.inventory.v1.State
-	3,  // 66: warcraftbuddy.inventory.v1.BuddyInventory.ApplyItemEnhancement:output_type -> warcraftbuddy.inventory.v1.State
-	3,  // 67: warcraftbuddy.inventory.v1.BuddyInventory.SelectAmmo:output_type -> warcraftbuddy.inventory.v1.State
-	3,  // 68: warcraftbuddy.inventory.v1.BuddyInventory.Sell:output_type -> warcraftbuddy.inventory.v1.State
-	28, // 69: warcraftbuddy.inventory.v1.BuddyInventory.Drink:output_type -> warcraftbuddy.inventory.v1.DrinkReceipt
-	30, // 70: warcraftbuddy.inventory.v1.BuddyInventory.EatBuffFood:output_type -> warcraftbuddy.inventory.v1.EatBuffFoodReceipt
-	44, // 71: warcraftbuddy.inventory.v1.BuddyInventory.OnPacket:output_type -> google.protobuf.Empty
-	44, // 72: warcraftbuddy.inventory.v1.BuddyInventory.BeforeLogout:output_type -> google.protobuf.Empty
-	58, // [58:73] is the sub-list for method output_type
-	43, // [43:58] is the sub-list for method input_type
-	43, // [43:43] is the sub-list for extension type_name
-	43, // [43:43] is the sub-list for extension extendee
-	0,  // [0:43] is the sub-list for field type_name
+	37, // 6: warcraftbuddy.inventory.v1.Operation.socketing:type_name -> warcraftbuddy.inventory.v1.GemSocketApplication
+	40, // 7: warcraftbuddy.inventory.v1.State.inventory_bags:type_name -> warcraftbuddy.world.v1.InventoryBag
+	2,  // 8: warcraftbuddy.inventory.v1.State.operation:type_name -> warcraftbuddy.inventory.v1.Operation
+	1,  // 9: warcraftbuddy.inventory.v1.State.items:type_name -> warcraftbuddy.inventory.v1.ItemEligibility
+	41, // 10: warcraftbuddy.inventory.v1.State.equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
+	13, // 11: warcraftbuddy.inventory.v1.State.last_group_roll:type_name -> warcraftbuddy.inventory.v1.GroupRollReceipt
+	18, // 12: warcraftbuddy.inventory.v1.State.last_consumable_use:type_name -> warcraftbuddy.inventory.v1.ConsumableUse
+	17, // 13: warcraftbuddy.inventory.v1.State.consumable_context:type_name -> warcraftbuddy.inventory.v1.ConsumableContext
+	12, // 14: warcraftbuddy.inventory.v1.State.gear_context:type_name -> warcraftbuddy.inventory.v1.GearContext
+	0,  // 15: warcraftbuddy.inventory.v1.ApplyItemEnhancementRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	7,  // 16: warcraftbuddy.inventory.v1.GearTemplate.stats:type_name -> warcraftbuddy.inventory.v1.GearStat
+	8,  // 17: warcraftbuddy.inventory.v1.GearTemplate.damages:type_name -> warcraftbuddy.inventory.v1.GearDamage
+	10, // 18: warcraftbuddy.inventory.v1.GearItemFacts.destinations:type_name -> warcraftbuddy.inventory.v1.GearDestination
+	42, // 19: warcraftbuddy.inventory.v1.GearItemFacts.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
+	39, // 20: warcraftbuddy.inventory.v1.GearContext.templates:type_name -> warcraftbuddy.inventory.v1.GearContext.TemplatesEntry
+	14, // 21: warcraftbuddy.inventory.v1.ConsumableSpell.food_effects:type_name -> warcraftbuddy.inventory.v1.ConsumableAuraEffect
+	15, // 22: warcraftbuddy.inventory.v1.ConsumableMetadata.spells:type_name -> warcraftbuddy.inventory.v1.ConsumableSpell
+	43, // 23: warcraftbuddy.inventory.v1.ConsumableContext.self_auras:type_name -> warcraftbuddy.actions.v1.PlayerAuras
+	0,  // 24: warcraftbuddy.inventory.v1.ConsumableUse.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	44, // 25: warcraftbuddy.inventory.v1.Vendor.creature:type_name -> warcraftbuddy.world.v1.CreatureState
+	3,  // 26: warcraftbuddy.inventory.v1.Discovery.state:type_name -> warcraftbuddy.inventory.v1.State
+	20, // 27: warcraftbuddy.inventory.v1.Discovery.nearby:type_name -> warcraftbuddy.inventory.v1.Vendor
+	0,  // 28: warcraftbuddy.inventory.v1.MoveRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	0,  // 29: warcraftbuddy.inventory.v1.EquipRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	0,  // 30: warcraftbuddy.inventory.v1.SellRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	0,  // 31: warcraftbuddy.inventory.v1.EquipGearRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	0,  // 32: warcraftbuddy.inventory.v1.SelectAmmoRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	0,  // 33: warcraftbuddy.inventory.v1.DrinkRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	18, // 34: warcraftbuddy.inventory.v1.DrinkReceipt.operation:type_name -> warcraftbuddy.inventory.v1.ConsumableUse
+	0,  // 35: warcraftbuddy.inventory.v1.EatBuffFoodRequest.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	18, // 36: warcraftbuddy.inventory.v1.EatBuffFoodReceipt.operation:type_name -> warcraftbuddy.inventory.v1.ConsumableUse
+	31, // 37: warcraftbuddy.inventory.v1.RollState.offers:type_name -> warcraftbuddy.inventory.v1.RollOffer
+	32, // 38: warcraftbuddy.inventory.v1.RollState.receipts:type_name -> warcraftbuddy.inventory.v1.RollReceipt
+	45, // 39: warcraftbuddy.inventory.v1.RollState.player:type_name -> warcraftbuddy.world.v1.PlayerState
+	41, // 40: warcraftbuddy.inventory.v1.RollState.equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
+	46, // 41: warcraftbuddy.inventory.v1.RollState.skills:type_name -> warcraftbuddy.world.v1.SkillState
+	47, // 42: warcraftbuddy.inventory.v1.RollState.metadata:type_name -> warcraftbuddy.trade.v1.ItemDetails
+	0,  // 43: warcraftbuddy.inventory.v1.SocketGem.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	0,  // 44: warcraftbuddy.inventory.v1.GemSocketEffect.source:type_name -> warcraftbuddy.inventory.v1.ItemRef
+	36, // 45: warcraftbuddy.inventory.v1.GemSocketApplication.gems:type_name -> warcraftbuddy.inventory.v1.GemSocketEffect
+	35, // 46: warcraftbuddy.inventory.v1.SocketGemsRequest.gems:type_name -> warcraftbuddy.inventory.v1.SocketGem
+	9,  // 47: warcraftbuddy.inventory.v1.GearContext.TemplatesEntry.value:type_name -> warcraftbuddy.inventory.v1.GearTemplate
+	48, // 48: warcraftbuddy.inventory.v1.BuddyInventory.Rolls:input_type -> google.protobuf.Empty
+	34, // 49: warcraftbuddy.inventory.v1.BuddyInventory.Roll:input_type -> warcraftbuddy.inventory.v1.RollRequest
+	48, // 50: warcraftbuddy.inventory.v1.BuddyInventory.GetState:input_type -> google.protobuf.Empty
+	48, // 51: warcraftbuddy.inventory.v1.BuddyInventory.RawGearFacts:input_type -> google.protobuf.Empty
+	19, // 52: warcraftbuddy.inventory.v1.BuddyInventory.Discover:input_type -> warcraftbuddy.inventory.v1.DiscoverRequest
+	22, // 53: warcraftbuddy.inventory.v1.BuddyInventory.Move:input_type -> warcraftbuddy.inventory.v1.MoveRequest
+	23, // 54: warcraftbuddy.inventory.v1.BuddyInventory.Equip:input_type -> warcraftbuddy.inventory.v1.EquipRequest
+	25, // 55: warcraftbuddy.inventory.v1.BuddyInventory.EquipGear:input_type -> warcraftbuddy.inventory.v1.EquipGearRequest
+	6,  // 56: warcraftbuddy.inventory.v1.BuddyInventory.ApplyItemEnhancement:input_type -> warcraftbuddy.inventory.v1.ApplyItemEnhancementRequest
+	38, // 57: warcraftbuddy.inventory.v1.BuddyInventory.SocketGems:input_type -> warcraftbuddy.inventory.v1.SocketGemsRequest
+	26, // 58: warcraftbuddy.inventory.v1.BuddyInventory.SelectAmmo:input_type -> warcraftbuddy.inventory.v1.SelectAmmoRequest
+	24, // 59: warcraftbuddy.inventory.v1.BuddyInventory.Sell:input_type -> warcraftbuddy.inventory.v1.SellRequest
+	27, // 60: warcraftbuddy.inventory.v1.BuddyInventory.Drink:input_type -> warcraftbuddy.inventory.v1.DrinkRequest
+	29, // 61: warcraftbuddy.inventory.v1.BuddyInventory.EatBuffFood:input_type -> warcraftbuddy.inventory.v1.EatBuffFoodRequest
+	49, // 62: warcraftbuddy.inventory.v1.BuddyInventory.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	48, // 63: warcraftbuddy.inventory.v1.BuddyInventory.BeforeLogout:input_type -> google.protobuf.Empty
+	33, // 64: warcraftbuddy.inventory.v1.BuddyInventory.Rolls:output_type -> warcraftbuddy.inventory.v1.RollState
+	33, // 65: warcraftbuddy.inventory.v1.BuddyInventory.Roll:output_type -> warcraftbuddy.inventory.v1.RollState
+	3,  // 66: warcraftbuddy.inventory.v1.BuddyInventory.GetState:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 67: warcraftbuddy.inventory.v1.BuddyInventory.RawGearFacts:output_type -> warcraftbuddy.inventory.v1.State
+	21, // 68: warcraftbuddy.inventory.v1.BuddyInventory.Discover:output_type -> warcraftbuddy.inventory.v1.Discovery
+	3,  // 69: warcraftbuddy.inventory.v1.BuddyInventory.Move:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 70: warcraftbuddy.inventory.v1.BuddyInventory.Equip:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 71: warcraftbuddy.inventory.v1.BuddyInventory.EquipGear:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 72: warcraftbuddy.inventory.v1.BuddyInventory.ApplyItemEnhancement:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 73: warcraftbuddy.inventory.v1.BuddyInventory.SocketGems:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 74: warcraftbuddy.inventory.v1.BuddyInventory.SelectAmmo:output_type -> warcraftbuddy.inventory.v1.State
+	3,  // 75: warcraftbuddy.inventory.v1.BuddyInventory.Sell:output_type -> warcraftbuddy.inventory.v1.State
+	28, // 76: warcraftbuddy.inventory.v1.BuddyInventory.Drink:output_type -> warcraftbuddy.inventory.v1.DrinkReceipt
+	30, // 77: warcraftbuddy.inventory.v1.BuddyInventory.EatBuffFood:output_type -> warcraftbuddy.inventory.v1.EatBuffFoodReceipt
+	48, // 78: warcraftbuddy.inventory.v1.BuddyInventory.OnPacket:output_type -> google.protobuf.Empty
+	48, // 79: warcraftbuddy.inventory.v1.BuddyInventory.BeforeLogout:output_type -> google.protobuf.Empty
+	64, // [64:80] is the sub-list for method output_type
+	48, // [48:64] is the sub-list for method input_type
+	48, // [48:48] is the sub-list for extension type_name
+	48, // [48:48] is the sub-list for extension extendee
+	0,  // [0:48] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_inventory_inventory_proto_init() }
@@ -4555,7 +4935,7 @@ func file_modules_buddy_inventory_inventory_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_inventory_inventory_proto_rawDesc), len(file_modules_buddy_inventory_inventory_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   36,
+			NumMessages:   40,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

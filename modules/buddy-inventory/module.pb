@@ -2930,7 +2930,7 @@ BuddyTradeA
 LookupItems*.warcraftbuddy.trade.v1.LookupItemsRequest+.warcraftbuddy.trade.v1.LookupItemsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-trade/api;tradev1bproto3
-š
+Ý‹
 'modules/buddy-inventory/inventory.protowarcraftbuddy.inventory.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.protomodules/buddy-trade/trade.proto"ƒ
 ItemRef
 bag (Rbag
@@ -2962,7 +2962,7 @@ consumableH
 gear_facts (2).warcraftbuddy.inventory.v1.GearItemFactsR	gearFacts0
 ammo_select_eligible (RammoSelectEligible.
 ammo_blocked_reason (	RammoBlockedReasonW
-enhancement_use (2..warcraftbuddy.inventory.v1.ItemEnhancementUseRenhancementUse"Í
+enhancement_use (2..warcraftbuddy.inventory.v1.ItemEnhancementUseRenhancementUse"
 	Operation
 
 request_id (	R	requestId
@@ -3001,7 +3001,8 @@ vendorGuid3
 ammo_entry (R	ammoEntry.
 baseline_ammo_entry  (RbaselineAmmoEntry%
 ammo_confirmed! (RammoConfirmedX
-enhancement" (26.warcraftbuddy.inventory.v1.ItemEnhancementApplicationRenhancement"¦
+enhancement" (26.warcraftbuddy.inventory.v1.ItemEnhancementApplicationRenhancementN
+	socketing# (20.warcraftbuddy.inventory.v1.GemSocketApplicationR	socketing"¦
 State
 
 session_id (	R	sessionId
@@ -3369,8 +3370,37 @@ request_id (	R	requestId
 expected_offer_revision (RexpectedOfferRevision
 choice (	Rchoice
 visit_id (RvisitId,
-expected_loot_slot (RexpectedLootSlot2£
+expected_loot_slot (RexpectedLootSlot"k
+	SocketGem!
+socket_index (RsocketIndex;
+source (2#.warcraftbuddy.inventory.v1.ItemRefRsource"˜
+GemSocketEffect!
+socket_index (RsocketIndex;
+source (2#.warcraftbuddy.inventory.v1.ItemRefRsource%
+enchantment_id (RenchantmentId"Å
+GemSocketApplication%
+visit_revision (RvisitRevision,
+equipped_item_guid (RequippedItemGuid%
+equipped_entry (RequippedEntry?
+gems (2+.warcraftbuddy.inventory.v1.GemSocketEffectRgemsE
+previous_socket_enchantment_ids (RpreviousSocketEnchantmentIds)
+effect_confirmed (ReffectConfirmed"À
+SocketGemsRequest
 
+session_id (	R	sessionId
+
+request_id (	R	requestId
+	self_guid (RselfGuid%
+visit_revision (RvisitRevision+
+expected_revision (RexpectedRevision>
+expected_inventory_revision (RexpectedInventoryRevision>
+expected_equipment_revision (RexpectedEquipmentRevision%
+equipment_slot (RequipmentSlot,
+equipped_item_guid	 (RequippedItemGuid%
+equipped_entry
+ (RequippedEntryE
+expected_socket_enchantment_ids (RexpectedSocketEnchantmentIds9
+gems (2%.warcraftbuddy.inventory.v1.SocketGemRgems2ƒ
 BuddyInventoryF
 Rolls.google.protobuf.Empty%.warcraftbuddy.inventory.v1.RollStateV
 Roll'.warcraftbuddy.inventory.v1.RollRequest%.warcraftbuddy.inventory.v1.RollStateE
@@ -3381,6 +3411,8 @@ request_id (	R	requestId
 Equip(.warcraftbuddy.inventory.v1.EquipRequest!.warcraftbuddy.inventory.v1.State\
 	EquipGear,.warcraftbuddy.inventory.v1.EquipGearRequest!.warcraftbuddy.inventory.v1.Stater
 ApplyItemEnhancement7.warcraftbuddy.inventory.v1.ApplyItemEnhancementRequest!.warcraftbuddy.inventory.v1.State^
+
+SocketGems-.warcraftbuddy.inventory.v1.SocketGemsRequest!.warcraftbuddy.inventory.v1.State^
 
 SelectAmmo-.warcraftbuddy.inventory.v1.SelectAmmoRequest!.warcraftbuddy.inventory.v1.StateR
 Sell'.warcraftbuddy.inventory.v1.SellRequest!.warcraftbuddy.inventory.v1.State[
