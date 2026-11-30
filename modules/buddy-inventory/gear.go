@@ -11,8 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Ordinary armor has a single unambiguous equipment destination. The separately
-// bounded weapon policy adds mainhand daggers/maces and empty-offhand staves.
+// These armor inventory types each have a single destination.
 func armorSlot(m itemMetadata) (uint32, bool) {
 	switch m.inventoryType {
 	case 1:
@@ -196,15 +195,14 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 	proficiency := m.weaponProficiency()
 	if m.shield() {
 		proficiency = shieldSkill
-		main := equipment[mainhandSlot]
-		if main.ItemGuid != 0 {
-			weapon := s.metadata[main.Entry]
-			if !main.MetadataKnown || !weapon.known || weapon.class != 2 || (weapon.inventoryType != 13 && weapon.inventoryType != 21) {
-				return "shield_requires_known_empty_or_one_handed_mainhand"
-			}
+		if !knownOneHandedOrEmpty(equipment[mainhandSlot], s.metadata) {
+			return "shield_requires_known_empty_or_one_handed_mainhand"
 		}
 	} else if m.class == 4 && m.subclass >= 1 && m.subclass <= 4 {
 		proficiency = [5]uint32{0, 415, 414, 413, 293}[m.subclass]
+	}
+	if m.inventoryType == 23 && !knownOneHandedOrEmpty(equipment[mainhandSlot], s.metadata) {
+		return "held_item_requires_known_empty_or_one_handed_mainhand"
 	}
 	if reason := gearUsability(s.view.w, m, proficiency); reason != "" {
 		return reason
@@ -214,6 +212,16 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 
 func gearSlotBlockReason(m itemMetadata, i *worldv1.BackpackSlot, equipment [19]*worldv1.EquipmentSlotState, slot uint32, currentTemplate itemMetadata) string {
 	current := equipment[slot]
+	if otherSlot := otherPairedSlot[slot]; otherSlot != 0 && (m.flags&uniqueEquippedFlag != 0 || m.maxCount == 1) {
+		// SwapItem replaces the destination. Only the other slot stays equipped.
+		other := equipment[otherSlot]
+		if other.ItemGuid != 0 && (!other.MetadataKnown || other.Entry == m.entry) {
+			return "unique_item_conflicts_with_paired_slot"
+		}
+		if m.maxCount == 1 && current.ItemGuid != 0 && current.Entry == m.entry {
+			return "multiple_copies_of_unique_owned_item"
+		}
+	}
 	if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && (m.inventoryType == 17 || currentTemplate.inventoryType == 17) {
 		return "two_hand_weapon_requires_known_empty_offhand"
 	}
@@ -231,14 +239,10 @@ func gearSlotBlockReason(m itemMetadata, i *worldv1.BackpackSlot, equipment [19]
 // the exact vacated source slot. Two-handed weapons require an empty offhand,
 // so this packet never relies on automatic stowage of a second displaced item.
 func equipGearPacket(g uint64, slot uint32) []byte {
-	if !itemGUID(g) {
+	if !itemGUID(g) || slot >= 19 { // EQUIPMENT_SLOT_END. Equipped bags have a separate operation.
 		return nil
 	}
-	switch slot {
-	case 0, 2, 4, 5, 6, 7, 8, 9, firstFingerSlot, secondFingerSlot, 14, mainhandSlot, offhandSlot:
-		return append(binary.LittleEndian.AppendUint64(nil, g), byte(slot))
-	}
-	return nil
+	return append(binary.LittleEndian.AppendUint64(nil, g), byte(slot))
 }
 func (s *Service) EquipGear(ctx context.Context, r *inventoryv1.EquipGearRequest) (*inventoryv1.State, error) {
 	if r == nil || r.Source == nil || r.ExpectedEquipmentRevision == 0 || len(equipGearPacket(r.Source.ItemGuid, r.EquipmentSlot)) != 9 {

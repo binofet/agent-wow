@@ -23,6 +23,7 @@ type enchantFixture struct {
 	name                                                                             string
 	supply, spell, enchant, enchantSlot, target, equipSlot, class, subclass, invType uint32
 	charges                                                                          int32
+	supplyClass                                                                      uint32
 }
 
 func TestTypedEnhancementResolvesALateOilEffectWithoutAnotherUse(t *testing.T) {
@@ -103,11 +104,13 @@ func TestTypedEnhancementResolvesALateOilEffectWithoutAnotherUse(t *testing.T) {
 }
 
 var partyEnchants = []enchantFixture{
-	{"Wizard Oil on staff", 20750, 25121, 2627, 1, 873, 15, 2, 10, 17, -5},
-	{"Instant Poison IV on main hand", 8926, 11338, 623, 1, 2164, 15, 2, 15, 13, -1},
-	{"Deadly Poison II on off hand", 2893, 2824, 8, 1, 44217, 16, 2, 15, 13, -1},
-	{"Dexterity on boots", 37603, 27951, 2657, 0, 14549, 7, 4, 4, 8, -1},
-	{"Major Stamina on shield", 38945, 34009, 1071, 0, 1169, 16, 4, 6, 14, -1},
+	{"Wizard Oil on staff", 20750, 25121, 2627, 1, 873, 15, 2, 10, 17, -5, 0},
+	{"Instant Poison IV on main hand", 8926, 11338, 623, 1, 2164, 15, 2, 15, 13, -1, 0},
+	{"Deadly Poison II on off hand", 2893, 2824, 8, 1, 44217, 16, 2, 15, 13, -1, 0},
+	{"Dexterity on boots", 37603, 27951, 2657, 0, 14549, 7, 4, 4, 8, -1, 0},
+	{"Major Stamina on shield", 38945, 34009, 1071, 0, 1169, 16, 4, 6, 14, -1, 0},
+	{"Syncretist's Sigil on helm", 19783, 24160, 2584, 0, 22428, 0, 4, 4, 1, -1, 15},
+	{"Resilience of the Scourge on shoulders", 23547, 29475, 2715, 0, 22429, 2, 4, 4, 3, -1, 12},
 }
 
 func enhancementFixture(t *testing.T, tc enchantFixture) (*Service, *fakeInventory, *inventoryv1.ApplyItemEnhancementRequest) {
@@ -117,12 +120,20 @@ func enhancementFixture(t *testing.T, tc enchantFixture) (*Service, *fakeInvento
 	f.a.SessionId, f.a.SelfGuid = "body", 6
 	f.w.Self.Level = 44
 	// The raw realm item query owns the item-use spell and signed charges.
-	raw := metadataFixture(tc.supply, 0, 1, 0, 0)
+	raw := metadataFixture(tc.supply, tc.supplyClass, 1, 0, 0)
 	prefix := 16 + len("Fixture") + 4
 	binary.LittleEndian.PutUint32(raw[prefix+7*4:], ^uint32(0))
 	binary.LittleEndian.PutUint32(raw[prefix+8*4:], ^uint32(0))
 	if tc.supply == 8926 || tc.supply == 2893 {
 		binary.LittleEndian.PutUint32(raw[prefix+7*4:], 8)
+	}
+	if tc.supplyClass != 0 {
+		f.w.Self.ClassId, f.w.Self.Level = 2, 60
+		binary.LittleEndian.PutUint32(raw[prefix+10*4:], 60)
+		binary.LittleEndian.PutUint32(raw[prefix+19*4:], 1)
+		if tc.supply == 19783 {
+			binary.LittleEndian.PutUint32(raw[prefix+7*4:], 2)
+		}
 	}
 	spellAt := prefix + 88 + 8 + 24 + 28 + 12
 	binary.LittleEndian.PutUint32(raw[spellAt:], tc.spell)
@@ -136,7 +147,7 @@ func enhancementFixture(t *testing.T, tc enchantFixture) (*Service, *fakeInvento
 	source := f.w.InventoryBags[0].Slots[0]
 	source.Entry = tc.supply
 	source.StackCount = 3
-	if tc.charges < -1 {
+	if tc.charges < -1 || tc.supplyClass != 0 {
 		source.StackCount = 1
 	}
 	target := &worldv1.EquipmentSlotState{SlotKnown: true, Slot: tc.equipSlot, ItemGuid: 0x4000000000001122, Entry: tc.target, MetadataKnown: true, StackCount: 1, EnhancementsKnown: true, HasEnhancements: true,
@@ -177,7 +188,12 @@ func TestApplyCarriedEnhancementToExactEquippedItem(t *testing.T) {
 				f.w.SelfEquipment[tc.equipSlot].EnhancementDetails.Enchantments[tc.enchantSlot].Id = tc.enchant
 				f.w.SelfEquipmentRevision++
 				if tc.charges == -1 {
-					f.w.InventoryBags[0].Slots[0].StackCount--
+					source := f.w.InventoryBags[0].Slots[0]
+					if source.StackCount == 1 {
+						f.w.InventoryBags[0].Slots[0] = &worldv1.BackpackSlot{Slot: source.Slot}
+					} else {
+						source.StackCount--
+					}
 					f.w.InventoryRevision++
 				}
 			}
