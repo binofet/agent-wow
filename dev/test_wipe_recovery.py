@@ -1,5 +1,6 @@
 from pathlib import Path
 import tempfile
+import itertools
 import unittest
 from unittest.mock import Mock, patch
 import wipe_recovery as m
@@ -128,6 +129,8 @@ class RecoveryTests(unittest.TestCase):
             self.r.recover('fixture')
         self.assertTrue(self.r.receipt['complete'])
         self.assertEqual((self.r.gm.execute_command.call_count, len(casts), active), (1, 1, {}))
+        self.assertTrue(self.r.receipt['revivalObserved']['3']['alive'])
+        self.assertTrue(self.r.receipt['returnObserved'])
         self.assertTrue(any(entry.args[0].endswith('acquire_interaction') and entry.args[1].get('owner') == 'recovery' for entry in self.r.rpc.call.call_args_list))
 
     def test_legacy_uncertain_interaction_cleanup_keeps_original_recovery(self):
@@ -251,5 +254,52 @@ class RecoveryTests(unittest.TestCase):
                 else:
                     self.r.rpc.call.assert_not_called()
                     del self.r.wait
+
+    def unobserved_command(self, kind):
+        self.r.anchor()
+        self.r.groups = Mock(return_value={})
+        self.r.root, self.r.config = self.r.folder, {}
+        self.r.rpc, self.r.gm = Mock(), Mock()
+        issued, lease = [], [None]
+        def displace():
+            self.actions['position'] = dict(self.pos, known=True, mapKnown=True, estimated=True, x=46.)
+        if kind == 'revive':
+            self.owner.update(alive=False, x=50.)
+        else:
+            displace()
+        def command(rpc, config, text, **kwargs):
+            issued.append(text)
+            if kind == 'revive':
+                displace()
+            return dict(commandTransportWritten=True, completion='effect_not_yet_verified')
+        def call(method, args):
+            if method.endswith('acquire_interaction'):
+                lease[0] = lease[0] or 'original'
+                return dict(token=lease[0])
+            if method.endswith('release_interaction'):
+                self.assertEqual(args['token'], lease[0])
+                lease[0] = None
+                return {}
+            if method.endswith('spell_toolkit'):
+                return {'spells':[{'spellId':72423,'known':True},{'spellId':21463,'known':True}]}
+            self.fail('Unexpected operation ' + method)
+        self.r.rpc.call.side_effect = call
+        self.r.gm.execute_command.side_effect = command
+        with patch.dict(m.NAMES, {'3':'Joel'}, clear=True), patch.object(m.time, 'monotonic', side_effect=itertools.count()), patch.object(m.time, 'sleep'):
+            for request in ('original-whisper', 'next-whisper'):
+                if kind == 'revive':
+                    self.actions.pop('position', None)
+                with self.assertRaises(ValueError):
+                    self.r.recover(request)
+        self.assertEqual(len(issued), 1, issued)
+        self.assertEqual(self.r.receipt['id'], 'original-whisper')
+        self.assertTrue((self.r.folder/'pending.json').exists())
+        self.assertEqual(self.r.receipt['phase'], 'held')
+
+    def test_unobserved_return_never_repeats_on_new_whisper(self):
+        self.unobserved_command('return')
+
+    def test_unobserved_named_revive_never_repeats_on_new_whisper(self):
+        self.unobserved_command('revive')
 
 if __name__=='__main__': unittest.main()

@@ -261,6 +261,31 @@ class Recovery:
         require(row.get('aliveKnown') and not row.get('alive'), name + ': current corpse or dead body not observed')
         return dict(mask=2, objectGuid=guid)
 
+    def observe_return_origin(self):
+        anchor, a, w = self.validate_anchor()
+        if a.get('moving') or a.get('traveling') or a.get('motionUnconfirmed'):
+            return False
+        if not close(point(w['self'], True), anchor['position'], 1):
+            return False
+        pose = a.get('position') or {}
+        if pose.get('estimated') and not close(point(pose), anchor['position'], 1):
+            return False
+        self.receipt['returnObserved'] = dict(gmSession=a['sessionId'],
+            gmVisit=w['visitRevision'], positionRevision=w['self'].get('positionRevision'))
+        self.persist()
+        return True
+
+    def observe_named_revival(self, guid):
+        _, a, w = self.validate_anchor()
+        row = player(w, guid)
+        if row.get('aliveKnown') is not True or row.get('alive') is not True:
+            return False
+        self.receipt.setdefault('revivalObserved', {})[guid] = dict(
+            gmSession=a['sessionId'], gmVisit=w['visitRevision'], guid=guid,
+            aliveKnown=True, alive=True)
+        self.persist()
+        return True
+
     def recover(self, request_id=None):
         anchor, a, w = self.validate_anchor()
         pending = self.folder / 'pending.json'
@@ -305,7 +330,7 @@ class Recovery:
             written_elsewhere = written_pose.get('estimated') and not close(point(written_pose), p, 1)
             if not observed_at_origin or written_elsewhere:
                 self.command('return-to-point', '.go xyz {x:.7f} {y:.7f} {z:.7f} {mapId}'.format(**p))
-            self.wait(lambda: close(point(self.frame()[1]['self'], True), p, 1), 'GM server-observed return to saved point not yet observed')
+            self.wait(self.observe_return_origin, 'GM settled server-observed return to saved point not yet observed')
             self.origin_required = True
             toolkit = self.rpc.call('buddy-actions.spell_toolkit', {})
             spells = toolkit.get('spells', [])
@@ -343,7 +368,7 @@ class Recovery:
                         # mask resurrection. Named revive + immediate living
                         # teleport is the proven path; do not wait for chat text.
                         self.command('revive-' + guid, '.revive ' + name, wait_feedback=False)
-                        self.wait(lambda: player(self.frame()[1], guid).get('alive'), 'Named revival not yet observed', 3)
+                        self.wait(lambda: self.observe_named_revival(guid), 'Named revival not yet observed', 3)
                         self.wait(lambda: not self.frame()[0].get('castPending'), 'Existing exact GM cast not yet reconciled')
                         self.guard()
                         a, w = self.frame()
@@ -374,6 +399,23 @@ class Recovery:
             self.persist()
         except Exception as error:
             known_origin_refusal = isinstance(error, RecoveryOriginRefusal)
+            if known_origin_refusal:
+                if 'return-to-point' in self.receipt['steps'] and not self.receipt.get('returnObserved'):
+                    try:
+                        self.observe_return_origin()
+                    except Exception:
+                        pass
+                # The named command's returned transport is not proof of life.
+                # A fresh positive life read may finish that original evidence,
+                # but a missing/read-failed result must never authorize replay.
+                for key, row in self.receipt['steps'].items():
+                    if key.startswith('revive-') and row.get('phase') == 'returned':
+                        guid = key[len('revive-'):]
+                        if guid not in self.receipt.get('revivalObserved', {}):
+                            try:
+                                self.observe_named_revival(guid)
+                            except Exception:
+                                pass
             self.receipt['phase'] = 'held'
             self.receipt['error'] = str(error)
             self.persist()
@@ -387,6 +429,11 @@ class Recovery:
             # Keep every original step/receipt; a later whisper is a NEW intent.
             if (known_origin_refusal and self.receipt.get('phase') == 'held'
                     and not any(k.startswith('recover-') for k in self.receipt['steps'])
+                    and all(k[len('revive-'):] in self.receipt.get('revivalObserved', {})
+                            for k in self.receipt['steps'] if k.startswith('revive-'))
+                    and ('return-to-point' not in self.receipt['steps'] or self.receipt.get('returnObserved')
+                         or any(k.startswith('revive-') and k[len('revive-'):] in self.receipt.get('revivalObserved', {})
+                                for k in self.receipt['steps']))
                     and all(v.get('phase') == 'returned' for v in self.receipt['steps'].values())
                     and all(self.receipt['steps'].get('release-' + k, {}).get('phase') == 'returned'
                             for k in self.receipt['steps'] if k.startswith('lease-'))):
