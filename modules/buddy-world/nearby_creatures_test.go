@@ -6,7 +6,7 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
-func TestNearbyCreaturesBoundedLevelAndMalformedDeltaRollback(t *testing.T) {
+func TestNearbyCreaturesCompleteLevelAndMalformedDeltaRollback(t *testing.T) {
 	s := NewService(1)
 	packet(t, s, opcode.SMSGLoginVerifyWorld, login())
 	packet(t, s, opcode.SMSGUpdateObject, createFixture(1, vitalFields()))
@@ -18,7 +18,7 @@ func TestNearbyCreaturesBoundedLevelAndMalformedDeltaRollback(t *testing.T) {
 		packet(t, s, opcode.SMSGUpdateObject, objectFixture(guid, 3, fields))
 	}
 	r := packet(t, s, opcode.SMSGUpdateObject, deltaFixture(npcGUID, map[int]uint32{0x36: 2}))
-	if len(r.NearbyCreatures) != 32 || !r.NearbyCreatures[0].LevelKnown || r.NearbyCreatures[0].Level != 2 || r.NearbyCreatures[0].Guid != npcGUID {
+	if len(r.NearbyCreatures) != 50 || !r.NearbyCreatures[0].LevelKnown || r.NearbyCreatures[0].Level != 2 || r.NearbyCreatures[0].Guid != npcGUID {
 		t.Fatal(r)
 	}
 	bad := deltaFixture(npcGUID, map[int]uint32{0x36: 1})

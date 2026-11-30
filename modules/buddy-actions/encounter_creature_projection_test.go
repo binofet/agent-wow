@@ -134,3 +134,32 @@ func TestEncounterCreatureTooltipCacheIsBoundedAndSessionLocal(t *testing.T) {
 		t.Fatal("passive tooltip reply admitted a Sap query")
 	}
 }
+
+func TestEncounterCreatureProjectionKeepsCompleteCrowd(t *testing.T) {
+	s, f, _ := rig(t)
+	s.sessionID = f.party.SessionId
+	f.world.VisitRevision = 1
+	encounterTestPacket(t, s, opcode.SMSGLoginVerifyWorld, make([]byte, 20))
+	f.world.NearbyCreaturesComplete = true
+	for i := uint64(0); i < 65; i++ {
+		c := encounterTestCreature(sheepTarget+i, 0)
+		c.LevelKnown, c.Level = true, 48
+		c.AttackVictimKnown, c.AttackVictimGuid = true, s.selfGUID
+		c.VisibleAuras = &worldv1.VisibleCreatureAuras{Complete: true, Revision: 8, Slots: []*worldv1.VisibleCreatureAura{{Slot: 2, SpellId: 118}}}
+		f.world.NearbyCreatures = append(f.world.NearbyCreatures, c)
+	}
+	out := encounterTestRead(t, s, f)
+	if len(out.Targets) != 65 || !out.NearbyCreaturesComplete || out.VisitId != 1 || out.SessionId != s.sessionID {
+		t.Fatal("crowd or scope lost", out)
+	}
+	for _, c := range f.world.NearbyCreatures {
+		got := out.Targets[encounterGUID(c.Guid)]
+		if got == nil || got.Health != c.Health || got.GetLevel() != 48 || !got.AttackObservation.VictimKnown || got.AttackObservation.VictimGuid != s.selfGUID || !proto.Equal(got.VisibleAuras, c.VisibleAuras) || got.PositionRevision != c.PositionRevision {
+			t.Fatal("crowd facts lost", got)
+		}
+	}
+	f.world.NearbyCreaturesComplete = false
+	if encounterTestRead(t, s, f).NearbyCreaturesComplete {
+		t.Fatal("invented complete coverage")
+	}
+}

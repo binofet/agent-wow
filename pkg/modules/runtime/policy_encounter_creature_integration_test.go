@@ -58,11 +58,11 @@ func TestPackagedEncounterCreatureFactsReachActualScheduledLua(t *testing.T) {
 	runner := &policySpellRunner{world: buddyworld.NewService(policyMageGUID), hostOwnsEncounter: true}
 	manager, ctx, writes := startPackagedPolicySpellWith(t, runner, fixtureSmite)
 	deliverPolicySpellPacket(t, ctx, manager, opcode.SMSGLoginVerifyWorld, make([]byte, 20))
-	const count = 33
+	const count = 65
 	const victim = policyWolfGUID + count - 1
 	id := strconv.FormatUint(victim, 10)
-	// The own selected NPC is the 33rd by distance. The ordinary nearby list
-	// remains bounded and incomplete, while this personally selected unit is visible.
+	// Both unselected and selected units beyond the old 32-row prefix must
+	// reach the actual scheduled Lua, with complete current local coverage.
 	blocks := binary.LittleEndian.AppendUint32(nil, count+1)
 	blocks = append(blocks, encounterUnitUpdate(policyMageGUID, true, 4, 0, map[int]uint32{0x17: 1 | (5 << 8), 0x18: 100, 0x20: 100, 0x36: 44, 0x37: 1, 0x12: uint32(victim & 0xffffffff), 0x13: uint32(victim >> 32)})...)
 	for i := 0; i < count; i++ {
@@ -131,7 +131,7 @@ func TestPackagedEncounterCreatureFactsReachActualScheduledLua(t *testing.T) {
 			}
 		}
 	}
-	check(83, true)
+	check(115, true)
 	sid := policy.vm.Status().SessionID
 	obs, err := manager.readPolicyObservation(ctx, sid, encounterObservationMethod)
 	if err != nil {
@@ -153,8 +153,8 @@ func TestPackagedEncounterCreatureFactsReachActualScheduledLua(t *testing.T) {
 	tooltip := templates["555"].(map[string]any)
 	self := obs["players"].(map[string]any)[strconv.FormatUint(policyMageGUID, 10)].(map[string]any)
 	active := selected["activeCast"].(map[string]any)
-	if self["selectedTargetGuid"] != id || selected["level"] != float64(83) || selected["levelKnown"] != true || active["spellId"] != float64(2054) || active["targetGuid"] != strconv.FormatUint(policyMageGUID, 10) ||
-		tooltip["name"] != "Test Beast" || tooltip["subName"] != "Watcher" || tooltip["rank"] != float64(1) || len(templates) != 1 || len(targets) != count || obs["nearbyCreaturesComplete"] != false {
+	if self["selectedTargetGuid"] != id || selected["level"] != float64(115) || selected["levelKnown"] != true || active["spellId"] != float64(2054) || active["targetGuid"] != strconv.FormatUint(policyMageGUID, 10) ||
+		tooltip["name"] != "Test Beast" || tooltip["subName"] != "Watcher" || tooltip["rank"] != float64(1) || len(templates) != 1 || len(targets) != count || obs["nearbyCreaturesComplete"] != true {
 		t.Fatalf("current selected row=%v tooltip=%v self=%v count=%d", selected, tooltip, self, len(targets))
 	}
 	frame, err := json.Marshal(obs)

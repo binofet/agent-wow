@@ -303,9 +303,6 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 }
 
 func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1.EncounterObservationResponse) {
-	if len(w.NearbyCreatures) > 32 {
-		return
-	}
 	out.NearbyCreaturesComplete = w.NearbyCreaturesComplete
 	// This advertises admission to start autoattack, not physical hit readiness.
 	// Current positions/orientations remain available to Lua for approach/chase.
