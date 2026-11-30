@@ -272,18 +272,31 @@ local function settled_target(unit,pose)
         not t.destinationKnown or (tonumber(t.ageMs) or 0)<(tonumber(t.durationMs) or 0)) then return end
     return pose(unit)
 end
+local function collateral_distance2(center,unit)
+    local dx,dy,dz=center.x-unit.point.x,center.y-unit.point.y,center.z-unit.point.z
+    local finish=unit.destination
+    if finish then
+        local vx,vy,vz=finish.x-unit.point.x,finish.y-unit.point.y,finish.z-unit.point.z
+        local length2=vx*vx+vy*vy+vz*vz
+        if length2>0 then
+            local t=math.max(0,math.min(1,(dx*vx+dy*vy+dz*vz)/length2))
+            dx,dy,dz=dx-t*vx,dy-t*vy,dz-t*vz
+        end
+    end
+    return dx*dx+dy*dy+dz*dz
+end
 function M.pack_spell(obs,focus,targets,reserved,pose)
     local self=caster(obs)
     local families=self.classKnown and pack_families[self.classId]
     if not families or obs.spellbookKnown~=true or self.powerKnown~=true or (self.powerType or 0)~=0 or
-       obs.nearbyCreaturesComplete~=true or obs.targetProtectionOverflow or not pose or
+       obs.targetProtectionOverflow or not pose or
        self.positionInferred or self.movementKnown~=true or (obs.navigation or {}).motionUnconfirmed then return end
     local origin=pose(self)
     if not origin then return end
     local owner=(obs.navigation or {}).followOwner
     if not owner or owner.guid~=(obs.navigation or {}).ownerGuid or not owner.aliveKnown or not owner.alive or
        not owner.mapKnown or owner.mapId~=obs.mapId or owner.positionInferred or owner.positionEstimated or
-       not owner.movementKnown or owner.moving then return end
+       not owner.movementKnown then return end
     local tank=pose(owner)
     if not tank then return end
     local learned={}
@@ -306,20 +319,32 @@ function M.pack_spell(obs,focus,targets,reserved,pose)
     end
     if next(learned)==nil then return end
     -- Use observed pack centers, not every pair of creatures in a crowded room.
-    local centers={tank}
+    local centers={}
+    if not owner.moving then centers[1]=tank end
     local main=targets[focus]
     local enemy=main and settled_target(main,pose)
-    if enemy and distance2(tank,enemy)>0 then centers[2]=enemy end
+    if enemy and (#centers==0 or distance2(tank,enemy)>0) then centers[#centers+1]=enemy end
     local units={}
     for id,unit in pairs(targets) do
         if unit.present and not (unit.aliveKnown and unit.alive==false) then
+            local protected=unit.protected==true or reserved[id]
             local admitted=unit.engaged==true and unit.attackable==true and unit.aliveKnown==true and
-                unit.alive==true and unit.protected~=true and not reserved[id]
+                unit.alive==true and not protected
             local point=settled_target(unit,pose)
-            -- An incomplete spline carries no path through the intervening
-            -- polygons. Never count it as a hit or silently omit collateral.
-            if not admitted and (not point or not number(unit.combatReach)) then return end
-            if point then units[#units+1]={point=point,admitted=admitted,reach=number(unit.combatReach) or 0} end
+            local reach=number(unit.combatReach)
+            -- Keep active control reservations until their full footprint can be excluded.
+            if protected and (not point or not reach) then return end
+            local destination
+            if not admitted and not point and unit.positionKnown then
+                -- A travelling bystander still has a received position. Include
+                -- the segment to a known world-space destination in the exclusion.
+                point=pose({present=true,positionKnown=true,x=unit.x,y=unit.y,z=unit.z})
+                local t=unit.trajectory
+                if t and t.known and t.destinationKnown and not t.transportRelative then
+                    destination=pose({present=true,positionKnown=true,x=t.destinationX,y=t.destinationY,z=t.destinationZ})
+                end
+            end
+            if point then units[#units+1]={point=point,destination=destination,admitted=admitted,reach=reach or 0} end
         end
     end
     local best,bestHits
@@ -331,9 +356,9 @@ function M.pack_spell(obs,focus,targets,reserved,pose)
                 if shape.selfOnly or range>=(number(rank.row.minRange) or 0)^2 and range<=(number(rank.row.maxRange) or 0)^2 then
                     local hits=0
                     for _,unit in ipairs(units) do
-                        local d=distance2(unit.point,center)
-                        if not unit.admitted and d<=(shape.radius+unit.reach)^2 then hits=0;break end
-                        if unit.admitted and d<=shape.radius^2 then hits=hits+1 end
+                        if unit.admitted then
+                            if distance2(unit.point,center)<=shape.radius^2 then hits=hits+1 end
+                        elseif collateral_distance2(center,unit)<=(shape.radius+unit.reach)^2 then hits=0;break end
                     end
                     if hits>=3 and (not bestHits or hits>bestHits) then
                         bestHits=hits

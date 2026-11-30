@@ -721,23 +721,8 @@ local function decide_encounter(frame)
            owner.guid==nav.ownerGuid and owner.present and owner.aliveKnown and owner.alive and
            owner.mapKnown and owner.mapId==obs.mapId and owner.positionKnown and not owner.positionInferred and
            not owner.positionEstimated and owner.movementKnown then
-            if (owner.moving or push.catchingUp) and movement.follow_formation then
-                local formation=movement.follow_formation(frame,obs,state.sequence)
-                if formation then
-                    push.catchingUp=formation.phase~="within_personal_follow_space" and formation.phase~="within_follow_distance"
-                    if owner.moving or push.catchingUp then
-                        out.lyceumPush.phase="following_party_advance"
-                        local chase=obs.targetMovement or {}
-                        if active_melee then out.action=proposal(obs,"melee_stop",active_melee)
-                        elseif chase.visitId==obs.visitId and guid(chase.targetGuid) and chase.phase=="approaching" and self.moving then
-                            out.action=movement.stop(obs,state.sequence,chase.targetGuid)
-                        else out.followFormation=formation end
-                        return out
-                    end
-                end
-            end
             local now=frame.clock.monotonicMs
-            if out.focusGuid and not owner.moving and commands.pack_cast_available(state.sequence,now) then
+            if out.focusGuid and commands.pack_cast_available(state.sequence,now) then
                 local pack,hits=spells.pack_spell(obs,out.focusGuid,targets,directive.controlTargets or {},movement.current_pose)
                 if pack then
                     out.lyceumPush.engagedHits=hits
@@ -757,6 +742,21 @@ local function decide_encounter(frame)
                         pack_proposal={action=out.action,gcd=pack.gcd}
                     end
                     return out
+                end
+            end
+            if (owner.moving or push.catchingUp) and movement.follow_formation then
+                local formation=movement.follow_formation(frame,obs,state.sequence)
+                if formation then
+                    push.catchingUp=formation.phase~="within_personal_follow_space" and formation.phase~="within_follow_distance"
+                    if owner.moving or push.catchingUp then
+                        out.lyceumPush.phase="following_party_advance"
+                        local chase=obs.targetMovement or {}
+                        if active_melee then out.action=proposal(obs,"melee_stop",active_melee)
+                        elseif chase.visitId==obs.visitId and guid(chase.targetGuid) and chase.phase=="approaching" and self.moving then
+                            out.action=movement.stop(obs,state.sequence,chase.targetGuid)
+                        else out.followFormation=formation end
+                        return out
+                    end
                 end
             end
         end
