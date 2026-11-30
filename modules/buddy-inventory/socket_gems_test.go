@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
@@ -15,13 +16,22 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+func awaitSocketFixture(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("socket fixture did not enter its expected boundary")
+	}
+}
+
 func socketFixture(t *testing.T) (*Service, *fakeInventory, *inventoryv1.SocketGemsRequest) {
 	t.Helper()
 	s, f := fixtureGear(t, false)
 	f.a.SessionId, f.a.SelfGuid = "body", 6
 	f.w.VisitRevision = 7
 	f.w.Self.ClassId, f.w.Self.Level = 2, 60
-	f.w.SelfMotionAuthority = &worldv1.OwnMotionAuthority{TransportScope: &modv1.TransportScope{ConnectionId: "socket-body", SelfGuid: 6, VisitBound: true, VisitRevision: 7}}
+	f.w.SelfMotionAuthority = &worldv1.OwnMotionAuthority{SelfGuid: 6, VisitRevision: 7, TransportScope: &modv1.TransportScope{ConnectionId: "socket-body", SelfGuid: 6, VisitBound: true, VisitRevision: 9}}
 	gemRaw := metadataFixture(40123, 3, 4, 0, 0)
 	prefix := 16 + len("Fixture") + 4
 	binary.LittleEndian.PutUint32(gemRaw[prefix+7*4:], ^uint32(0))
@@ -80,7 +90,7 @@ func TestSocketKnownUnsentCannotAcquireLaterUnrelatedEffects(t *testing.T) {
 	if _, err := s.SocketGems(context.Background(), q); err != nil {
 		t.Fatal(err)
 	}
-	<-sink.entered
+	awaitSocketFixture(t, sink.entered)
 	close(sink.release)
 	st := waitInventory(t, s)
 	if st.Operation.Status != "BLOCKED" || st.Operation.TransportWritten || st.TransportWrites != 0 {
@@ -107,14 +117,14 @@ func TestSocketBoundaryAndServerErrorNeverMakeUnknownReplayable(t *testing.T) {
 			if _, err := s.SocketGems(context.Background(), q); err != nil {
 				t.Fatal(err)
 			}
-			<-written
+			awaitSocketFixture(t, written)
 			if boundary {
 				s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGTransferPending})
 			} else {
 				body := binary.LittleEndian.AppendUint64([]byte{4}, q.EquippedItemGuid)
 				body = binary.LittleEndian.AppendUint64(body, 0)
 				body = append(body, 0)
-				s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGInventoryChangeFailure, Payload: body})
+				s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGInventoryChangeFailure, Payload: body, TransportScope: proto.Clone(f.w.SelfMotionAuthority.TransportScope).(*modv1.TransportScope)})
 				s.mu.Lock()
 				s.active.cancel()
 				s.mu.Unlock()
@@ -218,7 +228,7 @@ func TestSocketGemsPartialEvidenceRetainsUnknownUntilExactLateResult(t *testing.
 			if _, err := s.SocketGems(context.Background(), q); err != nil {
 				t.Fatal(err)
 			}
-			<-written
+			awaitSocketFixture(t, written)
 			s.mu.Lock()
 			s.active.cancel()
 			s.mu.Unlock()
@@ -284,6 +294,109 @@ func TestSocketGemsRejectsChangedSourcesAndVisitBeforePhysicalWrite(t *testing.T
 				if p.Opcode == opcode.CMSGSocketGems {
 					t.Fatal("invalid source wrote", fault)
 				}
+			}
+		})
+	}
+}
+
+func TestSocketWorldAndPhysicalVisitCountersRemainSeparate(t *testing.T) {
+	for _, later := range []bool{false, true} {
+		t.Run(map[bool]string{false: "world7_core9", true: "different_physical_visit_same_connection"}[later], func(t *testing.T) {
+			s, f, q := socketFixture(t)
+			entered := make(chan struct{})
+			f.afterSend = func(p *modv1.SendPacketRequest) {
+				if p.Opcode != opcode.CMSGSocketGems {
+					return
+				}
+				if p.TransportScope.VisitRevision != 9 {
+					t.Errorf("physical scope replaced by World counter: %v", p.TransportScope)
+				}
+				applySocketFixture(f, q, true, true)
+				if later {
+					f.mu.Lock()
+					f.w.SelfMotionAuthority.TransportScope.VisitRevision = 10
+					f.mu.Unlock()
+				}
+				close(entered)
+			}
+			if _, err := s.SocketGems(context.Background(), q); err != nil {
+				t.Fatal(err)
+			}
+			awaitSocketFixture(t, entered)
+			if later {
+				s.mu.Lock()
+				if s.active != nil {
+					s.active.cancel()
+				}
+				s.mu.Unlock()
+			}
+			st := waitInventory(t, s)
+			if !later && (st.Operation.Status != "CONFIRMED" || !st.Operation.Socketing.EffectConfirmed) {
+				t.Fatal("independent valid counters refused", st.Operation)
+			}
+			if later && (st.Operation.Status != "OUTCOME_UNCONFIRMED" || st.Operation.Socketing.EffectConfirmed) {
+				t.Fatal("later physical visit acquired original effect", st.Operation)
+			}
+		})
+	}
+}
+
+func TestSocketPrewriteAndErrorRequireOriginalPhysicalAndOuterWorldScope(t *testing.T) {
+	for _, fault := range []string{"physical_visit_after_lease", "outer_body_after_lease", "outer_visit_after_lease", "foreign_error_scope"} {
+		t.Run(fault, func(t *testing.T) {
+			s, f, q := socketFixture(t)
+			entered := make(chan struct{})
+			if fault != "foreign_error_scope" {
+				f.afterLease = func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					switch fault {
+					case "physical_visit_after_lease":
+						f.w.SelfMotionAuthority.TransportScope.VisitRevision++
+					case "outer_body_after_lease":
+						f.w.SelfMotionAuthority.SelfGuid++
+					case "outer_visit_after_lease":
+						f.w.SelfMotionAuthority.VisitRevision++
+					}
+				}
+			} else {
+				f.afterSend = func(p *modv1.SendPacketRequest) {
+					if p.Opcode == opcode.CMSGSocketGems {
+						close(entered)
+					}
+				}
+			}
+			if _, err := s.SocketGems(context.Background(), q); err != nil {
+				t.Fatal(err)
+			}
+			if fault == "foreign_error_scope" {
+				awaitSocketFixture(t, entered)
+				scope := proto.Clone(f.w.SelfMotionAuthority.TransportScope).(*modv1.TransportScope)
+				scope.VisitRevision++
+				body := binary.LittleEndian.AppendUint64([]byte{4}, q.EquippedItemGuid)
+				body = binary.LittleEndian.AppendUint64(body, 0)
+				body = append(body, 0)
+				s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGInventoryChangeFailure, Payload: body, TransportScope: scope})
+				s.mu.Lock()
+				s.active.cancel()
+				s.mu.Unlock()
+			}
+			st := waitInventory(t, s)
+			if fault == "foreign_error_scope" {
+				if st.Operation.ServerErrorObserved || st.Operation.Status != "OUTCOME_UNCONFIRMED" {
+					t.Fatal("foreign scope attributed rejection", st.Operation)
+				}
+			} else {
+				if st.Operation.Status != "BLOCKED" {
+					t.Fatal("changed scope admitted", st.Operation)
+				}
+				f.mu.Lock()
+				for _, p := range f.packets {
+					if p.Opcode == opcode.CMSGSocketGems {
+						t.Error("changed scope physically wrote")
+					}
+				}
+				f.mu.Unlock()
 			}
 		})
 	}

@@ -51,6 +51,26 @@ func (s *Service) SocketGems(ctx context.Context, q *inventoryv1.SocketGemsReque
 			BaselineEquipmentRevision: q.ExpectedEquipmentRevision, Socketing: e})
 }
 
+// World and the physical socket maintain independent visit counters. Match
+// World's outer authority to World, and bind the inner tuple to itself.
+func socketWorldScope(w *worldv1.SnapshotResponse, self uint64) (*modv1.TransportScope, bool) {
+	a := w.GetSelfMotionAuthority()
+	scope := a.GetTransportScope()
+	if w.GetVisitRevision() == 0 || a.GetSelfGuid() != self || a.GetVisitRevision() != w.VisitRevision ||
+		scope.GetConnectionId() == "" || scope.GetSelfGuid() != self || !scope.GetVisitBound() || scope.GetVisitRevision() == 0 || scope.GetMapId() != w.GetSelf().GetMapId() {
+		return nil, false
+	}
+	return scope, true
+}
+func sameSocketScope(a, b *modv1.TransportScope) bool {
+	return a != nil && b != nil && a.ConnectionId == b.ConnectionId && a.SelfGuid == b.SelfGuid && a.VisitBound && b.VisitBound &&
+		a.VisitRevision != 0 && a.VisitRevision == b.VisitRevision && a.MapId == b.MapId
+}
+func sameSocketWorldScope(op *operation, w *worldv1.SnapshotResponse, self uint64) bool {
+	scope, known := socketWorldScope(w, self)
+	return known && sameSocketScope(op.socketScope, scope)
+}
+
 func (s *Service) socketGateLocked(op *operation) string {
 	r, w := op.receipt, s.view.w
 	e := r.Socketing
@@ -64,14 +84,16 @@ func (s *Service) socketGateLocked(op *operation) string {
 	if last := s.lastConsumable; last != nil && last.view.TransportAttempted && !last.view.ServerRejected && !last.view.InventoryConfirmed {
 		return "prior_consumable_outcome_unconfirmed"
 	}
-	scope := w.GetSelfMotionAuthority().GetTransportScope()
-	if scope.GetConnectionId() == "" || scope.SelfGuid != s.selfGUID || !scope.VisitBound || scope.VisitRevision != e.VisitRevision || scope.MapId != w.Self.MapId {
+	scope, scopeKnown := socketWorldScope(w, s.selfGUID)
+	if !scopeKnown {
 		return "socket_current_transport_scope_required"
 	}
-	if op.socketConnection != "" && op.socketConnection != scope.ConnectionId {
-		return "socket_connection_changed"
+	if op.socketScope != nil && !sameSocketScope(op.socketScope, scope) {
+		return "socket_physical_scope_changed"
 	}
-	op.socketConnection = scope.ConnectionId
+	if op.socketScope == nil {
+		op.socketScope = proto.Clone(scope).(*modv1.TransportScope)
+	}
 	equipment, known := equipmentView(s.view)
 	if !known {
 		return "complete_own_equipment_baseline_required"
@@ -154,7 +176,7 @@ func expectedSocketAfter(before view, r *inventoryv1.Operation) (view, error) {
 func (s *Service) socketEvidenceLocked(op *operation, v view) {
 	r, e := op.receipt, op.receipt.Socketing
 	if !op.socketSendReturned || op.socketNotDispatched || op.socketVisitRetired || v.w.VisitRevision != e.VisitRevision ||
-		v.w.GetSelfMotionAuthority().GetTransportScope().GetConnectionId() != op.socketConnection || v.w.SelfEquipmentRevision <= r.BaselineEquipmentRevision || v.w.InventoryRevision <= r.BaselineInventoryRevision || !exactEquipmentVector(op.baseline, v) {
+		!sameSocketWorldScope(op, v.w, s.selfGUID) || v.w.SelfEquipmentRevision <= r.BaselineEquipmentRevision || v.w.InventoryRevision <= r.BaselineInventoryRevision || !exactEquipmentVector(op.baseline, v) {
 		return
 	}
 	equipment, _ := equipmentView(v)
@@ -199,7 +221,7 @@ func (s *Service) observeSocketBoundaryLocked(code uint32) {
 
 func (s *Service) observeSocketErrorLocked(op *operation, p *modv1.WorldPacket) {
 	if p.Opcode != opcode.SMSGInventoryChangeFailure || op.socketVisitRetired || op.socketNotDispatched ||
-		s.view.w.VisitRevision != op.receipt.Socketing.VisitRevision {
+		s.view.w.VisitRevision != op.receipt.Socketing.VisitRevision || !sameSocketWorldScope(op, s.view.w, s.selfGUID) || !sameSocketScope(op.socketScope, p.TransportScope) {
 		return
 	}
 	f, err := parseInventoryChangeFailure(p.Payload)

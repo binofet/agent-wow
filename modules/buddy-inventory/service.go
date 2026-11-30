@@ -49,7 +49,7 @@ type operation struct {
 	multiCharge                                                 bool
 	enhancementVisitRetired                                     bool
 	socketVisitRetired, socketSendReturned, socketNotDispatched bool
-	socketConnection                                            string
+	socketScope                                                 *modv1.TransportScope
 }
 type Service struct {
 	inventoryv1.UnimplementedBuddyInventoryServer
