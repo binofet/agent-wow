@@ -27,7 +27,7 @@ func creatureLookup(t *testing.T, s *Service, guid uint64) *worldv1.SnapshotResp
 	return r
 }
 
-func TestRequestedCreatureOutsideNearbyLimitDoesNotChangeDiscovery(t *testing.T) {
+func TestRequestedCreatureDoesNotChangeCompleteDiscovery(t *testing.T) {
 	s := NewIndependentService(1)
 	s.now = func() time.Time { return time.Unix(1000, 0) }
 	packet(t, s, opcode.SMSGLoginVerifyWorld, login())
@@ -37,13 +37,11 @@ func TestRequestedCreatureOutsideNearbyLimitDoesNotChangeDiscovery(t *testing.T)
 	}
 	before := creatureLookup(t, s, 0)
 	guid := npcGUID + 39
-	if len(before.NearbyCreatures) != 32 || len(s.state.creatures) != 40 {
+	if len(before.NearbyCreatures) != 40 || len(s.state.creatures) != 40 {
 		t.Fatal("fixture did not exceed discovery limit", before)
 	}
-	for _, c := range before.NearbyCreatures {
-		if c.Guid == guid {
-			t.Fatal("requested creature was already in nearest32", c)
-		}
+	if before.NearbyCreatures[39].Guid != guid {
+		t.Fatal("complete nearby lost the requested row")
 	}
 	r := creatureLookup(t, s, guid)
 	if c := r.RequestedCreature; c == nil || c.Guid != guid || !c.Present || c.X != 40 || !c.DistanceToSelfObservedKnown || c.DistanceToSelfObserved != 39 || c.DistanceToOwnerObservedKnown {
@@ -183,7 +181,7 @@ func TestCrowdedCreatureCreateRetainsLaterHealthAndPartyAttack(t *testing.T) {
 		t.Fatalf("received fresh CREATE health=%d, later VALUES health=%d, actual attack victim=%d, malformed=%d",
 			created.GetHealth(), c.GetHealth(), c.GetAttackVictimGuid(), after.MalformedPackets)
 	}
-	if after.MalformedPackets != 0 || len(after.NearbyCreatures) != 32 || after.NearbyCreaturesComplete ||
+	if after.MalformedPackets != 0 || len(after.NearbyCreatures) != questgivers+1 || !after.NearbyCreaturesComplete ||
 		!proto.Equal(after.NearbyCreatures[0], c) || len(after.QuestGivers) != maxCreatureResults {
 		t.Fatal("bounded discovery did not prioritize the actual attacker")
 	}

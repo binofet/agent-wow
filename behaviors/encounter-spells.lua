@@ -257,4 +257,94 @@ function M.damage_spell(obs, target, override, options)
     return best or fallback
 end
 
+-- WotLK build 12340 Spell.dbc and SpellRadius.dbc. These are effect
+-- radii, including Blizzard/Rain's triggered damage, not cast distances.
+local pack_families={
+    [8]={{family=1449,radius=10,selfOnly=true},{family=2120,radius=5},{family=10,radius=8}},
+    [9]={{family=5740,radius=8}},
+}
+local function distance2(a,b)
+    return (a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2
+end
+local function settled_target(unit,pose)
+    local t=unit.trajectory
+    if t and t.known and not t.stopped and (t.cyclic or t.transportRelative or
+        not t.destinationKnown or (tonumber(t.ageMs) or 0)<(tonumber(t.durationMs) or 0)) then return end
+    return pose(unit)
+end
+function M.pack_spell(obs,focus,targets,reserved,pose)
+    local self=caster(obs)
+    local families=self.classKnown and pack_families[self.classId]
+    if not families or obs.spellbookKnown~=true or self.powerKnown~=true or (self.powerType or 0)~=0 or
+       obs.nearbyCreaturesComplete~=true or obs.targetProtectionOverflow or not pose or
+       self.positionInferred or self.movementKnown~=true or (obs.navigation or {}).motionUnconfirmed then return end
+    local origin=pose(self)
+    if not origin then return end
+    local owner=(obs.navigation or {}).followOwner
+    if not owner or owner.guid~=(obs.navigation or {}).ownerGuid or not owner.aliveKnown or not owner.alive or
+       not owner.mapKnown or owner.mapId~=obs.mapId or owner.positionInferred or owner.positionEstimated or
+       not owner.movementKnown or owner.moving then return end
+    local tank=pose(owner)
+    if not tank then return end
+    local learned={}
+    local power=number(self.power or 0)
+    if not power then return end
+    for key,row in pairs(obs.spells or {}) do
+        if row.known and row.metadataKnown and row.ready and row.available and (row.powerType or 0)==0 then
+            for index,shape in ipairs(families) do
+                if row.familyId==shape.family then
+                    local id,cost=spell_id(key),number(row.cost or 0)
+                    local current=learned[index]
+                    if id and cost and cost<=power then
+                        local candidate={id=id,row=row}
+                        if not current or higher_rank(candidate,current) then learned[index]=candidate end
+                    end
+                    break
+                end
+            end
+        end
+    end
+    if next(learned)==nil then return end
+    -- Use observed pack centers, not every pair of creatures in a crowded room.
+    local centers={tank}
+    local main=targets[focus]
+    local enemy=main and settled_target(main,pose)
+    if enemy and distance2(tank,enemy)>0 then centers[2]=enemy end
+    local units={}
+    for id,unit in pairs(targets) do
+        if unit.present and not (unit.aliveKnown and unit.alive==false) then
+            local admitted=unit.engaged==true and unit.attackable==true and unit.aliveKnown==true and
+                unit.alive==true and unit.protected~=true and not reserved[id]
+            local point=settled_target(unit,pose)
+            -- An incomplete spline carries no path through the intervening
+            -- polygons. Never count it as a hit or silently omit collateral.
+            if not admitted and (not point or not number(unit.combatReach)) then return end
+            if point then units[#units+1]={point=point,admitted=admitted,reach=number(unit.combatReach) or 0} end
+        end
+    end
+    local best,bestHits
+    for index,shape in ipairs(families) do
+        local rank=learned[index]
+        if rank then
+            for _,center in ipairs(shape.selfOnly and {origin} or centers) do
+                local range=distance2(origin,center)
+                if shape.selfOnly or range>=(number(rank.row.minRange) or 0)^2 and range<=(number(rank.row.maxRange) or 0)^2 then
+                    local hits=0
+                    for _,unit in ipairs(units) do
+                        local d=distance2(unit.point,center)
+                        if not unit.admitted and d<=(shape.radius+unit.reach)^2 then hits=0;break end
+                        if unit.admitted and d<=shape.radius^2 then hits=hits+1 end
+                    end
+                    if hits>=3 and (not bestHits or hits>bestHits) then
+                        bestHits=hits
+                        best={spellId=rank.id,gcd=rank.row.globalCooldownMs or 0}
+                        if not shape.selfOnly then best.targets={mask=64,destination={x=center.x,y=center.y,z=center.z}} end
+                    end
+                end
+            end
+        end
+    end
+    return best,bestHits
+end
+
 return M

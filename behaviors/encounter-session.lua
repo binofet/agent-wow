@@ -37,6 +37,7 @@ local ranged_config,ranged_status
 local prior_intent
 local prior_requested_spell
 local shot_proposal
+local pack_proposal
 local task_support_action
 local optional_buff_action, idle_recovery_action
 local unmounted_combat_actions={approach_target=true,melee_start=true,offense=true,cast_spell=true,
@@ -181,11 +182,22 @@ local function import_state(checkpoint)
     return true
 end
 
-local function copy_target(target, engaged, protected)
-    local row = {}
-    for key, value in pairs(target) do row[key] = value end
-    row.inCombat, row.engaged, row.protected = engaged, engaged, protected
-    return row
+local function classify_target(target,engaged,protected,templates)
+    -- Keep the independently editable planning row and raw observation
+    -- projection, while traversing the creature's received fields once.
+    local observed,planning={},{}
+    for key,value in pairs(target) do observed[key]=value;planning[key]=value end
+    observed.engaged,observed.protected=engaged,protected
+    planning.inCombat,planning.engaged,planning.protected=engaged,engaged,protected
+    local health,maxHealth
+    if target.healthKnown==true then health,maxHealth=target.health or 0,target.maxHealth or 0 end
+    observed.health,observed.maxHealth=health,maxHealth
+    planning.health,planning.maxHealth=health,maxHealth
+    if target.templateEntry and target.templateEntry==target.entry then
+        local template=templates[tostring(target.templateEntry)]
+        observed.template,planning.template=template,template
+    end
+    return observed,planning
 end
 
 local function same_map(unit, map)
@@ -309,19 +321,21 @@ healing_input = function(obs)
     local self = (obs.players or {})[obs.selfGuid]
     view.casterMotionUnknown = self and (self.positionKnown ~= true or self.movementKnown ~= true)
     view.patients = {}
+    if #((obs.healing or {}).patients or {})==0 then return view end
     local eligible = {}
     for _,patient in ipairs((obs.healing or {}).patients or {}) do eligible[patient.guid]=true end
+    local attacked={}
+    for target,npc in pairs(obs.targets or {}) do
+        if witnessed_attack(obs,target,npc,eligible) then
+            local raw=npc.attackObservation
+            local victim=type(raw)=="table" and raw.victimGuid or ((obs.engagement or {})[target] or {}).victimGuid
+            if victim then attacked[victim]=true end
+        end
+    end
     for _,patient in ipairs((obs.healing or {}).patients or {}) do
         local copy = {}
         for key,value in pairs(patient) do copy[key]=value end
-        copy.underAttack=false
-        for target,npc in pairs(obs.targets or {}) do
-            if witnessed_attack(obs,target,npc,eligible) then
-                local raw=npc.attackObservation
-                local victim=type(raw)=="table" and raw.victimGuid or ((obs.engagement or {})[target] or {}).victimGuid
-                if victim==patient.guid then copy.underAttack=true end
-            end
-        end
+        copy.underAttack=attacked[patient.guid]==true
         view.patients[#view.patients+1]=copy
     end
     return view
@@ -351,8 +365,10 @@ local function observe_targets(obs, members)
     end
     state.engaged = state.engaged or {}
     local in_combat = false
+    local ids=tactics.target_ids and tactics.target_ids(obs.targets)
+    local templates=obs.creatureTemplates or {}
     for target, npc in pairs(obs.targets or {}) do
-        if guid(target) and same_map(npc, obs.mapId) then
+        if (ids and ids[target] or not ids and guid(target)) and same_map(npc, obs.mapId) then
             local witnessed = witnessed_attack(obs, target, npc, members)
             if witnessed then state.engaged[target] = true end
             local reserved = npc.protected == true or state.controls[target] == true or protected[target] == true
@@ -365,19 +381,7 @@ local function observe_targets(obs, members)
             -- engagement. Losing/changing the victim alone never ends it.
             if npc.aliveKnown == true and npc.alive == false or reset then state.engaged[target] = nil end
             local engaged = state.engaged[target] == true
-            local row = {}
-            for key, value in pairs(npc) do row[key] = value end
-            row.engaged, row.protected = engaged, reserved
-            if npc.healthKnown == true then
-                row.health, row.maxHealth = npc.health or 0, npc.maxHealth or 0
-            else
-                row.health, row.maxHealth = nil, nil
-            end
-            if npc.templateEntry and npc.templateEntry == npc.entry then
-                row.template = (obs.creatureTemplates or {})[tostring(npc.templateEntry)]
-            end
-            classified.targets[target] = row
-            targets[target] = copy_target(row, engaged, reserved)
+            classified.targets[target],targets[target]=classify_target(npc,engaged,reserved,templates)
             if witnessed then
                 local attack = type(npc.attackObservation) == "table" and npc.attackObservation or (obs.engagement or {})[target]
                 classified.engagement[target] = {victimGuid=attack.victimGuid,ageMs=attack.ageMs or "0"}
@@ -532,6 +536,8 @@ local function decide_encounter(frame)
     local leader = players[group.leaderGuid]
     local leader_alive = alive(leader)
     local directive = commands and commands.queue_intent(obs) or {}
+    local push=commands and commands.lyceum_push and commands.lyceum_push(obs)
+    if push then out.lyceumPush={phase="holding_party"} end
     if directive.killOrder and #directive.killOrder > 0 then order = directive.killOrder end
     prior_intent=directive
     if directive.pullGuid and targets[directive.pullGuid] then
@@ -707,6 +713,54 @@ local function decide_encounter(frame)
         function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
     out.controlStatus = command_status
     if command_action then out.action = command_action; return out end
+    if push and out.encounterOwnership and not control and not ranged_config and movement and
+       not (task_view and (task_view.hold or task_view.task)) and not (spell_invocation and spell_invocation.pending()) then
+        local nav=obs.navigation or {}
+        local owner=nav.followOwner
+        if not nav.motionUnconfirmed and not (nav.movementOwner or {}).active and owner and
+           owner.guid==nav.ownerGuid and owner.present and owner.aliveKnown and owner.alive and
+           owner.mapKnown and owner.mapId==obs.mapId and owner.positionKnown and not owner.positionInferred and
+           not owner.positionEstimated and owner.movementKnown then
+            if (owner.moving or push.catchingUp) and movement.follow_formation then
+                local formation=movement.follow_formation(frame,obs,state.sequence)
+                if formation then
+                    push.catchingUp=formation.phase~="within_personal_follow_space" and formation.phase~="within_follow_distance"
+                    if owner.moving or push.catchingUp then
+                        out.lyceumPush.phase="following_party_advance"
+                        local chase=obs.targetMovement or {}
+                        if active_melee then out.action=proposal(obs,"melee_stop",active_melee)
+                        elseif chase.visitId==obs.visitId and guid(chase.targetGuid) and chase.phase=="approaching" and self.moving then
+                            out.action=movement.stop(obs,state.sequence,chase.targetGuid)
+                        else out.followFormation=formation end
+                        return out
+                    end
+                end
+            end
+            local now=frame.clock.monotonicMs
+            if out.focusGuid and not owner.moving and commands.pack_cast_available(state.sequence,now) then
+                local pack,hits=spells.pack_spell(obs,out.focusGuid,targets,directive.controlTargets or {},movement.current_pose)
+                if pack then
+                    out.lyceumPush.engagedHits=hits
+                    if active_melee then
+                        out.lyceumPush.phase="stopping_swing_for_pack"
+                        out.action=proposal(obs,"melee_stop",active_melee)
+                    elseif self.moving then
+                        out.lyceumPush.phase="settling_before_pack_cast"
+                        local chase=obs.targetMovement or {}
+                        if chase.visitId~=obs.visitId or chase.phase~="stopped" then
+                            out.action=movement.stop(obs,state.sequence,obs.selfGuid)
+                        end
+                    else
+                        out.lyceumPush.phase="casting_on_pack"
+                        out.action={capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+                            observationSequence=state.sequence,spellId=pack.spellId,targets=pack.targets}
+                        pack_proposal={action=out.action,gcd=pack.gcd}
+                    end
+                    return out
+                end
+            end
+        end
+    end
     if warrior and out.focusGuid and not pulse_radius(obs,out.focusGuid) and (not active_melee or active_melee==out.focusGuid) then
         local class_action=warrior.choose(frame,obs,obs.targets[out.focusGuid],state.sequence,intent,active_melee~=nil,
             targets,movement and movement.current_pose)
@@ -882,7 +936,7 @@ end
 
 local function decide_policy(frame)
     local out = decide_encounter(frame)
-    if out.encounterOwnership and movement and policy_observation and
+    if out.encounterOwnership and movement and policy_observation and not out.followFormation and
        not out.focusGuid and not (task_view and task_view.hold) and #frame.pending == 0 and
        (not out.action or out.action==optional_buff_action) then
         if movement.portal_catchup then
@@ -1052,6 +1106,7 @@ local function decide(frame)
     end
     ranged_config,ranged_status=nil,nil
     shot_proposal=nil
+    pack_proposal=nil
     prior_intent=nil
     prior_requested_spell=nil
     if commands and commands.ranged_stance and observation then ranged_config,ranged_status=commands.ranged_stance(observation,frame) end
@@ -1076,7 +1131,8 @@ local function decide(frame)
         end
         local quiet=out.action==nil and not out.focusGuid and #frame.pending==0 and
             not (task_view and task_view.hold) and not (out.consumable and out.consumable.hold)
-        local loot=corpse_loot.decide(frame,current,quiet,urgent)
+        local push=commands and commands.lyceum_push and commands.lyceum_push(current)
+        local loot=corpse_loot.decide(frame,current,quiet and not push,urgent or push~=nil)
         out.corpseLoot=loot
         if #frame.pending==0 and (not out.action or out.action.capability~="fear_break" and loot.action and loot.action.capability=="loot_close") then
             out.action=loot.action
@@ -1196,6 +1252,9 @@ local function decide(frame)
     end
     if loot_roll then loot_roll.commit(out.action) end
     if consumables and consumables.commit_wait_use then consumables.commit_wait_use(out.action) end
+    if pack_proposal and out.action==pack_proposal.action then
+        out.actionRequestId=commands.commit_pack_cast(out.action,state.sequence,frame.clock.monotonicMs,pack_proposal.gcd)
+    end
     return out
 end
 

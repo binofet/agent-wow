@@ -20,7 +20,7 @@ func factionLookupCreature(t *testing.T, s *Service, entry uint32, low uint64, f
 	return guid
 }
 
-func TestFactionLookupIncludesObservedCandidatesBeyondNearbyTruncation(t *testing.T) {
+func TestFactionLookupPreservesCompleteNearbyCandidates(t *testing.T) {
 	s := NewIndependentService(1)
 	now := time.Unix(1000, 0)
 	s.now = func() time.Time { return now }
@@ -43,13 +43,8 @@ func TestFactionLookupIncludesObservedCandidatesBeyondNearbyTruncation(t *testin
 	}
 	now = now.Add(2 * time.Second)
 	before, _ := s.Snapshot(context.Background(), nil)
-	if len(before.NearbyCreatures) != 32 {
+	if len(before.NearbyCreatures) != 42 {
 		t.Fatal("nearby fixture did not saturate", len(before.NearbyCreatures))
-	}
-	for _, c := range before.NearbyCreatures {
-		if c.FactionTemplate == 59 {
-			t.Fatal("faction candidate was not outside nearby truncation", c)
-		}
 	}
 	r, err := s.Snapshot(context.Background(), &worldv1.SnapshotRequest{CreatureFactionTemplate: 59})
 	if err != nil || len(r.RequestedCreatures) != len(wanted) {

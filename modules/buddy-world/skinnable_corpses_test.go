@@ -132,7 +132,7 @@ func TestSkinnableCorpseCollectionBoundDeterministicWithoutCacheChanges(t *testi
 		packet(t, s, opcode.SMSGUpdateObject, data)
 	}
 	first := creatureLookup(t, s, 0)
-	if len(first.SkinnableCorpses) != 32 || len(first.NearbyCreatures) != 32 || len(s.state.creatures) != 50 {
+	if len(first.SkinnableCorpses) != 32 || len(first.NearbyCreatures) != 50 || len(s.state.creatures) != 50 {
 		t.Fatal("bounded snapshot changed cache", first)
 	}
 	for i := 1; i < len(first.SkinnableCorpses); i++ {

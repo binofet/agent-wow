@@ -123,7 +123,7 @@ func TestIndependentWorldRetainsAndRanksCreaturesNearSelf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.state.creatures) != 180 || len(r.QuestGivers) != maxCreatureResults || len(r.NearbyCreatures) != 32 {
+	if len(s.state.creatures) != 180 || len(r.QuestGivers) != maxCreatureResults || len(r.NearbyCreatures) != 180 {
 		t.Fatalf("independent population bounds: %v", r)
 	}
 	for i := 0; i < 180; i++ {

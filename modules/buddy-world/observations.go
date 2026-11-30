@@ -336,18 +336,7 @@ func (s *observations) appendSnapshot(r *worldv1.SnapshotResponse, now time.Time
 	if len(r.TrainerCreatures) > maxCreatureResults {
 		r.TrainerCreatures = r.TrainerCreatures[:maxCreatureResults]
 	}
-	if len(r.NearbyCreatures) > 32 {
-		if r.Self.GetTargetKnown() && r.Self.TargetGuid != r.OwnerTarget.GetGuid() {
-			for _, creature := range r.NearbyCreatures[32:] {
-				if creature.Guid == r.Self.TargetGuid {
-					r.SelectedCreatureOutsideNearby = creature
-					break
-				}
-			}
-		}
-		r.NearbyCreatures = r.NearbyCreatures[:32]
-		r.NearbyCreaturesComplete = false
-	}
+	// Encounter consumers need every currently received creature, not a ranked prefix.
 	if len(r.QuestGivers) > maxCreatureResults {
 		r.QuestGivers = r.QuestGivers[:maxCreatureResults]
 	}

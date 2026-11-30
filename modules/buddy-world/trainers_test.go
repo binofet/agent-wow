@@ -19,7 +19,7 @@ func trainerCreate(guid uint64, entry, flags uint32, x float32) []byte {
 	binary.LittleEndian.PutUint32(b[offset:], mathFloatBits(x))
 	return b
 }
-func TestTrainerProjectionSurvivesDefaultNearbyTruncationAndPreservesPublicProof(t *testing.T) {
+func TestTrainerProjectionPreservesCompleteNearbyAndPublicProof(t *testing.T) {
 	s := NewIndependentService(1)
 	now := time.Unix(1000, 0)
 	s.now = func() time.Time { return now }
@@ -31,13 +31,11 @@ func TestTrainerProjectionSurvivesDefaultNearbyTruncationAndPreservesPublicProof
 	}
 	guid := uint64(0xf130000000000000) | uint64(1430)<<24 | 1
 	r := packet(t, s, opcode.SMSGUpdateObject, trainerCreate(guid, 1430, 0x51, 50))
-	if len(r.NearbyCreatures) != 32 || len(r.TrainerCreatures) != 1 || len(r.QuestGivers) != 0 {
+	if len(r.NearbyCreatures) != 41 || len(r.TrainerCreatures) != 1 || len(r.QuestGivers) != 0 {
 		t.Fatal(r)
 	}
-	for _, c := range r.NearbyCreatures {
-		if c.Guid == guid {
-			t.Fatal("trainer did not exceed default slice")
-		}
+	if r.NearbyCreatures[40].Guid != guid {
+		t.Fatal("complete nearby omitted trainer")
 	}
 	now = now.Add(3 * time.Second)
 	r = creatureLookup(t, s, guid)
