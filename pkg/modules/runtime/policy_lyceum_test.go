@@ -190,6 +190,11 @@ func TestLyceumPushKeepsFormationAndProtectsBystanders(t *testing.T) {
 	if out := decide(); out["followFormation"] == nil || out["action"] != nil || out["focusGuid"] == nil {
 		t.Fatal("lost combat formation", out)
 	}
+	nav["groundNavigationConfigured"] = false
+	self["x"], owner["moving"] = 20, false
+	if out := decide(); out["followFormation"] != nil || out["lyceumPush"].(map[string]any)["phase"] == "following_party_advance" {
+		t.Fatal("settled near-owner fallback kept holding offense", out)
+	}
 	command(false)
 	if out := decide(); out["lyceumPush"] != nil || out["followFormation"] != nil {
 		t.Fatal("cancelled push overrode normal combat", out)

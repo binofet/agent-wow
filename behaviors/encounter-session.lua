@@ -724,7 +724,7 @@ local function decide_encounter(frame)
             if (owner.moving or push.catchingUp) and movement.follow_formation then
                 local formation=movement.follow_formation(frame,obs,state.sequence)
                 if formation then
-                    push.catchingUp=formation.phase~="within_personal_follow_space"
+                    push.catchingUp=formation.phase~="within_personal_follow_space" and formation.phase~="within_follow_distance"
                     if owner.moving or push.catchingUp then
                         out.lyceumPush.phase="following_party_advance"
                         local chase=obs.targetMovement or {}
