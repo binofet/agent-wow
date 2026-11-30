@@ -10,6 +10,9 @@ import (
 func TestSharedLuaSessionApproachesAndResurrectsObservedNonpartyAlly(t *testing.T) {
 	p := newFallbackPolicyTest(t, "")
 	obs := supportResObservation()
+	own := obs.Players[fallbackGUID(fallbackSelf)]
+	own.PositionKnown, own.PositionRevision, own.MovementKnown = true, 7, true
+	obs.NearbyCreaturesComplete = true
 	const ally = uint64(7)
 	const corpse = uint64(0xf101000000000037)
 	dead := fallbackPlayer(ally)
@@ -20,10 +23,16 @@ func TestSharedLuaSessionApproachesAndResurrectsObservedNonpartyAlly(t *testing.
 	obs.Support.Resurrections = []*actionsv1.ResurrectionOption{{PatientGuid: ally, CastTargetGuid: corpse, SpellId: 2006, CanApproach: true, RangeYards: 30}}
 	out := p.decide(observeSparseEncounter(t, p, obs)).Output
 	action, _ := out["action"].(map[string]any)
-	if action["capability"] != "approach_target" || action["targetGuid"] != fallbackGUID(corpse) || action["requireLos"] != true || action["rangeYards"] != float64(30) {
+	if action["capability"] != "approach_target" || action["targetGuid"] != fallbackGUID(corpse) || action["requireLos"] != true || action["rangeYards"] != float64(30) || action["minRangeYards"] != 22.5 {
 		t.Fatal("shared session did not position for the actual allied corpse", out)
 	}
 	obs.Support.Resurrections[0].Ready = true
+	out = p.decide(observeSparseEncounter(t, p, obs)).Output
+	if action, _ := out["action"].(map[string]any); action["capability"] != "approach_target" {
+		t.Fatal("ordinary spell range alone authorized the landing", out)
+	}
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: corpse, VisitId: obs.VisitId,
+		RangeYards: 30, MinRangeYards: 22.5, RequireLos: true, Phase: "in_position", Ready: true}
 	out = p.decide(observeSparseEncounter(t, p, obs)).Output
 	action, _ = out["action"].(map[string]any)
 	if action["capability"] != "resurrect" || action["targetGuid"] != fallbackGUID(ally) || action["castTargetGuid"] != fallbackGUID(corpse) || action["spellId"] != float64(2006) {

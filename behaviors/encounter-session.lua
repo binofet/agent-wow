@@ -688,7 +688,11 @@ local function decide_encounter(frame)
     -- may interrupt rest. Routine resurrection, combat setup and buffs wait
     -- for this exact positively observed drink to finish.
     local drinking=consumables and consumables.active_drink and consumables.active_drink(frame,obs)
-    local resurrection = support_policy and support_policy.resurrect(obs,frame,drinking)
+    local resurrection
+    if support_policy and movement then
+        resurrection,out.resurrectionPosition=support_policy.resurrect(obs,frame,drinking,movement,
+            encounter_movement_points and encounter_movement_points.aggro_tuning)
+    end
     if resurrection then
         resurrection.observationSequence = state.sequence
         out.action = resurrection

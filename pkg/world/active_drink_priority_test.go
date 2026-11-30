@@ -79,6 +79,9 @@ func TestActiveDrinkDefersRoutineResurrectionButKeepsRealHelp(t *testing.T) {
 			// A physically retained dead-party option is routine, unlike current triage.
 			dead := fallbackPlayer(9)
 			dead.Alive = proto.Bool(false)
+			obs.NearbyCreaturesComplete = true
+			self.PositionRevision = 7
+			dead.PositionKnown, dead.X = true, self.X+25
 			obs.Players["9"] = dead
 			obs.Party.Group.Members = append(obs.Party.Group.Members, &partyv1.Member{Guid: 9, Online: true})
 			obs.Support = &actionsv1.EncounterSupport{Resurrections: []*actionsv1.ResurrectionOption{{PatientGuid: 9, CastTargetGuid: 9, SpellId: 2006, Ready: true, CanApproach: true, RangeYards: 30}}}
@@ -127,6 +130,15 @@ func TestActiveDrinkDefersRoutineResurrectionButKeepsRealHelp(t *testing.T) {
 			}
 			d = step()
 			a = action(d)
+			if a["capability"] == "approach_target" && a["targetGuid"] == "9" {
+				if a["minRangeYards"] != 22.5 || a["requireLos"] != true {
+					t.Fatal("resurrection lost the landing constraints", a)
+				}
+				obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: 9, VisitId: obs.VisitId,
+					MinRangeYards: 22.5, RangeYards: 30, RequireLos: true, Phase: "in_position", Ready: true}
+				d = step()
+				a = action(d)
+			}
 			switch mode {
 			case "resurrection", "buff", "owner moving", "reload":
 				if a != nil || d.Output["followFormation"] != nil || d.Output["portalCatchup"] != nil || d.Output["consumable"].(map[string]any)["hold"] != true {
