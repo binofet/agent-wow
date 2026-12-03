@@ -182,7 +182,7 @@ func TestGossipUsesReceivedStationaryBodyAfterPostureChange(t *testing.T) {
 	for _, tc := range []struct{ change, refusal string }{
 		{"hello", ""}, {"select", ""}, {"new pose", "stationary_source_changed"},
 		{"client starts moving", "newer_client_movement"}, {"restricted posture", "own_restricted_stand_state"},
-		{"control loss", "own_motion_or_control"}, {"channel active", "own_"}, {"pending speed order", "own_movement_rate_ack_pending"},
+		{"control loss", "own_motion_or_control"}, {"positive control", "own_motion_or_control"}, {"channel active", "own_"}, {"pending speed order", "own_movement_rate_ack_pending"},
 		{"unobserved update", modcb.BodyUpdateMissing}, {"menu replaced", "world_or_menu_changed"},
 	} {
 		t.Run(tc.change, func(t *testing.T) {
@@ -209,6 +209,8 @@ func TestGossipUsesReceivedStationaryBodyAfterPostureChange(t *testing.T) {
 				c.observe(opcode.SMSGStandstateUpdate, []byte{7})
 			case "control loss":
 				c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0})
+			case "positive control":
+				c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 1})
 			case "channel active":
 				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x14, 123), bodyValuesBlock(99, 0x15, 0), bodyValuesBlock(99, 0x16, 32783)))
 			case "pending speed order":
@@ -226,6 +228,18 @@ func TestGossipUsesReceivedStationaryBodyAfterPostureChange(t *testing.T) {
 			} else if !modcb.PacketWasNotDispatched(err) || conn.writes != before || !strings.HasPrefix(status.Convert(err).Message(), "gossip before write: "+tc.refusal) {
 				t.Fatal("gossip used a superseded or unresolved observation", err, conn.opcodes)
 			}
+			if tc.change == "control loss" || tc.change == "positive control" {
+				bit := "0"
+				if tc.change == "positive control" {
+					bit = "1"
+				}
+				want := "gossip before write: own_motion_or_control producer_op=0x159 producer=control same_self=true enabled=" + bit
+				text := status.Convert(err).Message()
+				if text != want || len(text) > 200 || strings.Contains(text, received.TransportScope.ConnectionId) {
+					t.Fatal("lost/redacted actual bounded producer", text)
+				}
+			}
+
 		})
 	}
 }

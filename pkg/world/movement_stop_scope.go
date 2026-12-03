@@ -151,8 +151,14 @@ func (e *engine) stationaryNPCSourceReason(ctx context.Context, source *modv1.Wo
 	if e.impulse != nil && !e.impulse.finished {
 		return "impulse_active"
 	}
-	if reason, _, _ := strings.Cut(e.s.bodyProof(ctx, requested, e.transport.scope), " "); reason != "" {
-		return reason
+	// Read the exact same proof and its bounded producer under one lock.
+	// The producer is diagnostic only; it never supplies input authority.
+	e.s.mu.RLock()
+	reason, _ := e.s.bodyProofLocked(ctx, requested, e.transport.scope)
+	producer := e.s.bodyProofProducerDiagnosticLocked(ctx, requested, e.transport.scope, reason)
+	e.s.mu.RUnlock()
+	if label, _, _ := strings.Cut(reason, " "); label != "" {
+		return label + producer
 	}
 	if !modsession.FlightpathWorldCurrent(ctx) {
 		return "world_or_menu_changed"
