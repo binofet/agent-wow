@@ -63,6 +63,8 @@ const (
 	BodyUpdateHarmless       = "harmless_values"
 	BodyUpdateMissing        = "world_proof_missing"
 	BodyUpdatePosture        = "own_stand_state"
+	BodyUpdateChannelActive  = "own_channel_active"
+	BodyUpdateChannelIdle    = "own_channel_idle"
 	BodyUpdateMalformed      = "malformed_object_update"
 	BodyUpdateUnbound        = "unbound_object_update"
 	BodyUpdateMovement       = "object_movement"
@@ -93,7 +95,7 @@ func BodyUpdateResult(positive, reason []string) string {
 	}
 	if len(positive) == 0 && len(reason) == 1 {
 		switch reason[0] {
-		case BodyUpdatePosture, BodyUpdateMalformed, BodyUpdateUnbound, BodyUpdateMovement, BodyUpdateLifecycle, BodyUpdateSelfField, BodyUpdateOwnerField, BodyUpdateOwnerMovement, BodyUpdateOwnerTravel, BodyUpdateOwnerLifecycle, BodyUpdateUnknownSubject:
+		case BodyUpdateChannelActive, BodyUpdateChannelIdle, BodyUpdatePosture, BodyUpdateMalformed, BodyUpdateUnbound, BodyUpdateMovement, BodyUpdateLifecycle, BodyUpdateSelfField, BodyUpdateOwnerField, BodyUpdateOwnerMovement, BodyUpdateOwnerTravel, BodyUpdateOwnerLifecycle, BodyUpdateUnknownSubject:
 			return reason[0]
 		}
 	}

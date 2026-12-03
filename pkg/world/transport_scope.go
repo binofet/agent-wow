@@ -414,7 +414,7 @@ func (e *engine) publishTransportScope() {
 	e.s.transportScopeSnapshot = e.transport.snapshot()
 	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0
 	if e.s.ownMovementReportSnapshot != e.ownMovementReport {
-		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject = 0, 0
+		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject, e.s.bodyUpdates.settledChannel = 0, 0, 0
 	}
 	e.s.ownMovementReportSnapshot = e.ownMovementReport
 	e.s.ownMovementAttemptSnapshot = e.ownMovementAttempt

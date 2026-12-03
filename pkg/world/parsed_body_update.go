@@ -29,6 +29,10 @@ type parsedBodyUpdates struct {
 	// classified as harmless to that body. The World object worker and the
 	// socket reader each process their own packets in order, independently.
 	ownHarmless, lastObject uint64
+	settledChannel          uint64
+	channelRevision         uint64
+	channelActive           bool
+	channelScope            *modv1.TransportScope
 }
 
 type observedOwnerPosition struct {
@@ -90,12 +94,19 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	}
 	if report := s.ownMovementReportSnapshot; report != nil && scope.MotionRevision > report.TransportScope.MotionRevision &&
 		(!objectUpdate || scope.MotionRevision > u.lastObject) {
+		if objectUpdate && (result == modcb.BodyUpdateChannelActive || result == modcb.BodyUpdateChannelIdle) {
+			u.settledChannel++
+		}
 		if objectUpdate {
 			u.lastObject = scope.MotionRevision
 		}
 		if result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) {
 			u.ownHarmless++
 		}
+	}
+	channel := result == modcb.BodyUpdateChannelActive || result == modcb.BodyUpdateChannelIdle
+	if channel && (!sameBodyScope(u.channelScope, scope) || scope.MotionRevision > u.channelRevision) {
+		u.channelRevision, u.channelActive, u.channelScope = scope.MotionRevision, result == modcb.BodyUpdateChannelActive, cloneTransportScope(scope)
 	}
 	same := sameBodyScope(u.scope, scope)
 	if same && scope.MotionRevision <= u.through {
@@ -115,12 +126,19 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 			result = modcb.BodyUpdateOwnerMovement
 		}
 	}
-	u.follow.observe(scope.MotionRevision, continuous, result, producer)
+	strict := result
+	if channel {
+		strict = modcb.BodyUpdateSelfField
+	}
+	u.follow.observe(scope.MotionRevision, continuous, strict, producer)
 	if modcb.BodyUpdateIsOwnerOnly(result) {
 		result = modcb.BodyUpdateHarmless
 	}
+	if channel {
+		result = modcb.BodyUpdateSelfField
+	}
 	u.self.observe(scope.MotionRevision, continuous, result, producer)
-	if result == modcb.BodyUpdatePosture {
+	if result == modcb.BodyUpdatePosture || channel {
 		result = modcb.BodyUpdateHarmless
 	}
 	u.settled.observe(scope.MotionRevision, continuous, result, producer)
@@ -196,6 +214,9 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	u := &s.bodyUpdates
 	same := sameBodyScope(u.scope, current)
 	r := u.proofRange(ctx, before)
+	if modsession.IsSettledBodySource(ctx) && sameBodyScope(u.channelScope, current) && u.channelActive {
+		return modcb.BodyUpdateChannelActive, false
+	}
 	if same && r.barrier > before.MotionRevision {
 		return r.reason, false
 	}
@@ -206,7 +227,7 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	// classified a later owner heartbeat. The counted receipts still cover
 	// every revision since this exact physical STOP, including at NPC prewrite.
 	if modsession.IsSettledBodySource(ctx) && s.ownMovementReportSnapshot.GetOpcode() == opcode.MSGMoveStop &&
-		proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) && u.ownHarmless == current.MotionRevision-before.MotionRevision {
+		proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) && u.ownHarmless+u.settledChannel == current.MotionRevision-before.MotionRevision {
 		return "", false
 	}
 	if u.pending == current.MotionRevision && (!same || u.through < current.MotionRevision) {

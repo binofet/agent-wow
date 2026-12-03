@@ -367,6 +367,9 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		s.observed++
 		if objectUpdate {
 			reason := next.bodyInputBarrier
+			if channel := next.channelPositionClass(); channel != "" {
+				reason = channel
+			}
 			if !scopeMatchesSelf(packet.TransportScope, current, next.visitRevision) || !current.positionKnown && s.knockback == nil {
 				reason = modcb.BodyUpdateUnbound
 			}
