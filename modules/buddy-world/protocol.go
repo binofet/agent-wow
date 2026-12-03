@@ -159,6 +159,7 @@ func markAbsent(p *observed, now time.Time) {
 	clearCastingContext(p)
 	clearInventoryContext(p)
 	clearOwnExperience(p)
+	clearPlayerAppearance(p)
 	p.offhandKnown, p.offhand = false, 0
 }
 func setMap(p *observed, self observed) { p.mapID, p.mapKnown = self.mapID, self.mapKnown }
@@ -192,6 +193,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		clearCastingContext(p)
 		clearInventoryContext(p)
 		clearOwnExperience(p)
+		clearPlayerAppearance(p)
 		p.offhandKnown, p.offhand = false, 0
 		markAbsent(&players[1], now)
 		state.nearbyPlayers = make(map[uint64]*observed)
@@ -620,6 +622,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 					for _, f := range []int{unitBytes0, unitBytes1, unitHealth, unitMaxHealth, unitFlags, unitDynamicFlags, playerFlags, 0x12, 0x13, 0x37, 0x3c, 0x36, 0x78, 0x42, 0x3e} {
 						p.known[f] = true
 					}
+					setPlayerAppearanceBaseline(p)
 					for f := 0; f < 7; f++ {
 						p.known[unitPower1+f] = true
 						p.known[unitMaxPower1+f] = true
@@ -638,6 +641,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 					for _, f := range []int{unitBytes0, unitHealth, unitMaxHealth, unitFlags, unitDynamicFlags, playerFlags, 0x3c, 0x36, 0x12, 0x13} {
 						p.known[f] = true
 					}
+					setPlayerAppearanceBaseline(p)
 					for f := 0; f < 7; f++ {
 						p.known[unitPower1+f] = true
 						p.known[unitMaxPower1+f] = true
@@ -1088,12 +1092,18 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 					}
 				}
 			}
-			if p != nil && field < len(p.fields) && (!p.publicPlayer || publicPlayerField(field)) {
+			if p != nil && (field <= playerFlags || field == playerCustomization || field == playerFacialStyle) && (!p.publicPlayer || publicPlayerField(field)) {
 				if field == gameObjectDynamic && movingTransportGUID(p.guid) {
 					p.transportFraction = &receivedPathFraction{source: source, at: now}
 				}
 				if p.corpseLivingOwner != 0 && (field == corpseOwner || field == corpseOwner+1) && p.fields[field] != v {
 					p.corpseLivingOwner = 0
+				}
+				if field == unitBytes0 {
+					p.appearanceGenderKnown = true
+				}
+				if field == playerFacialStyle {
+					v &= 0xff // Only the facial style in PLAYER_BYTES_2 is relevant here.
 				}
 				p.fields[field] = v
 				p.known[field] = true

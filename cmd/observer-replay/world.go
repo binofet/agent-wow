@@ -1,0 +1,326 @@
+package main
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"crypto/rand"
+	"crypto/rc4"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/worldconn"
+)
+
+type worldWire struct {
+	net.Conn
+	send, recv  *rc4.Cipher
+	writeMu     sync.Mutex
+	trace       bool
+	keepOpen    bool
+	teleportAck chan struct{}
+	navScene    *navigationScene
+	navContext  context.Context
+}
+
+func (p *worldWire) read() (uint32, []byte, error) {
+	var header [6]byte
+	if _, err := io.ReadFull(p.Conn, header[:]); err != nil {
+		return 0, nil, err
+	}
+	if p.recv != nil {
+		p.recv.XORKeyStream(header[:], header[:])
+	}
+	size := int(binary.BigEndian.Uint16(header[:2]))
+	if size < 4 || size > 10240 {
+		return 0, nil, errors.New("invalid local viewer packet size")
+	}
+	body := make([]byte, size-4)
+	if _, err := io.ReadFull(p.Conn, body); err != nil {
+		return 0, nil, err
+	}
+	op := binary.LittleEndian.Uint32(header[2:])
+	if p.trace {
+		log.Printf("viewer → replay %s (%#x)", opcode.WorldName(op), op)
+	}
+	return op, body, nil
+}
+
+func (p *worldWire) write(op uint16, body []byte) error {
+	size := len(body) + 2
+	if size > worldconn.MaxPacketSize {
+		return errors.New("playback packet exceeds the supported size")
+	}
+	header := make([]byte, 0, 5)
+	if size > 0x7fff {
+		header = append(header, 0x80|byte(size>>16))
+	}
+	header = append(header, byte(size>>8), byte(size))
+	header = binary.LittleEndian.AppendUint16(header, op)
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	if p.send != nil {
+		p.send.XORKeyStream(header, header)
+	}
+	if p.trace {
+		log.Printf("replay → viewer %s (%#x)", opcode.WorldName(uint32(op)), op)
+	}
+	if err := writeFull(p.Conn, header); err != nil {
+		return err
+	}
+	return writeFull(p.Conn, body)
+}
+
+func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) error {
+	world := &worldWire{Conn: conn, trace: s.trace, keepOpen: s.keepOpen, teleportAck: make(chan struct{}, 1)}
+	if err := world.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		return err
+	}
+	if err := s.authenticateWorld(world); err != nil {
+		return err
+	}
+	if navigation, ok := s.recording.(navigationScene); ok {
+		world.navScene = &navigation
+	}
+	if err := s.selectCharacter(world); err != nil {
+		return err
+	}
+	if err := world.SetReadDeadline(time.Time{}); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	world.navContext = ctx
+	playback := make(chan error, 1)
+	go func() {
+		err := s.recording.send(ctx, world)
+		playback <- err
+		if err != nil && ctx.Err() == nil {
+			_ = conn.Close()
+		}
+	}()
+	err := receiveViewer(world)
+	cancel()
+	sendErr := <-playback
+	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, net.ErrClosed) {
+		return sendErr
+	}
+	return err
+}
+
+func (s *playbackServer) authenticateWorld(world *worldWire) error {
+	challenge := make([]byte, 40)
+	challenge[0] = 1
+	if _, err := rand.Read(challenge[4:]); err != nil {
+		return err
+	}
+	if err := world.write(opcode.SMSGAuthChallenge, challenge); err != nil {
+		return err
+	}
+	op, body, err := world.read()
+	if err != nil {
+		return err
+	}
+	const accountAt = 8
+	if op != opcode.CMSGAuthSession || len(body) < accountAt+len(observerAccount)+1+48 ||
+		binary.LittleEndian.Uint32(body) != clientBuild {
+		return errors.New("unexpected playback world authentication")
+	}
+	account, proof, found := bytes.Cut(body[accountAt:], []byte{0})
+	if !found || string(account) != observerAccount || len(proof) < 48 {
+		return errors.New("only the synthetic observer may connect to playback")
+	}
+	key, ok := s.currentKey()
+	if !ok {
+		return errors.New("observer must authenticate with the local login port")
+	}
+	expected := hashParts(account, []byte{0, 0, 0, 0}, proof[4:8], challenge[4:8], key[:])
+	if subtle.ConstantTimeCompare(proof[28:48], expected) != 1 {
+		return errors.New("invalid playback world proof")
+	}
+	world.send = worldconn.HeaderCipher(key, false)
+	world.recv = worldconn.HeaderCipher(key, true)
+	addons, err := addonResponse(proof[48:])
+	if err != nil {
+		return err
+	}
+	for _, response := range []struct {
+		op   uint16
+		body []byte
+	}{
+		{opcode.SMSGAuthResponse, []byte{0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}},
+		{opcode.SMSGAddonInfo, addons},
+		{opcode.SMSGClientcacheVersion, make([]byte, 4)},
+		{opcode.SMSGTutorialFlags, bytes.Repeat([]byte{0xff}, 32)},
+	} {
+		if err := world.write(response.op, response.body); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func addonResponse(body []byte) ([]byte, error) {
+	if len(body) < 4 || binary.LittleEndian.Uint32(body) == 0 {
+		return make([]byte, 4), nil // no banned add-ons
+	}
+	const maxAddonBytes = 1 << 20
+	size := binary.LittleEndian.Uint32(body)
+	if size < 8 || size > maxAddonBytes {
+		return nil, errors.New("invalid viewer add-on list size")
+	}
+	reader, err := zlib.NewReader(bytes.NewReader(body[4:]))
+	if err != nil {
+		return nil, errors.New("invalid compressed viewer add-on list")
+	}
+	defer reader.Close()
+	list, err := io.ReadAll(io.LimitReader(reader, int64(size)+1))
+	if err != nil || uint32(len(list)) != size {
+		return nil, errors.New("invalid viewer add-on list")
+	}
+	count := binary.LittleEndian.Uint32(list)
+	list = list[4:]
+	if uint64(count)*10+4 > uint64(len(list)) {
+		return nil, errors.New("invalid viewer add-on count")
+	}
+	reply := make([]byte, 0, count*3+4)
+	for range count {
+		_, fields, found := bytes.Cut(list, []byte{0})
+		if !found || len(fields) < 9 {
+			return nil, errors.New("truncated viewer add-on")
+		}
+		reply = append(reply, 2, 0, 0) // enabled, no per-add-on key, no URL
+		list = fields[9:]
+	}
+	if len(list) != 4 {
+		return nil, errors.New("invalid viewer add-on list trailer")
+	}
+	return append(reply, 0, 0, 0, 0), nil
+}
+
+func (s *playbackServer) selectCharacter(world *worldWire) error {
+	for {
+		op, body, err := world.read()
+		if err != nil {
+			return err
+		}
+		switch op {
+		case opcode.CMSGCharEnum:
+			err = world.write(opcode.SMSGCharEnum, s.recording.characterList())
+		case opcode.CMSGPlayerLogin:
+			if len(body) != 8 || binary.LittleEndian.Uint64(body) != s.recording.characterGUID() {
+				return errors.New("viewer selected a character outside the observed session")
+			}
+			return nil
+		default:
+			_, err = handleViewerRequest(world, op, body)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func receiveViewer(world *worldWire) error {
+	for {
+		op, body, err := world.read()
+		if err != nil {
+			return err
+		}
+		done, err := handleViewerRequest(world, op, body)
+		if done || err != nil {
+			return err
+		}
+	}
+}
+
+func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error) {
+	if world.navScene != nil && world.trace {
+		world.navScene.traceMovement(op, body)
+	}
+	switch op {
+	case opcode.MSGMoveWorldportAck:
+		if len(body) == 0 {
+			select {
+			case world.teleportAck <- struct{}{}:
+			default:
+			}
+		}
+	case opcode.CMSGPing:
+		if len(body) == 8 {
+			return false, world.write(opcode.SMSGPong, body[:4])
+		}
+	case opcode.CMSGRealmSplit:
+		if len(body) == 4 {
+			reply := append(append([]byte(nil), body...), 0, 0, 0, 0)
+			return false, world.write(opcode.SMSGRealmSplit, append(reply, "01/01/01\x00"...))
+		}
+	case opcode.CMSGReadyForAccountDataTimes:
+		if len(body) == 0 {
+			var mask uint32
+			if world.navScene != nil {
+				mask = 0x15
+			}
+			return false, world.write(opcode.SMSGAccountDataTimes, viewerAccountDataTimes(mask))
+		}
+	case opcode.CMSGMessagechat:
+		if world.navScene != nil && world.navContext != nil {
+			_, err := world.navScene.wire.handle(world.navContext, body, world)
+			return false, err
+		}
+	case opcode.CMSGNameQuery:
+		if world.navScene != nil && world.navContext != nil {
+			_, err := world.navScene.wire.nameQuery(body, world)
+			return false, err
+		}
+	case opcode.CMSGLogoutRequest:
+		if world.keepOpen {
+			// The stock request is also sent by the idle timer. Reason 2
+			// declines logout without ending the local playback stream.
+			return false, world.write(opcode.SMSGLogoutResponse, []byte{2, 0, 0, 0, 0})
+		}
+		if err := world.write(opcode.SMSGLogoutResponse, []byte{0, 0, 0, 0, 1}); err != nil {
+			return true, err
+		}
+		return true, world.write(opcode.SMSGLogoutComplete, nil)
+	}
+	// Gameplay input is consumed locally. There is no upstream connection.
+	return false, nil
+}
+
+func viewerAccountDataTimes(mask uint32) []byte {
+	reply := binary.LittleEndian.AppendUint32(nil, uint32(time.Now().Unix()))
+	reply = binary.LittleEndian.AppendUint32(append(reply, 1), mask)
+	for i := uint32(0); i < 8; i++ {
+		if mask&(1<<i) != 0 {
+			reply = binary.LittleEndian.AppendUint32(reply, 0)
+		}
+	}
+	return reply
+}
+
+func (c *capture) characterGUID() uint64 { return c.GUID }
+
+func (c *capture) characterList() []byte {
+	entry := c.Packets[0].Payload
+	body := binary.LittleEndian.AppendUint64([]byte{1}, c.GUID)
+	body = append(body, c.Name...)
+	body = append(body, 0)
+	// Human warrior is a placeholder for the selection screen. The recorded
+	// self create object controls the actual model and equipment in the world.
+	tail := make([]byte, 261)
+	tail[0], tail[1], tail[8] = 1, 1, 1
+	binary.LittleEndian.PutUint32(tail[9:], 12) // Elwynn Forest, for the selection screen.
+	copy(tail[13:29], entry[:16])               // map and XYZ
+	return append(body, tail...)
+}

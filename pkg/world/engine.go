@@ -156,6 +156,7 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 		e.transport.selectedGUID = binary.LittleEndian.Uint64(body)
 	}
 	e.movement.sent(op, body, e.s.state.Character.GUID)
+	e.s.capture.ClientMovement(op, body)
 	e.transport.sent(op)
 	if voluntaryTaxiBodyFrame(op) && e.taxiBody.active() {
 		e.taxiBody = taxiBodyGuard{}
@@ -366,9 +367,13 @@ func (e *engine) processIncoming(p packet) (bool, error) {
 		}
 		return false, fmt.Errorf("worldserver disconnected: %w", p.err)
 	}
+	e.s.capture.Server(p.opcode, p.body)
 	complete, err := e.handlePacket(p)
 	if err != nil {
 		return false, fmt.Errorf("world packet 0x%03x: %w", p.opcode, err)
+	}
+	if e.phase == InWorld && e.logout == nil {
+		e.s.observeVisualEvent(p.opcode, p.body, e.s.state.Character.GUID)
 	}
 	if err := e.publishObserved(p.opcode, p.body, p.receivedAt); err != nil {
 		return false, err

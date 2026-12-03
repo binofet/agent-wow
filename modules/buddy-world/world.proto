@@ -79,6 +79,8 @@ message PlayerState {
   bool position_inferred = 61;
   // Exact received world/local pair, or a received departure after an attachment.
   PassengerMovementFacts passenger_movement = 62;
+  // Recipient-visible update fields for the currently observed player model.
+  PlayerAppearance appearance = 63;
 }
 
 // Conditional MovementInfo transport tail, including a signed seat and the
@@ -777,7 +779,7 @@ message SnapshotResponse {
   // eligibility evidence, not a claim about unobserved loot contents or range.
   repeated CreatureState skinnable_corpses = 37;
   // At most64 other actual present PLAYER CREATE observations, excluding self
-  // and the fixed owner. Public pose/vitals/flags/class/level only: no private
+  // and the fixed owner. Public pose/vitals/flags/class/level/appearance only: no private
   // equipment, inventory, skills or quest state. No party membership is inferred.
   repeated PlayerState nearby_players = 38;
   repeated GameObjectState nearby_gathering_objects = 39;
@@ -881,6 +883,22 @@ message CombatEventsResponse {
   bool has_more = 6;
   repeated CombatEvent events = 7;
   repeated CombatEventGap gaps = 8;
+}
+
+message PlayerAppearance {
+  bool gender_known = 1;
+  uint32 gender = 2;
+  // Zero means no observed display for the corresponding field.
+  uint32 display_id = 3;
+  uint32 native_display_id = 4;
+  bool mount_display_known = 5;
+  uint32 mount_display_id = 6;
+  bool customization_known = 7;
+  uint32 skin = 8;
+  uint32 face = 9;
+  uint32 hair_style = 10;
+  uint32 hair_color = 11;
+  uint32 facial_hair = 12;
 }
 
 service BuddyWorld {

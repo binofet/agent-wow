@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Navigation Workbench</title>
+<style>
+  :root{font:14px/1.45 system-ui,sans-serif;color:#dce6e7;background:#111a20;--border:#304049;--muted:#9bb2ba;--accent:#77e3d6;--card:#16242beF}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;grid-template-rows:auto minmax(60vh,1fr) auto}
+  header{display:flex;align-items:center;gap:20px;padding:13px 20px;border-bottom:1px solid var(--border);background:#131e24}
+  h1{font-size:17px;font-weight:660;letter-spacing:.01em;margin:0}
+  main{position:relative;overflow:hidden;min-height:580px;background:#101b23}
+  canvas{position:absolute;inset:0;display:block;width:100%;height:100%;touch-action:none;outline:none;cursor:crosshair}
+  button,input{font:inherit}
+  button{padding:7px 11px;color:#e1e9eb;background:#23333b;border:1px solid #41535d;border-radius:5px;cursor:pointer}
+  button:hover:enabled{background:#314852}
+  button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  button:disabled{opacity:.47;cursor:default}
+  button.primary{background:#174940;border-color:#4f9f90;color:#e4fff8}
+  .top-actions{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .badge{font-size:12px;color:var(--accent);border:1px solid #47766f;border-radius:20px;padding:3px 8px;white-space:nowrap}
+  .badge[data-mode="preview"]{color:#ffc675;border-color:#b27c47}
+  .badge[data-mode="applied"]{color:#a4f28d;border-color:#489553}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:7px;padding:12px 14px;box-shadow:0 8px 32px #07101770}
+  #inspector{position:absolute;top:16px;right:16px;width:min(300px,45%);display:grid;gap:9px}
+  #tools{position:absolute;top:16px;left:16px;display:flex;gap:6px;flex-wrap:wrap;max-width:46%}
+  #goto{position:absolute;top:66px;left:16px;display:grid;grid-template-columns:repeat(4,60px);gap:8px;z-index:2}
+  #goto[hidden]{display:none}
+  #goto>button{grid-column:1/-1}
+  #goto label{color:var(--muted);font-size:12px}
+  #goto input{width:100%;background:#17252b;color:#e2eded;border:1px solid var(--border);padding:4px;border-radius:3px}
+  .muted,small{color:var(--muted)} .label{font-size:12px;color:var(--muted);margin-bottom:3px}
+  #selection{font-size:13px;overflow-wrap:anywhere}
+  #query{font-size:12px;max-height:13rem;overflow:auto}
+  #routeHint{color:#a7e0ed}
+  #error{color:#ffb299;white-space:pre-line}
+  #dragLabel{position:absolute;pointer-events:none;padding:4px 7px;background:#332816;border:1px solid #bb9652;border-radius:4px;color:#ffe0a1}
+  #markers{pointer-events:none;position:absolute;inset:0;overflow:hidden}
+  .marker{position:absolute;transform:translate(7px,-55%);color:#fff0c6;font:600 11px/1.2 system-ui,sans-serif;text-shadow:0 1px 2px black,0 1px 5px black}
+  footer{display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:8px 20px;border-top:1px solid var(--border);background:#131e24;font-size:12px;color:var(--muted)}
+  #coords{margin-left:auto;font-variant-numeric:tabular-nums}
+  kbd{background:#263640;padding:2px 4px;border-radius:3px;color:#e1e9eb}
+  #legend{position:absolute;bottom:16px;left:16px;display:flex;gap:13px;font-size:12px;color:#c7d7da}
+  #legend span::before{content:"";width:7px;height:7px;display:inline-block;background:var(--color);border-radius:50%;margin-right:5px}
+  @media(max-width:750px){header{gap:8px;padding:9px}main{min-height:620px}#inspector{top:auto;bottom:45px;width:min(240px,52%)}#tools{max-width:90%}footer{gap:7px;padding:7px}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Navigation Workbench</h1>
+  <span class="badge" id="version">Loading mesh</span>
+  <div class="top-actions">
+    <button id="undo" disabled>Undo</button>
+    <button class="primary" id="apply" disabled>Apply local copy</button>
+  </div>
+</header>
+<main>
+  <canvas id="view" tabindex="0" aria-label="Interactive perspective view of the local Detour mesh"></canvas>
+  <div id="markers" aria-hidden="true"></div>
+  <div id="tools">
+    <button id="home">Dock</button>
+    <button id="jump" aria-expanded="false">Go to location</button>
+    <button id="route">Test route</button>
+    <button id="collision" aria-pressed="true">Collision on</button>
+    <button id="mode" aria-pressed="false">Fly</button>
+  </div>
+  <form id="goto" class="card" hidden>
+    <label>Map <input name="map" type="number" min="0" max="999" step="1" required></label>
+    <label>X <input name="x" type="number" step="any" required></label>
+    <label>Y <input name="y" type="number" step="any" required></label>
+    <label>Z <input name="z" type="number" step="any" required></label>
+    <button type="submit">Go</button>
+  </form>
+  <aside id="inspector" class="card">
+    <div id="selection">Drag a gold boundary outward to extend the mesh. Click a face to inspect it.</div>
+    <button id="step" hidden>Preview 0.75 yd</button>
+    <div id="routeHint" hidden></div>
+    <div id="query" aria-live="polite"></div>
+    <div id="error" role="alert" hidden></div>
+  </aside>
+  <div id="dragLabel" hidden></div>
+  <div id="legend" aria-hidden="true">
+    <span style="--color:#4caeaa">Detour mesh</span>
+    <span style="--color:#eabf6a">Editable boundary</span>
+    <span id="comparison" hidden style="--color:#eea858">Preview</span>
+  </div>
+</main>
+<footer>
+  <span><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> move</span>
+  <span>Right-drag to look</span>
+  <span><kbd>Q</kbd> / <kbd>E</kbd> down / up</span>
+  <span><kbd>Shift</kbd> faster</span>
+  <span id="coords"></span>
+</footer>
+<script type="module" src="/workbench.js"></script>
+</body>
+</html>

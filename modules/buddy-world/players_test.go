@@ -121,7 +121,7 @@ func TestNearbyPlayersNeverAcquirePrivateOwnAuthorityOrExposeOtherFields(t *test
 		t.Fatal("foreign private/non-whitelisted evidence retained", cached)
 	}
 	allowed := map[string]bool{}
-	for _, name := range []string{"guid", "present", "map_known", "map_id", "position_known", "x", "y", "z", "orientation", "position_age_ms", "position_revision", "movement_flags_known", "movement_flags", "extra_movement_flags", "movement_time", "health_known", "health", "max_health", "power_known", "power", "max_power", "power_type", "unit_flags_known", "unit_flags", "unit_flags_2", "player_flags", "dynamic_flags", "alive_known", "alive", "vitals_age_ms", "class_known", "class_id", "race_known", "race_id", "level_known", "level", "observation_age_ms"} {
+	for _, name := range []string{"guid", "present", "map_known", "map_id", "position_known", "x", "y", "z", "orientation", "position_age_ms", "position_revision", "movement_flags_known", "movement_flags", "extra_movement_flags", "movement_time", "health_known", "health", "max_health", "power_known", "power", "max_power", "power_type", "unit_flags_known", "unit_flags", "unit_flags_2", "player_flags", "dynamic_flags", "alive_known", "alive", "vitals_age_ms", "class_known", "class_id", "race_known", "race_id", "level_known", "level", "observation_age_ms", "appearance"} {
 		allowed[name] = true
 	}
 	p.ProtoReflect().Range(func(field protoreflect.FieldDescriptor, _ protoreflect.Value) bool {

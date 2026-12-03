@@ -13,13 +13,15 @@ func publicPlayerGUID(guid uint64) bool {
 	return guid != 0 && guid>>48 == 0 && uint32(guid) != 0
 }
 
-// Keep public pose/vitals fields and the target used by a visible ritual caster.
+// Retain public pose, vitals, appearance and the visible ritual caster target.
 // Build12340 UpdateFields.h marks these PUBLIC; private own data stays self-only.
 // https://github.com/azerothcore/azerothcore-wotlk/blob/master/src/server/game/Entities/Object/Updates/UpdateFields.h
 func publicPlayerField(field int) bool {
 	return field == unitBytes0 || field == unitHealth || field == unitMaxHealth ||
 		field >= unitPower1 && field < unitPower1+7 || field >= unitMaxPower1 && field < unitMaxPower1+7 ||
-		field == unitFlags || field == unitDynamicFlags || field == playerFlags || field == 0x3c || field == 0x36 || field == 0x12 || field == 0x13
+		field == unitFlags || field == unitDynamicFlags || field == playerFlags || field == 0x3c || field == 0x36 || field == 0x12 || field == 0x13 ||
+		field == unitDisplayID || field == unitNativeDisplayID || field == unitMountDisplayID ||
+		field == playerCustomization || field == playerFacialStyle
 }
 
 // Only a complete TYPEID_PLAYER CREATE admits a new public player. Movement or
@@ -81,6 +83,7 @@ func nearbyPlayerSnapshot(p observed, now time.Time) *worldv1.PlayerState {
 		AliveKnown: v.AliveKnown, Alive: v.Alive, VitalsAgeMs: v.VitalsAgeMs,
 		ClassKnown: v.ClassKnown, ClassId: v.ClassId, LevelKnown: v.LevelKnown, Level: v.Level,
 		RaceKnown: v.RaceKnown, RaceId: v.RaceId,
+		Appearance:     v.Appearance,
 		AuraStateKnown: v.AuraStateKnown, AuraState: v.AuraState,
 		ObservationAgeMs: v.ObservationAgeMs,
 	}

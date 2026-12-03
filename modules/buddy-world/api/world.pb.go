@@ -97,8 +97,10 @@ type PlayerState struct {
 	PositionInferred bool `protobuf:"varint,61,opt,name=position_inferred,json=positionInferred,proto3" json:"position_inferred,omitempty"`
 	// Exact received world/local pair, or a received departure after an attachment.
 	PassengerMovement *PassengerMovementFacts `protobuf:"bytes,62,opt,name=passenger_movement,json=passengerMovement,proto3" json:"passenger_movement,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Recipient-visible update fields for the currently observed player model.
+	Appearance    *PlayerAppearance `protobuf:"bytes,63,opt,name=appearance,proto3" json:"appearance,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PlayerState) Reset() {
@@ -561,6 +563,13 @@ func (x *PlayerState) GetPositionInferred() bool {
 func (x *PlayerState) GetPassengerMovement() *PassengerMovementFacts {
 	if x != nil {
 		return x.PassengerMovement
+	}
+	return nil
+}
+
+func (x *PlayerState) GetAppearance() *PlayerAppearance {
+	if x != nil {
+		return x.Appearance
 	}
 	return nil
 }
@@ -5522,7 +5531,7 @@ type SnapshotResponse struct {
 	// eligibility evidence, not a claim about unobserved loot contents or range.
 	SkinnableCorpses []*CreatureState `protobuf:"bytes,37,rep,name=skinnable_corpses,json=skinnableCorpses,proto3" json:"skinnable_corpses,omitempty"`
 	// At most64 other actual present PLAYER CREATE observations, excluding self
-	// and the fixed owner. Public pose/vitals/flags/class/level only: no private
+	// and the fixed owner. Public pose/vitals/flags/class/level/appearance only: no private
 	// equipment, inventory, skills or quest state. No party membership is inferred.
 	NearbyPlayers          []*PlayerState     `protobuf:"bytes,38,rep,name=nearby_players,json=nearbyPlayers,proto3" json:"nearby_players,omitempty"`
 	NearbyGatheringObjects []*GameObjectState `protobuf:"bytes,39,rep,name=nearby_gathering_objects,json=nearbyGatheringObjects,proto3" json:"nearby_gathering_objects,omitempty"`
@@ -6467,11 +6476,144 @@ func (x *CombatEventsResponse) GetGaps() []*CombatEventGap {
 	return nil
 }
 
+type PlayerAppearance struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	GenderKnown bool                   `protobuf:"varint,1,opt,name=gender_known,json=genderKnown,proto3" json:"gender_known,omitempty"`
+	Gender      uint32                 `protobuf:"varint,2,opt,name=gender,proto3" json:"gender,omitempty"`
+	// Zero means no observed display for the corresponding field.
+	DisplayId          uint32 `protobuf:"varint,3,opt,name=display_id,json=displayId,proto3" json:"display_id,omitempty"`
+	NativeDisplayId    uint32 `protobuf:"varint,4,opt,name=native_display_id,json=nativeDisplayId,proto3" json:"native_display_id,omitempty"`
+	MountDisplayKnown  bool   `protobuf:"varint,5,opt,name=mount_display_known,json=mountDisplayKnown,proto3" json:"mount_display_known,omitempty"`
+	MountDisplayId     uint32 `protobuf:"varint,6,opt,name=mount_display_id,json=mountDisplayId,proto3" json:"mount_display_id,omitempty"`
+	CustomizationKnown bool   `protobuf:"varint,7,opt,name=customization_known,json=customizationKnown,proto3" json:"customization_known,omitempty"`
+	Skin               uint32 `protobuf:"varint,8,opt,name=skin,proto3" json:"skin,omitempty"`
+	Face               uint32 `protobuf:"varint,9,opt,name=face,proto3" json:"face,omitempty"`
+	HairStyle          uint32 `protobuf:"varint,10,opt,name=hair_style,json=hairStyle,proto3" json:"hair_style,omitempty"`
+	HairColor          uint32 `protobuf:"varint,11,opt,name=hair_color,json=hairColor,proto3" json:"hair_color,omitempty"`
+	FacialHair         uint32 `protobuf:"varint,12,opt,name=facial_hair,json=facialHair,proto3" json:"facial_hair,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *PlayerAppearance) Reset() {
+	*x = PlayerAppearance{}
+	mi := &file_modules_buddy_world_world_proto_msgTypes[44]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PlayerAppearance) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PlayerAppearance) ProtoMessage() {}
+
+func (x *PlayerAppearance) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_world_world_proto_msgTypes[44]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PlayerAppearance.ProtoReflect.Descriptor instead.
+func (*PlayerAppearance) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *PlayerAppearance) GetGenderKnown() bool {
+	if x != nil {
+		return x.GenderKnown
+	}
+	return false
+}
+
+func (x *PlayerAppearance) GetGender() uint32 {
+	if x != nil {
+		return x.Gender
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetDisplayId() uint32 {
+	if x != nil {
+		return x.DisplayId
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetNativeDisplayId() uint32 {
+	if x != nil {
+		return x.NativeDisplayId
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetMountDisplayKnown() bool {
+	if x != nil {
+		return x.MountDisplayKnown
+	}
+	return false
+}
+
+func (x *PlayerAppearance) GetMountDisplayId() uint32 {
+	if x != nil {
+		return x.MountDisplayId
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetCustomizationKnown() bool {
+	if x != nil {
+		return x.CustomizationKnown
+	}
+	return false
+}
+
+func (x *PlayerAppearance) GetSkin() uint32 {
+	if x != nil {
+		return x.Skin
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetFace() uint32 {
+	if x != nil {
+		return x.Face
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetHairStyle() uint32 {
+	if x != nil {
+		return x.HairStyle
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetHairColor() uint32 {
+	if x != nil {
+		return x.HairColor
+	}
+	return 0
+}
+
+func (x *PlayerAppearance) GetFacialHair() uint32 {
+	if x != nil {
+		return x.FacialHair
+	}
+	return 0
+}
+
 var File_modules_buddy_world_world_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\n" +
-	"\x1fmodules/buddy-world/world.proto\x12\x16warcraftbuddy.world.v1\x1a\x1bapi/module/v1/session.proto\x1a\x1bgoogle/protobuf/empty.proto\"\x82\x12\n" +
+	"\x1fmodules/buddy-world/world.proto\x12\x16warcraftbuddy.world.v1\x1a\x1bapi/module/v1/session.proto\x1a\x1bgoogle/protobuf/empty.proto\"\xcc\x12\n" +
 	"\vPlayerState\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x18\n" +
 	"\apresent\x18\x02 \x01(\bR\apresent\x12\x1b\n" +
@@ -6547,7 +6689,10 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\n" +
 	"aura_state\x18< \x01(\rR\tauraState\x12+\n" +
 	"\x11position_inferred\x18= \x01(\bR\x10positionInferred\x12]\n" +
-	"\x12passenger_movement\x18> \x01(\v2..warcraftbuddy.world.v1.PassengerMovementFactsR\x11passengerMovement\"\xd7\x01\n" +
+	"\x12passenger_movement\x18> \x01(\v2..warcraftbuddy.world.v1.PassengerMovementFactsR\x11passengerMovement\x12H\n" +
+	"\n" +
+	"appearance\x18? \x01(\v2(.warcraftbuddy.world.v1.PlayerAppearanceR\n" +
+	"appearance\"\xd7\x01\n" +
 	"\x16MovementTransportFacts\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\f\n" +
 	"\x01x\x18\x02 \x01(\x02R\x01x\x12\f\n" +
@@ -7203,7 +7348,25 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\rnext_sequence\x18\x05 \x01(\x04R\fnextSequence\x12\x19\n" +
 	"\bhas_more\x18\x06 \x01(\bR\ahasMore\x12;\n" +
 	"\x06events\x18\a \x03(\v2#.warcraftbuddy.world.v1.CombatEventR\x06events\x12:\n" +
-	"\x04gaps\x18\b \x03(\v2&.warcraftbuddy.world.v1.CombatEventGapR\x04gaps2\x94\a\n" +
+	"\x04gaps\x18\b \x03(\v2&.warcraftbuddy.world.v1.CombatEventGapR\x04gaps\"\xaa\x03\n" +
+	"\x10PlayerAppearance\x12!\n" +
+	"\fgender_known\x18\x01 \x01(\bR\vgenderKnown\x12\x16\n" +
+	"\x06gender\x18\x02 \x01(\rR\x06gender\x12\x1d\n" +
+	"\n" +
+	"display_id\x18\x03 \x01(\rR\tdisplayId\x12*\n" +
+	"\x11native_display_id\x18\x04 \x01(\rR\x0fnativeDisplayId\x12.\n" +
+	"\x13mount_display_known\x18\x05 \x01(\bR\x11mountDisplayKnown\x12(\n" +
+	"\x10mount_display_id\x18\x06 \x01(\rR\x0emountDisplayId\x12/\n" +
+	"\x13customization_known\x18\a \x01(\bR\x12customizationKnown\x12\x12\n" +
+	"\x04skin\x18\b \x01(\rR\x04skin\x12\x12\n" +
+	"\x04face\x18\t \x01(\rR\x04face\x12\x1d\n" +
+	"\n" +
+	"hair_style\x18\n" +
+	" \x01(\rR\thairStyle\x12\x1d\n" +
+	"\n" +
+	"hair_color\x18\v \x01(\rR\thairColor\x12\x1f\n" +
+	"\vfacial_hair\x18\f \x01(\rR\n" +
+	"facialHair2\x94\a\n" +
 	"\n" +
 	"BuddyWorld\x12\x99\x01\n" +
 	"\x1cQueryMovingTransportTemplate\x12;.warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest\x1a<.warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse\x12\x84\x01\n" +
@@ -7227,7 +7390,7 @@ func file_modules_buddy_world_world_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_world_world_proto_rawDescData
 }
 
-var file_modules_buddy_world_world_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_modules_buddy_world_world_proto_msgTypes = make([]protoimpl.MessageInfo, 45)
 var file_modules_buddy_world_world_proto_goTypes = []any{
 	(*PlayerState)(nil),                          // 0: warcraftbuddy.world.v1.PlayerState
 	(*MovementTransportFacts)(nil),               // 1: warcraftbuddy.world.v1.MovementTransportFacts
@@ -7273,102 +7436,104 @@ var file_modules_buddy_world_world_proto_goTypes = []any{
 	(*CombatEvent)(nil),                          // 41: warcraftbuddy.world.v1.CombatEvent
 	(*CombatEventGap)(nil),                       // 42: warcraftbuddy.world.v1.CombatEventGap
 	(*CombatEventsResponse)(nil),                 // 43: warcraftbuddy.world.v1.CombatEventsResponse
-	(*v1.TransportScope)(nil),                    // 44: agentwow.module.v1.TransportScope
-	(*v1.ObservedWorldTransfer)(nil),             // 45: agentwow.module.v1.ObservedWorldTransfer
-	(*v1.WorldPacket)(nil),                       // 46: agentwow.module.v1.WorldPacket
-	(*emptypb.Empty)(nil),                        // 47: google.protobuf.Empty
+	(*PlayerAppearance)(nil),                     // 44: warcraftbuddy.world.v1.PlayerAppearance
+	(*v1.TransportScope)(nil),                    // 45: agentwow.module.v1.TransportScope
+	(*v1.ObservedWorldTransfer)(nil),             // 46: agentwow.module.v1.ObservedWorldTransfer
+	(*v1.WorldPacket)(nil),                       // 47: agentwow.module.v1.WorldPacket
+	(*emptypb.Empty)(nil),                        // 48: google.protobuf.Empty
 }
 var file_modules_buddy_world_world_proto_depIdxs = []int32{
 	20, // 0: warcraftbuddy.world.v1.PlayerState.mainhand:type_name -> warcraftbuddy.world.v1.EquippedWeapon
 	20, // 1: warcraftbuddy.world.v1.PlayerState.offhand:type_name -> warcraftbuddy.world.v1.EquippedWeapon
 	4,  // 2: warcraftbuddy.world.v1.PlayerState.passenger_movement:type_name -> warcraftbuddy.world.v1.PassengerMovementFacts
-	1,  // 3: warcraftbuddy.world.v1.MovementInfoFacts.transport:type_name -> warcraftbuddy.world.v1.MovementTransportFacts
-	2,  // 4: warcraftbuddy.world.v1.MovementInfoFacts.jump:type_name -> warcraftbuddy.world.v1.MovementJumpFacts
-	3,  // 5: warcraftbuddy.world.v1.PassengerMovementFacts.info:type_name -> warcraftbuddy.world.v1.MovementInfoFacts
-	3,  // 6: warcraftbuddy.world.v1.OwnMovementFacts.info:type_name -> warcraftbuddy.world.v1.MovementInfoFacts
-	44, // 7: warcraftbuddy.world.v1.OwnMovementFacts.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	44, // 8: warcraftbuddy.world.v1.OwnMotionAuthority.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	8,  // 9: warcraftbuddy.world.v1.OwnMotionAuthority.natural_taxi_endpoint:type_name -> warcraftbuddy.world.v1.NaturalTaxiEndpoint
-	44, // 10: warcraftbuddy.world.v1.CompleteSplineRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	44, // 11: warcraftbuddy.world.v1.SplineCompletionOperation.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	44, // 12: warcraftbuddy.world.v1.SplineCompletionOperation.retirement_scope:type_name -> agentwow.module.v1.TransportScope
-	44, // 13: warcraftbuddy.world.v1.RetireSplineCompletionRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	10, // 14: warcraftbuddy.world.v1.SplineCompletionObservation.operation:type_name -> warcraftbuddy.world.v1.SplineCompletionOperation
-	15, // 15: warcraftbuddy.world.v1.SplineCompletionObservation.transfer_adoption:type_name -> warcraftbuddy.world.v1.SplineTransferAdoption
-	45, // 16: warcraftbuddy.world.v1.WorldTransferObservation.core:type_name -> agentwow.module.v1.ObservedWorldTransfer
-	10, // 17: warcraftbuddy.world.v1.WorldTransferObservation.predecessor_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionOperation
-	7,  // 18: warcraftbuddy.world.v1.WorldTransferObservation.predecessor_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
-	44, // 19: warcraftbuddy.world.v1.WorldTransferObservation.current_scope:type_name -> agentwow.module.v1.TransportScope
-	44, // 20: warcraftbuddy.world.v1.AdoptSplineTransferRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	13, // 21: warcraftbuddy.world.v1.SplineTransferAdoption.transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
-	16, // 22: warcraftbuddy.world.v1.ItemEnhancementState.enchantments:type_name -> warcraftbuddy.world.v1.ItemEnchantmentSlot
-	17, // 23: warcraftbuddy.world.v1.EquipmentSlotState.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
-	26, // 24: warcraftbuddy.world.v1.GameObjectState.moving_transport:type_name -> warcraftbuddy.world.v1.MovingTransportFacts
-	27, // 25: warcraftbuddy.world.v1.MovingTransportFacts.template:type_name -> warcraftbuddy.world.v1.MovingTransportTemplate
-	27, // 26: warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse.template:type_name -> warcraftbuddy.world.v1.MovingTransportTemplate
-	34, // 27: warcraftbuddy.world.v1.CreatureState.trajectory:type_name -> warcraftbuddy.world.v1.CreatureTrajectory
-	33, // 28: warcraftbuddy.world.v1.CreatureState.active_cast:type_name -> warcraftbuddy.world.v1.CreatureCast
-	31, // 29: warcraftbuddy.world.v1.CreatureState.visible_auras:type_name -> warcraftbuddy.world.v1.VisibleCreatureAuras
-	32, // 30: warcraftbuddy.world.v1.VisibleCreatureAuras.slots:type_name -> warcraftbuddy.world.v1.VisibleCreatureAura
-	17, // 31: warcraftbuddy.world.v1.BackpackSlot.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
-	36, // 32: warcraftbuddy.world.v1.InventoryBag.slots:type_name -> warcraftbuddy.world.v1.BackpackSlot
-	0,  // 33: warcraftbuddy.world.v1.SnapshotResponse.self:type_name -> warcraftbuddy.world.v1.PlayerState
-	0,  // 34: warcraftbuddy.world.v1.SnapshotResponse.owner:type_name -> warcraftbuddy.world.v1.PlayerState
-	30, // 35: warcraftbuddy.world.v1.SnapshotResponse.quest_givers:type_name -> warcraftbuddy.world.v1.CreatureState
-	35, // 36: warcraftbuddy.world.v1.SnapshotResponse.self_quest_log:type_name -> warcraftbuddy.world.v1.QuestLogEntry
-	30, // 37: warcraftbuddy.world.v1.SnapshotResponse.lootable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
-	36, // 38: warcraftbuddy.world.v1.SnapshotResponse.backpack:type_name -> warcraftbuddy.world.v1.BackpackSlot
-	30, // 39: warcraftbuddy.world.v1.SnapshotResponse.owner_target:type_name -> warcraftbuddy.world.v1.CreatureState
-	30, // 40: warcraftbuddy.world.v1.SnapshotResponse.nearby_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
-	25, // 41: warcraftbuddy.world.v1.SnapshotResponse.mailboxes:type_name -> warcraftbuddy.world.v1.GameObjectState
-	25, // 42: warcraftbuddy.world.v1.SnapshotResponse.quest_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 43: warcraftbuddy.world.v1.SnapshotResponse.requested_creature:type_name -> warcraftbuddy.world.v1.CreatureState
-	38, // 44: warcraftbuddy.world.v1.SnapshotResponse.self_skills:type_name -> warcraftbuddy.world.v1.SkillState
-	25, // 45: warcraftbuddy.world.v1.SnapshotResponse.spell_focuses:type_name -> warcraftbuddy.world.v1.GameObjectState
-	25, // 46: warcraftbuddy.world.v1.SnapshotResponse.own_fishing_bobbers:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 47: warcraftbuddy.world.v1.SnapshotResponse.requested_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
-	25, // 48: warcraftbuddy.world.v1.SnapshotResponse.requested_game_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	37, // 49: warcraftbuddy.world.v1.SnapshotResponse.inventory_bags:type_name -> warcraftbuddy.world.v1.InventoryBag
-	30, // 50: warcraftbuddy.world.v1.SnapshotResponse.skinnable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
-	0,  // 51: warcraftbuddy.world.v1.SnapshotResponse.nearby_players:type_name -> warcraftbuddy.world.v1.PlayerState
-	25, // 52: warcraftbuddy.world.v1.SnapshotResponse.nearby_gathering_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 53: warcraftbuddy.world.v1.SnapshotResponse.trainer_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
-	18, // 54: warcraftbuddy.world.v1.SnapshotResponse.self_equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
-	19, // 55: warcraftbuddy.world.v1.SnapshotResponse.own_corpse:type_name -> warcraftbuddy.world.v1.CorpseState
-	23, // 56: warcraftbuddy.world.v1.SnapshotResponse.discovery_anchor:type_name -> warcraftbuddy.world.v1.DiscoveryAnchor
-	19, // 57: warcraftbuddy.world.v1.SnapshotResponse.player_corpses:type_name -> warcraftbuddy.world.v1.CorpseState
-	5,  // 58: warcraftbuddy.world.v1.SnapshotResponse.self_movement_facts:type_name -> warcraftbuddy.world.v1.OwnMovementFacts
-	6,  // 59: warcraftbuddy.world.v1.SnapshotResponse.self_spline_facts:type_name -> warcraftbuddy.world.v1.OwnSplineFacts
-	7,  // 60: warcraftbuddy.world.v1.SnapshotResponse.self_motion_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
-	12, // 61: warcraftbuddy.world.v1.SnapshotResponse.spline_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionObservation
-	13, // 62: warcraftbuddy.world.v1.SnapshotResponse.world_transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
-	24, // 63: warcraftbuddy.world.v1.SnapshotResponse.ground_effects:type_name -> warcraftbuddy.world.v1.SpellGroundEffect
-	25, // 64: warcraftbuddy.world.v1.SnapshotResponse.summoning_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 65: warcraftbuddy.world.v1.SnapshotResponse.selected_creature_outside_nearby:type_name -> warcraftbuddy.world.v1.CreatureState
-	25, // 66: warcraftbuddy.world.v1.SnapshotResponse.moving_transports:type_name -> warcraftbuddy.world.v1.GameObjectState
-	41, // 67: warcraftbuddy.world.v1.CombatEventsResponse.events:type_name -> warcraftbuddy.world.v1.CombatEvent
-	42, // 68: warcraftbuddy.world.v1.CombatEventsResponse.gaps:type_name -> warcraftbuddy.world.v1.CombatEventGap
-	28, // 69: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:input_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest
-	11, // 70: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:input_type -> warcraftbuddy.world.v1.RetireSplineCompletionRequest
-	14, // 71: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:input_type -> warcraftbuddy.world.v1.AdoptSplineTransferRequest
-	9,  // 72: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:input_type -> warcraftbuddy.world.v1.CompleteSplineRequest
-	40, // 73: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:input_type -> warcraftbuddy.world.v1.CombatEventsRequest
-	21, // 74: warcraftbuddy.world.v1.BuddyWorld.Snapshot:input_type -> warcraftbuddy.world.v1.SnapshotRequest
-	22, // 75: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:input_type -> warcraftbuddy.world.v1.ClientMovementRequest
-	46, // 76: warcraftbuddy.world.v1.BuddyWorld.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	29, // 77: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:output_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse
-	12, // 78: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
-	12, // 79: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
-	12, // 80: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
-	43, // 81: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:output_type -> warcraftbuddy.world.v1.CombatEventsResponse
-	39, // 82: warcraftbuddy.world.v1.BuddyWorld.Snapshot:output_type -> warcraftbuddy.world.v1.SnapshotResponse
-	47, // 83: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:output_type -> google.protobuf.Empty
-	47, // 84: warcraftbuddy.world.v1.BuddyWorld.OnPacket:output_type -> google.protobuf.Empty
-	77, // [77:85] is the sub-list for method output_type
-	69, // [69:77] is the sub-list for method input_type
-	69, // [69:69] is the sub-list for extension type_name
-	69, // [69:69] is the sub-list for extension extendee
-	0,  // [0:69] is the sub-list for field type_name
+	44, // 3: warcraftbuddy.world.v1.PlayerState.appearance:type_name -> warcraftbuddy.world.v1.PlayerAppearance
+	1,  // 4: warcraftbuddy.world.v1.MovementInfoFacts.transport:type_name -> warcraftbuddy.world.v1.MovementTransportFacts
+	2,  // 5: warcraftbuddy.world.v1.MovementInfoFacts.jump:type_name -> warcraftbuddy.world.v1.MovementJumpFacts
+	3,  // 6: warcraftbuddy.world.v1.PassengerMovementFacts.info:type_name -> warcraftbuddy.world.v1.MovementInfoFacts
+	3,  // 7: warcraftbuddy.world.v1.OwnMovementFacts.info:type_name -> warcraftbuddy.world.v1.MovementInfoFacts
+	45, // 8: warcraftbuddy.world.v1.OwnMovementFacts.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	45, // 9: warcraftbuddy.world.v1.OwnMotionAuthority.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	8,  // 10: warcraftbuddy.world.v1.OwnMotionAuthority.natural_taxi_endpoint:type_name -> warcraftbuddy.world.v1.NaturalTaxiEndpoint
+	45, // 11: warcraftbuddy.world.v1.CompleteSplineRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	45, // 12: warcraftbuddy.world.v1.SplineCompletionOperation.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	45, // 13: warcraftbuddy.world.v1.SplineCompletionOperation.retirement_scope:type_name -> agentwow.module.v1.TransportScope
+	45, // 14: warcraftbuddy.world.v1.RetireSplineCompletionRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	10, // 15: warcraftbuddy.world.v1.SplineCompletionObservation.operation:type_name -> warcraftbuddy.world.v1.SplineCompletionOperation
+	15, // 16: warcraftbuddy.world.v1.SplineCompletionObservation.transfer_adoption:type_name -> warcraftbuddy.world.v1.SplineTransferAdoption
+	46, // 17: warcraftbuddy.world.v1.WorldTransferObservation.core:type_name -> agentwow.module.v1.ObservedWorldTransfer
+	10, // 18: warcraftbuddy.world.v1.WorldTransferObservation.predecessor_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionOperation
+	7,  // 19: warcraftbuddy.world.v1.WorldTransferObservation.predecessor_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
+	45, // 20: warcraftbuddy.world.v1.WorldTransferObservation.current_scope:type_name -> agentwow.module.v1.TransportScope
+	45, // 21: warcraftbuddy.world.v1.AdoptSplineTransferRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	13, // 22: warcraftbuddy.world.v1.SplineTransferAdoption.transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
+	16, // 23: warcraftbuddy.world.v1.ItemEnhancementState.enchantments:type_name -> warcraftbuddy.world.v1.ItemEnchantmentSlot
+	17, // 24: warcraftbuddy.world.v1.EquipmentSlotState.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
+	26, // 25: warcraftbuddy.world.v1.GameObjectState.moving_transport:type_name -> warcraftbuddy.world.v1.MovingTransportFacts
+	27, // 26: warcraftbuddy.world.v1.MovingTransportFacts.template:type_name -> warcraftbuddy.world.v1.MovingTransportTemplate
+	27, // 27: warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse.template:type_name -> warcraftbuddy.world.v1.MovingTransportTemplate
+	34, // 28: warcraftbuddy.world.v1.CreatureState.trajectory:type_name -> warcraftbuddy.world.v1.CreatureTrajectory
+	33, // 29: warcraftbuddy.world.v1.CreatureState.active_cast:type_name -> warcraftbuddy.world.v1.CreatureCast
+	31, // 30: warcraftbuddy.world.v1.CreatureState.visible_auras:type_name -> warcraftbuddy.world.v1.VisibleCreatureAuras
+	32, // 31: warcraftbuddy.world.v1.VisibleCreatureAuras.slots:type_name -> warcraftbuddy.world.v1.VisibleCreatureAura
+	17, // 32: warcraftbuddy.world.v1.BackpackSlot.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
+	36, // 33: warcraftbuddy.world.v1.InventoryBag.slots:type_name -> warcraftbuddy.world.v1.BackpackSlot
+	0,  // 34: warcraftbuddy.world.v1.SnapshotResponse.self:type_name -> warcraftbuddy.world.v1.PlayerState
+	0,  // 35: warcraftbuddy.world.v1.SnapshotResponse.owner:type_name -> warcraftbuddy.world.v1.PlayerState
+	30, // 36: warcraftbuddy.world.v1.SnapshotResponse.quest_givers:type_name -> warcraftbuddy.world.v1.CreatureState
+	35, // 37: warcraftbuddy.world.v1.SnapshotResponse.self_quest_log:type_name -> warcraftbuddy.world.v1.QuestLogEntry
+	30, // 38: warcraftbuddy.world.v1.SnapshotResponse.lootable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
+	36, // 39: warcraftbuddy.world.v1.SnapshotResponse.backpack:type_name -> warcraftbuddy.world.v1.BackpackSlot
+	30, // 40: warcraftbuddy.world.v1.SnapshotResponse.owner_target:type_name -> warcraftbuddy.world.v1.CreatureState
+	30, // 41: warcraftbuddy.world.v1.SnapshotResponse.nearby_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
+	25, // 42: warcraftbuddy.world.v1.SnapshotResponse.mailboxes:type_name -> warcraftbuddy.world.v1.GameObjectState
+	25, // 43: warcraftbuddy.world.v1.SnapshotResponse.quest_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 44: warcraftbuddy.world.v1.SnapshotResponse.requested_creature:type_name -> warcraftbuddy.world.v1.CreatureState
+	38, // 45: warcraftbuddy.world.v1.SnapshotResponse.self_skills:type_name -> warcraftbuddy.world.v1.SkillState
+	25, // 46: warcraftbuddy.world.v1.SnapshotResponse.spell_focuses:type_name -> warcraftbuddy.world.v1.GameObjectState
+	25, // 47: warcraftbuddy.world.v1.SnapshotResponse.own_fishing_bobbers:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 48: warcraftbuddy.world.v1.SnapshotResponse.requested_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
+	25, // 49: warcraftbuddy.world.v1.SnapshotResponse.requested_game_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	37, // 50: warcraftbuddy.world.v1.SnapshotResponse.inventory_bags:type_name -> warcraftbuddy.world.v1.InventoryBag
+	30, // 51: warcraftbuddy.world.v1.SnapshotResponse.skinnable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
+	0,  // 52: warcraftbuddy.world.v1.SnapshotResponse.nearby_players:type_name -> warcraftbuddy.world.v1.PlayerState
+	25, // 53: warcraftbuddy.world.v1.SnapshotResponse.nearby_gathering_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 54: warcraftbuddy.world.v1.SnapshotResponse.trainer_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
+	18, // 55: warcraftbuddy.world.v1.SnapshotResponse.self_equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
+	19, // 56: warcraftbuddy.world.v1.SnapshotResponse.own_corpse:type_name -> warcraftbuddy.world.v1.CorpseState
+	23, // 57: warcraftbuddy.world.v1.SnapshotResponse.discovery_anchor:type_name -> warcraftbuddy.world.v1.DiscoveryAnchor
+	19, // 58: warcraftbuddy.world.v1.SnapshotResponse.player_corpses:type_name -> warcraftbuddy.world.v1.CorpseState
+	5,  // 59: warcraftbuddy.world.v1.SnapshotResponse.self_movement_facts:type_name -> warcraftbuddy.world.v1.OwnMovementFacts
+	6,  // 60: warcraftbuddy.world.v1.SnapshotResponse.self_spline_facts:type_name -> warcraftbuddy.world.v1.OwnSplineFacts
+	7,  // 61: warcraftbuddy.world.v1.SnapshotResponse.self_motion_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
+	12, // 62: warcraftbuddy.world.v1.SnapshotResponse.spline_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionObservation
+	13, // 63: warcraftbuddy.world.v1.SnapshotResponse.world_transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
+	24, // 64: warcraftbuddy.world.v1.SnapshotResponse.ground_effects:type_name -> warcraftbuddy.world.v1.SpellGroundEffect
+	25, // 65: warcraftbuddy.world.v1.SnapshotResponse.summoning_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 66: warcraftbuddy.world.v1.SnapshotResponse.selected_creature_outside_nearby:type_name -> warcraftbuddy.world.v1.CreatureState
+	25, // 67: warcraftbuddy.world.v1.SnapshotResponse.moving_transports:type_name -> warcraftbuddy.world.v1.GameObjectState
+	41, // 68: warcraftbuddy.world.v1.CombatEventsResponse.events:type_name -> warcraftbuddy.world.v1.CombatEvent
+	42, // 69: warcraftbuddy.world.v1.CombatEventsResponse.gaps:type_name -> warcraftbuddy.world.v1.CombatEventGap
+	28, // 70: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:input_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest
+	11, // 71: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:input_type -> warcraftbuddy.world.v1.RetireSplineCompletionRequest
+	14, // 72: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:input_type -> warcraftbuddy.world.v1.AdoptSplineTransferRequest
+	9,  // 73: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:input_type -> warcraftbuddy.world.v1.CompleteSplineRequest
+	40, // 74: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:input_type -> warcraftbuddy.world.v1.CombatEventsRequest
+	21, // 75: warcraftbuddy.world.v1.BuddyWorld.Snapshot:input_type -> warcraftbuddy.world.v1.SnapshotRequest
+	22, // 76: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:input_type -> warcraftbuddy.world.v1.ClientMovementRequest
+	47, // 77: warcraftbuddy.world.v1.BuddyWorld.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	29, // 78: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:output_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse
+	12, // 79: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
+	12, // 80: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
+	12, // 81: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
+	43, // 82: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:output_type -> warcraftbuddy.world.v1.CombatEventsResponse
+	39, // 83: warcraftbuddy.world.v1.BuddyWorld.Snapshot:output_type -> warcraftbuddy.world.v1.SnapshotResponse
+	48, // 84: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:output_type -> google.protobuf.Empty
+	48, // 85: warcraftbuddy.world.v1.BuddyWorld.OnPacket:output_type -> google.protobuf.Empty
+	78, // [78:86] is the sub-list for method output_type
+	70, // [70:78] is the sub-list for method input_type
+	70, // [70:70] is the sub-list for extension type_name
+	70, // [70:70] is the sub-list for extension extendee
+	0,  // [0:70] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_world_world_proto_init() }
@@ -7387,7 +7552,7 @@ func file_modules_buddy_world_world_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_world_world_proto_rawDesc), len(file_modules_buddy_world_world_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   44,
+			NumMessages:   45,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

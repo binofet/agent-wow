@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/agent-wow/agent-wow/internal/observercapture"
 	"github.com/agent-wow/agent-wow/pkg/modules/runtime"
 	"github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -54,9 +55,11 @@ type Session struct {
 	knockbackReady             chan struct{}
 	parsedOwnPose              *modv1.WorldPacket
 	taxiBodyOrigin             *modv1.WorldPacket
+	capture                    *observercapture.Recorder
+	visualEvents               visualEventRing
 }
 
-// Options injects a session-owned module runtime and separate startup budgets.
+// Options configures the session runtime, startup budgets and optional capture.
 // Zero values retain the existing connection-only behavior.
 type Options struct {
 	Modules       modrt.Runtime
@@ -64,7 +67,8 @@ type Options struct {
 	EntryTimeout  time.Duration
 	// GameplayTrace observes queued gameplay packets at the transport boundary.
 	// Core protocol maintenance and packets canceled before writing are excluded.
-	GameplayTrace *GameplayTrace
+	GameplayTrace       *GameplayTrace
+	ObserverCapturePath string
 }
 type writeRequest struct {
 	ctx            context.Context
@@ -126,8 +130,17 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 		_ = conn.Close()
 		return nil, fmt.Errorf("create transport scope: %w", err)
 	}
+	var capture *observercapture.Recorder
+	if opts.ObserverCapturePath != "" {
+		var err error
+		capture, err = observercapture.Create(opts.ObserverCapturePath, character.GUID, character.Name)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("start spectator capture: %w", err)
+		}
+	}
 	lifetime, stop := context.WithCancel(context.Background())
-	s := &Session{conn: conn, logger: logger, gameplayTrace: opts.GameplayTrace, state: State{Status: EnteringWorld, Realm: realm, Character: character}, done: make(chan struct{}), abort: make(chan struct{}), logout: make(chan chan *logoutOperation), modules: opts.Modules, started: time.Now(), startLogin: make(chan struct{}), startupDone: make(chan struct{}), closed: make(chan struct{}), writes: make(chan writeRequest), ctx: lifetime, cancel: stop}
+	s := &Session{conn: conn, logger: logger, gameplayTrace: opts.GameplayTrace, capture: capture, state: State{Status: EnteringWorld, Realm: realm, Character: character}, done: make(chan struct{}), abort: make(chan struct{}), logout: make(chan chan *logoutOperation), modules: opts.Modules, started: time.Now(), startLogin: make(chan struct{}), startupDone: make(chan struct{}), closed: make(chan struct{}), writes: make(chan writeRequest), ctx: lifetime, cancel: stop}
 	s.transportScopeSnapshot = initialScope
 	s.knockbackReady = make(chan struct{}, 1)
 	ready := make(chan struct{})
@@ -191,6 +204,9 @@ func (s *Session) Snapshot() State {
 func (s *Session) Clock() uint32 { return uint32(time.Since(s.started) / time.Millisecond) }
 
 func (s *Session) InvokeJSON(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	if method == "session.visual_events" {
+		return s.invokeVisualEvents(ctx, params)
+	}
 	return s.modules.InvokeJSON(ctx, method, params)
 }
 
@@ -347,5 +363,10 @@ func (s *Session) run(ready chan struct{}, timing timings) {
 	<-s.startupDone
 	s.workers.Wait()
 	s.cleanupErr = s.modules.Close()
+	if s.capture != nil {
+		if captureErr := s.capture.Finish(err == nil); captureErr != nil {
+			s.logger.Warn("spectator capture stopped early", "error", captureErr)
+		}
+	}
 	close(s.closed)
 }

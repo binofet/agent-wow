@@ -705,17 +705,29 @@ func loadMeshRegion(dir string, region Region) (mesh *detour.DtNavMesh, err erro
 var errNoMeshTiles = errors.New("navigation tile window is missing")
 
 func loadMeshTiles(ctx context.Context, dir string, mapID uint32, tiles []string, maxBytes int64) (mesh *detour.DtNavMesh, err error) {
+	return loadMeshTilesWithSource(ctx, dir, mapID, tiles, maxBytes, nil)
+}
+
+// inspect is called on the same serialized bytes that will initialize Detour,
+// before AddTile updates its internal links in place.
+func loadMeshTilesWithSource(ctx context.Context, dir string, mapID uint32, tiles []string, maxBytes int64, inspect func(string, []byte) error) (mesh *detour.DtNavMesh, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			mesh, err = nil, errors.New("invalid navigation mesh data")
 		}
 	}()
-	data, err := readBounded(filepath.Join(dir, fmt.Sprintf("%03d.mmap", mapID)), 28)
+	parameters := fmt.Sprintf("%03d.mmap", mapID)
+	data, err := readBounded(filepath.Join(dir, parameters), 28)
 	if err != nil {
 		return nil, err
 	}
 	if len(data) != 28 {
 		return nil, errors.New("navigation mmap parameters must contain exactly 28 bytes")
+	}
+	if inspect != nil {
+		if err := inspect(parameters, data); err != nil {
+			return nil, err
+		}
 	}
 	f32 := func(i int) float32 { return math.Float32frombits(binary.LittleEndian.Uint32(data[i : i+4])) }
 	params := detour.DtNavMeshParams{Orig: [3]float32{f32(0), f32(4), f32(8)}, TileWidth: f32(12), TileHeight: f32(16), MaxTiles: binary.LittleEndian.Uint32(data[20:24]), MaxPolys: binary.LittleEndian.Uint32(data[24:28])}
@@ -755,6 +767,11 @@ func loadMeshTiles(ctx context.Context, dir string, mapID uint32, tiles []string
 		body, err := tileBody(data)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
+		}
+		if inspect != nil {
+			if err := inspect(name, data); err != nil {
+				return nil, err
+			}
 		}
 		var ref detour.DtTileRef
 		if st := mesh.AddTile(body, len(body), detour.DT_TILE_FREE_DATA, 0, &ref); detour.DtStatusFailed(st) {

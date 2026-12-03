@@ -41,11 +41,12 @@ type observed struct {
 	transportBirth                                               uint64
 	routeHullPackets                                             uint64
 	shipQuery                                                    *shipTemplateQuery
-	// Only fields up to PLAYER_FLAGS are needed, regardless of nearby population.
-	fields                      [playerFlags + 1]uint32
-	known                       [playerFlags + 1]bool
+	// This bounded field prefix includes the public player customization bytes.
+	fields                      [playerFacialStyle + 1]uint32
+	known                       [playerFacialStyle + 1]bool
 	isSelf                      bool
 	publicPlayer                bool
+	appearanceGenderKnown       bool
 	questLogKnown               bool
 	questLog                    [25][5]uint32
 	questRevision               uint64
@@ -162,6 +163,7 @@ func snapshot(p observed, now time.Time) *worldv1.PlayerState {
 	r.ClassKnown = p.known[unitBytes0] && r.ClassId > 0 && r.ClassId <= 11 && r.ClassId != 10
 	r.RaceId = p.fields[unitBytes0] & 0xff
 	r.RaceKnown = p.present && p.known[unitBytes0] && r.RaceId > 0 && r.RaceId <= 11 && r.RaceId != 9
+	r.Appearance = playerAppearance(p, r.RaceKnown && r.ClassKnown)
 	r.Level = p.fields[0x36]
 	r.LevelKnown = p.known[0x36] && r.Level > 0
 	r.BaseMana = p.fields[0x78]
