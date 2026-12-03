@@ -55,10 +55,11 @@ func (e *engine) rootControlWritten(op uint16, incoming *modv1.TransportScope, i
 	}
 	prior, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
 	ack, n, err := movementinfo.DecodePrefix(info)
-	if !ok || err != nil || n != len(info) || !movementflags.GroundCompatible(prior.Flags, uint32(prior.ExtraFlags)) || prior.Flags&0x1ff != 0 || prior.FallTime != 0 {
+	if !ok || err != nil || n != len(info) || !movementflags.GroundCompatible(prior.Flags, uint32(prior.ExtraFlags)) || prior.Flags&0x1ff != 0 {
 		return
 	}
-	// ROOT only changes this protocol mode bit and its clock. No endpoint,
+	// ROOT only changes this protocol mode bit and its clock. An elapsed
+	// fall counter remains part of the original grounded frame, not a fall flag. No endpoint,
 	// moving source, transport or reconstructed login point is substituted.
 	ack.Flags &^= 0x800
 	ack.Time = prior.Time
