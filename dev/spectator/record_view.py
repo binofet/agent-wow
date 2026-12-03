@@ -503,17 +503,27 @@ def framing_checkpoint(logfile, env):
     return checkpoint
 
 
-def desktop_framing_checkpoint(env, window, width, height):
+def desktop_encoder_size(width, height, record_width):
+    output_width = record_width or max(2, width // 2 * 2)
+    return output_width, max(2, 2 * round(height * output_width / (2 * width)))
+
+
+def desktop_framing_checkpoint(env, window, width, height, *, record_width=None):
     # The desktop can present normally even when WoW's screenshot writer stalls.
-    captured = subprocess.run([sys.executable, PACKAGE / "desktop_capture.py", "--one-frame", DISPLAY,
-                               WORK, window, str(width), str(height), "1"], env=env, capture_output=True,
-                              check=True, timeout=5).stdout
-    if len(captured) != width * height * 4:
+    command = [sys.executable, PACKAGE / "desktop_capture.py", "--one-frame"]
+    output_width, output_height = width, height
+    if record_width is not None and record_width < width:
+        output_width, output_height = desktop_encoder_size(width, height, record_width)
+        command.extend(["--output-size", str(output_width), str(output_height)])
+    command.extend([DISPLAY, WORK, window, str(width), str(height), "1"])
+    captured = subprocess.run(command, env=env, capture_output=True, check=True, timeout=5).stdout
+    if len(captured) != output_width * output_height * 4:
         raise RuntimeError("the owned viewer did not yield a complete framing image")
     checkpoint = WORK / "framing-checkpoint.jpg"
     temporary = WORK / ".framing-checkpoint.jpg"
     subprocess.run([FFMPEG, "-n", "-v", "error", "-xerror", "-nostdin", "-f", "rawvideo", "-pixel_format", "bgr0",
-                    "-video_size", f"{width}x{height}", "-i", "pipe:0", "-frames:v", "1", temporary], input=captured,
+                    "-video_size", f"{output_width}x{output_height}", "-i", "pipe:0", "-frames:v", "1", temporary],
+                   input=captured,
                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)
     temporary.replace(checkpoint)
     return checkpoint
@@ -692,7 +702,8 @@ def record(env):
                     raise RuntimeError("could not identify the copied game window on the desktop")
                 active["window"] = window
                 _, _, width, height = window_rect(window, env)
-                active["framingCheckpoint"] = str(desktop_framing_checkpoint(env, window, width, height))
+                active["framingCheckpoint"] = str(desktop_framing_checkpoint(
+                    env, window, width, height, record_width=video.record_width))
                 active["camera"]["checkpointSource"] = "initial_owned_window"
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 active["camera"]["checkpointError"] = str(error)
@@ -824,9 +835,11 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
             command.extend(["-f", "x11grab", "-window_id", str(int(window, 16)), "-draw_mouse", "0",
                             "-framerate", fps, "-i", DISPLAY])
         else:
-            width, height = map(str, desktop_size)
+            width, height = desktop_size
+            output_width, output_height = desktop_encoder_size(width, height, video.record_width)
             capture = spawn("desktop_capture", [sys.executable, PACKAGE / "desktop_capture.py", "--timestamped",
-                                                  DISPLAY, WORK, window, width, height, fps],
+                                                  "--output-size", str(output_width), str(output_height),
+                                                  DISPLAY, WORK, window, str(width), str(height), fps],
                             "desktop-capture.log", env, stdout_pipe=True)
             input_pipe = sources.enter_context(capture.stdout)
             command.extend(["-thread_queue_size", "8", "-probesize", "32", "-analyzeduration", "0",
@@ -850,10 +863,12 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
 
 
 def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_recording):
-    scale = (f"scale={video.record_width}:-2:flags=fast_bilinear" if video.record_width is not None
-             else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
-    command.extend(["-vf", scale + ",format=yuv420p", "-c:v", "libx264",
-                    "-preset", "veryfast", "-crf", "25"])
+    filters = "format=yuv420p"
+    if not desktop_recording:
+        scale = (f"scale={video.record_width}:-2:flags=fast_bilinear" if video.record_width is not None
+                 else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+        filters = scale + "," + filters
+    command.extend(["-vf", filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "25"])
     if desktop_recording:
         # Preserve capture-clock PTS across gaps and publish early packets for readiness.
         command.extend(["-fps_mode:v", "passthrough", "-enc_time_base:v", "1:1000",

@@ -22,8 +22,12 @@ LSB_FIRST = 0
 LOCAL_PID_MASK = 2
 AUTOMATIC_REDIRECT = 0
 BAD_WINDOW = 3
+BAD_MATCH = 8
+PICT_OP_SRC = 1
+PICT_STANDARD_RGB24 = 1
 DESTROY_NOTIFY = 17
 UNMAP_NOTIFY = 18
+MAP_NOTIFY = 19
 CONFIGURE_NOTIFY = 22
 STRUCTURE_NOTIFY_MASK = 1 << 17
 
@@ -80,6 +84,14 @@ class ClientIdValue(ct.Structure):
     _fields_ = [("spec", ClientIdSpec), ("length", ct.c_long), ("value", ct.c_void_p)]
 
 
+class RenderTransform(ct.Structure):
+    _fields_ = [("matrix", (ct.c_int32 * 3) * 3)]
+
+
+class RenderColor(ct.Structure):
+    _fields_ = [(channel, ct.c_ushort) for channel in ("red", "green", "blue", "alpha")]
+
+
 class XErrorEvent(ct.Structure):
     _fields_ = [
         ("type", ct.c_int), ("display", Display), ("resourceid", XID), ("serial", ct.c_ulong),
@@ -131,6 +143,7 @@ class Connection:
             ("XGetWindowAttributes", ct.c_int, (Display, XID, ct.POINTER(WindowAttributes))),
             ("XFetchName", ct.c_int, (Display, XID, ct.POINTER(ct.c_void_p))),
             ("XFree", ct.c_int, (ct.c_void_p,)),
+            ("XCreatePixmap", XID, (Display, XID, ct.c_uint, ct.c_uint, ct.c_uint)),
             ("XFreePixmap", ct.c_int, (Display, XID)),
             ("XSync", ct.c_int, (Display, ct.c_int)),
             ("XSelectInput", ct.c_int, (Display, XID, ct.c_long)),
@@ -219,21 +232,28 @@ class Connection:
         if self.error_code:
             raise CaptureError(f"could not monitor owned viewer window changes (X11 error {self.error_code})")
 
-    def check_structure_events(self, width, height, border):
+    def check_structure_events(self, width, height, border, *, allow_resize=False):
         event = XEvent()
+        replaced = False
         while self.x11.XPending(self.display):
             self.x11.XNextEvent(self.display, ct.byref(event))
             if event.type == DESTROY_NOTIFY:
                 raise WindowClosed("owned viewer window closed")
-            if event.type == UNMAP_NOTIFY:
-                raise WindowClosed("owned viewer window unmapped")
+            if event.type in (UNMAP_NOTIFY, MAP_NOTIFY):
+                if event.type == UNMAP_NOTIFY and not allow_resize:
+                    raise WindowClosed("owned viewer window unmapped")
+                replaced = True
             if event.type == CONFIGURE_NOTIFY:
                 changed = event.configure
-                require_size(width, height, changed.width, changed.height)
-                if changed.border_width != border:
-                    raise CaptureError("owned viewer window changed border width")
+                if allow_resize:
+                    replaced |= (changed.width, changed.height, changed.border_width) != (width, height, border)
+                else:
+                    require_size(width, height, changed.width, changed.height)
+                    if changed.border_width != border:
+                        raise CaptureError("owned viewer window changed border width")
+        return replaced
 
-    def name_pixmap(self, window):
+    def redirect_window(self, window):
         composite = load_library("libXcomposite.so.1", (
             ("XCompositeQueryVersion", ct.c_int, (Display, IntPtr, IntPtr)),
             ("XCompositeRedirectWindow", None, (Display, XID, ct.c_int)),
@@ -248,8 +268,16 @@ class Connection:
         self.x11.XSync(self.display, 0)
         if self.error_code:
             raise CaptureError(f"could not redirect the owned viewer window (X11 error {self.error_code})")
+        return composite
+
+    def name_pixmap(self, window, composite, *, allow_resize=False):
+        self.error_code = 0
         pixmap = composite.XCompositeNameWindowPixmap(self.display, window)
         self.x11.XSync(self.display, 0)
+        if self.error_code == BAD_WINDOW and allow_resize:
+            raise WindowClosed("owned viewer window closed")
+        if self.error_code == BAD_MATCH and allow_resize:
+            return 0  # An unmap may arrive between the geometry query and the naming request.
         if not pixmap or self.error_code:
             raise CaptureError(f"could not name the owned viewer pixmap (X11 error {self.error_code})")
         return pixmap
@@ -377,9 +405,11 @@ class CaptureHealth:
         self.reported_ns = self.started_ns
         self.frames = 0
         self.readback_ns = 0
+        self.scale_ns = 0
         self.pipe_ns = 0
+        self.source_size = None
 
-    def report(self, *, final=False):
+    def report(self, *, final=False, scaled_size=None):
         now = time.monotonic_ns()
         if not final and now - self.reported_ns < 5_000_000_000:
             return
@@ -391,6 +421,11 @@ class CaptureHealth:
             "readbackSeconds": round(self.readback_ns / 1e9, 3),
             "pipeSeconds": round(self.pipe_ns / 1e9, 3),
         }
+        if scaled_size is not None:
+            sample.update(scaleSeconds=round(self.scale_ns / 1e9, 3),
+                          readbackWidth=scaled_size[0], readbackHeight=scaled_size[1])
+            if self.source_size is not None:
+                sample.update(sourceWidth=self.source_size[0], sourceHeight=self.source_size[1])
         print("desktop capture health " + json.dumps(sample), file=sys.stderr, flush=True)
 
 
@@ -413,76 +448,232 @@ def require_size(width, height, actual_width, actual_height):
         raise CaptureError(f"owned viewer window resized from {width}x{height} to {actual_width}x{actual_height}")
 
 
-def require_window(conn, window, width, height, *, capturing=False):
+def require_window(conn, window, width, height, *, capturing=False, allow_resize=False):
     attrs = conn.attributes(window)
     if attrs is None:
         if capturing and conn.error_code == BAD_WINDOW:
             raise WindowClosed("owned viewer window closed")
         raise CaptureError("could not inspect the selected viewer window")
     if attrs.map_state != IS_VIEWABLE:
+        if capturing and allow_resize:
+            return None
         if capturing:
             raise WindowClosed("owned viewer window unmapped")
         raise CaptureError("the selected viewer window is not viewable")
-    require_size(width, height, attrs.width, attrs.height)
+    if not allow_resize:
+        require_size(width, height, attrs.width, attrs.height)
     return attrs
 
 
-def capture(display, work, window, width, height, fps, output_fd, *, timestamped=False, one_frame=False):
+def validate_visual(attrs):
+    visual = attrs.visual.contents if attrs.visual else None
+    if attrs.depth not in (24, 32) or visual is None or visual.class_ != TRUE_COLOR or rgb_masks(visual) != RGB_MASKS:
+        raise CaptureError("owned viewer window does not use a BGR0-compatible TrueColor visual")
+
+
+def fitted_region(width, height, output_width, output_height):
+    if width * output_height > height * output_width:
+        fitted_width = output_width
+        fitted_height = max(2, round(height * output_width / width))
+    else:
+        fitted_width = max(2, round(width * output_height / height))
+        fitted_height = output_height
+    return ((output_width - fitted_width) // 2, (output_height - fitted_height) // 2,
+            fitted_width, fitted_height)
+
+
+class ScaledWindow:
+    """XRender source and destination resources for one verified X11 window."""
+
+    def __init__(self, conn, window, size, composite):
+        self.conn = conn
+        self.window = window
+        self.size = size
+        self.composite = composite
+        self.geometry = None
+        self.source = 0
+        self.source_pixmap = 0
+        self.render = load_library("libXrender.so.1", (
+            ("XRenderQueryVersion", ct.c_int, (Display, IntPtr, IntPtr)),
+            ("XRenderFindStandardFormat", ct.c_void_p, (Display, ct.c_int)),
+            ("XRenderFindVisualFormat", ct.c_void_p, (Display, ct.POINTER(Visual))),
+            ("XRenderCreatePicture", XID, (Display, XID, ct.c_void_p, ct.c_ulong, ct.c_void_p)),
+            ("XRenderFreePicture", None, (Display, XID)),
+            ("XRenderSetPictureTransform", None, (Display, XID, ct.POINTER(RenderTransform))),
+            ("XRenderSetPictureFilter", None, (Display, XID, ct.c_char_p, IntPtr, ct.c_int)),
+            ("XRenderFillRectangle", None, (Display, ct.c_int, XID, ct.POINTER(RenderColor),
+                                            ct.c_int, ct.c_int, ct.c_uint, ct.c_uint)),
+            ("XRenderComposite", None, (Display, ct.c_int, XID, XID, XID, ct.c_int, ct.c_int,
+                                        ct.c_int, ct.c_int, ct.c_int, ct.c_int, ct.c_uint, ct.c_uint)),
+        ))
+        major, minor = ct.c_int(), ct.c_int()
+        if (not self.render.XRenderQueryVersion(conn.display, ct.byref(major), ct.byref(minor))
+                or (major.value, minor.value) < (0, 6)):
+            raise CaptureError("desktop scaling requires XRender picture transforms")
+        format_ = self.render.XRenderFindStandardFormat(conn.display, PICT_STANDARD_RGB24)
+        if not format_:
+            raise CaptureError("desktop scaling requires an XRender RGB24 format")
+        # Allocate off-screen storage on the owned window's screen without reading its root.
+        conn.error_code = 0
+        self.output_pixmap = conn.x11.XCreatePixmap(conn.display, window, *size, 24)
+        self.output = self.render.XRenderCreatePicture(conn.display, self.output_pixmap, format_, 0, None)
+        self.check_render("allocating the desktop capture buffer")
+
+    def check_render(self, action):
+        self.conn.x11.XSync(self.conn.display, 0)
+        if self.conn.error_code:
+            raise CaptureError(f"{action} failed (X11 error {self.conn.error_code})")
+
+    def release_source(self):
+        if self.source:
+            self.render.XRenderFreePicture(self.conn.display, self.source)
+            self.source = 0
+        if self.source_pixmap:
+            self.conn.x11.XFreePixmap(self.conn.display, self.source_pixmap)
+            self.source_pixmap = 0
+        self.geometry = None
+
+    def close(self):
+        self.release_source()
+        self.render.XRenderFreePicture(self.conn.display, self.output)
+        self.conn.x11.XFreePixmap(self.conn.display, self.output_pixmap)
+
+    def changed(self):
+        geometry = self.geometry or (0, 0, 0, 0)
+        changed = self.conn.check_structure_events(*geometry[:3], allow_resize=True)
+        if changed:
+            self.release_source()
+        return changed
+
+    def bind(self, attrs, geometry, owner, work):
+        self.release_source()
+        if owned_process(self.conn.owner_pid(self.window), work) != owner:
+            require_window(self.conn, self.window, 0, 0, capturing=True, allow_resize=True)
+            raise CaptureError("owned viewer window changed X11 process identity")
+        validate_visual(attrs)
+        format_ = self.render.XRenderFindVisualFormat(self.conn.display, attrs.visual)
+        if not format_:
+            raise CaptureError("owned viewer window has no XRender picture format")
+        self.source_pixmap = self.conn.name_pixmap(self.window, self.composite, allow_resize=True)
+        if not self.source_pixmap:
+            return False
+        self.source = self.render.XRenderCreatePicture(self.conn.display, self.source_pixmap, format_, 0, None)
+        x, y, width, height = fitted_region(*geometry[:2], *self.size)
+        # Render transforms destination sample coordinates to source pixels.
+        transform = RenderTransform()
+        transform.matrix[0][:] = round(attrs.width * 65536 / width), 0, attrs.border_width << 16
+        transform.matrix[1][:] = 0, round(attrs.height * 65536 / height), attrs.border_width << 16
+        transform.matrix[2][2] = 1 << 16
+        self.render.XRenderSetPictureTransform(self.conn.display, self.source, ct.byref(transform))
+        self.render.XRenderSetPictureFilter(self.conn.display, self.source, b"bilinear", None, 0)
+        black = RenderColor(0, 0, 0, 65535)
+        self.render.XRenderFillRectangle(self.conn.display, PICT_OP_SRC, self.output, ct.byref(black), 0, 0,
+                                         *self.size)
+        self.check_render("mapping the owned viewer pixmap")
+        self.geometry = geometry
+        self.region = x, y, width, height
+        return True
+
+    def draw(self, attrs, owner, work):
+        if attrs is None:
+            self.release_source()
+            return False
+        geometry = attrs.width, attrs.height, attrs.border_width, attrs.depth
+        if self.geometry != geometry and not self.bind(attrs, geometry, owner, work):
+            return False
+        display = self.conn.display
+        self.conn.error_code = 0
+        self.render.XRenderComposite(display, PICT_OP_SRC, self.source, 0, self.output,
+                                     0, 0, 0, 0, *self.region)
+        self.check_render("scaling the owned viewer pixmap")
+        return True
+
+
+def capture(display, work, window, width, height, fps, output_fd, *,
+            timestamped=False, one_frame=False, output_size=None):
     with Connection(display) as conn:
         if window <= 0 or window == conn.root or conn.title(window) != WOW_TITLE:
             raise CaptureError("selected X11 window is not the copied WoW viewer")
-        owner = owned_process(conn.owner_pid(window), work.resolve())
+        work = work.resolve()
+        owner = owned_process(conn.owner_pid(window), work)
         if not owner:
             raise CaptureError("selected WoW window is not owned by the copied viewer prefix")
-        attrs = require_window(conn, window, width, height)
-        visual = attrs.visual.contents if attrs.visual else None
-        if attrs.depth not in (24, 32) or visual is None or visual.class_ != TRUE_COLOR or rgb_masks(visual) != RGB_MASKS:
-            raise CaptureError("owned viewer window does not use a BGR0-compatible TrueColor visual")
+        scaled = output_size is not None
+        attrs = require_window(conn, window, width, height, allow_resize=scaled)
+        validate_visual(attrs)
         border, depth = attrs.border_width, attrs.depth
         conn.select_structure_events(window)
-        pixmap = conn.name_pixmap(window)
+        composite = conn.redirect_window(window)
+        if scaled:
+            scaler = ScaledWindow(conn, window, output_size, composite)
+            pixmap, border, depth = scaler.output_pixmap, 0, 24
+            frame_width, frame_height = output_size
+        else:
+            scaler = None
+            pixmap = conn.name_pixmap(window, composite)
+            frame_width, frame_height = width, height
         health = CaptureHealth()
+        health.source_size = attrs.width, attrs.height
         try:
-            stream = TimestampedFrames(output_fd, width, height, fps) if timestamped else None
+            stream = TimestampedFrames(output_fd, frame_width, frame_height, fps) if timestamped else None
             interval = 1.0 / fps
             deadline = time.monotonic()
             while True:
-                conn.check_structure_events(width, height, border)
-                attrs = require_window(conn, window, width, height, capturing=True)
-                if conn.owner_pid(window) != owner[0] or process_start(owner[0]) != owner[1]:
-                    require_window(conn, window, width, height, capturing=True)
-                    raise CaptureError("owned viewer window changed X11 process identity")
-                if (attrs.border_width, attrs.depth) != (border, depth):
-                    raise CaptureError("owned viewer window changed border width or pixel depth")
-                read_started_ns = time.monotonic_ns()
-                image = conn.x11.XGetImage(conn.display, pixmap, border, border, width, height,
-                                          ct.c_ulong(-1).value, Z_PIXMAP)
-                captured_ns = time.monotonic_ns()
-                health.readback_ns += captured_ns - read_started_ns
-                if not image:
-                    raise CaptureError("could not read the owned viewer pixmap")
-                try:
+                if scaler is not None:
+                    scaler.changed()
+                else:
                     conn.check_structure_events(width, height, border)
-                    pixels = frame_pixels(image.contents, width, height, depth)
-                    pipe_started_ns = time.monotonic_ns()
+                attrs = require_window(conn, window, width, height, capturing=True, allow_resize=scaled)
+                if conn.owner_pid(window) != owner[0] or process_start(owner[0]) != owner[1]:
+                    require_window(conn, window, width, height, capturing=True, allow_resize=scaled)
+                    raise CaptureError("owned viewer window changed X11 process identity")
+                if scaler is not None:
+                    if attrs is not None:
+                        health.source_size = attrs.width, attrs.height
+                    start_ns = time.monotonic_ns()
+                    ready = scaler.draw(attrs, owner, work)
+                    health.scale_ns += time.monotonic_ns() - start_ns
+                else:
+                    if (attrs.border_width, attrs.depth) != (border, depth):
+                        raise CaptureError("owned viewer window changed border width or pixel depth")
+                    ready = True
+                if ready:
+                    read_started_ns = time.monotonic_ns()
+                    image = conn.x11.XGetImage(conn.display, pixmap, border, border, frame_width, frame_height,
+                                              ct.c_ulong(-1).value, Z_PIXMAP)
+                    captured_ns = time.monotonic_ns()
+                    health.readback_ns += captured_ns - read_started_ns
+                    if not image:
+                        raise CaptureError("could not read the owned viewer pixmap")
                     try:
-                        if stream is not None:
-                            stream.write_frame(pixels, captured_ns)
+                        if scaler is not None:
+                            ready = not scaler.changed()
                         else:
-                            write_all(output_fd, pixels)
-                        health.frames += 1
+                            conn.check_structure_events(width, height, border)
+                        if ready:
+                            pixels = frame_pixels(image.contents, frame_width, frame_height, depth)
+                            pipe_started_ns = time.monotonic_ns()
+                            try:
+                                if stream is not None:
+                                    stream.write_frame(pixels, captured_ns)
+                                else:
+                                    write_all(output_fd, pixels)
+                                health.frames += 1
+                            finally:
+                                health.pipe_ns += time.monotonic_ns() - pipe_started_ns
                     finally:
-                        health.pipe_ns += time.monotonic_ns() - pipe_started_ns
-                finally:
-                    conn.x11.XDestroyImage(image)
-                if one_frame:
-                    return
-                health.report()
+                        conn.x11.XDestroyImage(image)
+                    if one_frame and health.frames:
+                        return
+                health.report(scaled_size=output_size)
                 deadline = max(deadline + interval, time.monotonic())
                 time.sleep(max(0, deadline - time.monotonic()))
         finally:
-            conn.x11.XFreePixmap(conn.display, pixmap)
-            health.report(final=True)
+            if scaler is not None:
+                scaler.close()
+            else:
+                conn.x11.XFreePixmap(conn.display, pixmap)
+            health.report(final=True, scaled_size=output_size)
 
 
 def interrupt_capture(_signum, _frame):
@@ -495,6 +686,8 @@ def main():
     mode.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
     mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
     mode.add_argument("--one-frame", action="store_true", help="write one verified BGR0 frame")
+    parser.add_argument("--output-size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                        help="scale before readback and keep a fixed letterboxed frame through resize")
     parser.add_argument("display")
     parser.add_argument("work", type=Path)
     parser.add_argument("window", type=lambda value: int(value, 16), nargs="?")
@@ -503,6 +696,9 @@ def main():
     parser.add_argument("fps", type=int, nargs="?")
     args = parser.parse_args()
     capture_args = (args.window, args.width, args.height, args.fps)
+    if args.output_size is not None and (args.find_window or
+            not all(2 <= value <= 16384 and value % 2 == 0 for value in args.output_size)):
+        parser.error("--output-size requires capture and even dimensions from 2 to 16384")
     if args.find_window:
         if any(value is not None for value in capture_args):
             parser.error("--find-window accepts only DISPLAY and WORK")
@@ -517,7 +713,7 @@ def main():
         else:
             signal.signal(signal.SIGTERM, interrupt_capture)
             capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped,
-                    one_frame=args.one_frame)
+                    one_frame=args.one_frame, output_size=args.output_size)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
     except (KeyboardInterrupt, BrokenPipeError):
