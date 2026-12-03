@@ -971,7 +971,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-ðá
+«å
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1493,7 +1493,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"È%
+targeted_resurrection_supported (RtargetedResurrectionSupported"§&
 State
 	following (R	following
 moving (Rmoving*
@@ -1597,7 +1597,8 @@ engage_npcm (2(.warcraftbuddy.actions.v1.EngageNPCStateR	engageNpcV
 movement_ownerw (2,.warcraftbuddy.actions.v1.MovementOwnerStateRmovementOwner`
 last_transport_failurex (2*.warcraftbuddy.actions.v1.TransportFailureRlastTransportFailurel
 last_follow_policy_failurey (2/.warcraftbuddy.actions.v1.PolicyDecisionFailureRlastFollowPolicyFailureV
-movement_pointsz (2-.warcraftbuddy.actions.v1.MovementPointsStateRmovementPointsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
+movement_pointsz (2-.warcraftbuddy.actions.v1.MovementPointsStateRmovementPoints]
+last_melee_withdrawal{ (2).warcraftbuddy.actions.v1.MeleeWithdrawalRlastMeleeWithdrawalJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode
@@ -1663,7 +1664,7 @@ session_id (	R	sessionId
 	self_guid (RselfGuid
 target_guid (R
 targetGuid
-spell_id (RspellId"š
+spell_id (RspellId"Ò
 MeleeRequest
 
 session_id (	R	sessionId
@@ -1671,7 +1672,8 @@ session_id (	R	sessionId
 target_guid (R
 targetGuid
 stop (Rstop
-visit_id (RvisitId"Æ
+visit_id (RvisitId6
+expected_start_revision (RexpectedStartRevision"õ
 MeleeOperation
 	self_guid (RselfGuid
 target_guid (R
@@ -1679,7 +1681,8 @@ targetGuid
 enabled (Renabled
 phase (	Rphase+
 transport_written (RtransportWritten
-visit_id (RvisitId"Ð
+visit_id (RvisitId-
+operation_revision (RoperationRevision"Ð
 HealingRank
 spell_id (RspellId
 rank (H Rrankˆ
@@ -2744,7 +2747,13 @@ last_phase (	R	lastPhase9
 _self_mountedB
 _owner_mountedB
 _self_run_speedB
-_owner_run_speed2À7
+_owner_run_speed"ò
+MeleeWithdrawal>
+start (2(.warcraftbuddy.actions.v1.MeleeOperationRstart!
+stop_written (RstopWritten4
+stop_transport_unknown (RstopTransportUnknown0
+server_stop_observed (RserverStopObserved
+phase (	Rphase2À7
 BuddyActions~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`

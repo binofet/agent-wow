@@ -10,6 +10,7 @@ import (
 
 	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -21,6 +22,7 @@ import (
 // General barriers are deliberately conservative; only World can qualify its
 // complete parser's current spline against the separately retained source.
 type transportScopeState struct {
+	meleeStart                         modsession.MeleeStart
 	guildSetup                         modcb.GuildSetupReads
 	taxiMenu                           naturalTaxiMenu
 	uncertainTaxiMotion                *modv1.TransportScope
@@ -82,6 +84,7 @@ func (t *transportScopeState) clearSpline() {
 }
 
 func (t *transportScopeState) boundary() {
+	t.meleeStart = modsession.MeleeStart{}
 	t.summon.caster = 0
 	t.selectionAttempted = false
 	t.scope.VisitBound, t.scope.VisitRevision = false, 0
@@ -166,6 +169,7 @@ func scopeWorldEntry(body []byte) (uint32, bool) {
 
 func (t *transportScopeState) observe(op uint16, body []byte) {
 	t.guildSetup.Observe(uint32(op), body)
+	t.observeMeleeStart(op, body)
 	if op == opcode.SMSGSummonRequest || op == opcode.SMSGSummonCancel {
 		t.observeSummon(op, body)
 		return
@@ -311,6 +315,14 @@ func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv
 			}
 			return nil
 		}
+	}
+	if requested != nil && op == opcode.CMSGAttackstop {
+		// A self STOP has no target bytes. Keep its body/visit proof through
+		// the final read drain even when another motion revision intervenes.
+		if len(payload) != 0 || t.exhausted || !sameTransferVisit(t.scope, requested) {
+			return modcb.PacketNotDispatchedError("the selected melee withdrawal's body or visit changed")
+		}
+		return nil
 	}
 	if requested != nil && (op == opcode.CMSGUseItem || op == opcode.CMSGSocketGems) {
 		// Item ownership and its selected target are checked by the caller and realm.

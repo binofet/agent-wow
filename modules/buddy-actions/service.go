@@ -134,6 +134,7 @@ type Service struct {
 	controlBreakBindings                       map[uint32]observedBuffAura
 	supportOp                                  *supportAttempt
 	meleeOp                                    *meleeAttempt
+	openMeleeWithdrawals                       map[uint64]*actionsv1.MeleeWithdrawal
 	encounterSwing                             encounterMeleeSwing
 	meleeAcknowledgedVisit                     uint64
 	hostResurrectionOwned, hostInterruptOwned  bool

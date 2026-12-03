@@ -624,6 +624,7 @@ message State {
   TransportFailure last_transport_failure = 120;
   PolicyDecisionFailure last_follow_policy_failure = 121;
   MovementPointsState movement_points = 122;
+  MeleeWithdrawal last_melee_withdrawal = 123;
 }
 // A failed attempted packet write is uncertainty, not a behavior cancellation.
 // Sequence identifies the attempted write; it does not confirm server receipt.
@@ -662,6 +663,8 @@ message MeleeRequest {
   uint64 target_guid = 3;
   bool stop = 4;
   uint64 visit_id = 5;
+  // STOP only. Cancel this exact already-written, unacknowledged own START.
+  uint64 expected_start_revision = 6;
 }
 message MeleeOperation {
   uint64 self_guid = 1;
@@ -670,6 +673,7 @@ message MeleeOperation {
   string phase = 4;
   bool transport_written = 5;
   uint64 visit_id = 6;
+  uint64 operation_revision = 7;
 }
 message HealingRank {
   uint32 spell_id = 1;
@@ -1728,4 +1732,13 @@ message FollowMountObservation {
   bool attempted_for_owner_state = 12;
   bool transport_written = 13;
   bool effect_observed = 14;
+}
+
+message MeleeWithdrawal {
+  // Preserve the original START outcome separately from this STOP.
+  MeleeOperation start = 1;
+  bool stop_written = 2;
+  bool stop_transport_unknown = 3;
+  bool server_stop_observed = 4;
+  string phase = 5;
 }

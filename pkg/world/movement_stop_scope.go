@@ -120,6 +120,12 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if op == opcode.MSGMoveStop && requested != nil {
 		return e.transport.reserveMovementStop(body, requested, prior, qualified && prior != nil && e.s.bodyProof(ctx, prior.TransportScope, e.transport.scope) == "", route)
 	}
+	if requested != nil && op == opcode.CMSGAttackstop {
+		start := modsession.MeleeStartFromContext(ctx)
+		if start.Revision == 0 || start.TargetGUID == 0 || start != e.transport.meleeStart {
+			return modcb.PacketNotDispatchedError("the original physical melee request is absent or superseded")
+		}
+	}
 	return e.transport.reserve(op, body, requested)
 }
 
