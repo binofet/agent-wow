@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc/status"
 )
 
 const flightmasterTestGUID = uint64(0xf130000625000045)
@@ -173,5 +175,57 @@ func TestFreeFlightmasterUsesOriginalReceivedBodyAtSocket(t *testing.T) {
 	c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x18, 0), bodyValuesBlock(99, 0x18, 100)))
 	if _, _, err := c.e.writeContext(ctx, opcode.CMSGTaxiqueryavailablenodes, npc, own.TransportScope); !modcb.PacketWasNotDispatched(err) || conn.writes != 1 {
 		t.Fatal("disproved old source authorized free discovery", err, conn.opcodes)
+	}
+}
+
+func TestGossipUsesReceivedStationaryBodyAfterPostureChange(t *testing.T) {
+	for _, tc := range []struct{ change, refusal string }{
+		{"hello", ""}, {"select", ""}, {"new pose", "stationary_source_changed"},
+		{"client starts moving", "newer_client_movement"}, {"restricted posture", "own_restricted_stand_state"},
+		{"control loss", "own_motion_or_control"}, {"channel active", "own_"}, {"pending speed order", "own_movement_rate_ack_pending"},
+		{"unobserved update", modcb.BodyUpdateMissing}, {"menu replaced", "world_or_menu_changed"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			c, conn := newBodyContinuitySession(t)
+			c.observe(opcode.SMSGLoginVerifyWorld, positionBody(1, 8, 9, 10, 0))
+			_, received := c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 8, 9, 10, 0))
+			c.observe(opcode.SMSGStandstateUpdate, []byte{1})
+			if c.e.ownMovementReport != nil || c.e.s.parsedOwnPose == nil {
+				t.Fatal("expected a received body with no preceding client movement")
+			}
+			op := uint32(opcode.CMSGGossipHello)
+			body := binary.LittleEndian.AppendUint64(nil, flightmasterTestGUID)
+			switch tc.change {
+			case "select":
+				op = opcode.CMSGGossipSelectOption
+				body = binary.LittleEndian.AppendUint64(body, 0)
+			case "new pose":
+				c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 16, 9, 10, 0))
+			case "client starts moving":
+				if _, _, err := c.e.writeContext(context.Background(), opcode.MSGMoveStartForward, ownReportPacket(t, 1)); err != nil {
+					t.Fatal(err)
+				}
+			case "restricted posture":
+				c.observe(opcode.SMSGStandstateUpdate, []byte{7})
+			case "control loss":
+				c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0})
+			case "channel active":
+				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x14, 123), bodyValuesBlock(99, 0x15, 0), bodyValuesBlock(99, 0x16, 32783)))
+			case "pending speed order":
+				c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 31, 6.25))
+			case "unobserved update":
+				c.e.observeTransportScope(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x18, 0)))
+			}
+			ctx := modsession.WithFlightpathWorldCheck(context.Background(), func() bool { return tc.change != "menu replaced" })
+			before := conn.writes
+			_, _, err := c.e.writeContext(ctx, op, body, received.TransportScope)
+			if tc.refusal == "" {
+				if err != nil || conn.writes != 1 || conn.opcodes[0] != op || c.e.ownMovementReport != nil {
+					t.Fatal("classified posture lost the stationary gossip source", err, conn.opcodes)
+				}
+			} else if !modcb.PacketWasNotDispatched(err) || conn.writes != before || !strings.HasPrefix(status.Convert(err).Message(), "gossip before write: "+tc.refusal) {
+				t.Fatal("gossip used a superseded or unresolved observation", err, conn.opcodes)
+			}
+		})
 	}
 }
