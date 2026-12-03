@@ -204,7 +204,14 @@ function M.on_event(task,event)
             task.uncertain=op;task.history[#task.history+1]={operation=op,receipt=receipt};task.error="travel_effect_unconfirmed";return
         end
         if task.kind=="go_to" and r.reason~="exploration_within_distance" then
-            task.error=r.reason or "travel_refused";task.blocked=true
+            local pos,start=r.position,task.route and task.route.start
+            -- A finite lease can end before a long leg. Only a positively
+            -- stopped own write is progress, never an UNKNOWN or a new origin.
+            if r.reason=="exploration_lease_changed_or_expiring" and pos and pos.known==true and
+               pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and ident(pos.revision) and
+               point(start) and pos.revision~=start.revision and point(pos) and distance2(pos,start)>0 then
+                task.stoppedLeaseProgress=true
+            else task.error=r.reason or "travel_refused";task.blocked=true end
         end
         task.route=nil;task.actions=r;task.stage="refresh";task.afterRefresh="prepare"
     elseif op.capability=="move_body" then
@@ -287,7 +294,7 @@ local function coordinate_step(task,obs,self,in_combat,can_act)
     if task.arrivalPending and not arrived then
         task.arrivalPending=nil;task.cleanupStatus=nil;task.stage="status"
     end
-    if task.finishing or task.blocked or arrived or in_combat or task.pausedForEncounter then
+    if task.finishing or task.blocked or arrived or in_combat or task.pausedForEncounter or task.stoppedLeaseProgress then
         local a,done=cleanup(task,obs)
         if not done then return propose("reconciling_destination_custody",a) end
         if task.finishing or task.blocked or arrived then
@@ -300,8 +307,10 @@ local function coordinate_step(task,obs,self,in_combat,can_act)
             task.finishing=task.finishing or task.error or "travel_refused"
             return {task=task,done=true,status={id=task.id,kind=task.kind,phase="complete",reason=task.finishing,position=arrival}}
         end
-        task.stage="status";task.route=nil
-        local waiting=view(task,in_combat and "waiting_for_current_encounter" or "paused_for_nearby_hazard")
+        local expired=task.stoppedLeaseProgress
+        task.stoppedLeaseProgress=nil;task.stage="status";task.route=nil;task.actions=nil
+        local waiting=view(task,in_combat and "waiting_for_current_encounter" or
+            expired and "reacquiring_destination_after_stopped_progress" or "paused_for_nearby_hazard")
         waiting.hold=false
         return waiting
     end
