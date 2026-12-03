@@ -115,7 +115,7 @@ func (c *bodyContinuitySession) deliver(p *modv1.WorldPacket) string {
 	}
 	if p.Opcode == opcode.SMSGUpdateObject || p.Opcode == opcode.SMSGCompressedUpdateObject {
 		positions := modcb.ObservedOwnerPositions(result, tr.md.Get(modcb.OwnerPositionTrailer))
-		c.e.s.recordParsedBodyUpdate(p.TransportScope, modcb.BodyUpdateDetail(result, tr.md.Get(modcb.BodyInputFieldTrailer), tr.md.Get(modcb.BodyChannelStateTrailer)...), positions...)
+		c.e.s.recordParsedBodyUpdate(p.TransportScope, modcb.BodyUpdateStunDetail(modcb.BodyUpdateDetail(result, tr.md.Get(modcb.BodyInputFieldTrailer), tr.md.Get(modcb.BodyChannelStateTrailer)...), tr.md.Get(modcb.BodyStunStateTrailer)), positions...)
 	}
 	return result
 }

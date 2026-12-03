@@ -61,11 +61,13 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 			e.publishTransportScope()
 		}
 	case opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot:
+		incomingControl := e.noteRootControl(op, body)
 		if replyOp, reply, info, valid := e.movement.acknowledgement(op, body, e.s.state.Character.GUID, e.timestamp()); valid {
 			if err := e.write(replyOp, reply); err != nil {
 				return false, err
 			}
 			e.movement.info = info
+			e.rootControlWritten(op, incomingControl, info)
 		}
 	case opcode.SMSGPong:
 		if len(body) != 4 {

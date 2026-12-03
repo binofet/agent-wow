@@ -31,6 +31,15 @@ type parsedBodyUpdates struct {
 	// socket reader each process their own packets in order, independently.
 	ownHarmless, lastObject uint64
 	settledChannel          uint64
+	settledStun             uint64
+	settledPosture          uint64
+	rootPosition            uint64
+	rootPositionRevision    uint64
+	rootScope               *modv1.TransportScope
+	rootKnown, rootActive   bool
+	stunScope               *modv1.TransportScope
+	stunRevision            uint64
+	stunKnown, stunActive   bool
 	channelRevision         uint64
 	channelActive           bool
 	channelKnown            bool
@@ -88,6 +97,7 @@ func (s *Session) recordBodyUpdate(scope *modv1.TransportScope, result string, o
 }
 
 func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result string, objectUpdate bool, producer bodyUpdateProducer, positions ...movementinfo.FollowPosition) {
+	result, stunState, _ := strings.Cut(result, "|stun_state=")
 	result, channelState, _ := strings.Cut(result, "|channel_state=")
 	if channelState != "active" && channelState != "idle" && channelState != "unknown" {
 		channelState = ""
@@ -106,6 +116,12 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	}
 	if report := s.ownMovementReportSnapshot; report != nil && scope.MotionRevision > report.TransportScope.MotionRevision &&
 		(!objectUpdate || scope.MotionRevision > u.lastObject) {
+		if result == modcb.BodyUpdatePosture {
+			u.settledPosture++
+		}
+		if objectUpdate && result == modcb.BodyUpdateStunState {
+			u.settledStun++
+		}
 		if objectUpdate && (result == modcb.BodyUpdateChannelActive || result == modcb.BodyUpdateChannelIdle) {
 			u.settledChannel++
 		}
@@ -116,9 +132,16 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 			u.ownHarmless++
 		}
 	}
+	stun := result == modcb.BodyUpdateStunState
+	if stun && stunState != "active" && stunState != "idle" {
+		stunState = "unknown"
+	}
 	channel := result == modcb.BodyUpdateChannelActive || result == modcb.BodyUpdateChannelIdle
 	if channelState != "" && (!sameBodyScope(u.channelScope, scope) || scope.MotionRevision > u.channelRevision) {
 		u.channelRevision, u.channelActive, u.channelKnown, u.channelScope = scope.MotionRevision, channelState == "active", channelState != "unknown", cloneTransportScope(scope)
+	}
+	if (stunState == "active" || stunState == "idle" || stunState == "unknown") && (!sameBodyScope(u.stunScope, scope) || scope.MotionRevision > u.stunRevision) {
+		u.stunRevision, u.stunKnown, u.stunActive, u.stunScope = scope.MotionRevision, stunState != "unknown", stunState == "active", cloneTransportScope(scope)
 	}
 	same := sameBodyScope(u.scope, scope)
 	if same && scope.MotionRevision <= u.through {
@@ -139,18 +162,18 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 		}
 	}
 	strict := result
-	if channel {
+	if channel || stun {
 		strict = modcb.BodyUpdateSelfField
 	}
 	u.follow.observe(scope.MotionRevision, continuous, strict, producer)
 	if modcb.BodyUpdateIsOwnerOnly(result) {
 		result = modcb.BodyUpdateHarmless
 	}
-	if channel {
+	if channel || stun {
 		result = modcb.BodyUpdateSelfField
 	}
 	u.self.observe(scope.MotionRevision, continuous, result, producer)
-	if result == modcb.BodyUpdatePosture || channel {
+	if result == modcb.BodyUpdatePosture || channel || stun {
 		result = modcb.BodyUpdateHarmless
 	}
 	u.settled.observe(scope.MotionRevision, continuous, result, producer)
@@ -216,7 +239,14 @@ func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.Tr
 		}
 		return modcb.BodyUpdateChannelActive, false
 	}
+	if reason == "" && modsession.IsSettledBodySource(ctx) && !s.bodyUpdates.stationaryControlClear(current) {
+		return "own_control_not_cleared", false
+	}
 	return reason, pending
+}
+
+func (u *parsedBodyUpdates) stationaryControlClear(current *modv1.TransportScope) bool {
+	return (!sameBodyScope(u.stunScope, current) || u.stunKnown && !u.stunActive) && (!sameBodyScope(u.rootScope, current) || u.rootKnown && !u.rootActive)
 }
 
 // Physical pose continuity is also needed to answer the realm while a speed
@@ -235,6 +265,14 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	u := &s.bodyUpdates
 	same := sameBodyScope(u.scope, current)
 	r := u.proofRange(ctx, before)
+	// Every revision must have a positive non-spatial receipt from this exact
+	// stationary write. No missing, displaced or unknown event can fill a gap.
+	if modsession.IsSettledBodySource(ctx) && same && u.stationaryControlClear(current) &&
+		s.ownMovementReportSnapshot.GetOpcode() == opcode.MSGMoveStop && proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) &&
+		u.settledStun+u.rootPosition > 0 && u.ownHarmless+u.settledChannel+u.settledStun+u.settledPosture+u.rootPosition == current.MotionRevision-before.MotionRevision {
+		return "", false
+	}
+
 	if same && r.barrier > before.MotionRevision {
 		return r.reason, false
 	}

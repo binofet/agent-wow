@@ -40,7 +40,7 @@ func TestChannelPositionRequiresCompleteIdleAndExclusiveFields(t *testing.T) {
 			if tc == "active" {
 				want = modcb.BodyUpdateChannelActive
 			}
-			if got := s.channelPositionClass(); got != want {
+			if got := s.stationaryStateClass(); got != want {
 				t.Fatal(got, want)
 			}
 		})

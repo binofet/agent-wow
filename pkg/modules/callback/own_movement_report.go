@@ -22,6 +22,8 @@ const BodyInputUpdateTrailer = "agentwow-parsed-body-input-update"
 const BodyInputBarrierTrailer = "agentwow-body-input-barrier"
 const BodyInputFieldTrailer = "agentwow-body-input-field"
 const BodyChannelStateTrailer = "agentwow-body-channel-state"
+const BodyStunStateTrailer = "agentwow-body-stun-state"
+const BodyUpdateStunState = "own_stun_state"
 const OwnerPositionTrailer = "agentwow-observed-owner-position-bin"
 const BodyUpdateChannelUnknown = "own_channel_unknown"
 const MaxOwnerPositions = 32
@@ -46,6 +48,14 @@ func BodyUpdateDetail(class string, fields []string, channel ...string) string {
 	detail := bodyUpdateFieldDetail(class, fields)
 	if len(channel) == 1 && (channel[0] == "active" || channel[0] == "idle" || channel[0] == "unknown") {
 		detail += "|channel_state=" + channel[0]
+	}
+	return detail
+}
+
+// The fixed stun fact is independent of mixed packet geometry barriers.
+func BodyUpdateStunDetail(detail string, state []string) string {
+	if len(state) == 1 && (state[0] == "active" || state[0] == "idle" || state[0] == "unknown") {
+		return detail + "|stun_state=" + state[0]
 	}
 	return detail
 }
@@ -105,7 +115,7 @@ func BodyUpdateResult(positive, reason []string) string {
 	}
 	if len(positive) == 0 && len(reason) == 1 {
 		switch reason[0] {
-		case BodyUpdateChannelActive, BodyUpdateChannelIdle, BodyUpdatePosture, BodyUpdateMalformed, BodyUpdateUnbound, BodyUpdateMovement, BodyUpdateLifecycle, BodyUpdateSelfField, BodyUpdateOwnerField, BodyUpdateOwnerMovement, BodyUpdateOwnerTravel, BodyUpdateOwnerLifecycle, BodyUpdateUnknownSubject:
+		case BodyUpdateStunState, BodyUpdateChannelActive, BodyUpdateChannelIdle, BodyUpdatePosture, BodyUpdateMalformed, BodyUpdateUnbound, BodyUpdateMovement, BodyUpdateLifecycle, BodyUpdateSelfField, BodyUpdateOwnerField, BodyUpdateOwnerMovement, BodyUpdateOwnerTravel, BodyUpdateOwnerLifecycle, BodyUpdateUnknownSubject:
 			return reason[0]
 		}
 	}
