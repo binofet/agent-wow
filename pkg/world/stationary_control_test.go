@@ -5,13 +5,14 @@ import (
 	"encoding/binary"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"strings"
 	"testing"
 )
 
 func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
-	for _, adverse := range []string{"", "stunned", "still_rooted", "moving", "control_loss", "gap", "displaced", "mixed_unsafe"} {
+	for _, adverse := range []string{"", "stunned", "still_rooted", "moving", "control_loss", "gap", "displaced", "mixed_unsafe", "stale_unroot", "counter_wrap"} {
 		t.Run(adverse, func(t *testing.T) {
 			c, conn, _ := rateTestSession(t, adverse == "moving")
 			ctx := modsession.WithSettledBodySource(context.Background())
@@ -22,7 +23,11 @@ func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			order(opcode.SMSGForceMoveRoot, 3)
+			rootCounter := uint32(3)
+			if adverse == "counter_wrap" {
+				rootCounter = ^uint32(0)
+			}
+			order(opcode.SMSGForceMoveRoot, rootCounter)
 			if p, why := c.e.s.bodyInputReport(ctx, ""); p != nil || why == "" {
 				t.Fatal("active stun/root allowed new selection")
 			}
@@ -35,7 +40,14 @@ func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
 				c.observe(opcode.SMSGMonsterMove, scopeSpline(99, 0, false, 10))
 			}
 			if adverse != "still_rooted" {
-				order(opcode.SMSGForceMoveUnroot, 4)
+				n := uint32(4)
+				if adverse == "counter_wrap" {
+					n = 0
+				}
+				if adverse == "stale_unroot" {
+					n = 2
+				}
+				order(opcode.SMSGForceMoveUnroot, n)
 			}
 			if adverse != "stunned" {
 				flags := uint32(0x80008)
@@ -45,7 +57,7 @@ func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
 				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x3b, flags)))
 			}
 			p, why := c.e.s.bodyInputReport(ctx, "")
-			if adverse == "" {
+			if adverse == "" || adverse == "counter_wrap" {
 				if p == nil || why != "" {
 					t.Fatal("normal ordered control return lost actual stationary source", why, c.e.rateAckDiagnostic())
 				}
@@ -122,5 +134,48 @@ func TestLateHarmlessWorldReceiptDoesNotStrandHandledStationaryControl(t *testin
 	c.deliver(pending)
 	if p, why := c.e.s.bodyInputReport(ctx, ""); p == nil || why != "" {
 		t.Fatal("duplicate callback changed observed coverage", why)
+	}
+}
+
+func TestOnlyCanonicalRootReturnQualifiesStationarySelection(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		guid  []byte
+		fresh bool
+	}{
+		{"canonical", []byte{1, 99}, true},
+		{"zero masked high byte", []byte{3, 99, 0}, false},
+		{"truncated owner token", []byte{1}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, _ := rateTestSession(t, false)
+			ctx := modsession.WithSettledBodySource(context.Background())
+			c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x3b, 0xc0008)))
+			order := func(op uint16, prefix []byte, n uint32) {
+				b := binary.LittleEndian.AppendUint32(append([]byte{}, prefix...), n)
+				if _, err := c.e.handlePacket(packet{opcode: op, body: b}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			order(opcode.SMSGForceMoveRoot, []byte{1, 99}, 11)
+			if rpt, why := c.e.s.bodyInputReport(ctx, ""); rpt != nil || why == "" {
+				t.Fatal("input was released before UNROOT", why)
+			}
+			order(opcode.SMSGForceMoveUnroot, tc.guid, 12)
+			c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x3b, 0x80008)))
+			p, why := c.e.s.bodyInputReport(ctx, "")
+			if tc.fresh {
+				if p == nil || why != "" {
+					t.Fatal("valid current UNROOT lost actual prior STOP", why)
+				}
+				return
+			}
+			if guid, n := movementinfo.CanonicalMover(tc.guid); n != 0 && guid == 99 {
+				t.Fatal("fixture accidentally contains canonical self")
+			}
+			if p != nil || why == "" {
+				t.Fatalf("noncanonical UNROOT %x supplied a new body input source, reason=%q", tc.guid, why)
+			}
+		})
 	}
 }

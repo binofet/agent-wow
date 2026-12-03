@@ -1,6 +1,7 @@
 package world
 
 import (
+	"encoding/binary"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
@@ -15,9 +16,23 @@ func (e *engine) noteRootControl(op uint16, body []byte) *modv1.TransportScope {
 		return nil
 	}
 	e.s.mu.Lock()
-	e.s.bodyUpdates.rootScope = cloneTransportScope(scope)
-	e.s.bodyUpdates.rootKnown = false
-	e.s.mu.Unlock()
+	defer e.s.mu.Unlock()
+	u := &e.s.bodyUpdates
+	sameConnection := u.rootScope.GetConnectionId() == scope.GetConnectionId() && u.rootScope.GetSelfGuid() == scope.GetSelfGuid()
+	u.rootScope, u.rootKnown = cloneTransportScope(scope), false
+	guid, n := movementinfo.CanonicalMover(body)
+	if guid != scope.GetSelfGuid() || guid == 0 || n+4 != len(body) {
+		return nil
+	}
+	counter := binary.LittleEndian.Uint32(body[n:])
+	// The session counter is shared by movement orders. A stale or duplicate
+	// ROOT return must not create new gameplay authority even if legacy ACKs it.
+	if sameConnection && u.rootOrderKnown && int32(counter-u.rootOrderCounter) <= 0 ||
+		e.rates.last.GUID == guid && int32(counter-e.rates.last.Counter) <= 0 {
+		return nil
+	}
+	u.rootOrderKnown, u.rootOrderCounter = true, counter
+
 	return scope
 }
 

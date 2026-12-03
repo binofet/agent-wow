@@ -37,6 +37,8 @@ type parsedBodyUpdates struct {
 	rootPositionRevision    uint64
 	rootScope               *modv1.TransportScope
 	rootKnown, rootActive   bool
+	rootOrderKnown          bool
+	rootOrderCounter        uint32
 	stunScope               *modv1.TransportScope
 	stunRevision            uint64
 	stunKnown, stunActive   bool
