@@ -22,6 +22,11 @@ func socketBodyUpdateProducer(op uint16, body []byte, self uint64) bodyUpdatePro
 	p := bodyUpdateProducer{opcode: uint32(op), class: "motion"}
 	guid, n := movementinfo.CanonicalMover(body)
 	switch op {
+	case opcode.SMSGMoveSetCanFly, opcode.SMSGMoveUnsetCanFly:
+		p.class = "capability"
+		if o, ok := movementinfo.ReadCanFlyOrder(uint32(op), body); ok {
+			p.subjectKnown, p.sameSelf, p.controlKnown, p.enabled = true, o.GUID == self, true, o.Enable
+		}
 	case opcode.SMSGClientControlUpdate:
 		p.class = "control"
 		if n != 0 && len(body) == n+1 && body[n] <= 1 {
@@ -55,7 +60,7 @@ func (p bodyUpdateProducer) diagnostic() string {
 	}
 	class := "unknown"
 	switch p.class {
-	case "control", "root", "rate", "movement", "motion", "object":
+	case "capability", "control", "root", "rate", "movement", "motion", "object":
 		class = p.class
 	}
 	same := "unknown"

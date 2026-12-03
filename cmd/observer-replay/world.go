@@ -27,6 +27,7 @@ type worldWire struct {
 	writeMu     sync.Mutex
 	namesMu     sync.RWMutex
 	liveNames   map[uint64]ViewCharacter
+	followNames *followRosterNames
 	recorded    recordedQueryCache
 	trace       bool
 	keepOpen    bool
@@ -97,6 +98,9 @@ func (p *worldWire) write(op uint16, body []byte) error {
 
 func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr error) {
 	world := &worldWire{Conn: conn, trace: s.trace, keepOpen: s.keepOpen, teleportAck: make(chan struct{}, 1)}
+	if follow, ok := s.recording.(*followCapture); ok {
+		world.followNames = &followRosterNames{self: follow.character}
+	}
 	if err := world.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		return err
 	}
@@ -308,6 +312,9 @@ func receiveViewer(world *worldWire) error {
 func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error) {
 	if world.navScene != nil && world.trace {
 		world.navScene.traceMovement(op, body)
+	}
+	if op == opcode.CMSGNameQuery && world.followNames != nil {
+		return false, world.followNameQuery(body)
 	}
 	if reply, payload, ok := world.recorded.lookup(op, body); ok {
 		return false, world.write(reply, payload)

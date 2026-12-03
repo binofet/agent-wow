@@ -28,7 +28,8 @@ func (e *engine) noteRootControl(op uint16, body []byte) *modv1.TransportScope {
 	// The session counter is shared by movement orders. A stale or duplicate
 	// ROOT return must not create new gameplay authority even if legacy ACKs it.
 	if sameConnection && u.rootOrderKnown && int32(counter-u.rootOrderCounter) <= 0 ||
-		e.rates.last.GUID == guid && int32(counter-e.rates.last.Counter) <= 0 {
+		e.rates.last.GUID == guid && int32(counter-e.rates.last.Counter) <= 0 ||
+		e.canFly.written && e.canFly.last.GUID == guid && int32(counter-e.canFly.last.Counter) <= 0 {
 		return nil
 	}
 	u.rootOrderKnown, u.rootOrderCounter = true, counter
