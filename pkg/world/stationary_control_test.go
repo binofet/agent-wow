@@ -12,9 +12,30 @@ import (
 )
 
 func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
-	for _, adverse := range []string{"", "stunned", "still_rooted", "moving", "control_loss", "gap", "displaced", "mixed_unsafe", "stale_unroot", "counter_wrap"} {
+	for _, adverse := range []string{"", "stunned", "still_rooted", "moving", "control_loss", "gap", "displaced", "mixed_unsafe", "stale_unroot", "counter_wrap", "landed_elapsed_time", "falling"} {
 		t.Run(adverse, func(t *testing.T) {
-			c, conn, _ := rateTestSession(t, adverse == "moving")
+			c, conn, pose := rateTestSession(t, adverse == "moving")
+			if adverse == "landed_elapsed_time" {
+				pose.Time, pose.FallTime = 200, 850
+				wire, err := movementinfo.MoverFrame(99, pose)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := c.e.writeContext(modsession.WithBodyInput(context.Background()), opcode.MSGMoveStop, wire, c.e.transport.snapshot()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if adverse == "falling" {
+				pose.Flags = 0x1000
+				pose.FallTime = 850
+				pose.JumpPresent = true
+				pose.Jump = movementinfo.Jump{CosAngle: 1, Velocity: 7.95}
+				wire, err := movementinfo.MoverFrame(99, pose)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.observe(opcode.MSGMoveHeartbeat, wire)
+			}
 			ctx := modsession.WithSettledBodySource(context.Background())
 			c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x3b, 0xc0008)))
 			order := func(op uint16, n uint32) {
@@ -57,7 +78,7 @@ func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
 				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x3b, flags)))
 			}
 			p, why := c.e.s.bodyInputReport(ctx, "")
-			if adverse == "" || adverse == "counter_wrap" {
+			if adverse == "" || adverse == "counter_wrap" || adverse == "landed_elapsed_time" {
 				if p == nil || why != "" {
 					t.Fatal("normal ordered control return lost actual stationary source", why, c.e.rateAckDiagnostic())
 				}
@@ -66,10 +87,24 @@ func TestStationaryNewSelectionAfterActualStunRootLifecycle(t *testing.T) {
 					t.Fatal("old movement attempt revived", r)
 				}
 				fresh := modsession.WithBodyInput(modsession.WithWriteOrigin(context.Background(), modsession.WriteOrigin{MovementAttempt: strings.Repeat("b", 64)}))
-				if _, _, err := c.e.writeContext(fresh, opcode.MSGMoveStartForward, scopedBodyPacket(t, opcode.MSGMoveStartForward), c.e.transport.snapshot()); err != nil {
+				next, ok := movementinfo.OwnFrame(p.Payload, 99)
+				if !ok {
+					t.Fatal("lost exact prior frame")
+				}
+				next.Time++
+				next.Flags |= 1
+				start, err := movementinfo.MoverFrame(99, next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := c.e.writeContext(fresh, opcode.MSGMoveStartForward, start, c.e.transport.snapshot()); err != nil {
 					t.Fatal("new START refused", err)
 				}
-				if len(conn.frames) != 4 {
+				wantWrites := 4
+				if adverse == "landed_elapsed_time" {
+					wantWrites++
+				}
+				if len(conn.frames) != wantWrites {
 					t.Fatal("unexpected physical writes", len(conn.frames))
 				}
 			} else if p != nil || why == "" {
