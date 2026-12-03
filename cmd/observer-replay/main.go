@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -23,6 +24,7 @@ const observerAccount = "OBSERVER"
 
 func main() {
 	capturePath := flag.String("capture", "", "path to an observer packet recording (a readable partial capture can also play)")
+	wireCapturePath := flag.String("capture-viewer-wire", "", "save the live spectator's public synthetic world packets to a new local replay file")
 	buddyPort := flag.Int("buddy-rpc-port", 0, "read-only live source on the given loopback buddy RPC port")
 	buddyName := flag.String("buddy-name", "", "character name to show for the live source")
 	buddyGUID := flag.Uint64("buddy-guid", 1, "expected character GUID at the live source")
@@ -49,10 +51,17 @@ func main() {
 	if *partyChat && *buddyPort == 0 {
 		log.Fatal("--party-chat requires a live buddy viewer")
 	}
+	if *wireCapturePath != "" && (*buddyPort == 0 || *capturePath != "") {
+		log.Fatal("--capture-viewer-wire requires a live buddy viewer")
+	}
 	if *presentationPath != "" || *gear != "normal" || *enchants != "normal" {
 		log.Print("Viewer presentation overrides enabled; source observations and real equipment remain unchanged")
 	}
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	signals := []os.Signal{os.Interrupt}
+	if *wireCapturePath != "" {
+		signals = append(signals, syscall.SIGTERM)
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), signals...)
 	defer cancel()
 	if navigation.requested() {
 		if *capturePath != "" || *buddyPort != 0 || *buddySessionID != "" || flag.NArg() != 0 {
@@ -76,12 +85,12 @@ func main() {
 		log.Fatal("--buddy-gender must be male or female")
 	}
 	profile := ViewCharacter{GUID: *buddyGUID, Name: *buddyName, Gender: gender}
-	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat); err != nil {
+	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *wireCapturePath); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat bool) error {
+func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat bool, wireCapturePath string) error {
 	var scene observerScene
 	realmName := "Buddy Playback"
 	if buddyPort != 0 {
@@ -94,6 +103,7 @@ func run(ctx context.Context, path string, buddyPort int, expectedSessionID stri
 		}
 		buddy.presentation = presentation
 		buddy.partyChat = partyChat
+		buddy.wireCapturePath = wireCapturePath
 		scene, realmName = buddy, "Buddy Live"
 		if partyChat {
 			realmName = "Buddy Live (Party Chat)"

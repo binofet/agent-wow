@@ -25,13 +25,14 @@ var errMissingPose = errors.New("buddy has no current map position")
 var errBuddySessionChanged = errors.New("buddy session changed")
 
 type liveBuddy struct {
-	url          string
-	client       *http.Client
-	character    ViewCharacter
-	session      string
-	initial      liveFrame
-	presentation viewPresentation
-	partyChat    bool
+	url             string
+	client          *http.Client
+	character       ViewCharacter
+	session         string
+	initial         liveFrame
+	presentation    viewPresentation
+	partyChat       bool
+	wireCapturePath string
 }
 
 type liveFrame struct {
@@ -258,12 +259,16 @@ func (b *liveBuddy) readWithParams(ctx context.Context, method string, params an
 func (b *liveBuddy) characterGUID() uint64 { return b.character.GUID }
 
 func (b *liveBuddy) characterList() []byte {
+	return liveCharacterList(b.selectionCharacter(), b.initial.pose)
+}
+
+func (b *liveBuddy) selectionCharacter() ViewCharacter {
 	c := b.initial.actor
 	c.ZoneID = 12
 	if b.initial.pose.MapID == 349 {
 		c.ZoneID = 2100 // Maraudon
 	}
-	return liveCharacterList(b.presentation.character(c), b.initial.pose)
+	return b.presentation.character(c)
 }
 
 func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
@@ -433,6 +438,13 @@ func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFra
 	if err := world.write(opcode.SMSGNewWorld, liveWorldPosition(next.pose)); err != nil {
 		return err
 	}
+	if err := world.waitForWorldport(ctx); err != nil {
+		return err
+	}
+	return b.createSelf(world, next, sequence)
+}
+
+func (world *worldWire) waitForWorldport(ctx context.Context) error {
 	wait := time.NewTimer(35 * time.Second)
 	defer wait.Stop()
 	select {
@@ -441,6 +453,6 @@ func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFra
 	case <-wait.C:
 		return errors.New("viewer did not finish loading the next map")
 	case <-world.teleportAck:
-		return b.createSelf(world, next, sequence)
+		return nil
 	}
 }

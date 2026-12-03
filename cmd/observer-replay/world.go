@@ -12,9 +12,11 @@ import (
 	"io"
 	"log"
 	"net"
+	"runtime/debug"
 	"sync"
 	"time"
 
+	"github.com/agent-wow/agent-wow/internal/observercapture"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/worldconn"
 )
@@ -30,6 +32,7 @@ type worldWire struct {
 	teleportAck chan struct{}
 	navScene    *navigationScene
 	navContext  context.Context
+	wireCapture *observercapture.Recorder
 }
 
 func (p *worldWire) read() (uint32, []byte, error) {
@@ -80,10 +83,18 @@ func (p *worldWire) write(op uint16, body []byte) error {
 	if err := writeFull(p.Conn, header); err != nil {
 		return err
 	}
-	return writeFull(p.Conn, body)
+	if err := writeFull(p.Conn, body); err != nil {
+		return err
+	}
+	// The write lock gives capture the same packet order as the wire. Save
+	// only successful writes using the original clear opcode and body.
+	if p.wireCapture != nil {
+		p.wireCapture.SyntheticServer(op, body)
+	}
+	return nil
 }
 
-func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) error {
+func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr error) {
 	world := &worldWire{Conn: conn, trace: s.trace, keepOpen: s.keepOpen, teleportAck: make(chan struct{}, 1)}
 	if err := world.SetReadDeadline(time.Now().Add(2 * time.Minute)); err != nil {
 		return err
@@ -99,6 +110,28 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) error {
 	}
 	if err := world.SetReadDeadline(time.Time{}); err != nil {
 		return err
+	}
+	if buddy, ok := s.recording.(*liveBuddy); ok && buddy.wireCapturePath != "" {
+		character := buddy.selectionCharacter()
+		pose := buddy.initial.pose
+		selection := observercapture.SyntheticSelection{
+			Race: character.Race, Class: character.Class, Gender: character.Gender, Level: character.Level,
+			Skin: character.Skin, Face: character.Face, HairStyle: character.HairStyle, HairColor: character.HairColor,
+			FacialHair: character.FacialHair, CustomizationKnown: character.CustomizationKnown, ZoneID: character.ZoneID,
+			MapID: pose.MapID, X: pose.X, Y: pose.Y, Z: pose.Z, Orientation: pose.Orientation,
+		}
+		recorder, err := observercapture.CreateSynthetic(buddy.wireCapturePath, character.GUID, character.Name, viewerRevision(), selection)
+		if err != nil {
+			return err
+		}
+		world.wireCapture = recorder
+		serverContext := ctx
+		defer func() {
+			operatorStopped := serverContext.Err() != nil && errors.Is(retErr, net.ErrClosed)
+			if err := recorder.Finish(retErr == nil || errors.Is(retErr, io.EOF) || operatorStopped); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}()
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -118,6 +151,25 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) error {
 		return sendErr
 	}
 	return err
+}
+
+func viewerRevision() string {
+	var revision string
+	clean := false
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range info.Settings {
+			switch setting.Key {
+			case "vcs.revision":
+				revision = setting.Value
+			case "vcs.modified":
+				clean = setting.Value == "false"
+			}
+		}
+	}
+	if clean {
+		return revision
+	}
+	return ""
 }
 
 func (s *playbackServer) authenticateWorld(world *worldWire) error {
@@ -315,6 +367,10 @@ func viewerAccountDataTimes(mask uint32) []byte {
 func (c *capture) characterGUID() uint64 { return c.GUID }
 
 func (c *capture) characterList() []byte {
+	if c.Selection != nil {
+		character, pose := c.selectionCharacter()
+		return liveCharacterList(character, pose)
+	}
 	entry := c.Packets[0].Payload
 	body := binary.LittleEndian.AppendUint64([]byte{1}, c.GUID)
 	body = append(body, c.Name...)
