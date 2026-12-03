@@ -146,6 +146,52 @@ func TestWarriorBeginsOrdinarySwingBeforeSpendingRage(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestActiveMeleeRechecksFacingAfterTargetCrossesBehind(t *testing.T) {
+	p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
+	self := obs.Players[fallbackGUID(fallbackSelf)]
+	target := obs.Targets[fallbackGUID(fallbackNPC)]
+	self.Orientation = 2.25555
+	target.X, target.Y = 0.8127, -0.0253
+	obs.Spells["78"] = warriorRank(78, 1, 150)
+	obs.TargetMovement = &actionsv1.TargetMovementState{
+		TargetGuid: fallbackNPC, VisitId: obs.VisitId, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position",
+	}
+
+	seq := p.observe(obs)
+	turn := p.decide(seq)
+	action, _ := turn.Output["action"].(map[string]any)
+	if turn.Output["phase"] != "engaged_defense" || action["capability"] != "approach_target" ||
+		action["sessionId"] != fallbackSession || action["selfGuid"] != fallbackGUID(fallbackSelf) ||
+		action["visitId"] != fallbackGUID(obs.VisitId) || action["observationSequence"] != seq ||
+		action["targetGuid"] != fallbackGUID(fallbackNPC) || action["requireLos"] != true {
+		t.Fatalf("expected a turn toward the active melee target despite its old Ready receipt: %+v", turn.Output)
+	}
+	id, err := p.host.ReserveAction(turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.expectNoAction(p.observe(obs))
+	receipt := func(outcome behavior.ActionOutcome) {
+		t.Helper()
+		_, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+			SessionID: fallbackSession, ActionID: id, Outcome: outcome,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	receipt(behavior.ActionUnknown)
+	self.Orientation = 6.2520647 // New own heading toward the same target.
+	p.expectNoAction(p.observe(obs))
+	receipt(behavior.ActionSettledUnverified)
+	out := p.decide(p.observe(obs)).Output
+	action, _ = out["action"].(map[string]any)
+	if action["capability"] != "cast_spell" || action["spellId"] != float64(78) || action["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatalf("expected Heroic Strike on the existing swing once the turn settled and own facing changed: %+v", out)
+	}
+}
+
 func TestWarriorShieldBlockUsesImplicitSelfOnlyUnderObservedPressure(t *testing.T) {
 	p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
 	warriorShield(t, p)
