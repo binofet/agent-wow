@@ -98,10 +98,17 @@ func policyMeleeFixture(t *testing.T, observed bool) (*Manager, context.Context,
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	writes := make(chan policySpellWrite, 16)
+	var original atomic.Uint64
 	if err := manager.Start(ctx, modsession.Session{
 		Identity: modsession.Identity{CharacterGUID: policyMageGUID, CharacterName: "Fixture"},
 		Clock:    func() uint32 { return 12345 },
 		SendPacket: func(ctx context.Context, code uint32, body []byte) error {
+			if code == opcode.CMSGAttackswing {
+				first := modsession.MeleeStartFromContext(ctx)
+				if first.TargetGUID == policyWolfGUID {
+					original.Store(first.Revision)
+				}
+			}
 			select {
 			case writes <- policySpellWrite{code, bytes.Clone(body), modsession.WriteOriginFromContext(ctx)}:
 				return nil
@@ -110,7 +117,8 @@ func policyMeleeFixture(t *testing.T, observed bool) (*Manager, context.Context,
 			}
 		},
 		SendScopedPacket: func(ctx context.Context, code uint32, body []byte, scope *modv1.TransportScope) error {
-			if code != opcode.CMSGAttackstop || len(body) != 0 || scope.GetConnectionId() != "packaged-melee" || scope.SelfGuid != policyMageGUID || !scope.VisitBound || scope.VisitRevision != 9 {
+			first := modsession.MeleeStartFromContext(ctx)
+			if first.Revision == 0 || first.Revision != original.Load() || first.TargetGUID != policyWolfGUID || code != opcode.CMSGAttackstop || len(body) != 0 || scope.GetConnectionId() != "packaged-melee" || scope.SelfGuid != policyMageGUID || !scope.VisitBound || scope.VisitRevision != 9 {
 				return fmt.Errorf("wrong scoped melee packet %v %v", code, scope)
 			}
 			writes <- policySpellWrite{code, bytes.Clone(body), modsession.WriteOriginFromContext(ctx)}

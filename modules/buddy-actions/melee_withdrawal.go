@@ -71,6 +71,12 @@ func (s *Service) observeMeleeWithdrawalLocked(target uint64, enabled bool) (han
 	if enabled {
 		s.observeOwnMeleeActivityLocked(target)
 		if !other {
+			if s.encounterSwing.target == 0 {
+				// A late actual START re-establishes target-scoped custody.
+				// The earlier STOP has already entered; an unrelated realm
+				// STOP must not release this victim or cause another write.
+				s.encounterSwing = encounterMeleeSwing{target: target, visit: w.Start.VisitId, stopIssued: true}
+			}
 			s.autoTarget, s.autoStopping = target, true
 			s.state.AutoAttackUnconfirmed = true
 		}

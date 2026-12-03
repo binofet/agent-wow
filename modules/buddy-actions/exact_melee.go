@@ -115,7 +115,11 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	}
 	// The generic send helper may trigger defensive cleanup on error. This
 	// request makes exactly one write and lets matching server evidence settle it.
-	if _, err := s.session.SendPacket(modcb.ForwardPolicySpell(ctx), &modv1.SendPacketRequest{Opcode: code, Payload: payload}); err != nil {
+	writeCtx := modcb.ForwardPolicySpell(ctx)
+	if !r.Stop {
+		writeCtx = modcb.WithMeleeStartRevision(writeCtx, revision)
+	}
+	if _, err := s.session.SendPacket(writeCtx, &modv1.SendPacketRequest{Opcode: code, Payload: payload}); err != nil {
 		op.view.Phase = "transport_unconfirmed_no_retry"
 		s.state.AutoAttackUnconfirmed = true
 		s.state.Reason = "exact_melee_transport_unconfirmed"

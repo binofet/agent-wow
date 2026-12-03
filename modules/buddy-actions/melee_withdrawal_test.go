@@ -134,6 +134,10 @@ func TestWithdrawingExactMissingMeleeVictim(t *testing.T) {
 			if _, err = s.Melee(ctx, r); err == nil || countPackets(f, opcode.CMSGAttackstop) != 1 {
 				t.Fatal("replayed after late START", err)
 			}
+			deliverMeleeReceipt(t, s, opcode.SMSGAttackstop, meleeReceiptStop(s.selfGUID, r.TargetGuid+100, 0))
+			if unrelated := state(t, s); !unrelated.AutoAttacking || !unrelated.AutoAttackUnconfirmed || unrelated.AutoAttackTargetGuid != r.TargetGuid || unrelated.LastMeleeWithdrawal.ServerStopObserved {
+				t.Fatal("unrelated STOP released the late own swing", unrelated)
+			}
 			deliverMeleeReceipt(t, s, opcode.SMSGAttackstop, meleeReceiptStop(s.selfGUID, r.TargetGuid, 0))
 			ended := state(t, s)
 			if !ended.LastMeleeWithdrawal.ServerStopObserved || ended.LastMeleeWithdrawal.StopTransportUnknown != (mode == "ambiguous") || ended.AutoAttackRequested || ended.AutoAttackUnconfirmed || ended.AutoAttacking || !proto.Equal(old, ended.LastMeleeOperation) {
@@ -248,5 +252,37 @@ func TestUncertainStartTransportCannotAuthorizeMeleeWithdrawal(t *testing.T) {
 	r.Stop, r.ExpectedStartRevision = true, original.OperationRevision
 	if _, err = s.Melee(ctx, r); err == nil || countPackets(f, opcode.CMSGAttackstop) != 0 || !proto.Equal(original, state(t, s).LastMeleeOperation) || state(t, s).LastMeleeWithdrawal != nil {
 		t.Fatal("uncertain original transport granted a new STOP", err, state(t, s))
+	}
+}
+
+func TestOldWithdrawalCannotStopLaterStartOnSameCreature(t *testing.T) {
+	s, f, r, advance := followAfterUnknownSwing(t)
+	ctx := withdrawalContext(r.VisitId)
+	ask := proto.Clone(r).(*actionsv1.MeleeRequest)
+	ask.Stop, ask.ExpectedStartRevision = true, state(t, s).LastMeleeOperation.OperationRevision
+	if _, err := s.Melee(ctx, ask); err != nil {
+		t.Fatal(err)
+	}
+	deliverMeleeReceipt(t, s, opcode.SMSGAttackstop, meleeReceiptStop(s.selfGUID, r.TargetGuid, 0))
+	next, err := s.Melee(ctx, r)
+	if err != nil || next.GetLastMeleeOperation().GetOperationRevision() == ask.ExpectedStartRevision {
+		t.Fatal("fresh same-target START lacked a new identity", err, next)
+	}
+	for range 8 {
+		advance(500 * time.Millisecond)
+		if _, err = s.RenewPolicyEncounterLease(encounterHostContext(testEncounterKey, r.VisitId), wrapperspb.UInt64(r.VisitId)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := state(t, s).LastMeleeOperation
+	if current.Phase != "outcome_unconfirmed_no_retry" || !current.TransportWritten {
+		t.Fatal("fixture must reach second unacknowledged START", current)
+	}
+	if _, err = s.Melee(ctx, ask); err == nil || countPackets(f, opcode.CMSGAttackstop) != 1 || !proto.Equal(current, state(t, s).LastMeleeOperation) || !state(t, s).AutoAttackRequested {
+		t.Fatal("older request withdrew the newer same-target swing", err)
+	}
+	ask.ExpectedStartRevision = current.OperationRevision
+	if out, err := s.Melee(ctx, ask); err != nil || !out.GetLastMeleeWithdrawal().GetStopWritten() || countPackets(f, opcode.CMSGAttackstop) != 2 {
+		t.Fatal("current exact request", err, out)
 	}
 }

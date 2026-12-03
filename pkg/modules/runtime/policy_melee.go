@@ -110,6 +110,7 @@ func (m *Manager) writePolicyMeleeWithdrawal(ctx context.Context, token, session
 	op.attempted = true
 	origin := op.origin
 	spells.mu.Unlock()
+	ctx = modsession.WithMeleeStart(ctx, modsession.MeleeStart{Revision: op.melee.startRevision, TargetGUID: op.target})
 	err := m.session.SendScopedPacket(modsession.WithWriteOrigin(ctx, origin), code, nil, scope)
 	spells.mu.Lock()
 	op.written = err == nil

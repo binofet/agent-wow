@@ -2,6 +2,7 @@ package modcb
 
 import (
 	"context"
+	"strconv"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -109,4 +110,24 @@ func readPolicyEffect(trailer metadata.MD, tokenKey, bodyKey string) (token stri
 		return "", nil, false
 	}
 	return tokens[0], []byte(bodies[0]), true
+}
+
+// The Actions module identifies its typed START to the ordered socket writer.
+// This is correlation for a later withdrawal, never an action credential.
+const meleeStartRevisionKey = "agentwow-melee-start-revision"
+
+func WithMeleeStartRevision(ctx context.Context, revision uint64) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, meleeStartRevisionKey, strconv.FormatUint(revision, 10))
+}
+func IncomingMeleeStartRevision(ctx context.Context) uint64 {
+	md, _ := metadata.FromIncomingContext(ctx)
+	rows := md.Get(meleeStartRevisionKey)
+	if len(rows) != 1 {
+		return 0
+	}
+	n, err := strconv.ParseUint(rows[0], 10, 64)
+	if err != nil || strconv.FormatUint(n, 10) != rows[0] {
+		return 0
+	}
+	return n
 }

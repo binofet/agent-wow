@@ -126,6 +126,11 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 		e.ownMovementReport, e.ownMovementAttempt = nil, ""
 		e.publishTransportScope()
 	}
+	if op == opcode.CMSGAttackswing || op == opcode.CMSGAttackstop {
+		// Once any replacement enters, even an ambiguous write invalidates the
+		// old START as the source of a targetless withdrawal.
+		e.transport.meleeStart = modsession.MeleeStart{}
+	}
 	e.writeSerial++
 	e.taxiBody.entering(op, e.transport.scope)
 	if op == opcode.CMSGTaxiqueryavailablenodes {
@@ -158,6 +163,12 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 	if op == opcode.CMSGSetSelection && len(body) == 8 {
 		e.transport.selectionKnown = true
 		e.transport.selectedGUID = binary.LittleEndian.Uint64(body)
+	}
+	if op == opcode.CMSGAttackswing && len(body) == 8 && e.transport.scope.GetVisitBound() {
+		start := modsession.MeleeStartFromContext(ctx)
+		if start.Revision != 0 && start.TargetGUID != 0 && start.TargetGUID == binary.LittleEndian.Uint64(body) {
+			e.transport.meleeStart = start
+		}
 	}
 	e.movement.sent(op, body, e.s.state.Character.GUID)
 	e.s.capture.ClientMovement(op, body)

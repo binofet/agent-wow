@@ -441,6 +441,9 @@ func (m *Manager) writePolicySpell(ctx context.Context, token, sessionID, module
 	}
 	op.attempted = true
 	origin := op.origin
+	if op.melee != nil && !op.melee.stop {
+		ctx = modsession.WithMeleeStart(ctx, modsession.MeleeStart{Revision: modcb.IncomingMeleeStartRevision(ctx), TargetGUID: op.target})
+	}
 	if op.movement != nil && module == actionsModule && op.matchesMovementPacket(code, payload) {
 		origin.MovementAttempt = modcb.IncomingMovementAttempt(ctx)
 	}
