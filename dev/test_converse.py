@@ -5344,8 +5344,7 @@ from test_companions import LauncherTests
 from test_owned_gm_lua import OwnedGMLuaTests
 
 
-if __name__ == "__main__":
-    unittest.main()
+
 
 
 class PeerBanterTests(unittest.TestCase):
@@ -5524,3 +5523,7 @@ class PeerBanterTests(unittest.TestCase):
         loop.peer_remaining,loop.peer_until=2,converse.time.monotonic()+120
         self.assertTrue(loop.combat_review_peer_waiting(waiting))
         self.assertEqual(brain.histories,[])
+
+
+if __name__ == "__main__":
+    unittest.main()
