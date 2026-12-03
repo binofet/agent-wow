@@ -2,12 +2,17 @@ package main
 
 import (
 	"encoding/binary"
+	"math/bits"
 
 	buddyparty "github.com/agent-wow/agent-wow/modules/buddy-party"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
-const maxPendingFollowNames = 128
+const (
+	maxPendingFollowNames = 128
+	maxFollowPlayerFields = 512
+)
 
 // The roster comes from the authenticated source session's raw group updates.
 // All mutable fields here are protected by worldWire.namesMu.
@@ -17,6 +22,7 @@ type followRosterNames struct {
 	group   uint64
 	members map[uint64]ViewCharacter
 	pending map[uint64]struct{}
+	players map[uint64]uint32
 }
 
 func (world *worldWire) followNameQuery(body []byte) error {
@@ -39,6 +45,11 @@ func (world *worldWire) followNameQuery(body []byte) error {
 	} else if !names.seen {
 		// Some captures carry scoped party chat before any roster update.
 		character, known = world.liveNames[guid]
+	}
+	if known && guid != names.self.GUID {
+		fields, observed := names.players[guid]
+		character.Race, character.Class, character.Gender = byte(fields), byte(fields>>8), byte(fields>>16)
+		known = observed
 	}
 	if known {
 		delete(names.pending, guid)
@@ -99,9 +110,58 @@ func (world *worldWire) observeFollowRoster(op uint16, body []byte) []uint64 {
 	var ready []uint64
 	for _, member := range ordered {
 		names.members[member.GUID] = member
-		if _, waiting := names.pending[member.GUID]; waiting {
+		_, observed := names.players[member.GUID]
+		if _, waiting := names.pending[member.GUID]; waiting && observed {
 			ready = append(ready, member.GUID)
-			delete(names.pending, member.GUID)
+		}
+	}
+	return ready
+}
+
+func (world *worldWire) observeFollowPlayers(op uint16, body []byte) []uint64 {
+	blocks, err := movementinfo.ObjectUpdateBlocks(body, op == opcode.SMSGCompressedUpdateObject)
+	if err != nil {
+		return nil // Leave original forwarding and other query handling intact.
+	}
+	world.namesMu.Lock()
+	defer world.namesMu.Unlock()
+	names := world.followNames
+	var ready []uint64
+	for _, block := range blocks {
+		if block.ObjectType != 4 || block.GUID == names.self.GUID || len(block.Masks) < 4 {
+			continue
+		}
+		const unitBytes0 = uint32(1) << 0x17
+		mask := binary.LittleEndian.Uint32(block.Masks)
+		if mask&unitBytes0 == 0 {
+			continue
+		}
+		offset := 4 * bits.OnesCount32(mask&(unitBytes0-1))
+		fields := binary.LittleEndian.Uint32(block.Values[offset:])
+		race, class, gender := byte(fields), byte(fields>>8), byte(fields>>16)
+		if gender > 1 || int(race) >= len(nativeViewerDisplays) || nativeViewerDisplays[race][gender] == 0 ||
+			class == 0 || class > 11 || class == 10 {
+			delete(names.players, block.GUID)
+			continue
+		}
+		if names.players == nil {
+			names.players = make(map[uint64]uint32)
+		}
+		if _, known := names.players[block.GUID]; !known && len(names.players) >= maxFollowPlayerFields {
+			for guid := range names.players {
+				if _, member := names.members[guid]; !member {
+					delete(names.players, guid)
+					break
+				}
+			}
+		}
+		names.players[block.GUID] = fields
+		if _, waiting := names.pending[block.GUID]; waiting {
+			_, member := names.members[block.GUID]
+			_, chatSender := world.liveNames[block.GUID]
+			if member || !names.seen && chatSender {
+				ready = append(ready, block.GUID)
+			}
 		}
 	}
 	return ready

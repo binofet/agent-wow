@@ -103,8 +103,15 @@ func (world *worldWire) writeCapturedFrame(ctx context.Context, op uint16, body 
 	} else {
 		world.recorded.remember(op, body)
 	}
-	if world.followNames != nil && (op == opcode.SMSGGroupList || op == opcode.SMSGGroupDestroyed) {
-		for _, guid := range world.observeFollowRoster(op, body) {
+	if world.followNames != nil {
+		var ready []uint64
+		switch op {
+		case opcode.SMSGGroupList, opcode.SMSGGroupDestroyed:
+			ready = world.observeFollowRoster(op, body)
+		case opcode.SMSGUpdateObject, opcode.SMSGCompressedUpdateObject:
+			ready = world.observeFollowPlayers(op, body)
+		}
+		for _, guid := range ready {
 			if err := world.followNameQuery(binary.LittleEndian.AppendUint64(nil, guid)); err != nil {
 				return err
 			}

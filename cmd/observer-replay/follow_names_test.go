@@ -55,7 +55,16 @@ func TestFollowRosterAnswersWaitingStockNameQueries(t *testing.T) {
 	roster, _ := hex.DecodeString(followDuoRoster)
 	wait := write(opcode.SMSGGroupList, roster)
 	read(opcode.SMSGGroupList, roster)
-	read(opcode.SMSGNameQueryResponse, append(packedGUID(3), "\x00Joel\x00\x00\x00\x00\x00\x00"...))
+	finish(wait)
+	if _, waiting := wire.followNames.pending[3]; !waiting {
+		t.Fatal("a name without observed portrait metadata answered the viewer")
+	}
+	character := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Gender: 1, Class: 5}
+	unit := liveSceneUnit{character: character, player: true, scale: 1}
+	create := unit.create(0)
+	wait = write(opcode.SMSGUpdateObject, create)
+	read(opcode.SMSGUpdateObject, create)
+	read(opcode.SMSGNameQueryResponse, append(packedGUID(3), "\x00Joel\x00\x00\x01\x01\x05\x00"...))
 	finish(wait)
 	if _, waiting := wire.followNames.pending[4]; !waiting {
 		t.Fatal("unknown GUID was discarded or answered using invented metadata")
@@ -70,7 +79,7 @@ func TestFollowRosterAnswersWaitingStockNameQueries(t *testing.T) {
 		go func() { done <- request(3) }()
 		want := recorded
 		if len(recorded) == len(packedGUID(3))+1 {
-			want = viewerNameResponse(ViewCharacter{GUID: 3, Name: "Joel"})
+			want = viewerNameResponse(character)
 		}
 		read(opcode.SMSGNameQueryResponse, want)
 		finish(done)
@@ -82,6 +91,31 @@ func TestFollowRosterAnswersWaitingStockNameQueries(t *testing.T) {
 	finish(wait)
 	if len(wire.followNames.members) != 0 || len(wire.followNames.pending) != 0 {
 		t.Fatal("leaving the group retained roster fallback names or outstanding requests")
+	}
+}
+
+func TestFollowRosterUsesPreviouslyObservedPlayersAndRejectsInvalidPortraits(t *testing.T) {
+	wire := &worldWire{followNames: &followRosterNames{self: ViewCharacter{GUID: 2, Name: "Arlen"}}}
+	query := binary.LittleEndian.AppendUint64(nil, 3)
+	if err := wire.followNameQuery(query); err != nil {
+		t.Fatal(err)
+	}
+	roster, _ := hex.DecodeString(followDuoRoster)
+	for _, character := range []ViewCharacter{
+		{GUID: 3, Race: 1, Class: 0},
+		{GUID: 3, Race: 9, Class: 5, DisplayID: 49},
+		{GUID: 3, Race: 1, Class: 10},
+	} {
+		unit := liveSceneUnit{character: character, player: true, scale: 1}
+		wire.observeFollowPlayers(opcode.SMSGUpdateObject, unit.create(0))
+		if ready := wire.observeFollowRoster(opcode.SMSGGroupList, roster); len(ready) != 0 {
+			t.Fatalf("invalid portrait fields released a name query: %+v", character)
+		}
+	}
+	unit := liveSceneUnit{character: ViewCharacter{GUID: 3, Race: 1, Class: 5}, player: true, scale: 1}
+	wire.observeFollowPlayers(opcode.SMSGUpdateObject, unit.create(0))
+	if ready := wire.observeFollowRoster(opcode.SMSGGroupList, roster); len(ready) != 1 || ready[0] != 3 {
+		t.Fatalf("roster did not resolve the earlier observed player identity: %v", ready)
 	}
 }
 
