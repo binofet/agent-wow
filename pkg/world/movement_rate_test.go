@@ -499,3 +499,53 @@ func TestRealmRateAtTaxiBoundaryRequiresCurrentReleasedRawBody(t *testing.T) {
 	}
 	checkRateTestACK(t, conn.frames[before], 34, 6, info)
 }
+
+func TestRealmRateAcknowledgesObservedGroundedLandingWithElapsedFallTime(t *testing.T) {
+	c, conn, pos := rateTestSession(t, false)
+	pos.FallTime = 850
+	wire, err := movementinfo.MoverFrame(99, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.observe(opcode.MSGMoveFallLand, wire)
+	if p := c.e.s.parsedOwnPose; p == nil || !bytes.Equal(p.Payload, wire) {
+		t.Fatal("missing actual parsed landing")
+	}
+	prior := c.e.s.OwnMovementReport()
+	for n := uint32(1); n <= 300; n++ {
+		c.observe(opcode.SMSGForceRunSpeedChange, rateTestOrder(99, opcode.SMSGForceRunSpeedChange, n, 7))
+		if err := c.e.flushMovementRates(); err != nil {
+			t.Fatalf("grounded landing required another gameplay move to acknowledge order %d: pending=%d writes=%d err=%v", n, len(c.e.rates.pending), len(conn.frames), err)
+		}
+		if len(conn.frames) == int(n)+1 {
+			checkRateTestACK(t, conn.frames[n], n, 7, pos)
+		}
+	}
+	if len(c.e.rates.pending) != 0 || len(conn.frames) != 301 {
+		t.Fatal("orders remained pending without gameplay input", len(c.e.rates.pending), len(conn.frames))
+	}
+	if !proto.Equal(prior, c.e.s.OwnMovementReport()) {
+		t.Fatal("protocol acknowledgement replaced gameplay receipt")
+	}
+}
+
+func TestRealmRateElapsedFallTimeDoesNotAdmitAirborneOrUnsupportedMode(t *testing.T) {
+	for _, flags := range []uint32{0x1000, 0x2000, 0x800, 0x02000000} {
+		t.Run(opcode.WorldName(flags), func(t *testing.T) {
+			c, conn, pos := rateTestSession(t, false)
+			pos.FallTime = 850
+			pos.Flags = flags
+			pos.JumpPresent = flags&0x1000 != 0
+			pos.PitchPresent = flags&0x02000000 != 0
+			wire, err := movementinfo.MoverFrame(99, pos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.observe(opcode.MSGMoveFallLand, wire)
+			c.observe(opcode.SMSGForceRunSpeedChange, rateTestOrder(99, opcode.SMSGForceRunSpeedChange, 1, 7))
+			if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != 1 || len(c.e.rates.pending) != 1 {
+				t.Fatal("unsupported body admitted", flags, err, conn.opcodes)
+			}
+		})
+	}
+}

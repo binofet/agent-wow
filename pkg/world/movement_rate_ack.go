@@ -133,8 +133,10 @@ func (e *engine) rateBodySource() (*modv1.WorldPacket, movementinfo.Info) {
 	if source == nil {
 		return nil, movementinfo.Info{}
 	}
+	// FallTime is elapsed movement history even on a received grounded landing.
+	// Actual airborne modes remain excluded by JumpPresent and the flags below.
 	i, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
-	if !ok || !i.AllFinite() || i.TransportPresent || i.JumpPresent || i.FallTime != 0 ||
+	if !ok || !i.AllFinite() || i.TransportPresent || i.JumpPresent ||
 		!(movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.BodyWaterEntry(false) || i.BodyWaterEntry(true)) {
 		return nil, movementinfo.Info{}
 	}
