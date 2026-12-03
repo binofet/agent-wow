@@ -173,6 +173,102 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	}
 }
 
+func TestFollowCaptureDistinguishesViewerSocketCloseFromSourceEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"viewer socket closes", errObservedViewerDisconnected},
+		{"viewer sends a malformed packet", errInvalidViewerPacketSize},
+		{"source completes", errObservedEnded},
+		{"source stops incomplete", errObservedIncomplete},
+		{"relay is canceled", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, timeout := context.WithTimeout(t.Context(), 3*time.Second)
+			defer timeout()
+			ctx, cancel := context.WithCancel(bound)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), "observed.ndjson")
+			who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1, Level: 60}
+			writer, err := observercapture.CreateLive(path, who.GUID, who.Name, "aw-fixture",
+				&observercapture.SyntheticSelection{Race: who.Race, Class: who.Class, Level: who.Level})
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := false
+			defer func() {
+				if !finished {
+					_ = writer.Finish(false)
+				}
+			}()
+			pose := ViewPose{MapID: 429}
+			writer.Server(opcode.SMSGLoginVerifyWorld, liveWorldPosition(pose))
+			writer.Server(opcode.SMSGUpdateObject, liveSelfCreate(who, pose, 0))
+			feed, err := openFollowCapture(ctx, path, who, "aw-fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer feed.file.Close()
+
+			server, client := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			stop := context.AfterFunc(ctx, func() { _ = server.Close() })
+			defer stop()
+			terminal := make(chan error, 1)
+			feed.onEnd = func(err error) { terminal <- err }
+			playbackDone := make(chan error, 1)
+			playback := &playbackServer{recording: feed}
+			go func() { playbackDone <- playback.playWorld(ctx, &worldWire{Conn: server}) }()
+
+			_ = client.SetReadDeadline(time.Now().Add(time.Second))
+			copied := worldconn.New(client)
+			for _, want := range []uint16{opcode.SMSGLoginVerifyWorld, opcode.SMSGUpdateObject, opcode.SMSGForceMoveRoot} {
+				if op, _, err := copied.ReadPacket(); err != nil || op != want {
+					t.Fatalf("world entry got %#x, want %#x: %v", op, want, err)
+				}
+			}
+			switch tc.want {
+			case errObservedViewerDisconnected:
+				// The paired source is still open and waiting for more packets.
+				if err := client.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case errInvalidViewerPacketSize:
+				_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+				// A zero-length frame is invalid even though the full header arrived.
+				if _, err := client.Write(make([]byte, 6)); err != nil {
+					t.Fatal(err)
+				}
+			case context.Canceled:
+				cancel()
+			default:
+				finished = true
+				if err := writer.Finish(tc.want == errObservedEnded); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case err := <-terminal:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("terminal result %v, want %v", err, tc.want)
+				}
+			case <-bound.Done():
+				t.Fatal("playback did not report a terminal reason")
+			}
+			select {
+			case err := <-playbackDone:
+				if (tc.want == errObservedIncomplete || tc.want == errInvalidViewerPacketSize) && !errors.Is(err, tc.want) {
+					t.Fatalf("world serve returned %v, want %v", err, tc.want)
+				}
+			case <-bound.Done():
+				t.Fatal("playback world loop did not exit")
+			}
+		})
+	}
+}
+
 func TestFollowCaptureDistinguishesClosedWriter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

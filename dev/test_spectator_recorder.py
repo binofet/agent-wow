@@ -181,6 +181,41 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(raised.exception.fields["reason"], "child_exit")
 
 
+    def test_packet_follow_distinguishes_local_disconnect_and_preserves_exit_snapshot(self):
+        recorder = self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(self.root / "source.ndjson"),
+                                     session="fixture-session", display="desktop")
+        log = self.root / "relay.log"
+        log.write_text("2026/12/03 13:50:00 observed local viewer disconnected\n")
+        children = {"observer": Mock(poll=Mock(return_value=0)), "renderer": Mock(poll=Mock(return_value=1)),
+                    "encoder": Mock(poll=Mock(return_value=None))}
+        with patch.dict(recorder["children"], children), self.assertRaises(recorder["RecordingEnded"]) as raised:
+            recorder["check_stop"](log)
+        self.assertEqual(raised.exception.fields["reason"], "viewer_disconnected")
+        self.assertEqual(raised.exception.fields["exitedChildren"], {"observer": 0, "renderer": 1})
+        self.assertNotIn("child", raised.exception.fields)
+
+    def test_clean_source_end_distinguishes_preexisting_renderer_exit_from_cleanup(self):
+        for code_before_cleanup, expected in ((None, "stopped"), (1, "failed")):
+            with self.subTest(code_before_cleanup=code_before_cleanup):
+                recorder = self.run_launcher("Mira", "127.0.0.42", display="desktop")
+                (recorder["WORK"] / ".proton" / "pfx").mkdir(parents=True, exist_ok=True)
+                record = recorder["record"]
+                renderer = Mock(poll=Mock(return_value=code_before_cleanup))
+                status = Mock()
+                ending = recorder["RecordingEnded"]("observed_source_ended")
+
+                def wineserver(*_args, **_kwargs):
+                    renderer.poll.return_value = 1
+                    return SimpleNamespace(returncode=0)
+
+                overrides = {"status": status, "check_stop": Mock(side_effect=ending), "children": {"renderer": renderer}}
+                with patch.dict(record.__globals__, overrides), patch.object(recorder["subprocess"], "run", side_effect=wineserver):
+                    self.assertEqual(record({}), int(expected == "failed"))
+                self.assertEqual(status.call_args.args, (expected,))
+                self.assertEqual(status.call_args.kwargs["cleanup"]["renderer"]["returncode"], 1)
+                observed = status.call_args.kwargs.get("exitedBeforeCleanup", {})
+                self.assertEqual(observed.get("renderer"), code_before_cleanup)
+
     def test_desktop_audio_opt_in_uses_caller_settings_and_keeps_capture_off(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--listen-game-audio", display="desktop")
         self.assertEqual(recorder["args"].audio, "none")
@@ -290,19 +325,27 @@ class SpectatorPackageTest(unittest.TestCase):
         empty_native_shot = work / "Screenshots" / "WoWScrnShot_fixture.jpg"
         empty_native_shot.parent.mkdir()
         empty_native_shot.touch()
-        pixels = b"\x11\x22\x33\0" * 8
+        for record_width, dimensions in ((None, (8, 4)), (4, (4, 2))):
+            with self.subTest(record_width=record_width):
+                pixel_count = dimensions[0] * dimensions[1]
+                pixels = b"\x11\x22\x33\0" * pixel_count
 
-        def run(command, **options):
-            if "--one-frame" in command:
-                self.assertEqual(command[-5:], [work, "0xabcd", "4", "2", "1"])
-                return SimpleNamespace(stdout=pixels)
-            self.assertEqual(options["input"], pixels)
-            command[-1].write_bytes(b"fixture-jpg")
-            return SimpleNamespace(returncode=0)
+                def run(command, **options):
+                    if "--one-frame" in command:
+                        self.assertEqual(command[-5:], [work, "0xabcd", "8", "4", "1"])
+                        if record_width:
+                            self.assertEqual(command[3:6], ["--output-size", "4", "2"])
+                        else:
+                            self.assertNotIn("--output-size", command)
+                        return SimpleNamespace(stdout=pixels)
+                    self.assertEqual(command[command.index("-video_size") + 1], f"{dimensions[0]}x{dimensions[1]}")
+                    self.assertEqual(options["input"], pixels)
+                    command[-1].write_bytes(b"fixture-jpg")
+                    return SimpleNamespace(returncode=0)
 
-        with patch.object(launcher["subprocess"], "run", side_effect=run):
-            checkpoint = launcher["desktop_framing_checkpoint"]({}, "0xabcd", 4, 2)
-        self.assertEqual(checkpoint.read_bytes(), b"fixture-jpg")
+                with patch.object(launcher["subprocess"], "run", side_effect=run):
+                    checkpoint = launcher["desktop_framing_checkpoint"]({}, "0xabcd", 8, 4, record_width=record_width)
+                self.assertEqual(checkpoint.read_bytes(), b"fixture-jpg")
         self.assertEqual(empty_native_shot.stat().st_size, 0)
 
     def test_desktop_checkpoint_and_encoder_failure_leave_viewer_open(self):
@@ -388,6 +431,9 @@ class SpectatorPackageTest(unittest.TestCase):
                 self.assertIs(capture.args[3], env)
                 command = encoder.args[1]
                 self.assertIn("--timestamped", capture.args[1])
+                target = capture.args[1].index("--output-size")
+                self.assertEqual(capture.args[1][target + 1:target + 3], ["960", "628"])
+                self.assertEqual(command[command.index("-vf") + 1], "format=yuv420p")
                 self.assertIn("matroska", command)
                 self.assertNotIn("-framerate", command)
                 self.assertNotIn("-threads", command)
