@@ -143,7 +143,7 @@ func (m *Manager) packetWorker(name string, inst *instance) {
 				if m.session.ParsedBodyUpdate != nil {
 					class := modcb.BodyUpdateResult(trailers.Get(modcb.BodyInputUpdateTrailer), trailers.Get(modcb.BodyInputBarrierTrailer))
 					positions := modcb.ObservedOwnerPositions(class, trailers.Get(modcb.OwnerPositionTrailer))
-					m.session.ParsedBodyUpdate(packet.TransportScope, modcb.BodyUpdateDetail(class, trailers.Get(modcb.BodyInputFieldTrailer)), positions...)
+					m.session.ParsedBodyUpdate(packet.TransportScope, modcb.BodyUpdateStunDetail(modcb.BodyUpdateDetail(class, trailers.Get(modcb.BodyInputFieldTrailer), trailers.Get(modcb.BodyChannelStateTrailer)...), trailers.Get(modcb.BodyStunStateTrailer)), positions...)
 				}
 			}
 			m.recordSpellEffect(name, trailers)
