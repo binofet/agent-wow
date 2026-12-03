@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Use the existing isolated spectator harness; no connection to the game realm."""
 import argparse
+from contextlib import ExitStack
 from hashlib import sha256
 from ipaddress import IPv4Address
 import json
@@ -81,6 +82,8 @@ parser.add_argument("display_number", metavar="display_number|desktop",
                     help="unused private X display number, or desktop to watch on the caller's local X display")
 parser.add_argument("address", type=loopback_address, help="IPv4 loopback address for the synthetic realm")
 parser.add_argument("--output-root", type=Path, default=Path(__file__).resolve().parent)
+parser.add_argument("--record-desktop", action="store_true",
+                    help="record the copied game window while watching it on the caller's desktop")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 packet_mode = parser.add_mutually_exclusive_group()
 packet_mode.add_argument("--capture-viewer-wire", type=Path,
@@ -116,6 +119,7 @@ ROOT = args.output_root.resolve()
 NAME, PORT, GUID, SESSION = args.name, str(args.port), args.guid, args.session
 DISPLAY_NUMBER, ADDRESS = args.display_number, args.address
 DESKTOP = DISPLAY_NUMBER == "desktop"
+RECORDING = not DESKTOP or args.record_desktop
 if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
@@ -125,16 +129,18 @@ else:
         parser.error("expected a private numeric X display or desktop")
     DISPLAY_NUMBER = DISPLAY_NUMBER.lstrip("0") or "0"
     DISPLAY = ":" + DISPLAY_NUMBER
-if args.audio == "game" and DESKTOP:
-    parser.error("game-audio capture requires numeric display recording mode")
+if args.record_desktop and not DESKTOP:
+    parser.error("--record-desktop requires desktop mode")
+if args.audio == "game" and not RECORDING:
+    parser.error("game-audio capture on the desktop requires --record-desktop")
 if args.listen_game_audio and not DESKTOP:
     parser.error("--listen-game-audio requires desktop mode")
 if args.sound_volume is not None and args.audio != "game":
     parser.error("--sound-volume requires --audio game")
 if args.record_fps == 0:
     parser.error("--record-fps must be positive")
-if DESKTOP and (args.record_fps is not None or args.record_width is not None):
-    parser.error("recording settings require numeric display recording mode")
+if not RECORDING and (args.record_fps is not None or args.record_width is not None):
+    parser.error("recording settings on the desktop require --record-desktop")
 if args.observed_packets is not None:
     if not args.party_chat and SESSION in ("", "auto"):
         parser.error("--observed-packets requires an exact session ID without --party-chat")
@@ -176,11 +182,11 @@ def stop(signum, _frame):
         stop_signum = signum
 
 
-def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False):
+def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False, pass_fds=()):
     with (WORK / logname).open("wb") as file:
         process = subprocess.Popen([str(x) for x in args], cwd=WORK, env=env,
                                    stdin=stdin, stdout=subprocess.PIPE if stdout_pipe else file,
-                                   stderr=file, start_new_session=True)
+                                   stderr=file, start_new_session=True, pass_fds=pass_fds)
         children[role] = process
         return process
 
@@ -220,6 +226,8 @@ def check_stop(logfile=None):
                 continue
             if DESKTOP and role == "renderer" and returncode == 0:
                 raise RecordingEnded("viewer_exit", child=role, returncode=returncode, **request)
+            if args.record_desktop and role == "desktop_capture" and returncode == 0:
+                raise RecordingEnded("viewer_window_closed", child=role, returncode=returncode, **request)
             raise RecordingEnded("child_exit", child=role, returncode=returncode, **request)
     if observed_ended:
         raise RecordingEnded("observed_source_ended", detail="observed source session ended", **request)
@@ -272,13 +280,13 @@ def stop_child(process, signum, timeout):
     return result
 
 
-def cleanup(env, *, canceled_before_encoder_output=False):
+def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
     outcomes = {}
     if "encoder" in children:
         encoder = children["encoder"]
         flush = stop_child(encoder, signal.SIGINT, 10)
         outcomes["encoder_flush"] = flush
-        if flush["action"] == "already_exited":
+        if flush["action"] == "already_exited" and not (desktop_eof and flush["returncode"] == 0):
             flush["error"] = f"encoder exited before requested flush with code {flush['returncode']}"
         elif (flush["returncode"] not in (0, 255, None)
               and not (canceled_before_encoder_output and flush["returncode"] == -signal.SIGINT)):
@@ -334,6 +342,7 @@ def verify_package():
             raise RuntimeError(f"The copied addon pin does not match {addon_name}")
     for needed, name in ((args.ui_source is not None, "ui_profile.py"),
                          (args.audio == "game", "audio_capture.py"),
+                         (args.record_desktop, "desktop_capture.py"),
                          (True, "video_settings.py"), (not DESKTOP, "isolated_input.py")):
         if needed and sha256((PACKAGE / name).read_bytes()).hexdigest() != manifest["launcherFiles"][name]:
             raise RuntimeError(f"{name} does not match the spectator package")
@@ -516,9 +525,14 @@ def record(env):
     active = {"display": DISPLAY}
     if args.observed_packets is not None:
         active["source"] = "observed_packets"
-    active["audio"] = {"mode": "listen" if args.listen_game_audio else args.audio}
+    audio_mode = "listen" if args.audio == "none" and args.listen_game_audio else args.audio
+    active["audio"] = {"mode": audio_mode}
+    if args.record_desktop:
+        active["desktopRecording"] = True
     audio = None
     audio_segment = None
+    video_segment = None
+    video_started = False
     if args.ui_source is not None:
         active["uiProfile"] = "copied"
     try:
@@ -532,7 +546,7 @@ def record(env):
         verify_package()
         from video_settings import apply_video_settings
         video = apply_video_settings(args, TEMPLATE, DESKTOP)
-        active["video"] = video.status(args.preset, DESKTOP)
+        active["video"] = video.status(args.preset, RECORDING)
         prepare(env, video)
         check_stop()
         renderer_env = env
@@ -543,6 +557,9 @@ def record(env):
             renderer_env = audio.renderer_environment(env)
             active["audio"].update(source="wb_game.monitor", runtime=str(audio.root),
                                    format="aac/48000Hz/stereo", trackReady=None)
+            if args.listen_game_audio:
+                audio.listen(spawn, env)
+                active["audio"]["playback"] = "caller-pipewire-default"
             if args.sound_volume is not None:
                 active["audio"]["masterVolumeOverride"] = args.sound_volume
         if not DESKTOP:
@@ -570,17 +587,33 @@ def record(env):
         status("framing", **active)
         active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
         check_stop(logfile)
-        if DESKTOP:
+        if not RECORDING:
             status("viewing", **active)
         else:
+            if args.record_desktop:
+                def owned_window_ready():
+                    window = desktop_window(env)
+                    if window is not None:
+                        active["window"] = window
+                    return window is not None
+
+                wait_for(owned_window_ready, 10, "could not identify the copied game window on the desktop", logfile)
+                video_segment = WORK / (NAME.lower() + "-view-000.mkv")
             outfile = WORK / (NAME.lower() + "-view-%03d.mkv")
             if audio is not None:
                 audio_segment = WORK / (NAME.lower() + "-view-000.mkv")
-                status("starting_encoder", **active)
-                check_stop(logfile)
+            check_stop(logfile)
             _, _, width, height = window_rect(active["window"], env)
             active["video"]["capturedViewport"] = {"width": width, "height": height}
-            start_encoder(active["window"], outfile, env, audio, video)
+            start_encoder(active["window"], outfile, env, audio, video,
+                          desktop_size=(width, height) if args.record_desktop else None)
+            active.update(encoderPid=children["encoder"].pid, output=str(outfile))
+            if audio_segment is not None or video_segment is not None:
+                status("starting_encoder", **active)
+            if video_segment is not None:
+                wait_for(lambda: recorded_video(video_segment), 12, "encoder did not produce desktop video packets", logfile)
+                video_started = True
+                active["video"]["trackReady"] = True
             if audio_segment is not None:
                 from audio_capture import inspect_audio_track
 
@@ -593,10 +626,12 @@ def record(env):
                     return track["trackReady"]
 
                 wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
-            active.update(encoderPid=children["encoder"].pid, output=str(outfile))
+            active["recordingStartedAt"] = time.time()
             status("recording", **active)
         while True:
             check_stop(logfile)
+            if args.record_desktop and update_capture_health(active["video"]):
+                status("recording", **active)
             time.sleep(1)
     except RecordingEnded as ending:
         terminal = ending.fields
@@ -606,10 +641,17 @@ def record(env):
     try:
         status("stopping", **active, **terminal)
     finally:
-        clean_stop = terminal["reason"] in ("signal", "stop_marker", "viewer_exit", "observed_source_ended")
-        canceled_before_encoder_output = (audio_segment is not None and active["audio"]["trackReady"] is not True
-                                          and clean_stop and not audio_segment.exists())
-        outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output)
+        clean_stop = terminal["reason"] in ("signal", "stop_marker", "viewer_exit", "viewer_window_closed", "observed_source_ended")
+        first_segment = video_segment or audio_segment
+        canceled_before_encoder_output = clean_stop and first_segment is not None and not first_segment.exists()
+        outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output,
+                           desktop_eof=args.record_desktop and clean_stop)
+        if video_segment is not None:
+            update_capture_health(active["video"])
+            video_ready = recorded_video(video_segment)
+            active["video"]["trackReady"] = video_ready
+            if not video_ready and (video_started or video_segment.exists()):
+                outcomes["video_track"] = {"error": "the finalized first segment has no recorded desktop video packets"}
         if audio is not None:
             outcomes["audio_runtime"] = audio.release(children)
             if audio_segment is not None:
@@ -618,34 +660,111 @@ def record(env):
                 track = inspect_audio_track(audio_segment)
                 active["audio"].pop("packets", None)
                 active["audio"].update(track)
-                if started and not track["trackReady"]:
+                video_ready = video_segment is not None and active["video"]["trackReady"]
+                if (started or video_ready) and not track["trackReady"]:
                     outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
         failed = not clean_stop or any("error" in outcome for outcome in outcomes.values())
         status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
     return int(failed)
 
 
-def start_encoder(window, outfile, env, audio, video):
-    command = [FFMPEG, "-n", "-nostdin", "-hide_banner", "-loglevel", "+level+warning",
-               "-f", "x11grab", "-window_id", str(int(window, 16)), "-draw_mouse", "0",
-               "-framerate", str(video.record_fps), "-i", DISPLAY]
-    if audio is None:
-        command.append("-an")
-    else:
-        command.extend(["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
-                        "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"])
+def desktop_window(env):
+    result = subprocess.run([sys.executable, PACKAGE / "desktop_capture.py", "--find-window", DISPLAY, WORK],
+                            env=env, capture_output=True, text=True, timeout=5)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "could not inspect the caller's X11 windows")
+    window = result.stdout.strip()
+    if window and not re.fullmatch(r"0x[0-9a-f]+", window):
+        raise RuntimeError("the desktop capture helper did not return a valid window ID")
+    return window or None
+
+
+def update_capture_health(video):
+    prefix = b"desktop capture health "
+    try:
+        with (WORK / "desktop-capture.log").open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - 4096))
+            for line in reversed(log.read().splitlines()):
+                if line.startswith(prefix):
+                    try:
+                        sample = json.loads(line[len(prefix):])
+                    except ValueError:
+                        continue
+                    if isinstance(sample, dict) and sample != video.get("captureHealth"):
+                        video["captureHealth"] = sample
+                        return True
+                    return False
+    except OSError:
+        pass
+    return False
+
+
+def recorded_video(segment):
+    if not segment.is_file():
+        return False
+    try:
+        result = subprocess.run(
+            [os.environ.get("WB_FFPROBE", "ffprobe"), "-v", "error", "-select_streams", "v:0", "-count_packets",
+             "-show_entries", "stream=codec_name,nb_read_packets", "-of", "json", segment],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        streams = json.loads(result.stdout)["streams"]
+        return bool(streams and streams[0].get("codec_name") == "h264" and int(streams[0].get("nb_read_packets", "0")) > 0)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return False
+
+
+def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
+    fps = str(video.record_fps)
+    command = [FFMPEG, "-n", "-nostdin", "-hide_banner", "-loglevel", "+level+warning"]
+    with ExitStack() as sources:
+        input_pipe = subprocess.DEVNULL
+        pass_fds = ()
+        if desktop_size is None:
+            command.extend(["-f", "x11grab", "-window_id", str(int(window, 16)), "-draw_mouse", "0",
+                            "-framerate", fps, "-i", DISPLAY])
+        else:
+            width, height = map(str, desktop_size)
+            capture = spawn("desktop_capture", [sys.executable, PACKAGE / "desktop_capture.py", "--timestamped",
+                                                  DISPLAY, WORK, window, width, height, fps],
+                            "desktop-capture.log", env, stdout_pipe=True)
+            input_pipe = sources.enter_context(capture.stdout)
+            command.extend(["-thread_queue_size", "8", "-probesize", "32", "-analyzeduration", "0",
+                            "-f", "matroska", "-i", "pipe:0"])
+        if audio is None:
+            command.append("-an")
+        else:
+            monitor = sources.enter_context(audio.monitor(spawn))
+            if desktop_size is None:
+                input_pipe = monitor
+                audio_url = "pipe:0"
+            else:
+                pass_fds = (monitor.fileno(),)
+                audio_url = f"pipe:{monitor.fileno()}"
+                command.extend(["-probesize", "32", "-analyzeduration", "0"])
+            command.extend(["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audio_url,
+                            "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"])
+            if desktop_size is not None:
+                command.append("-shortest")
+        encode_video(command, outfile, env, video, input_pipe, pass_fds, desktop_recording=desktop_size is not None)
+
+
+def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_recording):
     scale = (f"scale={video.record_width}:-2:flags=fast_bilinear" if video.record_width is not None
              else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
     command.extend(["-vf", scale + ",format=yuv420p", "-c:v", "libx264",
-                    "-preset", "veryfast", "-crf", "25", "-threads", "1",
+                    "-preset", "veryfast", "-crf", "25"])
+    if desktop_recording:
+        # Preserve capture-clock PTS across gaps and publish early packets for readiness.
+        command.extend(["-fps_mode:v", "passthrough", "-enc_time_base:v", "1:1000",
+                        "-tune", "zerolatency", "-segment_format_options",
+                        "flush_packets=1:cluster_time_limit=500"])
+    command.extend([
                     "-g", str(2 * video.record_fps), "-sc_threshold", "0",
                     "-f", "segment", "-segment_times", "8,128,248,368,488,608,728,848,968,1088,1208,1328,1448,1568,1688,1808,1928,2048,2168,2288,2408,2528,2648,2768,2888,3008,3128,3248,3368,3488,3608",
                     "-reset_timestamps", "1", outfile])
-    if audio is None:
-        spawn("encoder", command, "encoder.log", env)
-    else:
-        with audio.monitor(spawn) as monitor:
-            spawn("encoder", command, "encoder.log", env, stdin=monitor)
+    spawn("encoder", command, "encoder.log", env, stdin=input_pipe, pass_fds=pass_fds)
 
 
 def enter_private_viewer(logfile, env):

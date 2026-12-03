@@ -46,7 +46,7 @@ class GameAudio:
             PIPEWIRE_REMOTE="pipewire-0", PULSE_RUNTIME_PATH=str(self.pulse.parent),
             PULSE_SERVER=f"unix:{self.pulse}",
         )
-        self.roles = ("audio_graph", "audio_policy", "audio_pulse", "audio_monitor")
+        self.roles = ("audio_graph", "audio_policy", "audio_pulse", "audio_monitor", "audio_listen_monitor", "audio_playback")
 
     def start(self, spawn, wait_for):
         conf = self.root / "config/pipewire/pipewire.conf.d"
@@ -87,15 +87,23 @@ pulse.properties = {
                       PIPEWIRE_RUNTIME_DIR=str(self.root), PIPEWIRE_REMOTE="pipewire-0")
         return result
 
-    def monitor(self, spawn):
+    def monitor(self, spawn, role="audio_monitor"):
         properties = ('{"stream.capture.sink":true,"node.dont-fallback":true,'
                       '"node.dont-move":true,"node.dont-reconnect":true}')
-        process = spawn("audio_monitor",
+        process = spawn(role,
                         ["pw-record", "--raw", "--target", SINK, "--properties", properties,
                          "--rate", "48000", "--channels", "2", "--channel-map", "stereo",
                          "--format", "s16", "-"],
-                        "audio-monitor.log", self.plumbing, stdout_pipe=True)
+                        role.replace("_", "-") + ".log", self.plumbing, stdout_pipe=True)
         return process.stdout
+
+    def listen(self, spawn, caller_env):
+        # The playback client connects to the caller's graph. Its only input
+        # is the copied game's isolated monitor, also used by the recorder.
+        with self.monitor(spawn, "audio_listen_monitor") as monitor:
+            spawn("audio_playback", ["pw-play", "--raw", "--rate", "48000", "--channels", "2",
+                                     "--channel-map", "stereo", "--format", "s16", "-"],
+                  "audio-playback.log", caller_env, stdin=monitor)
 
     def release(self, children):
         if any(children[role].poll() is None for role in self.roles if role in children):

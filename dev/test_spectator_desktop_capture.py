@@ -1,0 +1,218 @@
+import ctypes as ct
+from contextlib import redirect_stderr
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from spectator import desktop_capture as capture
+
+
+HELPER = Path(capture.__file__).resolve()
+XVFB = os.environ.get("WB_TEST_XVFB")
+PAINTER = """
+import ctypes as ct
+import select
+import sys
+from spectator.desktop_capture import Connection, Display, XID, load_library
+
+display, color = sys.argv[1:]
+x = load_library("libX11.so.6", (
+    ("XCreateSimpleWindow", XID, (Display, XID, ct.c_int, ct.c_int, ct.c_uint, ct.c_uint,
+                                  ct.c_uint, ct.c_ulong, ct.c_ulong)),
+    ("XStoreName", ct.c_int, (Display, XID, ct.c_char_p)),
+    ("XMapRaised", ct.c_int, (Display, XID)),
+    ("XUnmapWindow", ct.c_int, (Display, XID)),
+    ("XResizeWindow", ct.c_int, (Display, XID, ct.c_uint, ct.c_uint)),
+    ("XClearWindow", ct.c_int, (Display, XID)),
+))
+with Connection(display) as conn:
+    dpy = conn.display
+    window = x.XCreateSimpleWindow(dpy, conn.root, 20, 20, 64, 48, 0, 0, int(color, 16))
+    x.XStoreName(dpy, window, b"World of Warcraft")
+    x.XMapRaised(dpy, window)
+    conn.x11.XSync(dpy, 0)
+    print(f"0x{window:x}", flush=True)
+    while True:
+        if select.select([sys.stdin], [], [], .025)[0]:
+            command = sys.stdin.readline()
+            if command in ("unmap\\n", "remap\\n"):
+                x.XUnmapWindow(dpy, window)
+                if command == "remap\\n":
+                    x.XMapRaised(dpy, window)
+            elif command == "resize\\n":
+                x.XResizeWindow(dpy, window, 80, 48)
+            else:
+                break
+        x.XClearWindow(dpy, window)
+        conn.x11.XSync(dpy, 0)
+"""
+
+
+class DesktopCaptureTest(unittest.TestCase):
+    def test_rejects_nonlocal_display_without_opening_x(self):
+        with self.assertRaisesRegex(capture.CaptureError, "local X11"):
+            capture.find_owned_window("other-computer:0", Path("/fixture"))
+
+    def test_accepts_only_expected_packed_bgr0_image(self):
+        storage = ct.create_string_buffer(b"\x12\x34\x56\x00" * 2)
+        image = capture.XImage(width=2, height=1, data=ct.addressof(storage),
+                               depth=24, format=capture.Z_PIXMAP, bits_per_pixel=32, bytes_per_line=8)
+        self.assertEqual(bytes(capture.frame_pixels(image, 2, 1, 24)), storage.raw[:8])
+        for field, invalid in (("byte_order", 1), ("bits_per_pixel", 24), ("bytes_per_line", 12),
+                               ("xoffset", 1), ("red_mask", 0xFF)):
+            with self.subTest(field=field):
+                previous = getattr(image, field)
+                setattr(image, field, invalid)
+                with self.assertRaisesRegex(capture.CaptureError, "packed BGR0"):
+                    capture.frame_pixels(image, 2, 1, 24)
+                setattr(image, field, previous)
+
+    def test_health_reports_monotonic_fps_and_separate_readback_and_pipe_time(self):
+        with patch.object(capture.time, "monotonic_ns", side_effect=[1_000_000_000, 7_000_000_000]):
+            health = capture.CaptureHealth()
+            health.frames = 90
+            health.readback_ns = 2_400_000_000
+            health.pipe_ns = 1_900_000_000
+            with redirect_stderr(StringIO()) as log:
+                health.report()
+        self.assertEqual(json.loads(log.getvalue().removeprefix("desktop capture health ")), {
+            "elapsedSeconds": 6.0, "frames": 90, "fps": 15.0,
+            "readbackSeconds": 2.4, "pipeSeconds": 1.9,
+        })
+
+    def test_owner_requires_matching_uid_exact_prefix_and_stable_start(self):
+        path = Path("/fixture/work")
+        exact = b"STEAM_COMPAT_DATA_PATH=/fixture/work/.proton\0"
+        for effective_uid, env, starts, owned in (
+            (314, exact, (10, 10), (123, 10)),
+            (9, exact, (10, 10), None),
+            (314, b"STEAM_COMPAT_DATA_PATH=/fixture/work/.proton-new\0", (10, 10), None),
+            (314, exact, (10, 11), None),
+        ):
+            with self.subTest(uid=effective_uid, env=env, starts=starts):
+                def read(file):
+                    if file.name == "status":
+                        return f"Uid:\t9\t{effective_uid}\t9\t9\n".encode()
+                    self.assertEqual(effective_uid, 314)
+                    return env
+
+                with (patch.object(capture.os, "geteuid", return_value=314),
+                      patch.object(capture, "process_start", side_effect=starts),
+                      patch.object(Path, "read_bytes", read)):
+                    self.assertEqual(capture.owned_process(123, path), owned)
+
+
+@unittest.skipUnless(XVFB, "set WB_TEST_XVFB to run the private X11 mechanics fixture")
+class DesktopCaptureX11Test(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.work = self.root / "owned"
+        auth = self.root / "xauthority"
+        # FamilyWild allows a private cookie before the server allocates its display number.
+        fields = (b"", b"", b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16))
+        auth.write_bytes(struct.pack(">H", 65535) + b"".join(struct.pack(">H", len(x)) + x for x in fields))
+        auth.chmod(0o600)
+        self.env = {"XAUTHORITY": str(auth), "PYTHONPATH": str(HELPER.parents[1])}
+        read, write = os.pipe()
+        try:
+            try:
+                self.start([XVFB, "-screen", "0", "320x240x24", "-nolisten", "tcp", "-auth", str(auth),
+                            "-displayfd", str(write)], pass_fds=(write,))
+            finally:
+                os.close(write)
+            self.display = ":" + self.read_ready(read, None).decode().strip()
+        finally:
+            os.close(read)
+
+    def start(self, command, *, env=None, pass_fds=()):
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, env=env, pass_fds=pass_fds)
+        self.addCleanup(self.stop, process)
+        return process
+
+    @staticmethod
+    def stop(process):
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=3)
+
+    def read_ready(self, fd, count):
+        deadline = time.monotonic() + 4
+        data = bytearray()
+        while (count is not None and len(data) < count) or (count is None and not data.endswith(b"\n")):
+            remaining = max(0, deadline - time.monotonic())
+            if not select.select([fd], [], [], remaining)[0]:
+                self.fail("timed out waiting for fixture output")
+            chunk = os.read(fd, count - len(data) if count is not None else 1)
+            if not chunk:
+                self.fail("fixture closed stdout before producing expected output")
+            data.extend(chunk)
+        return bytes(data)
+
+    def painter(self, work, color):
+        process = self.start([sys.executable, "-B", "-c", PAINTER, self.display, color],
+                             env=self.env | {"STEAM_COMPAT_DATA_PATH": str(work / ".proton")})
+        window = self.read_ready(process.stdout.fileno(), None).decode().strip()
+        return process, window
+
+    def helper(self, *args):
+        return self.start([sys.executable, "-B", str(HELPER), *args], env=self.env)
+
+    def command(self, process, command):
+        process.stdin.write(command + b"\n")
+        process.stdin.flush()
+
+    def test_named_pixmap_excludes_foreign_overlay_and_stops_on_structure_change(self):
+        owner, window = self.painter(self.work, "c00000")
+        _, foreign = self.painter(self.root / "foreign", "0000ca")
+        finder = self.helper("--find-window", self.display, str(self.work))
+        result, error = finder.communicate(timeout=4)
+        self.assertEqual((finder.returncode, result, error), (0, f"{window}\n".encode(), b""))
+        decoy, _ = self.painter(self.work, "0000aa")
+        finder = self.helper("--find-window", self.display, str(self.work))
+        result, error = finder.communicate(timeout=4)
+        self.assertEqual((finder.returncode, result, error), (0, b"", b""))
+        self.stop(decoy)
+
+        rejected = self.helper(self.display, str(self.work), foreign, "64", "48", "25")
+        result, error = rejected.communicate(timeout=4)
+        self.assertEqual((rejected.returncode, result), (1, b""))
+        self.assertIn(b"not owned by the copied viewer", error)
+
+        for stop_command, returncode, diagnostic in (
+            (b"remap", 0, b"window unmapped"),
+            (b"resize", 1, b"window resized"),
+        ):
+            with self.subTest(stop_command=stop_command):
+                worker = self.helper(self.display, str(self.work), window, "64", "48", "25")
+                for _ in range(8):
+                    frame = self.read_ready(worker.stdout.fileno(), 64 * 48 * 4)
+                    if frame[:3] == b"\0\0\xc0":
+                        break
+                self.assertEqual(frame[:3], b"\0\0\xc0")
+                self.assertEqual(frame[2::4], b"\xc0" * (64 * 48))
+                self.assertEqual(frame[0::4], b"\0" * (64 * 48))
+                self.command(owner, stop_command)
+                _, error = worker.communicate(timeout=4)
+                self.assertEqual(worker.returncode, returncode, error)
+                self.assertIn(diagnostic, error)
+
+
+if __name__ == "__main__":
+    unittest.main()
