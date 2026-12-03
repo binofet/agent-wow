@@ -178,15 +178,20 @@ type flightpathGroundProof struct {
 // A received stationary image is a distinct possible source for a free query.
 // It supplies no estimated position, movement receipt or paid departure.
 func (s *Service) receivedFlightmasterGround(r *actionsv1.FlightpathQueryRequest, w *worldv1.SnapshotResponse) *modv1.TransportScope {
-	if r.Mode != "status" && r.Mode != "discover" || s.state.Moving || s.state.MotionUnconfirmed ||
-		!s.matchesCurrentEncounterVisitLocked(w) || w.VisitRevision != r.VisitId ||
-		w.GetRequestedCreature().GetGuid() != r.NpcGuid || !w.RequestedCreatureStationaryPositionKnown {
+	if r.Mode != "status" && r.Mode != "discover" || w.GetRequestedCreature().GetGuid() != r.NpcGuid || !w.GetRequestedCreatureStationaryPositionKnown() {
+		return nil
+	}
+	return s.receivedInteractionGround(r.SelfGuid, r.VisitId, w)
+}
+
+func (s *Service) receivedInteractionGround(selfGUID, visit uint64, w *worldv1.SnapshotResponse) *modv1.TransportScope {
+	if s.state.Moving || s.state.MotionUnconfirmed || !s.matchesCurrentEncounterVisitLocked(w) || w.VisitRevision != visit {
 		return nil
 	}
 	self, raw := w.Self, w.GetSelfMovementFacts()
-	current := portalObservedWorldScope(w, r.SelfGuid)
+	current := portalObservedWorldScope(w, selfGUID)
 	if self == nil || !self.PositionKnown || self.PositionInferred || s.posEstimated && s.posMap == self.MapId && s.positionRevision == self.PositionRevision || !raw.GetKnown() || raw.Revision == 0 ||
-		raw.SelfGuid != r.SelfGuid || raw.VisitRevision != r.VisitId || !raw.MapKnown || raw.MapId != self.MapId ||
+		raw.SelfGuid != selfGUID || raw.VisitRevision != visit || !raw.MapKnown || raw.MapId != self.MapId ||
 		!samePortalCoreVisit(raw.TransportScope, current) || raw.TransportScope.MotionRevision == 0 || raw.TransportScope.MotionRevision > current.MotionRevision {
 		return nil
 	}

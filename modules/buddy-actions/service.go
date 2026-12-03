@@ -55,6 +55,7 @@ type Service struct {
 	clientControlLost, clientControlRestoring bool
 
 	actionsv1.UnimplementedBuddyActionsServer
+	actionsv1.UnimplementedBuddyGossipServer
 	mu                                         sync.Mutex
 	session                                    sessionAPI
 	dungeonTrace                               *dungeontrace.Recorder
@@ -198,6 +199,7 @@ type Service struct {
 	buffOp                               *buffAttempt
 	transportSequence                    uint64
 	lastTransportError                   error
+	gossip                               gossipTracker
 	flightpath                           flightpathTracker
 	flightpathActivation                 flightpathActivationTracker
 	areaTrigger                          areaTriggerTracker
@@ -1734,6 +1736,9 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	s.expireMeleeOperationLocked()
 	s.meleeWorldBoundaryLocked(packet.Opcode, p)
 	s.observeEncounterVisitLocked(packet.Opcode, p)
+	if s.observeGossipLocked(packet) {
+		return &emptypb.Empty{}, nil
+	}
 	if (packet.Opcode == opcode.SMSGLoginVerifyWorld || packet.Opcode == opcode.SMSGNewWorld) && validEncounterWorldEntry(p) {
 		s.summoning.visitScope = clonePortalScope(packet.TransportScope)
 		s.summoning.selectionAttempted = false

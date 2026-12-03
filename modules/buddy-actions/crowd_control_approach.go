@@ -9,7 +9,7 @@ import (
 // Physical route/LoS helpers implement caller-supplied positioning constraints.
 // Intent, Stealth, rank, retries and cast sequencing belong to the Lua policy.
 
-func (s *Service) crowdControlLineOfSightLocked(ctx context.Context, from, to position) bool {
+func (s *Service) staticLineOfSightLocked(ctx context.Context, mapID uint32, from, to position) (bool, error) {
 	ray := s.crowdControlSight
 	if ray == nil {
 		ray = func(ctx context.Context, root string, mapID uint32, a, b position) (bool, error) {
@@ -17,7 +17,11 @@ func (s *Service) crowdControlLineOfSightLocked(ctx context.Context, from, to po
 				buddynav.Point{X: a.x, Y: a.y, Z: a.z + 1.5}, buddynav.Point{X: b.x, Y: b.y, Z: b.z + 1.5})
 		}
 	}
-	clear, err := ray(ctx, s.navDataDir, s.posMap, from, to)
+	return ray(ctx, s.navDataDir, mapID, from, to)
+}
+
+func (s *Service) crowdControlLineOfSightLocked(ctx context.Context, from, to position) bool {
+	clear, err := s.staticLineOfSightLocked(ctx, s.posMap, from, to)
 	if err == nil {
 		return clear
 	}
