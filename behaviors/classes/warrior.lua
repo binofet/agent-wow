@@ -41,6 +41,30 @@ local function range(self,target,row,point,margin)
  local d=math.sqrt(total)
  return d>=(number(row.minRange) or 0) and d+margin<=(number(row.maxRange) or 0)
 end
+local function taunt_target(obs,self,focus,queue,spell,pulse_radius)
+ local group=(obs.party or {}).group or {}
+ if group.known~=true or group.inGroup~=true then return end
+ local function threatened_ally(npc)
+  local attack=(obs.engagement or {})[npc.guid]
+  local victim=attack and attack.victimGuid
+  local ally=victim and (obs.players or {})[victim]
+  if victim==obs.selfGuid or not ally or ally.guid~=victim or ally.present~=true or ally.aliveKnown~=true or ally.alive~=true or
+     ally.mapKnown~=true or ally.mapId~=obs.mapId or not range(self,npc,spell,npc,0) then return false end
+  for _,member in ipairs(group.members or {}) do
+   if member.guid==victim and member.online==true then return true end
+  end
+ end
+ if threatened_ally(focus) then return focus end
+ -- Taunt has its own explicit spell target. The shared kill order and
+ -- the tank's current swing stay on their original enemy.
+ for _,row in ipairs(queue or {}) do
+  if row.targetGuid~=focus.guid and row.engaged and not row.protected then
+   local npc=obs.targets[row.targetGuid]
+   if npc and npc.guid==row.targetGuid and threatened_ally(npc) and
+      not (pulse_radius and pulse_radius(obs,row.targetGuid)) then return npc end
+  end
+ end
+end
 local function settled_pose(npc,current_pose)
  local path=npc.trajectory
  if path and path.known and not path.stopped then
@@ -137,12 +161,12 @@ function M.import_state(c)
  for _,v in pairs(c.data.cooldowns) do if not number(v) or v<0 then return false end end
  state=c.data;inventory=nil;return true
 end
-function M.choose(frame,obs,target,sequence,intent,active_melee,targets,current_pose)
+function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_pose,queue,pulse_radius)
  proposed=nil
  local self=(obs.players or {})[obs.selfGuid]
  if not self or self.classKnown~=true or self.classId~=1 or self.powerKnown~=true or self.powerType~=1 or
-   self.aliveKnown~=true or self.alive~=true or not target or target.present~=true or target.aliveKnown~=true or target.alive~=true or
-   obs.targetProtectionOverflow==true or target.protected==true or target.attackable~=true or target.engaged~=true or #(frame.pending or {})~=0 then return end
+   self.aliveKnown~=true or self.alive~=true or not focus or focus.present~=true or focus.aliveKnown~=true or focus.alive~=true or
+   obs.targetProtectionOverflow==true or focus.protected==true or focus.attackable~=true or focus.engaged~=true or #(frame.pending or {})~=0 then return end
  local now=frame.clock and number(frame.clock.monotonicMs)
  if not now then return end
  if state.session~=obs.sessionId or state.self~=obs.selfGuid then state={session=obs.sessionId,self=obs.selfGuid,cooldowns={}} end
@@ -155,6 +179,11 @@ function M.choose(frame,obs,target,sequence,intent,active_melee,targets,current_
   local selected=rank(obs,family,now)
   if not selected then return end
   local row=selected.row
+  local target=focus
+  if family==355 then
+   target=taunt_target(obs,self,focus,queue,row,pulse_radius)
+   if not target then return end
+  end
   local point=target
   if family==845 then
    if obs.meleeKnown~=true or row.globalCooldownMs~=0 then return end
@@ -180,13 +209,10 @@ function M.choose(frame,obs,target,sequence,intent,active_melee,targets,current_
   return result
  end
  local tank=intent.role=='tank'
- local victim=(obs.engagement or {})[target.guid]
+ local victim=(obs.engagement or {})[focus.guid]
  victim=victim and victim.victimGuid
- if tank and victim and victim~=obs.selfGuid then
-  local group=(obs.party or {}).group or {}
-  if group.known==true and group.inGroup==true then for _,m in ipairs(group.members or {}) do
-   if m.guid==victim and m.online==true then local a=action(355);if a then return a end end
-  end end
+ if tank then
+  local a=action(355);if a then return a end
  end
  if not active_melee then return end -- begin ordinary autoswing first
  if tank and victim==obs.selfGuid and self.healthKnown==true and (self.maxHealth or 0)>0 and self.health/self.maxHealth<=M.tuning.shield_block_health_fraction then
@@ -204,7 +230,7 @@ function M.choose(frame,obs,target,sequence,intent,active_melee,targets,current_
  end
  local clap,cleave,travel
  if tank then
-  clap,cleave,travel=pack_choices(obs,self,target,targets,current_pose)
+  clap,cleave,travel=pack_choices(obs,self,focus,targets,current_pose)
   if clap then local a=action(6343,true);if a then return a end end
  end
  for _,family in ipairs(M.profiles[spec]) do
