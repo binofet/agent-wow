@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes as ct
+import json
 import os
 from pathlib import Path
 import re
@@ -303,6 +304,96 @@ def find_owned_window(display: str, work: Path) -> str | None:
         return match
 
 
+def write_all(fd, data):
+    pending = memoryview(data)
+    while pending:
+        pending = pending[os.write(fd, pending):]
+
+
+def unsigned_bytes(value):
+    return value.to_bytes(max(1, (value.bit_length() + 7) // 8), "big")
+
+
+def element_header(element, size):
+    # EBML reserves the value bits of all ones for an unknown element size.
+    for length in range(1, 9):
+        marker = 1 << (7 * length)
+        if size < marker - 1:
+            return unsigned_bytes(element) + (marker | size).to_bytes(length, "big")
+    raise CaptureError("desktop frame exceeds the Matroska element size limit")
+
+
+def element(element_id, data):
+    return element_header(element_id, len(data)) + data
+
+
+def uint_element(element_id, value):
+    return element(element_id, unsigned_bytes(value))
+
+
+class TimestampedFrames:
+    """Stream uncompressed BGR0 with capture-clock PTS through one video pipe."""
+
+    def __init__(self, fd, width, height, fps):
+        self.fd = fd
+        self.origin_ns = None
+        self.last_timestamp_ms = -1
+        header = element(0x1A45DFA3, b"".join((
+            uint_element(0x4286, 1), uint_element(0x42F7, 1),
+            uint_element(0x42F2, 4), uint_element(0x42F3, 8),
+            element(0x4282, b"matroska"), uint_element(0x4287, 4), uint_element(0x4285, 2),
+        )))
+        info = element(0x1549A966, b"".join((
+            uint_element(0x2AD7B1, 1_000_000),  # TimestampScale in nanoseconds
+            element(0x4D80, b"Warcraft Buddy"), element(0x5741, b"Warcraft Buddy"),
+        )))
+        video = element(0xE0, b"".join((
+            uint_element(0xB0, width), uint_element(0xBA, height), element(0x2EB524, b"BGR\0"),
+        )))
+        track = element(0xAE, b"".join((
+            uint_element(0xD7, 1), uint_element(0x73C5, 1), uint_element(0x83, 1),
+            element(0x86, b"V_UNCOMPRESSED"),
+            uint_element(0x23E383, 1_000_000_000 // fps), video,
+        )))
+        segment = bytes.fromhex("18538067 01ffffffffffffff")  # Unknown-sized Segment on a pipe.
+        write_all(fd, header + segment + info + element(0x1654AE6B, track))
+
+    def write_frame(self, pixels, captured_ns):
+        if self.origin_ns is None:
+            self.origin_ns = captured_ns
+        elapsed_ms = (captured_ns - self.origin_ns) // 1_000_000
+        # Preserve strict PTS order if two captures land in one timestamp tick.
+        self.last_timestamp_ms = max(self.last_timestamp_ms + 1, elapsed_ms)
+        stamp = uint_element(0xE7, self.last_timestamp_ms)
+        # One Cluster per frame keeps the relative SimpleBlock timestamp zero.
+        block = element_header(0xA3, 4 + len(pixels)) + b"\x81\0\0\x80"
+        write_all(self.fd, element_header(0x1F43B675, len(stamp) + len(block) + len(pixels)) + stamp + block)
+        write_all(self.fd, pixels)
+
+
+class CaptureHealth:
+    def __init__(self):
+        self.started_ns = time.monotonic_ns()
+        self.reported_ns = self.started_ns
+        self.frames = 0
+        self.readback_ns = 0
+        self.pipe_ns = 0
+
+    def report(self, *, final=False):
+        now = time.monotonic_ns()
+        if not final and now - self.reported_ns < 5_000_000_000:
+            return
+        self.reported_ns = now
+        elapsed = (now - self.started_ns) / 1e9
+        sample = {
+            "elapsedSeconds": round(elapsed, 3), "frames": self.frames,
+            "fps": round(self.frames / elapsed, 2) if elapsed else 0,
+            "readbackSeconds": round(self.readback_ns / 1e9, 3),
+            "pipeSeconds": round(self.pipe_ns / 1e9, 3),
+        }
+        print("desktop capture health " + json.dumps(sample), file=sys.stderr, flush=True)
+
+
 def rgb_masks(image_or_visual):
     return image_or_visual.red_mask, image_or_visual.green_mask, image_or_visual.blue_mask
 
@@ -336,7 +427,7 @@ def require_window(conn, window, width, height, *, capturing=False):
     return attrs
 
 
-def capture(display, work, window, width, height, fps, output_fd):
+def capture(display, work, window, width, height, fps, output_fd, *, timestamped=False):
     with Connection(display) as conn:
         if window <= 0 or window == conn.root or conn.title(window) != WOW_TITLE:
             raise CaptureError("selected X11 window is not the copied WoW viewer")
@@ -350,7 +441,9 @@ def capture(display, work, window, width, height, fps, output_fd):
         border, depth = attrs.border_width, attrs.depth
         conn.select_structure_events(window)
         pixmap = conn.name_pixmap(window)
+        health = CaptureHealth()
         try:
+            stream = TimestampedFrames(output_fd, width, height, fps) if timestamped else None
             interval = 1.0 / fps
             deadline = time.monotonic()
             while True:
@@ -361,21 +454,33 @@ def capture(display, work, window, width, height, fps, output_fd):
                     raise CaptureError("owned viewer window changed X11 process identity")
                 if (attrs.border_width, attrs.depth) != (border, depth):
                     raise CaptureError("owned viewer window changed border width or pixel depth")
+                read_started_ns = time.monotonic_ns()
                 image = conn.x11.XGetImage(conn.display, pixmap, border, border, width, height,
                                           ct.c_ulong(-1).value, Z_PIXMAP)
+                captured_ns = time.monotonic_ns()
+                health.readback_ns += captured_ns - read_started_ns
                 if not image:
                     raise CaptureError("could not read the owned viewer pixmap")
                 try:
                     conn.check_structure_events(width, height, border)
                     pixels = frame_pixels(image.contents, width, height, depth)
-                    while pixels:
-                        pixels = pixels[os.write(output_fd, pixels):]
+                    pipe_started_ns = time.monotonic_ns()
+                    try:
+                        if stream is not None:
+                            stream.write_frame(pixels, captured_ns)
+                        else:
+                            write_all(output_fd, pixels)
+                        health.frames += 1
+                    finally:
+                        health.pipe_ns += time.monotonic_ns() - pipe_started_ns
                 finally:
                     conn.x11.XDestroyImage(image)
+                health.report()
                 deadline = max(deadline + interval, time.monotonic())
                 time.sleep(max(0, deadline - time.monotonic()))
         finally:
             conn.x11.XFreePixmap(conn.display, pixmap)
+            health.report(final=True)
 
 
 def interrupt_capture(_signum, _frame):
@@ -384,7 +489,9 @@ def interrupt_capture(_signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
+    mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
     parser.add_argument("display")
     parser.add_argument("work", type=Path)
     parser.add_argument("window", type=lambda value: int(value, 16), nargs="?")
@@ -406,7 +513,7 @@ def main():
                 print(window)
         else:
             signal.signal(signal.SIGTERM, interrupt_capture)
-            capture(args.display, args.work, *capture_args, sys.stdout.fileno())
+            capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
     except (KeyboardInterrupt, BrokenPipeError):

@@ -1,4 +1,7 @@
 import ctypes as ct
+from contextlib import redirect_stderr
+from io import StringIO
+import json
 import os
 from pathlib import Path
 import secrets
@@ -73,6 +76,19 @@ class DesktopCaptureTest(unittest.TestCase):
                 with self.assertRaisesRegex(capture.CaptureError, "packed BGR0"):
                     capture.frame_pixels(image, 2, 1, 24)
                 setattr(image, field, previous)
+
+    def test_health_reports_monotonic_fps_and_separate_readback_and_pipe_time(self):
+        with patch.object(capture.time, "monotonic_ns", side_effect=[1_000_000_000, 7_000_000_000]):
+            health = capture.CaptureHealth()
+            health.frames = 90
+            health.readback_ns = 2_400_000_000
+            health.pipe_ns = 1_900_000_000
+            with redirect_stderr(StringIO()) as log:
+                health.report()
+        self.assertEqual(json.loads(log.getvalue().removeprefix("desktop capture health ")), {
+            "elapsedSeconds": 6.0, "frames": 90, "fps": 15.0,
+            "readbackSeconds": 2.4, "pipeSeconds": 1.9,
+        })
 
     def test_owner_requires_matching_uid_exact_prefix_and_stable_start(self):
         path = Path("/fixture/work")
