@@ -64,6 +64,9 @@ func (s *Session) recordOwnPose(scope *modv1.TransportScope, wire []byte) {
 		return
 	}
 	s.parsedOwnPose = &modv1.WorldPacket{TransportScope: cloneTransportScope(scope), Payload: append([]byte(nil), wire...)}
+	if s.bodyUpdates.ratePending {
+		s.bodyUpdates.signal()
+	}
 }
 
 func (s *Session) readKnockback(p *modv1.WorldPacket, landing bool) *modv1.WorldPacket {

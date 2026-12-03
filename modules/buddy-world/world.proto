@@ -81,6 +81,8 @@ message PlayerState {
   PassengerMovementFacts passenger_movement = 62;
   // Recipient-visible update fields for the currently observed player model.
   PlayerAppearance appearance = 63;
+  // Sparse, presently observed UnitMoveType rates. A row can have a zero rate.
+  repeated MovementRateObservation movement_rates = 64;
 }
 
 // Conditional MovementInfo transport tail, including a signed seat and the
@@ -916,4 +918,15 @@ service BuddyWorld {
   rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
   rpc ObserveClientMovement(ClientMovementRequest) returns (google.protobuf.Empty);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
+}
+
+message MovementRateObservation {
+  // Build 12340 order: walk, run, run back, swim, swim back, turn,
+  // flight, flight back, pitch. Translation is yd/s and rotation is rad/s.
+  uint32 move_type = 1;
+  float rate = 2;
+  uint32 source_opcode = 3;
+  uint64 age_ms = 4;
+  // Only controller orders carry a realm counter.
+  optional uint32 order_counter = 5;
 }

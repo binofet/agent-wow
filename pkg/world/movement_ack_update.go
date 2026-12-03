@@ -16,22 +16,23 @@ func (m *movementControl) objectUpdate(op uint16, body []byte, self uint64) {
 	if m.info == nil {
 		return
 	}
-	m.info, _ = scanControlObjectUpdate(op, body, self, m.info)
+	m.info, _, _ = scanControlObjectUpdate(op, body, self, m.info)
 }
 
 // The same complete record walk identifies a pending passenger transfer's
 // visibility updates. Its second result excludes every record for the mover.
-func scanControlObjectUpdate(op uint16, body []byte, self uint64, current []byte) ([]byte, bool) {
+func scanControlObjectUpdate(op uint16, body []byte, self uint64, current []byte) ([]byte, bool, *[9]float32) {
 	data, err := movementinfo.ObjectUpdatePayload(body, op == opcode.SMSGCompressedUpdateObject)
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	c := teleportCursor{body: data}
 	count := c.u32()
 	if count > 4096 {
-		return nil, false
+		return nil, false, nil
 	}
 	foreign := true
+	var rates *[9]float32
 	for range count {
 		kind := c.take(1)
 		if kind == nil {
@@ -62,13 +63,17 @@ func scanControlObjectUpdate(op uint16, body []byte, self uint64, current []byte
 				}
 				c.take(n)
 				if guid == self {
+					rates = nil
+					if movement.Flags&0x20 != 0 {
+						rates = &movement.Speeds
+					}
 					// Exclude the independent client timestamps. A complete
 					// stationary ground image can corroborate the old source,
 					// but this packet never establishes a new ROOT origin.
 					raw := movement.LivingWire
 					if !plainMovementInfo(current) || !plainMovementInfo(raw) || movement.Living.Flags&0x1ff != 0 ||
 						!bytes.Equal(raw[:6], current[:6]) || !bytes.Equal(raw[10:], current[10:]) {
-						return nil, false
+						current = nil
 					}
 				}
 			}
@@ -99,6 +104,7 @@ func scanControlObjectUpdate(op uint16, body []byte, self uint64, current []byte
 					foreign = false
 					if kind[0] == 4 {
 						current = nil
+						rates = nil
 					}
 				}
 			}
@@ -110,7 +116,7 @@ func scanControlObjectUpdate(op uint16, body []byte, self uint64, current []byte
 		}
 	}
 	if !c.complete() {
-		return nil, false
+		return nil, false, nil
 	}
-	return current, foreign
+	return current, foreign, rates
 }

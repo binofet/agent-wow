@@ -17,6 +17,7 @@ import (
 // object update. A skipped revision, physical write, or other incoming movement
 // can never join this interval. The session mutex protects these fields.
 type parsedBodyUpdates struct {
+	ratePending           bool
 	through, pending      uint64
 	self, follow, settled bodyUpdateRange
 	scope                 *modv1.TransportScope
@@ -163,6 +164,15 @@ func (u *parsedBodyUpdates) ownerStayedNear(after uint64, anchor movementinfo.Fo
 // An empty reason qualifies the original physical source. A pending callback
 // may justify waiting before the final socket drain, never after that drain.
 func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.TransportScope) (reason string, pending bool) {
+	if s.bodyUpdates.ratePending {
+		return "own_movement_rate_ack_pending", false
+	}
+	return s.poseProofLocked(ctx, before, current)
+}
+
+// Physical pose continuity is also needed to answer the realm while a speed
+// order is pending. Gameplay uses bodyProofLocked, which requires its ACK.
+func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.TransportScope) (reason string, pending bool) {
 	if s.state.Status != InWorld || current.GetSelfGuid() != s.state.Character.GUID || !sameBodyScope(before, current) ||
 		!proto.Equal(s.transportScopeSnapshot, current) || before.MotionRevision > current.MotionRevision {
 		return "body_or_visit_changed", false
