@@ -135,6 +135,89 @@ func TestWarriorArmsAndFuryUseLearnedSpecializationWithoutAoE(t *testing.T) {
 	}
 }
 
+func TestWarriorTauntsWitnessedSecondAttackerWithoutSwitchingKillTarget(t *testing.T) {
+	const companion, attacker = uint64(8), fallbackNPC + 1
+	for _, mode := range []string{"peel", "first_dead", "target_only", "conflicting_victim", "dead_teammate", "protected", "out_of_range", "prior_swing_needs_stop"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
+			obs.Party = &actionsv1.EncounterParty{Group: fallbackRoster(true)}
+			obs.Party.Group.Members = append(obs.Party.Group.Members, &partyv1.Member{Guid: companion, Online: true})
+			obs.Players[fallbackGUID(companion)] = fallbackPlayer(companion)
+			focus := obs.Targets[fallbackGUID(fallbackNPC)]
+			focus.Entry, focus.Health, focus.MaxHealth = 11461, 907, 6891
+			focus.AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: fallbackSelf, TargetKnown: true, TargetGuid: fallbackSelf}
+			addFallbackTarget(obs, attacker, 0, 8613)
+			second := obs.Targets[fallbackGUID(attacker)]
+			second.Entry, second.MaxHealth, second.X = 11465, 8613, 12
+			second.AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: companion, TargetKnown: true, TargetGuid: companion}
+			taunt := warriorRank(355, 1, 0)
+			taunt.MaxRange, taunt.GlobalCooldownMs, taunt.CategoryCooldownMs = 30, 0, 8000
+			obs.Spells["355"] = taunt
+			switch mode {
+			case "first_dead":
+				focus.Alive, focus.Health = proto.Bool(false), 0
+			case "target_only":
+				second.AttackObservation.VictimKnown = false
+			case "conflicting_victim":
+				second.AttackObservation.TargetGuid = fallbackSelf
+			case "dead_teammate":
+				obs.Players[fallbackGUID(companion)].Alive = proto.Bool(false)
+			case "protected":
+				second.Protected = true
+			case "out_of_range":
+				second.X = 31
+			case "prior_swing_needs_stop":
+				obs.ActiveMeleeTargetGuid = attacker
+			}
+			seq := p.observe(obs)
+			d := p.decide(seq)
+			action, _ := d.Output["action"].(map[string]any)
+			if mode == "first_dead" {
+				if d.Output["focusGuid"] != fallbackGUID(attacker) || action["capability"] != "melee_stop" || action["targetGuid"] != fallbackGUID(fallbackNPC) {
+					t.Fatal("dead first target must yield its existing swing", d.Output)
+				}
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: id, Outcome: behavior.ActionConfirmed}}); err != nil {
+					t.Fatal(err)
+				}
+				obs.ActiveMeleeTargetGuid = 0
+				out := p.decide(p.observe(obs)).Output
+				next, _ := out["action"].(map[string]any)
+				if out["focusGuid"] != fallbackGUID(attacker) || next["spellId"] != float64(355) || next["targetGuid"] != fallbackGUID(attacker) {
+					t.Fatal("surviving witnessed attacker did not take over", out)
+				}
+				return
+			}
+			if d.Output["focusGuid"] != fallbackGUID(fallbackNPC) {
+				t.Fatal("kill focus changed", d.Output)
+			}
+			if mode != "peel" {
+				if action["spellId"] == float64(355) || mode == "prior_swing_needs_stop" && action["capability"] != "melee_stop" {
+					t.Fatal("unsafe Taunt or missing cleanup", mode, d.Output)
+				}
+				return
+			}
+			targets, _ := action["targets"].(map[string]any)
+			if action["capability"] != "cast_spell" || action["spellId"] != float64(355) || action["targetGuid"] != fallbackGUID(attacker) ||
+				targets["mask"] != float64(2) || targets["objectGuid"] != fallbackGUID(attacker) || action["observationSequence"] != seq ||
+				action["sessionId"] != obs.SessionId || action["selfGuid"] != fallbackGUID(obs.SelfGuid) || action["visitId"] != fallbackGUID(obs.VisitId) {
+				t.Fatalf("expected Taunt on the second attacker while keeping the first kill target: %+v", d.Output)
+			}
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: id, Outcome: behavior.ActionUnknown}}); err != nil {
+				t.Fatal(err)
+			}
+			p.expectNoAction(p.observe(obs))
+		})
+	}
+}
+
 func TestWarriorBeginsOrdinarySwingBeforeSpendingRage(t *testing.T) {
 	p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
 	warriorShield(t, p)
