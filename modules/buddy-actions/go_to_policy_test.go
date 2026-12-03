@@ -240,3 +240,75 @@ func TestGoToExactReplacementRefusalRetiresOnlyOldToken(t *testing.T) {
 		t.Fatal("canceled task retried cleanup or touched the new token", out)
 	}
 }
+
+func TestGoToContinuesAfterKnownStoppedLeaseExpiry(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	old := p.s.interactionToken
+	goalX := p.currentTask()["routeGoal"].(map[string]any)["x"]
+	p.s.interactionUntil = p.s.now().Add(1200 * time.Millisecond)
+	stopped := p.dispatch("travel_to").(*actionsv1.State)
+	if stopped.Reason != "exploration_lease_changed_or_expiring" || stopped.MotionUnconfirmed || stopped.Moving || stopped.Traveling ||
+		!stopped.GetPosition().GetKnown() || !stopped.GetPosition().GetEstimated() || stopped.Position.X <= first.Start.X || stopped.Position.X >= first.Endpoint.X ||
+		countPackets(p.f, opcode.MSGMoveStartForward) != 1 || countPackets(p.f, opcode.MSGMoveStop) != 1 {
+		t.Fatal("fixture did not make positively stopped partial progress", stopped, p.f.packets)
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	out := p.step()
+	if p.currentTask() == nil || out["task"].(map[string]any)["phase"] == "complete" {
+		t.Fatal("finite lease expiry retired the explicit destination", out)
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("acquire_idle_interaction")
+	if p.s.interactionToken == "" || p.s.interactionToken == old {
+		t.Fatal("old lease was reused", p.s.interactionToken)
+	}
+	next := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	if next.Start.X != stopped.Position.X || next.Start.Revision == first.Start.Revision || p.currentTask()["routeGoal"].(map[string]any)["x"] != goalX {
+		t.Fatal("destination or stopped source was lost", first, next, stopped.Position)
+	}
+	p.dispatch("travel_to")
+	p.dispatch("instance_entry_status")
+	p.dispatch("plan_route_leg")
+	p.dispatch("travel_to")
+	p.dispatch("instance_entry_status")
+	if phase := p.step()["task"].(map[string]any)["phase"]; phase != "settled_at_destination" {
+		t.Fatal(phase)
+	}
+	p.dispatch("release_interaction")
+	if out = p.step(); out["task"].(map[string]any)["reason"] != "destination_at_client_estimate" || p.currentTask() != nil {
+		t.Fatal(out)
+	}
+}
+
+func TestGoToLeaseProgressWithUnsettledReceiptDoesNotReacquire(t *testing.T) {
+	for _, field := range []string{"moving", "traveling"} {
+		t.Run(field, func(t *testing.T) {
+			p := prepareGoTo(t, 16)
+			p.dispatch("plan_route_leg")
+			old := p.s.interactionToken
+			p.s.interactionUntil = p.s.now().Add(1200 * time.Millisecond)
+			action := p.action("travel_to")
+			id := p.reserve()
+			result := p.native(action).(*actionsv1.State)
+			if result.Reason != "exploration_lease_changed_or_expiring" || !result.GetPosition().GetEstimated() {
+				t.Fatal("fixture did not produce written lease progress", result)
+			}
+			if field == "moving" {
+				result.Moving = true
+			} else {
+				result.Traveling = true
+			}
+			p.receipt(id, action, result, false)
+			writes := len(p.f.packets)
+			for range 3 {
+				out := p.step()
+				if out["action"] != nil || out["task"].(map[string]any)["phase"] != "reconcile_travel_to" ||
+					p.s.interactionToken != old || len(p.f.packets) != writes || p.currentTask()["uncertain"] == nil || p.currentTask()["stoppedLeaseProgress"] != nil {
+					t.Fatal("unsettled result authorized cleanup or fresh acquisition", out, p.currentTask(), p.methods)
+				}
+			}
+		})
+	}
+}
