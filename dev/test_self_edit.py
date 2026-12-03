@@ -299,3 +299,29 @@ class DurablePolicyTests(unittest.TestCase):
             self.assertEqual(edit.policy_binding.prepare(root,4,changed,different,release)['policyFile'],str(different))
             source.write_text('return {decide=function() return {new=true} end}')
             self.assertEqual(edit.policy_binding.prepare(root,4,changed,source,release)['policyFile'],str(source))
+
+    def test_exact_legacy_anchor_migrates_once_without_guessing_changed_identity(self):
+        for change in ({},{'binary':'/unknown-prior-native'},{'config_dir':'/other-realm'}):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as folder:
+                root,source,identity,release=self.fixture(folder)
+                identity.update(binary='/native/current',binaryIdentity=[1,2,3,4],module_dir='/native/modules',config_dir='/realm/current')
+                launch=edit.policy_binding.prepare(root,4,identity,source,release)
+                edit.policy_binding.ready(root,4,launch,'body-a')
+                rpc=self.rpc(source.read_text());learned=rpc.source+'\n-- confirmed before Python upgrade'
+                self.assertTrue(edit.edit('apply',4,'body-a',rpc,learned,edit.digest(rpc.source),root)['startupBindingConfirmed'])
+                accepted=edit.policy_binding.object_json((root/'4'/'accepted.json').read_bytes())
+                legacy=edit.policy_binding.sha(edit.policy_binding.packed(dict(identity=identity,
+                    policyFile=str(source.absolute()),sourceRevision=edit.digest(source.read_text()),release=release)))
+                edit.policy_binding.write(root/'4'/'accepted.json',edit.policy_binding.packed(dict(accepted,anchor=legacy)))
+                current=dict(identity,**change)
+                selected=edit.policy_binding.prepare(root,4,current,source,release)
+                if change:
+                    self.assertEqual(selected['policyFile'],str(source))
+                    self.assertEqual(edit.policy_binding.object_json((root/'4'/'accepted.json').read_bytes())['anchor'],legacy)
+                else:
+                    self.assertEqual(Path(selected['policyFile']).read_text(),learned)
+                    migrated=edit.policy_binding.object_json((root/'4'/'accepted.json').read_bytes())
+                    self.assertEqual(migrated,dict(accepted,anchor=selected['anchor']))
+                    self.assertIsNone(edit.policy_binding.capture(root/'4','body-a',edit.digest(learned)))
+                    later=edit.policy_binding.prepare(root,4,dict(current,binary='/native/next'),source,release)
+                    self.assertEqual(Path(later['policyFile']).read_text(),learned)

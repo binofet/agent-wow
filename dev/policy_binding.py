@@ -91,17 +91,24 @@ def prepare(root, guid, identity, policy_file, release):
                            sourceRevision=sha(source), release=release)))
     with locked(root,guid) as actor:
         selected=Path(policy_file);revision=sha(source)
+        migrate=None
         raw=optional(actor/'accepted.json')
         if raw is not None:
             accepted=object_json(raw)
-            if accepted.get('anchor')==anchor:
+            # An old-format binding is portable only when its complete prior
+            # digest can be reproduced from this exact unchanged launch input.
+            legacy=sha(packed(dict(identity=identity, policyFile=str(Path(policy_file).absolute()),
+                                   sourceRevision=sha(source), release=release)))
+            if accepted.get('anchor') in (anchor,legacy):
                 revision=accepted.get('revision')
                 if not isinstance(revision,str) or re.fullmatch('[a-f0-9]{64}',revision) is None:
                     raise ValueError('Invalid accepted policy revision')
                 selected=actor/(revision+'.lua')
                 if sha(read(selected))!=revision:raise ValueError('Accepted policy source changed')
+                if accepted.get('anchor')!=anchor:migrate=packed(dict(accepted,anchor=anchor))
         # Invalidate previous-body promotion before this new process is entered.
         write(actor/'launch.json',packed(dict(anchor=anchor, sessionId=None, revision=revision)))
+        if migrate is not None:write(actor/'accepted.json',migrate)
     return dict(anchor=anchor, revision=revision, policyFile=str(selected))
 
 
