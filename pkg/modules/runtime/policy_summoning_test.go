@@ -138,6 +138,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 		o.Navigation = &actionsv1.NavigationObservation{Following: true, MovementOwner: follow.MovementOwner}
 		if g == recipient {
 			o.Players["14"] = makePlayer(g)
+			o.Players["14"].X = 140
 		} else {
 			for _, peer := range []uint64{caster, one, two} {
 				o.Players[strconv.FormatUint(peer, 10)] = makePlayer(peer)
@@ -145,6 +146,8 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 		}
 		if g == caster {
 			o.Spells = map[string]*actionsv1.EncounterSpell{"698": {Known: true, Ready: true, MetadataKnown: true, Capability: "generic"}}
+			o.Players["14"] = makePlayer(recipient)
+			o.Players["14"].X = 140 // Visible to the caster from elsewhere in the same instance.
 		}
 		actors[g] = &actor{vm: session, o: o, native: native}
 	}
@@ -343,6 +346,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	step(recipient, choice, "", "awaiting_recipient_decision")
 	choice["offerSequence"] = "9"
 	choice["accept"] = true
+	actors[recipient].o.Players["14"].PositionEstimated = true
 	step(recipient, choice, "respond_to_summon", "responding_to_observed_offer")
 	deliver(actors[recipient], behavior.ActionUnknown, false)
 	step(recipient, choice, "", "waiting_for_response_receipt")
@@ -352,13 +356,74 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	offer.RequestedAccept = proto.Bool(true)
 	step(recipient, nil, "", "awaiting_observed_regroup")
 	actors[recipient].o.Players["11"] = makePlayer(caster)
+	// A stopped peer's position age is time since its last movement packet.
+	actors[recipient].o.Players["11"].PositionAgeMs = 40_000
+	actors[recipient].o.Players["14"].PositionEstimated = false
 	step(recipient, nil, "", "awaiting_observed_regroup")
+	actors[recipient].o.Players["14"].X = 0
+	step(recipient, nil, "", "awaiting_observed_regroup")
+	// The first server update at the recipient's prior written XYZ does not
+	// establish displacement even if the caster is now beside it.
+	actors[recipient].o.Players["11"].X, actors[recipient].o.Players["14"].X = 140, 140
 	actors[recipient].o.Players["14"].PositionRevision++
+	step(recipient, nil, "", "awaiting_observed_regroup")
+	actors[recipient].o.Players["11"].X, actors[recipient].o.Players["14"].X = 0, 0
+	actors[recipient].o.Players["14"].PositionRevision++
+	actors[recipient].o.Players["14"].PositionAgeMs = 15_000
 	actors[recipient].o.Players["14"].PositionEstimated = true
 	step(recipient, nil, "", "awaiting_observed_regroup")
 	actors[recipient].o.Players["14"].PositionEstimated = false
+	actors[recipient].o.Players["11"].Moving = true
+	step(recipient, nil, "", "awaiting_observed_regroup")
+	actors[recipient].o.Players["11"].Moving = false
+	actors[recipient].o.Players["11"].PositionInferred = true
+	step(recipient, nil, "", "awaiting_observed_regroup")
+	actors[recipient].o.Players["11"].PositionInferred = false
 	step(recipient, nil, "movement_owner", "releasing_movement_ownership")
 	step(recipient, nil, "", "regroup_observed")
-	step(two, map[string]any{"task": "cancel_task", "id": "explicit"}, "movement_owner", "releasing_movement_ownership")
-	step(two, nil, "", "canceled")
+	for _, g := range []uint64{caster, two} {
+		o := actors[g].o
+		if g == two {
+			o.Players["14"] = makePlayer(recipient) // First local observation on this helper.
+		}
+		o.Players["14"].X = 0
+		o.Players["14"].PositionAgeMs = 15_000
+		o.Players["11"].PositionAgeMs = 40_000
+		o.Players["11"].PositionEstimated = g == caster // Actions' own written, revision-bound pose.
+		o.Players["14"].MapId = proto.Uint32(1)
+		step(g, nil, "", "awaiting_observed_regroup")
+		o.Players["14"].MapId = proto.Uint32(0)
+		if g == caster {
+			step(g, nil, "", "awaiting_observed_regroup") // Earlier visible row still has its old revision.
+			o.Players["14"].PositionRevision++
+		}
+		o.Players["11"].X, o.Players["14"].X = 30, 30 // The pair is together, away from the ritual.
+		o.Players["12"].X = 30
+		step(g, nil, "", "awaiting_observed_regroup")
+		o.Players["11"].X, o.Players["14"].X = 0, 0
+		o.Players["12"].X = 0
+		expected := "regroup_observed"
+		if g == two {
+			// Reload the original active task shape with its real token and
+			// portal. This schema had no pre-arrival position for a peer.
+			oldCheckpoint := "local b=(function()\n" + source + `
+end)()
+local export=b.export_state
+b.export_state=function()
+    local saved=export()
+    local t=saved.data.tasks.data.current
+    if t then t.mapId,t.recipientAbsent,t.recipientBaseline,t.stoneOrigin=nil,nil,nil,nil end
+    return saved
+end
+return b`
+			for _, policy := range []string{oldCheckpoint, source} {
+				if _, err := actors[g].vm.Reload(ctx, policy, actors[g].vm.Status().Revision); err != nil {
+					t.Fatal("reload active portal task", err)
+				}
+			}
+			expected = "regroup_present"
+		}
+		step(g, nil, "movement_owner", "releasing_movement_ownership")
+		step(g, nil, "", expected)
+	}
 }
