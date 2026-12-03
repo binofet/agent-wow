@@ -54,6 +54,11 @@ func portalDistanceSource(t *testing.T, yards string) string {
 }
 
 func TestPortalDistanceDefaultSightingUsesExactThreeDimensionalBoundary(t *testing.T) {
+	// The owner stays at the entrance while one ordinary follower crosses the
+	// boundary. Every sample must run its own decision on the default runtime.
+	s, f, _ := portalDistanceScene(t, position{})
+	portal := dungeonEntrances[2]
+	var observations uint64
 	for _, tc := range []struct {
 		name       string
 		offset     position
@@ -67,10 +72,26 @@ func TestPortalDistanceDefaultSightingUsesExactThreeDimensionalBoundary(t *testi
 		{"combined beyond", position{x: 27, z: 36.01}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, f, _ := portalDistanceFixture(t, tc.offset)
+			self := portal.center
+			self.x, self.y, self.z = self.x+tc.offset.x, self.y+tc.offset.y, self.z+tc.offset.z
+			putAtPortal(f.world.Self, portal.source, self)
+			f.world.Self.PositionRevision++
+			if !s.refreshPositionLocked(f.world) {
+				t.Fatal("could not observe the follower's new position")
+			}
+			previous := s.followPortal
+			s.observeDungeonPortalLocked(f.world, s.now())
+			observations++
+			if s.followPortal.portal.trigger != portal.trigger || s.followPortal.witness == 0 {
+				t.Fatal("did not observe the owner at the actual entrance", s.followPortal, s.formation.lastFailure)
+			}
 			if s.followPortal.catchingUp != tc.catchingUp || s.formation.runtime == nil ||
 				s.formation.sourceRevision == "" || s.formation.remote != nil || s.hostEncounterKey != "" || len(f.packets) != 0 {
 				t.Fatal("standalone sighting bypassed the actual default Lua 3D decision", s.followPortal, s.formation.sourceRevision, f.packets)
+			}
+			if s.formation.runtime.Status().Evaluations != observations ||
+				previous.witness != 0 && previous.catchingUp != tc.catchingUp && s.followPortal.witness <= previous.witness {
+				t.Fatal("distance observation reused an earlier decision or crossing witness", previous.witness, s.followPortal.witness, s.formation.runtime.Status())
 			}
 		})
 	}
