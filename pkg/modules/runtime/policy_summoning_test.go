@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	buddyactions "github.com/agent-wow/agent-wow/modules/buddy-actions"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
@@ -103,6 +104,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	type actor struct {
 		vm        *behavior.Session
 		o         *actionsv1.EncounterObservationResponse
+		native    *buddyactions.Service
 		inventory string
 		deferred  bool
 		actionID  uint64
@@ -125,6 +127,15 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 			WorldObservationRevision: 1, SpellbookKnown: true, Players: map[string]*actionsv1.EncounterPlayer{},
 			Party:     &actionsv1.EncounterParty{Group: proto.Clone(roster).(*partyv1.Group), Revision: 1},
 			Summoning: &actionsv1.SummoningObservation{SessionId: sid, SelfGuid: g, VisitId: 1}}
+		cb := &friendlyEncounterCallback{world: &worldv1.SnapshotResponse{VisitRevision: 1, Self: &worldv1.PlayerState{
+			Guid: g, Present: true, AliveKnown: true, Alive: true, HealthKnown: true, Health: 100, MaxHealth: 100, MapKnown: true,
+			PositionKnown: true, PositionRevision: 1, UnitFlagsKnown: true, MovementFlagsKnown: true}}, party: &partyv1.StateResponse{SessionId: sid, Group: roster}}
+		native := buddyactions.NewService(cb, g, sid)
+		follow, err := native.Follow(ctx, &actionsv1.ToggleRequest{Enabled: true})
+		if err != nil || !follow.GetFollowing() {
+			t.Fatal("ordinary follow was not active", follow, err)
+		}
+		o.Navigation = &actionsv1.NavigationObservation{Following: true, MovementOwner: follow.MovementOwner}
 		if g == recipient {
 			o.Players["14"] = makePlayer(g)
 		} else {
@@ -135,7 +146,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 		if g == caster {
 			o.Spells = map[string]*actionsv1.EncounterSpell{"698": {Known: true, Ready: true, MetadataKnown: true, Capability: "generic"}}
 		}
-		actors[g] = &actor{vm: session, o: o}
+		actors[g] = &actor{vm: session, o: o, native: native}
 	}
 	enqueue := func(a *actor, kind string, value map[string]any) string {
 		t.Helper()
@@ -174,7 +185,42 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 		if action != nil {
 			a.requestID, _ = out.Output["actionRequestId"].(string)
 			a.actionID, err = a.vm.ReserveAction(out)
-			if err != nil || a.requestID == "" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if capability == "movement_owner" {
+				mode, owner := action["mode"].(string), action["owner"].(string)
+				token, _ := action["token"].(string)
+				receipt := map[string]any{"mode": mode, "owner": owner, "capability": capability}
+				if owner != "task:explicit" {
+					t.Fatal("foreign movement owner", action)
+				}
+				if mode == "release" {
+					state, err := a.native.ReleaseMovement(ctx, &actionsv1.MovementOwnerRelease{SessionId: a.o.SessionId, SelfGuid: g, Owner: owner, Token: token})
+					if err != nil || state.GetMovementOwner().GetActive() || !state.GetFollowing() {
+						t.Fatal("release lost native follow intent", state, err)
+					}
+					a.o.Navigation.MovementOwner = state.MovementOwner
+				} else {
+					lease, err := a.native.AcquireMovement(ctx, &actionsv1.MovementOwnerRequest{SessionId: a.o.SessionId, SelfGuid: g,
+						Owner: owner, Token: token, LeaseMs: uint32(action["leaseMs"].(float64))})
+					if err != nil || lease.GetToken() == "" || !lease.GetState().GetMovementOwner().GetActive() {
+						t.Fatal("ritual did not acquire finite native ownership", lease, err)
+					}
+					a.native.Tick(ctx)
+					state, err := a.native.Status(ctx, nil)
+					if err != nil || state.Moving || !state.Following || state.Reason != "finite_movement_owner_active" {
+						t.Fatal("native follow moved the staged body", state, err)
+					}
+					a.o.Navigation.MovementOwner = state.MovementOwner
+					receipt["result"] = map[string]any{"token": lease.Token}
+				}
+				if _, err := a.vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: a.o.SessionId, ActionID: a.actionID, Outcome: behavior.ActionConfirmed, Payload: receipt}}); err != nil {
+					t.Fatal(err)
+				}
+				return action
+			}
+			if a.requestID == "" && capability != "approach_target" {
 				t.Fatal("unbound proposed summon stage", err, out.Output)
 			}
 			if !a.deferred {
@@ -188,10 +234,21 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	duplicate := maps.Clone(plan)
 	duplicate["helperTwoGuid"] = "12"
 	step(caster, duplicate, "", "invalid_party_summon_intent")
-	step(caster, plan, "", "waiting_for_ritual_and_shard")
-	for _, g := range []uint64{one, two, recipient} {
-		step(g, plan, "", "")
+	// The standing follow goal would place a helper outside the five-yard ritual reach.
+	for _, g := range []uint64{caster, one, two, recipient} {
+		step(g, plan, "movement_owner", "acquiring_movement_ownership")
 	}
+	actors[one].o.Players["12"].X = 5.94
+	a := step(one, nil, "approach_target", "approaching_warlock")
+	if a["targetGuid"] != "11" || a["rangeYards"].(float64) > 5 {
+		t.Fatal("helper did not approach the observed caster within ritual range", a)
+	}
+	actors[caster].o.Players["12"].X = 5.94
+	step(caster, nil, "", "waiting_for_two_helpers")
+	actors[one].o.Players["12"].X, actors[caster].o.Players["12"].X = 3, 3
+	actors[caster].o.Navigation.MovementOwner.RemainingMs = 1000
+	step(caster, nil, "movement_owner", "renewing_movement_ownership")
+	step(caster, nil, "", "waiting_for_ritual_and_shard")
 	stock := &inventoryv1.State{SessionId: actors[caster].o.SessionId, SelfGuid: caster, InventoryKnown: true, InventoryRevision: 1,
 		InventoryBags: []*worldv1.InventoryBag{{ContentsKnown: true, Slots: []*worldv1.BackpackSlot{{ItemGuid: 443, Entry: 6265, MetadataKnown: true, StackCount: 1}}}}}
 	actors[caster].inventory = enqueue(actors[caster], "inventory_observation", thermapluggPolicyJSON(t, stock))
@@ -210,8 +267,21 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 			TypeKnown: true, GameObjectType: kind, FlagsKnown: true, CreatedByKnown: true, CreatedByGuid: caster}
 	}
 	ritual, stone, channel := object(194108, 18), object(194097, 23), object(179944, 18)
+	ritual.X = -3 // Helper one is three yards from the caster but six from the actual object.
 	for _, g := range []uint64{one, two} {
 		actors[g].o.SummoningObjects = []*worldv1.GameObjectState{ritual}
+		if g == one {
+			helper := actors[one].o
+			if a := step(one, nil, "approach_target", "approaching_warlock"); a["rangeYards"] != float64(2) {
+				t.Fatal("helper ignored the measured object offset", a)
+			}
+			helper.Players["12"].Moving = true
+			helper.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: caster, VisitId: 1, RangeYards: 2}
+			if a := step(one, nil, "approach_target", "approaching_warlock"); a["rangeYards"] != float64(2) {
+				t.Fatal("moving helper reopened the outer radius", a)
+			}
+			helper.Players["12"].Moving, helper.Players["12"].X = false, 1.5
+		}
 		a := step(g, nil, "use_summoning_object", "using_assist")
 		if a["objectGuid"] != strconv.FormatUint(ritual.Guid, 10) || a["selectedMemberGuid"] != nil {
 			t.Fatal(a)
@@ -226,7 +296,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	}
 	step(caster, nil, "", "awaiting_selected_recipient")
 	actors[caster].o.Players["11"].SelectedTargetGuid = proto.Uint64(recipient)
-	a := step(caster, nil, "use_summoning_object", "using_stone")
+	a = step(caster, nil, "use_summoning_object", "using_stone")
 	if a["selectedMemberGuid"] != "14" || a["objectGuid"] != strconv.FormatUint(stone.Guid, 10) {
 		t.Fatal(a)
 	}
@@ -235,7 +305,18 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	}
 	step(one, nil, "", "awaiting_selected_recipient")
 	channel.CreatorSelectedTargetGuid = proto.Uint64(recipient)
+	actors[one].deferred = true
 	step(one, nil, "use_summoning_object", "using_channel")
+	deliver(actors[one], behavior.ActionUnknown, false)
+	step(one, map[string]any{"task": "cancel_task", "id": "explicit"}, "", "releasing_movement_ownership")
+	helper := actors[one]
+	if _, err := helper.vm.Reload(ctx, source, helper.vm.Status().Revision); err != nil {
+		t.Fatal("canceled ritual and original unknown channel must survive reload", err)
+	}
+	step(one, nil, "", "releasing_movement_ownership")
+	deliver(helper, behavior.ActionSettledUnverified, true)
+	step(one, nil, "movement_owner", "releasing_movement_ownership")
+	step(one, nil, "", "canceled")
 	step(two, nil, "", "awaiting_observed_regroup")
 	offer := &actionsv1.SummonOffer{VisitId: 1, Sequence: 7, SummonerGuid: caster, Pending: true, TimeoutMs: 90000}
 	actors[recipient].o.Summoning.Offer = offer
@@ -276,5 +357,8 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	actors[recipient].o.Players["14"].PositionEstimated = true
 	step(recipient, nil, "", "awaiting_observed_regroup")
 	actors[recipient].o.Players["14"].PositionEstimated = false
+	step(recipient, nil, "movement_owner", "releasing_movement_ownership")
 	step(recipient, nil, "", "regroup_observed")
+	step(two, map[string]any{"task": "cancel_task", "id": "explicit"}, "movement_owner", "releasing_movement_ownership")
+	step(two, nil, "", "canceled")
 }

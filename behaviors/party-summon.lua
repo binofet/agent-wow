@@ -2,6 +2,7 @@
 -- own current session and visit. Only the recipient can submit summon_decision
 -- for the offer its client actually received.
 local M = {tuning={regroup_yards=10, arrival_position_age_ms=5000}}
+local interaction_yards=5 -- Native UseSummoningObject checks this distance.
 local latest, inventory, inventory_sequence
 local roles={"warlockGuid","helperOneGuid","helperTwoGuid","recipientGuid"}
 
@@ -143,8 +144,10 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
     end
     if together and (not recipient or t.issued.response and t.decision.accept and
        (t.visitId~=obs.visitId or t.beforeResponse~=self.positionRevision)) then return finish("regroup_observed") end
-    if in_combat or not stationary(self) or (obs.navigation or {}).motionUnconfirmed==true then return view("waiting_for_safe_stationary_body") end
+    if in_combat or self.combatKnown~=true or self.inCombat~=false or self.movementKnown~=true or
+       (obs.navigation or {}).motionUnconfirmed==true then return view("waiting_for_safe_stationary_body") end
     if recipient then
+        if self.moving~=false then return view("waiting_for_safe_stationary_body") end
         local offer=s.offer
         if t.issued.response then return view("awaiting_observed_regroup") end
         if not offer or offer.pending~=true or offer.visitId~=obs.visitId or offer.summonerGuid~=t.warlockGuid or
@@ -163,8 +166,28 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
         if t.stoneGuid~=stone.guid then return view("portal_changed") end
     end
     local portal=t.stoneGuid
+    local needs_help=helper and (not portal and not t.issued.assist or portal and t.selfGuid==t.helperOneGuid and not t.issued.channel)
+    local motion=obs.targetMovement or {}
+    local own_walk=t.approached and motion.targetGuid==t.warlockGuid and motion.visitId==obs.visitId and t.approachRange and
+                   math.abs((motion.rangeYards or 0)-t.approachRange)<=.00001
+    local function approach(range)
+        if warlock.positionEstimated==true or warlock.positionInferred==true then return view("waiting_for_warlock") end
+        return view("approaching_warlock",nil,{capability="approach_target",observationSequence=sequence,
+            targetGuid=t.warlockGuid,rangeYards=range})
+    end
+    if self.moving~=false and not (needs_help and own_walk) then return view("waiting_for_safe_stationary_body") end
+    if needs_help and self.moving==true then return approach(motion.rangeYards) end
+    if needs_help and not nearby(self,warlock,interaction_yards) then return approach(interaction_yards) end
     local function use(stage,obj,target)
-        if not point(obj,obs.mapId) or not nearby(self,obj,5) then return view("waiting_in_ritual_range") end
+        if not point(obj,obs.mapId) then return view("waiting_in_ritual_range") end
+        if not nearby(self,obj,interaction_yards) then
+            -- A portal can be offset from its creator. Approach the observed
+            -- player only far enough to fit inside both real interaction radii.
+            local dx,dy,dz=(obj.x or 0)-(warlock.x or 0),(obj.y or 0)-(warlock.y or 0),(obj.z or 0)-(warlock.z or 0)
+            local range=interaction_yards-math.sqrt(dx*dx+dy*dy+dz*dz)
+            if needs_help and range>0 and not nearby(self,warlock,range) then return approach(range) end
+            return view("waiting_in_ritual_range")
+        end
         return view("using_"..stage,stage,{capability="use_summoning_object",objectGuid=obj.guid,
             expectedCreatorGuid=t.warlockGuid,expectedGroupGuid=t.groupGuid,
             expectedUseRevision=s.useRevision or "0",selectedMemberGuid=target,
@@ -174,7 +197,7 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
         local ritual,multiple=object(t,obs,194108,false)
         if multiple then return view("ambiguous_ritual") end
         for _,guid in ipairs({t.helperOneGuid,t.helperTwoGuid}) do
-            if not stationary(p[guid]) or not point(p[guid],obs.mapId) or not nearby(warlock,p[guid],5) then
+            if not stationary(p[guid]) or not point(p[guid],obs.mapId) or not nearby(warlock,p[guid],interaction_yards) then
                 return view("waiting_for_two_helpers")
             end
         end
@@ -192,7 +215,7 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
         return view("awaiting_warlock_portal")
     end
     if t.selfGuid==t.helperTwoGuid then return view("awaiting_observed_regroup") end
-    if not stationary(p[t.helperOneGuid]) or not point(p[t.helperOneGuid],obs.mapId) or not nearby(warlock,p[t.helperOneGuid],5) then
+    if not stationary(p[t.helperOneGuid]) or not point(p[t.helperOneGuid],obs.mapId) or not nearby(warlock,p[t.helperOneGuid],interaction_yards) then
         return view("waiting_for_summon_helper")
     end
     if not helper and warlock.selectedTargetGuid~=t.recipientGuid then
