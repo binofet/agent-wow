@@ -74,6 +74,16 @@ func TestFormationFollowSeparatesStackedPartyThenStaysStillThroughIdleTurns(t *t
 
 func TestFormationFollowSupportsHillsButNeverFallsBackAcrossBlockedMesh(t *testing.T) {
 	s, f, advance := formationRig(t, 1, 5)
+	// This fixture tests physical route safety; the separate watchdog tests
+	// retain the production default execution limit.
+	runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.formation.runtime = runtime
 	f.world.Owner.X += 12
 	f.world.Owner.Z += 3
 	toggle(t, s, true)
