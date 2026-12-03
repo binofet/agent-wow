@@ -626,9 +626,12 @@ def record(env):
                     return track["trackReady"]
 
                 wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
+            active["recordingStartedAt"] = time.time()
             status("recording", **active)
         while True:
             check_stop(logfile)
+            if args.record_desktop and update_capture_health(active["video"]):
+                status("recording", **active)
             time.sleep(1)
     except RecordingEnded as ending:
         terminal = ending.fields
@@ -644,6 +647,7 @@ def record(env):
         outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output,
                            desktop_eof=args.record_desktop and clean_stop)
         if video_segment is not None:
+            update_capture_health(active["video"])
             video_ready = recorded_video(video_segment)
             active["video"]["trackReady"] = video_ready
             if not video_ready and (video_started or video_segment.exists()):
@@ -675,6 +679,27 @@ def desktop_window(env):
     return window or None
 
 
+def update_capture_health(video):
+    prefix = b"desktop capture health "
+    try:
+        with (WORK / "desktop-capture.log").open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - 4096))
+            for line in reversed(log.read().splitlines()):
+                if line.startswith(prefix):
+                    try:
+                        sample = json.loads(line[len(prefix):])
+                    except ValueError:
+                        continue
+                    if isinstance(sample, dict) and sample != video.get("captureHealth"):
+                        video["captureHealth"] = sample
+                        return True
+                    return False
+    except OSError:
+        pass
+    return False
+
+
 def recorded_video(segment):
     if not segment.is_file():
         return False
@@ -701,12 +726,12 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
                             "-framerate", fps, "-i", DISPLAY])
         else:
             width, height = map(str, desktop_size)
-            capture = spawn("desktop_capture", [sys.executable, PACKAGE / "desktop_capture.py", DISPLAY, WORK,
-                                                  window, width, height, fps], "desktop-capture.log", env, stdout_pipe=True)
+            capture = spawn("desktop_capture", [sys.executable, PACKAGE / "desktop_capture.py", "--timestamped",
+                                                  DISPLAY, WORK, window, width, height, fps],
+                            "desktop-capture.log", env, stdout_pipe=True)
             input_pipe = sources.enter_context(capture.stdout)
             command.extend(["-thread_queue_size", "8", "-probesize", "32", "-analyzeduration", "0",
-                            "-f", "rawvideo", "-pixel_format", "bgr0", "-video_size", f"{width}x{height}",
-                            "-framerate", fps, "-i", "pipe:0"])
+                            "-f", "matroska", "-i", "pipe:0"])
         if audio is None:
             command.append("-an")
         else:
@@ -729,11 +754,11 @@ def encode_video(command, outfile, env, video, input_pipe, pass_fds, *, desktop_
     scale = (f"scale={video.record_width}:-2:flags=fast_bilinear" if video.record_width is not None
              else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
     command.extend(["-vf", scale + ",format=yuv420p", "-c:v", "libx264",
-                    "-preset", "veryfast", "-crf", "25", "-threads", "1"])
+                    "-preset", "veryfast", "-crf", "25"])
     if desktop_recording:
-        # Both desktop inputs have explicit formats. Publish initial encoded
-        # packets promptly so readiness can be measured before the first cut.
-        command.extend(["-tune", "zerolatency", "-segment_format_options",
+        # Preserve capture-clock PTS across gaps and publish early packets for readiness.
+        command.extend(["-fps_mode:v", "passthrough", "-enc_time_base:v", "1:1000",
+                        "-tune", "zerolatency", "-segment_format_options",
                         "flush_packets=1:cluster_time_limit=500"])
     command.extend([
                     "-g", str(2 * video.record_fps), "-sc_threshold", "0",
