@@ -4708,6 +4708,7 @@ class Conversation:
         self.poll_seconds = poll_seconds
         self.next_water_poll = 0
         self.peer_banter, self.social_stamp, self.social_scope = peer_banter, None, None
+        self.social_initiative_scope = None
         self.banter_seconds = banter_seconds
         self.last_activity = time.monotonic()
         self.next_banter = self.last_activity + banter_seconds
@@ -5003,6 +5004,7 @@ class Conversation:
         self.peer_remaining = 0
         if self.peer_banter:
             self.social_stamp, self.social_scope = None, None
+            self.social_initiative_scope = None
             self.next_banter = time.monotonic() + self.banter_seconds
         self.combat_review_active = None
         self.combat_reviewed.clear()
@@ -6244,6 +6246,16 @@ class Conversation:
         social_scope, social_peers = self.social_party() if self.peer_banter else (None, [])
         if self.peer_banter and (social_scope is None or not self.social_current(social_scope)):
             return
+        if self.peer_banter and self.social_initiative_scope != social_scope:
+            self.social_initiative_scope = social_scope
+            # Only the first unused initiative is phased. Named replies retain
+            # their immediately available slot, and never refill the interval.
+            if self.social_stamp is None:
+                identities = sorted({self.character_guid, *(integer(peer['guid']) for peer in social_peers)})
+                delay = self.banter_seconds * identities.index(self.character_guid) / len(identities)
+                self.next_banter = now + delay
+                if delay:
+                    return
         # Reserve before generation/write, including ambiguous errors. Incoming
         # peer traffic never replenishes this shared, per-actor social slot.
         if self.peer_banter:
