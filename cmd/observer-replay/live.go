@@ -25,11 +25,12 @@ var errMissingPose = errors.New("buddy has no current map position")
 var errBuddySessionChanged = errors.New("buddy session changed")
 
 type liveBuddy struct {
-	url       string
-	client    *http.Client
-	character ViewCharacter
-	session   string
-	initial   liveFrame
+	url          string
+	client       *http.Client
+	character    ViewCharacter
+	session      string
+	initial      liveFrame
+	presentation viewPresentation
 }
 
 type liveFrame struct {
@@ -187,6 +188,7 @@ func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
 			c.VisibleItemsKnown[slot.Slot] = true
 		}
 	}
+	c = withObservedVisibleItems(c, p.Appearance)
 	return liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}, nil
 }
 
@@ -251,7 +253,7 @@ func (b *liveBuddy) characterList() []byte {
 	if b.initial.pose.MapID == 349 {
 		c.ZoneID = 2100 // Maraudon
 	}
-	return liveCharacterList(c, b.initial.pose)
+	return liveCharacterList(b.presentation.character(c), b.initial.pose)
 }
 
 func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
@@ -263,6 +265,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 	}
 	previous.actor = keepAvatarAppearance(previous.actor, b.initial.actor)
 	b.publishNames(world, previous, party)
+	previous = b.presentation.frame(previous)
 	sequence := liveSequence{started: time.Now()}
 	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
 		return err
@@ -295,6 +298,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			next.actor = keepAvatarAppearance(next.actor, previous.actor)
 			visuals.commit(events)
 			b.publishNames(world, next, party)
+			next = b.presentation.frame(next)
 			if next.pose.MapID != previous.pose.MapID {
 				if err := b.transfer(ctx, world, next, &sequence); err != nil {
 					return err

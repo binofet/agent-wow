@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ùÓ
+¤Ö
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ì
 PlayerState
 guid (Rguid
@@ -829,7 +829,13 @@ session_id (	R	sessionId
 next_sequence (RnextSequence
 has_more (RhasMore;
 events (2#.warcraftbuddy.world.v1.CombatEventRevents:
-gaps (2&.warcraftbuddy.world.v1.CombatEventGapRgaps"ª
+gaps (2&.warcraftbuddy.world.v1.CombatEventGapRgaps"Ÿ
+PlayerVisibleItem
+slot (Rslot
+entry_id (H RentryIdˆ2
+packed_enchantment (HRpackedEnchantmentˆB
+	_entry_idB
+_packed_enchantment"³
 PlayerAppearance!
 gender_known (RgenderKnown
 gender (Rgender
@@ -847,7 +853,10 @@ hair_style
 
 hair_color (R	hairColor
 facial_hair (R
-facialHair2”
+facialHairN
+visible_items (2).warcraftbuddy.world.v1.PlayerVisibleItemRvisibleItems&
+player_flags (H RplayerFlagsˆB
+_player_flags2”
 
 BuddyWorld™
 QueryMovingTransportTemplate;.warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest<.warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse„

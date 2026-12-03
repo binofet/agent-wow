@@ -47,6 +47,9 @@ type observed struct {
 	isSelf                      bool
 	publicPlayer                bool
 	appearanceGenderKnown       bool
+	appearancePlayerFlagsKnown  bool
+	visibleItems                [playerVisibleItemSlots][2]uint32
+	visibleItemKnown            [playerVisibleItemSlots][2]bool
 	questLogKnown               bool
 	questLog                    [25][5]uint32
 	questRevision               uint64

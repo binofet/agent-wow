@@ -33,8 +33,21 @@ func main() {
 	worldPort := flag.Int("world-port", 18085, "local playback realm port")
 	trace := flag.Bool("trace", false, "log viewer opcodes without packet bodies")
 	keepOpen := flag.Bool("keep-open", false, "keep the local viewer in world when it requests logout during recording")
+	gear := flag.String("gear", "normal", "live viewer presentation only: normal observed gear or hide")
+	enchants := flag.String("enchants", "normal", "live viewer presentation only: normal observed enchantments or hide")
+	presentationPath := flag.String("presentation", "", "live viewer-only JSON version 1: players keyed by GUID with gear/enchants modes and slots keyed 0..18 with entryId/packedEnchantment overrides")
 	navigation := registerNavigationFlags()
 	flag.Parse()
+	presentation, err := loadPresentation(*gear, *enchants, *presentationPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *buddyPort == 0 && (*gear != "normal" || *enchants != "normal" || *presentationPath != "") {
+		log.Fatal("presentation settings require a live buddy viewer")
+	}
+	if *presentationPath != "" || *gear != "normal" || *enchants != "normal" {
+		log.Print("Viewer presentation overrides enabled; source observations and real equipment remain unchanged")
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	if navigation.requested() {
@@ -59,12 +72,12 @@ func main() {
 		log.Fatal("--buddy-gender must be male or female")
 	}
 	profile := ViewCharacter{GUID: *buddyGUID, Name: *buddyName, Gender: gender}
-	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen); err != nil {
+	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool) error {
+func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation ...viewPresentation) error {
 	var scene observerScene
 	realmName := "Buddy Playback"
 	if buddyPort != 0 {
@@ -74,6 +87,9 @@ func run(ctx context.Context, path string, buddyPort int, expectedSessionID stri
 		}
 		if expectedSessionID != "" && buddy.session != expectedSessionID {
 			return errors.New("live buddy session does not match --buddy-session")
+		}
+		if len(presentation) > 0 {
+			buddy.presentation = presentation[0]
 		}
 		scene, realmName = buddy, "Buddy Live"
 	} else {

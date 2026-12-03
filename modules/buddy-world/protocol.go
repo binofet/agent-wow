@@ -1092,12 +1092,20 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 					}
 				}
 			}
+			if p != nil && visiblePlayerItemField(field) && publicPlayerGUID(p.guid) {
+				slot, part := (field-playerVisibleItemFirst)/2, (field-playerVisibleItemFirst)%2
+				p.visibleItems[slot][part], p.visibleItemKnown[slot][part] = v, true
+				p.observedAt = now
+			}
 			if p != nil && (field <= playerFlags || field == playerCustomization || field == playerFacialStyle) && (!p.publicPlayer || publicPlayerField(field)) {
 				if field == gameObjectDynamic && movingTransportGUID(p.guid) {
 					p.transportFraction = &receivedPathFraction{source: source, at: now}
 				}
 				if p.corpseLivingOwner != 0 && (field == corpseOwner || field == corpseOwner+1) && p.fields[field] != v {
 					p.corpseLivingOwner = 0
+				}
+				if field == playerFlags && publicPlayerGUID(p.guid) {
+					p.appearancePlayerFlagsKnown = true
 				}
 				if field == unitBytes0 {
 					p.appearanceGenderKnown = true
