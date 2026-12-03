@@ -78,6 +78,13 @@ local RPC API for gameplay actions.`,
 			if moduleTimeout <= 0 {
 				return errors.New("--module-timeout must be greater than zero")
 			}
+			observerLivePath := observerLiveCapture
+			if !cmd.Flags().Changed("observer-live-capture") {
+				observerLivePath = os.Getenv("AGENT_WOW_OBSERVER_LIVE_CAPTURE")
+			}
+			if observerCapture != "" && observerLivePath != "" {
+				return errors.New("legacy and live spectator captures are mutually exclusive")
+			}
 			policy := config.Get().Policy
 			if cmd.Flags().Changed("policy-file") {
 				policy.File = policyFile
@@ -148,7 +155,7 @@ local RPC API for gameplay actions.`,
 			runtime := modrt.New(registry, nil, logger)
 			session, err := deps.play(playCtx, realm, saved, args[0], logger, world.Options{
 				Modules: runtime, ModuleTimeout: moduleTimeout, EntryTimeout: *timeout, ObserverCapturePath: observerCapture,
-				ObserverLiveCapturePath: observerLiveCapture,
+				ObserverLiveCapturePath: observerLivePath,
 			})
 			if err != nil {
 				return errors.Join(err, runtime.Close())
@@ -171,7 +178,7 @@ local RPC API for gameplay actions.`,
 	command.Flags().StringVar(&policyObservation, "policy-observation", "", "Reflected read feed as phase=module.alias")
 	command.Flags().StringSliceVar(&policyContext, "policy-context", nil, "Additional reflected reads for the same Lua decision, as phase=module.alias")
 	command.Flags().StringVar(&observerCapture, "observer-capture", "", "Record world packets and own movement to a new private file for local spectator playback")
-	command.Flags().StringVar(&observerLiveCapture, "observer-live-capture", "", "Stream the selected session's world frames and own movement to a new private local capture file")
+	command.Flags().StringVar(&observerLiveCapture, "observer-live-capture", "", "Stream world frames and own movement to a new private local file (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE)")
 	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
 }

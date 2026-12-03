@@ -161,6 +161,8 @@ func TestPlayCancellationGracefullyLogsOut(t *testing.T) {
 	}
 }
 func TestPlayCommandStartupTimeoutDoesNotLimitGameplay(t *testing.T) {
+	observedPath := filepath.Join(t.TempDir(), "spectator.ndjson")
+	t.Setenv("AGENT_WOW_OBSERVER_LIVE_CAPTURE", observedPath)
 	listener, err := worldrpc.Listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -175,6 +177,9 @@ func TestPlayCommandStartupTimeoutDoesNotLimitGameplay(t *testing.T) {
 	deps := characterCommands{play: func(ctx context.Context, r auth.Realm, a *auth.Session, selector string, logger *slog.Logger, opts world.Options) (playSession, error) {
 		if r != realm || *a != *saved || selector != "Mira" || logger == nil {
 			t.Error("wrong startup arguments")
+		}
+		if opts.ObserverLiveCapturePath != observedPath {
+			t.Errorf("launch environment lost the live spectator file: got %q", opts.ObserverLiveCapturePath)
 		}
 		startup = ctx
 		return s, nil
@@ -306,7 +311,7 @@ func TestPlayCommandListenerConfig(t *testing.T) {
 }
 
 func TestPlayArgumentValidation(t *testing.T) {
-	for _, args := range [][]string{{"play"}, {"play", " "}, {"play", "Mira", "--timeout", "0"}, {"play", "Mira", "--policy-execution-limit", "-1ms"}, {"play", "Mira", "--policy-source-bytes", "-1"}} {
+	for _, args := range [][]string{{"play"}, {"play", " "}, {"play", "Mira", "--timeout", "0"}, {"play", "Mira", "--policy-execution-limit", "-1ms"}, {"play", "Mira", "--policy-source-bytes", "-1"}, {"play", "Mira", "--observer-capture", "old.ndjson", "--observer-live-capture", "live.ndjson"}} {
 		command := characterCommands{}.command()
 		command.SetArgs(args)
 		command.SetErr(io.Discard)
