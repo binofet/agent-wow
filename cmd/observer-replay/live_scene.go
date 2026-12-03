@@ -31,7 +31,15 @@ type liveObservedUnit struct {
 	UnitBytes1                                 *uint32 `json:"unitBytes1"`
 }
 
+type liveVisibleItem struct {
+	Slot              uint32
+	EntryID           *uint32
+	PackedEnchantment *uint32
+}
+
 type liveAppearance struct {
+	PlayerFlags                                        *uint32
+	VisibleItems                                       []liveVisibleItem
 	GenderKnown, MountDisplayKnown, CustomizationKnown bool
 	Gender, DisplayID, NativeDisplayID, MountDisplayID uint32
 	Skin, Face, HairStyle, HairColor, FacialHair       uint8
@@ -68,6 +76,7 @@ func (s liveSnapshot) scene(mapID uint32, self uint64) map[uint64]liveSceneUnit 
 			c.MountDisplayID, c.MountDisplayKnown = a.MountDisplayID, a.MountDisplayKnown
 			c.CustomizationKnown = a.CustomizationKnown
 			c.Skin, c.Face, c.HairStyle, c.HairColor, c.FacialHair = a.Skin, a.Face, a.HairStyle, a.HairColor, a.FacialHair
+			c = withObservedVisibleItems(c, a)
 			if !validViewerCharacter(c) {
 				return
 			}
@@ -141,7 +150,11 @@ func (u liveSceneUnit) fields() []viewUpdateField {
 		fields = append(fields, viewUpdateField{0x45, c.MountDisplayID})
 	}
 	if u.player {
+		if c.PlayerFlagsKnown {
+			fields = append(fields, viewUpdateField{0x96, c.PlayerFlags})
+		}
 		fields = appendViewCustomization(fields, c)
+		fields = appendViewItems(fields, c)
 	}
 	sort.Slice(fields, func(i, j int) bool { return fields[i].index < fields[j].index })
 	return fields
@@ -251,4 +264,28 @@ func equalSceneFields(a, b []viewUpdateField) bool {
 		}
 	}
 	return true
+}
+
+func withObservedVisibleItems(c ViewCharacter, a *liveAppearance) ViewCharacter {
+	if a == nil {
+		return c
+	}
+	if a.PlayerFlags != nil {
+		c.PlayerFlags = *a.PlayerFlags
+		c.PlayerFlagsKnown = true
+	}
+	for _, item := range a.VisibleItems {
+		if item.Slot >= 19 {
+			continue
+		}
+		if item.EntryID != nil {
+			c.VisibleItems[item.Slot] = *item.EntryID
+			c.VisibleItemsKnown[item.Slot] = true
+		}
+		if item.PackedEnchantment != nil {
+			c.VisibleEnchantments[item.Slot] = *item.PackedEnchantment
+			c.VisibleEnchantmentsKnown[item.Slot] = true
+		}
+	}
+	return c
 }

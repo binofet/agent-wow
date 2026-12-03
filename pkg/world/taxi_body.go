@@ -61,9 +61,18 @@ func (s *Session) recordTaxiBodyOrigin(scope *modv1.TransportScope, data []byte)
 		return
 	}
 	s.taxiBodyOrigin = &modv1.WorldPacket{TransportScope: cloneTransportScope(scope), Payload: append([]byte(nil), data...)}
+	if s.bodyUpdates.ratePending {
+		s.bodyUpdates.signal()
+	}
 }
 
 func (e *engine) taxiBodyFrameCurrent(payload []byte) bool {
+	e.s.mu.RLock()
+	defer e.s.mu.RUnlock()
+	return e.taxiBodyFrameCurrentLocked(payload)
+}
+
+func (e *engine) taxiBodyFrameCurrentLocked(payload []byte) bool {
 	g, current := &e.taxiBody, e.transport.scope
 	if !g.active() || !current.GetVisitBound() || current.GetSelfGuid() == 0 || g.booking == nil ||
 		g.booking.ConnectionId != current.ConnectionId || g.booking.SelfGuid != current.SelfGuid || current.MotionRevision <= g.booking.MotionRevision {
@@ -81,8 +90,6 @@ func (e *engine) taxiBodyFrameCurrent(payload []byte) bool {
 	if !ok || !i.AllFinite() {
 		return false
 	}
-	e.s.mu.RLock()
-	defer e.s.mu.RUnlock()
 	r := e.s.taxiBodyOrigin
 	return r != nil && proto.Equal(r.TransportScope, current) && len(r.Payload) == modcb.TaxiBodyOriginSize &&
 		binary.LittleEndian.Uint64(r.Payload) > g.booking.MotionRevision &&

@@ -81,6 +81,8 @@ message PlayerState {
   PassengerMovementFacts passenger_movement = 62;
   // Recipient-visible update fields for the currently observed player model.
   PlayerAppearance appearance = 63;
+  // Sparse, presently observed UnitMoveType rates. A row can have a zero rate.
+  repeated MovementRateObservation movement_rates = 64;
 }
 
 // Conditional MovementInfo transport tail, including a signed seat and the
@@ -891,6 +893,16 @@ message CombatEventsResponse {
   repeated CombatEventGap gaps = 8;
 }
 
+// Public PLAYER_VISIBLE_ITEM_1_ENTRYID and ENCHANTMENT, not item GUIDs or bags.
+message PlayerVisibleItem {
+  // Zero-based equipment slot, 0 through 18.
+  uint32 slot = 1;
+  // Presence includes known empty zero from a complete PLAYER CREATE.
+  optional uint32 entry_id = 2;
+  // Low16 permanent enchant ID, high16 temporary enchant ID, as received.
+  optional uint32 packed_enchantment = 3;
+}
+
 message PlayerAppearance {
   bool gender_known = 1;
   uint32 gender = 2;
@@ -905,6 +917,9 @@ message PlayerAppearance {
   uint32 hair_style = 10;
   uint32 hair_color = 11;
   uint32 facial_hair = 12;
+  repeated PlayerVisibleItem visible_items = 13;
+  // Public PLAYER_FLAGS, including observed hide-helm/hide-cloak preference.
+  optional uint32 player_flags = 14;
 }
 
 service BuddyWorld {
@@ -916,4 +931,15 @@ service BuddyWorld {
   rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
   rpc ObserveClientMovement(ClientMovementRequest) returns (google.protobuf.Empty);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
+}
+
+message MovementRateObservation {
+  // Build 12340 order: walk, run, run back, swim, swim back, turn,
+  // flight, flight back, pitch. Translation is yd/s and rotation is rad/s.
+  uint32 move_type = 1;
+  float rate = 2;
+  uint32 source_opcode = 3;
+  uint64 age_ms = 4;
+  // Only controller orders carry a realm counter.
+  optional uint32 order_counter = 5;
 }

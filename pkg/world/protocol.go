@@ -21,7 +21,15 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 		if op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld || op == opcode.MSGMoveTeleportAck {
 			clock = e.timestamp()
 		}
-		e.movement.observed(op, body, e.s.state.Character.GUID, clock)
+		if (op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject) && len(e.rates.current) != 0 {
+			var rates *[9]float32
+			e.movement.info, _, rates = scanControlObjectUpdate(op, body, e.s.state.Character.GUID, e.movement.info)
+			if rates != nil {
+				e.rates.observeLiving(*rates, e.transport.scope.MotionRevision)
+			}
+		} else {
+			e.movement.observed(op, body, e.s.state.Character.GUID, clock)
+		}
 	}
 	switch op {
 	case opcode.SMSGLoginVerifyWorld:

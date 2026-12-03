@@ -64,6 +64,9 @@ func (s *Session) recordOwnPose(scope *modv1.TransportScope, wire []byte) {
 		return
 	}
 	s.parsedOwnPose = &modv1.WorldPacket{TransportScope: cloneTransportScope(scope), Payload: append([]byte(nil), wire...)}
+	if s.bodyUpdates.ratePending {
+		s.bodyUpdates.signal()
+	}
 }
 
 func (s *Session) readKnockback(p *modv1.WorldPacket, landing bool) *modv1.WorldPacket {
@@ -117,7 +120,7 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
 	ctx := modsession.WithSelfBodyInput(context.Background())
 	current := e.transport.scope
 	proved := func(p *modv1.WorldPacket) bool {
-		return p != nil && e.s.bodyProof(ctx, p.TransportScope, current) == ""
+		return p != nil && !e.rates.entered && !e.rates.overflow && e.s.protocolPoseCurrent(ctx, p.TransportScope, current)
 	}
 	// Give the ordered World parser its existing bounded window to commit a
 	// just-received CREATE/correction or classify intervening object updates.
@@ -131,7 +134,7 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
 		// The reader had this order before the owner committed another move.
 		return movementinfo.Info{}, false
 	}
-	if k := e.impulse; k != nil && !k.finished && e.s.bodyProof(ctx, k.lastScope, current) == "" {
+	if k := e.impulse; k != nil && !k.finished && !e.rates.entered && !e.rates.overflow && e.s.protocolPoseCurrent(ctx, k.lastScope, current) {
 		if k.contact == nil || receivedAt.IsZero() || receivedAt.Before(k.ackAt) {
 			return movementinfo.Info{}, false
 		}

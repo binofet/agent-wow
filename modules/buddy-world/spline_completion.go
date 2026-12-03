@@ -117,7 +117,8 @@ func (s *Service) invalidateMotionLocked(reason string, flagsUnknown bool) {
 }
 
 func potentialMotionOpcode(op uint32) bool {
-	return movementOpcode(op) || op == opcode.MSGMoveTeleportAck || op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject || op == opcode.SMSGDestroyObject || op == opcode.SMSGMonsterMove || op == opcode.SMSGMonsterMoveTransport || op == opcode.SMSGMoveKnockBack || op == opcode.SMSGForceMoveRoot || op == opcode.SMSGForceMoveUnroot || op == opcode.SMSGForceRunSpeedChange || op == opcode.SMSGForceWalkSpeedChange || op == opcode.SMSGClientControlUpdate || op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld || op == opcode.SMSGTransferPending
+	family, rate := movementinfo.RateFamilyFor(op)
+	return rate && op == uint32(family.Order) || movementOpcode(op) || op == opcode.MSGMoveTeleportAck || op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject || op == opcode.SMSGDestroyObject || op == opcode.SMSGMonsterMove || op == opcode.SMSGMonsterMoveTransport || op == opcode.SMSGMoveKnockBack || op == opcode.SMSGForceMoveRoot || op == opcode.SMSGForceMoveUnroot || op == opcode.SMSGClientControlUpdate || op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld || op == opcode.SMSGTransferPending
 }
 
 func (s *Service) invalidateMalformedMotionLocked(packet *modv1.WorldPacket) {

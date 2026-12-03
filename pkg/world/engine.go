@@ -35,6 +35,7 @@ type engine struct {
 	pingSequence, latency uint32
 	pings                 map[uint32]time.Time
 	movement              movementControl
+	rates                 movementRateOrders
 	transport             transportScopeState
 	taxiBody              taxiBodyGuard
 	writeSerial           uint64
@@ -234,11 +235,27 @@ func (e *engine) loop(packets <-chan packet) error {
 		return nil
 	}
 	for {
+		var rateReady <-chan struct{}
+		if len(e.rates.pending) != 0 {
+			e.s.mu.Lock()
+			if e.s.bodyUpdates.changed == nil {
+				e.s.bodyUpdates.changed = make(chan struct{})
+			}
+			rateReady = e.s.bodyUpdates.changed
+			e.s.mu.Unlock()
+			e.beforeScopedWrite = drain
+			err := e.flushMovementRates()
+			e.beforeScopedWrite = nil
+			if err != nil {
+				return err
+			}
+		}
 		var knockbackDue <-chan time.Time
 		if e.impulse != nil {
 			knockbackDue = e.impulse.next
 		}
 		select {
+		case <-rateReady:
 		case <-e.s.knockbackReady:
 			e.startKnockbackPlan()
 		case <-knockbackDue:

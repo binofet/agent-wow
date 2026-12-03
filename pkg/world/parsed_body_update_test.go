@@ -106,6 +106,9 @@ func (c *bodyContinuitySession) deliver(p *modv1.WorldPacket) string {
 	if rows := tr.md.Get(modcb.KnockbackPoseTrailer); len(rows) == 1 {
 		c.e.s.recordOwnPose(p.TransportScope, []byte(rows[0]))
 	}
+	if rows := tr.md.Get(modcb.TaxiBodyOriginTrailer); len(rows) == 1 {
+		c.e.s.recordTaxiBodyOrigin(p.TransportScope, []byte(rows[0]))
+	}
 	result := modcb.BodyUpdateResult(tr.md.Get(modcb.BodyInputUpdateTrailer), tr.md.Get(modcb.BodyInputBarrierTrailer))
 	if _, relevant := movementinfo.RouteHullSubject(p.Opcode, p.Payload); relevant {
 		c.e.s.recordRouteHulls(p.TransportScope, tr.md.Get(modcb.RouteHullTrailer))
@@ -677,8 +680,8 @@ func TestSettledStopAcrossSplineFlagChanges(t *testing.T) {
 					if reason != "" || report == nil || report.Opcode != opcode.MSGMoveStop || !bytes.Equal(report.Payload, stop) || !proto.Equal(report.TransportScope, before) || !proto.Equal(before, c.e.transport.scope) {
 						t.Fatal("lost the original settled STOP", reason, report)
 					}
-					// A different spline layout must still invalidate that same STOP.
-					c.observe(opcode.SMSGSplineSetRunSpeed, binary.LittleEndian.AppendUint32(slices.Clone(foreign), math.Float32bits(7)))
+					// An unclassified movement envelope still invalidates this STOP.
+					c.observe(opcode.SMSGCompressedMoves, foreign)
 					report, reason = c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), "")
 				}
 				if report != nil || reason == "" || c.e.transport.scope.MotionRevision != before.MotionRevision+1 || conn.writes != 1 {
@@ -818,7 +821,7 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 	if root == "" {
 		t.Skip("set BUDDY_NAV_POOL_TEST_DATA_DIR to the copied navigation assets")
 	}
-	for _, timing := range []string{"before_start", "after_start", "own_death_before_start"} {
+	for _, timing := range []string{"before_start", "after_start", "own_death_before_start", "settled_swim_rate", "settled_run_rate"} {
 		t.Run(timing, func(t *testing.T) {
 			base, conn := newBodyContinuitySession(t)
 			c := &idleGroundTripSession{bodyContinuitySession: base}
@@ -873,6 +876,33 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 			if len(conn.opcodes) < 3 || conn.opcodes[0] != opcode.MSGMoveStartForward || !slices.Contains(conn.opcodes, opcode.MSGMoveHeartbeat) ||
 				conn.opcodes[len(conn.opcodes)-1] != opcode.MSGMoveStop || state.GetMoving() || state.GetMotionUnconfirmed() || state.GetReason() != "exploration_within_distance" {
 				t.Fatal("ordinary leased ground trip did not finish at rest", state, conn.opcodes)
+			}
+			if timing == "settled_swim_rate" || timing == "settled_run_rate" {
+				op := uint16(opcode.SMSGForceSwimSpeedChange)
+				if timing == "settled_run_rate" {
+					op = opcode.SMSGForceRunSpeedChange
+				}
+				method, ok := worldRateRoutes(t).Packet(op)
+				if !ok || method.Path() != "/warcraftbuddy.world.v1.BuddyWorld/OnPacket" {
+					t.Fatal("rate cannot reach the selected World module", op)
+				}
+				_, packet := c.observe(op, rateTestOrder(99, op, 16, 7))
+				if _, err := a.OnPacket(ctx, packet); err != nil {
+					t.Fatal(err)
+				}
+				family, _ := movementinfo.RateFamilyFor(uint32(op))
+				if err := c.e.flushMovementRates(); err != nil || conn.opcodes[len(conn.opcodes)-1] != uint32(family.Ack) {
+					t.Fatal("missing physical speed ACK", err, conn.opcodes)
+				}
+				before := len(conn.opcodes)
+				state, err = a.TravelTo(ctx, &actionsv1.TravelToRequest{Token: lease.Token, MapId: 0, X: x, Y: y, Z: z, ArrivalDistance: 3})
+				frames := conn.opcodes[before:]
+				if err != nil || len(frames) < 3 || frames[0] != opcode.MSGMoveStartForward || frames[len(frames)-1] != opcode.MSGMoveStop ||
+					state.GetMotionUnconfirmed() || state.GetReason() != "exploration_within_distance" {
+					w, _ := c.w.Snapshot(ctx, &worldv1.SnapshotRequest{})
+					report, reason := c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), "")
+					t.Fatalf("fresh trip: %v %s frames=%v; world=%d STOP=%d core=%d proof=%q", err, state.GetReason(), frames, w.GetSelfMotionAuthority().GetTransportScope().GetMotionRevision(), report.GetTransportScope().GetMotionRevision(), c.e.transport.scope.MotionRevision, reason)
+				}
 			}
 		})
 	}
