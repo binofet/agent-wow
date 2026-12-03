@@ -1166,7 +1166,7 @@ local function ranged_travel_safe(obs,row,in_combat,attack_age_limit)
     return true
 end
 
-local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task_view)
+local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task_view,directed_pull)
     out.rangedStance=status
     if not row then
         local hold,ground=state.rangedHold,state.rangedGround
@@ -1353,6 +1353,12 @@ local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task
            not movement.position_failure(id) and in_role_range(from,point,minimum,maximum)) then
             status.phase="stationary_role_action";status.positionReady=false;return
         end
+    end
+    if directed_pull then
+        status.yieldingToTask=directed_pull.id
+        if ranged_hold(obs,frame,out,row,status,false,nearest) then return end
+        status.phase="yielded_to_directed_pull_task"
+        return -- Existing exact own hold only; no token borrowing or native override.
     end
     if ranged_hold(obs,frame,out,row,status,true,nearest) then return end
     if row.combatStandoff and obs.hostTargetRangeBandSupported==true and complete and row.anchorGuid then
