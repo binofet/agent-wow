@@ -31,7 +31,7 @@ local function finish(task,reason) task.finishing=task.finishing or reason end
 local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
         targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast}
-    if task.kind=="enter_instance" then state.retired[task.id]={reason=task.finishing,task=task}
+    if task.kind=="enter_instance" or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
 end
@@ -257,11 +257,6 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
     if not task then return {status=state.inputError and {phase=state.inputError} or state.last} end
-    if task.kind=="party_summon" and summoning then
-        local view=summoning.step(task,obs,frame,sequence,in_combat,can_act)
-        if view.done then pop(task) end
-        return view
-    end
     if destination_task(task.kind) then
         if task.kind=="go_to" then task.pausedForEncounter=pause_rally==true or nil end
         local view=instance_entry and instance_entry.step(task,obs,frame,sequence,in_combat,can_act)
@@ -277,13 +272,16 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if state.next then state.retired[state.next.id]="body_changed";state.next=nil end
         return {status=state.last}
     end
+    -- The recipient can legitimately change visit after accepting its exact
+    -- offer. The ritual checks that transition and observes arrival itself.
+    local ritual=task.kind=="party_summon" and summoning and summoning.step(task,obs,frame,sequence,in_combat,can_act)
     local clock=frame.clock
     local nav=obs.navigation or {}
     if type(clock)~="table" or not number(clock.monotonicMs) then return {status=status(task,"task_clock_unavailable")} end
     local now=clock.monotonicMs
     local owner=nav.movementOwner
     if type(owner)~="table" then return {status=status(task,"movement_owner_unavailable")} end
-    if bound and (bound.visitId~=obs.visitId or bound.mapId~=obs.mapId) then finish(task,"visit_changed") end
+    if bound and not ritual and (bound.visitId~=obs.visitId or bound.mapId~=obs.mapId) then finish(task,"visit_changed") end
     if self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
     local here=task.kind=="wait_here"
     if here and revision(nav.followRevision) then
@@ -299,14 +297,14 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
        players[task.ownerGuid].alive==false then finish(task,"owner_dead") end
     if task.uncertain then
         task.uncertainUntil=task.uncertainUntil or now+M.tuning.lease_ms
-        if now<task.uncertainUntil or owner.active==true or here and
+        if now<task.uncertainUntil or owner.active==true or (here or ritual) and
            (type(frame.pending)~="table" or #frame.pending~=0 or nav.motionUnconfirmed==true or
             not self or self.movementKnown~=true or self.moving==true) then
-            return {status=status(task,"reconciling_movement_ownership"),hold=true,task=task}
+            return {status=status(task,"reconciling_movement_ownership"),hold=not ritual or ritual.hold,task=task}
         end
         task.uncertain,task.uncertainUntil,task.token,task.granted=nil,nil,nil,nil
     end
-    if task.released then
+    if task.released and not ritual then
         if task.pausedForEncounter and not task.finishing then
             task.released,task.granted,task.approached,task.stopIssued=nil,nil,nil,nil
         else pop(task);return {status=state.last} end
@@ -330,7 +328,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             task.operation,task.token,task.granted=nil,nil,nil
             task.refusal="movement_lease_absence_observed_after_orphaned_receipt"
         end
-        if task.operation then return {status=status(task,"waiting_for_movement_ownership"),hold=true,task=task} end
+        if task.operation then return {status=status(task,"waiting_for_movement_ownership"),hold=not ritual or ritual.hold,task=task} end
     end
     if task.token and (owner.active~=true or owner.owner~="task:"..task.id) then
         task.token,task.granted=nil,nil
@@ -369,12 +367,15 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             end
         end
         if task.token and owner.active==true and owner.owner=="task:"..task.id then
-            if rally and bound and bound.visitId==obs.visitId and bound.mapId==obs.mapId then
+            local motion=obs.targetMovement or {}
+            local staging=ritual and task.approached and motion.visitId==obs.visitId and
+                motion.targetGuid==task.approachGuid and task.approachRange and math.abs((motion.rangeYards or 0)-task.approachRange)<=.00001
+            if (rally or staging) and bound and bound.visitId==obs.visitId and
+               (ritual or bound.mapId==obs.mapId) then
                 if nav.motionUnconfirmed==true or not self or self.movementKnown~=true then
                     return {status=status(task,"waiting_for_motion_confirmation"),task=task}
                 end
                 if self.moving==true then
-                    local motion=obs.targetMovement or {}
                     local own=task.approached and not task.stopIssued and motion.targetGuid==(task.approachGuid or task.guideGuid) and motion.visitId==obs.visitId
                     return {status=status(task,"waiting_for_stopped_rally"),task=task,
                             action=can_act and own and encounter_movement.stop(obs,sequence,task.approachGuid or task.guideGuid) or nil}
@@ -389,8 +390,12 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if task.pausedForEncounter and not task.finishing then
             return {status=status(task,"paused_for_nearby_hazard"),task=task,hold=true}
         end
-        pop(task);return {status=state.last}
+        if ritual and task.pending then
+            return {status=status(task,"finishing_with_unsettled_"..task.pending.stage),task=task}
+        end
+        pop(task,ritual and ritual.status);return {status=state.last}
     end
+    if ritual and (not ritual.hold or nav.motionUnconfirmed==true) then return ritual end
     if not alive(self) or not position(self,obs.mapId) then
         return {status=status(task,"waiting_for_body_observation"),task=task,hold=true}
     end
@@ -418,6 +423,13 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if owner.active==true then return {status=status(task,"waiting_for_owned_lease_expiry"),task=task} end
         return {status=status(task,"acquiring_movement_ownership"),task=task,hold=true,
                 action=can_act and action(obs,task,"acquire") or nil}
+    end
+    if ritual then
+        if (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
+            return {status=status(task,"renewing_movement_ownership"),task=task,hold=true,
+                    action=can_act and action(obs,task,"renew") or nil}
+        end
+        return ritual
     end
     if rally then
         local view={status=status(task,"walking_to_guide"),task=task,hold=true}
@@ -465,11 +477,13 @@ function M.commit(view,chosen)
     if view and view.stationary and chosen and chosen==view.action and chosen.capability=="stop_movement" then
         view.task.stopIssued=true
     end
-    if view and view.task and view.task.kind=="party_summon" and summoning then
+    if view and view.stage and view.task and view.task.kind=="party_summon" and summoning then
         return summoning.commit(view,chosen)
     end
-    if view and view.task and (view.task.kind=="rally_to" or view.task.kind=="pull_back") and chosen==view.action and chosen then
-        if chosen.capability=="approach_target" then view.task.approached=true;view.task.approachGuid=chosen.targetGuid;view.task.stopIssued=nil
+    if view and view.task and (view.task.kind=="rally_to" or view.task.kind=="pull_back" or view.task.kind=="party_summon") and chosen==view.action and chosen then
+        if chosen.capability=="approach_target" then
+            view.task.approached=true;view.task.approachGuid=chosen.targetGuid;view.task.stopIssued=nil
+            if view.task.kind=="party_summon" then view.task.approachRange=chosen.rangeYards end
         elseif chosen.capability=="stop_movement" then view.task.stopIssued=true end
     end
     if view and view.task and destination_task(view.task.kind) and instance_entry then
