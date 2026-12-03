@@ -27,6 +27,7 @@ type worldWire struct {
 	writeMu     sync.Mutex
 	namesMu     sync.RWMutex
 	liveNames   map[uint64]ViewCharacter
+	recorded    recordedQueryCache
 	trace       bool
 	keepOpen    bool
 	teleportAck chan struct{}
@@ -307,6 +308,9 @@ func receiveViewer(world *worldWire) error {
 func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error) {
 	if world.navScene != nil && world.trace {
 		world.navScene.traceMovement(op, body)
+	}
+	if reply, payload, ok := world.recorded.lookup(op, body); ok {
+		return false, world.write(reply, payload)
 	}
 	switch op {
 	case opcode.MSGMoveWorldportAck:

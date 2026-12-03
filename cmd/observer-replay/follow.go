@@ -1,0 +1,365 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"os"
+	"sync/atomic"
+	"time"
+
+	"github.com/agent-wow/agent-wow/internal/observercapture"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/worldconn"
+)
+
+const followPollInterval = 40 * time.Millisecond
+
+var (
+	errObservedEnded      = errors.New("observed source session ended")
+	errObservedIncomplete = errors.New("observed source session ended with an incomplete packet prefix")
+	errObservedWriterGone = errors.New("observed source session ended without a terminal packet record")
+)
+
+// followCapture holds one open file for one Core session. Following a file
+// never opens an upstream game transport or substitutes a scene snapshot.
+type followCapture struct {
+	file      *os.File
+	reader    *bufio.Reader
+	character ViewCharacter
+	pose      ViewPose
+	startedAt time.Time
+	session   string
+	bootstrap []capturePacket
+	sequence  uint64
+	lastUS    int64
+	readBytes int
+	claimed   atomic.Bool
+	party     *liveBuddy
+	onEnd     func(error)
+}
+
+func openFollowCapture(ctx context.Context, path string, expected ViewCharacter, expectedSession string) (*followCapture, error) {
+	if expected.GUID == 0 || expected.GUID>>48 != 0 || !validCharacterName(expected.Name) {
+		return nil, errors.New("following a capture requires the expected character name and player GUID")
+	}
+	var file *os.File
+	for {
+		info, err := os.Stat(path)
+		if err == nil {
+			if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > captureBytes {
+				return nil, errors.New("observed capture must be a private regular file of at most 64 MiB")
+			}
+			file, err = os.Open(path)
+			if err == nil {
+				if opened, statErr := file.Stat(); statErr != nil || !os.SameFile(info, opened) ||
+					!opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 || opened.Size() > captureBytes {
+					_ = file.Close()
+					return nil, errors.New("observed capture changed while opening")
+				}
+				break
+			}
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if err := waitUntil(ctx, time.Now().Add(followPollInterval)); err != nil {
+			return nil, err
+		}
+	}
+	feed := &followCapture{file: file, reader: bufio.NewReader(file)}
+	if err := feed.readBootstrap(ctx, expected, expectedSession); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return feed, nil
+}
+
+func (f *followCapture) readBootstrap(ctx context.Context, expected ViewCharacter, expectedSession string) error {
+	line, err := f.readLine(ctx)
+	if err != nil {
+		return err
+	}
+	var header struct {
+		Format    string                              `json:"format"`
+		Source    string                              `json:"source"`
+		StartedAt time.Time                           `json:"startedAt"`
+		SessionID string                              `json:"sessionId"`
+		Selection *observercapture.SyntheticSelection `json:"selection"`
+		Character struct {
+			GUID uint64 `json:"guid,string"`
+			Name string `json:"name"`
+		} `json:"character"`
+	}
+	if err := decodeCaptureLine(line, &header); err != nil {
+		return fmt.Errorf("observed capture header: %w", err)
+	}
+	if header.Format != observercapture.LiveFormat || header.Source != observercapture.LiveSource ||
+		header.Character.GUID != expected.GUID || header.Character.Name != expected.Name ||
+		header.StartedAt.IsZero() || header.SessionID == "" ||
+		(expectedSession != "" && header.SessionID != expectedSession) {
+		return errors.New("observed capture does not identify the expected Core session and character")
+	}
+	f.startedAt, f.session = header.StartedAt, header.SessionID
+	f.character = expected
+	if selection := header.Selection; selection != nil {
+		c := capture{GUID: expected.GUID, Name: expected.Name, Selection: selection}
+		f.character, _ = c.selectionCharacter()
+	}
+	for {
+		packet, err := f.next(ctx)
+		if err != nil {
+			return fmt.Errorf("observed capture has no complete character bootstrap: %w", err)
+		}
+		f.bootstrap = append(f.bootstrap, packet)
+		if packet.Opcode == opcode.SMSGLoginVerifyWorld {
+			f.pose = followWorldPose(packet.Payload)
+		}
+		if observedSelfCreate(expected.GUID, packet) {
+			if liveCharacterList(f.character, f.pose) == nil {
+				return errors.New("observed capture has no valid character selection metadata")
+			}
+			return nil
+		}
+	}
+}
+
+// ReadSlice may return a fragment at temporary EOF while the Core's writer
+// is still flushing. Keep that fragment and advance only after a newline.
+func (f *followCapture) readLine(ctx context.Context) ([]byte, error) {
+	var line []byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		part, err := f.reader.ReadSlice('\n')
+		f.readBytes += len(part)
+		if f.readBytes > captureBytes || len(line)+len(part) > 2*worldconn.MaxPacketSize {
+			return nil, errors.New("observed capture exceeded its byte or record limit")
+		}
+		line = append(line, part...)
+		switch err {
+		case nil:
+			return line[:len(line)-1], nil
+		case bufio.ErrBufferFull:
+		case io.EOF:
+			if f.session != "" {
+				closed, err := observercapture.LiveWriterClosed(f.file)
+				if err != nil {
+					return nil, err
+				}
+				if closed {
+					// The writer may have flushed its final bytes between the
+					// EOF and closing its file. Read those bytes before failing.
+					if _, err := f.reader.Peek(1); err == nil {
+						continue
+					} else if !errors.Is(err, io.EOF) {
+						return nil, err
+					}
+					return nil, errObservedWriterGone
+				}
+			}
+			if err := waitUntil(ctx, time.Now().Add(followPollInterval)); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, err
+		}
+	}
+}
+
+func (f *followCapture) next(ctx context.Context) (capturePacket, error) {
+	line, err := f.readLine(ctx)
+	if err != nil {
+		return capturePacket{}, err
+	}
+	var row struct {
+		capturePacket
+		Complete *bool `json:"complete"`
+	}
+	if err := decodeCaptureLine(line, &row); err != nil {
+		return capturePacket{}, fmt.Errorf("observed capture record %d: %w", f.sequence+1, err)
+	}
+	p := row.capturePacket
+	if row.Complete != nil && p.AtMS == nil && p.AtUS == nil && p.Sequence == 0 &&
+		p.Direction == "" && p.Opcode == 0 && p.Payload == nil {
+		if *row.Complete {
+			return capturePacket{}, errObservedEnded
+		}
+		return capturePacket{}, errObservedIncomplete
+	}
+	if row.Complete != nil || p.AtMS == nil || p.AtUS == nil || *p.AtUS < f.lastUS ||
+		*p.AtMS != *p.AtUS/1000 || *p.AtMS > maxTimelineMS || p.Sequence != f.sequence+1 ||
+		len(p.Payload) > worldconn.MaxPacketSize-2 ||
+		(f.sequence == 0) != (p.Direction == "server" && p.Opcode == opcode.SMSGLoginVerifyWorld) {
+		return capturePacket{}, fmt.Errorf("invalid observed capture record %d", f.sequence+1)
+	}
+	switch p.Direction {
+	case "server":
+		if !observercapture.LiveServerOpcode(p.Opcode) ||
+			(p.Opcode == opcode.SMSGLoginVerifyWorld || p.Opcode == opcode.SMSGNewWorld) &&
+				(len(p.Payload) != 20 || !validPose(p.Payload[4:])) {
+			return capturePacket{}, fmt.Errorf("invalid observed server record %d", p.Sequence)
+		}
+	case "client":
+		mover, prefix := movementinfo.CanonicalMover(p.Payload)
+		if mover != f.character.GUID || prefix == len(p.Payload) || !observercapture.MovementOpcode(uint32(p.Opcode)) {
+			return capturePacket{}, fmt.Errorf("invalid observed owner movement record %d", p.Sequence)
+		}
+	default:
+		return capturePacket{}, fmt.Errorf("invalid observed record direction at %d", p.Sequence)
+	}
+	f.sequence, f.lastUS = p.Sequence, *p.AtUS
+	return p, nil
+}
+
+func followWorldPose(body []byte) ViewPose {
+	return ViewPose{MapID: binary.LittleEndian.Uint32(body),
+		X: math.Float32frombits(binary.LittleEndian.Uint32(body[4:])), Y: math.Float32frombits(binary.LittleEndian.Uint32(body[8:])),
+		Z: math.Float32frombits(binary.LittleEndian.Uint32(body[12:])), Orientation: math.Float32frombits(binary.LittleEndian.Uint32(body[16:]))}
+}
+
+func observedSelfCreate(guid uint64, packet capturePacket) bool {
+	if packet.Direction != "server" || packet.Opcode != opcode.SMSGUpdateObject && packet.Opcode != opcode.SMSGCompressedUpdateObject {
+		return false
+	}
+	blocks, err := movementinfo.ObjectUpdateBlocks(packet.Payload, packet.Opcode == opcode.SMSGCompressedUpdateObject)
+	if err != nil {
+		return false
+	}
+	for _, block := range blocks {
+		if (block.Kind == 2 || block.Kind == 3) && block.GUID == guid && block.ObjectType == 4 &&
+			len(block.Movement) >= 2 && binary.LittleEndian.Uint16(block.Movement)&0x21 == 0x21 {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *followCapture) characterGUID() uint64 { return f.character.GUID }
+
+func (f *followCapture) characterList() []byte { return liveCharacterList(f.character, f.pose) }
+
+func (f *followCapture) send(ctx context.Context, world *worldWire) (retErr error) {
+	if !f.claimed.CompareAndSwap(false, true) {
+		return errors.New("this packet-follow session has already been consumed")
+	}
+	defer f.file.Close()
+	if f.onEnd != nil {
+		defer func() { f.onEnd(retErr) }()
+	}
+	if f.party != nil {
+		ready := make(chan struct{})
+		partyCtx, stopParty := context.WithCancelCause(ctx)
+		ctx = partyCtx
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			select {
+			case <-ctx.Done():
+			case <-ready:
+				if err := f.party.sendFollowParty(ctx, world); err != nil {
+					stopParty(err)
+				}
+			}
+		}()
+		defer func() {
+			cause := context.Cause(partyCtx)
+			stopParty(nil)
+			<-stopped
+			if cause != nil && errors.Is(retErr, context.Canceled) {
+				retErr = cause
+			}
+		}()
+		return f.stream(ctx, world, ready)
+	}
+	return f.stream(ctx, world, nil)
+}
+
+func serveFollowCapture(ctx context.Context, feed *followCapture, realmName, listenIP string, authPort, worldPort int, trace, keepOpen bool) error {
+	viewCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	terminal := make(chan error, 1)
+	feed.onEnd = func(err error) {
+		terminal <- err
+		cancel()
+	}
+	if err := serveObserver(viewCtx, feed, realmName, listenIP, authPort, worldPort, trace, keepOpen); err != nil {
+		return err
+	}
+	select {
+	case err := <-terminal:
+		if errors.Is(err, errObservedEnded) {
+			log.Print(err)
+			return nil
+		}
+		if ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
+			return err
+		}
+	default:
+	}
+	return nil
+}
+
+func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady chan struct{}) error {
+	world.namesMu.Lock()
+	world.liveNames = map[uint64]ViewCharacter{f.character.GUID: f.character}
+	world.namesMu.Unlock()
+	self := packedGUID(f.character.GUID)
+	var moveOrder uint32
+	waitingForSelf := true
+	log.Printf("Viewer attached observed packets to %s", f.character.Name)
+	for i := 0; ; i++ {
+		var packet capturePacket
+		if i < len(f.bootstrap) {
+			packet = f.bootstrap[i]
+		} else {
+			var err error
+			packet, err = f.next(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		elapsed := time.Duration(*packet.AtUS) * time.Microsecond
+		if err := waitUntil(ctx, f.startedAt.Add(elapsed)); err != nil {
+			return err
+		}
+		if packet.Direction == "client" {
+			if !waitingForSelf {
+				if pose := viewerMovement(self, packet.Payload, moveOrder, uint32(elapsed.Milliseconds())); pose != nil {
+					if err := world.write(opcode.MSGMoveTeleportAck, pose); err != nil {
+						return err
+					}
+					moveOrder++
+				}
+			}
+			continue
+		}
+		if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
+			return err
+		}
+		if packet.Opcode == opcode.SMSGTransferPending || packet.Opcode == opcode.SMSGNewWorld {
+			waitingForSelf = true
+		}
+		if waitingForSelf && observedSelfCreate(f.character.GUID, packet) {
+			root := binary.LittleEndian.AppendUint32(bytes.Clone(self), moveOrder)
+			if err := world.write(opcode.SMSGForceMoveRoot, root); err != nil {
+				return err
+			}
+			moveOrder++
+			waitingForSelf = false
+			if partyReady != nil {
+				close(partyReady)
+				partyReady = nil
+			}
+		}
+	}
+}

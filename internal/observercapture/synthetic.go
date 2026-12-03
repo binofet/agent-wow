@@ -50,8 +50,7 @@ type SyntheticSelection struct {
 // written to one local synthetic spectator. The optional revision is a full Git
 // object ID supplied by the caller from the public source build.
 func CreateSynthetic(path string, guid uint64, name, revision string, selection SyntheticSelection) (*Recorder, error) {
-	if guid == 0 || guid>>48 != 0 || name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > 12 ||
-		strings.IndexFunc(name, func(r rune) bool { return !unicode.IsLetter(r) }) >= 0 || selection.Race == 0 || selection.Class == 0 || selection.Gender > 1 {
+	if !validCaptureCharacter(guid, name) || selection.Race == 0 || selection.Class == 0 || selection.Gender > 1 {
 		return nil, errors.New("invalid synthetic capture character selection")
 	}
 	for _, value := range []float32{selection.X, selection.Y, selection.Z, selection.Orientation} {
@@ -68,6 +67,11 @@ func CreateSynthetic(path string, guid uint64, name, revision string, selection 
 		Format: SyntheticFormat, Source: SyntheticSource, Character: character{GUID: guid, Name: name},
 		Selection: &selection, Revision: revision,
 	})
+}
+
+func validCaptureCharacter(guid uint64, name string) bool {
+	return guid != 0 && guid>>48 == 0 && name != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 12 &&
+		strings.IndexFunc(name, func(r rune) bool { return !unicode.IsLetter(r) }) < 0
 }
 
 // SyntheticServerOpcode admits the public scene packet families emitted by the
@@ -128,7 +132,7 @@ func (r *Recorder) SyntheticServer(op uint16, body []byte) {
 		return
 	}
 	if (op == opcode.SMSGLoginVerifyWorld && r.sequence != 0) ||
-		((op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld) && !validSyntheticWorldEntry(body)) {
+		((op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld) && !validWorldEntry(body)) {
 		r.failure = errors.New("invalid synthetic spectator world entry")
 		return
 	}
@@ -139,7 +143,7 @@ func (r *Recorder) SyntheticServer(op uint16, body []byte) {
 	r.record("server", uint32(op), body)
 }
 
-func validSyntheticWorldEntry(body []byte) bool {
+func validWorldEntry(body []byte) bool {
 	if len(body) != 20 {
 		return false
 	}
