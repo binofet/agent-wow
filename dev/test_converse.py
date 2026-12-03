@@ -5515,6 +5515,82 @@ class PeerBanterTests(unittest.TestCase):
             clock[0]=360;actors[0][0].tick()
             self.assertIn('Nixwick',str(actors[0][2].histories[-1]))
 
+    def test_synchronized_start_phases_verified_roster_and_leaves_named_reply_slot(self):
+        clock = [0]
+        shared, actors = [], {}
+        names = {1: 'Arlen', 4: 'Mira', 5: 'Rook', 8: 'Nixwick'}
+        with patch.object(converse.time, 'monotonic', side_effect=lambda: clock[0]):
+            for guid, name in names.items():
+                rpc = self.RPC(guid, name)
+                rpc.sid, rpc.chat, rpc.messages = 'core-'+str(guid), 'chat-'+str(guid), shared
+                rpc.group['members'] = [dict(guid=str(g), name=n, online=True, self=g==guid)
+                    for g, n in {3: 'Joel', **names}.items()]
+                original = rpc.call
+                def call(method, params, timeout=None, *, rpc=rpc, original=original):
+                    result = original(method, params, timeout=timeout)
+                    if method == 'buddy-chat.send':
+                        rpc.add(params['text'], sender=rpc.guid)
+                    return result
+                rpc.call = call
+                controls = types.SimpleNamespace(events=[], party_session=rpc.sid,
+                    party=rpc.call('buddy-party.state', {}), refresh=lambda: None,
+                    context=lambda rpc=rpc: dict(party=rpc.group, observations=dict(owner=dict(present=True))))
+                brain = FakeBrain(dict(text=('Nixwick' if guid==4 else 'Mira')+', that was close.',
+                    emote='NONE', action='NONE'))
+                loop = converse.Conversation(rpc, brain, controls=controls, banter_seconds=180,
+                    peer_banter=True, character_guid=guid, character_name=name,
+                    party_agents={g: n for g, n in names.items() if g!=guid})
+                loop.tick()
+                actors[guid] = loop, rpc, brain
+            clock[0] = 180
+            # All four become eligible before any of them consumes party input.
+            for guid in reversed(names):
+                actors[guid][0].maybe_initiate()
+            self.assertEqual([len(actors[g][1].sent) for g in names], [1, 0, 0, 0])
+            self.assertEqual([actors[g][0].next_banter for g in names], [360, 225, 270, 315])
+            self.assertTrue(actors[4][0].peer_reply_ready())
+            clock[0] = 181
+            actors[4][0].tick()
+            self.assertEqual(len(actors[4][1].sent), 1)
+            self.assertEqual(actors[4][0].social_stamp, 181)
+            self.assertEqual(actors[4][0].next_banter, 361)
+            # Neither incoming AI nor repeated checks refill/rephase a spent slot.
+            clock[0] = 225
+            actors[4][0].tick()
+            self.assertEqual(len(actors[4][1].sent), 1)
+            self.assertEqual(actors[4][0].next_banter, 361)
+            # A human-opened reply window is independent of a delayed initiative.
+            rook, rpc, _ = actors[5]
+            rpc.add('Arlen, tell us something', sender=3)
+            rook.tick()
+            rpc.add('Rook, your thoughts?', sender=1)
+            clock[0] = 226
+            rook.tick()
+            self.assertEqual(len(rpc.sent), 1)
+            self.assertEqual(rook.peer_remaining, 1)
+            # Scope replacement binds a new first phase once; no known roster,
+            # wrong body, or repeated observation can consume an initiative.
+            nix, rpc, _ = actors[8]
+            clock[0] = 315
+            rpc.group['known'] = False
+            nix.maybe_initiate()
+            self.assertEqual(rpc.sent, [])
+            rpc.group['known'] = True
+            rpc.group['groupGuid'] = '888'
+            clock[0] = 330
+            nix.maybe_initiate()
+            self.assertEqual(nix.next_banter, 465)
+            clock[0] = 345
+            nix.maybe_initiate()
+            self.assertEqual(nix.next_banter, 465)
+            nix.reset_body()
+            self.assertIsNone(nix.social_initiative_scope)
+            self.assertIsNone(nix.social_stamp)
+            rpc.guid = 99
+            clock[0] = 600
+            nix.tick()
+            self.assertEqual(rpc.sent, [])
+
     def test_casual_peer_does_not_interrupt_existing_owned_background_work(self):
         loop,rpc,brain,controls=self.setup_social()
         waiting=poll([message(1,'Mira, hello',sender=1,channel='PARTY')])
