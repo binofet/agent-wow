@@ -187,6 +187,14 @@ func (p *instanceEntryPolicyFixture) native(action map[string]any) proto.Message
 		r := &actionsv1.IdleInteractionRequest{}
 		instanceEntryPolicyDecode(p.t, action, r, "sessionId", "selfGuid", "visitId", "owner", "token", "leaseMs")
 		response, err = p.s.AcquireIdleInteraction(ctx, r)
+	case "plan_route_leg":
+		r := &actionsv1.PlanRouteLegRequest{}
+		instanceEntryPolicyDecode(p.t, action, r, "sessionId", "selfGuid", "expectedPositionRevision", "mapId", "x", "y", "z")
+		response, err = p.s.PlanRouteLeg(ctx, r)
+	case "travel_to":
+		r := &actionsv1.TravelToRequest{}
+		instanceEntryPolicyDecode(p.t, action, r, "token", "mapId", "x", "y", "z", "arrivalDistance")
+		response, err = p.s.TravelTo(ctx, r)
 	case "notify_area_trigger":
 		r := &actionsv1.NotifyAreaTriggerRequest{}
 		instanceEntryPolicyDecode(p.t, action, r, "sessionId", "selfGuid", "visitId", "token", "triggerId", "expectedPositionRevision", "expectedRevision", "clientRequestId")
@@ -240,8 +248,14 @@ func (p *instanceEntryPolicyFixture) receipt(id uint64, action map[string]any, r
 		payload["reconciliationRequired"], payload["error"] = true, "native RPC reply lost"
 	} else {
 		payload["result"] = instanceEntryPolicyJSON(p.t, response)
-		if capability == "notify_area_trigger" || capability == "move_body" {
+		if capability == "notify_area_trigger" || capability == "move_body" || capability == "travel_to" {
 			outcome = behavior.ActionSettledUnverified
+		}
+		if capability == "travel_to" {
+			state := response.(*actionsv1.State)
+			if state.MotionUnconfirmed || state.Moving || state.Traveling {
+				payload["reconciliationRequired"] = true
+			}
 		}
 		if capability == "move_body" {
 			state := response.(*actionsv1.State)
