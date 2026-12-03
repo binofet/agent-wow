@@ -2,15 +2,21 @@ package buddyactions
 
 import (
 	"context"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func goToCommand(p *instanceEntryPolicyFixture, dx float32) map[string]any {
@@ -279,6 +285,151 @@ func TestGoToContinuesAfterKnownStoppedLeaseExpiry(t *testing.T) {
 	p.dispatch("release_interaction")
 	if out = p.step(); out["task"].(map[string]any)["reason"] != "destination_at_client_estimate" || p.currentTask() != nil {
 		t.Fatal(out)
+	}
+}
+
+func TestGoToResumesFromStoppedPoseAfterUnsentExpiringHeartbeat(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	oldToken := p.s.interactionToken
+	p.s.approachDelay = func(ctx context.Context, d time.Duration) error {
+		p.advance(d)
+		if countPackets(p.f, opcode.MSGMoveHeartbeat) == 1 {
+			// The next checkpoint passes the loop's lease check, then clock/World
+			// time crosses the margin before its actual HEARTBEAT write.
+			p.f.onClock = func() {
+				p.f.onClock = nil
+				p.advance(p.s.interactionUntil.Sub(p.s.now()) - 900*time.Millisecond)
+			}
+		}
+		return ctx.Err()
+	}
+	stopped := p.dispatch("travel_to").(*actionsv1.State)
+	failure := stopped.GetLastTransportFailure()
+	if failure.GetOpcode() != opcode.MSGMoveHeartbeat || failure.Sequence == 0 || failure.OutcomeUnknown ||
+		failure.Error != "rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring" ||
+		stopped.Moving || stopped.Traveling || stopped.MotionUnconfirmed || !stopped.GetPosition().GetEstimated() ||
+		stopped.Position.X <= first.Start.X || stopped.Position.X >= first.Endpoint.X ||
+		countPackets(p.f, opcode.MSGMoveStartForward) != 1 || countPackets(p.f, opcode.MSGMoveHeartbeat) != 1 || countPackets(p.f, opcode.MSGMoveStop) != 1 {
+		t.Fatal("missing exact refused heartbeat and written stopped progress", stopped.Reason, failure, stopped.Position, p.f.packets)
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	out := p.step()
+	if p.currentTask() == nil || out["task"].(map[string]any)["phase"] == "complete" {
+		t.Fatal("refused heartbeat retired the destination after a written STOP", out["task"])
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("acquire_idle_interaction")
+	next := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	if p.s.interactionToken == "" || p.s.interactionToken == oldToken || next.Start.X != stopped.Position.X ||
+		next.Start.Revision != stopped.Position.Revision || countPackets(p.f, opcode.MSGMoveStartForward) != 1 {
+		t.Fatal("new leg did not replan from the stopped position under new custody", first, stopped.Position, next)
+	}
+}
+
+func TestGoToRefusalCannotBorrowAnOlderLeaseFailure(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	p.dispatch("plan_route_leg")
+	// Successful writes retain the last error. Make this error visible in the
+	// first leg and the status used to plan the second leg.
+	p.s.state.LastTransportFailure = &actionsv1.TransportFailure{Sequence: 1, Opcode: opcode.MSGMoveHeartbeat,
+		Error: "rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring"}
+	p.dispatch("travel_to")
+	p.dispatch("instance_entry_status")
+	p.dispatch("plan_route_leg")
+	action := p.action("travel_to")
+	id := p.reserve()
+	result := p.native(action).(*actionsv1.State)
+	if result.GetLastTransportFailure().GetSequence() != 1 || result.Moving || result.MotionUnconfirmed {
+		t.Fatal("fixture did not retain the historical error on the later settled leg", result)
+	}
+	// A generic refused result without a *new* matching failure cannot use
+	// that retained diagnostic, even alongside a genuinely advanced position.
+	result.Reason = "exploration_movement_not_dispatched"
+	p.receipt(id, action, result, false)
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	if out := p.step(); out["task"].(map[string]any)["reason"] != result.Reason || p.currentTask() != nil || p.s.interactionToken != "" {
+		t.Fatal("old lease failure authorized a new route", out["task"], p.methods)
+	}
+}
+
+// The real Core reports both scopes at its final pre-write reservation. Model
+// one intervening, parsed body update for which the original own-frame report
+// remains available. The next STOP must use the newer observed scope.
+type goToMotionUpdate struct {
+	sessionAPI
+	f       *fakeSession
+	current *modv1.TransportScope
+}
+
+func (c *goToMotionUpdate) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	if c.current == nil && r.Opcode == opcode.MSGMoveHeartbeat && countPackets(c.f, r.Opcode) == 1 {
+		prior := r.GetTransportScope()
+		c.current = clonePortalScope(prior)
+		c.current.MotionRevision++
+		c.f.world.SelfMotionAuthority.TransportScope = clonePortalScope(c.current)
+		tuple := func(s *modv1.TransportScope) string {
+			return fmt.Sprintf("{present:true,connection_present:true,self:%d,map:%d,bound:true,visit:%d,motion:%d,spline_active:false,spline_revision:%d}", s.SelfGuid, s.MapId, s.VisitRevision, s.MotionRevision, s.SplineRevision)
+		}
+		return nil, modcb.PacketNotDispatchedError("body input transport scope is absent or no longer current; reason=scope_mismatch scope_equal=false connection_same=true body_input=false route_body_input=false diff=motion_revision requested=" + tuple(prior) + " current=" + tuple(c.current))
+	}
+	if c.current != nil && r.Opcode == opcode.MSGMoveStop {
+		c.f.portalCoreScope = clonePortalScope(c.current)
+	}
+	return c.sessionAPI.SendPacket(ctx, r, opts...)
+}
+
+func TestGoToReplansOnlyAfterSameBodyMotionRevisionRefusal(t *testing.T) {
+	for _, tc := range []string{"advanced", "multiple_differences", "wrong_body", "changed_core_visit", "no_written_progress"} {
+		t.Run(tc, func(t *testing.T) {
+			p := prepareGoTo(t, 16)
+			first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			old := p.s.interactionToken
+			p.s.session = &goToMotionUpdate{sessionAPI: p.s.session, f: p.f}
+			action := p.action("travel_to")
+			id := p.reserve()
+			stopped := p.native(action).(*actionsv1.State)
+			f := stopped.GetLastTransportFailure()
+			if stopped.Reason != "exploration_movement_not_dispatched" || f.GetOpcode() != opcode.MSGMoveHeartbeat || f.OutcomeUnknown ||
+				stopped.Moving || stopped.Traveling || stopped.MotionUnconfirmed || !stopped.Position.GetEstimated() || stopped.Position.X <= first.Start.X ||
+				countPackets(p.f, opcode.MSGMoveHeartbeat) != 1 || countPackets(p.f, opcode.MSGMoveStop) != 1 {
+				t.Fatal("expected one known-unsent heartbeat and a written same-body STOP", stopped.Reason, f, stopped.Position)
+			}
+			// Hold every other fact fixed so a receipt for another physical
+			// origin, or a STOP without displacement, cannot authorize a leg.
+			switch tc {
+			case "multiple_differences":
+				f.Error = strings.Replace(f.Error, "diff=motion_revision ", "diff=motion_revision,world_transfer ", 1)
+			case "wrong_body":
+				f.Error = strings.ReplaceAll(f.Error, fmt.Sprintf("self:%d,", p.s.selfGUID), "self:999,")
+			case "changed_core_visit":
+				f.Error = strings.Replace(f.Error, fmt.Sprintf("visit:%d,", p.f.portalCoreScope.VisitRevision), "visit:999,", 1)
+			case "no_written_progress":
+				stopped.Position.X, stopped.Position.Y, stopped.Position.Z = first.Start.X, first.Start.Y, first.Start.Z
+			}
+			p.receipt(id, action, stopped, false)
+			p.dispatch("instance_entry_status")
+			p.dispatch("release_interaction")
+			out := p.step()
+			if tc != "advanced" {
+				if out["task"].(map[string]any)["reason"] != stopped.Reason || p.currentTask() != nil {
+					t.Fatal("invalid scope or displacement authorized a new leg", out["task"])
+				}
+				return
+			}
+			if p.currentTask() == nil {
+				t.Fatal("same-body motion-only refusal retired the destination after its STOP", out["task"])
+			}
+			p.dispatch("instance_entry_status")
+			p.dispatch("acquire_idle_interaction")
+			next := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			if p.s.interactionToken == old || next.Start.Revision != stopped.Position.Revision || next.Start.X != stopped.Position.X ||
+				countPackets(p.f, opcode.MSGMoveStartForward) != 1 {
+				t.Fatal("expected fresh custody and a plan from the last written position", next, stopped.Position)
+			}
+		})
 	}
 }
 
