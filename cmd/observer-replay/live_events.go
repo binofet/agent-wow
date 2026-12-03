@@ -195,3 +195,55 @@ func (b liveVisualBatch) send(world *worldWire, chatSenders map[uint64]struct{},
 	}
 	return nil
 }
+
+// A packet-fed viewer already receives spell and emote packets from Core.
+// Its scoped RPC sideband carries only newly authorized party messages.
+func (b *liveBuddy) sendFollowParty(ctx context.Context, world *worldWire) error {
+	var cursor liveVisualCursor
+	cursor.negotiatePartyChat(ctx, b)
+	defer world.setFollowPartyNames(b.character, livePartyNames{}, nil)
+	for ctx.Err() == nil && (cursor.partyChat || !cursor.partyRetryAt.IsZero()) {
+		if err := waitUntil(ctx, time.Now().Add(250*time.Millisecond)); err != nil {
+			return err
+		}
+		if !cursor.partyChat {
+			if time.Now().After(cursor.partyRetryAt) {
+				cursor.negotiatePartyChat(ctx, b)
+			}
+			continue
+		}
+		batch := cursor.poll(ctx, b)
+		if !cursor.commit(batch) {
+			world.setFollowPartyNames(b.character, livePartyNames{}, nil)
+			continue
+		}
+		if !batch.hasPartyChat() {
+			continue
+		}
+		party := b.readPartyNames(ctx)
+		senders, err := b.authorizePartyChat(ctx, batch, party)
+		if err != nil {
+			return err
+		}
+		world.setFollowPartyNames(b.character, party, senders)
+		if len(senders) == 0 {
+			continue
+		}
+		if err := batch.send(world, senders, true); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (world *worldWire) setFollowPartyNames(self ViewCharacter, party livePartyNames, senders map[uint64]struct{}) {
+	names := map[uint64]ViewCharacter{self.GUID: self}
+	for _, member := range party.Group.Members {
+		if _, scoped := senders[member.GUID]; scoped && member.GUID != self.GUID {
+			names[member.GUID] = ViewCharacter{GUID: member.GUID, Name: member.Name}
+		}
+	}
+	world.namesMu.Lock()
+	world.liveNames = names
+	world.namesMu.Unlock()
+}

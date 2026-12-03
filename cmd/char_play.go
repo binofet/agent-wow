@@ -58,7 +58,7 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyFile, policyObservation string
 	var policyValueBytes, policySourceBytes int
 	var policyContext []string
-	var observerCapture string
+	var observerCapture, observerLiveCapture string
 	command := &cobra.Command{
 		Use: "play <name|guid>", Short: "Enter the world and serve a local gameplay RPC API",
 		Long: `Enter the world as the selected character. This creates a persistent connection with the world server and exposes a
@@ -148,6 +148,7 @@ local RPC API for gameplay actions.`,
 			runtime := modrt.New(registry, nil, logger)
 			session, err := deps.play(playCtx, realm, saved, args[0], logger, world.Options{
 				Modules: runtime, ModuleTimeout: moduleTimeout, EntryTimeout: *timeout, ObserverCapturePath: observerCapture,
+				ObserverLiveCapturePath: observerLiveCapture,
 			})
 			if err != nil {
 				return errors.Join(err, runtime.Close())
@@ -170,6 +171,8 @@ local RPC API for gameplay actions.`,
 	command.Flags().StringVar(&policyObservation, "policy-observation", "", "Reflected read feed as phase=module.alias")
 	command.Flags().StringSliceVar(&policyContext, "policy-context", nil, "Additional reflected reads for the same Lua decision, as phase=module.alias")
 	command.Flags().StringVar(&observerCapture, "observer-capture", "", "Record world packets and own movement to a new private file for local spectator playback")
+	command.Flags().StringVar(&observerLiveCapture, "observer-live-capture", "", "Stream the selected session's world frames and own movement to a new private local capture file")
+	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
 }
 

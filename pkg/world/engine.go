@@ -285,6 +285,9 @@ func (e *engine) loop(packets <-chan packet) error {
 		case <-e.s.modules.Done():
 			return e.s.modules.Err()
 		case <-login:
+			if e.s.liveCapture != nil {
+				e.s.capture = e.s.liveCapture
+			}
 			if err := e.write(opcode.CMSGPlayerLogin, binary.LittleEndian.AppendUint64(nil, e.s.state.Character.GUID)); err != nil {
 				return err
 			}

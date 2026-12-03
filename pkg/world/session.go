@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -57,6 +58,7 @@ type Session struct {
 	parsedOwnPose              *modv1.WorldPacket
 	taxiBodyOrigin             *modv1.WorldPacket
 	capture                    *observercapture.Recorder
+	liveCapture                *observercapture.Recorder // staged before startupDone and startLogin close
 	visualEvents               visualEventRing
 	visualParty                visualPartyEvents
 }
@@ -71,6 +73,9 @@ type Options struct {
 	// Core protocol maintenance and packets canceled before writing are excluded.
 	GameplayTrace       *GameplayTrace
 	ObserverCapturePath string
+	// ObserverLiveCapturePath starts a followable capture before world login.
+	ObserverLiveCapturePath      string
+	ObserverLiveCaptureSelection *observercapture.SyntheticSelection
 }
 type writeRequest struct {
 	ctx            context.Context
@@ -121,6 +126,10 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 	if len(options) > 0 {
 		opts = options[0]
 	}
+	if opts.ObserverCapturePath != "" && opts.ObserverLiveCapturePath != "" {
+		_ = conn.Close()
+		return nil, errors.New("legacy and live spectator captures are mutually exclusive")
+	}
 	if opts.ModuleTimeout == 0 {
 		opts.ModuleTimeout = 2 * time.Minute
 	}
@@ -153,12 +162,20 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 		SelectedCommandScopeSupported: true, SendScopedPacket: s.SendScopedPacket, TransportScope: s.TransportScope, OwnMovementReport: s.OwnMovementReport, OwnMovementAttempt: s.OwnMovementAttempt, BodyInputReport: s.bodyInputReport, ParsedBodyUpdate: s.recordParsedBodyUpdate,
 		ParsedOwnPose: s.recordOwnPose, ParsedTaxiBodyOrigin: s.recordTaxiBodyOrigin, ParsedRouteHulls: s.recordRouteHulls,
 		KnockbackReport: s.readKnockback, MeasuredKnockback: s.acceptKnockbackContact})
+	if err != nil {
+		err = fmt.Errorf("start modules: %w", err)
+	} else if opts.ObserverLiveCapturePath != "" {
+		s.liveCapture, err = s.startLiveCapture(startup, character, opts)
+		if err != nil {
+			err = fmt.Errorf("start live spectator capture: %w", err)
+		}
+	}
 	endStartup()
 	stopStartup()
 	close(s.startupDone)
 	if err != nil {
 		_ = s.Close()
-		return nil, errors.Join(fmt.Errorf("start modules: %w", err), s.cleanupErr)
+		return nil, errors.Join(err, s.cleanupErr)
 	}
 	if opts.EntryTimeout > 0 {
 		var cancel context.CancelFunc
@@ -186,6 +203,21 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 		}
 		return s, nil
 	}
+}
+
+func (s *Session) startLiveCapture(ctx context.Context, character Character, opts Options) (*observercapture.Recorder, error) {
+	body, err := s.modules.InvokeJSON(ctx, "session.describe", nil)
+	if err != nil {
+		return nil, err
+	}
+	var identity struct {
+		SessionID     string `json:"sessionId"`
+		CharacterGUID string `json:"characterGuid"`
+	}
+	if json.Unmarshal(body, &identity) != nil || identity.SessionID == "" || identity.CharacterGUID != strconv.FormatUint(character.GUID, 10) {
+		return nil, errors.New("ready session identity does not match the selected character")
+	}
+	return observercapture.CreateLive(opts.ObserverLiveCapturePath, character.GUID, character.Name, identity.SessionID, opts.ObserverLiveCaptureSelection)
 }
 
 func (s *Session) entryError() error {
@@ -370,8 +402,14 @@ func (s *Session) run(ready chan struct{}, timing timings) {
 	<-s.startupDone
 	s.workers.Wait()
 	s.cleanupErr = s.modules.Close()
-	if s.capture != nil {
-		if captureErr := s.capture.Finish(err == nil); captureErr != nil {
+	capture := s.capture
+	complete := err == nil
+	if s.liveCapture != nil {
+		capture = s.liveCapture
+		complete = complete && e.finalPackets != nil // the realm confirmed logout
+	}
+	if capture != nil {
+		if captureErr := capture.Finish(complete); captureErr != nil {
 			s.logger.Warn("spectator capture stopped early", "error", captureErr)
 		}
 	}

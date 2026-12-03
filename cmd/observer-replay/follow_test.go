@@ -1,0 +1,231 @@
+package main
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/agent-wow/agent-wow/internal/observercapture"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/worldconn"
+)
+
+func followFixtureHeader(t *testing.T, file *os.File, who ViewCharacter) {
+	t.Helper()
+	header := map[string]any{
+		"format": observercapture.LiveFormat, "source": observercapture.LiveSource,
+		"sessionId": "aw-fixture", "startedAt": time.Now().Add(-time.Second).UTC(),
+		"character": map[string]string{"guid": "3", "name": who.Name},
+		"selection": observercapture.SyntheticSelection{Race: who.Race, Class: who.Class, Gender: who.Gender, Level: who.Level},
+	}
+	if err := json.NewEncoder(file).Encode(header); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func followFixtureRow(t *testing.T, sequence uint64, dir string, op uint16, body []byte) []byte {
+	t.Helper()
+	at := int64(sequence - 1)
+	atUS := 1000 * at
+	// The producer's row shape omits the terminal property on packet rows.
+	line, err := json.Marshal(struct {
+		AtMS      int64  `json:"atMs"`
+		AtUS      int64  `json:"atUs"`
+		Sequence  uint64 `json:"sequence"`
+		Direction string `json:"direction"`
+		Opcode    uint16 `json:"opcode"`
+		Payload   []byte `json:"payload"`
+	}{at, atUS, sequence, dir, op, body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(line, '\n')
+}
+
+func followFixtureAppend(t *testing.T, file *os.File, rows ...[]byte) {
+	t.Helper()
+	for _, row := range rows {
+		if _, err := file.Write(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func followFixtureCreate(t *testing.T, who ViewCharacter, at ViewPose) []byte {
+	t.Helper()
+	// A foreign block leading the compressed batch must not be mistaken for
+	// the own player the stock client controls.
+	self := liveSelfCreate(who, at, 0)
+	other := []byte{4, 1, 0, 0, 0, 1, 5} // One out-of-range GUID.
+	update := binary.LittleEndian.AppendUint32(nil, 2)
+	update = append(append(update, other...), self[4:]...)
+	var encoded bytes.Buffer
+	encoded.Write(binary.LittleEndian.AppendUint32(nil, uint32(len(update))))
+	writer := zlib.NewWriter(&encoded)
+	if _, err := writer.Write(update); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return encoded.Bytes()
+}
+
+func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "observed.ndjson")
+	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1, Level: 60}
+	file, err := observercapture.CreateLive(path, who.GUID, who.Name, "aw-fixture",
+		&observercapture.SyntheticSelection{Race: who.Race, Class: who.Class, Level: who.Level})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			_ = file.Finish(false)
+		}
+	}()
+	pose := ViewPose{MapID: 429, X: 5, Y: -14, Z: 17, Orientation: 2}
+	position, create := liveWorldPosition(pose), followFixtureCreate(t, who, pose)
+	buttons := []byte{0, 1, 2, 3}
+	file.Server(opcode.SMSGLoginVerifyWorld, position)
+	file.Server(opcode.SMSGActionButtons, buttons)
+	file.Server(opcode.SMSGCompressedUpdateObject, create)
+	feed, err := openFollowCapture(ctx, path, who, "aw-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer feed.file.Close()
+	if feed.characterGUID() != who.GUID || !bytes.Equal(feed.characterList(), liveCharacterList(who, pose)) {
+		t.Fatal("character list differs from the selected bootstrapped client")
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	world := &worldWire{Conn: a, teleportAck: make(chan struct{}, 1)}
+	copied := worldconn.New(b)
+	result := make(chan error, 1)
+	go func() { result <- feed.send(ctx, world) }()
+	read := func(op uint16, payload []byte) {
+		t.Helper()
+		_ = b.SetReadDeadline(time.Now().Add(time.Second))
+		frameOp, frameBody, err := copied.ReadPacket()
+		if err != nil || frameOp != op || !bytes.Equal(frameBody, payload) {
+			t.Fatalf("read op=%#x %x (%v), want %#x %x", frameOp, frameBody, err, op, payload)
+		}
+	}
+	read(opcode.SMSGLoginVerifyWorld, position)
+	read(opcode.SMSGActionButtons, buttons)
+	read(opcode.SMSGCompressedUpdateObject, create)
+	read(opcode.SMSGForceMoveRoot, append(packedGUID(who.GUID), 0, 0, 0, 0))
+	nextPose := ViewPose{MapID: 430, X: 5, Y: -17, Z: 19, Orientation: 1}
+	nextPosition := liveWorldPosition(nextPose)
+	transfer := binary.LittleEndian.AppendUint32(nil, nextPose.MapID)
+	nextCreate := followFixtureCreate(t, who, nextPose)
+	move := append(packedGUID(who.GUID), liveMovementInfo(position[4:], 5)...)
+	world.teleportAck <- struct{}{} // Stale acknowledgment cannot unblock the next transfer.
+	file.Server(opcode.SMSGTransferPending, transfer)
+	file.Server(opcode.SMSGNewWorld, nextPosition)
+	file.ClientMovement(opcode.MSGMoveHeartbeat, move) // Pre-create owner pose is from the old map.
+	file.Server(opcode.SMSGCompressedUpdateObject, nextCreate)
+	read(opcode.SMSGTransferPending, transfer)
+	read(opcode.SMSGNewWorld, nextPosition)
+	_ = b.SetReadDeadline(time.Now().Add(75 * time.Millisecond))
+	if _, _, err := copied.ReadPacket(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("sent a frame before receiving the copied viewer's ACK: %v", err)
+	}
+	_, _ = handleViewerRequest(world, opcode.MSGMoveWorldportAck, nil)
+	read(opcode.SMSGCompressedUpdateObject, nextCreate)
+	read(opcode.SMSGForceMoveRoot, append(packedGUID(who.GUID), 1, 0, 0, 0))
+	move = append(packedGUID(who.GUID), liveMovementInfo(nextPosition[4:], 6)...)
+	file.ClientMovement(opcode.MSGMoveHeartbeat, move)
+	_ = b.SetReadDeadline(time.Now().Add(time.Second))
+	op, body, err := copied.ReadPacket()
+	groundPose := viewerMovement(packedGUID(who.GUID), move, 2, 0)
+	if err != nil || op != opcode.MSGMoveTeleportAck || len(body) != len(groundPose) ||
+		!bytes.Equal(body[len(body)-20:], groundPose[len(groundPose)-20:]) {
+		t.Fatalf("own pose projection %x opcode=%#x err=%v", body, op, err)
+	}
+	nameBody := append(packedGUID(3), []byte("\x00Joel\x00\x00\x01\x00\x01\x00")...)
+	file.Server(opcode.SMSGNameQueryResponse, nameBody)
+	err = file.Finish(true)
+	finished = true
+	if err != nil {
+		t.Fatal(err)
+	}
+	read(opcode.SMSGNameQueryResponse, nameBody)
+	if err := <-result; !errors.Is(err, errObservedEnded) {
+		t.Fatalf("terminal result %v", err)
+	}
+	if op, payload, ok := world.recorded.lookup(opcode.CMSGNameQuery, binary.LittleEndian.AppendUint64(nil, 3)); !ok ||
+		op != opcode.SMSGNameQueryResponse || !bytes.Equal(payload, nameBody) {
+		t.Fatal("captured metadata was not served from its exact original response")
+	}
+}
+
+func TestFollowCaptureDistinguishesClosedWriter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "observed.ndjson")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1, Level: 60}
+	pose := ViewPose{MapID: 429}
+	followFixtureHeader(t, file, who)
+	followFixtureAppend(t, file,
+		followFixtureRow(t, 1, "server", opcode.SMSGLoginVerifyWorld, liveWorldPosition(pose)),
+		followFixtureRow(t, 2, "server", opcode.SMSGUpdateObject, liveSelfCreate(who, pose, 0)))
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	feed, err := openFollowCapture(ctx, path, who, "aw-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer feed.file.Close()
+	closed, err := observercapture.LiveWriterClosed(feed.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !closed {
+		t.Skip("the platform does not expose the producer file's lifecycle")
+	}
+	if _, err := feed.next(ctx); !errors.Is(err, errObservedWriterGone) {
+		t.Fatalf("terminal result %v", err)
+	}
+}
+
+func TestFollowCaptureRejectsSessionAndUnsupportedFrames(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "observed.ndjson")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1, Level: 60}
+	followFixtureHeader(t, file, who)
+	if _, err := openFollowCapture(ctx, path, who, "other-session"); err == nil {
+		t.Fatal("opened a capture from another session")
+	}
+	position := liveWorldPosition(ViewPose{MapID: 429})
+	followFixtureAppend(t, file,
+		followFixtureRow(t, 1, "server", opcode.SMSGLoginVerifyWorld, position),
+		followFixtureRow(t, 2, "server", opcode.SMSGMessagechat, []byte{1}))
+	if _, err := openFollowCapture(ctx, path, who, "aw-fixture"); err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unscoped chat was accepted or did not fail promptly: %v", err)
+	}
+}
