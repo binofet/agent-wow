@@ -9,7 +9,7 @@ local function ident(s,zero)
     for i=1,#s do local b=byte_at(s,i);if b<48 or b>57 then return false end end
     return (zero or s~="0") and (#s<20 or s<="18446744073709551615")
 end
-local function later_visit(current,prior)
+local function later_revision(current,prior)
     return ident(current) and ident(prior) and (#current>#prior or #current==#prior and current>prior)
 end
 local function taskid(s)
@@ -97,18 +97,55 @@ function M.validate(task)
     return task.kind=="enter_instance" and taskid(task.id) and ident(task.selfGuid) and ident(task.visitId) and ident(task.ownerGuid) and
         type(task.sessionId)=="string" and uint(task.destinationMapId) and type(task.allowedTriggerIds)=="table" and
         type(task.history)=="table" and type(task.serial)=="number" and (not task.operation or type(task.operation.capability)=="string") and
-        (not saved or type(saved)=="table" and later_visit(saved.observedVisit,task.visitId) and
+        (not saved or type(saved)=="table" and later_revision(saved.observedVisit,task.visitId) and
          (not saved.cleanupVisit and saved.cleanupMapId==nil or
-         later_visit(saved.cleanupVisit,saved.observedVisit) and uint(saved.cleanupMapId)))
+         later_revision(saved.cleanupVisit,saved.observedVisit) and uint(saved.cleanupMapId)))
 end
 local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
+-- Older Core exposes its final reservation facts in TransportFailure.error.
+-- Match its complete wire-scope comparison, including both independently
+-- scoped Core visits; the encounter's World visit has its own counter.
+local function motion_only_refusal(task,message)
+    if type(message)~="string" then return false end
+    local function counter(i)
+        local value=""
+        for at=i,i+19 do
+            local b=byte_at(message,at)
+            if not b or b<48 or b>57 then break end
+            value=value..tostring(b-48)
+        end
+        return value
+    end
+    local prefix="rpc error: code = PermissionDenied desc = body input transport scope is absent or no longer current; reason=scope_mismatch scope_equal=false connection_same=true body_input="
+    local route=byte_at(message,#prefix+1)==116 and "true" or "false"
+    local tuple="{present:true,connection_present:true,self:"..task.selfGuid..",map:"..task.mapId..",bound:true,visit:"
+    prefix=prefix..route.." route_body_input="..route.." diff=motion_revision requested="..tuple
+    local visit=counter(#prefix+1)
+    prefix=prefix..visit..",motion:"
+    local before=counter(#prefix+1)
+    local spline_field=",spline_active:false,spline_revision:"
+    prefix=prefix..before..spline_field
+    local spline=counter(#prefix+1)
+    prefix=prefix..spline.."} current="..tuple..visit..",motion:"
+    local after=counter(#prefix+1)
+    return ident(visit) and ident(spline,true) and later_revision(after,before) and message==prefix..after..spline_field..spline.."}"
+end
+local function refused_heartbeat(task,r)
+    local failure=r.lastTransportFailure
+    if r.reason~="exploration_movement_not_dispatched" or not result_bound(task,task.actions) or
+       type(failure)~="table" or failure.opcode~=238 or failure.outcomeUnknown~=false or not ident(failure.sequence) then return false end
+    -- LastTransportFailure survives successful writes, including the final STOP.
+    local prior=task.actions.lastTransportFailure
+    if prior~=nil and (type(prior)~="table" or not later_revision(failure.sequence,prior.sequence)) then return false end
+    return failure.error=="rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring" or motion_only_refusal(task,failure.error)
+end
 local unlinked_phase="source_visit_ended_transfer_unconfirmed"
 local function ended_source(r,visit)
     return r and r.phase==unlinked_phase and r.pending==true and (r.transportWritten==true or r.transportUnknown==true) and
-        later_visit(visit,r.visitId)
+        later_revision(visit,r.visitId)
 end
 local function retire_absent_lease(task,refusal)
     task.lastLease={token=task.token,visitId=task.leaseVisit,absentOrReplacedObserved=true,releaseRefusal=refusal}
@@ -207,10 +244,10 @@ function M.on_event(task,event)
             local pos,start=r.position,task.route and task.route.start
             -- A finite lease can end before a long leg. Only a positively
             -- stopped own write is progress, never an UNKNOWN or a new origin.
-            if r.reason=="exploration_lease_changed_or_expiring" and r.moving~=true and r.traveling~=true and
+            if (r.reason=="exploration_lease_changed_or_expiring" or refused_heartbeat(task,r)) and r.moving~=true and r.traveling~=true and
                pos and pos.known==true and
-               pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and ident(pos.revision) and
-               point(start) and pos.revision~=start.revision and point(pos) and distance2(pos,start)>0 then
+               pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and
+               point(start) and later_revision(pos.revision,start.revision) and point(pos) and distance2(pos,start)>0 then
                 task.stoppedLeaseProgress=true
             else task.error=r.reason or "travel_refused";task.blocked=true end
         end
@@ -276,7 +313,7 @@ local function canceled_cleanup_visit(task,obs,self)
     if not self or self.present~=true or self.mapKnown~=true or not uint(obs.mapId) or self.mapId~=obs.mapId then return false end
     local prior=saved.cleanupVisit or saved.observedVisit
     if obs.visitId==prior then return obs.mapId==(saved.cleanupMapId or task.destinationMapId) end
-    if not later_visit(obs.visitId,prior) then return false end
+    if not later_revision(obs.visitId,prior) then return false end
     -- The original observed arrival stays in history. A later visit must use
     -- its own current status before the task releases its original lease.
     saved.cleanupVisit,saved.cleanupMapId=obs.visitId,obs.mapId
@@ -373,7 +410,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     -- after another transfer. Keep its unsettled operation in the checkpoint.
     local walk=task.operation or task.uncertain
     if task.finishing=="canceled" and not task.notifyId and not task.destinationVisit and not task.canceledApproach and
-       later_visit(obs.visitId,task.visitId) and
+       later_revision(obs.visitId,task.visitId) and
        obs.mapId==task.destinationMapId and self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId and
        type(frame.pending)=="table" and next(frame.pending)==nil and not (task.operation and task.uncertain) and
        (not walk or walk.capability=="travel_to" and walk.sessionId==task.sessionId and walk.selfGuid==task.selfGuid and
