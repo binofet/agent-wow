@@ -62,7 +62,17 @@ func TestChannelCompletionRetainsOnlyNewSettledSource(t *testing.T) {
 					t.Fatal("normal reflected new-source read", err)
 				}
 				fresh := modsession.WithBodyInput(modsession.WithWriteOrigin(context.Background(), modsession.WriteOrigin{MovementAttempt: strings.Repeat("b", 64)}))
-				if _, _, err := c.e.writeContext(fresh, opcode.MSGMoveStartForward, scopedBodyPacket(t, opcode.MSGMoveStartForward), c.e.transport.snapshot()); err != nil {
+				next, ok := movementinfo.OwnFrame(original.Payload, 99)
+				if !ok {
+					t.Fatal("lost exact source")
+				}
+				next.Time++
+				next.Flags |= 1
+				start, err := movementinfo.MoverFrame(99, next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := c.e.writeContext(fresh, opcode.MSGMoveStartForward, start, c.e.transport.snapshot()); err != nil {
 					t.Fatal("fresh selection physical START", err)
 				}
 				if len(conn.frames) != 2 {
