@@ -1,0 +1,254 @@
+package main
+
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"sort"
+	"time"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+)
+
+// liveObservedUnit is an allowlist of recipient-visible World fields. No model
+// is selected from an entry ID or substituted when appearance is unavailable.
+type liveObservedUnit struct {
+	ViewPose
+	GUID                                       uint64 `json:"guid,string"`
+	Present, MapKnown, PositionKnown           bool
+	RaceID, ClassID, Level                     uint32
+	Entry                                      uint32
+	HealthKnown                                bool
+	Health, MaxHealth                          uint32
+	PowerKnown                                 bool
+	Power, MaxPower, PowerType                 uint32
+	FactionTemplate                            uint32
+	UnitFlagsKnown, DynamicFlagsKnown          bool
+	UnitFlags, DynamicFlags                    uint32
+	Appearance                                 *liveAppearance
+	DisplayID, NativeDisplayID, MountDisplayID *uint32
+	Scale                                      *float32
+	UnitBytes1                                 *uint32 `json:"unitBytes1"`
+}
+
+type liveAppearance struct {
+	GenderKnown, MountDisplayKnown, CustomizationKnown bool
+	Gender, DisplayID, NativeDisplayID, MountDisplayID uint32
+	Skin, Face, HairStyle, HairColor, FacialHair       uint8
+}
+
+type liveSceneUnit struct {
+	pose                                  ViewPose
+	character                             ViewCharacter
+	player                                bool
+	entry                                 uint32
+	healthKnown, flagsKnown, dynamicKnown bool
+	flags, dynamic                        uint32
+	scale                                 float32
+	bytes1                                *uint32
+}
+
+func (s liveSnapshot) scene(mapID uint32, self uint64) map[uint64]liveSceneUnit {
+	result := make(map[uint64]liveSceneUnit)
+	add := func(p liveObservedUnit, player bool) {
+		if p.GUID == self || p.GUID == 0 || !p.Present || !p.MapKnown || !p.PositionKnown || p.MapID != mapID || liveWorldPosition(p.ViewPose) == nil {
+			return
+		}
+		if player && p.GUID>>48 != 0 || !player && p.GUID>>48 != 0xf130 {
+			return
+		}
+		c := ViewCharacter{GUID: p.GUID, Race: uint8(p.RaceID), Class: uint8(p.ClassID), Level: uint8(min(p.Level, 255)), Health: p.Health, MaxHealth: p.MaxHealth, Power: p.Power, MaxPower: p.MaxPower, PowerType: p.PowerType, PowerKnown: p.PowerKnown, Faction: p.FactionTemplate}
+		if player {
+			a := p.Appearance
+			if a == nil || !a.GenderKnown || a.Gender > 1 || p.RaceID > 255 || p.ClassID > 255 {
+				return
+			}
+			c.Gender, c.GenderKnown = uint8(a.Gender), true
+			c.DisplayID, c.NativeDisplayID = a.DisplayID, a.NativeDisplayID
+			c.MountDisplayID, c.MountDisplayKnown = a.MountDisplayID, a.MountDisplayKnown
+			c.CustomizationKnown = a.CustomizationKnown
+			c.Skin, c.Face, c.HairStyle, c.HairColor, c.FacialHair = a.Skin, a.Face, a.HairStyle, a.HairColor, a.FacialHair
+			if !validViewerCharacter(c) {
+				return
+			}
+		} else {
+			if p.DisplayID == nil || *p.DisplayID == 0 {
+				return
+			}
+			c.DisplayID = *p.DisplayID
+			if p.NativeDisplayID != nil {
+				c.NativeDisplayID = *p.NativeDisplayID
+			}
+			if p.MountDisplayID != nil {
+				c.MountDisplayKnown = true
+				c.MountDisplayID = *p.MountDisplayID
+			}
+		}
+		if !p.HealthKnown {
+			c.Health, c.MaxHealth = 0, 0
+		}
+		scale := float32(1)
+		if p.Scale != nil && *p.Scale > 0 && *p.Scale <= 100 && !math.IsNaN(float64(*p.Scale)) {
+			scale = *p.Scale
+		}
+		result[p.GUID] = liveSceneUnit{pose: p.ViewPose, character: c, player: player, entry: p.Entry, healthKnown: p.HealthKnown, flagsKnown: p.UnitFlagsKnown, dynamicKnown: p.DynamicFlagsKnown, flags: p.UnitFlags, dynamic: p.DynamicFlags, scale: scale, bytes1: p.UnitBytes1}
+	}
+	add(s.Owner, true)
+	for _, p := range s.NearbyPlayers {
+		add(p, true)
+	}
+	for _, p := range s.NearbyCreatures {
+		add(p, false)
+	}
+	return result
+}
+
+func (u liveSceneUnit) fields() []viewUpdateField {
+	c := u.character
+	fields := []viewUpdateField{{0, uint32(c.GUID)}, {1, uint32(c.GUID >> 32)}, {2, 9}, {4, math.Float32bits(u.scale)}}
+	if u.player {
+		fields[2].value = 0x19
+		fields = append(fields, viewUpdateField{0x17, viewUnitBytes(c)})
+	}
+	if !u.player {
+		fields = append(fields, viewUpdateField{3, u.entry})
+	}
+	fields = appendViewVitals(fields, c)
+	if c.Level != 0 {
+		fields = append(fields, viewUpdateField{0x36, uint32(c.Level)})
+	}
+	if c.Faction != 0 {
+		fields = append(fields, viewUpdateField{0x37, c.Faction})
+	}
+	if u.flagsKnown {
+		fields = append(fields, viewUpdateField{0x3b, u.flags})
+	}
+	if u.bytes1 != nil {
+		fields = append(fields, viewUpdateField{0x4a, *u.bytes1})
+	}
+	if u.dynamicKnown {
+		fields = append(fields, viewUpdateField{0x4f, u.dynamic})
+	}
+	display := c.DisplayID
+	if display == 0 && u.player {
+		display = nativeViewDisplay(c)
+	}
+	fields = append(fields, viewUpdateField{0x43, display})
+	if c.NativeDisplayID != 0 {
+		fields = append(fields, viewUpdateField{0x44, c.NativeDisplayID})
+	}
+	if c.MountDisplayKnown {
+		fields = append(fields, viewUpdateField{0x45, c.MountDisplayID})
+	}
+	if u.player {
+		fields = appendViewCustomization(fields, c)
+	}
+	sort.Slice(fields, func(i, j int) bool { return fields[i].index < fields[j].index })
+	return fields
+}
+
+func (u liveSceneUnit) create(at uint32) []byte {
+	if u.character.GUID == 0 || liveWorldPosition(u.pose) == nil {
+		return nil
+	}
+	body := binary.LittleEndian.AppendUint32(nil, 1)
+	body = append(body, 2) // CREATE_OBJECT: other units never get the SELF bit.
+	body = append(body, packedGUID(u.character.GUID)...)
+	typ := byte(3)
+	if u.player {
+		typ = 4
+	}
+	body = binary.LittleEndian.AppendUint16(append(body, typ), 0x20) // LIVING only
+	position := liveWorldPosition(u.pose)
+	body = append(body, liveMovementInfo(position[4:], at)...)
+	for _, speed := range []float32{2.5, 7, 4.5, 4.72, 2.5, 7, 4.5, math.Pi, math.Pi} {
+		body = binary.LittleEndian.AppendUint32(body, math.Float32bits(speed))
+	}
+	return appendViewFields(body, u.fields())
+}
+
+func (u liveSceneUnit) values() []byte {
+	body := binary.LittleEndian.AppendUint32(nil, 1)
+	body = append(append(body, 0), packedGUID(u.character.GUID)...)
+	return appendViewFields(body, u.fields())
+}
+
+// Scene reconciliation is bounded by World's public snapshot lists. A row no
+// longer exposed is removed, including truncation, instead of retained as fact.
+func sendLiveScene(world *worldWire, previous, next map[uint64]liveSceneUnit, sequence *liveSequence) error {
+	ids := make([]uint64, 0, len(previous)+len(next))
+	for id := range previous {
+		ids = append(ids, id)
+	}
+	for id := range next {
+		if _, ok := previous[id]; !ok {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	at := uint32(time.Since(sequence.started).Milliseconds())
+	for _, id := range ids {
+		old, had := previous[id]
+		u, has := next[id]
+		if !has || had && old.player != u.player {
+			if err := world.write(opcode.SMSGDestroyObject, append(binary.LittleEndian.AppendUint64(nil, id), 0)); err != nil {
+				return err
+			}
+			had = false
+		}
+		if !has {
+			continue
+		}
+		if !had {
+			body := u.create(at)
+			if body == nil {
+				return errors.New("invalid live scene unit pose")
+			}
+			if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
+				return err
+			}
+			continue
+		}
+		if u.pose != old.pose {
+			// A server-driven spline is valid for players and creatures alike. Large
+			// discontinuities use remove/create, never a forced SELF movement message.
+			dx, dy, dz := u.pose.X-old.pose.X, u.pose.Y-old.pose.Y, u.pose.Z-old.pose.Z
+			if dx*dx+dy*dy+dz*dz > maxViewerSplineDistance*maxViewerSplineDistance {
+				if err := world.write(opcode.SMSGDestroyObject, append(binary.LittleEndian.AppendUint64(nil, id), 0)); err != nil {
+					return err
+				}
+				body := u.create(at)
+				if body == nil {
+					return errors.New("invalid live scene unit pose")
+				}
+				if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
+					return err
+				}
+				continue
+			}
+			packet := liveFacingSplineGUID(id, old.pose, u.pose, sequence.splineID)
+			if err := world.write(opcode.SMSGMonsterMove, packet); err != nil {
+				return err
+			}
+			sequence.splineID++
+		}
+		if !equalSceneFields(old.fields(), u.fields()) {
+			if err := world.write(opcode.SMSGUpdateObject, u.values()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func equalSceneFields(a, b []viewUpdateField) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

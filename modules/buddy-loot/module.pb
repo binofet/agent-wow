@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ÞÑ
+ùÓ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ì
 PlayerState
 guid (Rguid
@@ -554,7 +554,7 @@ session_id (	R	sessionId
 $QueryMovingTransportTemplateResponse
 phase (	Rphase+
 transport_written (RtransportWrittenK
-template (2/.warcraftbuddy.world.v1.MovingTransportTemplateRtemplate"ð
+template (2/.warcraftbuddy.world.v1.MovingTransportTemplateRtemplate"‹
 CreatureState
 guid (Rguid
 entry (Rentry
@@ -612,7 +612,19 @@ activeCast:
 faction_template_known, (RfactionTemplateKnown+
 unit_flags_2_known- (RunitFlags2Known0
 movement_flags_known. (RmovementFlagsKnownQ
-visible_auras/ (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAuras"ò
+visible_auras/ (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAuras"
+
+display_id0 (H R	displayIdˆ/
+native_display_id1 (HRnativeDisplayIdˆ-
+mount_display_id2 (HRmountDisplayIdˆ
+scale3 (HRscaleˆ%
+unit_bytes_14 (HR
+unitBytes1ˆB
+_display_idB
+_native_display_idB
+_mount_display_idB
+_scaleB
+_unit_bytes_1"ò
 VisibleCreatureAuras
 complete (Rcomplete
 revision (RrevisionA

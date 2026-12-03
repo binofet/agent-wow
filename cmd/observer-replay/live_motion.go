@@ -37,15 +37,22 @@ func livePoseUpdate(character ViewCharacter, previous, next ViewPose, splineID, 
 // See AzerothCore MovementPacketBuilder::WriteCommonMonsterMovePart,
 // WriteLinearPath, and Unit::SetFacingTo.
 func liveFacingSpline(character ViewCharacter, start, destination ViewPose, splineID uint32) []byte {
+	if !validViewerCharacter(character) {
+		return nil
+	}
+	return liveFacingSplineGUID(character.GUID, start, destination, splineID)
+}
+
+func liveFacingSplineGUID(guid uint64, start, destination ViewPose, splineID uint32) []byte {
 	first, last := liveWorldPosition(start), liveWorldPosition(destination)
-	if first == nil || last == nil || start.MapID != destination.MapID || !validViewerCharacter(character) {
+	if first == nil || last == nil || start.MapID != destination.MapID || guid == 0 {
 		return nil
 	}
 	angle := math.Mod(float64(destination.Orientation), 2*math.Pi)
 	if angle < 0 {
 		angle += 2 * math.Pi
 	}
-	packet := append(packedGUID(character.GUID), 0) // no extra-movement toggle
+	packet := append(packedGUID(guid), 0) // no extra-movement toggle
 	packet = append(packet, first[4:16]...)
 	packet = binary.LittleEndian.AppendUint32(packet, splineID)
 	packet = append(packet, 4) // explicit final facing angle

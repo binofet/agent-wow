@@ -604,6 +604,12 @@ message CreatureState {
   bool movement_flags_known = 46;
   // Omitted until this visible creature has a usable same-visit aura update.
   VisibleCreatureAuras visible_auras = 47;
+  // Raw recipient-visible model fields; absence means not observed this visit.
+  optional uint32 display_id = 48;
+  optional uint32 native_display_id = 49;
+  optional uint32 mount_display_id = 50;
+  optional float scale = 51;
+  optional uint32 unit_bytes_1 = 52;
 }
 
 message VisibleCreatureAuras {
