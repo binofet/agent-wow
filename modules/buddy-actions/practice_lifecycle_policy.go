@@ -37,6 +37,7 @@ type practiceLifecycleDecision struct {
 	stage                 string
 	binding               practiceLifecycleBinding
 	motionSources         any
+	attackAges            []uint64
 }
 
 func (s *Service) practiceLifecycleBindingLocked(w *worldv1.SnapshotResponse) practiceLifecycleBinding {
@@ -194,6 +195,14 @@ func (s *Service) practiceLifecycleFactsLocked(w *worldv1.SnapshotResponse, stag
 	if w == nil || w.Self == nil || w.Self.Guid != s.selfGUID || s.sessionID == "" || len(w.NearbyCreatures) > 32 || !s.posKnown || !finite(s.pos) {
 		return nil, false
 	}
+	now := s.now()
+	observeCreature := func(c *worldv1.CreatureState) map[string]any {
+		row := practiceLifecycleCreatureFacts(c)
+		if s.targetProtection.blocks(c.Guid, now) {
+			row["protected"] = true
+		}
+		return row
+	}
 	self := practiceLifecyclePlayerFacts(w.Self)
 	nearby := []any{}
 	for _, c := range w.NearbyCreatures {
@@ -201,11 +210,11 @@ func (s *Service) practiceLifecycleFactsLocked(w *worldv1.SnapshotResponse, stag
 			nearby = append(nearby, nil)
 			continue
 		}
-		nearby = append(nearby, practiceLifecycleCreatureFacts(c))
+		nearby = append(nearby, observeCreature(c))
 	}
 	var selected any
 	if c := practiceTargetObservation(w, s.practiceTarget); c != nil {
-		selected = practiceLifecycleCreatureFacts(c)
+		selected = observeCreature(c)
 	}
 	quests := []any{}
 	for _, q := range w.SelfQuestLog {
@@ -219,7 +228,6 @@ func (s *Service) practiceLifecycleFactsLocked(w *worldv1.SnapshotResponse, stag
 		}
 		quests = append(quests, raw)
 	}
-	now := s.now()
 	remaining := int64(0)
 	if now.Before(s.practiceUntil) {
 		remaining = s.practiceUntil.Sub(now).Milliseconds()
@@ -250,12 +258,36 @@ func (s *Service) practiceLifecycleFactsMatchLocked(ctx context.Context, selecte
 	return valid
 }
 
+// These ages belong to the same ordered creature identities checked by the
+// lifecycle frame, including the exact selected target outside discovery.
+func practiceAttackAges(w *worldv1.SnapshotResponse, target uint64) []uint64 {
+	ages := make([]uint64, 0, len(w.NearbyCreatures)+1)
+	for _, c := range w.NearbyCreatures {
+		ages = append(ages, c.GetAttackAgeMs())
+	}
+	return append(ages, practiceTargetObservation(w, target).GetAttackAgeMs())
+}
+
+func advancePracticeAttackAges(previous, current []uint64) bool {
+	if len(previous) != len(current) {
+		return false
+	}
+	for i, age := range current {
+		if age < previous[i] {
+			return false
+		}
+	}
+	copy(previous, current)
+	return true
+}
+
 func (s *Service) validatePracticeLifecycleFactsLocked(ctx context.Context, selected practiceLifecycleDecision, w *worldv1.SnapshotResponse) (*worldv1.SnapshotResponse, bool) {
 	current, valid := s.practiceLifecycleFactsLocked(w, selected.stage)
 	unchanged := func(frame map[string]any, world *worldv1.SnapshotResponse) bool {
 		return selected.binding.current(s, ctx, world) && s.practiceLifecycleSourceCurrentLocked(selected.revision) &&
 			reflect.DeepEqual(selected.motionSources, practiceLifecycleMotionSources(world, selected.binding.target)) &&
-			reflect.DeepEqual(practiceLifecycleStable(selected.facts), practiceLifecycleStable(frame))
+			reflect.DeepEqual(practiceLifecycleStable(selected.facts), practiceLifecycleStable(frame)) &&
+			advancePracticeAttackAges(selected.attackAges, practiceAttackAges(world, selected.binding.target))
 	}
 	if !valid || !unchanged(current, w) {
 		return nil, false
@@ -356,6 +388,7 @@ func (s *Service) practiceLifecycleDecisionLocked(ctx context.Context, w *worldv
 		return practiceLifecycleDecision{}, nil, false
 	}
 	sources := practiceLifecycleMotionSources(w, b.target)
+	attackAges := practiceAttackAges(w, b.target)
 	output := s.starterSpells.decide(ctx, input, s.behavior)
 	revision := s.starterSpells.revision
 	selected, valid := decodePracticeLifecycleChoice(output, stage, b.target)
@@ -363,6 +396,7 @@ func (s *Service) practiceLifecycleDecisionLocked(ctx context.Context, w *worldv
 		return practiceLifecycleDecision{}, nil, false
 	}
 	selected.facts, selected.revision, selected.stage, selected.binding, selected.motionSources = input, revision, stage, b, sources
+	selected.attackAges = attackAges
 	fresh, snapshotErr := s.snapshot(ctx, b.target)
 	if snapshotErr != nil {
 		return practiceLifecycleDecision{}, nil, false
