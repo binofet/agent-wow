@@ -177,7 +177,6 @@ func (e *engine) observeCanFlyImage(op uint16, body []byte, before uint64) {
 		}
 	case opcode.SMSGMoveSetCanFly:
 		e.movement.canFlyInfo = nil // mode-changing SET and active flight remain unsupported
-		e.movement.canFlyPrimed = true
 	default:
 		if op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject || movementinfo.OrdinaryFollowMovement(uint32(op)) || op == opcode.MSGMoveJump || op == opcode.MSGMoveFallLand || op == opcode.MSGMoveTeleport {
 			return

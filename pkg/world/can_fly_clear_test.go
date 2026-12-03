@@ -385,3 +385,25 @@ func TestCanFlyClearDistinctNewGroundedClearAfterFlightOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestCanFlyClearNewOrderMayUseFirstActuallyReceivedOwnBody(t *testing.T) {
+	c, sock := newBodyContinuitySession(t)
+	canFlyPacket(t, c, opcode.SMSGLoginVerifyWorld, positionBody(429, 10, 20, 30, 0))
+	for _, x := range []struct {
+		op      uint16
+		counter uint32
+	}{{opcode.SMSGMoveUnsetCanFly, 17}, {opcode.SMSGMoveSetCanFly, 18}, {opcode.SMSGMoveUnsetCanFly, 19}} {
+		if err := canFlyPacket(t, c, x.op, canFlyOrder(99, x.counter)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sock.opcodes) != 0 || !c.e.canFly.supersededKnown || c.e.canFly.superseded.Counter != 17 {
+		t.Fatal("unknown endpoint or old unentered order used", sock.opcodes)
+	}
+	if err := canFlyPacket(t, c, opcode.SMSGUpdateObject, bodyPlayerCreate(99, 14, 24, 33, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(sock.opcodes) != 1 || sock.opcodes[0] != opcode.CMSGMoveSetCanFlyAck {
+		t.Fatal("first actual own body failed to serve new clear", sock.opcodes)
+	}
+}
