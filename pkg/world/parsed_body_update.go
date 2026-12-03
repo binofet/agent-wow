@@ -195,7 +195,13 @@ func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.Tr
 	if s.bodyUpdates.ratePending {
 		return "own_movement_rate_ack_pending", false
 	}
-	return s.poseProofLocked(ctx, before, current)
+	reason, pending = s.poseProofLocked(ctx, before, current)
+	// Protocol ACKs call poseProofLocked directly. A new gameplay selection
+	// and its final socket check additionally require positive channel idle.
+	if reason == "" && modsession.IsSettledBodySource(ctx) && sameBodyScope(s.bodyUpdates.channelScope, current) && s.bodyUpdates.channelActive {
+		return modcb.BodyUpdateChannelActive, false
+	}
+	return reason, pending
 }
 
 // Physical pose continuity is also needed to answer the realm while a speed
@@ -214,9 +220,6 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	u := &s.bodyUpdates
 	same := sameBodyScope(u.scope, current)
 	r := u.proofRange(ctx, before)
-	if modsession.IsSettledBodySource(ctx) && sameBodyScope(u.channelScope, current) && u.channelActive {
-		return modcb.BodyUpdateChannelActive, false
-	}
 	if same && r.barrier > before.MotionRevision {
 		return r.reason, false
 	}

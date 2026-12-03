@@ -4,6 +4,7 @@ import (
 	"context"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"strings"
 	"testing"
@@ -92,5 +93,45 @@ func TestDelayedChannelClearCannotDisplaceNewerActiveOrUnknownUpdate(t *testing.
 	}
 	if len(conn.frames) != 1 {
 		t.Fatal("classification wrote transport")
+	}
+}
+
+func TestChannelActiveAllowsNewerActualPoseForProtocolAck(t *testing.T) {
+	c, conn, _ := rateTestSession(t, false)
+	c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x14, 123), bodyValuesBlock(99, 0x15, 0), bodyValuesBlock(99, 0x16, 32783)))
+	current := movementinfo.Info{Time: 150, X: -21, Y: 34, Z: 9, Orientation: .75}
+	wire, err := movementinfo.MoverFrame(99, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.observe(opcode.MSGMoveHeartbeat, wire)
+	if p, info, _ := c.e.rateBodySourceReason(); p == nil || info.X != current.X {
+		t.Fatal("fresh own body was not usable before rate")
+	}
+	c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 51, 6.25))
+	if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != 2 || len(c.e.rates.pending) != 0 {
+		t.Fatalf("confirmed current stationary source stranded ACK: %v %s writes=%d", err, c.e.rateAckDiagnostic(), len(conn.frames))
+	}
+	checkRateTestACK(t, conn.frames[1], 51, 6.25, current)
+}
+
+func TestActiveChannelStillBlocksEqualRevisionNewGameplay(t *testing.T) {
+	c, conn, _ := rateTestSession(t, false)
+	c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x14, 123), bodyValuesBlock(99, 0x15, 0), bodyValuesBlock(99, 0x16, 32783)))
+	// An independent operator's actual stationary STOP is a new physical
+	// report; it does not itself prove that the channel has completed.
+	ctx := modsession.WithBodyInput(context.Background())
+	if _, _, err := c.e.writeContext(ctx, opcode.MSGMoveStop, scopedBodyPacket(t, opcode.MSGMoveStop), c.e.transport.snapshot()); err != nil {
+		t.Fatal(err)
+	}
+	scope := c.e.transport.snapshot()
+	if p, why := c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), ""); p != nil || why != modcb.BodyUpdateChannelActive {
+		t.Fatal("equal-revision source bypassed active channel", why)
+	}
+	c.e.s.mu.RLock()
+	why, _ := c.e.s.bodyProofLocked(modsession.WithSettledBodySource(ctx), scope, scope)
+	c.e.s.mu.RUnlock()
+	if why != modcb.BodyUpdateChannelActive || len(conn.frames) != 2 {
+		t.Fatal("final gameplay proof lost channel guard", why)
 	}
 }
