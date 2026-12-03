@@ -591,13 +591,19 @@ local function decide_encounter(frame)
     end
     if transient_tasks then
         local current=host_can_decide(obs) and obs.hostOwned==true and frame.input.observationSequence==state.sequence and
-            state.settledAt~=state.sequence and #frame.pending==0
+            state.settledAt~=state.sequence
+        local available=current and #frame.pending==0
         local travel_safe=commands.ranged_travel_safe(obs,ranged_config,in_combat)
-        task_view=transient_tasks.step(obs,frame,state.sequence,targets,in_combat,current,
+        task_view=transient_tasks.step(obs,frame,state.sequence,targets,in_combat,available,
             ranged_config and ranged_config.origin=="learned_prior" and not travel_safe)
         task_view.rangedTravelSafe=travel_safe
         out.task=task_view.status
-        if current and (task_view.stationary or not alive(self)) and task_view.action then
+        if current and obs.sessionId==frame.session_id and current_visit(obs) and task_view.castLeaseRenewal then
+            task_view.action=task_view.castLeaseRenewal
+            out.task.phase="renewing_pending_cast_movement"
+            out.action=task_view.action;return out
+        end
+        if available and (task_view.stationary or not alive(self)) and task_view.action then
             out.action=task_view.action;return out
         end
     end
