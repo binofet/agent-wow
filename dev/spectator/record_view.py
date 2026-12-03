@@ -82,7 +82,11 @@ parser.add_argument("display_number", metavar="display_number|desktop",
 parser.add_argument("address", type=loopback_address, help="IPv4 loopback address for the synthetic realm")
 parser.add_argument("--output-root", type=Path, default=Path(__file__).resolve().parent)
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
-parser.add_argument("--capture-viewer-wire", type=Path, help="save replayable public synthetic scene frames to a new local NDJSON file")
+packet_mode = parser.add_mutually_exclusive_group()
+packet_mode.add_argument("--capture-viewer-wire", type=Path,
+                         help="save replayable public synthetic scene frames to a new local NDJSON file")
+packet_mode.add_argument("--observed-packets", type=Path, metavar="FRESH_LOCAL_FILE",
+                         help="follow a fresh, private session-start packet capture from the watched Buddy")
 parser.add_argument("--camera-zoom-out", type=camera_zoom, default=10, metavar="0..20",
                     help="initial zoom-out amount in the addon's camera units (default: 10)")
 parser.add_argument("--camera-orbit", choices=("none", "left", "right"), default="none",
@@ -127,6 +131,10 @@ if args.record_fps == 0:
     parser.error("--record-fps must be positive")
 if DESKTOP and (args.record_fps is not None or args.record_width is not None):
     parser.error("recording settings require numeric display recording mode")
+if args.observed_packets is not None:
+    if not args.party_chat and SESSION in ("", "auto"):
+        parser.error("--observed-packets requires an exact session ID without --party-chat")
+    args.observed_packets = args.observed_packets.expanduser().resolve()
 WORK = ROOT / ("view-" + NAME.lower())
 if not (PACKAGE / "manifest.json").is_file():
     parser.error("stage a recorder instance with package_recorder.py before launching")
@@ -184,17 +192,33 @@ def operator_request():
 
 def check_stop(logfile=None):
     request = operator_request()
+    observed_ended = False
     if logfile is not None and logfile.is_file():
         log = logfile.read_text()
-        for message in ("live buddy feed stopped", "buddy session changed"):
+        failures = ("live buddy feed stopped", "buddy session changed")
+        if args.observed_packets is not None:
+            failures += (
+                "observed source session ended with an incomplete packet prefix",
+                "observed capture exceeded its byte or record limit",
+                "observed capture record ",
+                "invalid observed ",
+            )
+            observed_ended = re.search(
+                r"(?m)^(?:[0-9/]+ [0-9:]+ )?observed source session ended$", log
+            ) is not None
+        for message in failures:
             if message in log:
                 raise RecordingEnded("feed_ended", detail=message, **request)
     for role, process in children.items():
         returncode = process.poll()
         if returncode is not None:
+            if observed_ended and role == "observer" and returncode == 0:
+                continue
             if DESKTOP and role == "renderer" and returncode == 0:
                 raise RecordingEnded("viewer_exit", child=role, returncode=returncode, **request)
             raise RecordingEnded("child_exit", child=role, returncode=returncode, **request)
+    if observed_ended:
+        raise RecordingEnded("observed_source_ended", detail="observed source session ended", **request)
     if "signum" in request:
         raise RecordingEnded("signal", **request)
     if "marker" in request:
@@ -387,7 +411,7 @@ def prepare(env, video):
         args.capture_viewer_wire = args.capture_viewer_wire.resolve()
         if args.capture_viewer_wire.exists():
             raise RuntimeError("Choose a new file for the synthetic viewer wire capture")
-    if DESKTOP or args.party_chat or args.capture_viewer_wire is not None:
+    if args.observed_packets is None and (DESKTOP or args.party_chat or args.capture_viewer_wire is not None):
         SESSION = bind_viewer_session()
     (WORK / ".proton").mkdir(mode=0o700)
     (WORK / ".runtime").mkdir(mode=0o700)
@@ -458,8 +482,36 @@ def framing_checkpoint(logfile, env):
     return checkpoint
 
 
+def observer_command():
+    command = [VIEWER, "-trace", "--keep-open", "--listen-ip", ADDRESS, "--buddy-name", NAME, "--buddy-guid", GUID]
+    if args.party_chat:
+        command.append("--party-chat")
+    if args.observed_packets is not None:
+        command.extend(["--capture", args.observed_packets, "--follow-capture"])
+        if SESSION != "auto":
+            command.extend(["--buddy-session", SESSION])
+        if args.party_chat:
+            command.extend(["--buddy-rpc-port", PORT])
+    else:
+        command.extend(["--buddy-session", SESSION, "--buddy-rpc-port", PORT,
+                        "--buddy-gender", "female" if NAME == "Arlen" else "male"])
+        if args.capture_viewer_wire is not None:
+            command.extend(["--capture-viewer-wire", args.capture_viewer_wire])
+    return command
+
+
+def viewer_in_world(log):
+    if "CMSG_TIME_SYNC_RESP" not in log:
+        return False
+    if args.observed_packets is not None:
+        return any(line.endswith(f"Viewer attached observed packets to {NAME}") for line in log.splitlines())
+    return f"Viewer attached live to {NAME}" in log
+
+
 def record(env):
     active = {"display": DISPLAY}
+    if args.observed_packets is not None:
+        active["source"] = "observed_packets"
     active["audio"] = {"mode": args.audio}
     audio = None
     audio_segment = None
@@ -493,27 +545,23 @@ def record(env):
             spawn("display", [XVFB, DISPLAY, "-screen", "0", f"{video.width}x{video.height}x24",
                               "-nolisten", "tcp", "-auth", env["XAUTHORITY"]], "xvfb.log", env)
             wait_for(lambda: Path("/tmp/.X11-unix/X" + DISPLAY_NUMBER).exists(), 10, "isolated display did not start")
-        viewer_flags = ["--party-chat"] if args.party_chat else []
         if args.capture_viewer_wire is not None:
             args.capture_viewer_wire.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            viewer_flags.extend(["--capture-viewer-wire", args.capture_viewer_wire])
-        spawn("observer", [VIEWER, "-trace", "--keep-open", *viewer_flags, "--buddy-session", SESSION,
-                        "--listen-ip", ADDRESS, "--buddy-rpc-port", PORT,
-                        "--buddy-name", NAME, "--buddy-guid", GUID,
-                        "--buddy-gender", "female" if NAME=="Arlen" else "male"], ".viewer-playback.log", env)
+        spawn("observer", observer_command(), ".viewer-playback.log", env)
         logfile = WORK / ".viewer-playback.log"
-        wait_for(lambda: "Loopback login " in logfile.read_text(), 15, "synthetic viewer did not start", logfile)
+        startup_error = "synthetic viewer did not start"
+        if args.observed_packets is not None:
+            status("awaiting_world_bootstrap", **active)
+            startup_error = "observed packets did not contain a world bootstrap before the startup deadline"
+        wait_for(lambda: "Loopback login " in logfile.read_text(), 15, startup_error, logfile)
         spawn("renderer", [RUNTIME, PROTON, "run", WORK / "Wow.exe"], "proton.log", renderer_env)
         if DESKTOP:
             status("awaiting_login", **active, loginLog=str(logfile), loginAccount="observer")
         else:
             active["window"] = enter_private_viewer(logfile, env)
 
-        def in_world():
-            log = logfile.read_text()
-            return f"Viewer attached live to {NAME}" in log and "CMSG_TIME_SYNC_RESP" in log
-
-        wait_for(in_world, None if DESKTOP else 30, "spectator did not enter the world", logfile)
+        wait_for(lambda: viewer_in_world(logfile.read_text()), None if DESKTOP else 30,
+                 "spectator did not enter the world", logfile)
         active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit}
         status("framing", **active)
         active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
@@ -554,9 +602,9 @@ def record(env):
     try:
         status("stopping", **active, **terminal)
     finally:
+        clean_stop = terminal["reason"] in ("signal", "stop_marker", "viewer_exit", "observed_source_ended")
         canceled_before_encoder_output = (audio_segment is not None and active["audio"]["trackReady"] is not True
-                                          and terminal["reason"] in ("signal", "stop_marker")
-                                          and not audio_segment.exists())
+                                          and clean_stop and not audio_segment.exists())
         outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output)
         if audio is not None:
             outcomes["audio_runtime"] = audio.release(children)
@@ -568,9 +616,7 @@ def record(env):
                 active["audio"].update(track)
                 if started and not track["trackReady"]:
                     outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
-        failed = terminal["reason"] not in ("signal", "stop_marker", "viewer_exit") or any(
-            "error" in outcome for outcome in outcomes.values()
-        )
+        failed = not clean_stop or any("error" in outcome for outcome in outcomes.values())
         status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
     return int(failed)
 
