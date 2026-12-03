@@ -69,7 +69,7 @@ func TestGoToUsesFreshBoundRouteLegsAndReleases(t *testing.T) {
 	}
 	p.dispatch("release_interaction")
 	task := p.step()["task"].(map[string]any)
-	if task["reason"] != "destination_at_client_estimate" || task["position"].(map[string]any)["estimated"] != true ||
+	if task["phase"] != "complete" || task["reason"] != "destination_at_client_estimate" || task["position"].(map[string]any)["estimated"] != true ||
 		p.currentTask() != nil || p.s.interactionToken != "" ||
 		countPackets(p.f, opcode.MSGMoveStartForward) != 2 || countPackets(p.f, opcode.MSGMoveStop) != 2 || countPackets(p.f, opcode.CMSGAreatrigger) != 0 {
 		t.Fatal("completion lost its physical evidence or custody", task, p.methods)
@@ -148,7 +148,7 @@ func TestGoToCompletionUsesCurrentObservationAndHonorsCancellation(t *testing.T)
 			}
 			task := p.step()["task"].(map[string]any)
 			if cancel {
-				if task["reason"] != "canceled" || task["position"] != nil {
+				if task["phase"] != "canceled" || task["reason"] != "canceled" || task["position"] != nil {
 					t.Fatal("cancellation reported an arrival", task)
 				}
 			} else {
@@ -202,7 +202,7 @@ func TestGoToRefusesNoProgressAndReleasesItsLease(t *testing.T) {
 	}
 	p.dispatch("instance_entry_status")
 	p.dispatch("release_interaction")
-	if out := p.step(); out["task"].(map[string]any)["reason"] != "destination_leg_no_progress" ||
+	if out := p.step(); out["task"].(map[string]any)["phase"] != "blocked" || out["task"].(map[string]any)["reason"] != "destination_leg_no_progress" ||
 		p.s.interactionToken != "" || p.currentTask() != nil || len(p.f.packets) != 0 {
 		t.Fatal("task looped or retained its lease after a known refusal", out)
 	}
@@ -288,6 +288,98 @@ func TestGoToContinuesAfterKnownStoppedLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestGoToKeepsDestinationOnlyAcrossObservedCombatInterruption(t *testing.T) {
+	for _, tc := range []string{"combat", "inflight_combat", "postreceipt_combat", "other_unsafe_flag", "unrelated_later_combat", "canceled_during_combat"} {
+		t.Run(tc, func(t *testing.T) {
+			p := prepareGoTo(t, 16)
+			first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			oldToken := p.s.interactionToken
+			flag := uint32(0x00080000)
+			otherUnsafe := tc == "other_unsafe_flag" || tc == "unrelated_later_combat"
+			if otherUnsafe {
+				flag = 0x4
+			}
+			p.s.approachDelay = func(ctx context.Context, d time.Duration) error {
+				p.advance(d)
+				if countPackets(p.f, opcode.MSGMoveHeartbeat) == 1 {
+					p.f.world.Self.UnitFlags |= flag
+				}
+				return ctx.Err()
+			}
+			a := p.action("travel_to")
+			id := p.reserve()
+			if otherUnsafe {
+				p.f.world.Self.UnitFlags |= flag // Retract admission while the body is already stopped.
+			}
+			stopped := p.native(a).(*actionsv1.State)
+			if stopped.Reason != "exploration_character_unsafe_or_in_combat" || stopped.MotionUnconfirmed || stopped.Moving || stopped.Traveling ||
+				!otherUnsafe && (stopped.Position.GetX() <= first.Start.X || countPackets(p.f, opcode.MSGMoveStartForward) != 1 || countPackets(p.f, opcode.MSGMoveStop) != 1) {
+				t.Fatal("missing original settled mid-leg refusal", stopped, p.f.packets)
+			}
+			if tc == "inflight_combat" {
+				p.observe() // The encounter arrives while the Go call still owns its original receipt.
+				p.f.world.Self.UnitFlags &^= flag
+			}
+			p.receipt(id, a, stopped, false)
+			switch tc {
+			case "postreceipt_combat":
+				p.observe() // A complete fight can be observed between policy decisions.
+				p.f.world.Self.UnitFlags &^= flag
+			case "unrelated_later_combat":
+				p.observe() // A separate fight cannot relabel this earlier noncombat refusal.
+				p.f.world.Self.UnitFlags = 0x00080000
+			}
+			p.dispatch("instance_entry_status")
+			p.dispatch("release_interaction")
+			if tc == "canceled_during_combat" {
+				p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+			}
+			if otherUnsafe || tc == "canceled_during_combat" {
+				phase, reason := "blocked", stopped.Reason
+				if tc == "canceled_during_combat" {
+					phase, reason = "canceled", "canceled"
+				}
+				result := p.step()["task"].(map[string]any)
+				if result["phase"] != phase || result["reason"] != reason || result["position"] != nil || p.currentTask() != nil || p.s.interactionToken != "" {
+					t.Fatal("destination retired with a false outcome", result, p.currentTask())
+				}
+				return
+			}
+			if tc == "combat" {
+				before, err := p.vm.State(t.Context())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := p.vm.Reload(t.Context(), p.source, before.Status.Revision); err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					out := p.step()
+					if out["task"].(map[string]any)["phase"] != "paused_for_combat" || p.s.interactionToken != "" || out["action"] != nil {
+						t.Fatal("confirmed combat did not keep the destination paused after lease cleanup", out["task"], out["action"])
+					}
+				}
+				p.f.world.Self.UnitFlags &^= flag
+				p.f.world.Self.UnitFlagsKnown = false
+				if out := p.step(); out["task"].(map[string]any)["phase"] != "paused_for_combat" || out["action"] != nil {
+					t.Fatal("missing own combat evidence released the pause", out["task"], out["action"])
+				}
+				p.f.world.Self.UnitFlagsKnown = true
+			}
+			p.dispatch("instance_entry_status")
+			p.dispatch("acquire_idle_interaction")
+			next := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			interruption, _ := p.currentTask()["lastTravelInterruption"].(map[string]any)
+			op, _ := interruption["operation"].(map[string]any)
+			receipt, _ := interruption["receipt"].(map[string]any)
+			if op["token"] != oldToken || receipt["action_id"] != strconv.FormatUint(id, 10) || p.s.interactionToken == oldToken ||
+				next.Start.X != stopped.Position.X || next.Start.Revision != stopped.Position.Revision || countPackets(p.f, opcode.MSGMoveStartForward) != 1 {
+				t.Fatal("new leg lost its fresh origin or reused the interrupted receipt", next, op, receipt["action_id"])
+			}
+		})
+	}
+}
+
 func TestGoToResumesFromStoppedPoseAfterUnsentExpiringHeartbeat(t *testing.T) {
 	p := prepareGoTo(t, 16)
 	first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
@@ -350,8 +442,24 @@ func TestGoToRefusalCannotBorrowAnOlderLeaseFailure(t *testing.T) {
 	p.receipt(id, action, result, false)
 	p.dispatch("instance_entry_status")
 	p.dispatch("release_interaction")
-	if out := p.step(); out["task"].(map[string]any)["reason"] != result.Reason || p.currentTask() != nil || p.s.interactionToken != "" {
+	if out := p.step(); out["task"].(map[string]any)["phase"] != "blocked" || out["task"].(map[string]any)["reason"] != result.Reason || p.currentTask() != nil || p.s.interactionToken != "" {
 		t.Fatal("old lease failure authorized a new route", out["task"], p.methods)
+	}
+}
+
+func TestGoToUnavailablePhysicalScopeReportsBlocked(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	p.dispatch("plan_route_leg")
+	p.s.session = &constructorDiagnosticSession{sessionAPI: p.s.session, failReport: func() bool { return true }}
+	result := p.dispatch("travel_to").(*actionsv1.State)
+	if result.Reason != "exploration_idle_scope_unavailable" || result.MotionUnconfirmed || len(p.f.packets) != 0 {
+		t.Fatal("expected a definite no-write scope refusal", result)
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	task := p.step()["task"].(map[string]any)
+	if task["phase"] != "blocked" || task["reason"] != result.Reason || task["position"] != nil || p.currentTask() != nil || p.s.interactionToken != "" {
+		t.Fatal("unavailable physical scope claimed arrival or retained custody", task)
 	}
 }
 
