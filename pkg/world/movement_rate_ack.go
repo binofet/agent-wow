@@ -192,7 +192,7 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		return nil, movementinfo.Info{}, "taxi_body_not_current"
 	}
 	if reason, _ := s.poseProofLocked(proof, source.TransportScope, current); reason != "" {
-		return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason)
+		return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
 	}
 	return source, i, "ready"
 }

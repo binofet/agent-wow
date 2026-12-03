@@ -482,7 +482,7 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 				reason = "own_restricted_stand_state"
 			}
 		}
-		e.s.recordBodyUpdate(e.transport.scope, reason, false, positions...)
+		e.s.recordSocketBodyUpdate(e.transport.scope, reason, op, body, positions...)
 	}
 }
 

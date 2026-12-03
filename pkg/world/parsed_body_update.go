@@ -39,11 +39,13 @@ type observedOwnerPosition struct {
 type bodyUpdateRange struct {
 	from, barrier uint64
 	reason        string
+	producer      bodyUpdateProducer
 }
 
-func (r *bodyUpdateRange) observe(revision uint64, continuous bool, result string) {
+func (r *bodyUpdateRange) observe(revision uint64, continuous bool, result string, producer bodyUpdateProducer) {
 	if result != modcb.BodyUpdateHarmless {
 		r.from, r.barrier, r.reason = revision, revision, result
+		r.producer = producer
 	} else if !continuous {
 		r.from = revision - 1
 	}
@@ -72,6 +74,14 @@ func (s *Session) recordParsedBodyUpdate(scope *modv1.TransportScope, result str
 }
 
 func (s *Session) recordBodyUpdate(scope *modv1.TransportScope, result string, objectUpdate bool, positions ...movementinfo.FollowPosition) {
+	producer := bodyUpdateProducer{}
+	if objectUpdate {
+		producer.class = "object"
+	}
+	s.recordBodyUpdateProduced(scope, result, objectUpdate, producer, positions...)
+}
+
+func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result string, objectUpdate bool, producer bodyUpdateProducer, positions ...movementinfo.FollowPosition) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, current := &s.bodyUpdates, s.transportScopeSnapshot
@@ -105,15 +115,15 @@ func (s *Session) recordBodyUpdate(scope *modv1.TransportScope, result string, o
 			result = modcb.BodyUpdateOwnerMovement
 		}
 	}
-	u.follow.observe(scope.MotionRevision, continuous, result)
+	u.follow.observe(scope.MotionRevision, continuous, result, producer)
 	if modcb.BodyUpdateIsOwnerOnly(result) {
 		result = modcb.BodyUpdateHarmless
 	}
-	u.self.observe(scope.MotionRevision, continuous, result)
+	u.self.observe(scope.MotionRevision, continuous, result, producer)
 	if result == modcb.BodyUpdatePosture {
 		result = modcb.BodyUpdateHarmless
 	}
-	u.settled.observe(scope.MotionRevision, continuous, result)
+	u.settled.observe(scope.MotionRevision, continuous, result, producer)
 	u.scope, u.through = cloneTransportScope(scope), scope.MotionRevision
 	u.signal()
 }
@@ -185,14 +195,7 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	}
 	u := &s.bodyUpdates
 	same := sameBodyScope(u.scope, current)
-	r := &u.follow
-	if modsession.IsSettledBodySource(ctx) {
-		r = &u.settled
-	} else if modsession.IsSelfBodyInput(ctx) {
-		r = &u.self
-	} else if anchor, ok := modsession.FollowPosition(ctx); ok && u.ownerStayedNear(before.MotionRevision, anchor) {
-		r = &u.self
-	}
+	r := u.proofRange(ctx, before)
 	if same && r.barrier > before.MotionRevision {
 		return r.reason, false
 	}
@@ -291,9 +294,10 @@ func (s *Session) bodyInputReport(ctx context.Context, id string) (*modv1.WorldP
 			s.mu.RUnlock()
 			return packet, ""
 		}
+		diagnosticReason := reason + s.bodyProofProducerDiagnosticLocked(ctx, report.TransportScope, scope, reason)
 		s.mu.RUnlock()
 		if !pending || !time.Now().Before(deadline) {
-			return nil, reason
+			return nil, diagnosticReason
 		}
 		s.waitBodyProof(ctx, report.TransportScope, scope, deadline)
 	}

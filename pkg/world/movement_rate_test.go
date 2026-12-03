@@ -563,7 +563,7 @@ func TestRealmRateOverflowReportsOnlyBoundedEligibilityReason(t *testing.T) {
 		{"absent", "own_source_absent", func(c *bodyContinuitySession) { c.e.lastWrittenPose = writtenPose{}; c.e.s.parsedOwnPose = nil }},
 		{"mismatch", "own_source_scope_mismatch", func(c *bodyContinuitySession) { c.e.transport.scope.MapId++ }},
 		{"parse", "own_frame_parse_failed", func(c *bodyContinuitySession) { c.e.lastWrittenPose.packet.Payload = []byte{0} }},
-		{"proof", "pose_proof_own_motion_or_control", func(c *bodyContinuitySession) { c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0}) }},
+		{"proof", "pose_proof_own_motion_or_control producer_op=0x159 producer=control same_self=true enabled=0", func(c *bodyContinuitySession) { c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0}) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, conn, _ := rateTestSession(t, false)
@@ -604,7 +604,7 @@ func TestRealmRateMovementRefusalRetainsBoundedCurrentAckReason(t *testing.T) {
 		t.Fatal(err)
 	}
 	outcome, entered, err := c.e.writeContext(modsession.WithBodyInput(context.Background()), opcode.MSGMoveStartForward, wire, c.e.transport.snapshot())
-	if !modcb.PacketWasNotDispatched(err) || entered || outcome != "" || !strings.Contains(err.Error(), "pending=1 ack_entered=false source=pose_proof_own_motion_or_control") {
+	if !modcb.PacketWasNotDispatched(err) || entered || outcome != "" || !strings.Contains(err.Error(), "pending=1 ack_entered=false source=pose_proof_own_motion_or_control producer_op=0x159 producer=control same_self=true enabled=0") {
 		t.Fatal("ordinary refusal lost current bounded eligibility", outcome, entered, err)
 	}
 	if len(conn.frames) != 1 || len(c.e.rates.pending) != 1 || !proto.Equal(prior, c.e.s.OwnMovementReport()) {
