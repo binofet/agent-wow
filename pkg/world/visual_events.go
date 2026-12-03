@@ -41,9 +41,10 @@ type visualEventBatch struct {
 	Party         *visualParty  `json:"party,omitempty"`
 }
 
-func (s *Session) observeVisualEvent(op uint16, body []byte, self uint64) {
+func (s *Session) observeVisualEvent(p packet, self uint64) {
+	op, body := p.opcode, p.body
 	if op == opcode.SMSGMessagechat || op == opcode.SMSGGMMessagechat {
-		s.observeVisualPartyChat(op, body)
+		s.observeVisualPartyChat(p)
 		return
 	}
 	if !validVisualEvent(op, body, self) {

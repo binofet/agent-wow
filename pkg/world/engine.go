@@ -397,7 +397,7 @@ func (e *engine) processIncoming(p packet) (bool, error) {
 	} else {
 		e.s.observeVisualPartyRoster(p.opcode, p.body)
 		if e.phase == InWorld && e.logout == nil {
-			e.s.observeVisualEvent(p.opcode, p.body, e.s.state.Character.GUID)
+			e.s.observeVisualEvent(p, e.s.state.Character.GUID)
 		}
 	}
 	if err := e.publishObserved(p.opcode, p.body, p.receivedAt); err != nil {

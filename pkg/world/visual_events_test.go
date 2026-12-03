@@ -71,7 +71,7 @@ func TestSessionVisualEventsBoundsHistoryAndOwnsPayload(t *testing.T) {
 	body := binary.LittleEndian.AppendUint64(make([]byte, 4), 99)
 	for id := uint32(1); id <= visualEventCapacity+2; id++ {
 		binary.LittleEndian.PutUint32(body, id)
-		s.observeVisualEvent(opcode.SMSGEmote, body, 99)
+		s.observeVisualEvent(packet{opcode: opcode.SMSGEmote, body: body}, 99)
 	}
 	clear(body)
 	after := uint64(1)

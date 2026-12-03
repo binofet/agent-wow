@@ -91,7 +91,9 @@ func TestLivePartyChatCurrentScopeAndWire(t *testing.T) {
 		_ = server.Close()
 	}()
 	wire := worldconn.New(client)
-	for _, expected := range [][]byte{line, line, leader} {
+	universalLine := liveTestChat(2, 0, 3, "Ready for the next pull.")
+	universalLeader := liveTestChat(51, 0, 1, "Ready for the next pull.")
+	for _, expected := range [][]byte{universalLine, universalLine, universalLeader} {
 		kind, body, err := wire.ReadPacket()
 		if err != nil || kind != opcode.SMSGMessagechat || !bytes.Equal(body, expected) {
 			t.Fatalf("stock party chat: opcode=%x body=%x error=%v", kind, body, err)
@@ -127,7 +129,7 @@ func TestLivePartyChatCrossesMapWithoutPreviousMapVisuals(t *testing.T) {
 	}()
 	wire := worldconn.New(client)
 	kind, body, err := wire.ReadPacket()
-	if err != nil || kind != opcode.SMSGMessagechat || !bytes.Equal(body, line) {
+	if err != nil || kind != opcode.SMSGMessagechat || !bytes.Equal(body, liveTestChat(2, 0, 3, "Meet at the entrance.")) {
 		t.Fatalf("transfer party chat: opcode=%x body=%x error=%v", kind, body, err)
 	}
 	if _, _, err := wire.ReadPacket(); err != io.EOF {
@@ -135,6 +137,52 @@ func TestLivePartyChatCrossesMapWithoutPreviousMapVisuals(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLivePartyChatRequiresCurrentCoreEpochDespiteStalePartyRoster(t *testing.T) {
+	group := liveChatRoster(t)
+	epoch := uint64(3)
+	identity := "current"
+	events := liveVisualBatch{CharacterGUID: "1", NextSequence: 21, PartyChat: true,
+		Party: &livePartyScope{GroupGUID: testPartyGUID, Epoch: 2, ServerCounter: 12}}
+	var requests []string
+	b := &liveBuddy{session: identity, url: "http://127.0.0.1/rpc", character: ViewCharacter{GUID: 1}}
+	b.client = &http.Client{Transport: namesRoundTrip(func(r *http.Request) (*http.Response, error) {
+		var req struct {
+			Method string
+			Params liveVisualRequest
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return nil, err
+		}
+		requests = append(requests, req.Method)
+		var result string
+		switch req.Method {
+		case "session.visual_events":
+			if !req.Params.IncludePartyChat || req.Params.AfterSequence != nil {
+				t.Fatal("verification must request metadata only")
+			}
+			result = fmt.Sprintf(`{"characterGuid":"1","partyChat":true,"nextSequence":22,"party":{"groupGuid":"%d","epoch":%d,"serverCounter":12,"subgroup":0}}`, testPartyGUID, epoch)
+		case "session.describe":
+			result = fmt.Sprintf(`{"sessionId":%q,"characterGuid":"1"}`, identity)
+		default:
+			t.Fatalf("unexpected request: %s", req.Method)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))}, nil
+	})}
+	ctx := context.Background()
+	members, err := b.authorizePartyChat(ctx, events, group)
+	if err != nil || len(members) != 0 || len(requests) != 1 {
+		t.Fatalf("stale module roster overrode Core: %v, %v, %v", members, err, requests)
+	}
+	epoch = 2
+	if members, err = b.authorizePartyChat(ctx, events, group); err != nil || len(members) != 2 {
+		t.Fatalf("current core and roster rejected: %v, %v", members, err)
+	}
+	identity = "other"
+	if members, err = b.authorizePartyChat(ctx, events, group); err != errBuddySessionChanged || len(members) != 0 {
+		t.Fatalf("replacement accepted at final check: %v, %v", members, err)
 	}
 }
 

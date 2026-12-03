@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +35,12 @@ func visualTestChat(channel byte, sender uint64, text string) []byte {
 	body = binary.LittleEndian.AppendUint32(body, uint32(len(text)+1))
 	body = append(body, text...)
 	return append(body, 0, 2)
+}
+
+func visualTestGMChat(body []byte) []byte {
+	gm := binary.LittleEndian.AppendUint32(bytes.Clone(body[:17]), 5)
+	gm = append(gm, "Joel\x00"...)
+	return append(gm, body[17:]...)
 }
 
 func visualTestRead(t *testing.T, s *Session, params string) visualEventBatch {
@@ -63,9 +71,7 @@ func TestSessionVisualPartyChatFromServerInRealmOrder(t *testing.T) {
 	group := visualTestGroup(t)
 	party := visualTestChat(2, 3, "Ready é")
 	leader := visualTestChat(51, 3, "Pulling now")
-	gmLeader := binary.LittleEndian.AppendUint32(bytes.Clone(leader[:17]), 5)
-	gmLeader = append(gmLeader, "Joel\x00"...)
-	gmLeader = append(gmLeader, leader[17:]...)
+	gmLeader := visualTestGMChat(leader)
 	emote := binary.LittleEndian.AppendUint64([]byte{3, 0, 0, 0}, 99)
 	before, after := make(chan struct{}), make(chan struct{})
 	start := make(chan struct{})
@@ -113,7 +119,7 @@ func TestSessionVisualPartyChatFromServerInRealmOrder(t *testing.T) {
 		t.Fatalf("opt-in baseline: %+v, party %+v", base, base.Party)
 	}
 	backfill := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`)
-	if len(backfill.Events) != 1 || backfill.Events[0].Opcode != opcode.SMSGEmote {
+	if len(backfill.Events) != 1 || backfill.Events[0].Opcode != opcode.SMSGEmote || backfill.Party == nil || backfill.Party.Epoch != base.Party.Epoch {
 		t.Fatalf("chat received before opt-in was retained: %+v", backfill.Events)
 	}
 	close(start)
@@ -144,6 +150,120 @@ func TestSessionVisualPartyChatFromServerInRealmOrder(t *testing.T) {
 	}
 }
 
+// The read log follows socket receipt and precedes delivery to the owner loop.
+type visualChatReadBarrier struct {
+	slog.Handler
+	once     sync.Once
+	opcode   uint16
+	received chan struct{}
+	release  chan struct{}
+}
+
+func (*visualChatReadBarrier) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *visualChatReadBarrier) Handle(_ context.Context, record slog.Record) error {
+	if record.Message != "world packet" {
+		return nil
+	}
+	var read, chat bool
+	record.Attrs(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "direction":
+			read = attr.Value.String() == "read"
+		case "opcode_label":
+			chat = attr.Value.String() == opcode.WorldName(uint32(h.opcode))
+		}
+		return true
+	})
+	if read && chat {
+		h.once.Do(func() {
+			close(h.received)
+			<-h.release
+		})
+	}
+	return nil
+}
+
+func TestSessionVisualPartyChatUsesSocketReceiptLease(t *testing.T) {
+	for _, example := range []struct {
+		name       string
+		op         uint16
+		expiredGap bool
+	}{
+		{"before opt-in", opcode.SMSGMessagechat, false},
+		{"expired opt-in", opcode.SMSGGMMessagechat, true},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			group := visualTestGroup(t)
+			old := visualTestChat(2, 3, "before lease")
+			current := visualTestChat(2, 3, "inside lease")
+			if example.op == opcode.SMSGGMMessagechat {
+				old = visualTestGMChat(old)
+			}
+			ready, sendOld, flushed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			startSender := sync.OnceFunc(func() { close(sendOld) })
+			defer startSender()
+			barrier := &visualChatReadBarrier{
+				Handler: slog.DiscardHandler, opcode: example.op, received: make(chan struct{}), release: make(chan struct{}),
+			}
+			releaseReader := sync.OnceFunc(func() { close(barrier.release) })
+			defer releaseReader()
+			conn := peerConnection(t, func(p *testPeer) {
+				p.login()
+				p.send(opcode.SMSGGroupList, group)
+				p.sync(6)
+				close(ready)
+				<-sendOld
+				p.send(example.op, old)
+				p.sync(7)
+				p.send(opcode.SMSGMessagechat, current)
+				p.sync(8)
+				close(flushed)
+				p.closed()
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			s, err := enter(ctx, conn, Realm{1, "Test"}, Character{99, "Mira"}, slog.New(barrier), quietTimings())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.Close() })
+			wait := func(ch <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-ch:
+				case <-ctx.Done():
+					t.Fatal("test realm did not reach the packet barrier")
+				}
+			}
+			wait(ready)
+			if example.expiredGap {
+				// Install an already elapsed lease so the actual socket receipt
+				// occurs during a gap without waiting for the eight-second timer.
+				s.mu.Lock()
+				s.renewVisualPartyChat(time.Now().Add(-visualPartyPollLifetime - time.Second))
+				s.mu.Unlock()
+			}
+			startSender()
+			wait(barrier.received)
+			base := visualTestRead(t, s, `{"includePartyChat":true}`)
+			wantEpoch := uint64(1)
+			if example.expiredGap {
+				wantEpoch = 2
+			}
+			if base.Party == nil || base.Party.Epoch != wantEpoch || base.NextSequence != 0 || len(base.Events) != 0 {
+				t.Fatalf("unexpected baseline: %+v, party %+v", base, base.Party)
+			}
+			releaseReader()
+			wait(flushed)
+			got := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`)
+			if got.NextSequence != 1 || len(got.Events) != 1 || !bytes.Equal(got.Events[0].Payload, current) {
+				t.Fatalf("packet receipt escaped lease boundary: %+v", got)
+			}
+		})
+	}
+}
+
 func TestSessionVisualPartyChatScopeAndMalformedInput(t *testing.T) {
 	s := visualTestSession(t)
 	group := visualTestGroup(t)
@@ -152,7 +272,7 @@ func TestSessionVisualPartyChatScopeAndMalformedInput(t *testing.T) {
 	otherSubgroup[0], otherSubgroup[34] = 2, 1 // Raid roster, sender in subgroup 1.
 	s.observeVisualPartyRoster(opcode.SMSGGroupList, otherSubgroup)
 	base := visualTestRead(t, s, `{"includePartyChat":true}`)
-	s.observeVisualEvent(opcode.SMSGMessagechat, party, 99)
+	s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: party, receivedAt: time.Now()}, 99)
 	if got := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`); got.NextSequence != 0 {
 		t.Fatalf("another subgroup was relayed: %+v", got)
 	}
@@ -165,9 +285,9 @@ func TestSessionVisualPartyChatScopeAndMalformedInput(t *testing.T) {
 		visualTestChat(2, 44, "outside roster"), visualTestChat(51, 99, "wrong leader"),
 		addon, flags, receiver, party[:len(party)-1], append(bytes.Clone(party), 0),
 	} {
-		s.observeVisualEvent(opcode.SMSGMessagechat, body, 99)
+		s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: body, receivedAt: time.Now()}, 99)
 	}
-	s.observeVisualEvent(opcode.SMSGGMMessagechat, party, 99) // GM name prefix is missing.
+	s.observeVisualEvent(packet{opcode: opcode.SMSGGMMessagechat, body: party, receivedAt: time.Now()}, 99) // GM name prefix is missing.
 	if got := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`); got.NextSequence != 0 || got.Party == nil || base.Party == nil || got.Party.Epoch == base.Party.Epoch {
 		t.Fatalf("invalid input advanced the cursor or kept the old subgroup scope: %+v", got)
 	}
@@ -181,13 +301,13 @@ func TestSessionVisualPartyChatScopeAndMalformedInput(t *testing.T) {
 		{opcode.SMSGGroupUninvite, []byte{1}},
 		{opcode.SMSGGroupDestroyed, nil},
 	} {
-		s.observeVisualEvent(opcode.SMSGMessagechat, party, 99)
+		s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: party, receivedAt: time.Now()}, 99)
 		current = visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`)
 		if current.Party == nil || len(current.Events) != 1 {
 			t.Fatalf("valid party line unavailable: %+v", current)
 		}
 		s.observeVisualPartyRoster(cause.op, cause.body)
-		s.observeVisualEvent(opcode.SMSGMessagechat, party, 99)
+		s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: party, receivedAt: time.Now()}, 99)
 		gone := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`)
 		if gone.Party != nil || len(gone.Events) != 0 || gone.NextSequence != current.NextSequence {
 			t.Fatalf("old group visible after opcode %#x: %+v", cause.op, gone)
@@ -201,7 +321,7 @@ func TestSessionVisualPartyChatScopeAndMalformedInput(t *testing.T) {
 	updated := bytes.Clone(group)
 	updated[12]++ // An ordinary server counter update does not change membership.
 	s.observeVisualPartyRoster(opcode.SMSGGroupList, updated)
-	s.observeVisualEvent(opcode.SMSGMessagechat, visualTestChat(2, 99, "self echo"), 99)
+	s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: visualTestChat(2, 99, "self echo"), receivedAt: time.Now()}, 99)
 	got := visualTestRead(t, s, fmt.Sprintf(`{"includePartyChat":true,"afterSequence":%d}`, current.NextSequence))
 	if got.Party == nil || got.Party.ServerCounter != 8 || got.Party.Epoch != current.Party.Epoch+1 || len(got.Events) != 1 {
 		t.Fatalf("server counter update lost a current echo: %+v", got)
@@ -219,7 +339,7 @@ func TestSessionVisualPartyChatOverflowExpiryAndTeardown(t *testing.T) {
 	visualTestRead(t, s, `{"includePartyChat":true}`)
 	party := visualTestChat(2, 3, "Hello")
 	for range visualEventCapacity + 1 {
-		s.observeVisualEvent(opcode.SMSGMessagechat, party, 99)
+		s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: party, receivedAt: time.Now()}, 99)
 	}
 	overflow := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":0}`)
 	if !overflow.Truncated || len(overflow.Events) != 0 || overflow.NextSequence != visualEventCapacity+1 {
@@ -232,12 +352,12 @@ func TestSessionVisualPartyChatOverflowExpiryAndTeardown(t *testing.T) {
 	s.mu.Lock()
 	s.visualParty.deadline = time.Now().Add(-time.Second)
 	s.mu.Unlock()
-	s.observeVisualEvent(opcode.SMSGMessagechat, party, 99)
+	s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: party, receivedAt: time.Now()}, 99)
 	expired := visualTestRead(t, s, `{"includePartyChat":true,"afterSequence":64}`)
 	if expired.NextSequence != overflow.NextSequence || len(expired.Events) != 0 {
 		t.Fatalf("expired opt-in exposed queued/new chat: %+v", expired)
 	}
-	s.observeVisualEvent(opcode.SMSGMessagechat, party, 99)
+	s.observeVisualEvent(packet{opcode: opcode.SMSGMessagechat, body: party, receivedAt: time.Now()}, 99)
 	scope := engine{s: s, phase: InWorld, logout: &logoutOperation{}}
 	scope.publish()
 	if _, err := s.InvokeJSON(context.Background(), "session.visual_events", json.RawMessage(`{"includePartyChat":true}`)); status.Code(err) != codes.FailedPrecondition {

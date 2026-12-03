@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"log"
 	"strconv"
@@ -129,6 +131,26 @@ func (p *livePartyScope) senders(party livePartyNames, session string, self uint
 	return members
 }
 
+func (b *liveBuddy) authorizePartyChat(ctx context.Context, events liveVisualBatch, party livePartyNames) (map[uint64]struct{}, error) {
+	// The Party module receives Core's group packets asynchronously. Check
+	// the authoritative current epoch as well, without requesting any text.
+	var current liveVisualBatch
+	if b.readWithParams(ctx, "session.visual_events", liveVisualRequest{IncludePartyChat: true}, &current) != nil ||
+		!current.PartyChat || current.CharacterGUID != strconv.FormatUint(b.character.GUID, 10) ||
+		current.Party == nil || events.Party == nil || *current.Party != *events.Party ||
+		current.NextSequence < events.NextSequence || current.NextSequence-events.NextSequence > 64 {
+		return nil, nil
+	}
+	session, err := b.describe(ctx)
+	if errors.Is(err, errBuddySessionChanged) || err == nil && session.SessionID != b.session {
+		return nil, errBuddySessionChanged
+	}
+	if err != nil {
+		return nil, nil
+	}
+	return current.Party.senders(party, b.session, b.character.GUID), nil
+}
+
 func (b liveVisualBatch) hasPartyChat() bool {
 	for _, event := range b.Events {
 		if b.PartyChat && event.Opcode == opcode.SMSGMessagechat {
@@ -160,7 +182,10 @@ func (b liveVisualBatch) send(world *worldWire, chatSenders map[uint64]struct{},
 			if _, ok := chatSenders[message.SenderGuid]; !ok {
 				continue
 			}
-			payload = normalized
+			// The source already received this text. The synthetic client
+			// has no learned languages, so avoid scrambling it a second time.
+			payload = bytes.Clone(normalized)
+			binary.LittleEndian.PutUint32(payload[1:5], 0)
 		default:
 			continue
 		}

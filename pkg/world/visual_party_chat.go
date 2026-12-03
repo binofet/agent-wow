@@ -33,6 +33,7 @@ type visualPartyEvents struct {
 	flags      uint32
 	members    map[uint64]uint32
 	events     *visualEventRing
+	leaseStart time.Time
 	deadline   time.Time
 	expiration *time.Timer
 }
@@ -80,17 +81,18 @@ func (p *visualPartyEvents) invalidateGroup() {
 	p.clearChat()
 }
 
-func (s *Session) observeVisualPartyChat(op uint16, body []byte) {
-	if len(body) > maxVisualEventSize {
+func (s *Session) observeVisualPartyChat(receipt packet) {
+	if len(receipt.body) > maxVisualEventSize {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := &s.visualParty
-	if !time.Now().Before(p.deadline) || p.scope.GroupGUID == 0 {
+	if p.scope.GroupGUID == 0 || !time.Now().Before(p.deadline) ||
+		receipt.receivedAt.Before(p.leaseStart) || !receipt.receivedAt.Before(p.deadline) {
 		return
 	}
-	message, normalized := buddychat.DecodePartyChat(op, body)
+	message, normalized := buddychat.DecodePartyChat(receipt.opcode, receipt.body)
 	if message == nil {
 		return
 	}
@@ -105,12 +107,17 @@ func (s *Session) observeVisualPartyChat(op uint16, body []byte) {
 // own cursor domain so chat cannot consume slots or sequences in legacy reads.
 func (s *Session) renewVisualPartyChat(now time.Time) {
 	p := &s.visualParty
-	if p.events == nil {
-		events := s.visualEvents
-		p.events = &events
-	}
 	if !now.Before(p.deadline) {
+		if p.events == nil {
+			events := s.visualEvents
+			p.events = &events
+		} else if p.scope.GroupGUID != 0 {
+			// A consumer can still hold a previously accepted line. A renewed
+			// lease is a new observation epoch even when the roster is unchanged.
+			p.scope.Epoch++
+		}
 		p.stopCapture()
+		p.leaseStart = now
 	}
 	p.deadline = now.Add(visualPartyPollLifetime)
 	if p.expiration == nil {
@@ -140,7 +147,7 @@ func (p *visualPartyEvents) stopCapture() {
 		p.expiration.Stop()
 		p.expiration = nil
 	}
-	p.deadline = time.Time{}
+	p.leaseStart, p.deadline = time.Time{}, time.Time{}
 	p.clearChat()
 }
 

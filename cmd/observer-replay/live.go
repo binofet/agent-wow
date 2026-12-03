@@ -310,7 +310,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			if visuals.commit(events) {
 				chatSenders = events.Party.senders(party, b.session, next.actor.GUID)
 			}
-			b.publishNames(world, next, party, chatSenders)
+			b.publishNames(world, next, party, nil)
 			next = b.presentation.frame(next)
 			transferred := next.pose.MapID != previous.pose.MapID
 			if transferred {
@@ -318,21 +318,6 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 					return err
 				}
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
-				// The viewer's worldport ACK can take several seconds. Check
-				// the current roster and source again before rendering any chat
-				// from the transfer tick in the new map.
-				if len(chatSenders) != 0 && events.hasPartyChat() {
-					party = b.readPartyNames(ctx)
-					session, err := b.describe(ctx)
-					if errors.Is(err, errBuddySessionChanged) || err == nil && session.SessionID != b.session {
-						return errBuddySessionChanged
-					}
-					chatSenders = nil
-					if err == nil {
-						chatSenders = events.Party.senders(party, b.session, next.actor.GUID)
-					}
-					b.publishNames(world, next, party, chatSenders)
-				}
 			} else {
 				if next.pose != previous.pose {
 					at := uint32(time.Since(sequence.started).Milliseconds())
@@ -362,6 +347,16 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := sendLiveScene(world, previous.scene, next.scene, &sequence); err != nil {
 					return err
 				}
+			}
+			if len(chatSenders) != 0 && events.hasPartyChat() {
+				if transferred {
+					party = b.readPartyNames(ctx)
+				}
+				chatSenders, err = b.authorizePartyChat(ctx, events, party)
+				if err != nil {
+					return err
+				}
+				b.publishNames(world, next, party, chatSenders)
 			}
 			if err := events.send(world, chatSenders, transferred); err != nil {
 				return err
