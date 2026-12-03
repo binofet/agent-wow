@@ -81,8 +81,8 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-çÍ
-modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"‚
+ÞÑ
+modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ì
 PlayerState
 guid (Rguid
 present (Rpresent
@@ -158,7 +158,10 @@ race_known9 (R	raceKnown
 
 aura_state< (R	auraState+
 position_inferred= (RpositionInferred]
-passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovement"×
+passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovementH
+
+appearance? (2(.warcraftbuddy.world.v1.PlayerAppearanceR
+appearance"×
 MovementTransportFacts
 guid (Rguid
 x (Rx
@@ -814,7 +817,25 @@ session_id (	R	sessionId
 next_sequence (RnextSequence
 has_more (RhasMore;
 events (2#.warcraftbuddy.world.v1.CombatEventRevents:
-gaps (2&.warcraftbuddy.world.v1.CombatEventGapRgaps2”
+gaps (2&.warcraftbuddy.world.v1.CombatEventGapRgaps"ª
+PlayerAppearance!
+gender_known (RgenderKnown
+gender (Rgender
+
+display_id (R	displayId*
+native_display_id (RnativeDisplayId.
+mount_display_known (RmountDisplayKnown(
+mount_display_id (RmountDisplayId/
+customization_known (RcustomizationKnown
+skin (Rskin
+face	 (Rface
+
+hair_style
+ (R	hairStyle
+
+hair_color (R	hairColor
+facial_hair (R
+facialHair2”
 
 BuddyWorld™
 QueryMovingTransportTemplate;.warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest<.warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse„

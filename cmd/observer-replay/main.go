@@ -1,0 +1,187 @@
+// observer-replay shows a recording or a live buddy in a local 3.3.5a client.
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const observerAccount = "OBSERVER"
+
+func main() {
+	capturePath := flag.String("capture", "", "path to an observer packet recording (a readable partial capture can also play)")
+	buddyPort := flag.Int("buddy-rpc-port", 0, "read-only live source on the given loopback buddy RPC port")
+	buddyName := flag.String("buddy-name", "", "character name to show for the live source")
+	buddyGUID := flag.Uint64("buddy-guid", 1, "expected character GUID at the live source")
+	buddySessionID := flag.String("buddy-session", "", "require this exact live buddy session at startup")
+	buddyGender := flag.String("buddy-gender", "", "fallback avatar gender if the live source does not report it: male or female")
+	listenIP := flag.String("listen-ip", "127.0.0.1", "IPv4 loopback address for auth and world listeners")
+	authPort := flag.Int("auth-port", 3724, "local client login port")
+	worldPort := flag.Int("world-port", 18085, "local playback realm port")
+	trace := flag.Bool("trace", false, "log viewer opcodes without packet bodies")
+	keepOpen := flag.Bool("keep-open", false, "keep the local viewer in world when it requests logout during recording")
+	navigation := registerNavigationFlags()
+	flag.Parse()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	if navigation.requested() {
+		if *capturePath != "" || *buddyPort != 0 || *buddySessionID != "" || flag.NArg() != 0 {
+			log.Fatal("navigation workbench requires its own synthetic viewer session")
+		}
+		if err := navigation.run(ctx, *listenIP, *authPort, *worldPort, *trace, *keepOpen); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if (*capturePath == "") == (*buddyPort == 0) || (*buddySessionID != "" && *buddyPort == 0) || flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	var gender uint8
+	switch *buddyGender {
+	case "", "male":
+	case "female":
+		gender = 1
+	default:
+		log.Fatal("--buddy-gender must be male or female")
+	}
+	profile := ViewCharacter{GUID: *buddyGUID, Name: *buddyName, Gender: gender}
+	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool) error {
+	var scene observerScene
+	realmName := "Buddy Playback"
+	if buddyPort != 0 {
+		buddy, err := openLiveBuddy(ctx, buddyPort, profile)
+		if err != nil {
+			return fmt.Errorf("bind live buddy: %w", err)
+		}
+		if expectedSessionID != "" && buddy.session != expectedSessionID {
+			return errors.New("live buddy session does not match --buddy-session")
+		}
+		scene, realmName = buddy, "Buddy Live"
+	} else {
+		recording, err := loadCapture(path)
+		if err != nil {
+			return err
+		}
+		if !recording.Complete {
+			fmt.Fprintln(os.Stderr, "Capture is incomplete. Playing the recorded prefix.")
+		}
+		scene = recording
+	}
+	return serveObserver(ctx, scene, realmName, listenIP, authPort, worldPort, trace, keepOpen)
+}
+
+func serveObserver(ctx context.Context, scene observerScene, realmName, listenIP string, authPort, worldPort int, trace, keepOpen bool) error {
+	var secret [8]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return err
+	}
+	login, err := listenLocalAt(listenIP, authPort)
+	if err != nil {
+		return fmt.Errorf("login listener: %w", err)
+	}
+	defer login.Close()
+	world, err := listenLocalAt(listenIP, worldPort)
+	if err != nil {
+		return fmt.Errorf("playback listener: %w", err)
+	}
+	defer world.Close()
+	state := &playbackServer{
+		recording:    scene,
+		password:     strings.ToUpper(hex.EncodeToString(secret[:])),
+		worldAddress: world.Addr().String(),
+		realmName:    realmName,
+		trace:        trace,
+		keepOpen:     keepOpen,
+	}
+	fmt.Printf("Loopback login %s, playback %s\nAccount %s, one-run password %s\n",
+		login.Addr(), world.Addr(), observerAccount, state.password)
+	var listeners sync.WaitGroup
+	listeners.Go(func() { acceptLocal(ctx, login, state.serveLogin) })
+	listeners.Go(func() { acceptLocal(ctx, world, state.serveWorld) })
+	listeners.Wait()
+	return nil
+}
+
+func listenLocal(port int) (net.Listener, error) {
+	return listenLocalAt("127.0.0.1", port)
+}
+
+func listenLocalAt(address string, port int) (net.Listener, error) {
+	if port < 0 || port > 65535 {
+		return nil, errors.New("port must be between 0 and 65535")
+	}
+	ip := net.ParseIP(address)
+	if ip == nil || ip.To4() == nil || !ip.IsLoopback() {
+		return nil, errors.New("viewer listeners require a numeric IPv4 loopback address")
+	}
+	return net.Listen("tcp4", net.JoinHostPort(ip.To4().String(), strconv.Itoa(port)))
+}
+
+func acceptLocal(ctx context.Context, listener net.Listener, handle func(context.Context, net.Conn) error) {
+	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
+	defer stop()
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		closeConnection := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		err = handle(ctx, conn)
+		closeConnection()
+		_ = conn.Close()
+		if err != nil && ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+			log.Printf("viewer connection: %v", err)
+		}
+	}
+}
+
+type observerScene interface {
+	characterGUID() uint64
+	characterList() []byte
+	send(context.Context, *worldWire) error
+}
+
+type playbackServer struct {
+	recording    observerScene
+	password     string
+	worldAddress string
+	realmName    string
+	trace        bool
+	keepOpen     bool
+
+	mu        sync.Mutex
+	key       [40]byte
+	keyExpiry time.Time
+}
+
+func (s *playbackServer) setKey(key [40]byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.key = key
+	s.keyExpiry = time.Now().Add(15 * time.Minute)
+}
+
+func (s *playbackServer) currentKey() ([40]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.key, time.Now().Before(s.keyExpiry)
+}

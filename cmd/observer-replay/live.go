@@ -1,0 +1,405 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/agent-wow/agent-wow/pkg/maps"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+)
+
+const snapshotInterval = 250 * time.Millisecond
+const maxSnapshotBytes = 1 << 20
+
+var errMissingPose = errors.New("buddy has no current map position")
+var errBuddySessionChanged = errors.New("buddy session changed")
+
+type liveBuddy struct {
+	url       string
+	client    *http.Client
+	character ViewCharacter
+	session   string
+	initial   liveFrame
+}
+
+type liveFrame struct {
+	pose    ViewPose
+	actor   ViewCharacter
+	visuals LiveActionVisuals
+}
+
+type liveSequence struct {
+	started   time.Time
+	moveOrder uint32
+	splineID  uint32
+}
+
+type buddySession struct {
+	SessionID     string
+	CharacterGUID string
+}
+
+type liveSnapshot struct {
+	Self struct {
+		ViewPose
+		LiveActionVisuals
+		GUID             uint64 `json:"guid,string"`
+		PositionRevision uint64 `json:"positionRevision,string"`
+		Present          bool
+		MapKnown         bool
+		PositionKnown    bool
+		RaceID           uint32
+		ClassID          uint32
+		Level            uint32
+		Health           uint32
+		MaxHealth        uint32
+		Power            uint32
+		MaxPower         uint32
+		PowerType        uint32
+		PowerKnown       bool
+		FactionTemplate  uint32
+		WalkSpeed        float32
+		RunSpeed         float32
+		Appearance       *struct {
+			GenderKnown, MountDisplayKnown, CustomizationKnown bool
+			Gender, DisplayID, NativeDisplayID, MountDisplayID uint32
+			Skin, Face, HairStyle, HairColor, FacialHair       uint8
+		}
+	}
+	DiscoveryAnchor *struct {
+		ViewPose
+		SelfGUID               uint64 `json:"selfGuid,string"`
+		ServerPositionRevision uint64 `json:"serverPositionRevision,string"`
+		Estimated              bool
+	}
+	SelfEquipment []struct {
+		Slot          uint32
+		SlotKnown     bool
+		MetadataKnown bool
+		ItemGUID      string
+		Entry         uint32
+	}
+}
+
+func openLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveBuddy, error) {
+	if port <= 0 || port > 65535 || profile.GUID == 0 || profile.GUID>>48 != 0 || !validCharacterName(profile.Name) {
+		return nil, errors.New("live buddy requires a valid local RPC port, character name and player GUID")
+	}
+	buddy := &liveBuddy{
+		url: "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)) + "/rpc",
+		client: &http.Client{
+			Transport: &http.Transport{MaxIdleConnsPerHost: 1, IdleConnTimeout: 30 * time.Second},
+			Timeout:   1500 * time.Millisecond,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		character: profile,
+	}
+	session, err := buddy.describe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	buddy.session = session.SessionID
+	buddy.initial, err = buddy.sample(ctx)
+	if err != nil {
+		return nil, err
+	}
+	buddy.character.Race, buddy.character.Class, buddy.character.Level = buddy.initial.actor.Race, buddy.initial.actor.Class, buddy.initial.actor.Level
+	if liveSelfCreate(buddy.initial.actor, buddy.initial.pose, 0) == nil {
+		return nil, errors.New("buddy has no current race or class for the viewer avatar")
+	}
+	return buddy, nil
+}
+
+func (b *liveBuddy) describe(ctx context.Context) (buddySession, error) {
+	var result buddySession
+	err := b.read(ctx, "session.describe", &result)
+	if err != nil {
+		return result, err
+	}
+	guid := strconv.FormatUint(b.character.GUID, 10)
+	if result.CharacterGUID != guid || result.SessionID == "" {
+		return result, errBuddySessionChanged
+	}
+	return result, nil
+}
+
+func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
+	var snapshot liveSnapshot
+	if err := b.read(ctx, "buddy-world.snapshot", &snapshot); err != nil {
+		return liveFrame{}, err
+	}
+	session, err := b.describe(ctx)
+	if err != nil {
+		return liveFrame{}, err
+	}
+	if session.SessionID != b.session || snapshot.Self.GUID != b.character.GUID {
+		return liveFrame{}, errBuddySessionChanged
+	}
+	p := snapshot.Self
+	if !p.Present || !p.MapKnown || !p.PositionKnown || liveWorldPosition(p.ViewPose) == nil {
+		return liveFrame{}, errMissingPose
+	}
+	pose := p.ViewPose
+	a := snapshot.DiscoveryAnchor
+	// The last client-written pose stays usable while the buddy explicitly
+	// retains its anchor on this server revision. Aging alone supplies no new pose.
+	if a != nil && a.Estimated && a.SelfGUID == p.GUID && a.MapID == p.MapID &&
+		a.ServerPositionRevision == p.PositionRevision && liveWorldPosition(a.ViewPose) != nil {
+		pose = a.ViewPose
+	}
+	c := b.character
+	if p.RaceID != 0 && p.RaceID <= 255 {
+		c.Race = uint8(p.RaceID)
+	}
+	if p.ClassID != 0 && p.ClassID <= 255 {
+		c.Class = uint8(p.ClassID)
+	}
+	if p.Level != 0 && p.Level <= 255 {
+		c.Level = uint8(p.Level)
+	}
+	if appearance := p.Appearance; appearance != nil {
+		if appearance.GenderKnown && appearance.Gender <= 1 {
+			c.Gender, c.GenderKnown = uint8(appearance.Gender), true
+		}
+		c.DisplayID, c.NativeDisplayID = appearance.DisplayID, appearance.NativeDisplayID
+		c.MountDisplayID, c.MountDisplayKnown = appearance.MountDisplayID, appearance.MountDisplayKnown
+		c.CustomizationKnown = appearance.CustomizationKnown
+		c.Skin, c.Face, c.HairStyle, c.HairColor, c.FacialHair = appearance.Skin, appearance.Face, appearance.HairStyle, appearance.HairColor, appearance.FacialHair
+	}
+	c.Health, c.MaxHealth, c.Power, c.MaxPower, c.PowerType = p.Health, p.MaxHealth, p.Power, p.MaxPower, p.PowerType
+	c.PowerKnown = p.PowerKnown
+	c.Faction, c.WalkSpeed, c.RunSpeed = p.FactionTemplate, p.WalkSpeed, p.RunSpeed
+	for _, slot := range snapshot.SelfEquipment {
+		if slot.SlotKnown && slot.Slot < uint32(len(c.VisibleItems)) && (slot.MetadataKnown || slot.ItemGUID == "" || slot.ItemGUID == "0") {
+			c.VisibleItems[slot.Slot] = slot.Entry
+			c.VisibleItemsKnown[slot.Slot] = true
+		}
+	}
+	return liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals}, nil
+}
+
+func (b *liveBuddy) read(ctx context.Context, method string, result any) error {
+	return b.readWithParams(ctx, method, struct{}{}, result)
+}
+
+func (b *liveBuddy) readWithParams(ctx context.Context, method string, params any, result any) error {
+	// The viewer never supplies RPC methods, arguments, or network addresses.
+	body, err := json.Marshal(struct {
+		Version string `json:"jsonrpc"`
+		ID      int    `json:"id"`
+		Params  any    `json:"params"`
+		Method  string `json:"method"`
+	}{"2.0", 1, params, method})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s: %w", method, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP status %d", method, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBytes+1))
+	if err != nil {
+		return fmt.Errorf("%s: read response: %w", method, err)
+	}
+	if len(raw) > maxSnapshotBytes {
+		return fmt.Errorf("%s: oversized reply", method)
+	}
+	var reply struct {
+		Version string          `json:"jsonrpc"`
+		ID      int             `json:"id"`
+		Result  json.RawMessage `json:"result"`
+		Error   *struct{ Code int }
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil || reply.Version != "2.0" || reply.ID != 1 {
+		return fmt.Errorf("%s: invalid RPC reply", method)
+	}
+	if reply.Error != nil {
+		return fmt.Errorf("%s: RPC error %d", method, reply.Error.Code)
+	}
+	if len(reply.Result) == 0 || json.Unmarshal(reply.Result, result) != nil {
+		return fmt.Errorf("%s: invalid RPC result", method)
+	}
+	return nil
+}
+
+func (b *liveBuddy) characterGUID() uint64 { return b.character.GUID }
+
+func (b *liveBuddy) characterList() []byte {
+	c := b.initial.actor
+	c.ZoneID = 12
+	if b.initial.pose.MapID == 349 {
+		c.ZoneID = 2100 // Maraudon
+	}
+	return liveCharacterList(c, b.initial.pose)
+}
+
+func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
+	visuals := b.openVisualEvents(ctx)
+	previous, err := b.sample(ctx)
+	if err != nil {
+		return err
+	}
+	previous.actor = keepAvatarAppearance(previous.actor, b.initial.actor)
+	sequence := liveSequence{started: time.Now()}
+	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
+		return err
+	}
+	log.Printf("Viewer attached live to %s in %s", b.character.Name, maps.MapName(previous.pose.MapID))
+
+	tick := time.NewTicker(snapshotInterval)
+	defer tick.Stop()
+	lastGood := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			// Read the visual events before sample checks the session identity.
+			// That check must also cover events read from this poll.
+			events := visuals.poll(ctx, b)
+			next, err := b.sample(ctx)
+			if errors.Is(err, errBuddySessionChanged) {
+				return err
+			}
+			if err != nil {
+				if time.Since(lastGood) > 6*time.Second {
+					return fmt.Errorf("live buddy feed stopped: %w", err)
+				}
+				continue
+			}
+			lastGood = time.Now()
+			next.actor = keepAvatarAppearance(next.actor, previous.actor)
+			visuals.commit(events)
+			if next.pose.MapID != previous.pose.MapID {
+				if err := b.transfer(ctx, world, next, &sequence); err != nil {
+					return err
+				}
+				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
+			} else {
+				if next.pose != previous.pose {
+					at := uint32(time.Since(sequence.started).Milliseconds())
+					op, body := livePoseUpdate(next.actor, previous.pose, next.pose, sequence.splineID, sequence.moveOrder, at)
+					if body == nil {
+						return errMissingPose
+					}
+					if err := world.write(op, body); err != nil {
+						return err
+					}
+					if op == opcode.SMSGMonsterMove {
+						sequence.splineID++
+					} else {
+						sequence.moveOrder++
+					}
+				}
+				if next.actor != previous.actor {
+					if body := liveSelfValues(next.actor); body != nil {
+						if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
+							return err
+						}
+					}
+				}
+				if err := next.visuals.sendChanges(world, next.actor.GUID, previous.visuals); err != nil {
+					return err
+				}
+				if err := events.send(world); err != nil {
+					return err
+				}
+			}
+			previous = next
+		}
+	}
+}
+
+// A transfer can expose the next map pose before its own CREATE. Keep the
+// stable avatar identity until that update supplies appearance again.
+func keepAvatarAppearance(current, previous ViewCharacter) ViewCharacter {
+	if !current.GenderKnown && previous.GenderKnown {
+		current.Gender, current.GenderKnown = previous.Gender, true
+	}
+	if current.NativeDisplayID == 0 {
+		current.NativeDisplayID = previous.NativeDisplayID
+	}
+	if !current.CustomizationKnown && previous.CustomizationKnown {
+		current.CustomizationKnown = true
+		current.Skin, current.Face = previous.Skin, previous.Face
+		current.HairStyle, current.HairColor, current.FacialHair = previous.HairStyle, previous.HairColor, previous.FacialHair
+	}
+	return current
+}
+
+func (b *liveBuddy) enter(world *worldWire, entry uint16, frame liveFrame, sequence *liveSequence) error {
+	if err := world.write(entry, liveWorldPosition(frame.pose)); err != nil {
+		return err
+	}
+	return b.createSelf(world, frame, sequence)
+}
+
+func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *liveSequence) error {
+	at := uint32(time.Since(sequence.started).Milliseconds())
+	body := liveSelfCreate(frame.actor, frame.pose, at)
+	if body == nil {
+		return errors.New("live avatar has invalid display data or coordinates")
+	}
+	if err := world.write(opcode.SMSGUpdateObject, body); err != nil {
+		return err
+	}
+	// Keep the viewer as the same avatar for camera following. The stock
+	// client relinquishes gameplay input without rooting its animation state.
+	control := append(packedGUID(frame.actor.GUID), 0)
+	if err := world.write(opcode.SMSGClientControlUpdate, control); err != nil {
+		return err
+	}
+	if err := world.write(opcode.SMSGTimeSyncReq, make([]byte, 4)); err != nil {
+		return err
+	}
+	facing := liveFacingSpline(frame.actor, frame.pose, frame.pose, sequence.splineID)
+	if err := world.write(opcode.SMSGMonsterMove, facing); err != nil {
+		return err
+	}
+	sequence.splineID++
+	return frame.visuals.sendChanges(world, frame.actor.GUID, LiveActionVisuals{})
+}
+
+func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFrame, sequence *liveSequence) error {
+	select {
+	case <-world.teleportAck:
+	default:
+	}
+	if err := world.write(opcode.SMSGTransferPending, binary.LittleEndian.AppendUint32(nil, next.pose.MapID)); err != nil {
+		return err
+	}
+	if err := world.write(opcode.SMSGNewWorld, liveWorldPosition(next.pose)); err != nil {
+		return err
+	}
+	wait := time.NewTimer(35 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-wait.C:
+		return errors.New("viewer did not finish loading the next map")
+	case <-world.teleportAck:
+		return b.createSelf(world, next, sequence)
+	}
+}

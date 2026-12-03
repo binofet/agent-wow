@@ -1,0 +1,5 @@
+## Interface: 30300
+## Title: Warcraft Buddy Navigation Debug
+## SavedVariables: WarcraftBuddyNavProjects
+Data.lua
+NavDebug.lua
