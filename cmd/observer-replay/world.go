@@ -135,21 +135,26 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr 
 			finishSyntheticWorldCapture(log.Default(), recorder, retErr, serverContext.Err() != nil)
 		}()
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	return s.playWorld(ctx, world)
+}
+
+func (s *playbackServer) playWorld(ctx context.Context, world *worldWire) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	world.navContext = ctx
 	playback := make(chan error, 1)
 	go func() {
 		err := s.recording.send(ctx, world)
 		playback <- err
 		if err != nil && ctx.Err() == nil {
-			_ = conn.Close()
+			_ = world.Close()
 		}
 	}()
 	err := receiveViewer(world)
-	cancel()
+	cancel(errObservedViewerDisconnected)
 	sendErr := <-playback
-	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, net.ErrClosed) {
+	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, net.ErrClosed) &&
+		!errors.Is(sendErr, errObservedViewerDisconnected) {
 		return sendErr
 	}
 	return err

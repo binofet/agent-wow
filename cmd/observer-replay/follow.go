@@ -24,9 +24,10 @@ import (
 const followPollInterval = 40 * time.Millisecond
 
 var (
-	errObservedEnded      = errors.New("observed source session ended")
-	errObservedIncomplete = errors.New("observed source session ended with an incomplete packet prefix")
-	errObservedWriterGone = errors.New("observed source session ended without a terminal packet record")
+	errObservedEnded              = errors.New("observed source session ended")
+	errObservedIncomplete         = errors.New("observed source session ended with an incomplete packet prefix")
+	errObservedWriterGone         = errors.New("observed source session ended without a terminal packet record")
+	errObservedViewerDisconnected = errors.New("observed local viewer disconnected")
 )
 
 // followCapture holds one open file for one Core session. Following a file
@@ -253,9 +254,16 @@ func (f *followCapture) send(ctx context.Context, world *worldWire) (retErr erro
 		return errors.New("this packet-follow session has already been consumed")
 	}
 	defer f.file.Close()
-	if f.onEnd != nil {
-		defer func() { f.onEnd(retErr) }()
-	}
+	defer func() {
+		if errors.Is(retErr, context.Canceled) {
+			if cause := context.Cause(ctx); cause != nil {
+				retErr = cause
+			}
+		}
+		if f.onEnd != nil {
+			f.onEnd(retErr)
+		}
+	}()
 	if f.party != nil {
 		ready := make(chan struct{})
 		partyCtx, stopParty := context.WithCancelCause(ctx)
@@ -272,12 +280,8 @@ func (f *followCapture) send(ctx context.Context, world *worldWire) (retErr erro
 			}
 		}()
 		defer func() {
-			cause := context.Cause(partyCtx)
 			stopParty(nil)
 			<-stopped
-			if cause != nil && errors.Is(retErr, context.Canceled) {
-				retErr = cause
-			}
 		}()
 		return f.stream(ctx, world, ready)
 	}
@@ -297,7 +301,7 @@ func serveFollowCapture(ctx context.Context, feed *followCapture, realmName, lis
 	}
 	select {
 	case err := <-terminal:
-		if errors.Is(err, errObservedEnded) {
+		if errors.Is(err, errObservedEnded) || errors.Is(err, errObservedViewerDisconnected) {
 			log.Print(err)
 			return nil
 		}
@@ -305,6 +309,9 @@ func serveFollowCapture(ctx context.Context, feed *followCapture, realmName, lis
 			return err
 		}
 	default:
+	}
+	if ctx.Err() != nil {
+		log.Print("observed relay stopped")
 	}
 	return nil
 }
