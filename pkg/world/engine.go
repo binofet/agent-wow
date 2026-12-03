@@ -36,6 +36,7 @@ type engine struct {
 	pings                 map[uint32]time.Time
 	movement              movementControl
 	rates                 movementRateOrders
+	canFly                canFlyClears
 	transport             transportScopeState
 	taxiBody              taxiBodyGuard
 	writeSerial           uint64
@@ -124,6 +125,8 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 		// scope. Once a new movement actually enters transport, its outcome
 		// may be unknown and the previous frame must cease to be available.
 		e.ownMovementReport, e.ownMovementAttempt = nil, ""
+		e.movement.canFlyInfo = nil
+		e.movement.canFlyWrote = true
 		e.publishTransportScope()
 	}
 	if op == opcode.CMSGAttackswing || op == opcode.CMSGAttackstop {
@@ -251,7 +254,7 @@ func (e *engine) loop(packets <-chan packet) error {
 	}
 	for {
 		var rateReady <-chan struct{}
-		if len(e.rates.pending) != 0 {
+		if len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 {
 			e.s.mu.Lock()
 			if e.s.bodyUpdates.changed == nil {
 				e.s.bodyUpdates.changed = make(chan struct{})
@@ -259,7 +262,10 @@ func (e *engine) loop(packets <-chan packet) error {
 			rateReady = e.s.bodyUpdates.changed
 			e.s.mu.Unlock()
 			e.beforeScopedWrite = drain
-			err := e.flushMovementRates()
+			err := e.flushCanFlyClears()
+			if err == nil {
+				err = e.flushMovementRates()
+			}
 			e.beforeScopedWrite = nil
 			if err != nil {
 				return err

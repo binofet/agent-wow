@@ -12,9 +12,13 @@ import (
 // own movement write. It never supplies a new destination. Unsupported movement
 // modes invalidate it rather than guessing transport, falling or swimming data.
 type movementControl struct {
-	info                  []byte
-	transportWorldPending bool
-	worldPending          bool
+	info                      []byte
+	canFlyInfo                []byte
+	canFlyRootPending         bool
+	canFlyControlBlocked      bool
+	canFlyPrimed, canFlyWrote bool
+	transportWorldPending     bool
+	worldPending              bool
 }
 
 const plainMovementFlags = uint32(0x1ff | 0x800 | 0x10000000)
@@ -77,8 +81,15 @@ func (m *movementControl) observed(op uint16, body []byte, self uint64, clock ui
 }
 
 func (m *movementControl) moverFrame(body []byte, self uint64) {
+	guid, n := movementinfo.CanonicalMover(body)
+	if guid == 0 {
+		m.canFlyInfo = nil
+	}
+	if guid == self && n > 0 {
+		m.setCanFlyImage(body[n:])
+	}
 	c := teleportCursor{body: body}
-	guid := c.guid()
+	guid = c.guid()
 	if c.bad || guid == 0 {
 		m.info = nil
 		return
@@ -93,6 +104,9 @@ func (m *movementControl) moverFrame(body []byte, self uint64) {
 }
 
 func (m *movementControl) sent(op uint32, body []byte, self uint64) {
+	if movementinfo.OrdinaryFollowMovement(op) || op == opcode.MSGMoveJump || op == opcode.MSGMoveFallLand {
+		m.canFlyWrote = true
+	}
 	if movementinfo.OrdinaryFollowMovement(op) || op == opcode.MSGMoveJump || op == opcode.MSGMoveFallLand || op == opcode.CMSGMoveChngTransport {
 		m.moverFrame(body, self)
 	}
