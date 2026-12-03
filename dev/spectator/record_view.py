@@ -282,26 +282,31 @@ def stop_child(process, signum, timeout):
     return result
 
 
+def flush_encoder(encoder, *, canceled_before_encoder_output=False, desktop_eof=False):
+    flush = stop_child(encoder, signal.SIGINT, 10)
+    if flush["action"] == "already_exited" and not (desktop_eof and flush["returncode"] == 0):
+        flush["error"] = f"encoder exited before requested flush with code {flush['returncode']}"
+    elif (flush["returncode"] not in (0, 255, None)
+          and not (canceled_before_encoder_output and flush["returncode"] == -signal.SIGINT)):
+        flush["error"] = f"encoder flush returned {flush['returncode']}"
+    if "error" not in flush:
+        try:
+            with (WORK / "encoder.log").open(errors="replace") as lines:
+                if any(re.match(r"^(?:\[[^\]]+\] )?\[(?:error|fatal)\] ", line) for line in lines):
+                    flush["error"] = "encoder reported an error; see encoder.log"
+        except OSError as error:
+            flush["error"] = f"cannot verify encoder.log: {error}"
+    return flush
+
+
 def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
     outcomes = {}
     if "encoder" in children:
         encoder = children["encoder"]
-        flush = stop_child(encoder, signal.SIGINT, 10)
-        outcomes["encoder_flush"] = flush
-        if flush["action"] == "already_exited" and not (desktop_eof and flush["returncode"] == 0):
-            flush["error"] = f"encoder exited before requested flush with code {flush['returncode']}"
-        elif (flush["returncode"] not in (0, 255, None)
-              and not (canceled_before_encoder_output and flush["returncode"] == -signal.SIGINT)):
-            flush["error"] = f"encoder flush returned {flush['returncode']}"
+        outcomes["encoder_flush"] = flush_encoder(encoder, canceled_before_encoder_output=canceled_before_encoder_output,
+                                                  desktop_eof=desktop_eof)
         if encoder.poll() is None:
             outcomes["encoder"] = stop_child(encoder, signal.SIGTERM, 5)
-        if "error" not in flush:
-            try:
-                with (WORK / "encoder.log").open(errors="replace") as lines:
-                    if any(re.match(r"^(?:\[[^\]]+\] )?\[(?:error|fatal)\] ", line) for line in lines):
-                        flush["error"] = "encoder reported an error; see encoder.log"
-            except OSError as error:
-                flush["error"] = f"cannot verify encoder.log: {error}"
 
     prefix = WORK / ".proton/pfx"
     if "renderer" in children and prefix.is_dir():
@@ -529,7 +534,11 @@ def keep_desktop_viewing(active, reason, *, failed=True):
                          ("audio_monitor", signal.SIGTERM)):
         if role in children:
             process = children[role]
-            outcome = stop_child(process, signum, 10 if role == "encoder" else 5)
+            if role == "encoder":
+                has_segment = (WORK / (NAME.lower() + "-view-000.mkv")).exists()
+                outcome = flush_encoder(process, canceled_before_encoder_output=not has_segment, desktop_eof=not failed)
+            else:
+                outcome = stop_child(process, signum, 5)
             cleanup_results[role] = outcome
             if process.poll() is not None:
                 del children[role]
@@ -716,7 +725,9 @@ def record(env):
                 if not args.record_desktop or not desktop_recording_child_failed(ending):
                     raise
                 handle_desktop_recording_exit(active, ending)
-            if args.record_desktop and "encoder" in children and update_capture_health(active["video"]):
+            if (args.record_desktop and "recordingStartedAt" in active
+                    and not {"recordingError", "recordingEnded"} & active["video"].keys()
+                    and update_capture_health(active["video"])):
                 status("recording", **active)
             time.sleep(1)
     except RecordingEnded as ending:

@@ -314,17 +314,22 @@ class SpectatorPackageTest(unittest.TestCase):
     def test_desktop_capture_unmap_ends_recording_without_treating_renderer_as_failed(self):
         launcher = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", display="desktop")
         handle = launcher["handle_desktop_recording_exit"]
-        recorder = Mock(poll=Mock(return_value=0))
-        viewer = Mock()
-        children = {"encoder": recorder, "renderer": viewer}
-        state = {"video": {}, "encoderPid": 42}
         ended = launcher["RecordingEnded"]("viewer_window_closed", child="desktop_capture", returncode=0)
-        with patch.dict(handle.__globals__, {"children": children, "status": Mock()}):
-            handle(state, ended)
-        self.assertEqual(children, {"renderer": viewer})
-        self.assertIn("recordingEnded", state["video"])
-        self.assertNotIn("recordingError", state["video"])
-        self.assertNotIn("encoderPid", state)
+        launcher["WORK"].mkdir()
+        (launcher["WORK"] / "encoder.log").touch()
+        for code in (0, 1):
+            with self.subTest(encoder_returncode=code):
+                recorder = Mock(poll=Mock(return_value=code))
+                viewer = Mock()
+                children = {"encoder": recorder, "renderer": viewer}
+                state = {"video": {}, "encoderPid": 42}
+                with patch.dict(handle.__globals__, {"children": children, "status": Mock()}):
+                    handle(state, ended)
+                self.assertEqual(children, {"renderer": viewer})
+                self.assertIn("recordingEnded", state["video"])
+                self.assertNotIn("recordingError", state["video"])
+                self.assertNotIn("encoderPid", state)
+                self.assertEqual("error" in state["video"]["recordingCleanup"]["encoder"], code != 0)
 
     def test_desktop_encoder_uses_owned_window_frames_and_separate_game_audio_pipe(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game", display="desktop")
