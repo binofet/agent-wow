@@ -5344,5 +5344,186 @@ from test_companions import LauncherTests
 from test_owned_gm_lua import OwnedGMLuaTests
 
 
+
+
+
+class PeerBanterTests(unittest.TestCase):
+    class RPC(FakeRPC):
+        def __init__(self, guid=10, name='Mira'):
+            super().__init__([])
+            self.guid, self.name, self.sid, self.chat = guid, name, 'core-social', 'chat-social'
+            self.messages, self.sent = [], []
+            self.group = dict(known=True, inGroup=True, groupGuid='777', members=[
+                dict(guid='3', name='Joel', online=True),
+                dict(guid=str(guid), name=name, online=True, self=True),
+                dict(guid='1', name='Arlen', online=True)])
+            self.fail_send = False
+        def add(self, text, sender=1):
+            self.messages.append(message(len(self.messages)+1, text, sender, 'PARTY'))
+        def call(self, method, params, timeout=None):
+            self.calls.append((method, copy.deepcopy(params)))
+            if method == 'buddy-chat.poll':
+                after=int(params.get('afterSequence',0))
+                return poll([m for m in self.messages if int(m['sequence'])>after],latest=len(self.messages),sessionId=self.chat)
+            if method == 'buddy-party.state':return dict(sessionId=self.sid,group=copy.deepcopy(self.group))
+            if method == 'buddy-actions.status':return dict(sessionId=self.sid,selfGuid=str(self.guid))
+            if method == 'buddy-chat.send':
+                self.sent.append(copy.deepcopy(params))
+                if self.fail_send:raise converse.ConversationError('unconfirmed send')
+                return dict(transportWritten=True)
+            if method == 'buddy-chat.emote':return dict(transportWritten=True)
+            raise AssertionError(method)
+
+    def setup_social(self, *, enabled=True, reply=None):
+        rpc=self.RPC()
+        class Controls:
+            def __init__(self):
+                self.party_session=rpc.sid
+                self.party=rpc.call('buddy-party.state',{})
+                self.events=['existing-unsettled-gameplay-observation']
+                self.executed=[]
+            def refresh(self):self.party=rpc.call('buddy-party.state',{})
+            def context(self):return dict(party=rpc.group,observations=dict(owner=dict(present=True,aliveKnown=True,alive=True)))
+            def execute(self,action,**args):self.executed.append(action)
+        class Brain(FakeBrain):
+            def __init__(self):
+                super().__init__(reply or dict(text='Arlen, that was close.',emote='WAVE',action='FOLLOW'))
+                self.states=[];self.during=None
+            def generate(self,history,control_state=None):
+                self.states.append(copy.deepcopy(control_state))
+                if self.during:self.during()
+                return super().generate(history,control_state)
+        controls,brain=Controls(),Brain()
+        loop=converse.Conversation(rpc,brain,controls=controls,banter_seconds=180,peer_banter=enabled,
+            character_name='Mira',character_guid=10,party_agents={1:'Arlen'})
+        loop.tick()
+        return loop,rpc,brain,controls
+
+    def test_initial_named_peer_before_own_initiative_uses_one_shared_slot(self):
+        clock=[0]
+        with patch.object(converse.time,'monotonic',side_effect=lambda:clock[0]):
+            loop,rpc,brain,controls=self.setup_social()
+            clock[0]=1;rpc.add('Mira, how was that?');loop.tick()
+            self.assertEqual(len(brain.histories),1)
+            self.assertEqual(loop.next_banter,181)
+            self.assertEqual(loop.peer_remaining,0)
+            state=brain.states[0]
+            self.assertFalse(state['development']['enabled'])
+            self.assertFalse(state['current_request']['controls_allowed'])
+            self.assertFalse(state['current_request']['repair_requests_allowed'])
+            self.assertNotIn('channel',state['current_request'])
+            self.assertEqual(controls.executed,[])
+            self.assertEqual(controls.events,['existing-unsettled-gameplay-observation'])
+            self.assertEqual(len(rpc.sent),1)
+            self.assertEqual(rpc.sent[0]['channel'],'PARTY')
+            self.assertFalse(any(m=='buddy-chat.emote' for m,_ in rpc.calls))
+            for now in (32,90,180):
+                clock[0]=now;rpc.add('Mira, another question?');loop.tick()
+            self.assertEqual(len(brain.histories),1)
+            self.assertEqual(loop.next_banter,181) # Incoming AI never replenishes or postpones it.
+            clock[0]=181;loop.tick()
+            self.assertEqual(len(brain.histories),2)
+            self.assertIn('another question',str(brain.histories[-1]))
+
+    def test_default_disabled_and_initialization_require_real_party(self):
+        for case in ('disabled','missing group','wrong core','wrong body','wrong chat','unknown group','offline peer','wrong self'):
+            with self.subTest(case=case):
+                loop,rpc,brain,controls=self.setup_social(enabled=case!='disabled')
+                if case=='missing group':rpc.group.pop('groupGuid')
+                if case=='wrong core':rpc.sid='other'
+                if case=='wrong body':rpc.guid=99
+                if case=='wrong chat':rpc.chat='replacement'
+                if case=='unknown group':rpc.group['known']=False
+                if case=='offline peer':rpc.group['members'][-1]['online']=False
+                if case=='wrong self':rpc.group['members'][1]['self']=False
+                rpc.add('Mira, hello');loop.tick()
+                self.assertEqual(brain.histories,[])
+                self.assertEqual(rpc.sent,[])
+
+    def test_owner_window_and_owner_priority_are_independent_of_casual_slot(self):
+        clock=[0]
+        with patch.object(converse.time,'monotonic',side_effect=lambda:clock[0]):
+            loop,rpc,brain,controls=self.setup_social()
+            clock[0]=1;rpc.add('Mira, hello');loop.tick()
+            clock[0]=32;rpc.add('Arlen, tell us something',sender=3);loop.tick()
+            for now in (33,64):clock[0]=now;rpc.add('Mira, continue?');loop.tick()
+            self.assertEqual(len(brain.histories),3)
+            clock[0]=95;rpc.add('Mira, more?');loop.tick()
+            self.assertEqual(len(brain.histories),3)
+            clock[0]=96;rpc.add('Mira, hello Joel here',sender=3);loop.tick()
+            self.assertEqual(len(brain.histories),4)
+            self.assertEqual(brain.states[-1]['current_request']['source'],'owner')
+
+    def test_changed_party_body_or_new_owner_during_generation_drops_social_chat(self):
+        for case in ('group','member','core','body','chat','owner','stop'):
+            with self.subTest(case=case):
+                loop,rpc,brain,controls=self.setup_social()
+                def change():
+                    if case=='group':rpc.group['groupGuid']='888'
+                    if case=='member':rpc.group['members'].pop()
+                    if case=='core':rpc.sid='other'
+                    if case=='body':rpc.guid=99
+                    if case=='chat':rpc.chat='newchat'
+                    if case=='owner':rpc.add('Mira, stop and listen',sender=3)
+                    if case=='stop':loop.stopped=lambda:True
+                brain.during=change;rpc.add('Mira, hello')
+                if case=='stop':
+                    with self.assertRaises(converse.Stopped):loop.tick()
+                else:loop.tick()
+                self.assertEqual(rpc.sent,[])
+                self.assertEqual(controls.executed,[])
+
+    def test_uncertain_send_consumes_slot_and_one_message_is_bounded(self):
+        clock=[0]
+        with patch.object(converse.time,'monotonic',side_effect=lambda:clock[0]):
+            loop,rpc,brain,controls=self.setup_social(reply=dict(text='Arlen, '+('é'*80),emote='WAVE',action='FOLLOW'))
+            rpc.fail_send=True;rpc.add('Mira, hello')
+            with self.assertRaises(converse.ConversationError):loop.tick()
+            self.assertEqual(len(rpc.sent),1)
+            self.assertLessEqual(len(rpc.sent[0]['text'].encode()),255)
+            self.assertEqual(controls.executed,[])
+            clock[0]=31;rpc.add('Mira, retry?');loop.tick()
+            self.assertEqual(len(brain.histories),1)
+            self.assertEqual(len(rpc.sent),1)
+
+    def test_four_actor_exchange_does_not_amplify_and_observes_answer(self):
+        clock=[0]; shared=[]; actors=[]
+        names={1:'Arlen',4:'Mira',5:'Rook',8:'Nixwick'}
+        with patch.object(converse.time,'monotonic',side_effect=lambda:clock[0]):
+            for index,(guid,name) in enumerate(names.items()):
+                rpc=self.RPC(guid,name);rpc.sid='core-'+str(guid);rpc.chat='chat-'+str(guid);rpc.messages=shared
+                rpc.group['members']=[dict(guid=str(g),name=n,online=True,self=g==guid) for g,n in {3:'Joel',**names}.items()]
+                original=rpc.call
+                def call(method,params,timeout=None,*,rpc=rpc,original=original):
+                    result=original(method,params,timeout=timeout)
+                    if method=='buddy-chat.send':rpc.add(params['text'],sender=rpc.guid)
+                    return result
+                rpc.call=call
+                controls=types.SimpleNamespace(events=[],party_session=rpc.sid,party=rpc.call('buddy-party.state',{}),
+                    refresh=lambda:None,context=lambda rpc=rpc:dict(party=rpc.group,observations=dict(owner=dict(present=True))))
+                next_name=list(names.values())[(index+1)%4]
+                brain=FakeBrain(dict(text=next_name+', what a journey.',emote='NONE',action='NONE'))
+                loop=converse.Conversation(rpc,brain,controls=controls,banter_seconds=180,peer_banter=True,
+                    character_guid=guid,character_name=name,party_agents={g:n for g,n in names.items() if g!=guid})
+                loop.tick();actors.append((loop,rpc,brain))
+            for now in (180,181,211,359):
+                clock[0]=now
+                for loop,_,_ in actors:loop.tick()
+            self.assertEqual(sum(len(r.sent) for _,r,_ in actors),4)
+            self.assertTrue(all(len(b.histories)==1 for _,_,b in actors))
+            self.assertTrue(all(loop.peer_remaining==0 for loop,_,_ in actors))
+            clock[0]=360;actors[0][0].tick()
+            self.assertIn('Nixwick',str(actors[0][2].histories[-1]))
+
+    def test_casual_peer_does_not_interrupt_existing_owned_background_work(self):
+        loop,rpc,brain,controls=self.setup_social()
+        waiting=poll([message(1,'Mira, hello',sender=1,channel='PARTY')])
+        self.assertTrue(loop.peer_reply_ready())
+        self.assertFalse(loop.combat_review_peer_waiting(waiting))
+        loop.peer_remaining,loop.peer_until=2,converse.time.monotonic()+120
+        self.assertTrue(loop.combat_review_peer_waiting(waiting))
+        self.assertEqual(brain.histories,[])
+
+
 if __name__ == "__main__":
     unittest.main()

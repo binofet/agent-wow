@@ -181,7 +181,7 @@ def normalize(raw):
     result, bodies, ports, profiles, states = [], set(), set(), set(), set()
     for slug, row in actors.items():
         keys(row, {"enabled", "host", "name", "guid", "class", "profile", "native_profile", "native_port",
-                   "native", "native_env", "model", "state_dir", "workspace", "banter_seconds"}, "actor")
+                   "native", "native_env", "model", "state_dir", "workspace", "banter_seconds", "peer_banter"}, "actor")
         if not re.fullmatch(r"[a-z][a-z0-9-]*", slug) or type(row.get("enabled", True)) is not bool:
             raise Error("Invalid actor name or enabled flag")
         host_name = row.get("host", raw.get("default_host"))
@@ -204,6 +204,9 @@ def normalize(raw):
         banter = row.get("banter_seconds", 0)
         if type(banter) not in (int, float) or not (banter == 0 or 120 <= banter <= 3600):
             raise Error("banter_seconds must be 0 (disabled) or 120..3600")
+        peer_banter = row.get("peer_banter", False)
+        if type(peer_banter) is not bool or peer_banter and banter == 0:
+            raise Error("peer_banter must be boolean and requires positive banter_seconds")
         state_dir = path_at(root, row.get("state_dir", f"data/converse/{profile}"))
         native = keys(row.get("native", {}), {"binary", "config", "config_dir", "data_dir", "module_dir",
                        "required_methods", "catalog_revision"}, "native settings")
@@ -223,7 +226,7 @@ def normalize(raw):
         result.append(dict(id=slug, enabled=row.get("enabled", True), host=host, name=name, guid=guid, **{"class": kind},
             profile=profile, native_profile=native_profile, native_port=port, native=native,
             native_env=env, state_dir=state_dir, workspace=path_at(root, row["workspace"]) if row.get("workspace") else None,
-            banter_seconds=banter, model=model_settings(raw.get("model", {}), row.get("model", {}))))
+            banter_seconds=banter, peer_banter=peer_banter, model=model_settings(raw.get("model", {}), row.get("model", {}))))
     return result
 
 
@@ -240,6 +243,8 @@ def commands(actor):
     model = actor["model"]
     run = list(converse) + ["--persistent", "--banter-seconds", str(actor["banter_seconds"]),
                             "--model-provider", model["provider"], "--model", model["model"]]
+    if actor.get("peer_banter", False):
+        run += ["--peer-banter"]
     for key, flag in (("base_url", "--model-base-url"), ("api_key_env", "--model-api-key-env")):
         if model.get(key):
             run += [flag, model[key]]

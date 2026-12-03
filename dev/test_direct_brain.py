@@ -118,6 +118,36 @@ class PublicRPC:
 
 
 class DirectBrainIntegrationTests(unittest.TestCase):
+    def test_peer_social_turn_has_only_context_reads_and_one_bounded_final_chat(self):
+        with self.rig([spoken('Arlen, '+('é'*400))], developer=False) as (loop, brain, state, http):
+            group = dict(known=True, inGroup=True, groupGuid='777', members=[
+                dict(guid='3', name='Joel', online=True), dict(guid='4', name='Mira', online=True, self=True),
+                dict(guid='1', name='Arlen', online=True)])
+            original = self.rpc.call
+            def call(method, params, timeout=None):
+                if method == 'buddy-party.state':return dict(sessionId=self.rpc.core, group=group)
+                if method == 'buddy-chat.poll':
+                    messages = ([dict(sequence='2', senderGuid='1', channel='PARTY', text='Mira, what do you think?')]
+                        if int(params.get('afterSequence', 0)) < 2 else [])
+                    return dict(sessionId=self.rpc.chat, latestSequence='2', nextSequence='2', messages=messages)
+                return original(method, params, timeout=timeout)
+            self.rpc.call = call
+            loop.peer_banter, loop.banter_seconds, loop.party_agents = True, 180, {1:'Arlen'}
+            loop.controls.party = dict(sessionId=self.rpc.core, group=group)
+            loop.controls.refresh = lambda: None
+            loop.controls.context = lambda: dict(controls=loop.controls.actions, party=group,
+                observations=dict(owner=dict(present=True, aliveKnown=True, alive=True)))
+            loop.controls.events[:] = ['existing-UNKNOWN-gameplay-observation']
+            loop.tick()
+            self.assertEqual(len(http.requests), 1)
+            tools = {row['function']['name'] for row in http.requests[0]['body']['tools']}
+            self.assertEqual(tools, {'context_read'})
+            self.assertEqual(len(self.rpc.replies), 1)
+            self.assertLessEqual(len(self.rpc.replies[0]['text'].encode()), 255)
+            self.assertFalse(self.rpc.commands)
+            self.assertFalse(any(method == 'buddy-chat.emote' for method, _ in self.rpc.calls))
+            self.assertEqual(loop.controls.events, ['existing-UNKNOWN-gameplay-observation'])
+
     def test_ordinary_owner_turn_archive_is_reachable_through_direct_brain(self):
         first="Mira, remember this completed ordinary request."
         responses=[spoken(),spoken(),chat(("past","context_read",dict(
