@@ -67,6 +67,8 @@ addon("locales/Recount-enUS.lua")
 for _,file in ipairs({"Recount.lua","Fights.lua","Recount_Modes.lua","Tracker.lua","roster.lua","LazySync.lua"}) do
     addon(file)
 end
+local reportSource = arg[4]
+if reportSource then addon("GUI_Main.lua") end
 -- Read the very default profile Recount:OnInitialize passes to AceDB. Leave
 -- GUI option panels, real-time graphs and outbound synchronization unloaded.
 for i=1,100 do
@@ -86,6 +88,32 @@ Recount.TimeStep,Recount.CurTime,Recount.CurrentDataCollect=1,0,true
 Recount.MainWindow={Hide=noop,Show=noop}
 Recount.FullRefreshMainWindow,Recount.DPrint=noop,noop
 Recount.PlayerGUID=selfGuid
+local damageMode, party, fightParty, report, reportError
+if reportSource then
+    -- Register the installed mode table without constructing display widgets.
+    Recount.SetMainWindowMode=noop
+    Recount:SetupMainWindow()
+    damageMode=assert(Recount:GetModeIndex("Damage Done"))
+end
+
+local function lastFightReport(language)
+    local lines={}
+    local function capture(text,channel)
+        assert(channel=="PARTY")
+        lines[#lines+1]=text
+    end
+    local dataset,mode,hideTotal,send=profile.CurDataSet,profile.MainWindowMode,profile.MainWindow.HideTotalBar,SendChatMessage
+    profile.CurDataSet,profile.MainWindowMode,profile.MainWindow.HideTotalBar="LastFightData",damageMode,false
+    Recount.MainWindow.DispTableSorted,Recount.MainWindow.DispTableLookup={},{}
+    SendChatMessage=capture
+    local ok,err=pcall(Recount.ReportData,Recount,partySize+1,"PARTY")
+    profile.CurDataSet,profile.MainWindowMode,profile.MainWindow.HideTotalBar,SendChatMessage=dataset,mode,hideTotal,send
+    if not ok then return nil,tostring(err):sub(1,200) end
+    -- ReportData populated the stock sorted table only with positive values.
+    if #Recount.MainWindow.DispTableSorted>0 then
+        return {fight=Recount.db2.FightNum,party=party,language=language,lines=lines}
+    end
+end
 
 local function unescape(s) return (s:gsub("%%(%x%x)",function(hex) return string.char(tonumber(hex,16)) end)) end
 local function word(s)
@@ -111,6 +139,10 @@ for line in io.lines() do
     local op=args[1]
     if op=="ROSTER" then
         units,byGuid,partySize={},{},args[2]
+        if party~=args[3] then fightParty,report,reportError=nil,nil,nil end
+        party=args[3]
+    elseif op=="LOST_PARTY" then
+        party,fightParty,report,reportError=nil,nil,nil,nil
     elseif op=="UNIT" then
         local token,guid,name,class,level,player,friendly,combat=unpack(args,2,n)
         local u={guid=guid,name=name,class=class,level=level,player=player,friendly=friendly,combat=combat}
@@ -118,16 +150,35 @@ for line in io.lines() do
         if guid==selfGuid then Recount.PlayerName=name end
     elseif op=="EVENT" then
         clock(args[2])
+        local active=Recount.InCombat
         Recount:CombatLogEvent("COMBAT_LOG_EVENT_UNFILTERED",now,unpack(args,3,n))
+        if not active and Recount.InCombat then fightParty,report,reportError=party,nil,nil end
     elseif op=="TICK" then
         clock(args[2])
         combatSampleKnown=args[3]
-        if combatSampleKnown and Recount.InCombat then Recount:CheckCombat(time()) end
+        if combatSampleKnown and Recount.InCombat then
+            local previous=Recount.db2.FightNum
+            Recount:CheckCombat(time())
+            if not Recount.InCombat then
+                if Recount.db2.FightNum>previous and party and party==fightParty and reportSource and
+                   args[4]==reportSource and (args[5]=="COMMON" or args[5]=="ORCISH") then
+                    report,reportError=lastFightReport(args[5])
+                end
+                fightParty=nil
+            end
+        end
     elseif op=="ACTIVE" then
         print(Recount.InCombat and "1" or "0")
     elseif op=="READ" then
         print("VIEW\t"..Recount.Version.."\t"..Recount.db2.FightNum.."\t"..(Recount.InCombat and "1" or "0")
             .."\t"..(profile.MergePets and "1" or "0"))
+        if report then
+            local values={"PARTY",tostring(report.fight),field(report.party),report.language}
+            for _,text in ipairs(report.lines) do values[#values+1]=field(text) end
+            print(table.concat(values,"\t"))
+        elseif reportError then
+            print("REPORT_ERROR\t"..field(reportError))
+        end
         for _,set in ipairs({"CurrentFightData","LastFightData","OverallData"}) do
             for _,row in pairs(Recount.db2.combatants) do
                 if row.Fights and row.Fights[set] and profile.Filters.Show[row.type] and (row.type~="Pet" or not profile.MergePets) then

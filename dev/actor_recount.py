@@ -20,6 +20,26 @@ FILES = ("Libs/LibStub/LibStub.lua", "Libs/AceAddon-3.0/AceAddon-3.0.lua",
          "Libs/AceLocale-3.0/AceLocale-3.0.lua", "Libs/LibBossIDs-1.0/LibBossIDs-1.0.lua",
          "locales/Recount-enUS.lua", "Recount.lua", "Fights.lua", "Recount_Modes.lua",
          "Tracker.lua", "roster.lua", "LazySync.lua")
+PRE_REPORT_ADAPTER = {
+    "actor_recount.py": "71d74733ec0348bffb5d32668356b7ef06a402d0b44fb766242e0d596966f29e",
+    "recount_events.py": "1f856e984bf5c7fb2e2c436ad3de6cb3e87f29048ab47a8802338917e5d8ce0b",
+    "recount_collector.lua": "a8395842ac1a13132ebf501d50891a23848cdec2d6d1a1632ed1b723f7077eb5",
+}
+
+
+def report_party(observer, group):
+    members = group.get("members", [])
+    if (group.get("known") is not True or group.get("inGroup") is not True or group.get("typeFlags", 0)&2
+            or not 2 <= len(members) <= 5):
+        return None
+    try:
+        group_id = guid(group.get("groupGuid"))
+        roster = sorted(guid(member["guid"]) for member in members)
+    except (KeyError, ValueError):
+        return None
+    if len(set(roster)) != len(roster) or [guid(m["guid"]) for m in members if m.get("self")] != [observer]:
+        return None
+    return group_id + "/" + ",".join(roster)
 
 
 def command(op, *args):
@@ -96,7 +116,7 @@ class Scene:
         self.units = {}
         self.known_combat = bool(group.get("known"))
         members = [observer] + [g for g in roster if g != observer]
-        self.commands = command("ROSTER", len(members)-1)
+        self.commands = command("ROSTER", len(members)-1, report_party(observer, group))
         for index, g in enumerate(members):
             unit, member = players.get(g, {}), roster.get(g, {})
             name = member.get("name") or (own_name if g == observer else None) or hex_guid(g)
@@ -134,11 +154,15 @@ class Scene:
 
 
 class StockRecount:
-    def __init__(self, lua, addon, observer):
+    def __init__(self, lua, addon, observer, reporting=False):
         files = {f:(Path(addon)/f).read_bytes() for f in FILES}
         self.manifest = {f:hashlib.sha256(data).hexdigest() for f,data in files.items()}
-        self.p = subprocess.Popen([str(lua), str(Path(__file__).with_name("recount_collector.lua")), str(addon),
-                                   hex_guid(observer), "--source-stdin"],
+        self.report_hash = None
+        if reporting and (Path(addon)/"GUI_Main.lua").is_file():
+            files["GUI_Main.lua"] = (Path(addon)/"GUI_Main.lua").read_bytes()
+            self.report_hash = hashlib.sha256(files["GUI_Main.lua"]).hexdigest()
+        argv = [str(lua), str(Path(__file__).with_name("recount_collector.lua")), str(addon), hex_guid(observer), "--source-stdin"]
+        self.p = subprocess.Popen(argv + ([self.report_hash] if self.report_hash else []),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         # Execute exactly the bytes identified in the view, including old DOS
         # line endings. Updating an installed addon cannot split this read from its hash.
@@ -161,9 +185,17 @@ class StockRecount:
         if len(header) != 5 or header[0] != "VIEW":
             raise ValueError("stock Recount did not provide a view")
         sets = {k: [] for k in ("CurrentFightData", "LastFightData", "OverallData")}
+        report, report_error = None, None
         for line in self.p.stdout:
             fields = line.rstrip("\n").split("\t")
             if fields == ["END"]: break
+            if len(fields) == 2 and fields[0] == "REPORT_ERROR":
+                report_error = unquote(fields[1])
+                continue
+            if fields[0] == "PARTY" and len(fields) >= 6 and self.report_hash:
+                report = dict(fight=int(fields[1]), party=unquote(fields[2]), language=fields[3],
+                              lines=[unquote(value) for value in fields[4:]], formatterSha256=self.report_hash)
+                continue
             if len(fields) != 6 or fields[0] != "ROW" or fields[1] not in sets:
                 raise ValueError("invalid stock Recount row")
             _, which, g, name, damage, dps = fields
@@ -173,8 +205,13 @@ class StockRecount:
             raise ValueError("stock Recount worker exited before end of view")
         for rows in sets.values():
             rows.sort(key=lambda row: (-row["damage"], row["guid"]))
-        return dict(available=True, addon="Recount", addonRevision=int(header[1]), completedFights=int(header[2]),
-                    inCombat=header[3]=="1", mergePets=header[4]=="1", sets=sets)
+        result = dict(available=True, addon="Recount", addonRevision=int(header[1]), completedFights=int(header[2]),
+                      inCombat=header[3]=="1", mergePets=header[4]=="1", sets=sets)
+        if report:
+            result["partyReport"] = report
+        elif report_error:
+            result["partyReporting"] = dict(phase="formatter_unavailable", reason=report_error)
+        return result
 
     def close(self):
         if self.p.stdin:
@@ -185,12 +222,13 @@ class StockRecount:
 
 
 class ObserverMeter:
-    def __init__(self, observer, sid, after, lua, addon, factions=None, state_dir=None, own_name=None):
+    def __init__(self, observer, sid, after, lua, addon, factions=None, state_dir=None, own_name=None, report_language=None):
         self.observer, self.sid, self.own_name = guid(observer), sid, own_name
         if not isinstance(sid, str) or not sid:
             raise ValueError("missing observer session")
         self.factions = factions or {}
-        self.lua = StockRecount(lua, addon, self.observer)
+        self.report_language = report_language
+        self.lua = StockRecount(lua, addon, self.observer, bool(report_language))
         self.scene, self.cursor = None, int(decimal(after))
         self.last_scene_input = None
         self.first, self.clock = self.cursor, 0
@@ -210,7 +248,14 @@ class ObserverMeter:
                 h = self.db.execute("SELECT body FROM header").fetchone()
                 if h:
                     old = json.loads(h[0])
-                    if old[:-1] != binding: raise ValueError("stored Recount observer/addon/adapter mismatch")
+                    if old[:-1] != binding:
+                        if old[:-1] != [*binding[:3], PRE_REPORT_ADAPTER]:
+                            self.lua.close()
+                            raise ValueError("stored Recount observer/addon/adapter mismatch")
+                        # Legacy commands still replay verbatim. None has reporting enabled.
+                        self.db.execute("CREATE TABLE IF NOT EXISTS prior_binding (body TEXT PRIMARY KEY)")
+                        self.db.execute("INSERT INTO prior_binding VALUES (?)", (h[0],))
+                        self.db.execute("UPDATE header SET body=?", (json.dumps([*binding, old[-1]]),))
                     self.first = self.cursor = old[-1]
                 else:
                     self.db.execute("INSERT INTO header VALUES (1,?)", (json.dumps([*binding, self.first]),))
@@ -238,7 +283,7 @@ class ObserverMeter:
 
     def forget_scene(self):
         if self.scene is not None:
-            self.save("", self.cursor, self.clock, {}, projection="")
+            self.save(command("LOST_PARTY"), self.cursor, self.clock, {}, projection="")
             self.scene = self.last_scene_input = None
 
     def observe(self, sample):
@@ -264,8 +309,8 @@ class ObserverMeter:
         # Unit* sample. An idle host need not append a record every second.
         if changed or self.lua_in_combat():
             source = "timedEncounterSamples" if "head" not in sample else "partySamples"
-            self.save(scene.commands + command("TICK", at, scene.known_combat), self.cursor, at, {source:1},
-                      projection if changed else None)
+            tick = command("TICK", at, scene.known_combat, self.lua.report_hash, self.report_language)
+            self.save(scene.commands + tick, self.cursor, at, {source:1}, projection if changed else None)
             self.last_scene_input = projection
         self.scene = scene
 

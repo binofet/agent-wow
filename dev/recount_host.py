@@ -2,10 +2,38 @@
 import os
 import json
 import sqlite3
+import http.client
+from contextlib import closing
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from actor_recount import ObserverMeter, faction_rows
+from actor_recount import ObserverMeter, faction_rows, report_party
 from combat_context import decimal
+
+
+class _PartyChannel(http.client.HTTPConnection):
+    """Check the party and write its one chat line on the same native connection."""
+    def __init__(self, rpc):
+        url = urlsplit(rpc.url)
+        if (url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port or url.path != "/rpc"
+                or url.username or url.password or url.query or url.fragment):
+            raise ValueError("missing the actor's local RPC binding")
+        super().__init__(url.hostname, url.port, timeout=rpc.timeout)
+        self.connect()
+        self.auto_open = 0  # A reconnect might attach to a different physical character session.
+
+    def call(self, method, params, request_id):
+        body = json.dumps(dict(jsonrpc="2.0", id=request_id, method=method, params=params)).encode()
+        self.request("POST", "/rpc", body, {"Content-Type":"application/json"})
+        response = self.getresponse()
+        raw = response.read(256*1024+1)
+        if response.status != 200 or len(raw) > 256*1024:
+            raise ValueError("party RPC response unavailable")
+        result = json.loads(raw)
+        if (result.get("jsonrpc") != "2.0" or result.get("id") != request_id or result.get("error")
+                or not isinstance(result.get("result"), dict)):
+            raise ValueError("party RPC failed: " + str(result.get("error"))[:180])
+        return result["result"]
 
 
 class RecountHost:
@@ -15,6 +43,7 @@ class RecountHost:
         self.meter, self.sid = None, None
         self.view = dict(available=False, addon="Recount", reason="awaiting_owned_body")
         self.config_error = None
+        self.report_error, self.report_language = None, None
         try:
             options = json.loads(config.read_text()) if config.is_file() else {}
             if not isinstance(options, dict):
@@ -28,6 +57,14 @@ class RecountHost:
             self.lua = binding("lua", "BUDDY_RECOUNT_LUA")
             self.addon = binding("addonDir", "BUDDY_RECOUNT_ADDON_DIR")
             self.faction_path = binding("factions", "BUDDY_RECOUNT_FACTIONS")
+            # This config may be shared by several profiles. Opt in each sender.
+            reports = options.get("partyReports", {})
+            if not isinstance(reports, dict):
+                self.report_error = "partyReports must map character GUIDs to languages"
+            elif reports.get(self.guid) not in (None, "COMMON", "ORCISH"):
+                self.report_error = "partyReports requires the sending character's COMMON or ORCISH language"
+            else:
+                self.report_language = reports.get(self.guid)
             if not self.lua or not self.addon:
                 raise ValueError("Recount requires lua and addonDir bindings")
         except (OSError, ValueError) as error:
@@ -64,7 +101,7 @@ class RecountHost:
             head = int(decimal(response.get("latestSequence", 0)))
             if not self.meter:
                 self.meter = ObserverMeter(self.guid, sid, head, self.lua, self.addon,
-                                           faction_rows(self.faction_path), self.state_dir, self.name)
+                                           faction_rows(self.faction_path), self.state_dir, self.name, self.report_language)
             meter = self.meter
             if head < meter.cursor:
                 raise ValueError("journal head behind stored Recount cursor")
@@ -86,8 +123,74 @@ class RecountHost:
             self.view = dict(meter.snapshot(), pendingJournalEvents=head-meter.cursor)
             self.view["party"] = ([dict(guid=g, name=u[1]) for g,u in meter.scene.units.items() if u[2]&7]
                                   if meter.scene is not None else [])
+            if self.report_error or (self.report_language and not meter.lua.report_hash):
+                self.view["partyReporting"] = dict(phase="unavailable", reason=self.report_error or "Recount GUI_Main.lua missing")
+            report = self.view.get("partyReport")
+            if report and head == meter.cursor and report["language"] == self.report_language:
+                try:
+                    report["delivery"] = self.deliver_report(rpc, report)
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    report["delivery"] = dict(phase="receipt_unavailable", reason=str(error)[:200])
         except Exception as error:
             # These observers can fail independently of all gameplay/control and
             # the legacy combat read. Replay durable inputs after a partial send.
             self.unavailable(str(error)[:200])
             self.close()
+
+    def deliver_report(self, rpc, report):
+        # This database belongs to the meter's exact observer and native session.
+        db, fight = self.meter.db, report["fight"]
+        expected = json.dumps(report, sort_keys=True)
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS party_report (fight INTEGER PRIMARY KEY, original TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS party_line (fight INTEGER, line INTEGER, phase TEXT, detail TEXT,"
+                       " PRIMARY KEY (fight,line))")
+            if db.execute("INSERT OR IGNORE INTO party_report VALUES (?,?)", (fight, expected)).rowcount:
+                db.executemany("INSERT INTO party_line VALUES (?,?,'ready','')",
+                               [(fight, index) for index in range(len(report["lines"]))])
+            elif db.execute("SELECT original FROM party_report WHERE fight=?", (fight,)).fetchone()[0] != expected:
+                return dict(phase="original_report_differs")
+        for index, text in enumerate(report["lines"]):
+            phase, detail = db.execute("SELECT phase,detail FROM party_line WHERE fight=? AND line=?",
+                                       (fight, index)).fetchone()
+            if phase == "written":
+                continue
+            if phase != "ready":
+                return dict(phase=phase, line=index+1, detail=detail)
+            entered = False
+            try:
+                with closing(_PartyChannel(rpc)) as channel:
+                    party = channel.call("buddy-party.state", {}, 1)
+                    if channel.sock is None:
+                        raise ValueError("party read closed the native connection")
+                    group = party.get("group", {})
+                    scope = report_party(self.guid, group)
+                    if not party.get("sessionId") or (party["sessionId"] == self.sid and
+                            (group.get("known") is not True or group.get("inGroup") and not scope)):
+                        return dict(phase="awaiting_party_observation", line=index+1)
+                    if party["sessionId"] != self.sid or scope != report["party"]:
+                        with db:
+                            db.execute("UPDATE party_line SET phase='party_changed' WHERE fight=? AND phase='ready'", (fight,))
+                        return dict(phase="party_changed", line=index+1)
+                    with db:
+                        entered = db.execute("UPDATE party_line SET phase='entered' WHERE fight=? AND line=? AND phase='ready'",
+                                             (fight, index)).rowcount
+                    if not entered:
+                        return dict(phase="already_reserved", line=index+1)
+                    try:
+                        response = channel.call("buddy-chat.send", dict(channel="PARTY", language=report["language"], text=text), 2)
+                        if response.get("transportWritten") is not True:
+                            raise ValueError("chat transport write unconfirmed")
+                        phase, detail = "written", ""
+                    except Exception as error:
+                        phase, detail = "unknown", str(error)[:200]
+            except Exception as error:
+                if not entered:
+                    return dict(phase="awaiting_party_observation", line=index+1, detail=str(error)[:200])
+                phase, detail = "unknown", str(error)[:200]
+            with db:
+                db.execute("UPDATE party_line SET phase=?,detail=? WHERE fight=? AND line=? AND phase='entered'",
+                           (phase, detail, fight, index))
+            if phase != "written":
+                return dict(phase=phase, line=index+1, detail=detail)
+        return dict(phase="transport_written", lines=len(report["lines"]))
