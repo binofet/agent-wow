@@ -174,6 +174,7 @@ func (s *Service) TravelTo(ctx context.Context, r *actionsv1.TravelToRequest) (r
 		}
 		scope, err := s.newBodyMotionScopeLocked(call, token, s.lastWorld, false, mode, nil)
 		if err != nil {
+			s.state.NavReason = boundedPolicyDiagnostic(err.Error(), 240)
 			s.state.Reason = "exploration_idle_scope_unavailable"
 			s.mu.Unlock()
 			return nil, nil
@@ -280,6 +281,7 @@ func (s *Service) TravelTo(ctx context.Context, r *actionsv1.TravelToRequest) (r
 		scoped := context.WithValue(call, destinationOwnerKey{}, mixed.owner)
 		motion, e := s.newBodyMotionScopeLocked(scoped, token, s.lastWorld, false, "destination", nil)
 		if e != nil {
+			s.state.NavReason = boundedPolicyDiagnostic(e.Error(), 240)
 			s.state.Reason = "exploration_idle_scope_unavailable"
 			s.mu.Unlock()
 			return nil, nil
