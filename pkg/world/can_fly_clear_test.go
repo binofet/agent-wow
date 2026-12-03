@@ -16,7 +16,7 @@ import (
 func canFlyPacket(t *testing.T, c *bodyContinuitySession, op uint16, b []byte) error {
 	t.Helper()
 	_, err := c.e.handlePacket(packet{opcode: op, body: b, receivedAt: time.Now()})
-	if err == nil && (op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject) {
+	if err == nil {
 		c.deliver(&modv1.WorldPacket{Opcode: uint32(op), Payload: b, TransportScope: c.e.transport.snapshot()})
 	}
 	return err
@@ -167,5 +167,32 @@ func TestCanFlyClearFirstCreateCannotOverrideActualControlLoss(t *testing.T) {
 	canFlyPacket(t, c, opcode.SMSGClientControlUpdate, append(scopePackedGUID(99), 1))
 	if err := c.e.flushCanFlyClears(); err != nil || len(conn.opcodes) != 0 {
 		t.Fatal("grant restored withdrawn pose", err, conn.opcodes)
+	}
+}
+
+func TestCanFlyClearPreservesReceivedGroundSourceForFreshGossip(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		t.Run(map[bool]string{false: "own", true: "foreign"}[foreign], func(t *testing.T) {
+			c, conn := newBodyContinuitySession(t)
+			c.e.s.started = time.Now().Add(-time.Second)
+			canFlyPacket(t, c, opcode.SMSGLoginVerifyWorld, positionBody(429, 10, 20, 30, 0))
+			canFlyPacket(t, c, opcode.SMSGUpdateObject, bodyPlayerCreate(99, 10, 20, 30, 0))
+			original := c.e.s.parsedOwnPose
+			if original == nil {
+				t.Fatal("actual World parser did not supply pose")
+			}
+			guid := uint64(99)
+			if foreign {
+				guid = 42
+			}
+			if err := canFlyPacket(t, c, opcode.SMSGMoveUnsetCanFly, canFlyOrder(guid, 17)); err != nil {
+				t.Fatal(err)
+			}
+			ctx := modsession.WithFlightpathWorldCheck(context.Background(), func() bool { return true })
+			count := conn.writes
+			if _, _, err := c.e.writeContext(ctx, opcode.CMSGGossipHello, binary.LittleEndian.AppendUint64(nil, flightmasterTestGUID), original.TransportScope); err != nil || conn.writes != count+1 || conn.opcodes[len(conn.opcodes)-1] != opcode.CMSGGossipHello || c.e.ownMovementReport != nil {
+				t.Fatal("fresh gossip lost genuine received pose", err, conn.opcodes)
+			}
+		})
 	}
 }
