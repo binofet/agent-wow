@@ -1,7 +1,7 @@
 -- Each participant receives the same explicit party_summon plan, bound to its
 -- own current session and visit. Only the recipient can submit summon_decision
 -- for the offer its client actually received.
-local M = {tuning={regroup_yards=10, arrival_position_age_ms=5000}}
+local M = {tuning={regroup_yards=10}}
 local interaction_yards=5 -- Native UseSummoningObject checks this distance.
 local latest, inventory, inventory_sequence
 local roles={"warlockGuid","helperOneGuid","helperTwoGuid","recipientGuid"}
@@ -34,7 +34,7 @@ function M.request(v)
     if type(v.id)~="string" or #v.id==0 or #v.id>80 or not o or not o.summoning or
        v.sessionId~=o.sessionId or v.selfGuid~=o.selfGuid or v.visitId~=o.visitId or
        not valid_roles(v) or not same_group(v,o) then return end
-    local task={kind="party_summon",id=v.id,sessionId=v.sessionId,selfGuid=v.selfGuid,visitId=v.visitId,
+    local task={kind="party_summon",id=v.id,sessionId=v.sessionId,selfGuid=v.selfGuid,visitId=v.visitId,mapId=o.mapId,
         groupGuid=v.groupGuid,issued={},preexisting={},priorOffer=(o.summoning.offer or {}).sequence}
     for _,key in ipairs(roles) do task[key]=v[key] end
     for _,obj in ipairs(o.summoningObjects or {}) do task.preexisting[obj.guid]=true end
@@ -51,12 +51,14 @@ function M.on_event(task,event)
             if r.outcome=="not_dispatched" or r.outcome=="failed" then
                 task.pending=nil
                 if pending.stage=="response" then
-                    task.issued.response,task.decision,task.beforeResponse=nil,nil,nil
+                    task.issued.response,task.decision,task.beforeResponse,task.responseWritten=nil,nil,nil,nil
+                    task.responseFrom,task.offeredOrigin=nil,nil
                 else
                     task.finishing=pending.stage.."_"..r.outcome
                 end
             elseif r.outcome=="settled_unverified" or r.outcome=="confirmed" then
                 task.pending=nil
+                if pending.stage=="response" then task.responseWritten=payload.transport_written==true end
                 if pending.stage=="response" and not task.decision.accept then
                     task.finishing=payload.transport_written and "decline_requested" or "decline_outcome_unverified"
                 end
@@ -86,9 +88,19 @@ local function stationary(p)
     return p and p.present==true and p.aliveKnown==true and p.alive==true and
         p.combatKnown==true and p.inCombat==false and p.movementKnown==true and p.moving==false
 end
-local function witnessed(p,map)
-    return point(p,map) and p.positionInferred~=true and p.positionEstimated~=true and
-        p.positionAgeKnown==true and tonumber(p.positionAgeMs or "0")<=M.tuning.arrival_position_age_ms
+local function arrival_position(p,map,allow_own_written)
+    -- Only Actions' own row can contain its validated written pose. Position
+    -- age measures the last change; a stopped, still-present peer need not move.
+    return point(p,map) and p.positionInferred~=true and (p.positionEstimated~=true or allow_own_written) and
+        type(p.positionRevision)=="string" and p.positionRevision~="0" and p.aliveKnown==true and p.alive==true and
+        p.movementKnown==true and p.moving==false
+end
+local function later_revision(current,previous)
+    return type(previous)=="string" and previous~="0" and
+        (#current>#previous or #current==#previous and current>previous)
+end
+local function location(p)
+    return {x=p.x or 0,y=p.y or 0,z=p.z or 0,mapId=p.mapId}
 end
 local function has_shard(t,frame)
     if not inventory or not inventory_sequence or inventory_sequence~=(frame.input.observationSequences or {}).inventory or
@@ -127,7 +139,19 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
     if t.finishing then return finish(t.finishing) end
     if t.sessionId~=obs.sessionId or t.selfGuid~=obs.selfGuid then return finish("body_changed") end
     local recipient=t.selfGuid==t.recipientGuid
-    if t.visitId~=obs.visitId and not (recipient and t.issued.response and t.decision.accept) then return finish("visit_changed") end
+    local accepting=recipient and t.issued.response and t.decision and t.decision.accept
+    -- Older tasks saved their bound map on the original request. They also
+    -- retained the exact portal, but no before-arrival revision for peers.
+    local request=t.requested
+    if t.mapId==nil and request and request.sessionId==t.sessionId and request.selfGuid==t.selfGuid and
+       request.visitId==t.visitId and request.mapId~=nil then
+        t.mapId=request.mapId
+        if t.wasApart and (t.issued.stone or t.issued.channel or t.selfGuid==t.helperTwoGuid) then
+            t.retainedPortal=t.stoneGuid
+        end
+    end
+    if t.visitId==obs.visitId and t.mapId~=nil and t.mapId~=obs.mapId or
+       t.visitId~=obs.visitId and not accepting then return finish("visit_changed") end
     if t.pending then return view("waiting_for_"..t.pending.stage.."_receipt") end
     if not same_group(t,obs) then return view("waiting_for_online_group") end
     local s=obs.summoning
@@ -136,14 +160,42 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
     local self,warlock,destination=p[t.selfGuid],p[t.warlockGuid],p[t.recipientGuid]
     if not self or self.aliveKnown~=true then return view("waiting_for_body") end
     if self.alive~=true then return finish("dead") end
-    local together=witnessed(warlock,obs.mapId) and witnessed(destination,obs.mapId) and
+    local nav=obs.navigation or {}
+    local together=nav.motionUnconfirmed~=true and arrival_position(warlock,obs.mapId,t.selfGuid==t.warlockGuid) and
+        arrival_position(destination,obs.mapId,false) and
         nearby(warlock,destination,M.tuning.regroup_yards)
     if t.wasApart==nil then
         if together then return finish("already_regrouped") end
         t.wasApart=true
     end
-    if together and (not recipient or t.issued.response and t.decision.accept and
-       (t.visitId~=obs.visitId or t.beforeResponse~=self.positionRevision)) then return finish("regroup_observed") end
+    if recipient then
+        local offer=s.offer or {}
+        local accepted=accepting and (t.responseWritten or
+             offer.sequence==t.decision.sequence and offer.visitId==t.visitId and offer.summonerGuid==t.warlockGuid and
+             offer.requestedAccept==true and offer.transportWritten==true)
+        if together and accepted then
+            if t.visitId~=obs.visitId then return finish("regroup_observed") end
+            if later_revision(self.positionRevision,t.beforeResponse) and
+               (not t.offeredOrigin or nearby(warlock,t.offeredOrigin,interaction_yards)) then
+                if not t.responseFrom then return finish("regroup_present") end
+                if not nearby(self,t.responseFrom,0) then return finish("regroup_observed") end
+            end
+        end
+    else
+        if not destination or destination.present~=true then t.recipientAbsent=true
+        elseif not t.recipientBaseline then t.recipientBaseline=destination.positionRevision end
+        local owner=nav.movementOwner or {}
+        if together and t.token and owner.active and owner.owner=="task:"..t.id then
+            if t.stoneOrigin and t.stoneOrigin.mapId==obs.mapId and nearby(warlock,t.stoneOrigin,interaction_yards) and
+               (t.recipientAbsent or later_revision(destination.positionRevision,t.recipientBaseline)) then return finish("regroup_observed") end
+            if t.retainedPortal and #(obs.summoningObjects or {})<32 then
+                local stone=object(t,obs,194097,true)
+                if stone and stone.guid==t.retainedPortal and point(stone,obs.mapId) and nearby(warlock,stone,interaction_yards) then
+                    return finish("regroup_present")
+                end
+            end
+        end
+    end
     if in_combat or self.combatKnown~=true or self.inCombat~=false or self.movementKnown~=true or
        (obs.navigation or {}).motionUnconfirmed==true then return view("waiting_for_safe_stationary_body") end
     if recipient then
@@ -164,6 +216,7 @@ function M.step(t,obs,frame,sequence,in_combat,can_act)
     if stone then
         t.stoneGuid=t.stoneGuid or stone.guid
         if t.stoneGuid~=stone.guid then return view("portal_changed") end
+        if not t.stoneOrigin and point(stone,obs.mapId) then t.stoneOrigin=location(stone) end
     end
     local portal=t.stoneGuid
     local needs_help=helper and (not portal and not t.issued.assist or portal and t.selfGuid==t.helperOneGuid and not t.issued.channel)
@@ -246,7 +299,11 @@ function M.commit(view,chosen)
     t.serial=(t.serial or 0)+1
     t.pending={id=t.id.."/"..view.stage.."/"..t.serial,stage=view.stage}
     if view.stage=="response" then
-        t.beforeResponse=((latest.players or {})[t.selfGuid] or {}).positionRevision
+        local p=latest.players or {}
+        local self,warlock=p[t.selfGuid],p[t.warlockGuid]
+        t.beforeResponse=(self or {}).positionRevision
+        if arrival_position(self,latest.mapId,true) then t.responseFrom=location(self) end
+        if arrival_position(warlock,latest.mapId,false) then t.offeredOrigin=location(warlock) end
     end
     return t.pending.id
 end
