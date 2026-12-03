@@ -19,6 +19,7 @@ import (
 // can never join this interval. The session mutex protects these fields.
 type parsedBodyUpdates struct {
 	ratePending           bool
+	canFlyPending         bool
 	through, pending      uint64
 	self, follow, settled bodyUpdateRange
 	scope                 *modv1.TransportScope
@@ -229,6 +230,9 @@ func (u *parsedBodyUpdates) ownerStayedNear(after uint64, anchor movementinfo.Fo
 // An empty reason qualifies the original physical source. A pending callback
 // may justify waiting before the final socket drain, never after that drain.
 func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.TransportScope) (reason string, pending bool) {
+	if s.bodyUpdates.canFlyPending {
+		return "own_can_fly_ack_pending", false
+	}
 	if s.bodyUpdates.ratePending {
 		return "own_movement_rate_ack_pending", false
 	}

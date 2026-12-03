@@ -120,6 +120,9 @@ func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
 		guid := uint64(low) | uint64(high)<<32
 		return guid != 0 && guid != self
 	}
+	if order, known := movementinfo.ReadCanFlyOrder(uint32(op), body); known {
+		return order.GUID != self
+	}
 	switch op {
 	case opcode.SMSGSplineMoveRoot, opcode.SMSGSplineMoveUnroot,
 		opcode.SMSGSplineMoveFeatherFall, opcode.SMSGSplineMoveNormalFall,
@@ -425,6 +428,7 @@ func (e *engine) publishTransportScope() {
 	}
 	e.s.transportScopeSnapshot = e.transport.snapshot()
 	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0
+	e.s.bodyUpdates.canFlyPending = len(e.canFly.pending) != 0
 	if e.s.ownMovementReportSnapshot != e.ownMovementReport {
 		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject, e.s.bodyUpdates.settledChannel = 0, 0, 0
 		e.s.bodyUpdates.settledStun, e.s.bodyUpdates.rootPosition, e.s.bodyUpdates.rootPositionRevision, e.s.bodyUpdates.settledPosture = 0, 0, 0, 0
@@ -450,7 +454,15 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 		partyChange = (member.GUID == buddyidentity.CompanionOwnerGUID || member.GUID == 0 && !complete) && (!complete || member.LocationUpdate())
 	}
 	ownerChange = ownerChange || self != 0 && self != buddyidentity.CompanionOwnerGUID && partyChange
-	e.transport.observe(op, body)
+	order, capKnown := movementinfo.ReadCanFlyOrder(uint32(op), body)
+	noopClear := capKnown && !order.Enable && order.GUID == self && e.canFly.accepted(order)
+	if capKnown {
+		ownerChange = false
+	}
+	if !noopClear {
+		e.transport.observe(op, body)
+	}
+	e.canFly.enterVisit(e.transport.scope)
 	e.rates.enterVisit(e.transport.scope)
 	rateOrderKnown := false
 	if rate, ok := movementinfo.RateFamilyFor(uint32(op)); ok && op == rate.Order && e.transport.scope.GetVisitBound() {

@@ -12,7 +12,12 @@ import (
 // Gameplay payloads are still routed unchanged to registered modules.
 func (e *engine) handlePacket(p packet) (bool, error) {
 	op, body := p.opcode, p.body
+	beforeBody := e.transport.scope.GetMotionRevision()
+	if err := e.receiveCanFlyClear(op, body); err != nil {
+		return false, err
+	}
 	if op == opcode.SMSGMoveKnockBack && !transportClearlyForeign(op, body, e.transport.scope.GetSelfGuid()) {
+		e.movement.canFlyInfo = nil
 		return false, e.knockbackOrder(body, p.receivedAt)
 	}
 	e.observeTransportScope(op, body)
@@ -23,7 +28,11 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 		}
 		if (op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject) && len(e.rates.current) != 0 {
 			var rates *[9]float32
-			e.movement.info, _, rates = scanControlObjectUpdate(op, body, e.s.state.Character.GUID, e.movement.info)
+			var own controlObjectBody
+			e.movement.info, _, rates = scanControlObjectUpdate(op, body, e.s.state.Character.GUID, e.movement.info, &own)
+			if own.seen {
+				e.movement.objectCanFlyImage(own.wire)
+			}
 			if rates != nil {
 				e.rates.observeLiving(*rates, e.transport.scope.MotionRevision)
 			}
@@ -31,6 +40,7 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 			e.movement.observed(op, body, e.s.state.Character.GUID, clock)
 		}
 	}
+	e.observeCanFlyImage(op, body, beforeBody)
 	switch op {
 	case opcode.SMSGLoginVerifyWorld:
 		if len(body) != 20 {
@@ -68,7 +78,10 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 			}
 			e.movement.info = info
 			e.rootControlWritten(op, incomingControl, info)
+			e.canFlyRootWritten(incomingControl, info)
 		}
+	case opcode.SMSGMoveUnsetCanFly:
+		return false, e.flushCanFlyClears()
 	case opcode.SMSGPong:
 		if len(body) != 4 {
 			return false, errors.New("invalid pong")
