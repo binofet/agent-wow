@@ -10,7 +10,7 @@ import shutil
 
 
 LAUNCHER = "record_view.py"
-HELPERS = ("audio_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py")
+HELPERS = ("audio_capture.py", "desktop_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py")
 ADDON_DIR = Path("addons/WarcraftBuddySpectator")
 ADDON_FILES = ("RecorderCamera.lua", "WarcraftBuddySpectator.lua", "WarcraftBuddySpectator.toc")
 
