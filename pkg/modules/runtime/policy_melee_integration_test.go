@@ -16,9 +16,11 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/modules/session"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 type policyMeleeWorld struct {
@@ -40,6 +42,7 @@ func (w *policyMeleeWorld) Snapshot(ctx context.Context, req *worldv1.SnapshotRe
 	}
 	view.VisitRevision, view.ObservedPackets = policyMeleeVisit, 10
 	self := view.Self
+	view.SelfMotionAuthority = &worldv1.OwnMotionAuthority{SelfGuid: self.Guid, VisitRevision: view.VisitRevision, TransportScope: &modv1.TransportScope{ConnectionId: "packaged-melee", SelfGuid: self.Guid, MapId: self.MapId, VisitBound: true, VisitRevision: 9, MotionRevision: 4}}
 	self.ClassId, self.PowerType = 4, 3 // Rogue with energy.
 	self.LevelKnown, self.Level = true, 10
 	inCombat := w.combat.Load()
@@ -95,16 +98,31 @@ func policyMeleeFixture(t *testing.T, observed bool) (*Manager, context.Context,
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	t.Cleanup(cancel)
 	writes := make(chan policySpellWrite, 16)
+	var original atomic.Uint64
 	if err := manager.Start(ctx, modsession.Session{
 		Identity: modsession.Identity{CharacterGUID: policyMageGUID, CharacterName: "Fixture"},
 		Clock:    func() uint32 { return 12345 },
 		SendPacket: func(ctx context.Context, code uint32, body []byte) error {
+			if code == opcode.CMSGAttackswing {
+				first := modsession.MeleeStartFromContext(ctx)
+				if first.TargetGUID == policyWolfGUID {
+					original.Store(first.Revision)
+				}
+			}
 			select {
 			case writes <- policySpellWrite{code, bytes.Clone(body), modsession.WriteOriginFromContext(ctx)}:
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
 			}
+		},
+		SendScopedPacket: func(ctx context.Context, code uint32, body []byte, scope *modv1.TransportScope) error {
+			first := modsession.MeleeStartFromContext(ctx)
+			if first.Revision == 0 || first.Revision != original.Load() || first.TargetGUID != policyWolfGUID || code != opcode.CMSGAttackstop || len(body) != 0 || scope.GetConnectionId() != "packaged-melee" || scope.SelfGuid != policyMageGUID || !scope.VisitBound || scope.VisitRevision != 9 {
+				return fmt.Errorf("wrong scoped melee packet %v %v", code, scope)
+			}
+			writes <- policySpellWrite{code, bytes.Clone(body), modsession.WriteOriginFromContext(ctx)}
+			return nil
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -125,8 +143,6 @@ func policyMeleeFixture(t *testing.T, observed bool) (*Manager, context.Context,
 		checkPackagedWrite(t, ctx, writes, opcode.CMSGItemQuerySingle, binary.LittleEndian.AppendUint32(nil, fixtureDagger),
 			modsession.WriteOrigin{SessionID: catalog.SessionID, Module: actionsModule, Writer: "module"})
 		deliverPolicySpellPacket(t, ctx, manager, opcode.SMSGItemQuerySingleResponse, packagedDaggerResponse())
-	} else {
-		primePackagedSap(t, ctx, manager, writes, catalog.SessionID)
 	}
 	noPackagedWrites(t, writes)
 	world.combat.Store(!observed)
@@ -246,4 +262,100 @@ return {
 	settledBinding("melee_stop", "confirmed_attack_stop")
 	attackState(false, 0)
 	noPackagedWrites(t, writes)
+}
+
+func TestPackagedCurrentMeleeRequestWithdrawal(t *testing.T) {
+	manager, ctx, writes, world := policyMeleeFixture(t, true)
+	p, err := manager.StartPolicy(ctx, fmt.Sprintf(`
+return {
+ on_event=function() return true end,
+ decide=function(f)
+    local i=f.input
+    local out={encounterOwnership={visitId="1",observationSequence=i.observationSequence}}
+    if i.cap then out.action={capability=i.cap,sessionId=f.session_id,selfGuid="%d",targetGuid="%d",visitId="1",expectedStartRevision=i.revision} end
+    return out
+ end,
+ export_state=function()return {version=1,data={}}end,
+ import_state=function()return true end
+}`, policyMageGUID, policyWolfGUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	step := func(capability, revision string) *behavior.ActionReceipt {
+		t.Helper()
+		sid := p.vm.Status().SessionID
+		view, err := manager.readPolicyObservation(ctx, sid, encounterObservationMethod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := p.Enqueue(behavior.Event{Kind: "encounter_observation", Value: view})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seq := strconv.FormatUint(n, 10)
+		input := map[string]any{"observationSequence": seq}
+		if capability != "" {
+			input["cap"] = capability
+		}
+		if revision != "" {
+			input["revision"] = revision
+		}
+		observed := context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: policyMeleeVisit, sequence: seq})
+		_, r, err := p.Step(observed, input, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	current := func() *actionsv1.State {
+		t.Helper()
+		raw, err := manager.InvokeJSON(ctx, "buddy-actions.status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s actionsv1.State
+		if err = protojson.Unmarshal(raw, &s); err != nil {
+			t.Fatal(err)
+		}
+		return &s
+	}
+	world.combat.Store(true)
+	first := step("melee_start", "")
+	if first == nil || first.Outcome != behavior.ActionTransportAccepted {
+		t.Fatal(first)
+	}
+	checkPackagedWrite(t, ctx, writes, opcode.CMSGAttackswing, binary.LittleEndian.AppendUint64(nil, policyWolfGUID), modsession.WriteOrigin{SessionID: p.vm.Status().SessionID, Module: "buddy-actions", Writer: "lua", PolicyRevision: p.vm.Status().Revision, Generation: p.vm.Status().Epoch, ActionID: strconv.FormatUint(first.ActionID, 10)})
+	world.combat.Store(false)
+	var old *actionsv1.MeleeOperation
+	limit := time.Now().Add(7 * time.Second)
+	for time.Now().Before(limit) {
+		step("", "")
+		old = current().GetLastMeleeOperation()
+		if old.GetPhase() == "outcome_unconfirmed_no_retry" {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if old.GetOperationRevision() == 0 || !old.GetTransportWritten() || old.GetPhase() != "outcome_unconfirmed_no_retry" {
+		t.Fatal("missing original receipt", old)
+	}
+	// An unrelated incoming frame delivers the terminal old operation trailer.
+	deliverPolicySpellPacket(t, ctx, manager, opcode.SMSGAttackstart, binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(nil, policyWolfGUID), policyMageGUID))
+	step("", "")
+	if prior, err := p.vm.State(ctx); err != nil || len(prior.Pending) != 0 {
+		t.Fatal("original terminal START receipt still pending", prior.Pending, err)
+	}
+	revision := strconv.FormatUint(old.OperationRevision, 10)
+	rec := step("melee_stop", revision)
+	if rec == nil || rec.Outcome != behavior.ActionSettledUnverified || rec.Payload["phase"] != "client_withdrawal_written" || rec.Payload["expected_start_revision"] != revision || rec.Payload["transport_written"] != true || rec.Payload["effect_observed"] != false {
+		t.Fatal("withdrawal receipt", rec)
+	}
+	checkPackagedWrite(t, ctx, writes, opcode.CMSGAttackstop, nil, modsession.WriteOrigin{SessionID: p.vm.Status().SessionID, Module: "buddy-actions", Writer: "lua", PolicyRevision: p.vm.Status().Revision, Generation: p.vm.Status().Epoch, ActionID: strconv.FormatUint(rec.ActionID, 10)})
+	noPackagedWrites(t, writes)
+	step("", "") // Consume the queued withdrawal receipt in the next normal evaluation.
+	end := current()
+	if !proto.Equal(end.LastMeleeOperation, old) || !proto.Equal(end.GetLastMeleeWithdrawal().GetStart(), old) || end.LastMeleeWithdrawal.ServerStopObserved || end.AutoAttackRequested || p.vm.Status().Pending != 0 {
+		t.Fatal("withdrawal altered original evidence or stayed pending", end, p.vm.Status())
+	}
 }

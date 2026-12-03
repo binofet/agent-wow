@@ -182,7 +182,7 @@ script_api:
   cast_heal: {effect: mutation, description: Cast the exact learned heal on the selected observed eligible player}
   cast_offense: {effect: mutation, description: Cast one exact learned damage spell on the selected current attacker}
   cast_cleanse: {effect: mutation, description: 'Cast one exact learned cleanse on a selected observed harmful aura without choosing a patient or rank'}
-  melee: {effect: mutation, description: Start autoattack on the selected observed creature independent of hit range or facing; stop the exact acknowledged own target}
+  melee: {effect: mutation, description: Start autoattack on the selected observed creature independent of hit range or facing; stop the exact acknowledged own target or withdraw a written unacknowledged START by its operation revision}
   polymorph: {effect: mutation, description: Prepare or cast an exact learned Polymorph on a selected observed creature}
   sap: {effect: mutation, description: Prepare or cast an exact learned Sap on a selected observed creature}
   heal_once: {effect: mutation, description: Queue a healing request in the current attached Lua policy; returned State acknowledges input rather than a cast. Exact callers use cast_heal}

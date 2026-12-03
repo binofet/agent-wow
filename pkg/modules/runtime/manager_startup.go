@@ -213,6 +213,9 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 			if handled, err := m.writePolicyScopedMovement(ctx, token, sessionID, module, opcode, payload, scope); handled {
 				return err
 			}
+			if handled, err := m.writePolicyMeleeWithdrawal(ctx, token, sessionID, module, opcode, payload, scope); handled {
+				return err
+			}
 			if handled, err := m.writePolicySummonScoped(ctx, token, sessionID, module, opcode, payload, scope); handled {
 				return err
 			}

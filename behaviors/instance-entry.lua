@@ -196,6 +196,12 @@ function M.on_event(task,event)
     end
     if not receipt or not op then return end
     local p=receipt.payload or {};if p.capability~=op.capability then return end
+    if op.capability=="melee_stop" then
+        if receipt.outcome=="not_dispatched" and p.admissionRejected==true and p.transport_written==false then
+            if p.policy_request_id~=op.requestId then return end
+        elseif p.expected_start_revision~=op.expectedStartRevision or p.self_guid~=op.selfGuid or
+               p.target_guid~=op.targetGuid or p.visit_id~=op.visitId or p.enabled~=false then return end
+    end
     local r=p.result;local outcome=receipt.outcome
     local known_trigger=(op.capability=="notify_area_trigger" or op.capability=="area_trigger_observation") and type(r)=="table"
     if outcome=="unknown" or p.reconciliationRequired==true and not known_trigger then
@@ -251,6 +257,13 @@ function M.on_event(task,event)
             task.uncertain=op;task.error="lease_reply_unbound";return
         end
         task.token=r.token;task.leaseVisit=op.visitId;task.actions=r.state;task.cleanupStatus=nil;task.releaseRefused=nil;task.stage=task.afterLease or "prepare"
+    elseif op.capability=="melee_stop" then
+        task.history[#task.history+1]={operation=op,receipt=receipt}
+        if outcome~="settled_unverified" or p.phase~="client_withdrawal_written" or
+           p.transport_written~=true or p.effect_observed~=false then
+            task.uncertain=op;task.error="melee_withdrawal_unverified";return
+        end
+        task.stage="refresh";task.afterRefresh="prepare"
     elseif op.capability=="release_interaction" then
         if p.phase~="interaction_released" then task.uncertain=op;task.error="release_reply_unverified";return end
         task.lastLease={token=task.token,visitId=task.leaseVisit};task.token=nil;task.leaseVisit=nil
@@ -301,6 +314,10 @@ function M.commit(task,chosen)
     local op={};for k,v in pairs(chosen) do op[k]=v end
     if task.cleanupRead and chosen.capability=="instance_entry_status" then op.cleanup=true;task.cleanupRead=nil end
     task.operation=op
+    if chosen.capability=="melee_stop" and chosen.expectedStartRevision then
+        op.requestId=task.id..":withdraw:"..chosen.expectedStartRevision
+        return op.requestId
+    end
     if chosen.capability=="notify_area_trigger" then task.serial=task.serial+1;task.notifyId=chosen.clientRequestId end
 end
 local function view(task,phase,action)
@@ -419,6 +436,15 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         task.stage="status";return view(task,"foreign_interaction_custody")
     end
     if owner=="" and task.token then retire_absent_lease(task);task.route=nil;task.stage="prepare" end
+    local start=status.lastMeleeOperation
+    if not task.token and settled and self.combatKnown==true and self.inCombat==false and status.autoAttackRequested==true and
+       status.autoAttacking~=true and status.autoAttackUnconfirmed~=true and status.moving~=true and status.traveling~=true and
+       status.motionUnconfirmed~=true and status.castPending~=true and not (status.movementOwner or {}).active and
+       start and start.phase=="outcome_unconfirmed_no_retry" and start.enabled==true and start.transportWritten==true and
+       start.selfGuid==task.selfGuid and start.visitId==task.visitId and ident(start.targetGuid) and ident(start.operationRevision) then
+        local a=request(task,obs,"melee_stop");a.targetGuid=start.targetGuid;a.expectedStartRevision=start.operationRevision
+        return propose("withdrawing_previous_melee_request",a)
+    end
     local ms=tonumber(status.interactionLeaseRemainingMs or "0")
     if not task.token or not ms or ms<=M.tuning.renew_below_ms then
         local a=request(task,obs,"acquire_idle_interaction");a.owner="exploration";a.token=task.token;a.leaseMs=M.tuning.lease_ms

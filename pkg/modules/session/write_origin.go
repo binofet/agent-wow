@@ -121,3 +121,16 @@ func FlightpathWorldCurrent(ctx context.Context) bool {
 	current, ok := ctx.Value(flightpathWorldCheckKey{}).(func() bool)
 	return ok && current != nil && current()
 }
+
+// MeleeStart identifies one Lua-selected START on the ordered physical writer.
+// It is kept out of the public trace and has no effect on ordinary ACKed STOPs.
+type MeleeStart struct{ Revision, TargetGUID uint64 }
+type meleeStartKey struct{}
+
+func WithMeleeStart(ctx context.Context, start MeleeStart) context.Context {
+	return context.WithValue(ctx, meleeStartKey{}, start)
+}
+func MeleeStartFromContext(ctx context.Context) MeleeStart {
+	start, _ := ctx.Value(meleeStartKey{}).(MeleeStart)
+	return start
+}

@@ -500,7 +500,7 @@ function M.commit(view,chosen)
         elseif chosen.capability=="stop_movement" then view.task.stopIssued=true end
     end
     if view and view.task and destination_task(view.task.kind) and instance_entry then
-        instance_entry.commit(view.task,chosen);return
+        return instance_entry.commit(view.task,chosen)
     end
     if view and view.task and chosen and chosen.capability=="movement_owner" and chosen.owner=="task:"..view.task.id then
         view.task.operation={mode=chosen.mode,owner=chosen.owner,leaseMs=chosen.leaseMs,

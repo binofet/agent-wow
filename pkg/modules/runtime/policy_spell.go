@@ -354,6 +354,16 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 		}
 	}
 	if state, ok := result.(*actionsv1.State); ok {
+		if op.withdrawingMelee() && op.written {
+			w := state.GetLastMeleeWithdrawal()
+			start := w.GetStart()
+			if err == nil && w.GetStopWritten() && !w.GetStopTransportUnknown() && start.GetTransportWritten() && start.GetEnabled() &&
+				start.GetOperationRevision() == op.melee.startRevision && start.GetSelfGuid() == op.melee.self &&
+				start.GetTargetGuid() == op.target && start.GetVisitId() == op.melee.visit {
+				return behavior.ActionSettledUnverified, op.meleePayload("client_withdrawal_written", true, false)
+			}
+			return behavior.ActionUnknown, op.meleePayload("withdrawal_receipt_unbound", true, false)
+		}
 		if op.recovery != nil && state.Recovery != nil {
 			op.recovery.phase = state.Recovery.Phase
 		}
@@ -424,13 +434,16 @@ func (m *Manager) writePolicySpell(ctx context.Context, token, sessionID, module
 	spells := &m.policySpells
 	spells.mu.Lock()
 	op := spells.active[token]
-	if op == nil || !op.admitted || op.instanceEntry != nil || op.movement != nil && (op.movement.idleBound || op.movement.landing) || op.attempted && op.movement == nil || op.origin.SessionID != sessionID ||
+	if op == nil || !op.admitted || op.withdrawingMelee() || op.instanceEntry != nil || op.movement != nil && (op.movement.idleBound || op.movement.landing) || op.attempted && op.movement == nil || op.origin.SessionID != sessionID ||
 		op.origin.Module != module || !op.matchesActionPacket(code, payload) {
 		spells.mu.Unlock()
 		return modcb.PacketNotDispatchedError("invalid policy spell callback")
 	}
 	op.attempted = true
 	origin := op.origin
+	if op.melee != nil && !op.melee.stop {
+		ctx = modsession.WithMeleeStart(ctx, modsession.MeleeStart{Revision: modcb.IncomingMeleeStartRevision(ctx), TargetGUID: op.target})
+	}
 	if op.movement != nil && module == actionsModule && op.matchesMovementPacket(code, payload) {
 		origin.MovementAttempt = modcb.IncomingMovementAttempt(ctx)
 	}
@@ -580,7 +593,7 @@ func (p *SessionPolicy) recordSpellTransport(op *policySpell, receipt *behavior.
 	if op.effect != nil && !(receipt.Outcome == behavior.ActionUnknown && op.effect.Outcome == behavior.ActionUnknown) {
 		spells.pending = append(spells.pending, op.effect)
 	}
-	if op.effect != nil || !op.attempted || op.cancelRequest != nil || op.dismount != nil && op.written {
+	if op.effect != nil || !op.attempted || op.cancelRequest != nil || op.withdrawingMelee() || op.dismount != nil && op.written {
 		delete(spells.active, op.token)
 	}
 	return spells.flush(p.vm)
