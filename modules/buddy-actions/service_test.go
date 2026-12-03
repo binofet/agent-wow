@@ -308,10 +308,23 @@ func TestHealKnownSpellHealthManaAndRangeGates(t *testing.T) {
 
 func TestHealStopsMovementThenWaitsForServerAndThrottles(t *testing.T) {
 	s, f, advance := rig(t)
+	// This fixture verifies heal STOP/CAST ordering after healthy follow, not
+	// the separate production watchdog. Use the established adjacent profile.
+	runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+		t.Fatal(err)
+	}
+	s.formation.runtime = runtime
 	learn(s)
 	toggle(t, s, true)
 	f.world.Owner.Health = 100
 	s.Tick(context.Background())
+	if !s.state.Moving || len(f.packets) != 1 || f.packets[0].Opcode != opcode.MSGMoveStartForward {
+		t.Fatal("healthy follow did not establish the movement under test", s.stateLocked(), s.formation.lastFailure, f.packets)
+	}
 	f.world.Owner.Health = 50
 	advance(200 * time.Millisecond)
 	result, err := testExactHeal(s, 2050, ownerGUID)

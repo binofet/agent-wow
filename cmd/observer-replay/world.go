@@ -23,6 +23,8 @@ type worldWire struct {
 	net.Conn
 	send, recv  *rc4.Cipher
 	writeMu     sync.Mutex
+	namesMu     sync.RWMutex
+	liveNames   map[uint64]ViewCharacter
 	trace       bool
 	keepOpen    bool
 	teleportAck chan struct{}
@@ -283,6 +285,7 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 			_, err := world.navScene.wire.nameQuery(body, world)
 			return false, err
 		}
+		return false, world.liveNameQuery(body)
 	case opcode.CMSGLogoutRequest:
 		if world.keepOpen {
 			// The stock request is also sent by the idle timer. Reason 2

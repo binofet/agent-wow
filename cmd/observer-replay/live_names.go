@@ -1,0 +1,69 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+)
+
+type livePartyNames struct {
+	SessionID string
+	Group     struct {
+		Known, InGroup bool
+		Members        []struct {
+			GUID uint64 `json:"guid,string"`
+			Name string
+		}
+	}
+}
+
+func (b *liveBuddy) readPartyNames(ctx context.Context) livePartyNames {
+	var party livePartyNames
+	// This is an observation only. Unknown/unavailable party state cannot supply
+	// names; it must never trigger a query packet or a gameplay action.
+	if b.read(ctx, "buddy-party.state", &party) != nil {
+		return livePartyNames{}
+	}
+	return party
+}
+
+// Called only after sample's source-session check, before any corresponding
+// player CREATE. Names require both the current roster and an observed body.
+func (b *liveBuddy) publishNames(world *worldWire, frame liveFrame, party livePartyNames) {
+	names := make(map[uint64]ViewCharacter)
+	if validViewerCharacter(frame.actor) && validCharacterName(frame.actor.Name) {
+		names[frame.actor.GUID] = frame.actor
+	}
+	if party.SessionID == b.session && party.Group.Known && party.Group.InGroup && len(party.Group.Members) <= 40 {
+		for _, member := range party.Group.Members {
+			unit, ok := frame.scene[member.GUID]
+			if !ok || !unit.player || !validCharacterName(member.Name) || !validViewerCharacter(unit.character) {
+				continue
+			}
+			c := unit.character
+			c.Name = member.Name
+			names[member.GUID] = c
+		}
+	}
+	world.namesMu.Lock()
+	world.liveNames = names
+	world.namesMu.Unlock()
+}
+
+func (world *worldWire) liveNameQuery(body []byte) error {
+	if len(body) != 8 {
+		return nil
+	}
+	guid := binary.LittleEndian.Uint64(body)
+	world.namesMu.RLock()
+	c, ok := world.liveNames[guid]
+	world.namesMu.RUnlock()
+	if !ok {
+		return nil
+	}
+	packet := append(packedGUID(c.GUID), 0) // found; local realm name follows player name
+	packet = append(packet, c.Name...)
+	packet = append(packet, 0, 0, c.Race, c.Gender, c.Class, 0) // no realm suffix or declined names
+	return world.write(opcode.SMSGNameQueryResponse, packet)
+}

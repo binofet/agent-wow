@@ -256,11 +256,13 @@ func (b *liveBuddy) characterList() []byte {
 
 func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 	visuals := b.openVisualEvents(ctx)
+	party := b.readPartyNames(ctx)
 	previous, err := b.sample(ctx)
 	if err != nil {
 		return err
 	}
 	previous.actor = keepAvatarAppearance(previous.actor, b.initial.actor)
+	b.publishNames(world, previous, party)
 	sequence := liveSequence{started: time.Now()}
 	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
 		return err
@@ -278,6 +280,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			// Read the visual events before sample checks the session identity.
 			// That check must also cover events read from this poll.
 			events := visuals.poll(ctx, b)
+			party := b.readPartyNames(ctx)
 			next, err := b.sample(ctx)
 			if errors.Is(err, errBuddySessionChanged) {
 				return err
@@ -291,6 +294,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			lastGood = time.Now()
 			next.actor = keepAvatarAppearance(next.actor, previous.actor)
 			visuals.commit(events)
+			b.publishNames(world, next, party)
 			if next.pose.MapID != previous.pose.MapID {
 				if err := b.transfer(ctx, world, next, &sequence); err != nil {
 					return err
