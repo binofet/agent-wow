@@ -148,10 +148,14 @@ class RecountHost:
             retired = self.view.get("retiredPartyReport")
             if self.report_language and head == meter.cursor:
                 try:
-                    if retired and meter.db.execute("SELECT 1 FROM sqlite_master WHERE name='party_line'").fetchone():
+                    if meter.db.execute("SELECT 1 FROM sqlite_master WHERE name='party_line'").fetchone():
                         with meter.db:
-                            meter.db.execute("UPDATE party_line SET phase=? WHERE fight=? AND phase='ready'",
-                                             (retired["reason"], retired["fight"]))
+                            if retired:
+                                meter.db.execute("UPDATE party_line SET phase=? WHERE fight=? AND phase='ready'",
+                                                 (retired["reason"], retired["fight"]))
+                            # A restart can replay more than one completed fight before this read.
+                            meter.db.execute("UPDATE party_line SET phase='last_fight_replaced' WHERE fight<? AND phase='ready'",
+                                             (self.view["completedFights"],))
                     if report and report["language"] == self.report_language:
                         report["delivery"] = self.deliver_report(rpc, report)
                 except (OSError, ValueError, sqlite3.Error) as error:

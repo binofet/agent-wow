@@ -157,7 +157,7 @@ class PartyTransportTest(unittest.TestCase):
 
     @unittest.skipUnless(LUA and ADDON, "configure installed public Recount and Lua 5.1")
     def test_unentered_lines_remain_eligible_only_while_the_original_fight_and_party_are_current(self):
-        for next_event in ("combat_started", "last_fight_replaced", "party_changed"):
+        for next_event in ("combat_started", "last_fight_replaced", "party_changed", "restart_after_close"):
             with self.subTest(next_event=next_event), tempfile.TemporaryDirectory() as tmp:
                 config = Path(tmp)/"config.json"
                 config.write_text(json.dumps(dict(lua=LUA, addonDir=ADDON, partyReports={"1":"COMMON"})))
@@ -192,6 +192,19 @@ class PartyTransportTest(unittest.TestCase):
                             self.assertEqual(messages,host.view["partyReport"]["lines"])
                             self.assertNotIn(LINES[1],messages)
                             phase = next_event
+                        elif next_event == "restart_after_close":
+                            # The original durable input closed fight 2 before the host could record retirement.
+                            host.meter.events([swing(10,114000,8)])
+                            host.meter.observe(scoped_sample(10,123000,False))
+                            host.close()
+                            host = RecountHost("1",Path(tmp),"Priest",config)
+                            host.bind(SID)
+                            party_available = True
+                            poll(11,137000,False,[swing(11,128000,19)])
+                            self.assertEqual(host.view["completedFights"],3)
+                            self.assertEqual(messages,host.view["partyReport"]["lines"])
+                            self.assertNotIn(LINES[1],messages)
+                            phase = "last_fight_replaced"
                         else:
                             poll(9,113000,False,group="43")
                             party_available = True
