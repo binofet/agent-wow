@@ -786,7 +786,7 @@ local function decide_encounter(frame)
                 end
             elseif movement and obs.worldObservationRevision then
             local approach = movement.decide(obs, state.sequence, active_melee,
-                {rangeYards=intent.meleeRange or 3.5, requireLos=true,
+                {rangeYards=intent.meleeRange or 3.5, requireLos=true, requireFacing=true,
                  preferBehind=self.classKnown == true and self.classId == 4})
             out.action = approach.action
             end
@@ -869,7 +869,7 @@ local function decide_encounter(frame)
                 return out
             elseif movement and obs.worldObservationRevision then
                 local step = movement.decide(obs, state.sequence, out.focusGuid,
-                    {rangeYards=intent.meleeRange or 3.5, requireLos=true})
+                    {rangeYards=intent.meleeRange or 3.5, requireLos=true, requireFacing=true})
                 out.action = step.action
                 return out
             end
@@ -882,7 +882,7 @@ local function decide_encounter(frame)
                 out.action = proposal(obs, "offense", out.focusGuid, spell)
             elseif obs.meleeKnown == true and movement and obs.worldObservationRevision then
                 local step = movement.decide(obs, state.sequence, out.focusGuid,
-                    {rangeYards=intent.meleeRange or 3.5, requireLos=true,
+                    {rangeYards=intent.meleeRange or 3.5, requireLos=true, requireFacing=true,
                      preferBehind=self.classKnown == true and self.classId == 4})
                 out.action = step.action or (step.ready and focus.meleeReady == true and proposal(obs, "melee_start", out.focusGuid) or nil)
             elseif focus.meleeReady == true then
