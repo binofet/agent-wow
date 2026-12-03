@@ -28,6 +28,7 @@ local proposed
 local proposed_cancel
 local proposed_preparation
 local idleCastSequence
+local encounterSequence
 local function id(s) return type(s)=="string" and #s>0 and #s<=128 end
 local function uint32(n) return type(n)=="number" and n>0 and n<=4294967295 and n%1==0 end
 local function copy(value)
@@ -71,6 +72,8 @@ function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId}
+        local self=(o.players or {})[o.selfGuid]
+        encounterSequence=self and self.present==true and self.aliveKnown==true and self.alive==true and event.sequence or nil
     end
     local task=state.current
     local cancel=state.cancel
@@ -79,10 +82,12 @@ function M.on_event(event)
         idleCastSequence=nil
         local o=event.value or {}
         local a,s=o.actions or {},o.self or {}
-        if task and task.issued and task.preparation and o.sessionId==task.binding.sessionId and
+        local native=a.lastSpellOperation or {}
+        if task and task.issued and o.sessionId==task.binding.sessionId and
            o.selfGuid==task.binding.selfGuid and o.visitId==task.binding.visitId and
            a.sessionId==o.sessionId and a.selfGuid==o.selfGuid and not a.castPending and
-           not a.moving and not a.motionUnconfirmed and s.guid==o.selfGuid and s.present==true and
+           not (native.channelStarted and not native.channelEnded) and
+           (not task.preparation or not a.moving) and not a.motionUnconfirmed and s.guid==o.selfGuid and s.present==true and
            s.channelSpellKnown==true and (s.channelSpellId or 0)==0 and s.channelObjectKnown==true and
            (s.channelObjectGuid or "0")=="0" then idleCastSequence=event.sequence end
     end
@@ -167,6 +172,9 @@ function M.on_event(event)
             state.error=nil
         end
     elseif value.task=="cancel_spell_request" then
+        if state.nextCast and value.id==state.nextCast.id then
+            state.seen[value.id]="canceled_before_dispatch";state.nextCast=nil
+        end
         if state.current and value.id==state.current.id then
             if not state.current.issued then finish("canceled_before_dispatch")
             else state.current.cancelRequested=true end
@@ -181,17 +189,25 @@ function M.on_event(event)
                value.requirements.castTimeMs~=nil and (not number(value.requirements.castTimeMs) or value.requirements.castTimeMs<0) or
                not positioning(value.requirements.position)) then
             state.error="invalid_explicit_spell_request"
-        elseif state.seen[value.id] or state.current and state.current.id==value.id then
+        elseif state.seen[value.id] or state.current and state.current.id==value.id or
+               state.nextCast and state.nextCast.id==value.id then
             -- Delivery retries and reloads never replay an issued cast.
-        elseif state.current and state.current.issued then
-            state.error="existing_cast_outcome_unsettled"
         elseif not state.observed or not state.observed.sessionId or not state.observed.visitId then
             state.error="current_body_observation_required"
         else
-            if state.current then finish("superseded_before_dispatch") end
-            state.current={id=value.id,spellId=value.spellId,targets=copy(value.targets),
+            local incoming={id=value.id,spellId=value.spellId,targets=copy(value.targets),
                 trajectory=copy(value.trajectory),requirements=copy(value.requirements),binding=copy(state.observed),phase="requested"}
-            state.error=nil
+            if state.nextCast then
+                state.seen[value.id]="existing_cast_outcome_unsettled"
+                state.error="existing_cast_outcome_unsettled"
+            elseif state.current and state.current.issued then
+                -- on_event has no authoritative pending ledger. Check this one input at the next encounter decision.
+                incoming.after=state.current.id
+                state.nextCast=incoming
+            else
+                if state.current then finish("superseded_before_dispatch") end
+                state.current=incoming;state.error=nil
+            end
         end
     end
     return true
@@ -394,9 +410,30 @@ function M.maintain(frame,obs,sequence)
     return nil,status(task)
 end
 
-function M.capture()
+function M.capture(frame)
     proposed_preparation=nil
-    -- A pending row has only an ID and outcome. on_event binds the actual spell receipt.
+    local incoming=state.nextCast
+    if not incoming or not frame or (frame.input or {}).kind~="encounter" then return end
+    state.nextCast=nil
+    local old,obs=state.current,state.observed
+    local reads=frame.input.observationSequences or {}
+    local sameBody=obs and obs.sessionId==frame.session_id and bound(incoming,obs) and incoming.binding.visitId==obs.visitId
+    local idle=sameBody and encounterSequence and encounterSequence==frame.input.observationSequence and
+        idleCastSequence and idleCastSequence==reads.corpse_loot and type(frame.pending)=="table" and
+        next(frame.pending)==nil and not state.cancel
+    local prep=old and old.preparation
+    if old and old.id==incoming.after and id(old.actionId) and idle and bound(old,obs) and old.binding.visitId==obs.visitId and
+       not state.releasing and not (prep and (prep.operation or prep.uncertainUntil or prep.stopWaiting)) then
+        -- The current caster is available. No matching terminal result was delivered to this request.
+        state.archived=state.archived or {}
+        state.archived[old.id]=copy(old)
+        state.seen[old.id]=state.seen[old.id] or "issued"
+        if prep then state.releasing={id=old.id,binding=old.binding,preparation=prep} end
+    elseif old or not sameBody or not state.last or state.last.id~=incoming.after or state.last.phase~="cast_receipt" then
+        state.seen[incoming.id]="existing_cast_outcome_unsettled";state.error="existing_cast_outcome_unsettled";return
+    end
+    incoming.after=nil
+    state.current=incoming;state.error=nil;idleCastSequence=nil
 end
 
 function M.cancel_action(frame,obs,sequence)
@@ -426,6 +463,7 @@ function M.commit(action)
             untilMs=selected.now+M.preparation.lease_ms}
     end
     if proposed and action==proposed and state.current then
+        idleCastSequence=nil
         state.current.issued=true;state.current.phase="awaiting_cast_receipt"
         state.seen[state.current.id]="issued"
         request="spell:cast:"..state.current.id
@@ -444,7 +482,7 @@ function M.commit(action)
 end
 
 function M.export_state() return {version=1,data=copy(state)} end
-function M.pending() return state.current~=nil or state.cancel~=nil or state.releasing~=nil end
+function M.pending() return state.current~=nil or state.cancel~=nil or state.releasing~=nil or state.nextCast~=nil end
 -- Read-only coordination for an exact caller-owned child request. This never
 -- settles, cancels or retries native custody.
 function M.request_status(request)
@@ -453,6 +491,12 @@ function M.request_status(request)
     end
     if state.last and state.last.id==request then
         local out=copy(state.last)
+        out.pendingCleanup=state.releasing and state.releasing.id==request or false
+        return out
+    end
+    if state.archived and state.archived[request] then
+        local old=state.archived[request]
+        local out=status(old);out.retired=true;out.targets=copy(old.targets);out.binding=copy(old.binding)
         out.pendingCleanup=state.releasing and state.releasing.id==request or false
         return out
     end
@@ -484,20 +528,24 @@ local function valid_preparation(holder)
          (op.mode=="acquire" or op.mode=="renew" or op.mode=="release")) and
         id(op.sequence) and number(op.untilMs) and (op.actionId==nil or id(op.actionId))
 end
+local function valid_task(task)
+    return type(task)=="table" and id(task.id) and uint32(task.spellId) and type(task.binding)=="table" and
+       id(task.binding.sessionId) and id(task.binding.selfGuid) and id(task.binding.visitId) and
+       (task.requestId==nil or task.requestId=="spell:cast:"..task.id) and
+       (task.issued==nil or type(task.issued)=="boolean") and
+       (task.positionDeadline==nil or number(task.positionDeadline)) and
+       (task.requirements==nil or type(task.requirements)=="table" and positioning(task.requirements.position))
+end
 function M.import_state(checkpoint)
     if checkpoint.version~=1 or type(checkpoint.data)~="table" or type(checkpoint.data.seen)~="table" then return false end
-    local task=checkpoint.data.current
-    if task and (not id(task.id) or not uint32(task.spellId) or type(task.binding)~="table" or
-       not id(task.binding.sessionId) or not id(task.binding.selfGuid) or not id(task.binding.visitId) or
-       task.requestId~=nil and task.requestId~="spell:cast:"..task.id or
-       task.issued~=nil and type(task.issued)~="boolean" or
-       task.positionDeadline~=nil and not number(task.positionDeadline) or
-       task.requirements~=nil and (type(task.requirements)~="table" or not positioning(task.requirements.position))) then return false end
+    local task,incoming=checkpoint.data.current,checkpoint.data.nextCast
+    if task and not valid_task(task) or incoming and (not valid_task(incoming) or incoming.issued or not id(incoming.after)) or
+       checkpoint.data.archived~=nil and type(checkpoint.data.archived)~="table" then return false end
     if not valid_preparation(task) or not valid_preparation(checkpoint.data.releasing) then return false end
     local cancel=checkpoint.data.cancel
     if cancel and (not id(cancel.id) or not uint32(cancel.spellId) or type(cancel.binding)~="table" or
        not id(cancel.expectedOperationRevision) or cancel.requestId~=nil and cancel.requestId~="spell:cancel:"..cancel.id) then return false end
-    state=copy(checkpoint.data);proposed=nil;proposed_preparation=nil;idleCastSequence=nil
+    state=copy(checkpoint.data);proposed=nil;proposed_preparation=nil;idleCastSequence=nil;encounterSequence=nil
     return true
 end
 return M

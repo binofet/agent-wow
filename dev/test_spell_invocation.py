@@ -130,6 +130,63 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         current=held['checkpoint']['data']['spellInvocation']['data']['current']
         self.assertTrue(current['issued']);self.assertEqual(current['phase'],'outcome_unknown')
 
+    def test_different_spell_after_issued_request_lost_its_terminal_receipt(self):
+        obs=self.obs()
+        old=self.events(5,targets=dict(mask=2,objectGuid='17379391180495651902'))
+        issued=self.run_policy(old,composed=True)
+        accepted=self.run_policy([self.cast_transport('explicit-1',5,'6789')],
+            checkpoint=issued['checkpoint'],composed=True,pending=[dict(action_id='6789',outcome='transport_accepted')])
+        original=accepted['checkpoint']['data']['spellInvocation']['data']['current']
+        self.assertEqual(original['actionId'],'6789')
+        self.assertNotIn('receipt',original)
+        request=dict(kind='command',value=dict(task='cast_spell',id='later-corpse',spellId=72423,
+            targets=dict(mask=32768,objectGuid='44')))
+        body=dict(sessionId='spell-body',selfGuid='4',visitId='1',
+            actions=dict(sessionId='spell-body',selfGuid='4',lastSpellOperation=dict(
+                spellId=25292,phase='server_rejected_no_replay',transportWritten=True)),
+            self=dict(guid='4',present=True,channelSpellKnown=True,channelObjectKnown=True))
+        def turn(base,commands,body,expected='10',pending=None):
+            events=commands+[dict(kind='corpse_loot_observation',sequence='10',value=body),
+                             self.encounter_event(obs,'11')]
+            return self.run_policy(events,checkpoint=base,composed=True,sequence='11',
+                observation_sequences=dict(encounter='11',corpse_loot=expected),pending=pending)
+        for case in ('idle','pending','cast','channel','channel-object','native-channel','unknown-channel','visit','stale-read'):
+            with self.subTest(case=case):
+                native=copy.deepcopy(body)
+                if case=='cast':native['actions']['castPending']=True
+                if case=='channel':native['self']['channelSpellId']=10
+                if case=='channel-object':native['self']['channelObjectGuid']='99'
+                if case=='native-channel':native['actions']['lastSpellOperation']['channelStarted']=True
+                if case=='unknown-channel':native['self'].pop('channelSpellKnown')
+                if case=='visit':native['visitId']='2'
+                pending=[dict(action_id='6789',outcome='unknown')] if case=='pending' else []
+                result=turn(accepted['checkpoint'],[request],native,'9' if case=='stale-read' else '10',pending)
+                data=result['checkpoint']['data']['spellInvocation']['data']
+                if case=='idle':
+                    action=result['output'].get('action')
+                    self.assertEqual((action or {}).get('spellId'),72423)
+                    self.assertEqual(action['targets'],request['value']['targets'])
+                    self.assertEqual(data['seen']['explicit-1'],'issued')
+                    self.assertEqual(data['archived']['explicit-1'],original)
+                    reloaded=turn(result['checkpoint'],[old[1],request],body)
+                    self.assertNotIn('action',reloaded['output'])
+                    self.assertEqual(reloaded['checkpoint']['data']['spellInvocation']['data']['archived']['explicit-1'],original)
+                else:
+                    self.assertNotIn('action',result['output'])
+                    self.assertEqual(data['current'],original)
+                    self.assertEqual(data['error'],'existing_cast_outcome_unsettled')
+                    after=turn(result['checkpoint'],[],body)
+                    self.assertNotIn('action',after['output'])
+        unknown=dict(kind='action_result',receipt=dict(action_id='6789',outcome='unknown',
+            payload=dict(capability='cast_spell',spell_id=5,phase='transport_unknown')))
+        held=self.run_policy([unknown],checkpoint=accepted['checkpoint'],composed=True,
+            pending=[dict(action_id='6789',outcome='unknown')])
+        old_unknown=held['checkpoint']['data']['spellInvocation']['data']['current']
+        self.assertEqual(old_unknown['receipt']['outcome'],'unknown')
+        fresh=turn(held['checkpoint'],[request],body)
+        self.assertEqual(fresh['output']['action']['spellId'],72423)
+        self.assertEqual(fresh['checkpoint']['data']['spellInvocation']['data']['archived']['explicit-1'],old_unknown)
+
     def test_automatic_help_resumes_after_one_explicit_failure_and_new_intent_gets_its_turn(self):
         obs=self.support_obs('near_heal')
         first=self.run_policy([self.encounter_event(obs),self.spell_request()],composed=True)
