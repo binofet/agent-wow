@@ -25,6 +25,9 @@ func TestBundleWoodUsesBoundOpeningOwnBagItemSlotAndReleaseProof(t *testing.T) {
 	s, f, advance := woodRig(t)
 	// A full backpack with one actual general bag still permits a pickup.
 	fillBackpack(f.world)
+	for _, slot := range f.world.Backpack {
+		slot.Entry, slot.StackCount, slot.MetadataKnown = 159, 1, true
+	}
 	extraCapacity(f.world, 41599)
 	enable(t, s)
 	tickGatherWindow(t, s)

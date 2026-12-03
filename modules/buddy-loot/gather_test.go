@@ -434,7 +434,7 @@ func TestInventoryFullPausesOnlyUntilKnownFreeSlotAndPreservesExplicitDisable(t 
 		f.world.BackpackKnown = true
 		f.world.Backpack = nil
 		for i := range 16 {
-			f.world.Backpack = append(f.world.Backpack, &worldv1.BackpackSlot{Slot: uint32(i), ItemGuid: 0x4000000000000000 + uint64(i+1)})
+			f.world.Backpack = append(f.world.Backpack, &worldv1.BackpackSlot{Slot: uint32(i), ItemGuid: 0x4000000000000000 + uint64(i+1), Entry: 159, StackCount: 1, MetadataKnown: true})
 		}
 		fixtureCarriedInventory(f.world)
 		p := make([]byte, 18)

@@ -72,6 +72,60 @@ func TestGatherExactCallerSourceIsNotReplacedByNearerCandidate(t *testing.T) {
 	}
 }
 
+func TestGatherRequiresKnownCarriedShortageAtOpening(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		initial, unreadable bool
+		fulfilled, opens    bool
+	}{
+		{name: "partial stack still needs item", opens: true},
+		{name: "enough items before acquiring", initial: true, fulfilled: true},
+		{name: "unreadable stack before acquiring", initial: true, unreadable: true},
+		{name: "items arrive after renewing while quest log lags", fulfilled: true},
+		{name: "stack identity becomes unknown after renewing", unreadable: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, _ := harvestRig(t)
+			container, ok := s.catalog.Container(harvestObjectEntry)
+			if !ok || len(container.QuestItems) != 1 || container.QuestItems[0].Count < 2 {
+				t.Fatal("fixture requires a multi-item quest objective", container)
+			}
+			enable(t, s)
+			changeInventory := func() {
+				stack := &worldv1.BackpackSlot{Slot: 0, ItemGuid: 0x4000000000001212}
+				if !tc.unreadable {
+					stack.Entry, stack.MetadataKnown, stack.StackCount = harvestItemID, true, 1
+					if tc.fulfilled {
+						stack.StackCount = container.QuestItems[0].Count
+					}
+				}
+				f.world.InventoryBags[0].Slots[0] = stack
+				f.world.InventoryRevision++
+			}
+			if tc.initial {
+				changeInventory()
+			} else {
+				f.afterRenew = changeInventory
+			}
+			receipt, err := s.OpenGather(context.Background(), exactGatherRequest(s, f))
+			if tc.initial {
+				if status.Code(err) != codes.FailedPrecondition || len(s.gatherRequests) != 0 {
+					t.Fatal("gather acquired custody without a known shortage", receipt, err)
+				}
+			} else if err != nil || receipt.GetOpeningTransportAttempted() != tc.opens {
+				t.Fatal("opening did not use the final carried inventory", receipt, err)
+			}
+			if tc.opens {
+				if len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGCastSpell {
+					t.Fatal("needed item did not produce one opening cast", f.packets)
+				}
+			} else if len(f.packets) != 0 {
+				t.Fatal("opening wrote without proof of a shortage", f.packets)
+			}
+		})
+	}
+}
+
 func TestGatherStaleOrUnsupportedRequestHasZeroPhysicalEffects(t *testing.T) {
 	for _, fault := range []string{"visit", "position", "object", "inventory", "quest_revision", "quest", "item", "spell", "other_body", "foreign_lease", "quest_complete", "duplicate_source", "no_approach"} {
 		t.Run(fault, func(t *testing.T) {
