@@ -294,7 +294,16 @@ func (s *Session) bodyInputReport(ctx context.Context, id string) (*modv1.WorldP
 			s.mu.RUnlock()
 			return packet, ""
 		}
-		diagnosticReason := reason + s.bodyProofProducerDiagnosticLocked(ctx, report.TransportScope, scope, reason)
+		diagnosticReason, producerReason := reason, reason
+		if reason == "own_movement_rate_ack_pending" {
+			producerReason, _ = s.poseProofLocked(ctx, report.TransportScope, scope)
+			label := "ready"
+			if producerReason != "" {
+				label = ratePoseReasonLabel(producerReason)
+			}
+			diagnosticReason += " report_pose=" + label
+		}
+		diagnosticReason += s.bodyProofProducerDiagnosticLocked(ctx, report.TransportScope, scope, producerReason)
 		s.mu.RUnlock()
 		if !pending || !time.Now().Before(deadline) {
 			return nil, diagnosticReason
