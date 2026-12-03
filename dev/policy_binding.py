@@ -81,9 +81,13 @@ def locked(root, guid):
 
 
 def prepare(root, guid, identity, policy_file, release):
-    """Resolve once before spawn; changed startup choices never inherit old edits."""
+    """Resolve actor edits against policy intent, not replaceable native artifacts."""
     source=Path(policy_file).read_bytes()
-    anchor=sha(packed(dict(identity=identity, policyFile=str(Path(policy_file).absolute()),
+    # dev/buddy supplies these native artifact fields alongside its profile,
+    # character and config namespace. They do not select a different Lua base.
+    policy_identity={key:value for key,value in identity.items()
+                     if key not in ('binary', 'binaryIdentity', 'module_dir')}
+    anchor=sha(packed(dict(identity=policy_identity, policyFile=str(Path(policy_file).absolute()),
                            sourceRevision=sha(source), release=release)))
     with locked(root,guid) as actor:
         selected=Path(policy_file);revision=sha(source)

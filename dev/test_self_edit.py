@@ -269,3 +269,33 @@ class DurablePolicyTests(unittest.TestCase):
             (root/'4'/(edit.digest(learned)+'.lua')).write_text('corrupt')
             with self.assertRaisesRegex(ValueError,'source changed'):
                 edit.policy_binding.prepare(root,4,identity,source,release)
+
+    def test_accepted_source_survives_native_artifact_change_but_not_new_policy_intent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root,source,identity,release=self.fixture(folder)
+            identity.update(config='/profiles/mage/buddy.yaml',config_dir='/profiles/mage',
+                data_dir='/data/mage',module_dir='/artifacts/v1/modules',binary='/artifacts/v1/agent-wow',
+                binaryIdentity=[1,2,100,1000])
+            launch=edit.policy_binding.prepare(root,4,identity,source,release)
+            edit.policy_binding.ready(root,4,launch,'body-a')
+            rpc=self.rpc(source.read_text()); learned=rpc.source+'\n-- accepted actor edit'
+            self.assertTrue(edit.edit('apply',4,'body-a',rpc,learned,edit.digest(rpc.source),root)['startupBindingConfirmed'])
+            accepted=(root/'4'/'accepted.json').read_bytes()
+            changed=dict(identity,binary='/artifacts/v2/agent-wow',binaryIdentity=[1,3,200,2000],module_dir='/artifacts/v2/modules')
+            second=edit.policy_binding.prepare(root,4,changed,source,release)
+            self.assertEqual(Path(second['policyFile']).read_text(),learned)
+            self.assertEqual(second['anchor'],launch['anchor'])
+            self.assertEqual((root/'4'/'accepted.json').read_bytes(),accepted)
+            self.assertIsNone(edit.policy_binding.capture(root/'4','body-a',edit.digest(learned)))
+            edit.policy_binding.ready(root,4,second,'body-b')
+            self.assertIsNotNone(edit.policy_binding.capture(root/'4','body-b',edit.digest(learned)))
+            for key,value in [('profile','other'),('character','Other'),('character_guid',5),
+                              ('config_dir','/profiles/other-realm'),('config','/profiles/mage/other.yaml')]:
+                with self.subTest(key=key):
+                    other=edit.policy_binding.prepare(root,4,dict(changed,**{key:value}),source,release)
+                    self.assertEqual(other['policyFile'],str(source))
+                    self.assertNotEqual(other['anchor'],launch['anchor'])
+            different=source.with_name('explicit-other-base.lua');different.write_bytes(source.read_bytes())
+            self.assertEqual(edit.policy_binding.prepare(root,4,changed,different,release)['policyFile'],str(different))
+            source.write_text('return {decide=function() return {new=true} end}')
+            self.assertEqual(edit.policy_binding.prepare(root,4,changed,source,release)['policyFile'],str(source))
