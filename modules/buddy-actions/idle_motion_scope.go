@@ -212,8 +212,11 @@ func (s *Service) newBodyMotionScopeLocked(ctx context.Context, token string, w 
 	}
 	fresh, err := s.readMovementWorldSnapshotLocked(ctx)
 	now := s.now()
-	if err != nil || ctx.Err() != nil || !s.idleMotionCurrentLocked(b, fresh, now) {
+	if err != nil || ctx.Err() != nil {
 		return nil, modcb.PacketNotDispatchedError("idle motion custody or parsed body changed")
+	}
+	if reason := s.idleMotionCurrentFailureLocked(b, fresh, now); reason != "" {
+		return nil, modcb.PacketNotDispatchedError("idle motion custody or parsed body changed: " + reason)
 	}
 	if b.binding.token != "" {
 		s.idleMotion = b
