@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -32,6 +33,7 @@ type parsedBodyUpdates struct {
 	settledChannel          uint64
 	channelRevision         uint64
 	channelActive           bool
+	channelKnown            bool
 	channelScope            *modv1.TransportScope
 }
 
@@ -86,6 +88,16 @@ func (s *Session) recordBodyUpdate(scope *modv1.TransportScope, result string, o
 }
 
 func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result string, objectUpdate bool, producer bodyUpdateProducer, positions ...movementinfo.FollowPosition) {
+	result, channelState, _ := strings.Cut(result, "|channel_state=")
+	if channelState != "active" && channelState != "idle" && channelState != "unknown" {
+		channelState = ""
+	}
+	if result == modcb.BodyUpdateChannelActive {
+		channelState = "active"
+	}
+	if result == modcb.BodyUpdateChannelIdle {
+		channelState = "idle"
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, current := &s.bodyUpdates, s.transportScopeSnapshot
@@ -105,8 +117,8 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 		}
 	}
 	channel := result == modcb.BodyUpdateChannelActive || result == modcb.BodyUpdateChannelIdle
-	if channel && (!sameBodyScope(u.channelScope, scope) || scope.MotionRevision > u.channelRevision) {
-		u.channelRevision, u.channelActive, u.channelScope = scope.MotionRevision, result == modcb.BodyUpdateChannelActive, cloneTransportScope(scope)
+	if channelState != "" && (!sameBodyScope(u.channelScope, scope) || scope.MotionRevision > u.channelRevision) {
+		u.channelRevision, u.channelActive, u.channelKnown, u.channelScope = scope.MotionRevision, channelState == "active", channelState != "unknown", cloneTransportScope(scope)
 	}
 	same := sameBodyScope(u.scope, scope)
 	if same && scope.MotionRevision <= u.through {
@@ -198,7 +210,10 @@ func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.Tr
 	reason, pending = s.poseProofLocked(ctx, before, current)
 	// Protocol ACKs call poseProofLocked directly. A new gameplay selection
 	// and its final socket check additionally require positive channel idle.
-	if reason == "" && modsession.IsSettledBodySource(ctx) && sameBodyScope(s.bodyUpdates.channelScope, current) && s.bodyUpdates.channelActive {
+	if reason == "" && modsession.IsSettledBodySource(ctx) && sameBodyScope(s.bodyUpdates.channelScope, current) && (!s.bodyUpdates.channelKnown || s.bodyUpdates.channelActive) {
+		if !s.bodyUpdates.channelKnown {
+			return modcb.BodyUpdateChannelUnknown, false
+		}
 		return modcb.BodyUpdateChannelActive, false
 	}
 	return reason, pending

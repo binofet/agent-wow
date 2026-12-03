@@ -21,7 +21,9 @@ const SelfBodyInputReportMethod = "self_body_input_movement_report"
 const BodyInputUpdateTrailer = "agentwow-parsed-body-input-update"
 const BodyInputBarrierTrailer = "agentwow-body-input-barrier"
 const BodyInputFieldTrailer = "agentwow-body-input-field"
+const BodyChannelStateTrailer = "agentwow-body-channel-state"
 const OwnerPositionTrailer = "agentwow-observed-owner-position-bin"
+const BodyUpdateChannelUnknown = "own_channel_unknown"
 const MaxOwnerPositions = 32
 const MaxBodyInputFields = 3
 
@@ -40,7 +42,15 @@ func PublicBodyDiagnosticField(field int) bool {
 	return false
 }
 
-func BodyUpdateDetail(class string, fields []string) string {
+func BodyUpdateDetail(class string, fields []string, channel ...string) string {
+	detail := bodyUpdateFieldDetail(class, fields)
+	if len(channel) == 1 && (channel[0] == "active" || channel[0] == "idle" || channel[0] == "unknown") {
+		detail += "|channel_state=" + channel[0]
+	}
+	return detail
+}
+
+func bodyUpdateFieldDetail(class string, fields []string) string {
 	if class != BodyUpdateSelfField || len(fields) == 0 || len(fields) > MaxBodyInputFields+1 {
 		return class
 	}

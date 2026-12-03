@@ -373,6 +373,9 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			if !scopeMatchesSelf(packet.TransportScope, current, next.visitRevision) || !current.positionKnown && s.knockback == nil {
 				reason = modcb.BodyUpdateUnbound
 			}
+			if reason != modcb.BodyUpdateUnbound {
+				_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.BodyChannelStateTrailer, next.channelState()))
+			}
 			if reason == "" {
 				_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.BodyInputUpdateTrailer, "1"))
 			} else {

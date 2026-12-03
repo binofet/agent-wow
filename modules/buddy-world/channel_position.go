@@ -26,3 +26,16 @@ func (s *observations) channelPositionClass() string {
 	}
 	return modcb.BodyUpdateChannelActive
 }
+
+// Current channel knowledge is independent of whether this batch also
+// revoked physical continuity. Mixed updates cannot leave a stale idle fact.
+func (s *observations) channelState() string {
+	p := &s.players[0]
+	if !p.known[unitChannelObject] || !p.known[unitChannelObject+1] || !p.known[unitChannelSpell] {
+		return "unknown"
+	}
+	if p.fields[unitChannelObject] == 0 && p.fields[unitChannelObject+1] == 0 && p.fields[unitChannelSpell] == 0 {
+		return "idle"
+	}
+	return "active"
+}

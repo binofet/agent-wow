@@ -135,3 +135,38 @@ func TestActiveChannelStillBlocksEqualRevisionNewGameplay(t *testing.T) {
 		t.Fatal("final gameplay proof lost channel guard", why)
 	}
 }
+
+func TestMixedChannelTransitionStillRequiresNewPhysicalStop(t *testing.T) {
+	for _, endsActive := range []bool{false, true} {
+		name := "mixed_clear"
+		if endsActive {
+			name = "mixed_start"
+		}
+		t.Run(name, func(t *testing.T) {
+			c, conn, _ := rateTestSession(t, false)
+			rows := func(active bool) [][]byte {
+				var object, spell uint32
+				if active {
+					object = 123
+					spell = 32783
+				}
+				return [][]byte{bodyValuesBlock(99, 0x14, object), bodyValuesBlock(99, 0x15, 0), bodyValuesBlock(99, 0x16, spell)}
+			}
+			c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, rows(!endsActive)...))
+			mixed := append(rows(endsActive), bodyValuesBlock(99, 0x3b, 0x40000), bodyValuesBlock(99, 0x3b, 0))
+			c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, mixed...))
+			origin := modsession.WithSettledBodySource(context.Background())
+			if p, _ := c.e.s.bodyInputReport(origin, ""); p != nil {
+				t.Fatal("old written body passed a genuine mixed barrier")
+			}
+			ctx := modsession.WithBodyInput(context.Background())
+			if _, _, err := c.e.writeContext(ctx, opcode.MSGMoveStop, scopedBodyPacket(t, opcode.MSGMoveStop), c.e.transport.snapshot()); err != nil {
+				t.Fatal(err)
+			}
+			p, why := c.e.s.bodyInputReport(origin, "")
+			if (p == nil) != endsActive || len(conn.frames) != 2 {
+				t.Fatalf("fresh physical STOP and complete channel state disagree: active=%v return=%v reason=%s", endsActive, p != nil, why)
+			}
+		})
+	}
+}
