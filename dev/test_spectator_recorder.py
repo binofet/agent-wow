@@ -6,9 +6,11 @@ from pathlib import Path
 import runpy
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from spectator.audio_capture import GameAudio
 from spectator.package_recorder import stage
 
 
@@ -40,7 +42,7 @@ class SpectatorPackageTest(unittest.TestCase):
     def test_private_instance_pins_binary_launcher_and_source(self):
         manifest = json.loads((self.instance / "manifest.json").read_text())
         self.assertEqual(set(manifest["launcherFiles"]),
-                         {"audio_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py"})
+                         {"audio_capture.py", "desktop_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py"})
         self.assertEqual(len(manifest["addonFiles"]), 3)
         self.assertTrue(os.access(self.instance / "observer-replay", os.X_OK))
         self.assertEqual((self.instance / "observer-replay").read_bytes(), self.observer.read_bytes())
@@ -206,6 +208,74 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--listen-game-audio requires desktop mode", stderr.getvalue())
         self.assertFalse(list(self.instance.glob("view-*")))
+
+    def test_desktop_recording_preserves_caller_x_and_pins_window_helper(self):
+        recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game",
+                                     "--record-fps", "12", display="desktop")
+        self.assertTrue(recorder["RECORDING"])
+        caller = {"DISPLAY": ":212", "XAUTHORITY": "/fixture/auth"}
+        env = recorder["launcher_environment"](caller)
+        self.assertEqual({key: env[key] for key in caller}, caller)
+        recorder["verify_package"]()
+        (self.instance / "desktop_capture.py").write_text("# changed after packaging\n")
+        with self.assertRaisesRegex(RuntimeError, "desktop_capture.py does not match"):
+            recorder["verify_package"]()
+
+    def test_desktop_recording_must_be_selected_explicitly(self):
+        for display, options, error in (
+            ("231", ("--record-desktop",), "--record-desktop requires desktop mode"),
+            ("desktop", ("--audio", "game"), "game-audio capture on the desktop requires --record-desktop"),
+            ("desktop", ("--record-width", "960"), "recording settings on the desktop require --record-desktop"),
+        ):
+            with self.subTest(display=display, options=options), redirect_stderr(StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    self.run_launcher("Mira", "127.0.0.42", *options, display=display)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(error, stderr.getvalue())
+
+    def test_desktop_encoder_uses_owned_window_frames_and_separate_game_audio_pipe(self):
+        recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game", display="desktop")
+        for with_audio in (False, True):
+            with self.subTest(with_audio=with_audio), tempfile.TemporaryFile() as frames, tempfile.TemporaryFile() as sound:
+                spawn = Mock(side_effect=(SimpleNamespace(stdout=frames), None))
+                audio = Mock(monitor=Mock(return_value=sound)) if with_audio else None
+                video = SimpleNamespace(record_fps=23, record_width=960)
+                env = {"DISPLAY": ":212", "XAUTHORITY": "/fixture/auth"}
+                desktop_window = "0x80002"
+                sound_fd = sound.fileno()
+                start_encoder = recorder["start_encoder"]
+                with patch.dict(start_encoder.__globals__, {"spawn": spawn}):
+                    start_encoder(desktop_window, "out.mkv", env, audio, video, desktop_size=(1224, 800))
+                capture, encoder = spawn.call_args_list
+                self.assertEqual(capture.args[0], "desktop_capture")
+                self.assertEqual(capture.args[1][-4:], [desktop_window, "1224", "800", "23"])
+                self.assertIs(capture.args[3], env)
+                command = encoder.args[1]
+                self.assertIn("rawvideo", command)
+                self.assertNotIn("x11grab", command)
+                self.assertIs(encoder.kwargs["stdin"], frames)
+                if with_audio:
+                    self.assertEqual(encoder.kwargs["pass_fds"], (sound_fd,))
+                    self.assertIn(f"pipe:{sound_fd}", command)
+                else:
+                    self.assertEqual(encoder.kwargs["pass_fds"], ())
+                    self.assertIn("-an", command)
+
+    def test_desktop_listening_plays_only_the_private_game_monitor(self):
+        audio = GameAudio.__new__(GameAudio)
+        audio.plumbing = {"PIPEWIRE_REMOTE": "private-game-graph"}
+        caller = {"PIPEWIRE_REMOTE": "caller-graph"}
+        with tempfile.TemporaryFile() as samples:
+            spawn = Mock(side_effect=(SimpleNamespace(stdout=samples), None))
+            audio.listen(spawn, caller)
+            monitor, playback = spawn.call_args_list
+            self.assertEqual(monitor.args[0], "audio_listen_monitor")
+            self.assertIn("wb_game", monitor.args[1])
+            self.assertEqual(monitor.args[3], audio.plumbing)
+            self.assertEqual(playback.args[0], "audio_playback")
+            self.assertEqual(playback.args[1][0], "pw-play")
+            self.assertEqual(playback.args[3], caller)
+            self.assertIs(playback.kwargs["stdin"], samples)
 
 
 if __name__ == "__main__":

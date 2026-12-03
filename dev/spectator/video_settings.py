@@ -22,10 +22,10 @@ class VideoSettings:
                 lines.append(f'SET {name} "{value}"')
         return "\n".join(lines) + "\n"
 
-    def status(self, preset, desktop):
+    def status(self, preset, recording):
         data = {"preset": preset, "viewport": {"width": self.width, "height": self.height},
                 "renderFps": self.render_fps, "backgroundFps": self.background_fps}
-        if not desktop:
+        if recording:
             data.update(recordFps=self.record_fps, recordWidth=self.record_width)
         return data
 
