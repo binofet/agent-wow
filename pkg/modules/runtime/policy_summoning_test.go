@@ -261,9 +261,39 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	actors[caster].o.Players["12"].InCombat = true
 	step(caster, nil, "", "waiting_for_two_helpers")
 	actors[caster].o.Players["12"].InCombat = false
+	actors[caster].deferred = true
 	if a := step(caster, nil, "cast_spell", "casting_ritual"); a["spellId"] != float64(698) {
 		t.Fatal(a)
 	}
+	casting := actors[caster]
+	cast := *casting // A lease renewal gets a separate action ID from the still-entered spell.
+	deliver(&cast, behavior.ActionTransportAccepted, true)
+	casting.o.Navigation.MovementOwner.RemainingMs = 1000
+	renew := step(caster, nil, "movement_owner", "renewing_pending_cast_movement")
+	if renew["mode"] != "renew" || renew["token"] == "" {
+		t.Fatal("cast selected an operation other than renewing the held token", renew)
+	}
+	step(caster, nil, "", "waiting_for_cast_receipt")
+	_, pending := casting.vm.Inspect()
+	if len(pending) != 1 || pending[0].ActionID != cast.actionID || pending[0].Outcome != behavior.ActionTransportAccepted {
+		t.Fatal("renewal changed the entered cast", pending)
+	}
+	deliver(&cast, behavior.ActionUnknown, true)
+	casting.o.Navigation.MovementOwner.RemainingMs = 1000
+	step(caster, nil, "", "waiting_for_cast_receipt")
+	// If the native token is already gone, acquisition could write a STOP.
+	// The original cast must settle before a new token can be requested.
+	stopped, err := casting.native.ReleaseMovement(ctx, &actionsv1.MovementOwnerRelease{
+		SessionId: casting.o.SessionId, SelfGuid: caster, Owner: "task:explicit", Token: renew["token"].(string),
+	})
+	if err != nil || stopped.GetMovementOwner().GetActive() {
+		t.Fatal("clear fixture lease", stopped, err)
+	}
+	casting.o.Navigation.MovementOwner = stopped.MovementOwner
+	step(caster, nil, "", "waiting_for_cast_receipt")
+	deliver(&cast, behavior.ActionSettledUnverified, true)
+	casting.deferred = false
+	step(caster, nil, "movement_owner", "acquiring_movement_ownership")
 	step(caster, nil, "", "awaiting_warlock_portal")
 	object := func(entry, kind uint32) *worldv1.GameObjectState {
 		return &worldv1.GameObjectState{Guid: thermapluggPolicyGUID(entry, 1), Entry: entry, Present: true, MapKnown: true, PositionKnown: true,
