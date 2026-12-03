@@ -105,6 +105,15 @@ local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
+local function destination_self(task,obs)
+    if not obs or obs.sessionId~=task.sessionId or obs.selfGuid~=task.selfGuid or
+       obs.visitId~=task.visitId or obs.mapId~=task.mapId then return end
+    local self=(obs.players or {})[task.selfGuid]
+    if self and self.guid==task.selfGuid and self.present==true and self.mapKnown==true and self.mapId==task.mapId then return self end
+end
+local function living_combat(self)
+    if self and self.aliveKnown==true and self.alive==true and self.combatKnown==true then return self.inCombat end
+end
 -- Older Core exposes its final reservation facts in TransportFailure.error.
 -- Match its complete wire-scope comparison, including both independently
 -- scoped Core visits; the encounter's World visit has its own counter.
@@ -169,6 +178,22 @@ local function observe_operation(task,r)
 end
 function M.on_event(task,event)
     local receipt=event.receipt;local op=task.operation
+    if task.kind=="go_to" and event.kind=="encounter_observation" then
+        local self=destination_self(task,event.value)
+        -- Death can be followed by revival before the next decision. Retire
+        -- this intent after reconciling the original operation and lease.
+        if self and self.aliveKnown==true and self.alive==false then task.finishing=task.finishing or "dead" end
+        local interruption=task.stage=="check_travel_interruption" and task.lastTravelInterruption
+        if op and op.capability=="travel_to" then
+            op.combatSequence=living_combat(self)==true and event.sequence or nil
+        elseif interruption and not task.blocked and not task.finishing and later_revision(event.sequence,interruption.sequence) then
+            -- Several encounter events can arrive before decide(). Classify the
+            -- original stop in event order so a later fight cannot relabel it.
+            if living_combat(self)==true then interruption.combatSequence=event.sequence
+            elseif not interruption.combatSequence then task.blocked=true;task.error=interruption.receipt.payload.result.reason end
+        end
+        return
+    end
     if not receipt or not op then return end
     local p=receipt.payload or {};if p.capability~=op.capability then return end
     local r=p.result;local outcome=receipt.outcome
@@ -241,6 +266,14 @@ function M.on_event(task,event)
             task.uncertain=op;task.history[#task.history+1]={operation=op,receipt=receipt};task.error="travel_effect_unconfirmed";return
         end
         if task.kind=="go_to" and r.reason~="exploration_within_distance" then
+            if r.reason=="exploration_character_unsafe_or_in_combat" and r.motionUnconfirmed==false and
+               r.moving==false and r.traveling==false and ident(event.sequence) and task.token and op.token==task.token and
+               op.sessionId==task.sessionId and op.selfGuid==task.selfGuid and op.visitId==task.visitId and op.mapId==task.mapId then
+                task.lastTravelInterruption={operation=op,receipt=receipt,sequence=event.sequence,combatSequence=op.combatSequence}
+                task.route,task.actions,task.cleanupStatus=nil,nil,nil
+                task.stage="check_travel_interruption"
+                return
+            end
             local pos,start=r.position,task.route and task.route.start
             -- A finite lease can end before a long leg. Only a positively
             -- stopped own write is progress, never an UNKNOWN or a new origin.
@@ -321,7 +354,7 @@ local function canceled_cleanup_visit(task,obs,self)
 end
 -- Coordinate travel reuses the bound route, lease and movement operations of
 -- instance entry. Its arrival also requires a current settled body.
-local function coordinate_step(task,obs,self,in_combat,can_act)
+local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
     local function propose(phase,a) return view(task,phase,can_act and a or nil) end
     if obs.visitId~=task.visitId or obs.mapId~=task.mapId then task.finishing=task.finishing or "visit_changed" end
     if self and self.combatKnown==true and self.inCombat==true then in_combat=true end
@@ -331,6 +364,18 @@ local function coordinate_step(task,obs,self,in_combat,can_act)
     local arrived=task.arrivalPending and settled and at_goal(task,self)
     if task.arrivalPending and not arrived then
         task.arrivalPending=nil;task.cleanupStatus=nil;task.stage="status"
+    end
+    local interruption=task.stage=="check_travel_interruption" and task.lastTravelInterruption
+    if interruption and not task.finishing and not task.blocked then
+        local a,done=cleanup(task,obs)
+        if not done then return propose("reconciling_destination_custody",a) end
+        if not later_revision(sequence,interruption.sequence) or not later_revision(sequence,interruption.combatSequence) or
+           living_combat(destination_self(task,obs))~=false or not settled or in_combat or task.pausedForEncounter then
+            local waiting=view(task,interruption.combatSequence and "paused_for_combat" or "checking_travel_interruption")
+            waiting.hold=false
+            return waiting
+        end
+        task.stage="status";task.actions=nil
     end
     if task.finishing or task.blocked or arrived or in_combat or task.pausedForEncounter or task.stoppedLeaseProgress then
         local a,done=cleanup(task,obs)
@@ -343,7 +388,9 @@ local function coordinate_step(task,obs,self,in_combat,can_act)
                 task.finishing=(arrival.estimated or arrival.inferred) and "destination_at_client_estimate" or "destination_observed"
             end
             task.finishing=task.finishing or task.error or "travel_refused"
-            return {task=task,done=true,status={id=task.id,kind=task.kind,phase="complete",reason=task.finishing,position=arrival}}
+            local phase=arrival and "complete" or "blocked"
+            if task.finishing=="canceled" or task.finishing=="superseded" then phase=task.finishing end
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,position=arrival}}
         end
         local expired=task.stoppedLeaseProgress
         task.stoppedLeaseProgress=nil;task.stage="status";task.route=nil;task.actions=nil
@@ -420,7 +467,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
-    if task.kind=="go_to" then return coordinate_step(task,obs,self,in_combat,can_act) end
+    if task.kind=="go_to" then return coordinate_step(task,obs,self,sequence,in_combat,can_act) end
     if task.notifyId and not task.destinationVisit and not (task.native and task.native.notDispatched==true) then
         if ended_source(task.native,obs.visitId) and self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId and
            type(frame.pending)=="table" and next(frame.pending)==nil then
