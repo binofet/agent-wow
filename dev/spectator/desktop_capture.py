@@ -427,7 +427,7 @@ def require_window(conn, window, width, height, *, capturing=False):
     return attrs
 
 
-def capture(display, work, window, width, height, fps, output_fd, *, timestamped=False):
+def capture(display, work, window, width, height, fps, output_fd, *, timestamped=False, one_frame=False):
     with Connection(display) as conn:
         if window <= 0 or window == conn.root or conn.title(window) != WOW_TITLE:
             raise CaptureError("selected X11 window is not the copied WoW viewer")
@@ -475,6 +475,8 @@ def capture(display, work, window, width, height, fps, output_fd, *, timestamped
                         health.pipe_ns += time.monotonic_ns() - pipe_started_ns
                 finally:
                     conn.x11.XDestroyImage(image)
+                if one_frame:
+                    return
                 health.report()
                 deadline = max(deadline + interval, time.monotonic())
                 time.sleep(max(0, deadline - time.monotonic()))
@@ -492,6 +494,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--find-window", action="store_true", help="print the unique owned XID, if present")
     mode.add_argument("--timestamped", action="store_true", help="stream BGR0 frames in Matroska with capture-clock PTS")
+    mode.add_argument("--one-frame", action="store_true", help="write one verified BGR0 frame")
     parser.add_argument("display")
     parser.add_argument("work", type=Path)
     parser.add_argument("window", type=lambda value: int(value, 16), nargs="?")
@@ -513,7 +516,8 @@ def main():
                 print(window)
         else:
             signal.signal(signal.SIGTERM, interrupt_capture)
-            capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped)
+            capture(args.display, args.work, *capture_args, sys.stdout.fileno(), timestamped=args.timestamped,
+                    one_frame=args.one_frame)
     except WindowClosed as error:
         print(f"desktop capture: {error}", file=sys.stderr)
     except (KeyboardInterrupt, BrokenPipeError):

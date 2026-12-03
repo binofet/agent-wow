@@ -236,6 +236,96 @@ class SpectatorPackageTest(unittest.TestCase):
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn(error, stderr.getvalue())
 
+    def test_desktop_camera_defaults_to_manual_and_view_only_pins_capture_helper(self):
+        viewer = self.run_launcher("Mira", "127.0.0.42", display="desktop")
+        isolated = self.run_launcher("Mira", "127.0.0.42")
+        self.assertEqual(viewer["args"].camera_zoom_out, 0)
+        self.assertEqual(isolated["args"].camera_zoom_out, 10)
+        (self.instance / "desktop_capture.py").write_text("# changed after staging\n")
+        with self.assertRaisesRegex(RuntimeError, "desktop_capture.py does not match"):
+            viewer["verify_package"]()
+
+    def test_desktop_checkpoint_uses_only_the_attested_window_frame(self):
+        launcher = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", display="desktop")
+        work = launcher["WORK"]
+        work.mkdir()
+        empty_native_shot = work / "Screenshots" / "WoWScrnShot_fixture.jpg"
+        empty_native_shot.parent.mkdir()
+        empty_native_shot.touch()
+        pixels = b"\x11\x22\x33\0" * 8
+
+        def run(command, **options):
+            if "--one-frame" in command:
+                self.assertEqual(command[-5:], [work, "0xabcd", "4", "2", "1"])
+                return SimpleNamespace(stdout=pixels)
+            self.assertEqual(options["input"], pixels)
+            command[-1].write_bytes(b"fixture-jpg")
+            return SimpleNamespace(returncode=0)
+
+        with patch.object(launcher["subprocess"], "run", side_effect=run):
+            checkpoint = launcher["desktop_framing_checkpoint"]({}, "0xabcd", 4, 2)
+        self.assertEqual(checkpoint.read_bytes(), b"fixture-jpg")
+        self.assertEqual(empty_native_shot.stat().st_size, 0)
+
+    def test_desktop_checkpoint_and_encoder_failure_leave_viewer_open(self):
+        launcher = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", display="desktop")
+        record = launcher["record"]
+        phases = []
+
+        def status(phase, **fields):
+            phases.append(phase)
+            if phase == "viewing":
+                self.assertIn("could not get pixels", fields["camera"]["checkpointError"])
+                self.assertIn("encoder setup failed", fields["video"]["recordingError"])
+
+        def check_stop(_logfile=None):
+            if "viewing" in phases:
+                raise launcher["RecordingEnded"]("stop_marker")
+
+        start_recording = Mock(side_effect=RuntimeError("encoder setup failed"))
+        replaced = {"status": status, "check_stop": check_stop, "wait_for": Mock(), "prepare": Mock(),
+                    "spawn": Mock(), "desktop_window": Mock(return_value="0xabcd"),
+                    "desktop_framing_checkpoint": Mock(side_effect=RuntimeError("could not get pixels")),
+                    "start_recording": start_recording, "cleanup": Mock(return_value={}),
+                    "recorded_video": Mock(return_value=False), "update_capture_health": Mock(),
+                    "window_rect": Mock(return_value=(0, 0, 800, 600))}
+        settings = SimpleNamespace(apply_video_settings=Mock(return_value=Mock(status=Mock(return_value={}))))
+        with patch.dict(record.__globals__, replaced), patch.object(launcher["subprocess"], "run", return_value=SimpleNamespace(returncode=0)), \
+                patch.dict(sys.modules, {"video_settings": settings}):
+            self.assertEqual(record({}), 1)
+        self.assertIn("viewing", phases)
+        self.assertNotIn("recording", phases)
+        start_recording.assert_called_once()
+
+    def test_optional_desktop_jpeg_failure_preserves_verified_video_recording(self):
+        launcher = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", display="desktop")
+        start = launcher["start_recording"]
+        status = Mock()
+        state = {"window": "0xabcd", "video": {}, "camera": {}}
+        dependencies = {"status": status, "check_stop": Mock(), "wait_for": Mock(),
+                        "start_encoder": Mock(), "children": {"encoder": SimpleNamespace(pid=42)},
+                        "window_rect": Mock(return_value=(0, 0, 800, 600))}
+        with patch.dict(start.__globals__, dependencies), patch.object(launcher["subprocess"], "run", side_effect=OSError("JPEG export failed")):
+            start(state, {}, object(), None, None, self.root / "segment.mkv", None)
+        self.assertEqual(status.call_args.args, ("recording",))
+        self.assertTrue(state["video"]["trackReady"])
+        self.assertEqual(state["camera"]["encodedCheckpointError"], "JPEG export failed")
+
+    def test_desktop_capture_unmap_ends_recording_without_treating_renderer_as_failed(self):
+        launcher = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", display="desktop")
+        handle = launcher["handle_desktop_recording_exit"]
+        recorder = Mock(poll=Mock(return_value=0))
+        viewer = Mock()
+        children = {"encoder": recorder, "renderer": viewer}
+        state = {"video": {}, "encoderPid": 42}
+        ended = launcher["RecordingEnded"]("viewer_window_closed", child="desktop_capture", returncode=0)
+        with patch.dict(handle.__globals__, {"children": children, "status": Mock()}):
+            handle(state, ended)
+        self.assertEqual(children, {"renderer": viewer})
+        self.assertIn("recordingEnded", state["video"])
+        self.assertNotIn("recordingError", state["video"])
+        self.assertNotIn("encoderPid", state)
+
     def test_desktop_encoder_uses_owned_window_frames_and_separate_game_audio_pipe(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game", display="desktop")
         for with_audio in (False, True):

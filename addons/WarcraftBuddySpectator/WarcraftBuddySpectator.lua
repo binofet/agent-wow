@@ -99,7 +99,9 @@ startup:SetScript("OnEvent", function(_, event)
                             Recount.MainWindow:SetClampedToScreen(true)
                             Recount.MainWindow:Show()
                         end
-                        Screenshot()
+                        if settings.captureScreenshot ~= false then
+                            Screenshot()
+                        end
                     end
                 end)
             end
