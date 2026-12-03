@@ -1,8 +1,23 @@
 local startup = CreateFrame("Frame")
 startup:RegisterEvent("PLAYER_LOGIN")
-startup:SetScript("OnEvent", function()
+startup:RegisterEvent("PLAYER_ENTERING_WORLD")
+startup:SetScript("OnEvent", function(_, event)
     local realm = GetRealmName()
-    if realm ~= "Buddy Playback" and realm ~= "Buddy Live" then
+    local partyChat = realm == "Buddy Live (Party Chat)"
+    local live = realm == "Buddy Live" or partyChat
+    if realm ~= "Buddy Playback" and not live then
+        return
+    end
+
+    if event == "PLAYER_ENTERING_WORLD" then
+        if partyChat and ChatFrame1 then
+            if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY") then
+                ChatFrame_AddMessageGroup(ChatFrame1, "PARTY")
+            end
+            if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY_LEADER") then
+                ChatFrame_AddMessageGroup(ChatFrame1, "PARTY_LEADER")
+            end
+        end
         return
     end
 
@@ -13,7 +28,7 @@ startup:SetScript("OnEvent", function()
 
     local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", panel, "TOPLEFT")
-    title:SetText(realm == "Buddy Live" and ("Watching " .. UnitName("player") .. " live") or "Spectator camera")
+    title:SetText(live and ("Watching " .. UnitName("player") .. " live") or "Spectator camera")
 
     local stopOrbit
     local function stopCameraOrbit()

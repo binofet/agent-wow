@@ -95,6 +95,9 @@ func run(ctx context.Context, path string, buddyPort int, expectedSessionID stri
 		buddy.presentation = presentation
 		buddy.partyChat = partyChat
 		scene, realmName = buddy, "Buddy Live"
+		if partyChat {
+			realmName = "Buddy Live (Party Chat)"
+		}
 	} else {
 		recording, err := loadCapture(path)
 		if err != nil {
