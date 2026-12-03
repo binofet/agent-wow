@@ -222,13 +222,19 @@ func (e *engine) reserveRateAck(ctx context.Context, op uint32, body []byte, sco
 	return nil
 }
 
+// Read-only diagnostics for the current physical owner state. This never
+// changes which orders or body sources are eligible for acknowledgement.
+func (e *engine) rateAckDiagnostic() string {
+	_, _, reason := e.rateBodySourceReason()
+	return fmt.Sprintf("pending=%d ack_entered=%t source=%s", len(e.rates.pending), e.rates.entered, reason)
+}
+
 // Only the physical owner loop calls this, before selecting its next gameplay
 // write. A later committed parser observation wakes the same owner.
 func (e *engine) flushMovementRates() error {
 	r := &e.rates
 	if r.overflow {
-		_, _, reason := e.rateBodySourceReason()
-		return fmt.Errorf("too many unacknowledged realm movement rate orders: pending=%d ack_entered=%t source=%s", len(r.pending), r.entered, reason)
+		return fmt.Errorf("too many unacknowledged realm movement rate orders: %s", e.rateAckDiagnostic())
 	}
 	for len(r.pending) != 0 && !r.entered {
 		pose, info := e.rateBodySource()

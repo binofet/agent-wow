@@ -73,7 +73,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	}
 	if voluntaryTaxiBodyFrame(op) {
 		if len(e.rates.pending) != 0 {
-			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement")
+			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement; " + e.rateAckDiagnostic())
 		}
 		if len(e.rates.current) != 0 && op != opcode.MSGMoveStop {
 			if i, valid := movementinfo.OwnFrame(body, e.transport.scope.GetSelfGuid()); valid && !e.rates.permitsInput(i, requested) {
