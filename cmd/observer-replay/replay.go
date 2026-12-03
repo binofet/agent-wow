@@ -15,6 +15,9 @@ import (
 )
 
 func (c *capture) send(ctx context.Context, world *worldWire) error {
+	if c.Selection != nil {
+		return c.sendSynthetic(ctx, world)
+	}
 	started := time.Now()
 	firstMS := *c.Packets[0].AtMS
 	self := packedGUID(c.GUID)
@@ -56,6 +59,40 @@ func (c *capture) send(ctx context.Context, world *worldWire) error {
 					return err
 				}
 				deferMovement = false
+			}
+		}
+	}
+	return nil
+}
+
+func (c *capture) sendSynthetic(ctx context.Context, world *worldWire) error {
+	started := time.Now()
+	firstUS := *c.Packets[0].AtUS
+	for i, record := range c.Packets {
+		elapsed := time.Duration(*record.AtUS-firstUS) * time.Microsecond
+		if err := waitUntil(ctx, started.Add(elapsed)); err != nil {
+			return err
+		}
+		if record.Opcode == opcode.SMSGNewWorld {
+			select {
+			case <-world.teleportAck:
+			default:
+			}
+		}
+		if err := world.write(record.Opcode, record.Payload); err != nil {
+			return err
+		}
+		if record.Opcode == opcode.SMSGNewWorld {
+			if err := world.waitForWorldport(ctx); err != nil {
+				return err
+			}
+			// A slower local map load must not compress several frames into
+			// one burst. Preserve the gaps after the first post-ACK frame.
+			if i+1 < len(c.Packets) {
+				next := started.Add(time.Duration(*c.Packets[i+1].AtUS-firstUS) * time.Microsecond)
+				if late := time.Since(next); late > 0 {
+					started = started.Add(late)
+				}
 			}
 		}
 	}
