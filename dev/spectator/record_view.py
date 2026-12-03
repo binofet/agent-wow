@@ -202,9 +202,13 @@ def operator_request():
     return request
 
 
+def exited_children():
+    return {role: code for role, process in children.items() if (code := process.poll()) is not None}
+
+
 def check_stop(logfile=None):
     request = operator_request()
-    exited = {role: code for role, process in children.items() if (code := process.poll()) is not None}
+    exited = exited_children()
     if exited:
         request["exitedChildren"] = exited
     observed_terminal = None
@@ -739,6 +743,9 @@ def record(env):
     except Exception as error:
         terminal = {"reason": "launcher_error", "error": str(error), **operator_request()}
 
+    before_cleanup = exited_children()
+    if before_cleanup:
+        terminal["exitedBeforeCleanup"] = before_cleanup
     try:
         status("stopping", **active, **terminal)
     finally:
@@ -765,8 +772,8 @@ def record(env):
                 video_ready = video_segment is not None and active["video"]["trackReady"]
                 if (started or video_ready) and not track["trackReady"]:
                     outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
-        transport_child_failed = any(outcomes.get(role, {}).get("action") == "already_exited"
-                                     and outcomes[role].get("returncode") != 0
+        observed_exits = terminal.get("exitedChildren", {}) | before_cleanup
+        transport_child_failed = any(observed_exits.get(role, 0) != 0
                                      for role in ("renderer", "observer", "desktop_capture"))
         failed = (not clean_stop or transport_child_failed or "recordingError" in active.get("video", {})
                   or any("error" in outcome for outcome in active.get("video", {}).get("recordingCleanup", {}).values())

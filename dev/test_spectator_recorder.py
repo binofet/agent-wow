@@ -194,6 +194,28 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(raised.exception.fields["exitedChildren"], {"observer": 0, "renderer": 1})
         self.assertNotIn("child", raised.exception.fields)
 
+    def test_clean_source_end_distinguishes_preexisting_renderer_exit_from_cleanup(self):
+        for code_before_cleanup, expected in ((None, "stopped"), (1, "failed")):
+            with self.subTest(code_before_cleanup=code_before_cleanup):
+                recorder = self.run_launcher("Mira", "127.0.0.42", display="desktop")
+                (recorder["WORK"] / ".proton" / "pfx").mkdir(parents=True, exist_ok=True)
+                record = recorder["record"]
+                renderer = Mock(poll=Mock(return_value=code_before_cleanup))
+                status = Mock()
+                ending = recorder["RecordingEnded"]("observed_source_ended")
+
+                def wineserver(*_args, **_kwargs):
+                    renderer.poll.return_value = 1
+                    return SimpleNamespace(returncode=0)
+
+                overrides = {"status": status, "check_stop": Mock(side_effect=ending), "children": {"renderer": renderer}}
+                with patch.dict(record.__globals__, overrides), patch.object(recorder["subprocess"], "run", side_effect=wineserver):
+                    self.assertEqual(record({}), int(expected == "failed"))
+                self.assertEqual(status.call_args.args, (expected,))
+                self.assertEqual(status.call_args.kwargs["cleanup"]["renderer"]["returncode"], 1)
+                observed = status.call_args.kwargs.get("exitedBeforeCleanup", {})
+                self.assertEqual(observed.get("renderer"), code_before_cleanup)
+
     def test_desktop_audio_opt_in_uses_caller_settings_and_keeps_capture_off(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--listen-game-audio", display="desktop")
         self.assertEqual(recorder["args"].audio, "none")
