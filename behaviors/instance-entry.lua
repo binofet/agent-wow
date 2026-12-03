@@ -105,15 +105,42 @@ local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
-local function refused_expiring_heartbeat(task,r)
-    -- Actions can refuse MSG_MOVE_HEARTBEAT at the final write after TravelTo's lease check.
+-- Older Core exposes its final reservation facts in TransportFailure.error.
+-- Match its complete wire-scope comparison, including both independently
+-- scoped Core visits; the encounter's World visit has its own counter.
+local function motion_only_refusal(task,message)
+    if type(message)~="string" then return false end
+    local function counter(i)
+        local value=""
+        for at=i,i+19 do
+            local b=byte_at(message,at)
+            if not b or b<48 or b>57 then break end
+            value=value..tostring(b-48)
+        end
+        return value
+    end
+    local prefix="rpc error: code = PermissionDenied desc = body input transport scope is absent or no longer current; reason=scope_mismatch scope_equal=false connection_same=true body_input="
+    local route=byte_at(message,#prefix+1)==116 and "true" or "false"
+    local tuple="{present:true,connection_present:true,self:"..task.selfGuid..",map:"..task.mapId..",bound:true,visit:"
+    prefix=prefix..route.." route_body_input="..route.." diff=motion_revision requested="..tuple
+    local visit=counter(#prefix+1)
+    prefix=prefix..visit..",motion:"
+    local before=counter(#prefix+1)
+    local spline_field=",spline_active:false,spline_revision:"
+    prefix=prefix..before..spline_field
+    local spline=counter(#prefix+1)
+    prefix=prefix..spline.."} current="..tuple..visit..",motion:"
+    local after=counter(#prefix+1)
+    return ident(visit) and ident(spline,true) and later_revision(after,before) and message==prefix..after..spline_field..spline.."}"
+end
+local function refused_heartbeat(task,r)
     local failure=r.lastTransportFailure
     if r.reason~="exploration_movement_not_dispatched" or not result_bound(task,task.actions) or
-       type(failure)~="table" or failure.opcode~=238 or failure.outcomeUnknown~=false or not ident(failure.sequence) or
-       failure.error~="rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring" then return false end
+       type(failure)~="table" or failure.opcode~=238 or failure.outcomeUnknown~=false or not ident(failure.sequence) then return false end
     -- LastTransportFailure survives successful writes, including the final STOP.
     local prior=task.actions.lastTransportFailure
-    return prior==nil or type(prior)=="table" and later_revision(failure.sequence,prior.sequence)
+    if prior~=nil and (type(prior)~="table" or not later_revision(failure.sequence,prior.sequence)) then return false end
+    return failure.error=="rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring" or motion_only_refusal(task,failure.error)
 end
 local unlinked_phase="source_visit_ended_transfer_unconfirmed"
 local function ended_source(r,visit)
@@ -217,10 +244,10 @@ function M.on_event(task,event)
             local pos,start=r.position,task.route and task.route.start
             -- A finite lease can end before a long leg. Only a positively
             -- stopped own write is progress, never an UNKNOWN or a new origin.
-            if (r.reason=="exploration_lease_changed_or_expiring" or refused_expiring_heartbeat(task,r)) and r.moving~=true and r.traveling~=true and
+            if (r.reason=="exploration_lease_changed_or_expiring" or refused_heartbeat(task,r)) and r.moving~=true and r.traveling~=true and
                pos and pos.known==true and
-               pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and ident(pos.revision) and
-               point(start) and pos.revision~=start.revision and point(pos) and distance2(pos,start)>0 then
+               pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and
+               point(start) and later_revision(pos.revision,start.revision) and point(pos) and distance2(pos,start)>0 then
                 task.stoppedLeaseProgress=true
             else task.error=r.reason or "travel_refused";task.blocked=true end
         end
