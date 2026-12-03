@@ -346,6 +346,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	step(recipient, choice, "", "awaiting_recipient_decision")
 	choice["offerSequence"] = "9"
 	choice["accept"] = true
+	actors[recipient].o.Players["14"].PositionEstimated = true
 	step(recipient, choice, "respond_to_summon", "responding_to_observed_offer")
 	deliver(actors[recipient], behavior.ActionUnknown, false)
 	step(recipient, choice, "", "waiting_for_response_receipt")
@@ -357,9 +358,16 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	actors[recipient].o.Players["11"] = makePlayer(caster)
 	// A stopped peer's position age is time since its last movement packet.
 	actors[recipient].o.Players["11"].PositionAgeMs = 40_000
+	actors[recipient].o.Players["14"].PositionEstimated = false
 	step(recipient, nil, "", "awaiting_observed_regroup")
 	actors[recipient].o.Players["14"].X = 0
 	step(recipient, nil, "", "awaiting_observed_regroup")
+	// The first server update at the recipient's prior written XYZ does not
+	// establish displacement even if the caster is now beside it.
+	actors[recipient].o.Players["11"].X, actors[recipient].o.Players["14"].X = 140, 140
+	actors[recipient].o.Players["14"].PositionRevision++
+	step(recipient, nil, "", "awaiting_observed_regroup")
+	actors[recipient].o.Players["11"].X, actors[recipient].o.Players["14"].X = 0, 0
 	actors[recipient].o.Players["14"].PositionRevision++
 	actors[recipient].o.Players["14"].PositionAgeMs = 15_000
 	actors[recipient].o.Players["14"].PositionEstimated = true
@@ -394,7 +402,28 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 		step(g, nil, "", "awaiting_observed_regroup")
 		o.Players["11"].X, o.Players["14"].X = 0, 0
 		o.Players["12"].X = 0
+		expected := "regroup_observed"
+		if g == two {
+			// Reload the original active task shape with its real token and
+			// portal. This schema had no pre-arrival position for a peer.
+			oldCheckpoint := "local b=(function()\n" + source + `
+end)()
+local export=b.export_state
+b.export_state=function()
+    local saved=export()
+    local t=saved.data.tasks.data.current
+    if t then t.mapId,t.recipientAbsent,t.recipientBaseline,t.stoneOrigin=nil,nil,nil,nil end
+    return saved
+end
+return b`
+			for _, policy := range []string{oldCheckpoint, source} {
+				if _, err := actors[g].vm.Reload(ctx, policy, actors[g].vm.Status().Revision); err != nil {
+					t.Fatal("reload active portal task", err)
+				}
+			}
+			expected = "regroup_present"
+		}
 		step(g, nil, "movement_owner", "releasing_movement_ownership")
-		step(g, nil, "", "regroup_observed")
+		step(g, nil, "", expected)
 	}
 }
