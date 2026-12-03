@@ -311,6 +311,76 @@ func TestPracticeLifecycleUnknownCastAndSourceFailureNeverReplay(t *testing.T) {
 	}
 }
 
+func TestPracticeLifecycleChoosesAnAvailableTargetOnEqualGround(t *testing.T) {
+	for _, mode := range []string{"distance_tie", "protected", "flags_unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _ := practiceRig(t, 8)
+			want := f.world.NearbyCreatures[0]
+			first := proto.Clone(want).(*worldv1.CreatureState)
+			first.Guid++
+			f.world.NearbyCreatures = []*worldv1.CreatureState{first, want}
+			switch mode {
+			case "protected":
+				first.X--
+				emitPolymorph(s, opcode.SMSGAuraUpdate, sheepAura(first.Guid, 9, 118, 20000))
+			case "flags_unknown":
+				first.X--
+				first.UnitFlagsKnown = false
+			}
+			s.practiceTickLocked(context.Background())
+			if s.practiceTarget != want.Guid || s.state.LastCastTargetGuid != want.Guid || countPackets(f, opcode.CMSGCastSpell) != 1 {
+				t.Fatalf("selected %d and cast at %d, wanted the available target %d", s.practiceTarget, s.state.LastCastTargetGuid, want.Guid)
+			}
+		})
+	}
+}
+
+func TestPracticeLifecycleNewAttackNeedsANewDecision(t *testing.T) {
+	for _, age := range []uint64{0, 501} {
+		t.Run(strconv.FormatUint(age, 10), func(t *testing.T) {
+			s, f, _ := practiceRig(t, 8)
+			c := f.world.NearbyCreatures[0]
+			s.practiceTarget, s.state.PracticeTargetGuid, s.practicePullStarted = c.Guid, c.Guid, true
+			f.world.Self.Level, f.world.Self.UnitFlags = 2, 0x80000
+			c.AttackVictimKnown, c.AttackVictimGuid, c.AttackAgeMs = true, s.selfGUID, 500
+			runtime := s.starterSpells.runtime
+			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+				out, err := runtime.EvaluateContext(ctx, input)
+				c.AttackAgeMs = age
+				return true, runtime.Status().Revision, out, err
+			}
+			_, _, valid := s.practiceLifecycleDecisionLocked(context.Background(), f.world, "tick")
+			if valid != (age >= 500) {
+				t.Fatalf("500ms to %dms yielded valid=%v", age, valid)
+			}
+			current, _, valid := s.practiceLifecycleDecisionLocked(context.Background(), f.world, "tick")
+			if !valid || current.kind != "continue" || current.target != c.Guid || len(f.packets) != 0 {
+				t.Fatalf("fresh target decision %v, valid=%v, packets=%v", current.kind, valid, f.packets)
+			}
+		})
+	}
+}
+
+func TestPracticeLifecycleKeepsThePullWhenResourcesFallDuringApproach(t *testing.T) {
+	s, f, _ := practiceRig(t, 8)
+	plan := s.planPath
+	s.planPath = func(ctx context.Context, root string, from, to position) ([]position, error) {
+		f.world.Self.Power = 39
+		return plan(ctx, root, from, to)
+	}
+	s.practiceTickLocked(context.Background())
+	if !s.state.Practicing || s.practiceTarget != enemyGUID || s.practicePullStarted ||
+		s.state.PracticePhase != "recovering_before_next_pull" || countPackets(f, opcode.CMSGCastSpell) != 0 {
+		t.Fatalf("lost the current pull while waiting for mana: active=%v phase=%q target=%d", s.state.Practicing, s.state.PracticePhase, s.practiceTarget)
+	}
+	s.planPath = plan
+	f.world.Self.Power = 40
+	s.practiceTickLocked(context.Background())
+	if s.state.LastCastTargetGuid != enemyGUID || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("regeneration did not resume the original pull", s.state.PracticePhase, f.packets)
+	}
+}
+
 func TestPracticeLifecycleOwnedFightAgeBoundaryCannotCarryAcrossFreshRead(t *testing.T) {
 	s, f, _ := practiceRig(t, 8)
 	s.practiceTarget, s.state.PracticeTargetGuid, s.practicePullStarted = enemyGUID, enemyGUID, true

@@ -129,7 +129,7 @@ func (s *Service) exactGatherCurrent(r *lootv1.OpenGatherRequest, w *worldv1.Sna
 	if r.Approach {
 		rangeLimit = 12 // Existing finite mechanical reach; Lua may choose less.
 	}
-	if selected == nil || selected.PositionRevision != r.ExpectedObjectRevision || !recipe.objectWithin(a.Position, selected, rangeLimit) {
+	if selected == nil || selected.PositionRevision != r.ExpectedObjectRevision || !recipe.objectWithin(a.Position, selected, rangeLimit) || !s.gatherItemStillNeeded(w, recipe) {
 		return nil, harvestRecipe{}
 	}
 	return selected, recipe

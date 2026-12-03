@@ -49,14 +49,32 @@ local function allowed(task,id)
     for _,value in ipairs(task.allowedTriggerIds or {}) do if value==id then return true end end
     return false
 end
+
+local function bounded_point(p)
+    return point(p) and math.abs(p.x)<=40000 and math.abs(p.y)<=40000 and math.abs(p.z)<=40000
+end
+local function arrival_radius(n) return finite(n) and n>=.5 and n<=3 end
+local function distance2(a,b)
+    return (a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2
+end
+local function at_goal(task,p)
+    return point(p) and distance2(task.routeGoal,p)<=task.arrivalDistance^2
+end
 function M.request(v,observed)
+    if not observed or not ident(observed.selfGuid) or not ident(observed.visitId) or type(observed.sessionId)~="string" or
+       v.sessionId~=nil and v.sessionId~=observed.sessionId or
+       v.selfGuid~=nil and v.selfGuid~=observed.selfGuid or v.visitId~=nil and v.visitId~=observed.visitId then return end
+    if v.task=="go_to" then
+        if not taskid(v.id) or not uint(v.mapId) or v.mapId~=observed.mapId or not bounded_point(v) or
+           v.arrivalDistance~=nil and not arrival_radius(v.arrivalDistance) then return end
+        return {id=v.id,kind=v.task,sessionId=observed.sessionId,selfGuid=observed.selfGuid,visitId=observed.visitId,
+            mapId=v.mapId,routeGoal={x=v.x,y=v.y,z=v.z},arrivalDistance=v.arrivalDistance or 3,stage="status",serial=0,history={}}
+    end
     if not taskid(v.id) or not ident(v.ownerGuid) or not uint(v.destinationMapId) or
        type(v.allowedTriggerIds)~="table" or #v.allowedTriggerIds<1 or #v.allowedTriggerIds>16 or
        v.triggerId~=nil and (not uint(v.triggerId) or v.triggerId==0) then return end
     for _,id in ipairs(v.allowedTriggerIds) do if not uint(id) or id==0 then return end end
-    if not observed or not ident(observed.selfGuid) or not ident(observed.visitId) or type(observed.sessionId)~="string" or
-       observed.mapId==v.destinationMapId or v.sessionId~=nil and v.sessionId~=observed.sessionId or
-       v.selfGuid~=nil and v.selfGuid~=observed.selfGuid or v.visitId~=nil and v.visitId~=observed.visitId then return end
+    if observed.mapId==v.destinationMapId then return end
     if v.startRecovery~=nil and (type(v.startRecovery)~="table" or not finite(v.startRecovery.absoluteBearingRadians) or
        math.abs(v.startRecovery.absoluteBearingRadians)>pi or not uint(v.startRecovery.durationMs) or
        v.startRecovery.durationMs<1 or v.startRecovery.durationMs>500) then return end
@@ -69,6 +87,12 @@ function M.request(v,observed)
     return task
 end
 function M.validate(task)
+    if task.kind=="go_to" then
+        return taskid(task.id) and ident(task.selfGuid) and ident(task.visitId) and type(task.sessionId)=="string" and
+            uint(task.mapId) and bounded_point(task.routeGoal) and arrival_radius(task.arrivalDistance) and
+            type(task.history)=="table" and type(task.serial)=="number" and
+            (not task.operation or type(task.operation.capability)=="string")
+    end
     local saved=task.canceledApproach
     return task.kind=="enter_instance" and taskid(task.id) and ident(task.selfGuid) and ident(task.visitId) and ident(task.ownerGuid) and
         type(task.sessionId)=="string" and uint(task.destinationMapId) and type(task.allowedTriggerIds)=="table" and
@@ -124,7 +148,7 @@ function M.on_event(task,event)
         if op.capability=="release_interaction" then
             -- Actions checks the exact token before attempting its physical STOP.
             -- A new exploration lease can have the same public owner label.
-            if (task.finishing=="canceled" and task.canceledApproach or ended_source(task.native,op.visitId)) and task.token and op.token==task.token and
+            if (task.kind=="go_to" or task.finishing=="canceled" and task.canceledApproach or ended_source(task.native,op.visitId)) and task.token and op.token==task.token and
                op.owner=="exploration" and op.sessionId==task.sessionId and op.selfGuid==task.selfGuid and
                p.self_guid==op.selfGuid and p.visit_id==op.visitId and
                outcome=="not_dispatched" and p.phase=="admission_rejected" and p.transport_written==false and
@@ -141,7 +165,8 @@ function M.on_event(task,event)
         if not result_bound(task,r) or type(r.position)~="table" then task.error="status_reply_unbound";task.blocked=true;return end
         task.actions=r
         if op.cleanup then task.cleanupStatus={visitId=op.visitId,state=r} end
-        if task.stage=="status" then task.stage="references" elseif task.stage=="refresh" then task.stage=task.afterRefresh end
+        if task.stage=="status" then task.stage=task.kind=="go_to" and "prepare" or "references"
+        elseif task.stage=="refresh" then task.stage=task.afterRefresh end
     elseif op.capability=="area_trigger_reference" then
         if not result_bound(task,r) or r.visitId~=task.visitId then task.error="reference_reply_unbound";task.blocked=true;return end
         local chosen,distance
@@ -170,10 +195,16 @@ function M.on_event(task,event)
     elseif op.capability=="plan_route_leg" then
         if not result_bound(task,r) or r.mapId~=task.mapId or not point(r.endpoint) or
            not r.start or r.start.revision~=op.expectedPositionRevision then task.error="route_reply_unbound";task.blocked=true;return end
+        if task.kind=="go_to" and (not point(r.start) or not ident(r.serverPositionRevision)) then
+            task.error="route_reply_unbound";task.blocked=true;return
+        end
         task.route=r;task.stage="travel"
     elseif op.capability=="travel_to" then
-        if not result_bound(task,r) or r.motionUnconfirmed==true then
+        if not result_bound(task,r) or r.motionUnconfirmed==true or task.kind=="go_to" and (r.moving==true or r.traveling==true) then
             task.uncertain=op;task.history[#task.history+1]={operation=op,receipt=receipt};task.error="travel_effect_unconfirmed";return
+        end
+        if task.kind=="go_to" and r.reason~="exploration_within_distance" then
+            task.error=r.reason or "travel_refused";task.blocked=true
         end
         task.route=nil;task.actions=r;task.stage="refresh";task.afterRefresh="prepare"
     elseif op.capability=="move_body" then
@@ -196,7 +227,8 @@ function M.commit(task,chosen)
 end
 local function view(task,phase,action)
     return {task=task,hold=true,action=action,status={id=task.id,kind=task.kind,phase=phase,error=task.error,
-        destinationMapId=task.destinationMapId,triggerId=task.volume and task.volume.triggerId,
+        destinationMapId=task.destinationMapId or (task.kind=="go_to" and task.mapId or nil),
+        destination=task.kind=="go_to" and task.routeGoal or nil,triggerId=task.volume and task.volume.triggerId,
         clientRequestId=task.notifyId,delivery=task.native,uncertain=task.uncertain~=nil}}
 end
 local function request(task,obs,cap) return base(task,obs,cap) end
@@ -242,6 +274,84 @@ local function canceled_cleanup_visit(task,obs,self)
     saved.cleanupVisit,saved.cleanupMapId=obs.visitId,obs.mapId
     return true
 end
+-- Coordinate travel reuses the bound route, lease and movement operations of
+-- instance entry. Its arrival also requires a current settled body.
+local function coordinate_step(task,obs,self,in_combat,can_act)
+    local function propose(phase,a) return view(task,phase,can_act and a or nil) end
+    if obs.visitId~=task.visitId or obs.mapId~=task.mapId then task.finishing=task.finishing or "visit_changed" end
+    if self and self.combatKnown==true and self.inCombat==true then in_combat=true end
+    local settled=self and self.present==true and self.aliveKnown==true and self.alive==true and
+        self.mapKnown==true and self.mapId==task.mapId and self.positionKnown==true and self.movementKnown==true and
+        self.moving~=true and ident(self.positionRevision) and (obs.navigation or {}).motionUnconfirmed~=true
+    local arrived=task.arrivalPending and settled and at_goal(task,self)
+    if task.arrivalPending and not arrived then
+        task.arrivalPending=nil;task.cleanupStatus=nil;task.stage="status"
+    end
+    if task.finishing or task.blocked or arrived or in_combat or task.pausedForEncounter then
+        local a,done=cleanup(task,obs)
+        if not done then return propose("reconciling_destination_custody",a) end
+        if task.finishing or task.blocked or arrived then
+            local arrival
+            if arrived and not (task.finishing or task.blocked) then
+                arrival={mapId=self.mapId,x=self.x,y=self.y,z=self.z,worldPositionRevision=self.positionRevision,
+                    estimated=self.positionEstimated==true,inferred=self.positionInferred==true}
+                task.finishing=(arrival.estimated or arrival.inferred) and "destination_at_client_estimate" or "destination_observed"
+            end
+            task.finishing=task.finishing or task.error or "travel_refused"
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase="complete",reason=task.finishing,position=arrival}}
+        end
+        task.stage="status";task.route=nil
+        local waiting=view(task,in_combat and "waiting_for_current_encounter" or "paused_for_nearby_hazard")
+        waiting.hold=false
+        return waiting
+    end
+    if task.stage=="status" or task.stage=="refresh" then
+        return propose("reading_current_destination_status",request(task,obs,"instance_entry_status"))
+    end
+    local status=task.actions
+    local p=status and status.position
+    if not p or p.known~=true or p.mapKnown~=true or p.mapId~=task.mapId or not ident(p.revision) then
+        task.stage="status";return view(task,"current_client_position_required")
+    end
+    if status.motionUnconfirmed~=true and status.moving~=true and status.traveling~=true and at_goal(task,p) then
+        if not settled or not at_goal(task,self) then
+            task.stage="status";return view(task,"waiting_for_current_destination_position")
+        end
+        task.arrivalPending=true;task.cleanupStatus={visitId=obs.visitId,state=status}
+        return view(task,"settled_at_destination")
+    end
+    local owner=status.interactionOwner or ""
+    if owner~="" and (owner~="exploration" or not task.token) then
+        task.stage="status";return view(task,"foreign_interaction_custody")
+    end
+    if owner=="" and task.token then retire_absent_lease(task);task.route=nil;task.stage="prepare" end
+    local ms=tonumber(status.interactionLeaseRemainingMs or "0")
+    if not task.token or not ms or ms<=M.tuning.renew_below_ms then
+        local a=request(task,obs,"acquire_idle_interaction");a.owner="exploration";a.token=task.token;a.leaseMs=M.tuning.lease_ms
+        task.afterLease=task.stage;return propose(task.token and "renewing_destination_custody" or "acquiring_destination_custody",a)
+    end
+    if task.stage=="travel" and task.route then
+        local route=task.route
+        if not settled or not point(self) or route.serverPositionRevision~=self.positionRevision or route.start.revision~=p.revision or
+           distance2(self,route.start)>.05^2 then
+            task.route=nil;task.stage="status"
+            return view(task,"destination_position_changed_replan")
+        end
+        local endpoint=route.endpoint
+        -- Native TravelTo can already be within a half yard of a projected
+        -- leg endpoint while the requested destination remains out of range.
+        if distance2(p,endpoint)<=.25 then
+            task.error="destination_leg_no_progress";task.blocked=true
+            return view(task,"refused_destination_leg")
+        end
+        local a=request(task,obs,"travel_to");a.token=task.token;a.mapId=task.mapId
+        a.x,a.y,a.z=endpoint.x,endpoint.y,endpoint.z;a.arrivalDistance=.5
+        return propose("traveling_verified_destination_leg",a)
+    end
+    local a=request(task,obs,"plan_route_leg");a.expectedPositionRevision=p.revision;a.mapId=task.mapId
+    local goal=task.routeGoal;a.x,a.y,a.z=goal.x,goal.y,goal.z
+    return propose("planning_verified_destination_leg",a)
+end
 function M.step(task,obs,frame,sequence,in_combat,can_act)
     local function propose(phase,a) return view(task,phase,can_act and a or nil) end
     if obs.sessionId~=task.sessionId or obs.selfGuid~=task.selfGuid then
@@ -263,6 +373,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
+    if task.kind=="go_to" then return coordinate_step(task,obs,self,in_combat,can_act) end
     if task.notifyId and not task.destinationVisit and not (task.native and task.native.notDispatched==true) then
         if ended_source(task.native,obs.visitId) and self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId and
            type(frame.pending)=="table" and next(frame.pending)==nil then

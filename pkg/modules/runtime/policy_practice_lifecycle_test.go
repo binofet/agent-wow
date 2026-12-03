@@ -54,7 +54,7 @@ func practiceLifecycleRuntimeInput(t *testing.T, sid string) map[string]any {
 		MapKnown: true, PositionKnown: true, X: -8933, Y: -136, Z: 81, HealthKnown: true, Health: 94, MaxHealth: 100,
 		PowerKnown: true, Power: 100, MaxPower: 100, BaseManaKnown: true, BaseMana: 100}
 	target := &worldv1.CreatureState{Guid: 0xf13000012b000001, Entry: 299, Present: true, MapKnown: true, PositionKnown: true,
-		X: -8928, Y: -136, Z: 81, LevelKnown: true, Level: 1, HealthKnown: true, Health: 55, MaxHealth: 55, AliveKnown: true, Alive: true}
+		X: -8928, Y: -136, Z: 81, LevelKnown: true, Level: 1, HealthKnown: true, Health: 55, MaxHealth: 55, AliveKnown: true, Alive: true, UnitFlagsKnown: true}
 	return map[string]any{"selection": "practice_lifecycle", "stage": "tick", "sessionId": sid, "selfGuid": "4", "visitId": "1", "nowMs": float64(1000000),
 		"self": thermapluggPolicyJSON(t, self), "selected": nil, "nearby": []any{thermapluggPolicyJSON(t, target)}, "questLogKnown": false, "questLog": []any{},
 		"clientPosition": map[string]any{"x": float64(-8933), "y": float64(-136), "z": float64(81)},

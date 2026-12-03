@@ -1,0 +1,242 @@
+package buddyactions
+
+import (
+	"context"
+	"strconv"
+	"testing"
+	"time"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func goToCommand(p *instanceEntryPolicyFixture, dx float32) map[string]any {
+	w := p.f.world.Self
+	return map[string]any{"task": "go_to", "id": "trip-1", "mapId": w.MapId, "x": w.X + dx, "y": w.Y, "z": w.Z, "arrivalDistance": 1.5}
+}
+
+func prepareGoTo(t *testing.T, offset float32) *instanceEntryPolicyFixture {
+	t.Helper()
+	p := newInstanceEntryPolicyFixture(t)
+	p.s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+		end := goal
+		if end.x-from.x > 9 {
+			end.x = from.x + 9
+		}
+		return denseRouteLeg(from, end), nil
+	}
+	p.s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+		return denseRouteLeg(from, goal), nil
+	}
+	p.s.approachDelay = func(ctx context.Context, d time.Duration) error {
+		p.advance(d)
+		return ctx.Err()
+	}
+	p.command(goToCommand(p, offset))
+	p.dispatch("instance_entry_status")
+	p.dispatch("acquire_idle_interaction")
+	return p
+}
+
+func TestGoToUsesFreshBoundRouteLegsAndReleases(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	if first.GoalReached || len(p.f.packets) != 0 {
+		t.Fatal("an intermediate geometry leg claimed arrival or wrote movement", first)
+	}
+	stop := p.dispatch("travel_to").(*actionsv1.State)
+	if stop.Reason != "exploration_within_distance" || stop.MotionUnconfirmed || stop.Moving || !stop.GetPosition().GetEstimated() {
+		t.Fatalf("expected a settled physical intermediate leg, got %s at %v", stop.Reason, stop.Position)
+	}
+	p.dispatch("instance_entry_status")
+	second := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	if !second.GoalReached || second.Start.Revision == first.Start.Revision || second.Start.X <= first.Start.X {
+		t.Fatal("the next leg did not use the intervening settled position", first, second)
+	}
+	p.dispatch("travel_to")
+	p.dispatch("instance_entry_status")
+	if phase := p.step()["task"].(map[string]any)["phase"]; phase != "settled_at_destination" {
+		t.Fatal(phase)
+	}
+	p.dispatch("release_interaction")
+	task := p.step()["task"].(map[string]any)
+	if task["reason"] != "destination_at_client_estimate" || task["position"].(map[string]any)["estimated"] != true ||
+		p.currentTask() != nil || p.s.interactionToken != "" ||
+		countPackets(p.f, opcode.MSGMoveStartForward) != 2 || countPackets(p.f, opcode.MSGMoveStop) != 2 || countPackets(p.f, opcode.CMSGAreatrigger) != 0 {
+		t.Fatal("completion lost its physical evidence or custody", task, p.methods)
+	}
+	p.command(goToCommand(p, 20))
+	if out := p.step(); out["action"] != nil || p.currentTask() != nil {
+		t.Fatal("replayed completed task ID", out)
+	}
+}
+
+func TestGoToReplansAfterBoundStartChanges(t *testing.T) {
+	for _, source := range []string{"world", "client"} {
+		t.Run(source, func(t *testing.T) {
+			p := prepareGoTo(t, 15)
+			first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			if source == "world" {
+				p.f.world.Self.X += 2
+				p.f.world.Self.PositionRevision++
+			} else {
+				// A settled own movement can update the projected client
+				// pose without changing the raw server position revision.
+				p.s.pos.x += 2
+				p.s.posRevision++
+				p.s.posEstimated, p.s.posAt = true, p.s.now()
+			}
+			out := p.step()
+			if out["task"].(map[string]any)["phase"] != "destination_position_changed_replan" || out["action"] != nil || len(p.f.packets) != 0 {
+				t.Fatal("stale leg authorized motion", out, p.methods)
+			}
+			p.dispatch("instance_entry_status")
+			second := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			if (second.ServerPositionRevision != first.ServerPositionRevision) != (source == "world") ||
+				second.Start.Revision == first.Start.Revision || second.Start.X == first.Start.X {
+				t.Fatal("plan retained the obsolete source", first, second)
+			}
+		})
+	}
+}
+
+func TestGoToUnknownTravelRetainsCustodyWithoutReplaying(t *testing.T) {
+	p := prepareGoTo(t, 15)
+	p.dispatch("plan_route_leg")
+	action := p.action("travel_to")
+	p.receipt(p.reserve(), action, nil, true)
+	p.step()
+	before, err := p.vm.State(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.vm.Reload(t.Context(), p.source, before.Status.Revision); err != nil {
+		t.Fatal(err)
+	}
+	p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+	for range 3 {
+		out := p.step()
+		if out["action"] != nil || out["task"].(map[string]any)["phase"] != "reconcile_travel_to" || p.s.interactionToken == "" {
+			t.Fatal("unknown transport was replayed or cleanup was invented", out)
+		}
+	}
+}
+
+func TestGoToCompletionUsesCurrentObservationAndHonorsCancellation(t *testing.T) {
+	for _, cancel := range []bool{false, true} {
+		t.Run(strconv.FormatBool(cancel), func(t *testing.T) {
+			p := newInstanceEntryPolicyFixture(t)
+			p.command(goToCommand(p, 0))
+			p.dispatch("instance_entry_status")
+			if phase := p.step()["task"].(map[string]any)["phase"]; phase != "settled_at_destination" {
+				t.Fatal(phase)
+			}
+			w := p.f.world.Self
+			w.X += .25
+			w.PositionRevision++
+			if cancel {
+				p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+			}
+			task := p.step()["task"].(map[string]any)
+			if cancel {
+				if task["reason"] != "canceled" || task["position"] != nil {
+					t.Fatal("cancellation reported an arrival", task)
+				}
+			} else {
+				result := task["position"].(map[string]any)
+				if task["reason"] != "destination_observed" || float32(result["x"].(float64)) != w.X ||
+					result["worldPositionRevision"] != strconv.FormatUint(w.PositionRevision, 10) {
+					t.Fatal("completion used a stale pose", task)
+				}
+			}
+			if len(p.f.packets) != 0 {
+				t.Fatal("settled task wrote gameplay", p.f.packets)
+			}
+		})
+	}
+}
+
+func TestGoToRequiresExactVisitAndFiniteCoordinates(t *testing.T) {
+	for _, bad := range []string{"other map", "missing coordinate", "other visit", "zero radius"} {
+		t.Run(bad, func(t *testing.T) {
+			p := newInstanceEntryPolicyFixture(t)
+			cmd := goToCommand(p, 10)
+			switch bad {
+			case "other map":
+				cmd["mapId"] = p.f.world.Self.MapId + 1
+			case "missing coordinate":
+				delete(cmd, "z")
+			case "other visit":
+				cmd["visitId"] = "99"
+			case "zero radius":
+				cmd["arrivalDistance"] = 0
+			}
+			p.command(cmd)
+			out := p.step()
+			if out["action"] != nil || out["task"].(map[string]any)["phase"] != "invalid_go_to_intent" || p.currentTask() != nil {
+				t.Fatal("invalid request took custody", out)
+			}
+		})
+	}
+}
+
+func TestGoToRefusesNoProgressAndReleasesItsLease(t *testing.T) {
+	p := prepareGoTo(t, 2.5)
+	p.s.planLegPath = func(_ context.Context, _ string, _ uint32, from, _ position) ([]position, error) {
+		end := from
+		end.x += .25
+		return denseRouteLeg(from, end), nil
+	}
+	p.dispatch("plan_route_leg")
+	if out := p.step(); out["action"] != nil || out["task"].(map[string]any)["phase"] != "refused_destination_leg" {
+		t.Fatal("a no-progress leg authorized writing", out)
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	if out := p.step(); out["task"].(map[string]any)["reason"] != "destination_leg_no_progress" ||
+		p.s.interactionToken != "" || p.currentTask() != nil || len(p.f.packets) != 0 {
+		t.Fatal("task looped or retained its lease after a known refusal", out)
+	}
+}
+
+func TestGoToExactReplacementRefusalRetiresOnlyOldToken(t *testing.T) {
+	p := prepareGoTo(t, 12)
+	old := p.s.interactionToken
+	visit := p.f.world.VisitRevision
+	if _, err := p.s.ReleaseInteraction(t.Context(), &actionsv1.InteractionRelease{
+		SessionId: p.s.sessionID, SelfGuid: p.s.selfGUID, VisitId: visit, Owner: "exploration", Token: old,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := p.s.AcquireIdleInteraction(t.Context(), &actionsv1.IdleInteractionRequest{
+		SessionId: p.s.sessionID, SelfGuid: p.s.selfGUID, VisitId: visit, Owner: "exploration", LeaseMs: 30000,
+	})
+	if err != nil || lease.Token == old {
+		t.Fatal("fixture did not change the exact token", err)
+	}
+	p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+	p.dispatch("instance_entry_status")
+	action := p.action("release_interaction")
+	id := p.reserve()
+	request := &actionsv1.InteractionRelease{}
+	instanceEntryPolicyDecode(t, action, request, "sessionId", "selfGuid", "visitId", "owner", "token")
+	_, err = p.s.ReleaseInteraction(t.Context(), request)
+	if request.Token != old || status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != "interaction lease does not match" {
+		t.Fatal("native call did not refuse the stale token", err)
+	}
+	if _, err := p.vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: p.s.sessionID, ActionID: id, Outcome: behavior.ActionNotDispatched,
+		Payload: map[string]any{"capability": "release_interaction", "phase": "admission_rejected",
+			"transport_written": false, "self_guid": action["selfGuid"], "visit_id": action["visitId"],
+			"grpc_status": status.Code(err).String(), "grpc_message": status.Convert(err).Message()},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if out := p.step(); out["task"].(map[string]any)["reason"] != "canceled" || out["action"] != nil ||
+		p.currentTask() != nil || p.s.interactionToken != lease.Token || len(p.f.packets) != 0 {
+		t.Fatal("canceled task retried cleanup or touched the new token", out)
+	}
+}

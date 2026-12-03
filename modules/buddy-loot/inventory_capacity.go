@@ -131,7 +131,8 @@ func (s *Service) openingContext(w *worldv1.SnapshotResponse, a *actionsv1.State
 		return false
 	}
 	if s.questGather {
-		if !s.gatherVisitCurrent(w) || !s.boundHarvestRecipe().context(w, a, s.selfGUID, true) || !s.boundHarvestRecipe().objectCurrent(w, a, s.pendingGUID()) {
+		recipe := s.boundHarvestRecipe()
+		if !s.gatherVisitCurrent(w) || !recipe.context(w, a, s.selfGUID, true) || !recipe.objectCurrent(w, a, s.pendingGUID()) || !s.gatherItemStillNeeded(w, recipe) {
 			return false
 		}
 		for _, g := range w.QuestObjects {

@@ -52,6 +52,25 @@ func (s *Service) boundHarvestRecipe() harvestRecipe {
 	return harvestRecipe{}
 }
 
+func (s *Service) gatherItemStillNeeded(w *worldv1.SnapshotResponse, recipe harvestRecipe) bool {
+	container, ok := s.catalog.Container(recipe.objectEntry)
+	if !ok {
+		return false
+	}
+	var required uint32
+	for _, objective := range container.QuestItems {
+		if objective.QuestID != recipe.questID || objective.ItemID != recipe.itemID {
+			continue
+		}
+		if objective.Count == 0 || required != 0 && required != objective.Count {
+			return false
+		}
+		required = objective.Count
+	}
+	counts, known := completeOwnItemCounts(w, s.selfGUID)
+	return known && required > 0 && counts[recipe.itemID] < uint64(required)
+}
+
 // A catalog relationship is actionable only when this character's complete
 // live quest log still contains the matching incomplete quest.
 func (r harvestRecipe) quest(world *worldv1.SnapshotResponse, self uint64, incomplete bool) bool {

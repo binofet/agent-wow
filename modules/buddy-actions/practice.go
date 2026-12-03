@@ -292,6 +292,10 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 		if !authorized || pull.kind != "pull" || pull.target != target.Guid {
 			if authorized && pull.kind == "stop" {
 				s.stopPracticeLocked(ctx, pull.phase)
+			} else if authorized && pull.kind == "wait" {
+				if s.stopForPracticeLifecycleLocked(ctx, &pull) {
+					s.state.PracticePhase = pull.phase
+				}
 			} else {
 				s.stopLocked(ctx)
 				s.state.PracticePhase = "waiting_for_current_pull_readiness"

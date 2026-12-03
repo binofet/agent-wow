@@ -72,7 +72,8 @@ local function owned_fight(input,target)
 end
 local function practice_target(c,tuning)
     return type(c)=="table" and decimal(c.guid) and c.guid~="0" and c.entry==tuning.target_entry and c.present==true and c.mapKnown==true and (c.mapId or 0)==0 and
-        c.levelKnown==true and c.level==tuning.target_level and c.healthKnown==true and uint(c.health) and c.health>0 and uint(c.maxHealth) and c.maxHealth>0 and
+        c.levelKnown==true and c.level==tuning.target_level and c.healthKnown==true and uint(c.health) and c.health>0 and uint(c.maxHealth) and c.health<=c.maxHealth and
+        c.unitFlagsKnown==true and c.protected~=true and
         c.aliveKnown==true and c.alive==true and (c.npcFlags or 0)==0 and (c.unitFlags2 or 0)%2==0 and
         not bit(c.unitFlags,2) and not bit(c.unitFlags,0x80) and not bit(c.unitFlags,0x100) and not bit(c.unitFlags,0x10000) and
         not bit(c.unitFlags,0x2000000) and not bit(c.unitFlags,0x80000000)
@@ -127,7 +128,14 @@ function M.practice_lifecycle(input)
         return out("target_dead","target_death_observed",p.targetGuid,quest)
     end
     local phase=finishing and (quest and "finishing_current_fight_to_goal" or "finishing_current_fight_to_level2") or "fighting_observed_young_wolf"
-    if p.targetGuid~="0" and input.stage~="pull" then return out("continue",phase,p.targetGuid,quest,finishing) end
+    if p.targetGuid~="0" then
+        if not practice_target(target,tuning) or target.attackVictimKnown==true and target.attackVictimGuid~=input.selfGuid or
+           bit(target.dynamicFlags,4) and not bit(target.dynamicFlags,8) or type(input.attack)=="table" and p.targetGuid==input.attack.failedTargetGuid then
+            return out("stop","target_unknown_claimed_or_cast_failed","0",quest)
+        end
+        if not p.pullStarted and not motion_point(target) then return out("wait","waiting_for_observed_wolf_position",p.targetGuid,quest) end
+        if input.stage~="pull" then return out("continue",phase,p.targetGuid,quest,finishing) end
+    end
     if bit(self.unitFlags,0x80000) then return out(input.stage=="pull" and "stop" or "wait",input.stage=="pull" and "pull_prerequisites_changed" or "waiting_out_of_combat",p.targetGuid,quest) end
     local ready=self.healthKnown==true and uint(self.health) and uint(self.maxHealth) and self.maxHealth>0 and self.health*100>=self.maxHealth*tuning.minimum_health
     if self.classId==4 then ready=ready and self.powerKnown==true and self.powerType==3 and uint(self.power) and self.power>=tuning.minimum_energy
@@ -136,7 +144,7 @@ function M.practice_lifecycle(input)
         local percent=self.classId==5 and tuning.priest_mana or tuning.mage_mana
         ready=ready and self.powerKnown==true and (self.powerType or 0)==0 and uint(self.power) and uint(pool) and self.power>=math.floor((pool*percent+99)/100)
     end
-    if not ready then return out(input.stage=="pull" and "stop" or "wait",input.stage=="pull" and "pull_prerequisites_changed" or "recovering_before_next_pull",p.targetGuid,quest) end
+    if not ready then return out("wait","recovering_before_next_pull",p.targetGuid,quest) end
     if input.stage=="pull" then return out("pull",phase,p.targetGuid,quest,finishing) end
     if input.stage~="tick" then return refuse end
     local best,selected=tuning.max_range*tuning.max_range,nil
@@ -144,10 +152,11 @@ function M.practice_lifecycle(input)
         local p=type(c)=="table" and motion_point(c)
         if p and northshire(p) then
             local d=distance2(input.clientPosition,p)
-            -- A tied or worse row cannot replace the already valid winner.
-            -- Validate identity/eligibility only for an actual improvement;
-            -- every row and its geometry still participates in the choice.
-            if d<tuning.max_range*tuning.max_range and (not selected or tuning.prefer_nearest and d<best or not tuning.prefer_nearest and d>best) and practice_target(c,tuning) and unclaimed(c) then best,selected=d,c end
+            -- Break equal distances by the whole decimal GUID. Validate only
+            -- candidates that can replace the current eligible winner.
+            if d<tuning.max_range*tuning.max_range and (not selected or tuning.prefer_nearest and d<best or not tuning.prefer_nearest and d>best or
+               d==best and type(c.guid)=="string" and (#c.guid<#selected.guid or #c.guid==#selected.guid and c.guid<selected.guid)) and
+               practice_target(c,tuning) and unclaimed(c) then best,selected=d,c end
         end
     end
     return out(selected and "select" or "wait",selected and "fighting_observed_young_wolf" or "waiting_for_observed_level_one_young_wolf",selected and selected.guid or "0",quest)
