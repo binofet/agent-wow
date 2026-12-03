@@ -90,8 +90,8 @@ packet_mode.add_argument("--capture-viewer-wire", type=Path,
                          help="save replayable public synthetic scene frames to a new local NDJSON file")
 packet_mode.add_argument("--observed-packets", type=Path, metavar="FRESH_LOCAL_FILE",
                          help="follow a fresh, private session-start packet capture from the watched Buddy")
-parser.add_argument("--camera-zoom-out", type=camera_zoom, default=10, metavar="0..20",
-                    help="initial zoom-out amount in the addon's camera units (default: 10)")
+parser.add_argument("--camera-zoom-out", type=camera_zoom, metavar="0..20",
+                    help="initial zoom-out amount (default: 0 on the desktop, 10 on an isolated display)")
 parser.add_argument("--camera-orbit", choices=("none", "left", "right"), default="none",
                     help="orbit once after entering the world, before the framing screenshot (default: none)")
 parser.add_argument("--ui-source", type=Path, metavar="GAME_DIR",
@@ -120,6 +120,8 @@ NAME, PORT, GUID, SESSION = args.name, str(args.port), args.guid, args.session
 DISPLAY_NUMBER, ADDRESS = args.display_number, args.address
 DESKTOP = DISPLAY_NUMBER == "desktop"
 RECORDING = not DESKTOP or args.record_desktop
+if args.camera_zoom_out is None:
+    args.camera_zoom_out = 0 if DESKTOP else 10
 if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
@@ -280,26 +282,31 @@ def stop_child(process, signum, timeout):
     return result
 
 
+def flush_encoder(encoder, *, canceled_before_encoder_output=False, desktop_eof=False):
+    flush = stop_child(encoder, signal.SIGINT, 10)
+    if flush["action"] == "already_exited" and not (desktop_eof and flush["returncode"] == 0):
+        flush["error"] = f"encoder exited before requested flush with code {flush['returncode']}"
+    elif (flush["returncode"] not in (0, 255, None)
+          and not (canceled_before_encoder_output and flush["returncode"] == -signal.SIGINT)):
+        flush["error"] = f"encoder flush returned {flush['returncode']}"
+    if "error" not in flush:
+        try:
+            with (WORK / "encoder.log").open(errors="replace") as lines:
+                if any(re.match(r"^(?:\[[^\]]+\] )?\[(?:error|fatal)\] ", line) for line in lines):
+                    flush["error"] = "encoder reported an error; see encoder.log"
+        except OSError as error:
+            flush["error"] = f"cannot verify encoder.log: {error}"
+    return flush
+
+
 def cleanup(env, *, canceled_before_encoder_output=False, desktop_eof=False):
     outcomes = {}
     if "encoder" in children:
         encoder = children["encoder"]
-        flush = stop_child(encoder, signal.SIGINT, 10)
-        outcomes["encoder_flush"] = flush
-        if flush["action"] == "already_exited" and not (desktop_eof and flush["returncode"] == 0):
-            flush["error"] = f"encoder exited before requested flush with code {flush['returncode']}"
-        elif (flush["returncode"] not in (0, 255, None)
-              and not (canceled_before_encoder_output and flush["returncode"] == -signal.SIGINT)):
-            flush["error"] = f"encoder flush returned {flush['returncode']}"
+        outcomes["encoder_flush"] = flush_encoder(encoder, canceled_before_encoder_output=canceled_before_encoder_output,
+                                                  desktop_eof=desktop_eof)
         if encoder.poll() is None:
             outcomes["encoder"] = stop_child(encoder, signal.SIGTERM, 5)
-        if "error" not in flush:
-            try:
-                with (WORK / "encoder.log").open(errors="replace") as lines:
-                    if any(re.match(r"^(?:\[[^\]]+\] )?\[(?:error|fatal)\] ", line) for line in lines):
-                        flush["error"] = "encoder reported an error; see encoder.log"
-            except OSError as error:
-                flush["error"] = f"cannot verify encoder.log: {error}"
 
     prefix = WORK / ".proton/pfx"
     if "renderer" in children and prefix.is_dir():
@@ -342,7 +349,7 @@ def verify_package():
             raise RuntimeError(f"The copied addon pin does not match {addon_name}")
     for needed, name in ((args.ui_source is not None, "ui_profile.py"),
                          (args.audio == "game", "audio_capture.py"),
-                         (args.record_desktop, "desktop_capture.py"),
+                         (DESKTOP, "desktop_capture.py"),
                          (True, "video_settings.py"), (not DESKTOP, "isolated_input.py")):
         if needed and sha256((PACKAGE / name).read_bytes()).hexdigest() != manifest["launcherFiles"][name]:
             raise RuntimeError(f"{name} does not match the spectator package")
@@ -446,9 +453,10 @@ def prepare(env, video):
     addon_copy = WORK / "Interface" / "AddOns" / "WarcraftBuddySpectator"
     shutil.copytree(ADDON, addon_copy)
     open_recount = "true" if args.ui_source is not None else "false"
+    capture_screenshot = "false" if DESKTOP else "true"
     (addon_copy / "RecorderCamera.lua").write_text(
         f'WarcraftBuddyRecorderCamera = {{ zoomOut = {args.camera_zoom_out}, orbit = "{args.camera_orbit}", '
-        f'openRecount = {open_recount} }}\n'
+        f'openRecount = {open_recount}, captureScreenshot = {capture_screenshot} }}\n'
     )
     (WORK / "WTF").mkdir()
     config = (TEMPLATE / "WTF/Config.wtf").read_text()
@@ -495,6 +503,99 @@ def framing_checkpoint(logfile, env):
     return checkpoint
 
 
+def desktop_framing_checkpoint(env, window, width, height):
+    # The desktop can present normally even when WoW's screenshot writer stalls.
+    captured = subprocess.run([sys.executable, PACKAGE / "desktop_capture.py", "--one-frame", DISPLAY,
+                               WORK, window, str(width), str(height), "1"], env=env, capture_output=True,
+                              check=True, timeout=5).stdout
+    if len(captured) != width * height * 4:
+        raise RuntimeError("the owned viewer did not yield a complete framing image")
+    checkpoint = WORK / "framing-checkpoint.jpg"
+    temporary = WORK / ".framing-checkpoint.jpg"
+    subprocess.run([FFMPEG, "-n", "-v", "error", "-xerror", "-nostdin", "-f", "rawvideo", "-pixel_format", "bgr0",
+                    "-video_size", f"{width}x{height}", "-i", "pipe:0", "-frames:v", "1", temporary], input=captured,
+                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)
+    temporary.replace(checkpoint)
+    return checkpoint
+
+
+DESKTOP_RECORDING_CHILDREN = {"encoder", "desktop_capture", "audio_monitor"}
+
+
+def desktop_recording_child_failed(ending):
+    return (ending.fields["reason"] in ("child_exit", "viewer_window_closed")
+            and ending.fields.get("child") in DESKTOP_RECORDING_CHILDREN)
+
+
+def keep_desktop_viewing(active, reason, *, failed=True):
+    active["video"]["recordingError" if failed else "recordingEnded"] = str(reason)
+    cleanup_results = {}
+    for role, signum in (("encoder", signal.SIGINT), ("desktop_capture", signal.SIGTERM),
+                         ("audio_monitor", signal.SIGTERM)):
+        if role in children:
+            process = children[role]
+            if role == "encoder":
+                has_segment = (WORK / (NAME.lower() + "-view-000.mkv")).exists()
+                outcome = flush_encoder(process, canceled_before_encoder_output=not has_segment, desktop_eof=not failed)
+            else:
+                outcome = stop_child(process, signum, 5)
+            cleanup_results[role] = outcome
+            if process.poll() is not None:
+                del children[role]
+                if role == "encoder":
+                    active.pop("encoderPid", None)
+    active["video"]["recordingCleanup"] = cleanup_results
+    status("viewing", **active)
+
+
+def handle_desktop_recording_exit(active, ending):
+    if ending.fields["reason"] == "viewer_window_closed":
+        keep_desktop_viewing(active, "the owned window stopped providing frames", failed=False)
+    else:
+        keep_desktop_viewing(active, f"{ending.fields['child']} exited with code {ending.fields['returncode']}")
+
+
+def start_recording(active, env, video, audio, logfile, video_segment, audio_segment):
+    outfile = WORK / (NAME.lower() + "-view-%03d.mkv")
+    check_stop(logfile)
+    _, _, width, height = window_rect(active["window"], env)
+    active["video"]["capturedViewport"] = {"width": width, "height": height}
+    start_encoder(active["window"], outfile, env, audio, video,
+                  desktop_size=(width, height) if args.record_desktop else None)
+    active.update(encoderPid=children["encoder"].pid, output=str(outfile))
+    if audio_segment is not None or video_segment is not None:
+        status("starting_encoder", **active)
+    if video_segment is not None:
+        wait_for(lambda: recorded_video(video_segment), 12, "encoder did not produce desktop video packets", logfile)
+        active["video"]["trackReady"] = True
+        if "framingCheckpoint" not in active:
+            temporary = WORK / ".framing-checkpoint.jpg"
+            checkpoint = WORK / "framing-checkpoint.jpg"
+            try:
+                subprocess.run([FFMPEG, "-y", "-v", "error", "-xerror", "-nostdin", "-i", video_segment,
+                                "-map", "0:v:0", "-frames:v", "1", temporary], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)
+                temporary.replace(checkpoint)
+                active["framingCheckpoint"] = str(checkpoint)
+                active["camera"]["checkpointSource"] = "owned_recording"
+            except (OSError, subprocess.SubprocessError) as error:
+                active["camera"]["encodedCheckpointError"] = str(error)
+    if audio_segment is not None:
+        from audio_capture import inspect_audio_track
+
+        def track_ready():
+            if not audio_segment.is_file():
+                return False
+            track = inspect_audio_track(audio_segment)
+            if track["trackReady"]:
+                active["audio"].update(track)
+            return track["trackReady"]
+
+        wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
+    active["recordingStartedAt"] = time.time()
+    status("recording", **active)
+
+
 def observer_command():
     command = [VIEWER, "-trace", "--keep-open", "--listen-ip", ADDRESS, "--buddy-name", NAME, "--buddy-guid", GUID]
     if args.party_chat:
@@ -532,7 +633,6 @@ def record(env):
     audio = None
     audio_segment = None
     video_segment = None
-    video_started = False
     if args.ui_source is not None:
         active["uiProfile"] = "copied"
     try:
@@ -585,52 +685,49 @@ def record(env):
                  "spectator did not enter the world", logfile)
         active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit}
         status("framing", **active)
-        active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
-        check_stop(logfile)
-        if not RECORDING:
-            status("viewing", **active)
+        if DESKTOP:
+            try:
+                window = desktop_window(env)
+                if window is None:
+                    raise RuntimeError("could not identify the copied game window on the desktop")
+                active["window"] = window
+                _, _, width, height = window_rect(window, env)
+                active["framingCheckpoint"] = str(desktop_framing_checkpoint(env, window, width, height))
+                active["camera"]["checkpointSource"] = "initial_owned_window"
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                active["camera"]["checkpointError"] = str(error)
         else:
-            if args.record_desktop:
-                def owned_window_ready():
-                    window = desktop_window(env)
-                    if window is not None:
-                        active["window"] = window
-                    return window is not None
-
-                wait_for(owned_window_ready, 10, "could not identify the copied game window on the desktop", logfile)
-                video_segment = WORK / (NAME.lower() + "-view-000.mkv")
-            outfile = WORK / (NAME.lower() + "-view-%03d.mkv")
-            if audio is not None:
-                audio_segment = WORK / (NAME.lower() + "-view-000.mkv")
-            check_stop(logfile)
-            _, _, width, height = window_rect(active["window"], env)
-            active["video"]["capturedViewport"] = {"width": width, "height": height}
-            start_encoder(active["window"], outfile, env, audio, video,
-                          desktop_size=(width, height) if args.record_desktop else None)
-            active.update(encoderPid=children["encoder"].pid, output=str(outfile))
-            if audio_segment is not None or video_segment is not None:
-                status("starting_encoder", **active)
-            if video_segment is not None:
-                wait_for(lambda: recorded_video(video_segment), 12, "encoder did not produce desktop video packets", logfile)
-                video_started = True
-                active["video"]["trackReady"] = True
-            if audio_segment is not None:
-                from audio_capture import inspect_audio_track
-
-                def track_ready():
-                    if not audio_segment.is_file():
-                        return False
-                    track = inspect_audio_track(audio_segment)
-                    if track["trackReady"]:
-                        active["audio"].update(track)
-                    return track["trackReady"]
-
-                wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
-            active["recordingStartedAt"] = time.time()
-            status("recording", **active)
+            active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
+        check_stop(logfile)
+        if not RECORDING or "window" not in active:
+            if RECORDING:
+                keep_desktop_viewing(active, "desktop framing checkpoint is unavailable")
+            else:
+                status("viewing", **active)
+        else:
+            first_segment = WORK / (NAME.lower() + "-view-000.mkv")
+            video_segment = first_segment if args.record_desktop else None
+            audio_segment = first_segment if audio is not None else None
+            try:
+                start_recording(active, env, video, audio, logfile, video_segment, audio_segment)
+            except RecordingEnded as ending:
+                if not args.record_desktop or not desktop_recording_child_failed(ending):
+                    raise
+                handle_desktop_recording_exit(active, ending)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                if not args.record_desktop:
+                    raise
+                keep_desktop_viewing(active, error)
         while True:
-            check_stop(logfile)
-            if args.record_desktop and update_capture_health(active["video"]):
+            try:
+                check_stop(logfile)
+            except RecordingEnded as ending:
+                if not args.record_desktop or not desktop_recording_child_failed(ending):
+                    raise
+                handle_desktop_recording_exit(active, ending)
+            if (args.record_desktop and "recordingStartedAt" in active
+                    and not {"recordingError", "recordingEnded"} & active["video"].keys()
+                    and update_capture_health(active["video"])):
                 status("recording", **active)
             time.sleep(1)
     except RecordingEnded as ending:
@@ -650,7 +747,7 @@ def record(env):
             update_capture_health(active["video"])
             video_ready = recorded_video(video_segment)
             active["video"]["trackReady"] = video_ready
-            if not video_ready and (video_started or video_segment.exists()):
+            if not video_ready and ("recordingStartedAt" in active or video_segment.exists()):
                 outcomes["video_track"] = {"error": "the finalized first segment has no recorded desktop video packets"}
         if audio is not None:
             outcomes["audio_runtime"] = audio.release(children)
@@ -663,7 +760,9 @@ def record(env):
                 video_ready = video_segment is not None and active["video"]["trackReady"]
                 if (started or video_ready) and not track["trackReady"]:
                     outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
-        failed = not clean_stop or any("error" in outcome for outcome in outcomes.values())
+        failed = (not clean_stop or "recordingError" in active.get("video", {})
+                  or any("error" in outcome for outcome in active.get("video", {}).get("recordingCleanup", {}).values())
+                  or any("error" in outcome for outcome in outcomes.values()))
         status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
     return int(failed)
 
