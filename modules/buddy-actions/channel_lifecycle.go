@@ -15,6 +15,18 @@ import (
 // Every operation is identified within the authenticated body, independently
 // of its self/unit/object/ground target and the byte-sized wire cast counter.
 func (s *Service) initializeSpellLifecycleLocked(op *supportAttempt, channel bool, visit uint64) error {
+	revision, err := s.nextOperationRevisionLocked()
+	if err != nil {
+		return err
+	}
+	op.view.OperationRevision = revision
+	op.view.VisitId = visit
+	op.lifecycleSession, op.lifecycleSelf = s.sessionID, s.selfGUID
+	op.selfChannel = channel
+	return nil
+}
+
+func (s *Service) nextOperationRevisionLocked() (uint64, error) {
 	if s.spellOperationEpoch == 0 {
 		entropy := s.spellOperationEntropy
 		if entropy == nil {
@@ -22,24 +34,20 @@ func (s *Service) initializeSpellLifecycleLocked(op *supportAttempt, channel boo
 		}
 		var epoch [8]byte
 		if _, err := io.ReadFull(entropy, epoch[:]); err != nil {
-			return status.Error(codes.Unavailable, "spell operation identity entropy unavailable")
+			return 0, status.Error(codes.Unavailable, "operation identity entropy unavailable")
 		}
 		s.spellOperationEpoch = binary.LittleEndian.Uint64(epoch[:])
 		if s.spellOperationEpoch == 0 {
-			return status.Error(codes.Unavailable, "nonzero spell operation identity required")
+			return 0, status.Error(codes.Unavailable, "nonzero operation identity required")
 		}
 	}
 	// Random instance identity prevents a same-SID module recreation from
 	// restarting the exact cancellation revision at one. Never wrap/reuse it.
 	if s.spellOperationSequence == math.MaxUint64 || s.spellOperationEpoch > math.MaxUint64-(s.spellOperationSequence+1) {
-		return status.Error(codes.ResourceExhausted, "spell operation revision exhausted")
+		return 0, status.Error(codes.ResourceExhausted, "operation revision exhausted")
 	}
 	s.spellOperationSequence++
-	op.view.OperationRevision = s.spellOperationEpoch + s.spellOperationSequence
-	op.view.VisitId = visit
-	op.lifecycleSession, op.lifecycleSelf = s.sessionID, s.selfGUID
-	op.selfChannel = channel
-	return nil
+	return s.spellOperationEpoch + s.spellOperationSequence, nil
 }
 
 // The legacy helper name remains internal compatibility. Channels belong to

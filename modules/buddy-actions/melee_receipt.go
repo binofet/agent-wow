@@ -7,15 +7,17 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
 const meleeReceiptLimit = 3 * time.Second
 
 type meleeAttempt struct {
-	view  actionsv1.MeleeOperation
-	token string
-	until time.Time
+	startScope *modv1.TransportScope
+	view       actionsv1.MeleeOperation
+	token      string
+	until      time.Time
 }
 
 // A policy swing outlives its START receipt. Keep the separate STOP under its
@@ -35,19 +37,24 @@ func (s *Service) observeOwnMeleeActivityLocked(target uint64) {
 	}
 }
 
-// A body can still see the owner's portal while an attack prevents movement.
-// A fresh exact corpse proves the original victim cannot keep fighting. It
-// never establishes a successful START or resolves a different pending STOP.
-func (s *Service) reconcileEncounterSwingLocked(ctx context.Context) {
+func (s *Service) unacknowledgedWrittenSwingLocked() bool {
 	swing, op := s.encounterSwing, s.meleeOp
-	if s.closed || swing.target == 0 && !s.state.AutoAttackUnconfirmed {
-		return
-	}
-	unacknowledged := op != nil && op.view.Enabled && op.view.TransportWritten && op.view.Phase == "outcome_unconfirmed_no_retry" &&
+	return swing.target != 0 && op != nil && op.view.Enabled && op.view.TransportWritten && op.view.Phase == "outcome_unconfirmed_no_retry" &&
 		op.view.SelfGuid == s.selfGUID && op.view.VisitId == swing.visit && op.view.TargetGuid == swing.target &&
 		s.state.AutoAttackRequested && s.autoTarget == swing.target && s.meleeAcknowledgedVisit == 0 &&
 		!s.state.AutoAttacking && s.state.AutoAttackTargetGuid == 0 && !s.state.AutoAttackUnconfirmed &&
 		!s.autoStopping && !swing.stopIssued && swing.otherVictim == 0
+}
+
+// A body can still see the owner's portal while an attack prevents movement.
+// A fresh exact corpse proves the original victim cannot keep fighting. It
+// never establishes a successful START or resolves a different pending STOP.
+func (s *Service) reconcileEncounterSwingLocked(ctx context.Context) {
+	swing := s.encounterSwing
+	if s.closed || swing.target == 0 && !s.state.AutoAttackUnconfirmed {
+		return
+	}
+	unacknowledged := s.unacknowledgedWrittenSwingLocked()
 	now := s.now()
 	if !s.state.AutoAttackUnconfirmed && !unacknowledged && !s.legacyPortalIntentLocked(now) && !now.Before(s.followGoal.until) && s.followPortal.witness == 0 {
 		return
@@ -83,6 +90,7 @@ func (s *Service) retireMeleeOnDeathLocked(w *worldv1.SnapshotResponse) bool {
 		return false
 	}
 	s.endMeleeOperationLocked()
+	clear(s.openMeleeWithdrawals)
 	s.encounterSwing = encounterMeleeSwing{}
 	s.clearAutoAttackLocked()
 	return true
@@ -153,6 +161,7 @@ func (s *Service) meleeWorldBoundaryLocked(code uint32, p []byte) {
 }
 
 func (s *Service) clearPreviousVisitMeleeLocked() {
+	clear(s.openMeleeWithdrawals)
 	op := s.meleeOp
 	if s.encounterSwing.target != 0 && s.encounterSwing.visit == s.encounterVisit.revision {
 		s.encounterSwing = encounterMeleeSwing{}
@@ -191,6 +200,9 @@ func (s *Service) settleControlMeleeStopLocked() {
 // outstanding operation, its visit, direction and complete GUID pair.
 // The caller has already checked the complete frame and the attacker GUID.
 func (s *Service) acceptOwnMeleeAttackLocked(target uint64, enabled bool) bool {
+	if handled, accept := s.observeMeleeWithdrawalLocked(target, enabled); handled {
+		return accept
+	}
 	if enabled {
 		s.observeOwnMeleeActivityLocked(target)
 	}
@@ -225,6 +237,9 @@ func (s *Service) acceptOwnMeleeAttackLocked(target uint64, enabled bool) bool {
 		}
 		if enabled {
 			op.view.Phase = "confirmed_attack_start"
+			// A confirmed, subsequently requested distinct attack establishes
+			// a newer realm swing. Keep the original withdrawal receipts.
+			clear(s.openMeleeWithdrawals)
 		} else {
 			op.view.Phase = "confirmed_attack_stop"
 		}

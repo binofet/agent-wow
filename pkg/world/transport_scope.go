@@ -312,6 +312,14 @@ func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv
 			return nil
 		}
 	}
+	if requested != nil && op == opcode.CMSGAttackstop {
+		// A self STOP has no target bytes. Keep its body/visit proof through
+		// the final read drain even when another motion revision intervenes.
+		if len(payload) != 0 || t.exhausted || !sameTransferVisit(t.scope, requested) {
+			return modcb.PacketNotDispatchedError("the selected melee withdrawal's body or visit changed")
+		}
+		return nil
+	}
 	if requested != nil && (op == opcode.CMSGUseItem || op == opcode.CMSGSocketGems) {
 		// Item ownership and its selected target are checked by the caller and realm.
 		// The socket owns the final connection/body/visit boundary.

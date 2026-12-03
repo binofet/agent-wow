@@ -21,6 +21,9 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || target == 0 || r.GetVisitId() == 0 {
 		return nil, status.Error(codes.InvalidArgument, "session, exact caster and target, and current visit required")
 	}
+	if r.ExpectedStartRevision != 0 && !r.Stop {
+		return nil, status.Error(codes.InvalidArgument, "an original START revision applies only to a STOP")
+	}
 	if kind := target >> 48; !r.Stop && (target&0xffffff == 0 || kind != 0xf130 && kind != 0xf150) {
 		return nil, status.Error(codes.InvalidArgument, "melee start requires an exact creature GUID")
 	}
@@ -57,12 +60,12 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 		self.GetGuid() != s.selfGUID || !self.GetPresent() || !self.GetMapKnown() || self.GetMapId() != visit.mapID {
 		return nil, status.Error(codes.FailedPrecondition, "current own world visit is not established")
 	}
-	if r.Stop {
+	if r.Stop && r.ExpectedStartRevision == 0 {
 		// The World read may retire an attack on an observed dead body.
 		if !s.state.AutoAttacking || s.state.AutoAttackTargetGuid != target || s.autoTarget != target || s.meleeAcknowledgedVisit != r.VisitId || s.encounterSwing.stopIssued {
 			return nil, status.Error(codes.FailedPrecondition, "exact active own melee target is not acknowledged")
 		}
-	} else if !s.exactMeleeStartObservedLocked(w, target) {
+	} else if !r.Stop && !s.exactMeleeStartObservedLocked(w, target) {
 		return nil, status.Error(codes.FailedPrecondition, "living controllable caster and selected current attackable creature required")
 	}
 	if !s.admitsPolicyEncounterLocked(ctx, w) {
@@ -72,7 +75,24 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 		return nil, status.FromContextError(err).Err()
 	}
 
+	if r.ExpectedStartRevision != 0 {
+		return s.withdrawRequestedMeleeLocked(ctx, r, w)
+	}
+	var revision uint64
+	if !r.Stop {
+		if s.openMeleeWithdrawals[target] != nil {
+			return nil, status.Error(codes.FailedPrecondition, "earlier withdrawal for this victim still lacks a distinct realm boundary")
+		}
+		revision, err = s.nextOperationRevisionLocked()
+		if err != nil {
+			return nil, err
+		}
+	}
 	op := s.reserveMeleeOperationLocked(token, target, !r.Stop)
+	op.view.OperationRevision = revision
+	if !r.Stop {
+		op.startScope = clonePortalScope(portalObservedWorldScope(w, s.selfGUID))
+	}
 	var code uint32
 	var payload []byte
 	if r.Stop {
