@@ -33,7 +33,13 @@ func TestExpiredLearnedPriorKeepsComposedFriendlyActions(t *testing.T) {
 					setup += `s.rangedOnly={id="explicit",sessionId=frame.session_id,selfGuid="4",mapId=349,visitId="1",creatureEntry=12222,minRangeYards=14,maxRangeYards=36,clearanceYards=2,durationMs=600000,expiresAt=9999999999999,expiresUnixMs=9999999999999}`
 				}
 				source := strings.Replace(withStandingRange(readEncounterBundle(t)), "local function decide(frame)", "local function decide(frame)\n"+setup+"\n", 1)
-				source = strings.Replace(source, "commands.ranged_filter(current,frame,state.sequence,out,ranged_config,ranged_status,out.rangedOffenseEligible and damage_spell or nil,task_view)", "commands.ranged_filter(current,frame,state.sequence,out,ranged_config,ranged_status,out.rangedOffenseEligible and damage_spell or nil,task_view)\nout.fixtureHoldRetained=commands.export_state().data.rangedHold~=nil", 1)
+				// Probe actual state immediately after filtering, independently of
+				// its argument list. A missing hook must fail explicitly.
+				marker := "        if ranged_config and transient_tasks and not task_support_action and not transient_tasks.allow(task_view,current,out.action) then out.action=nil end"
+				if strings.Count(source, marker) != 1 {
+					t.Fatal("post-filter probe marker missing or ambiguous")
+				}
+				source = strings.Replace(source, marker, "        out.fixtureHoldRetained=commands.export_state().data.rangedHold~=nil\n"+marker, 1)
 				h, e := behavior.NewSession(context.Background(), fallbackSession, source)
 				if e != nil {
 					t.Fatal(e)
