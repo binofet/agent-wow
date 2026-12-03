@@ -1044,6 +1044,12 @@ message EncounterCreature {
   // Personal reputation, AI behavior and a future attack are not observations.
   optional bool faction_template_hostile_to_self = 43;
   int32 detect_range_aura_base_yards = 44;
+  // Raw recipient-observed model state, preserving World optional presence.
+  optional uint32 display_id = 45;
+  optional uint32 native_display_id = 46;
+  optional uint32 mount_display_id = 47;
+  optional float scale = 48;
+  optional uint32 unit_bytes_1 = 49;
 }
 message EncounterFlightmaster {
   bool stationary_position_known = 1;

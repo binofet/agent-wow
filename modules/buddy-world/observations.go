@@ -234,6 +234,28 @@ func (s *observations) putItem(p *observed) {
 func creatureSnapshot(p *observed, s *observations, now time.Time) *worldv1.CreatureState {
 	healthKnown := p.known[unitHealth] && p.known[unitMaxHealth] && p.fields[unitMaxHealth] > 0 && p.fields[unitHealth] <= p.fields[unitMaxHealth]
 	r := &worldv1.CreatureState{Guid: p.guid, Entry: p.fields[objectEntry], NpcFlags: p.fields[unitNPCFlags], Present: p.present, MapKnown: p.mapKnown, MapId: p.mapID, PositionKnown: p.positionKnown, X: p.x, Y: p.y, Z: p.z, Orientation: p.orientation, PositionAgeMs: age(now, p.positionAt), PositionRevision: p.positionRevision, ObservationAgeMs: age(now, p.observedAt), HealthKnown: healthKnown, Health: p.fields[unitHealth], MaxHealth: p.fields[unitMaxHealth], AliveKnown: healthKnown, Alive: healthKnown && p.fields[unitHealth] > 0 && p.fields[unitDynamicFlags]&0x20 == 0, UnitFlags: p.fields[unitFlags], DynamicFlags: p.fields[unitDynamicFlags], MovementFlags: p.movementFlags}
+	if p.known[unitDisplayID] {
+		v := p.fields[unitDisplayID]
+		r.DisplayId = &v
+	}
+	if p.known[unitNativeDisplayID] {
+		v := p.fields[unitNativeDisplayID]
+		r.NativeDisplayId = &v
+	}
+	if p.known[unitMountDisplayID] {
+		v := p.fields[unitMountDisplayID]
+		r.MountDisplayId = &v
+	}
+	if p.known[4] {
+		v := math.Float32frombits(p.fields[4])
+		if v > 0 && !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) {
+			r.Scale = &v
+		}
+	}
+	if p.known[unitBytes1] {
+		v := p.fields[unitBytes1]
+		r.UnitBytes_1 = &v
+	}
 	r.FactionTemplate = p.fields[0x37]
 	r.NpcFlagsKnown, r.FactionTemplateKnown = p.known[unitNPCFlags], p.known[0x37]
 	r.UnitFlags_2Known, r.MovementFlagsKnown = p.known[0x3c], p.movementKnown

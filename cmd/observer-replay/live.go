@@ -36,6 +36,7 @@ type liveFrame struct {
 	pose    ViewPose
 	actor   ViewCharacter
 	visuals LiveActionVisuals
+	scene   map[uint64]liveSceneUnit
 }
 
 type liveSequence struct {
@@ -50,7 +51,10 @@ type buddySession struct {
 }
 
 type liveSnapshot struct {
-	Self struct {
+	Owner           liveObservedUnit
+	NearbyPlayers   []liveObservedUnit
+	NearbyCreatures []liveObservedUnit
+	Self            struct {
 		ViewPose
 		LiveActionVisuals
 		GUID             uint64 `json:"guid,string"`
@@ -70,11 +74,7 @@ type liveSnapshot struct {
 		FactionTemplate  uint32
 		WalkSpeed        float32
 		RunSpeed         float32
-		Appearance       *struct {
-			GenderKnown, MountDisplayKnown, CustomizationKnown bool
-			Gender, DisplayID, NativeDisplayID, MountDisplayID uint32
-			Skin, Face, HairStyle, HairColor, FacialHair       uint8
-		}
+		Appearance       *liveAppearance
 	}
 	DiscoveryAnchor *struct {
 		ViewPose
@@ -187,7 +187,7 @@ func (b *liveBuddy) sample(ctx context.Context) (liveFrame, error) {
 			c.VisibleItemsKnown[slot.Slot] = true
 		}
 	}
-	return liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals}, nil
+	return liveFrame{pose: pose, actor: c, visuals: p.LiveActionVisuals, scene: snapshot.scene(p.MapID, p.GUID)}, nil
 }
 
 func (b *liveBuddy) read(ctx context.Context, method string, result any) error {
@@ -322,6 +322,9 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := next.visuals.sendChanges(world, next.actor.GUID, previous.visuals); err != nil {
 					return err
 				}
+				if err := sendLiveScene(world, previous.scene, next.scene, &sequence); err != nil {
+					return err
+				}
 				if err := events.send(world); err != nil {
 					return err
 				}
@@ -378,7 +381,10 @@ func (b *liveBuddy) createSelf(world *worldWire, frame liveFrame, sequence *live
 		return err
 	}
 	sequence.splineID++
-	return frame.visuals.sendChanges(world, frame.actor.GUID, LiveActionVisuals{})
+	if err := frame.visuals.sendChanges(world, frame.actor.GUID, LiveActionVisuals{}); err != nil {
+		return err
+	}
+	return sendLiveScene(world, nil, frame.scene, sequence)
 }
 
 func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFrame, sequence *liveSequence) error {

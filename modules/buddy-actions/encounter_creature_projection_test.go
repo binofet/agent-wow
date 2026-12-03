@@ -24,6 +24,7 @@ func TestEncounterCreatureProjectsEveryWorldFact(t *testing.T) {
 		DistanceToSelfObservedKnown: true, DistanceToSelfObserved: 15, DistanceToOwnerObservedKnown: true, DistanceToOwnerObserved: 17,
 		MovementFlags: 1, FactionTemplate: 14, TargetKnown: true, TargetGuid: 93, UnitFlags_2: 2,
 		AttackVictimKnown: true, AttackVictimGuid: 74, AttackAgeMs: 32,
+		DisplayId: proto.Uint32(5489), NativeDisplayId: proto.Uint32(5489), MountDisplayId: proto.Uint32(123), Scale: proto.Float32(101), UnitBytes_1: proto.Uint32(7),
 		Trajectory:       &worldv1.CreatureTrajectory{Known: true, DurationMs: 490, Cyclic: true},
 		CombatReachKnown: true, CombatReach: 2.75, LevelKnown: true, Level: 48, UnitFlagsKnown: true, DynamicFlagsKnown: true,
 		ActiveCast:              &worldv1.CreatureCast{SpellId: 2054, CastCount: 2, RemainingMs: 717, TargetGuid: 83, Revision: 17},
@@ -75,6 +76,7 @@ func TestEncounterCreatureProjectsEveryWorldFact(t *testing.T) {
 			}
 		})
 	}
+	c.DisplayId, c.NativeDisplayId, c.MountDisplayId, c.Scale, c.UnitBytes_1 = nil, nil, nil, nil, nil
 	c.LevelKnown = false
 	c.Level = 0xffffffff
 	c.ActiveCast = nil
@@ -86,17 +88,18 @@ func TestEncounterCreatureProjectsEveryWorldFact(t *testing.T) {
 	c.UnitFlags_2, c.UnitFlags_2Known = 0x8, false
 	c.MovementFlagsKnown = false
 	row := encounterTestRead(t, s, f).Targets[encounterGUID(c.Guid)]
-	if row.Level != nil || row.LevelKnown || row.ActiveCast != nil || row.PositionAgeMs != nil || row.DistanceToSelfObserved != nil ||
+	if row.DisplayId != nil || row.NativeDisplayId != nil || row.MountDisplayId != nil || row.Scale != nil || row.UnitBytes_1 != nil || row.Level != nil || row.LevelKnown || row.ActiveCast != nil || row.PositionAgeMs != nil || row.DistanceToSelfObserved != nil ||
 		row.DistanceToOwnerObserved != nil || row.DynamicFlags != nil || row.NpcFlags != nil || row.UnitFlags_2 != nil || row.MovementFlags != nil {
 		t.Fatal("unknown observations were emitted as exact", row)
 	}
+	c.DisplayId, c.NativeDisplayId, c.MountDisplayId, c.Scale, c.UnitBytes_1 = proto.Uint32(0), proto.Uint32(0), proto.Uint32(0), proto.Float32(1), proto.Uint32(0)
 	c.LevelKnown = true
 	c.Level = 45
 	c.NpcFlagsKnown, c.UnitFlags_2Known, c.MovementFlagsKnown, c.DynamicFlagsKnown = true, true, true, true
 	c.MovementFlags, c.DynamicFlags, c.NpcFlags, c.UnitFlags_2 = 0, 0, 0, 0
 	c.DistanceToSelfObservedKnown, c.DistanceToSelfObserved = true, 0
 	row = encounterTestRead(t, s, f).Targets[encounterGUID(c.Guid)]
-	if row.NpcFlags == nil || row.GetNpcFlags() != 0 || row.UnitFlags_2 == nil || row.GetUnitFlags_2() != 0 || row.MovementFlags == nil || row.GetMovementFlags() != 0 ||
+	if row.DisplayId == nil || row.GetDisplayId() != 0 || row.NativeDisplayId == nil || row.GetNativeDisplayId() != 0 || row.MountDisplayId == nil || row.GetMountDisplayId() != 0 || row.UnitBytes_1 == nil || row.GetUnitBytes_1() != 0 || row.Scale == nil || row.GetScale() != 1 || row.NpcFlags == nil || row.GetNpcFlags() != 0 || row.UnitFlags_2 == nil || row.GetUnitFlags_2() != 0 || row.MovementFlags == nil || row.GetMovementFlags() != 0 ||
 		row.DynamicFlags == nil || row.GetDynamicFlags() != 0 || row.DistanceToSelfObserved == nil || row.GetDistanceToSelfObserved() != 0 || row.GetLevel() != 45 {
 		t.Fatal("observed zero values lost", row)
 	}

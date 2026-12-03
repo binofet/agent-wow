@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ÞÑ
+ùÓ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ì
 PlayerState
 guid (Rguid
@@ -554,7 +554,7 @@ session_id (	R	sessionId
 $QueryMovingTransportTemplateResponse
 phase (	Rphase+
 transport_written (RtransportWrittenK
-template (2/.warcraftbuddy.world.v1.MovingTransportTemplateRtemplate"ð
+template (2/.warcraftbuddy.world.v1.MovingTransportTemplateRtemplate"‹
 CreatureState
 guid (Rguid
 entry (Rentry
@@ -612,7 +612,19 @@ activeCast:
 faction_template_known, (RfactionTemplateKnown+
 unit_flags_2_known- (RunitFlags2Known0
 movement_flags_known. (RmovementFlagsKnownQ
-visible_auras/ (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAuras"ò
+visible_auras/ (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAuras"
+
+display_id0 (H R	displayIdˆ/
+native_display_id1 (HRnativeDisplayIdˆ-
+mount_display_id2 (HRmountDisplayIdˆ
+scale3 (HRscaleˆ%
+unit_bytes_14 (HR
+unitBytes1ˆB
+_display_idB
+_native_display_idB
+_mount_display_idB
+_scaleB
+_unit_bytes_1"ò
 VisibleCreatureAuras
 complete (Rcomplete
 revision (RrevisionA
@@ -942,7 +954,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-Õß
+ðá
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2029,7 +2041,7 @@ type_flags (H R	typeFlagsˆ
 rank (HRrankˆB
 _type_flagsB	
 _familyB
-_rank"Ó
+_rank"î
 EncounterCreature
 guid (Rguid
 entry (Rentry
@@ -2087,7 +2099,14 @@ RdistanceToOwnerObservedˆ4
 template_entry) (HRtemplateEntryˆQ
 visible_auras* (2,.warcraftbuddy.world.v1.VisibleCreatureAurasRvisibleAurasK
  faction_template_hostile_to_self+ (HRfactionTemplateHostileToSelfˆ>
-detect_range_aura_base_yards, (RdetectRangeAuraBaseYardsB	
+detect_range_aura_base_yards, (RdetectRangeAuraBaseYards"
+
+display_id- (HR	displayIdˆ/
+native_display_id. (HRnativeDisplayIdˆ-
+mount_display_id/ (HRmountDisplayIdˆ
+scale0 (HRscaleˆ%
+unit_bytes_11 (HR
+unitBytes1ˆB	
 _map_idB
 _aliveB
 _combat_reachB
@@ -2101,7 +2120,12 @@ _npc_flagsB
 _distance_to_self_observedB
 _distance_to_owner_observedB
 _template_entryB#
-!_faction_template_hostile_to_self"Œ
+!_faction_template_hostile_to_selfB
+_display_idB
+_native_display_idB
+_mount_display_idB
+_scaleB
+_unit_bytes_1"Œ
 EncounterFlightmaster:
 stationary_position_known (RstationaryPositionKnown&
 position_age_ms (RpositionAgeMs,

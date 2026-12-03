@@ -4260,9 +4260,15 @@ type CreatureState struct {
 	UnitFlags_2Known        bool `protobuf:"varint,45,opt,name=unit_flags_2_known,json=unitFlags2Known,proto3" json:"unit_flags_2_known,omitempty"`
 	MovementFlagsKnown      bool `protobuf:"varint,46,opt,name=movement_flags_known,json=movementFlagsKnown,proto3" json:"movement_flags_known,omitempty"`
 	// Omitted until this visible creature has a usable same-visit aura update.
-	VisibleAuras  *VisibleCreatureAuras `protobuf:"bytes,47,opt,name=visible_auras,json=visibleAuras,proto3" json:"visible_auras,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	VisibleAuras *VisibleCreatureAuras `protobuf:"bytes,47,opt,name=visible_auras,json=visibleAuras,proto3" json:"visible_auras,omitempty"`
+	// Raw recipient-visible model fields; absence means not observed this visit.
+	DisplayId       *uint32  `protobuf:"varint,48,opt,name=display_id,json=displayId,proto3,oneof" json:"display_id,omitempty"`
+	NativeDisplayId *uint32  `protobuf:"varint,49,opt,name=native_display_id,json=nativeDisplayId,proto3,oneof" json:"native_display_id,omitempty"`
+	MountDisplayId  *uint32  `protobuf:"varint,50,opt,name=mount_display_id,json=mountDisplayId,proto3,oneof" json:"mount_display_id,omitempty"`
+	Scale           *float32 `protobuf:"fixed32,51,opt,name=scale,proto3,oneof" json:"scale,omitempty"`
+	UnitBytes_1     *uint32  `protobuf:"varint,52,opt,name=unit_bytes_1,json=unitBytes1,proto3,oneof" json:"unit_bytes_1,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *CreatureState) Reset() {
@@ -4622,6 +4628,41 @@ func (x *CreatureState) GetVisibleAuras() *VisibleCreatureAuras {
 		return x.VisibleAuras
 	}
 	return nil
+}
+
+func (x *CreatureState) GetDisplayId() uint32 {
+	if x != nil && x.DisplayId != nil {
+		return *x.DisplayId
+	}
+	return 0
+}
+
+func (x *CreatureState) GetNativeDisplayId() uint32 {
+	if x != nil && x.NativeDisplayId != nil {
+		return *x.NativeDisplayId
+	}
+	return 0
+}
+
+func (x *CreatureState) GetMountDisplayId() uint32 {
+	if x != nil && x.MountDisplayId != nil {
+		return *x.MountDisplayId
+	}
+	return 0
+}
+
+func (x *CreatureState) GetScale() float32 {
+	if x != nil && x.Scale != nil {
+		return *x.Scale
+	}
+	return 0
+}
+
+func (x *CreatureState) GetUnitBytes_1() uint32 {
+	if x != nil && x.UnitBytes_1 != nil {
+		return *x.UnitBytes_1
+	}
+	return 0
 }
 
 type VisibleCreatureAuras struct {
@@ -7085,7 +7126,7 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"$QueryMovingTransportTemplateResponse\x12\x14\n" +
 	"\x05phase\x18\x01 \x01(\tR\x05phase\x12+\n" +
 	"\x11transport_written\x18\x02 \x01(\bR\x10transportWritten\x12K\n" +
-	"\btemplate\x18\x03 \x01(\v2/.warcraftbuddy.world.v1.MovingTransportTemplateR\btemplate\"\xf0\x0e\n" +
+	"\btemplate\x18\x03 \x01(\v2/.warcraftbuddy.world.v1.MovingTransportTemplateR\btemplate\"\x8b\x11\n" +
 	"\rCreatureState\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x14\n" +
 	"\x05entry\x18\x02 \x01(\rR\x05entry\x12\x1b\n" +
@@ -7143,7 +7184,19 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\x16faction_template_known\x18, \x01(\bR\x14factionTemplateKnown\x12+\n" +
 	"\x12unit_flags_2_known\x18- \x01(\bR\x0funitFlags2Known\x120\n" +
 	"\x14movement_flags_known\x18. \x01(\bR\x12movementFlagsKnown\x12Q\n" +
-	"\rvisible_auras\x18/ \x01(\v2,.warcraftbuddy.world.v1.VisibleCreatureAurasR\fvisibleAuras\"\xf2\x01\n" +
+	"\rvisible_auras\x18/ \x01(\v2,.warcraftbuddy.world.v1.VisibleCreatureAurasR\fvisibleAuras\x12\"\n" +
+	"\n" +
+	"display_id\x180 \x01(\rH\x00R\tdisplayId\x88\x01\x01\x12/\n" +
+	"\x11native_display_id\x181 \x01(\rH\x01R\x0fnativeDisplayId\x88\x01\x01\x12-\n" +
+	"\x10mount_display_id\x182 \x01(\rH\x02R\x0emountDisplayId\x88\x01\x01\x12\x19\n" +
+	"\x05scale\x183 \x01(\x02H\x03R\x05scale\x88\x01\x01\x12%\n" +
+	"\funit_bytes_1\x184 \x01(\rH\x04R\n" +
+	"unitBytes1\x88\x01\x01B\r\n" +
+	"\v_display_idB\x14\n" +
+	"\x12_native_display_idB\x13\n" +
+	"\x11_mount_display_idB\b\n" +
+	"\x06_scaleB\x0f\n" +
+	"\r_unit_bytes_1\"\xf2\x01\n" +
 	"\x14VisibleCreatureAuras\x12\x1a\n" +
 	"\bcomplete\x18\x01 \x01(\bR\bcomplete\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\x12A\n" +
@@ -7544,6 +7597,7 @@ func file_modules_buddy_world_world_proto_init() {
 	file_modules_buddy_world_world_proto_msgTypes[24].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[25].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[26].OneofWrappers = []any{}
+	file_modules_buddy_world_world_proto_msgTypes[30].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[31].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[32].OneofWrappers = []any{}
 	type x struct{}
