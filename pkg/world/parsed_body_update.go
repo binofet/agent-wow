@@ -18,6 +18,7 @@ import (
 // object update. A skipped revision, physical write, or other incoming movement
 // can never join this interval. The session mutex protects these fields.
 type parsedBodyUpdates struct {
+	receivedCoverage      receivedBodyCoverage
 	ratePending           bool
 	canFlyPending         bool
 	through, pending      uint64
@@ -146,8 +147,15 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	if (stunState == "active" || stunState == "idle" || stunState == "unknown") && (!sameBodyScope(u.stunScope, scope) || scope.MotionRevision > u.stunRevision) {
 		u.stunRevision, u.stunKnown, u.stunActive, u.stunScope = scope.MotionRevision, stunState != "unknown", stunState == "active", cloneTransportScope(scope)
 	}
+	// Preserve separately committed positive receipts even when the other
+	// producer has already advanced the latest contiguous range past this one.
+	settledHarmless := result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
+	coverageChanged := u.receivedCoverage.observe(scope, objectUpdate, settledHarmless)
 	same := sameBodyScope(u.scope, scope)
 	if same && scope.MotionRevision <= u.through {
+		if coverageChanged {
+			u.signal()
+		}
 		return
 	}
 	if !same {
@@ -294,6 +302,12 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	}
 	if u.pending == current.MotionRevision && (!same || u.through < current.MotionRevision) {
 		return modcb.BodyUpdateMissing, true
+	}
+	// A current received own body is not an old client movement attempt.
+	// Require its exact original scope and every intervening revision's positive
+	// classification; current channel/control and physical checks still follow.
+	if modsession.IsSettledBodySource(ctx) && proto.Equal(s.parsedOwnPose.GetTransportScope(), before) && u.receivedCoverage.covers(before, current) {
+		return "", false
 	}
 	return unobservedBodyUpdate, false
 }
