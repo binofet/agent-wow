@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
@@ -195,5 +199,50 @@ func TestScopedBodyMovementOwnerLoopRefusesEveryQueuedOldSameMapVisit(t *testing
 				t.Fatal("old body input changed replacement visit; only required ACK is allowed", op, conn.opcodes)
 			}
 		})
+	}
+}
+
+func TestBodyScopeRefusalDiagnosesFinalReservationWithoutExposingConnection(t *testing.T) {
+	conn := &scopeWriteConn{}
+	e := scopedBodyEngine(t, conn)
+	e.transport.scope.ConnectionId = "private-current-connection-token"
+	e.publishTransportScope()
+	requested := e.transport.snapshot()
+	requested.ConnectionId = "private-request-connection-token"
+	before := requested.MotionRevision
+	e.beforeScopedWrite = func() error {
+		e.transport.scope.MotionRevision++
+		e.publishTransportScope()
+		return nil
+	}
+	_, entered, err := e.writeContext(context.Background(), opcode.MSGMoveHeartbeat, scopedBodyPacket(t, opcode.MSGMoveHeartbeat), requested)
+	if entered || conn.writes != 0 || !modcb.PacketWasNotDispatched(err) || status.Code(err) != codes.PermissionDenied {
+		t.Fatal("diagnostic changed known-unsent custody", entered, conn.writes, err)
+	}
+	message := status.Convert(err).Message()
+	for _, want := range []string{"body input transport scope is absent or no longer current", "reason=scope_mismatch", "scope_equal=false", "connection_same=false", "body_input=false", "route_body_input=false", "diff=connection_id,motion_revision", "requested={present:true", "current={present:true"} {
+		if !strings.Contains(message, want) {
+			t.Fatal("missing final reservation fact", want, message)
+		}
+	}
+	if strings.Contains(message, "private-") || requested.MotionRevision != before || e.transport.scope.MotionRevision != before+1 {
+		t.Fatal("connection leaked or observation mutated", message)
+	}
+}
+
+func TestBodyScopeDiagnosticHandlesAbsentScopeAndRedactsNestedWitness(t *testing.T) {
+	e := &engine{}
+	message := e.bodyScopeRefusalDiagnostic(context.Background(), nil)
+	if !strings.Contains(message, "reason=current_absent") || !strings.Contains(message, "requested={present:false") {
+		t.Fatal(message)
+	}
+	e = scopedBodyEngine(t, &scopeWriteConn{})
+	e.transport.scope.WorldTransfer = &modv1.ObservedWorldTransfer{ConnectionId: "private-nested-current-token"}
+	requested := e.transport.snapshot()
+	requested.WorldTransfer.ConnectionId = "private-nested-request-token"
+	ctx := modsession.WithRouteBodyInput(context.Background(), false)
+	message = e.bodyScopeRefusalDiagnostic(ctx, requested)
+	if !strings.Contains(message, "diff=world_transfer") || !strings.Contains(message, "body_input=true route_body_input=true") || strings.Contains(message, "private-") {
+		t.Fatal("diagnostic lost marker/witness facts or exposed nested contents", message)
 	}
 }

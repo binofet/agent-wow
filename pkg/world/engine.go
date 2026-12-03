@@ -114,6 +114,9 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 	// No callback, deadline setter or owner-state transition follows the final
 	// scope comparison and attempt reservation before entering WritePacket.
 	if err := e.reserveGameplayPacket(ctx, op, body, requested, e.ownMovementReport); err != nil {
+		if modcb.PacketWasNotDispatched(err) && status.Convert(err).Message() == bodyScopeRefusal {
+			err = modcb.PacketNotDispatchedError(bodyScopeRefusal + "; " + e.bodyScopeRefusalDiagnostic(ctx, requested))
+		}
 		return "", false, err
 	}
 	if ownMovementReportOpcode(op) {
