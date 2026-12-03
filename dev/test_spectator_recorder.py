@@ -287,19 +287,27 @@ class SpectatorPackageTest(unittest.TestCase):
         empty_native_shot = work / "Screenshots" / "WoWScrnShot_fixture.jpg"
         empty_native_shot.parent.mkdir()
         empty_native_shot.touch()
-        pixels = b"\x11\x22\x33\0" * 8
+        for record_width, dimensions in ((None, (8, 4)), (4, (4, 2))):
+            with self.subTest(record_width=record_width):
+                pixel_count = dimensions[0] * dimensions[1]
+                pixels = b"\x11\x22\x33\0" * pixel_count
 
-        def run(command, **options):
-            if "--one-frame" in command:
-                self.assertEqual(command[-5:], [work, "0xabcd", "4", "2", "1"])
-                return SimpleNamespace(stdout=pixels)
-            self.assertEqual(options["input"], pixels)
-            command[-1].write_bytes(b"fixture-jpg")
-            return SimpleNamespace(returncode=0)
+                def run(command, **options):
+                    if "--one-frame" in command:
+                        self.assertEqual(command[-5:], [work, "0xabcd", "8", "4", "1"])
+                        if record_width:
+                            self.assertEqual(command[3:6], ["--output-size", "4", "2"])
+                        else:
+                            self.assertNotIn("--output-size", command)
+                        return SimpleNamespace(stdout=pixels)
+                    self.assertEqual(command[command.index("-video_size") + 1], f"{dimensions[0]}x{dimensions[1]}")
+                    self.assertEqual(options["input"], pixels)
+                    command[-1].write_bytes(b"fixture-jpg")
+                    return SimpleNamespace(returncode=0)
 
-        with patch.object(launcher["subprocess"], "run", side_effect=run):
-            checkpoint = launcher["desktop_framing_checkpoint"]({}, "0xabcd", 4, 2)
-        self.assertEqual(checkpoint.read_bytes(), b"fixture-jpg")
+                with patch.object(launcher["subprocess"], "run", side_effect=run):
+                    checkpoint = launcher["desktop_framing_checkpoint"]({}, "0xabcd", 8, 4, record_width=record_width)
+                self.assertEqual(checkpoint.read_bytes(), b"fixture-jpg")
         self.assertEqual(empty_native_shot.stat().st_size, 0)
 
     def test_desktop_checkpoint_and_encoder_failure_leave_viewer_open(self):
@@ -385,6 +393,9 @@ class SpectatorPackageTest(unittest.TestCase):
                 self.assertIs(capture.args[3], env)
                 command = encoder.args[1]
                 self.assertIn("--timestamped", capture.args[1])
+                target = capture.args[1].index("--output-size")
+                self.assertEqual(capture.args[1][target + 1:target + 3], ["960", "628"])
+                self.assertEqual(command[command.index("-vf") + 1], "format=yuv420p")
                 self.assertIn("matroska", command)
                 self.assertNotIn("-framerate", command)
                 self.assertNotIn("-threads", command)

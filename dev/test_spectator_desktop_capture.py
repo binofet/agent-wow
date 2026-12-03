@@ -33,6 +33,8 @@ x = load_library("libX11.so.6", (
     ("XMapRaised", ct.c_int, (Display, XID)),
     ("XUnmapWindow", ct.c_int, (Display, XID)),
     ("XResizeWindow", ct.c_int, (Display, XID, ct.c_uint, ct.c_uint)),
+    ("XMoveWindow", ct.c_int, (Display, XID, ct.c_int, ct.c_int)),
+    ("XSetWindowBackground", ct.c_int, (Display, XID, ct.c_ulong)),
     ("XClearWindow", ct.c_int, (Display, XID)),
 ))
 with Connection(display) as conn:
@@ -51,6 +53,11 @@ with Connection(display) as conn:
                     x.XMapRaised(dpy, window)
             elif command == "resize\\n":
                 x.XResizeWindow(dpy, window, 80, 48)
+            elif command.strip() == "move":
+                x.XMoveWindow(dpy, window, 60, 40)
+            elif command.strip() == "wide":
+                x.XSetWindowBackground(dpy, window, 0x00C000)
+                x.XResizeWindow(dpy, window, 96, 32)
             else:
                 break
         x.XClearWindow(dpy, window)
@@ -89,6 +96,11 @@ class DesktopCaptureTest(unittest.TestCase):
             "elapsedSeconds": 6.0, "frames": 90, "fps": 15.0,
             "readbackSeconds": 2.4, "pipeSeconds": 1.9,
         })
+
+    def test_scaled_region_fits_width_or_height_without_cropping(self):
+        self.assertEqual(capture.fitted_region(9082, 3776, 1280, 720), (0, 94, 1280, 532))
+        self.assertEqual(capture.fitted_region(30, 90, 64, 48), (24, 0, 16, 48))
+        self.assertEqual(capture.fitted_region(640, 480, 320, 240), (0, 0, 320, 240))
 
     def test_owner_requires_matching_uid_exact_prefix_and_stable_start(self):
         path = Path("/fixture/work")
@@ -212,6 +224,54 @@ class DesktopCaptureX11Test(unittest.TestCase):
                 _, error = worker.communicate(timeout=4)
                 self.assertEqual(worker.returncode, returncode, error)
                 self.assertIn(diagnostic, error)
+    def test_scaled_capture_rebinds_owned_pixmap_after_move_resize_and_remap(self):
+        owner, window = self.painter(self.work, "c00000")
+        _, foreign = self.painter(self.root / "foreign", "0000ca")
+        self.assertNotEqual(window, foreign)
+        width, height = 32, 24
+        worker = self.helper("--output-size", str(width), str(height),
+                             self.display, str(self.work), window, "64", "48", "25")
+
+        def frame_with(color):
+            for _ in range(10):
+                frame = self.read_ready(worker.stdout.fileno(), width * height * 4)
+                center = (width * (height // 2) + width // 2) * 4
+                if frame[center:center + 3] == color:
+                    return frame
+            self.fail("owned window never supplied the expected scaled frame")
+
+        red = b"\0\0\xc0"
+        green = b"\0\xc0\0"
+        first = frame_with(red)
+        self.assertEqual(first[2::4], b"\xc0" * (width * height))
+        self.assertEqual(first[0::4], b"\0" * (width * height))
+        self.command(owner, b"move")
+        self.assertEqual(frame_with(red)[2::4], b"\xc0" * (width * height))
+        self.command(owner, b"wide")
+        wide = frame_with(green)
+        self.assertEqual(wide[:3], b"\0\0\0")
+        self.assertEqual(wide[-4:-1], b"\0\0\0")
+        self.assertEqual(wide[0::4], b"\0" * (width * height))
+        self.command(owner, b"remap")
+        self.assertEqual(frame_with(green)[0::4], b"\0" * (width * height))
+        self.stop(owner)
+        remaining, error = worker.communicate(timeout=4)
+        self.assertEqual(worker.returncode, 0, error)
+        self.assertIn(b"owned viewer window closed", error)
+        self.assertEqual(remaining[0::4], b"\0" * (len(remaining) // 4))
+        health = json.loads(next(line.removeprefix(b"desktop capture health ") for line in reversed(error.splitlines())
+                                 if line.startswith(b"desktop capture health ")))
+        self.assertEqual((health["sourceWidth"], health["sourceHeight"]), (96, 32))
+        self.assertEqual((health["readbackWidth"], health["readbackHeight"]), (width, height))
+
+    def test_one_frame_can_use_the_scaled_owned_buffer(self):
+        _, window = self.painter(self.work, "c00000")
+        worker = self.helper("--one-frame", "--output-size", "32", "24",
+                             self.display, str(self.work), window, "64", "48", "1")
+        frame, error = worker.communicate(timeout=4)
+        self.assertEqual(worker.returncode, 0, error)
+        self.assertEqual(len(frame), 32 * 24 * 4)
+        self.assertIn(b'"frames": 1', error)
 
 
 if __name__ == "__main__":
