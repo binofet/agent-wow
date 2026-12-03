@@ -71,8 +71,11 @@ func (world *worldWire) liveNameQuery(body []byte) error {
 	if !ok {
 		return nil
 	}
+	return world.write(opcode.SMSGNameQueryResponse, viewerNameResponse(c))
+}
+
+func viewerNameResponse(c ViewCharacter) []byte {
 	packet := append(packedGUID(c.GUID), 0) // found; local realm name follows player name
 	packet = append(packet, c.Name...)
-	packet = append(packet, 0, 0, c.Race, c.Gender, c.Class, 0) // no realm suffix or declined names
-	return world.write(opcode.SMSGNameQueryResponse, packet)
+	return append(packet, 0, 0, c.Race, c.Gender, c.Class, 0) // no realm suffix or declined names
 }

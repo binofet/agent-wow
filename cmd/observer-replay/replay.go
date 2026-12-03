@@ -98,7 +98,18 @@ func (world *worldWire) writeCapturedFrame(ctx context.Context, op uint16, body 
 	if err := world.write(op, body); err != nil {
 		return err
 	}
-	world.recorded.remember(op, body)
+	if world.followNames != nil && op == opcode.SMSGNameQueryResponse {
+		world.rememberFollowName(body)
+	} else {
+		world.recorded.remember(op, body)
+	}
+	if world.followNames != nil && (op == opcode.SMSGGroupList || op == opcode.SMSGGroupDestroyed) {
+		for _, guid := range world.observeFollowRoster(op, body) {
+			if err := world.followNameQuery(binary.LittleEndian.AppendUint64(nil, guid)); err != nil {
+				return err
+			}
+		}
+	}
 	if op == opcode.SMSGNewWorld {
 		return world.waitForWorldport(ctx)
 	}
