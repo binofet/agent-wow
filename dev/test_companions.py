@@ -135,6 +135,25 @@ class LauncherTests(unittest.TestCase):
                 self.assertFalse({"--codex", "--local-provider", "--included-usage-only"} & set(command))
                 self.assertFalse(any("/Applications/" in argument for argument in command))
 
+    def test_peer_banter_is_opt_in_validated_and_forwarded_without_changing_model(self):
+        actor=app.normalize(self.raw)[0]
+        self.assertFalse(actor['peer_banter'])
+        self.assertNotIn('--peer-banter',app.commands(actor)['run'])
+        row=self.raw['actors']['mira']
+        row['banter_seconds']=180
+        before=app.commands(app.normalize(self.raw)[0])['run']
+        row['peer_banter']=True
+        after=app.commands(app.normalize(self.raw)[0])['run']
+        self.assertEqual(after.count('--peer-banter'),1)
+        self.assertEqual([v for v in after if v!='--peer-banter'],before)
+        for value in (None,0,1,'true','false',[],{}):
+            row['peer_banter']=value
+            with self.subTest(value=value),self.assertRaisesRegex(app.Error,'peer_banter'):
+                app.normalize(self.raw)
+        row['peer_banter']=True;row['banter_seconds']=0
+        with self.assertRaisesRegex(app.Error,'peer_banter'):app.normalize(self.raw)
+        self.assertFalse(self.runner.calls or self.runner.spawns)
+
     def test_banter_is_explicit_and_validated_before_child_changes(self):
         self.raw["actors"]["mira"]["banter_seconds"] = 240
         command = app.commands(app.normalize(self.raw)[0])["run"]
