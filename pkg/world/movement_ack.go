@@ -15,6 +15,7 @@ type movementControl struct {
 	info                      []byte
 	canFlyInfo                []byte
 	canFlyRootPending         bool
+	canFlyControlBlocked      bool
 	canFlyPrimed, canFlyWrote bool
 	transportWorldPending     bool
 	worldPending              bool

@@ -84,7 +84,7 @@ func (e *engine) flushCanFlyClears() error {
 	for len(e.canFly.pending) != 0 {
 		c := e.canFly.pending[0]
 		current := e.transport.snapshot()
-		if e.canFly.entered || !sameCapabilityBody(c.scope, current) || current.GetSplineActive() || e.taxiBody.active() || e.impulse != nil && !e.impulse.finished || e.movement.canFlyRootPending {
+		if e.canFly.entered || !sameCapabilityBody(c.scope, current) || current.GetSplineActive() || e.taxiBody.active() || e.impulse != nil && !e.impulse.finished || e.movement.canFlyRootPending || e.movement.canFlyControlBlocked {
 			return nil
 		}
 		i, n, err := movementinfo.DecodePrefix(e.movement.canFlyInfo)
@@ -125,6 +125,7 @@ func (e *engine) observeCanFlyImage(op uint16, body []byte, before uint64) {
 		e.movement.canFlyRootPending = false
 		e.movement.canFlyPrimed = false
 		e.movement.canFlyWrote = false
+		e.movement.canFlyControlBlocked = false
 	case opcode.MSGMoveTeleportAck:
 		if _, _, valid := teleportAcknowledgement(op, body, self, e.timestamp()); valid {
 			guid, n := movementinfo.CanonicalMover(body)
@@ -140,6 +141,10 @@ func (e *engine) observeCanFlyImage(op uint16, body []byte, before uint64) {
 		guid, n := movementinfo.CanonicalMover(body)
 		if guid != self || n == 0 || len(body) != n+1 || body[n] != 1 {
 			e.movement.canFlyInfo = nil
+			e.movement.canFlyPrimed = true
+			e.movement.canFlyControlBlocked = true
+		} else {
+			e.movement.canFlyControlBlocked = false
 		}
 	case opcode.SMSGStandstateUpdate:
 		i, _, err := movementinfo.DecodePrefix(e.movement.canFlyInfo)
@@ -199,7 +204,7 @@ type canFlyAckKey struct{}
 func (e *engine) reserveCanFlyAck(ctx context.Context, body []byte, scope *modv1.TransportScope) error {
 	image, ok := ctx.Value(canFlyAckKey{}).([]byte)
 	c := &e.canFly
-	if !ok || len(c.pending) == 0 || c.entered || !proto.Equal(scope, e.transport.scope) || !sameCapabilityBody(c.pending[0].scope, scope) || scope.GetSplineActive() || e.taxiBody.active() || e.impulse != nil && !e.impulse.finished || e.movement.canFlyRootPending || !bytes.Equal(image, e.movement.canFlyInfo) {
+	if !ok || len(c.pending) == 0 || c.entered || !proto.Equal(scope, e.transport.scope) || !sameCapabilityBody(c.pending[0].scope, scope) || scope.GetSplineActive() || e.taxiBody.active() || e.impulse != nil && !e.impulse.finished || e.movement.canFlyRootPending || e.movement.canFlyControlBlocked || !bytes.Equal(image, e.movement.canFlyInfo) {
 		return modcb.PacketNotDispatchedError("can-fly clear lost its current measured body")
 	}
 	// Fresh clock only; all other fields remain the independently retained image.

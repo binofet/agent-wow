@@ -154,3 +154,18 @@ func TestCanFlyClearFinalDrainCannotBorrowNewOrUnknownInput(t *testing.T) {
 		})
 	}
 }
+
+func TestCanFlyClearFirstCreateCannotOverrideActualControlLoss(t *testing.T) {
+	c, conn := newBodyContinuitySession(t)
+	canFlyPacket(t, c, opcode.SMSGLoginVerifyWorld, positionBody(429, 10, 20, 30, 0))
+	canFlyPacket(t, c, opcode.SMSGClientControlUpdate, append(scopePackedGUID(99), 0))
+	canFlyPacket(t, c, opcode.SMSGUpdateObject, bodyPlayerCreate(99, 10, 20, 30, 0))
+	canFlyPacket(t, c, opcode.SMSGMoveUnsetCanFly, canFlyOrder(99, 17))
+	if len(conn.opcodes) != 0 {
+		t.Fatal("CREATE overrode explicit control loss", conn.opcodes)
+	}
+	canFlyPacket(t, c, opcode.SMSGClientControlUpdate, append(scopePackedGUID(99), 1))
+	if err := c.e.flushCanFlyClears(); err != nil || len(conn.opcodes) != 0 {
+		t.Fatal("grant restored withdrawn pose", err, conn.opcodes)
+	}
+}
