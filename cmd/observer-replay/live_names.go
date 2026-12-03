@@ -11,9 +11,12 @@ type livePartyNames struct {
 	SessionID string
 	Group     struct {
 		Known, InGroup bool
+		GUID           uint64 `json:"groupGuid,string"`
+		ServerCounter  uint32
 		Members        []struct {
-			GUID uint64 `json:"guid,string"`
-			Name string
+			GUID     uint64 `json:"guid,string"`
+			Name     string
+			Subgroup uint32
 		}
 	}
 }
@@ -28,17 +31,23 @@ func (b *liveBuddy) readPartyNames(ctx context.Context) livePartyNames {
 	return party
 }
 
-// Called only after sample's source-session check, before any corresponding
-// player CREATE. Names require both the current roster and an observed body.
-func (b *liveBuddy) publishNames(world *worldWire, frame liveFrame, party livePartyNames) {
+// Called after the source-session check and before player CREATE or party chat.
+// The current scoped chat roster may supply a name without model information.
+func (b *liveBuddy) publishNames(world *worldWire, frame liveFrame, party livePartyNames, chatSenders map[uint64]struct{}) {
 	names := make(map[uint64]ViewCharacter)
 	if validViewerCharacter(frame.actor) && validCharacterName(frame.actor.Name) {
 		names[frame.actor.GUID] = frame.actor
 	}
 	if party.SessionID == b.session && party.Group.Known && party.Group.InGroup && len(party.Group.Members) <= 40 {
 		for _, member := range party.Group.Members {
+			if member.GUID == frame.actor.GUID || !validCharacterName(member.Name) {
+				continue
+			}
 			unit, ok := frame.scene[member.GUID]
-			if !ok || !unit.player || !validCharacterName(member.Name) || !validViewerCharacter(unit.character) {
+			if !ok || !unit.player || !validViewerCharacter(unit.character) {
+				if _, chatMember := chatSenders[member.GUID]; chatMember {
+					names[member.GUID] = ViewCharacter{GUID: member.GUID, Name: member.Name}
+				}
 				continue
 			}
 			c := unit.character

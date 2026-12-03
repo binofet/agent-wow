@@ -31,6 +31,7 @@ type liveBuddy struct {
 	session      string
 	initial      liveFrame
 	presentation viewPresentation
+	partyChat    bool
 }
 
 type liveFrame struct {
@@ -196,6 +197,15 @@ func (b *liveBuddy) read(ctx context.Context, method string, result any) error {
 	return b.readWithParams(ctx, method, struct{}{}, result)
 }
 
+type liveRPCError struct {
+	method string
+	code   int
+}
+
+func (e *liveRPCError) Error() string {
+	return fmt.Sprintf("%s: RPC error %d", e.method, e.code)
+}
+
 func (b *liveBuddy) readWithParams(ctx context.Context, method string, params any, result any) error {
 	// The viewer never supplies RPC methods, arguments, or network addresses.
 	body, err := json.Marshal(struct {
@@ -237,7 +247,7 @@ func (b *liveBuddy) readWithParams(ctx context.Context, method string, params an
 		return fmt.Errorf("%s: invalid RPC reply", method)
 	}
 	if reply.Error != nil {
-		return fmt.Errorf("%s: RPC error %d", method, reply.Error.Code)
+		return &liveRPCError{method: method, code: reply.Error.Code}
 	}
 	if len(reply.Result) == 0 || json.Unmarshal(reply.Result, result) != nil {
 		return fmt.Errorf("%s: invalid RPC result", method)
@@ -264,7 +274,7 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		return err
 	}
 	previous.actor = keepAvatarAppearance(previous.actor, b.initial.actor)
-	b.publishNames(world, previous, party)
+	b.publishNames(world, previous, party, nil)
 	previous = b.presentation.frame(previous)
 	sequence := liveSequence{started: time.Now()}
 	if err := b.enter(world, opcode.SMSGLoginVerifyWorld, previous, &sequence); err != nil {
@@ -296,14 +306,33 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 			}
 			lastGood = time.Now()
 			next.actor = keepAvatarAppearance(next.actor, previous.actor)
-			visuals.commit(events)
-			b.publishNames(world, next, party)
+			var chatSenders map[uint64]struct{}
+			if visuals.commit(events) {
+				chatSenders = events.Party.senders(party, b.session, next.actor.GUID)
+			}
+			b.publishNames(world, next, party, chatSenders)
 			next = b.presentation.frame(next)
-			if next.pose.MapID != previous.pose.MapID {
+			transferred := next.pose.MapID != previous.pose.MapID
+			if transferred {
 				if err := b.transfer(ctx, world, next, &sequence); err != nil {
 					return err
 				}
 				log.Printf("Following %s into %s", b.character.Name, maps.MapName(next.pose.MapID))
+				// The viewer's worldport ACK can take several seconds. Check
+				// the current roster and source again before rendering any chat
+				// from the transfer tick in the new map.
+				if len(chatSenders) != 0 && events.hasPartyChat() {
+					party = b.readPartyNames(ctx)
+					session, err := b.describe(ctx)
+					if errors.Is(err, errBuddySessionChanged) || err == nil && session.SessionID != b.session {
+						return errBuddySessionChanged
+					}
+					chatSenders = nil
+					if err == nil {
+						chatSenders = events.Party.senders(party, b.session, next.actor.GUID)
+					}
+					b.publishNames(world, next, party, chatSenders)
+				}
 			} else {
 				if next.pose != previous.pose {
 					at := uint32(time.Since(sequence.started).Milliseconds())
@@ -333,11 +362,14 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 				if err := sendLiveScene(world, previous.scene, next.scene, &sequence); err != nil {
 					return err
 				}
-				if err := events.send(world); err != nil {
-					return err
-				}
+			}
+			if err := events.send(world, chatSenders, transferred); err != nil {
+				return err
 			}
 			previous = next
+			if !visuals.partyRetryAt.IsZero() && !time.Now().Before(visuals.partyRetryAt) {
+				visuals.negotiatePartyChat(ctx, b)
+			}
 		}
 	}
 }

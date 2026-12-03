@@ -75,7 +75,7 @@ func TestSessionVisualEventsBoundsHistoryAndOwnsPayload(t *testing.T) {
 	}
 	clear(body)
 	after := uint64(1)
-	batch, err := s.visualEventSnapshot(&after)
+	batch, err := s.visualEventSnapshot(&after, false)
 	if err != nil || !batch.Truncated || len(batch.Events) != visualEventCapacity || batch.NextSequence != visualEventCapacity+2 {
 		t.Fatalf("bounded batch: %+v, %v", batch, err)
 	}
@@ -86,7 +86,7 @@ func TestSessionVisualEventsBoundsHistoryAndOwnsPayload(t *testing.T) {
 		}
 	}
 	after = batch.NextSequence - 2
-	batch, err = s.visualEventSnapshot(&after)
+	batch, err = s.visualEventSnapshot(&after, false)
 	if err != nil || batch.Truncated || len(batch.Events) != 2 || batch.Events[0].Sequence != after+1 {
 		t.Fatalf("incremental batch: %+v, %v", batch, err)
 	}

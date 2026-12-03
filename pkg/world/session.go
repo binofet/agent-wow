@@ -58,6 +58,7 @@ type Session struct {
 	taxiBodyOrigin             *modv1.WorldPacket
 	capture                    *observercapture.Recorder
 	visualEvents               visualEventRing
+	visualParty                visualPartyEvents
 }
 
 // Options configures the session runtime, startup budgets and optional capture.
@@ -351,6 +352,7 @@ func (s *Session) run(ready chan struct{}, timing timings) {
 	}
 	s.mu.Lock()
 	s.err = err
+	s.visualParty.reset()
 	s.state.Status = Closed
 	if err != nil {
 		s.state.Error = err.Error()

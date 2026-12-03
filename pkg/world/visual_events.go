@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/modules/runtime"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -36,16 +37,28 @@ type visualEventBatch struct {
 	NextSequence  uint64        `json:"nextSequence"`
 	Truncated     bool          `json:"truncated"`
 	Events        []visualEvent `json:"events"`
+	PartyChat     bool          `json:"partyChat,omitempty"`
+	Party         *visualParty  `json:"party,omitempty"`
 }
 
 func (s *Session) observeVisualEvent(op uint16, body []byte, self uint64) {
+	if op == opcode.SMSGMessagechat || op == opcode.SMSGGMMessagechat {
+		s.observeVisualPartyChat(op, body)
+		return
+	}
 	if !validVisualEvent(op, body, self) {
 		return
 	}
 	payload := bytes.Clone(body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ring := &s.visualEvents
+	s.visualEvents.append(op, payload)
+	if ring := s.visualParty.events; ring != nil {
+		ring.append(op, payload)
+	}
+}
+
+func (ring *visualEventRing) append(op uint16, payload []byte) {
 	ring.sequence++
 	ring.events[(ring.sequence-1)%visualEventCapacity] = visualEvent{Sequence: ring.sequence, Opcode: op, Payload: payload}
 }
@@ -59,17 +72,18 @@ func (s *Session) invokeVisualEvents(ctx context.Context, params json.RawMessage
 		return fault(-32000, st.Code(), st.Message())
 	}
 	var input struct {
-		AfterSequence *uint64 `json:"afterSequence"`
+		AfterSequence    *uint64 `json:"afterSequence"`
+		IncludePartyChat bool    `json:"includePartyChat"`
 	}
 	params = bytes.TrimSpace(params)
 	if len(params) != 0 && !bytes.Equal(params, []byte("null")) {
 		decoder := json.NewDecoder(bytes.NewReader(params))
 		decoder.DisallowUnknownFields()
 		if params[0] != '{' || decoder.Decode(&input) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
-			return fault(-32602, codes.InvalidArgument, "params must be an object with an optional unsigned afterSequence")
+			return fault(-32602, codes.InvalidArgument, "params must be an object with an optional unsigned afterSequence and boolean includePartyChat")
 		}
 	}
-	batch, err := s.visualEventSnapshot(input.AfterSequence)
+	batch, err := s.visualEventSnapshot(input.AfterSequence, input.IncludePartyChat)
 	if err != nil {
 		st := status.Convert(err)
 		code := -32000
@@ -81,19 +95,29 @@ func (s *Session) invokeVisualEvents(ctx context.Context, params json.RawMessage
 	return json.Marshal(batch)
 }
 
-func (s *Session) visualEventSnapshot(after *uint64) (visualEventBatch, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Session) visualEventSnapshot(after *uint64, includePartyChat bool) (visualEventBatch, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.state.Status != InWorld {
 		return visualEventBatch{}, status.Error(codes.FailedPrecondition, "visual events require an in-world session")
 	}
 	ring := &s.visualEvents
-	batch := visualEventBatch{CharacterGUID: s.state.Character.GUID, NextSequence: ring.sequence, Events: []visualEvent{}}
+	batch := visualEventBatch{CharacterGUID: s.state.Character.GUID, Events: []visualEvent{}, PartyChat: includePartyChat}
+	if includePartyChat && s.visualParty.events != nil {
+		ring = s.visualParty.events
+	}
+	if after != nil && *after > ring.sequence {
+		return visualEventBatch{}, status.Error(codes.InvalidArgument, "afterSequence exceeds the current session cursor")
+	}
+	batch.NextSequence = ring.sequence
+	if includePartyChat {
+		s.renewVisualPartyChat(time.Now())
+		if party := s.visualParty.scope; party.GroupGUID != 0 {
+			batch.Party = &party
+		}
+	}
 	if after == nil || *after == ring.sequence {
 		return batch, nil
-	}
-	if *after > ring.sequence {
-		return visualEventBatch{}, status.Error(codes.InvalidArgument, "afterSequence exceeds the current session cursor")
 	}
 	start := *after
 	if ring.sequence-start > visualEventCapacity {
@@ -102,7 +126,10 @@ func (s *Session) visualEventSnapshot(after *uint64) (visualEventBatch, error) {
 	}
 	batch.Events = make([]visualEvent, 0, ring.sequence-start)
 	for offset := start; offset < ring.sequence; offset++ {
-		batch.Events = append(batch.Events, ring.events[offset%visualEventCapacity])
+		event := ring.events[offset%visualEventCapacity]
+		if event.Opcode != 0 && !(batch.Truncated && event.Opcode == opcode.SMSGMessagechat) {
+			batch.Events = append(batch.Events, event)
+		}
 	}
 	return batch, nil
 }

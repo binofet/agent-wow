@@ -196,6 +196,7 @@ func (e *engine) publish() {
 	e.s.state.Status = e.phase
 	if e.logout != nil {
 		e.s.state.Status = LoggingOut
+		e.s.visualParty.stopCapture()
 	}
 
 }
@@ -389,8 +390,15 @@ func (e *engine) processIncoming(p packet) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("world packet 0x%03x: %w", p.opcode, err)
 	}
-	if e.phase == InWorld && e.logout == nil {
-		e.s.observeVisualEvent(p.opcode, p.body, e.s.state.Character.GUID)
+	if complete {
+		e.s.mu.Lock()
+		e.s.visualParty.reset()
+		e.s.mu.Unlock()
+	} else {
+		e.s.observeVisualPartyRoster(p.opcode, p.body)
+		if e.phase == InWorld && e.logout == nil {
+			e.s.observeVisualEvent(p.opcode, p.body, e.s.state.Character.GUID)
+		}
 	}
 	if err := e.publishObserved(p.opcode, p.body, p.receivedAt); err != nil {
 		return false, err
