@@ -282,6 +282,73 @@ func TestGoToContinuesAfterKnownStoppedLeaseExpiry(t *testing.T) {
 	}
 }
 
+func TestGoToResumesFromStoppedPoseAfterUnsentExpiringHeartbeat(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	oldToken := p.s.interactionToken
+	p.s.approachDelay = func(ctx context.Context, d time.Duration) error {
+		p.advance(d)
+		if countPackets(p.f, opcode.MSGMoveHeartbeat) == 1 {
+			// The next checkpoint passes the loop's lease check, then clock/World
+			// time crosses the margin before its actual HEARTBEAT write.
+			p.f.onClock = func() {
+				p.f.onClock = nil
+				p.advance(p.s.interactionUntil.Sub(p.s.now()) - 900*time.Millisecond)
+			}
+		}
+		return ctx.Err()
+	}
+	stopped := p.dispatch("travel_to").(*actionsv1.State)
+	failure := stopped.GetLastTransportFailure()
+	if failure.GetOpcode() != opcode.MSGMoveHeartbeat || failure.Sequence == 0 || failure.OutcomeUnknown ||
+		failure.Error != "rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring" ||
+		stopped.Moving || stopped.Traveling || stopped.MotionUnconfirmed || !stopped.GetPosition().GetEstimated() ||
+		stopped.Position.X <= first.Start.X || stopped.Position.X >= first.Endpoint.X ||
+		countPackets(p.f, opcode.MSGMoveStartForward) != 1 || countPackets(p.f, opcode.MSGMoveHeartbeat) != 1 || countPackets(p.f, opcode.MSGMoveStop) != 1 {
+		t.Fatal("missing exact refused heartbeat and written stopped progress", stopped.Reason, failure, stopped.Position, p.f.packets)
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	out := p.step()
+	if p.currentTask() == nil || out["task"].(map[string]any)["phase"] == "complete" {
+		t.Fatal("refused heartbeat retired the destination after a written STOP", out["task"])
+	}
+	p.dispatch("instance_entry_status")
+	p.dispatch("acquire_idle_interaction")
+	next := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+	if p.s.interactionToken == "" || p.s.interactionToken == oldToken || next.Start.X != stopped.Position.X ||
+		next.Start.Revision != stopped.Position.Revision || countPackets(p.f, opcode.MSGMoveStartForward) != 1 {
+		t.Fatal("new leg did not replan from the stopped position under new custody", first, stopped.Position, next)
+	}
+}
+
+func TestGoToRefusalCannotBorrowAnOlderLeaseFailure(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	p.dispatch("plan_route_leg")
+	// Successful writes retain the last error. Make this error visible in the
+	// first leg and the status used to plan the second leg.
+	p.s.state.LastTransportFailure = &actionsv1.TransportFailure{Sequence: 1, Opcode: opcode.MSGMoveHeartbeat,
+		Error: "rpc error: code = PermissionDenied desc = idle motion before write: lease_expiring"}
+	p.dispatch("travel_to")
+	p.dispatch("instance_entry_status")
+	p.dispatch("plan_route_leg")
+	action := p.action("travel_to")
+	id := p.reserve()
+	result := p.native(action).(*actionsv1.State)
+	if result.GetLastTransportFailure().GetSequence() != 1 || result.Moving || result.MotionUnconfirmed {
+		t.Fatal("fixture did not retain the historical error on the later settled leg", result)
+	}
+	// A generic refused result without a *new* matching failure cannot use
+	// that retained diagnostic, even alongside a genuinely advanced position.
+	result.Reason = "exploration_movement_not_dispatched"
+	p.receipt(id, action, result, false)
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	if out := p.step(); out["task"].(map[string]any)["reason"] != result.Reason || p.currentTask() != nil || p.s.interactionToken != "" {
+		t.Fatal("old lease failure authorized a new route", out["task"], p.methods)
+	}
+}
+
 func TestGoToLeaseProgressWithUnsettledReceiptDoesNotReacquire(t *testing.T) {
 	for _, field := range []string{"moving", "traveling"} {
 		t.Run(field, func(t *testing.T) {
