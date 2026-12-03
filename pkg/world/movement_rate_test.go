@@ -588,3 +588,39 @@ func TestRealmRateOverflowReportsOnlyBoundedEligibilityReason(t *testing.T) {
 		}
 	}
 }
+
+func TestRealmRateMovementRefusalRetainsBoundedCurrentAckReason(t *testing.T) {
+	c, conn, pos := rateTestSession(t, false)
+	c.observe(opcode.SMSGForceRunSpeedChange, rateTestOrder(99, opcode.SMSGForceRunSpeedChange, 1, 7))
+	prior := c.e.s.OwnMovementReport()
+	c.e.beforeScopedWrite = func() error {
+		c.e.beforeScopedWrite = nil
+		c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0})
+		return nil
+	}
+	pos.Flags = 1
+	wire, err := movementinfo.MoverFrame(99, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcome, entered, err := c.e.writeContext(modsession.WithBodyInput(context.Background()), opcode.MSGMoveStartForward, wire, c.e.transport.snapshot())
+	if !modcb.PacketWasNotDispatched(err) || entered || outcome != "" || !strings.Contains(err.Error(), "pending=1 ack_entered=false source=pose_proof_own_motion_or_control") {
+		t.Fatal("ordinary refusal lost current bounded eligibility", outcome, entered, err)
+	}
+	if len(conn.frames) != 1 || len(c.e.rates.pending) != 1 || !proto.Equal(prior, c.e.s.OwnMovementReport()) {
+		t.Fatal("refusal changed original write or pending custody")
+	}
+	// Only a genuinely later parsed own pose resolves the earlier control barrier.
+	c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 13, 17, 19, .75))
+	if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != 2 || len(c.e.rates.pending) != 0 {
+		t.Fatal("fresh actual body did not answer rate order", err, conn.opcodes)
+	}
+	pos.X, pos.Y, pos.Z, pos.Orientation = 13, 17, 19, .75
+	wire, err = movementinfo.MoverFrame(99, pos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = c.e.writeContext(modsession.WithBodyInput(context.Background()), opcode.MSGMoveStartForward, wire, c.e.transport.snapshot()); err != nil || len(conn.frames) != 3 {
+		t.Fatal("new validated movement did not enter", err, conn.opcodes)
+	}
+}
