@@ -343,8 +343,8 @@ class Worker:
         empty = [18+b for b in range(1, 5) if not number(bags[b].get("containerGuid", 0))]
         facts = dict(sessionId=state["sessionId"], selfGuid=str(self.guid),
             revision=str(positive(state["revision"])), inventoryRevision=str(positive(state["inventoryRevision"])),
-            copperKnown=state["copperKnown"], copper=number(state["copper"], 2**32-1),
-            copperRevision=str(number(state["copperRevision"])),
+            copperKnown=boolean(state, "copperKnown"), copper=number(state.get("copper", 0), 2**32-1),
+            copperRevision=str(number(state.get("copperRevision", 0))),
             bagCapacities={item["itemGuid"]: number(self.eligible(state, item)["containerSlots"], 36) for item in candidates},
             saleUnitPrices={item["itemGuid"]: positive(self.eligible(state, item)["unitSellPriceCopper"], 2**32-1) for item in sales},
             counts=dict(counts), emptyEquipmentSlots=empty, bagCandidates=candidates, saleCandidates=sales,

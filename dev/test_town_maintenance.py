@@ -251,6 +251,32 @@ class TownTests(unittest.TestCase):
         self.assertEqual([row["source"]["itemGuid"] for row in equips], [str(POLE_BAG+8), str(POLE_BAG)])
         self.assertEqual([row["equipmentSlot"] for row in equips], [19, 20])
 
+    def test_accepted_lua_receives_omitted_native_wallet_defaults(self):
+        for known in (True, False):
+            with self.subTest(copperKnown=known):
+                self.rpc, self.path = FakeRPC(), self.path.with_name("wallet-"+str(known)+".json")
+                for field in ("copper", "copperRevision", "copperKnown"):
+                    self.rpc.current.pop(field, None)
+                if known:
+                    self.rpc.current["copperKnown"] = True
+                source = service_source()
+                anchor = 'local priorities={"equip","claim","sell"}'
+                self.assertEqual(source.count(anchor), 1)
+                self.rpc.policy_source = source.replace(anchor,
+                    'assert(input.copperKnown=='+str(known).lower()+' and input.copper==0 and input.copperRevision=="0"); '+anchor)
+                result = self.worker("run", claims_only=True)
+                self.assertEqual(result["phase"], "complete")
+                self.assertEqual([method for method, _ in self.rpc.mutations()], ["buddy-inventory.equip"])
+
+    def test_wallet_defaults_do_not_accept_malformed_native_fields(self):
+        for field, value in (("copperKnown", 0), ("active", 0), ("closing", 0),
+                             ("inventoryKnown", 0), ("copper", False), ("copperRevision", False)):
+            with self.subTest(field=field):
+                state = initial()
+                state[field] = value
+                with self.assertRaises(m.Error):
+                    m.checked_state(state, 6)
+
     def test_accepted_lua_can_choose_sale_using_current_price_and_wallet(self):
         second = dict(slot=4, itemGuid=str(JUNK+8), entry=7071, stackCount=1, metadataKnown=True)
         self.rpc.current["inventoryBags"][0]["slots"][4] = second
