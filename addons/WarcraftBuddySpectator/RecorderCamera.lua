@@ -1,0 +1,1 @@
+-- The isolated recorder writes its camera settings into its own copy.
