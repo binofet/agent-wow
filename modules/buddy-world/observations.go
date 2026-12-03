@@ -248,7 +248,7 @@ func creatureSnapshot(p *observed, s *observations, now time.Time) *worldv1.Crea
 	}
 	if p.known[4] {
 		v := math.Float32frombits(p.fields[4])
-		if validFloat(v) && v > 0 && v <= 100 {
+		if v > 0 && !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) {
 			r.Scale = &v
 		}
 	}

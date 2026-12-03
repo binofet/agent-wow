@@ -48,12 +48,25 @@ func TestCreatureObservedModelFieldsAndLifecycle(t *testing.T) {
 
 func TestCreatureModelScaleRejectsNonfiniteAndInvalid(t *testing.T) {
 	s := NewService(1)
-	for _, value := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1)), 101} {
+	for _, value := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1))} {
 		p := observed{}
 		p.known[4] = true
 		p.fields[4] = math.Float32bits(value)
 		if c := creatureSnapshot(&p, &s.state, s.now()); c.Scale != nil {
 			t.Fatalf("invalid scale exposed %v", value)
+		}
+	}
+}
+
+func TestCreatureModelScalePreservesFinitePositive(t *testing.T) {
+	s := NewService(1)
+	for _, v := range []float32{0.0001, 101, math.MaxFloat32} {
+		p := observed{}
+		p.known[4] = true
+		p.fields[4] = math.Float32bits(v)
+		c := creatureSnapshot(&p, &s.state, s.now())
+		if c.Scale == nil || *c.Scale != v {
+			t.Fatalf("observed finite positive scale changed: %v", c)
 		}
 	}
 }

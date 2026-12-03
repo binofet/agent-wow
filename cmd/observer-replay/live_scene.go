@@ -88,7 +88,7 @@ func (s liveSnapshot) scene(mapID uint32, self uint64) map[uint64]liveSceneUnit 
 			c.Health, c.MaxHealth = 0, 0
 		}
 		scale := float32(1)
-		if p.Scale != nil && *p.Scale > 0 && *p.Scale <= 100 && !math.IsNaN(float64(*p.Scale)) {
+		if p.Scale != nil && *p.Scale > 0 && !math.IsNaN(float64(*p.Scale)) && !math.IsInf(float64(*p.Scale), 0) {
 			scale = *p.Scale
 		}
 		result[p.GUID] = liveSceneUnit{pose: p.ViewPose, character: c, player: player, entry: p.Entry, healthKnown: p.HealthKnown, flagsKnown: p.UnitFlagsKnown, dynamicKnown: p.DynamicFlagsKnown, flags: p.UnitFlags, dynamic: p.DynamicFlags, scale: scale, bytes1: p.UnitBytes1}

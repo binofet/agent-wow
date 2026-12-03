@@ -149,3 +149,15 @@ func TestLiveSceneRejectsInvalidPoseAndOtherMap(t *testing.T) {
 		t.Fatal("absent entity retained")
 	}
 }
+
+func TestLiveScenePreservesFinitePositiveModelScale(t *testing.T) {
+	display := uint32(5489)
+	for _, v := range []float32{0.0001, 101, math.MaxFloat32} {
+		p := liveObservedUnit{GUID: 0xf130000000000099, Present: true, MapKnown: true, PositionKnown: true, ViewPose: ViewPose{MapID: 429}, DisplayID: &display, Scale: &v}
+		s := liveSnapshot{NearbyCreatures: []liveObservedUnit{p}}
+		u := s.scene(429, 1)[p.GUID]
+		if u.scale != v {
+			t.Fatalf("scale changed %v => %v", v, u.scale)
+		}
+	}
+}
