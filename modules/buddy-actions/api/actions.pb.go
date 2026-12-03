@@ -9388,8 +9388,14 @@ type EncounterCreature struct {
 	// Personal reputation, AI behavior and a future attack are not observations.
 	FactionTemplateHostileToSelf *bool `protobuf:"varint,43,opt,name=faction_template_hostile_to_self,json=factionTemplateHostileToSelf,proto3,oneof" json:"faction_template_hostile_to_self,omitempty"`
 	DetectRangeAuraBaseYards     int32 `protobuf:"varint,44,opt,name=detect_range_aura_base_yards,json=detectRangeAuraBaseYards,proto3" json:"detect_range_aura_base_yards,omitempty"`
-	unknownFields                protoimpl.UnknownFields
-	sizeCache                    protoimpl.SizeCache
+	// Raw recipient-observed model state, preserving World optional presence.
+	DisplayId       *uint32  `protobuf:"varint,45,opt,name=display_id,json=displayId,proto3,oneof" json:"display_id,omitempty"`
+	NativeDisplayId *uint32  `protobuf:"varint,46,opt,name=native_display_id,json=nativeDisplayId,proto3,oneof" json:"native_display_id,omitempty"`
+	MountDisplayId  *uint32  `protobuf:"varint,47,opt,name=mount_display_id,json=mountDisplayId,proto3,oneof" json:"mount_display_id,omitempty"`
+	Scale           *float32 `protobuf:"fixed32,48,opt,name=scale,proto3,oneof" json:"scale,omitempty"`
+	UnitBytes_1     *uint32  `protobuf:"varint,49,opt,name=unit_bytes_1,json=unitBytes1,proto3,oneof" json:"unit_bytes_1,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *EncounterCreature) Reset() {
@@ -9727,6 +9733,41 @@ func (x *EncounterCreature) GetFactionTemplateHostileToSelf() bool {
 func (x *EncounterCreature) GetDetectRangeAuraBaseYards() int32 {
 	if x != nil {
 		return x.DetectRangeAuraBaseYards
+	}
+	return 0
+}
+
+func (x *EncounterCreature) GetDisplayId() uint32 {
+	if x != nil && x.DisplayId != nil {
+		return *x.DisplayId
+	}
+	return 0
+}
+
+func (x *EncounterCreature) GetNativeDisplayId() uint32 {
+	if x != nil && x.NativeDisplayId != nil {
+		return *x.NativeDisplayId
+	}
+	return 0
+}
+
+func (x *EncounterCreature) GetMountDisplayId() uint32 {
+	if x != nil && x.MountDisplayId != nil {
+		return *x.MountDisplayId
+	}
+	return 0
+}
+
+func (x *EncounterCreature) GetScale() float32 {
+	if x != nil && x.Scale != nil {
+		return *x.Scale
+	}
+	return 0
+}
+
+func (x *EncounterCreature) GetUnitBytes_1() uint32 {
+	if x != nil && x.UnitBytes_1 != nil {
+		return *x.UnitBytes_1
 	}
 	return 0
 }
@@ -16327,7 +16368,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x04rank\x18\a \x01(\rH\x02R\x04rank\x88\x01\x01B\r\n" +
 	"\v_type_flagsB\t\n" +
 	"\a_familyB\a\n" +
-	"\x05_rank\"\xd3\x10\n" +
+	"\x05_rank\"\xee\x12\n" +
 	"\x11EncounterCreature\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x14\n" +
 	"\x05entry\x18\x02 \x01(\rR\x05entry\x12\x18\n" +
@@ -16385,7 +16426,14 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x0etemplate_entry\x18) \x01(\rH\vR\rtemplateEntry\x88\x01\x01\x12Q\n" +
 	"\rvisible_auras\x18* \x01(\v2,.warcraftbuddy.world.v1.VisibleCreatureAurasR\fvisibleAuras\x12K\n" +
 	" faction_template_hostile_to_self\x18+ \x01(\bH\fR\x1cfactionTemplateHostileToSelf\x88\x01\x01\x12>\n" +
-	"\x1cdetect_range_aura_base_yards\x18, \x01(\x05R\x18detectRangeAuraBaseYardsB\t\n" +
+	"\x1cdetect_range_aura_base_yards\x18, \x01(\x05R\x18detectRangeAuraBaseYards\x12\"\n" +
+	"\n" +
+	"display_id\x18- \x01(\rH\rR\tdisplayId\x88\x01\x01\x12/\n" +
+	"\x11native_display_id\x18. \x01(\rH\x0eR\x0fnativeDisplayId\x88\x01\x01\x12-\n" +
+	"\x10mount_display_id\x18/ \x01(\rH\x0fR\x0emountDisplayId\x88\x01\x01\x12\x19\n" +
+	"\x05scale\x180 \x01(\x02H\x10R\x05scale\x88\x01\x01\x12%\n" +
+	"\funit_bytes_1\x181 \x01(\rH\x11R\n" +
+	"unitBytes1\x88\x01\x01B\t\n" +
 	"\a_map_idB\b\n" +
 	"\x06_aliveB\x0f\n" +
 	"\r_combat_reachB\b\n" +
@@ -16399,7 +16447,12 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x1a_distance_to_self_observedB\x1d\n" +
 	"\x1b_distance_to_owner_observedB\x11\n" +
 	"\x0f_template_entryB#\n" +
-	"!_faction_template_hostile_to_self\"\x8c\x02\n" +
+	"!_faction_template_hostile_to_selfB\r\n" +
+	"\v_display_idB\x14\n" +
+	"\x12_native_display_idB\x13\n" +
+	"\x11_mount_display_idB\b\n" +
+	"\x06_scaleB\x0f\n" +
+	"\r_unit_bytes_1\"\x8c\x02\n" +
 	"\x15EncounterFlightmaster\x12:\n" +
 	"\x19stationary_position_known\x18\x01 \x01(\bR\x17stationaryPositionKnown\x12&\n" +
 	"\x0fposition_age_ms\x18\x02 \x01(\x04R\rpositionAgeMs\x12,\n" +

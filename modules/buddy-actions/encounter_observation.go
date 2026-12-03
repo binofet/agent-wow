@@ -337,6 +337,8 @@ func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1
 					VictimGuid: c.AttackVictimGuid, AgeMs: c.AttackAgeMs, TargetKnown: c.TargetKnown, TargetGuid: c.TargetGuid},
 				PositionKnown: c.PositionKnown && finite(position{c.X, c.Y, c.Z, c.Orientation}),
 				Trajectory:    c.Trajectory, ActiveCast: c.ActiveCast, VisibleAuras: c.VisibleAuras, LevelKnown: c.LevelKnown,
+				DisplayId: c.DisplayId, NativeDisplayId: c.NativeDisplayId, MountDisplayId: c.MountDisplayId,
+				Scale: c.Scale, UnitBytes_1: c.UnitBytes_1,
 				ObservationAgeMs: c.ObservationAgeMs, FactionTemplateKnown: c.FactionTemplateKnown,
 				OwnDamageFamilies: s.encounterOwnDamageFamilies(c.Guid),
 			}
