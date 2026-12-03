@@ -186,6 +186,13 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         fresh=turn(held['checkpoint'],[request],body)
         self.assertEqual(fresh['output']['action']['spellId'],72423)
         self.assertEqual(fresh['checkpoint']['data']['spellInvocation']['data']['archived']['explicit-1'],old_unknown)
+        newest=copy.deepcopy(request)
+        newest['value'].update(id='newest-corpse',targets=dict(mask=32768,objectGuid='45'))
+        superseded=turn(accepted['checkpoint'],[request,newest],body)
+        self.assertEqual(superseded['output']['action']['targets']['objectGuid'],'45')
+        data=superseded['checkpoint']['data']['spellInvocation']['data']
+        self.assertEqual(data['seen']['later-corpse'],'superseded_before_dispatch')
+        self.assertEqual(data['archived']['explicit-1'],original)
 
     def test_automatic_help_resumes_after_one_explicit_failure_and_new_intent_gets_its_turn(self):
         obs=self.support_obs('near_heal')

@@ -198,8 +198,9 @@ function M.on_event(event)
             local incoming={id=value.id,spellId=value.spellId,targets=copy(value.targets),
                 trajectory=copy(value.trajectory),requirements=copy(value.requirements),binding=copy(state.observed),phase="requested"}
             if state.nextCast then
-                state.seen[value.id]="existing_cast_outcome_unsettled"
-                state.error="existing_cast_outcome_unsettled"
+                state.seen[state.nextCast.id]="superseded_before_dispatch"
+                incoming.after=state.nextCast.after
+                state.nextCast=incoming;state.error=nil
             elseif state.current and state.current.issued then
                 -- on_event has no authoritative pending ledger. Check this one input at the next encounter decision.
                 incoming.after=state.current.id
