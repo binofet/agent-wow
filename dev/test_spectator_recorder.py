@@ -27,6 +27,7 @@ class SpectatorPackageTest(unittest.TestCase):
         launcher = self.instance / "record_view.py"
         argv = [str(launcher), name, "27841", "9001", session, display, address, *options]
         env = {
+            "DISPLAY": ":212",
             "WB_VIEWER_TEMPLATE": str(self.root / "prepared-viewer"),
             "WB_STEAM_ROOT": str(self.root / "steam"),
             "WB_PROTON": str(self.root / "proton" / "proton"),
@@ -173,6 +174,38 @@ class SpectatorPackageTest(unittest.TestCase):
         with patch.dict(recorder["children"], {"observer": observer}), self.assertRaises(ending) as raised:
             recorder["check_stop"](log)
         self.assertEqual(raised.exception.fields["reason"], "child_exit")
+
+
+    def test_desktop_audio_opt_in_uses_caller_settings_and_keeps_capture_off(self):
+        recorder = self.run_launcher("Mira", "127.0.0.42", "--listen-game-audio", display="desktop")
+        self.assertEqual(recorder["args"].audio, "none")
+        caller = {"DISPLAY": ":212", "XAUTHORITY": "/fixture/xauthority",
+                  "PULSE_SERVER": "unix:/fixture/pulse", "PIPEWIRE_REMOTE": "fixture-pipewire",
+                  "SDL_AUDIODRIVER": "pulseaudio"}
+        child = recorder["launcher_environment"](caller)
+        for name, value in caller.items():
+            self.assertEqual(child[name], value)
+        self.assertNotIn("PULSE_SERVER", recorder["launcher_environment"]({}))
+        self.assertNotIn("SDL_AUDIODRIVER", recorder["launcher_environment"]({}))
+        config = recorder["copied_sound_config"](
+            'SET Sound_OutputDriverName "old device"\nSET Sound_MasterVolume "0.3"\n')
+        self.assertNotIn("old device", config)
+        self.assertIn('SET sound_mastervolume "0.3"', config)
+
+    def test_silent_desktop_and_isolated_audio_capture_keep_muted_base_environment(self):
+        for display, options in (("desktop", ()), ("231", ("--audio", "game"))):
+            with self.subTest(display=display):
+                recorder = self.run_launcher("Mira", "127.0.0.42", *options, display=display)
+                child = recorder["launcher_environment"]({"PULSE_SERVER": "unix:/fixture/pulse"})
+                self.assertEqual(child["SDL_AUDIODRIVER"], "dummy")
+                self.assertEqual(child["PULSE_SERVER"], f"unix:{self.instance / 'view-mira/.no-audio'}")
+
+    def test_desktop_audio_opt_in_rejects_numeric_display(self):
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as raised:
+            self.run_launcher("Mira", "127.0.0.42", "--listen-game-audio", run_name="__main__")
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--listen-game-audio requires desktop mode", stderr.getvalue())
+        self.assertFalse(list(self.instance.glob("view-*")))
 
 
 if __name__ == "__main__":

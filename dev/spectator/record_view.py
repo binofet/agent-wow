@@ -95,6 +95,8 @@ parser.add_argument("--ui-source", type=Path, metavar="GAME_DIR",
                     help="copy the watched character's installed addons and local UI settings from this game directory")
 parser.add_argument("--audio", choices=("none", "game"), default="none",
                     help="record copied-client audio only, or record silent video (default: none)")
+parser.add_argument("--listen-game-audio", action="store_true",
+                    help="let the desktop viewer play sound through the caller's audio defaults")
 parser.add_argument("--sound-volume", type=sound_volume, metavar="0..1",
                     help="override the copied client's master volume in game-audio mode")
 parser.add_argument("--preset", choices=("profile", "low-cost"), default="profile",
@@ -125,6 +127,8 @@ else:
     DISPLAY = ":" + DISPLAY_NUMBER
 if args.audio == "game" and DESKTOP:
     parser.error("game-audio capture requires numeric display recording mode")
+if args.listen_game_audio and not DESKTOP:
+    parser.error("--listen-game-audio requires desktop mode")
 if args.sound_volume is not None and args.audio != "game":
     parser.error("--sound-volume requires --audio game")
 if args.record_fps == 0:
@@ -444,7 +448,7 @@ def prepare(env, video):
     config += (f'\nSET realmList "{ADDRESS}"\nSET patchlist "{ADDRESS}"\n'
                'SET screenshotFormat "jpg"\n')
     config += video.config()
-    if args.audio == "game":
+    if args.audio == "game" or args.listen_game_audio:
         config = copied_sound_config(config)
     (WORK / "WTF/Config.wtf").write_text(config)
     if args.ui_source is not None:
@@ -512,7 +516,7 @@ def record(env):
     active = {"display": DISPLAY}
     if args.observed_packets is not None:
         active["source"] = "observed_packets"
-    active["audio"] = {"mode": args.audio}
+    active["audio"] = {"mode": "listen" if args.listen_game_audio else args.audio}
     audio = None
     audio_segment = None
     if args.ui_source is not None:
@@ -692,6 +696,22 @@ def login_point(rect, x, y):
     return round(left + width / 2 + (x - 640) * scale), round(top + (y - 24) * scale)
 
 
+def launcher_environment(caller_env):
+    env = caller_env.copy()
+    if DESKTOP:
+        # Open the viewer on the X display checked during desktop startup.
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("WAYLAND_SOCKET", None)
+    else:
+        env.update(DISPLAY=DISPLAY, XAUTHORITY=str(WORK / "capture.xauth"))
+    env.update(STEAM_COMPAT_CLIENT_INSTALL_PATH=str(STEAM), STEAM_COMPAT_DATA_PATH=str(WORK / ".proton"),
+               PRESSURE_VESSEL_VARIABLE_DIR=str(WORK / ".runtime"), PROTON_LOG_DIR=str(WORK),
+               PROTON_USE_WINED3D="1", LIBGL_ALWAYS_SOFTWARE="1")
+    if not args.listen_game_audio:
+        env.update(SDL_AUDIODRIVER="dummy", PULSE_SERVER="unix:" + str(WORK / ".no-audio"))
+    return env
+
+
 if __name__ == "__main__":
     if not DESKTOP:
         socket_path = f"/tmp/.X11-unix/X{DISPLAY_NUMBER}"
@@ -703,15 +723,4 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, stop)
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
     WORK.mkdir(mode=0o700)
-    env = os.environ.copy()
-    if DESKTOP:
-        # Open the viewer on the X display checked during desktop startup.
-        env.pop("WAYLAND_DISPLAY", None)
-        env.pop("WAYLAND_SOCKET", None)
-    else:
-        env.update(DISPLAY=DISPLAY, XAUTHORITY=str(WORK / "capture.xauth"))
-    env.update(STEAM_COMPAT_CLIENT_INSTALL_PATH=str(STEAM), STEAM_COMPAT_DATA_PATH=str(WORK / ".proton"),
-               PRESSURE_VESSEL_VARIABLE_DIR=str(WORK / ".runtime"), PROTON_LOG_DIR=str(WORK),
-               PROTON_USE_WINED3D="1", LIBGL_ALWAYS_SOFTWARE="1", SDL_AUDIODRIVER="dummy",
-               PULSE_SERVER="unix:" + str(WORK / ".no-audio"))
-    sys.exit(record(env))
+    sys.exit(record(launcher_environment(os.environ)))
