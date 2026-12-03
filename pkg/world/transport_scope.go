@@ -1,6 +1,7 @@
 package world
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -118,6 +119,12 @@ func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
 		return guid != 0 && guid != self
 	}
 	switch op {
+	case opcode.SMSGSplineMoveUnsetHover, opcode.SMSGSplineMoveGravityEnable:
+		// These spline flags carry only the packed mover GUID. Each set
+		// mask bit must encode a nonzero byte in a canonical server packet.
+		c := teleportCursor{body: body}
+		guid := c.guid()
+		return c.complete() && guid != 0 && guid != self && bytes.IndexByte(body[1:], 0) == -1
 	case opcode.SMSGMonsterMove, opcode.SMSGMonsterMoveTransport, opcode.SMSGClientControlUpdate,
 		opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot, opcode.SMSGForceRunSpeedChange, opcode.SMSGForceWalkSpeedChange,
 		opcode.SMSGMoveKnockBack, opcode.MSGMoveKnockBack, opcode.MSGMoveTeleportAck,
