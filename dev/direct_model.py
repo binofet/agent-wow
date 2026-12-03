@@ -781,7 +781,7 @@ class DirectModel:
         # policy_show also snapshots source into the owned workspace. Never
         # treat that write (or an unknown future argument) as an archivable read.
         if name == 'policy_show':
-            return set(args) <= {'path', 'offset', 'limit', 'find', 'first_line'}
+            return set(args) <= {'path', 'offset', 'limit', 'find', 'first_line', 'tuning', 'tuning_field'}
         return True
 
     def _read_only_function(self, function, read_only_tools):
