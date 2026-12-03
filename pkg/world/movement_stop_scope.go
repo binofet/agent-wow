@@ -18,6 +18,9 @@ import (
 // the owner loop writes it. World/Actions queues can lag a same-map entry.
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
+	if op == opcode.CMSGMoveSetCanFlyAck {
+		return e.reserveCanFlyAck(ctx, body, requested)
+	}
 	if r, ok := movementinfo.RateFamilyFor(op); ok && uint32(r.Ack) == op {
 		return e.reserveRateAck(ctx, op, body, requested)
 	}
@@ -84,6 +87,9 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		return nil
 	}
 	if voluntaryTaxiBodyFrame(op) {
+		if len(e.canFly.pending) != 0 {
+			return modcb.PacketNotDispatchedError("realm can-fly clear requires its current body acknowledgement")
+		}
 		if len(e.rates.pending) != 0 {
 			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement; " + e.rateAckDiagnostic())
 		}
