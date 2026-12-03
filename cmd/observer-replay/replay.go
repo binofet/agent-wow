@@ -23,7 +23,7 @@ func (c *capture) send(ctx context.Context, world *worldWire) error {
 	self := packedGUID(c.GUID)
 	var moveOrder uint32
 	deferMovement := true
-	for _, record := range c.Packets {
+	for i, record := range c.Packets {
 		elapsed := time.Duration(*record.AtMS-firstMS) * time.Millisecond
 		if err := waitUntil(ctx, started.Add(elapsed)); err != nil {
 			return err
@@ -40,8 +40,12 @@ func (c *capture) send(ctx context.Context, world *worldWire) error {
 			}
 			continue
 		}
-		if err := world.write(record.Opcode, record.Payload); err != nil {
+		if err := world.writeCapturedFrame(ctx, record.Opcode, record.Payload); err != nil {
 			return err
+		}
+		if record.Opcode == opcode.SMSGNewWorld && i+1 < len(c.Packets) {
+			next := time.Duration(*c.Packets[i+1].AtMS-firstMS) * time.Millisecond
+			started = resumeCaptureClock(started, next)
 		}
 		switch record.Opcode {
 		case opcode.SMSGTransferPending, opcode.SMSGNewWorld:
@@ -73,30 +77,40 @@ func (c *capture) sendSynthetic(ctx context.Context, world *worldWire) error {
 		if err := waitUntil(ctx, started.Add(elapsed)); err != nil {
 			return err
 		}
-		if record.Opcode == opcode.SMSGNewWorld {
-			select {
-			case <-world.teleportAck:
-			default:
-			}
-		}
-		if err := world.write(record.Opcode, record.Payload); err != nil {
+		if err := world.writeCapturedFrame(ctx, record.Opcode, record.Payload); err != nil {
 			return err
 		}
-		if record.Opcode == opcode.SMSGNewWorld {
-			if err := world.waitForWorldport(ctx); err != nil {
-				return err
-			}
-			// A slower local map load must not compress several frames into
-			// one burst. Preserve the gaps after the first post-ACK frame.
-			if i+1 < len(c.Packets) {
-				next := started.Add(time.Duration(*c.Packets[i+1].AtUS-firstUS) * time.Microsecond)
-				if late := time.Since(next); late > 0 {
-					started = started.Add(late)
-				}
-			}
+		if record.Opcode == opcode.SMSGNewWorld && i+1 < len(c.Packets) {
+			next := time.Duration(*c.Packets[i+1].AtUS-firstUS) * time.Microsecond
+			started = resumeCaptureClock(started, next)
 		}
 	}
 	return nil
+}
+
+func (world *worldWire) writeCapturedFrame(ctx context.Context, op uint16, body []byte) error {
+	if op == opcode.SMSGNewWorld {
+		select {
+		case <-world.teleportAck:
+		default:
+		}
+	}
+	if err := world.write(op, body); err != nil {
+		return err
+	}
+	world.recorded.remember(op, body)
+	if op == opcode.SMSGNewWorld {
+		return world.waitForWorldport(ctx)
+	}
+	return nil
+}
+
+// Preserve the original spacing of the frames after a slower local map load.
+func resumeCaptureClock(started time.Time, next time.Duration) time.Time {
+	if late := time.Since(started.Add(next)); late > 0 {
+		return started.Add(late)
+	}
+	return started
 }
 
 // In AzerothCore's ordinary ground login, the initial self update leads the

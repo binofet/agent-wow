@@ -1,0 +1,726 @@
+#!/usr/bin/env python3
+"""Use the existing isolated spectator harness; no connection to the game realm."""
+import argparse
+from hashlib import sha256
+from ipaddress import IPv4Address
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from urllib.request import ProxyHandler, Request, build_opener
+
+
+def camera_zoom(value):
+    amount = int(value)
+    if not 0 <= amount <= 20:
+        raise argparse.ArgumentTypeError("expected a zoom-out amount from 0 to 20")
+    return amount
+
+
+def sound_volume(value):
+    amount = float(value)
+    if not 0 <= amount <= 1:
+        raise argparse.ArgumentTypeError("expected a volume from 0 to 1")
+    return amount
+
+
+def dimensions(value, separator):
+    match = re.fullmatch(rf"([1-9][0-9]{{0,4}}){separator}([1-9][0-9]{{0,4}})", value)
+    if match is None:
+        raise argparse.ArgumentTypeError(f"expected two positive numbers separated by {separator}")
+    return tuple(int(part) for part in match.groups())
+
+
+def frame_rate(value):
+    number = int(value)
+    if not 0 <= number <= 240:
+        raise argparse.ArgumentTypeError("expected a frame rate from 0 to 240")
+    return number
+
+
+def output_width(value):
+    number = int(value)
+    if not 320 <= number <= 16384 or number % 2 != 0:
+        raise argparse.ArgumentTypeError("expected an even output width from 320 to 16384")
+    return number
+
+
+def player_name(value):
+    if not 1 <= len(value) <= 12 or not value.isalpha():
+        raise argparse.ArgumentTypeError("expected a player name of 1 to 12 letters")
+    return value
+
+
+def loopback_address(value):
+    message = "expected a numeric IPv4 loopback address"
+    try:
+        address = IPv4Address(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not address.is_loopback:
+        raise argparse.ArgumentTypeError(message)
+    return str(address)
+
+
+parser = argparse.ArgumentParser(
+    description="Record an isolated copied spectator with optional observed party chat.",
+    epilog="Set WB_VIEWER_TEMPLATE to a prepared client copy. Optional dependency paths: "
+           "WB_STEAM_ROOT, WB_PROTON, WB_STEAM_RUNTIME, WB_WINESERVER, WB_FFMPEG, WB_FFPROBE, WB_XVFB.",
+)
+parser.add_argument("name", type=player_name, help="watched WoW player name")
+parser.add_argument("port", type=int, help="watched local Buddy RPC port")
+parser.add_argument("guid", help="expected watched character GUID")
+parser.add_argument("session", help="expected session ID, or auto for fresh binding in desktop mode or with --party-chat")
+parser.add_argument("display_number", metavar="display_number|desktop",
+                    help="unused private X display number, or desktop to watch on the caller's local X display")
+parser.add_argument("address", type=loopback_address, help="IPv4 loopback address for the synthetic realm")
+parser.add_argument("--output-root", type=Path, default=Path(__file__).resolve().parent)
+parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
+packet_mode = parser.add_mutually_exclusive_group()
+packet_mode.add_argument("--capture-viewer-wire", type=Path,
+                         help="save replayable public synthetic scene frames to a new local NDJSON file")
+packet_mode.add_argument("--observed-packets", type=Path, metavar="FRESH_LOCAL_FILE",
+                         help="follow a fresh, private session-start packet capture from the watched Buddy")
+parser.add_argument("--camera-zoom-out", type=camera_zoom, default=10, metavar="0..20",
+                    help="initial zoom-out amount in the addon's camera units (default: 10)")
+parser.add_argument("--camera-orbit", choices=("none", "left", "right"), default="none",
+                    help="orbit once after entering the world, before the framing screenshot (default: none)")
+parser.add_argument("--ui-source", type=Path, metavar="GAME_DIR",
+                    help="copy the watched character's installed addons and local UI settings from this game directory")
+parser.add_argument("--audio", choices=("none", "game"), default="none",
+                    help="record copied-client audio only, or record silent video (default: none)")
+parser.add_argument("--listen-game-audio", action="store_true",
+                    help="let the desktop viewer play sound through the caller's audio defaults")
+parser.add_argument("--sound-volume", type=sound_volume, metavar="0..1",
+                    help="override the copied client's master volume in game-audio mode")
+parser.add_argument("--preset", choices=("profile", "low-cost"), default="profile",
+                    help="use saved rendering settings or choose reduced viewport and frame rates explicitly")
+size = parser.add_mutually_exclusive_group()
+size.add_argument("--viewport", type=lambda value: dimensions(value, "x"), metavar="WIDTHxHEIGHT",
+                  help="request an exact copied-client viewport")
+size.add_argument("--aspect", type=lambda value: dimensions(value, ":"), metavar="WIDTH:HEIGHT",
+                  help="fit the requested aspect at the profile or preset width")
+parser.add_argument("--render-fps", type=frame_rate, help="override the in-game FPS cap (0 means uncapped)")
+parser.add_argument("--background-fps", type=frame_rate, help="override the inactive-window FPS cap")
+parser.add_argument("--record-fps", type=frame_rate, help="video sampling rate (default 30, or 24 for low-cost)")
+parser.add_argument("--record-width", type=output_width, help="scale recording to this width without stretching")
+args = parser.parse_args()
+PACKAGE = Path(__file__).resolve().parent
+ROOT = args.output_root.resolve()
+NAME, PORT, GUID, SESSION = args.name, str(args.port), args.guid, args.session
+DISPLAY_NUMBER, ADDRESS = args.display_number, args.address
+DESKTOP = DISPLAY_NUMBER == "desktop"
+if DESKTOP:
+    DISPLAY = os.environ.get("DISPLAY", "")
+    if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
+        parser.error("desktop requires a local DISPLAY inherited from the desktop session")
+else:
+    if not re.fullmatch(r"[0-9]+", DISPLAY_NUMBER):
+        parser.error("expected a private numeric X display or desktop")
+    DISPLAY_NUMBER = DISPLAY_NUMBER.lstrip("0") or "0"
+    DISPLAY = ":" + DISPLAY_NUMBER
+if args.audio == "game" and DESKTOP:
+    parser.error("game-audio capture requires numeric display recording mode")
+if args.listen_game_audio and not DESKTOP:
+    parser.error("--listen-game-audio requires desktop mode")
+if args.sound_volume is not None and args.audio != "game":
+    parser.error("--sound-volume requires --audio game")
+if args.record_fps == 0:
+    parser.error("--record-fps must be positive")
+if DESKTOP and (args.record_fps is not None or args.record_width is not None):
+    parser.error("recording settings require numeric display recording mode")
+if args.observed_packets is not None:
+    if not args.party_chat and SESSION in ("", "auto"):
+        parser.error("--observed-packets requires an exact session ID without --party-chat")
+    args.observed_packets = args.observed_packets.expanduser().resolve()
+WORK = ROOT / ("view-" + NAME.lower())
+if not (PACKAGE / "manifest.json").is_file():
+    parser.error("stage a recorder instance with package_recorder.py before launching")
+template = os.environ.get("WB_VIEWER_TEMPLATE")
+if not template:
+    parser.error("set WB_VIEWER_TEMPLATE to the prepared client copy")
+TEMPLATE = Path(template).expanduser().resolve()
+VIEWER = Path(os.environ.get("WB_OBSERVER_BINARY", PACKAGE / "observer-replay")).resolve()
+ADDON = PACKAGE / "addons" / "WarcraftBuddySpectator"
+FFMPEG = os.environ.get("WB_FFMPEG", "ffmpeg")
+XVFB = os.environ.get("WB_XVFB", "Xvfb")
+STEAM = Path(os.environ.get("WB_STEAM_ROOT", Path.home() / ".local/share/Steam")).expanduser().resolve()
+PROTON = Path(os.environ.get(
+    "WB_PROTON", STEAM / "steamapps/common/Proton - Experimental/proton"
+)).expanduser().resolve()
+RUNTIME = Path(os.environ.get(
+    "WB_STEAM_RUNTIME", STEAM / "steamapps/common/SteamLinuxRuntime_4/run"
+)).expanduser().resolve()
+WINESERVER = Path(os.environ.get(
+    "WB_WINESERVER", PROTON.parent / "files/bin/wineserver"
+)).expanduser().resolve()
+children = {}
+stop_signum = None
+
+
+class RecordingEnded(Exception):
+    def __init__(self, reason, **fields):
+        super().__init__(reason)
+        self.fields = {"reason": reason, **fields}
+
+
+def stop(signum, _frame):
+    global stop_signum
+    if stop_signum is None:
+        stop_signum = signum
+
+
+def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=False):
+    with (WORK / logname).open("wb") as file:
+        process = subprocess.Popen([str(x) for x in args], cwd=WORK, env=env,
+                                   stdin=stdin, stdout=subprocess.PIPE if stdout_pipe else file,
+                                   stderr=file, start_new_session=True)
+        children[role] = process
+        return process
+
+
+def operator_request():
+    request = {}
+    if stop_signum is not None:
+        request.update(signal=signal.Signals(stop_signum).name, signum=stop_signum)
+    if (ROOT / "STOP_RECORDING").exists():
+        request["marker"] = "STOP_RECORDING"
+    return request
+
+
+def check_stop(logfile=None):
+    request = operator_request()
+    observed_ended = False
+    if logfile is not None and logfile.is_file():
+        log = logfile.read_text()
+        failures = ("live buddy feed stopped", "buddy session changed")
+        if args.observed_packets is not None:
+            failures += (
+                "observed source session ended with an incomplete packet prefix",
+                "observed capture exceeded its byte or record limit",
+                "observed capture record ",
+                "invalid observed ",
+            )
+            observed_ended = re.search(
+                r"(?m)^(?:[0-9/]+ [0-9:]+ )?observed source session ended$", log
+            ) is not None
+        for message in failures:
+            if message in log:
+                raise RecordingEnded("feed_ended", detail=message, **request)
+    for role, process in children.items():
+        returncode = process.poll()
+        if returncode is not None:
+            if observed_ended and role == "observer" and returncode == 0:
+                continue
+            if DESKTOP and role == "renderer" and returncode == 0:
+                raise RecordingEnded("viewer_exit", child=role, returncode=returncode, **request)
+            raise RecordingEnded("child_exit", child=role, returncode=returncode, **request)
+    if observed_ended:
+        raise RecordingEnded("observed_source_ended", detail="observed source session ended", **request)
+    if "signum" in request:
+        raise RecordingEnded("signal", **request)
+    if "marker" in request:
+        raise RecordingEnded("stop_marker", **request)
+
+
+def wait_for(predicate, seconds, description, logfile=None):
+    deadline = None if seconds is None else time.monotonic() + seconds
+    while True:
+        check_stop(logfile)
+        if predicate():
+            return
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RuntimeError(description)
+        time.sleep(.25)
+
+
+def status(phase, **fields):
+    kind = "observed-scene-spectator-desktop" if DESKTOP else "observed-scene-spectator-video"
+    value = {"at": time.time(), "character": NAME, "kind": kind,
+             "limitation": "Scene coverage and animation fidelity require native visual verification", "phase": phase, **fields}
+    temporary = WORK / ".recording-status.json.tmp"
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(WORK / "recording-status.json")
+    try:
+        print(json.dumps(value), flush=True)
+    except BrokenPipeError:
+        pass
+
+
+def stop_child(process, signum, timeout):
+    result = {"action": signal.Signals(signum).name, "returncode": process.poll()}
+    if result["returncode"] is not None:
+        result["action"] = "already_exited"
+        return result
+    try:
+        process.send_signal(signum)
+        result["returncode"] = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        result["returncode"] = process.poll()
+        if result["returncode"] is None:
+            result["error"] = f"still running after {timeout} seconds"
+    except OSError as error:
+        result["returncode"] = process.poll()
+        if result["returncode"] is None:
+            result["error"] = str(error)
+    return result
+
+
+def cleanup(env, *, canceled_before_encoder_output=False):
+    outcomes = {}
+    if "encoder" in children:
+        encoder = children["encoder"]
+        flush = stop_child(encoder, signal.SIGINT, 10)
+        outcomes["encoder_flush"] = flush
+        if flush["action"] == "already_exited":
+            flush["error"] = f"encoder exited before requested flush with code {flush['returncode']}"
+        elif (flush["returncode"] not in (0, 255, None)
+              and not (canceled_before_encoder_output and flush["returncode"] == -signal.SIGINT)):
+            flush["error"] = f"encoder flush returned {flush['returncode']}"
+        if encoder.poll() is None:
+            outcomes["encoder"] = stop_child(encoder, signal.SIGTERM, 5)
+        if "error" not in flush:
+            try:
+                with (WORK / "encoder.log").open(errors="replace") as lines:
+                    if any(re.match(r"^(?:\[[^\]]+\] )?\[(?:error|fatal)\] ", line) for line in lines):
+                        flush["error"] = "encoder reported an error; see encoder.log"
+            except OSError as error:
+                flush["error"] = f"cannot verify encoder.log: {error}"
+
+    prefix = WORK / ".proton/pfx"
+    if "renderer" in children and prefix.is_dir():
+        wine_env = env.copy()
+        wine_env["WINEPREFIX"] = str(prefix)
+        wine = {"action": "stop_owned_prefix"}
+        outcomes["wineserver"] = wine
+        try:
+            completed = subprocess.run([WINESERVER, "-k"],
+                                       env=wine_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       timeout=5)
+            wine["returncode"] = completed.returncode
+            if completed.returncode != 0:
+                wine["error"] = "wineserver returned nonzero"
+        except (OSError, subprocess.TimeoutExpired) as error:
+            wine["error"] = str(error)
+
+    for role, process in reversed(children.items()):
+        if role != "encoder":
+            outcomes[role] = stop_child(process, signal.SIGTERM, 5)
+    if args.capture_viewer_wire is not None and "observer" in children:
+        try:
+            with (WORK / ".viewer-playback.log").open(errors="replace") as lines:
+                if any(" viewer wire capture:" in line for line in lines):
+                    outcomes["wire_capture"] = {"error": "observer reported a wire capture failure; see .viewer-playback.log"}
+        except OSError as error:
+            outcomes["wire_capture"] = {"error": f"cannot verify .viewer-playback.log: {error}"}
+    return outcomes
+
+
+def verify_package():
+    manifest = json.loads((PACKAGE / "manifest.json").read_text())
+    expected = manifest["builds"]["observer"]["sha256"]
+    if sha256(VIEWER.read_bytes()).hexdigest() != expected:
+        raise RuntimeError("The observer binary does not match the spectator package")
+    for addon_name in ("RecorderCamera.lua", "WarcraftBuddySpectator.lua", "WarcraftBuddySpectator.toc"):
+        addon_path = ADDON / addon_name
+        key = f"addons/WarcraftBuddySpectator/{addon_name}"
+        if sha256(addon_path.read_bytes()).hexdigest() != manifest["addonFiles"][key]:
+            raise RuntimeError(f"The copied addon pin does not match {addon_name}")
+    for needed, name in ((args.ui_source is not None, "ui_profile.py"),
+                         (args.audio == "game", "audio_capture.py"),
+                         (True, "video_settings.py"), (not DESKTOP, "isolated_input.py")):
+        if needed and sha256((PACKAGE / name).read_bytes()).hexdigest() != manifest["launcherFiles"][name]:
+            raise RuntimeError(f"{name} does not match the spectator package")
+
+
+def bind_viewer_session():
+    if not 0 < args.port <= 65535:
+        raise RuntimeError("Expected a numeric local Buddy RPC port")
+    opener = build_opener(ProxyHandler({}))
+
+    def read(method, params):
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+        request = Request(f"http://127.0.0.1:{args.port}/rpc", body, {"Content-Type": "application/json"})
+        with opener.open(request, timeout=3) as response:
+            reply = json.loads(response.read(1 << 20))
+        result = reply.get("result")
+        if reply.get("id") != 1 or reply.get("error") is not None or not isinstance(result, dict):
+            raise RuntimeError(f"The local Buddy endpoint rejected {method}")
+        return result
+
+    identity = read("session.describe", {})
+    current = identity.get("sessionId")
+    if identity.get("characterGuid") != GUID or not isinstance(current, str) or not current:
+        raise RuntimeError("The local read-only Buddy endpoint does not identify the expected character")
+    if SESSION != "auto" and SESSION != current:
+        raise RuntimeError("The supplied session no longer matches the watched character")
+    if args.party_chat:
+        feed = read("session.visual_events", {"includePartyChat": True})
+        if feed.get("partyChat") is not True or feed.get("characterGuid") != GUID or feed.get("events"):
+            raise RuntimeError("The watched Core did not confirm the metadata-only party chat feed")
+    identity = read("session.describe", {})
+    if identity.get("characterGuid") != GUID or identity.get("sessionId") != current:
+        raise RuntimeError("The watched character session changed during spectator setup")
+    return current
+
+
+def omit_template_spectator(path, names):
+    if args.ui_source is not None and Path(path) == TEMPLATE / "Interface":
+        return ["AddOns"]
+    if Path(path) == TEMPLATE / "Interface" / "AddOns":
+        return ["WarcraftBuddySpectator"]
+    return []
+
+
+def copied_sound_config(config):
+    controls = {
+        "sound_enableallsound", "sound_enablesfx", "sound_enablemusic", "sound_enableambience",
+        "sound_mastervolume", "sound_sfxvolume", "sound_musicvolume", "sound_ambiencevolume",
+    }
+    device_keys = {"sound_outputdrivername", "sound_outputdriverindex"}
+    if args.ui_source is not None:
+        source = args.ui_source / "WTF" / "Config.wtf"
+        if source.is_symlink() or source.parent.is_symlink():
+            raise RuntimeError("The regular client's sound settings path is a symbolic link")
+        original = source.read_text(errors="replace")
+    else:
+        original = config
+
+    retained = []
+    for line in config.splitlines():
+        match = re.match(r"(?i)^SET (\w+)\s", line)
+        if not match or match[1].lower() not in controls | device_keys:
+            retained.append(line)
+    settings = {"sound_enableallsound": "1", "sound_enablesfx": "1",
+                "sound_enablemusic": "1", "sound_enableambience": "1"}
+    for line in original.splitlines():
+        match = re.fullmatch(r'(?i)SET (\w+) "([0-9.]+)"', line)
+        if match and match[1].lower() in controls:
+            settings[match[1].lower()] = match[2]
+    if args.sound_volume is not None:
+        settings["sound_mastervolume"] = str(args.sound_volume)
+    retained.extend(f'SET {key} "{value}"' for key, value in settings.items())
+    return "\n".join(retained) + "\n"
+
+
+def prepare(env, video):
+    global SESSION
+    if args.capture_viewer_wire is not None:
+        args.capture_viewer_wire = args.capture_viewer_wire.resolve()
+        if args.capture_viewer_wire.exists():
+            raise RuntimeError("Choose a new file for the synthetic viewer wire capture")
+    if args.observed_packets is None and (DESKTOP or args.party_chat or args.capture_viewer_wire is not None):
+        SESSION = bind_viewer_session()
+    (WORK / ".proton").mkdir(mode=0o700)
+    (WORK / ".runtime").mkdir(mode=0o700)
+    for item in TEMPLATE.iterdir():
+        if item.is_file() and item.suffix.lower() in (".exe", ".dll"):
+            shutil.copy2(item, WORK / item.name)
+    (WORK / "Data").mkdir()
+    for item in (TEMPLATE / "Data").iterdir():
+        if item.is_dir() and (item / "realmlist.wtf").exists():
+            local = WORK / "Data" / item.name
+            local.mkdir()
+            for asset in item.iterdir():
+                if asset.name != "realmlist.wtf":
+                    (local / asset.name).symlink_to(asset, target_is_directory=asset.is_dir())
+            (local / "realmlist.wtf").write_text(f'SET realmlist "{ADDRESS}"\nSET patchlist "{ADDRESS}"\n')
+        else:
+            (WORK / "Data" / item.name).symlink_to(item, target_is_directory=item.is_dir())
+    shutil.copytree(TEMPLATE / "Interface", WORK / "Interface", symlinks=True, ignore=omit_template_spectator)
+    addon_copy = WORK / "Interface" / "AddOns" / "WarcraftBuddySpectator"
+    shutil.copytree(ADDON, addon_copy)
+    open_recount = "true" if args.ui_source is not None else "false"
+    (addon_copy / "RecorderCamera.lua").write_text(
+        f'WarcraftBuddyRecorderCamera = {{ zoomOut = {args.camera_zoom_out}, orbit = "{args.camera_orbit}", '
+        f'openRecount = {open_recount} }}\n'
+    )
+    (WORK / "WTF").mkdir()
+    config = (TEMPLATE / "WTF/Config.wtf").read_text()
+    config = "\n".join(line for line in config.splitlines() if not re.match(
+        r"(?i)^SET (?:accountName|accountList|realmList|realmName|patchlist|maxFPS|maxFPSBk|gxResolution|gxWindow|gxMaximize|screenshotFormat)\b", line))
+    config += (f'\nSET realmList "{ADDRESS}"\nSET patchlist "{ADDRESS}"\n'
+               'SET screenshotFormat "jpg"\n')
+    config += video.config()
+    if args.audio == "game" or args.listen_game_audio:
+        config = copied_sound_config(config)
+    (WORK / "WTF/Config.wtf").write_text(config)
+    if args.ui_source is not None:
+        from ui_profile import import_ui_profile
+        realm = "Buddy Live (Party Chat)" if args.party_chat else "Buddy Live"
+        import_ui_profile(args.ui_source, WORK, NAME, realm)
+    if not DESKTOP:
+        input_source = (PACKAGE / "isolated_input.py").read_text().replace(":193", DISPLAY)
+        (WORK / "input.py").write_text(input_source)
+        cookie = secrets.token_hex(16)
+        subprocess.run(["xauth", "-f", env["XAUTHORITY"]], input=f"add {DISPLAY} MIT-MAGIC-COOKIE-1 {cookie}\n",
+                       text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=10)
+
+
+def framing_checkpoint(logfile, env):
+    ready = []
+
+    def screenshot_written():
+        for shot in (WORK / "Screenshots").glob("WoWScrnShot*.jpg"):
+            with shot.open("rb") as stream:
+                if stream.read(2) != b"\xff\xd8":
+                    continue
+                stream.seek(-2, os.SEEK_END)
+                if stream.read() == b"\xff\xd9":
+                    ready.append(shot)
+                    return True
+        return False
+
+    wait_for(screenshot_written, 15, "copied viewer did not save its camera checkpoint", logfile)
+    checkpoint = WORK / "framing-checkpoint.jpg"
+    subprocess.run([FFMPEG, "-v", "error", "-xerror", "-nostdin", "-i", ready[0],
+                    "-frames:v", "1", "-f", "null", "-"],
+                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)
+    ready[0].replace(checkpoint)
+    return checkpoint
+
+
+def observer_command():
+    command = [VIEWER, "-trace", "--keep-open", "--listen-ip", ADDRESS, "--buddy-name", NAME, "--buddy-guid", GUID]
+    if args.party_chat:
+        command.append("--party-chat")
+    if args.observed_packets is not None:
+        command.extend(["--capture", args.observed_packets, "--follow-capture"])
+        if SESSION != "auto":
+            command.extend(["--buddy-session", SESSION])
+        if args.party_chat:
+            command.extend(["--buddy-rpc-port", PORT])
+    else:
+        command.extend(["--buddy-session", SESSION, "--buddy-rpc-port", PORT,
+                        "--buddy-gender", "female" if NAME == "Arlen" else "male"])
+        if args.capture_viewer_wire is not None:
+            command.extend(["--capture-viewer-wire", args.capture_viewer_wire])
+    return command
+
+
+def viewer_in_world(log):
+    if "CMSG_TIME_SYNC_RESP" not in log:
+        return False
+    if args.observed_packets is not None:
+        return any(line.endswith(f"Viewer attached observed packets to {NAME}") for line in log.splitlines())
+    return f"Viewer attached live to {NAME}" in log
+
+
+def record(env):
+    active = {"display": DISPLAY}
+    if args.observed_packets is not None:
+        active["source"] = "observed_packets"
+    active["audio"] = {"mode": "listen" if args.listen_game_audio else args.audio}
+    audio = None
+    audio_segment = None
+    if args.ui_source is not None:
+        active["uiProfile"] = "copied"
+    try:
+        status("starting", **active)
+        check_stop()
+        if DESKTOP:
+            probe = subprocess.run(["xdpyinfo"], env=env, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+            if probe.returncode != 0:
+                raise RuntimeError("cannot open the caller's desktop DISPLAY with its existing X authorization")
+        verify_package()
+        from video_settings import apply_video_settings
+        video = apply_video_settings(args, TEMPLATE, DESKTOP)
+        active["video"] = video.status(args.preset, DESKTOP)
+        prepare(env, video)
+        check_stop()
+        renderer_env = env
+        if args.audio == "game":
+            from audio_capture import GameAudio
+            audio = GameAudio(env)
+            audio.start(spawn, wait_for)
+            renderer_env = audio.renderer_environment(env)
+            active["audio"].update(source="wb_game.monitor", runtime=str(audio.root),
+                                   format="aac/48000Hz/stereo", trackReady=None)
+            if args.sound_volume is not None:
+                active["audio"]["masterVolumeOverride"] = args.sound_volume
+        if not DESKTOP:
+            spawn("display", [XVFB, DISPLAY, "-screen", "0", f"{video.width}x{video.height}x24",
+                              "-nolisten", "tcp", "-auth", env["XAUTHORITY"]], "xvfb.log", env)
+            wait_for(lambda: Path("/tmp/.X11-unix/X" + DISPLAY_NUMBER).exists(), 10, "isolated display did not start")
+        if args.capture_viewer_wire is not None:
+            args.capture_viewer_wire.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        spawn("observer", observer_command(), ".viewer-playback.log", env)
+        logfile = WORK / ".viewer-playback.log"
+        startup_error = "synthetic viewer did not start"
+        if args.observed_packets is not None:
+            status("awaiting_world_bootstrap", **active)
+            startup_error = "observed packets did not contain a world bootstrap before the startup deadline"
+        wait_for(lambda: "Loopback login " in logfile.read_text(), 15, startup_error, logfile)
+        spawn("renderer", [RUNTIME, PROTON, "run", WORK / "Wow.exe"], "proton.log", renderer_env)
+        if DESKTOP:
+            status("awaiting_login", **active, loginLog=str(logfile), loginAccount="observer")
+        else:
+            active["window"] = enter_private_viewer(logfile, env)
+
+        wait_for(lambda: viewer_in_world(logfile.read_text()), None if DESKTOP else 30,
+                 "spectator did not enter the world", logfile)
+        active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit}
+        status("framing", **active)
+        active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
+        check_stop(logfile)
+        if DESKTOP:
+            status("viewing", **active)
+        else:
+            outfile = WORK / (NAME.lower() + "-view-%03d.mkv")
+            if audio is not None:
+                audio_segment = WORK / (NAME.lower() + "-view-000.mkv")
+                status("starting_encoder", **active)
+                check_stop(logfile)
+            _, _, width, height = window_rect(active["window"], env)
+            active["video"]["capturedViewport"] = {"width": width, "height": height}
+            start_encoder(active["window"], outfile, env, audio, video)
+            if audio_segment is not None:
+                from audio_capture import inspect_audio_track
+
+                def track_ready():
+                    if not audio_segment.is_file():
+                        return False
+                    track = inspect_audio_track(audio_segment)
+                    if track["trackReady"]:
+                        active["audio"].update(track)
+                    return track["trackReady"]
+
+                wait_for(track_ready, 12, "encoder did not produce game audio packets", logfile)
+            active.update(encoderPid=children["encoder"].pid, output=str(outfile))
+            status("recording", **active)
+        while True:
+            check_stop(logfile)
+            time.sleep(1)
+    except RecordingEnded as ending:
+        terminal = ending.fields
+    except Exception as error:
+        terminal = {"reason": "launcher_error", "error": str(error), **operator_request()}
+
+    try:
+        status("stopping", **active, **terminal)
+    finally:
+        clean_stop = terminal["reason"] in ("signal", "stop_marker", "viewer_exit", "observed_source_ended")
+        canceled_before_encoder_output = (audio_segment is not None and active["audio"]["trackReady"] is not True
+                                          and clean_stop and not audio_segment.exists())
+        outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output)
+        if audio is not None:
+            outcomes["audio_runtime"] = audio.release(children)
+            if audio_segment is not None:
+                from audio_capture import inspect_audio_track
+                started = active["audio"]["trackReady"] is True
+                track = inspect_audio_track(audio_segment)
+                active["audio"].pop("packets", None)
+                active["audio"].update(track)
+                if started and not track["trackReady"]:
+                    outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
+        failed = not clean_stop or any("error" in outcome for outcome in outcomes.values())
+        status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
+    return int(failed)
+
+
+def start_encoder(window, outfile, env, audio, video):
+    command = [FFMPEG, "-n", "-nostdin", "-hide_banner", "-loglevel", "+level+warning",
+               "-f", "x11grab", "-window_id", str(int(window, 16)), "-draw_mouse", "0",
+               "-framerate", str(video.record_fps), "-i", DISPLAY]
+    if audio is None:
+        command.append("-an")
+    else:
+        command.extend(["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
+                        "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"])
+    scale = (f"scale={video.record_width}:-2:flags=fast_bilinear" if video.record_width is not None
+             else "scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    command.extend(["-vf", scale + ",format=yuv420p", "-c:v", "libx264",
+                    "-preset", "veryfast", "-crf", "25", "-threads", "1",
+                    "-g", str(2 * video.record_fps), "-sc_threshold", "0",
+                    "-f", "segment", "-segment_times", "8,128,248,368,488,608,728,848,968,1088,1208,1328,1448,1568,1688,1808,1928,2048,2168,2288,2408,2528,2648,2768,2888,3008,3128,3248,3368,3488,3608",
+                    "-reset_timestamps", "1", outfile])
+    if audio is None:
+        spawn("encoder", command, "encoder.log", env)
+    else:
+        with audio.monitor(spawn) as monitor:
+            spawn("encoder", command, "encoder.log", env, stdin=monitor)
+
+
+def enter_private_viewer(logfile, env):
+    window = []
+
+    def locate():
+        result = subprocess.run(["xwininfo", "-root", "-tree"], env=env, capture_output=True, text=True, timeout=5)
+        match = re.search(r'(0x[0-9a-f]+) "World of Warcraft"', result.stdout)
+        if match:
+            window[:] = [match[1]]
+            return True
+        return False
+
+    wait_for(locate, 60, "isolated game window did not open", logfile)
+    time.sleep(8)
+    check_stop(logfile)
+    rect = window_rect(window[0], env)
+    points = [str(axis) for location in ((636, 427), (637, 497), (649, 596))
+              for axis in login_point(rect, *location)]
+    subprocess.run([sys.executable, "input.py", window[0], "login", *points],
+                   cwd=WORK, env=env, check=True, timeout=20)
+    wait_for(lambda: "SMSG_CHAR_ENUM" in logfile.read_text(), 20, "synthetic character selection did not load", logfile)
+    time.sleep(2)
+    check_stop(logfile)
+    point = login_point(window_rect(window[0], env), 640, 730)
+    subprocess.run([sys.executable, "input.py", window[0], "click", *map(str, point)],
+                   cwd=WORK, env=env, check=True, timeout=20)
+    return window[0]
+
+
+def window_rect(window, env):
+    result = subprocess.run(["xwininfo", "-id", window, "-stats"], env=env | {"LC_ALL": "C"},
+                            capture_output=True, check=True, text=True, timeout=5)
+    coords = []
+    for label in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"):
+        match = re.search(rf"(?m)^\s*{label}:\s*(-?\d+)\s*$", result.stdout)
+        if match is None:
+            raise RuntimeError("could not determine the copied viewer window geometry")
+        coords.append(int(match[1]))
+    return coords
+
+
+def login_point(rect, x, y):
+    left, top, width, height = rect
+    # The stock login panel scales with the content height and is centered
+    # horizontally. The reference copy's content was 1232x770 at (24,24).
+    scale = height / 770
+    return round(left + width / 2 + (x - 640) * scale), round(top + (y - 24) * scale)
+
+
+def launcher_environment(caller_env):
+    env = caller_env.copy()
+    if DESKTOP:
+        # Open the viewer on the X display checked during desktop startup.
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("WAYLAND_SOCKET", None)
+    else:
+        env.update(DISPLAY=DISPLAY, XAUTHORITY=str(WORK / "capture.xauth"))
+    env.update(STEAM_COMPAT_CLIENT_INSTALL_PATH=str(STEAM), STEAM_COMPAT_DATA_PATH=str(WORK / ".proton"),
+               PRESSURE_VESSEL_VARIABLE_DIR=str(WORK / ".runtime"), PROTON_LOG_DIR=str(WORK),
+               PROTON_USE_WINED3D="1", LIBGL_ALWAYS_SOFTWARE="1")
+    if not args.listen_game_audio:
+        env.update(SDL_AUDIODRIVER="dummy", PULSE_SERVER="unix:" + str(WORK / ".no-audio"))
+    return env
+
+
+if __name__ == "__main__":
+    if not DESKTOP:
+        socket_path = f"/tmp/.X11-unix/X{DISPLAY_NUMBER}"
+        lock_path = f"/tmp/.X{DISPLAY_NUMBER}-lock"
+        if os.path.lexists(socket_path) or os.path.lexists(lock_path):
+            parser.error(f"private X display {DISPLAY} is already occupied")
+    os.umask(0o077)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    WORK.mkdir(mode=0o700)
+    sys.exit(record(launcher_environment(os.environ)))

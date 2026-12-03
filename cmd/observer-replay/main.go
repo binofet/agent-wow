@@ -24,6 +24,7 @@ const observerAccount = "OBSERVER"
 
 func main() {
 	capturePath := flag.String("capture", "", "path to an observer packet recording (a readable partial capture can also play)")
+	follow := flag.Bool("follow-capture", false, "follow a private session-start world stream written by char play --observer-live-capture")
 	wireCapturePath := flag.String("capture-viewer-wire", "", "save the live spectator's public synthetic world packets to a new local replay file")
 	buddyPort := flag.Int("buddy-rpc-port", 0, "read-only live source on the given loopback buddy RPC port")
 	buddyName := flag.String("buddy-name", "", "character name to show for the live source")
@@ -45,7 +46,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if *buddyPort == 0 && (*gear != "normal" || *enchants != "normal" || *presentationPath != "") {
+	if (*follow || *buddyPort == 0) && (*gear != "normal" || *enchants != "normal" || *presentationPath != "") {
 		log.Fatal("presentation settings require a live buddy viewer")
 	}
 	if *partyChat && *buddyPort == 0 {
@@ -58,13 +59,13 @@ func main() {
 		log.Print("Viewer presentation overrides enabled; source observations and real equipment remain unchanged")
 	}
 	signals := []os.Signal{os.Interrupt}
-	if *wireCapturePath != "" {
+	if *wireCapturePath != "" || *follow {
 		signals = append(signals, syscall.SIGTERM)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), signals...)
 	defer cancel()
 	if navigation.requested() {
-		if *capturePath != "" || *buddyPort != 0 || *buddySessionID != "" || flag.NArg() != 0 {
+		if *capturePath != "" || *follow || *buddyPort != 0 || *buddySessionID != "" || flag.NArg() != 0 {
 			log.Fatal("navigation workbench requires its own synthetic viewer session")
 		}
 		if err := navigation.run(ctx, *listenIP, *authPort, *worldPort, *trace, *keepOpen); err != nil {
@@ -72,7 +73,13 @@ func main() {
 		}
 		return
 	}
-	if (*capturePath == "") == (*buddyPort == 0) || (*buddySessionID != "" && *buddyPort == 0) || flag.NArg() != 0 {
+	if *follow && (*capturePath == "" || (*buddyPort != 0) != *partyChat) {
+		log.Fatal("--follow-capture requires --capture; supply --buddy-rpc-port only with --party-chat")
+	}
+	if *follow && !*partyChat && *buddySessionID == "" {
+		log.Fatal("--follow-capture requires --buddy-session or a scoped --party-chat binding")
+	}
+	if !*follow && ((*capturePath == "") == (*buddyPort == 0) || *buddySessionID != "" && *buddyPort == 0) || flag.NArg() != 0 {
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -85,6 +92,29 @@ func main() {
 		log.Fatal("--buddy-gender must be male or female")
 	}
 	profile := ViewCharacter{GUID: *buddyGUID, Name: *buddyName, Gender: gender}
+	if *follow {
+		feed, err := openFollowCapture(ctx, *capturePath, profile, *buddySessionID)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer feed.file.Close()
+		realmName := "Buddy Live"
+		if *partyChat {
+			feed.party, err = bindLiveBuddy(ctx, *buddyPort, feed.character)
+			if err != nil {
+				log.Fatal(err)
+			}
+			if feed.party.session != feed.session {
+				log.Fatal("party chat Core session does not match the observed packet capture")
+			}
+			feed.party.partyChat = true
+			realmName = "Buddy Live (Party Chat)"
+		}
+		if err := serveFollowCapture(ctx, feed, realmName, *listenIP, *authPort, *worldPort, *trace, *keepOpen); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *wireCapturePath); err != nil {
 		log.Fatal(err)
 	}

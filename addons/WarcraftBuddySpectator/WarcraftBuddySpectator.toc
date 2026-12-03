@@ -1,3 +1,4 @@
 ## Interface: 30300
 ## Title: Warcraft Buddy Spectator
+RecorderCamera.lua
 WarcraftBuddySpectator.lua

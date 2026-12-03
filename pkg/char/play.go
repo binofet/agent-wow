@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 
+	"github.com/agent-wow/agent-wow/internal/observercapture"
 	"github.com/agent-wow/agent-wow/pkg/world"
 )
 
@@ -50,5 +51,15 @@ func (c *Client) EnterWorld(ctx context.Context, guid GUID, logger *slog.Logger,
 	}
 	c.transferred = true
 	c.ownership.Unlock()
+	if len(options) > 0 && options[0].ObserverLiveCapturePath != "" {
+		opts := options[0]
+		opts.ObserverLiveCaptureSelection = &observercapture.SyntheticSelection{
+			Race: uint8(selected.Race), Class: uint8(selected.Class), Gender: uint8(selected.Gender), Level: selected.Level,
+			ZoneID: selected.ZoneID, CustomizationKnown: true,
+			Skin: selected.Appearance.Skin, Face: selected.Appearance.Face, HairStyle: selected.Appearance.HairStyle,
+			HairColor: selected.Appearance.HairColor, FacialHair: selected.Appearance.FacialHair,
+		}
+		options = []world.Options{opts}
+	}
 	return world.Enter(ctx, c.wire, world.Realm{ID: c.realm.ID, Name: c.realm.Name}, world.Character{GUID: uint64(selected.GUID), Name: selected.Name}, logger, options...)
 }

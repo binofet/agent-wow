@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -25,6 +26,8 @@ type header struct {
 	Character character           `json:"character"`
 	Selection *SyntheticSelection `json:"selection,omitempty"`
 	Revision  string              `json:"revision,omitempty"`
+	SessionID string              `json:"sessionId,omitempty"`
+	StartedAt *time.Time          `json:"startedAt,omitempty"`
 }
 
 type packet struct {
@@ -46,6 +49,7 @@ type Recorder struct {
 	failure   error
 	complete  bool
 	synthetic bool
+	live      bool
 	guid      uint64
 	sequence  uint64
 }
@@ -63,15 +67,23 @@ func create(path string, metadata header) (*Recorder, error) {
 	if err != nil {
 		return nil, err
 	}
+	if metadata.Format == LiveFormat {
+		if err := holdLiveFile(file); err != nil {
+			return nil, errors.Join(err, file.Close())
+		}
+	}
 	if _, err := file.Write(append(preamble, '\n')); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
 	r := &Recorder{
 		started: time.Now(), packets: make(chan packet, 256), result: make(chan error, 1),
-		synthetic: metadata.Format == SyntheticFormat, guid: metadata.Character.GUID,
+		synthetic: metadata.Format == SyntheticFormat, live: metadata.Format == LiveFormat, guid: metadata.Character.GUID,
 	}
 	if r.synthetic {
 		r.bytes = len(preamble) + 1 + len("{\"complete\":true}\n")
+	}
+	if r.live {
+		r.bytes = len(preamble) + 1 + len("{\"complete\":false}\n")
 	}
 	go func() {
 		r.result <- errors.Join(r.write(file), file.Close())
@@ -80,15 +92,27 @@ func create(path string, metadata header) (*Recorder, error) {
 }
 
 func (r *Recorder) Server(op uint16, body []byte) {
-	if r != nil && !r.synthetic && ServerOpcode(op) {
+	if r == nil || r.synthetic {
+		return
+	}
+	if r.live {
+		r.liveServer(op, body)
+	} else if ServerOpcode(op) {
 		r.record("server", uint32(op), body)
 	}
 }
 
 func (r *Recorder) ClientMovement(op uint32, body []byte) {
-	if r != nil && !r.synthetic && MovementOpcode(op) {
-		r.record("client", op, body)
+	if r == nil || r.synthetic || !MovementOpcode(op) {
+		return
 	}
+	if r.live {
+		mover, prefix := movementinfo.CanonicalMover(body)
+		if r.sequence == 0 || mover != r.guid || prefix == len(body) {
+			return
+		}
+	}
+	r.record("client", op, body)
 }
 
 // ServerOpcode reports whether a world packet is part of a spectator capture.
@@ -140,27 +164,34 @@ func (r *Recorder) record(direction string, op uint32, body []byte) {
 	}
 	// Include base64 expansion and the packet's JSON fields in the budget.
 	size := (len(body)+2)/3*4 + 100
-	if r.synthetic {
+	if r.synthetic || r.live {
 		size += 50 // Sequence and microsecond timestamp.
 	}
 	if r.bytes+size > maxCaptureBytes {
-		r.failure = errors.New("spectator capture reached its 64 MiB limit")
+		r.fail(errors.New("spectator capture reached its 64 MiB limit"))
 		return
 	}
 	if len(r.packets) == cap(r.packets) {
-		r.failure = errors.New("spectator capture could not keep up with world packets")
+		r.fail(errors.New("spectator capture could not keep up with world packets"))
 		return
 	}
 	elapsed := time.Since(r.started)
+	if r.live && r.sequence == 0 {
+		r.started, elapsed = time.Now(), 0
+	}
 	if r.synthetic && elapsed > maxSyntheticDuration {
 		r.failure = errors.New("synthetic spectator capture reached its 24 hour limit")
+		return
+	}
+	if r.live && elapsed > maxSyntheticDuration {
+		r.fail(errors.New("live spectator capture reached its 24 hour limit"))
 		return
 	}
 	row := packet{
 		AtMS: elapsed.Milliseconds(), Direction: direction, Opcode: op,
 		Payload: append(make([]byte, 0, len(body)), body...),
 	}
-	if r.synthetic {
+	if r.synthetic || r.live {
 		atUS := elapsed.Microseconds()
 		r.sequence++
 		row.AtUS, row.Sequence = &atUS, r.sequence
@@ -169,8 +200,24 @@ func (r *Recorder) record(direction string, op uint32, body []byte) {
 	r.bytes += size
 }
 
+func (r *Recorder) fail(err error) {
+	r.failure = err
+	if r.live {
+		// The capture owner stops admitting rows immediately. The disk worker
+		// drains the accepted prefix and makes the terminal state visible.
+		close(r.packets)
+	}
+}
+
 // Finish drains the recording after the session has stopped processing packets.
 func (r *Recorder) Finish(complete bool) error {
+	if r.live && r.failure != nil {
+		return errors.Join(r.failure, <-r.result)
+	}
+	if r.live && r.sequence == 0 {
+		r.fail(errors.New("live spectator capture has no initial world entry"))
+		return errors.Join(r.failure, <-r.result)
+	}
 	if r.synthetic && r.sequence < 2 && !errors.Is(r.failure, errSyntheticBootstrap) {
 		r.failure = errors.Join(r.failure, errSyntheticBootstrap)
 	}
@@ -182,15 +229,30 @@ func (r *Recorder) Finish(complete bool) error {
 func (r *Recorder) write(file *os.File) error {
 	buf := bufio.NewWriterSize(file, 64<<10)
 	enc := json.NewEncoder(buf)
-	for packet := range r.packets {
-		if err := enc.Encode(packet); err != nil {
-			return err
+	var flush <-chan time.Time
+	if r.live {
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		flush = ticker.C
+	}
+	for {
+		select {
+		case packet, ok := <-r.packets:
+			if !ok {
+				if r.complete || r.live {
+					if err := enc.Encode(map[string]bool{"complete": r.complete}); err != nil {
+						return err
+					}
+				}
+				return buf.Flush()
+			}
+			if err := enc.Encode(packet); err != nil {
+				return err
+			}
+		case <-flush:
+			if err := buf.Flush(); err != nil {
+				return err
+			}
 		}
 	}
-	if r.complete {
-		if err := enc.Encode(map[string]bool{"complete": true}); err != nil {
-			return err
-		}
-	}
-	return buf.Flush()
 }

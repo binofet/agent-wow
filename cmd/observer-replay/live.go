@@ -95,6 +95,22 @@ type liveSnapshot struct {
 }
 
 func openLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveBuddy, error) {
+	buddy, err := bindLiveBuddy(ctx, port, profile)
+	if err != nil {
+		return nil, err
+	}
+	buddy.initial, err = buddy.sample(ctx)
+	if err != nil {
+		return nil, err
+	}
+	buddy.character.Race, buddy.character.Class, buddy.character.Level = buddy.initial.actor.Race, buddy.initial.actor.Class, buddy.initial.actor.Level
+	if liveSelfCreate(buddy.initial.actor, buddy.initial.pose, 0) == nil {
+		return nil, errors.New("buddy has no current race or class for the viewer avatar")
+	}
+	return buddy, nil
+}
+
+func bindLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveBuddy, error) {
 	if port <= 0 || port > 65535 || profile.GUID == 0 || profile.GUID>>48 != 0 || !validCharacterName(profile.Name) {
 		return nil, errors.New("live buddy requires a valid local RPC port, character name and player GUID")
 	}
@@ -114,14 +130,6 @@ func openLiveBuddy(ctx context.Context, port int, profile ViewCharacter) (*liveB
 		return nil, err
 	}
 	buddy.session = session.SessionID
-	buddy.initial, err = buddy.sample(ctx)
-	if err != nil {
-		return nil, err
-	}
-	buddy.character.Race, buddy.character.Class, buddy.character.Level = buddy.initial.actor.Race, buddy.initial.actor.Class, buddy.initial.actor.Level
-	if liveSelfCreate(buddy.initial.actor, buddy.initial.pose, 0) == nil {
-		return nil, errors.New("buddy has no current race or class for the viewer avatar")
-	}
 	return buddy, nil
 }
 

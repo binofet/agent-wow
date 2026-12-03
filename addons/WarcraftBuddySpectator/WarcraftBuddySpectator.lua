@@ -1,4 +1,5 @@
 local startup = CreateFrame("Frame")
+local startRecorderCamera
 startup:RegisterEvent("PLAYER_LOGIN")
 startup:RegisterEvent("PLAYER_ENTERING_WORLD")
 startup:SetScript("OnEvent", function(_, event)
@@ -17,6 +18,10 @@ startup:SetScript("OnEvent", function(_, event)
             if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY_LEADER") then
                 ChatFrame_AddMessageGroup(ChatFrame1, "PARTY_LEADER")
             end
+        end
+        if startRecorderCamera then
+            startRecorderCamera()
+            startRecorderCamera = nil
         end
         return
     end
@@ -39,7 +44,7 @@ startup:SetScript("OnEvent", function(_, event)
         end
     end
 
-    local function orbit(start, stop)
+    local function orbit(start, stop, finished)
         stopCameraOrbit()
         start(1)
         stopOrbit = stop
@@ -48,6 +53,9 @@ startup:SetScript("OnEvent", function(_, event)
             remaining = remaining - elapsed
             if remaining <= 0 then
                 stopCameraOrbit()
+                if finished then
+                    finished()
+                end
             end
         end)
     end
@@ -61,8 +69,55 @@ startup:SetScript("OnEvent", function(_, event)
         control:SetScript("OnClick", action)
     end
 
+    local function zoomOut(amount)
+        CameraZoomOut(amount)
+    end
+    local function orbitLeft(finished)
+        orbit(MoveViewLeftStart, MoveViewLeftStop, finished)
+    end
+    local function orbitRight(finished)
+        orbit(MoveViewRightStart, MoveViewRightStop, finished)
+    end
+
     button("Zoom in", 0, function() CameraZoomIn(5) end)
-    button("Zoom out", 110, function() CameraZoomOut(5) end)
-    button("Orbit left", 220, function() orbit(MoveViewLeftStart, MoveViewLeftStop) end)
-    button("Orbit right", 330, function() orbit(MoveViewRightStart, MoveViewRightStop) end)
+    button("Zoom out", 110, function() zoomOut(5) end)
+    button("Orbit left", 220, function() orbitLeft() end)
+    button("Orbit right", 330, function() orbitRight() end)
+
+    local settings = WarcraftBuddyRecorderCamera
+    if settings then
+        startRecorderCamera = function()
+            local function checkpoint()
+                -- Initial world entry can finish before nearby models appear.
+                -- Give the renderer time to populate the framing preview.
+                local settle = 4
+                startup:SetScript("OnUpdate", function(_, elapsed)
+                    settle = settle - elapsed
+                    if settle <= 0 then
+                        startup:SetScript("OnUpdate", nil)
+                        if settings.openRecount and Recount and Recount.MainWindow then
+                            Recount.MainWindow:SetClampedToScreen(true)
+                            Recount.MainWindow:Show()
+                        end
+                        Screenshot()
+                    end
+                end)
+            end
+
+            -- Begin on the first frame after entering the world.
+            startup:SetScript("OnUpdate", function()
+                startup:SetScript("OnUpdate", nil)
+                if settings.zoomOut > 0 then
+                    zoomOut(settings.zoomOut)
+                end
+                if settings.orbit == "left" then
+                    orbitLeft(checkpoint)
+                elseif settings.orbit == "right" then
+                    orbitRight(checkpoint)
+                else
+                    checkpoint()
+                end
+            end)
+        end
+    end
 end)
