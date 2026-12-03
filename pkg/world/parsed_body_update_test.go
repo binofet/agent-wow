@@ -643,6 +643,52 @@ func TestBodyRefusalReportsParsedOwnFieldsInOriginalOrder(t *testing.T) {
 	}
 }
 
+func TestSettledStopAcrossSplineFlagChanges(t *testing.T) {
+	foreign := scopePackedGUID(0xf130001234560078)
+	if len(foreign) != 7 {
+		t.Fatal("expected a seven-byte creature mover")
+	}
+	for _, op := range []uint16{opcode.SMSGSplineMoveUnsetHover, opcode.SMSGSplineMoveGravityEnable} {
+		for _, tc := range []struct {
+			name      string
+			body      []byte
+			preserves bool
+		}{
+			{"foreign", foreign, true},
+			{"self", scopePackedGUID(99), false},
+			{"empty", nil, false},
+			{"zero GUID", []byte{0}, false},
+			{"truncated", foreign[:len(foreign)-1], false},
+			{"trailing byte", append(slices.Clone(foreign), 1), false},
+			{"noncanonical GUID", []byte{3, 4, 0}, false},
+		} {
+			t.Run(opcode.WorldName(uint32(op))+"/"+tc.name, func(t *testing.T) {
+				c, conn := newBodyContinuitySession(t)
+				c.observe(opcode.SMSGLoginVerifyWorld, positionBody(429, 1, 2, 3, .5))
+				ctx := modsession.WithBodyInput(context.Background())
+				stop := scopedBodyPacket(t, opcode.MSGMoveStop)
+				if _, _, err := c.e.writeContext(ctx, opcode.MSGMoveStop, stop, c.e.transport.snapshot()); err != nil {
+					t.Fatal(err)
+				}
+				before := c.e.transport.snapshot()
+				c.observe(op, tc.body)
+				report, reason := c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), "")
+				if tc.preserves {
+					if reason != "" || report == nil || report.Opcode != opcode.MSGMoveStop || !bytes.Equal(report.Payload, stop) || !proto.Equal(report.TransportScope, before) || !proto.Equal(before, c.e.transport.scope) {
+						t.Fatal("lost the original settled STOP", reason, report)
+					}
+					// A different spline layout must still invalidate that same STOP.
+					c.observe(opcode.SMSGSplineSetRunSpeed, binary.LittleEndian.AppendUint32(slices.Clone(foreign), math.Float32bits(7)))
+					report, reason = c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), "")
+				}
+				if report != nil || reason == "" || c.e.transport.scope.MotionRevision != before.MotionRevision+1 || conn.writes != 1 {
+					t.Fatal("expected a motion barrier and one original write", report, reason, c.e.transport.scope, conn.writes)
+				}
+			})
+		}
+	}
+}
+
 func TestOwnPoseAndDestinationAreDistinctPhysicalSources(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
