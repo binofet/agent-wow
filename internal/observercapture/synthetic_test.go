@@ -2,6 +2,7 @@ package observercapture
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"math"
@@ -34,7 +35,7 @@ func TestSyntheticWriterPublicPayloadOrderAndLegacyIsolation(t *testing.T) {
 	r.SyntheticServer(opcode.SMSGUpdateObject, []byte("before world entry"))
 	entry := make([]byte, 20)
 	r.SyntheticServer(opcode.SMSGLoginVerifyWorld, entry)
-	clearBody := []byte{3, 2, 9}
+	clearBody := syntheticTestSelfCreate(99)
 	r.SyntheticServer(opcode.SMSGUpdateObject, clearBody)
 	clear(clearBody)
 	r.Server(opcode.SMSGUpdateObject, []byte("raw-world row"))
@@ -81,7 +82,7 @@ func TestSyntheticWriterPublicPayloadOrderAndLegacyIsolation(t *testing.T) {
 			t.Fatalf("row %d: %s, %v", index, rows[index+1], err)
 		}
 		previousUS = *row.AtUS
-		if op == opcode.SMSGUpdateObject && !bytes.Equal(row.Payload, []byte{3, 2, 9}) {
+		if op == opcode.SMSGUpdateObject && !bytes.Equal(row.Payload, syntheticTestSelfCreate(99)) {
 			t.Fatalf("packet body was mutated: %x", row.Payload)
 		}
 	}
@@ -137,6 +138,7 @@ func TestSyntheticWriterStopsAtBoundedContiguousPrefix(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.SyntheticServer(opcode.SMSGLoginVerifyWorld, entry)
+			r.SyntheticServer(opcode.SMSGUpdateObject, syntheticTestSelfCreate(99))
 			example.breakCapture(r)
 			r.SyntheticServer(opcode.SMSGTimeSyncReq, nil)
 			if err := r.Finish(true); err == nil {
@@ -144,15 +146,15 @@ func TestSyntheticWriterStopsAtBoundedContiguousPrefix(t *testing.T) {
 			}
 			rows := testCaptureRows(t, path)
 			var first packet
-			if len(rows) != 2 || json.Unmarshal(rows[1], &first) != nil || first.Sequence != 1 || first.Opcode != uint32(opcode.SMSGLoginVerifyWorld) {
+			if len(rows) != 3 || json.Unmarshal(rows[1], &first) != nil || first.Sequence != 1 || first.Opcode != uint32(opcode.SMSGLoginVerifyWorld) {
 				t.Fatalf("lost the contiguous prefix or wrote a complete footer: %q", rows)
 			}
 		})
 	}
-	blocked := &Recorder{started: time.Now(), synthetic: true, packets: make(chan packet, 1)}
+	blocked := &Recorder{started: time.Now(), synthetic: true, guid: 99, packets: make(chan packet, 1)}
 	blocked.SyntheticServer(opcode.SMSGLoginVerifyWorld, entry)
-	blocked.SyntheticServer(opcode.SMSGTimeSyncReq, nil)
-	if blocked.failure == nil || blocked.sequence != 1 || len(blocked.packets) != 1 {
+	blocked.SyntheticServer(opcode.SMSGUpdateObject, syntheticTestSelfCreate(99))
+	if blocked.failure == nil || errors.Is(blocked.failure, errSyntheticBootstrap) || blocked.sequence != 1 || len(blocked.packets) != 1 {
 		t.Fatal("full writer queue did not keep exactly the first frame")
 	}
 }
@@ -177,6 +179,77 @@ func TestSyntheticWriterRejectsInvalidHeaderAndMissingEntry(t *testing.T) {
 	if len(rows) != 1 || bytes.Contains(rows[0], []byte(`"revision"`)) {
 		t.Fatalf("unexpected header-only capture: %q", rows)
 	}
+}
+
+func TestSyntheticWriterRequiresPlayableBootstrap(t *testing.T) {
+	for _, example := range []struct {
+		name     string
+		op       uint16
+		body     []byte
+		complete bool
+	}{
+		{name: "abort after entry"},
+		{name: "clean close after entry", complete: true},
+		{name: "incorrect opcode", op: opcode.SMSGTimeSyncReq, body: make([]byte, 4), complete: true},
+		{name: "wrong player", op: opcode.SMSGUpdateObject, body: syntheticTestSelfCreate(100), complete: true},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "unplayable.jsonl")
+			r, err := CreateSynthetic(path, 99, "Mira", "", SyntheticSelection{Race: 1, Class: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.SyntheticServer(opcode.SMSGLoginVerifyWorld, make([]byte, 20))
+			if example.op != 0 {
+				r.SyntheticServer(example.op, example.body)
+				r.SyntheticServer(opcode.SMSGUpdateObject, syntheticTestSelfCreate(99))
+			}
+			if err := r.Finish(example.complete); !errors.Is(err, errSyntheticBootstrap) {
+				t.Fatalf("expected an unplayable bootstrap error, got %v", err)
+			}
+			rows := testCaptureRows(t, path)
+			var entry packet
+			if len(rows) != 2 || json.Unmarshal(rows[1], &entry) != nil || entry.Sequence != 1 || entry.Opcode != uint32(opcode.SMSGLoginVerifyWorld) {
+				t.Fatalf("expected only header and truthful world-entry prefix, got %q", rows)
+			}
+		})
+	}
+}
+
+func TestSyntheticSelfCreateValidatesLeadingPlayerBlock(t *testing.T) {
+	body := syntheticTestSelfCreate(99)
+	if !SyntheticSelfCreate(99, opcode.SMSGUpdateObject, body) {
+		t.Fatal("valid leading self-create was rejected")
+	}
+	for n := range len(body) {
+		if SyntheticSelfCreate(99, opcode.SMSGUpdateObject, body[:n]) {
+			t.Fatalf("accepted truncation at byte %d", n)
+		}
+	}
+	for _, op := range []uint16{opcode.SMSGCompressedUpdateObject, opcode.SMSGTimeSyncReq} {
+		if SyntheticSelfCreate(99, op, body) {
+			t.Fatalf("accepted opcode %#x with a CREATE body", op)
+		}
+	}
+	for index, value := range map[int]byte{4: 0, 6: 100, 7: 3, 8: 0x30} {
+		wrong := bytes.Clone(body)
+		wrong[index] = value
+		if SyntheticSelfCreate(99, opcode.SMSGUpdateObject, wrong) {
+			t.Fatalf("accepted changed field at byte %d", index)
+		}
+	}
+}
+
+func syntheticTestSelfCreate(guid byte) []byte {
+	// One player CREATE_OBJECT2, packed GUID with only its low byte set, then
+	// SELF|LIVING|LOWGUID, stationary MovementInfo, nine speeds, and LOWGUID.
+	body := []byte{1, 0, 0, 0, 3, 1, guid, 4, 0x31, 0}
+	body = append(body, make([]byte, 30+9*4)...)
+	body = binary.LittleEndian.AppendUint32(body, 0x2f)
+	body = append(body, 1, 7, 0, 0, 0) // One mask word, fields 0/1/2 present.
+	body = binary.LittleEndian.AppendUint32(body, uint32(guid))
+	body = binary.LittleEndian.AppendUint32(body, 0)
+	return binary.LittleEndian.AppendUint32(body, 0x19)
 }
 
 func testCaptureRows(t *testing.T, path string) [][]byte {

@@ -46,6 +46,7 @@ type Recorder struct {
 	failure   error
 	complete  bool
 	synthetic bool
+	guid      uint64
 	sequence  uint64
 }
 
@@ -65,7 +66,10 @@ func create(path string, metadata header) (*Recorder, error) {
 	if _, err := file.Write(append(preamble, '\n')); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	r := &Recorder{started: time.Now(), packets: make(chan packet, 256), result: make(chan error, 1), synthetic: metadata.Format == SyntheticFormat}
+	r := &Recorder{
+		started: time.Now(), packets: make(chan packet, 256), result: make(chan error, 1),
+		synthetic: metadata.Format == SyntheticFormat, guid: metadata.Character.GUID,
+	}
 	if r.synthetic {
 		r.bytes = len(preamble) + 1 + len("{\"complete\":true}\n")
 	}
@@ -167,8 +171,8 @@ func (r *Recorder) record(direction string, op uint32, body []byte) {
 
 // Finish drains the recording after the session has stopped processing packets.
 func (r *Recorder) Finish(complete bool) error {
-	if r.synthetic && complete && r.sequence == 0 && r.failure == nil {
-		r.failure = errors.New("synthetic spectator capture has no world entry")
+	if r.synthetic && r.sequence < 2 && !errors.Is(r.failure, errSyntheticBootstrap) {
+		r.failure = errors.Join(r.failure, errSyntheticBootstrap)
 	}
 	r.complete = complete && r.failure == nil
 	close(r.packets)

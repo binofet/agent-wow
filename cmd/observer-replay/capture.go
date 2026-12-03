@@ -150,7 +150,7 @@ func readCapture(reader io.Reader) (*capture, error) {
 		return nil, errors.New("capture has no initial world entry")
 	}
 	if synthetic && (len(out.Packets) < 2 ||
-		!leadingSelfCreate(packedGUID(out.GUID), out.Packets[1].Opcode, out.Packets[1].Payload)) {
+		!observercapture.SyntheticSelfCreate(out.GUID, out.Packets[1].Opcode, out.Packets[1].Payload)) {
 		return nil, errors.New("synthetic capture has no initial player create")
 	}
 	return out, nil

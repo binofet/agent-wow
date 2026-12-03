@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -114,6 +116,20 @@ func TestSyntheticWorldCaptureAndExactPlayback(t *testing.T) {
 			t.Fatalf("debug capture leaked private packet %#x", packet.op)
 		}
 	}
+	lines := bytes.Split(raw, []byte{10})
+	var wrongOpcode capturePacket
+	if err := json.Unmarshal(lines[2], &wrongOpcode); err != nil {
+		t.Fatal(err)
+	}
+	wrongOpcode.Opcode = opcode.SMSGTimeSyncReq
+	lines[2], err = json.Marshal(wrongOpcode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongType := bytes.Join(lines, []byte{10})
+	if _, err := readCapture(bytes.NewReader(wrongType)); err == nil {
+		t.Fatal("the self-create payload under a different opcode passed v2 bootstrap validation")
+	}
 
 	replayServer, replayClient := net.Pipe()
 	defer replayServer.Close()
@@ -152,5 +168,72 @@ func TestSyntheticWorldCaptureAndExactPlayback(t *testing.T) {
 	}
 	if _, _, err := replayWire.ReadPacket(); !errors.Is(err, io.EOF) {
 		t.Fatalf("playback supplied an extra packet: %v", err)
+	}
+}
+
+func TestSyntheticBootstrapFailureReportedAtNormalShutdown(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		err      error
+		stopping bool
+	}{
+		{"viewer closes normally", io.EOF, false},
+		{"operator stops listener", net.ErrClosed, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "partial.ndjson")
+			recorder, err := observercapture.CreateSynthetic(path, 1, "Arlen", "", observercapture.SyntheticSelection{Race: 1, Class: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			recorder.SyntheticServer(opcode.SMSGLoginVerifyWorld, liveWorldPosition(ViewPose{}))
+			var message bytes.Buffer
+			finishSyntheticWorldCapture(log.New(&message, "", 0), recorder, test.err, test.stopping)
+			if !bytes.Contains(message.Bytes(), []byte("viewer wire capture:")) {
+				t.Fatalf("the capture failure was lost in transport teardown: %q", message.Bytes())
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte(`"complete":true`)) {
+				t.Fatal("a header and world position alone were marked playable")
+			}
+		})
+	}
+}
+
+func TestSyntheticReplayPreservesSpacingAfterSlowWorldport(t *testing.T) {
+	at := func(us int64) *int64 { return &us }
+	recording := &capture{Packets: []capturePacket{
+		{Opcode: opcode.SMSGNewWorld, AtUS: at(0), Payload: liveWorldPosition(ViewPose{MapID: 1})},
+		{Opcode: opcode.SMSGUpdateObject, AtUS: at(8000), Payload: []byte{1}},
+		{Opcode: opcode.SMSGMonsterMove, AtUS: at(128000), Payload: []byte{2}},
+	}}
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	world := &worldWire{Conn: server, teleportAck: make(chan struct{}, 1)}
+	done := make(chan error, 1)
+	go func() { done <- recording.sendSynthetic(context.Background(), world) }()
+	wire := worldconn.New(client)
+	if op, _, err := wire.ReadPacket(); err != nil || op != opcode.SMSGNewWorld {
+		t.Fatalf("new map: %#x %v", op, err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	world.teleportAck <- struct{}{}
+	if op, _, err := wire.ReadPacket(); err != nil || op != opcode.SMSGUpdateObject {
+		t.Fatalf("first frame after worldport: %#x %v", op, err)
+	}
+	first := time.Now()
+	if op, _, err := wire.ReadPacket(); err != nil || op != opcode.SMSGMonsterMove {
+		t.Fatalf("following frame: %#x %v", op, err)
+	}
+	if gap := time.Since(first); gap < 60*time.Millisecond {
+		t.Fatalf("recorded 120 ms gap collapsed to %v after a slow map load", gap)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

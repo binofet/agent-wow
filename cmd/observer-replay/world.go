@@ -127,10 +127,7 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr 
 		world.wireCapture = recorder
 		serverContext := ctx
 		defer func() {
-			operatorStopped := serverContext.Err() != nil && errors.Is(retErr, net.ErrClosed)
-			if err := recorder.Finish(retErr == nil || errors.Is(retErr, io.EOF) || operatorStopped); err != nil {
-				retErr = errors.Join(retErr, err)
-			}
+			finishSyntheticWorldCapture(log.Default(), recorder, retErr, serverContext.Err() != nil)
 		}()
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -151,6 +148,15 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr 
 		return sendErr
 	}
 	return err
+}
+
+func finishSyntheticWorldCapture(logger *log.Logger, recorder *observercapture.Recorder, transportErr error, stopping bool) {
+	cleanStop := transportErr == nil || errors.Is(transportErr, io.EOF) || stopping && errors.Is(transportErr, net.ErrClosed)
+	if err := recorder.Finish(cleanStop); err != nil {
+		// The listener suppresses normal transport teardown errors. Capture
+		// failures need their own report, including on explicit operator stop.
+		logger.Printf("viewer wire capture: %v", err)
+	}
 }
 
 func viewerRevision() string {

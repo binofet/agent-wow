@@ -1,15 +1,19 @@
 package observercapture
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/spellcast"
 	"github.com/agent-wow/agent-wow/pkg/worldconn"
 )
 
@@ -19,6 +23,8 @@ const (
 
 	maxSyntheticDuration = 24 * time.Hour
 )
+
+var errSyntheticBootstrap = errors.New("synthetic spectator capture is unplayable without world entry followed by the watched player's self-create")
 
 // SyntheticSelection holds the public fields used by the viewer's character list.
 type SyntheticSelection struct {
@@ -78,6 +84,39 @@ func SyntheticServerOpcode(op uint16) bool {
 	}
 }
 
+// SyntheticSelfCreate verifies the initial uncompressed player CREATE block
+// belongs to the selected viewer and carries the living player's SELF flag.
+func SyntheticSelfCreate(guid uint64, op uint16, body []byte) bool {
+	if op != opcode.SMSGUpdateObject || guid == 0 || guid>>48 != 0 {
+		return false
+	}
+	var packed [9]byte
+	self := spellcast.AppendPackedGUID(packed[:0], guid)
+	objectType := 5 + len(self)
+	if len(body) <= objectType || binary.LittleEndian.Uint32(body) == 0 || (body[4] != 2 && body[4] != 3) ||
+		!bytes.Equal(body[5:objectType], self) || body[objectType] != 4 {
+		return false
+	}
+	movement, size, err := movementinfo.DecodeObjectMovementPrefix(body[objectType+1:])
+	const selfLivingFlags = 0x21
+	if err != nil || movement.Flags&selfLivingFlags != selfLivingFlags {
+		return false
+	}
+	values := body[objectType+1+size:]
+	if len(values) == 0 {
+		return false
+	}
+	maskEnd := 1 + int(values[0])*4
+	if len(values) < maskEnd {
+		return false
+	}
+	count := 0
+	for _, mask := range values[1:maskEnd] {
+		count += bits.OnesCount8(mask)
+	}
+	return count > 0 && len(values)-maskEnd >= count*4
+}
+
 // SyntheticServer records one successfully written scene packet. Recording begins
 // at the first in-world bootstrap, after the viewer has selected its character.
 func (r *Recorder) SyntheticServer(op uint16, body []byte) {
@@ -91,6 +130,10 @@ func (r *Recorder) SyntheticServer(op uint16, body []byte) {
 	if (op == opcode.SMSGLoginVerifyWorld && r.sequence != 0) ||
 		((op == opcode.SMSGLoginVerifyWorld || op == opcode.SMSGNewWorld) && !validSyntheticWorldEntry(body)) {
 		r.failure = errors.New("invalid synthetic spectator world entry")
+		return
+	}
+	if r.sequence == 1 && !SyntheticSelfCreate(r.guid, op, body) {
+		r.failure = errSyntheticBootstrap
 		return
 	}
 	r.record("server", uint32(op), body)
