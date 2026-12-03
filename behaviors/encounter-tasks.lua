@@ -415,6 +415,19 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if owner.active==true and owner.owner~="task:"..task.id then
         return {status=status(task,"movement_owned_elsewhere"),task=task}
     end
+    if ritual and task.pending then
+        -- Only renew the token that already holds this caster stationary.
+        -- Acquiring an expired token could send a STOP during the channel.
+        local cast=task.pending
+        local row=#frame.pending==1 and frame.pending[1]
+        if task.selfGuid==task.warlockGuid and cast.stage=="cast" and cast.actionId and
+           row and row.action_id==cast.actionId and row.outcome=="transport_accepted" and
+           self.movementKnown==true and self.moving==false and task.token and owner.active==true and
+           (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
+            ritual.castLeaseRenewal=action(obs,task,"renew")
+        end
+        return ritual
+    end
     if rally and (not alive(players[task.guideGuid]) or not witnessed_position(players[task.guideGuid],obs.mapId)) then
         if task.token then finish(task,"guide_lost") end
         return {status=status(task,"waiting_for_visible_guide"),task=task,hold=true}
