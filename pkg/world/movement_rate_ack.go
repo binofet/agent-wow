@@ -3,8 +3,9 @@ package world
 import (
 	"context"
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"math"
+	"strings"
 
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
@@ -114,10 +115,39 @@ func (r *movementRateOrders) permitsInput(i movementinfo.Info, scope *modv1.Tran
 }
 
 func (e *engine) rateBodySource() (*modv1.WorldPacket, movementinfo.Info) {
+	source, info, _ := e.rateBodySourceReason()
+	return source, info
+}
+
+// Only fixed public classifications appear in the fatal diagnostic. Never
+// include callback detail, scope values, identity tokens or packet contents.
+func ratePoseReasonLabel(reason string) string {
+	label, _, _ := strings.Cut(reason, " ")
+	switch label {
+	case "body_or_visit_changed", "own_motion_or_control", "own_restricted_stand_state", unobservedBodyUpdate,
+		modcb.BodyUpdateHarmless, modcb.BodyUpdateMissing, modcb.BodyUpdatePosture, modcb.BodyUpdateMalformed,
+		modcb.BodyUpdateUnbound, modcb.BodyUpdateMovement, modcb.BodyUpdateLifecycle, modcb.BodyUpdateSelfField,
+		modcb.BodyUpdateOwnerField, modcb.BodyUpdateOwnerMovement, modcb.BodyUpdateOwnerTravel,
+		modcb.BodyUpdateOwnerLifecycle, modcb.BodyUpdateUnknownSubject:
+		return label
+	default:
+		return "unclassified"
+	}
+}
+
+func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, string) {
 	current := e.transport.scope
-	if !e.scopedWriteAvailable(context.Background()) || !current.VisitBound || current.SplineActive ||
-		e.impulse != nil && !e.impulse.finished {
-		return nil, movementinfo.Info{}
+	if !e.scopedWriteAvailable(context.Background()) {
+		return nil, movementinfo.Info{}, "scoped_write_unavailable"
+	}
+	if !current.VisitBound {
+		return nil, movementinfo.Info{}, "visit_unbound"
+	}
+	if current.SplineActive {
+		return nil, movementinfo.Info{}, "spline_active"
+	}
+	if e.impulse != nil && !e.impulse.finished {
+		return nil, movementinfo.Info{}, "impulse_unfinished"
 	}
 	s := e.s
 	s.mu.RLock()
@@ -131,24 +161,40 @@ func (e *engine) rateBodySource() (*modv1.WorldPacket, movementinfo.Info) {
 		source = p
 	}
 	if source == nil {
-		return nil, movementinfo.Info{}
+		if e.lastWrittenPose.packet == nil && s.parsedOwnPose == nil {
+			return nil, movementinfo.Info{}, "own_source_absent"
+		}
+		return nil, movementinfo.Info{}, "own_source_scope_mismatch"
 	}
+	// FallTime is elapsed movement history even on a received grounded landing.
+	// Actual airborne modes remain excluded by JumpPresent and the flags below.
 	i, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
-	if !ok || !i.AllFinite() || i.TransportPresent || i.JumpPresent || i.FallTime != 0 ||
-		!(movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.BodyWaterEntry(false) || i.BodyWaterEntry(true)) {
-		return nil, movementinfo.Info{}
+	if !ok {
+		return nil, movementinfo.Info{}, "own_frame_parse_failed"
+	}
+	if !i.AllFinite() {
+		return nil, movementinfo.Info{}, "own_frame_nonfinite"
+	}
+	if i.TransportPresent {
+		return nil, movementinfo.Info{}, "transport_present"
+	}
+	if i.JumpPresent {
+		return nil, movementinfo.Info{}, "jump_present"
+	}
+	if !(movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.BodyWaterEntry(false) || i.BodyWaterEntry(true)) {
+		return nil, movementinfo.Info{}, "unsupported_movement_flags"
 	}
 	proof := modsession.WithSelfBodyInput(context.Background())
 	if source.Opcode == opcode.MSGMoveStop && i.Flags&0xff == 0 {
 		proof = modsession.WithSettledBodySource(proof)
 	}
 	if e.taxiBody.active() && (source != s.parsedOwnPose || source.TransportScope.MotionRevision <= e.taxiBody.booking.GetMotionRevision() || !e.taxiBodyFrameCurrentLocked(source.Payload)) {
-		return nil, movementinfo.Info{}
+		return nil, movementinfo.Info{}, "taxi_body_not_current"
 	}
 	if reason, _ := s.poseProofLocked(proof, source.TransportScope, current); reason != "" {
-		return nil, movementinfo.Info{}
+		return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason)
 	}
-	return source, i
+	return source, i, "ready"
 }
 
 type rateAckKey struct{}
@@ -181,7 +227,8 @@ func (e *engine) reserveRateAck(ctx context.Context, op uint32, body []byte, sco
 func (e *engine) flushMovementRates() error {
 	r := &e.rates
 	if r.overflow {
-		return errors.New("too many unacknowledged realm movement rate orders")
+		_, _, reason := e.rateBodySourceReason()
+		return fmt.Errorf("too many unacknowledged realm movement rate orders: pending=%d ack_entered=%t source=%s", len(r.pending), r.entered, reason)
 	}
 	for len(r.pending) != 0 && !r.entered {
 		pose, info := e.rateBodySource()
