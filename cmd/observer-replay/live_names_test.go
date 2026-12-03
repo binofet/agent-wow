@@ -31,7 +31,7 @@ func TestLivePartyNamesMatchObservedBodiesAndRemoval(t *testing.T) {
 	frame := liveFrame{actor: ViewCharacter{GUID: 1, Name: "Arlen", Race: 1, Class: 5}, scene: sceneFixture(t)}
 	world := &worldWire{}
 	party := partyNamesFixture(t)
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	if len(world.liveNames) != 3 || world.liveNames[3].Name != "Joel" || world.liveNames[4].Name != "Nixwick" {
 		t.Fatal("observed roster not joined", world.liveNames)
 	}
@@ -47,30 +47,30 @@ func TestLivePartyNamesMatchObservedBodiesAndRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(frame.scene, 3)
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	if _, ok := world.liveNames[3]; ok {
 		t.Fatal("removed body retained name")
 	}
 	party.SessionID = "replacement"
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	if len(world.liveNames) != 1 || world.liveNames[1].Name != "Arlen" {
 		t.Fatal("foreign roster leaked names")
 	}
 	party = partyNamesFixture(t)
 	party.Group.InGroup = false
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	if len(world.liveNames) != 1 {
 		t.Fatal("departed roster retained names")
 	}
 	party = partyNamesFixture(t)
 	party.Group.Members[1].Name = "Bad\x00Name"
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	if len(world.liveNames) != 1 {
 		t.Fatal("invalid name admitted")
 	}
 	frame.scene = nil
 	party = partyNamesFixture(t)
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	if len(world.liveNames) != 1 {
 		t.Fatal("other-map bodies retained names")
 	}
@@ -85,7 +85,7 @@ func TestLivePartyNameQueryWireAndConcurrentRefresh(t *testing.T) {
 	defer client.Close()
 	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	world := &worldWire{Conn: server}
-	b.publishNames(world, frame, party)
+	b.publishNames(world, frame, party, nil)
 	const count = 100
 	done := make(chan error, 1)
 	go func() {
@@ -100,7 +100,7 @@ func TestLivePartyNameQueryWireAndConcurrentRefresh(t *testing.T) {
 	refreshed := make(chan struct{})
 	go func() {
 		for range count {
-			b.publishNames(world, frame, party)
+			b.publishNames(world, frame, party, nil)
 		}
 		close(refreshed)
 	}()

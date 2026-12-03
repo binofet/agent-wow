@@ -119,6 +119,12 @@ func decodeInvite(payload []byte) (string, bool, error) {
 	return name, flag == 1, nil
 }
 
+// DecodeGroupList validates a received SMSG_GROUP_LIST for the character on
+// whose connection it arrived.
+func DecodeGroupList(payload []byte, selfGUID uint64, selfName string) (*partyv1.Group, error) {
+	return decodeGroup(payload, selfGUID, selfName)
+}
+
 func decodeGroup(payload []byte, selfGUID uint64, selfName string) (*partyv1.Group, error) {
 	if len(payload) > 8192 {
 		return nil, errMalformed

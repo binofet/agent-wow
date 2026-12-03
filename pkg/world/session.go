@@ -58,6 +58,7 @@ type Session struct {
 	taxiBodyOrigin             *modv1.WorldPacket
 	capture                    *observercapture.Recorder
 	visualEvents               visualEventRing
+	visualParty                visualPartyEvents
 }
 
 // Options configures the session runtime, startup budgets and optional capture.
@@ -320,10 +321,11 @@ func (s *Session) run(ready chan struct{}, timing timings) {
 		for {
 			op, body, err := s.conn.ReadPacket()
 			p := packet{opcode: op, body: body, err: err}
-			if (op == opcode.SMSGMoveKnockBack || op == opcode.SMSGShowtaxinodes) && err == nil {
-				p.receivedAt = time.Now()
-			}
 			if err == nil {
+				switch op {
+				case opcode.SMSGMoveKnockBack, opcode.SMSGShowtaxinodes, opcode.SMSGMessagechat, opcode.SMSGGMMessagechat:
+					p.receivedAt = time.Now()
+				}
 				logPacket(s.logger, "read", uint32(op), len(body))
 			}
 			select {
@@ -351,6 +353,7 @@ func (s *Session) run(ready chan struct{}, timing timings) {
 	}
 	s.mu.Lock()
 	s.err = err
+	s.visualParty.reset()
 	s.state.Status = Closed
 	if err != nil {
 		s.state.Error = err.Error()
