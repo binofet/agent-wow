@@ -1038,6 +1038,36 @@ class BuddyLifecycleTests(unittest.TestCase):
         self.assertEqual(policy.read_text(),'return {}')
         self.assertEqual(json.loads((buddy.ROOT/'data/self-edit/10/launch.json').read_text())['sessionId'],'new-session')
 
+    def test_native_release_change_keeps_confirmed_actor_source(self):
+        from test_self_edit import edit
+        self.profile()
+        policy=buddy.ROOT/'profile.lua';policy.write_text('return {}')
+        sidecar=buddy.PID_FILE.parent/'runtime-release.json'
+        release=dict(policyFile=str(policy),nativeOperatorRepairs={'note':'first'})
+        sidecar.write_text(json.dumps(release));self.profile();self.launch()
+        class RPC:
+            source='return {}'
+            def call(self,method,params):
+                if method=='session.reload_policy':self.source=params['source']
+                return dict(characterGuid='10',sessionId='startup-session',source=self.source,revision=edit.digest(self.source))
+        learned='return {decide=function() return {improved=true} end}'
+        self.assertTrue(edit.edit('apply',10,'startup-session',RPC(),learned,edit.digest('return {}'),buddy.ROOT/'data/self-edit')['startupBindingConfirmed'])
+        self.send_signal.side_effect=self.confirmed_exit;self.assertEqual(buddy.stop(),0)
+        binary=buddy.BINARY;binary.write_text('replacement executable with changed native content');binary.chmod(0o700)
+        release.update(binary=str(binary),nativeOperatorRepairs={'note':'updated'})
+        sidecar.write_text(json.dumps(release));self.profile()
+        def respawn(*args,**kwargs):
+            self.alive=True
+            return self.spawn_body(*args,**kwargs)
+        self.spawn.side_effect=respawn
+        self.startup_rpc.return_value.call.side_effect=lambda *args:dict(selfGuid='10',sessionId='new-session')
+        self.launch()
+        selected=Path(self.spawn_arguments[1]['env']['AGENT_WOW_POLICY_FILE'])
+        self.assertEqual(selected.read_text(),learned)
+        self.assertEqual(self.spawn_arguments[0][0][0],str(binary))
+        self.assertEqual(policy.read_text(),'return {}')
+        self.assertIsNone(edit.policy_binding.capture(buddy.ROOT/'data/self-edit/10','startup-session',edit.digest(learned)))
+
     def test_profile_release_explicit_paths_win_and_private_storage_is_optional(self):
         self.profile()
         canonical = buddy.PID_FILE.parent
