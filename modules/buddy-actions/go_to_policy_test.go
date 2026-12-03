@@ -289,7 +289,7 @@ func TestGoToContinuesAfterKnownStoppedLeaseExpiry(t *testing.T) {
 }
 
 func TestGoToKeepsDestinationOnlyAcrossObservedCombatInterruption(t *testing.T) {
-	for _, tc := range []string{"combat", "inflight_combat", "postreceipt_combat", "other_unsafe_flag", "unrelated_later_combat", "canceled_during_combat"} {
+	for _, tc := range []string{"combat", "inflight_combat", "postreceipt_combat", "other_unsafe_flag", "unrelated_later_combat", "canceled_during_combat", "died_and_revived"} {
 		t.Run(tc, func(t *testing.T) {
 			p := prepareGoTo(t, 16)
 			first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
@@ -334,10 +334,19 @@ func TestGoToKeepsDestinationOnlyAcrossObservedCombatInterruption(t *testing.T) 
 			if tc == "canceled_during_combat" {
 				p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
 			}
-			if otherUnsafe || tc == "canceled_during_combat" {
+			if tc == "died_and_revived" {
+				self := p.f.world.Self
+				health := self.Health
+				self.Health, self.Alive, self.UnitFlags = 0, false, 0
+				p.observe()
+				self.Health, self.Alive = health, true
+			}
+			if otherUnsafe || tc == "canceled_during_combat" || tc == "died_and_revived" {
 				phase, reason := "blocked", stopped.Reason
 				if tc == "canceled_during_combat" {
 					phase, reason = "canceled", "canceled"
+				} else if tc == "died_and_revived" {
+					reason = "dead"
 				}
 				result := p.step()["task"].(map[string]any)
 				if result["phase"] != phase || result["reason"] != reason || result["position"] != nil || p.currentTask() != nil || p.s.interactionToken != "" {

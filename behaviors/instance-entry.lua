@@ -105,12 +105,14 @@ local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
-local function living_self_combat(task,obs)
+local function destination_self(task,obs)
     if not obs or obs.sessionId~=task.sessionId or obs.selfGuid~=task.selfGuid or
        obs.visitId~=task.visitId or obs.mapId~=task.mapId then return end
     local self=(obs.players or {})[task.selfGuid]
-    if self and self.guid==task.selfGuid and self.present==true and self.aliveKnown==true and self.alive==true and
-       self.mapKnown==true and self.mapId==task.mapId and self.combatKnown==true then return self.inCombat end
+    if self and self.guid==task.selfGuid and self.present==true and self.mapKnown==true and self.mapId==task.mapId then return self end
+end
+local function living_combat(self)
+    if self and self.aliveKnown==true and self.alive==true and self.combatKnown==true then return self.inCombat end
 end
 -- Older Core exposes its final reservation facts in TransportFailure.error.
 -- Match its complete wire-scope comparison, including both independently
@@ -177,13 +179,17 @@ end
 function M.on_event(task,event)
     local receipt=event.receipt;local op=task.operation
     if task.kind=="go_to" and event.kind=="encounter_observation" then
+        local self=destination_self(task,event.value)
+        -- Death can be followed by revival before the next decision. Retire
+        -- this intent after reconciling the original operation and lease.
+        if self and self.aliveKnown==true and self.alive==false then task.finishing=task.finishing or "dead" end
         local interruption=task.stage=="check_travel_interruption" and task.lastTravelInterruption
         if op and op.capability=="travel_to" then
-            op.combatSequence=living_self_combat(task,event.value)==true and event.sequence or nil
+            op.combatSequence=living_combat(self)==true and event.sequence or nil
         elseif interruption and not task.blocked and not task.finishing and later_revision(event.sequence,interruption.sequence) then
             -- Several encounter events can arrive before decide(). Classify the
             -- original stop in event order so a later fight cannot relabel it.
-            if living_self_combat(task,event.value)==true then interruption.combatSequence=event.sequence
+            if living_combat(self)==true then interruption.combatSequence=event.sequence
             elseif not interruption.combatSequence then task.blocked=true;task.error=interruption.receipt.payload.result.reason end
         end
         return
@@ -364,7 +370,7 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
         local a,done=cleanup(task,obs)
         if not done then return propose("reconciling_destination_custody",a) end
         if not later_revision(sequence,interruption.sequence) or not later_revision(sequence,interruption.combatSequence) or
-           living_self_combat(task,obs)~=false or not settled or in_combat or task.pausedForEncounter then
+           living_combat(destination_self(task,obs))~=false or not settled or in_combat or task.pausedForEncounter then
             local waiting=view(task,interruption.combatSequence and "paused_for_combat" or "checking_travel_interruption")
             waiting.hold=false
             return waiting
