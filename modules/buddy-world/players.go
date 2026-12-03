@@ -21,7 +21,7 @@ func publicPlayerField(field int) bool {
 		field >= unitPower1 && field < unitPower1+7 || field >= unitMaxPower1 && field < unitMaxPower1+7 ||
 		field == unitFlags || field == unitDynamicFlags || field == playerFlags || field == 0x3c || field == 0x36 || field == 0x12 || field == 0x13 ||
 		field == unitDisplayID || field == unitNativeDisplayID || field == unitMountDisplayID ||
-		field == playerCustomization || field == playerFacialStyle
+		field == playerCustomization || field == playerFacialStyle || visiblePlayerItemField(field)
 }
 
 // Only a complete TYPEID_PLAYER CREATE admits a new public player. Movement or

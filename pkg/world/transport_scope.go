@@ -1,7 +1,6 @@
 package world
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -119,14 +118,18 @@ func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
 		return guid != 0 && guid != self
 	}
 	switch op {
-	case opcode.SMSGSplineMoveUnsetHover, opcode.SMSGSplineMoveGravityEnable:
-		// These spline flags carry only the packed mover GUID. Each set
-		// mask bit must encode a nonzero byte in a canonical server packet.
-		c := teleportCursor{body: body}
-		guid := c.guid()
-		return c.complete() && guid != 0 && guid != self && bytes.IndexByte(body[1:], 0) == -1
+	case opcode.SMSGSplineMoveRoot, opcode.SMSGSplineMoveUnroot,
+		opcode.SMSGSplineMoveFeatherFall, opcode.SMSGSplineMoveNormalFall,
+		opcode.SMSGSplineMoveSetHover, opcode.SMSGSplineMoveUnsetHover,
+		opcode.SMSGSplineMoveWaterWalk, opcode.SMSGSplineMoveLandWalk,
+		opcode.SMSGSplineMoveStartSwim, opcode.SMSGSplineMoveStopSwim,
+		opcode.SMSGSplineMoveSetRunMode, opcode.SMSGSplineMoveSetWalkMode,
+		opcode.SMSGSplineMoveSetFlying, opcode.SMSGSplineMoveUnsetFlying,
+		opcode.SMSGSplineMoveGravityDisable, opcode.SMSGSplineMoveGravityEnable:
+		guid, n := movementinfo.CanonicalMover(body)
+		return guid != 0 && guid != self && n == len(body)
 	case opcode.SMSGMonsterMove, opcode.SMSGMonsterMoveTransport, opcode.SMSGClientControlUpdate,
-		opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot, opcode.SMSGForceRunSpeedChange, opcode.SMSGForceWalkSpeedChange,
+		opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot,
 		opcode.SMSGMoveKnockBack, opcode.MSGMoveKnockBack, opcode.MSGMoveTeleportAck,
 		opcode.MSGMoveStartForward, opcode.MSGMoveStartBackward, opcode.MSGMoveStop,
 		opcode.MSGMoveStartStrafeLeft, opcode.MSGMoveStartStrafeRight, opcode.MSGMoveStopStrafe,
@@ -139,6 +142,10 @@ func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
 		c := teleportCursor{body: body}
 		guid := c.guid()
 		return !c.bad && guid != 0 && guid != self
+	}
+	if _, ok := movementinfo.RateFamilyFor(uint32(op)); ok {
+		m, valid := movementinfo.ReadMovementRate(uint32(op), body)
+		return valid && m.GUID != self
 	}
 	return false
 }
@@ -405,6 +412,7 @@ func (e *engine) publishTransportScope() {
 		e.s.bodyUpdates.signal()
 	}
 	e.s.transportScopeSnapshot = e.transport.snapshot()
+	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0
 	if e.s.ownMovementReportSnapshot != e.ownMovementReport {
 		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject = 0, 0
 	}
@@ -430,6 +438,13 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 	}
 	ownerChange = ownerChange || self != 0 && self != buddyidentity.CompanionOwnerGUID && partyChange
 	e.transport.observe(op, body)
+	e.rates.enterVisit(e.transport.scope)
+	rateOrderKnown := false
+	if rate, ok := movementinfo.RateFamilyFor(uint32(op)); ok && op == rate.Order && e.transport.scope.GetVisitBound() {
+		if order, valid := movementinfo.ReadMovementRate(uint32(op), body); valid && order.GUID == self {
+			rateOrderKnown = e.rates.receive(order, e.transport.scope.MotionRevision)
+		}
+	}
 	e.taxiBody.observe(op, body)
 	if ownerChange {
 		e.transport.advance(&e.transport.scope.MotionRevision)
@@ -456,6 +471,10 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 					}
 				}
 			}
+		} else if rateOrderKnown {
+			// The decoded order contains no position. The pending ACK gate
+			// remains in force until its actual socket result is known.
+			reason = modcb.BodyUpdateHarmless
 		} else if op == opcode.SMSGStandstateUpdate {
 			if len(body) == 1 && body[0] >= 1 && body[0] <= 6 {
 				reason = modcb.BodyUpdatePosture

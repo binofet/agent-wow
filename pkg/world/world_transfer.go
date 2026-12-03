@@ -130,7 +130,7 @@ func (t *transportScopeState) observeTransferBefore(op uint16, body []byte) {
 		// Removing the rider from the old map can deliver its visibility
 		// updates between Pending and NewWorld. Every exempt revision is
 		// backed by a whole, classified object batch without the mover.
-		if _, foreign := scanControlObjectUpdate(op, body, t.scope.SelfGuid, nil); foreign {
+		if _, foreign, _ := scanControlObjectUpdate(op, body, t.scope.SelfGuid, nil); foreign {
 			t.transfer.passengerUpdates++
 			return
 		}

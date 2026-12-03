@@ -13,6 +13,8 @@ type ViewPose struct {
 
 // ViewCharacter holds public character fields needed for the spectator avatar.
 type ViewCharacter struct {
+	PlayerFlags                                   uint32
+	PlayerFlagsKnown                              bool
 	GUID                                          uint64
 	Name                                          string
 	Race, Class, Gender, Level                    uint8
@@ -23,6 +25,8 @@ type ViewCharacter struct {
 	Skin, Face, HairStyle, HairColor, FacialHair  uint8
 	VisibleItems                                  [19]uint32
 	VisibleItemsKnown                             [19]bool
+	VisibleEnchantments                           [19]uint32
+	VisibleEnchantmentsKnown                      [19]bool
 	PowerKnown, GenderKnown                       bool
 	MountDisplayKnown, CustomizationKnown         bool
 }
@@ -131,6 +135,9 @@ func liveSelfCreate(character ViewCharacter, pose ViewPose, at uint32) []byte {
 		fields = append(fields, viewUpdateField{0x45, character.MountDisplayID})
 	}
 	fields = append(fields, viewUpdateField{0x50, math.Float32bits(1)}) // unit cast speed
+	if character.PlayerFlagsKnown {
+		fields = append(fields, viewUpdateField{0x96, character.PlayerFlags})
+	}
 	fields = appendViewCustomization(fields, character)
 	return appendViewFields(packet, appendViewItems(fields, character))
 }
@@ -155,6 +162,9 @@ func liveSelfValues(character ViewCharacter) []byte {
 	}
 	if character.MountDisplayKnown {
 		fields = append(fields, viewUpdateField{0x45, character.MountDisplayID})
+	}
+	if character.PlayerFlagsKnown {
+		fields = append(fields, viewUpdateField{0x96, character.PlayerFlags})
 	}
 	fields = appendViewCustomization(fields, character)
 	fields = appendViewItems(fields, character)
@@ -236,12 +246,15 @@ func appendViewVitals(fields []viewUpdateField, character ViewCharacter) []viewU
 }
 
 func appendViewItems(fields []viewUpdateField, character ViewCharacter) []viewUpdateField {
-	// Every public visible item uses an entry and enchantment field. The
-	// observation supplies only entry IDs, so leave enchantment unpopulated.
+	// Public visible slot words are independent facts: zero is an observed
+	// clear only when its own known bit is set.
 	const firstVisibleItem = 0x11b
 	for slot, entry := range character.VisibleItems {
 		if entry != 0 || character.VisibleItemsKnown[slot] {
 			fields = append(fields, viewUpdateField{firstVisibleItem + 2*slot, entry})
+		}
+		if character.VisibleEnchantmentsKnown[slot] {
+			fields = append(fields, viewUpdateField{firstVisibleItem + 2*slot + 1, character.VisibleEnchantments[slot]})
 		}
 	}
 	return fields
