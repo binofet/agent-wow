@@ -80,8 +80,7 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 			e.rootControlWritten(op, incomingControl, info)
 			e.canFlyRootWritten(incomingControl, info)
 		}
-	case opcode.SMSGMoveUnsetCanFly:
-		return false, e.flushCanFlyClears()
+
 	case opcode.SMSGPong:
 		if len(body) != 4 {
 			return false, errors.New("invalid pong")

@@ -10,6 +10,7 @@ import (
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"github.com/agent-wow/agent-wow/pkg/worldconn"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -18,6 +19,9 @@ func canFlyPacket(t *testing.T, c *bodyContinuitySession, op uint16, b []byte) e
 	_, err := c.e.handlePacket(packet{opcode: op, body: b, receivedAt: time.Now()})
 	if err == nil {
 		c.deliver(&modv1.WorldPacket{Opcode: uint32(op), Payload: b, TransportScope: c.e.transport.snapshot()})
+	}
+	if err == nil {
+		err = c.e.flushCanFlyClears()
 	}
 	return err
 }
@@ -192,6 +196,191 @@ func TestCanFlyClearPreservesReceivedGroundSourceForFreshGossip(t *testing.T) {
 			count := conn.writes
 			if _, _, err := c.e.writeContext(ctx, opcode.CMSGGossipHello, binary.LittleEndian.AppendUint64(nil, flightmasterTestGUID), original.TransportScope); err != nil || conn.writes != count+1 || conn.opcodes[len(conn.opcodes)-1] != opcode.CMSGGossipHello || c.e.ownMovementReport != nil {
 				t.Fatal("fresh gossip lost genuine received pose", err, conn.opcodes)
+			}
+		})
+	}
+}
+
+type canFlyLoopConn struct {
+	*rateTestConn
+	ack chan struct{}
+}
+
+func (c *canFlyLoopConn) Write(b []byte) (int, error) {
+	n, err := c.rateTestConn.Write(b)
+	if err == nil && len(b) >= 6 && binary.LittleEndian.Uint32(b[2:6]) == opcode.CMSGMoveSetCanFlyAck {
+		select {
+		case <-c.ack:
+		default:
+			close(c.ack)
+		}
+	}
+	return n, err
+}
+
+func TestCanFlyClearIncomingFlightClearMustConsumeReadyControlLoss(t *testing.T) {
+	for _, mover := range []uint64{99, 42} {
+		c, sock, _ := rateTestSession(t, false)
+		e := c.e
+		loopSocket := &canFlyLoopConn{sock, make(chan struct{})}
+		e.s.conn = worldconn.New(loopSocket)
+		observed := &scopeObservedRuntime{observedRuntime: newObserved(), facts: make(chan *modv1.WorldPacket, 64)}
+		e.s.modules, e.s.ctx, e.s.abort, e.s.startLogin, e.s.writes = observed, context.Background(), make(chan struct{}), make(chan struct{}), make(chan writeRequest)
+		e.timing.ping, e.timing.pong = time.Hour, time.Hour
+		in := make(chan packet, 3)
+		// Ordinary inbound path, with the next packet becoming ready at the actual
+		// socket deadline setter; no manual override of the engine's drain.
+		injected := false
+		sock.deadline = func() {
+			if !injected {
+				injected = true
+				in <- packet{opcode: opcode.SMSGClientControlUpdate, body: append(scopePackedGUID(mover), 0), receivedAt: time.Now()}
+			}
+		}
+		in <- packet{opcode: opcode.SMSGMoveUnsetCanFly, body: canFlyOrder(99, 17), receivedAt: time.Now()}
+		done := make(chan error, 1)
+		go func() { done <- e.loop(in) }()
+		timeout := time.After(2 * time.Second)
+		waiting := true
+		for waiting {
+			select {
+			case fact := <-observed.facts:
+				waiting = fact.GetOpcode() != opcode.SMSGClientControlUpdate
+			case <-timeout:
+				close(e.s.abort)
+				<-done
+				t.Fatal("normal packet loop did not observe the control record")
+			case err := <-done:
+				t.Fatalf("normal packet loop exited early: %v", err)
+			}
+		}
+		if mover == 42 {
+			select {
+			case <-loopSocket.ack:
+			case <-timeout:
+				close(e.s.abort)
+				<-done
+				t.Fatal("foreign control prevented physical own ACK")
+			}
+		}
+		close(e.s.abort)
+		<-done
+		if e.pongTimer != nil {
+			e.pongTimer.Stop()
+		}
+		observed.Stop()
+		observed.Close()
+		count := 0
+		for _, op := range sock.opcodes {
+			if op == opcode.CMSGMoveSetCanFlyAck {
+				count++
+			}
+		}
+		if mover == 99 && count != 0 {
+			t.Errorf("normal incoming dispatch physically wrote %d flight ACK despite a ready same-body control loss: %v", count, sock.opcodes)
+		}
+		if mover == 42 && count != 1 {
+			t.Errorf("foreign loss changed genuine own ACK: %v", sock.opcodes)
+		}
+	}
+}
+
+func TestCanFlyClearNewerFlightGrantCannotReleaseOlderGroundClear(t *testing.T) {
+	c, sock := newBodyContinuitySession(t)
+	c.e.s.started = time.Now().Add(-time.Second)
+	send := func(op uint16, p []byte) {
+		t.Helper()
+		if err := canFlyPacket(t, c, op, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(opcode.SMSGLoginVerifyWorld, positionBody(429, 10, 20, 30, 0))
+	send(opcode.SMSGMoveUnsetCanFly, canFlyOrder(99, 17))
+	if len(sock.opcodes) != 0 || len(c.e.canFly.pending) != 1 {
+		t.Fatal("original clear must be held until actual own body")
+	}
+	send(opcode.SMSGMoveSetCanFly, canFlyOrder(99, 18))
+	send(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 10, 20, 30, 0))
+	if err := c.e.flushCanFlyClears(); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range sock.opcodes {
+		if op == opcode.CMSGMoveSetCanFlyAck {
+			t.Fatalf("older clear17 physically wrote after genuine newer same-body grant18 without newer clear: %v", sock.opcodes)
+		}
+	}
+}
+
+func TestCanFlyClearMalformedTeleportCannotKeepPreTeleportFlightACKPose(t *testing.T) {
+	c, sock, old := rateTestSession(t, false)
+	fresh := old
+	fresh.X += 120
+	fresh.Time = 410
+	raw, err := movementinfo.Encode(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := binary.LittleEndian.AppendUint32([]byte{3, 99, 0}, 16)
+	wire = append(wire, raw...)
+	if err := canFlyPacket(t, c, opcode.MSGMoveTeleportAck, wire); err != nil {
+		t.Fatal(err)
+	}
+	if err := canFlyPacket(t, c, opcode.SMSGMoveUnsetCanFly, canFlyOrder(99, 17)); err != nil {
+		t.Fatal(err)
+	}
+	for k, op := range sock.opcodes {
+		if op == opcode.CMSGMoveSetCanFlyAck {
+			_, n := movementinfo.CanonicalMover(sock.frames[k])
+			i, _, err := movementinfo.DecodePrefix(sock.frames[k][n+4:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i.X == old.X {
+				t.Fatalf("physically acknowledged clear at original X %.3f after ambiguous own teleport to %.3f", i.X, fresh.X)
+			}
+		}
+	}
+}
+
+func TestCanFlyClearDistinctNewGroundedClearAfterFlightOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		set, clear uint32
+	}{{"older_set", 16, 18}, {"newer_set", 18, 19}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, sock, p := rateTestSession(t, false)
+			send := func(op uint16, b []byte) {
+				t.Helper()
+				if err := canFlyPacket(t, c, op, b); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.e.flushCanFlyClears(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send(opcode.SMSGMoveUnsetCanFly, canFlyOrder(99, 17))
+			if len(sock.frames) != 2 || sock.opcodes[1] != opcode.CMSGMoveSetCanFlyAck {
+				t.Fatal("first grounded clear did not write")
+			}
+			send(opcode.SMSGMoveSetCanFly, canFlyOrder(99, tc.set))
+			if len(sock.frames) != 2 {
+				t.Fatal("unsupported SET was acknowledged")
+			}
+			send(opcode.SMSGMoveUnsetCanFly, canFlyOrder(99, tc.clear))
+			p.X += 0.75
+			p.Time += 450
+			wire, err := movementinfo.MoverFrame(99, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			send(opcode.MSGMoveHeartbeat, wire)
+			if len(sock.frames) != 3 || sock.opcodes[2] != opcode.CMSGMoveSetCanFlyAck {
+				t.Fatalf("fresh own ground frame after explicit clear%d gave no ACK; old clear17 was already completed; %d remaining, opcodes %v", tc.clear, len(c.e.canFly.pending), sock.opcodes)
+			}
+			_, n := movementinfo.CanonicalMover(sock.frames[2])
+			counter := binary.LittleEndian.Uint32(sock.frames[2][n:])
+			if counter != tc.clear {
+				t.Fatalf("wrong clear counter %d", counter)
 			}
 		})
 	}
