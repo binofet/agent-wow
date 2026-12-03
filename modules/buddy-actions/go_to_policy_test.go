@@ -281,3 +281,34 @@ func TestGoToContinuesAfterKnownStoppedLeaseExpiry(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestGoToLeaseProgressWithUnsettledReceiptDoesNotReacquire(t *testing.T) {
+	for _, field := range []string{"moving", "traveling"} {
+		t.Run(field, func(t *testing.T) {
+			p := prepareGoTo(t, 16)
+			p.dispatch("plan_route_leg")
+			old := p.s.interactionToken
+			p.s.interactionUntil = p.s.now().Add(1200 * time.Millisecond)
+			action := p.action("travel_to")
+			id := p.reserve()
+			result := p.native(action).(*actionsv1.State)
+			if result.Reason != "exploration_lease_changed_or_expiring" || !result.GetPosition().GetEstimated() {
+				t.Fatal("fixture did not produce written lease progress", result)
+			}
+			if field == "moving" {
+				result.Moving = true
+			} else {
+				result.Traveling = true
+			}
+			p.receipt(id, action, result, false)
+			writes := len(p.f.packets)
+			for range 3 {
+				out := p.step()
+				if out["action"] != nil || out["task"].(map[string]any)["phase"] != "reconcile_travel_to" ||
+					p.s.interactionToken != old || len(p.f.packets) != writes || p.currentTask()["uncertain"] == nil || p.currentTask()["stoppedLeaseProgress"] != nil {
+					t.Fatal("unsettled result authorized cleanup or fresh acquisition", out, p.currentTask(), p.methods)
+				}
+			}
+		})
+	}
+}

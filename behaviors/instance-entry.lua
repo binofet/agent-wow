@@ -207,7 +207,8 @@ function M.on_event(task,event)
             local pos,start=r.position,task.route and task.route.start
             -- A finite lease can end before a long leg. Only a positively
             -- stopped own write is progress, never an UNKNOWN or a new origin.
-            if r.reason=="exploration_lease_changed_or_expiring" and pos and pos.known==true and
+            if r.reason=="exploration_lease_changed_or_expiring" and r.moving~=true and r.traveling~=true and
+               pos and pos.known==true and
                pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and ident(pos.revision) and
                point(start) and pos.revision~=start.revision and point(pos) and distance2(pos,start)>0 then
                 task.stoppedLeaseProgress=true
