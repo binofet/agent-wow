@@ -236,6 +236,42 @@ class TownTests(unittest.TestCase):
         self.assertEqual([method for method, _ in writes], ["buddy-inventory.sell", "buddy-inventory.equip"])
         self.assertEqual(writes[1][1]["equipmentSlot"], 22)
 
+    def test_accepted_lua_can_choose_bag_using_observed_capacity(self):
+        second = dict(slot=4, itemGuid=str(POLE_BAG+8), entry=41600, stackCount=1, metadataKnown=True)
+        self.rpc.current["inventoryBags"][0]["slots"][4] = second
+        self.rpc.current["items"].append(dict(item=m.ref(second), metadataKnown=True, normalBag=True, containerSlots=22))
+        source = service_source()
+        old = 'if not best or row.bag<best.bag or row.bag==best.bag and row.slot<best.slot then best=row end'
+        self.assertEqual(source.count(old), 1)
+        self.rpc.policy_source = source.replace(old,
+            'if not best or (input.bagCapacities[row.itemGuid] or 0)>(input.bagCapacities[best.itemGuid] or 0) then best=row end')
+        result = self.worker("run", claims_only=True)
+        self.assertEqual(result["phase"], "complete")
+        equips = [request for method, request in self.rpc.mutations() if method == "buddy-inventory.equip"]
+        self.assertEqual([row["source"]["itemGuid"] for row in equips], [str(POLE_BAG+8), str(POLE_BAG)])
+        self.assertEqual([row["equipmentSlot"] for row in equips], [19, 20])
+
+    def test_accepted_lua_can_choose_sale_using_current_price_and_wallet(self):
+        second = dict(slot=4, itemGuid=str(JUNK+8), entry=7071, stackCount=1, metadataKnown=True)
+        self.rpc.current["inventoryBags"][0]["slots"][4] = second
+        self.rpc.current["items"].append(dict(item=m.ref(second), metadataKnown=True,
+            safeJunkSaleEligible=True, unitSellPriceCopper=1))
+        source = service_source()
+        old = 'if not best or row.bag<best.bag or row.bag==best.bag and row.slot<best.slot then best=row end'
+        self.assertEqual(source.count(old), 1)
+        source = source.replace('local priorities={"equip","claim","sell"}', 'local priorities={"sell","equip","claim"}')
+        source = source.replace(old,
+            'assert(input.sessionId=="body1" and input.selfGuid=="6" and type(input.revision)=="string" and '
+            'type(input.inventoryRevision)=="string" and input.copperKnown and input.copper>=50 and input.copperRevision~="0"); '
+            'if not best or (input.saleUnitPrices[row.itemGuid] or 4294967295)<(input.saleUnitPrices[best.itemGuid] or 4294967295) then best=row end')
+        self.rpc.policy_source = source
+        result = self.worker("run", vendor_guid=VENDOR)
+        self.assertEqual(result["phase"], "complete")
+        sales = [request for method, request in self.rpc.mutations() if method == "buddy-inventory.sell"]
+        self.assertEqual([row["source"]["itemGuid"] for row in sales], [str(JUNK+8), str(JUNK)])
+        self.assertEqual([row["expectedUnitSellPriceCopper"] for row in sales], [1, 4])
+        self.assertTrue(all(row["vendorGuid"] == str(VENDOR) for row in sales))
+
     def test_missing_or_unhealthy_priority_source_has_no_python_fallback(self):
         for change in ("missing", "faulted", "replacement", "inventory"):
             self.rpc, self.path = FakeRPC(), self.path.with_name(change+"-source.json")
