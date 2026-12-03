@@ -181,6 +181,19 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(raised.exception.fields["reason"], "child_exit")
 
 
+    def test_packet_follow_distinguishes_local_disconnect_and_preserves_exit_snapshot(self):
+        recorder = self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(self.root / "source.ndjson"),
+                                     session="fixture-session", display="desktop")
+        log = self.root / "relay.log"
+        log.write_text("2026/12/03 13:50:00 observed local viewer disconnected\n")
+        children = {"observer": Mock(poll=Mock(return_value=0)), "renderer": Mock(poll=Mock(return_value=1)),
+                    "encoder": Mock(poll=Mock(return_value=None))}
+        with patch.dict(recorder["children"], children), self.assertRaises(recorder["RecordingEnded"]) as raised:
+            recorder["check_stop"](log)
+        self.assertEqual(raised.exception.fields["reason"], "viewer_disconnected")
+        self.assertEqual(raised.exception.fields["exitedChildren"], {"observer": 0, "renderer": 1})
+        self.assertNotIn("child", raised.exception.fields)
+
     def test_desktop_audio_opt_in_uses_caller_settings_and_keeps_capture_off(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--listen-game-audio", display="desktop")
         self.assertEqual(recorder["args"].audio, "none")

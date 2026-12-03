@@ -204,35 +204,39 @@ def operator_request():
 
 def check_stop(logfile=None):
     request = operator_request()
-    observed_ended = False
+    exited = {role: code for role, process in children.items() if (code := process.poll()) is not None}
+    if exited:
+        request["exitedChildren"] = exited
+    observed_terminal = None
     if logfile is not None and logfile.is_file():
         log = logfile.read_text()
         failures = ("live buddy feed stopped", "buddy session changed")
         if args.observed_packets is not None:
             failures += (
                 "observed source session ended with an incomplete packet prefix",
+                "observed source session ended without a terminal packet record",
                 "observed capture exceeded its byte or record limit",
                 "observed capture record ",
                 "invalid observed ",
             )
-            observed_ended = re.search(
-                r"(?m)^(?:[0-9/]+ [0-9:]+ )?observed source session ended$", log
-            ) is not None
+            observed_terminal = re.search(r"(?m)^(?:[0-9/]+ [0-9:]+ )?"
+                                          r"(observed source session ended|observed local viewer disconnected)$", log)
         for message in failures:
             if message in log:
                 raise RecordingEnded("feed_ended", detail=message, **request)
-    for role, process in children.items():
-        returncode = process.poll()
-        if returncode is not None:
-            if observed_ended and role == "observer" and returncode == 0:
-                continue
-            if DESKTOP and role == "renderer" and returncode == 0:
-                raise RecordingEnded("viewer_exit", child=role, returncode=returncode, **request)
-            if args.record_desktop and role == "desktop_capture" and returncode == 0:
-                raise RecordingEnded("viewer_window_closed", child=role, returncode=returncode, **request)
-            raise RecordingEnded("child_exit", child=role, returncode=returncode, **request)
-    if observed_ended:
-        raise RecordingEnded("observed_source_ended", detail="observed source session ended", **request)
+    detail = observed_terminal[1] if observed_terminal else None
+    if detail == "observed local viewer disconnected" and exited.get("observer", 0) == 0:
+        raise RecordingEnded("viewer_disconnected", detail=detail, **request)
+    for role, returncode in exited.items():
+        if detail == "observed source session ended" and role == "observer" and returncode == 0:
+            continue
+        if DESKTOP and role == "renderer" and returncode == 0:
+            raise RecordingEnded("viewer_exit", child=role, returncode=returncode, **request)
+        if args.record_desktop and role == "desktop_capture" and returncode == 0:
+            raise RecordingEnded("viewer_window_closed", child=role, returncode=returncode, **request)
+        raise RecordingEnded("child_exit", child=role, returncode=returncode, **request)
+    if detail == "observed source session ended":
+        raise RecordingEnded("observed_source_ended", detail=detail, **request)
     if "signum" in request:
         raise RecordingEnded("signal", **request)
     if "marker" in request:
@@ -738,7 +742,8 @@ def record(env):
     try:
         status("stopping", **active, **terminal)
     finally:
-        clean_stop = terminal["reason"] in ("signal", "stop_marker", "viewer_exit", "viewer_window_closed", "observed_source_ended")
+        clean_stop = terminal["reason"] in ("signal", "stop_marker", "viewer_exit", "viewer_window_closed",
+                                            "observed_source_ended", "viewer_disconnected")
         first_segment = video_segment or audio_segment
         canceled_before_encoder_output = clean_stop and first_segment is not None and not first_segment.exists()
         outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output,
@@ -760,7 +765,10 @@ def record(env):
                 video_ready = video_segment is not None and active["video"]["trackReady"]
                 if (started or video_ready) and not track["trackReady"]:
                     outcomes["audio_track"] = {"error": "the finalized first segment has no expected game audio packets"}
-        failed = (not clean_stop or "recordingError" in active.get("video", {})
+        transport_child_failed = any(outcomes.get(role, {}).get("action") == "already_exited"
+                                     and outcomes[role].get("returncode") != 0
+                                     for role in ("renderer", "observer", "desktop_capture"))
+        failed = (not clean_stop or transport_child_failed or "recordingError" in active.get("video", {})
                   or any("error" in outcome for outcome in active.get("video", {}).get("recordingCleanup", {}).values())
                   or any("error" in outcome for outcome in outcomes.values()))
         status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
