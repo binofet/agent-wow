@@ -139,6 +139,17 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 		if scope == nil || m.session.SendScopedPacket == nil {
 			return modcb.PacketNotDispatchedError("transport scope is unsupported by this host")
 		}
+		if world, menus, valid, supplied := modcb.IncomingGossipWindow(ctx); supplied || modcb.GossipInput(opcode) {
+			if module != actionsModule || !valid || !modcb.ValidGossipInput(opcode, payload) || !routeScopeBound(scope) {
+				return modcb.PacketNotDispatchedError("current Actions gossip, body and observed menu required")
+			}
+			ctx = modsession.WithFlightpathWorldCheck(ctx, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return m.currentRouteSessionLocked(sessionID, scope.SelfGuid) && m.instances["buddy-world"] != nil &&
+					m.worldPackets == world && m.gossipPackets == menus
+			})
+		}
 		if modcb.GuildSetupMutation(opcode) {
 			_, supplied := modcb.IncomingGuildSetup(ctx)
 			m.mu.Lock()
@@ -230,6 +241,9 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 
 func (m *Manager) modulePacketWriter(sessionID, module string) func(context.Context, uint32, []byte) error {
 	return func(ctx context.Context, opcode uint32, payload []byte) error {
+		if modcb.GossipInput(opcode) {
+			return modcb.PacketNotDispatchedError("gossip requires its current physical body and observed NPC menu")
+		}
 		if modcb.GuildSetupMutation(opcode) {
 			return modcb.PacketNotDispatchedError("guild setup requires its physical visit and guild observation")
 		}

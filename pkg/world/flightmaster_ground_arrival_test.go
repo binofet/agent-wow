@@ -15,7 +15,7 @@ import (
 const flightmasterTestGUID = uint64(0xf130000625000045)
 
 func TestFlightmasterQueryScopeRequiresTheSameKnownPhysicalGroundStop(t *testing.T) {
-	for _, change := range []string{"status", "menu", "paid hop", "missing World confirmation", "new STOP at same coordinate",
+	for _, change := range []string{"status", "menu", "paid hop", "gossip hello", "gossip zero option", "missing World confirmation", "new STOP at same coordinate",
 		"new START", "new uncertain write", "own correction", "same map new visit", "active impulse",
 		"not actually stationary", "activation packet", "missing GUID"} {
 		t.Run(change, func(t *testing.T) {
@@ -39,6 +39,11 @@ func TestFlightmasterQueryScopeRequiresTheSameKnownPhysicalGroundStop(t *testing
 				code = opcode.CMSGActivatetaxi
 				payload = binary.LittleEndian.AppendUint32(payload, 6)
 				payload = binary.LittleEndian.AppendUint32(payload, 8)
+			case "gossip hello":
+				code = opcode.CMSGGossipHello
+			case "gossip zero option":
+				code = opcode.CMSGGossipSelectOption
+				payload = binary.LittleEndian.AppendUint64(payload, 0)
 			case "missing World confirmation":
 				ctx = context.Background()
 			case "new STOP at same coordinate":
@@ -64,7 +69,7 @@ func TestFlightmasterQueryScopeRequiresTheSameKnownPhysicalGroundStop(t *testing
 			}
 			before := c.writes
 			_, _, err := e.writeContext(ctx, code, payload, scope)
-			if change == "status" || change == "menu" || change == "paid hop" {
+			if change == "status" || change == "menu" || change == "paid hop" || change == "gossip hello" || change == "gossip zero option" {
 				if err != nil || c.writes != before+1 {
 					t.Fatal(err, c.writes)
 				}
@@ -79,6 +84,7 @@ func TestFlightmasterSocketDrainsAlreadyReceivedTargetMovementOrDespawn(t *testi
 	for _, pair := range []struct{ incoming, outgoing uint16 }{
 		{opcode.SMSGMonsterMove, opcode.CMSGTaxinodeStatusQuery}, {opcode.SMSGDestroyObject, opcode.CMSGTaxinodeStatusQuery},
 		{opcode.SMSGMonsterMove, opcode.CMSGActivatetaxi}, {opcode.SMSGDestroyObject, opcode.CMSGActivatetaxi},
+		{opcode.SMSGDestroyObject, opcode.CMSGGossipHello}, {opcode.SMSGGossipComplete, opcode.CMSGGossipSelectOption},
 	} {
 		code := pair.incoming
 		t.Run(opcode.WorldName(uint32(code))+"/"+opcode.WorldName(uint32(pair.outgoing)), func(t *testing.T) {
@@ -95,6 +101,9 @@ func TestFlightmasterSocketDrainsAlreadyReceivedTargetMovementOrDespawn(t *testi
 			payload := scopeSpline(flightmasterTestGUID, 1, false, 30)
 			if code == opcode.SMSGDestroyObject {
 				payload = append(binary.LittleEndian.AppendUint64(nil, flightmasterTestGUID), 0)
+			}
+			if code == opcode.SMSGGossipComplete {
+				payload = nil
 			}
 			armed := true
 			c.deadline = func() {
@@ -119,6 +128,9 @@ func TestFlightmasterSocketDrainsAlreadyReceivedTargetMovementOrDespawn(t *testi
 			if pair.outgoing == opcode.CMSGActivatetaxi {
 				body = binary.LittleEndian.AppendUint32(body, 6)
 				body = binary.LittleEndian.AppendUint32(body, 8)
+			}
+			if pair.outgoing == opcode.CMSGGossipSelectOption {
+				body = binary.LittleEndian.AppendUint64(body, 0)
 			}
 			req := writeRequest{ctx: ctx, op: uint32(pair.outgoing), body: body, transportScope: stop, reply: make(chan error, 1)}
 			e.s.writes <- req

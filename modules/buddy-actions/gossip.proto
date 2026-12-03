@@ -1,0 +1,70 @@
+syntax = "proto3";
+package warcraftbuddy.actions.v1;
+option go_package = "github.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1";
+import "google/protobuf/empty.proto";
+
+// The option ID is the key received on the wire, not its displayed row number.
+message GossipOption {
+  uint32 option_id = 1;
+  uint32 icon = 2;
+  bool coded = 3;
+  uint32 box_money = 4;
+  string text = 5;
+  string box_text = 6;
+}
+message GossipMenu {
+  uint64 sequence = 1;
+  uint64 npc_guid = 2;
+  uint32 menu_id = 3;
+  uint32 title_text_id = 4;
+  repeated GossipOption options = 5;
+  repeated uint32 quest_ids = 6;
+}
+message GossipSelection {
+  uint64 menu_sequence = 1;
+  uint32 menu_id = 2;
+  optional uint32 option_id = 3;
+  uint32 expected_box_money = 4;
+  optional string code = 5;
+}
+message GossipRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  string token = 4;
+  uint64 npc_guid = 5;
+  uint64 expected_revision = 6;
+  // Absent opens a new conversation. Present selects exactly one offered option.
+  GossipSelection selection = 7;
+}
+message GossipOperation {
+  uint64 revision = 1;
+  uint64 visit_id = 2;
+  uint64 npc_guid = 3;
+  uint64 from_menu_sequence = 4;
+  optional uint32 option_id = 5;
+  bool transport_written = 6;
+  bool transport_unknown = 7;
+  bool pending = 8;
+  string phase = 9;
+  uint64 response_sequence = 10;
+  string failure = 11;
+}
+message GossipObservationResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  bool visit_bound = 4;
+  uint64 revision = 5;
+  uint64 menu_sequence = 6;
+  uint64 received_menus = 7;
+  uint64 received_closes = 8;
+  uint64 hello_writes = 9;
+  uint64 selection_writes = 10;
+  GossipMenu menu = 11;
+  GossipOperation operation = 12;
+}
+service BuddyGossip {
+  rpc GossipObservation(google.protobuf.Empty) returns (GossipObservationResponse);
+  rpc GossipInteract(GossipRequest) returns (GossipObservationResponse);
+}

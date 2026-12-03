@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	questsv1 "github.com/agent-wow/agent-wow/modules/buddy-quests/api"
+	"github.com/agent-wow/agent-wow/pkg/gossip"
 )
 
 // Public AzerothCore 3.3.5a packet producers/consumers:
@@ -121,38 +122,27 @@ func menuQuests(r *reader, count uint32) []*questsv1.Quest {
 	return quests
 }
 
-func decodeList(payload []byte, gossip bool) (*questsv1.Offer, error) {
+func decodeList(payload []byte, fromGossip bool) (*questsv1.Offer, error) {
+	if fromGossip {
+		m, err := gossip.Decode(payload)
+		if err != nil || !questGiverGUID(m.GUID) {
+			return nil, malformed
+		}
+		o := &questsv1.Offer{NpcGuid: m.GUID, Source: "gossip_quest_list"}
+		for _, q := range m.Quests {
+			o.Quests = append(o.Quests, &questsv1.Quest{QuestId: q.ID, Icon: q.Icon, Level: q.Level, Flags: q.Flags, Repeatable: q.Repeatable, Title: q.Title, Available: q.Icon == 2})
+		}
+		return o, nil
+	}
 	if len(payload) > 65536 {
 		return nil, malformed
 	}
 	r := reader{data: payload}
 	offer := &questsv1.Offer{NpcGuid: r.u64(), Source: "quest_list"}
-	if gossip {
-		offer.Source = "gossip_quest_list"
-		r.u32()
-		r.u32()
-		count := r.u32()
-		if count > 32 {
-			return nil, malformed
-		}
-		for range count {
-			r.u32()
-			r.u8()
-			coded := r.u8()
-			r.u32()
-			r.text(4096)
-			r.text(4096)
-			if coded > 1 {
-				r.err = malformed
-			}
-		}
-		offer.Quests = menuQuests(&r, r.u32())
-	} else {
-		offer.Greeting = r.text(8192)
-		r.u32()
-		r.u32()
-		offer.Quests = menuQuests(&r, r.u8())
-	}
+	offer.Greeting = r.text(8192)
+	r.u32()
+	r.u32()
+	offer.Quests = menuQuests(&r, r.u8())
 	if !questGiverGUID(offer.NpcGuid) {
 		r.err = malformed
 	}

@@ -58,6 +58,9 @@ func (m *Manager) publishObserved(op uint16, body []byte, scope *modv1.Transport
 		if name == "buddy-world" && m.worldPackets < math.MaxUint64 {
 			m.worldPackets++
 		}
+		if name == actionsModule && modcb.GossipMenuEvent(uint32(op)) && m.gossipPackets < math.MaxUint64 {
+			m.gossipPackets++
+		}
 		inst.queue = append(inst.queue, p)
 		inst.queuedBytes += len(body)
 		if m.pendingPackets == 0 {

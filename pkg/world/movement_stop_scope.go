@@ -31,7 +31,11 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if e.taxiBody.active() && voluntaryTaxiBodyFrame(op) && !e.taxiBodyFrameCurrent(body) {
 		return modcb.PacketNotDispatchedError("ordinary movement requires the current post-taxi body origin")
 	}
-	if requested != nil && modcb.FlightpathGroundPacket(op, body) {
+	gossip := modcb.GossipInput(op)
+	if gossip && (requested == nil || e.taxiBody.active() || !modcb.ValidGossipInput(op, body) || requested.TaxiArrivalQueryRevision != 0) {
+		return modcb.PacketNotDispatchedError("invalid or unscoped gossip input")
+	}
+	if gossip || requested != nil && modcb.FlightpathGroundPacket(op, body) {
 		if requested.TaxiArrivalQueryRevision != 0 {
 			return e.reserveNaturalTaxiMenu(ctx, op, requested)
 		}
@@ -40,7 +44,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		source := e.ownMovementReport
 		proof := modsession.WithSettledBodySource(ctx)
 		if source.GetOpcode() != opcode.MSGMoveStop || !proto.Equal(source.GetTransportScope(), requested) {
-			if !modcb.FlightpathQueryPacket(op, body) || e.taxiBody.active() ||
+			if (!gossip && !modcb.FlightpathQueryPacket(op, body)) || e.taxiBody.active() ||
 				sameBodyScope(source.GetTransportScope(), requested) && source.TransportScope.MotionRevision >= requested.MotionRevision {
 				return modcb.PacketNotDispatchedError("flightmaster requires the current stationary body")
 			}
