@@ -39,13 +39,16 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		if requested.TaxiArrivalQueryRevision != 0 {
 			return e.reserveNaturalTaxiMenu(ctx, op, requested)
 		}
-		// The socket owner has drained ready packets. Its latest known STOP
-		// and the complete World observation must both still be current here.
+		// The socket owner has drained ready packets. The selected stationary
+		// source and the complete World observation must both still be current.
 		source := e.ownMovementReport
 		proof := modsession.WithSettledBodySource(ctx)
 		if source.GetOpcode() != opcode.MSGMoveStop || !proto.Equal(source.GetTransportScope(), requested) {
 			if (!gossip && !modcb.FlightpathQueryPacket(op, body)) || e.taxiBody.active() ||
 				sameBodyScope(source.GetTransportScope(), requested) && source.TransportScope.MotionRevision >= requested.MotionRevision {
+				if gossip {
+					return modcb.PacketNotDispatchedError("gossip before write: newer_client_movement")
+				}
 				return modcb.PacketNotDispatchedError("flightmaster requires the current stationary body")
 			}
 			// This is the last complete self MovementInfo received and parsed by
@@ -53,14 +56,23 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 			e.s.mu.RLock()
 			source = e.s.parsedOwnPose
 			e.s.mu.RUnlock()
-			proof = modsession.WithSelfBodyInput(ctx)
+			// Each gossip HELLO or selection starts from this stationary source.
+			// A positively classified change of posture preserves its position.
+			if !gossip {
+				proof = modsession.WithSelfBodyInput(ctx)
+			}
 		}
-		if source == nil || !proto.Equal(source.TransportScope, requested) || e.transport.exhausted ||
-			e.impulse != nil && !e.impulse.finished || e.s.bodyProof(proof, requested, e.transport.scope) != "" || !modsession.FlightpathWorldCurrent(ctx) {
+		if reason := e.stationaryNPCSourceReason(proof, source, requested); reason != "" {
+			if gossip {
+				return modcb.PacketNotDispatchedError("gossip before write: " + reason)
+			}
 			return modcb.PacketNotDispatchedError("flightmaster observation or stationary body changed before write")
 		}
 		i, ok := movementinfo.OwnFrame(source.Payload, requested.SelfGuid)
 		if !ok || !movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.Flags&0xff != 0 || i.FallTime != 0 {
+			if gossip {
+				return modcb.PacketNotDispatchedError("gossip before write: stationary_ground_required")
+			}
 			return modcb.PacketNotDispatchedError("flightmaster interaction requires a stationary ground source")
 		}
 		return nil
@@ -127,6 +139,25 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		}
 	}
 	return e.transport.reserve(op, body, requested)
+}
+
+func (e *engine) stationaryNPCSourceReason(ctx context.Context, source *modv1.WorldPacket, requested *modv1.TransportScope) string {
+	if source == nil || !proto.Equal(source.TransportScope, requested) {
+		return "stationary_source_changed"
+	}
+	if e.transport.exhausted {
+		return "transport_exhausted"
+	}
+	if e.impulse != nil && !e.impulse.finished {
+		return "impulse_active"
+	}
+	if reason, _, _ := strings.Cut(e.s.bodyProof(ctx, requested, e.transport.scope), " "); reason != "" {
+		return reason
+	}
+	if !modsession.FlightpathWorldCurrent(ctx) {
+		return "world_or_menu_changed"
+	}
+	return ""
 }
 
 func (t *transportScopeState) reserveMovementStop(payload []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket, qualifiedEntry, route bool) error {
