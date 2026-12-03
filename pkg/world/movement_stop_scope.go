@@ -21,16 +21,6 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if r, ok := movementinfo.RateFamilyFor(op); ok && uint32(r.Ack) == op {
 		return e.reserveRateAck(ctx, op, body, requested)
 	}
-	if voluntaryTaxiBodyFrame(op) {
-		if len(e.rates.pending) != 0 {
-			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement")
-		}
-		if len(e.rates.current) != 0 && op != opcode.MSGMoveStop {
-			if i, valid := movementinfo.OwnFrame(body, e.transport.scope.GetSelfGuid()); valid && !e.rates.permitsInput(i, requested) {
-				return modcb.PacketNotDispatchedError("selected movement requires its current enabled realm rate")
-			}
-		}
-	}
 	if requested != nil && modcb.GuildSetupMutation(op) {
 		expected, supplied := modcb.IncomingGuildSetup(ctx)
 		current, known := e.transport.guildSetup.Digest(op == opcode.CMSGGuildBankBuyTab)
@@ -72,10 +62,20 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		return nil
 	}
 	if k, ok := ctx.Value(knockbackFrameKey{}).(*knockbackMotion); ok {
-		if e.impulse != k || k.finished || requested == nil || !proto.Equal(requested, k.lastScope) || e.s.bodyProof(ctx, requested, e.transport.scope) != "" {
+		if e.impulse != k || k.finished || e.rates.entered || e.rates.overflow || requested == nil || !proto.Equal(requested, k.lastScope) || !e.s.protocolPoseCurrent(ctx, requested, e.transport.scope) {
 			return modcb.PacketNotDispatchedError("knockback movement source changed")
 		}
 		return nil
+	}
+	if voluntaryTaxiBodyFrame(op) {
+		if len(e.rates.pending) != 0 {
+			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement")
+		}
+		if len(e.rates.current) != 0 && op != opcode.MSGMoveStop {
+			if i, valid := movementinfo.OwnFrame(body, e.transport.scope.GetSelfGuid()); valid && !e.rates.permitsInput(i, requested) {
+				return modcb.PacketNotDispatchedError("selected movement requires its current enabled realm rate")
+			}
+		}
 	}
 	if k := e.impulse; k != nil && !k.finished && strings.HasPrefix(opcode.WorldName(op), "MSG_MOVE_") && op != opcode.MSGMoveTeleportAck && op != opcode.MSGMoveWorldportAck && e.s.bodyProof(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope) == "" {
 		return modcb.PacketNotDispatchedError("server knockback owns the moving body")

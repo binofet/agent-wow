@@ -116,7 +116,7 @@ func (r *movementRateOrders) permitsInput(i movementinfo.Info, scope *modv1.Tran
 func (e *engine) rateBodySource() (*modv1.WorldPacket, movementinfo.Info) {
 	current := e.transport.scope
 	if !e.scopedWriteAvailable(context.Background()) || !current.VisitBound || current.SplineActive ||
-		e.taxiBody.active() || e.impulse != nil && !e.impulse.finished {
+		e.impulse != nil && !e.impulse.finished {
 		return nil, movementinfo.Info{}
 	}
 	s := e.s
@@ -141,6 +141,9 @@ func (e *engine) rateBodySource() (*modv1.WorldPacket, movementinfo.Info) {
 	proof := modsession.WithSelfBodyInput(context.Background())
 	if source.Opcode == opcode.MSGMoveStop && i.Flags&0xff == 0 {
 		proof = modsession.WithSettledBodySource(proof)
+	}
+	if e.taxiBody.active() && (source != s.parsedOwnPose || source.TransportScope.MotionRevision <= e.taxiBody.booking.GetMotionRevision() || !e.taxiBodyFrameCurrentLocked(source.Payload)) {
+		return nil, movementinfo.Info{}
 	}
 	if reason, _ := s.poseProofLocked(proof, source.TransportScope, current); reason != "" {
 		return nil, movementinfo.Info{}

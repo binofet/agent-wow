@@ -106,6 +106,9 @@ func (c *bodyContinuitySession) deliver(p *modv1.WorldPacket) string {
 	if rows := tr.md.Get(modcb.KnockbackPoseTrailer); len(rows) == 1 {
 		c.e.s.recordOwnPose(p.TransportScope, []byte(rows[0]))
 	}
+	if rows := tr.md.Get(modcb.TaxiBodyOriginTrailer); len(rows) == 1 {
+		c.e.s.recordTaxiBodyOrigin(p.TransportScope, []byte(rows[0]))
+	}
 	result := modcb.BodyUpdateResult(tr.md.Get(modcb.BodyInputUpdateTrailer), tr.md.Get(modcb.BodyInputBarrierTrailer))
 	if _, relevant := movementinfo.RouteHullSubject(p.Opcode, p.Payload); relevant {
 		c.e.s.recordRouteHulls(p.TransportScope, tr.md.Get(modcb.RouteHullTrailer))

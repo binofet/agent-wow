@@ -214,6 +214,15 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 
 const unobservedBodyUpdate = "intervening_motion_or_unobserved_update"
 
+// A pending non-displacing rate cannot cancel a previously verified server
+// impulse. Gameplay still requires bodyProof and the completed rate ACK.
+func (s *Session) protocolPoseCurrent(ctx context.Context, before, current *modv1.TransportScope) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	reason, _ := s.poseProofLocked(ctx, before, current)
+	return reason == ""
+}
+
 func (s *Session) bodyProof(ctx context.Context, before, current *modv1.TransportScope) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

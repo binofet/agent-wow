@@ -439,3 +439,63 @@ func TestMovementRateForeignWireFamilies(t *testing.T) {
 		t.Fatal("unbound physical ACK", err)
 	}
 }
+
+func TestRealmRateDuringCommittedImpulseKeepsItsMeasuredContact(t *testing.T) {
+	c, conn := newBodyContinuitySession(t)
+	c.e.s.started = time.Now()
+	knockbackToWorld(t, c, opcode.SMSGLoginVerifyWorld, positionBody(349, 55, 15, 3, 1))
+	knockbackToWorld(t, c, opcode.SMSGUpdateObject, bodyPlayerCreate(99, 5, 15, 3, 1))
+	order := knockbackToWorld(t, c, opcode.SMSGMoveKnockBack, impulseOrder(99, 0, 1, 0, 10, -8))
+	k := c.e.impulse
+	if k == nil {
+		t.Fatal("missing real impulse")
+	}
+	const end = 800 * time.Millisecond
+	pt := k.point(end)
+	info := movementinfo.Info{Time: 800, X: pt.X, Y: pt.Y, Z: pt.Z, Orientation: k.launch.Orientation}
+	wire, _ := movementinfo.MoverFrame(99, info)
+	c.e.s.acceptKnockbackContact(order, wire)
+	c.e.startKnockbackPlan()
+	if k.contact == nil {
+		t.Fatal("invalid contact")
+	}
+	c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 5, 5.5))
+	if err := c.e.flushMovementRates(); err != nil || len(conn.opcodes) != 1 {
+		t.Fatal("rate moved airborne body", err, conn.opcodes)
+	}
+	k.start = time.Now().Add(-end)
+	if err := c.e.advanceKnockback(); err != nil || len(conn.opcodes) != 2 || conn.opcodes[1] != opcode.MSGMoveFallLand {
+		t.Fatal("lost committed landing", err, conn.opcodes)
+	}
+	if err := c.e.flushMovementRates(); err != nil || len(conn.opcodes) != 3 || conn.opcodes[2] != opcode.CMSGForceSwimSpeedChangeAck {
+		t.Fatal("missing post-landing rate acknowledgement", err, conn.opcodes)
+	}
+}
+
+func TestRealmRateAtTaxiBoundaryRequiresCurrentReleasedRawBody(t *testing.T) {
+	c, conn, _ := rateTestSession(t, false)
+	fare := binary.LittleEndian.AppendUint64(nil, flightmasterTestGUID)
+	fare = binary.LittleEndian.AppendUint32(fare, 6)
+	fare = binary.LittleEndian.AppendUint32(fare, 8)
+	if err := c.e.write(opcode.CMSGActivatetaxi, fare); err != nil {
+		t.Fatal(err)
+	}
+	c.observe(opcode.SMSGActivatetaxireply, []byte{0, 0, 0, 0})
+	c.observe(opcode.SMSGNewWorld, positionBody(0, 12, 21, 31, 1))
+	rate := uint16(opcode.SMSGForceSwimSpeedChange)
+	c.observe(rate, rateTestOrder(99, rate, 34, 6))
+	before := len(conn.frames)
+	if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != before {
+		t.Fatal("reused departure or world-entry position", err)
+	}
+	c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 13, 22, 35, .25))
+	source := c.e.s.parsedOwnPose
+	info, ok := movementinfo.OwnFrame(source.GetPayload(), 99)
+	if !ok || info.X != 13 || c.e.s.taxiBodyOrigin == nil {
+		t.Fatal("World did not actually provide the new body and its ground origin")
+	}
+	if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != before+1 || conn.opcodes[before] != opcode.CMSGForceSwimSpeedChangeAck {
+		t.Fatal("actual released receiving body did not acknowledge", err, conn.opcodes)
+	}
+	checkRateTestACK(t, conn.frames[before], 34, 6, info)
+}
