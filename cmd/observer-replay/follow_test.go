@@ -179,6 +179,7 @@ func TestFollowCaptureDistinguishesViewerSocketCloseFromSourceEnd(t *testing.T) 
 		want error
 	}{
 		{"viewer socket closes", errObservedViewerDisconnected},
+		{"viewer sends a malformed packet", errInvalidViewerPacketSize},
 		{"source completes", errObservedEnded},
 		{"source stops incomplete", errObservedIncomplete},
 		{"relay is canceled", context.Canceled},
@@ -234,6 +235,12 @@ func TestFollowCaptureDistinguishesViewerSocketCloseFromSourceEnd(t *testing.T) 
 				if err := client.Close(); err != nil {
 					t.Fatal(err)
 				}
+			case errInvalidViewerPacketSize:
+				_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+				// A zero-length frame is invalid even though the full header arrived.
+				if _, err := client.Write(make([]byte, 6)); err != nil {
+					t.Fatal(err)
+				}
 			case context.Canceled:
 				cancel()
 			default:
@@ -252,8 +259,8 @@ func TestFollowCaptureDistinguishesViewerSocketCloseFromSourceEnd(t *testing.T) 
 			}
 			select {
 			case err := <-playbackDone:
-				if tc.want == errObservedIncomplete && !errors.Is(err, tc.want) {
-					t.Fatalf("world serve suppressed incomplete footer: %v", err)
+				if (tc.want == errObservedIncomplete || tc.want == errInvalidViewerPacketSize) && !errors.Is(err, tc.want) {
+					t.Fatalf("world serve returned %v, want %v", err, tc.want)
 				}
 			case <-bound.Done():
 				t.Fatal("playback world loop did not exit")

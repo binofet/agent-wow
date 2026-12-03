@@ -37,6 +37,8 @@ type worldWire struct {
 	wireCapture *observercapture.Recorder
 }
 
+var errInvalidViewerPacketSize = errors.New("invalid local viewer packet size")
+
 func (p *worldWire) read() (uint32, []byte, error) {
 	var header [6]byte
 	if _, err := io.ReadFull(p.Conn, header[:]); err != nil {
@@ -47,7 +49,7 @@ func (p *worldWire) read() (uint32, []byte, error) {
 	}
 	size := int(binary.BigEndian.Uint16(header[:2]))
 	if size < 4 || size > 10240 {
-		return 0, nil, errors.New("invalid local viewer packet size")
+		return 0, nil, errInvalidViewerPacketSize
 	}
 	body := make([]byte, size-4)
 	if _, err := io.ReadFull(p.Conn, body); err != nil {
@@ -151,7 +153,11 @@ func (s *playbackServer) playWorld(ctx context.Context, world *worldWire) error 
 		}
 	}()
 	err := receiveViewer(world)
-	cancel(errObservedViewerDisconnected)
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		cancel(errObservedViewerDisconnected)
+	} else {
+		cancel(err)
+	}
 	sendErr := <-playback
 	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, net.ErrClosed) &&
 		!errors.Is(sendErr, errObservedViewerDisconnected) {
