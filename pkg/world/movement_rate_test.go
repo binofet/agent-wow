@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -622,5 +623,68 @@ func TestRealmRateMovementRefusalRetainsBoundedCurrentAckReason(t *testing.T) {
 	}
 	if _, _, err = c.e.writeContext(modsession.WithBodyInput(context.Background()), opcode.MSGMoveStartForward, wire, c.e.transport.snapshot()); err != nil || len(conn.frames) != 3 {
 		t.Fatal("new validated movement did not enter", err, conn.opcodes)
+	}
+}
+
+func TestRealmRateAcknowledgesStationaryParsedPoseThroughPostureUpdate(t *testing.T) {
+	for stand := byte(1); stand <= 6; stand++ {
+		t.Run(fmt.Sprint(stand), func(t *testing.T) {
+			c, conn, _ := rateTestSession(t, false)
+			c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 13, 17, 19, .75))
+			source := c.e.s.parsedOwnPose
+			before, info := c.e.rateBodySource()
+			if before != source || source.Opcode != 0 || info.Flags != 0 {
+				t.Fatal("fixture did not select actual stationary parsed body")
+			}
+			prior := c.e.ownMovementReport
+			c.observe(opcode.SMSGStandstateUpdate, []byte{stand})
+			c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 31, 6.25))
+			if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != 2 || len(c.e.rates.pending) != 0 {
+				t.Fatal("non-displacing posture stranded measured stationary ACK", err, c.e.rateAckDiagnostic(), conn.opcodes)
+			}
+			checkRateTestACK(t, conn.frames[1], 31, 6.25, info)
+			if !proto.Equal(prior, c.e.ownMovementReport) || c.e.s.parsedOwnPose != source {
+				t.Fatal("protocol ACK fabricated or replaced body source")
+			}
+			if got, _ := c.e.s.bodyInputReport(modsession.WithSelfBodyInput(context.Background()), ""); got != nil {
+				t.Fatal("protocol ACK granted old gameplay input", got)
+			}
+		})
+	}
+}
+
+func TestRealmRateStationaryPostureDoesNotEraseOtherBodyBarriers(t *testing.T) {
+	for _, mode := range []string{"control_loss", "own_lifecycle", "moving", "gap", "dead_posture", "unknown_posture", "malformed_posture"} {
+		t.Run(mode, func(t *testing.T) {
+			c, conn, _ := rateTestSession(t, false)
+			c.observe(opcode.SMSGUpdateObject, bodyPlayerCreate(99, 13, 17, 19, .75))
+			stand := []byte{1}
+			switch mode {
+			case "control_loss":
+				c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0})
+			case "own_lifecycle":
+				c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x18, 0), bodyValuesBlock(99, 0x18, 100)))
+			case "moving":
+				wire, err := movementinfo.MoverFrame(99, movementinfo.Info{Flags: 1, Time: 3, X: 13, Y: 17, Z: 19})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.observe(opcode.MSGMoveHeartbeat, wire)
+			case "gap":
+				c.e.transport.advance(&c.e.transport.scope.MotionRevision)
+				c.e.publishTransportScope()
+			case "dead_posture":
+				stand = []byte{7}
+			case "unknown_posture":
+				stand = []byte{255}
+			case "malformed_posture":
+				stand = []byte{1, 0}
+			}
+			c.observe(opcode.SMSGStandstateUpdate, stand)
+			c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 31, 6.25))
+			if err := c.e.flushMovementRates(); err != nil || len(conn.frames) != 1 || len(c.e.rates.pending) != 1 || c.e.rates.entered {
+				t.Fatal("posture erased a required body barrier", mode, err, conn.opcodes)
+			}
+		})
 	}
 }

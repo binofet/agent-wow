@@ -185,7 +185,10 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		return nil, movementinfo.Info{}, "unsupported_movement_flags"
 	}
 	proof := modsession.WithSelfBodyInput(context.Background())
-	if source.Opcode == opcode.MSGMoveStop && i.Flags&0xff == 0 {
+	// Posture does not displace a stationary measured body. A parsed own
+	// frame supplies that point just as a written STOP does; this protocol
+	// proof does not grant an old gameplay input or settle its outcome.
+	if i.Flags&0xff == 0 {
 		proof = modsession.WithSettledBodySource(proof)
 	}
 	if e.taxiBody.active() && (source != s.parsedOwnPose || source.TransportScope.MotionRevision <= e.taxiBody.booking.GetMotionRevision() || !e.taxiBodyFrameCurrentLocked(source.Payload)) {
