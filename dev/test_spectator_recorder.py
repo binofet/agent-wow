@@ -212,6 +212,44 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertIn("--listen-game-audio requires desktop mode", stderr.getvalue())
         self.assertFalse(list(self.instance.glob("view-*")))
 
+    def test_dxvk_mode_selects_only_the_copied_renderers_device(self):
+        caller = {"DISPLAY": ":212", "PROTON_USE_WINED3D": "1", "PROTON_USE_WINED3D11": "1",
+                  "LIBGL_ALWAYS_SOFTWARE": "1", "DXVK_FILTER_DEVICE_UUID": "prior-device"}
+        software = self.run_launcher("Mira", "127.0.0.42", display="desktop")
+        self.assertEqual(software["renderer_environment"](caller)["LIBGL_ALWAYS_SOFTWARE"], "1")
+        hardware = self.run_launcher("Mira", "127.0.0.42", "--render-backend", "dxvk",
+                                     "--render-device", "GeForce RTX 4090", display="desktop")
+        general_env = hardware["launcher_environment"](caller)
+        self.assertNotIn("DXVK_FILTER_DEVICE_NAME", general_env)
+        environment = hardware["renderer_environment"](general_env)
+        self.assertEqual(environment["DXVK_FILTER_DEVICE_NAME"], "GeForce RTX 4090")
+        self.assertEqual(environment["DXVK_LOG_PATH"], str(hardware["WORK"]))
+        self.assertEqual(environment["DISPLAY"], caller["DISPLAY"])
+        for key in ("PROTON_USE_WINED3D", "PROTON_USE_WINED3D11", "LIBGL_ALWAYS_SOFTWARE", "DXVK_FILTER_DEVICE_UUID"):
+            self.assertNotIn(key, environment)
+            self.assertIn(key, caller)
+
+    def test_explicit_dxvk_uses_stock_d3d_instead_of_inherited_opengl(self):
+        template = self.root / "prepared-viewer"
+        (template / "Data").mkdir(parents=True)
+        (template / "Interface" / "AddOns").mkdir(parents=True)
+        (template / "WTF").mkdir()
+        config = template / "WTF" / "Config.wtf"
+        config.write_text('SET gxApi "OpenGL"\nSET cameraDistanceMaxFactor "2"\n')
+        video = Mock(config=Mock(return_value=""))
+        for backend in ("software", "dxvk"):
+            with self.subTest(backend=backend):
+                recorder = self.run_launcher("Mira", "127.0.0.42", "--render-backend", backend,
+                                             "--observed-packets", str(self.root / "fixture.ndjson"),
+                                             "--output-root", str(self.root / backend), display="desktop", session="fixture")
+                work = recorder["WORK"]
+                work.mkdir(parents=True)
+                recorder["prepare"]({}, video)
+                prepared = (work / "WTF" / "Config.wtf").read_text()
+                self.assertEqual('SET gxApi "OpenGL"' in prepared, backend == "software")
+                self.assertIn('SET cameraDistanceMaxFactor "2"', prepared)
+                self.assertIn('SET gxApi "OpenGL"', config.read_text())
+
     def test_desktop_recording_preserves_caller_x_and_pins_window_helper(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game",
                                      "--record-fps", "12", display="desktop")

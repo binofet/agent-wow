@@ -104,6 +104,9 @@ parser.add_argument("--sound-volume", type=sound_volume, metavar="0..1",
                     help="override the copied client's master volume in game-audio mode")
 parser.add_argument("--preset", choices=("profile", "low-cost"), default="profile",
                     help="use saved rendering settings or choose reduced viewport and frame rates explicitly")
+parser.add_argument("--render-backend", choices=("software", "dxvk"), default="software",
+                    help="choose the copied client's software renderer or Proton's Vulkan renderer")
+parser.add_argument("--render-device", help="select a Vulkan device by name substring with --render-backend dxvk")
 size = parser.add_mutually_exclusive_group()
 size.add_argument("--viewport", type=lambda value: dimensions(value, "x"), metavar="WIDTHxHEIGHT",
                   help="request an exact copied-client viewport")
@@ -122,6 +125,8 @@ DESKTOP = DISPLAY_NUMBER == "desktop"
 RECORDING = not DESKTOP or args.record_desktop
 if args.camera_zoom_out is None:
     args.camera_zoom_out = 0 if DESKTOP else 10
+if args.render_device is not None and (args.render_backend != "dxvk" or not args.render_device.strip()):
+    parser.error("--render-device requires --render-backend dxvk and a nonempty device name")
 if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
@@ -460,8 +465,11 @@ def prepare(env, video):
     )
     (WORK / "WTF").mkdir()
     config = (TEMPLATE / "WTF/Config.wtf").read_text()
+    rewritten_cvars = "accountName|accountList|realmList|realmName|patchlist|maxFPS|maxFPSBk|gxResolution|gxWindow|gxMaximize|screenshotFormat"
+    if args.render_backend == "dxvk":
+        rewritten_cvars += "|gxApi"
     config = "\n".join(line for line in config.splitlines() if not re.match(
-        r"(?i)^SET (?:accountName|accountList|realmList|realmName|patchlist|maxFPS|maxFPSBk|gxResolution|gxWindow|gxMaximize|screenshotFormat)\b", line))
+        rf"(?i)^SET (?:{rewritten_cvars})\b", line))
     config += (f'\nSET realmList "{ADDRESS}"\nSET patchlist "{ADDRESS}"\n'
                'SET screenshotFormat "jpg"\n')
     config += video.config()
@@ -647,14 +655,17 @@ def record(env):
         from video_settings import apply_video_settings
         video = apply_video_settings(args, TEMPLATE, DESKTOP)
         active["video"] = video.status(args.preset, RECORDING)
+        active["video"]["renderBackend"] = args.render_backend
+        renderer_env = renderer_environment(env)
+        if args.render_backend == "dxvk" and renderer_env.get("DXVK_FILTER_DEVICE_NAME"):
+            active["video"]["renderDeviceFilter"] = renderer_env["DXVK_FILTER_DEVICE_NAME"]
         prepare(env, video)
         check_stop()
-        renderer_env = env
         if args.audio == "game":
             from audio_capture import GameAudio
             audio = GameAudio(env)
             audio.start(spawn, wait_for)
-            renderer_env = audio.renderer_environment(env)
+            renderer_env = audio.renderer_environment(renderer_env)
             active["audio"].update(source="wb_game.monitor", runtime=str(audio.root),
                                    format="aac/48000Hz/stereo", trackReady=None)
             if args.listen_game_audio:
@@ -923,10 +934,23 @@ def launcher_environment(caller_env):
     else:
         env.update(DISPLAY=DISPLAY, XAUTHORITY=str(WORK / "capture.xauth"))
     env.update(STEAM_COMPAT_CLIENT_INSTALL_PATH=str(STEAM), STEAM_COMPAT_DATA_PATH=str(WORK / ".proton"),
-               PRESSURE_VESSEL_VARIABLE_DIR=str(WORK / ".runtime"), PROTON_LOG_DIR=str(WORK),
-               PROTON_USE_WINED3D="1", LIBGL_ALWAYS_SOFTWARE="1")
+               PRESSURE_VESSEL_VARIABLE_DIR=str(WORK / ".runtime"), PROTON_LOG_DIR=str(WORK))
     if not args.listen_game_audio:
         env.update(SDL_AUDIODRIVER="dummy", PULSE_SERVER="unix:" + str(WORK / ".no-audio"))
+    return env
+
+
+def renderer_environment(base):
+    env = base.copy()
+    if args.render_backend == "dxvk":
+        for key in ("PROTON_USE_WINED3D", "PROTON_USE_WINED3D11", "LIBGL_ALWAYS_SOFTWARE"):
+            env.pop(key, None)
+        if args.render_device is not None:
+            env["DXVK_FILTER_DEVICE_NAME"] = args.render_device.strip()
+            env.pop("DXVK_FILTER_DEVICE_UUID", None)
+        env.update(DXVK_LOG_PATH=str(WORK), DXVK_LOG_LEVEL="info")
+    else:
+        env.update(PROTON_USE_WINED3D="1", LIBGL_ALWAYS_SOFTWARE="1")
     return env
 
 
