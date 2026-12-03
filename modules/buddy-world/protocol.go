@@ -147,6 +147,7 @@ func markAbsent(p *observed, now time.Time) {
 		return
 	}
 	p.present = false
+	p.clearMovementRates()
 	p.passenger = nil
 	p.positionKnown = false
 	p.positionInferred = false
@@ -170,6 +171,16 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		return true, errBounds
 	}
 	c := &cursor{b: payload}
+	if family, isRate := movementinfo.RateFamilyFor(op); isRate && uint32(family.Order) == op {
+		order, valid := movementinfo.ReadMovementRate(op, payload)
+		if !valid {
+			return true, errLayout
+		}
+		if p := state.target(order.GUID); p != nil {
+			p.receiveRate(order, now)
+		}
+		return true, nil
+	}
 	switch op {
 	case opcode.SMSGLoginVerifyWorld, opcode.SMSGNewWorld:
 		mapID := c.u32()
@@ -194,6 +205,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		clearInventoryContext(p)
 		clearOwnExperience(p)
 		clearPlayerAppearance(p)
+		p.clearMovementRates()
 		p.offhandKnown, p.offhand = false, 0
 		markAbsent(&players[1], now)
 		state.nearbyPlayers = make(map[uint64]*observed)
@@ -346,29 +358,6 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 				p.movementFlags |= 0x800
 			} else {
 				p.movementFlags &^= 0x800
-			}
-			p.observedAt = now
-			p.receivedMotionInvalid = p.isSelf
-		}
-		return true, nil
-	case opcode.SMSGForceRunSpeedChange, opcode.SMSGForceWalkSpeedChange:
-		guid := c.guid()
-		c.skip(4)
-		if op == opcode.SMSGForceRunSpeedChange {
-			c.skip(1)
-		}
-		speed := c.f32()
-		if err := c.done(); err != nil {
-			return true, err
-		}
-		if !validFloat(speed) || speed < 0 {
-			return true, errFloat
-		}
-		if p := state.target(guid); p != nil {
-			if op == opcode.SMSGForceRunSpeedChange {
-				p.runSpeed = speed
-			} else {
-				p.walkSpeed = speed
 			}
 			p.observedAt = now
 			p.receivedMotionInvalid = p.isSelf
@@ -856,6 +845,9 @@ func movementUpdate(c *cursor, p *observed, now time.Time, owner *observations, 
 		}
 		if p != nil {
 			p.walkSpeed, p.runSpeed, p.speedsKnown = m.Speeds[0], m.Speeds[1], true
+			for index, value := range m.Speeds {
+				p.rates[index] = observedRate{value: value, opcode: source.opcode, at: now}
+			}
 			if info.Flags&0x08000000 != 0 {
 				recordCreateSpline(p, m.Spline, now)
 			}

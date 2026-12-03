@@ -102,7 +102,7 @@ func TestTransportScopeOwnHeaderZeroIDVisitAndForeignFiltering(t *testing.T) {
 	}
 	before := r.snapshot()
 	for _, op := range []uint16{opcode.SMSGMonsterMove, opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot,
-		opcode.SMSGForceRunSpeedChange, opcode.SMSGForceWalkSpeedChange, opcode.SMSGMoveKnockBack,
+		opcode.SMSGMoveKnockBack,
 		opcode.SMSGClientControlUpdate, opcode.MSGMoveHeartbeat} {
 		r.observe(op, scopeSpline(100, 999, false, 8))
 		if !proto.Equal(r.scope, before) {

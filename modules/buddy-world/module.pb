@@ -81,8 +81,8 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-¤Ö
-modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"Ì
+ÁØ
+modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
 PlayerState
 guid (Rguid
 present (Rpresent
@@ -161,7 +161,8 @@ aura_state< (R	auraState+
 passenger_movement> (2..warcraftbuddy.world.v1.PassengerMovementFactsRpassengerMovementH
 
 appearance? (2(.warcraftbuddy.world.v1.PlayerAppearanceR
-appearance"×
+appearanceV
+movement_rates@ (2/.warcraftbuddy.world.v1.MovementRateObservationRmovementRates"×
 MovementTransportFacts
 guid (Rguid
 x (Rx
@@ -856,7 +857,14 @@ hair_color (R	hairColor
 facialHairN
 visible_items (2).warcraftbuddy.world.v1.PlayerVisibleItemRvisibleItems&
 player_flags (H RplayerFlagsˆB
-_player_flags2”
+_player_flags"Â
+MovementRateObservation
+	move_type (RmoveType
+rate (Rrate#
+source_opcode (RsourceOpcode
+age_ms (RageMs(
+order_counter (H RorderCounterˆB
+_order_counter2”
 
 BuddyWorld™
 QueryMovingTransportTemplate;.warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest<.warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse„

@@ -31,6 +31,9 @@ type observed struct {
 	mapID, movementFlags, extraFlags, movementTime               uint32
 	x, y, z, orientation, walkSpeed, runSpeed                    float32
 	positionRevision                                             uint64
+	rates                                                        [9]observedRate
+	lastRateCounter                                              uint32
+	rateCounterKnown                                             bool
 	positionInferred, stationaryPosition                         bool
 	positionAt, vitalsAt, observedAt                             time.Time
 	groundEffectFirstSeen                                        time.Time
@@ -158,6 +161,7 @@ func snapshot(p observed, now time.Time) *worldv1.PlayerState {
 		TargetKnown: p.known[0x12] && p.known[0x13], TargetGuid: uint64(p.fields[0x12]) | uint64(p.fields[0x13])<<32, FactionTemplate: p.fields[0x37], UnitFlags_2: p.fields[0x3c],
 		VitalsAgeMs: age(now, p.vitalsAt), ObservationAgeMs: age(now, p.observedAt),
 		SpeedsKnown: p.speedsKnown, WalkSpeed: p.walkSpeed, RunSpeed: p.runSpeed,
+		MovementRates:  p.movementRateSnapshot(now),
 		AuraStateKnown: p.known[0x3d], AuraState: p.fields[0x3d],
 	}
 	r.HealthKnown, r.AliveKnown, r.Alive = p.life()
@@ -308,6 +312,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		}
 		s.invalidateWorldTransferPacketLocked(packet)
 		s.invalidateMalformedMotionLocked(packet)
+		s.withdrawMalformedRate(packet.Opcode, packet.Payload)
 		if packet.Opcode == opcode.SMSGMoveKnockBack || packet.Opcode == opcode.MSGMoveKnockBack {
 			c := cursor{b: packet.Payload}
 			guid := c.guid()
