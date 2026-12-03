@@ -549,3 +549,42 @@ func TestRealmRateElapsedFallTimeDoesNotAdmitAirborneOrUnsupportedMode(t *testin
 		})
 	}
 }
+
+func TestRealmRateOverflowReportsOnlyBoundedEligibilityReason(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		change     func(*bodyContinuitySession)
+	}{
+		{"ready", "ready", func(c *bodyContinuitySession) {}},
+		{"unavailable", "scoped_write_unavailable", func(c *bodyContinuitySession) { c.e.phase = Closed }},
+		{"visit", "visit_unbound", func(c *bodyContinuitySession) { c.e.transport.scope.VisitBound = false }},
+		{"spline", "spline_active", func(c *bodyContinuitySession) { c.e.transport.scope.SplineActive = true }},
+		{"impulse", "impulse_unfinished", func(c *bodyContinuitySession) { c.e.impulse = &knockbackMotion{} }},
+		{"absent", "own_source_absent", func(c *bodyContinuitySession) { c.e.lastWrittenPose = writtenPose{}; c.e.s.parsedOwnPose = nil }},
+		{"mismatch", "own_source_scope_mismatch", func(c *bodyContinuitySession) { c.e.transport.scope.MapId++ }},
+		{"parse", "own_frame_parse_failed", func(c *bodyContinuitySession) { c.e.lastWrittenPose.packet.Payload = []byte{0} }},
+		{"proof", "pose_proof_own_motion_or_control", func(c *bodyContinuitySession) { c.observe(opcode.SMSGClientControlUpdate, []byte{1, 99, 0}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, conn, _ := rateTestSession(t, false)
+			tc.change(c)
+			prior := c.e.s.OwnMovementReport()
+			c.e.rates.overflow = true
+			c.e.rates.pending = make([]movementinfo.RatePacket, 256)
+			err := c.e.flushMovementRates()
+			want := "too many unacknowledged realm movement rate orders: pending=256 ack_entered=false source=" + tc.want
+			if err == nil || err.Error() != want {
+				t.Fatalf("wrong bounded diagnostic: %v want %s", err, want)
+			}
+			if len(conn.frames) != 1 || !proto.Equal(prior, c.e.s.OwnMovementReport()) || len(c.e.rates.pending) != 256 {
+				t.Fatal("diagnostic changed packet or custody")
+			}
+		})
+	}
+	for _, reason := range []string{"private-packet-secret", modcb.BodyUpdateSelfField + " f_0016=private-value"} {
+		got := ratePoseReasonLabel(reason)
+		if strings.Contains(got, "private") || strings.Contains(got, "=") || len(got) > 64 {
+			t.Fatal("unsafe reason detail", got)
+		}
+	}
+}
