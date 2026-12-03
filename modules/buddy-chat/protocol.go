@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	chatv1 "github.com/agent-wow/agent-wow/modules/buddy-chat/api"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
 const maxTextBytes = 255
@@ -121,11 +122,43 @@ func decodeChat(payload []byte) (*chatv1.Message, error) {
 	}, nil
 }
 
+// DecodePartyChat returns a validated, ordinary SMSG_MESSAGECHAT body from a
+// server-observed party line. A GM variant is normalized without display metadata.
+func DecodePartyChat(op uint16, payload []byte) (*chatv1.Message, []byte) {
+	if len(payload) == 0 || (chatv1.Channel(payload[0]) != chatv1.Channel_PARTY && chatv1.Channel(payload[0]) != chatv1.Channel_PARTY_LEADER) {
+		return nil, nil
+	}
+	switch op {
+	case opcode.SMSGMessagechat:
+	case opcode.SMSGGMMessagechat:
+		var err error
+		payload, err = ordinaryGMChat(payload)
+		if err != nil {
+			return nil, nil
+		}
+	default:
+		return nil, nil
+	}
+	message, err := decodeChat(payload)
+	if err != nil || message.Language < 0 || message.ReceiverGuid != 0 || binary.LittleEndian.Uint32(payload[13:17]) != 0 {
+		return nil, nil
+	}
+	return message, payload
+}
+
 // ChatHandler::BuildChatPacket chooses SMSG_GM_MESSAGECHAT and inserts a
 // uint32 length + NUL-terminated sender name after the shared 17-byte header.
 // The name is display metadata, never authority: retain the actual sender GUID.
 // https://github.com/azerothcore/azerothcore-wotlk/blob/master/src/server/game/Chat/Chat.cpp#L250-L321
 func decodeGMChat(payload []byte) (*chatv1.Message, error) {
+	ordinary, err := ordinaryGMChat(payload)
+	if err != nil {
+		return nil, err
+	}
+	return decodeChat(ordinary)
+}
+
+func ordinaryGMChat(payload []byte) ([]byte, error) {
 	if len(payload) < 21 {
 		return nil, errors.New("truncated GM chat sender header")
 	}
@@ -141,5 +174,5 @@ func decodeGMChat(payload []byte) (*chatv1.Message, error) {
 	ordinary := make([]byte, 0, len(payload)-4-int(length))
 	ordinary = append(ordinary, payload[:17]...)
 	ordinary = append(ordinary, payload[end:]...)
-	return decodeChat(ordinary)
+	return ordinary, nil
 }
