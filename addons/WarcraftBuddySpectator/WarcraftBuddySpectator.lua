@@ -1,5 +1,24 @@
 local startup = CreateFrame("Frame")
 local startRecorderCamera
+local stockCameraBindings = {
+    {"BUTTON1", "CAMERAORSELECTORMOVE"},
+    {"BUTTON2", "TURNORACTION"},
+    {"MOUSEWHEELUP", "CAMERAZOOMIN"},
+    {"MOUSEWHEELDOWN", "CAMERAZOOMOUT"},
+}
+local function restoreCameraBindings()
+    if InCombatLockdown() then
+        startup:RegisterEvent("PLAYER_REGEN_ENABLED")
+        return
+    end
+    startup:UnregisterEvent("PLAYER_REGEN_ENABLED")
+    for _, binding in ipairs(stockCameraBindings) do
+        local action = GetBindingAction(binding[1], true)
+        if not action or action == "" then
+            SetBinding(binding[1], binding[2])
+        end
+    end
+end
 startup:RegisterEvent("PLAYER_LOGIN")
 startup:RegisterEvent("PLAYER_ENTERING_WORLD")
 startup:SetScript("OnEvent", function(_, event)
@@ -10,7 +29,12 @@ startup:SetScript("OnEvent", function(_, event)
         return
     end
 
+    if event == "PLAYER_REGEN_ENABLED" then
+        restoreCameraBindings()
+        return
+    end
     if event == "PLAYER_ENTERING_WORLD" then
+        restoreCameraBindings()
         if partyChat and ChatFrame1 then
             if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY") then
                 ChatFrame_AddMessageGroup(ChatFrame1, "PARTY")
