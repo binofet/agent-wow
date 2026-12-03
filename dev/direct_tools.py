@@ -837,7 +837,7 @@ class DirectTools:
         result = helper.edit("show", int(self.self_guid), self.session_id, _PolicyRPC(self))
         self._catalog()
         if args.get("tuning") is not None:
-            require(not {"find", "path", "save_as", "expected_sha256"} & set(args),
+            require(not {"find", "path", "first_line", "save_as", "expected_sha256"} & set(args),
                     "tuning_discovery_is_read_only_use_tuning_and_optional_offset_limit_only")
             require(result.get("sourceKnown") is True and isinstance(result.get("source"), str),
                     "attached_source_unavailable")

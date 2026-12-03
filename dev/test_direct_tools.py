@@ -2349,6 +2349,7 @@ return {decide=function(f) return {output={value=rules[1].minRangeYards}} end}
         shown = self.discover('tuning')['result']
         args = copy.deepcopy(shown['examples']['policy_patch'])
         self.assertEqual(args['steps'], [])
+        self.assertFalse(self.discover('tuning',first_line=1)['ok'])
         args['numeric_tuning']['new_value'] = 18
         preview = self.tools.dispatch('policy_patch', args)['result']
         self.assertTrue(preview['decisionComparison']['selectedDecisionChanged'])
