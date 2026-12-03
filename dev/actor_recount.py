@@ -185,10 +185,13 @@ class StockRecount:
         if len(header) != 5 or header[0] != "VIEW":
             raise ValueError("stock Recount did not provide a view")
         sets = {k: [] for k in ("CurrentFightData", "LastFightData", "OverallData")}
-        report, report_error = None, None
+        report, report_error, retired = None, None, None
         for line in self.p.stdout:
             fields = line.rstrip("\n").split("\t")
             if fields == ["END"]: break
+            if len(fields) == 3 and fields[0] == "REPORT_RETIRED":
+                retired = dict(fight=int(fields[1]), reason=fields[2])
+                continue
             if len(fields) == 2 and fields[0] == "REPORT_ERROR":
                 report_error = unquote(fields[1])
                 continue
@@ -211,6 +214,8 @@ class StockRecount:
             result["partyReport"] = report
         elif report_error:
             result["partyReporting"] = dict(phase="formatter_unavailable", reason=report_error)
+        if retired:
+            result["retiredPartyReport"] = retired
         return result
 
     def close(self):

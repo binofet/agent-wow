@@ -26,9 +26,24 @@ def scoped_sample(head, at, combat, group=GROUP):
     return observed
 
 
+def capture_party_chat(read_party, messages):
+    class Wire:
+        sock = True
+        def __init__(self, rpc): pass
+        def close(self): pass
+        def call(self, method, params, request_id):
+            if method == "buddy-party.state":
+                return read_party()
+            if method != "buddy-chat.send":
+                raise AssertionError(method)
+            messages.append(params["text"])
+            return dict(transportWritten=True)
+    return patch("recount_host._PartyChannel", Wire)
+
+
 class PartyTransportTest(unittest.TestCase):
     def test_stock_lines_stay_with_their_observer_and_original_write_across_restart(self):
-        for outcome in ("written", "lost_reply", "group_replaced", "session_replaced", "closed_after_read"):
+        for outcome in ("written", "lost_reply", "group_replaced", "replaced_by_raid", "session_replaced", "closed_after_read"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
                 requests, threads = [], []
                 party = scoped_sample(9, 112000, False)["party"]
@@ -45,6 +60,9 @@ class PartyTransportTest(unittest.TestCase):
                             result = dict(party)
                             if outcome == "group_replaced" and len(requests) > 1:
                                 result["group"] = dict(party["group"], groupGuid="43")
+                            elif outcome == "replaced_by_raid" and len(requests) == 1:
+                                result["group"] = dict(party["group"], groupGuid="43", typeFlags=2,
+                                    members=party["group"]["members"]+[dict(guid=str(g)) for g in (4,5,6,7)])
                             elif outcome == "session_replaced":
                                 result["sessionId"] = "another-session"
                         else:
@@ -74,7 +92,8 @@ class PartyTransportTest(unittest.TestCase):
                 def post():
                     with sqlite3.connect(Path(tmp)/"observer.sqlite3") as db:
                         host = RecountHost.__new__(RecountHost)
-                        host.guid, host.sid, host.meter = "1", SID, SimpleNamespace(db=db)
+                        db.execute("CREATE TABLE IF NOT EXISTS input (id INTEGER PRIMARY KEY)")
+                        host.guid, host.sid, host.meter = "1", SID, SimpleNamespace(db=db, input_id=0)
                         return host.deliver_report(SimpleNamespace(url="http://127.0.0.1:8888/rpc", timeout=2), report)
 
                 with patch("http.client.HTTPConnection.connect", connect):
@@ -89,6 +108,7 @@ class PartyTransportTest(unittest.TestCase):
                         sends.append(params["text"])
                 count, phase = {"written": (3,"transport_written"), "lost_reply": (2,"unknown"),
                                 "group_replaced": (1,"party_changed"), "session_replaced": (0,"party_changed"),
+                                "replaced_by_raid": (0,"party_changed"),
                                 "closed_after_read": (0,"awaiting_party_observation")}[outcome]
                 self.assertEqual(sends, LINES[:count], (first, second, requests))
                 self.assertEqual((first["phase"], second["phase"]), (phase, phase))
@@ -103,11 +123,15 @@ class PartyTransportTest(unittest.TestCase):
                 host = RecountHost("1", Path(tmp), "Priest", config)
                 host.bind(SID)
                 proxy = SimpleNamespace()
+                messages = []
+                party = None
                 def poll(s, rows):
+                    nonlocal party
+                    party = s["party"]
                     page = dict(s["head"], nextSequence=s["head"]["latestSequence"], events=rows)
-                    host.update(proxy, s["world"], s["party"], page, s["beforeUnixMs"], s["afterUnixMs"])
+                    host.update(proxy, s["world"], party, page, s["beforeUnixMs"], s["afterUnixMs"])
                 try:
-                    with patch.object(host, "deliver_report", return_value={"phase":"observed_test_output"}) as send:
+                    with capture_party_chat(lambda:party, messages):
                         poll(scoped_sample(7, 99500, True, initial), [])
                         rows = capture()["pages"][0]["events"]
                         if amount == 0:
@@ -120,14 +144,61 @@ class PartyTransportTest(unittest.TestCase):
                             report = host.view["partyReport"]
                             self.assertEqual((report["fight"], report["lines"]), (1, LINES))
                             self.assertEqual(report["formatterSha256"], hashlib.sha256((Path(ADDON)/"GUI_Main.lua").read_bytes()).hexdigest())
-                            send.assert_called_once()
+                            self.assertEqual(messages, LINES)
                             # A later sub-three-second encounter leaves the same stock LastFightData.
                             poll(scoped_sample(10, 113500, False), [swing(10,113000,9)])
                             self.assertEqual(host.view["completedFights"], 1)
-                            self.assertNotIn("partyReport",host.view)
-                            self.assertEqual(send.call_count, 1)
+                            self.assertEqual(host.view["partyReport"]["fight"], 1)
+                            self.assertEqual(messages, LINES)
                         else:
-                            send.assert_not_called()
+                            self.assertEqual(messages, [])
+                finally:
+                    host.close()
+
+    @unittest.skipUnless(LUA and ADDON, "configure installed public Recount and Lua 5.1")
+    def test_unentered_lines_remain_eligible_only_while_the_original_fight_and_party_are_current(self):
+        for next_event in ("combat_started", "last_fight_replaced", "party_changed"):
+            with self.subTest(next_event=next_event), tempfile.TemporaryDirectory() as tmp:
+                config = Path(tmp)/"config.json"
+                config.write_text(json.dumps(dict(lua=LUA, addonDir=ADDON, partyReports={"1":"COMMON"})))
+                host = RecountHost("1", Path(tmp), "Priest", config)
+                host.bind(SID)
+                messages, party_available = [], False
+                def read_party():
+                    if not party_available:
+                        raise TimeoutError("roster read failed before chat")
+                    return scoped_sample(9,112000,False)["party"]
+                def poll(head, at, busy, rows=(), group=GROUP):
+                    s = scoped_sample(head,at,busy,group)
+                    page = dict(s["head"],nextSequence=str(head),events=list(rows))
+                    host.update(None,s["world"],s["party"],page,at,at)
+                    self.assertTrue(host.view["available"],host.view)
+                try:
+                    with capture_party_chat(read_party, messages):
+                        poll(7,99500,True)
+                        poll(9,112000,False,capture()["pages"][0]["events"])
+                        self.assertEqual(host.view["partyReport"]["delivery"]["phase"],"awaiting_party_observation")
+                        if next_event == "combat_started":
+                            party_available = True
+                            poll(10,115000,True,[swing(10,114000,8)])
+                            self.assertTrue(host.view["inCombat"])
+                            self.assertEqual(messages, LINES)
+                            phase = "written"
+                        elif next_event == "last_fight_replaced":
+                            poll(10,115000,True,[swing(10,114000,8)])
+                            party_available = True
+                            poll(11,125000,False,[swing(11,121000,10)])
+                            self.assertEqual(host.view["completedFights"],2)
+                            self.assertEqual(messages,host.view["partyReport"]["lines"])
+                            self.assertNotIn(LINES[1],messages)
+                            phase = next_event
+                        else:
+                            poll(9,113000,False,group="43")
+                            party_available = True
+                            poll(9,114000,False)
+                            self.assertEqual(messages,[])
+                            phase = next_event
+                        self.assertEqual(list(host.meter.db.execute("SELECT phase FROM party_line WHERE fight=1")),[(phase,)]*3)
                 finally:
                     host.close()
 

@@ -88,12 +88,17 @@ Recount.TimeStep,Recount.CurTime,Recount.CurrentDataCollect=1,0,true
 Recount.MainWindow={Hide=noop,Show=noop}
 Recount.FullRefreshMainWindow,Recount.DPrint=noop,noop
 Recount.PlayerGUID=selfGuid
-local damageMode, party, fightParty, report, reportError
+local damageMode, party, fightParty, report, reportError, retired
 if reportSource then
     -- Register the installed mode table without constructing display widgets.
     Recount.SetMainWindowMode=noop
     Recount:SetupMainWindow()
     damageMode=assert(Recount:GetModeIndex("Damage Done"))
+end
+
+local function retireReport(reason)
+    if report then retired={fight=report.fight,reason=reason} end
+    report,reportError=nil,nil
 end
 
 local function lastFightReport(language)
@@ -139,10 +144,14 @@ for line in io.lines() do
     local op=args[1]
     if op=="ROSTER" then
         units,byGuid,partySize={},{},args[2]
-        if party~=args[3] then fightParty,report,reportError=nil,nil,nil end
+        if party~=args[3] then
+            fightParty=nil
+            retireReport(args[3] and "party_changed" or "party_observation_lost")
+        end
         party=args[3]
     elseif op=="LOST_PARTY" then
-        party,fightParty,report,reportError=nil,nil,nil,nil
+        party,fightParty=nil,nil
+        retireReport("party_observation_lost")
     elseif op=="UNIT" then
         local token,guid,name,class,level,player,friendly,combat=unpack(args,2,n)
         local u={guid=guid,name=name,class=class,level=level,player=player,friendly=friendly,combat=combat}
@@ -152,7 +161,7 @@ for line in io.lines() do
         clock(args[2])
         local active=Recount.InCombat
         Recount:CombatLogEvent("COMBAT_LOG_EVENT_UNFILTERED",now,unpack(args,3,n))
-        if not active and Recount.InCombat then fightParty,report,reportError=party,nil,nil end
+        if not active and Recount.InCombat then fightParty=party end
     elseif op=="TICK" then
         clock(args[2])
         combatSampleKnown=args[3]
@@ -160,9 +169,12 @@ for line in io.lines() do
             local previous=Recount.db2.FightNum
             Recount:CheckCombat(time())
             if not Recount.InCombat then
-                if Recount.db2.FightNum>previous and party and party==fightParty and reportSource and
-                   args[4]==reportSource and (args[5]=="COMMON" or args[5]=="ORCISH") then
-                    report,reportError=lastFightReport(args[5])
+                if Recount.db2.FightNum>previous then
+                    retireReport("last_fight_replaced")
+                    if party and party==fightParty and reportSource and args[4]==reportSource and
+                       (args[5]=="COMMON" or args[5]=="ORCISH") then
+                        report,reportError=lastFightReport(args[5])
+                    end
                 end
                 fightParty=nil
             end
@@ -179,6 +191,7 @@ for line in io.lines() do
         elseif reportError then
             print("REPORT_ERROR\t"..field(reportError))
         end
+        if retired then print("REPORT_RETIRED\t"..retired.fight.."\t"..retired.reason) end
         for _,set in ipairs({"CurrentFightData","LastFightData","OverallData"}) do
             for _,row in pairs(Recount.db2.combatants) do
                 if row.Fights and row.Fights[set] and profile.Filters.Show[row.type] and (row.type~="Pet" or not profile.MergePets) then

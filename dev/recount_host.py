@@ -11,6 +11,25 @@ from actor_recount import ObserverMeter, faction_rows, report_party
 from combat_context import decimal
 
 
+def current_party(observation, sid, guid, original):
+    if not observation.get("sessionId"):
+        return "awaiting_party_observation"
+    if observation["sessionId"] != sid:
+        return "party_changed"
+    group = observation.get("group", {})
+    if group.get("known") is not True:
+        return "awaiting_party_observation"
+    if not group.get("inGroup"):
+        return "party_changed"
+    group_id = decimal(group.get("groupGuid", 0))
+    if group_id != "0" and (group_id != original.partition("/")[0] or group.get("typeFlags", 0)&2):
+        return "party_changed"
+    scope = report_party(guid, group)
+    if not scope:
+        return "awaiting_party_observation"
+    return "current" if scope == original else "party_changed"
+
+
 class _PartyChannel(http.client.HTTPConnection):
     """Check the party and write its one chat line on the same native connection."""
     def __init__(self, rpc):
@@ -126,11 +145,17 @@ class RecountHost:
             if self.report_error or (self.report_language and not meter.lua.report_hash):
                 self.view["partyReporting"] = dict(phase="unavailable", reason=self.report_error or "Recount GUI_Main.lua missing")
             report = self.view.get("partyReport")
-            if report and head == meter.cursor and report["language"] == self.report_language:
+            retired = self.view.get("retiredPartyReport")
+            if self.report_language and head == meter.cursor:
                 try:
-                    report["delivery"] = self.deliver_report(rpc, report)
+                    if retired and meter.db.execute("SELECT 1 FROM sqlite_master WHERE name='party_line'").fetchone():
+                        with meter.db:
+                            meter.db.execute("UPDATE party_line SET phase=? WHERE fight=? AND phase='ready'",
+                                             (retired["reason"], retired["fight"]))
+                    if report and report["language"] == self.report_language:
+                        report["delivery"] = self.deliver_report(rpc, report)
                 except (OSError, ValueError, sqlite3.Error) as error:
-                    report["delivery"] = dict(phase="receipt_unavailable", reason=str(error)[:200])
+                    self.view["partyReporting"] = dict(phase="receipt_unavailable", reason=str(error)[:200])
         except Exception as error:
             # These observers can fail independently of all gameplay/control and
             # the legacy combat read. Replay durable inputs after a partial send.
@@ -163,20 +188,17 @@ class RecountHost:
                     party = channel.call("buddy-party.state", {}, 1)
                     if channel.sock is None:
                         raise ValueError("party read closed the native connection")
-                    group = party.get("group", {})
-                    scope = report_party(self.guid, group)
-                    if not party.get("sessionId") or (party["sessionId"] == self.sid and
-                            (group.get("known") is not True or group.get("inGroup") and not scope)):
-                        return dict(phase="awaiting_party_observation", line=index+1)
-                    if party["sessionId"] != self.sid or scope != report["party"]:
-                        with db:
-                            db.execute("UPDATE party_line SET phase='party_changed' WHERE fight=? AND phase='ready'", (fight,))
-                        return dict(phase="party_changed", line=index+1)
+                    membership = current_party(party, self.sid, self.guid, report["party"])
+                    if membership != "current":
+                        if membership == "party_changed":
+                            with db:
+                                db.execute("UPDATE party_line SET phase='party_changed' WHERE fight=? AND phase='ready'", (fight,))
+                        return dict(phase=membership, line=index+1)
                     with db:
-                        entered = db.execute("UPDATE party_line SET phase='entered' WHERE fight=? AND line=? AND phase='ready'",
-                                             (fight, index)).rowcount
+                        entered = db.execute("UPDATE party_line SET phase='entered' WHERE fight=? AND line=? AND phase='ready'"
+                                             " AND (SELECT COALESCE(MAX(id),0) FROM input)=?", (fight,index,self.meter.input_id)).rowcount
                     if not entered:
-                        return dict(phase="already_reserved", line=index+1)
+                        return dict(phase="reservation_changed", line=index+1)
                     try:
                         response = channel.call("buddy-chat.send", dict(channel="PARTY", language=report["language"], text=text), 2)
                         if response.get("transportWritten") is not True:
