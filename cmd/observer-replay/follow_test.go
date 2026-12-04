@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/agent-wow/agent-wow/internal/observercapture"
+	"github.com/agent-wow/agent-wow/pkg/creaturequery"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/worldconn"
 )
@@ -171,6 +172,43 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	foreignTeleport := liveSelfMove(foreign, nextPose, 805, 73)
 	file.Server(opcode.MSGMoveTeleportAck, foreignTeleport)
 	read(opcode.MSGMoveTeleportAck, foreignTeleport)
+	const entry = 0x33
+	const enemyGUID = 0xf130000033000001
+	enemy := liveSceneUnit{character: ViewCharacter{GUID: enemyGUID, Level: 55}, entry: entry, pose: nextPose, scale: 1}
+	enemyCreate := enemy.create(74)
+	file.Server(opcode.SMSGUpdateObject, enemyCreate)
+	read(opcode.SMSGUpdateObject, enemyCreate)
+	request := creaturequery.Request(entry, enemyGUID)
+	if ended, err := handleViewerRequest(world, opcode.CMSGCreatureQuery, request); err != nil || ended {
+		t.Fatalf("local query before its observed response ended=%v, err=%v", ended, err)
+	}
+	template := binary.LittleEndian.AppendUint32(nil, entry)
+	template = append(template, "Fixture Warden\x00\x00\x00\x00\x00\x00"...)
+	templateTail := make([]byte, 77)
+	binary.LittleEndian.PutUint32(templateTail[4:], 7)
+	template = append(template, templateTail...)
+	if _, err := creaturequery.Decode(template); err != nil {
+		t.Fatal(err)
+	}
+	file.Server(opcode.SMSGCreatureQueryResponse, template)
+	spellDamage := append(packedGUID(enemyGUID), packedGUID(who.GUID)...)
+	for _, word := range []uint32{585, 9, 0} {
+		spellDamage = binary.LittleEndian.AppendUint32(spellDamage, word)
+	}
+	spellDamage = append(spellDamage, 2) // Holy school.
+	spellDamage = append(spellDamage, make([]byte, 19)...)
+	file.Server(opcode.SMSGSpellnonmeleedamagelog, spellDamage)
+	read(opcode.SMSGCreatureQueryResponse, template)
+	read(opcode.SMSGSpellnonmeleedamagelog, spellDamage)
+	answered := make(chan error, 1)
+	go func() {
+		_, err := handleViewerRequest(world, opcode.CMSGCreatureQuery, request)
+		answered <- err
+	}()
+	read(opcode.SMSGCreatureQueryResponse, template)
+	if err := <-answered; err != nil {
+		t.Fatal(err)
+	}
 	nameBody := append(packedGUID(3), []byte("\x00Joel\x00\x00\x01\x00\x01\x00")...)
 	file.Server(opcode.SMSGNameQueryResponse, nameBody)
 	err = file.Finish(true)
