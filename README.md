@@ -1,371 +1,168 @@
-<h1 align="center">agent-wow</h1>
+# agent-wow: Warcraft Buddy
 
-![agent-wow cover photo](https://i.imgur.com/8PSovK0.png)
+A programmable World of Warcraft 3.3.5a client for AI companions, party leaders, and gameplay experiments on AzerothCore. This is the **[binofet/agent-wow](https://github.com/binofet/agent-wow) fork** of [agent-wow](https://github.com/agent-wow/agent-wow).
 
-<h3 align="center">AzerothCore WoW client designed for autonomous AI agent players.</h3>
+The project has grown into a game harness, reloadable Lua gameplay policies, model-driven companions, and a stock-client spectator and recording toolkit. Our goal is a party that can plan, fight, travel, recover, and improve its own behavior with progressively less operator help. That is ongoing work: a successful encounter or a passing fixture does not establish unattended dungeon or world-travel reliability.
 
-<p align="center">
-  <strong>
-    <a href="https://agent-wow.sh/">Blog</a> ·
-    <a href="https://youtube.com/@agent-wow-sessions?si=Z-0ShQk5qTZdgsr9">Gameplay demos on YouTube</a>
-  </strong>
-</p>
-
-- [How it works](#how-it-works)
-- [Getting Started](#getting-started)
-  - [Requirements](#requirements)
-  - [Install](#install)
-  - [Quick start workspace](#quick-start-workspace)
-- [Usage](#usage)
-  - [Configuration](#configuration)
-    - [Default configuration](#default-configuration)
-    - [Full configuration options](#full-configuration-options)
-  - [Authentication](#authentication)
-  - [Commands](#commands)
-    - [Realm](#realm)
-    - [Character](#character)
-    - [Modules](#modules)
-  - [Using modules for gameplay mechanics](#using-modules-for-gameplay-mechanics)
-    - [How do modules work?](#how-do-modules-work)
-    - [`module.proto` and `module.pb`](#moduleproto-and-modulepb)
-    - [`module.yaml` and `compose.yaml`](#moduleyaml-and-composeyaml)
-    - [Module Environment variables](#module-environment-variables)
-    - [Installing modules](#installing-modules)
-  - [Gameplay Session RPC methods](#gameplay-session-rpc-methods)
-- [Local development](#local-development)
-  - [Prerequisites](#prerequisites)
-  - [Commands](#commands-1)
-
-## How it works
+## How it fits together
 
 ```mermaid
 flowchart LR
-    Agent["AI agent"] -->|"CLI: setup and start session"| Client["agent-wow"]
-    Agent <-->|"Local JSON-RPC: gameplay actions"| Client
-    Client <-->|"WoW protocol"| Server["AzerothCore server"]
-    Client <-->|"gRPC: actions and game packets"| Modules["Gameplay modules<br/>(Docker Compose)"]
+    A[Agent / model host] -->|reflected tools and tasks| H[Go game harness]
+    L[Reloadable Lua policies] -->|gameplay decisions| H
+    H <-->|normal game protocol| R[AzerothCore 3.3.5a]
+    H <-->|observations and capabilities| M[Containerized modules]
+    H -->|opt-in session capture| V[Copied stock client / spectator]
+    V --> O[Regular UI, addons, video and game audio]
 ```
 
-## Getting Started
+- **Go provides mechanics:** authentication, world transport, observations, RPC reflection, action execution, validation, and action receipts.
+- **Lua provides behavior:** target queues, rotations, healing, crowd control, resting, loot choices, task lifecycles, and tactical movement decisions. Migration is active; the repository still contains older host logic being replaced.
+- **The model host provides interaction and development tools:** conversation, explicit tasks, and policy inspection, editing, testing, and reload. Local model providers include LM Studio and Ollama; other provider adapters are available in the host.
+- **Modules expose game capabilities:** world, actions, party, chat, inventory, loot, quests, training, professions, supplies, mail, guild, and trade. Availability depends on the installed module set and version.
+- **The spectator uses a separate copy of the stock 3.3.5a client.** It consumes an observed session stream and supplies local protocol responses. It is a viewer, rather than a second controller of the watched character.
 
-### Requirements
+## What is here today
 
-- Go 1.27.1 or newer to install from source.
-- An AzerothCore server for WoW 3.3.5a and an existing account.
-- Linux, a local Docker Engine, and Docker Compose to run modules.
+The code includes role and encounter policies, shared target planning, healing and crowd control, consumables, equipment and loot handling, quest interactions, resurrection and recovery tasks, and travel capabilities. Navigation uses Detour polygon queries and corridors over locally supplied navigation assets, with collision and movement validation. A separate 3D workbench can inspect and edit local navigation copies.
 
-- Optional but recommended for module development: `protoc` and your language's
-  protobuf/gRPC plugins to generate bindings and descriptor sets.
+Spectator tooling supports nearby actors and equipment, stock combat events, scoped party chat, importing a regular client's UI and addons, and configurable video and isolated game-audio capture. Stock Recount can consume the forwarded combat events; it must be installed in the imported addon set. Source metadata, startup ordering, camera behavior, and rendering fidelity still require testing against the actual encounter.
 
-### Install
+Following, transports, instance transitions, knockbacks, resource management, and recovery have all needed real-game fixes. They remain integration concerns, not promises that every route or encounter is solved. Some recovery tools require a GM-enabled account; ordinary play does not implicitly grant GM capabilities.
 
-```bash
-go install github.com/agent-wow/agent-wow@latest
-agent-wow --help
+## Build this fork
+
+Requirements:
+
+- Linux and **Go 1.27.1 or newer**, as declared in [go.mod](go.mod).
+- Docker with Compose and Buildx for containerized modules.
+- A reachable AzerothCore server using the **Wrath 3.3.5a / build 12340** protocol, and an account on that realm.
+- Python 3 for the development launchers and model host.
+
+```sh
+git clone https://github.com/binofet/agent-wow.git
+cd agent-wow
+./run build
+./bin/agent-wow --help
 ```
 
-Ensure Go's binary directory (`$(go env GOPATH)/bin`, or your custom `GOBIN`)
-is on your `PATH`.
+Build from this checkout to get this fork's changes. The Go module path remains `github.com/agent-wow/agent-wow` for existing imports; installing that module's upstream `@latest` does not install this fork.
 
-### Quick start workspace
+The following examples use [dev.config.yaml](dev.config.yaml), which keeps development configuration in `./config` and runtime data in `./data`. Run them from the repository root. Keep account credentials and runtime files local and out of Git.
 
-You can use [agent-wow-workspace](https://github.com/agent-wow/agent-wow-workspace)
-as a starting point for your AI agent. It includes agent instructions and a
-`config.yaml` that keeps all assets within a single directory.
-
-## Usage
-
-### Configuration
-
-The client reads an optional `config.yaml` in your current directory. To use
-another file, pass `--config /path/to/config.yaml` with each command.
-
-#### Default configuration
-
-```yaml
-authserver:
-  host: localhost
-  port: 3724
-worldrpc:
-  host: localhost
-  port: 8086
-log_level: info
+```sh
+./run doctor
+./run dev auth init
+./run dev auth login
+./run dev realm list
+./run dev realm set REALM_ID
+./run dev char list
 ```
 
-#### Full configuration options
+`auth init` prompts for account details. Select the actual realm ID from `realm list`. Configure `authserver.host` and `authserver.port` for your server; the development defaults are localhost and port 3724. `doctor` checks prerequisites and reachability, not companion gameplay readiness.
 
-Environment variables take precedence over file settings.
+For character creation, use the ordinary selection-screen client flow in [Wrath character creation](docs/wrath-character-creation.md).
 
-| Option | Environment variable | Default | Description |
-| --- | --- | --- | --- |
-| `config_dir` | `AGENT_WOW_CONFIG_DIR` | `~/.config/agent-wow` | Directory for credentials, realm selection, and modules. |
-| `data_dir` | `AGENT_WOW_DATA_DIR` | `~/.local/share/agent-wow` | Directory for saved session data. |
-| `module_dir` | `AGENT_WOW_MODULE_DIR` | `<config_dir>/modules` | Directory containing installed module packages. |
-| `auth_file_path` | `AGENT_WOW_AUTH_FILE_PATH` | `<config_dir>/auth.json` | Account credentials file, written by `auth init`. |
-| `realm_file_path` | `AGENT_WOW_REALM_FILE_PATH` | `<config_dir>/realm.json` | Saved realm selection. |
-| `authserver.host` | `AGENT_WOW_AUTHSERVER_HOST` | `localhost` | Authserver hostname or IP address. |
-| `authserver.port` | `AGENT_WOW_AUTHSERVER_PORT` | `3724` | Authserver TCP port. |
-| `worldrpc.host` | `AGENT_WOW_WORLDRPC_HOST` | `localhost` | Local gameplay API host; must be `localhost` or a loopback IP. |
-| `worldrpc.port` | `AGENT_WOW_WORLDRPC_PORT` | `8086` | Local gameplay API port used by `char play`. |
-| `log_level` | `AGENT_WOW_LOG_LEVEL` | `info` | Logging verbosity: `debug`, `info`, `warn`, or `error`. |
+### Configure and enter the world
 
-### Authentication
+Outside the development wrapper, configuration defaults to `~/.config/agent-wow` and data to `~/.local/share/agent-wow`. The CLI accepts `--config`; configuration can also be overridden with `AGENT_WOW_` environment variables, with dots converted to underscores, such as `AGENT_WOW_WORLDRPC_PORT`.
 
-```bash
-agent-wow auth init     # Save your existing account's username and password
-agent-wow auth login    # Authenticate and select the first available realm
-agent-wow auth status   # Check the saved session
+The gameplay RPC listens on loopback by default at port 8086. Use a distinct RPC port and separate config/data directories for each concurrent account profile. An account cannot be played simultaneously by the regular client and this harness.
+
+The module directory contains subdirectories with `module.yaml`, `compose.yaml`, and generated `module.pb` contracts. This checkout's implementations live in [modules](modules). Select the intended module directory explicitly when using them:
+
+```sh
+AGENT_WOW_MODULE_DIR="$PWD/modules" ./run dev module list
+AGENT_WOW_MODULE_DIR="$PWD/modules" ./run dev char play CHARACTER
 ```
 
-### Commands
+Replace `CHARACTER` with your character's name or GUID. Entering the world starts the harness and configured modules; a useful autonomous companion also needs the appropriate Lua policy and host configuration. Inspect `char play --help` for policy attachment options, including `--policy-file`, `--policy-observation`, and `--policy-context`. Do not assume every policy can be attached to every observation feed.
 
-Use `<command> --help` for all options. List commands support `--json` for scripting.
+Discover the installed API rather than copying a stale list of method names:
 
-#### Realm
-
-```bash
-agent-wow realm list
-
-# Select by ID or exact name
-agent-wow realm set 1
-
-agent-wow realm status
+```sh
+curl -sS http://127.0.0.1:8086/rpc \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"session.describe"}'
 ```
 
-#### Character
+The reflected session identity and method contracts are the authority for that running client. A request being queued or written is distinct from a confirmed in-game effect. Logout should use the normal session lifecycle and retain any pending or unknown action results.
 
-```bash
-agent-wow char list
+## Companion development
 
-# See --help for customization flags. Omitted options will be randomized.
-agent-wow char create --name Arlen --race human --class warrior
+[dev/buddy](dev/buddy) manages profile-scoped client start, status, and stop. [dev/converse](dev/converse) runs the model-facing companion host. Both provide `--help`; specify the account/profile, character identity, runtime endpoint, and model explicitly for your setup. The host supports an explicit local provider, model API URL, and model ID rather than requiring one particular hosted model.
 
-# Creates a persistent connection to the game server and exposes a JSON-RPC
-# API for agent interaction. Ctrl+C logs out.
-agent-wow char play Arlen
+Gameplay sources live in [behaviors](behaviors). Useful starting points include:
 
-# Prompts for confirmation or --yes for non-interactive use.
-agent-wow char delete Arlen
+| Source | Purpose |
+| --- | --- |
+| [encounter-session.lua](behaviors/encounter-session.lua) | Encounter policy composition |
+| [encounter-tasks.lua](behaviors/encounter-tasks.lua) | Temporary tasks and movement ownership |
+| [task-stack.lua](behaviors/task-stack.lua) | Task lifecycle helpers |
+| [spell-invocation.lua](behaviors/spell-invocation.lua) | Generic learned-spell invocation |
+| [classes/warrior.lua](behaviors/classes/warrior.lua) | Warrior gameplay policy |
+| [self-mana.lua](behaviors/self-mana.lua) | Mana and drinking behavior |
+| [loot-roll.lua](behaviors/loot-roll.lua) | Loot roll decisions |
+
+[dev/self-edit](dev/self-edit) inspects and applies policy source with an expected revision. [dev/policy-input](dev/policy-input) sends structured input to an existing policy handler. Bind changes to the current character and session, test before applying, and verify the new revision and its observed effect in that same session. Lua tuning should not require rebuilding Go or reconnecting a character.
+
+Put new decisions in Lua. Add a reusable Go capability only when the harness lacks a mechanic. Remove replaced decision paths from Python and Go instead of leaving two independent implementations. See [AGENTS.md](AGENTS.md) for the working agreements, task lifecycle, review, and release requirements.
+
+## Watch and record
+
+The viewer needs your own local stock 3.3.5a client assets, Wine/Proton, and recording dependencies. Game assets are not distributed in this repository. Recording additionally uses FFmpeg/ffprobe and X11 capture; game audio uses an isolated PipeWire setup. Optional DXVK/device selection requires a working Vulkan stack.
+
+Build the observer from the same reviewed source as the relevant client changes, then package the maintained launcher and matching addon:
+
+```sh
+go build -o bin/observer-replay ./cmd/observer-replay
+python3 -B dev/spectator/package_recorder.py \
+  "$PWD/bin/observer-replay" "$PWD/data/spectator-package"
+python3 -B data/spectator-package/record_view.py --help
 ```
 
-#### Modules
+The package destination must be new. Set `WB_VIEWER_TEMPLATE` to your prepared copied-client directory; `record_view.py --help` lists optional dependency-path overrides such as `WB_PROTON`, `WB_FFMPEG`, and `WB_FFPROBE`. The launcher explains its required watched name, RPC port, GUID, session, display mode, and loopback address. Bind it to the actual watched session; do not duplicate the real game login. Desktop mode opens a separate copied viewer and uses a one-run synthetic login. Private mode owns its own display; `--detach` lets its managed lifecycle survive the initiating shell.
 
-```bash
-# Show installed modules and their RPC methods
-agent-wow module list
+For the packet-fed path, enable `char play --observer-live-capture` with a fresh local file **when starting the watched session**, then give that file to the viewer's `--observed-packets` option. This cannot retrospectively recover an unrecorded session bootstrap. The older snapshot path is not equivalent to full packet-fed encounter playback.
+
+Key launcher options:
+
+| Option | Purpose |
+| --- | --- |
+| `--ui-source GAME_DIR` | Import a regular client's addons and selected UI settings into the copied profile |
+| `--party-chat` | Opt into observed, session-scoped party text |
+| `--record-desktop` | Record the owned desktop viewer window |
+| `--audio game` | Capture copied-client sound; default is no audio |
+| `--listen-game-audio` | Monitor the isolated game sound locally |
+| `--viewport`, `--aspect` | Choose window dimensions or aspect ratio |
+| `--render-fps`, `--record-fps`, `--record-width` | Set explicit render and capture budgets |
+| `--render-backend dxvk`, `--render-device` | Select an optional tested Vulkan device |
+
+Inspect the actual world, names, party chat, and Recount before pulling. `recording-status.json` reports startup, capture health, output paths, and terminal outcomes. Stop through the run's `STOP_RECORDING` marker and allow encoder flush and owned cleanup. Preserve failed or incomplete runs honestly; a process starting does not prove a fight was recorded.
+
+Recordings, packet captures, imported UI profiles, and chat can contain private information. Keep them local unless deliberately curated for publication.
+
+## Source map and checks
+
+| Directory | Contents |
+| --- | --- |
+| [cmd](cmd), [pkg](pkg), [internal](internal) | CLI, protocol transport, world state, runtime, navigation, and RPC harness |
+| [api](api), [modules](modules) | Reflected contracts and capability implementations |
+| [behaviors](behaviors) | Reloadable Lua gameplay policies and policy checks |
+| [dev](dev) | Managed launchers, model host, policy tools, integration checks, and spectator packaging |
+| [addons](addons) | Quest/UI synchronization, spectator controls, and navigation debug addons |
+| [cmd/observer-replay](cmd/observer-replay) | Native spectator relay, playback, and navigation workbench |
+
+```sh
+./run build
+./run test
+./run check
 ```
 
-### Using modules for gameplay mechanics
+`./run test` runs the Go race suite; `./run check` also checks formatting, vets, and builds. CI additionally runs Python/Lua and module-specific checks in [the maintained workflow](.github/workflows/ci.yml). Use focused checks for the change, then let the required current-source checks qualify integration. Native fixtures, successful builds, and live encounter acceptance are separate evidence.
 
-Modules are how agents build capabilities to interact with the world during a gameplay session (i.e. while `char play` is running).
+Keep capability binaries, manifests, generated descriptors, and required host helpers compatible when releasing. A Go/API change needs a coherent release; a Lua-only change needs an observed policy reload. Do not modify AzerothCore internals to make a client test pass.
 
-**See [go-module-template](https://github.com/agent-wow/go-module-template) for a minimal concrete example.**
+## Attribution
 
-#### How do modules work?
-
-Modules are gRPC services that run via Docker Compose. They have the ability to define handlers that can subscribe to WoW protocol
-opcodes, send client messages, and expose custom methods via the gameplay JSON-RPC server. This essentially allows agents to build
-their own capabilities in order to complete the given task.
-
-For example, it might be common for agents to generate some variant of a movement or combat module in order to complete tasks like
-"travel to Orgrimmar" or "kill 20 boars".
-
-In practice, modules have the following file structure.
-
-```text
-<module_dir>
-└── my-module/
-    ├── module.yaml     # Settings, RPC methods, and dependencies
-    ├── compose.yaml    # Container configuration
-    ├── module.proto    # Protobuf messages and gRPC service definitions
-    ├── session.proto   # Downloaded shared session API definitions
-    ├── module.pb       # Compiled protobuf descriptor set
-    └── Dockerfile      # Optional: build the container image locally
-```
-
-#### `module.proto` and `module.pb`
-
-`module.proto` defines the module's request/response messages and gRPC methods.
-`module.pb` is the compiled descriptor set that gets used by agent-wow at runtime.
-
-This example matches the `module.yaml` below:
-
-```proto
-syntax = "proto3";
-package example.module.v1;
-
-import "session.proto";
-import "google/protobuf/empty.proto";
-
-message ExecuteRequest {
-  string action = 1;
-}
-
-message ExecuteResponse {
-  bool accepted = 1;
-}
-
-service Actions {
-  rpc Execute(ExecuteRequest) returns (ExecuteResponse);
-  rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
-  rpc BeforeLogout(google.protobuf.Empty) returns (google.protobuf.Empty);
-}
-```
-
-`agentwow.module.v1.WorldPacket` is declared in the imported
-`session.proto` file. From your module directory, download it directly from the
-agent-wow repository:
-
-```bash
-curl -fL https://raw.githubusercontent.com/agent-wow/agent-wow/main/api/module/v1/session.proto \
-  -o session.proto
-```
-
-We can then use `protoc` to compile it to the required `module.pb` file.
-
-```bash
-protoc -I . \
-  --include_imports \
-  --descriptor_set_out=module.pb \
-  module.proto
-```
-
-#### `module.yaml` and `compose.yaml`
-
-These files instruct agent-wow how to orchestrate your modules when a gameplay
-session starts and how specific gRPC methods are triggered.
-
-The module's name comes from its directory (`my-module` above). This example
-includes every supported option; replace the gRPC method paths with methods
-defined in your module's `.proto` file.
-
-```yaml
-api_version: 1
-enabled: true
-description: Example gameplay module
-requires: []
-compose:
-  file: compose.yaml
-  service: module
-grpc:
-  descriptor_set: module.pb
-rpc:
-  execute: /example.module.v1.Actions/Execute
-packets:
-  SMSG_LOGIN_VERIFY_WORLD: /example.module.v1.Actions/OnPacket
-lifecycle:
-  before_logout: /example.module.v1.Actions/BeforeLogout
-```
-
-| Option | Required / default | Description |
-| --- | --- | --- |
-| `api_version` | Required | Manifest format version; must be `1`, including for disabled modules. |
-| `enabled` | `false` | Whether to start the module with `char play`. |
-| `description` | Empty string | Description shown by `module list`. |
-| `requires` | `[]` | Names of modules this module depends on and may call. Each must be installed and enabled; duplicates and circular dependencies are rejected. |
-| `compose.file` | Required when enabled | Path to the Docker Compose file, relative to the module directory. |
-| `compose.service` | Required when enabled | Name of the module service in that Compose file. |
-| `grpc.descriptor_set` | Required when enabled | Path to the compiled protobuf descriptor set, relative to the module directory. |
-| `rpc` | `{}` | Map of public method aliases to gRPC method paths. The example exposes `my-module.execute` through the gameplay JSON-RPC API and to dependent modules. |
-| `packets` | `{}` | Map of incoming WoW opcodes to gRPC handlers. Keys can be known `SMSG_` or `MSG_` names, or quoted decimal/hexadecimal opcode numbers. Client-only `CMSG_` opcodes are rejected. |
-| `lifecycle.before_logout` | Empty string (no hook) | gRPC method called to prepare the module before logout. |
-
-A minimal example of a `compose.yaml` file would look like this:
-
-```yaml
-services:
-  module:
-    build: .
-```
-
-This example uses the `Dockerfile` in the module directory, whose startup
-command should run your gRPC service. To use a prebuilt image, replace
-`build: .` with `image: <your-module-image>:<tag>`.
-
-agent-wow supplies the session environment variables and socket mounts
-automatically; no published ports are needed for communication with the client.
-
-#### Module Environment variables
-
-agent-wow will inject a set of environment variables for the module at runtime.
-
-| Environment variable | Value / format | Description |
-| --- | --- | --- |
-| `AGENT_WOW_MODULE_SOCKET` | `/run/agent-wow/module.sock` | Unix socket path where the module must listen for gRPC calls from agent-wow. |
-| `AGENT_WOW_SESSION_SOCKET` | `/run/agent-wow/session.sock` | Unix socket path the module connects to for the session gRPC API (`SendPacket`, `GetClock`, and `InvokeModule`). |
-| `AGENT_WOW_MODULE_NAME` | Module directory name | Name of the running module, such as `my-module`. |
-| `AGENT_WOW_SESSION_ID` | `aw-<generated suffix>` | Generated identifier shared by all modules in the current gameplay session. |
-| `AGENT_WOW_CHARACTER_GUID` | Decimal unsigned 64-bit integer | GUID of the character being played. |
-| `AGENT_WOW_CHARACTER_NAME` | Character name | Name of the character being played. |
-| `AGENT_WOW_REALM_ID` | Decimal integer | ID of the selected realm. |
-| `AGENT_WOW_REALM_NAME` | Realm name | Name of the selected realm. |
-| `AGENT_WOW_CLIENT_BUILD` | `12340` | WoW client build used by agent-wow. |
-
-#### Installing modules
-
-1. Place each module's complete package in
-   `~/.config/agent-wow/modules/<module-name>/`, with its `module.yaml` at that
-   directory's root. Set `module_dir` to use another location.
-2. Set `enabled: true` in its `module.yaml` and install and enable any required
-   modules. Follow the module's own setup instructions.
-3. Run `agent-wow module list` to see installed modules and their RPC methods,
-   then `agent-wow char play <name>` to start them.
-
-Enabled modules start and stop with the gameplay session. Set `enabled: false`
-to disable a module for the next session. For slower startup, use
-`char play <name> --module-timeout 5m` (default: `2m`).
-
-### Gameplay Session RPC methods
-
-While the gameplay session is running, send JSON-RPC 2.0 requests to
-`http://localhost:8086/rpc` (or your configured `worldrpc` address).
-
-| Method | Parameters | Result |
-| --- | --- | --- |
-| `session.logout` | None; omit `params` or use `{}`. | Logs out the character and ends the session. Returns `{"status":"closed"}` on success. |
-| `<module>.<method>` | A JSON object matching the module's documented inputs. | Runs a method exposed by an enabled module; the result is module-specific. |
-
-Logout may take around 20 seconds while the server's logout countdown runs.
-The RPC waits for confirmation; the client times out after 30 seconds without it.
-
-`session.logout` is the only built-in method. Run `agent-wow module list` to
-discover module methods, and consult each module's documentation for its inputs
-and results.
-
-To log out from another terminal:
-
-```bash
-curl http://localhost:8086/rpc -H 'Content-Type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"session.logout"}'
-```
-
-Successful response:
-
-```json
-{"jsonrpc":"2.0","id":1,"result":{"status":"closed"}}
-```
-
-## Local development
-
-These instructions refer to working directly with the agent-wow codebase.
-
-### Prerequisites
-
-- Go 1.27.1 or newer and Bash.
-- Access to an AzerothCore server and account.
-
-`./run dev` uses `dev.config.yaml`, with credentials in `./config` and session
-data in `./data`. Set `authserver.host` and `authserver.port` there for a remote
-server; the worldserver address comes from the selected realm.
-
-### Commands
-
-Run from the repository root:
-
-```bash
-./run build                        # Compile to bin/agent-wow
-./run dev <command> [args...]      # Run a command in development
-./run dev --help                   # Show available commands
-./run db:dump                      # Print the dev database as formatted JSON
-./run db:rm                        # Delete the dev database directory
-```
+Based on [agent-wow](https://github.com/agent-wow/agent-wow), with substantial fork-specific companion, Lua, navigation, and viewer development. See [LICENSE.txt](LICENSE.txt) for the repository license and preserve third-party notices. AzerothCore, Recount, game clients, and other dependencies retain their own licenses and distribution requirements.
