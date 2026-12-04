@@ -303,9 +303,10 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	}
 	// World can deliver an earlier harmless object update after the socket
 	// classified a later owner heartbeat. The counted receipts still cover
-	// every revision since this exact physical STOP, including at NPC prewrite.
+	// every revision since this exact physical STOP, including validated
+	// non-displacing posture receipts and NPC prewrite.
 	if modsession.IsSettledBodySource(ctx) && s.ownMovementReportSnapshot.GetOpcode() == opcode.MSGMoveStop &&
-		proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) && u.ownHarmless+u.settledChannel+u.settledWaterWalk == current.MotionRevision-before.MotionRevision {
+		proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) && u.ownHarmless+u.settledChannel+u.settledPosture+u.settledWaterWalk == current.MotionRevision-before.MotionRevision {
 		return "", false
 	}
 	if u.pending == current.MotionRevision && (!same || u.through < current.MotionRevision) {
