@@ -16,7 +16,7 @@ rpc:
   apply_glyph: /warcraftbuddy.questitems.v1.BuddyQuestItems/ApplyGlyph
   glyph_receipt: /warcraftbuddy.questitems.v1.BuddyQuestItems/GlyphReceipt
 script_api:
-  use_item_on_object: {effect: mutation, description: "Use an exact carried item and its observed on-use spell on a visible GameObject in this visit. One request ID identifies one attempt. A written packet alone does not confirm a cast or dungeon effect."}
+  use_item_on_object: {effect: mutation, description: "Use an exact carried item and its observed on-use spell on a visible GameObject in this visit. An own keyring source uses bag255 and zero-based slot0..31; keyring door use requires interactionToken from its current idle exploration lease. One request ID identifies one attempt. A written packet alone does not confirm a cast or dungeon effect."}
   item_on_object_receipt: {effect: read, description: "Read the original item-use attempt by ID with separate own spell launch, inventory consumption and server refusal observations."}
   apply_glyph: {effect: mutation, description: "Apply an exact carried glyph item to an observed slot of the current active spec. Supply the current talent_state revision, spec, zero-based slot and prior GlyphProperties ID (zero for empty), plus the item's on-use spell and resulting GlyphProperties ID. One request ID identifies one attempt."}
   glyph_receipt: {effect: read, description: "Read a glyph application by its original session, body and request ID. requestedGlyphObserved records a later matching active-spec socket report. Item transport, cast, inventory consumption and server refusal have separate fields."}

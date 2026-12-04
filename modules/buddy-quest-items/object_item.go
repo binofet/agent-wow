@@ -239,16 +239,7 @@ func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequ
 	if err != nil {
 		return s.itemNotDispatched(op, err.Error())
 	}
-	var ground *actionsv1.GameObjectGroundResponse
-	if q.Source.Bag == 255 {
-		ground = &actionsv1.GameObjectGroundResponse{}
-		if err := s.invoke(call, "buddy-actions", "observed_gameobject_ground", &actionsv1.GameObjectGroundRequest{SessionId: q.SessionId, SelfGuid: q.SelfGuid, VisitId: q.VisitRevision, Token: q.InteractionToken, ObjectGuid: q.ObjectGuid, ObjectEntry: q.ObjectEntry, ExpectedPositionRevision: q.ExpectedObjectPositionRevision}, ground); err != nil {
-			return s.itemNotDispatched(op, err.Error())
-		}
-		if ground.SourceScope == nil || ground.WorldPacketCount != w.ObservedPackets+w.IgnoredPackets+w.MalformedPackets {
-			return s.itemNotDispatched(op, "item or object changed before ground proof")
-		}
-	}
+
 	s.mu.Lock()
 	if s.closed || s.objectEpoch != op.epoch || s.objectTransfer || call.Err() != nil {
 		s.mu.Unlock()
@@ -257,9 +248,6 @@ func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequ
 	s.castCount++
 	current := w.GetSelfMotionAuthority().GetTransportScope()
 	op.scope = &modv1.TransportScope{ConnectionId: current.ConnectionId, SelfGuid: current.SelfGuid, VisitBound: true, VisitRevision: current.VisitRevision, MapId: current.MapId}
-	if ground != nil {
-		op.scope = proto.Clone(ground.SourceScope).(*modv1.TransportScope)
-	}
 	op.consumesItem = consumesItem
 	op.receipt.CastCount = uint32(s.castCount)
 	var body []byte
@@ -273,13 +261,44 @@ func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequ
 	op.receipt.Phase = "outcome_unconfirmed"
 	s.mu.Unlock()
 
-	if ground != nil {
-		call = modcb.WithOwnedKeyItem(call, ground.WorldPacketCount)
+	var guarded *actionsv1.GameObjectItemGuardResponse
+	if q.Source.Bag == 255 {
+		guarded = &actionsv1.GameObjectItemGuardResponse{}
+		err = s.invoke(call, "buddy-actions", modcb.OwnedKeyGuardMethod, &actionsv1.GameObjectItemGuardRequest{Ground: &actionsv1.GameObjectGroundRequest{SessionId: q.SessionId, SelfGuid: q.SelfGuid, VisitId: q.VisitRevision, Token: q.InteractionToken, ObjectGuid: q.ObjectGuid, ObjectEntry: q.ObjectEntry, ExpectedPositionRevision: q.ExpectedObjectPositionRevision}, ExpectedWorldPacketCount: w.ObservedPackets + w.IgnoredPackets + w.MalformedPackets, Payload: body}, guarded)
+		if err == nil {
+			outcomes := 0
+			for _, v := range []bool{guarded.NotDispatched, guarded.TransportWritten, guarded.WriteUnconfirmed} {
+				if v {
+					outcomes++
+				}
+			}
+			scope := guarded.SourceScope
+			sameVisit := scope != nil && scope.ConnectionId == op.scope.ConnectionId && scope.SelfGuid == op.scope.SelfGuid && scope.VisitBound && scope.VisitRevision == op.scope.VisitRevision && scope.MapId == op.scope.MapId
+			if outcomes != 1 || guarded.TransportWritten && !sameVisit {
+				err = errors.New("guarded item reply lost its exact write or body binding")
+			}
+		}
+		if err == nil {
+			switch {
+			case guarded.NotDispatched:
+				err = modcb.PacketNotDispatchedError(guarded.Reason)
+			case guarded.TransportWritten:
+			case guarded.WriteUnconfirmed:
+				err = errors.New("guarded item transport outcome unknown")
+			default:
+				err = errors.New("guarded item write returned no outcome")
+			}
+		}
+	} else {
+		_, err = s.session.SendPacket(call, &modv1.SendPacketRequest{Opcode: opcode.CMSGUseItem, Payload: body, TransportScope: op.scope})
 	}
-	_, err = s.session.SendPacket(call, &modv1.SendPacketRequest{Opcode: opcode.CMSGUseItem, Payload: body, TransportScope: op.scope})
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := op.receipt
+	if guarded != nil && guarded.SourceScope != nil && guarded.SourceScope.ConnectionId == op.scope.ConnectionId && guarded.SourceScope.SelfGuid == op.scope.SelfGuid && guarded.SourceScope.VisitBound && guarded.SourceScope.VisitRevision == op.scope.VisitRevision && guarded.SourceScope.MapId == op.scope.MapId {
+		op.scope = proto.Clone(guarded.SourceScope).(*modv1.TransportScope)
+	}
 	switch {
 	case err == nil:
 		r.TransportWritten = true

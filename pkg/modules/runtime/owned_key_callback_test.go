@@ -10,10 +10,11 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/spellcast"
 	"google.golang.org/grpc/metadata"
 	"testing"
+	"time"
 )
 
 func TestOwnedKeyCallbackRequiresItsModuleAndFinalWorldObservation(t *testing.T) {
-	for _, change := range []string{"current", "wrong module", "unscoped", "world advanced", "invalid target"} {
+	for _, change := range []string{"current", "wrong module", "unscoped", "world advanced", "invalid target", "missing deadline"} {
 		t.Run(change, func(t *testing.T) {
 			m, _, _ := friendlyEncounterManager(t)
 			m.worldPackets = 12
@@ -24,7 +25,7 @@ func TestOwnedKeyCallbackRequiresItsModuleAndFinalWorldObservation(t *testing.T)
 					m.worldPackets++
 					m.mu.Unlock()
 				}
-				if !modsession.FlightpathWorldCurrent(ctx) {
+				if !modsession.HasOwnedKeyGuard(ctx) || !modsession.FlightpathWorldCurrent(ctx) {
 					return modcb.PacketNotDispatchedError("world changed at physical admission")
 				}
 				writes++
@@ -39,10 +40,15 @@ func TestOwnedKeyCallbackRequiresItsModuleAndFinalWorldObservation(t *testing.T)
 			ctx := modcb.WithOwnedKeyItem(context.Background(), 12)
 			md, _ := metadata.FromOutgoingContext(ctx)
 			ctx = metadata.NewIncomingContext(context.Background(), md)
+			if change != "missing deadline" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Second)
+				defer cancel()
+			}
 			scope := &modv1.TransportScope{ConnectionId: "physical", SelfGuid: 22, VisitBound: true, VisitRevision: 1, MotionRevision: 2, SplineRevision: 1}
-			module := "buddy-quest-items"
+			module := actionsModule
 			if change == "wrong module" {
-				module = actionsModule
+				module = "buddy-quest-items"
 			}
 			if change == "invalid target" {
 				p = append(p, 0)

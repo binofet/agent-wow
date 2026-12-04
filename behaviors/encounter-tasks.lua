@@ -77,10 +77,14 @@ local function key_event(task,event)
     local p=r.payload or {}
     if p.policy_request_id~=op.id or p.capability~=op.capability then return end
     task.keyReceipt=r
+    if op.capability=="use_item_on_object" and type(p.result)=="table" then task.keyUse=p.result end
     if r.outcome=="unknown" or p.reconciliationRequired==true then task.keyUnknown=true;return end
     task.keyPending=nil
     if r.outcome=="not_dispatched" or r.outcome=="failed" then
-        if op.capability=="release_interaction" then task.token=nil else finish(task,"key_operation_not_dispatched") end
+        if op.capability=="release_interaction" then
+            if r.outcome=="not_dispatched" then task.keyReleaseRefused=true;task.keyReleaseAfter=event.sequence or (state.observed or {}).sequence
+            else task.keyUnknown=true end
+        else finish(task,"key_operation_not_dispatched") end
         return
     end
     local result=p.result or {}
@@ -88,7 +92,9 @@ local function key_event(task,event)
         if r.outcome=="confirmed" and type(result.token)=="string" and result.token~="" and
            (result.state or {}).interactionOwner=="exploration" then task.token=result.token;task.keyStage="use"
         else task.keyUnknown=true end
-    elseif op.capability=="release_interaction" then task.token=nil
+    elseif op.capability=="release_interaction" then
+        if p.phase=="interaction_released" and p.self_guid==task.selfGuid and p.visit_id==task.visitId then task.token=nil
+        else task.keyUnknown=true end
     elseif op.capability=="use_item_on_object" then
         task.keyUse=result
         if result.transportWritten==true and result.writeUnconfirmed~=true then task.keyStage="receipt"
@@ -130,7 +136,7 @@ function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
-                        followRevision=(o.navigation or {}).followRevision}
+                        followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
     end
     local task=state.current
     if task and task.kind=="use_owned_key" then key_event(task,event) end
@@ -382,6 +388,15 @@ local function key_step(task,obs,frame,can_act)
         finish(task,"key_body_or_visit_changed");task.token=nil
     elseif self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
     local a={sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId}
+    if task.finishing and task.token and task.keyReleaseRefused then
+        local current=state.observed or {};local after=task.keyReleaseAfter;local now=current.sequence
+        local fresh=guid(after) and guid(now) and (#now>#after or #now==#after and now>after)
+        local lease=obs.interaction
+        if fresh and current.sessionId==task.sessionId and current.selfGuid==task.selfGuid and current.visitId==task.visitId and current.mapId==task.mapId and
+           type(lease)=="table" and type(lease.owner)=="string" and type(lease.token)=="string" and
+           (lease.owner~="exploration" or lease.token~=task.token) then task.token=nil
+        else view.status=status(task,"waiting_for_key_lease_release");return view end
+    end
     if task.finishing then
         if task.token then a.capability="release_interaction";a.owner="exploration";a.token=task.token
         else pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,use=task.keyUse,effect=task.keyEffect});return {status=state.last} end

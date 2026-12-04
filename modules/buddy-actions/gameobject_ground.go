@@ -15,15 +15,18 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Inspect supplies observed geometry only. The caller retains the item choice,
+// The internal geometry read retains the original executor's item choice,
 // ownership, template and exactly-once write; this read cannot open a door.
-func (s *Service) Inspect(ctx context.Context, r *actionsv1.GameObjectGroundRequest) (*actionsv1.GameObjectGroundResponse, error) {
+func (s *Service) inspectGameObjectGround(ctx context.Context, r *actionsv1.GameObjectGroundRequest) (*actionsv1.GameObjectGroundResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inspectGameObjectGroundLocked(ctx, r)
+}
+func (s *Service) inspectGameObjectGroundLocked(ctx context.Context, r *actionsv1.GameObjectGroundRequest) (*actionsv1.GameObjectGroundResponse, error) {
 	if r == nil || r.SessionId == "" || r.SelfGuid == 0 || r.VisitId == 0 || r.Token == "" || r.ObjectEntry == 0 || r.ObjectGuid>>48 != 0xf110 || uint32(r.ObjectGuid>>24&0xffffff) != r.ObjectEntry || r.ExpectedPositionRevision == 0 {
 		return nil, status.Error(codes.InvalidArgument, "exact body, visit, owned idle lease and observed object required")
 	}
 	r = proto.Clone(r).(*actionsv1.GameObjectGroundRequest)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	idle := &actionsv1.IdleInteractionRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, VisitId: r.VisitId, Owner: "exploration", Token: r.Token}
 	if reason := s.idleInteractionGuardLocked(idle, s.now()); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
@@ -95,4 +98,50 @@ func (s *Service) Inspect(ctx context.Context, r *actionsv1.GameObjectGroundRequ
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	return &actionsv1.GameObjectGroundResponse{SourceScope: proto.Clone(source).(*modv1.TransportScope), Object: proto.Clone(object).(*worldv1.GameObjectState), WorldPacketCount: flightpathWorldPacketCount(final)}, nil
+}
+
+// GuardItem is called only through Runtime's authenticated QuestItems bridge.
+// Item/template/receipt custody stays with that original executor. Its one
+// prevalidated frame is sent under this exact idle lease, never selected here.
+func (s *Service) GuardItem(ctx context.Context, q *actionsv1.GameObjectItemGuardRequest) (*actionsv1.GameObjectItemGuardResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	noWrite := func(reason string) (*actionsv1.GameObjectItemGuardResponse, error) {
+		return &actionsv1.GameObjectItemGuardResponse{NotDispatched: true, Reason: reason}, nil
+	}
+	if q == nil || q.Ground == nil || !s.trustedEncounterHostLocked(ctx) || modcb.IncomingPolicyEncounterVisit(ctx) != q.Ground.VisitId || !modcb.ValidOwnedKeyItem(opcode.CMSGUseItem, q.Payload) {
+		return noWrite("authenticated original item guard required")
+	}
+	q = proto.Clone(q).(*actionsv1.GameObjectItemGuardRequest)
+	target, _ := movementinfo.CanonicalMover(q.Payload[24:])
+	if target != q.Ground.ObjectGuid {
+		return noWrite("guarded item target changed")
+	}
+	proof, err := s.inspectGameObjectGroundLocked(ctx, q.Ground)
+	if err != nil {
+		return noWrite(err.Error())
+	}
+	if proof.WorldPacketCount != q.ExpectedWorldPacketCount {
+		return noWrite("item or object changed before its guarded write")
+	}
+	if err := ctx.Err(); err != nil {
+		return noWrite(err.Error())
+	}
+	call, cancel := context.WithDeadline(ctx, s.interactionUntil)
+	defer cancel()
+	if err := call.Err(); err != nil {
+		return noWrite("owned item lease expired before write")
+	}
+	err = s.sendPacketLocked(modcb.WithOwnedKeyItem(call, proof.WorldPacketCount), opcode.CMSGUseItem, q.Payload, proof.SourceScope)
+	out := &actionsv1.GameObjectItemGuardResponse{SourceScope: proof.SourceScope}
+	if err == nil {
+		out.TransportWritten = true
+	} else if modcb.PacketWasNotDispatched(err) {
+		out.NotDispatched = true
+		out.Reason = err.Error()
+	} else {
+		out.WriteUnconfirmed = true
+		out.Reason = "guarded item transport outcome unknown; do not replay"
+	}
+	return out, nil
 }

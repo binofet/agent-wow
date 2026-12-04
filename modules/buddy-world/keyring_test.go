@@ -24,6 +24,13 @@ func TestOwnKeyringUsesActualPrivateSlotsAndCurrentOwnedItem(t *testing.T) {
 	if err != nil || !r.Known || len(r.Slots) != 32 || r.Slots[6].ItemGuid != carriedItemGUID || r.Slots[6].Bag != 255 || r.Slots[6].Slot != 6 || r.Slots[6].Entry != 18249 {
 		t.Fatal("actual keyring slot lost", r, err)
 	}
+	for n := uint64(1000); n < 1000+maxItems+10; n++ {
+		packet(t, s, opcode.SMSGUpdateObject, objectFixture(uint64(0x4000)<<48|n, 1, map[int]uint32{3: 159, 6: 1, 0xe: 1}))
+	}
+	r, err = s.Read(context.Background(), q)
+	if err != nil || !r.Known || r.Slots[6].ItemGuid != carriedItemGUID || len(s.state.items) > maxItems {
+		t.Fatal("bounded cache discarded the observed carried key", r, err)
+	}
 	revision := r.InventoryRevision
 	packet(t, s, opcode.SMSGUpdateObject, deltaFixture(1, map[int]uint32{playerKeyringFirst + 12: 0, playerKeyringFirst + 13: 0}))
 	r, err = s.Read(context.Background(), q)

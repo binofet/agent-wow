@@ -19,7 +19,10 @@ import (
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
 	if _, valid, supplied := modcb.IncomingOwnedKeyItem(ctx); supplied || modcb.KeyringItemInput(op, body) {
-		if !valid || requested == nil || !modcb.ValidOwnedKeyItem(op, body) || e.taxiBody.active() {
+		if _, ok := ctx.Deadline(); !ok {
+			return modcb.PacketNotDispatchedError("owned item requires its actual lease deadline")
+		}
+		if !valid || !modsession.HasOwnedKeyGuard(ctx) || ctx.Err() != nil || requested == nil || !modcb.ValidOwnedKeyItem(op, body) || e.taxiBody.active() {
 			return modcb.PacketNotDispatchedError("invalid or unscoped owned-key input")
 		}
 		source := e.ownMovementReport

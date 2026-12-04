@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	"github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -140,9 +141,13 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 			return modcb.PacketNotDispatchedError("transport scope is unsupported by this host")
 		}
 		if world, valid, supplied := modcb.IncomingOwnedKeyItem(ctx); supplied || modcb.KeyringItemInput(opcode, payload) {
-			if module != "buddy-quest-items" || !valid || !modcb.ValidOwnedKeyItem(opcode, payload) || !routeScopeBound(scope) {
+			if module != actionsModule || !valid || !modcb.ValidOwnedKeyItem(opcode, payload) || !routeScopeBound(scope) {
 				return modcb.PacketNotDispatchedError("current owned key, observed object and physical body required")
 			}
+			if deadline, ok := ctx.Deadline(); !ok || !time.Now().Before(deadline) {
+				return modcb.PacketNotDispatchedError("owned item guard requires its live lease deadline")
+			}
+			ctx = modsession.WithOwnedKeyGuard(ctx)
 			ctx = modsession.WithFlightpathWorldCheck(ctx, func() bool {
 				m.mu.Lock()
 				defer m.mu.Unlock()

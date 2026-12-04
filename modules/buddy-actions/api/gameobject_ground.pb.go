@@ -175,6 +175,142 @@ func (x *GameObjectGroundResponse) GetWorldPacketCount() uint64 {
 	return 0
 }
 
+type GameObjectItemGuardRequest struct {
+	state                    protoimpl.MessageState   `protogen:"open.v1"`
+	Ground                   *GameObjectGroundRequest `protobuf:"bytes,1,opt,name=ground,proto3" json:"ground,omitempty"`
+	ExpectedWorldPacketCount uint64                   `protobuf:"varint,2,opt,name=expected_world_packet_count,json=expectedWorldPacketCount,proto3" json:"expected_world_packet_count,omitempty"`
+	Payload                  []byte                   `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
+}
+
+func (x *GameObjectItemGuardRequest) Reset() {
+	*x = GameObjectItemGuardRequest{}
+	mi := &file_modules_buddy_actions_gameobject_ground_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GameObjectItemGuardRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GameObjectItemGuardRequest) ProtoMessage() {}
+
+func (x *GameObjectItemGuardRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_actions_gameobject_ground_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GameObjectItemGuardRequest.ProtoReflect.Descriptor instead.
+func (*GameObjectItemGuardRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_actions_gameobject_ground_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *GameObjectItemGuardRequest) GetGround() *GameObjectGroundRequest {
+	if x != nil {
+		return x.Ground
+	}
+	return nil
+}
+
+func (x *GameObjectItemGuardRequest) GetExpectedWorldPacketCount() uint64 {
+	if x != nil {
+		return x.ExpectedWorldPacketCount
+	}
+	return 0
+}
+
+func (x *GameObjectItemGuardRequest) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+type GameObjectItemGuardResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	TransportWritten bool                   `protobuf:"varint,1,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	WriteUnconfirmed bool                   `protobuf:"varint,2,opt,name=write_unconfirmed,json=writeUnconfirmed,proto3" json:"write_unconfirmed,omitempty"`
+	NotDispatched    bool                   `protobuf:"varint,3,opt,name=not_dispatched,json=notDispatched,proto3" json:"not_dispatched,omitempty"`
+	Reason           string                 `protobuf:"bytes,4,opt,name=reason,proto3" json:"reason,omitempty"`
+	SourceScope      *v1.TransportScope     `protobuf:"bytes,5,opt,name=source_scope,json=sourceScope,proto3" json:"source_scope,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *GameObjectItemGuardResponse) Reset() {
+	*x = GameObjectItemGuardResponse{}
+	mi := &file_modules_buddy_actions_gameobject_ground_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GameObjectItemGuardResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GameObjectItemGuardResponse) ProtoMessage() {}
+
+func (x *GameObjectItemGuardResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_actions_gameobject_ground_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GameObjectItemGuardResponse.ProtoReflect.Descriptor instead.
+func (*GameObjectItemGuardResponse) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_actions_gameobject_ground_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *GameObjectItemGuardResponse) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *GameObjectItemGuardResponse) GetWriteUnconfirmed() bool {
+	if x != nil {
+		return x.WriteUnconfirmed
+	}
+	return false
+}
+
+func (x *GameObjectItemGuardResponse) GetNotDispatched() bool {
+	if x != nil {
+		return x.NotDispatched
+	}
+	return false
+}
+
+func (x *GameObjectItemGuardResponse) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *GameObjectItemGuardResponse) GetSourceScope() *v1.TransportScope {
+	if x != nil {
+		return x.SourceScope
+	}
+	return nil
+}
+
 var File_modules_buddy_actions_gameobject_ground_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_actions_gameobject_ground_proto_rawDesc = "" +
@@ -193,9 +329,19 @@ const file_modules_buddy_actions_gameobject_ground_proto_rawDesc = "" +
 	"\x18GameObjectGroundResponse\x12E\n" +
 	"\fsource_scope\x18\x01 \x01(\v2\".agentwow.module.v1.TransportScopeR\vsourceScope\x12?\n" +
 	"\x06object\x18\x02 \x01(\v2'.warcraftbuddy.world.v1.GameObjectStateR\x06object\x12,\n" +
-	"\x12world_packet_count\x18\x03 \x01(\x04R\x10worldPacketCount2\x8c\x01\n" +
-	"\x18ObservedGameObjectGround\x12p\n" +
-	"\aInspect\x121.warcraftbuddy.actions.v1.GameObjectGroundRequest\x1a2.warcraftbuddy.actions.v1.GameObjectGroundResponseBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1b\x06proto3"
+	"\x12world_packet_count\x18\x03 \x01(\x04R\x10worldPacketCount\"\xc0\x01\n" +
+	"\x1aGameObjectItemGuardRequest\x12I\n" +
+	"\x06ground\x18\x01 \x01(\v21.warcraftbuddy.actions.v1.GameObjectGroundRequestR\x06ground\x12=\n" +
+	"\x1bexpected_world_packet_count\x18\x02 \x01(\x04R\x18expectedWorldPacketCount\x12\x18\n" +
+	"\apayload\x18\x03 \x01(\fR\apayload\"\xfd\x01\n" +
+	"\x1bGameObjectItemGuardResponse\x12+\n" +
+	"\x11transport_written\x18\x01 \x01(\bR\x10transportWritten\x12+\n" +
+	"\x11write_unconfirmed\x18\x02 \x01(\bR\x10writeUnconfirmed\x12%\n" +
+	"\x0enot_dispatched\x18\x03 \x01(\bR\rnotDispatched\x12\x16\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\x12E\n" +
+	"\fsource_scope\x18\x05 \x01(\v2\".agentwow.module.v1.TransportScopeR\vsourceScope2\x95\x01\n" +
+	"\x19OwnedItemInteractionGuard\x12x\n" +
+	"\tGuardItem\x124.warcraftbuddy.actions.v1.GameObjectItemGuardRequest\x1a5.warcraftbuddy.actions.v1.GameObjectItemGuardResponseBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1b\x06proto3"
 
 var (
 	file_modules_buddy_actions_gameobject_ground_proto_rawDescOnce sync.Once
@@ -209,23 +355,27 @@ func file_modules_buddy_actions_gameobject_ground_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_actions_gameobject_ground_proto_rawDescData
 }
 
-var file_modules_buddy_actions_gameobject_ground_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_modules_buddy_actions_gameobject_ground_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_modules_buddy_actions_gameobject_ground_proto_goTypes = []any{
-	(*GameObjectGroundRequest)(nil),  // 0: warcraftbuddy.actions.v1.GameObjectGroundRequest
-	(*GameObjectGroundResponse)(nil), // 1: warcraftbuddy.actions.v1.GameObjectGroundResponse
-	(*v1.TransportScope)(nil),        // 2: agentwow.module.v1.TransportScope
-	(*api.GameObjectState)(nil),      // 3: warcraftbuddy.world.v1.GameObjectState
+	(*GameObjectGroundRequest)(nil),     // 0: warcraftbuddy.actions.v1.GameObjectGroundRequest
+	(*GameObjectGroundResponse)(nil),    // 1: warcraftbuddy.actions.v1.GameObjectGroundResponse
+	(*GameObjectItemGuardRequest)(nil),  // 2: warcraftbuddy.actions.v1.GameObjectItemGuardRequest
+	(*GameObjectItemGuardResponse)(nil), // 3: warcraftbuddy.actions.v1.GameObjectItemGuardResponse
+	(*v1.TransportScope)(nil),           // 4: agentwow.module.v1.TransportScope
+	(*api.GameObjectState)(nil),         // 5: warcraftbuddy.world.v1.GameObjectState
 }
 var file_modules_buddy_actions_gameobject_ground_proto_depIdxs = []int32{
-	2, // 0: warcraftbuddy.actions.v1.GameObjectGroundResponse.source_scope:type_name -> agentwow.module.v1.TransportScope
-	3, // 1: warcraftbuddy.actions.v1.GameObjectGroundResponse.object:type_name -> warcraftbuddy.world.v1.GameObjectState
-	0, // 2: warcraftbuddy.actions.v1.ObservedGameObjectGround.Inspect:input_type -> warcraftbuddy.actions.v1.GameObjectGroundRequest
-	1, // 3: warcraftbuddy.actions.v1.ObservedGameObjectGround.Inspect:output_type -> warcraftbuddy.actions.v1.GameObjectGroundResponse
-	3, // [3:4] is the sub-list for method output_type
-	2, // [2:3] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	4, // 0: warcraftbuddy.actions.v1.GameObjectGroundResponse.source_scope:type_name -> agentwow.module.v1.TransportScope
+	5, // 1: warcraftbuddy.actions.v1.GameObjectGroundResponse.object:type_name -> warcraftbuddy.world.v1.GameObjectState
+	0, // 2: warcraftbuddy.actions.v1.GameObjectItemGuardRequest.ground:type_name -> warcraftbuddy.actions.v1.GameObjectGroundRequest
+	4, // 3: warcraftbuddy.actions.v1.GameObjectItemGuardResponse.source_scope:type_name -> agentwow.module.v1.TransportScope
+	2, // 4: warcraftbuddy.actions.v1.OwnedItemInteractionGuard.GuardItem:input_type -> warcraftbuddy.actions.v1.GameObjectItemGuardRequest
+	3, // 5: warcraftbuddy.actions.v1.OwnedItemInteractionGuard.GuardItem:output_type -> warcraftbuddy.actions.v1.GameObjectItemGuardResponse
+	5, // [5:6] is the sub-list for method output_type
+	4, // [4:5] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_actions_gameobject_ground_proto_init() }
@@ -239,7 +389,7 @@ func file_modules_buddy_actions_gameobject_ground_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_actions_gameobject_ground_proto_rawDesc), len(file_modules_buddy_actions_gameobject_ground_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

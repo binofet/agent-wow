@@ -19,102 +19,104 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ObservedGameObjectGround_Inspect_FullMethodName = "/warcraftbuddy.actions.v1.ObservedGameObjectGround/Inspect"
+	OwnedItemInteractionGuard_GuardItem_FullMethodName = "/warcraftbuddy.actions.v1.OwnedItemInteractionGuard/GuardItem"
 )
 
-// ObservedGameObjectGroundClient is the client API for ObservedGameObjectGround service.
+// OwnedItemInteractionGuardClient is the client API for OwnedItemInteractionGuard service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
-type ObservedGameObjectGroundClient interface {
-	Inspect(ctx context.Context, in *GameObjectGroundRequest, opts ...grpc.CallOption) (*GameObjectGroundResponse, error)
+type OwnedItemInteractionGuardClient interface {
+	// Private module callback: intentionally absent from reflected manifest RPCs.
+	GuardItem(ctx context.Context, in *GameObjectItemGuardRequest, opts ...grpc.CallOption) (*GameObjectItemGuardResponse, error)
 }
 
-type observedGameObjectGroundClient struct {
+type ownedItemInteractionGuardClient struct {
 	cc grpc.ClientConnInterface
 }
 
-func NewObservedGameObjectGroundClient(cc grpc.ClientConnInterface) ObservedGameObjectGroundClient {
-	return &observedGameObjectGroundClient{cc}
+func NewOwnedItemInteractionGuardClient(cc grpc.ClientConnInterface) OwnedItemInteractionGuardClient {
+	return &ownedItemInteractionGuardClient{cc}
 }
 
-func (c *observedGameObjectGroundClient) Inspect(ctx context.Context, in *GameObjectGroundRequest, opts ...grpc.CallOption) (*GameObjectGroundResponse, error) {
+func (c *ownedItemInteractionGuardClient) GuardItem(ctx context.Context, in *GameObjectItemGuardRequest, opts ...grpc.CallOption) (*GameObjectItemGuardResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GameObjectGroundResponse)
-	err := c.cc.Invoke(ctx, ObservedGameObjectGround_Inspect_FullMethodName, in, out, cOpts...)
+	out := new(GameObjectItemGuardResponse)
+	err := c.cc.Invoke(ctx, OwnedItemInteractionGuard_GuardItem_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// ObservedGameObjectGroundServer is the server API for ObservedGameObjectGround service.
-// All implementations must embed UnimplementedObservedGameObjectGroundServer
+// OwnedItemInteractionGuardServer is the server API for OwnedItemInteractionGuard service.
+// All implementations must embed UnimplementedOwnedItemInteractionGuardServer
 // for forward compatibility.
-type ObservedGameObjectGroundServer interface {
-	Inspect(context.Context, *GameObjectGroundRequest) (*GameObjectGroundResponse, error)
-	mustEmbedUnimplementedObservedGameObjectGroundServer()
+type OwnedItemInteractionGuardServer interface {
+	// Private module callback: intentionally absent from reflected manifest RPCs.
+	GuardItem(context.Context, *GameObjectItemGuardRequest) (*GameObjectItemGuardResponse, error)
+	mustEmbedUnimplementedOwnedItemInteractionGuardServer()
 }
 
-// UnimplementedObservedGameObjectGroundServer must be embedded to have
+// UnimplementedOwnedItemInteractionGuardServer must be embedded to have
 // forward compatible implementations.
 //
 // NOTE: this should be embedded by value instead of pointer to avoid a nil
 // pointer dereference when methods are called.
-type UnimplementedObservedGameObjectGroundServer struct{}
+type UnimplementedOwnedItemInteractionGuardServer struct{}
 
-func (UnimplementedObservedGameObjectGroundServer) Inspect(context.Context, *GameObjectGroundRequest) (*GameObjectGroundResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method Inspect not implemented")
+func (UnimplementedOwnedItemInteractionGuardServer) GuardItem(context.Context, *GameObjectItemGuardRequest) (*GameObjectItemGuardResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GuardItem not implemented")
 }
-func (UnimplementedObservedGameObjectGroundServer) mustEmbedUnimplementedObservedGameObjectGroundServer() {
+func (UnimplementedOwnedItemInteractionGuardServer) mustEmbedUnimplementedOwnedItemInteractionGuardServer() {
 }
-func (UnimplementedObservedGameObjectGroundServer) testEmbeddedByValue() {}
+func (UnimplementedOwnedItemInteractionGuardServer) testEmbeddedByValue() {}
 
-// UnsafeObservedGameObjectGroundServer may be embedded to opt out of forward compatibility for this service.
-// Use of this interface is not recommended, as added methods to ObservedGameObjectGroundServer will
+// UnsafeOwnedItemInteractionGuardServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to OwnedItemInteractionGuardServer will
 // result in compilation errors.
-type UnsafeObservedGameObjectGroundServer interface {
-	mustEmbedUnimplementedObservedGameObjectGroundServer()
+type UnsafeOwnedItemInteractionGuardServer interface {
+	mustEmbedUnimplementedOwnedItemInteractionGuardServer()
 }
 
-func RegisterObservedGameObjectGroundServer(s grpc.ServiceRegistrar, srv ObservedGameObjectGroundServer) {
-	// If the following call pancis, it indicates UnimplementedObservedGameObjectGroundServer was
+func RegisterOwnedItemInteractionGuardServer(s grpc.ServiceRegistrar, srv OwnedItemInteractionGuardServer) {
+	// If the following call pancis, it indicates UnimplementedOwnedItemInteractionGuardServer was
 	// embedded by pointer and is nil.  This will cause panics if an
 	// unimplemented method is ever invoked, so we test this at initialization
 	// time to prevent it from happening at runtime later due to I/O.
 	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
 		t.testEmbeddedByValue()
 	}
-	s.RegisterService(&ObservedGameObjectGround_ServiceDesc, srv)
+	s.RegisterService(&OwnedItemInteractionGuard_ServiceDesc, srv)
 }
 
-func _ObservedGameObjectGround_Inspect_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GameObjectGroundRequest)
+func _OwnedItemInteractionGuard_GuardItem_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GameObjectItemGuardRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ObservedGameObjectGroundServer).Inspect(ctx, in)
+		return srv.(OwnedItemInteractionGuardServer).GuardItem(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: ObservedGameObjectGround_Inspect_FullMethodName,
+		FullMethod: OwnedItemInteractionGuard_GuardItem_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ObservedGameObjectGroundServer).Inspect(ctx, req.(*GameObjectGroundRequest))
+		return srv.(OwnedItemInteractionGuardServer).GuardItem(ctx, req.(*GameObjectItemGuardRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-// ObservedGameObjectGround_ServiceDesc is the grpc.ServiceDesc for ObservedGameObjectGround service.
+// OwnedItemInteractionGuard_ServiceDesc is the grpc.ServiceDesc for OwnedItemInteractionGuard service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
-var ObservedGameObjectGround_ServiceDesc = grpc.ServiceDesc{
-	ServiceName: "warcraftbuddy.actions.v1.ObservedGameObjectGround",
-	HandlerType: (*ObservedGameObjectGroundServer)(nil),
+var OwnedItemInteractionGuard_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "warcraftbuddy.actions.v1.OwnedItemInteractionGuard",
+	HandlerType: (*OwnedItemInteractionGuardServer)(nil),
 	Methods: []grpc.MethodDesc{
 		{
-			MethodName: "Inspect",
-			Handler:    _ObservedGameObjectGround_Inspect_Handler,
+			MethodName: "GuardItem",
+			Handler:    _OwnedItemInteractionGuard_GuardItem_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

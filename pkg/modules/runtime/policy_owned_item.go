@@ -38,6 +38,21 @@ func (p *SessionPolicy) resolveOwnedItemObject(a map[string]any, capability stri
 		}, nil
 	}
 
+	allowed := map[string]bool{"capability": true, "sessionId": true, "selfGuid": true, "visitId": true}
+	if capability == "owned_item_observation" {
+		allowed["objectEntry"] = true
+	} else if capability == "use_item_on_object" {
+		for _, name := range []string{"requestId", "source", "expectedInventoryRevision", "spellId", "objectGuid", "objectEntry", "expectedObjectPositionRevision", "interactionToken"} {
+			allowed[name] = true
+		}
+	} else {
+		allowed["requestId"] = true
+	}
+	for name := range a {
+		if !allowed[name] {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "unexpected owned-item action field")
+		}
+	}
 	module := "buddy-world"
 	if capability != "owned_item_observation" {
 		module = "buddy-quest-items"
@@ -113,7 +128,10 @@ func (p *SessionPolicy) resolveOwnedItemObject(a map[string]any, capability stri
 				payload["error"] = "current matching own keyring and object observation unavailable"
 				return behavior.ActionNotDispatched, payload
 			}
-			payload["result"] = map[string]any{"world": encode(w), "keyring": encode(keys)}
+			// Return only this capability's bounded object/keyring proof, not
+			// unrelated own quest, equipment, skills or discovery arrays.
+			view := &worldv1.SnapshotResponse{Self: &worldv1.PlayerState{Guid: guid, Present: w.GetSelf().GetPresent(), MapKnown: w.GetSelf().GetMapKnown(), MapId: w.GetSelf().GetMapId()}, VisitRevision: w.VisitRevision, RequestedGameObjects: w.RequestedGameObjects, ObservedPackets: w.ObservedPackets, IgnoredPackets: w.IgnoredPackets, MalformedPackets: w.MalformedPackets}
+			payload["result"] = map[string]any{"world": encode(view), "keyring": encode(keys)}
 			return behavior.ActionConfirmed, payload
 		}
 		result := &qv1.ItemOnObjectReceipt{}

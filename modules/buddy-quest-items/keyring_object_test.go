@@ -7,7 +7,9 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	qv1 "github.com/agent-wow/agent-wow/modules/buddy-quest-items/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -27,8 +29,24 @@ func (f *keyringObjectSession) InvokeModule(ctx context.Context, q *modv1.Invoke
 		value = f.w
 	case q.Module == "buddy-world" && q.Method == "own_keyring":
 		value = f.keys
-	case q.Module == "buddy-actions" && q.Method == "observed_gameobject_ground":
-		value = f.ground
+	case q.Module == "buddy-actions" && q.Method == modcb.OwnedKeyGuardMethod:
+		request := &actionsv1.GameObjectItemGuardRequest{}
+		if err := q.Request.UnmarshalTo(request); err != nil {
+			return nil, err
+		}
+		result := &actionsv1.GameObjectItemGuardResponse{SourceScope: f.ground.SourceScope}
+		if request.ExpectedWorldPacketCount != f.ground.WorldPacketCount {
+			result.NotDispatched = true
+			result.Reason = "changed ground proof"
+		} else {
+			_, err := f.objectItemTestSession.SendPacket(ctx, &modv1.SendPacketRequest{Opcode: opcode.CMSGUseItem, Payload: request.Payload, TransportScope: f.ground.SourceScope})
+			if err == nil {
+				result.TransportWritten = true
+			} else {
+				result.WriteUnconfirmed = true
+			}
+		}
+		value = result
 	default:
 		return f.objectItemTestSession.InvokeModule(ctx, q, opts...)
 	}

@@ -9,6 +9,8 @@ import (
 	"math"
 )
 
+const OwnedKeyGuardMethod = "owned_key_item_guard"
+
 const ownedKeyItemKey = "agentwow-owned-key-item-bin"
 
 func WithOwnedKeyItem(ctx context.Context, world uint64) context.Context {

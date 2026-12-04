@@ -171,6 +171,13 @@ func (s *observations) protectedItem(guid uint64) bool {
 			}
 		}
 	}
+	if p.keyringKnown {
+		for _, g := range p.keyring {
+			if g != 0 && g == guid {
+				return true
+			}
+		}
+	}
 	for _, g := range p.backpack {
 		if g == guid {
 			return true

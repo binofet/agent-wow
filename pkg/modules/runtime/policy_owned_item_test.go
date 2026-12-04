@@ -16,7 +16,8 @@ import (
 	"time"
 )
 
-func TestPolicyOwnedKeyTypedRoutesRetainOriginalRequestAndUnknown(t *testing.T) {
+func ownedKeyTestRegistry(t *testing.T) *moddisc.Registry {
+	t.Helper()
 	root := t.TempDir()
 	for _, module := range []string{"buddy-world", "buddy-actions", "buddy-party", "buddy-quest-items"} {
 		dir := filepath.Join(root, module)
@@ -37,6 +38,10 @@ func TestPolicyOwnedKeyTypedRoutesRetainOriginalRequestAndUnknown(t *testing.T) 
 	if e != nil {
 		t.Fatal(e)
 	}
+	return registry
+}
+func TestPolicyOwnedKeyTypedRoutesRetainOriginalRequestAndUnknown(t *testing.T) {
+	registry := ownedKeyTestRegistry(t)
 	m := New(registry, nil, nil)
 	defer m.cancel()
 	m.started = true
@@ -82,7 +87,7 @@ func TestPolicyOwnedKeyTypedRoutesRetainOriginalRequestAndUnknown(t *testing.T) 
 	if e != nil || r == nil || r.Outcome != behavior.ActionConfirmed || calls != 2 {
 		t.Fatal("actual typed observation failed", r, e, calls)
 	}
-	a = map[string]any{"capability": "use_item_on_object", "sessionId": "owned-key-policy", "selfGuid": "22", "visitId": "1", "requestId": "key_one", "source": map[string]any{"bag": float64(255), "slot": float64(6), "entry": float64(18249), "count": float64(1), "itemGuid": "4611686018427387921"}, "expectedInventoryRevision": "9", "spellId": float64(3366), "objectGuid": "17370386736042999949", "objectEntry": float64(177221), "expectedObjectPositionRevision": "7", "interactionToken": "exact_idle"}
+	a = map[string]any{"capability": "use_item_on_object", "sessionId": "owned-key-policy", "selfGuid": "22", "visitId": "1", "requestId": "key_one", "source": map[string]any{"bag": float64(255), "slot": float64(6), "entry": float64(18249), "count": float64(1), "itemGuid": "4611686018427387921"}, "expectedInventoryRevision": "9", "spellId": float64(3366), "objectGuid": "17370386736042999809", "objectEntry": float64(177221), "expectedObjectPositionRevision": "7", "interactionToken": "exact_idle"}
 	unknown = true
 	_, r, e = p.Step(ctx, map[string]any{"action": a}, nil)
 	if e != nil || r == nil || r.Outcome != behavior.ActionUnknown || calls != 3 {
