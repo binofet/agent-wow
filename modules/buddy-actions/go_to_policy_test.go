@@ -85,18 +85,27 @@ func TestGoToReplansAfterBoundStartChanges(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			p := prepareGoTo(t, 15)
 			first := p.dispatch("plan_route_leg").(*actionsv1.RouteLeg)
+			if len(p.f.packets) != 0 {
+				t.Fatal("planning the original leg wrote movement", p.f.packets)
+			}
 			if source == "world" {
 				p.f.world.Self.X += 2
 				p.f.world.Self.PositionRevision++
 			} else {
-				// A settled own movement can update the projected client
-				// pose without changing the raw server position revision.
-				p.s.pos.x += 2
-				p.s.posRevision++
-				p.s.posEstimated, p.s.posAt = true, p.s.now()
+				// Settle a different leg through the current lease while the
+				// policy still holds the original plan.
+				state := p.native(map[string]any{
+					"capability": "travel_to", "token": p.s.interactionToken, "mapId": first.MapId,
+					"x": first.Start.X + 2, "y": first.Start.Y, "z": first.Start.Z, "arrivalDistance": 0.5,
+				}).(*actionsv1.State)
+				if state.Reason != "exploration_within_distance" || state.Moving || state.MotionUnconfirmed ||
+					!state.GetPosition().GetEstimated() || countPackets(p.f, opcode.MSGMoveStop) != 1 {
+					t.Fatal("intervening movement did not reach a written STOP", state)
+				}
 			}
+			packetsBeforeDecision := len(p.f.packets)
 			out := p.step()
-			if out["task"].(map[string]any)["phase"] != "destination_position_changed_replan" || out["action"] != nil || len(p.f.packets) != 0 {
+			if out["task"].(map[string]any)["phase"] != "destination_position_changed_replan" || out["action"] != nil || len(p.f.packets) != packetsBeforeDecision {
 				t.Fatal("stale leg authorized motion", out, p.methods)
 			}
 			p.dispatch("instance_entry_status")
