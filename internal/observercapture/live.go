@@ -15,6 +15,20 @@ const (
 	LiveSource = "observed-world"
 )
 
+// LiveActive reports whether the live recorder has entered the world and still accepts frames.
+// Only the session owner calls it, as with Server and ClientMovement.
+func (r *Recorder) LiveActive() bool {
+	if r == nil || !r.live || r.sequence == 0 || r.failure != nil {
+		return false
+	}
+	select {
+	case <-r.liveDone:
+		return false
+	default:
+		return true
+	}
+}
+
 // CreateLive opens a private feed for exactly one selected world session. The
 // selected character's actual position comes from the first world entry packet.
 func CreateLive(path string, guid uint64, name, sessionID string, selection *SyntheticSelection) (*Recorder, error) {
