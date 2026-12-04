@@ -91,7 +91,7 @@ func (s *Service) inspectGameObjectGroundLocked(ctx context.Context, r *actionsv
 	if err != nil {
 		return nil, err
 	}
-	if current != pos || !proto.Equal(obj, object) || !proto.Equal(scope, source) || flightpathWorldPacketCount(final) == 0 {
+	if current != pos || !sameGameObjectGroundFacts(obj, object) || !proto.Equal(scope, source) || flightpathWorldPacketCount(final) == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "object or body changed during sight check")
 	}
 	if reason := s.idleInteractionGuardLocked(idle, s.now()); reason != "" {
@@ -144,4 +144,18 @@ func (s *Service) GuardItem(ctx context.Context, q *actionsv1.GameObjectItemGuar
 		out.Reason = "guarded item transport outcome unknown; do not replay"
 	}
 	return out, nil
+}
+
+// Snapshot ages advance with the read clock, without a new object observation.
+// Retain every observed field (including revisions and unknown fields) while
+// comparing the two snapshots used to bind the same sight query.
+func sameGameObjectGroundFacts(a, b *worldv1.GameObjectState) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	a = proto.Clone(a).(*worldv1.GameObjectState)
+	b = proto.Clone(b).(*worldv1.GameObjectState)
+	a.PositionAgeMs, a.ObservationAgeMs = 0, 0
+	b.PositionAgeMs, b.ObservationAgeMs = 0, 0
+	return proto.Equal(a, b)
 }
