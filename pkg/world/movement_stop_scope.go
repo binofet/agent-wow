@@ -108,7 +108,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 			}
 		}
 	}
-	if k := e.impulse; k != nil && !k.finished && strings.HasPrefix(opcode.WorldName(op), "MSG_MOVE_") && op != opcode.MSGMoveTeleportAck && op != opcode.MSGMoveWorldportAck && e.s.bodyProof(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope) == "" {
+	if k := e.impulse; k != nil && !k.finished && strings.HasPrefix(opcode.WorldName(op), "MSG_MOVE_") && op != opcode.MSGMoveTeleportAck && op != opcode.MSGMoveWorldportAck && (e.s.bodyProof(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope) == "" || k.contact != nil && e.s.protocolKnockbackPoseCurrent(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope)) {
 		return modcb.PacketNotDispatchedError("server knockback owns the moving body")
 	}
 	qualified := modsession.IsBodyInput(ctx) && requested != nil

@@ -123,3 +123,40 @@ func TestMeasuredKnockbackPostureBeforeFirstHeartbeat(t *testing.T) {
 		t.Fatal("posture stranded acknowledged measured first hop", err, conn.opcodes)
 	}
 }
+
+// Retained from the independent c86151ac physical counterexample.
+func TestMeasuredPostureRetainsPhysicalImpulseOwnership(t *testing.T) {
+	for _, posture := range []bool{false, true} {
+		label := "unchanged"
+		if posture {
+			label = "posture"
+		}
+		t.Run(label, func(t *testing.T) {
+			c, conn, k := measuredPostureFlight(t, 11)
+			if posture {
+				c.observe(opcode.SMSGStandstateUpdate, []byte{4})
+			}
+			// A real new ground selection uses the most recent scope, not the
+			// pre-posture scope of the last airborne packet.
+			before := conn.writes
+			frame, ok := movementinfo.OwnFrame(c.e.ownMovementReport.Payload, 99)
+			if !ok {
+				t.Fatal("missing actual flight pose")
+			}
+			ground := movementinfo.Info{Flags: 1, Time: frame.Time + 1, X: frame.X, Y: frame.Y, Z: frame.Z, Orientation: frame.Orientation}
+			wire, err := movementinfo.MoverFrame(99, ground)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := modsession.WithBodyInput(context.Background())
+			_, entered, err := c.e.writeContext(ctx, opcode.MSGMoveStartForward, wire, c.e.transport.snapshot())
+			if !modcb.PacketWasNotDispatched(err) || entered || conn.writes != before {
+				t.Fatalf("voluntary START overtook acknowledged measured impulse: entered=%v err=%v changes=%d opcodes=%v", entered, err, conn.writes-before, conn.opcodes)
+			}
+			k.start = time.Now().Add(-2100 * time.Millisecond)
+			if err = c.e.advanceKnockback(); err != nil || conn.writes != before+1 || c.e.s.readKnockback(k.source, true) == nil {
+				t.Fatal("did not keep actual impulse through its own landing", err, conn.opcodes)
+			}
+		})
+	}
+}
