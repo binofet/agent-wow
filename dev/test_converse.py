@@ -797,6 +797,8 @@ class ProfilePartyTests(unittest.TestCase):
             with self.subTest(change=change):
                 controls.actions={"classKnown":True,"classId":9,**change}
                 self.assertFalse(controls.context()["abilities"]["assisting"])
+        controls.actions={"classKnown":True,"classId":9}
+        self.assertTrue(controls.context()["abilities"]["assisting"])
         controls.actions_available=False
         self.assertFalse(controls.context()["abilities"]["assisting"])
         self.assertTrue(all(method in ("buddy-world.snapshot","buddy-chat.emotes") for method,_ in rpc.calls))
