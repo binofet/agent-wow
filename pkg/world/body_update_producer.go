@@ -18,10 +18,10 @@ type bodyUpdateProducer struct {
 	controlKnown, enabled  bool
 }
 
-// ROOT/UNROOT observer broadcasts contain a packed mover and a complete
+// Verified ROOT/UNROOT and WATER_WALK observer broadcasts contain a packed mover and a complete
 // MovementInfo, not the counter carried by a controlled force-root order.
-func rootBroadcastMover(op uint16, body []byte) (uint64, bool) {
-	if op != opcode.MSGMoveRoot && op != opcode.MSGMoveUnroot {
+func controlBroadcastMover(op uint16, body []byte) (uint64, bool) {
+	if op != opcode.MSGMoveRoot && op != opcode.MSGMoveUnroot && op != opcode.MSGMoveWaterWalk {
 		return 0, false
 	}
 	guid, n := movementinfo.CanonicalMover(body)
@@ -51,9 +51,12 @@ func socketBodyUpdateProducer(op uint16, body []byte, self uint64) bodyUpdatePro
 		if n != 0 && len(body) == n+1 && body[n] <= 1 {
 			p.subjectKnown, p.sameSelf, p.controlKnown, p.enabled = true, guid == self, true, body[n] == 1
 		}
-	case opcode.MSGMoveRoot, opcode.MSGMoveUnroot:
+	case opcode.MSGMoveRoot, opcode.MSGMoveUnroot, opcode.MSGMoveWaterWalk:
 		p.class = "root"
-		if mover, complete := rootBroadcastMover(op, body); complete {
+		if op == opcode.MSGMoveWaterWalk {
+			p.class = "capability"
+		}
+		if mover, complete := controlBroadcastMover(op, body); complete {
 			p.subjectKnown, p.sameSelf = true, mover == self
 		}
 	case opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot:

@@ -11,8 +11,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestRootBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
-	for _, op := range []uint16{opcode.MSGMoveRoot, opcode.MSGMoveUnroot} {
+func TestControlBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
+	for _, op := range []uint16{opcode.MSGMoveRoot, opcode.MSGMoveUnroot, opcode.MSGMoveWaterWalk} {
 		for _, kind := range []string{"foreign", "self", "truncated", "trailing", "noncanonical", "force layout"} {
 			t.Run(opcode.WorldName(uint32(op))+"/"+kind, func(t *testing.T) {
 				c, conn, pos := rateTestSession(t, false)
@@ -25,6 +25,8 @@ func TestRootBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
 				other := pos
 				if op == opcode.MSGMoveRoot {
 					other.Flags = 0x800
+				} else if op == opcode.MSGMoveWaterWalk {
+					other.Flags = 0x10000000
 				}
 				body, err := movementinfo.MoverFrame(guid, other)
 				if err != nil {
@@ -65,7 +67,11 @@ func TestRootBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
 					}
 					p := socketBodyUpdateProducer(op, body, 99)
 					if kind == "self" {
-						if !p.subjectKnown || !p.sameSelf || p.class != "root" {
+						class := "root"
+						if op == opcode.MSGMoveWaterWalk {
+							class = "capability"
+						}
+						if !p.subjectKnown || !p.sameSelf || p.class != class {
 							t.Fatal("self attribution absent", p)
 						}
 					} else if p.subjectKnown {
