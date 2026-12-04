@@ -54,10 +54,25 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	source := flags.String("source", "", "Lua decide policy")
 	sourceBytes := flags.Int("source-bytes", 0, "Lua source budget (0 uses 8 MiB)")
 	valueBytes := flags.Int("value-bytes", 0, "JSON value budget (0 keeps the standalone 32 KiB default)")
+	executionProfile := flags.String("execution-profile", "standalone", "execution limits: standalone or session callback; JSON/source limits are unchanged")
 	executionMS := flags.Int64("execution-ms", 0, "Lua execution budget in milliseconds (0 keeps the standalone 5 ms default)")
 	method := flags.String("method", "", "public method to validate or describe")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	executionProfileSet, executionMSSet := false, false
+	flags.Visit(func(f *flag.Flag) {
+		executionProfileSet = executionProfileSet || f.Name == "execution-profile"
+		executionMSSet = executionMSSet || f.Name == "execution-ms"
+	})
+	if *executionProfile != "standalone" && *executionProfile != "session" {
+		return errors.New("unknown execution profile")
+	}
+	if executionProfileSet && executionMSSet {
+		return errors.New("choose execution profile or explicit milliseconds")
+	}
+	if executionProfileSet && *mode != "evaluate" && *mode != "evaluate-runtime" {
+		return errors.New("execution profiles apply only to evaluation")
 	}
 	limit, err := behavior.SourceLimit(*sourceBytes)
 	if err != nil {
@@ -68,6 +83,10 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	}
 	if *executionMS < 0 || *executionMS > int64((1<<63-1)/time.Millisecond) {
 		return errors.New("Lua execution budget must be nonnegative and fit a duration")
+	}
+	executionLimit := time.Duration(*executionMS) * time.Millisecond
+	if *executionProfile == "session" {
+		executionLimit = behavior.DefaultSessionExecutionLimit
 	}
 	jsonLimit := behavior.MaxJSONBytes
 	if *valueBytes > 0 {
@@ -100,7 +119,7 @@ func run(args []string, in io.Reader, out io.Writer) error {
 		}
 		if *mode == "evaluate-runtime" {
 			value, err = evaluateRuntimeSource(string(code), input, behavior.SessionOptions{
-				SourceBytes: limit, ValueBytes: *valueBytes, ExecutionLimit: time.Duration(*executionMS) * time.Millisecond,
+				SourceBytes: limit, ValueBytes: *valueBytes, ExecutionLimit: executionLimit,
 			})
 			if err != nil {
 				return err
@@ -108,7 +127,7 @@ func run(args []string, in io.Reader, out io.Writer) error {
 			break
 		}
 		value, err = behavior.EvaluateSourceContext(context.Background(), string(code), input, behavior.SessionOptions{
-			SourceBytes: limit, ValueBytes: *valueBytes, ExecutionLimit: time.Duration(*executionMS) * time.Millisecond,
+			SourceBytes: limit, ValueBytes: *valueBytes, ExecutionLimit: executionLimit,
 		})
 		if err != nil {
 			return err

@@ -148,6 +148,39 @@ class BridgeDiagnosticsTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Error, 'positive_execution_budget_required'):
                 m.Bridge('/not/executed', '/unused', execution_ms=bad)
 
+    def test_execution_profile_is_opt_in_and_preserves_explicit_budgets(self):
+        ok = subprocess.CompletedProcess([], 0, stdout=b'{}\n', stderr=b'')
+        with patch.object(m.subprocess, 'run', return_value=ok) as child:
+            bridge = m.Bridge('/not/executed', '/unused', execution_profile='session')
+            bridge.evaluate('return {}', {})
+            command = child.call_args.args[0]
+            self.assertEqual(command[command.index('--execution-profile')+1], 'session')
+            self.assertNotIn('--execution-ms', command)
+            self.assertNotIn('--value-bytes', command)
+            bridge.describe()
+            self.assertNotIn('--execution-profile', child.call_args.args[0])
+            bridge.validate('module.method', {})
+            self.assertNotIn('--execution-profile', child.call_args.args[0])
+            generic = m.Bridge('/not/executed', '/unused')
+            generic.evaluate('return {}', {}, default_execution_profile='session')
+            self.assertIn('--execution-profile', child.call_args.args[0])
+            generic.evaluate('return {}', {})
+            self.assertNotIn('--execution-profile', child.call_args.args[0])
+            explicit = m.Bridge('/not/executed', '/unused', execution_ms=1000)
+            explicit.evaluate('return {}', {}, default_execution_profile='session')
+            command = child.call_args.args[0]
+            self.assertEqual(command[command.index('--execution-ms')+1], '1000')
+            self.assertNotIn('--execution-profile', command)
+        with self.assertRaisesRegex(m.Error, 'exclusive_execution_budget_required'):
+            m.Bridge('/not/executed', '/unused', execution_ms=1000, execution_profile='session')
+        with self.assertRaisesRegex(m.Error, 'known_execution_profile_required'):
+            m.Bridge('/not/executed', '/unused', execution_profile='unknown')
+        bad = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'unknown execution-profile flag')
+        with patch.object(m.subprocess, 'run', return_value=bad) as child:
+            with self.assertRaisesRegex(m.BridgeFailure, 'unknown execution-profile'):
+                m.Bridge('/not/executed', '/unused', execution_profile='session').evaluate('return {}', {})
+            self.assertEqual(child.call_count, 1)
+
     def test_value_budget_bounds_child_output_and_large_failure_evidence(self):
         value = {'memory': {'text': 'x'*(40*1024)}}
         failure = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'actual native rejection')

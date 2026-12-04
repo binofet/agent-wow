@@ -215,3 +215,43 @@ func TestPolicyRejectsAmbientIOAndMultipleInputs(t *testing.T) {
 		t.Fatal("second input admitted")
 	}
 }
+
+func TestExecutionProfileSelectsExistingSessionLimitOnly(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "profile.lua")
+	if err := os.WriteFile(path, []byte(`return {decide=function(input) return input end}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"evaluate", "evaluate-runtime"} {
+		var out bytes.Buffer
+		args := []string{"--mode", mode, "--source", path, "--execution-profile", "session"}
+		if err := run(args, strings.NewReader(`{"value":7}`), &out); err != nil || strings.TrimSpace(out.String()) != `{"value":7}` {
+			t.Fatal("profile changed evaluation", mode, out.String(), err)
+		}
+		out.Reset()
+		if err := run(args, bytes.NewReader(multiBodyObservationInput(t)), &out); err == nil || out.Len() != 0 {
+			t.Fatal("execution profile broadened JSON bounds", mode, out.Len(), err)
+		}
+	}
+	for _, args := range [][]string{
+		{"--execution-profile", "unknown"},
+		{"--execution-profile", "session", "--execution-ms", "0"},
+		{"--execution-profile", "standalone", "--execution-ms", "5"},
+		{"--mode", "describe", "--execution-profile", "session"},
+		{"--mode", "validate", "--execution-profile", "session"},
+	} {
+		var out bytes.Buffer
+		if err := run(args, strings.NewReader(`{}`), &out); err == nil || out.Len() != 0 {
+			t.Fatal("ambiguous or inapplicable profile accepted", args, err)
+		}
+	}
+	if err := os.WriteFile(path, []byte(`return {decide=function(input) while true do end end}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"evaluate", "evaluate-runtime"} {
+		var out bytes.Buffer
+		err := run([]string{"--mode", mode, "--source", path, "--execution-profile", "session"}, strings.NewReader(`{}`), &out)
+		if err == nil || out.Len() != 0 || !strings.Contains(err.Error(), "("+behavior.DefaultSessionExecutionLimit.String()+" configured)") {
+			t.Fatal("profile lost the bounded callback contract", mode, err, out.String())
+		}
+	}
+}
