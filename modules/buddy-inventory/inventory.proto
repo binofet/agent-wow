@@ -307,4 +307,26 @@ service BuddyInventory {
   rpc EatBuffFood(EatBuffFoodRequest) returns (EatBuffFoodReceipt);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
   rpc BeforeLogout(google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc RollResults(google.protobuf.Empty) returns (GroupRollResults);
+}
+
+// A realm result for one received offer. It is independent of this body's vote
+// and of whether the rolled item was actually delivered or disenchanted.
+message ObservedRollResult {
+  uint64 roll_guid = 1;
+  uint64 offer_revision = 2;
+  uint64 visit_id = 3;
+  uint32 map_id = 4;
+  uint32 loot_slot = 5;
+  uint32 item_entry = 6;
+  uint64 winner_guid = 7;
+  uint32 roll_number = 8;
+  string winning_choice = 9;
+  bool all_passed = 10;
+  bool conflicting = 11;
+}
+message GroupRollResults {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  repeated ObservedRollResult results = 3;
 }

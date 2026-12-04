@@ -3001,7 +3001,7 @@ BuddyTradeA
 LookupItems*.warcraftbuddy.trade.v1.LookupItemsRequest+.warcraftbuddy.trade.v1.LookupItemsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-trade/api;tradev1bproto3
-Ý‹
+À
 'modules/buddy-inventory/inventory.protowarcraftbuddy.inventory.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.protomodules/buddy-trade/trade.proto"ƒ
 ItemRef
 bag (Rbag
@@ -3471,7 +3471,29 @@ request_id (	R	requestId
 equipped_entry
  (RequippedEntryE
 expected_socket_enchantment_ids (RexpectedSocketEnchantmentIds9
-gems (2%.warcraftbuddy.inventory.v1.SocketGemRgems2ƒ
+gems (2%.warcraftbuddy.inventory.v1.SocketGemRgems"ð
+ObservedRollResult
+	roll_guid (RrollGuid%
+offer_revision (RofferRevision
+visit_id (RvisitId
+map_id (RmapId
+	loot_slot (RlootSlot
+
+item_entry (R	itemEntry
+winner_guid (R
+winnerGuid
+roll_number (R
+rollNumber%
+winning_choice	 (	RwinningChoice
+
+all_passed
+ (R	allPassed 
+conflicting (Rconflicting"˜
+GroupRollResults
+
+session_id (	R	sessionId
+	self_guid (RselfGuidH
+results (2..warcraftbuddy.inventory.v1.ObservedRollResultRresults2Ø
 BuddyInventoryF
 Rolls.google.protobuf.Empty%.warcraftbuddy.inventory.v1.RollStateV
 Roll'.warcraftbuddy.inventory.v1.RollRequest%.warcraftbuddy.inventory.v1.RollStateE
@@ -3490,4 +3512,5 @@ SelectAmmo-.warcraftbuddy.inventory.v1.SelectAmmoRequest!.warcraftbuddy.invent
 Drink(.warcraftbuddy.inventory.v1.DrinkRequest(.warcraftbuddy.inventory.v1.DrinkReceiptm
 EatBuffFood..warcraftbuddy.inventory.v1.EatBuffFoodRequest..warcraftbuddy.inventory.v1.EatBuffFoodReceiptC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
-BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyBHZFgithub.com/agent-wow/agent-wow/modules/buddy-inventory/api;inventoryv1bproto3
+BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyS
+RollResults.google.protobuf.Empty,.warcraftbuddy.inventory.v1.GroupRollResultsBHZFgithub.com/agent-wow/agent-wow/modules/buddy-inventory/api;inventoryv1bproto3
