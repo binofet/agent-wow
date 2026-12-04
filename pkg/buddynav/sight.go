@@ -34,8 +34,12 @@ func LineOfSightContext(ctx context.Context, dataDir string, mapID uint32, from,
 }
 
 func (f *floorReader) lineOfSight(ctx context.Context, from, to Point) (bool, error) {
+	return f.lineOfSightAtMinimum(ctx, from, to, .01)
+}
+
+func (f *floorReader) lineOfSightAtMinimum(ctx context.Context, from, to Point, minimum float32) (bool, error) {
 	length := float32(distance(from, to))
-	if length < .01 {
+	if length == 0 || length < minimum {
 		return true, ctx.Err()
 	}
 	origin := Point{vmapMid - from.X, vmapMid - from.Y, from.Z}
