@@ -7,6 +7,7 @@ local tactics = encounter_tactics
 local icons = {star=1,circle=2,diamond=3,triangle=4,moon=5,square=6,x=7,skull=8}
 local terminal = {confirmed=true, failed=true, not_dispatched=true, settled_unverified=true}
 local banish_ranks = {[710]=true,[18647]=true}
+local proposed_objective
 local proposed_banish
 
 local function guid(value)
@@ -117,6 +118,9 @@ local function valid_objective(v)
        v.mapId>4294967295 or type(v.anchor)~="table" or not finite(v.anchor.x) or not finite(v.anchor.y) or
        not finite(v.anchor.z) or not finite(v.radiusYards) or v.radiusYards<=0 or v.radiusYards>100 or
        type(v.entries)~="table" or #v.entries<1 or #v.entries>8 then return false end
+    if v.pullSpellId~=nil and (not spell_id(v.pullSpellId) or not finite(v.pullMinRangeYards) or
+       v.pullMinRangeYards<=0 or v.pullMinRangeYards>100) or
+       v.pullSpellId==nil and v.pullMinRangeYards~=nil then return false end
     for _,entry in ipairs(v.entries) do if not spell_id(entry) then return false end end
     for _,key in ipairs({"minHealthPercent","minManaPercent"}) do
         if not finite(v[key]) or v[key]<=0 or v[key]>100 then return false end
@@ -206,7 +210,7 @@ local function objective_wait(o,frame,obs,in_combat)
     if in_combat then return "defending_current_encounter" end
     local self=(obs.players or {})[o.selfGuid]
     local move=obs.targetMovement or {}
-    local check=current_position_check(o,obs)
+    local check=not o.pullSpellId and current_position_check(o,obs)
     if check and not o.defeated[o.selected] and
        (not self or not self.movementKnown or self.moving or move.phase~="in_position" or not movement or
         not movement.matches_target_position or not movement.matches_target_position(move,o.visitId,o.selected,check.request)) then
@@ -234,12 +238,63 @@ local function objective_wait(o,frame,obs,in_combat)
     if not inside_objective(o,self) then return "waiting_for_objective_area" end
 end
 
+-- An opt-in opener uses the same queue and bounded spell-position actuator.
+-- Select only a currently reachable ranged candidate; never close to melee to
+-- repair an unavailable lane. A native returned aim binds both LOS endpoints.
+local function ranged_objective_pose(unit,obs,own)
+    if not unit or not unit.present or unit.positionInferred or not unit.mapKnown or unit.mapId~=obs.mapId or
+       not guid(unit.positionRevision) or unit.positionEstimated and not own or
+       own and (unit.guid~=obs.selfGuid or unit.movementKnown~=true or (obs.navigation or {}).motionUnconfirmed) then return end
+    return movement and movement.current_pose and movement.current_pose(unit)
+end
+local function ranged_objective_lane(o,obs,id)
+    local rank=(obs.spells or {})[tostring(o.pullSpellId)]
+    local from=ranged_objective_pose((obs.players or {})[obs.selfGuid],obs,true)
+    local to=ranged_objective_pose((obs.targets or {})[id],obs,false)
+    if not rank or rank.known~=true or rank.metadataKnown~=true or rank.available~=true or
+       not finite(rank.maxRange) or not finite(rank.minRange or 0) or obs.hostTargetRangeBandSupported~=true or
+       not from or not to then return end
+    local minimum=math.max(o.pullMinRangeYards,rank.minRange or 0)
+    local d=(from.x-to.x)^2+(from.y-to.y)^2+(from.z-to.z)^2
+    if minimum>=rank.maxRange or d<minimum*minimum or d>rank.maxRange*rank.maxRange then return end
+    return rank,from,to,minimum
+end
+local function ranged_endpoint(p)
+    return type(p)=="table" and finite(p.x) and finite(p.y) and finite(p.z)
+end
+local function same_endpoint(a,b)
+    return ranged_endpoint(a) and ranged_endpoint(b) and a.x==b.x and a.y==b.y and a.z==b.z
+end
+local function ranged_objective_action(o,obs)
+    local rank,from,to,minimum=ranged_objective_lane(o,obs,o.selected)
+    if not rank then return nil,"waiting_for_ranged_lane" end
+    local aim=o.rangedAim
+    local recheck=not aim or not same_endpoint(aim.from,from) or not same_endpoint(aim.to,to) or
+        (obs.targetMovement or {}).phase~="in_position"
+    local step=movement.for_spell(obs,state.sequence,o.selected,rank,
+        {minRangeYards=minimum,requireFacing=true,recheck=recheck})
+    if not step.ready then return step.action,"checking_ranged_pull_lane",from,to end
+    if rank.ready~=true then return nil,"waiting_for_exact_pull_spell" end
+    return {capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        observationSequence=state.sequence,spellId=o.pullSpellId,targets={mask=2,objectGuid=o.selected}},nil,from,to
+end
+
+local function objective_opening(frame,obs,directive)
+    proposed_objective=nil
+    local o=state.leadObjective
+    if not o or not o.pullSpellId or not guid(o.selected) or o.issued or not directive or directive.objectivePull~=o.selected or
+       objective_wait(o,frame,obs,directive.objectiveCombat) then return end
+    local action,phase,from,to=ranged_objective_action(o,obs)
+    proposed_objective={objective=o,sequence=state.sequence,action=action,phase=phase,from=from,to=to}
+    return proposed_objective
+end
+
 local function objective_status(frame,obs,out,busy,directive)
     local o=state.leadObjective
     if not o or not obs then return end
     local reason=objective_wait(o,frame,obs,directive and directive.objectiveCombat)
     if o.selected and o.defeated[o.selected] and not o.operation then
-        o.selected,o.issued,o.meleeStart,o.positionedSwing=nil,nil,nil,nil
+        o.selected,o.issued,o.meleeStart,o.positionedSwing,o.rangedAim=nil,nil,nil,nil,nil
     end
     if not reason and not o.selected then
         if busy or out.focusGuid or out.action or (out.consumable or {}).hold or out.portalCatchup then reason="waiting_for_current_work"
@@ -248,12 +303,13 @@ local function objective_status(frame,obs,out,busy,directive)
                 local id=row.targetGuid
                 local npc=(obs.targets or {})[id]
                 if o.observed[id] and not o.defeated[id] and not row.protected and npc and npc.attackable and
-                   npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) then
+                   npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) and
+                   (not o.pullSpellId or ranged_objective_lane(o,obs,id)) then
                     o.selected,o.selectedAt=id,state.sequence;break
                 end
             end
             if not o.selected then
-                reason="waiting_for_authorized_guardians"
+                reason=o.pullSpellId and "waiting_for_ranged_lane" or "waiting_for_authorized_guardians"
                 local observed,remaining=0,0
                 for id in pairs(o.observed) do
                     observed=observed+1
@@ -264,6 +320,10 @@ local function objective_status(frame,obs,out,busy,directive)
         end
     end
     local a=out.action
+    local proposed=proposed_objective
+    if proposed and proposed.objective==o and proposed.sequence==state.sequence and proposed.action==a then
+        reason=proposed.phase or reason
+    else proposed=nil end
     if not o.ended and not o.operation and directive and directive.objectivePull and a and not out.actionRequestId and
        (a.targetGuid or (a.targets or {}).objectGuid)==o.selected and
        (a.capability=="approach_target" or a.capability=="melee_start" or a.capability=="offense" or a.capability=="cast_spell") then
@@ -271,7 +331,7 @@ local function objective_status(frame,obs,out,busy,directive)
         if o.issued and (not swing or a.capability~="approach_target" and
             (a.capability~="melee_start" or o.positionedSwing~=swing.action_id)) then
             out.action=nil;reason="waiting_for_engagement"
-        elseif a.capability=="approach_target" and current_position_check(o,obs) then
+        elseif not o.pullSpellId and a.capability=="approach_target" and current_position_check(o,obs) then
             out.action=nil;reason="waiting_for_checked_target_position"
         elseif busy or (out.consumable or {}).hold then out.action=nil;reason="waiting_for_current_work"
         else
@@ -280,7 +340,8 @@ local function objective_status(frame,obs,out,busy,directive)
                 o.meleeStart=swing
             end
             out.actionRequestId="lead:"..o.id..":"..state.sequence
-            o.operation={id=out.actionRequestId,kind=a.capability,approach=a.capability=="approach_target" and a or nil}
+            o.operation={id=out.actionRequestId,kind=a.capability,approach=a.capability=="approach_target" and a or nil,
+                from=proposed and proposed.from,to=proposed and proposed.to,spell=o.pullSpellId}
             if o.operation.approach then
                 o.operation.bodyPose=objective_pose((obs.players or {})[o.selfGuid],o.mapId)
                 o.operation.targetPose=objective_pose((obs.targets or {})[o.selected],o.mapId)
@@ -345,10 +406,18 @@ local function on_event(event,current)
         if op and payload.capability==op.kind and guid(event.receipt.action_id) and
            (not op.actionId or op.actionId==event.receipt.action_id) and
            (payload.policy_request_id==op.id or not payload.policy_request_id and op.actionId==event.receipt.action_id) and
-           (payload.target_guid==o.selected or outcome=="not_dispatched" and payload.admissionRejected and payload.transport_written==false) then
+           (payload.target_guid==o.selected and (not op.spell or op.kind~="cast_spell" or payload.spell_id==op.spell) or
+            outcome=="not_dispatched" and payload.admissionRejected and payload.transport_written==false) then
             op.actionId=event.receipt.action_id
             o.lastReceipt=event.receipt
-            if terminal[outcome] and not payload.reconciliationRequired then
+            if o.pullSpellId and op.kind=="approach_target" and not payload.grpc_status and not payload.reconciliationRequired and
+               outcome=="settled_unverified" and
+               (payload.phase=="transport_written" and payload.transport_written==true or
+                payload.phase=="dispatch_unconfirmed_no_retry" and payload.transport_written==false) then
+                o.rangedAim={from=op.from,to=op.to}
+            end
+            if terminal[outcome] and not payload.reconciliationRequired and not
+               (o.pullSpellId and op.kind=="approach_target" and outcome=="settled_unverified" and payload.grpc_status) then
                 if outcome=="confirmed" or outcome=="settled_unverified" and payload.transport_written==true and
                    payload.phase~="outcome_unconfirmed_no_retry" and payload.phase~="transport_unconfirmed_no_retry" then
                     if op.kind=="approach_target" then
@@ -478,7 +547,8 @@ local function on_event(event,current)
         end
         state.leadObjective={id=value.id,sessionId=value.sessionId,selfGuid=value.selfGuid,visitId=value.visitId,mapId=value.mapId,
             groupGuid=value.groupGuid,anchor=value.anchor,radiusYards=value.radiusYards,entries=value.entries,
-            minHealthPercent=value.minHealthPercent,minManaPercent=value.minManaPercent,observed={},defeated={},requestedAt=state.sequence}
+            minHealthPercent=value.minHealthPercent,minManaPercent=value.minManaPercent,
+            pullSpellId=value.pullSpellId,pullMinRangeYards=value.pullMinRangeYards,observed={},defeated={},requestedAt=state.sequence}
         local group=current and (current.party or {}).group
         if group and group.known then state.leadObjective.ended=objective_scope(state.leadObjective,current)
         else state.leadObjective.ended="leader_observation_unavailable" end
@@ -998,6 +1068,7 @@ local function valid_saved_objective(o,seen)
         (o.meleeStart==nil or type(o.meleeStart)=="table" and guid(o.meleeStart.action_id)) and
         (o.firstMeleeStart==nil or type(o.firstMeleeStart)=="table" and guid(o.firstMeleeStart.action_id)) and
         (o.positionedSwing==nil or o.meleeStart and o.positionedSwing==o.meleeStart.action_id) and
+        (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
         (o.operation==nil or o.selected and type(o.operation)=="table" and
@@ -1957,6 +2028,6 @@ local function commit_banish(selected)
     end
 end
 
-return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status,
+return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}

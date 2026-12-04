@@ -726,6 +726,10 @@ local function decide_encounter(frame)
         function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
     out.controlStatus = command_status
     if command_action then out.action = command_action; return out end
+    if commands and commands.objective_opening then
+        local opening=commands.objective_opening(frame,obs,directive)
+        if opening then out.action=opening.action;return out end
+    end
     if push and out.encounterOwnership and not control and not ranged_config and movement and
        not (task_view and (task_view.hold or task_view.task)) and not (spell_invocation and spell_invocation.pending()) then
         local nav=obs.navigation or {}
