@@ -15,6 +15,9 @@ local function guid(s)
 end
 local function alive(p) return p and p.present==true and p.aliveKnown==true and p.alive==true end
 local function revision(s) return s=="0" or guid(s) end
+local function newer_revision(a,b)
+    return revision(a) and revision(b) and (#a>#b or #a==#b and a>b)
+end
 local function key_task_id(s)
     if not id(s) or #s>48 then return false end
     for i=1,#s do local b=byte_at(s,i);if not (b>=48 and b<=57 or b>=65 and b<=90 or b>=97 and b<=122 or b==45 or b==95) then return false end end
@@ -35,7 +38,8 @@ local function uint32(n) return number(n) and n>0 and n<=4294967295 and n%1==0 e
 local function finish(task,reason) task.finishing=task.finishing or reason end
 local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
-        targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast}
+        targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
+        anchor=task.pullAnchor,maxOutwardYards=task.maxOutwardYards}
     if task.kind=="enter_instance" or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
@@ -51,9 +55,10 @@ local function request(v)
     end
     if v.task=="pull_back" then
         if not guid(v.targetGuid) or not guid(v.tankGuid) or not uint32(v.spellId) or
+           v.maxOutwardYards~=nil and (not number(v.maxOutwardYards) or v.maxOutwardYards<=0) or
            not v.deadlineMonotonicMs or v.targetGuid==v.tankGuid then return end
         return {id=v.id,kind=v.task,targetGuid=v.targetGuid,tankGuid=v.tankGuid,spellId=v.spellId,
-            childId="pull:"..v.id,guideGuid=v.tankGuid,destinationGuid=v.tankGuid,
+            childId="pull:"..v.id,guideGuid=v.tankGuid,destinationGuid=v.tankGuid,maxOutwardYards=v.maxOutwardYards,
             responseYards=v.responseYards or M.tuning.pull_regroup_yards,deadline=v.deadlineMonotonicMs}
     end
     if v.task=="rally_to" then
@@ -150,6 +155,13 @@ function M.on_event(event)
            (p.self_guid==task.selfGuid and p.target_guid==task.targetGuid and p.visit_id==task.visitId or
             receipt.outcome=="not_dispatched" and p.admissionRejected==true and p.transport_written==false) then
             task.aimReceipt=receipt
+            if task.maxOutwardYards then
+                task.aimReceiptSequence=event.sequence
+                local raw=task.aimFrom and task.aimFrom.revision
+                if p.transport_written==true and (not task.pullWrittenRevision or newer_revision(raw,task.pullWrittenRevision)) then
+                    task.pullWrittenRevision=raw
+                end
+            end
             if receipt.outcome=="not_dispatched" and p.transport_written==false then finish(task,"pull_aim_not_dispatched") end
         end
     end
@@ -217,7 +229,7 @@ local function status(task,phase)
     return {id=task.id,kind=task.kind,phase=phase,ownerGuid=task.ownerGuid,
             guideGuid=task.guideGuid,destinationGuid=task.destinationGuid,
             targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
-            anchor=task.anchor,responseYards=task.responseYards,reason=task.finishing,
+            anchor=task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
             deadlineMonotonicMs=task.deadline,error=task.refusal}
 end
 local function pulled_to_anchor(obs,task,targets)
@@ -248,14 +260,38 @@ local function returned_pull_aim(task)
         (p.phase=="transport_written" and p.transport_written==true or
          p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false)
 end
+local function pull_position_after_aim(task,self,sequence)
+    if not task.maxOutwardYards or not task.aimRequest then return true end
+    if not returned_pull_aim(task) or not newer_revision(sequence,task.aimReceiptSequence) then return false end
+    -- A written stride has no coordinates in its receipt. A subsequent own
+    -- written pose or a newer received World position supplies the endpoint.
+    return self.positionEstimated==true or not task.pullWrittenRevision or
+        newer_revision(self.positionRevision,task.pullWrittenRevision)
+end
 local function pull_aim(task,obs,sequence,self,rank,from,to)
     local range=math.max(M.tuning.pull_min_range_yards,rank.maxRange-M.tuning.pull_range_padding)
     -- The ready row names the target and range but has no endpoint revisions.
     -- SET_FACING preserves both LOS endpoints. A changed endpoint needs a new check.
+    local moved=not near(task.aimFrom,from,0) or not near(task.aimTo,to,0)
     local check=(self.positionEstimated==true or task.aimReceipt~=nil) and (not returned_pull_aim(task) or
-        (obs.targetMovement or {}).phase~="in_position" or not near(task.aimFrom,from,0) or not near(task.aimTo,to,0))
+        (obs.targetMovement or {}).phase~="in_position" or moved) or task.maxOutwardYards and task.childQueued and moved
     return encounter_movement.for_spell(obs,sequence,task.targetGuid,rank,
         {rangeYards=range,requireFacing=true,recheck=check})
+end
+local function pull_lane_allows(task,tank,tankAt,from,to,rank,step)
+    local limit=task.maxOutwardYards
+    if not limit then return true end
+    local anchor=task.pullAnchor
+    if tank.guid~=task.tankGuid or tank.movementKnown~=true or tank.moving==true or not near(anchor,tankAt,0) or
+       not rank or not number(rank.maxRange) or not near(anchor,to,limit+rank.maxRange) then return false end
+    if step then
+        -- A stopped finite-owner ground approach advances at most 0.2 s at
+        -- 14 yd/s. Reserve three yards in every direction, including detours.
+        -- Other recovery moves do not have that same bound.
+        if step.capability~="approach_target" or step.targetGuid~=task.targetGuid then return false end
+        limit=limit-3
+    end
+    return limit>=0 and near(anchor,from,limit)
 end
 local function pull_step(task,obs,frame,sequence,can_act)
     task.pullReady=nil
@@ -267,19 +303,28 @@ local function pull_step(task,obs,frame,sequence,can_act)
     if task.tankGuid==obs.selfGuid or task.targetGuid==obs.selfGuid then finish(task,"self_target");return end
     local nav=obs.navigation or {}
     local from=position(self,obs.mapId)
-    if not alive(self) or not from or self.positionInferred==true or self.positionEstimated==true and
+    if not alive(self) or not from or self.positionInferred==true or
+       task.maxOutwardYards and (self.guid~=obs.selfGuid or not guid(self.positionRevision)) or self.positionEstimated==true and
        (self.guid~=obs.selfGuid or not guid(self.positionRevision) or self.movementKnown~=true or nav.motionUnconfirmed==true) then
         return waiting("waiting_for_pull_body_witness")
     end
-    if not alive(tank) or not witnessed_position(tank,obs.mapId) then
+    if task.maxOutwardYards then from.revision=self.positionRevision end
+    local tankAt=witnessed_position(tank,obs.mapId)
+    if not alive(tank) or not tankAt then
         if task.sessionId then finish(task,"tank_witness_lost");return end
         return waiting("waiting_for_visible_tank")
     end
     local to=witnessed_position(npc,obs.mapId)
-    if not alive(npc) or not to or npc.attackable~=true then
+    if not alive(npc) or not to or npc.attackable~=true or task.maxOutwardYards and npc.guid~=task.targetGuid then
         finish(task,"pull_target_unavailable");return
     end
     if not task.sessionId then
+        if task.maxOutwardYards then
+            if tank.guid~=task.tankGuid or tank.movementKnown~=true or tank.moving==true then
+                return waiting("waiting_for_stationary_pull_tank")
+            end
+            task.pullAnchor=tankAt
+        end
         task.sessionId,task.selfGuid,task.visitId,task.mapId=obs.sessionId,obs.selfGuid,obs.visitId,obs.mapId
     end
     local victim=attack_victim(obs,task.targetGuid)
@@ -298,15 +343,20 @@ local function pull_step(task,obs,frame,sequence,can_act)
             if can_act and task.cast and task.cast.current and not task.cast.issued and self.movementKnown==true and
                self.moving~=true and nav.motionUnconfirmed~=true and unengaged and npc.protected~=true then
                 local rank=(obs.spells or {})[tostring(task.spellId)]
-                if self.positionEstimated~=true and not task.aimReceipt and not task.childAim then
+                if not pull_position_after_aim(task,self,sequence) then return view end
+                if not pull_lane_allows(task,tank,tankAt,from,to,rank) then finish(task,"pull_outward_lane_unavailable");return end
+                if not task.maxOutwardYards and self.positionEstimated~=true and not task.aimReceipt and not task.childAim then
                     view.pullCastReady=true
-                elseif returned_pull_aim(task) and rank and rank.ready==true and number(rank.maxRange) and
+                elseif (returned_pull_aim(task) or task.maxOutwardYards and not task.aimRequest) and rank and rank.ready==true and number(rank.maxRange) and
                        not near(from,to,math.max(rank.minRange or 0,M.tuning.pull_min_range_yards)) then
                     local result=pull_aim(task,obs,sequence,self,rank,from,to)
                     view.pullCastReady=result.ready
                     local prep=task.cast.preparation
-                    if not result.ready and prep and prep.phase=="stationary_cast_ready" and
-                       (not near(task.aimFrom,from,0) or not near(task.aimTo,to,0)) then
+                    -- The bounded recheck can only replace the child's actual
+                    -- proposed cast in pull_spell_proposal, after its lease check.
+                    if not result.ready and (task.maxOutwardYards or prep and prep.phase=="stationary_cast_ready") and
+                       (not near(task.aimFrom,from,0) or not near(task.aimTo,to,0) or task.maxOutwardYards and not task.aimRequest) then
+                        if not pull_lane_allows(task,tank,tankAt,from,to,rank,result.action) then finish(task,"pull_outward_lane_unavailable");return end
                         view.aimRecheck,view.aimFrom,view.aimTo=result.action,from,to
                     end
                 end
@@ -338,10 +388,13 @@ local function pull_step(task,obs,frame,sequence,can_act)
     task.pullReady=true
     local owner=nav.movementOwner or {}
     if nav.motionUnconfirmed==true then return waiting("waiting_for_pull_motion_confirmation") end
-    if (self.positionEstimated==true and task.aimRequest or task.aimReceipt) and not returned_pull_aim(task) then
+    if ((self.positionEstimated==true or task.maxOutwardYards) and task.aimRequest or task.aimReceipt) and not returned_pull_aim(task) then
         return waiting("waiting_for_pull_aim_receipt")
     end
+    if not pull_position_after_aim(task,self,sequence) then return waiting("waiting_for_pull_position_after_aim") end
+    if task.maxOutwardYards and (self.movementKnown~=true or self.moving==true) then return waiting("waiting_for_stationary_pull_position") end
     local result=pull_aim(task,obs,sequence,self,rank,from,to)
+    if not pull_lane_allows(task,tank,tankAt,from,to,rank,result.action) then finish(task,"pull_outward_lane_unavailable");return end
     if not result.ready then
         if not task.token then
             if owner.active==true then return waiting("movement_owned_elsewhere") end
@@ -374,6 +427,9 @@ local function pull_step(task,obs,frame,sequence,can_act)
             finish(task,"pull_child_request_not_accepted");return
         end
         task.childQueued=true;task.cast=child
+        -- An already-ready raw lane can arm the child without a task-owned
+        -- approach. Keep the endpoints so a moving patrol must recheck LOS.
+        if task.maxOutwardYards and not task.aimRequest then task.aimFrom,task.aimTo=from,to end
     end
     return waiting("arming_one_pull_cast")
 end
@@ -764,6 +820,10 @@ function M.import_state(checkpoint)
             uint32(task.spellId) and task.childId=="pull:"..task.id and number(task.deadline) and
             task.guideGuid==task.tankGuid and task.destinationGuid==task.tankGuid and
             (task.childQueued==nil or type(task.childQueued)=="boolean") and
+            (task.maxOutwardYards==nil and task.pullAnchor==nil or
+             number(task.maxOutwardYards) and task.maxOutwardYards>0 and
+             (task.sessionId==nil and task.pullAnchor==nil or task.sessionId and type(task.pullAnchor)=="table" and
+              number(task.pullAnchor.x) and number(task.pullAnchor.y) and number(task.pullAnchor.z))) and
             number(task.responseYards) and task.responseYards>0
         local rally=type(task)=="table" and task.kind=="rally_to" and guid(task.guideGuid) and
             (task.destinationGuid==nil or guid(task.destinationGuid)) and number(task.responseYards) and
