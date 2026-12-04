@@ -3,6 +3,7 @@ import copy
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -12,7 +13,11 @@ from unittest.mock import patch
 
 loader=importlib.machinery.SourceFileLoader('team_control_tested',str(Path(__file__).with_name('team-control')))
 spec=importlib.util.spec_from_loader(loader.name,loader)
-m=importlib.util.module_from_spec(spec);loader.exec_module(m)
+m=importlib.util.module_from_spec(spec)
+with patch.dict(os.environ,{"AGENT_WOW_SERVER_SSH_HOST":"realm.example.invalid",
+    "AGENT_WOW_SERVER_ROOT":"/srv/warcraft-buddy",
+    "AGENT_WOW_NIX_ADAPTER":"/srv/warcraft-buddy/adapters/fixture/adapter.py"}):
+    loader.exec_module(m)
 
 
 def initial(guid=1,sid='aw-111'):
@@ -550,6 +555,18 @@ class TeamTests(unittest.TestCase):
             m.safe(s,1)
             s[module]['operation']['transportWritten']=True
             with self.assertRaises(m.Error):m.safe(s,1)
+
+
+
+    def test_remote_lifecycle_requires_configured_host_and_bound_adapter(self):
+        with patch.object(m,"REMOTE_HOST",""),patch.object(m.subprocess,"run") as run:
+            with self.assertRaisesRegex(m.Error,"AGENT_WOW_SERVER_SSH_HOST"):
+                m.Adapter().call(5,"status",{})
+            run.assert_not_called()
+        with patch.object(m,"MAIN_ADAPTER","/outside/project/adapter.py"),patch.object(m.subprocess,"run") as run:
+            with self.assertRaises(m.Error):
+                m.Adapter().call(5,"status",{})
+            run.assert_not_called()
 
 
 if __name__=='__main__':unittest.main()

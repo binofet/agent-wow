@@ -37,11 +37,14 @@ CONTROLS = (('assist', 'buddy-actions.assist', 'assisting'),
             ('recovery', 'buddy-actions.recovery', 'enabled'), ('follow', 'buddy-actions.follow', 'following'))
 TERMINAL = {'COMPLETE', 'FAILED', 'OUTCOME_UNCONFIRMED', 'NEEDS_GM_HELP'}
 TEAM_ACTIONS = ('RESET', 'UNSTUCK', 'RECOVER_TO_OWNER')
-SSH = ['ssh', '-i', str(Path.home()/'.ssh/id_ed5519_quasar'), '-o', 'IdentitiesOnly=yes',
-       '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', 'quasar']
-MAIN_ADAPTER = '/home/jmax/dev/warcraft_buddy/dev/team-body'
+REMOTE_HOST = os.environ.get("AGENT_WOW_SERVER_SSH_HOST", "")
+REMOTE_ROOT = os.environ.get("AGENT_WOW_SERVER_ROOT", "").rstrip("/")
+IDENTITY_FILE = os.environ.get("AGENT_WOW_SERVER_SSH_IDENTITY")
+SSH = ["ssh"] + (["-i", str(Path(IDENTITY_FILE).expanduser()), "-o", "IdentitiesOnly=yes"] if IDENTITY_FILE else [])
+SSH += ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", REMOTE_HOST]
+MAIN_ADAPTER = str(Path(REMOTE_ROOT)/"dev/team-body") if REMOTE_ROOT else None
 NIX_ADAPTER_SHA = 'f67e83f9f2a0f1230de74525f7c04e0bf3d985023c9410b3b9ced365ed266896'
-NIX_ADAPTER = '/home/jmax/dev/warcraft_buddy/config/autonomy/uther-roster/account02/versioned-launcher/team-control-adapters/'+NIX_ADAPTER_SHA+'/adapter.py'
+NIX_ADAPTER = os.environ.get("AGENT_WOW_NIX_ADAPTER")
 NIX_CORE = 'f674abe268d2ec0c83a704243415fc1cf111a6b8c65ae96d04339bb28cb89be3'
 NIX_LAUNCHER = '54a498f4b94d5c9b2fb1b0bf9b91d19aecdd6914036301a14141d0fe7ae2ca33'
 NIX_KEYS = {'guid', 'rpcPort', 'online', 'ownedProfile', 'pid', 'startTicks', 'exeDevice', 'exeInode',
@@ -295,8 +298,12 @@ class Adapter:
         return out
     def call(self, guid, operation, params):
         check(guid in ROSTER and operation in ('status', 'stop', 'start'), 'Fixed lifecycle operation required')
+        check(REMOTE_HOST and not REMOTE_HOST.startswith("-") and Path(REMOTE_ROOT).is_absolute(),
+              "Set AGENT_WOW_SERVER_SSH_HOST and absolute AGENT_WOW_SERVER_ROOT before remote lifecycle actions")
         path = MAIN_ADAPTER if guid != 8 else self.nix_path
-        check(path is not None and re.fullmatch('/home/jmax/dev/warcraft_buddy/[A-Za-z0-9_./-]+', path)
+        if guid == 8:
+            check(path, "Set AGENT_WOW_NIX_ADAPTER to the reviewed adapter inside AGENT_WOW_SERVER_ROOT")
+        check(path is not None and re.fullmatch(re.escape(REMOTE_ROOT) + r'/[A-Za-z0-9_./-]+', path)
               and '..' not in Path(path).parts, 'Nix maintained adapter is not bound')
         # Fixed local configuration path, never a field from the addon request.
         body = params
