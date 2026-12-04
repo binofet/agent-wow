@@ -103,6 +103,8 @@ message UseItemOnObjectRequest {
   uint64 object_guid = 8;
   uint32 object_entry = 9;
   uint64 expected_object_position_revision = 10;
+  // Required only for keyring use: exact owned idle exploration lease.
+  string interaction_token = 11;
 }
 message ItemOnObjectReceiptRequest { string session_id = 1; uint64 self_guid = 2; string request_id = 3; }
 message GlyphSocket {

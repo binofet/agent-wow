@@ -596,7 +596,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 					revision, questRevision, backpackRevision, inventoryEpoch := p.positionRevision, p.questRevision, p.backpackRevision, p.inventoryEpoch
 					selfMap := players[0]
 					self := guid == players[0].guid
-					*p = observed{guid: guid, positionRevision: revision, present: true, isSelf: self, questLogKnown: self, questRevision: questRevision, backpackKnown: self, backpackRevision: backpackRevision, mainhandKnown: self, offhandKnown: self, copperKnown: self, xpKnown: self, nextLevelXPKnown: self, skillsKnown: self, freePrimaryKnown: self, bagSlotsKnown: self, equipmentKnown: self, inventoryEpoch: inventoryEpoch}
+					*p = observed{guid: guid, positionRevision: revision, present: true, isSelf: self, questLogKnown: self, questRevision: questRevision, backpackKnown: self, keyringKnown: self, backpackRevision: backpackRevision, mainhandKnown: self, offhandKnown: self, copperKnown: self, xpKnown: self, nextLevelXPKnown: self, skillsKnown: self, freePrimaryKnown: self, bagSlotsKnown: self, equipmentKnown: self, inventoryEpoch: inventoryEpoch}
 					if self {
 						p.receivedOwnCreate = true
 						p.ammoKnown = true // Own CREATE omits the selected-ammo zero baseline.
@@ -1073,6 +1073,10 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 				if field >= playerBagsFirst && field < playerBagsFirst+8 {
 					slot, shift := (field-playerBagsFirst)/2, uint((field-playerBagsFirst)%2*32)
 					p.bags[slot] = p.bags[slot]&^(uint64(0xffffffff)<<shift) | uint64(v)<<shift
+				}
+				if field >= playerKeyringFirst && field < playerKeyringFirst+64 {
+					slot, shift := (field-playerKeyringFirst)/2, uint((field-playerKeyringFirst)%2*32)
+					p.keyring[slot] = p.keyring[slot]&^(uint64(0xffffffff)<<shift) | uint64(v)<<shift
 				}
 				if field >= backpackFirst && field < backpackFirst+32 {
 					slot, half := (field-backpackFirst)/2, (field-backpackFirst)%2

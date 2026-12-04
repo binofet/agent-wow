@@ -859,8 +859,10 @@ type UseItemOnObjectRequest struct {
 	ObjectGuid                     uint64                 `protobuf:"varint,8,opt,name=object_guid,json=objectGuid,proto3" json:"object_guid,omitempty"`
 	ObjectEntry                    uint32                 `protobuf:"varint,9,opt,name=object_entry,json=objectEntry,proto3" json:"object_entry,omitempty"`
 	ExpectedObjectPositionRevision uint64                 `protobuf:"varint,10,opt,name=expected_object_position_revision,json=expectedObjectPositionRevision,proto3" json:"expected_object_position_revision,omitempty"`
-	unknownFields                  protoimpl.UnknownFields
-	sizeCache                      protoimpl.SizeCache
+	// Required only for keyring use: exact owned idle exploration lease.
+	InteractionToken string `protobuf:"bytes,11,opt,name=interaction_token,json=interactionToken,proto3" json:"interaction_token,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *UseItemOnObjectRequest) Reset() {
@@ -961,6 +963,13 @@ func (x *UseItemOnObjectRequest) GetExpectedObjectPositionRevision() uint64 {
 		return x.ExpectedObjectPositionRevision
 	}
 	return 0
+}
+
+func (x *UseItemOnObjectRequest) GetInteractionToken() string {
+	if x != nil {
+		return x.InteractionToken
+	}
+	return ""
 }
 
 type ItemOnObjectReceiptRequest struct {
@@ -1496,7 +1505,7 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"\x14target_creature_guid\x18\x06 \x01(\x04R\x12targetCreatureGuid\x12=\n" +
 	"\x1bexpected_quest_log_revision\x18\a \x01(\x04R\x18expectedQuestLogRevision\x12>\n" +
 	"\x1bexpected_inventory_revision\x18\b \x01(\x04R\x19expectedInventoryRevision\x12,\n" +
-	"\x12expected_item_guid\x18\t \x01(\x04R\x10expectedItemGuid\"\xc6\x03\n" +
+	"\x12expected_item_guid\x18\t \x01(\x04R\x10expectedItemGuid\"\xf3\x03\n" +
 	"\x16UseItemOnObjectRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -1511,7 +1520,8 @@ const file_modules_buddy_quest_items_quest_items_proto_rawDesc = "" +
 	"objectGuid\x12!\n" +
 	"\fobject_entry\x18\t \x01(\rR\vobjectEntry\x12I\n" +
 	"!expected_object_position_revision\x18\n" +
-	" \x01(\x04R\x1eexpectedObjectPositionRevision\"w\n" +
+	" \x01(\x04R\x1eexpectedObjectPositionRevision\x12+\n" +
+	"\x11interaction_token\x18\v \x01(\tR\x10interactionToken\"w\n" +
 	"\x1aItemOnObjectReceiptRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +

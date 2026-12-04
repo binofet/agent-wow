@@ -15,6 +15,11 @@ local function guid(s)
 end
 local function alive(p) return p and p.present==true and p.aliveKnown==true and p.alive==true end
 local function revision(s) return s=="0" or guid(s) end
+local function key_task_id(s)
+    if not id(s) or #s>48 then return false end
+    for i=1,#s do local b=byte_at(s,i);if not (b>=48 and b<=57 or b>=65 and b<=90 or b>=97 and b<=122 or b==45 or b==95) then return false end end
+    return true
+end
 local function position(p,map)
     if not p or p.present~=true or p.positionKnown~=true or p.mapKnown~=true or p.mapId~=map then return end
     local x,y,z=p.x or 0,p.y or 0,p.z or 0
@@ -39,6 +44,11 @@ local function request(v)
     if not id(v.id) or v.ownerGuid~=nil and not guid(v.ownerGuid) or
        v.responseYards~=nil and (not number(v.responseYards) or v.responseYards<=0) or
        v.deadlineMonotonicMs~=nil and (not number(v.deadlineMonotonicMs) or v.deadlineMonotonicMs<0) then return end
+    if v.task=="use_owned_key" then
+        if not state.observed or not key_task_id(v.id) or not guid(v.keyGuid) or not guid(v.objectGuid) or
+           not uint32(v.keyEntry) or not uint32(v.objectEntry) or not uint32(v.spellId) then return end
+        return {id=v.id,kind=v.task,keyGuid=v.keyGuid,keyEntry=v.keyEntry,objectGuid=v.objectGuid,objectEntry=v.objectEntry,spellId=v.spellId}
+    end
     if v.task=="pull_back" then
         if not guid(v.targetGuid) or not guid(v.tankGuid) or not uint32(v.spellId) or
            not v.deadlineMonotonicMs or v.targetGuid==v.tankGuid then return end
@@ -60,13 +70,76 @@ local function request(v)
             deadline=v.deadlineMonotonicMs,stage="requested"}
 end
 
+-- Explicit owned-key use shares the existing task slot and action ledger.
+local function key_event(task,event)
+    local op=task and task.keyPending;local r=event.receipt
+    if not op or not r then return end
+    local p=r.payload or {}
+    if p.policy_request_id~=op.id or p.capability~=op.capability then return end
+    task.keyReceipt=r
+    if op.capability=="use_item_on_object" and type(p.result)=="table" then task.keyUse=p.result end
+    if r.outcome=="unknown" or p.reconciliationRequired==true then task.keyUnknown=true;return end
+    task.keyPending=nil
+    if r.outcome=="not_dispatched" or r.outcome=="failed" then
+        if op.capability=="release_interaction" then
+            if r.outcome=="not_dispatched" then task.keyReleaseRefused=true;task.keyReleaseAfter=event.sequence or (state.observed or {}).sequence
+            else task.keyUnknown=true end
+        else finish(task,"key_operation_not_dispatched") end
+        return
+    end
+    local result=p.result or {}
+    if op.capability=="acquire_idle_interaction" then
+        if r.outcome=="confirmed" and type(result.token)=="string" and result.token~="" and
+           (result.state or {}).interactionOwner=="exploration" then task.token=result.token;task.keyStage="use"
+        else task.keyUnknown=true end
+    elseif op.capability=="release_interaction" then
+        if p.phase=="interaction_released" and p.self_guid==task.selfGuid and p.visit_id==task.visitId then task.token=nil
+        else task.keyUnknown=true end
+    elseif op.capability=="use_item_on_object" then
+        task.keyUse=result
+        if result.transportWritten==true and result.writeUnconfirmed~=true then task.keyStage="receipt"
+        else task.keyUnknown=true end
+    elseif op.capability=="item_on_object_receipt" then
+        task.keyUse=result
+        if result.writeUnconfirmed==true then task.keyUnknown=true
+        elseif result.serverFailureCode~=nil then finish(task,"key_realm_refused")
+        else task.keyStage="observe_effect" end
+    elseif op.capability=="owned_item_observation" then
+        local w,k=result.world or {},result.keyring or {}
+        if k.selfGuid~=task.selfGuid or k.visitRevision~=task.visitId or w.visitRevision~=task.visitId then finish(task,"key_observation_changed");return end
+        local object
+        for _,g in ipairs(w.requestedGameObjects or {}) do if g.guid==task.objectGuid then object=g end end
+        if not object or object.entry~=task.objectEntry or object.present~=true or object.typeKnown~=true or object.gameObjectType~=0 or
+           object.mapKnown~=true or object.mapId~=task.mapId or object.stateKnown~=true or object.flagsKnown~=true then finish(task,"key_door_unavailable");return end
+        if task.keyStage=="observe_effect" then
+            if object.state==0 and tonumber(k.worldPacketCount or "0")>tonumber(task.keyObservedPackets or "0") then
+                task.keyEffect={kind="door_open_observed",objectGuid=object.guid,worldPacketCount=k.worldPacketCount}
+                finish(task,"door_open_observed")
+            else task.keyStage="receipt" end
+            return
+        end
+        if object.state==0 then finish(task,"door_already_open");return end
+        if object.state~=1 or k.known~=true or not guid(k.inventoryRevision) then finish(task,"key_inventory_unavailable");return end
+        local source
+        for _,i in ipairs(k.slots or {}) do
+            if i.itemGuid==task.keyGuid and i.entry==task.keyEntry and i.metadataKnown==true and i.bag==255 and
+               number(i.slot) and i.slot>=0 and i.slot<32 and number(i.stackCount) and i.stackCount>0 then source=i end
+        end
+        if not source or not guid(object.positionRevision) then finish(task,"selected_key_unavailable");return end
+        task.keySource={bag=source.bag,slot=source.slot,itemGuid=source.itemGuid,entry=source.entry,count=source.stackCount}
+        task.keyInventoryRevision=k.inventoryRevision;task.keyObjectRevision=object.positionRevision
+        task.keyObservedPackets=k.worldPacketCount;task.keyStage="lease"
+    end
+end
+
 function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
-                        followRevision=(o.navigation or {}).followRevision}
+                        followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
     end
     local task=state.current
+    if task and task.kind=="use_owned_key" then key_event(task,event) end
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     local receipt=event.receipt
@@ -119,7 +192,7 @@ function M.on_event(event)
         if state.next and (v.id==nil or v.id==state.next.id) then
             state.retired[state.next.id]="canceled";state.next=nil
         end
-    elseif v.task=="wait_here" or v.task=="wait_for_pull" or destination_task(v.task) or v.task=="rally_to" or v.task=="party_summon" or v.task=="pull_back" then
+    elseif v.task=="wait_here" or v.task=="wait_for_pull" or destination_task(v.task) or v.task=="rally_to" or v.task=="party_summon" or v.task=="pull_back" or v.task=="use_owned_key" then
         local next_task
         if v.task=="party_summon" then next_task=summoning and summoning.request(v)
         elseif destination_task(v.task) then next_task=instance_entry and instance_entry.request(v,state.observed)
@@ -305,6 +378,41 @@ local function pull_step(task,obs,frame,sequence,can_act)
     return waiting("arming_one_pull_cast")
 end
 
+local function key_step(task,obs,frame,can_act)
+    local bound=task.requested or obs
+    task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
+    local view={task=task,hold=true,stationary=true,status=status(task,task.keyUnknown and "key_outcome_unknown" or task.keyStage or "observing_owned_key")}
+    if task.keyPending or task.keyUnknown then return view end
+    local self=(obs.players or {})[obs.selfGuid]
+    if task.sessionId~=obs.sessionId or task.selfGuid~=obs.selfGuid or task.visitId~=obs.visitId or task.mapId~=obs.mapId then
+        finish(task,"key_body_or_visit_changed");task.token=nil
+    elseif self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
+    local a={sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId}
+    if task.finishing and task.token and task.keyReleaseRefused then
+        local current=state.observed or {};local after=task.keyReleaseAfter;local now=current.sequence
+        local fresh=guid(after) and guid(now) and (#now>#after or #now==#after and now>after)
+        local lease=obs.interaction
+        if fresh and current.sessionId==task.sessionId and current.selfGuid==task.selfGuid and current.visitId==task.visitId and current.mapId==task.mapId and
+           type(lease)=="table" and type(lease.owner)=="string" and type(lease.token)=="string" and
+           (lease.owner~="exploration" or lease.token~=task.token) then task.token=nil
+        else view.status=status(task,"waiting_for_key_lease_release");return view end
+    end
+    if task.finishing then
+        if task.token then a.capability="release_interaction";a.owner="exploration";a.token=task.token
+        else pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,use=task.keyUse,effect=task.keyEffect});return {status=state.last} end
+    elseif task.keyStage=="lease" then
+        a.capability="acquire_idle_interaction";a.owner="exploration";a.leaseMs=30000
+    elseif task.keyStage=="receipt" then
+        a.capability="item_on_object_receipt";a.requestId="key_"..task.id
+    elseif task.keyStage=="use" then
+        a.capability="use_item_on_object";a.requestId="key_"..task.id;a.source=task.keySource;a.spellId=task.spellId
+        a.expectedInventoryRevision=task.keyInventoryRevision;a.objectGuid=task.objectGuid;a.objectEntry=task.objectEntry
+        a.expectedObjectPositionRevision=task.keyObjectRevision;a.interactionToken=task.token
+    else a.capability="owned_item_observation";a.objectEntry=task.objectEntry end
+    if can_act and type(frame.pending)=="table" and #frame.pending==0 then view.action=a end
+    return view
+end
+
 -- Called once per current observation. Proposals do not reserve an operation:
 -- commit() is called only if the encounter scheduler actually selects it.
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
@@ -318,6 +426,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if view.done then pop(task,view.status) end
         return view
     end
+    if task.kind=="use_owned_key" then return key_step(task,obs,frame,can_act) end
     local players=obs.players or {}
     local self=players[obs.selfGuid]
     local bound=task.sessionId and task or task.requested
@@ -541,6 +650,12 @@ function M.step(...)
 end
 
 function M.commit(view,chosen)
+    if view and view.task and view.task.kind=="use_owned_key" and chosen and chosen==view.action then
+        local task=view.task;task.keySerial=(task.keySerial or 0)+1
+        local request="key_"..task.id.."_"..task.keySerial
+        task.keyPending={id=request,capability=chosen.capability}
+        return request
+    end
     if view and view.stationary and chosen and chosen==view.action and chosen.capability=="stop_movement" then
         view.task.stopIssued=true
     end
@@ -653,8 +768,9 @@ function M.import_state(checkpoint)
         local rally=type(task)=="table" and task.kind=="rally_to" and guid(task.guideGuid) and
             (task.destinationGuid==nil or guid(task.destinationGuid)) and number(task.responseYards) and
             task.responseYards>0 and number(task.deadline)
+        local key=type(task)=="table" and task.kind=="use_owned_key" and key_task_id(task.id) and guid(task.keyGuid) and guid(task.objectGuid) and uint32(task.keyEntry) and uint32(task.objectEntry) and uint32(task.spellId)
         local summon=summoning and summoning.validate(task)
-        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not summon and (not instance_entry or not instance_entry.validate(task))) or
+        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not summon and not key and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
            task.kind=="wait_here" and (task.deadline~=nil or task.followRevision~=nil and not revision(task.followRevision)) or
            task.token~=nil and (type(task.token)~="string" or #task.token==0) or

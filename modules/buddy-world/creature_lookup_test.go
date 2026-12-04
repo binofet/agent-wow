@@ -274,8 +274,12 @@ func TestRequestedCreatureDescriptorUsesExistingSnapshotAlias(t *testing.T) {
 		t.Fatal("missing buddy-world descriptor")
 	}
 	method, ok := module.RPC("snapshot")
-	if !ok || method.Path() != "/warcraftbuddy.world.v1.BuddyWorld/Snapshot" || len(module.Manifest().RPC) != 7 {
+	if !ok || method.Path() != "/warcraftbuddy.world.v1.BuddyWorld/Snapshot" || len(module.Manifest().RPC) != 8 {
 		t.Fatal("snapshot/discovery observation aliases changed")
+	}
+	keyring, ok := module.RPC("own_keyring")
+	if !ok || keyring.Path() != "/warcraftbuddy.world.v1.OwnKeyring/Read" || keyring.Descriptor().Input().FullName() != "warcraftbuddy.world.v1.OwnKeyringRequest" || keyring.Descriptor().Output().FullName() != "warcraftbuddy.world.v1.OwnKeyringResponse" {
+		t.Fatal("own-only keyring read descriptor missing")
 	}
 	ship, ok := module.RPC("query_moving_transport_template")
 	if !ok || ship.Descriptor().Input().FullName() != "warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest" || ship.Descriptor().Output().FullName() != "warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse" {

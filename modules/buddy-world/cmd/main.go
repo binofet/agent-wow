@@ -76,6 +76,7 @@ func run() error {
 		fmt.Fprintln(os.Stderr, "combat journal persistence unavailable:", journalErr)
 	}
 	worldv1.RegisterBuddyWorldServer(server, service)
+	worldv1.RegisterOwnKeyringServer(server, service)
 	readiness := health.NewServer()
 	grpc_health_v1.RegisterHealthServer(server, readiness)
 	readiness.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)

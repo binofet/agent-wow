@@ -55,6 +55,7 @@ type Service struct {
 	clientControlLost, clientControlRestoring bool
 
 	actionsv1.UnimplementedBuddyActionsServer
+	actionsv1.UnimplementedOwnedItemInteractionGuardServer
 	actionsv1.UnimplementedBuddyGossipServer
 	mu                                         sync.Mutex
 	session                                    sessionAPI

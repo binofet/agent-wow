@@ -1,0 +1,25 @@
+syntax = "proto3";
+package warcraftbuddy.actions.v1;
+option go_package = "github.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1";
+import "api/module/v1/session.proto";
+import "modules/buddy-world/world.proto";
+message GameObjectGroundRequest {
+ string session_id = 1;
+ uint64 self_guid = 2;
+ uint64 visit_id = 3;
+ string token = 4;
+ uint64 object_guid = 5;
+ uint32 object_entry = 6;
+ uint64 expected_position_revision = 7;
+}
+message GameObjectGroundResponse {
+ agentwow.module.v1.TransportScope source_scope = 1;
+ warcraftbuddy.world.v1.GameObjectState object = 2;
+ uint64 world_packet_count = 3;
+}
+message GameObjectItemGuardRequest { GameObjectGroundRequest ground = 1; uint64 expected_world_packet_count = 2; bytes payload = 3; }
+message GameObjectItemGuardResponse { bool transport_written = 1; bool write_unconfirmed = 2; bool not_dispatched = 3; string reason = 4; agentwow.module.v1.TransportScope source_scope = 5; }
+service OwnedItemInteractionGuard {
+ // Private module callback: intentionally absent from reflected manifest RPCs.
+ rpc GuardItem(GameObjectItemGuardRequest) returns (GameObjectItemGuardResponse);
+}

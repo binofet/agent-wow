@@ -35,6 +35,8 @@ func clearInventoryContext(p *observed) {
 	if !p.isSelf {
 		return
 	}
+	p.keyringKnown = false
+	p.keyring = [32]uint64{}
 	p.bagSlotsKnown = false
 	p.bags = [4]uint64{}
 	p.ammoKnown = false
@@ -165,6 +167,13 @@ func (s *observations) protectedItem(guid uint64) bool {
 	if p.equipmentKnown {
 		for _, g := range p.equipment {
 			if g == guid {
+				return true
+			}
+		}
+	}
+	if p.keyringKnown {
+		for _, g := range p.keyring {
+			if g != 0 && g == guid {
 				return true
 			}
 		}

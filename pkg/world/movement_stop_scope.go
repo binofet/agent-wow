@@ -18,6 +18,31 @@ import (
 // the owner loop writes it. World/Actions queues can lag a same-map entry.
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
+	if _, valid, supplied := modcb.IncomingOwnedKeyItem(ctx); supplied || modcb.KeyringItemInput(op, body) {
+		if _, ok := ctx.Deadline(); !ok {
+			return modcb.PacketNotDispatchedError("owned item requires its actual lease deadline")
+		}
+		if !valid || !modsession.HasOwnedKeyGuard(ctx) || ctx.Err() != nil || requested == nil || !modcb.ValidOwnedKeyItem(op, body) || e.taxiBody.active() {
+			return modcb.PacketNotDispatchedError("invalid or unscoped owned-key input")
+		}
+		source := e.ownMovementReport
+		if source.GetOpcode() != opcode.MSGMoveStop || !proto.Equal(source.GetTransportScope(), requested) {
+			if sameBodyScope(source.GetTransportScope(), requested) && source.GetTransportScope().GetMotionRevision() >= requested.MotionRevision {
+				return modcb.PacketNotDispatchedError("owned key before write: newer client movement")
+			}
+			e.s.mu.RLock()
+			source = e.s.parsedOwnPose
+			e.s.mu.RUnlock()
+		}
+		if reason := e.stationaryNPCSourceReason(modsession.WithSettledBodySource(ctx), source, requested); reason != "" {
+			return modcb.PacketNotDispatchedError("owned key before write: " + reason)
+		}
+		i, ok := movementinfo.OwnFrame(source.Payload, requested.SelfGuid)
+		if !ok || !movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) || i.Flags&0xff != 0 || i.TransportPresent {
+			return modcb.PacketNotDispatchedError("owned key requires stationary ground source")
+		}
+		return e.transport.reserve(op, body, requested)
+	}
 	if op == opcode.CMSGCreatureQuery && requested != nil {
 		return e.transport.reserveCreatureQuery(ctx, body, requested)
 	}

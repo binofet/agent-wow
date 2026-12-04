@@ -56,6 +56,8 @@ type observed struct {
 	questLogKnown               bool
 	questLog                    [25][5]uint32
 	questRevision               uint64
+	keyringKnown                bool
+	keyring                     [32]uint64
 	backpackKnown               bool
 	backpack                    [16]uint64
 	backpackRevision            uint64
@@ -101,6 +103,7 @@ type observed struct {
 
 type Service struct {
 	worldv1.UnimplementedBuddyWorldServer
+	worldv1.UnimplementedOwnKeyringServer
 	mu                           sync.Mutex
 	state                        observations
 	now                          func() time.Time
@@ -352,7 +355,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		if old.freePrimaryKnown != current.freePrimaryKnown || old.freePrimary != current.freePrimary {
 			next.freePrimaryRevision++
 		}
-		if s.state.inventoryView() != next.inventoryView() {
+		if s.state.inventoryView() != next.inventoryView() || s.state.keyringView() != next.keyringView() {
 			next.inventoryRevision++
 		}
 		if s.state.equipmentView() != next.equipmentView() {

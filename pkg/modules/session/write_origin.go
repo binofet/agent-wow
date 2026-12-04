@@ -147,3 +147,15 @@ func CreatureTemplateSourceCurrent(ctx context.Context, guid uint64) bool {
 	current, _ := ctx.Value(creatureTemplateSourceKey{}).(func(uint64) bool)
 	return current != nil && current(guid)
 }
+
+// Only the authenticated Actions callback can carry an item frame while its
+// native interaction mutex and original lease deadline remain held.
+type ownedKeyGuardKey struct{}
+
+func WithOwnedKeyGuard(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownedKeyGuardKey{}, true)
+}
+func HasOwnedKeyGuard(ctx context.Context) bool {
+	v, _ := ctx.Value(ownedKeyGuardKey{}).(bool)
+	return v
+}

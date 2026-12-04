@@ -7,6 +7,7 @@ compose:
 grpc:
   descriptor_set: module.pb
 rpc:
+  own_keyring: /warcraftbuddy.world.v1.OwnKeyring/Read
   combat_events: /warcraftbuddy.world.v1.BuddyWorld/CombatEvents
   snapshot: /warcraftbuddy.world.v1.BuddyWorld/Snapshot
   query_moving_transport_template: /warcraftbuddy.world.v1.BuddyWorld/QueryMovingTransportTemplate
@@ -93,6 +94,7 @@ packets:
   MSG_MOVE_START_DESCEND: /warcraftbuddy.world.v1.BuddyWorld/OnPacket
 
 script_api:
+  own_keyring: {effect: read, description: "Read only this observed body and visit's32 actual private keyring slots with owned item metadata and inventory revision."}
   combat_events: {effect: read}
   snapshot: {effect: read}
   complete_spline:

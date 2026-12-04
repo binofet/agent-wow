@@ -875,7 +875,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ñ3
+ž4
 +modules/buddy-quest-items/quest_items.protowarcraftbuddy.questitems.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto"|
 ItemBinding
 bag (Rbag
@@ -959,7 +959,7 @@ request_id (	R	requestId
 target_creature_guid (RtargetCreatureGuid=
 expected_quest_log_revision (RexpectedQuestLogRevision>
 expected_inventory_revision (RexpectedInventoryRevision,
-expected_item_guid	 (RexpectedItemGuid"Æ
+expected_item_guid	 (RexpectedItemGuid"ó
 UseItemOnObjectRequest
 
 session_id (	R	sessionId
@@ -974,7 +974,8 @@ request_id (	R	requestId
 objectGuid!
 object_entry	 (RobjectEntryI
 !expected_object_position_revision
- (RexpectedObjectPositionRevision"w
+ (RexpectedObjectPositionRevision+
+interaction_token (	RinteractionToken"w
 ItemOnObjectReceiptRequest
 
 session_id (	R	sessionId

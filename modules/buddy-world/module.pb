@@ -875,3 +875,18 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
+ö
+!modules/buddy-world/keyring.protowarcraftbuddy.world.v1modules/buddy-world/world.proto"W
+OwnKeyringRequest
+	self_guid (RselfGuid%
+visit_revision (RvisitRevision"‡
+OwnKeyringResponse
+	self_guid (RselfGuid%
+visit_revision (RvisitRevision-
+inventory_revision (RinventoryRevision
+known (Rknown:
+slots (2$.warcraftbuddy.world.v1.BackpackSlotRslots,
+world_packet_count (RworldPacketCount2k
+
+OwnKeyring]
+Read).warcraftbuddy.world.v1.OwnKeyringRequest*.warcraftbuddy.world.v1.OwnKeyringResponseB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
