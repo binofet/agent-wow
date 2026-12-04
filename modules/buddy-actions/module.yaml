@@ -8,6 +8,7 @@ compose:
 grpc:
   descriptor_set: module.pb
 rpc:
+  observed_gameobject_ground: /warcraftbuddy.actions.v1.ObservedGameObjectGround/Inspect
   gossip_observation: /warcraftbuddy.actions.v1.BuddyGossip/GossipObservation
   gossip_interact: /warcraftbuddy.actions.v1.BuddyGossip/GossipInteract
   summoning_observation: /warcraftbuddy.actions.v1.BuddyActions/ObserveSummoning
@@ -134,6 +135,7 @@ lifecycle:
   before_logout: /warcraftbuddy.actions.v1.BuddyActions/BeforeLogout
 
 script_api:
+  observed_gameobject_ground: {effect: read, description: "Verify a selected visible door against an owned idle lease, current stationary body, range and static line of sight. Does not write or use the object."}
   gossip_observation: {effect: read, description: Read this body's received NPC menu and options and its last interaction receipt}
   gossip_interact: {effect: mutation, description: Open one observed NPC conversation or select one current wire option under an owned exploration idle lease. A write or menu closure makes no claim about the gameplay effect.}
   summoning_observation: {effect: read, description: Observe the latest summoning object use and genuine incoming player summon offer for this body}

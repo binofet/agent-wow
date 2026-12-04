@@ -134,13 +134,16 @@ func useBucket(bag, slot uint32, item uint64, count byte, dst point) ([]byte, er
 }
 
 func useItemHeader(bag, slot uint32, item uint64, count byte, spell, mask uint32) ([]byte, error) {
-	if bag > 4 || bag == 0 && slot >= 16 || bag > 0 && slot >= 36 || item>>48 != 0x4000 || item&0xffffffffffff == 0 || spell == 0 {
+	if (bag > 4 && bag != 255) || bag == 0 && slot >= 16 || bag > 0 && bag <= 4 && slot >= 36 || bag == 255 && slot >= 32 || item>>48 != 0x4000 || item&0xffffffffffff == 0 || spell == 0 {
 		return nil, malformed
 	}
 	p := make([]byte, 24)
 	p[0], p[1], p[2] = byte(18+bag), byte(slot), count
 	if bag == 0 {
 		p[0], p[1] = 255, byte(23+slot)
+	}
+	if bag == 255 {
+		p[0], p[1] = 255, byte(86+slot)
 	}
 	binary.LittleEndian.PutUint32(p[3:], spell)
 	binary.LittleEndian.PutUint64(p[7:], item)

@@ -35,6 +35,8 @@ func clearInventoryContext(p *observed) {
 	if !p.isSelf {
 		return
 	}
+	p.keyringKnown = false
+	p.keyring = [32]uint64{}
 	p.bagSlotsKnown = false
 	p.bags = [4]uint64{}
 	p.ammoKnown = false

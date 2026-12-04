@@ -56,7 +56,7 @@ func (s *Service) observeCarriedItem(ctx context.Context, q *qv1.UseItemOnObject
 	if err := s.invoke(ctx, "buddy-actions", "status", &emptypb.Empty{}, a); err != nil {
 		return nil, err
 	}
-	if a.SessionId != q.SessionId || a.SelfGuid != q.SelfGuid || a.MotionUnconfirmed || a.CastPending || a.InteractionOwner != "" {
+	if a.SessionId != q.SessionId || a.SelfGuid != q.SelfGuid || a.MotionUnconfirmed || a.CastPending || a.InteractionOwner != "" && !(q.GetSource().GetBag() == 255 && a.InteractionOwner == "exploration") {
 		return nil, errors.New("current body has an unresolved or competing interaction")
 	}
 	w := &worldv1.SnapshotResponse{}
@@ -77,6 +77,23 @@ func (s *Service) observeCarriedItem(ctx context.Context, q *qv1.UseItemOnObject
 	var bag view
 	if err := bag.readCarriedItems(w); err != nil {
 		return nil, err
+	}
+	if q.Source.Bag == 255 {
+		keys := &worldv1.OwnKeyringResponse{}
+		if err := s.invoke(ctx, "buddy-world", "own_keyring", &worldv1.OwnKeyringRequest{SelfGuid: q.SelfGuid, VisitRevision: q.VisitRevision}, keys); err != nil {
+			return nil, err
+		}
+		if !keys.Known || keys.SelfGuid != q.SelfGuid || keys.VisitRevision != q.VisitRevision || keys.InventoryRevision != w.InventoryRevision || keys.WorldPacketCount != w.ObservedPackets+w.IgnoredPackets+w.MalformedPackets || len(keys.Slots) != 32 {
+			return nil, errors.New("complete current own keyring required")
+		}
+		for n, i := range keys.Slots {
+			if i == nil || i.Bag != 255 || i.Slot != uint32(n) {
+				return nil, errors.New("invalid keyring slot observation")
+			}
+			if i.ItemGuid == q.Source.ItemGuid && i.MetadataKnown {
+				bag.items[i.ItemGuid] = &qv1.ItemBinding{Bag: 255, Slot: i.Slot, ItemGuid: i.ItemGuid, Entry: i.Entry, Count: i.StackCount}
+			}
+		}
 	}
 	if !proto.Equal(bag.items[q.Source.ItemGuid], q.Source) {
 		return nil, errors.New("selected carried item, slot or stack changed")
@@ -105,6 +122,13 @@ func (s *Service) observeCarriedItem(ctx context.Context, q *qv1.UseItemOnObject
 	if !found {
 		return nil, errors.New("selected object is no longer visible")
 	}
+	if q.Source.Bag == 255 {
+		for _, g := range w.RequestedGameObjects {
+			if g.Guid == q.ObjectGuid && (!g.TypeKnown || g.GameObjectType != 0 || !g.StateKnown || g.State != 1 || !g.FlagsKnown || g.Flags&(1|0x10) != 0) {
+				return nil, errors.New("selected keyring use requires an observed ready door")
+			}
+		}
+	}
 	return w, nil
 }
 
@@ -121,6 +145,9 @@ func (s *Service) UseItemOnObject(ctx context.Context, q *qv1.UseItemOnObjectReq
 	if !validCarriedItem(q) || q.ExpectedObjectPositionRevision == 0 || q.ObjectEntry == 0 ||
 		uint32(q.ObjectGuid>>24&0xffffff) != q.ObjectEntry || q.ObjectGuid>>48 != 0xf110 || q.ObjectGuid&0xffffff == 0 {
 		return nil, status.Error(codes.InvalidArgument, "exact body, visit, item, object, spell, revisions and request ID required")
+	}
+	if q.Source.Bag == 255 && (q.InteractionToken == "" || len(q.InteractionToken) > 128) {
+		return nil, status.Error(codes.InvalidArgument, "keyring use requires its owned idle interaction token")
 	}
 	return s.useCarriedItem(ctx, q, nil)
 }
@@ -212,6 +239,16 @@ func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequ
 	if err != nil {
 		return s.itemNotDispatched(op, err.Error())
 	}
+	var ground *actionsv1.GameObjectGroundResponse
+	if q.Source.Bag == 255 {
+		ground = &actionsv1.GameObjectGroundResponse{}
+		if err := s.invoke(call, "buddy-actions", "observed_gameobject_ground", &actionsv1.GameObjectGroundRequest{SessionId: q.SessionId, SelfGuid: q.SelfGuid, VisitId: q.VisitRevision, Token: q.InteractionToken, ObjectGuid: q.ObjectGuid, ObjectEntry: q.ObjectEntry, ExpectedPositionRevision: q.ExpectedObjectPositionRevision}, ground); err != nil {
+			return s.itemNotDispatched(op, err.Error())
+		}
+		if ground.SourceScope == nil || ground.WorldPacketCount != w.ObservedPackets+w.IgnoredPackets+w.MalformedPackets {
+			return s.itemNotDispatched(op, "item or object changed before ground proof")
+		}
+	}
 	s.mu.Lock()
 	if s.closed || s.objectEpoch != op.epoch || s.objectTransfer || call.Err() != nil {
 		s.mu.Unlock()
@@ -220,6 +257,9 @@ func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequ
 	s.castCount++
 	current := w.GetSelfMotionAuthority().GetTransportScope()
 	op.scope = &modv1.TransportScope{ConnectionId: current.ConnectionId, SelfGuid: current.SelfGuid, VisitBound: true, VisitRevision: current.VisitRevision, MapId: current.MapId}
+	if ground != nil {
+		op.scope = proto.Clone(ground.SourceScope).(*modv1.TransportScope)
+	}
 	op.consumesItem = consumesItem
 	op.receipt.CastCount = uint32(s.castCount)
 	var body []byte
@@ -233,6 +273,9 @@ func (s *Service) useCarriedItem(ctx context.Context, q *qv1.UseItemOnObjectRequ
 	op.receipt.Phase = "outcome_unconfirmed"
 	s.mu.Unlock()
 
+	if ground != nil {
+		call = modcb.WithOwnedKeyItem(call, ground.WorldPacketCount)
+	}
 	_, err = s.session.SendPacket(call, &modv1.SendPacketRequest{Opcode: opcode.CMSGUseItem, Payload: body, TransportScope: op.scope})
 	s.mu.Lock()
 	defer s.mu.Unlock()

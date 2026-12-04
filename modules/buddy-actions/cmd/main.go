@@ -119,6 +119,7 @@ func run() error {
 
 	server := grpc.NewServer()
 	actionsv1.RegisterBuddyActionsServer(server, service)
+	actionsv1.RegisterObservedGameObjectGroundServer(server, service)
 	actionsv1.RegisterBuddyGossipServer(server, service)
 	modcb.RegisterEncounterLeaseServer(server, service)
 	readiness := health.NewServer()

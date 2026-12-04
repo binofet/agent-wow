@@ -73,6 +73,8 @@ type policySpell struct {
 func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch, error) {
 	capability, _ := action["capability"].(string)
 	switch capability {
+	case "owned_item_observation", "use_item_on_object", "item_on_object_receipt":
+		return p.resolveOwnedItemObject(action, capability)
 	case "query_creature_template":
 		return p.resolveCreatureTemplateQuery(action)
 	case "select_target", "use_summoning_object", "respond_to_summon":

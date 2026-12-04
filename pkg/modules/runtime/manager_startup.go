@@ -139,6 +139,16 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 		if scope == nil || m.session.SendScopedPacket == nil {
 			return modcb.PacketNotDispatchedError("transport scope is unsupported by this host")
 		}
+		if world, valid, supplied := modcb.IncomingOwnedKeyItem(ctx); supplied || modcb.KeyringItemInput(opcode, payload) {
+			if module != "buddy-quest-items" || !valid || !modcb.ValidOwnedKeyItem(opcode, payload) || !routeScopeBound(scope) {
+				return modcb.PacketNotDispatchedError("current owned key, observed object and physical body required")
+			}
+			ctx = modsession.WithFlightpathWorldCheck(ctx, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return m.currentRouteSessionLocked(sessionID, scope.SelfGuid) && m.instances["buddy-world"] != nil && m.worldPackets == world
+			})
+		}
 		if world, menus, valid, supplied := modcb.IncomingGossipWindow(ctx); supplied || modcb.GossipInput(opcode) {
 			if module != actionsModule || !valid || !modcb.ValidGossipInput(opcode, payload) || !routeScopeBound(scope) {
 				return modcb.PacketNotDispatchedError("current Actions gossip, body and observed menu required")
@@ -244,6 +254,9 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 
 func (m *Manager) modulePacketWriter(sessionID, module string) func(context.Context, uint32, []byte) error {
 	return func(ctx context.Context, opcode uint32, payload []byte) error {
+		if modcb.KeyringItemInput(opcode, payload) {
+			return modcb.PacketNotDispatchedError("keyring use requires its physical body and observed object")
+		}
 		if modcb.GossipInput(opcode) {
 			return modcb.PacketNotDispatchedError("gossip requires its current physical body and observed NPC menu")
 		}

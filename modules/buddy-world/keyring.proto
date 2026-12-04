@@ -1,0 +1,15 @@
+syntax = "proto3";
+package warcraftbuddy.world.v1;
+option go_package = "github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1";
+import "modules/buddy-world/world.proto";
+message OwnKeyringRequest { uint64 self_guid = 1; uint64 visit_revision = 2; }
+message OwnKeyringResponse {
+  uint64 self_guid = 1;
+  uint64 visit_revision = 2;
+  uint64 inventory_revision = 3;
+  bool known = 4;
+  // Exactly32 own slots when known. Bag255 denotes keyring; slot is0..31.
+  repeated BackpackSlot slots = 5;
+  uint64 world_packet_count = 6;
+}
+service OwnKeyring { rpc Read(OwnKeyringRequest) returns (OwnKeyringResponse); }
