@@ -29,7 +29,6 @@ type writtenPose struct {
 const knockbackGroundSampleAge = 50 * time.Millisecond
 
 type knockbackMotion struct {
-	order          movementinfo.Knockback
 	source         *modv1.WorldPacket
 	launch         movementinfo.Info
 	start          time.Time
@@ -38,15 +37,17 @@ type knockbackMotion struct {
 	contact        *movementinfo.Info
 	next           <-chan time.Time
 	finished       bool
+	firstFallFrame bool
 	horizontalStop *time.Duration
 }
 
 // All fields are protected by the Session mutex. A new received order
 // replaces the prior object even when the realm legitimately reuses counter 0.
 type knockbackReports struct {
-	order, ack, land *modv1.WorldPacket
-	contact          *movementinfo.Info
-	horizontalStop   *uint32
+	order, ack, land  *modv1.WorldPacket
+	contact           *movementinfo.Info
+	horizontalStop    *uint32
+	observedPlacement bool
 }
 
 func (s *Session) recordOwnPose(scope *modv1.TransportScope, wire []byte) {
@@ -74,7 +75,7 @@ func (s *Session) recordOwnPose(scope *modv1.TransportScope, wire []byte) {
 func (s *Session) readKnockback(p *modv1.WorldPacket, landing bool) *modv1.WorldPacket {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	r := &s.knockbackReports
+	r := s.motionReports(p)
 	if r.order == nil || !proto.Equal(p, r.order) || s.state.Status != InWorld || s.state.Character.GUID != p.TransportScope.SelfGuid || !sameBodyScope(p.TransportScope, s.transportScopeSnapshot) {
 		return nil
 	}
@@ -102,7 +103,7 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := &s.knockbackReports
+	r := s.motionReports(order)
 	if r.order == nil || !proto.Equal(r.order, order) || r.contact != nil || r.land != nil {
 		return
 	}
@@ -117,10 +118,10 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 func (k *knockbackMotion) point(age time.Duration) buddynav.Point {
 	i := k.launch
 	start := buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
-	bearing := math.Atan2(float64(k.order.Sin), float64(k.order.Cos))
-	point := buddynav.KnockbackPoint(start, bearing, float64(k.order.Horizontal), -float64(k.order.Vertical), age)
+	bearing := math.Atan2(float64(i.Jump.SinAngle), float64(i.Jump.CosAngle))
+	point := buddynav.KnockbackPoint(start, bearing, float64(i.Jump.XYSpeed), -float64(i.Jump.Velocity), age)
 	if k.horizontalStop != nil && age >= *k.horizontalStop {
-		clipped := buddynav.KnockbackPoint(start, bearing, float64(k.order.Horizontal), -float64(k.order.Vertical), *k.horizontalStop)
+		clipped := buddynav.KnockbackPoint(start, bearing, float64(i.Jump.XYSpeed), -float64(i.Jump.Velocity), *k.horizontalStop)
 		point.X, point.Y = clipped.X, clipped.Y
 	}
 	return point
@@ -144,7 +145,7 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
 		// The reader had this order before the owner committed another move.
 		return movementinfo.Info{}, false
 	}
-	if k := e.impulse; k != nil && !k.finished && !e.rates.entered && !e.rates.overflow && e.s.protocolPoseCurrent(ctx, k.lastScope, current) {
+	if k := e.impulse; k != nil && !k.finished && !k.firstFallFrame && !e.rates.entered && !e.rates.overflow && e.s.protocolPoseCurrent(ctx, k.lastScope, current) {
 		if k.contact == nil || receivedAt.IsZero() || receivedAt.Before(k.ackAt) {
 			return movementinfo.Info{}, false
 		}
@@ -201,7 +202,7 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 		origin, ready = e.impulseOrigin(receivedAt)
 	}
 	e.observeTransportScope(opcode.SMSGMoveKnockBack, body)
-	e.impulse = nil
+	e.impulse, e.pendingPlacement = nil, nil
 	e.movement.info = nil
 	e.s.mu.Lock()
 	e.s.knockbackReports = knockbackReports{}
@@ -217,7 +218,7 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 	}
 	scope := e.transport.snapshot()
 	order := &modv1.WorldPacket{Opcode: opcode.SMSGMoveKnockBack, Payload: append([]byte(nil), body...), TransportScope: scope}
-	e.impulse = &knockbackMotion{order: k, source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, lastScope: scope}
+	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, lastScope: scope}
 	e.s.mu.Lock()
 	e.s.knockbackReports = knockbackReports{order: order, ack: &modv1.WorldPacket{Opcode: opcode.CMSGMoveKnockBackAck, Payload: ack, TransportScope: scope}}
 	e.s.mu.Unlock()
@@ -226,13 +227,16 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 
 func (e *engine) startKnockbackPlan() {
 	k := e.impulse
+	if e.pendingPlacement != nil {
+		k = e.pendingPlacement
+	}
 	if k == nil || k.finished || k.contact != nil {
 		return
 	}
 	e.s.mu.RLock()
-	r := e.s.knockbackReports
+	r := *e.s.motionReports(k.source)
 	e.s.mu.RUnlock()
-	if r.order != k.source || r.contact == nil {
+	if r.order != k.source || r.contact == nil || k == e.pendingPlacement && !r.observedPlacement {
 		return
 	}
 	i := r.contact
@@ -240,22 +244,29 @@ func (e *engine) startKnockbackPlan() {
 	candidate := *k
 	if r.horizontalStop != nil {
 		at := time.Duration(*r.horizontalStop) * time.Millisecond
-		if k.order.Horizontal <= 0 || at >= age {
+		if k.launch.Jump.XYSpeed <= 0 || at >= age {
 			return
 		}
 		candidate.horizontalStop = &at
 	}
 	q := candidate.point(age)
-	inRange := buddynav.BodyFlightInRange(age, float64(k.order.Horizontal), -float64(k.order.Vertical))
+	inRange := buddynav.BodyFlightInRange(age, float64(k.launch.Jump.XYSpeed), -float64(k.launch.Jump.Velocity))
 	if candidate.horizontalStop != nil {
-		inRange = buddynav.BodyFlightInRange(age, 0, -float64(k.order.Vertical)) && buddynav.BodyFlightInRange(*candidate.horizontalStop, float64(k.order.Horizontal), -float64(k.order.Vertical))
+		inRange = buddynav.BodyFlightInRange(age, 0, -float64(k.launch.Jump.Velocity)) && buddynav.BodyFlightInRange(*candidate.horizontalStop, float64(k.launch.Jump.XYSpeed), -float64(k.launch.Jump.Velocity))
 	}
 	// The module rounded first contact up to the next millisecond. Accept
 	// the measured surface within that physical chord and the floor tolerance.
-	tolerance := .06 + (.001 * math.Hypot(float64(k.order.Horizontal), math.Max(61, math.Abs(float64(k.order.Vertical)))))
+	tolerance := .06 + (.001 * math.Hypot(float64(k.launch.Jump.XYSpeed), math.Max(61, math.Abs(float64(k.launch.Jump.Velocity)))))
 	if k.launch.Orientation != i.Orientation || !inRange ||
 		math.Hypot(math.Hypot(float64(i.X-q.X), float64(i.Y-q.Y)), float64(i.Z-q.Z)) > tolerance {
 		return
+	}
+	if k == e.pendingPlacement {
+		e.pendingPlacement = nil
+		if i.X != k.launch.X || i.Y != k.launch.Y || i.Z >= k.launch.Z || !e.placementBodyAvailable(k) || !e.s.protocolKnockbackPoseCurrent(modsession.WithSelfBodyInput(context.Background()), k.lastScope, e.transport.scope) {
+			return
+		}
+		e.impulse = k
 	}
 	k.contact = i
 	k.horizontalStop = candidate.horizontalStop
@@ -270,6 +281,11 @@ func (e *engine) advanceKnockback() error {
 	k.next = nil
 	age := time.Since(k.start).Truncate(time.Millisecond)
 	end := time.Duration(k.contact.Time) * time.Millisecond
+	if k.firstFallFrame {
+		// A near-teleport ACK has no airborne MovementInfo. Start the clock
+		// at the first physical falling frame even if geometry arrived late.
+		k.launch.Time, age = e.timestamp(), 0
+	}
 	i := k.launch
 	op := uint32(opcode.MSGMoveHeartbeat)
 	final := age >= end
@@ -293,7 +309,7 @@ func (e *engine) advanceKnockback() error {
 		}
 	}
 	i.Time = k.launch.Time + uint32(age.Milliseconds())
-	wire, err := movementinfo.MoverFrame(k.order.Mover, i)
+	wire, err := movementinfo.MoverFrame(k.source.TransportScope.SelfGuid, i)
 	if err != nil {
 		return err
 	}
@@ -306,11 +322,15 @@ func (e *engine) advanceKnockback() error {
 		}
 		return err
 	}
+	if k.firstFallFrame {
+		k.firstFallFrame = false
+		k.start = e.bodyWrittenAt
+	}
 	k.lastScope = e.transport.snapshot()
 	if final {
 		k.finished = true
 		e.s.mu.Lock()
-		if r := &e.s.knockbackReports; r.order == k.source {
+		if r := e.s.motionReports(k.source); r.order == k.source {
 			r.land = &modv1.WorldPacket{Opcode: op, Payload: wire, TransportScope: k.lastScope}
 		}
 		e.s.mu.Unlock()

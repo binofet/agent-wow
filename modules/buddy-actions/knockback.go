@@ -19,22 +19,37 @@ import (
 // first physical contact measured with this module's mounted client geometry.
 func (s *Service) measureKnockback(ctx context.Context, packet *modv1.WorldPacket) {
 	s.mu.Lock()
-	dir := s.navDataDir
+	dir, controlUnavailable := s.navDataDir, s.clientControlLost || s.clientControlRestoring
 	s.mu.Unlock()
-	k, err := movementinfo.DecodeKnockback(packet.Payload)
-	if err != nil || k.Mover != s.selfGUID || packet.GetTransportScope().GetSelfGuid() != k.Mover || dir == "" {
+	self := packet.GetTransportScope().GetSelfGuid()
+	if self == 0 || self != s.selfGUID || dir == "" {
 		return
 	}
 	launch, err := modcb.ReadKnockbackReport(ctx, s.session, packet)
-	if err != nil || launch.Opcode != opcode.CMSGMoveKnockBackAck || !proto.Equal(launch.TransportScope, packet.TransportScope) {
+	if err != nil || !proto.Equal(launch.TransportScope, packet.TransportScope) {
 		return
 	}
-	i, ok := k.ReadAcknowledgement(launch.Payload)
-	if !ok {
-		return
+	var i movementinfo.Info
+	var plan buddynav.KnockbackContact
+	if packet.Opcode == opcode.MSGMoveTeleportAck {
+		p, ok := movementinfo.ReadStandingPlacement(packet.Payload)
+		if controlUnavailable || !ok || p.Mover != self || launch.Opcode != opcode.MSGMoveTeleportAck || !p.AcknowledgedBy(launch.Payload) {
+			return
+		}
+		i = p.Position
+		plan.Path, err = buddynav.PlanBodyGravityContext(ctx, dir, packet.TransportScope.MapId, buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}, float64(i.Orientation), 0, 0)
+	} else {
+		k, decodeErr := movementinfo.DecodeKnockback(packet.Payload)
+		if decodeErr != nil || k.Mover != self || launch.Opcode != opcode.CMSGMoveKnockBackAck {
+			return
+		}
+		var ok bool
+		i, ok = k.ReadAcknowledgement(launch.Payload)
+		if !ok {
+			return
+		}
+		plan, err = buddynav.PlanKnockbackContactContext(ctx, dir, packet.TransportScope.MapId, buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}, math.Atan2(float64(k.Sin), float64(k.Cos)), float64(k.Horizontal), -float64(k.Vertical))
 	}
-	start := buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
-	plan, err := buddynav.PlanKnockbackContactContext(ctx, dir, packet.TransportScope.MapId, start, math.Atan2(float64(k.Sin), float64(k.Cos)), float64(k.Horizontal), -float64(k.Vertical))
 	points := plan.Path
 	if err != nil || len(points) < 2 {
 		return
@@ -49,7 +64,7 @@ func (s *Service) measureKnockback(ctx context.Context, packet *modv1.WorldPacke
 		contact.Flags = movementinfo.SwimmingFlag
 		contact.PitchPresent = true
 	}
-	wire, err := movementinfo.MeasuredKnockbackContact(k.Mover, contact, plan.HorizontalStopped, uint32(plan.HorizontalStopAt/time.Millisecond))
+	wire, err := movementinfo.MeasuredKnockbackContact(self, contact, plan.HorizontalStopped, uint32(plan.HorizontalStopAt/time.Millisecond))
 	if err == nil {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.KnockbackContactTrailer, string(wire)))
 	}

@@ -54,6 +54,7 @@ type Session struct {
 	bodyUpdates                parsedBodyUpdates
 	routeHulls                 routeHullState
 	knockbackReports           knockbackReports
+	placementReports           knockbackReports
 	knockbackReady             chan struct{}
 	parsedOwnPose              *modv1.WorldPacket
 	taxiBodyOrigin             *modv1.WorldPacket
@@ -160,7 +161,7 @@ func enter(ctx context.Context, conn *worldconn.Conn, realm Realm, character Cha
 	stopStartup := context.AfterFunc(lifetime, endStartup)
 	err = s.modules.Start(startup, modsession.Session{Identity: modsession.Identity{CharacterGUID: character.GUID, CharacterName: character.Name, RealmID: realm.ID, RealmName: realm.Name}, SendPacket: s.SendPacket, Clock: s.Clock,
 		SelectedCommandScopeSupported: true, SendScopedPacket: s.SendScopedPacket, TransportScope: s.TransportScope, OwnMovementReport: s.OwnMovementReport, OwnMovementAttempt: s.OwnMovementAttempt, BodyInputReport: s.bodyInputReport, ParsedBodyUpdate: s.recordParsedBodyUpdate,
-		ParsedOwnPose: s.recordOwnPose, ParsedTaxiBodyOrigin: s.recordTaxiBodyOrigin, ParsedRouteHulls: s.recordRouteHulls,
+		ParsedOwnPose: s.recordOwnPose, ObservedPlacement: s.confirmPlacement, ParsedTaxiBodyOrigin: s.recordTaxiBodyOrigin, ParsedRouteHulls: s.recordRouteHulls,
 		KnockbackReport: s.readKnockback, MeasuredKnockback: s.acceptKnockbackContact})
 	if err != nil {
 		err = fmt.Errorf("start modules: %w", err)
