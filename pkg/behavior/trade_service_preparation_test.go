@@ -295,5 +295,29 @@ func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedG
 func TestTradeServicePreparationWithoutClassDependencyRefuses(t *testing.T) {
 	source := tradeConsentSource(t)
 	r := disposalArmorSemanticRuntime(t, source)
-	tradeConsentResult(t, r, source, tradeServicePreparationFrame(), "wait")
+	out := tradeConsentResult(t, r, source, tradeServicePreparationFrame(), "wait")
+	if out["reason"] != "safe_service_body_required" {
+		t.Fatal("missing class dependency did not refuse safely", out)
+	}
+}
+
+func TestTradeServicePreparationCanonicalClassEditChangesSameRuntime(t *testing.T) {
+	source := withClassModules(tradeConsentSource(t))
+	r := disposalArmorSemanticRuntime(t, source)
+	frame := tradeServicePreparationFrame()
+	tradeConsentResult(t, r, source, frame, "prepare")
+	const enabled = "M.trade_lockpicking=true"
+	if strings.Count(source, enabled) != 1 {
+		t.Fatal("canonical class capability anchor missing or ambiguous")
+	}
+	edited := strings.Replace(source, enabled, "M.trade_lockpicking=false", 1)
+	before := r.Status().Revision
+	after, err := r.Reload(edited, before)
+	if err != nil || after == before {
+		t.Fatal("canonical class edit was not accepted", after, err)
+	}
+	out := tradeConsentResult(t, r, edited, frame, "wait")
+	if out["reason"] != "safe_service_body_required" {
+		t.Fatal("class edit did not change service eligibility", out)
+	}
 }
