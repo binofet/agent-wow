@@ -21,6 +21,8 @@ type parsedBodyUpdates struct {
 	receivedCoverage      receivedBodyCoverage
 	ratePending           bool
 	canFlyPending         bool
+	waterWalkPending      bool
+	settledWaterWalk      uint64
 	through, pending      uint64
 	self, follow, settled bodyUpdateRange
 	scope                 *modv1.TransportScope
@@ -120,6 +122,9 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	}
 	if report := s.ownMovementReportSnapshot; report != nil && scope.MotionRevision > report.TransportScope.MotionRevision &&
 		(!objectUpdate || scope.MotionRevision > u.lastObject) {
+		if result == waterWalkUnchanged {
+			u.settledWaterWalk++
+		}
 		if result == modcb.BodyUpdatePosture {
 			u.settledPosture++
 		}
@@ -149,7 +154,7 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	}
 	// Preserve separately committed positive receipts even when the other
 	// producer has already advanced the latest contiguous range past this one.
-	settledHarmless := result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
+	settledHarmless := result == waterWalkUnchanged || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
 	coverageChanged := u.receivedCoverage.observe(scope, objectUpdate, settledHarmless)
 	same := sameBodyScope(u.scope, scope)
 	if same && scope.MotionRevision <= u.through {
@@ -184,7 +189,7 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 		result = modcb.BodyUpdateSelfField
 	}
 	u.self.observe(scope.MotionRevision, continuous, result, producer)
-	if result == modcb.BodyUpdatePosture || channel || stun {
+	if result == modcb.BodyUpdatePosture || result == waterWalkUnchanged || channel || stun {
 		result = modcb.BodyUpdateHarmless
 	}
 	u.settled.observe(scope.MotionRevision, continuous, result, producer)
@@ -238,6 +243,9 @@ func (u *parsedBodyUpdates) ownerStayedNear(after uint64, anchor movementinfo.Fo
 // An empty reason qualifies the original physical source. A pending callback
 // may justify waiting before the final socket drain, never after that drain.
 func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.TransportScope) (reason string, pending bool) {
+	if s.bodyUpdates.waterWalkPending {
+		return "own_water_walk_ack_pending", false
+	}
 	if s.bodyUpdates.canFlyPending {
 		return "own_can_fly_ack_pending", false
 	}
@@ -283,7 +291,7 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	// stationary write. No missing, displaced or unknown event can fill a gap.
 	if modsession.IsSettledBodySource(ctx) && same && u.stationaryControlClear(current) &&
 		s.ownMovementReportSnapshot.GetOpcode() == opcode.MSGMoveStop && proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) &&
-		u.settledStun+u.rootPosition > 0 && u.ownHarmless+u.settledChannel+u.settledStun+u.settledPosture+u.rootPosition == current.MotionRevision-before.MotionRevision {
+		u.settledStun+u.rootPosition > 0 && u.ownHarmless+u.settledChannel+u.settledStun+u.settledPosture+u.settledWaterWalk+u.rootPosition == current.MotionRevision-before.MotionRevision {
 		return "", false
 	}
 
@@ -297,7 +305,7 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 	// classified a later owner heartbeat. The counted receipts still cover
 	// every revision since this exact physical STOP, including at NPC prewrite.
 	if modsession.IsSettledBodySource(ctx) && s.ownMovementReportSnapshot.GetOpcode() == opcode.MSGMoveStop &&
-		proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) && u.ownHarmless+u.settledChannel == current.MotionRevision-before.MotionRevision {
+		proto.Equal(s.ownMovementReportSnapshot.GetTransportScope(), before) && u.ownHarmless+u.settledChannel+u.settledWaterWalk == current.MotionRevision-before.MotionRevision {
 		return "", false
 	}
 	if u.pending == current.MotionRevision && (!same || u.through < current.MotionRevision) {

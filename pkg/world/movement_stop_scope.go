@@ -18,6 +18,9 @@ import (
 // the owner loop writes it. World/Actions queues can lag a same-map entry.
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
+	if op == opcode.CMSGMoveWaterWalkAck {
+		return e.reserveWaterWalkAck(ctx, body, requested)
+	}
 	if op == opcode.CMSGMoveSetCanFlyAck {
 		return e.reserveCanFlyAck(ctx, body, requested)
 	}
@@ -87,6 +90,9 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		return nil
 	}
 	if voluntaryTaxiBodyFrame(op) {
+		if len(e.waterWalk.pending) != 0 {
+			return modcb.PacketNotDispatchedError("realm water-walking mode requires its current body acknowledgement")
+		}
 		if len(e.canFly.pending) != 0 {
 			return modcb.PacketNotDispatchedError("realm can-fly clear requires its current body acknowledgement")
 		}

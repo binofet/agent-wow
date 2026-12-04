@@ -37,6 +37,7 @@ type engine struct {
 	movement              movementControl
 	rates                 movementRateOrders
 	canFly                canFlyClears
+	waterWalk             waterWalkOrders
 	transport             transportScopeState
 	taxiBody              taxiBodyGuard
 	writeSerial           uint64
@@ -261,7 +262,7 @@ func (e *engine) loop(packets <-chan packet) error {
 	}
 	for {
 		var rateReady <-chan struct{}
-		if len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 {
+		if len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 || len(e.waterWalk.pending) != 0 {
 			e.s.mu.Lock()
 			if e.s.bodyUpdates.changed == nil {
 				e.s.bodyUpdates.changed = make(chan struct{})

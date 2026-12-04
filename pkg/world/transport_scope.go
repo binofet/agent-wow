@@ -120,6 +120,9 @@ func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
 		guid := uint64(low) | uint64(high)<<32
 		return guid != 0 && guid != self
 	}
+	if order, known := movementinfo.ReadWaterWalkOrder(uint32(op), body); known {
+		return order.GUID != self
+	}
 	if order, known := movementinfo.ReadCanFlyOrder(uint32(op), body); known {
 		return order.GUID != self
 	}
@@ -283,6 +286,9 @@ func (t *transportScopeState) sent(op uint32) {
 }
 
 func outboundTransportMotion(op uint32) bool {
+	if op == opcode.CMSGMoveWaterWalkAck {
+		return true
+	}
 	switch op {
 	case opcode.CMSGSetActiveMover, opcode.CMSGSetVehicleRecIDAck, opcode.CMSGDismissControlledVehicle,
 		opcode.CMSGRequestVehicleExit, opcode.CMSGRequestVehiclePrevSeat, opcode.CMSGRequestVehicleNextSeat,
@@ -429,9 +435,11 @@ func (e *engine) publishTransportScope() {
 	e.s.transportScopeSnapshot = e.transport.snapshot()
 	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0
 	e.s.bodyUpdates.canFlyPending = len(e.canFly.pending) != 0
+	e.s.bodyUpdates.waterWalkPending = len(e.waterWalk.pending) != 0
 	if e.s.ownMovementReportSnapshot != e.ownMovementReport {
 		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject, e.s.bodyUpdates.settledChannel = 0, 0, 0
 		e.s.bodyUpdates.settledStun, e.s.bodyUpdates.rootPosition, e.s.bodyUpdates.rootPositionRevision, e.s.bodyUpdates.settledPosture = 0, 0, 0, 0
+		e.s.bodyUpdates.settledWaterWalk = 0
 	}
 	e.s.ownMovementReportSnapshot = e.ownMovementReport
 	e.s.ownMovementAttemptSnapshot = e.ownMovementAttempt
@@ -456,13 +464,16 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 	ownerChange = ownerChange || self != 0 && self != buddyidentity.CompanionOwnerGUID && partyChange
 	order, capKnown := movementinfo.ReadCanFlyOrder(uint32(op), body)
 	noopClear := capKnown && !order.Enable && order.GUID == self && e.canFly.accepted(order)
+	waterOrder, waterKnown := movementinfo.ReadWaterWalkOrder(uint32(op), body)
+	waterNoop := waterKnown && waterOrder.GUID == self && e.waterWalk.accepted(waterOrder) && !e.waterWalk.receiving
 	if capKnown {
 		ownerChange = false
 	}
-	if !noopClear {
+	if !noopClear && !waterNoop {
 		e.transport.observe(op, body)
 	}
 	e.canFly.enterVisit(e.transport.scope)
+	e.waterWalk.enterVisit(e.transport.scope)
 	e.rates.enterVisit(e.transport.scope)
 	rateOrderKnown := false
 	if rate, ok := movementinfo.RateFamilyFor(uint32(op)); ok && op == rate.Order && e.transport.scope.GetVisitBound() {
@@ -496,6 +507,8 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 					}
 				}
 			}
+		} else if waterKnown && waterOrder.GUID == self && e.waterWalk.receiving && len(e.waterWalk.pending) > 0 && e.waterWalk.pending[len(e.waterWalk.pending)-1].unchanged {
+			reason = waterWalkUnchanged
 		} else if rateOrderKnown {
 			// The decoded order contains no position. The pending ACK gate
 			// remains in force until its actual socket result is known.

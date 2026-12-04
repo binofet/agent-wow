@@ -13,6 +13,9 @@ import (
 func (e *engine) handlePacket(p packet) (bool, error) {
 	op, body := p.opcode, p.body
 	beforeBody := e.transport.scope.GetMotionRevision()
+	if err := e.receiveWaterWalk(op, body); err != nil {
+		return false, err
+	}
 	if err := e.receiveCanFlyClear(op, body); err != nil {
 		return false, err
 	}
