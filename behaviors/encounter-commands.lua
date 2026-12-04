@@ -279,11 +279,22 @@ local function ranged_objective_action(o,obs)
         observationSequence=state.sequence,spellId=o.pullSpellId,targets={mask=2,objectGuid=o.selected}},nil,from,to
 end
 
-local function objective_opening(frame,obs,directive)
+local function objective_queue_eligible(out,id)
+    if (out.protected or {})[id] then return false end
+    for _,row in ipairs(out.queue or {}) do
+        if row.targetGuid==id then return not row.protected end
+    end
+    return false
+end
+local function objective_opening(frame,obs,directive,out)
     proposed_objective=nil
     local o=state.leadObjective
     if not o or not o.pullSpellId or not guid(o.selected) or o.issued or not directive or directive.objectivePull~=o.selected or
        objective_wait(o,frame,obs,directive.objectiveCombat) then return end
+    if not objective_queue_eligible(out,o.selected) then
+        proposed_objective={objective=o,sequence=state.sequence,phase="waiting_for_unprotected_ranged_target"}
+        return proposed_objective
+    end
     local action,phase,from,to=ranged_objective_action(o,obs)
     proposed_objective={objective=o,sequence=state.sequence,action=action,phase=phase,from=from,to=to}
     return proposed_objective
@@ -299,7 +310,7 @@ local function unissued_ranged_pick_left_lane(o,obs)
     local from=ranged_objective_pose((obs.players or {})[obs.selfGuid],obs,true)
     local to=ranged_objective_pose(npc,obs,false)
     if not npc or npc.aliveKnown~=true or npc.alive~=true or npc.engaged==true or
-       type(npc.attackObservation)~="table" or npc.attackObservation.victimKnown==true or
+       type(npc.attackObservation)=="table" and npc.attackObservation.victimKnown==true or
        not rank or rank.known~=true or rank.metadataKnown~=true or not finite(rank.maxRange) or
        not finite(rank.minRange or 0) or not from or not to then return false end
     local minimum=math.max(o.pullMinRangeYards,rank.minRange or 0)
@@ -347,7 +358,7 @@ local function objective_status(frame,obs,out,busy,directive)
         reason=proposed.phase or reason
     else proposed=nil end
     if not o.ended and not o.operation and directive and directive.objectivePull and a and not out.actionRequestId and
-       (not o.pullSpellId or proposed and proposed.action==a) and
+       (not o.pullSpellId or proposed and proposed.action==a and objective_queue_eligible(out,o.selected)) and
        (a.targetGuid or (a.targets or {}).objectGuid)==o.selected and
        (a.capability=="approach_target" or a.capability=="melee_start" or a.capability=="offense" or a.capability=="cast_spell") then
         local swing=confirmed_swing(o)

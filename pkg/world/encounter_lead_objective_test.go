@@ -2,9 +2,12 @@ package world
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
@@ -704,7 +707,13 @@ func TestLeaderObjectiveRangedFirstReconsidersOnlyUnattemptedPatrol(t *testing.T
 				}
 				return
 			}
-			d := rangedObjectiveTick(t, p, obs, "guardian_selected")
+			d := p.decide(observeRanged(t, p, obs, true))
+			if d.Output["action"] != nil {
+				t.Fatal("obsolete selection acted during reconsideration", d.Output)
+			}
+			if d.Output["leadObjective"].(map[string]any)["phase"] == "waiting_for_current_work" {
+				d = rangedObjectiveTick(t, p, obs, "guardian_selected")
+			}
 			o := d.Output["leadObjective"].(map[string]any)
 			if o["selectedGuid"] != next || o["defeated"].(map[string]any)[first] != nil || d.Output["action"] != nil {
 				t.Fatal("patrol was retired or issued without fresh observation", d.Output)
@@ -712,6 +721,57 @@ func TestLeaderObjectiveRangedFirstReconsidersOnlyUnattemptedPatrol(t *testing.T
 			d = rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
 			if d.Output["action"].(map[string]any)["targetGuid"] != next {
 				t.Fatal(d.Output)
+			}
+		})
+	}
+}
+
+func TestLeaderObjectiveRangedFirstHonorsNewlyApplicableMarkedControl(t *testing.T) {
+	_, obs := rangedLeadFixture(t)
+	p := newFallbackPolicyTest(t, "local encounter_intent={plan={id='cc',groupGuid='7',leaderGuid='4',killOrder={'skull','moon'},controls={{mark='moon',technique='polymorph',casterGuid='4',spellId=118}}}}\n")
+	p.decide(observeRanged(t, p, obs, true))
+	waitTaskCommand(t, p, map[string]any{"task": "lead_objective", "id": "marked-ranged", "sessionId": fallbackSession, "selfGuid": "4", "groupGuid": "7", "visitId": "1", "mapId": 0, "anchor": map[string]any{"x": 0, "y": 0, "z": 0}, "radiusYards": 100, "entries": []any{800}, "minHealthPercent": 80, "minManaPercent": 65, "pullSpellId": 3018, "pullMinRangeYards": 8})
+	rangedObjectiveTick(t, p, obs, "guardian_selected")
+	focus, cc := fallbackNPC+1, fallbackNPC+2
+	obs.Targets[fallbackGUID(cc)].X = 25
+	obs.Party.RaidTargets = &partyv1.RaidTargetState{GroupGuid: fallbackGroup, Complete: true, Revision: 10, Marks: []*partyv1.RaidTarget{{Icon: 8, TargetGuid: focus}, {Icon: 5, TargetGuid: cc}}}
+	obs.ControlCapabilities = []*actionsv1.EncounterControlCapability{{Guid: fallbackSelf, Technique: "polymorph", Ready: true}}
+	obs.Spells["118"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, Capability: "polymorph", MaxRange: 30}
+	d := p.decide(observeRanged(t, p, obs, true))
+	a, _ := d.Output["action"].(map[string]any)
+	if a["targetGuid"] != fallbackGUID(cc) || (a["capability"] != "approach_target" && a["capability"] != "polymorph") || d.Output["actionRequestId"] != nil {
+		t.Fatalf("expected now-ready built-in marked control on Moon before beginning the optional shot on Skull; phase=%v selected=%v protected=%v action=%v request=%v", d.Output["phase"], d.Output["leadObjective"], d.Output["protected"], a, d.Output["actionRequestId"])
+	}
+}
+
+func TestLeaderObjectiveRangedFirstNewMoonAfterReturnedAim(t *testing.T) {
+	for _, caster := range []uint64{4, 3} {
+		t.Run(fallbackGUID(caster), func(t *testing.T) {
+			_, obs := rangedLeadFixture(t)
+			script := fmt.Sprintf("local encounter_intent={plan={id='cc',groupGuid='7',leaderGuid='4',killOrder={'skull','moon'},controls={{mark='moon',technique='polymorph',casterGuid='%d',spellId=118}}}}\n", caster)
+			p := newFallbackPolicyTest(t, script)
+			p.decide(observeRanged(t, p, obs, true))
+			waitTaskCommand(t, p, map[string]any{"task": "lead_objective", "id": "marked-ranged", "sessionId": fallbackSession, "selfGuid": "4", "groupGuid": "7", "visitId": "1", "mapId": 0, "anchor": map[string]any{"x": 0, "y": 0, "z": 0}, "radiusYards": 100, "entries": []any{800}, "minHealthPercent": 80, "minManaPercent": 65, "pullSpellId": 3018, "pullMinRangeYards": 8})
+			target, skull := fallbackNPC+1, fallbackNPC+2
+			rangedObjectiveTick(t, p, obs, "guardian_selected")
+			d := rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
+			settleRangedAim(t, p, d, fallbackGUID(target), false)
+			rangedReady(obs, target)
+			obs.Targets[fallbackGUID(skull)].X = 26
+			obs.Party.RaidTargets = &partyv1.RaidTargetState{GroupGuid: fallbackGroup, Complete: true, Revision: 10, Marks: []*partyv1.RaidTarget{{Icon: 8, TargetGuid: skull}, {Icon: 5, TargetGuid: target}}}
+			obs.ControlCapabilities = []*actionsv1.EncounterControlCapability{{Guid: caster, Technique: "polymorph", Ready: true}}
+			obs.Spells["118"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, Capability: "polymorph", MaxRange: 30}
+			d = p.decide(observeRanged(t, p, obs, true))
+			a, _ := d.Output["action"].(map[string]any)
+			request, _ := d.Output["actionRequestId"].(string)
+			tgt, _ := a["targets"].(map[string]any)
+			if a["capability"] == "cast_spell" && a["spellId"] == float64(3018) && tgt["objectGuid"] == fallbackGUID(target) {
+				t.Fatalf("cast authorized on freshly marked and currently protected Moon: own=%v caster=%d target=%v protected=%v request=%v", fallbackSelf, caster, target, d.Output["protected"], request)
+			}
+			if caster == fallbackSelf {
+				if a["targetGuid"] != fallbackGUID(target) || (a["capability"] != "approach_target" && a["capability"] != "polymorph") || a["capability"] == "approach_target" && a["rangeYards"] != float64(30) || strings.HasPrefix(request, "lead:") {
+					t.Fatalf("actual local control lost or its positioning attributed to unrelated ranged objective: action=%v request=%v", a, request)
+				}
 			}
 		})
 	}

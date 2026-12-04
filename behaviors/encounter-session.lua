@@ -726,9 +726,21 @@ local function decide_encounter(frame)
         function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
     out.controlStatus = command_status
     if command_action then out.action = command_action; return out end
+    local function planned_control_action()
+        if control and control.casterGuid == obs.selfGuid then
+            for _, row in ipairs(plan.controls or {}) do
+                if control.mark == row.mark and (row.technique == "polymorph" or row.technique == "sap") and
+                   row.casterGuid == obs.selfGuid and alive(targets[control.targetGuid]) and
+                   (obs.targets[control.targetGuid] or {}).positionKnown == true and usable_spell(obs, row.spellId, row.technique) then
+                    return position_for(control.targetGuid, row.spellId, {behind=row.technique == "sap"}) or
+                        proposal(obs, row.technique, control.targetGuid, row.spellId)
+                end
+            end
+        end
+    end
     if commands and commands.objective_opening then
-        local opening=commands.objective_opening(frame,obs,directive)
-        if opening then out.action=opening.action;return out end
+        local opening=commands.objective_opening(frame,obs,directive,out)
+        if opening then out.action=planned_control_action() or opening.action;return out end
     end
     if push and out.encounterOwnership and not control and not ranged_config and movement and
        not (task_view and (task_view.hold or task_view.task)) and not (spell_invocation and spell_invocation.pending()) then
@@ -812,16 +824,8 @@ local function decide_encounter(frame)
         return out
     end
     if obs.targetProtectionOverflow == true then return out end
-    if control and control.casterGuid == obs.selfGuid then
-        for _, row in ipairs(plan.controls or {}) do
-            if control.mark == row.mark and (row.technique == "polymorph" or row.technique == "sap") and
-               row.casterGuid == obs.selfGuid and alive(targets[control.targetGuid]) and
-               (obs.targets[control.targetGuid] or {}).positionKnown == true and usable_spell(obs, row.spellId, row.technique) then
-                out.action = position_for(control.targetGuid, row.spellId, {behind=row.technique == "sap"}) or
-                    proposal(obs, row.technique, control.targetGuid, row.spellId); return out
-            end
-        end
-    end
+    local planned_control=planned_control_action()
+    if planned_control then out.action=planned_control;return out end
     local focus = out.focusGuid and obs.targets[out.focusGuid]
     if focus and focus.positionKnown == true then
         out.rangedOffenseEligible=not (task_view and task_view.hold)
