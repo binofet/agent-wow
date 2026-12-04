@@ -9,8 +9,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -78,12 +80,14 @@ parser.add_argument("name", type=player_name, help="watched WoW player name")
 parser.add_argument("port", type=int, help="watched local Buddy RPC port")
 parser.add_argument("guid", help="expected watched character GUID")
 parser.add_argument("session", help="expected session ID, or auto for fresh binding in desktop mode or with --party-chat")
-parser.add_argument("display_number", metavar="display_number|desktop",
-                    help="unused private X display number, or desktop to watch on the caller's local X display")
+parser.add_argument("display_number", metavar="private|display_number|desktop",
+                    help="private for an automatically allocated XRender recorder, a private display number for legacy recording, or desktop")
 parser.add_argument("address", type=loopback_address, help="IPv4 loopback address for the synthetic realm")
 parser.add_argument("--output-root", type=Path, default=Path(__file__).resolve().parent)
 parser.add_argument("--record-desktop", action="store_true",
                     help="record the copied game window while watching it on the caller's desktop")
+parser.add_argument("--detach", action="store_true",
+                    help="start a private recorder in the background with a retained launcher log")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
 packet_mode = parser.add_mutually_exclusive_group()
 packet_mode.add_argument("--capture-viewer-wire", type=Path,
@@ -122,6 +126,9 @@ ROOT = args.output_root.resolve()
 NAME, PORT, GUID, SESSION = args.name, str(args.port), args.guid, args.session
 DISPLAY_NUMBER, ADDRESS = args.display_number, args.address
 DESKTOP = DISPLAY_NUMBER == "desktop"
+PRIVATE = DISPLAY_NUMBER == "private"
+OWNED_WINDOW = DESKTOP or PRIVATE
+RECORD_WINDOW = args.record_desktop or PRIVATE
 RECORDING = not DESKTOP or args.record_desktop
 if args.camera_zoom_out is None:
     args.camera_zoom_out = 0 if DESKTOP else 10
@@ -131,13 +138,17 @@ if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
         parser.error("desktop requires a local DISPLAY inherited from the desktop session")
+elif PRIVATE:
+    DISPLAY = None
 else:
     if not re.fullmatch(r"[0-9]+", DISPLAY_NUMBER):
-        parser.error("expected a private numeric X display or desktop")
+        parser.error("expected private, a numeric X display, or desktop")
     DISPLAY_NUMBER = DISPLAY_NUMBER.lstrip("0") or "0"
     DISPLAY = ":" + DISPLAY_NUMBER
 if args.record_desktop and not DESKTOP:
     parser.error("--record-desktop requires desktop mode")
+if args.detach and (not PRIVATE or "--detach" not in sys.argv[1:]):
+    parser.error("--detach requires private mode and the full option name")
 if args.audio == "game" and not RECORDING:
     parser.error("game-audio capture on the desktop requires --record-desktop")
 if args.listen_game_audio and not DESKTOP:
@@ -198,6 +209,32 @@ def spawn(role, args, logname, env, *, stdin=subprocess.DEVNULL, stdout_pipe=Fal
         return process
 
 
+def start_private_display(env, video):
+    auth = Path(env["XAUTHORITY"])
+    # FamilyWild allows a private cookie before Xvfb chooses the display number.
+    fields = (b"", b"", b"MIT-MAGIC-COOKIE-1", secrets.token_bytes(16))
+    with auth.open("xb") as authority:
+        authority.write(struct.pack(">H", 65535))
+        for field in fields:
+            authority.write(struct.pack(">H", len(field)) + field)
+    read_fd, write_fd = os.pipe()
+    try:
+        try:
+            size = f"{max(video.width, 1920)}x{max(video.height, 1080)}x24"
+            display = spawn("display", [XVFB, "-screen", "0", size, "-nolisten", "tcp", "-auth", auth,
+                                        "-displayfd", str(write_fd)], "xvfb.log", env, pass_fds=(write_fd,))
+        finally:
+            os.close(write_fd)
+        wait_for(lambda: select.select([read_fd], [], [], 0)[0], 10, "private Xvfb did not announce a display")
+        ready = os.read(read_fd, 32)
+        if not re.fullmatch(rb"[0-9]+\n", ready):
+            check_stop()
+            raise RuntimeError("private Xvfb returned an invalid display number")
+        return ":" + ready.strip().decode("ascii"), display.pid
+    finally:
+        os.close(read_fd)
+
+
 def operator_request():
     request = {}
     if stop_signum is not None:
@@ -216,6 +253,8 @@ def check_stop(logfile=None):
     exited = exited_children()
     if exited:
         request["exitedChildren"] = exited
+    if PRIVATE and "display" in exited:
+        raise RecordingEnded("display_exit", child="display", returncode=exited["display"], **request)
     observed_terminal = None
     if logfile is not None and logfile.is_file():
         log = logfile.read_text()
@@ -239,9 +278,9 @@ def check_stop(logfile=None):
     for role, returncode in exited.items():
         if detail == "observed source session ended" and role == "observer" and returncode == 0:
             continue
-        if DESKTOP and role == "renderer" and returncode == 0:
+        if OWNED_WINDOW and role == "renderer" and returncode == 0:
             raise RecordingEnded("viewer_exit", child=role, returncode=returncode, **request)
-        if args.record_desktop and role == "desktop_capture" and returncode == 0:
+        if RECORD_WINDOW and role == "desktop_capture" and returncode == 0:
             raise RecordingEnded("viewer_window_closed", child=role, returncode=returncode, **request)
         raise RecordingEnded("child_exit", child=role, returncode=returncode, **request)
     if detail == "observed source session ended":
@@ -362,8 +401,8 @@ def verify_package():
             raise RuntimeError(f"The copied addon pin does not match {addon_name}")
     for needed, name in ((args.ui_source is not None, "ui_profile.py"),
                          (args.audio == "game", "audio_capture.py"),
-                         (DESKTOP, "desktop_capture.py"),
-                         (True, "video_settings.py"), (not DESKTOP, "isolated_input.py")):
+                         (OWNED_WINDOW, "desktop_capture.py"),
+                         (True, "video_settings.py"), (not OWNED_WINDOW, "isolated_input.py")):
         if needed and sha256((PACKAGE / name).read_bytes()).hexdigest() != manifest["launcherFiles"][name]:
             raise RuntimeError(f"{name} does not match the spectator package")
 
@@ -444,7 +483,7 @@ def prepare(env, video):
         args.capture_viewer_wire = args.capture_viewer_wire.resolve()
         if args.capture_viewer_wire.exists():
             raise RuntimeError("Choose a new file for the synthetic viewer wire capture")
-    if args.observed_packets is None and (DESKTOP or args.party_chat or args.capture_viewer_wire is not None):
+    if args.observed_packets is None and (OWNED_WINDOW or args.party_chat or args.capture_viewer_wire is not None):
         SESSION = bind_viewer_session()
     (WORK / ".proton").mkdir(mode=0o700)
     (WORK / ".runtime").mkdir(mode=0o700)
@@ -466,7 +505,7 @@ def prepare(env, video):
     addon_copy = WORK / "Interface" / "AddOns" / "WarcraftBuddySpectator"
     shutil.copytree(ADDON, addon_copy)
     open_recount = "true" if args.ui_source is not None else "false"
-    capture_screenshot = "false" if DESKTOP else "true"
+    capture_screenshot = "false" if OWNED_WINDOW else "true"
     (addon_copy / "RecorderCamera.lua").write_text(
         f'WarcraftBuddyRecorderCamera = {{ zoomOut = {args.camera_zoom_out}, orbit = "{args.camera_orbit}", '
         f'openRecount = {open_recount}, captureScreenshot = {capture_screenshot} }}\n'
@@ -488,7 +527,7 @@ def prepare(env, video):
         from ui_profile import import_ui_profile
         realm = "Buddy Live (Party Chat)" if args.party_chat else "Buddy Live"
         import_ui_profile(args.ui_source, WORK, NAME, realm)
-    if not DESKTOP:
+    if not OWNED_WINDOW:
         input_source = (PACKAGE / "isolated_input.py").read_text().replace(":193", DISPLAY)
         (WORK / "input.py").write_text(input_source)
         cookie = secrets.token_hex(16)
@@ -587,7 +626,7 @@ def start_recording(active, env, video, audio, logfile, video_segment, audio_seg
     _, _, width, height = window_rect(active["window"], env)
     active["video"]["capturedViewport"] = {"width": width, "height": height}
     start_encoder(active["window"], outfile, env, audio, video,
-                  desktop_size=(width, height) if args.record_desktop else None)
+                  desktop_size=(width, height) if RECORD_WINDOW else None)
     active.update(encoderPid=children["encoder"].pid, output=str(outfile))
     if audio_segment is not None or video_segment is not None:
         status("starting_encoder", **active)
@@ -649,12 +688,15 @@ def viewer_in_world(log):
 
 
 def record(env):
+    global DISPLAY
     active = {"display": DISPLAY}
+    if PRIVATE:
+        active.update(launcherPid=os.getpid(), xauthority=env["XAUTHORITY"])
     if args.observed_packets is not None:
         active["source"] = "observed_packets"
     audio_mode = "listen" if args.audio == "none" and args.listen_game_audio else args.audio
     active["audio"] = {"mode": audio_mode}
-    if args.record_desktop:
+    if RECORD_WINDOW:
         active["desktopRecording"] = True
     audio = None
     audio_segment = None
@@ -672,6 +714,10 @@ def record(env):
         verify_package()
         from video_settings import apply_video_settings
         video = apply_video_settings(args, TEMPLATE, DESKTOP)
+        if PRIVATE:
+            DISPLAY, display_pid = start_private_display(env, video)
+            env["DISPLAY"] = DISPLAY
+            active.update(display=DISPLAY, displayPid=display_pid)
         active["video"] = video.status(args.preset, RECORDING)
         active["video"]["renderBackend"] = args.render_backend
         renderer_env = renderer_environment(env)
@@ -691,7 +737,7 @@ def record(env):
                 active["audio"]["playback"] = "caller-pipewire-default"
             if args.sound_volume is not None:
                 active["audio"]["masterVolumeOverride"] = args.sound_volume
-        if not DESKTOP:
+        if not OWNED_WINDOW:
             spawn("display", [XVFB, DISPLAY, "-screen", "0", f"{video.width}x{video.height}x24",
                               "-nolisten", "tcp", "-auth", env["XAUTHORITY"]], "xvfb.log", env)
             wait_for(lambda: Path("/tmp/.X11-unix/X" + DISPLAY_NUMBER).exists(), 10, "isolated display did not start")
@@ -705,16 +751,16 @@ def record(env):
             startup_error = "observed packets did not contain a world bootstrap before the startup deadline"
         wait_for(lambda: "Loopback login " in logfile.read_text(), 15, startup_error, logfile)
         spawn("renderer", [RUNTIME, PROTON, "run", WORK / "Wow.exe"], "proton.log", renderer_env)
-        if DESKTOP:
+        if OWNED_WINDOW:
             status("awaiting_login", **active, loginLog=str(logfile), loginAccount="observer")
         else:
             active["window"] = enter_private_viewer(logfile, env)
 
-        wait_for(lambda: viewer_in_world(logfile.read_text()), None if DESKTOP else 30,
+        wait_for(lambda: viewer_in_world(logfile.read_text()), None if OWNED_WINDOW else 30,
                  "spectator did not enter the world", logfile)
         active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit}
         status("framing", **active)
-        if DESKTOP:
+        if OWNED_WINDOW:
             try:
                 window = desktop_window(env)
                 if window is None:
@@ -729,6 +775,8 @@ def record(env):
         else:
             active["framingCheckpoint"] = str(framing_checkpoint(logfile, env))
         check_stop(logfile)
+        if PRIVATE and "window" not in active:
+            raise RuntimeError("the private viewer did not provide an owned recording window")
         if not RECORDING or "window" not in active:
             if RECORDING:
                 keep_desktop_viewing(active, "desktop framing checkpoint is unavailable")
@@ -736,7 +784,7 @@ def record(env):
                 status("viewing", **active)
         else:
             first_segment = WORK / (NAME.lower() + "-view-000.mkv")
-            video_segment = first_segment if args.record_desktop else None
+            video_segment = first_segment if RECORD_WINDOW else None
             audio_segment = first_segment if audio is not None else None
             try:
                 start_recording(active, env, video, audio, logfile, video_segment, audio_segment)
@@ -755,7 +803,7 @@ def record(env):
                 if not args.record_desktop or not desktop_recording_child_failed(ending):
                     raise
                 handle_desktop_recording_exit(active, ending)
-            if (args.record_desktop and "recordingStartedAt" in active
+            if (RECORD_WINDOW and "recordingStartedAt" in active
                     and not {"recordingError", "recordingEnded"} & active["video"].keys()
                     and update_capture_health(active["video"])):
                 status("recording", **active)
@@ -776,7 +824,7 @@ def record(env):
         first_segment = video_segment or audio_segment
         canceled_before_encoder_output = clean_stop and first_segment is not None and not first_segment.exists()
         outcomes = cleanup(env, canceled_before_encoder_output=canceled_before_encoder_output,
-                           desktop_eof=args.record_desktop and clean_stop)
+                           desktop_eof=RECORD_WINDOW and clean_stop)
         if video_segment is not None:
             update_capture_health(active["video"])
             video_ready = recorded_video(video_segment)
@@ -797,7 +845,14 @@ def record(env):
         observed_exits = terminal.get("exitedChildren", {}) | before_cleanup
         transport_child_failed = any(observed_exits.get(role, 0) != 0
                                      for role in ("renderer", "observer", "desktop_capture"))
-        failed = (not clean_stop or transport_child_failed or "recordingError" in active.get("video", {})
+        display = outcomes.get("display", {})
+        display_code = observed_exits.get("display", display.get("returncode"))
+        display_failed = PRIVATE and ("display" in observed_exits or display.get("action") == "already_exited"
+                                      or display_code not in (None, 0, -signal.SIGTERM))
+        if display_failed and terminal["reason"] != "display_exit":
+            terminal.update(previousReason=terminal["reason"], reason="display_exit", child="display",
+                            returncode=display_code)
+        failed = (not clean_stop or transport_child_failed or display_failed or "recordingError" in active.get("video", {})
                   or any("error" in outcome for outcome in active.get("video", {}).get("recordingCleanup", {}).values())
                   or any("error" in outcome for outcome in outcomes.values()))
         status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
@@ -960,7 +1015,12 @@ def launcher_environment(caller_env):
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("WAYLAND_SOCKET", None)
     else:
-        env.update(DISPLAY=DISPLAY, XAUTHORITY=str(WORK / "capture.xauth"))
+        env.update(XAUTHORITY=str(WORK / "capture.xauth"))
+        if PRIVATE:
+            for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
+                env.pop(key, None)
+        else:
+            env["DISPLAY"] = DISPLAY
     env.update(STEAM_COMPAT_CLIENT_INSTALL_PATH=str(STEAM), STEAM_COMPAT_DATA_PATH=str(WORK / ".proton"),
                PRESSURE_VESSEL_VARIABLE_DIR=str(WORK / ".runtime"), PROTON_LOG_DIR=str(WORK))
     if not args.listen_game_audio:
@@ -982,8 +1042,27 @@ def renderer_environment(base):
     return env
 
 
+def detach():
+    if os.path.lexists(WORK):
+        raise FileExistsError(f"viewer output already exists: {WORK}")
+    log = ROOT / f"{WORK.name}.launcher.log"
+    receipt_path = ROOT / f"{WORK.name}.launcher.json"
+    command = [sys.executable, "-B", str(Path(__file__).resolve()),
+               *(arg for arg in sys.argv[1:] if arg != "--detach")]
+    receipt = None
+    try:
+        with receipt_path.open("x") as retained, log.open("xb") as output:
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                     stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+            receipt = {"launcherPid": child.pid, "log": str(log), "status": str(WORK / "recording-status.json")}
+            retained.write(json.dumps(receipt, indent=2) + "\n")
+    finally:
+        if receipt is not None:
+            print(json.dumps(receipt), flush=True)
+
+
 if __name__ == "__main__":
-    if not DESKTOP:
+    if not OWNED_WINDOW:
         socket_path = f"/tmp/.X11-unix/X{DISPLAY_NUMBER}"
         lock_path = f"/tmp/.X{DISPLAY_NUMBER}-lock"
         if os.path.lexists(socket_path) or os.path.lexists(lock_path):
@@ -992,5 +1071,11 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
     ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.detach:
+        try:
+            detach()
+        except OSError as error:
+            parser.exit(1, f"{parser.prog}: {error}\n")
+        sys.exit(0)
     WORK.mkdir(mode=0o700)
     sys.exit(record(launcher_environment(os.environ)))

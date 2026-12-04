@@ -1,6 +1,7 @@
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+from math import ceil
 import os
 from pathlib import Path
 import runpy
@@ -101,6 +102,70 @@ class SpectatorPackageTest(unittest.TestCase):
                 self.assertIn("private X display :231 is already occupied", stderr.getvalue())
         self.assertFalse((self.instance / "view-mira").exists())
 
+
+    def test_private_xrender_recording_ignores_caller_display(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        env = recorder["launcher_environment"]({"DISPLAY": ":212", "XAUTHORITY": "/caller/auth",
+                                                  "WAYLAND_DISPLAY": "wayland-0", "WAYLAND_SOCKET": "9"})
+        self.assertTrue(recorder["RECORD_WINDOW"])
+        self.assertIsNone(recorder["DISPLAY"])
+        self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"} & env.keys())
+        self.assertEqual(env["XAUTHORITY"], str(self.instance / "view-joel" / "capture.xauth"))
+        recorder["verify_package"]()
+
+    def test_display_exit_takes_precedence_over_capture_exit(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        recorder["children"].update(display=Mock(poll=Mock(return_value=-9)),
+                                    desktop_capture=Mock(poll=Mock(return_value=1)))
+        with self.assertRaises(recorder["RecordingEnded"]) as raised:
+            recorder["check_stop"]()
+        self.assertEqual(raised.exception.fields, {"reason": "display_exit", "child": "display", "returncode": -9,
+                                                  "exitedChildren": {"display": -9, "desktop_capture": 1}})
+
+    def test_display_exit_during_teardown_keeps_terminal_failure(self):
+        for observed, display_outcome, failed in (
+            ({}, {"action": "SIGTERM", "returncode": 0}, False),
+            ({"display": -9}, {"action": "already_exited", "returncode": -9}, True),
+            ({}, {"action": "already_exited", "returncode": 0}, True),
+        ):
+            with self.subTest(observed=observed, display_outcome=display_outcome):
+                recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+                record = recorder["record"]
+                status = Mock()
+                overrides = {"status": status, "exited_children": Mock(return_value=observed),
+                             "check_stop": Mock(side_effect=recorder["RecordingEnded"]("observed_source_ended")),
+                             "cleanup": Mock(return_value={"display": display_outcome})}
+                with patch.dict(record.__globals__, overrides):
+                    self.assertEqual(record({"XAUTHORITY": "/private/auth"}), int(failed))
+                self.assertEqual(status.call_args.args, ("failed" if failed else "stopped",))
+                self.assertEqual(status.call_args.kwargs["reason"], "display_exit" if failed else "observed_source_ended")
+
+    def test_detach_retains_job_identity_and_rejects_second_start(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        launcher = self.instance / "record_view.py"
+        argv = [str(launcher), "Joel", "27841", "9001", "auto", "private", "127.0.0.8", "--detach"]
+        with patch.object(sys, "argv", argv), patch("subprocess.Popen", return_value=Mock(pid=123)) as popen:
+            with redirect_stdout(StringIO()) as output:
+                recorder["detach"]()
+            receipt = json.loads(output.getvalue())
+            self.assertEqual(receipt, json.loads((self.instance / "view-joel.launcher.json").read_text()))
+            self.assertEqual(receipt["launcherPid"], 123)
+            self.assertEqual(receipt["status"], str(self.instance / "view-joel" / "recording-status.json"))
+            self.assertEqual(popen.call_args.args[0], [sys.executable, "-B", *argv[:-1]])
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            with self.assertRaises(FileExistsError):
+                recorder["detach"]()
+            popen.assert_called_once()
+
+    def test_detach_rejects_conflicting_receipt_before_spawning(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        existing = self.root / "existing-receipt.json"
+        existing.write_text("retained\n")
+        (self.instance / "view-joel.launcher.json").symlink_to(existing)
+        with patch("subprocess.Popen") as popen, self.assertRaises(FileExistsError):
+            recorder["detach"]()
+        popen.assert_not_called()
+        self.assertEqual(existing.read_text(), "retained\n")
 
     def test_packet_follow_passes_exact_session_without_rpc(self):
         path = self.root / "future capture.ndjson"
@@ -473,6 +538,7 @@ class SpectatorPackageTest(unittest.TestCase):
                                      display="desktop")
         pattern = self.root / "out-%03d.mkv"
         relative_ms = [0, 42, 84, 584, 625, 667, 1250, 1292, 1750, 1792, 1834]
+        audio_samples = 105_600
         children = []
 
         def spawn(role, command, _log, _env, **options):
@@ -490,7 +556,7 @@ class SpectatorPackageTest(unittest.TestCase):
             for offset in relative_ms:
                 stream.write_frame(pixels, 987_000_000_000 + offset * 1_000_000)
             frames.seek(0)
-            sound.write(struct.pack("<hh", 1200, -900) * 105_600)
+            sound.write(struct.pack("<hh", 1200, -900) * audio_samples)
             sound.seek(0)
             audio = Mock(monitor=Mock(return_value=sound))
             video = SimpleNamespace(record_fps=24, record_width=None)
@@ -523,9 +589,12 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertTrue(all(0.020 <= right - left <= 0.023 for left, right in zip(audio_pts, audio_pts[1:])))
         video_end = float(video_packets[-1]["pts_time"]) + float(video_packets[-1].get("duration_time", "0"))
         audio_end = audio_pts[-1] + float(audio_packets[-1]["duration_time"])
-        self.assertLess(abs(video_end - audio_end), 0.090)
-        self.assertGreater(float(result["format"]["duration"]), 1.8)
-        self.assertLess(float(result["format"]["duration"]), 2.1)
+        # This fixture closes its two input files at different media times.
+        # Each track ends with its own input; the recorder coordinates live shutdown.
+        self.assertAlmostEqual(video_end - first_pts, relative_ms[-1] / 1000 + 1 / 24, delta=0.003)
+        aac_packets = ceil(audio_samples / 1024) + 1  # One encoder priming packet.
+        self.assertAlmostEqual(audio_end - audio_pts[0], aac_packets * 1024 / 48_000, delta=0.003)
+        self.assertAlmostEqual(float(result["format"]["duration"]), audio_end, delta=0.035)
 
     def test_desktop_listening_plays_only_the_private_game_monitor(self):
         audio = GameAudio.__new__(GameAudio)
