@@ -1294,6 +1294,17 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 		s.state.Reason = "exploration_stop_context_ended_before_packet"
 		return false
 	}
+	// A fresh approach cannot outlive the standing assist lease while Lua,
+	// route checks, or World callbacks run. STOP remains available for cleanup.
+	if moving && s.thermaplugg.approaching {
+		x := s.thermaplugg.executing
+		now := s.now()
+		if x == nil || !now.Before(x.binding.assistUntil) || !x.binding.current(s, ctx, w, true) ||
+			!x.sameSelection(s) || !s.thermapluggPolicySourceCurrent(x.source) {
+			s.state.Reason = "thermaplugg_assist_expired_or_changed_before_packet"
+			return false
+		}
+	}
 	before := s.transportSequence
 	if s.sendPacketLocked(ctx, op, payload, scopes...) != nil {
 		if failure := s.state.LastTransportFailure; failure != nil && failure.Sequence > before && !failure.OutcomeUnknown {

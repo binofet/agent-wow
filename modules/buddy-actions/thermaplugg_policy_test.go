@@ -29,10 +29,10 @@ func thermapluggTestOutput(kind string, f *thermapluggTestSession, pair int) map
 	return out
 }
 
-func TestThermapluggSharedSelectorUsesActualDefaultFiveMillisecondRuntime(t *testing.T) {
+func TestThermapluggSharedSelectorUsesBoundedBuiltinRuntime(t *testing.T) {
 	s, f, _ := thermapluggRig(t)
-	// Override only this semantic fixture: actual production constructor,
-	// source initialization and both pure reads retain the default watchdog.
+	// Exercise the actual production constructor, source initialization and
+	// both pure reads with the standard built-in callback budget.
 	s.starterSpells.runtime = nil // Exercise the production lazy default constructor and source reload.
 	f.objects[142211].State = 0
 	if behavior.EvaluationLimit != 5*time.Millisecond {
@@ -40,7 +40,7 @@ func TestThermapluggSharedSelectorUsesActualDefaultFiveMillisecondRuntime(t *tes
 	}
 	if !s.thermapluggButtonsTickLocked(context.Background(), f.world) || len(f.packets) != 1 || s.thermaplugg.attempt == nil ||
 		!s.thermaplugg.attempt.written || s.starterSpells.lastError != "" {
-		t.Fatal("actual shared selector failed its default evaluator contract", s.starterSpells.lastError, s.thermaplugg.attempt, f.packets)
+		t.Fatal("actual shared selector failed its built-in evaluator contract", s.starterSpells.lastError, s.thermaplugg.attempt, f.packets)
 	}
 }
 
@@ -387,5 +387,92 @@ func TestThermapluggStopCannotRefreshAwayChangedChoiceAuthority(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestThermapluggAssistExpiryAtFinalReadRefusesFreshWrite(t *testing.T) {
+	for _, approach := range []bool{false, true} {
+		for _, seam := range []string{"object", "clock"} {
+			t.Run(strconv.FormatBool(approach)+"/"+seam, func(t *testing.T) {
+				s, f, advance := thermapluggRig(t)
+				f.objects[142211].State = 0
+				if approach {
+					f.objects[142214].X = 9
+				}
+				crossed := false
+				if seam == "object" {
+					// Six candidate pairs have already been read and selected by
+					// Lua. Expire only during the later native admission read.
+					f.onObject = func(uint32) {
+						if f.objectReads > 2*len(thermapluggFaceButtons) && !crossed {
+							advance(time.Minute)
+							crossed = true
+						}
+					}
+				} else if approach {
+					f.onClock = func() {
+						if !crossed {
+							advance(time.Minute)
+							crossed = true
+						}
+					}
+				} else {
+					// The use path's final local callback is its timestamp read.
+					original := s.now
+					s.now = func() time.Time {
+						if f.objectReads > 2*len(thermapluggFaceButtons) && !crossed {
+							advance(time.Minute)
+							crossed = true
+						}
+						return original()
+					}
+				}
+				s.thermapluggButtonsTickLocked(context.Background(), f.world)
+				if !crossed || len(f.packets) != 0 || s.thermaplugg.attempt != nil || s.state.Moving || s.state.MotionUnconfirmed {
+					t.Fatal("expired standing assist admitted a new action", crossed, f.packets, s.thermaplugg.attempt, s.stateLocked())
+				}
+			})
+		}
+	}
+}
+
+func TestThermapluggExpiredAssistStillStopsAndConfirmsPendingUse(t *testing.T) {
+	t.Run("stop", func(t *testing.T) {
+		s, f, advance := thermapluggRig(t)
+		f.objects[142211].State = 0
+		f.objects[142214].X = 9
+		if !s.thermapluggButtonsTickLocked(context.Background(), f.world) || len(f.packets) != 1 || f.packets[0].Opcode != opcode.MSGMoveStartForward {
+			t.Fatal("fixture did not start approach", f.packets)
+		}
+		advance(time.Minute)
+		s.thermapluggButtonsTickLocked(context.Background(), f.world)
+		if s.state.Moving || len(f.packets) != 2 || f.packets[1].Opcode != opcode.MSGMoveStop || s.thermaplugg.attempt != nil {
+			t.Fatal("expired assist blocked owned STOP", f.packets, s.stateLocked())
+		}
+	})
+	for _, unknown := range []bool{false, true} {
+		t.Run("pending/"+strconv.FormatBool(unknown), func(t *testing.T) {
+			s, f, advance := thermapluggRig(t)
+			f.objects[142211].State = 0
+			f.failSend = unknown
+			if !s.thermapluggButtonsTickLocked(context.Background(), f.world) || len(f.packets) != 1 {
+				t.Fatal("fixture did not attempt use", f.packets)
+			}
+			a := s.thermaplugg.attempt
+			if a == nil || !a.pending || a.unknown != unknown {
+				t.Fatal(a)
+			}
+			advance(time.Minute)
+			s.thermapluggButtonsTickLocked(context.Background(), f.world)
+			if len(f.packets) != 1 || s.thermaplugg.attempt != a || !a.pending || a.unknown != unknown {
+				t.Fatal("expiry released or replayed unresolved use", a, f.packets)
+			}
+			f.failSend = false
+			f.objects[142211].State = 1
+			advance(time.Second)
+			if !s.thermapluggButtonsTickLocked(context.Background(), f.world) || a.pending || a.written == unknown || a.unknown != unknown || len(f.packets) != 1 {
+				t.Fatal("expiry blocked physical closure or rewrote delivery", a, f.packets, s.starterSpells.lastError)
+			}
+		})
 	}
 }

@@ -181,7 +181,7 @@ func (s *Service) thermapluggButtonsTickLocked(ctx context.Context, w *worldv1.S
 			return false
 		}
 		now := s.now() // Last local callback; native bindings are checked after it.
-		if !x.binding.current(s, ctx, observed, true) || !x.sameSelection(s) || !s.thermapluggPolicySourceCurrent(x.source) {
+		if !now.Before(x.binding.assistUntil) || !x.binding.current(s, ctx, observed, true) || !x.sameSelection(s) || !s.thermapluggPolicySourceCurrent(x.source) {
 			r.feedback = "interaction_observation_changed"
 			return false
 		}

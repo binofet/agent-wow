@@ -60,7 +60,15 @@ func (p *starterSpellPolicy) decide(ctx context.Context, input map[string]any, a
 	}
 	if runtime == nil {
 		if p.runtime == nil {
-			p.runtime = behavior.New()
+			// The canonical built-in domain bundle uses the ordinary session
+			// callback budget. Authored runtimes and host callbacks keep their
+			// own budgets and never fall back here on failure.
+			runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
+			if err != nil {
+				p.lastError = err.Error()
+				return nil
+			}
+			p.runtime = runtime
 			if _, err := p.runtime.Reload(behaviors.StarterSpellSource, ""); err != nil {
 				p.lastError = err.Error()
 				p.runtime = nil
