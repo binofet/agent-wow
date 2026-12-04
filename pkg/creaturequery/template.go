@@ -13,6 +13,14 @@ type Template struct {
 	Name, SubName                                string
 }
 
+// EntryForGUID returns zero unless the GUID identifies a particular creature spawn.
+func EntryForGUID(guid uint64) uint32 {
+	if guid>>48 != 0xf130 || guid&0xffffff == 0 {
+		return 0
+	}
+	return uint32(guid>>24) & 0xffffff
+}
+
 func Request(entry uint32, guid uint64) []byte {
 	return binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32(nil, entry), guid)
 }

@@ -2,12 +2,14 @@ package world
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -31,7 +33,25 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 		o.Spells[spell] = &actionsv1.EncounterSpell{Known: true, Available: true, Ready: true, Capability: "generic",
 			MetadataKnown: true, FamilyId: 710, Rank: uint32(rank + 1), MaxRange: 30}
 	}
-	tick := func() behavior.Decision { return p.decide(observeSparseEncounter(t, p, o)) }
+	supportsQuery := false
+	tick := func() behavior.Decision {
+		raw, err := protojson.Marshal(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if supportsQuery {
+			fields["hostCreatureTemplateQuerySupported"] = true
+		}
+		seq, err := p.host.Enqueue(behavior.Event{Kind: "encounter_observation", Value: fields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.decide(fallbackGUID(seq))
+	}
 	assigned := map[string]any{"task": "control", "id": "second", "technique": "banish", "targetGuid": id}
 	action := func(d behavior.Decision) map[string]any {
 		a, _ := d.Output["action"].(map[string]any)
@@ -49,6 +69,43 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 	waitTaskCommand(t, p, assigned)
 	noBanish("selection without a party attack")
 	target.AttackObservation.VictimGuid, target.AttackObservation.VictimKnown = fallbackSelf, true
+	// Only the explicit, otherwise eligible assignment may request a missing
+	// template. An unanswered query must not be repeated or treated as a type.
+	target.TemplateEntry, o.CreatureTemplates = nil, nil
+	if a := action(tick()); a["capability"] == "query_creature_template" {
+		t.Fatal("legacy host was asked to write a query", a)
+	}
+	supportsQuery = true
+	o.Players["5"].SelectedTargetGuid = proto.Uint64(secondary)
+	if a := action(tick()); a["capability"] == "query_creature_template" {
+		t.Fatal("tank focus was queried for control", a)
+	}
+	o.Players["5"].SelectedTargetGuid = proto.Uint64(fallbackNPC)
+	d := tick()
+	query := action(d)
+	if query["capability"] != "query_creature_template" || query["targetGuid"] != id || query["entry"] != float64(target.Entry) || d.Output["focusGuid"] != primary {
+		t.Fatal("missing exact template query on the witnessed secondary", query, d.Output["controlStatus"])
+	}
+	requestID, _ := d.Output["actionRequestId"].(string)
+	queryID, err := p.host.ReserveAction(d)
+	if err != nil || requestID == "" {
+		t.Fatal("unreserved template query", requestID, err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: queryID, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "query_creature_template", "policy_request_id": requestID, "phase": "write_outcome_unknown", "reconciliationRequired": true},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- template wait", p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	if a := action(tick()); a["capability"] == "query_creature_template" || a["capability"] == "cast_spell" {
+		t.Fatal("unanswered query was replayed or became a cast", a)
+	}
+	target.TemplateEntry = proto.Uint32(target.Entry)
+	o.CreatureTemplates = map[string]*actionsv1.EncounterCreatureTemplate{"11319": template}
 	template.CreatureType = 7
 	noBanish("unusable creature type")
 	template.CreatureType = 4
@@ -58,7 +115,7 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 	o.Players["5"].SelectedTargetGuid = proto.Uint64(secondary)
 	noBanish("designated tank's selected target")
 	o.Players["5"].SelectedTargetGuid = proto.Uint64(fallbackNPC)
-	d := tick()
+	d = tick()
 	if a := action(d); a["capability"] != "approach_target" || a["targetGuid"] != id || a["requireLos"] != true || a["rangeYards"] != float64(30) || d.Output["focusGuid"] != primary {
 		t.Fatalf("expected learned range and LOS check on the add with the original focus: %v", d.Output)
 	}
@@ -66,7 +123,7 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 	d = tick()
 	a := action(d)
 	targets, _ := a["targets"].(map[string]any)
-	requestID, _ := d.Output["actionRequestId"].(string)
+	requestID, _ = d.Output["actionRequestId"].(string)
 	if d.Output["focusGuid"] != primary || a["capability"] != "cast_spell" || a["spellId"] != float64(18647) || targets["mask"] != float64(2) || targets["objectGuid"] != id || requestID == "" {
 		t.Fatalf("wrong focus or generic unit cast: %v", d.Output)
 	}

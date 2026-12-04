@@ -322,6 +322,14 @@ local function on_event(event,current)
     if event.receipt and terminal[event.receipt.outcome] then state.settledAt = state.sequence end
     if event.receipt then
         local payload, outcome = event.receipt.payload or {}, event.receipt.outcome
+        if payload.capability=="query_creature_template" and outcome=="not_dispatched" and
+           payload.transport_written==false and payload.retryFreshObservation==true then
+            for _, row in ipairs(state.requests) do
+                if row.templateRequest and row.templateRequest==payload.policy_request_id and row.boundGuid==payload.target_guid then
+                    row.templateRetry=true
+                end
+            end
+        end
         local banish=state.banishCast
         if banish and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
            (not banish.actionId or banish.actionId==event.receipt.action_id) and
@@ -617,8 +625,7 @@ local function banish_secondary(obs,row)
     local group=(obs.party or {}).group or {}
     local id=row.boundGuid
     local target=(obs.targets or {})[id]
-    local kind=target and target.template and target.template.creatureType
-    if not alive(target) or not target.engaged or (kind~=3 and kind~=4) or
+    if not alive(target) or not target.engaged or
        id==obs.observedOwnerFocus or id==obs.activeMeleeTargetGuid or row.visitId~=obs.visitId or
        not group.known or not group.inGroup or group.groupGuid~=row.groupGuid or group.leaderGuid~=row.leaderGuid then return false end
     local players=obs.players or {}
@@ -633,6 +640,11 @@ local function banish_secondary(obs,row)
         end
     end
     return member and leader
+end
+
+local function banishable(target)
+    local kind=target and target.template and target.template.creatureType
+    return kind==3 or kind==4
 end
 
 local function refresh(obs)
@@ -699,7 +711,9 @@ local function queue_intent(obs,frame,in_combat)
     out.focusGuid = out.pullGuid or resolve(obs, state.focus)
     for _, row in ipairs(state.requests) do
         if guid(row.boundGuid) and row.visitId == obs.visitId and
-           (row.technique~="banish" or banish_secondary(obs,row)) then out.controlTargets[row.boundGuid] = true end
+           (row.technique~="banish" or banish_secondary(obs,row) and banishable((obs.targets or {})[row.boundGuid])) then
+            out.controlTargets[row.boundGuid] = true
+        end
     end
     local o=state.leadObjective
     if o and frame then
@@ -872,6 +886,18 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         elseif request.technique=="banish" and (request.auraSlot~=nil or banish_here(state.banishCast,obs) and
                (not state.banishCast.refused or state.banishCast.id==request.id)) then
             status.phase=state.banishCast and state.banishCast.refused and "control_cast_refused" or "waiting_for_control_aura"
+        elseif request.technique=="banish" and not banishable(target) then
+            status.phase = target.template and "ineligible_creature_type" or "waiting_for_creature_template"
+            if not target.template and obs.hostCreatureTemplateQuerySupported==true and spell and target.attackable and
+               target.mapKnown and target.mapId==obs.mapId and spell_id(target.entry) and
+               (not request.templateRequest or request.templateRetry and later_revision(obs.worldObservationRevision,request.templateRevision)) then
+                local query=action(obs,frame,"query_creature_template",request.boundGuid)
+                query.entry=target.entry
+                if not allow_action or allow_action(query) then
+                    proposed_banish={action=query,query=request,revision=obs.worldObservationRevision}
+                    return query,status
+                end
+            end
         elseif state.rangedOnly and target and target.entry==state.rangedOnly.creatureEntry and
             (request.technique=="sap" or obs.hostTargetRangeBandSupported~=true) then status.phase="waiting_for_ranged_scope"
         elseif alive(target) and target.mapKnown == true and target.mapId == obs.mapId and target.attackable == true and spell then
@@ -998,7 +1024,10 @@ local function import_state(saved)
         if type(row) ~= "table" or type(row.id) ~= "string" or #row.id == 0 or #row.id > 80 or
            (row.technique ~= "polymorph" and row.technique ~= "sap" and row.technique ~= "banish") or not selector(row) or
            row.technique=="banish" and (row.auto or type(row.sessionId)~="string" or not guid(row.selfGuid) or
-               not guid(row.groupGuid) or not guid(row.leaderGuid) or not guid(row.visitId)) or
+               not guid(row.groupGuid) or not guid(row.leaderGuid) or not guid(row.visitId) or
+               row.templateRequest~=nil and (type(row.templateRequest)~="string" or #row.templateRequest>80 or
+               row.templateRevision~=nil and not guid(row.templateRevision) or
+               row.templateRetry~=nil and type(row.templateRetry)~="boolean")) or
            row.spellId ~= nil and not spell_id(row.spellId) or
            row.boundGuid ~= nil and (not guid(row.boundGuid) or not guid(row.visitId)) or
            row.stealthPending ~= nil and not spell_id(row.stealthPending) or
@@ -1914,6 +1943,12 @@ local function commit_banish(selected)
     local banish=proposed_banish
     proposed_banish=nil
     if banish and banish.action==selected then
+        if banish.query then
+            local row=banish.query
+            row.templateRequest="creature-template:"..row.visitId..":"..selected.observationSequence
+            row.templateRevision,row.templateRetry=banish.revision,nil
+            return row.templateRequest
+        end
         banish.action=nil
         banish.request="banish:"..banish.visitId..":"..selected.observationSequence
         state.banishCast=banish

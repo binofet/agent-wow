@@ -22,6 +22,7 @@ import (
 // General barriers are deliberately conservative; only World can qualify its
 // complete parser's current spline against the separately retained source.
 type transportScopeState struct {
+	creatureQueries                    map[uint32]struct{} // unresolved creature template reads in this physical visit
 	meleeStart                         modsession.MeleeStart
 	guildSetup                         modcb.GuildSetupReads
 	taxiMenu                           naturalTaxiMenu
@@ -84,6 +85,7 @@ func (t *transportScopeState) clearSpline() {
 }
 
 func (t *transportScopeState) boundary() {
+	t.creatureQueries = nil
 	t.meleeStart = modsession.MeleeStart{}
 	t.summon.caster = 0
 	t.selectionAttempted = false
@@ -178,6 +180,9 @@ func scopeWorldEntry(body []byte) (uint32, bool) {
 }
 
 func (t *transportScopeState) observe(op uint16, body []byte) {
+	if op == opcode.SMSGCreatureQueryResponse && len(t.creatureQueries) != 0 {
+		t.observeCreatureQueryReply(body)
+	}
 	t.guildSetup.Observe(uint32(op), body)
 	t.observeMeleeStart(op, body)
 	if op == opcode.SMSGSummonRequest || op == opcode.SMSGSummonCancel {
