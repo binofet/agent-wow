@@ -11,6 +11,7 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/harvestguard"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -173,6 +174,15 @@ func (s *Service) TravelTo(ctx context.Context, r *actionsv1.TravelToRequest) (r
 			mode = "ground_travel"
 		}
 		scope, err := s.newBodyMotionScopeLocked(call, token, s.lastWorld, false, mode, nil)
+		if err == nil && scope.cleanupOnly {
+			// This new request owns a fresh STOP, not a retry of the failed trip.
+			stopCtx := context.WithValue(call, idleMotionScopeKey{}, scope)
+			if !s.movementLocked(stopCtx, opcode.MSGMoveStop, s.pos, false) {
+				s.mu.Unlock()
+				return nil, nil
+			}
+			scope, err = s.newBodyMotionScopeLocked(call, token, s.lastWorld, false, mode, nil)
+		}
 		if err != nil {
 			s.state.NavReason = boundedPolicyDiagnostic(err.Error(), 240)
 			s.state.Reason = "exploration_idle_scope_unavailable"

@@ -34,7 +34,7 @@ type idleMotionScope struct {
 	rawRevision, clientRevision, rawMovementRevision uint64
 	mapID                                            uint32
 	cleanupOnly, broken, landing, selfOnly           bool
-	groundTravel, initialGroundRoute                 bool
+	groundTravel, initialGroundRoute, newTripStop    bool
 	initialFlightmasterPackets                       uint64
 	writes                                           uint64
 	lastAttempt                                      string
@@ -88,7 +88,7 @@ func (s *Service) idleMotionLocalFailureLocked(b *idleMotionScope, now time.Time
 	if !s.encounterVisit.bound || s.encounterVisit.revision != b.binding.visit {
 		return "visit_changed"
 	}
-	if b.binding.token != "" && !b.cleanupOnly {
+	if b.binding.token != "" && (!b.cleanupOnly || b.newTripStop) {
 		remaining := s.interactionUntil.Sub(now)
 		if remaining <= 0 || remaining < leaseMargin {
 			return "lease_expiring"
@@ -190,6 +190,7 @@ func (s *Service) newBodyMotionScopeLocked(ctx context.Context, token string, w 
 	prior, err := s.readBodyMotionReport(ctx, b)
 	needPose := s.posEstimated || w.GetSelf().GetPositionInferred()
 	settled := false
+	var stopPrior *modv1.WorldPacket
 	newGroundTrip := !b.cleanupOnly && !s.state.Moving && !s.state.MotionUnconfirmed && token != "" && s.state.InteractionOwner == "exploration"
 	if err != nil && status.Code(err) == codes.FailedPrecondition && (landing || newGroundTrip) && needPose {
 		// For a genuinely new selection, a stationary STOP still supplies its
@@ -197,7 +198,22 @@ func (s *Service) newBodyMotionScopeLocked(ctx context.Context, token string, w 
 		// new control decision at the newly parsed World source instead.
 		prior, err = modcb.ReadSettledBodySource(ctx, s.session, s.sessionID, s.selfGUID)
 		settled = err == nil
-		if settled && !landing && !settledPortalPose(prior, b.initial, b.pose) {
+		if err != nil && groundTravel && newGroundTrip {
+			// A definitely unwritten frame can leave the last physical image
+			// moving while the local trip is idle. Do not call it settled: the
+			// new request must first write its own STOP from a certified source.
+			candidate, readErr := modcb.ReadBodyInputReport(ctx, s.session, s.sessionID, s.selfGUID, "", true)
+			i, complete := movementinfo.OwnFrame(candidate.GetPayload(), s.selfGUID)
+			p, valid := idleMotionPacketPose(candidate.GetPayload(), s.selfGUID)
+			if readErr == nil && complete && valid && p == b.pose && (candidate.Opcode == opcode.MSGMoveHeartbeat || candidate.Opcode == opcode.MSGMoveStartForward || candidate.Opcode == opcode.MSGMoveSetFacing || candidate.Opcode == opcode.MSGMoveStop) &&
+				movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) &&
+				samePortalCoreVisit(b.initial, candidate.TransportScope) && candidate.TransportScope.MotionRevision <= b.initial.MotionRevision {
+				prior, err, stopPrior = candidate, nil, candidate
+				b.cleanupOnly, b.newTripStop = true, true
+				settled = true // Rebase only the new STOP, never the previous attempt.
+			}
+		}
+		if settled && stopPrior == nil && !landing && !settledPortalPose(prior, b.initial, b.pose) {
 			return nil, modcb.PacketNotDispatchedError("new ground trip requires the exact settled body")
 		}
 	}
@@ -220,6 +236,14 @@ func (s *Service) newBodyMotionScopeLocked(ctx context.Context, token string, w 
 	}
 	if reason := s.idleMotionCurrentFailureLocked(b, fresh, now, time.Second); reason != "" {
 		return nil, modcb.PacketNotDispatchedError("idle motion custody or parsed body changed: " + reason)
+	}
+	if stopPrior != nil {
+		// Read the exact physical image last. A concurrent writer must not be
+		// hidden by the fresh World read or by identical coordinates.
+		last, readErr := modcb.ReadBodyInputReport(ctx, s.session, s.sessionID, s.selfGUID, "", true)
+		if readErr != nil || !proto.Equal(last, stopPrior) {
+			return nil, modcb.PacketNotDispatchedError("new ground trip prior frame changed before STOP")
+		}
 	}
 	if b.binding.token != "" {
 		s.idleMotion = b
