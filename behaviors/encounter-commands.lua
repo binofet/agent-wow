@@ -124,7 +124,7 @@ local function observe_objective(o,obs)
         if npc.guid==id and npc.present and npc.mapKnown and npc.mapId==o.mapId and npc.aliveKnown then
             if o.observed[id] and o.observed[id]==npc.entry and npc.alive==false then
                 o.defeated[id]=true
-            elseif npc.alive and npc.attackable and inside_objective(o,npc) then
+            elseif npc.alive and inside_objective(o,npc) then
                 if o.defeated[id] then o.ended="guardian_respawned";return end
                 for _,entry in ipairs(o.entries) do
                     if entry==npc.entry and guid(id) then o.observed[id]=entry;break end
@@ -142,6 +142,19 @@ local function objective_wait(o,frame,obs,in_combat)
     local group=(obs.party or {}).group or {}
     if not group.known or not o.members or group.groupGuid~=o.groupGuid or group.leaderGuid~=obs.selfGuid then return "waiting_for_group" end
     if in_combat then return "defending_current_encounter" end
+    local self=(obs.players or {})[o.selfGuid]
+    local move=obs.targetMovement or {}
+    if o.positionCheck and o.positionCheck.target==o.selected and not o.defeated[o.selected] and
+       (not self or not self.movementKnown or self.moving or move.phase~="in_position" or not movement or
+        not movement.matches_target_position or not movement.matches_target_position(move,o.visitId,o.selected,o.positionCheck.request)) then
+        return "waiting_for_checked_target_position"
+    end
+    local sameApproach=o.approach and o.approach==o.selected and not o.defeated[o.approach] and
+        move.targetGuid==o.approach and move.visitId==o.visitId
+    if not sameApproach and (not self or not self.movementKnown or self.moving or guid(move.targetGuid) and
+       (move.visitId~=o.visitId or not move.ready and move.phase~="stopped" and move.phase~="awaiting_movement_decision")) then
+        return "waiting_for_stopped_body"
+    end
     local nav=obs.navigation or {}
     if nav.motionUnconfirmed or (nav.movementOwner or {}).active or (obs.recovery or {}).active or guid(obs.activeMeleeTargetGuid) or
        (obs.interaction or {}).owner and obs.interaction.owner~="" or obs.targetProtectionOverflow then return "waiting_for_body" end
@@ -152,7 +165,7 @@ local function objective_wait(o,frame,obs,in_combat)
            (p.health or 0)*100<p.maxHealth*o.minHealthPercent or not p.powerKnown or
            (p.powerType or 0)==0 and ((p.maxPower or 0)<=0 or (p.power or 0)*100<p.maxPower*o.minManaPercent) then return "waiting_for_party_readiness" end
     end
-    if not inside_objective(o,(obs.players or {})[o.selfGuid]) then return "waiting_for_objective_area" end
+    if not inside_objective(o,self) then return "waiting_for_objective_area" end
 end
 
 local function objective_status(frame,obs,out,busy,directive)
@@ -165,7 +178,9 @@ local function objective_status(frame,obs,out,busy,directive)
         else
             for _,row in ipairs(out.queue or {}) do
                 local id=row.targetGuid
-                if o.observed[id] and not o.defeated[id] and not row.protected and inside_objective(o,(obs.targets or {})[id]) then
+                local npc=(obs.targets or {})[id]
+                if o.observed[id] and not o.defeated[id] and not row.protected and npc and npc.attackable and
+                   npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) then
                     o.selected,o.selectedAt=id,state.sequence;break
                 end
             end
@@ -184,10 +199,12 @@ local function objective_status(frame,obs,out,busy,directive)
     if not o.ended and not o.operation and not o.issued and directive and directive.objectivePull and a and not out.actionRequestId and
        (a.targetGuid or (a.targets or {}).objectGuid)==o.selected and
        (a.capability=="approach_target" or a.capability=="melee_start" or a.capability=="offense" or a.capability=="cast_spell") then
-        if busy or (out.consumable or {}).hold then out.action=nil;reason="waiting_for_current_work"
+        if a.capability=="approach_target" and o.positionCheck and o.positionCheck.target==o.selected then
+            out.action=nil;reason="waiting_for_checked_target_position"
+        elseif busy or (out.consumable or {}).hold then out.action=nil;reason="waiting_for_current_work"
         else
             out.actionRequestId="lead:"..o.id..":"..state.sequence
-            o.operation={id=out.actionRequestId,kind=a.capability}
+            o.operation={id=out.actionRequestId,kind=a.capability,approach=a.capability=="approach_target" and a or nil}
             o.issued=a.capability~="approach_target"
         end
     end
@@ -234,7 +251,16 @@ local function on_event(event,current)
             op.actionId=event.receipt.action_id
             o.lastReceipt=event.receipt
             if terminal[outcome] and not payload.reconciliationRequired then
-                if outcome=="confirmed" or outcome=="settled_unverified" and payload.transport_written==true then o.operation=nil
+                if outcome=="confirmed" or outcome=="settled_unverified" and payload.transport_written==true and
+                   payload.phase~="outcome_unconfirmed_no_retry" and payload.phase~="transport_unconfirmed_no_retry" then
+                    if op.kind=="approach_target" then o.approach=o.selected end
+                    o.operation=nil
+                elseif op.kind=="approach_target" and type(op.approach)=="table" and outcome=="settled_unverified" and payload.transport_written==false and
+                       payload.phase=="dispatch_unconfirmed_no_retry" then
+                    -- A no-packet native range/LOS check has no later effect receipt.
+                    -- Keep its outcome; only fresh exact readiness may authorize a different action.
+                    o.positionCheck={target=o.selected,request=op.approach,receipt=event.receipt}
+                    o.operation=nil
                 elseif outcome=="not_dispatched" or outcome=="failed" then
                     o.operation=nil;o.ended=o.ended or "pull_refused"
                 end
@@ -761,6 +787,8 @@ local function valid_saved_objective(o,seen)
         type(o.observed)=="table" and type(o.defeated)=="table" and
         (o.members==nil or type(o.members)=="table") and
         (o.selected==nil or guid(o.selected) and o.observed[o.selected]) and
+        (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
+            guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
         (o.operation==nil or o.selected and type(o.operation)=="table" and
             type(o.operation.id)=="string" and type(o.operation.kind)=="string")
 end

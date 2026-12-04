@@ -16,7 +16,7 @@ func leadObjectiveFixture(t *testing.T, leader uint64) (*fallbackPolicyTest, *ac
 	obs.Party.Group.LeaderGuid = leader
 	obs.Players["3"] = fallbackPlayer(fallbackLeader)
 	for _, player := range obs.Players {
-		player.PositionKnown, player.HealthKnown, player.CombatKnown, player.PowerKnown = true, true, true, true
+		player.PositionKnown, player.HealthKnown, player.CombatKnown, player.PowerKnown, player.MovementKnown = true, true, true, true, true
 		player.Health, player.MaxHealth, player.Power, player.MaxPower = 100, 100, 100, 100
 	}
 	obs.NearbyCreaturesComplete = true
@@ -101,8 +101,14 @@ func TestLeaderObjectivePullsSuccessiveObservedGuardians(t *testing.T) {
 	if d.Output["action"].(map[string]any)["targetGuid"] != other || d.Output["actionRequestId"] != nil {
 		t.Fatal(d.Output)
 	}
-	obs.Targets[other].Alive = proto.Bool(false)
+	add := obs.Targets[other]
+	delete(obs.Targets, other)
 	delete(obs.Engagement, other)
+	if d = objectiveTick(t, p, obs, "defending_current_encounter"); d.Output["action"] != nil {
+		t.Fatal("disappearance of a known add admitted a future pull", d.Output)
+	}
+	obs.Targets[other] = add
+	add.Alive = proto.Bool(false)
 	d = objectiveTick(t, p, obs, "waiting_for_action_receipt")
 	settleObjectiveAction(t, p, d, first, behavior.ActionConfirmed)
 	if d = objectiveTick(t, p, obs, "waiting_for_engagement"); d.Output["action"] != nil {
@@ -130,6 +136,87 @@ func TestLeaderObjectivePullsSuccessiveObservedGuardians(t *testing.T) {
 	}
 	commandLeadObjective(t, p, "west-one")
 	objectiveTick(t, p, obs, "observed_guardians_defeated_pylon_unverified")
+}
+
+func TestLeaderObjectiveWaitsForVisibleGuardianWithUnknownAttackability(t *testing.T) {
+	p, obs := leadObjectiveFixture(t, fallbackSelf)
+	first, second := fallbackGUID(fallbackNPC), fallbackGUID(fallbackNPC+1)
+	obs.Targets[second].Attackable = false
+	objectiveTick(t, p, obs, "guardian_selected")
+	settleObjectiveAction(t, p, objectiveTick(t, p, obs, "waiting_for_action_receipt"), first, behavior.ActionConfirmed)
+	obs.Targets[first].Alive = proto.Bool(false)
+	if d := objectiveTick(t, p, obs, "waiting_for_authorized_guardians"); d.Output["action"] != nil {
+		t.Fatal("incomplete attack flags admitted movement", d.Output)
+	}
+	obs.Targets[second].Attackable = true
+	objectiveTick(t, p, obs, "guardian_selected")
+	settleObjectiveAction(t, p, objectiveTick(t, p, obs, "waiting_for_action_receipt"), second, behavior.ActionConfirmed)
+}
+
+func TestLeaderObjectiveBindsAnApproachToItsTarget(t *testing.T) {
+	for _, mode := range []string{"written", "checked_without_write", "transport_unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := leadObjectiveFixture(t, fallbackSelf)
+			first, second := fallbackGUID(fallbackNPC), fallbackGUID(fallbackNPC+1)
+			obs.MeleeKnown, obs.Spells = true, nil
+			objectiveTick(t, p, obs, "guardian_selected")
+			d := objectiveTick(t, p, obs, "waiting_for_action_receipt")
+			a := d.Output["action"].(map[string]any)
+			if a["capability"] != "approach_target" || a["targetGuid"] != first {
+				t.Fatal(a)
+			}
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			phase := map[string]string{"written": "transport_written", "checked_without_write": "dispatch_unconfirmed_no_retry", "transport_unknown": "transport_unconfirmed_no_retry"}[mode]
+			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+				SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{
+					"policy_request_id": d.Output["actionRequestId"], "target_guid": first, "capability": "approach_target",
+					"phase": phase, "transport_written": mode == "written",
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true}
+			target := first
+			switch mode {
+			case "written":
+				obs.Players["4"].Moving = true
+				obs.TargetMovement.Phase = "approaching"
+				obs.Targets[first].Alive = proto.Bool(false)
+				if d := objectiveTick(t, p, obs, "waiting_for_stopped_body"); d.Output["action"] != nil {
+					t.Fatal(d.Output)
+				}
+				obs.Players["4"].Moving = false
+				obs.TargetMovement.Phase = "stopped"
+				target = second
+				objectiveTick(t, p, obs, "guardian_selected")
+			case "checked_without_write":
+				if d := objectiveTick(t, p, obs, "waiting_for_checked_target_position"); d.Output["action"] != nil {
+					t.Fatal("repeated a range check", d.Output)
+				}
+				obs.TargetMovement.Ready, obs.TargetMovement.Phase, obs.TargetMovement.RangeYards = true, "in_position", 30
+				obs.Targets[first].MeleeReady = true
+				if d := objectiveTick(t, p, obs, "waiting_for_checked_target_position"); d.Output["action"] != nil {
+					t.Fatal("a different range check advanced the original pull", d.Output)
+				}
+				obs.TargetMovement.RangeYards = 3.5
+			}
+			obs.TargetMovement.TargetGuid = obs.Targets[target].Guid
+			obs.TargetMovement.Ready, obs.TargetMovement.Phase = true, "in_position"
+			obs.Targets[target].MeleeReady = true
+			d = objectiveTick(t, p, obs, "waiting_for_action_receipt")
+			action, _ := d.Output["action"].(map[string]any)
+			if mode == "transport_unknown" {
+				if action != nil {
+					t.Fatal("advanced actual uncertain movement", d.Output)
+				}
+			} else if action["capability"] != "melee_start" || action["targetGuid"] != target || d.Output["actionRequestId"] == nil {
+				t.Fatal("expected fresh melee reservation", d.Output)
+			}
+		})
+	}
 }
 
 func TestLeaderObjectiveScopeCancelAndUnknown(t *testing.T) {

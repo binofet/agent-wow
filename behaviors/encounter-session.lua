@@ -535,7 +535,7 @@ local function decide_encounter(frame)
     end
     local leader = players[group.leaderGuid]
     local leader_alive = alive(leader)
-    local directive = commands and commands.queue_intent(obs,frame,in_combat) or {}
+    local directive = commands and commands.queue_intent(obs,frame,next(state.engaged)~=nil) or {}
     local push=commands and commands.lyceum_push and commands.lyceum_push(obs)
     if push then out.lyceumPush={phase="holding_party"} end
     if directive.killOrder and #directive.killOrder > 0 then order = directive.killOrder end
