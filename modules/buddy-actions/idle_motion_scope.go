@@ -64,7 +64,7 @@ func idleMotionPacketPose(payload []byte, self uint64) (position, bool) {
 var errIdleMotionReadUnavailable = modcb.PacketNotDispatchedError("idle motion observation read unavailable before write")
 var errIdleMotionStopOnly = modcb.PacketNotDispatchedError("idle motion scope permits owed STOP only")
 
-func (s *Service) idleMotionLocalFailureLocked(b *idleMotionScope, now time.Time) string {
+func (s *Service) idleMotionLocalFailureLocked(b *idleMotionScope, now time.Time, leaseMargin time.Duration) string {
 	if b == nil {
 		return "scope_missing"
 	}
@@ -88,8 +88,11 @@ func (s *Service) idleMotionLocalFailureLocked(b *idleMotionScope, now time.Time
 	if !s.encounterVisit.bound || s.encounterVisit.revision != b.binding.visit {
 		return "visit_changed"
 	}
-	if b.binding.token != "" && (!b.cleanupOnly || b.newTripStop) && s.interactionUntil.Sub(now) < time.Second {
-		return "lease_expiring"
+	if b.binding.token != "" && (!b.cleanupOnly || b.newTripStop) {
+		remaining := s.interactionUntil.Sub(now)
+		if remaining <= 0 || remaining < leaseMargin {
+			return "lease_expiring"
+		}
 	}
 	if s.clientControlLost || s.clientControlRestoring {
 		return "control_changed"
@@ -103,8 +106,8 @@ func (s *Service) idleMotionLocalFailureLocked(b *idleMotionScope, now time.Time
 	return ""
 }
 
-func (s *Service) idleMotionCurrentFailureLocked(b *idleMotionScope, w *worldv1.SnapshotResponse, now time.Time) string {
-	if reason := s.idleMotionLocalFailureLocked(b, now); reason != "" {
+func (s *Service) idleMotionCurrentFailureLocked(b *idleMotionScope, w *worldv1.SnapshotResponse, now time.Time, leaseMargin time.Duration) string {
+	if reason := s.idleMotionLocalFailureLocked(b, now, leaseMargin); reason != "" {
 		return reason
 	}
 	if !s.matchesCurrentEncounterVisitLocked(w) || w.GetVisitRevision() != b.binding.visit {
@@ -145,7 +148,7 @@ func (s *Service) idleMotionCurrentFailureLocked(b *idleMotionScope, w *worldv1.
 }
 
 func (s *Service) idleMotionCurrentLocked(b *idleMotionScope, w *worldv1.SnapshotResponse, now time.Time) bool {
-	return s.idleMotionCurrentFailureLocked(b, w, now) == ""
+	return s.idleMotionCurrentFailureLocked(b, w, now, time.Second) == ""
 }
 
 func (s *Service) newIdleMotionScopeLocked(ctx context.Context, token string, w *worldv1.SnapshotResponse, cleanupOnly bool) (*idleMotionScope, error) {
@@ -231,7 +234,7 @@ func (s *Service) newBodyMotionScopeLocked(ctx context.Context, token string, w 
 	if err != nil || ctx.Err() != nil {
 		return nil, modcb.PacketNotDispatchedError("idle motion custody or parsed body changed")
 	}
-	if reason := s.idleMotionCurrentFailureLocked(b, fresh, now); reason != "" {
+	if reason := s.idleMotionCurrentFailureLocked(b, fresh, now, time.Second); reason != "" {
 		return nil, modcb.PacketNotDispatchedError("idle motion custody or parsed body changed: " + reason)
 	}
 	if stopPrior != nil {
@@ -261,7 +264,7 @@ func (s *Service) idleMotionBeforeWriteLocked(ctx context.Context, b *idleMotion
 	target, _ := ctx.Value(flightmasterApproachKey{}).(*actionsv1.FlightmasterTarget)
 	w, err := s.readMovementWorldSnapshotLocked(ctx, target.GetGuid())
 	now := s.now()
-	if reason := s.idleMotionLocalFailureLocked(b, now); reason != "" {
+	if reason := s.idleMotionLocalFailureLocked(b, now, time.Second); reason != "" {
 		return nil, modcb.PacketNotDispatchedError("idle motion before write: " + reason)
 	}
 	if ctx.Err() != nil {
@@ -276,7 +279,7 @@ func (s *Service) idleMotionBeforeWriteLocked(ctx context.Context, b *idleMotion
 	if b.clientRevision == ^uint64(0) {
 		return nil, modcb.PacketNotDispatchedError("idle motion client revision exhausted before write")
 	}
-	if reason := s.idleMotionCurrentFailureLocked(b, w, now); reason != "" {
+	if reason := s.idleMotionCurrentFailureLocked(b, w, now, time.Second); reason != "" {
 		return nil, modcb.PacketNotDispatchedError("idle motion before write: " + reason)
 	}
 	if target != nil && op != opcode.MSGMoveStop && !s.currentFlightmasterLocked(w, target) {
@@ -352,10 +355,16 @@ func (s *Service) idleMotionAfterWriteLocked(ctx context.Context, b *idleMotionS
 	now := s.now()
 	post := *b
 	post.current = r.GetTransportScope()
+	leaseMargin := time.Second
+	if b.groundTravel {
+		// Reading our written frame only requires its lease to remain current.
+		// Each subsequent write checks the full dispatch margin again.
+		leaseMargin = 0
+	}
 	if err != nil || worldErr != nil || ctx.Err() != nil || r.GetOpcode() != op || !bytes.Equal(r.GetPayload(), payload) ||
 		!samePortalCoreVisit(b.initial, r.GetTransportScope()) || r.GetTransportScope().GetMotionRevision() <= b.current.MotionRevision ||
 		b.groundTravel && !b.initialGroundRoute && (b.groundWriteRevision == 0 || r.GetTransportScope().GetMotionRevision() != b.groundWriteRevision) ||
-		!s.idleMotionCurrentLocked(&post, w, now) {
+		s.idleMotionCurrentFailureLocked(&post, w, now, leaseMargin) != "" {
 		b.broken = true
 		if err != nil {
 			return fmt.Errorf("idle motion known write lacks its exact current post-write report: %w", err)
