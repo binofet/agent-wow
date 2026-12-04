@@ -112,7 +112,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		return nil
 	}
 	if k, ok := ctx.Value(knockbackFrameKey{}).(*knockbackMotion); ok {
-		if e.impulse != k || k.finished || e.rates.entered || e.rates.overflow || requested == nil || !proto.Equal(requested, k.lastScope) || !e.s.protocolKnockbackPoseCurrent(ctx, requested, e.transport.scope) {
+		if e.impulse != k || k.finished || (k.source.GetOpcode() == opcode.MSGMoveTeleportAck && !e.placementBodyAvailable(k)) || e.rates.entered || e.rates.overflow || requested == nil || !proto.Equal(requested, k.lastScope) || !e.s.protocolKnockbackPoseCurrent(ctx, requested, e.transport.scope) {
 			return modcb.PacketNotDispatchedError("knockback movement source changed")
 		}
 		return nil

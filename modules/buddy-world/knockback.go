@@ -7,6 +7,7 @@ import (
 
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
@@ -24,6 +25,21 @@ func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.Worl
 		wire, err := movementinfo.MoverFrame(p.guid, p.receivedMovementInfo)
 		if err == nil {
 			_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.KnockbackPoseTrailer, string(wire)))
+		}
+	}
+	if bound && packet.Opcode == opcode.MSGMoveTeleportAck && p.receivedMovement && p.positionKnown && !p.positionInferred {
+		placement, ok := movementinfo.ReadStandingPlacement(packet.Payload)
+		_, _, alive := p.life()
+		if ok && placement.Mover == p.guid && placement.Position == p.receivedMovementInfo && alive &&
+			p.known[unitFlags] && p.fields[unitFlags]&(movementflags.UnsafeUnitFlags|movementflags.CannotSwim) == 0 && p.fields[0x3c]&movementflags.ForcedOrFeign == 0 && p.passenger == nil {
+			// Static terrain cannot establish contact with a visible moving deck.
+			for _, object := range next.gameObjects {
+				if object.present && object.mapKnown && object.mapID == p.mapID && movingTransportGUID(object.guid) {
+					return
+				}
+			}
+			s.knockback = proto.Clone(packet).(*modv1.WorldPacket)
+			_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.StandingPlacementTrailer, "1"))
 		}
 	}
 	if bound && packet.Opcode == opcode.SMSGMoveKnockBack {
@@ -63,7 +79,16 @@ func (s *Service) settleKnockback(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := &s.state.players[0]
-	if ctx.Err() != nil || s.knockback != order || p.positionKnown || p.known[unitHealth] && p.fields[unitHealth] == 0 || !scopeMatchesSelf(r.TransportScope, *p, s.state.visitRevision) {
+	if ctx.Err() != nil || s.knockback != order || p.known[unitHealth] && p.fields[unitHealth] == 0 || !scopeMatchesSelf(r.TransportScope, *p, s.state.visitRevision) {
+		return
+	}
+	if order.Opcode == opcode.MSGMoveTeleportAck {
+		raw := s.state.ownMovement
+		_, _, alive := p.life()
+		if !alive || !p.positionKnown || p.positionInferred || !raw.known || raw.sourceOpcode != order.Opcode || !proto.Equal(raw.scope, order.TransportScope) {
+			return
+		}
+	} else if p.positionKnown {
 		return
 	}
 	now := s.now()
