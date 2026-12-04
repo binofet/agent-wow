@@ -371,7 +371,8 @@ local function observe_targets(obs, members)
         if (ids and ids[target] or not ids and guid(target)) and same_map(npc, obs.mapId) then
             local witnessed = witnessed_attack(obs, target, npc, members)
             if witnessed then state.engaged[target] = true end
-            local reserved = npc.protected == true or state.controls[target] == true or protected[target] == true
+            local reserved = npc.protected == true or state.controls[target] == true or protected[target] == true or
+                (commands and commands.banish_aura and commands.banish_aura(npc)~=nil) or false
             local flags = npc.unitFlags or 0 -- Known protobuf flags omit an explicit zero.
             local reset = alive(npc) and npc.unitFlagsKnown == true and type(flags) == "number" and
                 flags >= 0 and flags <= 4294967295 and math.floor(flags / 524288) % 2 == 0 and
@@ -1278,6 +1279,7 @@ local function decide(frame)
     end
     if loot_roll then loot_roll.commit(out.action) end
     if consumables and consumables.commit_wait_use then consumables.commit_wait_use(out.action) end
+    if commands and commands.commit_banish then out.actionRequestId=commands.commit_banish(out.action) or out.actionRequestId end
     if pack_proposal and out.action==pack_proposal.action then
         out.actionRequestId=commands.commit_pack_cast(out.action,state.sequence,frame.clock.monotonicMs,pack_proposal.gcd)
     end
