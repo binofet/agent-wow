@@ -323,3 +323,18 @@ func (e *engine) advanceKnockback() error {
 	}
 	return nil
 }
+
+// Only the owner's current acknowledged, fully measured impulse calls this
+// proof. It does not authorize voluntary input or revive a previous action.
+func (s *Session) protocolKnockbackPoseCurrent(ctx context.Context, before, current *modv1.TransportScope) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	reason, _ := s.poseProofLocked(ctx, before, current)
+	if reason == "" {
+		return true
+	}
+	if reason != modcb.BodyUpdatePosture && reason != unobservedBodyUpdate {
+		return false
+	}
+	return s.bodyUpdates.impulseCoverage.covers(before, current)
+}
