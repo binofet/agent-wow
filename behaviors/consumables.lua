@@ -5,7 +5,7 @@ local tuning={drink_below_percent=95,drink_until_percent=100,drink_reserve=0,
               food_reserve=0,automatic_buff_food=true,food_only_in_dungeons=true,
               lease_ms=2000,renew_below_ms=1000,retry_ms=5000,stat_weights={}}
 local state={}
-local inventory,inventory_sequence
+local inventory,inventory_sequence,encounter_sequence
 -- Rogues prepare buff food outdoors too; absent class choices retain the default.
 local class_food_policy={[4]={food_only_in_dungeons=false}}
 local function number(v) return type(v)=="number" and v==v and v-v==0 end
@@ -33,14 +33,18 @@ local function source_before(a,b)
   return (a.itemGuid or "")<(b.itemGuid or "")
 end
 
+local function needs_drink(self,requested)
+  if self.powerKnown~=true or not number(self.powerType) or value(self.maxPower)<=0 then return nil end
+  local threshold=requested=="drink" and 100 or tuning.drink_below_percent
+  return self.powerType==0 and value(self.power)*100/value(self.maxPower)<threshold
+end
+
 -- The same selector is used by automatic resting and explicit legacy requests.
 function M.choose(view,obs,requested,fallback_food)
   if not view or view.sessionId~=obs.sessionId or view.selfGuid~=obs.selfGuid or view.inventoryKnown~=true or
      type(view.consumableContext)~="table" or not quiet(obs) then return end
   local self=(obs.players or {})[obs.selfGuid]
-  local mana=self.powerKnown==true and self.powerType==0 and value(self.maxPower)>0
-  local percent=mana and value(self.power)*100/value(self.maxPower) or 100
-  local want_drink=mana and percent<(requested=="drink" and 100 or tuning.drink_below_percent)
+  local want_drink=needs_drink(self,requested)
   local set=(view.consumableContext or {}).selfAuras
   local food_count,food_known=0,true
   for _,item in ipairs(view.items or {}) do
@@ -119,6 +123,7 @@ end
 
 function M.on_event(event)
   if event.kind=="inventory_observation" then inventory,inventory_sequence=event.value,event.sequence end
+  if event.kind=="encounter_observation" then encounter_sequence=event.sequence end
   if event.kind=="consumable_request" then
     local kind=(event.value or {}).kind
     if kind=="drink" or kind=="eat_buff_food" then state.requested=kind end
@@ -132,7 +137,7 @@ function M.on_event(event)
         if state.keepAttempt then state.restAbandoned=true else state.attempt=nil end
         state.owner=nil;state.finished=nil;state.keepAttempt=nil
       elseif p.result and guid(p.result.token) then state.token=p.result.token;state.leaseUnknown=nil end
-    elseif r.outcome=="settled_unverified" then state.token=nil;state.leaseUnknown=true
+    elseif r.outcome=="settled_unverified" then state.token=nil;state.leaseUnknown=true;state.phase="movement_lease_unconfirmed"
     elseif r.outcome=="not_dispatched" or r.outcome=="failed" then state.phase="movement_lease_refused" end
   elseif p.capability=="consume" and state.attempt and p.requestId==state.attempt.id then
     if r.outcome=="not_dispatched" or r.outcome=="failed" then state.finished=true;state.keepAttempt=false;state.retryNeeded=true;state.phase="use_not_dispatched"
@@ -245,6 +250,24 @@ function M.decide(frame,obs,available,wait_owner)
   if state.leaseUnknown then return {phase="movement_lease_unconfirmed",hold=true} end
   if not state.token and not held_wait then
     if owner.active==true then return {phase="other_movement_owner"} end
+    if state.phase=="movement_lease_refused" then
+      local self=obs.players[obs.selfGuid]
+      if frame.input.kind~="encounter" or not encounter_sequence or frame.input.observationSequence~=encounter_sequence or
+         inventory_sequence~=(frame.input.observationSequences or {}).inventory then
+        return {phase="awaiting_current_rest_facts"}
+      end
+      if attempt.kind=="drink" then
+        local needed=needs_drink(self,attempt.requested)
+        if needed==nil then return {phase="awaiting_current_rest_facts"} end
+        if not needed then return release(frame,obs,available,"rest_no_longer_needed",true) end
+      end
+      -- A refused STOP cannot reserve another turn from an unlocated body.
+      -- A positively observed moving body can still use the lease to stop.
+      local located=self.positionKnown==true and self.positionInferred~=true and self.movementKnown==true
+      if obs.navigation.motionUnconfirmed==true or not (located or (view.consumableContext or {}).bodyReady==true) then
+        return {phase="awaiting_rest_position"}
+      end
+    end
     return {phase="acquiring_rest_position",hold=true,selectedKind=attempt.kind,requestId=attempt.id,action=custody(frame,obs,"acquire")}
   end
   if inventory_sequence~=(frame.input.observationSequences or {}).inventory then return {phase="awaiting_current_inventory",hold=true} end
@@ -270,6 +293,6 @@ end
 function M.export_state() return {version=1,data=state} end
 function M.import_state(checkpoint)
   if checkpoint.version~=1 or type(checkpoint.data)~="table" then return false end
-  state=checkpoint.data;inventory=nil;inventory_sequence=nil;return true
+  state=checkpoint.data;inventory=nil;inventory_sequence=nil;encounter_sequence=nil;return true
 end
 return M
