@@ -127,7 +127,7 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	read(opcode.SMSGLoginVerifyWorld, position)
 	read(opcode.SMSGActionButtons, buttons)
 	read(opcode.SMSGCompressedUpdateObject, create)
-	read(opcode.SMSGForceMoveRoot, append(packedGUID(who.GUID), 0, 0, 0, 0))
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
 	nextPose := ViewPose{MapID: 430, X: 5, Y: -17, Z: 19, Orientation: 1}
 	nextPosition := liveWorldPosition(nextPose)
 	transfer := binary.LittleEndian.AppendUint32(nil, nextPose.MapID)
@@ -146,16 +146,31 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	}
 	_, _ = handleViewerRequest(world, opcode.MSGMoveWorldportAck, nil)
 	read(opcode.SMSGCompressedUpdateObject, nextCreate)
-	read(opcode.SMSGForceMoveRoot, append(packedGUID(who.GUID), 1, 0, 0, 0))
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
 	move = append(packedGUID(who.GUID), liveMovementInfo(nextPosition[4:], 6)...)
 	file.ClientMovement(opcode.MSGMoveHeartbeat, move)
 	_ = b.SetReadDeadline(time.Now().Add(time.Second))
 	op, body, err := copied.ReadPacket()
-	groundPose := viewerMovement(packedGUID(who.GUID), move, 2, 0)
+	groundPose := liveSelfMove(who, nextPose, 0, 0)
 	if err != nil || op != opcode.MSGMoveTeleportAck || len(body) != len(groundPose) ||
+		!bytes.Equal(body[:len(packedGUID(who.GUID))+10], groundPose[:len(packedGUID(who.GUID))+10]) ||
 		!bytes.Equal(body[len(body)-20:], groundPose[len(groundPose)-20:]) {
 		t.Fatalf("own pose projection %x opcode=%#x err=%v", body, op, err)
 	}
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
+	sourceControl := append(packedGUID(who.GUID), 1)
+	file.Server(opcode.SMSGClientControlUpdate, sourceControl)
+	read(opcode.SMSGClientControlUpdate, sourceControl)
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
+	ownTeleport := liveSelfMove(who, nextPose, 804, 71)
+	file.Server(opcode.MSGMoveTeleportAck, ownTeleport)
+	read(opcode.MSGMoveTeleportAck, ownTeleport)
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
+	foreign := who
+	foreign.GUID++
+	foreignTeleport := liveSelfMove(foreign, nextPose, 805, 73)
+	file.Server(opcode.MSGMoveTeleportAck, foreignTeleport)
+	read(opcode.MSGMoveTeleportAck, foreignTeleport)
 	nameBody := append(packedGUID(3), []byte("\x00Joel\x00\x00\x01\x00\x01\x00")...)
 	file.Server(opcode.SMSGNameQueryResponse, nameBody)
 	err = file.Finish(true)
@@ -224,7 +239,7 @@ func TestFollowCaptureDistinguishesViewerSocketCloseFromSourceEnd(t *testing.T) 
 
 			_ = client.SetReadDeadline(time.Now().Add(time.Second))
 			copied := worldconn.New(client)
-			for _, want := range []uint16{opcode.SMSGLoginVerifyWorld, opcode.SMSGUpdateObject, opcode.SMSGForceMoveRoot} {
+			for _, want := range []uint16{opcode.SMSGLoginVerifyWorld, opcode.SMSGUpdateObject, opcode.SMSGClientControlUpdate} {
 				if op, _, err := copied.ReadPacket(); err != nil || op != want {
 					t.Fatalf("world entry got %#x, want %#x: %v", op, want, err)
 				}
@@ -323,5 +338,75 @@ func TestFollowCaptureRejectsSessionAndUnsupportedFrames(t *testing.T) {
 		followFixtureRow(t, 2, "server", opcode.SMSGMessagechat, []byte{1}))
 	if _, err := openFollowCapture(ctx, path, who, "aw-fixture"); err == nil || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("unscoped chat was accepted or did not fail promptly: %v", err)
+	}
+}
+
+func TestFollowFiniteSourceSplineStartsAtSuccessfulDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1}
+	start := ViewPose{MapID: 429, X: 5, Y: -14, Z: 17, Orientation: 2}
+	path := filepath.Join(t.TempDir(), "observed.ndjson")
+	source, err := observercapture.CreateLive(path, who.GUID, who.Name, "aw-fixture",
+		&observercapture.SyntheticSelection{Race: who.Race, Class: who.Class})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			_ = source.Finish(false)
+		}
+	}()
+	source.Server(opcode.SMSGLoginVerifyWorld, liveWorldPosition(start))
+	source.Server(opcode.SMSGUpdateObject, liveSelfCreate(who, start, 0))
+	feed, err := openFollowCapture(ctx, path, who, "aw-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer feed.file.Close()
+	server, viewer := net.Pipe()
+	defer server.Close()
+	defer viewer.Close()
+	done := make(chan error, 1)
+	go func() { done <- feed.send(ctx, &worldWire{Conn: server}) }()
+	wire := worldconn.New(viewer)
+	read := func(want uint16) []byte {
+		t.Helper()
+		viewer.SetReadDeadline(time.Now().Add(time.Second))
+		op, body, err := wire.ReadPacket()
+		if err != nil || op != want {
+			t.Fatalf("got %#x (%v), want %#x", op, err, want)
+		}
+		return body
+	}
+	read(opcode.SMSGLoginVerifyWorld)
+	read(opcode.SMSGUpdateObject)
+	read(opcode.SMSGClientControlUpdate)
+	next := start
+	next.X++
+	raw := liveFacingSplineDuration(who.GUID, start, next, 9, 250)
+	source.Server(opcode.SMSGMonsterMove, raw)
+	source.ClientMovement(opcode.MSGMoveHeartbeat, gaitSample(t, who.GUID, next, 0))
+	// No reader means net.Pipe cannot send the raw spline yet. Waiting
+	// longer than its duration must not exhaust that duration before delivery.
+	time.Sleep(2 * followSplineWindow)
+	if body := read(opcode.SMSGMonsterMove); !bytes.Equal(body, raw) {
+		t.Fatal("source spline changed on the wire")
+	}
+	viewer.SetReadDeadline(time.Now().Add(followSplineWindow / 2))
+	if op, _, err := wire.ReadPacket(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("source spline was overridden before it ran on the viewer: %#x %v", op, err)
+	}
+	time.Sleep(followSplineWindow)
+	source.ClientMovement(opcode.MSGMoveHeartbeat, gaitSample(t, who.GUID, next, 0))
+	read(opcode.MSGMoveTeleportAck)
+	read(opcode.SMSGClientControlUpdate)
+	finished = true
+	if err := source.Finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, errObservedEnded) {
+		t.Fatalf("wrong source terminal result %v", err)
 	}
 }

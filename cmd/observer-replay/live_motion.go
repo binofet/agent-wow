@@ -44,6 +44,10 @@ func liveFacingSpline(character ViewCharacter, start, destination ViewPose, spli
 }
 
 func liveFacingSplineGUID(guid uint64, start, destination ViewPose, splineID uint32) []byte {
+	return liveFacingSplineDuration(guid, start, destination, splineID, viewerSplineMillis)
+}
+
+func liveFacingSplineDuration(guid uint64, start, destination ViewPose, splineID, duration uint32) []byte {
 	first, last := liveWorldPosition(start), liveWorldPosition(destination)
 	if first == nil || last == nil || start.MapID != destination.MapID || guid == 0 {
 		return nil
@@ -52,17 +56,20 @@ func liveFacingSplineGUID(guid uint64, start, destination ViewPose, splineID uin
 	if angle < 0 {
 		angle += 2 * math.Pi
 	}
-	packet := append(packedGUID(guid), 0) // no extra-movement toggle
-	packet = append(packet, first[4:16]...)
-	packet = binary.LittleEndian.AppendUint32(packet, splineID)
+	packet := liveSplinePrefix(guid, first[4:16], splineID)
 	packet = append(packet, 4) // explicit final facing angle
 	packet = binary.LittleEndian.AppendUint32(packet, math.Float32bits(float32(angle)))
 	packet = binary.LittleEndian.AppendUint32(packet, 0) // linear, ordinary ground spline
-	duration := viewerSplineMillis
 	if start.X == destination.X && start.Y == destination.Y && start.Z == destination.Z {
 		duration = 1
 	}
 	packet = binary.LittleEndian.AppendUint32(packet, duration)
 	packet = binary.LittleEndian.AppendUint32(packet, 1) // a single destination, no packed intermediate nodes
 	return append(packet, last[4:16]...)
+}
+
+func liveSplinePrefix(guid uint64, xyz []byte, splineID uint32) []byte {
+	packet := append(packedGUID(guid), 0) // no extra-movement toggle
+	packet = append(packet, xyz...)
+	return binary.LittleEndian.AppendUint32(packet, splineID)
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -237,8 +236,7 @@ func observedSelfCreate(guid uint64, packet capturePacket) bool {
 		return false
 	}
 	for _, block := range blocks {
-		if (block.Kind == 2 || block.Kind == 3) && block.GUID == guid && block.ObjectType == 4 &&
-			len(block.Movement) >= 2 && binary.LittleEndian.Uint16(block.Movement)&0x21 == 0x21 {
+		if block.GUID == guid && ownLivingCreate(block) {
 			return true
 		}
 	}
@@ -320,9 +318,7 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 	world.namesMu.Lock()
 	world.liveNames = map[uint64]ViewCharacter{f.character.GUID: f.character}
 	world.namesMu.Unlock()
-	self := packedGUID(f.character.GUID)
-	var moveOrder uint32
-	waitingForSelf := true
+	gait := followGroundGait{character: f.character}
 	log.Printf("Viewer attached observed packets to %s", f.character.Name)
 	for i := 0; ; i++ {
 		var packet capturePacket
@@ -336,33 +332,44 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 			}
 		}
 		elapsed := time.Duration(*packet.AtUS) * time.Microsecond
-		if err := waitUntil(ctx, f.startedAt.Add(elapsed)); err != nil {
+		due := f.startedAt.Add(elapsed)
+		if err := waitUntil(ctx, due); err != nil {
 			return err
 		}
 		if packet.Direction == "client" {
-			if !waitingForSelf {
-				if pose := viewerMovement(self, packet.Payload, moveOrder, uint32(elapsed.Milliseconds())); pose != nil {
-					if err := world.write(opcode.MSGMoveTeleportAck, pose); err != nil {
-						return err
-					}
-					moveOrder++
+			projectedAt := time.Now()
+			op, pose := gait.project(packet.Opcode, packet.Payload, elapsed, projectedAt.Sub(due))
+			if pose == nil {
+				continue
+			}
+			if op == opcode.MSGMoveTeleportAck {
+				if err := world.writeThenDisableLocalInput(op, pose, f.character.GUID); err != nil {
+					return err
 				}
+			} else {
+				if err := world.write(op, pose); err != nil {
+					return err
+				}
+				gait.activeTo += time.Since(projectedAt)
 			}
 			continue
 		}
-		if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
-			return err
-		}
-		if packet.Opcode == opcode.SMSGTransferPending || packet.Opcode == opcode.SMSGNewWorld {
-			waitingForSelf = true
-		}
-		if waitingForSelf && observedSelfCreate(f.character.GUID, packet) {
-			root := binary.LittleEndian.AppendUint32(bytes.Clone(self), moveOrder)
-			if err := world.write(opcode.SMSGForceMoveRoot, root); err != nil {
+		if stop := gait.stopBeforeAuthority(packet, time.Since(f.startedAt)); stop != nil {
+			if err := world.write(opcode.SMSGMonsterMove, stop); err != nil {
 				return err
 			}
-			moveOrder++
-			waitingForSelf = false
+		}
+		if mover := controlOffAfter(packet, f.character.GUID); mover != 0 {
+			if err := world.writeThenDisableLocalInput(packet.Opcode, packet.Payload, mover); err != nil {
+				return err
+			}
+		} else if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
+			return err
+		}
+		if gait.observeServer(packet, time.Since(f.startedAt)) {
+			if err := world.write(opcode.SMSGClientControlUpdate, append(packedGUID(f.character.GUID), 0)); err != nil {
+				return err
+			}
 			if partyReady != nil {
 				close(partyReady)
 				partyReady = nil
