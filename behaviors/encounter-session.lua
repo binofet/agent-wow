@@ -775,10 +775,12 @@ local function decide_encounter(frame)
     end
     if active_melee then
         local held = targets[active_melee]
+        -- A pending approach still owns the unengaged swing it was moving.
+        local hold=directive.holdObjectiveSwing==active_melee and (not out.focusGuid or out.focusGuid==active_melee)
         if obs.targetProtectionOverflow == true or not alive(held) or held.protected or pulse_radius(obs,active_melee) or
-           not (held.engaged or held.pullRequested) or active_melee ~= out.focusGuid then
+           not hold and (not (held.engaged or held.pullRequested) or active_melee ~= out.focusGuid) then
             out.action = proposal(obs, "melee_stop", active_melee)
-        else
+        elseif not hold then
             local strike = damage_spell(obs, obs.targets[active_melee], {instant_only=true})
             local rank = strike and (obs.spells or {})[tostring(strike)]
             if rank and rank.weaponStrike == true then
@@ -862,9 +864,17 @@ local function decide_encounter(frame)
         end
         -- Begin a legal swing before pursuing a positional weapon strike.
         -- Subsequent observations keep autoswing active while moving behind.
+        local function begin_melee()
+            -- START itself can succeed at any distance. Use the ordinary
+            -- movement decision to check current range, facing and LOS first.
+            if not movement or not obs.worldObservationRevision then return end
+            local step=movement.decide(obs,state.sequence,out.focusGuid,
+                {rangeYards=intent.meleeRange or 3.5,requireLos=true,requireFacing=true,recheck=directive.recheckMeleeStart})
+            return step.action or (step.ready and proposal(obs,"melee_start",out.focusGuid) or nil)
+        end
         if obs.meleeKnown == true and (not available or rank and rank.weaponStrike == true) then
             if focus.meleeReady == true then
-                out.action = proposal(obs, "melee_start", out.focusGuid)
+                out.action = begin_melee()
                 return out
             end
             local strike = damage_spell(obs, focus, {instant_only=true})
@@ -892,7 +902,7 @@ local function decide_encounter(frame)
                      preferBehind=self.classKnown == true and self.classId == 4})
                 out.action = step.action or (step.ready and focus.meleeReady == true and proposal(obs, "melee_start", out.focusGuid) or nil)
             elseif focus.meleeReady == true then
-                out.action = proposal(obs, "melee_start", out.focusGuid)
+                out.action = begin_melee()
             end
         end
     end

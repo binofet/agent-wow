@@ -892,6 +892,8 @@ func TestCreepingSludgeKeepsReadyRangedDamageAndOrdinaryCare(t *testing.T) {
 				o.Spells = map[string]*actionsv1.EncounterSpell{}
 				if kind == "normal_melee" {
 					n.Entry = 1
+					n.X = 3
+					o.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: n.Guid, VisitId: o.VisitId, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
 				}
 			case "heal":
 				o = positionedHealObservation()

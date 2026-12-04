@@ -222,6 +222,7 @@ func TestWarriorBeginsOrdinarySwingBeforeSpendingRage(t *testing.T) {
 	p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
 	warriorShield(t, p)
 	obs.ActiveMeleeTargetGuid = 0
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
 	obs.Spells["23922"] = warriorRank(23922, 1, 200)
 	out := p.decide(p.observe(obs)).Output
 	a, _ := out["action"].(map[string]any)
