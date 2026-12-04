@@ -48,6 +48,7 @@ type engine struct {
 	bodyWrittenAt      time.Time
 	ownMovementAttempt string
 	impulse            *knockbackMotion
+	spectatorCreatures spectatorCreatureQueries
 }
 
 func (e *engine) write(op uint32, body []byte) error {
@@ -235,6 +236,12 @@ func (e *engine) loop(packets <-chan packet) error {
 	ping := time.NewTimer(e.timing.ping)
 	defer ping.Stop()
 	e.pongTimer = time.NewTimer(e.timing.pong)
+	var creatureTimer *time.Timer
+	defer func() {
+		if creatureTimer != nil {
+			creatureTimer.Stop()
+		}
+	}()
 	drain := func() error {
 		for packets != nil {
 			select {
@@ -275,8 +282,26 @@ func (e *engine) loop(packets <-chan packet) error {
 		if e.impulse != nil {
 			knockbackDue = e.impulse.next
 		}
+		var creatureDue <-chan time.Time
+		if delay, pending := e.spectatorCreatureDelay(time.Now()); pending {
+			if creatureTimer == nil {
+				creatureTimer = time.NewTimer(delay)
+			} else {
+				creatureTimer.Reset(delay)
+			}
+			creatureDue = creatureTimer.C
+		} else if creatureTimer != nil {
+			creatureTimer.Stop()
+		}
 		select {
 		case <-rateReady:
+		case <-creatureDue:
+			if err := drain(); err != nil {
+				return err
+			}
+			if err := e.querySpectatorCreature(time.Now()); err != nil {
+				return err
+			}
 		case <-e.s.knockbackReady:
 			e.startKnockbackPlan()
 		case <-knockbackDue:
@@ -348,6 +373,8 @@ func (e *engine) loop(packets <-chan packet) error {
 				continue
 			}
 			e.logout = op
+			// If logout is refused, require new visibility observations before querying.
+			e.spectatorCreatures.pending = e.spectatorCreatures.pending[:0]
 			e.publish()
 			e.logoutTimer = time.NewTimer(e.timing.logout)
 			e.logoutDeadline = e.logoutTimer.C
@@ -426,6 +453,7 @@ func (e *engine) processIncoming(p packet) (bool, error) {
 	if err := e.publishObserved(p.opcode, p.body, p.receivedAt); err != nil {
 		return false, err
 	}
+	e.observeSpectatorCreatures(p.opcode, p.body)
 	if complete {
 		// Keep callback writes serviced while subscribed logout-complete
 		// packets drain. The caller then disables further inbound processing.

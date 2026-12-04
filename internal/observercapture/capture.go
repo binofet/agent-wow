@@ -50,6 +50,7 @@ type Recorder struct {
 	complete  bool
 	synthetic bool
 	live      bool
+	liveDone  chan struct{}
 	guid      uint64
 	sequence  uint64
 }
@@ -84,9 +85,14 @@ func create(path string, metadata header) (*Recorder, error) {
 	}
 	if r.live {
 		r.bytes = len(preamble) + 1 + len("{\"complete\":false}\n")
+		r.liveDone = make(chan struct{})
 	}
 	go func() {
-		r.result <- errors.Join(r.write(file), file.Close())
+		err := errors.Join(r.write(file), file.Close())
+		if r.liveDone != nil {
+			close(r.liveDone)
+		}
+		r.result <- err
 	}()
 	return r, nil
 }
