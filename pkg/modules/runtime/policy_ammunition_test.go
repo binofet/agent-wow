@@ -33,7 +33,7 @@ func TestAmmoLuaDecisionUsesTypedNativeRequestAndRetainsUnknownAcrossReload(t *t
 	source := "local gear=(function()\n" + read("gear.lua") + "\nend)()\nlocal auto=(function()\n" + read("auto-equipment.lua") + "\nend)()\n" + `
 return {on_event=auto.on_event,export_state=auto.export_state,import_state=auto.import_state,
 decide=function(f) local out=auto.decide(f,{sessionId=f.session_id,selfGuid="6",players={["6"]={present=true,aliveKnown=true,alive=true,combatKnown=true,inCombat=false,movementKnown=true,moving=false}}},#f.pending==0,gear);auto.commit(out.action);return out end}`
-	host, err := m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{})
+	host, err := m.StartPolicyWithOptions(context.Background(), withClassModules(source), behavior.SessionOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}

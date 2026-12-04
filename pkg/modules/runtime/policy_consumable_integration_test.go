@@ -180,7 +180,7 @@ func TestConsumablePersistentLuaExecutesActualInventoryPrimitiveAndObservesItsEf
 	source := "local m=(function()\n" + string(module) + "\nend)()\n" + `return {on_event=m.on_event,export_state=m.export_state,import_state=m.import_state,decide=function(f)
 local c=m.choose(f.input.inventory,f.input.encounter);if not c then return {}end
 return {action={capability="consume",sessionId=f.session_id,selfGuid="6",kind=c.kind,source=c.source,spellId=c.spellId,expectedInventoryRevision=c.inventoryRevision,requestId="native_integration"}}end}`
-	host, err := m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := m.StartPolicyWithOptions(context.Background(), withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

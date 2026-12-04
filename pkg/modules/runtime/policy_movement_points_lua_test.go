@@ -111,7 +111,7 @@ func TestMovementPointsFullAcceptedBundleCastThenEscapeThenResume(t *testing.T) 
 	if unknown.Output["action"] != nil || vm.Status().Pending != 1 {
 		t.Fatal("unknown cast was cleared or retried", unknown.Output, vm.Status())
 	}
-	if _, err := vm.Reload(context.Background(), withClassModules(source+"\n-- source handoff\n"), vm.Status().Revision); err != nil {
+	if _, err := vm.Reload(context.Background(), source+"\n-- source handoff\n", vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	reloaded := pointObserve(t, vm, obs, "movement_points")
@@ -242,7 +242,7 @@ end)();return {
  decide=function(f)assert(commands.import_state({version=1,data={requests={},rangedHold=f.input.hold,rangedGround=f.input.ground}}));local owned,blocked=commands.movement_point_owner(f.input.obs,f);return {owned=owned,blocked=blocked}end}`
 	for _, kind := range []string{"own", "foreign", "unknown", "pending", "old_visit", "old_body", "expired", "ground_pending", "ground_unknown", "ground_awaiting", "ground_old_scope"} {
 		t.Run(kind, func(t *testing.T) {
-			vm, err := behavior.NewSession(context.Background(), "point-actor-4", source)
+			vm, err := behavior.NewSession(context.Background(), "point-actor-4", withClassModules(source))
 			if err != nil {
 				t.Fatal(err)
 			}
