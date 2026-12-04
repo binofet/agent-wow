@@ -1,6 +1,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+from math import ceil
 import os
 from pathlib import Path
 import runpy
@@ -537,6 +538,7 @@ class SpectatorPackageTest(unittest.TestCase):
                                      display="desktop")
         pattern = self.root / "out-%03d.mkv"
         relative_ms = [0, 42, 84, 584, 625, 667, 1250, 1292, 1750, 1792, 1834]
+        audio_samples = 105_600
         children = []
 
         def spawn(role, command, _log, _env, **options):
@@ -554,7 +556,7 @@ class SpectatorPackageTest(unittest.TestCase):
             for offset in relative_ms:
                 stream.write_frame(pixels, 987_000_000_000 + offset * 1_000_000)
             frames.seek(0)
-            sound.write(struct.pack("<hh", 1200, -900) * 105_600)
+            sound.write(struct.pack("<hh", 1200, -900) * audio_samples)
             sound.seek(0)
             audio = Mock(monitor=Mock(return_value=sound))
             video = SimpleNamespace(record_fps=24, record_width=None)
@@ -587,9 +589,12 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertTrue(all(0.020 <= right - left <= 0.023 for left, right in zip(audio_pts, audio_pts[1:])))
         video_end = float(video_packets[-1]["pts_time"]) + float(video_packets[-1].get("duration_time", "0"))
         audio_end = audio_pts[-1] + float(audio_packets[-1]["duration_time"])
-        self.assertLess(abs(video_end - audio_end), 0.090)
-        self.assertGreater(float(result["format"]["duration"]), 1.8)
-        self.assertLess(float(result["format"]["duration"]), 2.1)
+        # This fixture closes its two input files at different media times.
+        # Each track ends with its own input; the recorder coordinates live shutdown.
+        self.assertAlmostEqual(video_end - first_pts, relative_ms[-1] / 1000 + 1 / 24, delta=0.003)
+        aac_packets = ceil(audio_samples / 1024) + 1  # One encoder priming packet.
+        self.assertAlmostEqual(audio_end - audio_pts[0], aac_packets * 1024 / 48_000, delta=0.003)
+        self.assertAlmostEqual(float(result["format"]["duration"]), audio_end, delta=0.035)
 
     def test_desktop_listening_plays_only_the_private_game_monitor(self):
         audio = GameAudio.__new__(GameAudio)
