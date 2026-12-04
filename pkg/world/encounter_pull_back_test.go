@@ -33,7 +33,7 @@ func pullAction(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObs
 	}
 	return d
 }
-func preparePullCast(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) behavior.Decision {
+func preparePullSpellLease(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) {
 	t.Helper()
 	d := pullAction(t, p, obs, "movement_owner")
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:back", "aim-token")
@@ -52,6 +52,10 @@ func preparePullCast(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.Encount
 	}
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "spell:pull:back", "spell-token")
 	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:pull:back", RemainingMs: 3000}
+}
+func preparePullCast(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) behavior.Decision {
+	t.Helper()
+	preparePullSpellLease(t, p, obs)
 	return pullAction(t, p, obs, "cast_spell")
 }
 func settlePullCast(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, outcome behavior.ActionOutcome, effect bool, target uint64) {
@@ -423,6 +427,44 @@ func TestPullBackCastsOnceFromItsWrittenTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Native targetMovement retains its ready row when another write moves the
+	// caster or the target changes position. Recheck each changed LOS segment
+	// using the existing spell lease and keep the same child through reload.
+	npc := obs.Targets[target]
+	for _, change := range []string{"caster", "target"} {
+		if change == "caster" {
+			self.X, self.PositionRevision = 11, 18
+		} else {
+			npc.X, npc.PositionRevision = 31, 19
+		}
+		recheck := pullAction(t, p, obs, "approach_target")
+		check := recheck.Output["action"].(map[string]any)
+		if check["targetGuid"] != target || check["requireLos"] != true || check["rangeYards"] != float64(28) ||
+			recheck.Output["actionRequestId"] == aim.Output["actionRequestId"] {
+			t.Fatal("changed endpoint reused the original check", change, recheck.Output)
+		}
+		checkID, err := p.host.ReserveAction(recheck)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.expectNoAction(observeSparseEncounter(t, p, obs))
+		if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain "+change+" check", p.host.Status().Revision); err != nil {
+			t.Fatal(err)
+		}
+		p.expectNoAction(observeSparseEncounter(t, p, obs))
+		if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+			SessionID: fallbackSession, ActionID: checkID, Outcome: behavior.ActionSettledUnverified,
+			Payload: map[string]any{"capability": "approach_target", "policy_request_id": recheck.Output["actionRequestId"],
+				"phase": "dispatch_unconfirmed_no_retry", "transport_written": false,
+				"self_guid": "4", "target_guid": target, "visit_id": "1"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	npc.Protected = true
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	npc.Protected = false
 	cast := pullAction(t, p, obs, "cast_spell")
 	action = cast.Output["action"].(map[string]any)
 	if action["spellId"] != float64(10149) || action["targets"].(map[string]any)["objectGuid"] != target {
@@ -446,6 +488,16 @@ func TestPullBackCastsOnceFromItsWrittenTurn(t *testing.T) {
 	out := p.decide(observeSparseEncounter(t, p, obs)).Output
 	if task := out["task"].(map[string]any); task["phase"] != "complete" || task["reason"] != "tank_handoff_observed" {
 		t.Fatal("known victim handoff did not complete the original pull", task)
+	}
+}
+
+func TestPullBackKeepsNewEngagementAheadOfUnissuedChild(t *testing.T) {
+	p, obs := beginPullBack(t)
+	preparePullSpellLease(t, p, obs)
+	obs.Targets[fallbackGUID(fallbackNPC)].AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: 3}
+	out := p.expectNoAction(observeSparseEncounter(t, p, obs))
+	if task := out["task"].(map[string]any); task["contact"] != nil {
+		t.Fatal("credited a party attack to an unissued pull", task)
 	}
 }
 
