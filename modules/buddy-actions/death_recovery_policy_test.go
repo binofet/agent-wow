@@ -195,3 +195,56 @@ func TestDeathActionsValidateIdentityAndNeverReplayUnknown(t *testing.T) {
 		t.Fatal(f.packets)
 	}
 }
+
+func TestReleaseObservedDeathWithoutPositionKeepsItsOneShotCustody(t *testing.T) {
+	for _, mode := range []string{"written", "unknown", "alive", "ghost", "unknown life", "unknown health", "foreign body", "old epoch", "interaction"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _ := recoveryRig(t)
+			s.EncounterObservation(context.Background(), &emptypb.Empty{})
+			q := &actionsv1.DeathActionRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, DeathEpoch: s.recovery.state.DeathEpoch}
+			f.world.Self.PositionKnown = false
+			switch mode {
+			case "unknown":
+				f.failSend = true
+			case "alive":
+				f.world.Self.Alive = true
+				f.world.Self.Health = 100
+			case "ghost":
+				f.world.Self.PlayerFlags = ghostFlag
+			case "unknown life":
+				f.world.Self.AliveKnown = false
+			case "unknown health":
+				f.world.Self.HealthKnown = false
+			case "foreign body":
+				f.world.Self.Guid++
+			case "old epoch":
+				q.DeathEpoch++
+			case "interaction":
+				s.state.InteractionOwner = "trade"
+			}
+			_, err := s.ReleaseSpirit(context.Background(), q)
+			allowed := mode == "written" || mode == "unknown"
+			if !allowed {
+				if status.Code(err) != codes.FailedPrecondition || countOpcode(f, opcode.CMSGRepopRequest) != 0 {
+					t.Fatal("unsafe release", err, f.packets)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("coordinate-free release rejected known death", err)
+			}
+			for i := 0; i < 3; i++ {
+				if _, err = s.ReleaseSpirit(context.Background(), q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if countOpcode(f, opcode.CMSGRepopRequest) != 1 || !s.recovery.state.ReleaseAttempted || s.recovery.state.ReleaseWritten != (mode == "written") {
+				t.Fatal("lost release custody", s.stateLocked(), f.packets)
+			}
+			f.world.Self.PlayerFlags = ghostFlag
+			if _, err = s.QueryCorpse(context.Background(), q); status.Code(err) != codes.FailedPrecondition || countOpcode(f, opcode.MSGCorpseQuery) != 0 {
+				t.Fatal("weakened coordinate-dependent query", err, f.packets)
+			}
+		})
+	}
+}
