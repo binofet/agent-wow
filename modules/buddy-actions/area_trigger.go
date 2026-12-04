@@ -11,6 +11,7 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/areatriggerreference"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -25,7 +26,13 @@ type areaTriggerRecord struct {
 
 // Only one unresolved physical attempt can own this slot. Retained request
 // identities are never evicted or rebound; the observation exposes latest only.
+type areaTriggerDeparture struct {
+	operation        *actionsv1.AreaTriggerOperation
+	source, observed *modv1.TransportScope
+}
+
 type areaTriggerTracker struct {
+	departed  *areaTriggerDeparture
 	revision  uint64
 	operation *actionsv1.AreaTriggerOperation
 	current   *areaTriggerRecord
@@ -218,9 +225,29 @@ func (s *Service) areaTriggerSourceVisitEndedLocked(op *actionsv1.AreaTriggerOpe
 		return false
 	}
 	p, source, current := w.Self, op.SourceScope, portalObservedWorldScope(w, op.SelfGuid)
-	return p.PositionKnown && !p.PositionInferred && p.PositionRevision != 0 && finite(playerPosition(p)) &&
-		source.GetVisitBound() && source.SelfGuid == op.SelfGuid && source.VisitRevision != 0 && current != nil &&
-		current.ConnectionId == source.ConnectionId && current.VisitRevision > source.VisitRevision && current.MotionRevision > source.MotionRevision
+	if !source.GetVisitBound() || source.SelfGuid != op.SelfGuid || source.VisitRevision == 0 || current == nil ||
+		current.ConnectionId != source.ConnectionId || current.VisitRevision <= source.VisitRevision || current.MotionRevision <= source.MotionRevision {
+		return false
+	}
+	// Departure is a historical observation, not a claim that this particular
+	// trigger caused a transfer. A later estimated pose cannot undo that fact.
+	// Keep its custody on the exact operation and connection; never certify
+	// the original transfer or reuse this fact as current movement authority.
+	if d := s.areaTrigger.departed; d != nil && d.operation == op && proto.Equal(d.source, source) &&
+		current.VisitRevision >= d.observed.VisitRevision && current.MotionRevision >= d.observed.MotionRevision {
+		return true
+	}
+	if !p.PositionKnown || p.PositionInferred || p.PositionRevision == 0 || !finite(playerPosition(p)) {
+		return false
+	}
+	if op == s.areaTrigger.operation {
+		d := s.areaTrigger.departed
+		if d == nil || d.operation != op || proto.Equal(d.source, source) &&
+			current.VisitRevision >= d.observed.VisitRevision && current.MotionRevision >= d.observed.MotionRevision {
+			s.areaTrigger.departed = &areaTriggerDeparture{operation: op, source: clonePortalScope(source), observed: clonePortalScope(current)}
+		}
+	}
+	return true
 }
 
 func (s *Service) areaTriggerHoldsVisitLocked(w *worldv1.SnapshotResponse) bool {
