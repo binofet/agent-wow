@@ -279,3 +279,46 @@ func TestFollowGaitStopsOnlyForAuthorityOverTheOwnActiveSpline(t *testing.T) {
 		}
 	}
 }
+
+func TestFollowGaitStrafeStopOnlyEndsGaitWithoutTranslation(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		at    time.Duration
+		shift float32
+		flags uint32
+		want  uint16
+	}{
+		{"same pose while active", 1250 * time.Millisecond, 0, 0, opcode.MSGMoveTeleportAck},
+		{"new endpoint while active", 1250 * time.Millisecond, .25, 0, opcode.MSGMoveTeleportAck},
+		{"same pose after settling", 1450 * time.Millisecond, 0, 0, 0},
+		{"new endpoint after settling", 1450 * time.Millisecond, .25, 0x10, opcode.MSGMoveTeleportAck},
+		{"still forward", 1450 * time.Millisecond, .25, 1, opcode.SMSGMonsterMove},
+		{"still backward", 1450 * time.Millisecond, .25, 2, opcode.SMSGMonsterMove},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			g, first := testGroundGait(t)
+			next := first
+			next.X++
+			g.project(opcode.MSGMoveStartStrafeLeft, gaitSample(t, 3, first, 4), time.Second, 0)
+			g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 4), 1200*time.Millisecond, 0)
+			end := next
+			end.X += test.shift
+			op, body := g.project(opcode.MSGMoveStopStrafe, gaitSample(t, 3, end, test.flags), test.at, 0)
+			if op != test.want {
+				t.Fatalf("projected opcode %#x, want %#x", op, test.want)
+			}
+			switch op {
+			case opcode.MSGMoveTeleportAck:
+				want := liveSelfMove(g.character, end, 1, uint32(test.at.Milliseconds()))
+				if !bytes.Equal(body, want) || g.activeTo != 0 {
+					t.Fatalf("strafe stop did not cut to its exact endpoint: %x, want %x", body, want)
+				}
+			case opcode.SMSGMonsterMove:
+				want := liveFacingSplineDuration(3, next, end, 2, 250)
+				if !bytes.Equal(body, want) {
+					t.Fatalf("remaining translation lost its ordinary spline: %x, want %x", body, want)
+				}
+			}
+		})
+	}
+}

@@ -12,6 +12,7 @@ import (
 )
 
 const followSplineWindow = time.Duration(viewerSplineMillis) * time.Millisecond
+const followGroundTranslation uint32 = 0x0f // forward, backward, and either strafe direction
 
 // Observed gait owns only the interpolation between trusted, recorded self
 // samples. The capture's original server frames still own the world and modes.
@@ -282,13 +283,14 @@ func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness tim
 	delta := elapsed - g.lastAt
 	g.previous, g.lastAt, g.anchored = next, elapsed, true
 	active := now < g.activeTo
-	if anchored && previous == next && !(active && op == opcode.MSGMoveStop) {
+	stop := op == opcode.MSGMoveStop || op == opcode.MSGMoveStopStrafe && info.Flags&followGroundTranslation == 0
+	if anchored && previous == next && !(active && stop) {
 		return 0, nil
 	}
 	// A delayed sample or a sample still overlapping a previous local spline
 	// proves its own endpoint only. An explicit stop also cuts a live spline.
 	duration := delta - max(lateness, 0)
-	if !anchored || active || op == opcode.MSGMoveStop || duration < time.Millisecond || delta > 2*followSplineWindow ||
+	if !anchored || active || stop || duration < time.Millisecond || delta > 2*followSplineWindow ||
 		math.Hypot(math.Hypot(float64(next.X-previous.X), float64(next.Y-previous.Y)), float64(next.Z-previous.Z)) > maxViewerSplineDistance {
 		g.activeTo = 0
 		body := liveSelfMove(g.character, next, g.moveID, uint32(elapsed.Milliseconds()))
