@@ -2,9 +2,11 @@ package world
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -12,8 +14,9 @@ import (
 )
 
 func TestControlBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
-	for _, op := range []uint16{opcode.MSGMoveRoot, opcode.MSGMoveUnroot, opcode.MSGMoveWaterWalk} {
-		for _, kind := range []string{"foreign", "self", "truncated", "trailing", "noncanonical", "force layout"} {
+	for _, op := range []uint16{opcode.MSGMoveRoot, opcode.MSGMoveUnroot, opcode.MSGMoveWaterWalk, opcode.MSGMoveHover,
+		opcode.MSGMoveFeatherFall, opcode.MSGMoveUpdateCanFly, opcode.MSGMoveGravityChng} {
+		for _, kind := range []string{"foreign", "self", "truncated", "trailing", "noncanonical", "nonfinite", "force layout"} {
 			t.Run(opcode.WorldName(uint32(op))+"/"+kind, func(t *testing.T) {
 				c, conn, pos := rateTestSession(t, false)
 				prior := proto.Clone(c.e.ownMovementReport)
@@ -27,6 +30,11 @@ func TestControlBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
 					other.Flags = 0x800
 				} else if op == opcode.MSGMoveWaterWalk {
 					other.Flags = 0x10000000
+				} else if op == opcode.MSGMoveUpdateCanFly {
+					other.Flags = movementinfo.CanFlyFlag
+				}
+				if kind == "nonfinite" {
+					other.X = float32(math.NaN())
 				}
 				body, err := movementinfo.MoverFrame(guid, other)
 				if err != nil {
@@ -67,11 +75,11 @@ func TestControlBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
 					}
 					p := socketBodyUpdateProducer(op, body, 99)
 					if kind == "self" {
-						class := "root"
-						if op == opcode.MSGMoveWaterWalk {
-							class = "capability"
+						class := "capability"
+						if op == opcode.MSGMoveRoot || op == opcode.MSGMoveUnroot {
+							class = "root"
 						}
-						if !p.subjectKnown || !p.sameSelf || p.class != class {
+						if !p.subjectKnown || !p.sameSelf || p.class != class || p.controlKnown {
 							t.Fatal("self attribution absent", p)
 						}
 					} else if p.subjectKnown {
@@ -83,5 +91,76 @@ func TestControlBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFlagBroadcastChecksBothPackedGUIDsOnTransport(t *testing.T) {
+	info := movementinfo.Info{Flags: 0x200, TransportPresent: true, Transport: movementinfo.Transport{GUID: 8}}
+	wire, err := movementinfo.MoverFrame(5, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := uint16(opcode.MSGMoveUpdateCanFly)
+	if !transportClearlyForeign(op, wire, 99) || transportClearlyForeign(op, wire, 0) || socketBodyUpdateProducer(op, wire, 0).subjectKnown {
+		t.Fatal("a complete transport frame requires a known receiving body for comparison")
+	}
+	// The packed transport GUID follows the flags, time and four coordinates.
+	const transportOffset = 2 + 4 + 2 + 4 + 16
+	if wire[transportOffset] != 1 || wire[transportOffset+1] != 8 {
+		t.Fatal("unexpected transport GUID")
+	}
+	invalid := append([]byte(nil), wire[:transportOffset]...)
+	invalid = append(invalid, 3, 8, 0)
+	invalid = append(invalid, wire[transportOffset+2:]...)
+	if transportClearlyForeign(op, invalid, 99) || socketBodyUpdateProducer(op, invalid, 99).subjectKnown {
+		t.Fatal("a noncanonical nested transport GUID removed the movement barrier")
+	}
+}
+
+func TestFlagBroadcastAtFinalDrainAdmitsOnlyCurrentRouteStart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		op        uint16
+		guid      uint64
+		wantWrite bool
+	}{
+		{"visible peer can fly", opcode.MSGMoveUpdateCanFly, 8, true},
+		{"own can fly", opcode.MSGMoveUpdateCanFly, 99, false},
+		{"unknown mover", opcode.MSGMoveUpdateCanFly, 0, false},
+		{"unclassified update", opcode.MSGMoveUpdateCanTransitionBetweenSwimAndFly, 8, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, conn, pos := rateTestSession(t, false)
+			prior := proto.Clone(c.e.ownMovementReport)
+			scope := c.e.transport.snapshot()
+			peer := pos
+			peer.X, peer.Flags = 75, movementinfo.CanFlyFlag
+			report, err := movementinfo.MoverFrame(tc.guid, peer)
+			if err != nil || tc.guid != 0 && len(report) != 32 {
+				t.Fatal("invalid observer movement frame", len(report), err)
+			}
+			c.e.beforeScopedWrite = func() error {
+				c.e.beforeScopedWrite = nil
+				return canFlyPacket(t, c, tc.op, report)
+			}
+			pos.Flags = 1
+			start, err := movementinfo.MoverFrame(99, pos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := modsession.WithRouteBodyInput(context.Background(), false)
+			_, wrote, err := c.e.writeContext(ctx, opcode.MSGMoveStartForward, start, scope)
+			if tc.wantWrite {
+				if err != nil || !wrote || len(conn.opcodes) != 2 || conn.opcodes[1] != opcode.MSGMoveStartForward {
+					t.Fatal("peer broadcast stranded current START", err, wrote, conn.opcodes)
+				}
+				got, ok := movementinfo.OwnFrame(conn.frames[1], 99)
+				if !ok || got != pos {
+					t.Fatal("peer's position or flags reached own START", got)
+				}
+			} else if !modcb.PacketWasNotDispatched(err) || wrote || len(conn.opcodes) != 1 || !proto.Equal(prior, c.e.ownMovementReport) {
+				t.Fatal("unresolved broadcast permitted START or replaced its prior receipt", err, wrote, conn.opcodes)
+			}
+		})
 	}
 }
