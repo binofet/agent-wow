@@ -71,7 +71,7 @@ local function on_event(event)
     if spell_invocation and not spell_invocation.on_event(event) then return false end
     if control_recovery and not control_recovery.on_event(event) then return false end
     if movement and not movement.on_event(event) then return false end
-    if commands and not commands.on_event(event) then return false end
+    if commands and not commands.on_event(event,observation) then return false end
     if transient_tasks and not transient_tasks.on_event(event) then return false end
     if flightpoint then flightpoint.on_event(event) end
     if healing and not healing.on_event(event) then return false end
@@ -535,7 +535,7 @@ local function decide_encounter(frame)
     end
     local leader = players[group.leaderGuid]
     local leader_alive = alive(leader)
-    local directive = commands and commands.queue_intent(obs) or {}
+    local directive = commands and commands.queue_intent(obs,frame,in_combat) or {}
     local push=commands and commands.lyceum_push and commands.lyceum_push(obs)
     if push then out.lyceumPush={phase="holding_party"} end
     if directive.killOrder and #directive.killOrder > 0 then order = directive.killOrder end
@@ -1267,6 +1267,10 @@ local function decide(frame)
     if consumables and consumables.commit_wait_use then consumables.commit_wait_use(out.action) end
     if pack_proposal and out.action==pack_proposal.action then
         out.actionRequestId=commands.commit_pack_cast(out.action,state.sequence,frame.clock.monotonicMs,pack_proposal.gcd)
+    end
+    if commands and commands.objective_status then
+        commands.objective_status(frame,current,out,task_view and (task_view.task or task_view.hold) or
+            spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active(),prior_intent)
     end
     return out
 end

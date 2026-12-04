@@ -78,6 +78,123 @@ local function valid_body_input(v)
         (v.jump==nil or v.jump==false)
 end
 
+-- A leader authorizes a bounded area and creature entries. The encounter queue
+-- still ranks its GUIDs. Only a received death can retire a witnessed guardian.
+local function finite(n) return type(n)=="number" and n==n and n-n==0 end
+local function valid_objective(v)
+    if type(v)~="table" or type(v.id)~="string" or #v.id==0 or #v.id>80 or
+       type(v.sessionId)~="string" or #v.sessionId==0 or #v.sessionId>128 or not guid(v.selfGuid) or
+       not guid(v.groupGuid) or not guid(v.visitId) or not finite(v.mapId) or v.mapId%1~=0 or v.mapId<0 or
+       v.mapId>4294967295 or type(v.anchor)~="table" or not finite(v.anchor.x) or not finite(v.anchor.y) or
+       not finite(v.anchor.z) or not finite(v.radiusYards) or v.radiusYards<=0 or v.radiusYards>100 or
+       type(v.entries)~="table" or #v.entries<1 or #v.entries>8 then return false end
+    for _,entry in ipairs(v.entries) do if not spell_id(entry) then return false end end
+    for _,key in ipairs({"minHealthPercent","minManaPercent"}) do
+        if not finite(v[key]) or v[key]<=0 or v[key]>100 then return false end
+    end
+    return true
+end
+
+local function inside_objective(o,p)
+    if not p or p.positionKnown~=true or p.positionInferred==true or not p.mapKnown or p.mapId~=o.mapId then return false end
+    local dx,dy,dz=(p.x or 0)-o.anchor.x,(p.y or 0)-o.anchor.y,(p.z or 0)-o.anchor.z
+    return dx*dx+dy*dy+dz*dz<=o.radiusYards*o.radiusYards
+end
+
+local function objective_scope(o,obs)
+    if obs.sessionId~=o.sessionId or obs.selfGuid~=o.selfGuid or obs.visitId~=o.visitId or obs.mapId~=o.mapId then return "scope_changed" end
+    local group=(obs.party or {}).group
+    if not group or group.known~=true then return end
+    if group.inGroup~=true or group.groupGuid~=o.groupGuid or group.leaderGuid~=o.selfGuid then return "not_current_group_leader" end
+    local self=(obs.players or {})[o.selfGuid]
+    if self and self.present and self.aliveKnown and self.alive==false then return "leader_died" end
+    local members={}
+    for _,member in ipairs(group.members or {}) do members[member.guid]=true end
+    if not members[o.selfGuid] or #(group.members or {})<2 then return "roster_changed" end
+    if o.members then
+        for id in pairs(members) do if not o.members[id] then return "roster_changed" end end
+        for id in pairs(o.members) do if not members[id] then return "roster_changed" end end
+    else o.members=members end
+end
+
+local function observe_objective(o,obs)
+    o.ended=objective_scope(o,obs)
+    if o.ended or not o.members or not (obs.party or {}).group or not obs.party.group.known then return end
+    for id,npc in pairs(obs.targets or {}) do
+        if npc.guid==id and npc.present and npc.mapKnown and npc.mapId==o.mapId and npc.aliveKnown then
+            if o.observed[id] and o.observed[id]==npc.entry and npc.alive==false then
+                o.defeated[id]=true
+            elseif npc.alive and npc.attackable and inside_objective(o,npc) then
+                if o.defeated[id] then o.ended="guardian_respawned";return end
+                for _,entry in ipairs(o.entries) do
+                    if entry==npc.entry and guid(id) then o.observed[id]=entry;break end
+                end
+            end
+        end
+    end
+end
+
+local function objective_wait(o,frame,obs,in_combat)
+    if o.ended then return o.ended end
+    if frame.input.kind~="encounter" or frame.input.observationSequence~=state.sequence or state.sequence==o.requestedAt or state.sequence==state.settledAt or
+       obs.sessionId~=frame.session_id or obs.hostOwned~=true or obs.nearbyCreaturesComplete~=true then return "waiting_for_current_encounter" end
+    if o.operation or state.priorLead and state.priorLead.operation or #frame.pending>0 then return "waiting_for_action_receipt" end
+    local group=(obs.party or {}).group or {}
+    if not group.known or not o.members or group.groupGuid~=o.groupGuid or group.leaderGuid~=obs.selfGuid then return "waiting_for_group" end
+    if in_combat then return "defending_current_encounter" end
+    local nav=obs.navigation or {}
+    if nav.motionUnconfirmed or (nav.movementOwner or {}).active or (obs.recovery or {}).active or guid(obs.activeMeleeTargetGuid) or
+       (obs.interaction or {}).owner and obs.interaction.owner~="" or obs.targetProtectionOverflow then return "waiting_for_body" end
+    for _,m in ipairs(group.members or {}) do
+        local p=(obs.players or {})[m.guid]
+        if not m.online or not p or not p.present or not p.mapKnown or p.mapId~=o.mapId or not p.aliveKnown or not p.alive or
+           not p.combatKnown or p.inCombat or not p.healthKnown or (p.maxHealth or 0)<=0 or
+           (p.health or 0)*100<p.maxHealth*o.minHealthPercent or not p.powerKnown or
+           (p.powerType or 0)==0 and ((p.maxPower or 0)<=0 or (p.power or 0)*100<p.maxPower*o.minManaPercent) then return "waiting_for_party_readiness" end
+    end
+    if not inside_objective(o,(obs.players or {})[o.selfGuid]) then return "waiting_for_objective_area" end
+end
+
+local function objective_status(frame,obs,out,busy,directive)
+    local o=state.leadObjective
+    if not o or not obs then return end
+    local reason=objective_wait(o,frame,obs,directive and directive.objectiveCombat)
+    if o.selected and o.defeated[o.selected] and not o.operation then o.selected,o.issued=nil,nil end
+    if not reason and not o.selected then
+        if busy or out.focusGuid or out.action or (out.consumable or {}).hold or out.portalCatchup then reason="waiting_for_current_work"
+        else
+            for _,row in ipairs(out.queue or {}) do
+                local id=row.targetGuid
+                if o.observed[id] and not o.defeated[id] and not row.protected and inside_objective(o,(obs.targets or {})[id]) then
+                    o.selected,o.selectedAt=id,state.sequence;break
+                end
+            end
+            if not o.selected then
+                reason="waiting_for_authorized_guardians"
+                local observed,remaining=0,0
+                for id in pairs(o.observed) do
+                    observed=observed+1
+                    if not o.defeated[id] then remaining=remaining+1 end
+                end
+                if observed>0 and remaining==0 then o.ended="observed_guardians_defeated_pylon_unverified";reason=o.ended end
+            end
+        end
+    end
+    local a=out.action
+    if not o.ended and not o.operation and not o.issued and directive and directive.objectivePull and a and not out.actionRequestId and
+       (a.targetGuid or (a.targets or {}).objectGuid)==o.selected and
+       (a.capability=="approach_target" or a.capability=="melee_start" or a.capability=="offense" or a.capability=="cast_spell") then
+        if busy or (out.consumable or {}).hold then out.action=nil;reason="waiting_for_current_work"
+        else
+            out.actionRequestId="lead:"..o.id..":"..state.sequence
+            o.operation={id=out.actionRequestId,kind=a.capability}
+            o.issued=a.capability~="approach_target"
+        end
+    end
+    out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
+        (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated}
+end
+
 local function body_input(frame,obs,out,other_task)
     local r=state.bodyInput
     if not r or r.phase~="requested" or frame.input.kind~="encounter" or not obs or
@@ -104,10 +221,25 @@ local function body_input(frame,obs,out,other_task)
                 observationSequence=r.sequence,sequenceId=r.sequence,bearingRadians=r.bearingRadians,durationMs=r.durationMs,jump=false}
 end
 
-local function on_event(event)
+local function on_event(event,current)
     if event.receipt and terminal[event.receipt.outcome] then state.settledAt = state.sequence end
     if event.receipt then
         local payload, outcome = event.receipt.payload or {}, event.receipt.outcome
+        local o=state.priorLead and state.priorLead.operation and state.priorLead or state.leadObjective
+        local op=o and o.operation
+        if op and payload.capability==op.kind and guid(event.receipt.action_id) and
+           (not op.actionId or op.actionId==event.receipt.action_id) and
+           (payload.policy_request_id==op.id or not payload.policy_request_id and op.actionId==event.receipt.action_id) and
+           (payload.target_guid==o.selected or outcome=="not_dispatched" and payload.admissionRejected and payload.transport_written==false) then
+            op.actionId=event.receipt.action_id
+            o.lastReceipt=event.receipt
+            if terminal[outcome] and not payload.reconciliationRequired then
+                if outcome=="confirmed" or outcome=="settled_unverified" and payload.transport_written==true then o.operation=nil
+                elseif outcome=="not_dispatched" or outcome=="failed" then
+                    o.operation=nil;o.ended=o.ended or "pull_refused"
+                end
+            end
+        end
         local cast=state.pushCast
         if cast and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
            (not cast.actionId or cast.actionId==event.receipt.action_id) and
@@ -188,6 +320,7 @@ local function on_event(event)
     if event.kind == "encounter_observation" then
         state.sequence=event.sequence
         local obs=event.value or {}
+        if state.leadObjective and not state.leadObjective.ended then observe_objective(state.leadObjective,obs) end
         if state.session and state.session~=obs.sessionId then state.pull=nil end
         local self=(obs.players or {})[obs.selfGuid]
         state.canStartPush=obs.mapId==230 and self and self.present and self.aliveKnown and self.alive and
@@ -198,6 +331,29 @@ local function on_event(event)
     end
     if event.kind ~= "command" or type(event.value) ~= "table" then return true end
     local value = event.value
+    local objective=state.leadObjective
+    if value.task=="lead_objective" then
+        if not valid_objective(value) or not state.session or value.sessionId~=state.session or value.selfGuid~=state.selfGuid or
+           value.visitId~=state.visitId or value.mapId~=state.mapId then return true end
+        state.leadSeen=state.leadSeen or {}
+        if state.leadSeen[value.id] then return true end
+        state.leadSeen[value.id]=true
+        if objective and objective.operation then
+            objective.ended=objective.ended or "superseded"
+            state.priorLead=objective
+        end
+        state.leadObjective={id=value.id,sessionId=value.sessionId,selfGuid=value.selfGuid,visitId=value.visitId,mapId=value.mapId,
+            groupGuid=value.groupGuid,anchor=value.anchor,radiusYards=value.radiusYards,entries=value.entries,
+            minHealthPercent=value.minHealthPercent,minManaPercent=value.minManaPercent,observed={},defeated={},requestedAt=state.sequence}
+        local group=current and (current.party or {}).group
+        if group and group.known then state.leadObjective.ended=objective_scope(state.leadObjective,current)
+        else state.leadObjective.ended="leader_observation_unavailable" end
+        return true
+    end
+    if objective and not objective.ended and type(value.task)=="string" and
+       (value.task~="cancel_task" or value.id==objective.id) then
+        objective.ended=value.task=="cancel_task" and "canceled" or "superseded"
+    end
     if value.task=="lyceum_push" then
         if state.session and state.mapId==230 and guid(value.selfGuid) and value.selfGuid==state.selfGuid and
            guid(value.visitId) and value.visitId==state.visitId and type(value.enabled)=="boolean" then
@@ -345,7 +501,7 @@ local function refresh(obs)
     state.requests = requests
 end
 
-local function queue_intent(obs)
+local function queue_intent(obs,frame,in_combat)
     refresh(obs)
     local out = {killOrder={}, controlTargets={}}
     for _, target in ipairs(state.killOrder or {}) do
@@ -366,6 +522,18 @@ local function queue_intent(obs)
     out.focusGuid = out.pullGuid or resolve(obs, state.focus)
     for _, row in ipairs(state.requests) do
         if guid(row.boundGuid) and row.visitId == obs.visitId then out.controlTargets[row.boundGuid] = true end
+    end
+    local o=state.leadObjective
+    if o and frame then
+        out.objectiveCombat=in_combat
+        local id=o.selected
+        local npc=id and (obs.targets or {})[id]
+        if id and state.sequence~=o.selectedAt and not o.defeated[id] and not o.issued and not out.pullGuid and
+           not objective_wait(o,frame,obs,in_combat) and alive(npc) and npc.entry==o.observed[id] and
+           npc.attackable and not npc.protected and not out.controlTargets[id] and inside_objective(o,npc) and
+           (not encounter_priors or encounter_priors.admission(obs,id)) then
+            out.pullGuid,out.objectivePull=id,id
+        end
     end
     return out
 end
@@ -588,9 +756,21 @@ local function export_state()
     return {version=1,data=state}
 end
 
+local function valid_saved_objective(o,seen)
+    return valid_objective(o) and type(seen)=="table" and seen[o.id]==true and
+        type(o.observed)=="table" and type(o.defeated)=="table" and
+        (o.members==nil or type(o.members)=="table") and
+        (o.selected==nil or guid(o.selected) and o.observed[o.selected]) and
+        (o.operation==nil or o.selected and type(o.operation)=="table" and
+            type(o.operation.id)=="string" and type(o.operation.kind)=="string")
+end
+
 local function import_state(saved)
     if saved.version ~= 1 or type(saved.data) ~= "table" or type(saved.data.requests) ~= "table" or
        #saved.data.requests > 8 then return false end
+    local o,prior,seen=saved.data.leadObjective,saved.data.priorLead,saved.data.leadSeen
+    if seen~=nil and type(seen)~="table" or o and not valid_saved_objective(o,seen) or
+       prior and (not valid_saved_objective(prior,seen) or not prior.ended) then return false end
     local push,cast=saved.data.lyceumPush,saved.data.pushCast
     if push and (type(push)~="table" or type(push.sessionId)~="string" or
         not guid(push.selfGuid) or not guid(push.visitId)) then return false end
@@ -1510,6 +1690,6 @@ local function ranged_finish(selected)
     ranged_control_proposal=nil
 end
 
-return {on_event=on_event, export_state=export_state, import_state=import_state, body_input=body_input,
+return {on_event=on_event, export_state=export_state, import_state=import_state, body_input=body_input, objective_status=objective_status,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}
