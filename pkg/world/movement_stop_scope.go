@@ -87,7 +87,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		return nil
 	}
 	if k, ok := ctx.Value(knockbackFrameKey{}).(*knockbackMotion); ok {
-		if e.impulse != k || k.finished || e.rates.entered || e.rates.overflow || requested == nil || !proto.Equal(requested, k.lastScope) || !e.s.protocolPoseCurrent(ctx, requested, e.transport.scope) {
+		if e.impulse != k || k.finished || e.rates.entered || e.rates.overflow || requested == nil || !proto.Equal(requested, k.lastScope) || !e.s.protocolKnockbackPoseCurrent(ctx, requested, e.transport.scope) {
 			return modcb.PacketNotDispatchedError("knockback movement source changed")
 		}
 		return nil
@@ -108,7 +108,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 			}
 		}
 	}
-	if k := e.impulse; k != nil && !k.finished && strings.HasPrefix(opcode.WorldName(op), "MSG_MOVE_") && op != opcode.MSGMoveTeleportAck && op != opcode.MSGMoveWorldportAck && e.s.bodyProof(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope) == "" {
+	if k := e.impulse; k != nil && !k.finished && strings.HasPrefix(opcode.WorldName(op), "MSG_MOVE_") && op != opcode.MSGMoveTeleportAck && op != opcode.MSGMoveWorldportAck && (e.s.bodyProof(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope) == "" || k.contact != nil && e.s.protocolKnockbackPoseCurrent(modsession.WithSelfBodyInput(ctx), k.lastScope, e.transport.scope)) {
 		return modcb.PacketNotDispatchedError("server knockback owns the moving body")
 	}
 	qualified := modsession.IsBodyInput(ctx) && requested != nil

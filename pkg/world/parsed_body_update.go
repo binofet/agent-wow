@@ -19,6 +19,7 @@ import (
 // can never join this interval. The session mutex protects these fields.
 type parsedBodyUpdates struct {
 	receivedCoverage      receivedBodyCoverage
+	impulseCoverage       receivedBodyCoverage
 	ratePending           bool
 	canFlyPending         bool
 	waterWalkPending      bool
@@ -156,6 +157,9 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	// producer has already advanced the latest contiguous range past this one.
 	settledHarmless := result == waterWalkUnchanged || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
 	coverageChanged := u.receivedCoverage.observe(scope, objectUpdate, settledHarmless)
+	// A confirmed forced trajectory can continue through nonspatial posture,
+	// but never borrow settled-only stun/channel/control recovery credit.
+	u.impulseCoverage.observe(scope, objectUpdate, result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture)
 	same := sameBodyScope(u.scope, scope)
 	if same && scope.MotionRevision <= u.through {
 		if coverageChanged {
