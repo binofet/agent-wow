@@ -192,6 +192,10 @@ func (e *engine) querySpectatorCreature(now time.Time) error {
 	}
 	q := &e.spectatorCreatures
 	sighting := q.pending[0]
+	if _, alreadyQueried := e.transport.creatureQueries[sighting.entry]; alreadyQueried {
+		q.handleEntry(sighting.entry)
+		return nil
+	}
 	if _, _, err := e.writeContext(e.s.ctx, opcode.CMSGCreatureQuery, creaturequery.Request(sighting.entry, sighting.guid)); err != nil {
 		return fmt.Errorf("query observed creature template: %w", err)
 	}

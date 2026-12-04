@@ -228,6 +228,9 @@ func (m *Manager) readPolicyObservation(ctx context.Context, sid, method string)
 			return nil, fmt.Errorf("policy observation %q requires the session encounter lease", method)
 		}
 		observed["hostTargetRangeBandSupported"] = m.targetRangeBandSupported()
+		if _, publishesTemplates := observed["creatureTemplates"].(map[string]any); publishesTemplates && m.session.SendScopedPacket != nil {
+			observed["hostCreatureTemplateQuerySupported"] = true
+		}
 	} else if owned, present := observed["hostOwned"]; present && owned != true {
 		return nil, fmt.Errorf("policy observation %q reports the native writer still owns the action", method)
 	}

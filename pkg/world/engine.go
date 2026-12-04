@@ -136,6 +136,9 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 		// old START as the source of a targetless withdrawal.
 		e.transport.meleeStart = modsession.MeleeStart{}
 	}
+	if op == opcode.CMSGCreatureQuery {
+		e.transport.enteringCreatureQuery(body)
+	}
 	e.writeSerial++
 	e.taxiBody.entering(op, e.transport.scope)
 	if op == opcode.CMSGTaxiqueryavailablenodes {

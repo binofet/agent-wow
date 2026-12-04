@@ -134,3 +134,16 @@ func MeleeStartFromContext(ctx context.Context) MeleeStart {
 	start, _ := ctx.Value(meleeStartKey{}).(MeleeStart)
 	return start
 }
+
+type creatureTemplateSourceKey struct{}
+
+// WithCreatureTemplateSource binds one selected creature to the current World
+// snapshot. Only the in-process policy adapter can supply this final read check.
+func WithCreatureTemplateSource(ctx context.Context, current func(uint64) bool) context.Context {
+	return context.WithValue(ctx, creatureTemplateSourceKey{}, current)
+}
+
+func CreatureTemplateSourceCurrent(ctx context.Context, guid uint64) bool {
+	current, _ := ctx.Value(creatureTemplateSourceKey{}).(func(uint64) bool)
+	return current != nil && current(guid)
+}
