@@ -241,7 +241,11 @@ func (s *Service) areaTriggerSourceVisitEndedLocked(op *actionsv1.AreaTriggerOpe
 		return false
 	}
 	if op == s.areaTrigger.operation {
-		s.areaTrigger.departed = &areaTriggerDeparture{operation: op, source: clonePortalScope(source), observed: clonePortalScope(current)}
+		d := s.areaTrigger.departed
+		if d == nil || d.operation != op || proto.Equal(d.source, source) &&
+			current.VisitRevision >= d.observed.VisitRevision && current.MotionRevision >= d.observed.MotionRevision {
+			s.areaTrigger.departed = &areaTriggerDeparture{operation: op, source: clonePortalScope(source), observed: clonePortalScope(current)}
+		}
 	}
 	return true
 }

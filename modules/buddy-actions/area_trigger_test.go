@@ -407,7 +407,7 @@ func TestAreaTriggerObservedDepartureSurvivesLaterEstimatedPosition(t *testing.T
 }
 
 func TestAreaTriggerDepartureLatchCannotQualifyOtherCustody(t *testing.T) {
-	for _, change := range []string{"never observed raw departure", "other operation", "other connection", "other body", "source scope changed", "older current motion", "source visit", "closed"} {
+	for _, change := range []string{"never observed raw departure", "other operation", "other connection", "other body", "source scope changed", "older current motion", "delayed raw sample", "source visit", "closed"} {
 		t.Run(change, func(t *testing.T) {
 			s, f, r, _, _ := newAreaTriggerFixture(t)
 			op, err := s.NotifyAreaTrigger(context.Background(), r)
@@ -431,6 +431,13 @@ func TestAreaTriggerDepartureLatchCannotQualifyOtherCustody(t *testing.T) {
 				s.areaTrigger.operation.SourceScope.MotionRevision++
 			case "older current motion":
 				f.world.SelfMotionAuthority.TransportScope.MotionRevision--
+			case "delayed raw sample":
+				f.world.SelfMotionAuthority.TransportScope.MotionRevision--
+				f.world.Self.PositionInferred = false
+				if !s.areaTriggerSourceVisitEndedLocked(s.areaTrigger.operation, f.world) {
+					t.Fatal("raw sample lost its own positive proof")
+				}
+				f.world.Self.PositionInferred = true
 			case "source visit":
 				f.world.VisitRevision = op.VisitId
 			case "closed":
