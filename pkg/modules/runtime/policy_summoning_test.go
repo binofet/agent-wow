@@ -98,7 +98,7 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	source := followFallbackBundle(t)
 	const caster, one, two, recipient = 11, 12, 13, 14
 	roster := &partyv1.Group{Known: true, InGroup: true, GroupGuid: 80, LeaderGuid: caster}
-	for _, g := range []uint64{caster, one, two, recipient} {
+	for _, g := range []uint64{caster, one, two, recipient, 15} {
 		roster.Members = append(roster.Members, &partyv1.Member{Guid: g, Online: true})
 	}
 	type actor struct {
@@ -139,6 +139,16 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 		if g == recipient {
 			o.Players["14"] = makePlayer(g)
 			o.Players["14"].X = 140
+			// A living recipient can also be a healer with a dead party member
+			// on another floor. The routine corpse approach competes with the
+			// ritual's finite hold and the exact offer response throughout.
+			dead := makePlayer(15)
+			dead.Alive, dead.Health, dead.Z = proto.Bool(false), 0, 46
+			o.Players["15"] = dead
+			o.NearbyCreaturesComplete = true
+			o.Support = &actionsv1.EncounterSupport{Resurrections: []*actionsv1.ResurrectionOption{
+				{PatientGuid: 15, CastTargetGuid: 15, SpellId: 2006, CanApproach: true, RangeYards: 30},
+			}}
 		} else {
 			for _, peer := range []uint64{caster, one, two} {
 				o.Players[strconv.FormatUint(peer, 10)] = makePlayer(peer)
@@ -358,9 +368,11 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	step(recipient, choice, "", "awaiting_recipient_decision")
 	choice["offerSequence"] = "7"
 	actors[recipient].o.Players["14"].InCombat = true
+	actors[recipient].o.Support.CasterInCombat = true
 	step(recipient, choice, "", "waiting_for_safe_stationary_body")
 	offer.Sequence = 8
 	actors[recipient].o.Players["14"].InCombat = false
+	actors[recipient].o.Support.CasterInCombat = false
 	step(recipient, nil, "", "awaiting_recipient_decision")
 	choice["offerSequence"] = "8"
 	choice["accept"] = false
@@ -410,7 +422,9 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 	step(recipient, nil, "", "awaiting_observed_regroup")
 	actors[recipient].o.Players["11"].PositionInferred = false
 	step(recipient, nil, "movement_owner", "releasing_movement_ownership")
-	step(recipient, nil, "", "regroup_observed")
+	if a := step(recipient, nil, "approach_target", "regroup_observed"); a["targetGuid"] != "15" || a["requireLos"] != true {
+		t.Fatal("released task did not return the next ordinary range/LOS check to resurrection", a)
+	}
 	for _, g := range []uint64{caster, two} {
 		o := actors[g].o
 		if g == two {
