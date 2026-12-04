@@ -107,10 +107,11 @@ func TestMovementOwnerLeavesLearnedHealingAndPartyDefenseAvailable(t *testing.T)
 	})
 }
 func TestMovementOwnerAllowsExplicitLuaApproachAndFiniteBodyInput(t *testing.T) {
-	s, f, r, ctx, _ := targetMovementFixture(t)
+	s, f, r, ctx, advance := targetMovementFixture(t)
+	s.bodyMotionWait = func(_ context.Context, elapsed time.Duration) error { advance(elapsed); return nil }
 	acquireMovementForTest(t, s, 3000)
 	out, err := s.ApproachTarget(ctx, r)
-	if err != nil || !out.Moving || out.TargetMovement.Phase != "approaching" || !out.MovementOwner.Active {
+	if err != nil || out.Moving || s.pos.x <= 0 || countPackets(f, opcode.MSGMoveHeartbeat) != 1 || countPackets(f, opcode.MSGMoveStop) != 1 || out.TargetMovement.Phase != "approaching" || !out.MovementOwner.Active {
 		t.Fatal("lease blocked explicit current-body movement", out, err, f.packets)
 	}
 }

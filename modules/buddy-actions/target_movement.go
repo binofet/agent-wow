@@ -25,6 +25,7 @@ type targetMovementIntent struct {
 	until            time.Time
 	nav              followNavigation
 	constraintTarget position
+	strideRequest    *actionsv1.ApproachTargetRequest
 }
 
 func (s *Service) targetMovementSnapshotLocked() *actionsv1.TargetMovementState {
@@ -78,6 +79,9 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	s.targetMovementExecuting = true
 	defer func() { s.targetMovementExecuting = false }()
 	movement := &s.targetMovement
+	movement.strideRequest = nil
+	owner := s.movementOwner
+	ownedStart := !s.state.Moving && owner.token != "" && s.now().Before(owner.until)
 	if movement.view.TargetGuid != r.TargetGuid || movement.view.VisitId != r.VisitId || movement.view.RangeYards != r.RangeYards || movement.view.Behind != r.Behind || movement.view.RequireLos != r.RequireLos || movement.view.MinRangeYards != r.MinRangeYards || movement.view.ClearanceYards != r.ClearanceYards || !sameClearanceTargets(movement.view.ClearanceTargetGuids, r.ClearanceTargetGuids) ||
 		movement.nav.selfRevision != s.positionRevision || movement.nav.mapID != s.posMap {
 		movement.nav.Reset()
@@ -282,6 +286,21 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	}
 	// Use the same complete navmesh route and speed-limited movement transport
 	// as travel, with a separate cache so formation cannot corrupt this route.
+	// A finite owner suppresses the normal follow ticks. Finish the first
+	// ground stride inside this authenticated dispatch, before a stationary
+	// spell or another Lua observation is needed to request the next step.
+	var stride ownedTargetStride
+	if ownedStart {
+		movement.strideRequest = r
+		defer func() {
+			if movement.strideRequest == r {
+				movement.strideRequest = nil
+			}
+		}()
+		stride = ownedTargetStride{request: r, owner: owner, target: target, rawRevision: s.positionRevision,
+			epoch: s.hostEncounterEpoch, writerUntil: s.hostEncounterUntil, wasProtected: s.targetProtection.blocks(r.TargetGuid, s.now())}
+		ctx = stride.bind(s, ctx)
+	}
 	previous := s.followNav
 	s.followNav = movement.nav
 	ok := s.followFormationStepLocked(ctx, goal, .25)
@@ -290,9 +309,15 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		movement.constraintTarget = movement.nav.legAnchor
 	}
 	s.followNav = previous
+	s.targetMovementExecuting = false
 	movement.view.Phase = "approaching"
 	if !ok {
 		movement.view.Phase = s.state.Reason
+	}
+	if stride.ctx != nil {
+		if err := s.finishOwnedTargetStrideLocked(&stride); err != nil {
+			return nil, err
+		}
 	}
 	return s.stateLocked(), nil
 }

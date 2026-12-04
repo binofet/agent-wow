@@ -677,11 +677,12 @@ func (s *Service) BeforeLogout(ctx context.Context, _ *emptypb.Empty) (*emptypb.
 	return &emptypb.Empty{}, nil
 }
 
+const actionTickPeriod = 200 * time.Millisecond
+
 func (s *Service) Run(ctx context.Context) {
-	const period = 200 * time.Millisecond
-	ticker := time.NewTicker(period)
+	ticker := time.NewTicker(actionTickPeriod)
 	defer ticker.Stop()
-	checkpoint := time.NewTimer(period)
+	checkpoint := time.NewTimer(actionTickPeriod)
 	checkpoint.Stop()
 	defer checkpoint.Stop()
 	var early <-chan time.Time
@@ -695,7 +696,7 @@ func (s *Service) Run(ctx context.Context) {
 		delay := s.runTick(ctx)
 		early = nil
 		checkpoint.Stop()
-		if delay > 0 && delay < period {
+		if delay > 0 && delay < actionTickPeriod {
 			checkpoint.Reset(delay)
 			early = checkpoint.C
 		}
@@ -1023,7 +1024,7 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	var w *worldv1.SnapshotResponse
 	var snapshotErr error
 	var routeTarget uint64
-	if moving && s.targetMovementExecuting && s.followNav.legVisit != 0 {
+	if moving && s.targetMovementExecuting && (s.followNav.legVisit != 0 || ctx.Value(ownedTargetStrideKey{}) != nil) {
 		// Include an explicitly requested NPC in the same final World read.
 		request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
 		routeTarget = request.GetTargetGuid()
@@ -1034,6 +1035,10 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 		return false
 	}
 	if !moving && op == opcode.MSGMoveStop {
+		if stride, ok := ctx.Value(ownedTargetStrideKey{}).(*ownedTargetStride); ok && stride.writtenRevision != 0 && (snapshotErr != nil || !stride.currentBody(s, w)) {
+			s.state.Reason = "target_stride_cleanup_body_changed"
+			return false
+		}
 		if cleanup, ok := ctx.Value(lootApproachCleanupKey{}).(*lootApproachCleanup); ok && !cleanup.current(s, w, snapshotErr != nil) {
 			s.state.Reason = "loot_approach_cleanup_owner_changed"
 			return false
