@@ -1,6 +1,7 @@
 package world
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 
@@ -18,22 +19,38 @@ type bodyUpdateProducer struct {
 	controlKnown, enabled  bool
 }
 
-// Verified ROOT/UNROOT and WATER_WALK observer broadcasts contain a packed mover and a complete
-// MovementInfo, not the counter carried by a controlled force-root order.
-func controlBroadcastMover(op uint16, body []byte) (uint64, bool) {
-	if op != opcode.MSGMoveRoot && op != opcode.MSGMoveUnroot && op != opcode.MSGMoveWaterWalk {
-		return 0, false
+// HandleMoveRootAck and HandleMoveFlagChangeOpcode broadcast a packed mover
+// and one complete movement frame. The incoming ACK counter and isApplied
+// field are absent. A flag broadcast can describe either mode.
+func controlBroadcast(op uint16, body []byte) (class string, mover uint64, complete bool) {
+	switch op {
+	case opcode.MSGMoveRoot, opcode.MSGMoveUnroot:
+		class = "root"
+	case opcode.MSGMoveHover, opcode.MSGMoveFeatherFall, opcode.MSGMoveWaterWalk, opcode.MSGMoveUpdateCanFly, opcode.MSGMoveGravityChng:
+		class = "capability"
+	default:
+		return "", 0, false
 	}
-	guid, n := movementinfo.CanonicalMover(body)
-	if n == 0 {
-		return 0, false
+	mover, n := movementinfo.CanonicalMover(body)
+	info, complete := movementinfo.OwnFrame(body, mover)
+	if complete && info.TransportPresent {
+		// A received transport GUID is packed canonically too. OwnFrame also
+		// serves callers that tolerate redundant bytes in that nested GUID.
+		wire, err := movementinfo.Encode(info)
+		complete = err == nil && bytes.Equal(wire, body[n:])
 	}
-	_, complete := movementinfo.OwnFrame(body, guid)
-	return guid, complete
+	return class, mover, complete
 }
 
 func socketBodyUpdateProducer(op uint16, body []byte, self uint64) bodyUpdateProducer {
 	p := bodyUpdateProducer{opcode: uint32(op), class: "motion"}
+	if class, mover, complete := controlBroadcast(op, body); class != "" {
+		p.class = class
+		if complete && self != 0 {
+			p.subjectKnown, p.sameSelf = true, mover == self
+		}
+		return p
+	}
 	guid, n := movementinfo.CanonicalMover(body)
 	switch op {
 	case opcode.SMSGMoveWaterWalk, opcode.SMSGMoveLandWalk:
@@ -50,14 +67,6 @@ func socketBodyUpdateProducer(op uint16, body []byte, self uint64) bodyUpdatePro
 		p.class = "control"
 		if n != 0 && len(body) == n+1 && body[n] <= 1 {
 			p.subjectKnown, p.sameSelf, p.controlKnown, p.enabled = true, guid == self, true, body[n] == 1
-		}
-	case opcode.MSGMoveRoot, opcode.MSGMoveUnroot, opcode.MSGMoveWaterWalk:
-		p.class = "root"
-		if op == opcode.MSGMoveWaterWalk {
-			p.class = "capability"
-		}
-		if mover, complete := controlBroadcastMover(op, body); complete {
-			p.subjectKnown, p.sameSelf = true, mover == self
 		}
 	case opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot:
 		p.class = "root"
