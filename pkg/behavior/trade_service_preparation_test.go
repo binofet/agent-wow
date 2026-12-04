@@ -305,7 +305,20 @@ func TestTradeServicePreparationCanonicalClassEditChangesSameRuntime(t *testing.
 	source := withClassModules(tradeConsentSource(t))
 	r := disposalArmorSemanticRuntime(t, source)
 	frame := tradeServicePreparationFrame()
-	tradeConsentResult(t, r, source, frame, "prepare")
+	// This test isolates the existing VM and accepted revision. The preceding
+	// preparation matrices retain the independent default-budget CLI proofs.
+	check := func(kind, reason string) {
+		t.Helper()
+		before := r.Status()
+		out, err := r.Evaluate(frame)
+		after := r.Status()
+		if err != nil || len(out) != 2 || out["kind"] != kind || out["reason"] != reason ||
+			after.Revision != before.Revision || after.LastGoodRevision != before.Revision ||
+			after.Failures != before.Failures || after.Evaluations != before.Evaluations+1 {
+			t.Fatal("same-runtime class choice or revision changed unexpectedly", out, after, err)
+		}
+	}
+	check("prepare", "owner_trade_service_ready")
 	const enabled = "M.trade_lockpicking=true"
 	if strings.Count(source, enabled) != 1 {
 		t.Fatal("canonical class capability anchor missing or ambiguous")
@@ -316,8 +329,5 @@ func TestTradeServicePreparationCanonicalClassEditChangesSameRuntime(t *testing.
 	if err != nil || after == before {
 		t.Fatal("canonical class edit was not accepted", after, err)
 	}
-	out := tradeConsentResult(t, r, edited, frame, "wait")
-	if out["reason"] != "safe_service_body_required" {
-		t.Fatal("class edit did not change service eligibility", out)
-	}
+	check("wait", "safe_service_body_required")
 }
