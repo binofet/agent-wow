@@ -1,23 +1,22 @@
 # Copy to companions.toml and select profiles already staged on the target.
 # Direct model APIs only. This file contains no credentials or model download.
 version = 1
-default_host = "laniakea"
+default_host = "local"
 
-[hosts.laniakea]
-address = "192.168.1.152"
-user = "jmax"
-root = "/home/jmax/dev/agent-wow"
+[hosts.local]
+local = true
+root = "/absolute/path/to/agent-wow"
 python = "python3"
-# Set local=true only when running this script on this actual host if its
-# hostname differs from 'laniakea'. Otherwise the frontend delegates over SSH.
+# Set root to your checkout. For a remote host, set local=false and provide
+# your own address and user; the frontend then delegates over SSH.
 
 [native_env]
-AGENT_WOW_AUTHSERVER_HOST = "10.247.37.1"
+AGENT_WOW_AUTHSERVER_HOST = "127.0.0.1" # Replace with your realm host.
 
 [model]
 provider = "local"
-base_url = "http://127.0.0.1:18765/v1"
-model = "nvidia/nemotron-3.5-super-vl"
+base_url = "http://127.0.0.1:1234/v1"
+model = "your-loaded-model"
 # LM Studio is called directly using its OpenAI-compatible API.
 # Other local OpenAI-compatible servers can use an explicit base_url/model.
 # Actors default to banter_seconds=0; set 120..3600 per actor to opt in.

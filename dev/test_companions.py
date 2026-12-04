@@ -507,7 +507,7 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(planned[0]["network"] or planned[0]["mutation"])
         self.assertEqual(before, sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*")))
 
-    def test_example_toml_targets_four_distinct_bodies_on_laniakea(self):
+    def test_example_toml_targets_four_distinct_bodies_on_explicit_local_host(self):
         source = Path(__file__).resolve().parent.parent / "config/companions.example.toml"
         actors = app.normalize(app.tomllib.loads(source.read_text()))
         self.assertEqual([row["guid"] for row in actors], [1, 4, 5, 8])
@@ -515,7 +515,7 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(all(row["model"]["provider"] == "local" for row in actors))
         for row in actors:
             self.assertFalse({"codex", "local_provider"} & row["model"].keys())
-        self.assertTrue(all(row["native_env"]["AGENT_WOW_AUTHSERVER_HOST"] == "10.247.37.1" for row in actors))
+        self.assertTrue(all(row["native_env"]["AGENT_WOW_AUTHSERVER_HOST"] == "127.0.0.1" for row in actors))
 
 
 if __name__ == "__main__":
