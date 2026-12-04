@@ -11,6 +11,7 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -169,6 +170,15 @@ func TestEncounterObservationDistinguishesWrittenPoseFromInferredSplineEndpoint(
 	if peer == nil || !peer.PositionInferred || peer.PositionEstimated || !f.world.Self.PositionInferred {
 		t.Fatal("foreign or raw World provenance changed", peer, f.world.Self)
 	}
+	f.failSnapshot = true
+	if st, err := s.Status(context.Background(), &emptypb.Empty{}); err != nil || st.Position.GetKnown() {
+		t.Fatal("failed snapshot did not invalidate the status cache", st, err)
+	}
+	f.failSnapshot = false
+	if fresh := observe().Players["1"]; fresh.PositionInferred || !fresh.PositionEstimated ||
+		fresh.X != written.X || fresh.PositionAgeMs != own.PositionAgeMs {
+		t.Fatal("fresh encounter used a failed status read to label its written pose", fresh)
+	}
 	checkRaw := func(label string) {
 		t.Helper()
 		if own := observe().Players["1"]; !own.PositionInferred || own.X != f.world.Self.X || own.PositionEstimated {
@@ -180,12 +190,41 @@ func TestEncounterObservationDistinguishesWrittenPoseFromInferredSplineEndpoint(
 	s.state.MotionUnconfirmed, s.clientControlLost = false, true
 	checkRaw("lost control")
 	s.clientControlLost = false
+	earlier, err := s.readWorldSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.world.Self.PositionRevision++
 	checkRaw("new World position revision")
+	delayed := &actionsv1.EncounterObservationResponse{Players: map[string]*actionsv1.EncounterPlayer{}}
+	s.encounterPlayers(earlier, nil, delayed)
+	if stale := delayed.Players["1"]; stale.PositionEstimated || !stale.PositionInferred || stale.X != earlier.Self.X {
+		t.Fatal("an older read restored the superseded write", stale)
+	}
 	// A replacement same-map visit can expose the same raw coordinates and
 	// revision. Its first body observation must not inherit the previous write.
 	f.world.Self.PositionRevision--
 	f.world.VisitRevision++
 	s.encounterVisit.revision = f.world.VisitRevision
 	checkRaw("replacement visit")
+}
+
+func TestUnwrittenEndpointCannotReplaceAReceivedPoseOnTheNextVisit(t *testing.T) {
+	s, f, request, ctx, _ := targetMovementFixture(t)
+	f.world.Self.PositionInferred = true
+	f.world.RequestedCreature.X = 2
+	st, err := s.ApproachTarget(ctx, request)
+	if err != nil || !st.GetTargetMovement().GetReady() || len(f.packets) != 0 {
+		t.Fatalf("in-range target should require no movement: %v, %v", st, err)
+	}
+	encounterTestPacket(t, s, opcode.SMSGTransferPending, make([]byte, 4))
+	encounterTestPacket(t, s, opcode.SMSGNewWorld, make([]byte, 20))
+	f.world.VisitRevision++
+	f.world.Self.X = 95
+	f.world.Self.PositionInferred = false
+	obs, err := s.EncounterObservation(ctx, &emptypb.Empty{})
+	own := obs.GetPlayers()["1"]
+	if err != nil || !own.GetPositionKnown() || own.X != 95 || own.PositionEstimated || own.PositionInferred {
+		t.Fatalf("the new visit lost its received position: %v %v", own, err)
+	}
 }

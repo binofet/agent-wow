@@ -719,6 +719,7 @@ func (s *Service) snapshot(ctx context.Context, creatureGUID ...uint64) (*worldv
 		}
 	}
 	s.lastWorld = out
+	s.observeWrittenPoseBaselineLocked(out)
 	s.observeRecoveryLifeLocked(out)
 	s.retireMeleeOnDeathLocked(out)
 	s.updateClassLocked()

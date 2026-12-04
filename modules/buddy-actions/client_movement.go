@@ -10,6 +10,15 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
+// Status and encounter reads can complete in a different order. Once a read
+// sees a newer own World position, an earlier read cannot republish that write.
+func (s *Service) observeWrittenPoseBaselineLocked(w *worldv1.SnapshotResponse) {
+	if s.posWrittenVisit != 0 && w.GetVisitRevision() == s.posWrittenVisit &&
+		w.GetSelf().GetGuid() == s.selfGUID && w.Self.PositionRevision > s.positionRevision {
+		s.posWrittenVisit = 0
+	}
+}
+
 // This callback publishes only coordinates from an already written normal
 // movement packet. It is discovery provenance, never a server pose correction.
 // Callback failure cannot undo transport success or prevent a subsequent STOP.
