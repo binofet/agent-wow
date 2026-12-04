@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -161,29 +162,48 @@ func (r *policySpellRunner) Down(_ context.Context, launch modrunner.Launch) err
 	return nil
 }
 
+// These three source assets and the validated Registry are immutable. Managers,
+// policy VMs, runners, session paths and receipts remain fresh per fixture.
+var packagedPolicySpellAssets struct {
+	sync.Once
+	registry *moddisc.Registry
+	root     string
+	err      error
+}
+
 func packagedPolicySpellRegistry(t *testing.T) *moddisc.Registry {
 	t.Helper()
-	root := t.TempDir()
-	for _, name := range []string{"buddy-actions", "buddy-world", "buddy-party"} {
-		dst := filepath.Join(root, name)
-		if err := os.Mkdir(dst, 0700); err != nil {
-			t.Fatal(err)
+	packagedPolicySpellAssets.Do(func() {
+		root, err := os.MkdirTemp("", "aw-policy-contracts-")
+		if err != nil {
+			packagedPolicySpellAssets.err = err
+			return
 		}
-		for _, file := range []string{"module.yaml", "module.pb", "compose.yaml"} {
-			raw, err := os.ReadFile(filepath.Join("..", "..", "..", "modules", name, file))
-			if err != nil {
-				t.Fatal(err)
+		packagedPolicySpellAssets.root = root
+		for _, name := range []string{"buddy-actions", "buddy-world", "buddy-party"} {
+			dst := filepath.Join(root, name)
+			if err = os.Mkdir(dst, 0700); err != nil {
+				packagedPolicySpellAssets.err = err
+				return
 			}
-			if err := os.WriteFile(filepath.Join(dst, file), raw, 0600); err != nil {
-				t.Fatal(err)
+			for _, file := range []string{"module.yaml", "module.pb", "compose.yaml"} {
+				raw, e := os.ReadFile(filepath.Join("..", "..", "..", "modules", name, file))
+				if e != nil {
+					packagedPolicySpellAssets.err = e
+					return
+				}
+				if e = os.WriteFile(filepath.Join(dst, file), raw, 0400); e != nil {
+					packagedPolicySpellAssets.err = e
+					return
+				}
 			}
 		}
+		packagedPolicySpellAssets.registry, packagedPolicySpellAssets.err = moddisc.Load(root)
+	})
+	if packagedPolicySpellAssets.err != nil {
+		t.Fatal(packagedPolicySpellAssets.err)
 	}
-	registry, err := moddisc.Load(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return registry
+	return packagedPolicySpellAssets.registry
 }
 
 func spellFixturePackedGUID(guid uint64) []byte {
