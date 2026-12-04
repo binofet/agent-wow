@@ -27,6 +27,7 @@ type Session struct {
 	ParsedBodyUpdate     func(*modv1.TransportScope, string, ...movementinfo.FollowPosition)
 	ParsedRouteHulls     func(*modv1.TransportScope, []string)
 	ParsedOwnPose        func(*modv1.TransportScope, []byte)
+	ObservedPlacement    func(*modv1.WorldPacket)
 	ParsedTaxiBodyOrigin func(*modv1.TransportScope, []byte)
 	KnockbackReport      func(*modv1.WorldPacket, bool) *modv1.WorldPacket
 	MeasuredKnockback    func(*modv1.WorldPacket, []byte)

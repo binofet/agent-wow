@@ -67,7 +67,11 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 			if op == opcode.SMSGNewWorld {
 				return false, e.writeWorldportAcknowledgement(replyOp, reply)
 			}
-			return false, e.write(replyOp, reply)
+			if err := e.write(replyOp, reply); err != nil {
+				return false, err
+			}
+			e.acknowledgedPlacement(body, reply)
+			return false, nil
 		}
 		if op == opcode.SMSGNewWorld {
 			e.transport.worldportAckUnavailable()

@@ -16,12 +16,24 @@ func (m *Manager) readKnockback(ctx context.Context, caller string, req *modv1.I
 		return nil, status.Error(codes.PermissionDenied, "native knockback report is private to World and Actions")
 	}
 	p := &modv1.WorldPacket{}
-	if req.GetRequest() == nil || len(req.Request.Value) > 512 || req.Request.UnmarshalTo(p) != nil || p.Opcode != opcode.SMSGMoveKnockBack {
+	if req.GetRequest() == nil || len(req.Request.Value) > 512 || req.Request.UnmarshalTo(p) != nil {
 		return nil, status.Error(codes.InvalidArgument, "actual scoped knockback order required")
 	}
-	k, err := movementinfo.DecodeKnockback(p.Payload)
+	var mover uint64
+	switch p.Opcode {
+	case opcode.SMSGMoveKnockBack:
+		if k, err := movementinfo.DecodeKnockback(p.Payload); err == nil {
+			mover = k.Mover
+		}
+	case opcode.MSGMoveTeleportAck:
+		if p, ok := movementinfo.ReadStandingPlacement(p.Payload); ok {
+			mover = p.Mover
+		}
+	default:
+		return nil, status.Error(codes.InvalidArgument, "actual scoped forced movement order required")
+	}
 	m.mu.Lock()
-	valid := err == nil && ctx.Err() == nil && m.ctx.Err() == nil && !m.closing && !m.preparing && !m.prepared && m.err == nil && k.Mover == m.session.Identity.CharacterGUID && routeScopeBound(p.TransportScope) && p.TransportScope.SelfGuid == k.Mover
+	valid := mover != 0 && ctx.Err() == nil && m.ctx.Err() == nil && !m.closing && !m.preparing && !m.prepared && m.err == nil && mover == m.session.Identity.CharacterGUID && routeScopeBound(p.TransportScope) && p.TransportScope.SelfGuid == mover
 	read := m.session.KnockbackReport
 	m.mu.Unlock()
 	if !valid || read == nil {

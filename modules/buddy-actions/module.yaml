@@ -87,6 +87,7 @@ packets:
   SMSG_QUESTGIVER_QUEST_DETAILS: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_QUESTGIVER_REQUEST_ITEMS: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_QUESTGIVER_OFFER_REWARD: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
+  MSG_MOVE_TELEPORT_ACK: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_MOVE_KNOCK_BACK: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_SUMMON_REQUEST: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_SUMMON_CANCEL: /warcraftbuddy.actions.v1.BuddyActions/OnPacket

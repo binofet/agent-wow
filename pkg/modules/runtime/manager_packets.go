@@ -129,7 +129,12 @@ func (m *Manager) packetWorker(name string, inst *instance) {
 					m.session.ParsedTaxiBodyOrigin(packet.TransportScope, []byte(rows[0]))
 				}
 			}
-			if name == actionsModule && packet.Opcode == opcode.SMSGMoveKnockBack && m.session.MeasuredKnockback != nil {
+			if name == "buddy-world" && packet.Opcode == opcode.MSGMoveTeleportAck && m.session.ObservedPlacement != nil {
+				if rows := trailers.Get(modcb.StandingPlacementTrailer); len(rows) == 1 && rows[0] == "1" {
+					m.session.ObservedPlacement(packet)
+				}
+			}
+			if name == actionsModule && (packet.Opcode == opcode.SMSGMoveKnockBack || packet.Opcode == opcode.MSGMoveTeleportAck) && m.session.MeasuredKnockback != nil {
 				if rows := trailers.Get(modcb.KnockbackContactTrailer); len(rows) == 1 && len(rows[0]) <= 128 {
 					m.session.MeasuredKnockback(packet, []byte(rows[0]))
 				}

@@ -316,7 +316,7 @@ func TestSocketOwnerClocksKnockbackAndResumesOrdinaryInput(t *testing.T) {
 		t.Fatal("normal owner loop did not acknowledge")
 	}
 	const duration = 250 * time.Millisecond
-	point := (&knockbackMotion{order: k, launch: i}).point(duration)
+	point := (&knockbackMotion{launch: i}).point(duration)
 	contact, _ := movementinfo.MoverFrame(99, movementinfo.Info{Time: uint32(duration.Milliseconds()), X: point.X, Y: point.Y, Z: point.Z, Orientation: i.Orientation})
 	e.s.acceptKnockbackContact(p, contact)
 	deadline := time.Now().Add(2 * time.Second)

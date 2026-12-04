@@ -49,6 +49,7 @@ type engine struct {
 	bodyWrittenAt      time.Time
 	ownMovementAttempt string
 	impulse            *knockbackMotion
+	pendingPlacement   *knockbackMotion
 	spectatorCreatures spectatorCreatureQueries
 }
 
@@ -161,9 +162,13 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 		}
 		if ownMovementReportOpcode(op) || op == opcode.CMSGMoveKnockBackAck {
 			e.lastWrittenPose = writtenPose{}
+			e.pendingPlacement = nil
 			e.s.mu.Lock()
 			e.s.parsedOwnPose = nil
 			e.s.knockbackReports = knockbackReports{}
+			// This uncertain movement cannot undo the earlier, separate teleport ACK.
+			r := &e.s.placementReports
+			*r = knockbackReports{order: r.order, ack: r.ack}
 			e.s.mu.Unlock()
 		}
 		return GameplayWriteFailed, anyBytes, err

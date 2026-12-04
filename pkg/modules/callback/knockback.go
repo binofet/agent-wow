@@ -12,6 +12,7 @@ import (
 // socket. Actions gets the acknowledged launch, World gets the written contact.
 const KnockbackReportMethod = "knockback_movement_report"
 const KnockbackPoseTrailer = "agentwow-observed-own-pose-bin"
+const StandingPlacementTrailer = "agentwow-observed-standing-placement"
 const KnockbackContactTrailer = "agentwow-measured-knockback-contact-bin"
 
 func ReadKnockbackReport(ctx context.Context, client FollowPolicyClient, order *modv1.WorldPacket) (*modv1.WorldPacket, error) {

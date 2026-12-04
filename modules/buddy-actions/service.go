@@ -1717,7 +1717,7 @@ func (s *Service) tickLocked(ctx context.Context) {
 }
 
 func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
-	if packet.GetOpcode() == opcode.SMSGMoveKnockBack {
+	if packet.GetOpcode() == opcode.SMSGMoveKnockBack || packet.GetOpcode() == opcode.MSGMoveTeleportAck {
 		s.measureKnockback(ctx, packet)
 		return &emptypb.Empty{}, nil
 	}
