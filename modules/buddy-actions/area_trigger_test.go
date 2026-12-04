@@ -224,6 +224,8 @@ func TestAreaTriggerUnknownRequiresActualAdjacentDestinationAndKeepsHistory(t *t
 	setAreaTriggerDestinationFacts(t, s, f, op)
 	valid := proto.Clone(f.world).(*worldv1.SnapshotResponse)
 	for _, kind := range []string{"map only", "World ahead of Actions", "unknown ACK", "foreign connection", "inferred pose", "skipped visit"} {
+		// Each row tests an independent first departure observation.
+		s.areaTrigger.departed = nil
 		f.world = proto.Clone(valid).(*worldv1.SnapshotResponse)
 		s.encounterVisit = encounterVisit{revision: 2, mapID: op.DestinationMapId, bound: true}
 		switch kind {
@@ -356,6 +358,89 @@ func TestAreaTriggerLateAdmissionRefusalsRetainExactZeroTriggerReceipt(t *testin
 			}
 			if kind == "late token replacement" && s.interactionToken != "replacement-token" {
 				t.Fatal("old refusal overwrote replacement custody")
+			}
+		})
+	}
+}
+
+func TestAreaTriggerObservedDepartureSurvivesLaterEstimatedPosition(t *testing.T) {
+	for _, delivery := range []string{"written", "unknown"} {
+		t.Run(delivery, func(t *testing.T) {
+			s, f, r, advance, _ := newAreaTriggerFixture(t)
+			f.failSend, f.failSendOpcode = delivery == "unknown", opcode.CMSGAreatrigger
+			op, err := s.NotifyAreaTrigger(context.Background(), r)
+			if err != nil || !op.GetPending() {
+				t.Fatal(op, err)
+			}
+			f.failSend = false
+			setUnlinkedAreaTriggerDestination(t, s, f, op)
+			observed, err := s.AreaTriggerObservation(context.Background(), &emptypb.Empty{})
+			if err != nil || observed.Phase != "source_visit_ended_transfer_unconfirmed" {
+				t.Fatal(observed, err)
+			}
+			f.world.Self.PositionInferred = true
+			if s.areaTriggerHoldsVisitLocked(f.world) {
+				t.Fatal("positively departed source visit reblocked current estimated body")
+			}
+			before := s.areaTriggerObservationLocked()
+			if s.followDungeonPortalLocked(context.Background(), f.world, s.now()) {
+				t.Fatal("historical operation intercepted ordinary follow")
+			}
+			owner, self := f.world.Owner, f.world.Self
+			owner.Present, owner.MapKnown, owner.PositionKnown = true, true, true
+			putAtPortal(owner, self.MapId, position{x: self.X + 20, y: self.Y, z: self.Z})
+			owner.PositionRevision++
+			toggle(t, s, true)
+			for range 8 {
+				advance(250 * time.Millisecond)
+				s.Tick(context.Background())
+			}
+			if s.state.Reason == "area_trigger_waiting_for_destination_observation" {
+				t.Fatal("departed operation blocked actual following", s.state.Reason)
+			}
+			after := s.areaTriggerObservationLocked()
+			if !proto.Equal(before, after) || !after.Pending || after.DestinationObserved || after.ObservedVisitId != 0 || countPackets(f, opcode.CMSGAreatrigger) != 1 {
+				t.Fatal("historical unknown changed or trigger replayed", before, after)
+			}
+		})
+	}
+}
+
+func TestAreaTriggerDepartureLatchCannotQualifyOtherCustody(t *testing.T) {
+	for _, change := range []string{"never observed raw departure", "other operation", "other connection", "other body", "source scope changed", "older current motion", "source visit", "closed"} {
+		t.Run(change, func(t *testing.T) {
+			s, f, r, _, _ := newAreaTriggerFixture(t)
+			op, err := s.NotifyAreaTrigger(context.Background(), r)
+			if err != nil || !op.Pending {
+				t.Fatal(op, err)
+			}
+			setUnlinkedAreaTriggerDestination(t, s, f, op)
+			if change != "never observed raw departure" && !s.areaTriggerSourceVisitEndedLocked(s.areaTrigger.operation, f.world) {
+				t.Fatal("fixture lacks genuine departure")
+			}
+			f.world.Self.PositionInferred = true
+			switch change {
+			case "other operation":
+				s.areaTrigger.operation = proto.Clone(s.areaTrigger.operation).(*actionsv1.AreaTriggerOperation)
+			case "other connection":
+				f.world.SelfMotionAuthority.TransportScope.ConnectionId = "other"
+			case "other body":
+				f.world.Self.Guid++
+			case "source scope changed":
+				s.areaTrigger.operation.SourceScope = clonePortalScope(s.areaTrigger.operation.SourceScope)
+				s.areaTrigger.operation.SourceScope.MotionRevision++
+			case "older current motion":
+				f.world.SelfMotionAuthority.TransportScope.MotionRevision--
+			case "source visit":
+				f.world.VisitRevision = op.VisitId
+			case "closed":
+				s.closed = true
+			}
+			if !s.areaTriggerHoldsVisitLocked(f.world) {
+				t.Fatal("foreign/unobserved departure retired exact motion hold", change)
+			}
+			if !s.areaTrigger.operation.Pending || s.areaTrigger.operation.DestinationObserved {
+				t.Fatal("historical result settled")
 			}
 		})
 	}
