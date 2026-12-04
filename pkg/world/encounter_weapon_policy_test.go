@@ -65,6 +65,7 @@ func TestEncounterWeaponStartsSwingBeforeBehindAndStrikesFromSparseJSON(t *testi
 	check("offense", float64(1752))
 	target.Trajectory = nil
 	self.Moving, target.MeleeReady = false, true
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
 	// A stronger available Backstab must not postpone a currently legal swing
 	// while the rogue is face-to-face with an enemy attacking it.
 	check("melee_start", nil)

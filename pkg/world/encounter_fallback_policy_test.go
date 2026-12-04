@@ -305,6 +305,10 @@ local encounter_intent = {
 			target.Trajectory = &worldv1.CreatureTrajectory{Known: true, Stopped: false}
 			if melee {
 				obs.Spells["585"].Ready = false
+				obs.Players[fallbackGUID(fallbackSelf)].PositionKnown = true
+				target.Trajectory.DurationMs, target.Trajectory.AgeMs = 1000, 500
+				target.Trajectory.DestinationKnown, target.Trajectory.DestinationX = true, 2
+				obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
 				target.MeleeReady = true
 				decision := p.decide(p.observe(obs))
 				action, _ := decision.Output["action"].(map[string]any)

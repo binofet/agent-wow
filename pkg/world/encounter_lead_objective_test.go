@@ -270,3 +270,138 @@ func TestLeaderObjectiveScopeCancelAndUnknown(t *testing.T) {
 		})
 	}
 }
+
+func TestOrdinaryMeleePullRequiresCurrentRangeAndLOS(t *testing.T) {
+	p, obs := leadObjectiveFixture(t, fallbackSelf)
+	target := fallbackGUID(fallbackNPC)
+	self, npc := obs.Players["4"], obs.Targets[target]
+	self.X, self.Y, self.Z, self.Orientation = 31.5609, 159.45, -3.4777, 0.01
+	npc.X, npc.Y, npc.Z, npc.Entry, npc.MeleeReady = -25.9732, 198.634, -3.4136, 14303, true
+	obs.MeleeKnown, obs.Spells = true, nil
+	p.decide(observeSparseEncounter(t, p, obs))
+	waitTaskCommand(t, p, map[string]any{"task": "lead_objective", "id": "west-ghost", "sessionId": fallbackSession, "selfGuid": "4", "groupGuid": "7", "visitId": "1", "mapId": 0, "anchor": map[string]any{"x": 10, "y": 185, "z": -3.4756}, "radiusYards": 55, "entries": []any{14303}, "minHealthPercent": 80, "minManaPercent": 65})
+	objectiveTick(t, p, obs, "guardian_selected")
+	check := func(want string) behavior.Decision {
+		t.Helper()
+		d := objectiveTick(t, p, obs, "waiting_for_action_receipt")
+		a, _ := d.Output["action"].(map[string]any)
+		if a["capability"] != want || a["targetGuid"] != target || d.Output["actionRequestId"] == nil {
+			t.Fatalf("wanted %s for selected target; got %+v", want, a)
+		}
+		return d
+	}
+	d := check("approach_target")
+	a := d.Output["action"].(map[string]any)
+	if a["rangeYards"] != 3.5 || a["requireLos"] != true {
+		t.Fatalf("unbound approach %+v", a)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "approach_target", "policy_request_id": d.Output["actionRequestId"], "target_guid": target, "transport_written": true, "phase": "transport_written"}}}); err != nil {
+		t.Fatal(err)
+	}
+	// A formerly ready same-GUID report cannot replace the present distance.
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
+	check("approach_target")
+}
+
+func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
+	for _, mode := range []string{"active", "stopped", "stopped_in_reach", "ambiguous_idle"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := leadObjectiveFixture(t, fallbackSelf)
+			target := fallbackGUID(fallbackNPC)
+			npc := obs.Targets[target]
+			npc.MeleeReady = true
+			obs.MeleeKnown, obs.Spells = true, nil
+			ready := &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
+			obs.TargetMovement = ready
+			objectiveTick(t, p, obs, "guardian_selected")
+			d := objectiveTick(t, p, obs, "waiting_for_action_receipt")
+			get := func(d behavior.Decision) map[string]any { a, _ := d.Output["action"].(map[string]any); return a }
+			if a := get(d); a["capability"] != "melee_start" || a["targetGuid"] != target {
+				t.Fatal("missing checked initial start", a)
+			}
+			receipt := func(d behavior.Decision, outcome behavior.ActionOutcome, phase string) string {
+				t.Helper()
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cap := get(d)["capability"]
+				info := map[string]any{"capability": cap, "self_guid": "4", "visit_id": "1", "target_guid": target, "enabled": cap == "melee_start", "effect_observed": outcome == behavior.ActionConfirmed, "transport_written": phase != "dispatch_unconfirmed_no_retry", "phase": phase, "policy_request_id": d.Output["actionRequestId"]}
+				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome, Payload: info}}); err != nil {
+					t.Fatal(err)
+				}
+				return fallbackGUID(id)
+			}
+			original := receipt(d, behavior.ActionConfirmed, "confirmed_attack_start")
+			// It was possible for the old policy to receive exactly this START while
+			// still far away. A moving target can create the same state today.
+			npc.X = 10
+			obs.TargetMovement = nil
+			if mode == "stopped_in_reach" {
+				npc.X, obs.TargetMovement = 1, ready
+			}
+			if mode == "active" {
+				obs.ActiveMeleeTargetGuid = fallbackNPC
+				npc.MeleeReady = false
+			}
+			if mode == "ambiguous_idle" {
+				npc.MeleeReady = false
+			}
+			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain issued start", p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "ambiguous_idle" {
+				for i := 0; i < 2; i++ {
+					q := p.decide(observeSparseEncounter(t, p, obs))
+					if get(q) != nil {
+						t.Fatal("acted without an acknowledged swing or a positively idle actuator", get(q))
+					}
+				}
+				return
+			}
+			q := objectiveTick(t, p, obs, "waiting_for_action_receipt")
+			if a := get(q); a["capability"] != "approach_target" || a["targetGuid"] != target || a["requireLos"] != true || q.Output["actionRequestId"] == nil {
+				t.Fatal("did not approach the already authorized target", a)
+			}
+			if mode == "stopped_in_reach" {
+				receipt(q, behavior.ActionSettledUnverified, "dispatch_unconfirmed_no_retry")
+			} else {
+				receipt(q, behavior.ActionSettledUnverified, "transport_written")
+			}
+			npc.X = 1
+			obs.TargetMovement = ready
+			if mode == "active" {
+				q = objectiveTick(t, p, obs, "waiting_for_engagement")
+				if get(q) != nil {
+					t.Fatal("resent active swing or voluntarily stopped", get(q))
+				}
+			} else {
+				q = objectiveTick(t, p, obs, "waiting_for_action_receipt")
+				if a := get(q); a["capability"] != "melee_start" || q.Output["actionRequestId"] == d.Output["actionRequestId"] {
+					t.Fatal("missing distinct new start after readiness", a)
+				}
+				receipt(q, behavior.ActionConfirmed, "confirmed_attack_start")
+				obs.ActiveMeleeTargetGuid = fallbackNPC
+				npc.MeleeReady = false
+			}
+			npc.Engaged = true
+			obs.Engagement[target] = &actionsv1.EncounterEngagement{VictimGuid: fallbackSelf}
+			q = objectiveTick(t, p, obs, "defending_current_encounter")
+			if q.Output["actionRequestId"] != nil {
+				t.Fatal("objective overrode actual combat")
+			}
+			state, err := p.host.State(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj := state.Checkpoint["data"].(map[string]any)["commands"].(map[string]any)["data"].(map[string]any)["leadObjective"].(map[string]any)
+			if obj["firstMeleeStart"].(map[string]any)["action_id"] != original {
+				t.Fatal("lost original confirmed START")
+			}
+		})
+	}
+}

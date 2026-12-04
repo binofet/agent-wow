@@ -593,6 +593,7 @@ function M.decide(obs,sequence,target,options)
     if validated and (geometric or not unit) and (not self or self.moving ~= true) then
         recovery=nil
         if invalid_target == target then invalid_target, checked_target = nil, nil end
+        if options.recheck then return {ready=false,phase="checking_target_position",action=action(obs,sequence,target,options,false)} end
         return {ready=true,phase="in_position"}
     end
     if not options.minRangeYards and not options.clearanceTargetGuids and to and view.targetGuid == target and view.visitId == obs.visitId then
