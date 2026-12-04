@@ -116,7 +116,12 @@ func TestFargodeepReadinessBuiltinRuntime(t *testing.T) {
 			frame := map[string]any{"sessionId": "fargodeep-default", "selfGuid": "5", "autoAttackKnown": true, "selection": "fargodeep_pull_readiness",
 				"observation": map[string]any{"sessionId": "fargodeep-default", "selfGuid": "5", "visitId": "19", "worldObservationRevision": "7", "players": players},
 				"mission":     map[string]any{"partySessionId": "actual-party-body", "targetGuid": "17379390974694817793", "engagerGuid": "5"}}
-			out, err := fargodeepBuiltinRuntimeCLI(t, test.source, frame)
+			evaluate := fargodeepBuiltinRuntimeCLI
+			if test.source != behaviors.StarterSpellSource {
+				// The edited source retains the default authored execution budget.
+				evaluate = evaluateDisposalProduction
+			}
+			out, err := evaluate(t, test.source, frame)
 			want := map[string]any{"kind": test.want, "spellId": float64(0), "selection": "fargodeep_pull_readiness", "standYards": 3.5}
 			if err != nil || !reflect.DeepEqual(out, want) {
 				t.Fatal("starter builtin Runtime readiness result", out, want, err)
