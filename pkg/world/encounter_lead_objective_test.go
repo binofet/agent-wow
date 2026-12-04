@@ -679,3 +679,40 @@ func TestLeaderObjectiveRangedFirstWaitsForFreshSafeLane(t *testing.T) {
 		})
 	}
 }
+
+func TestLeaderObjectiveRangedFirstReconsidersOnlyUnattemptedPatrol(t *testing.T) {
+	for _, attempted := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unattempted", true: "returned aim"}[attempted], func(t *testing.T) {
+			p, obs := rangedLeadFixture(t)
+			first, next := fallbackGUID(fallbackNPC+1), fallbackGUID(fallbackNPC+2)
+			rangedObjectiveTick(t, p, obs, "guardian_selected")
+			if attempted {
+				settleRangedAim(t, p, rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt"), first, false)
+				rangedReady(obs, fallbackNPC+1)
+			}
+			obs.Targets[first].X = 52
+			obs.Targets[first].PositionRevision = 2
+			obs.Targets[next].X = 29
+			obs.Targets[next].PositionRevision = 2
+			if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+				t.Fatal(e)
+			}
+			if attempted {
+				d := rangedObjectiveTick(t, p, obs, "waiting_for_ranged_lane")
+				if d.Output["action"] != nil || d.Output["leadObjective"].(map[string]any)["selectedGuid"] != first {
+					t.Fatal("retargeted a returned aim", d.Output)
+				}
+				return
+			}
+			d := rangedObjectiveTick(t, p, obs, "guardian_selected")
+			o := d.Output["leadObjective"].(map[string]any)
+			if o["selectedGuid"] != next || o["defeated"].(map[string]any)[first] != nil || d.Output["action"] != nil {
+				t.Fatal("patrol was retired or issued without fresh observation", d.Output)
+			}
+			d = rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
+			if d.Output["action"].(map[string]any)["targetGuid"] != next {
+				t.Fatal(d.Output)
+			}
+		})
+	}
+}

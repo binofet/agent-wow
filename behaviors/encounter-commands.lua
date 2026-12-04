@@ -289,12 +289,34 @@ local function objective_opening(frame,obs,directive)
     return proposed_objective
 end
 
+local function unissued_ranged_pick_left_lane(o,obs)
+    local id=o.selected
+    local receipt=o.lastReceipt and o.lastReceipt.payload
+    if not o.pullSpellId or not id or o.openingStarted or o.operation or o.issued or o.rangedAim or
+       o.approach==id or o.positionCheck and o.positionCheck.target==id or receipt and receipt.target_guid==id then return false end
+    local npc=(obs.targets or {})[id]
+    local rank=(obs.spells or {})[tostring(o.pullSpellId)]
+    local from=ranged_objective_pose((obs.players or {})[obs.selfGuid],obs,true)
+    local to=ranged_objective_pose(npc,obs,false)
+    if not npc or npc.aliveKnown~=true or npc.alive~=true or npc.engaged==true or
+       type(npc.attackObservation)~="table" or npc.attackObservation.victimKnown==true or
+       not rank or rank.known~=true or rank.metadataKnown~=true or not finite(rank.maxRange) or
+       not finite(rank.minRange or 0) or not from or not to then return false end
+    local minimum=math.max(o.pullMinRangeYards,rank.minRange or 0)
+    local d=(from.x-to.x)^2+(from.y-to.y)^2+(from.z-to.z)^2
+    return minimum<rank.maxRange and (d<minimum*minimum or d>rank.maxRange*rank.maxRange)
+end
+
 local function objective_status(frame,obs,out,busy,directive)
     local o=state.leadObjective
     if not o or not obs then return end
     local reason=objective_wait(o,frame,obs,directive and directive.objectiveCombat)
     if o.selected and o.defeated[o.selected] and not o.operation then
-        o.selected,o.issued,o.meleeStart,o.positionedSwing,o.rangedAim=nil,nil,nil,nil,nil
+        o.selected,o.issued,o.meleeStart,o.positionedSwing,o.rangedAim,o.openingStarted=nil,nil,nil,nil,nil,nil
+    end
+    if not reason and unissued_ranged_pick_left_lane(o,obs) then
+        o.selected,o.selectedAt=nil,nil
+        proposed_objective=nil
     end
     if not reason and not o.selected then
         if busy or out.focusGuid or out.action or (out.consumable or {}).hold or out.portalCatchup then reason="waiting_for_current_work"
@@ -325,6 +347,7 @@ local function objective_status(frame,obs,out,busy,directive)
         reason=proposed.phase or reason
     else proposed=nil end
     if not o.ended and not o.operation and directive and directive.objectivePull and a and not out.actionRequestId and
+       (not o.pullSpellId or proposed and proposed.action==a) and
        (a.targetGuid or (a.targets or {}).objectGuid)==o.selected and
        (a.capability=="approach_target" or a.capability=="melee_start" or a.capability=="offense" or a.capability=="cast_spell") then
         local swing=confirmed_swing(o)
@@ -339,6 +362,7 @@ local function objective_status(frame,obs,out,busy,directive)
                 o.firstMeleeStart=o.firstMeleeStart or swing
                 o.meleeStart=swing
             end
+            if o.pullSpellId then o.openingStarted=true end
             out.actionRequestId="lead:"..o.id..":"..state.sequence
             o.operation={id=out.actionRequestId,kind=a.capability,approach=a.capability=="approach_target" and a or nil,
                 from=proposed and proposed.from,to=proposed and proposed.to,spell=o.pullSpellId}
@@ -1068,6 +1092,7 @@ local function valid_saved_objective(o,seen)
         (o.meleeStart==nil or type(o.meleeStart)=="table" and guid(o.meleeStart.action_id)) and
         (o.firstMeleeStart==nil or type(o.firstMeleeStart)=="table" and guid(o.firstMeleeStart.action_id)) and
         (o.positionedSwing==nil or o.meleeStart and o.positionedSwing==o.meleeStart.action_id) and
+        (o.openingStarted==nil or type(o.openingStarted)=="boolean") and
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
