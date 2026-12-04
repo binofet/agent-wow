@@ -70,6 +70,16 @@ function M.on_event(event)
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     local receipt=event.receipt
+    if task and task.aimRequest and receipt then
+        local p=receipt.payload or {}
+        if p.policy_request_id==task.aimRequest and p.capability=="approach_target" and guid(receipt.action_id) and
+           (not task.aimReceipt or task.aimReceipt.action_id==receipt.action_id) and
+           (p.self_guid==task.selfGuid and p.target_guid==task.targetGuid and p.visit_id==task.visitId or
+            receipt.outcome=="not_dispatched" and p.admissionRejected==true and p.transport_written==false) then
+            task.aimReceipt=receipt
+            if receipt.outcome=="not_dispatched" and p.transport_written==false then finish(task,"pull_aim_not_dispatched") end
+        end
+    end
     if task and not destination_task(task.kind) and task.operation and receipt then
         local p=receipt.payload or {}
         local op=task.operation
@@ -158,6 +168,22 @@ local function attack_victim(obs,target)
        a.targetKnown==true and a.targetGuid~=a.victimGuid then return end
     return a.victimGuid
 end
+local function returned_pull_aim(task)
+    local r=task.aimReceipt
+    local p=type(r)=="table" and r.payload
+    return type(p)=="table" and r.outcome=="settled_unverified" and not p.grpc_status and not p.reconciliationRequired and
+        (p.phase=="transport_written" and p.transport_written==true or
+         p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false)
+end
+local function pull_aim(task,obs,sequence,self,rank)
+    local range=math.max(M.tuning.pull_min_range_yards,rank.maxRange-M.tuning.pull_range_padding)
+    -- A client write can start another ordinary check. Only this task's
+    -- checked, terminal approach can authorize a cast from that write.
+    local check=self.positionEstimated==true and (not returned_pull_aim(task) or
+        (obs.targetMovement or {}).phase~="in_position")
+    return encounter_movement.for_spell(obs,sequence,task.targetGuid,rank,
+        {rangeYards=range,requireFacing=true,recheck=check})
+end
 local function pull_step(task,obs,frame,sequence,can_act)
     task.pullReady=nil
     local players=obs.players or {}
@@ -166,7 +192,12 @@ local function pull_step(task,obs,frame,sequence,can_act)
     local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
     if not spell_request or not spell_request.request_status then finish(task,"pull_spell_mechanic_unavailable");return end
     if task.tankGuid==obs.selfGuid or task.targetGuid==obs.selfGuid then finish(task,"self_target");return end
-    if not alive(self) or not witnessed_position(self,obs.mapId) then return waiting("waiting_for_pull_body_witness") end
+    local nav=obs.navigation or {}
+    local from=position(self,obs.mapId)
+    if not alive(self) or not from or self.positionInferred==true or self.positionEstimated==true and
+       (self.guid~=obs.selfGuid or not guid(self.positionRevision) or self.movementKnown~=true or nav.motionUnconfirmed==true) then
+        return waiting("waiting_for_pull_body_witness")
+    end
     if not alive(tank) or not witnessed_position(tank,obs.mapId) then
         if task.sessionId then finish(task,"tank_witness_lost");return end
         return waiting("waiting_for_visible_tank")
@@ -188,7 +219,16 @@ local function pull_step(task,obs,frame,sequence,can_act)
             task.contact={kind="observed_spell_effect",targetGuid=task.targetGuid,actionId=receipt.actionId}
         end
         if task.cast and task.cast.current or task.cast and task.cast.pendingCleanup or #frame.pending~=0 then
-            return waiting(task.cast and task.cast.phase=="outcome_unknown" and "pull_cast_outcome_unknown" or "waiting_for_pull_cast_custody")
+            local view=waiting(task.cast and task.cast.phase=="outcome_unknown" and "pull_cast_outcome_unknown" or "waiting_for_pull_cast_custody")
+            if can_act and task.cast and task.cast.current and not task.cast.issued and self.movementKnown==true and
+               self.moving~=true and nav.motionUnconfirmed~=true then
+                local rank=(obs.spells or {})[tostring(task.spellId)]
+                view.pullCastReady=self.positionEstimated~=true or rank and rank.ready==true and number(rank.maxRange) and
+                    returned_pull_aim(task) and (obs.targetMovement or {}).phase=="in_position" and
+                    not near(from,witnessed_position(npc,obs.mapId),math.max(rank.minRange or 0,M.tuning.pull_min_range_yards)) and
+                    pull_aim(task,obs,sequence,self,rank).ready
+            end
+            return view
         end
         if not task.cast then finish(task,"pull_cast_state_unavailable");return end
         if not task.contact then
@@ -213,10 +253,12 @@ local function pull_step(task,obs,frame,sequence,can_act)
     if rank.ready~=true then return waiting("waiting_for_exact_pull_spell") end
     if spell_request.pending() then return waiting("waiting_for_existing_spell_request") end
     task.pullReady=true
-    local owner=(obs.navigation or {}).movementOwner or {}
-    if (obs.navigation or {}).motionUnconfirmed==true then return waiting("waiting_for_pull_motion_confirmation") end
-    local range=math.max(M.tuning.pull_min_range_yards,rank.maxRange-M.tuning.pull_range_padding)
-    local result=encounter_movement.for_spell(obs,sequence,task.targetGuid,rank,{rangeYards=range,requireFacing=true})
+    local owner=nav.movementOwner or {}
+    if nav.motionUnconfirmed==true then return waiting("waiting_for_pull_motion_confirmation") end
+    if (self.positionEstimated==true and task.aimRequest or task.aimReceipt) and not returned_pull_aim(task) then
+        return waiting("waiting_for_pull_aim_receipt")
+    end
+    local result=pull_aim(task,obs,sequence,self,rank)
     if not result.ready then
         if not task.token then
             if owner.active==true then return waiting("movement_owned_elsewhere") end
@@ -227,7 +269,7 @@ local function pull_step(task,obs,frame,sequence,can_act)
         end
         local view=waiting("positioning_exact_pull_spell");view.action=can_act and result.action or nil;return view
     end
-    if near(witnessed_position(self,obs.mapId),witnessed_position(npc,obs.mapId),math.max(rank.minRange or 0,M.tuning.pull_min_range_yards)) then
+    if near(from,witnessed_position(npc,obs.mapId),math.max(rank.minRange or 0,M.tuning.pull_min_range_yards)) then
         finish(task,"pull_target_too_close");return
     end
     if self.movementKnown~=true or self.moving==true then return waiting("waiting_for_stationary_pull_position") end
@@ -497,6 +539,11 @@ function M.commit(view,chosen)
         if chosen.capability=="approach_target" then
             view.task.approached=true;view.task.approachGuid=chosen.targetGuid;view.task.stopIssued=nil
             if view.task.kind=="party_summon" then view.task.approachRange=chosen.rangeYards end
+            if view.task.kind=="pull_back" and not view.task.childQueued and chosen.targetGuid==view.task.targetGuid then
+                view.task.aimRequest="pull-aim:"..view.task.id..":"..view.task.observationSequence
+                view.task.aimReceipt=nil
+                return view.task.aimRequest
+            end
         elseif chosen.capability=="stop_movement" then view.task.stopIssued=true end
     end
     if view and view.task and destination_task(view.task.kind) and instance_entry then
@@ -570,7 +617,8 @@ function M.pull_context(obs)
     end
 end
 function M.pull_spell_proposal(view,proposed,spell)
-    if view and view.task and view.task.kind=="pull_back" and spell and spell.id==view.task.childId then view.pullSpellAction=proposed end
+    if view and view.task and view.task.kind=="pull_back" and proposed and spell and spell.id==view.task.childId and
+       (proposed.capability~="cast_spell" or view.pullCastReady) then view.pullSpellAction=proposed end
 end
 function M.export_state() return {version=1,data=state} end
 function M.import_state(checkpoint)
