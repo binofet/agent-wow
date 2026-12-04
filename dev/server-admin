@@ -46,7 +46,7 @@ def ssh(commands):
         raise ValueError("Set AGENT_WOW_SERVER_SSH_HOST and absolute AGENT_WOW_SERVER_ROOT before SSH")
     if not commands or any('\0' in x for x in commands):raise ValueError('SSH command required')
     command=commands[0] if len(commands)==1 else shlex.join(commands)
-    return dict(run([*SSH,'cd '+shlex.quote(REMOTE_ROOT)+' && '+command]), channel='quasar_ssh')
+    return dict(run([*SSH,'cd '+shlex.quote(REMOTE_ROOT)+' && '+command]), channel='configured_ssh')
 
 
 def rescue(guid, owner_guid=3):

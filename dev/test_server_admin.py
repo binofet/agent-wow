@@ -29,7 +29,9 @@ class ServerAdminTests(unittest.TestCase):
             with patch.object(admin,'TRANSPORT',transport),patch.object(admin.subprocess,'run',run):
                 self.assertTrue(admin.console(['help','lookup quest Elmore'])['transportCompleted'])
                 self.assertEqual(calls[-1][2:],['help','lookup quest Elmore'])
-                self.assertTrue(admin.ssh(['uname -a; pwd'])['transportCompleted'])
+                ssh_result=admin.ssh(['uname -a; pwd'])
+                self.assertTrue(ssh_result['transportCompleted'])
+                self.assertEqual(ssh_result['channel'],'configured_ssh')
                 self.assertEqual(calls[-1][-1],'cd /srv/warcraft-buddy && uname -a; pwd')
                 admin.rescue(3);self.assertEqual(calls[-1][-1],'tele name Joel Goldshire')
                 admin.rescue(8);self.assertEqual(calls[-1][-1],'tele name Nixwick Goldshire')
