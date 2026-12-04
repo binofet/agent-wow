@@ -143,9 +143,15 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 		return
 	}
 	w, err := s.snapshot(ctx, s.practiceTarget)
+	if err != nil {
+		// A failed mechanical observation still owes cleanup of our movement.
+		// It is distinct from a temporarily unavailable authored profile.
+		s.stopPracticeLocked(ctx, "own_state_unknown_or_unsafe")
+		return
+	}
 	original := s.practiceLifecycleBindingLocked(w)
 	profile := s.practiceClassProfileLocked(ctx, w)
-	if err != nil || !profile.Available {
+	if !profile.Available {
 		s.pausePracticeLifecycleLocked(ctx, original)
 		return
 	}
