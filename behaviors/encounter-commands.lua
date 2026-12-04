@@ -214,8 +214,9 @@ local function objective_wait(o,frame,obs,in_combat)
     end
     local sameApproach=o.approach and o.approach==o.selected and not o.defeated[o.approach] and
         move.targetGuid==o.approach and move.visitId==o.visitId
+    local idleApproach=move.phase=="stopped" or move.phase=="awaiting_movement_decision"
     if not sameApproach and (not self or not self.movementKnown or self.moving or guid(move.targetGuid) and
-       (move.visitId~=o.visitId or not move.ready and move.phase~="stopped" and move.phase~="awaiting_movement_decision")) then
+       not idleApproach and (move.visitId~=o.visitId or not move.ready)) then
         return "waiting_for_stopped_body"
     end
     local nav=obs.navigation or {}

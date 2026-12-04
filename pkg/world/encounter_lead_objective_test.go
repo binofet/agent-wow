@@ -428,3 +428,57 @@ func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
 		})
 	}
 }
+
+func TestLeaderObjectiveOldIdleApproachDoesNotBlockCurrentStoppedBody(t *testing.T) {
+	for _, mode := range []string{"old idle", "old stopped", "old approaching", "current approaching", "moving", "unknown movement", "uncertain transport"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := leadObjectiveFixture(t, fallbackSelf)
+			obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: 999, VisitId: 2, Phase: "awaiting_movement_decision"}
+			want := "guardian_selected"
+			switch mode {
+			case "old stopped":
+				obs.TargetMovement.Phase = "stopped"
+			case "old approaching":
+				obs.TargetMovement.Phase = "approaching"
+				want = "waiting_for_stopped_body"
+			case "current approaching":
+				obs.TargetMovement.VisitId = 1
+				obs.TargetMovement.Phase = "approaching"
+				want = "waiting_for_stopped_body"
+			case "moving":
+				obs.Players["4"].Moving = true
+				want = "waiting_for_stopped_body"
+			case "unknown movement":
+				obs.Players["4"].MovementKnown = false
+				want = "waiting_for_stopped_body"
+			case "uncertain transport":
+				obs.Navigation = &actionsv1.NavigationObservation{MotionUnconfirmed: true}
+				want = "waiting_for_body"
+			}
+			d := objectiveTick(t, p, obs, want)
+			if d.Output["action"] != nil {
+				t.Fatal("issued before selecting guardian", d.Output)
+			}
+			if want == "guardian_selected" {
+				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- old idle approach", p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				d = objectiveTick(t, p, obs, "waiting_for_action_receipt")
+				id, err := p.host.ReserveAction(d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pending := p.host.Status().Pending
+				if pending != 1 || id == 0 {
+					t.Fatal("missing actual reservation", pending)
+				}
+				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retained reservation", p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				if d = objectiveTick(t, p, obs, "waiting_for_action_receipt"); d.Output["action"] != nil {
+					t.Fatal("old idle row overrode pending request", d.Output)
+				}
+			}
+		})
+	}
+}
