@@ -16,7 +16,7 @@ func flightpointEncounter(t *testing.T) (*fallbackPolicyTest, *actionsv1.Encount
 	if err != nil {
 		t.Fatal(err)
 	}
-	host, err := behavior.NewSession(context.Background(), fallbackSession, string(source))
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(string(source)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestOrdinaryFlightpointReconcilesOneOwnQueryAndRestoresFollow(t *testing.T)
 				}
 				op.LearningNoticeObserved = true
 				flightpointDecision(t, p, o, "")
-				if _, err := p.host.Reload(context.Background(), source+"\n-- retained exact flight query", p.host.Status().Revision); err != nil {
+				if _, err := p.host.Reload(context.Background(), withClassModules(source+"\n-- retained exact flight query"), p.host.Status().Revision); err != nil {
 					t.Fatal(err)
 				}
 				flightpointDecision(t, p, o, "")
@@ -130,7 +130,7 @@ func TestOrdinaryFlightpointReconcilesOneOwnQueryAndRestoresFollow(t *testing.T)
 			settleFlightpointDecision(t, p, release, behavior.ActionSettledUnverified, nil)
 			o.Interaction = &actionsv1.InteractionObservation{}
 			flightpointDecision(t, p, o, "")
-			if _, err := p.host.Reload(context.Background(), source+"\n-- retained per-character result", p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(source+"\n-- retained per-character result"), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			flightpointDecision(t, p, o, "")

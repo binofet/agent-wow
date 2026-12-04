@@ -111,7 +111,7 @@ func TestColdridgeFailsClosedBeforePullForEveryBoundAndFreshState(t *testing.T) 
 			case "mana":
 				p.Power = 59
 			case "book":
-				s.state.KnownShadowBolt = false
+				s.setKnownSpell(shadowBolt, false)
 			case "base":
 				p.BaseManaKnown = false
 			case "combat":

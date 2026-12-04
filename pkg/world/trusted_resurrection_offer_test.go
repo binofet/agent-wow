@@ -17,7 +17,7 @@ func trustedOfferPolicy(t *testing.T, tuning string) (*fallbackPolicyTest, *acti
 		t.Fatal(err)
 	}
 	source := "local encounter_death_recovery=(function()\n" + string(module) + "\nend)()\n" + tuning + "\n" + readEncounterBundle(t)
-	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestTrustedExternalOfferWriteCustodySurvivesReloadAndTrustRemoval(t *testin
 				t.Fatal(err)
 			}
 			source := "local encounter_death_recovery=(function()\n" + string(module) + "\nend)()\n" + readEncounterBundle(t)
-			if _, err = p.host.Reload(context.Background(), source, p.host.Status().Revision); err != nil {
+			if _, err = p.host.Reload(context.Background(), withClassModules(source), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			obs.Recovery.ResurrectionOffer.AgeMs = 90000

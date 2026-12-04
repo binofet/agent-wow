@@ -3,7 +3,6 @@
 local UINT32 = 4294967295
 local PARTY = {"1", "3", "4", "5", "8"}
 local CLASSES = {["1"] = 5, ["3"] = 1, ["4"] = 8, ["5"] = 4, ["8"] = 9}
-local ARMOR = {[1] = 4, [4] = 2, [5] = 1, [8] = 1, [9] = 1}
 local PROFICIENCY = {[1] = "415", [2] = "414", [3] = "413", [4] = "293"}
 local SLOTS = {[1] = 0, [3] = 2, [5] = 4, [20] = 4, [6] = 5,
   [7] = 6, [8] = 7, [9] = 8, [10] = 9, [16] = 14}
@@ -113,8 +112,11 @@ local function has_bit(mask, index)
 end
 
 local function could_use(item, player)
-  return has_bit(item.allowableClass or 0, player.classId) and has_bit(item.allowableRace or 0, player.raceId) and
-    item.subclass <= ARMOR[player.classId]
+  if not has_bit(item.allowableClass or 0,player.classId) or not has_bit(item.allowableRace or 0,player.raceId) then return false end
+  local class=encounter_classes and encounter_classes.get(player.classId)
+  local armor=class and class.max_armor
+  if not uint(armor,4) or armor<1 then return nil end
+  return item.subclass<=armor
 end
 
 local function false_or_absent(value)
@@ -201,7 +203,9 @@ local function compare(input, gear)
     else
       if player.classId ~= CLASSES[guid] or not uint(player.raceId, 11) or player.raceId == 0 or
           not uint(player.level, 80) or player.level == 0 then return "party_upgrade_or_unknown_comparison_retained" end
-      if could_use(item, player) then
+      local usable=could_use(item,player)
+      if usable==nil then return "party_upgrade_or_unknown_comparison_retained" end
+      if usable then
         if (item.requiredLevel or 0) > player.level then return "future_party_equipment_retained" end
         local proficiency = view.proficiency
         if type(proficiency) ~= "table" or proficiency.known ~= true or proficiency.complete ~= true or
@@ -240,6 +244,11 @@ local function select_source(input)
 end
 
 return {
+  key = "enchanting",
+  skillId = 333,
+  name = "Enchanting",
+  tier = "primary",
+  recipes = {["13262"] = {mode = "disenchant", practice = false}},
   decide = function(input, gear)
     if input.phase == "candidates" then return candidates(input) end
     if input.phase == "plan" then return plan(input) end

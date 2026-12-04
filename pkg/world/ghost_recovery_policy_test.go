@@ -17,7 +17,7 @@ func TestGhostRecoveryLuaOwnsDefaultContinuationDeadlineAndObservedReclaimDelay(
 		t.Fatal(err)
 	}
 	source := "local r=(function()\n" + string(module) + "\nend)();return {on_event=r.on_event,export_state=r.export_state,import_state=r.import_state,decide=function(f)f.clock={monotonicMs=f.input.now};return r.decide(f,f.input.obs,'1')end}"
-	host, err := behavior.NewSessionWithOptions(context.Background(), "dead-policy", source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), "dead-policy", withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,13 +42,13 @@ func TestGhostRecoveryLuaOwnsDefaultContinuationDeadlineAndObservedReclaimDelay(
 		}
 	}
 	limited := strings.Replace(source, "deadline_ms=0", "deadline_ms=600000", 1)
-	if _, err = host.Reload(context.Background(), limited, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(limited), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(700000); d.Output["action"] != nil || d.Output["phase"] != "configured_deadline_reached" {
 		t.Fatal("Lua deadline not authoritative", d.Output)
 	}
-	if _, err = host.Reload(context.Background(), source, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(700000); d.Output["action"] == nil {
@@ -71,7 +71,7 @@ func TestGhostRecoveryLuaOwnsDefaultContinuationDeadlineAndObservedReclaimDelay(
 		t.Fatal(err)
 	}
 	host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: "dead-policy", ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "reclaim_corpse", "self_guid": "1", "death_epoch": "1"}}})
-	if _, err = host.Reload(context.Background(), source, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(700002); d.Output["action"] != nil || d.Output["phase"] != "waiting_for_actual_life_after_reclaim" || host.Status().Pending != 0 {

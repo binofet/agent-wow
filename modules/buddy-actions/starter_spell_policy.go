@@ -226,6 +226,9 @@ func (s *Service) starterSelectionFactsLocked(w *worldv1.SnapshotResponse, targe
 		"target": targetJSON, "autoAttackKnown": s.state.KnownAutoAttack}
 	if selection != "" {
 		input["selection"] = selection
+		if s.state.Practicing && s.practiceScenario != "" {
+			input["acceptedScenario"] = s.practiceScenario
+		}
 	}
 	if selection == coldridgeCasterSelection {
 		input["pullRequired"] = !s.practicePullStarted

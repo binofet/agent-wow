@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run bounded pure-Lua task decisions against explicitly admitted public RPCs."""
 import argparse
+from class_policy import bundle_source as class_bundle_source
 import copy
 import fcntl
 import hashlib
@@ -25,6 +26,10 @@ MAX_CONTROLLER_STATE, MAX_CONTROLLER_LIMIT = 16*1024*1024, 256*1024*1024
 LIFECYCLE_HEADROOM = 128*1024
 MAX_SOURCE = 8 * 1024 * 1024  # Default Lua source budget; independent of JSON state.
 ALIAS = re.compile(r'[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*')
+POLICY_SOURCE_ALIASES = {
+    ROOT / 'behaviors/fishing.lua': ROOT / 'behaviors/professions/fishing.lua',
+    ROOT / 'behaviors/disenchant.lua': ROOT / 'behaviors/professions/enchanting.lua',
+}
 
 
 class Error(Exception): pass
@@ -93,6 +98,20 @@ def read_file(path, limit, private=False):
         result = stream.read(limit + 1)
     require(len(result) <= limit, 'file_size_bound')
     return result
+
+
+def policy_source_path(path):
+    source = Path(path)
+    legacy = Path(os.path.abspath(source))
+    canonical = POLICY_SOURCE_ALIASES.get(legacy)
+    # Match a maintained alias without following the source leaf or changing a custom path.
+    if canonical is not None and source.parent.resolve() == legacy.parent:
+        return canonical
+    return source
+
+
+def read_policy_source(path, limit):
+    return read_file(policy_source_path(path), limit)
 
 
 class Store:
@@ -432,7 +451,8 @@ class Runner:
                 and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', sid), 'explicit_body_identity_required')
         self.store, self.bridge, self.rpc = store, bridge, rpc
         self.guid, self.sid, self.goal = guid, sid, checked_goal(goal)
-        self.source, self.library, self.deadline, self.stopped = Path(source), Path(library), deadline, stopped
+        self.source = policy_source_path(source)
+        self.library, self.deadline, self.stopped = Path(library), deadline, stopped
         if reward_policy is None and self.source.resolve() == (ROOT / 'behaviors/expedition.lua').resolve():
             reward_policy = ROOT / 'behaviors/quest-rewards.lua'
         self.reward_policy = Path(reward_policy) if reward_policy is not None else None
@@ -621,10 +641,11 @@ class Runner:
     def evaluate(self, value):
         error = ''
         try:
-            code = 'local tasks=(function()\n' + read_file(self.library, self.source_bytes).decode() + '\nend)()\n' + read_file(self.source, self.source_bytes).decode()
+            code = ('local tasks=(function()\n' + read_file(self.library, self.source_bytes).decode() + '\nend)()\n'
+                    + read_file(self.source, self.source_bytes).decode())
             if self.reward_policy is not None:
                 rewards = read_file(self.reward_policy, self.source_bytes).decode()
-                code = 'local quest_rewards=(function()\n' + rewards + '\nend)()\n' + code
+                code = class_bundle_source(ROOT/'behaviors')+'local quest_rewards=(function()\n' + rewards + '\nend)()\n' + code
             require(0 < len(code.encode()) <= self.source_bytes, 'combined_source_size_bound')
             revision = hashlib.sha256(code.encode()).hexdigest()
             # Input-dependent failure does not revoke a source that already

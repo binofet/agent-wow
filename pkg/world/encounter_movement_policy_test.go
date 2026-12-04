@@ -165,7 +165,7 @@ func movementPolicy(t *testing.T) *behavior.Session {
  return movement.decide(input.obs,input.sequence or "8",input.target,input.options)
  end
  }`
-	vm, err := behavior.NewSession(context.Background(), "move", script)
+	vm, err := behavior.NewSession(context.Background(), "move", withClassModules(script))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -107,12 +107,12 @@ func TestStarterApproachLuaActualMovementTuningCASChangesUnchangedFrame(t *testi
 	assertStarterApproachChoice(t, runtime, input, "arrived", 25)
 	initial := runtime.Status().Revision
 	edited := editPracticeApproachTuning(t, source, "caster_yards=25", "caster_yards=15")
-	revision, err := runtime.Reload(edited, initial)
+	revision, err := runtime.Reload(withClassModules(edited), initial)
 	if err != nil || revision == initial {
 		t.Fatal(revision, err)
 	}
 	assertStarterApproachChoice(t, runtime, input, "approach", 15)
-	if got, err := runtime.Reload(source, initial); err == nil || got != revision {
+	if got, err := runtime.Reload(withClassModules(source), initial); err == nil || got != revision {
 		t.Fatal("stale CAS replaced accepted movement tuning", got, err)
 	}
 	assertStarterApproachChoice(t, runtime, input, "approach", 15)
@@ -121,7 +121,7 @@ func TestStarterApproachLuaActualMovementTuningCASChangesUnchangedFrame(t *testi
 		t.Fatal("movement policy mutated observed poses or route facts", err)
 	}
 	invalid := editPracticeApproachTuning(t, edited, "caster_yards=15", "caster_yards='15'")
-	if _, err := runtime.Reload(invalid, revision); err != nil {
+	if _, err := runtime.Reload(withClassModules(invalid), revision); err != nil {
 		t.Fatal(err)
 	}
 	assertStarterApproachChoice(t, runtime, input, "wait", 0)
@@ -151,7 +151,7 @@ func TestStarterApproachLuaActualEncounterBundlePassesLateSharedMovementModule(t
 	assertStarterApproachChoice(t, runtime, input, "arrived", 25)
 	initial := runtime.Status().Revision
 	edited := editPracticeApproachTuning(t, source, "caster_yards=25", "caster_yards=15")
-	revision, err := runtime.Reload(edited, initial)
+	revision, err := runtime.Reload(withClassModules(edited), initial)
 	if err != nil || revision == initial {
 		t.Fatal("actual generated bundle rejected shared movement tuning CAS", revision, err)
 	}

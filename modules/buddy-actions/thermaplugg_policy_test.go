@@ -59,7 +59,8 @@ func TestThermapluggPolicySameBodyCASOwnsDutyAndPairChoice(t *testing.T) {
 		t.Fatal("default Lua duty must refuse the other class without scanning", f.packets, f.objectReads)
 	}
 	sid, self := s.sessionID, s.selfGUID
-	source := strings.Replace(behaviors.StarterSpellSource, "role_classes={[4]=true},prefer_nearest=true", "role_classes={[5]=true},prefer_nearest=false", 1)
+	source := strings.Replace(behaviors.StarterSpellSource, "local encounter_buttons = (function()", "encounter_classes.get(4).button_role=false\nencounter_classes.get(5).button_role=true\nlocal encounter_buttons = (function()", 1)
+	source = strings.Replace(source, "local M={tuning={prefer_nearest=true,scan_ms=400", "local M={tuning={prefer_nearest=false,scan_ms=400", 1)
 	if source == behaviors.StarterSpellSource {
 		t.Fatal("source tuning anchor missing")
 	}

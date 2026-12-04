@@ -37,7 +37,7 @@ func coldridgeGoalFixtureDecision(w *worldv1.SnapshotResponse, self uint64, goal
 		if err != nil {
 			panic(err)
 		}
-		if _, err = coldridgeGoalFixture.runtime.Reload(behaviors.StarterSpellSource, ""); err != nil {
+		if _, err = coldridgeGoalFixture.runtime.Reload(withClassModules(behaviors.StarterSpellSource), ""); err != nil {
 			panic(err)
 		}
 	})
@@ -103,7 +103,7 @@ func TestColdridgeLifecycleAcceptedLuaEditsGoalPriorityAndObjectiveNeed(t *testi
 	if changed == behaviors.StarterSpellSource {
 		t.Fatal("actual objective tuning anchor missing")
 	}
-	revision, err := s.starterSpells.runtime.Reload(changed, before)
+	revision, err := s.starterSpells.runtime.Reload(withClassModules(changed), before)
 	if err != nil || revision == before {
 		t.Fatal(revision, err)
 	}
@@ -120,7 +120,7 @@ func TestColdridgeLifecycleAcceptedLuaEditsGoalPriorityAndObjectiveNeed(t *testi
 	if priority == changed {
 		t.Fatal("actual goal priority anchor missing")
 	}
-	if _, err := s.starterSpells.runtime.Reload(priority, revision); err != nil {
+	if _, err := s.starterSpells.runtime.Reload(withClassModules(priority), revision); err != nil {
 		t.Fatal(err)
 	}
 	chosen, _, owned := s.coldridgeLifecycleLocked(ctx, f.world, "start")

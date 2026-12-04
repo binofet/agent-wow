@@ -163,6 +163,7 @@ type Service struct {
 	planColdridgePath                    func(context.Context, string, position, position) ([]position, error)
 	planColdridge182Path                 func(context.Context, string, position, position) ([]position, error)
 	practiceUntil                        time.Time
+	practiceScenario                     string
 	practiceRoute                        []position
 	practiceRouteIndex                   int
 	practiceTarget                       uint64
@@ -1281,6 +1282,10 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	}
 	// Refuse before callback entry while retaining the prior physical state and
 	// receipt. Errors from a callback already entered keep UNKNOWN handling.
+	if ctx.Value(ordinaryFollowMovementKey{}) == true && moving && !s.followUntil.IsZero() && !s.now().Before(s.followUntil) {
+		s.state.Reason = "ordinary_follow_lease_expired_before_packet"
+		return false
+	}
 	if ctx.Value(ordinaryFollowMovementKey{}) == true && ctx.Err() != nil {
 		s.state.Reason = "ordinary_follow_context_ended_before_packet"
 		return false

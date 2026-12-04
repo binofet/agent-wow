@@ -1,8 +1,6 @@
 -- Use the learned toolkit rank. The class policy owns which family restores
 -- mana and when to spend its cooldown.
-local recovery = {
-  [8] = {familyId = 12051, atOrBelowPercent = 35}, -- Mage, Evocation.
-}
+local classes=assert(encounter_classes,"class policy closure required")
 local observation, sequence
 
 local function valid_guid(value)
@@ -61,7 +59,8 @@ return {
         view.spellbookKnown ~= true or type(view.spells) ~= "table" then return {} end
 
     local caster = view.caster
-    local plan = caster.classKnown == true and recovery[caster.classId]
+    local class=classes.for_player(caster)
+    local plan=class and class.mana_recovery
     if not plan or caster.powerKnown ~= true or caster.powerType ~= 0 or not uint32(caster.power) or
         not uint32(caster.maxPower) or caster.maxPower == 0 or
         caster.power * 100 > caster.maxPower * plan.atOrBelowPercent then return {} end

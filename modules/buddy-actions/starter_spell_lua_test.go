@@ -30,7 +30,7 @@ func starterLuaInput(rows map[string]any) map[string]any {
 func starterLuaRuntime(t *testing.T, source string) *behavior.Runtime {
 	t.Helper()
 	runtime := newStarterSemanticRuntime(t)
-	if _, err := runtime.Reload(source, ""); err != nil {
+	if _, err := runtime.Reload(withClassModules(source), ""); err != nil {
 		t.Fatal(err)
 	}
 	return runtime
@@ -277,7 +277,7 @@ func TestStarterSpellLuaSourceEditChangesSharedRankProfileInSameRuntime(t *testi
 	if edited == source {
 		t.Fatal("test did not edit the actual shared starter profile")
 	}
-	after, err := runtime.Reload(edited, before)
+	after, err := runtime.Reload(withClassModules(edited), before)
 	if err != nil || after == before {
 		t.Fatal("same-runtime source edit was not accepted", after, err)
 	}

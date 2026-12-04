@@ -55,7 +55,7 @@ func newInstanceEntryPolicyFixture(t *testing.T) *instanceEntryPolicyFixture {
 	if err != nil {
 		t.Fatal("maintained full encounter bundle composition failed", err)
 	}
-	vm, err := behavior.NewSession(context.Background(), s.sessionID, string(full))
+	vm, err := behavior.NewSession(context.Background(), s.sessionID, withClassModules(string(full)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,13 +310,13 @@ func TestInstanceEntryPolicyFullBundleCASLostNotifyReconcilesAndRequiresFreshReg
 		t.Fatal("current full bundle lost its uniquely editable entry tuning")
 	}
 	edited := strings.Replace(p.source, "regroup_yards=20", "regroup_yards=5", 1)
-	revision, err := p.vm.Reload(context.Background(), edited, before.Status.Revision)
+	revision, err := p.vm.Reload(context.Background(), withClassModules(edited), before.Status.Revision)
 	after, readErr := p.vm.State(context.Background())
 	if err != nil || readErr != nil || revision == before.Status.Revision || after.Status.SessionID != before.Status.SessionID ||
 		!reflect.DeepEqual(before.Checkpoint, after.Checkpoint) || !reflect.DeepEqual(before.Pending, after.Pending) {
 		t.Fatal("full-bundle CAS lost the pending native identity", after, err, readErr)
 	}
-	if _, err := p.vm.Reload(context.Background(), p.source, before.Status.Revision); !errors.Is(err, behavior.ErrRevisionConflict) {
+	if _, err := p.vm.Reload(context.Background(), withClassModules(p.source), before.Status.Revision); !errors.Is(err, behavior.ErrRevisionConflict) {
 		t.Fatal("stale CAS replaced current policy", err)
 	}
 	p.receipt(id, action, response, true)
@@ -381,7 +381,7 @@ func TestInstanceEntryPolicyFullBundleCASLostNotifyReconcilesAndRequiresFreshReg
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.vm.Reload(context.Background(), edited+"\n-- retained completed entry evidence", revision); err != nil {
+	if _, err := p.vm.Reload(context.Background(), withClassModules(edited+"\n-- retained completed entry evidence"), revision); err != nil {
 		t.Fatal(err)
 	}
 	afterArchive, err := p.vm.State(context.Background())

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,7 +79,7 @@ func readEncounterBundle(t *testing.T) string {
 		return string(data)
 	}
 	root := filepath.Join("..", "..", "behaviors")
-	source := "local encounter_tactics = (function()\n" + read(filepath.Join(root, "encounter-tactics.lua")) + "\nend)()\n" +
+	source := classassets.ClassPolicySource + "local encounter_tactics = (function()\n" + read(filepath.Join(root, "encounter-tactics.lua")) + "\nend)()\n" +
 		"local encounter_spells = (function()\n" + read(filepath.Join(root, "encounter-spells.lua")) + "\nend)()\n"
 	healing := os.Getenv("WB_LIFE37_HEALING_LUA")
 	if healing == "" {
@@ -252,7 +253,7 @@ func runEncounterSessionReplay(t *testing.T, path string, exerciseReload bool) {
 		}
 		if exerciseReload && expected.ID == "control_cast_go" {
 			mage := casts["cc-1"].body
-			next, err := mage.policy.Reload(ctx, source+"\n-- replace with the control effect pending\n", revision)
+			next, err := mage.policy.Reload(ctx, withClassModules(source+"\n-- replace with the control effect pending\n"), revision)
 			if err != nil || next == revision {
 				t.Fatalf("reload failed while Polymorph waited for its aura: %v", err)
 			}

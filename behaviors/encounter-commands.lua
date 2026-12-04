@@ -1,3 +1,4 @@
+local classes=assert(encounter_classes,"class policy closure required")
 -- Identity-bound command events are queued by the host. Every gameplay choice
 -- below stays in Lua, including binding marks, approaching and entering Stealth.
 local state = {requests={}}
@@ -6,7 +7,8 @@ local movement = encounter_movement
 local tactics = encounter_tactics
 local icons = {star=1,circle=2,diamond=3,triangle=4,moon=5,square=6,x=7,skull=8}
 local terminal = {confirmed=true, failed=true, not_dispatched=true, settled_unverified=true}
-local banish_ranks = {[710]=true,[18647]=true}
+local banish_policy=classes.control("banish")
+local banish_ranks=banish_policy and banish_policy.aura_ranks or {}
 local proposed_objective
 local proposed_banish
 
@@ -29,7 +31,7 @@ local function banish_aura(target)
     local auras=target and target.visibleAuras
     if auras and guid(auras.revision) then
         for _,slot in ipairs(auras.slots or {}) do
-            if banish_ranks[slot.spellId] then return slot end
+            if banish_ranks[slot.spellId] or state.banishCast and state.banishCast.spell==slot.spellId then return slot end
         end
     end
 end
@@ -682,7 +684,8 @@ local function on_event(event,current)
             cancel(value,true); return true
         end
         local banish=value.technique=="banish"
-        if not banish and value.technique ~= "polymorph" and value.technique ~= "sap" then return true end
+        local control_policy=classes.control(value.technique)
+        if not control_policy then return true end
         local target = selector(value)
         if not target or value.spellId ~= nil and not spell_id(value.spellId) then return true end
         local group=current and (current.party or {}).group
@@ -691,7 +694,7 @@ local function on_event(event,current)
            value.spellId and not banish_ranks[value.spellId]) then return true end
         if value.auto == true then state.autoPolymorph = true end
         local row = {technique=value.technique, targetGuid=target.targetGuid, mark=target.mark, auto=target.auto, spellId=value.spellId,
-                     behind=value.behind == nil and value.technique == "sap" or value.behind == true,
+                     behind=value.behind == nil and control_policy.behind==true or value.behind == true,
                      maintain=value.maintain ~= false}
         row.id = type(value.id) == "string" and #value.id > 0 and #value.id <= 80 and value.id or request_id(row)
         if banish then
@@ -937,18 +940,9 @@ local function automatic_target(obs, request, focusGuid)
                     separation >= (spell.row.minRange or 0) and separation <= (spell.row.maxRange or 0)}
         if target.protected == true then observed[key] = observed[key] or {active=true} end
     end
-    if request.technique == "sap" then
-        if self.combatKnown ~= true or self.inCombat == true then return end
-        local best,health
-        for key,target in pairs(targets) do
-            local raw = obs.targets[key]
-            if guid(key) and alive(target) and target.attackable and target.inRange and not focused[key] and not observed[key] and
-               raw.unitFlagsKnown == true and math.floor((raw.unitFlags or 0)/524288)%2 == 0 and target.healthPercent and
-               (not best or target.healthPercent > health or target.healthPercent == health and key < best) then
-                best,health = key,target.healthPercent
-            end
-        end
-        return best
+    local control_policy=classes.control(request.technique)
+    if control_policy and control_policy.choose_target then
+        return control_policy.choose_target(self,targets,focused,observed,obs.targets,{guid=guid,alive=alive})
     end
     local result = tactics.decide({kind="automatic_control",casterGuid=obs.selfGuid,inCombat=true,
         party=obs.party,players=obs.players,mapId=obs.mapId,focusGuid=focusGuid,focusTargets=focused,controlObserved=observed,targets=targets,
@@ -976,7 +970,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         else return nil,{pending=true,phase="waiting_for_control_stop",targetGuid=stop.targetGuid} end
     end
     if planned_control then cancel({id="automatic:polymorph"}) end
-    if not planned_control and not lyceum_push(obs) and #state.requests == 0 and state.autoPolymorph ~= false and highest_spell(obs,"polymorph") then
+    if not planned_control and not lyceum_push(obs) and #state.requests == 0 and state.autoPolymorph ~= false and classes.control("polymorph") and classes.control("polymorph").automatic==true and highest_spell(obs,"polymorph") then
         local automatic = {id="automatic:polymorph",technique="polymorph",auto=true,maintain=true,behind=false}
         local target = automatic_target(obs,automatic,focusGuid)
         if target then
@@ -1016,7 +1010,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         elseif request.boundGuid == focusGuid then status.phase = "waiting_for_focus_change"
         elseif request.visitId ~= obs.visitId then status.phase = "waiting_for_visit"
         elseif request.technique=="banish" and (not banish_secondary(obs,request) or not alive((obs.targets or {})[focusGuid]) or
-               not obs.targets[focusGuid].engaged or target.protected or self.classKnown~=true or self.classId~=9) then
+               not obs.targets[focusGuid].engaged or target.protected or not classes.for_player(self) or not (classes.for_player(self).controls or {}).banish) then
             status.phase="waiting_for_secondary"
         elseif request.technique=="banish" and (request.auraSlot~=nil or banish_here(state.banishCast,obs) and
                (not state.banishCast.refused or state.banishCast.id==request.id)) then
@@ -1173,7 +1167,7 @@ local function import_state(saved)
     local banish=saved.data.banishCast
     if banish and (type(banish)~="table" or type(banish.id)~="string" or type(banish.request)~="string" or
        type(banish.sessionId)~="string" or not guid(banish.selfGuid) or not guid(banish.visitId) or
-       not guid(banish.target) or not banish_ranks[banish.spell] or banish.actionId and not guid(banish.actionId) or
+       not guid(banish.target) or not spell_id(banish.spell) or banish.actionId and not guid(banish.actionId) or
        banish.slot~=nil and (type(banish.slot)~="number" or banish.slot<0 or banish.slot>255 or banish.slot%1~=0 or
            not guid(banish.revision))) then return false end
     if saved.data.focus ~= nil and not selector(saved.data.focus) then return false end

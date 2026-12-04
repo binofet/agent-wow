@@ -101,7 +101,7 @@ func TestEncounterObservationUsesCurrentWrittenPoseForLuaApproach(t *testing.T) 
   import_state=function() return true end,
   decide=function(frame) return movement.decide(frame.input,"1",frame.input.testTarget,{rangeYards=4.5}) end
  }`
-	vm, err := behavior.NewSession(context.Background(), s.sessionID, script)
+	vm, err := behavior.NewSession(context.Background(), s.sessionID, withClassModules(script))
 	if err != nil {
 		t.Fatal(err)
 	}

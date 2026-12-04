@@ -29,9 +29,6 @@ _town_loader.exec_module(town_policy)
 PRIMARY = {1: (171, 182), 4: (197, 333), 5: (165, 393)}
 PRIMARY_SKILLS = frozenset((164, 165, 171, 182, 186, 197, 202, 333, 393, 755, 773))
 SECONDARY = (129, 185, 356)
-NAMES = {129: "First Aid", 164: "Blacksmithing", 165: "Leatherworking", 171: "Alchemy", 182: "Herbalism",
-         185: "Cooking", 186: "Mining", 197: "Tailoring", 202: "Engineering", 333: "Enchanting",
-         356: "Fishing", 393: "Skinning", 755: "Jewelcrafting", 773: "Inscription"}
 ROSTER = {guid: (name, port) for name, guid, port in sync.ROSTER}
 BUDGET = 10000
 
@@ -373,7 +370,6 @@ class Learner:
             self.status["phase"] = "all_assigned_professions_observed"
             return
         primary = {skill for skill, row in observed.items() if row["primary"]}
-        conflict = bool(primary - self.assigned)
         self.status["preservingUnassignedPrimarySkills"] = sorted(primary - self.assigned)
         if any(row["status"] == "reserved" for row in self.data["attempts"]):
             self.status["phase"] = "waiting_for_unconfirmed_profession_purchase"

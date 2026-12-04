@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,7 @@ func consumablePolicySource(t *testing.T, choose bool) string {
 	if choose {
 		decide = `decide=function(f)return {choice=m.choose(f.input.inventory,f.input.encounter,f.input.requested)}end,`
 	}
-	return "local m=(function()\n" + string(raw) + "\nend)()\nreturn {" + decide + `on_event=m.on_event,export_state=m.export_state,import_state=m.import_state}`
+	return classassets.ClassPolicySource + "local m=(function()\n" + string(raw) + "\nend)()\nreturn {" + decide + `on_event=m.on_event,export_state=m.export_state,import_state=m.import_state}`
 }
 
 func consumablePolicyFixture() (map[string]any, map[string]any) {
@@ -57,7 +58,7 @@ func TestConsumableLuaKeepsOutdoorFoodSpecificToKnownRogues(t *testing.T) {
 					self := obs["players"].(map[string]any)["6"].(map[string]any)
 					self["classKnown"], self["classId"] = known, class
 					view["consumableContext"].(map[string]any)["dungeon"] = dungeon
-					host, err := behavior.NewSession(context.Background(), "consumable-body", source)
+					host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(source))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -105,7 +106,7 @@ func TestRogueOutdoorFoodStillRequiresUsefulObservedFoodAndQuietBody(t *testing.
 			case "explicit_other_class":
 				self["classId"], input["requested"] = float64(8), "eat_buff_food"
 			}
-			host, err := behavior.NewSession(context.Background(), "consumable-body", source)
+			host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(source))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -120,7 +121,7 @@ func TestRogueOutdoorFoodStillRequiresUsefulObservedFoodAndQuietBody(t *testing.
 
 func TestConsumableLuaChoosesItemsAndThresholdsThroughSameSessionReload(t *testing.T) {
 	source := consumablePolicySource(t, true)
-	host, err := behavior.NewSessionWithOptions(context.Background(), "consumable-body", source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), "consumable-body", withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +136,7 @@ func TestConsumableLuaChoosesItemsAndThresholdsThroughSameSessionReload(t *testi
 		t.Fatal("Lua did not rank actual item-use metadata", choice)
 	}
 	changed := strings.Replace(source, "drink_below_percent=95", "drink_below_percent=40", 1)
-	if _, err = host.Reload(context.Background(), changed, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(changed), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out, err = host.Decide(context.Background(), input)
@@ -157,7 +158,7 @@ func TestConsumableLuaRetainsUnknownItemAcrossRestInterruptionAndReload(t *testi
 func testConsumableUnknownAcrossReload(t *testing.T, food bool) {
 	t.Helper()
 	source := consumablePolicySource(t, false)
-	host, err := behavior.NewSessionWithOptions(context.Background(), "consumable-body", source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), "consumable-body", withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,7 +218,7 @@ func testConsumableUnknownAcrossReload(t *testing.T, food bool) {
 		t.Fatal("incoming combat failed to release only owned rest custody", stop.Output)
 	}
 	receive(stop, map[string]any{"capability": "movement_owner", "mode": "release", "owner": owner}, behavior.ActionConfirmed)
-	if _, err = host.Reload(context.Background(), source+"\n-- same-session edit", host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source+"\n-- same-session edit"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs["players"].(map[string]any)["6"].(map[string]any)["inCombat"] = false
@@ -300,7 +301,7 @@ func TestConsumableLuaRequiresClockLeaseAndAvoidsActiveFoodBuff(t *testing.T) {
 	self["power"] = float64(100)
 	view["items"].([]any)[0].(map[string]any)["consumable"] = map[string]any{"usable": true, "spells": []any{map[string]any{"spellId": float64(5004), "foodSupported": true, "foodAuraSpellId": float64(19705), "foodEffects": []any{map[string]any{"points": float64(4)}}}}}
 	view["consumableContext"].(map[string]any)["foodBuffPresent"] = true
-	host, err := behavior.NewSession(context.Background(), "consumable-body", consumablePolicySource(t, true))
+	host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, true)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +311,7 @@ func TestConsumableLuaRequiresClockLeaseAndAvoidsActiveFoodBuff(t *testing.T) {
 		t.Fatal("Lua selected redundant food", out.Output, err)
 	}
 	// The module reports a missing mechanical capability instead of toggling Follow.
-	vm, err := behavior.NewSession(context.Background(), "consumable-body", consumablePolicySource(t, false))
+	vm, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, false)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +327,7 @@ func TestConsumableLuaRequiresClockLeaseAndAvoidsActiveFoodBuff(t *testing.T) {
 }
 
 func TestConsumableLuaStopsWalkingFollowerBeforeOneExactUse(t *testing.T) {
-	host, err := behavior.NewSessionWithOptions(context.Background(), "consumable-body", consumablePolicySource(t, false), behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, false)), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +383,7 @@ func TestRefusedRestPlacementLeavesTheCurrentLootVoteAvailable(t *testing.T) {
 		t.Run(situation, func(t *testing.T) {
 			inventory, obs := consumablePolicyFixture()
 			sid := obs["sessionId"].(string)
-			host, err := behavior.NewSession(ctx, sid, string(bundle))
+			host, err := behavior.NewSession(ctx, sid, withClassModules(string(bundle)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -439,7 +440,7 @@ func TestRefusedRestPlacementLeavesTheCurrentLootVoteAvailable(t *testing.T) {
 			if err = host.Drain(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if _, err = host.Reload(ctx, string(bundle), host.Status().Revision); err != nil {
+			if _, err = host.Reload(ctx, withClassModules(string(bundle)), host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			self["positionKnown"], self["movementKnown"] = false, false

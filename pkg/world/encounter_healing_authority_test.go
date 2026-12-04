@@ -53,7 +53,7 @@ func TestEncounterLegacyHealInputAndRankRetuningShareOneLuaPolicy(t *testing.T) 
 	}
 	// A queued explicit request survives reload; the current shared source owns it.
 	source := strings.Replace(readEncounterBundle(t), `rank_mode="effective_per_resource"`, `rank_mode="largest"`, 1)
-	if _, err := p.host.Reload(context.Background(), source, p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(source), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	action, _ := p.decide(observeSparseEncounter(t, p, obs)).Output["action"].(map[string]any)

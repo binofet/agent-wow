@@ -166,7 +166,7 @@ func TestEncounterUsesWaterOnlyOnceWhileObservedDrinkIsEffective(t *testing.T) {
 func TestDrinkIdentityComesFromCurrentPositiveSelfAura(t *testing.T) {
 	view, obs := consumablePolicyFixture()
 	set := view["consumableContext"].(map[string]any)["selfAuras"].(map[string]any)
-	host, err := behavior.NewSession(context.Background(), "consumable-body", consumablePolicySource(t, true))
+	host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, true)))
 	if err != nil {
 		t.Fatal(err)
 	}

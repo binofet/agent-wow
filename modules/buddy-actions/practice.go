@@ -28,6 +28,7 @@ func safePracticeCharacter(w *worldv1.SnapshotResponse, selfGUID uint64) string 
 
 func (s *Service) stopPracticeLocked(ctx context.Context, why string) {
 	s.state.Practicing = false
+	s.practiceScenario = ""
 	s.state.PracticePhase = why
 	s.state.Reason = "practice_" + why
 	s.practiceRoute = nil
@@ -63,8 +64,16 @@ func (s *Service) Practice(ctx context.Context, r *actionsv1.ToggleRequest) (*ac
 		return nil, status.Error(codes.FailedPrecondition, "practice requires confirmed idle action ownership")
 	}
 	w, err := s.snapshot(ctx)
-	if err == nil && w != nil && w.Self != nil && w.Self.ClassKnown && w.Self.ClassId == 9 {
-		return s.startColdridgePracticeLocked(ctx, w)
+	profile := s.practiceClassProfileLocked(ctx, w)
+	if err != nil || !profile.Available {
+		return nil, status.Error(codes.FailedPrecondition, "current Lua class practice profile unavailable")
+	}
+	if profile.Scenario == "coldridge" {
+		result, err := s.startColdridgePracticeLocked(ctx, w)
+		if err == nil && s.state.Practicing {
+			s.practiceScenario = profile.Scenario
+		}
+		return result, err
 	}
 	if err != nil || safeQuestCharacter(w, s.selfGUID) != "" || !w.Self.MapKnown || w.Self.MapId != 0 || !northshire(playerPosition(w.Self)) || !s.refreshPositionLocked(w) {
 		return nil, status.Error(codes.FailedPrecondition, "practice requires a safely observed Northshire body")
@@ -85,6 +94,7 @@ func (s *Service) Practice(ctx context.Context, r *actionsv1.ToggleRequest) (*ac
 		return nil, status.Error(codes.FailedPrecondition, "practice body, intent or policy changed before goal admission")
 	}
 	s.state.Practicing, s.state.PracticePhase = true, selected.phase
+	s.practiceScenario = profile.Scenario
 	s.practiceUntil = now.Add(time.Duration(selected.leaseMs) * time.Millisecond)
 	s.practiceQuestGoal = selected.questGoal
 	s.practiceTarget, s.state.PracticeTargetGuid = 0, 0
@@ -133,12 +143,18 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 		return
 	}
 	w, err := s.snapshot(ctx, s.practiceTarget)
-	if err == nil && w != nil && w.Self != nil && w.Self.ClassKnown && w.Self.ClassId == 9 {
+	original := s.practiceLifecycleBindingLocked(w)
+	profile := s.practiceClassProfileLocked(ctx, w)
+	if err != nil || !profile.Available {
+		s.pausePracticeLifecycleLocked(ctx, original)
+		return
+	}
+	if profile.Scenario == "coldridge" {
 		s.coldridgePracticeTickLocked(ctx, w)
 		return
 	}
 	if err != nil || safePracticeCharacter(w, s.selfGUID) != "" || !w.Self.LevelKnown || !w.Self.ClassKnown ||
-		(w.Self.ClassId != 4 && w.Self.ClassId != 5 && w.Self.ClassId != 8) || !w.Self.HealthKnown || !w.Self.PowerKnown ||
+		!w.Self.HealthKnown || !w.Self.PowerKnown ||
 		!northshire(playerPosition(w.Self)) || !w.Self.SpeedsKnown || math.Abs(float64(w.Self.RunSpeed)-7) > .01 ||
 		!s.refreshPositionLocked(w) || !northshire(s.pos) || s.state.MotionUnconfirmed {
 		s.stopPracticeLocked(ctx, "own_state_unknown_or_unsafe")
@@ -152,19 +168,15 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 	}
 	// Exact supported spell/resource/weapon mechanics remain native. No health
 	// percentage, mana reserve, goal choice or candidate ordering lives here.
-	if self.ClassId == 8 && !s.state.KnownFireball || self.ClassId == 5 && !s.state.KnownSmite || self.ClassId == 4 && (!s.state.KnownAutoAttack || !s.state.KnownSinisterStrike) {
-		s.stopPracticeLocked(ctx, "required_spell_unknown")
-		return
-	}
-	if self.ClassId != 4 && self.PowerType != 0 || self.ClassId == 4 && self.PowerType != 3 {
+	if self.PowerType != profile.PowerType {
 		s.stopPracticeLocked(ctx, "class_resource_type_unknown")
 		return
 	}
-	if self.ClassId != 4 && self.UnitFlags&0x2000 != 0 || self.ClassId == 4 && (!self.CombatReachKnown || !self.BaseAttackTimeKnown || self.UnitFlags&(0x20000|0x200000) != 0) {
+	if profile.Combat == "caster" && self.UnitFlags&0x2000 != 0 || profile.Combat == "melee" && (!self.CombatReachKnown || !self.BaseAttackTimeKnown || self.UnitFlags&(0x20000|0x200000) != 0) {
 		s.stopPracticeLocked(ctx, "class_combat_state_unknown_or_unsafe")
 		return
 	}
-	if self.ClassId == 4 && !s.weaponReady(self) {
+	if profile.Combat == "melee" && !s.weaponReady(self) {
 		s.stopLocked(ctx)
 		s.stopAutoAttackLocked(ctx)
 		s.requestWeaponLocked(ctx, self)
@@ -175,7 +187,7 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 		s.stopPracticeLocked(ctx, "creature_observations_invalid")
 		return
 	}
-	original := s.practiceLifecycleBindingLocked(w)
+	original = s.practiceLifecycleBindingLocked(w)
 	selected, fresh, valid := s.practiceLifecycleDecisionLocked(ctx, w, "tick")
 	if !valid {
 		// A missing/broken current source never chooses a native fallback or
@@ -260,7 +272,7 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 		s.stopPracticeLocked(ctx, "target_unknown_claimed_or_cast_failed")
 		return
 	}
-	if self.ClassId == 4 && !target.CombatReachKnown {
+	if profile.Combat == "melee" && !target.CombatReachKnown {
 		s.stopPracticeLocked(ctx, "target_melee_range_unknown")
 		return
 	}
@@ -316,7 +328,9 @@ func (s *Service) practiceTickLocked(ctx context.Context) {
 		s.practicePullStarted, s.practiceRoute = true, nil
 		s.state.PracticePulls++
 	}
-	if self.ClassId == 4 {
+	// The canonical class profile selected this executor; each writer still
+	// obtains and revalidates the exact learned action from the accepted Lua.
+	if profile.Combat == "melee" {
 		s.starterRogueAssistLocked(ctx, w, target, targetPosition)
 	} else {
 		s.starterPracticeCasterLocked(ctx, w, target, targetPosition)

@@ -39,7 +39,7 @@ return {decide=function(i) return {
 		if err != nil {
 			panic(err)
 		}
-		if _, err = coldProfileFixture.runtime.Reload(source, ""); err != nil {
+		if _, err = coldProfileFixture.runtime.Reload(withClassModules(source), ""); err != nil {
 			panic(err)
 		}
 	})
@@ -166,7 +166,7 @@ func TestColdridgeProfilePermissiveLuaCannotBypassPhysicalTargetChecks(t *testin
 			if edited == behaviors.StarterSpellSource {
 				t.Fatal("actual profile availability tuning anchor missing")
 			}
-			if _, err := s.starterSpells.runtime.Reload(edited, old); err != nil {
+			if _, err := s.starterSpells.runtime.Reload(withClassModules(edited), old); err != nil {
 				t.Fatal(err)
 			}
 			selected, _, owned := s.coldridgeLifecycleLocked(context.Background(), f.world, "targets")

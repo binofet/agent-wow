@@ -365,7 +365,7 @@ handlers.mission=function(c,f)
     end
     if f.stage=="complete" then tasks.pop(c,{status="rank_and_winner_purchase_observed"}) end
 end
-return {decide=function(state)
+local function decide(state)
     local p=state.goal.params
     for _,key in ipairs({"skillId","spellId","basicPole","strongPole","targetRank","trainerSpell","maxCasts","basicBudgetCopper","trainingBudgetCopper","strongBudgetCopper"}) do
         assert(type(p[key])=="number" and p[key]>0 and p[key]%1==0,"positive fishing goal field required: "..key)
@@ -375,4 +375,13 @@ return {decide=function(state)
            and type(p.sharedKey)=="string","bounded fishing goal required")
     if #(state.pending or {})>0 then return {memory=state.memory,phase="blocked_on_ambiguous_call",done=false} end
     return tasks.run(state,handlers,"mission")
-end}
+end
+
+return {
+    key="fishing",
+    skillId=356,
+    name="Fishing",
+    tier="secondary",
+    recipes={["7620"]={mode="fishing",practice=true}},
+    decide=decide,
+}

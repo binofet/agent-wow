@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Conservative party gear review and one normally receipted Mira disenchant."""
+from class_policy import bundle_source as class_bundle_source
 import copy
 import hashlib
 import importlib.machinery
@@ -156,7 +157,7 @@ class Scanner:
         self.client, self.offset, self.deadline = client, 0, None
         self.bridge = bridge or runtime.Bridge(
             os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY', ROOT/'data/bin/luapolicy'), ROOT/'modules')
-        self.policy = Path(policy) if policy is not None else ROOT/'behaviors/disenchant.lua'
+        self.policy = Path(policy) if policy is not None else ROOT/'behaviors/professions/enchanting.lua'
         self.gear_policy = Path(gear_policy) if gear_policy is not None else ROOT/'behaviors/gear.lua'
 
     def evaluate(self, code, phase, **facts):
@@ -208,7 +209,7 @@ class Scanner:
         if number(own.get('selfGuid', 0)) != 4: return None, 'mira_only', None
         _, slots = town.layout(own); gear.equipment(own)
         try:
-            code = runtime.read_file(self.policy, runtime.MAX_SOURCE).decode('utf-8')
+            code = runtime.read_policy_source(self.policy, runtime.MAX_SOURCE).decode('utf-8')
         except (OSError, UnicodeError, runtime.Error) as exc:
             raise Error('disenchant_policy_unavailable') from exc
         policy_revision = hashlib.sha256(code.encode()).hexdigest()
@@ -252,8 +253,9 @@ class Scanner:
                 gear_code = runtime.read_file(self.gear_policy, runtime.MAX_SOURCE).decode('utf-8')
             except (OSError, UnicodeError, runtime.Error) as exc:
                 raise Error('disenchant_shared_gear_unavailable') from exc
-            gear_revision = hashlib.sha256(gear_code.encode()).hexdigest()
-            comparison_code = ('local gear=(function()\n'+gear_code+'\nend)()\n'
+            class_source=class_bundle_source(self.gear_policy.parent)
+            gear_revision = hashlib.sha256((class_source+gear_code).encode()).hexdigest()
+            comparison_code = (class_source+'local gear=(function()\n'+gear_code+'\nend)()\n'
                 'local disenchant=(function()\n'+code+'\nend)()\n'
                 'return {decide=function(input) return disenchant.decide(input,gear) end}\n')
             if len(comparison_code.encode()) > runtime.MAX_SOURCE:

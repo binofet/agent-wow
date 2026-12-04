@@ -7,14 +7,14 @@ local function valid_id(v)return type(v)=='string' and v~='' and v~='0' end
 local function alive(p)return p and p.present==true and p.aliveKnown==true and p.alive==true end
 -- These classes can learn a player resurrection in Wrath. An observed ally
 -- earns a little time to finish combat or approach; only an offer permits acceptance.
-local resurrection_class={[2]=true,[5]=true,[7]=true,[11]=true}
+local classes=assert(encounter_classes,"class policy closure required")
 local function observed_rescuer(obs,self)
     local players=obs.players or {}
     local function eligible(guid)
         local ally=players[guid]
         return guid~=obs.selfGuid and alive(ally) and ally.guid==guid and
             self.mapKnown==true and type(self.mapId)=='number' and ally.mapKnown==true and ally.mapId==self.mapId and
-            ally.classKnown==true and resurrection_class[ally.classId]
+            classes.for_player(ally) and classes.for_player(ally).can_resurrect==true
     end
     local group=(obs.party or {}).group or {}
     if group.known==true and group.inGroup==true then

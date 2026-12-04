@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import profession_policy
+
 ROOT = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader('gathering_host_tested', str(ROOT/'dev/task-runtime'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -104,9 +106,11 @@ class Endpoint:
 @unittest.skipUnless(BINARY, 'set BUDDY_LUAPOLICY_TEST_BINARY to the compiled local bridge')
 class GatheringTests(unittest.TestCase):
     def setUp(self):
-        temporary=tempfile.TemporaryDirectory(dir='/private/tmp');self.addCleanup(temporary.cleanup)
+        temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
         self.root=Path(temporary.name);self.rpc=Endpoint();self.clock=1700000000.
-        self.bridge=host.Bridge(BINARY,ROOT/'modules');self.source=ROOT/'behaviors/gathering.lua'
+        self.bridge=host.Bridge(BINARY,ROOT/'modules');self.source=self.root/'gathering.lua'
+        self.source.write_text(profession_policy.bundle_source(ROOT/'behaviors')+
+            (ROOT/'behaviors/gathering.lua').read_text(encoding='utf-8'),encoding='utf-8')
 
     def goal(self):
         return dict(id='gathering-test',kind='resource_child',params=dict(resources=[dict(skillId=self.rpc.skill,

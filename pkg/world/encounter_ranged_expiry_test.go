@@ -19,7 +19,7 @@ func TestEncounterRangedOnlyExpiryAndDuplicateUseOwnedClockAcrossReload(t *testi
 	source := "local c=(function()\n" + string(raw) + "\nend)()\n" + `return {on_event=c.on_event,export_state=c.export_state,import_state=c.import_state,decide=function(f)
  local cfg,status=c.ranged_stance(f.input.obs,{session_id=f.session_id,input={observationSequence=f.input.sequence},clock={monotonicMs=f.input.now,unixMs=f.input.unix}})
  return {config=cfg,status=status} end}`
-	vm, err := behavior.NewSession(context.Background(), "range-clock", source)
+	vm, err := behavior.NewSession(context.Background(), "range-clock", withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestEncounterRangedOnlyExpiryAndDuplicateUseOwnedClockAcrossReload(t *testi
 	if status["remainingMs"] != float64(1000) {
 		t.Fatal("duplicate extended owner deadline", status)
 	}
-	if _, err = vm.Reload(context.Background(), source, vm.Status().Revision); err != nil {
+	if _, err = vm.Reload(context.Background(), withClassModules(source), vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	status = decide(0, 12001)

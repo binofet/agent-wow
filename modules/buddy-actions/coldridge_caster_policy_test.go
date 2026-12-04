@@ -169,7 +169,7 @@ func TestColdridgeCasterLuaFinalPolicyReadRechecksFactsAndGoalAuthority(t *testi
 						}
 						s.spellReady[coldridgeLearnedShadowBolt] = s.now().Add(time.Minute)
 					case "baseline":
-						s.state.KnownShadowBolt = false
+						s.setKnownSpell(shadowBolt, false)
 					case "policy":
 						out = map[string]any{"kind": "wait", "spellId": 0}
 					}

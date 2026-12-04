@@ -80,7 +80,7 @@ func TestFormationFollowSupportsHillsButNeverFallsBackAcrossBlockedMesh(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+	if _, err = runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 		t.Fatal(err)
 	}
 	s.formation.runtime = runtime
@@ -150,7 +150,7 @@ func TestFormationCatchUpUsesVerifiedRoutesUpTo200Yards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+		if _, err = runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 			t.Fatal(err)
 		}
 		s.formation.runtime = runtime
@@ -221,7 +221,7 @@ func TestDistantFormationCatchUpCrossesFormerNorthshireFenceOnVerifiedRoute(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+	if _, err = runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 		t.Fatal(err)
 	}
 	s.formation.runtime = runtime
@@ -263,7 +263,7 @@ func TestFormationFollowsVerifiedStairsInsteadOfSettlingOnFloorBelow(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+		if _, err = runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 			t.Fatal(err)
 		}
 		formation.runtime = runtime

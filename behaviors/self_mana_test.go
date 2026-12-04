@@ -24,6 +24,7 @@ func newSelfManaSession(t *testing.T) (*behavior.Session, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	source = []byte(ClassPolicySource + string(source))
 	session, err := behavior.NewSession(context.Background(), manaSession, string(source))
 	if errors.Is(err, context.DeadlineExceeded) {
 		// Match the other Lua fixture's cold-load retry under -race.

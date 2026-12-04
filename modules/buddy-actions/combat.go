@@ -1,6 +1,8 @@
 package buddyactions
 
-import worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+import (
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+)
 
 const (
 	fireball       uint32 = 133
@@ -8,6 +10,15 @@ const (
 	sinisterStrike uint32 = 1752
 	autoAttack     uint32 = 6603
 )
+
+// Protocol class identity labels only; these carry no role, spell or action preference.
+func observedClassName(id uint32) string {
+	names := map[uint32]string{1: "warrior", 2: "paladin", 3: "hunter", 4: "rogue", 5: "priest", 6: "deathknight", 7: "shaman", 8: "mage", 9: "warlock", 11: "druid"}
+	if name := names[id]; name != "" {
+		return name
+	}
+	return "known_class"
+}
 
 func (s *Service) updateClassLocked() {
 	s.state.ClassKnown = false
@@ -28,29 +39,10 @@ func (s *Service) updateClassLocked() {
 	p := s.lastWorld.Self
 	s.state.ClassKnown = true
 	s.state.ClassId = p.ClassId
-	switch p.ClassId {
-	case 5:
-		s.state.ClassName = "priest"
-		s.state.CombatStyle = "priest_smite"
-		s.state.CombatSpellId = s.selectedSpellLocked(smite).id
-	case 8:
-		s.state.ClassName = "mage"
-		s.state.CombatStyle = "mage_fireball"
-		s.state.CombatSpellId = s.selectedSpellLocked(fireball).id
-	case 9:
-		s.state.ClassName = "warlock"
-		s.state.CombatStyle = "warlock_shadow_bolt"
-		s.state.CombatSpellId = s.selectedSpellLocked(shadowBolt).id
-	case 4:
-		s.state.ClassName = "rogue"
-		s.state.CombatStyle = "rogue_melee"
-		s.state.CombatSpellId = s.selectedSpellLocked(sinisterStrike).id
-	default:
-		s.state.ClassName = "known_class"
-		if s.state.KnownAutoAttack {
-			s.state.CombatStyle = "weapon_melee"
-		}
-	}
+	// These compatibility fields describe ownership, not a second native
+	// rotation. Only an actual Lua decision may select a combat spell.
+	s.state.ClassName = observedClassName(p.ClassId)
+	s.state.CombatStyle = "lua"
 	s.state.MainhandWeaponVerified = s.weaponReady(p)
 }
 

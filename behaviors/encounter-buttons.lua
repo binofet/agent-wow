@@ -1,6 +1,7 @@
+local classes=assert(encounter_classes,"class policy closure required")
 -- Pure encounter duty selection. The native caller supplies observed devices
 -- and retains exact movement/use admission and uncertain delivery custody.
-local M={tuning={role_classes={[4]=true},prefer_nearest=true,scan_ms=400,retry_ms=1000,confirm_ms=800,boss_entry=7800}}
+local M={tuning={prefer_nearest=true,scan_ms=400,retry_ms=1000,confirm_ms=800,boss_entry=7800}}
 local function number(n) return type(n)=="number" and n==n and n-n==0 end
 local function uint(n) return number(n) and n>=0 and n<=4294967295 and n%1==0 end
 local function decimal(s)
@@ -64,7 +65,7 @@ function M.decide(input)
        type(input.independent)~="boolean" or type(input.assisting)~="boolean" or type(input.observationsKnown)~="boolean" or
        type(input.candidates)~="table" or #input.candidates>6 or not point(input.clientPosition) then return invalid end
     local tuning=M.tuning
-    if type(tuning)~="table" or type(tuning.role_classes)~="table" or type(tuning.prefer_nearest)~="boolean" or
+    if type(tuning)~="table" or type(tuning.prefer_nearest)~="boolean" or
        not uint(tuning.boss_entry) or tuning.boss_entry==0 then return invalid end
     for _,key in ipairs({"scan_ms","retry_ms","confirm_ms"}) do if not uint(tuning[key]) or tuning[key]>60000 then return invalid end end
     local now=input.nowMs
@@ -106,7 +107,7 @@ function M.decide(input)
     end
     local self,owner=input.self,input.owner
     local active=type(self)=="table" and self.guid==input.selfGuid and self.present==true and self.mapKnown==true and self.mapId==90 and
-        self.classKnown==true and tuning.role_classes[self.classId]==true and type(owner)=="table" and owner.present==true and
+        classes.for_player(self) and classes.for_player(self).button_role==true and type(owner)=="table" and owner.present==true and
         owner.mapKnown==true and owner.mapId==90 and input.independent==false and input.assisting==true and boss_active(input,tuning.boss_entry)
     local has_pair=current_pair(c)
     if not active then return result(has_pair and "clear" or "idle",memory,c) end

@@ -1,7 +1,8 @@
 -- Shared reloadable buff policy. The harness supplies learned spell mechanics
 -- and observed auras; this module owns rank, recipient, refresh and retry choices.
-local M = {tuning={reserve_fraction=.35,reserve_fraction_by_class={[5]=.30,[8]=.30,[9]=.30},self_health_fraction=.95,party_health_fraction=.90,
-    water_refresh_ms=60000,retry_ms=5000},self_reserve_by_class={[2]=.05}}
+local classes=assert(encounter_classes,"class policy closure required")
+local M = {tuning={reserve_fraction=.35,self_health_fraction=.95,party_health_fraction=.90,
+    water_refresh_ms=60000,retry_ms=5000}}
 local state={blocked={}}
 local function alive(p) return p and p.present==true and p.aliveKnown==true and p.alive==true end
 local function guid_less(a,b) return #a<#b or #a==#b and a<b end
@@ -22,8 +23,8 @@ local function effect(spell,aura,misc)
 end
 local function armor_group(s)
     local f=s.familyFlags or {}
-    if s.familySet==3 and has(f[1],302252032) then return 1 end -- published mage armor flags
-    if s.familySet==5 and (has(f[2],536870944) or has(f[3],16)) then return 2 end
+    local group=classes.buff_group(s,{has=has})
+    if group then return group end
     if effect(s,22,1) then return 3 end
 end
 local function alternate_stronger(a,b)
@@ -158,8 +159,10 @@ function M.choose(obs,frame,following)
             if other.known==true and other.metadataKnown==true and alternate_stronger(other,s) then suppressed=true end
         end
         local wet=water(s)
-        local reserve_fraction=self.classKnown==true and M.tuning.reserve_fraction_by_class[self.classId] or M.tuning.reserve_fraction
-        local self_reserve=self.classKnown==true and M.self_reserve_by_class[self.classId] or reserve_fraction
+        local class=classes.for_player(self)
+        local class_buffs=class and class.buffs or {}
+        local reserve_fraction=class_buffs.reserve_fraction or M.tuning.reserve_fraction
+        local self_reserve=class_buffs.self_reserve_fraction or reserve_fraction
         local context=wet or healthy(self,M.tuning.self_health_fraction)
         if not wet then
             for target in pairs(group) do

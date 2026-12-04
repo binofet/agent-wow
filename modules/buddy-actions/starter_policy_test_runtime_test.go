@@ -27,7 +27,7 @@ func newStarterSemanticRuntime(t *testing.T) *behavior.Runtime {
 func useStarterSemanticPolicy(t *testing.T, s *Service) {
 	t.Helper()
 	runtime := newStarterSemanticRuntime(t)
-	if _, err := runtime.Reload(behaviors.StarterSpellSource, ""); err != nil {
+	if _, err := runtime.Reload(withClassModules(behaviors.StarterSpellSource), ""); err != nil {
 		t.Fatal(err)
 	}
 	s.starterSpells.runtime = runtime

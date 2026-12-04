@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
@@ -19,7 +20,7 @@ func passivePriorPolicy(t *testing.T, prefix string) *fallbackPolicyTest {
 	if e != nil {
 		t.Fatal(e)
 	}
-	h, e := behavior.NewSession(context.Background(), fallbackSession, string(source))
+	h, e := behavior.NewSession(context.Background(), fallbackSession, withClassModules(string(source)))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -131,7 +132,7 @@ func TestPassiveDistantPriorPreservesFormationButNotOffensiveAdmission(t *testin
 	}
 	// Exercise the actual module with exact sentinel proposals: no fake movement
 	// receipt or realm effect is created by a read-only admission check.
-	source := "local prior=(function()\n" + string(b) + "\nend)()\n" + `return {on_event=function()end,export_state=function()return{version=1,data={}}end,import_state=function()return true end,decide=function()
+	source := classassets.ClassPolicySource + "local prior=(function()\n" + string(b) + "\nend)()\n" + `return {on_event=function()end,export_state=function()return{version=1,data={}}end,import_state=function()return true end,decide=function()
  local obs={mapId=349,selfGuid="4",players={['4']={present=true,aliveKnown=true,alive=true,combatKnown=true,mapKnown=true,mapId=349,positionKnown=true}},targets={['9']={guid="9",entry=12222,present=true,aliveKnown=true,alive=true,mapKnown=true,mapId=349,positionKnown=true,x=170,attackObservation={}}}}
  local out={followFormation={witness="original"},portalCatchup={witness="original"},action={capability="offense",targetGuid="9"}}
  prior.filter(obs,out,nil)
@@ -141,7 +142,7 @@ func TestPassiveDistantPriorPreservesFormationButNotOffensiveAdmission(t *testin
  prior.filter(obs,out,nil)
  return{far=far,near=out.followFormation~=nil and out.portalCatchup~=nil}
 end}`
-	h, e := behavior.NewSession(context.Background(), "passive-filter", source)
+	h, e := behavior.NewSession(context.Background(), "passive-filter", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}

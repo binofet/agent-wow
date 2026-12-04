@@ -11,7 +11,7 @@ import tempfile
 import types
 import subprocess
 from unittest.mock import patch
-from test_town_policy import service_source, source_reply, policy_reply, bridge_factory
+from test_town_policy import service_source, source_reply, policy_reply, bridge_factory, swap_inn_trainers
 
 loader=importlib.machinery.SourceFileLoader('maintenance_test',str(Path(__file__).with_name('party-maintenance')))
 spec=importlib.util.spec_from_loader(loader.name,loader)
@@ -332,7 +332,7 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_accepted_lua_class_map_changes_actual_selected_npc_without_python_preference(self):
         self.inn_rig('Mira',4,8,(-9460.75,33.1338,63.9038))
-        self.rpc.policy_source=self.rpc.policy_source.replace('[5]=377,[8]=328','[5]=328,[8]=377')
+        self.rpc.policy_source=swap_inn_trainers(self.rpc.policy_source)
         self.rpc.generation='2';original=self.rpc.call
         def reply_from_requested_npc(method,params):
             if method=='buddy-training.list':self.rpc.offer['npcGuid']=params['npcGuid']
@@ -382,7 +382,7 @@ class MaintenanceTests(unittest.TestCase):
         self.inn_rig('Mira',4,8,(-9471.67,34.451,63.9038));self.tick()
         saved=copy.deepcopy(self.saved[-1])
         self.assertEqual(saved['training'][-1]['status'],'reserved')
-        self.rpc.policy_source=self.rpc.policy_source.replace('[5]=377,[8]=328','[5]=328,[8]=377')
+        self.rpc.policy_source=swap_inn_trainers(self.rpc.policy_source)
         self.rpc.generation='2'
         self.tick()
         self.assertEqual(self.agent.data['training'],saved['training'])

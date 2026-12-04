@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	"fmt"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -10,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"testing"
+	"time"
 )
 
 type ordinaryDeadlineBeforePacket struct {
@@ -61,5 +63,43 @@ func TestOrdinaryFollowCanceledBeforePacketDoesNotManufactureUnknown(t *testing.
 				}
 			})
 		}
+	}
+}
+
+func TestOrdinaryFollowLeaseExpiryAtLastWorldRead(t *testing.T) {
+	for _, moving := range []bool{true, false} {
+		t.Run(fmt.Sprint(moving), func(t *testing.T) {
+			s, f, _, _, advance := idleBodyFixture(t, false)
+			seedSyntheticPortalWorldScope(f, 9)
+			if !s.refreshPositionLocked(f.world) {
+				t.Fatal("missing observed pose")
+			}
+			s.state.Following = true
+			s.followUntil = s.now().Add(time.Millisecond)
+			advanced := false
+			x := &ordinaryDeadlineBeforePacket{sessionAPI: f, cancel: func() {
+				if !advanced {
+					advance(2 * time.Millisecond)
+					advanced = true
+				}
+			}}
+			s.session = x
+			ctx := context.WithValue(context.Background(), ordinaryFollowMovementKey{}, true)
+			op := uint32(opcode.MSGMoveStop)
+			if moving {
+				op = opcode.MSGMoveStartForward
+			}
+			written := s.movementLocked(ctx, op, s.pos, moving)
+			if !advanced || s.now().Before(s.followUntil) {
+				t.Fatal("lease did not expire during World callback")
+			}
+			if moving {
+				if written || x.clientCalls != 0 || len(f.packets) != 0 || s.state.MotionUnconfirmed {
+					t.Fatal("expired lease wrote movement", written, x.clientCalls, s.stateLocked())
+				}
+			} else if !written || x.clientCalls != 1 || len(f.packets) != 1 {
+				t.Fatal("expired lease prevented owed STOP", s.state.Reason)
+			}
+		})
 	}
 }

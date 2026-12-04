@@ -39,7 +39,7 @@ func (s *Service) practiceApproachCurrentLocked(ctx context.Context, target uint
 }
 
 func (s *Service) practiceApproachAuthorityLocked(ctx context.Context, target uint64, visit uint64, current func() bool) (*worldv1.SnapshotResponse, *worldv1.CreatureState, position, bool) {
-	w, creature, point, valid := s.practiceTaskObservationsLocked(ctx, target, current)
+	w, creature, point, valid := s.practiceTaskObservationsLocked(ctx, target, current, "")
 	if !valid || w.VisitRevision != visit || s.state.MotionUnconfirmed || s.targetProtection.blocks(target, s.now()) ||
 		!s.practicePullStarted && w.Self.UnitFlags&0x80000 != 0 {
 		if current() {
@@ -83,7 +83,7 @@ func (s *Service) practiceApproachFactsLocked(w *worldv1.SnapshotResponse, targe
 	creature := map[string]any{"guid": strconv.FormatUint(target.Guid, 10), "present": target.Present,
 		"mapKnown": target.MapKnown, "mapId": target.MapId, "positionKnown": target.PositionKnown,
 		"x": point.x, "y": point.y, "z": point.z, "orientation": point.o}
-	return map[string]any{"sessionId": s.sessionID, "selfGuid": guid, "selection": practiceApproachSelection,
+	return map[string]any{"sessionId": s.sessionID, "selfGuid": guid, "selection": practiceApproachSelection, "acceptedScenario": s.practiceScenario,
 		"autoAttackKnown": s.state.KnownAutoAttack, "target": creature,
 		"observation": map[string]any{"sessionId": s.sessionID, "selfGuid": guid, "mapId": self.MapId,
 			"visitId": strconv.FormatUint(w.VisitRevision, 10), "players": map[string]any{guid: player}},

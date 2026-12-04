@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"encoding/json"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"testing"
 	"time"
@@ -90,7 +91,7 @@ func spellSelectorSource(t *testing.T, tuning string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "local spells=(function()\n" + string(source) + "\nend)()\n" + tuning + `
+	return classassets.ClassPolicySource + "local spells=(function()\n" + string(source) + "\nend)()\n" + tuning + `
 local observed
 return {
   on_event=function(event) observed=event.value; return true end,
@@ -120,7 +121,7 @@ func enqueueSpellObservation(t *testing.T, host *behavior.Session, obs *actionsv
 func TestEncounterLuaSelectsHighestEligibleRankAndReloadsInSameSession(t *testing.T) {
 	s, f, obs := spellPolicyObservation(t)
 	ctx := context.Background()
-	host, err := behavior.NewSession(ctx, "rank-policy", spellSelectorSource(t, ""))
+	host, err := behavior.NewSession(ctx, "rank-policy", withClassModules(spellSelectorSource(t, "")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +145,7 @@ func TestEncounterLuaSelectsHighestEligibleRankAndReloadsInSameSession(t *testin
 	enqueueSpellObservation(t, host, obs)
 	// A policy revision changes conservation in this same character session.
 	before := host.Status().Revision
-	if after, err := host.Reload(ctx, spellSelectorSource(t, "spells.tuning.mana_reserve_fraction=0.99\n"), before); err != nil || after == before {
+	if after, err := host.Reload(ctx, withClassModules(spellSelectorSource(t, "encounter_classes.get(8).spells.mana_reserve_fraction=0.99\n")), before); err != nil || after == before {
 		t.Fatal("rank policy failed to reload", after, err)
 	}
 	out, err := host.Decide(ctx, nil)
@@ -155,10 +156,10 @@ func TestEncounterLuaSelectsHighestEligibleRankAndReloadsInSameSession(t *testin
 
 func TestEncounterLuaRotationUsesAuraCooldownAndAuthoredProfiles(t *testing.T) {
 	ctx := context.Background()
-	host, err := behavior.NewSession(ctx, "rotation-policy", spellSelectorSource(t, `
-spells.class_profiles[8]={family_weights={[100]=0,[200]=0,[300]=1}}
+	host, err := behavior.NewSession(ctx, "rotation-policy", withClassModules(spellSelectorSource(t, `
+encounter_classes.get(8).spells={family_weights={[100]=0,[200]=0,[300]=1}}
 spells.race_profiles[7]={family_weights={[100]=10,[200]=0,[300]=0}}
-`))
+`)))
 	if err != nil {
 		t.Fatal(err)
 	}

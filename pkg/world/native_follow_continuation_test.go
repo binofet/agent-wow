@@ -57,7 +57,7 @@ func TestNativeFollowContinuesAcrossWrittenPoseEstimates(t *testing.T) {
 			t.Fatal("normal written walking reacquired optional ranged control", i, out)
 		}
 		if i == 30 {
-			if _, e := p.host.Reload(context.Background(), source+"\n-- retain active native follow through policy edit", p.host.Status().Revision); e != nil {
+			if _, e := p.host.Reload(context.Background(), withClassModules(source+"\n-- retain active native follow through policy edit"), p.host.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 		}
@@ -180,7 +180,7 @@ func TestNativeFollowProtectiveReleaseUnknownNeverReplays(t *testing.T) {
 		t.Fatal(d.Output)
 	}
 	settleFollowPrior(t, p, d, "release", behavior.ActionUnknown)
-	if _, e := p.host.Reload(context.Background(), source+"\n-- preserve unknown protective release", p.host.Status().Revision); e != nil {
+	if _, e := p.host.Reload(context.Background(), withClassModules(source+"\n-- preserve unknown protective release"), p.host.Status().Revision); e != nil {
 		t.Fatal(e)
 	}
 	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
@@ -243,7 +243,7 @@ return {on_event=function() end,export_state=function() return {version=1,data={
  for _,kind in ipairs({'same','active','body','visit','motion','ground','friendly','pending'}) do out[kind]=scenario(kind) end
  return out
 end}`
-	h, e := behavior.NewSession(context.Background(), "finite-fixture", source)
+	h, e := behavior.NewSession(context.Background(), "finite-fixture", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,7 +36,7 @@ func disposalArmorComposition(t *testing.T, gearEdit func(string) string) string
 	if gearEdit != nil {
 		gear = gearEdit(gear)
 	}
-	return "local gear=(function()\n" + gear + "\nend)()\nlocal disposal=(function()\n" + disposalPolicySource(t) + `
+	return classassets.ClassPolicySource + "local gear=(function()\n" + gear + "\nend)()\nlocal disposal=(function()\n" + disposalPolicySource(t) + `
 end)()
 return {decide=function(input) return disposal.classify(input.mode,input.item,input.context,gear) end}`
 }
@@ -530,16 +531,16 @@ func TestItemDisposalArmorUsesEditableActualSharedGearScorer(t *testing.T) {
 		return strings.Replace(gear, expression, expression+"-100", 1)
 	}
 	edited := disposalArmorComposition(t, editScorer)
-	second, err := r.Reload(edited, first)
+	second, err := r.Reload(withClassModules(edited), first)
 	if err != nil || second == first {
 		t.Fatal(second, err)
 	}
 	disposalArmorResult(t, r, frame, "keep")
-	if revision, err := r.Reload(source, first); !errors.Is(err, ErrRevisionConflict) || revision != second {
+	if revision, err := r.Reload(withClassModules(source), first); !errors.Is(err, ErrRevisionConflict) || revision != second {
 		t.Fatal("stale scorer revision replaced edited policy", revision, err)
 	}
 	disposalArmorResult(t, r, frame, "keep")
-	if _, err = r.Reload(source, second); err != nil {
+	if _, err = r.Reload(withClassModules(source), second); err != nil {
 		t.Fatal(err)
 	}
 	disposalArmorResult(t, r, frame, "eligible")
@@ -574,6 +575,8 @@ func disposalArmorCapture(t *testing.T, frame map[string]any) disposalArmorCaptu
 	}
 	const script = `
 import importlib.util,json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).resolve().parent))
 spec=importlib.util.spec_from_file_location("armor_projection",sys.argv[1])
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 class Capture:

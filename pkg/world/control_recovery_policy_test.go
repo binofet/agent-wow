@@ -14,7 +14,7 @@ import (
 
 func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *testing.T) {
 	source := readEncounterBundle(t)
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +40,7 @@ func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *te
 		t.Fatal("native-like choice or healing displaced fear recovery", d.Output)
 	}
 	edited := strings.Replace(source, "spell_weights={}", "spell_weights={[59752]=10}", 1)
-	if _, err := host.Reload(context.Background(), edited, host.Status().Revision); err != nil {
+	if _, err := host.Reload(context.Background(), withClassModules(edited), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	d = step()
@@ -56,7 +56,7 @@ func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *te
 		Payload: map[string]any{"capability": "fear_break", "target_guid": obs.SelfGuid, "spell_id": 59752, "aura_revision": "1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := host.Reload(context.Background(), edited+"\n-- retain own unknown source", host.Status().Revision); err != nil {
+	if _, err := host.Reload(context.Background(), withClassModules(edited+"\n-- retain own unknown source"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(); d.Output["action"] != nil || host.Status().Pending != 1 {
@@ -79,7 +79,7 @@ func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *te
 func TestControlRecoverySharedPolicyNeedsCurrentReadyFearFacts(t *testing.T) {
 	for _, mode := range []string{"no_aura", "no_fleeing", "unknown_fleeing", "busy_channel_or_cast", "attempted_application"} {
 		t.Run(mode, func(t *testing.T) {
-			host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, readEncounterBundle(t), behavior.SessionOptions{ExecutionLimit: time.Second})
+			host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(readEncounterBundle(t)), behavior.SessionOptions{ExecutionLimit: time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -119,7 +119,7 @@ func TestControlRecoveryInstantBreakPrecedesHeldLootWindowCleanup(t *testing.T) 
 		t.Fatal(err)
 	}
 	source := "local encounter_corpse_loot=(function()\n" + string(raw) + "\nend)()\n" + readEncounterBundle(t)
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestControlRecoveryInstantBreakPrecedesHeldLootWindowCleanup(t *testing.T) 
 }
 
 func TestControlRecoveryInstantBreakPrecedesTrainingHandoffInCombinedPolicy(t *testing.T) {
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, readEncounterBundle(t), behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(readEncounterBundle(t)), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

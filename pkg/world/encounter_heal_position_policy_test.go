@@ -108,7 +108,7 @@ func TestEncounterUnknownRangeRejectionKeepsOtherPatientsEligible(t *testing.T) 
 		t.Fatal(err)
 	}
 	p.expectNoAction(observeSparseEncounter(t, p, obs))
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs.Healing.Patients = nil

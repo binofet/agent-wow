@@ -18,6 +18,31 @@ class Error(Exception):
     pass
 
 
+class RPCRejection(Error):
+    def __init__(self, message, detail):
+        super().__init__(message)
+        self.detail = copy.deepcopy(detail) if isinstance(detail, dict) else {}
+
+    def practice_admission_no_write(self):
+        # These exact native returns precede every stop/cast/attack writer.
+        # Other FailedPrecondition returns can follow an attempted STOP.
+        return (self.detail.get("module") == "buddy-actions"
+                and self.detail.get("method") == "practice"
+                and self.detail.get("grpc_status") == "FailedPrecondition"
+                and isinstance(self.detail.get("grpc_message"), str)
+                and self.detail.get("grpc_message") in {
+                    "session is closing",
+                    "practice requires confirmed idle action ownership",
+                    "current Lua class practice profile unavailable",
+                    "practice requires a safely observed Northshire body",
+                    "current Lua practice lifecycle did not authorize this goal",
+                    "current Coldridge client baseline required",
+                    "current Lua Coldridge lifecycle did not select a goal",
+                    "Coldridge practice requires its current Lua-selected goal, actual body and supported incomplete quest",
+                    "quest182 practice requires a stopped client position in its verified troll area",
+                })
+
+
 def number(value):
     if type(value) is int and value >= 0:
         return value
@@ -67,7 +92,7 @@ class RPC:
             detail = fault.get("data", {}) if isinstance(fault, dict) else {}
             message = detail.get("grpc_message") if isinstance(detail, dict) else None
             fallback = fault.get("message", "unknown") if isinstance(fault, dict) else fault
-            raise Error("RPC rejected request: " + str(message or fallback)[:240])
+            raise RPCRejection("RPC rejected request: " + str(message or fallback)[:240], detail)
         if not isinstance(result.get("result"), dict):
             raise Error("RPC result is not an object")
         return result["result"]
@@ -527,9 +552,8 @@ class Coach:
             return None
         if self.practice_failed(context):
             return None
-        if actions.get("knownFireball") is not True:
-            self.phase("blocked_training_required_fireball", "Trainer movement is not implemented")
-            return None
+        # The accepted Lua practice lifecycle selects the required learned
+        # action. Its native admission reports unavailable current mechanics.
         return self.operation(context, "buddy-actions.practice", {"enabled": True}, stage)
 
     def plan(self, context):
@@ -633,8 +657,14 @@ class Coach:
             self.phase("requested_action_reconciling", {"method": plan["method"], "sequence": row["sequence"]})
         except Error as failure:
             row["error"] = str(failure)
-            row["outcome"] = "unconfirmed_no_retry"
-            self.phase("blocked_unconfirmed_request", {"method": plan["method"], "reason": str(failure), "sequence": row["sequence"]})
+            if (plan["method"] == "buddy-actions.practice" and plan["params"] == {"enabled": True}
+                    and isinstance(failure, RPCRejection) and failure.practice_admission_no_write()):
+                row["outcome"] = "admission_rejected_no_write"
+                self.data["pending"] = None
+                self.phase("blocked_practice_admission", {"reason": str(failure), "sequence": row["sequence"]})
+            else:
+                row["outcome"] = "unconfirmed_no_retry"
+                self.phase("blocked_unconfirmed_request", {"method": plan["method"], "reason": str(failure), "sequence": row["sequence"]})
         self.save(self.data)
 
     @staticmethod

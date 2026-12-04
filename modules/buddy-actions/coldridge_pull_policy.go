@@ -32,7 +32,7 @@ func (s *Service) coldridgePracticeCurrentLocked(ctx context.Context, guid uint6
 func (s *Service) starterColdridgePullFactsLocked(w *worldv1.SnapshotResponse) (map[string]any, bool) {
 	self := w.GetSelf()
 	if self == nil || s.selfGUID == 0 || self.Guid != s.selfGUID || s.sessionID == "" || !self.Present ||
-		!self.ClassKnown || self.ClassId != 9 || !self.HealthKnown || self.Health == 0 || self.MaxHealth == 0 || self.Health > self.MaxHealth ||
+		!self.ClassKnown || !self.HealthKnown || self.Health == 0 || self.MaxHealth == 0 || self.Health > self.MaxHealth ||
 		!self.PowerKnown || self.PowerType != 0 || !self.BaseManaKnown || self.BaseMana == 0 {
 		return nil, false
 	}

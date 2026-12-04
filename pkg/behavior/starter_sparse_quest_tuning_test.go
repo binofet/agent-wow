@@ -31,7 +31,7 @@ end}`
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.Reload(source, ""); err != nil {
+	if _, err = r.Reload(withClassModules(source), ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {

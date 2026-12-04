@@ -112,18 +112,18 @@ func TestStarterPullLuaRealTuningCASChangesSameObservedFrameWithoutMutation(t *t
 	assertStarterLuaChoice(t, runtime, input, "wait", 0)
 	initial := runtime.Status().Revision
 	healthEdit := editColdridgePullTuning(t, source, "health_percent=95", "health_percent=94")
-	healthRevision, err := runtime.Reload(healthEdit, initial)
+	healthRevision, err := runtime.Reload(withClassModules(healthEdit), initial)
 	if err != nil || healthRevision == initial {
 		t.Fatal(healthRevision, err)
 	}
 	assertStarterLuaChoice(t, runtime, input, "wait", 0) // Mana still needs the same predicate's edit.
 	manaEdit := editColdridgePullTuning(t, healthEdit, "base_mana_percent=60", "base_mana_percent=59")
-	revision, err := runtime.Reload(manaEdit, healthRevision)
+	revision, err := runtime.Reload(withClassModules(manaEdit), healthRevision)
 	if err != nil || revision == healthRevision {
 		t.Fatal(revision, err)
 	}
 	assertStarterLuaChoice(t, runtime, input, "ready", 0)
-	if got, err := runtime.Reload(source, initial); err == nil || got != revision {
+	if got, err := runtime.Reload(withClassModules(source), initial); err == nil || got != revision {
 		t.Fatal("stale tuning CAS replaced accepted source", got, err)
 	}
 	assertStarterLuaChoice(t, runtime, input, "ready", 0)
@@ -132,7 +132,7 @@ func TestStarterPullLuaRealTuningCASChangesSameObservedFrameWithoutMutation(t *t
 		t.Fatal("policy tuning mutated the observed resource frame", err)
 	}
 	malformed := editColdridgePullTuning(t, manaEdit, "health_percent=94", "health_percent='94'")
-	if _, err := runtime.Reload(malformed, revision); err != nil {
+	if _, err := runtime.Reload(withClassModules(malformed), revision); err != nil {
 		t.Fatal(err)
 	}
 	assertStarterLuaChoice(t, runtime, input, "wait", 0)

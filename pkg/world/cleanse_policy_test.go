@@ -44,7 +44,7 @@ func cleansePolicyObservation() map[string]any {
 
 func TestLuaCleanseOwnsAuraAndRankPriorityAndReloadsWithoutReconnect(t *testing.T) {
 	source := cleansePolicySource(t)
-	host, err := behavior.NewSession(context.Background(), "cleanse-lua", source)
+	host, err := behavior.NewSession(context.Background(), "cleanse-lua", withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestLuaCleanseOwnsAuraAndRankPriorityAndReloadsWithoutReconnect(t *testing.
 	if changed == source {
 		t.Fatal("tuning fixture did not edit Lua")
 	}
-	if _, err := host.Reload(context.Background(), changed, before.Revision); err != nil {
+	if _, err := host.Reload(context.Background(), withClassModules(changed), before.Revision); err != nil {
 		t.Fatal(err)
 	}
 	second, err := host.Decide(context.Background(), obs)
@@ -75,7 +75,7 @@ func TestLuaCleanseOwnsAuraAndRankPriorityAndReloadsWithoutReconnect(t *testing.
 func TestLuaCleanseRequiresPositiveHarmfulMatchingAuraFacts(t *testing.T) {
 	for _, mode := range []string{"positive", "expired", "metadata unknown", "wrong mask", "offline", "dead", "unknown position", "nonmember"} {
 		t.Run(mode, func(t *testing.T) {
-			host, err := behavior.NewSession(context.Background(), "cleanse-lua", cleansePolicySource(t))
+			host, err := behavior.NewSession(context.Background(), "cleanse-lua", withClassModules(cleansePolicySource(t)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -113,7 +113,7 @@ func TestLuaCleanseRequiresPositiveHarmfulMatchingAuraFacts(t *testing.T) {
 
 func TestLuaCleanseRetainsNoReplayBindingAcrossReloadUntilNewAuraFact(t *testing.T) {
 	source := cleansePolicySource(t)
-	host, err := behavior.NewSession(context.Background(), "cleanse-lua", source)
+	host, err := behavior.NewSession(context.Background(), "cleanse-lua", withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestLuaCleanseRetainsNoReplayBindingAcrossReloadUntilNewAuraFact(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := host.Reload(context.Background(), source+"\n-- preserve attempt", host.Status().Revision); err != nil {
+	if _, err := host.Reload(context.Background(), withClassModules(source+"\n-- preserve attempt"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out, err := host.Decide(context.Background(), obs)
@@ -177,7 +177,7 @@ func TestEncounterLuaCleansingYieldsToHealingAndApproachesOnlyWhenNeeded(t *test
 }
 
 func TestLuaCleanseReconsidersRemainingAuraAfterConfirmedOtherRemoval(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "cleanse-lua", cleansePolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "cleanse-lua", withClassModules(cleansePolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
