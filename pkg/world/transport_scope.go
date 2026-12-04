@@ -113,9 +113,8 @@ func transportMotionBarrier(op uint32) bool {
 // Filter only GUID prefixes already established by the existing World/core
 // decoders. Unknown layouts still impose a conservative barrier.
 func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
-	if op == opcode.MSGMoveRoot || op == opcode.MSGMoveUnroot || op == opcode.MSGMoveWaterWalk {
-		mover, complete := controlBroadcastMover(op, body)
-		return complete && mover != self
+	if class, mover, complete := controlBroadcast(op, body); class != "" {
+		return complete && self != 0 && mover != self
 	}
 	if op == opcode.SMSGDestroyObject {
 		if len(body) < 8 {
