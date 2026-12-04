@@ -15,8 +15,10 @@ import (
 // Callback failure cannot undo transport success or prevent a subsequent STOP.
 func (s *Service) publishClientMovementLocked(ctx context.Context, w *worldv1.SnapshotResponse, p position, valid bool) {
 	s.movementSequence++
+	s.posWrittenVisit = 0
 	r := &worldv1.ClientMovementRequest{SelfGuid: s.selfGUID, Sequence: s.movementSequence}
 	if valid && w != nil && w.Self != nil {
+		s.posWrittenVisit = w.VisitRevision
 		r.Valid, r.MapId, r.ServerPositionRevision = true, w.Self.MapId, w.Self.PositionRevision
 		r.X, r.Y, r.Z, r.Orientation = p.x, p.y, p.z, p.o
 	}

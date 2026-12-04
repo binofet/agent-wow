@@ -270,6 +270,7 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 		}
 		if guid == s.selfGUID && s.matchesCurrentEncounterVisitLocked(w) && p.Present && p.MapKnown && view.PositionKnown &&
 			s.posKnown && finite(s.pos) && s.posMap == p.MapId && s.positionRevision == p.PositionRevision &&
+			(!s.posEstimated || s.posWrittenVisit == w.VisitRevision) &&
 			!s.state.MotionUnconfirmed && !s.clientControlLost && !s.clientControlRestoring {
 			// Own movement is not echoed by the server. World retains the
 			// raw baseline; Actions knows the pose it actually wrote against
@@ -278,6 +279,9 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 			view.MovementKnown, view.Moving, view.Swimming = true, s.state.Moving, s.swimming
 			current := s.clientPositionLocked()
 			view.PositionAgeMs, view.PositionEstimated = current.AgeMs, current.Estimated
+			// An estimated client write has its own coordinates. The inferred
+			// flag describes World's server-spline endpoint.
+			view.PositionInferred = p.PositionInferred && !s.posEstimated
 		}
 		if p.AliveKnown {
 			view.Alive = proto.Bool(p.Alive)

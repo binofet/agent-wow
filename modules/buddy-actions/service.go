@@ -91,6 +91,7 @@ type Service struct {
 	lastWorld                                  *worldv1.SnapshotResponse
 	posMap                                     uint32
 	posEstimated                               bool
+	posWrittenVisit                            uint64
 	posAt                                      time.Time
 	posRevision                                uint64
 	movementSequence                           uint64

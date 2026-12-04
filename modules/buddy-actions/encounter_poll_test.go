@@ -129,3 +129,63 @@ func TestEncounterObservationUsesCurrentWrittenPoseForLuaApproach(t *testing.T) 
 		t.Fatal("stale estimate hid a correction", out, err)
 	}
 }
+
+func TestEncounterObservationDistinguishesWrittenPoseFromInferredSplineEndpoint(t *testing.T) {
+	s, f, request, ctx, advance := targetMovementFixture(t)
+	f.party.Group.GroupGuid, f.party.Group.LeaderGuid = 71, 3
+	f.world.Self.PositionInferred = true
+	f.world.Owner.PositionInferred = true
+	f.world.RequestedCreature.X = 6
+	observe := func() *actionsv1.EncounterObservationResponse {
+		t.Helper()
+		out, err := s.EncounterObservation(context.Background(), &emptypb.Empty{})
+		if err != nil || out == nil || out.Players["1"] == nil {
+			t.Fatalf("encounter observation missing own body: %v %v", out, err)
+		}
+		return out
+	}
+	if own := observe().Players["1"]; !own.PositionKnown || !own.PositionInferred || own.X != f.world.Self.X {
+		t.Fatal("the unwritten spline endpoint lost its provenance", own)
+	}
+	for step := 0; step < 4; step++ {
+		if _, err := s.ApproachTarget(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if s.targetMovement.view.Ready {
+			break
+		}
+		advance(200 * time.Millisecond)
+	}
+	if !s.targetMovement.view.Ready || len(f.movementObservations) == 0 {
+		t.Fatal("expected a completed approach with a written movement frame")
+	}
+	written := f.movementObservations[len(f.movementObservations)-1]
+	out := observe()
+	own, peer := out.Players["1"], out.Players["3"]
+	if !written.Valid || written.X == f.world.Self.X || !own.PositionKnown || !own.PositionEstimated ||
+		own.PositionInferred || own.Moving || own.X != written.X || own.Y != written.Y || own.Z != written.Z {
+		t.Fatalf("written stationary pose inherits the unrelated spline endpoint: own=%v write=%v", own, written)
+	}
+	if peer == nil || !peer.PositionInferred || peer.PositionEstimated || !f.world.Self.PositionInferred {
+		t.Fatal("foreign or raw World provenance changed", peer, f.world.Self)
+	}
+	checkRaw := func(label string) {
+		t.Helper()
+		if own := observe().Players["1"]; !own.PositionInferred || own.X != f.world.Self.X || own.PositionEstimated {
+			t.Fatalf("%s exposed a stale write: %v", label, own)
+		}
+	}
+	s.state.MotionUnconfirmed = true
+	checkRaw("unknown movement")
+	s.state.MotionUnconfirmed, s.clientControlLost = false, true
+	checkRaw("lost control")
+	s.clientControlLost = false
+	f.world.Self.PositionRevision++
+	checkRaw("new World position revision")
+	// A replacement same-map visit can expose the same raw coordinates and
+	// revision. Its first body observation must not inherit the previous write.
+	f.world.Self.PositionRevision--
+	f.world.VisitRevision++
+	s.encounterVisit.revision = f.world.VisitRevision
+	checkRaw("replacement visit")
+}
