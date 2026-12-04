@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/bits"
+	"strconv"
 	"sync/atomic"
 
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
@@ -53,9 +54,19 @@ func (p *SessionPolicy) resolveCreatureTemplateQuery(action map[string]any) (Pol
 		if err := m.invoke(ctx, internalCall, "session-policy", "buddy-world", inst, md, &worldv1.SnapshotRequest{CreatureGuid: target}, w); err != nil {
 			return behavior.ActionNotDispatched, policyDispatchError(result, err)
 		}
-		scope, packets := visibleCreatureSource(w, body, visit, target, entry)
+		scope, packets := creatureQueryVisit(w, body, visit)
 		if scope == nil {
+			result["phase"] = "creature_source_unavailable"
+			return behavior.ActionNotDispatched, result
+		}
+		result["worldObservationRevision"] = strconv.FormatUint(w.ObservedPackets, 10)
+		npc := w.GetRequestedCreature()
+		if npc == nil {
 			result["phase"] = "creature_not_observed"
+			return behavior.ActionNotDispatched, result
+		}
+		if npc.GetGuid() != target || npc.GetEntry() != entry || !npc.GetPresent() || !npc.GetMapKnown() || npc.GetMapId() != scope.GetMapId() {
+			result["phase"] = "creature_source_unavailable"
 			return behavior.ActionNotDispatched, result
 		}
 		var superseded atomic.Bool
@@ -87,11 +98,10 @@ func (p *SessionPolicy) resolveCreatureTemplateQuery(action map[string]any) (Pol
 	}}, nil
 }
 
-func visibleCreatureSource(w *worldv1.SnapshotResponse, body, visit, target uint64, entry uint32) (*modv1.TransportScope, uint64) {
-	self, npc, authority := w.GetSelf(), w.GetRequestedCreature(), w.GetSelfMotionAuthority()
+func creatureQueryVisit(w *worldv1.SnapshotResponse, body, visit uint64) (*modv1.TransportScope, uint64) {
+	self, authority := w.GetSelf(), w.GetSelfMotionAuthority()
 	scope := authority.GetTransportScope()
 	if w.GetVisitRevision() != visit || self.GetGuid() != body || !self.GetPresent() || !self.GetMapKnown() ||
-		npc.GetGuid() != target || npc.GetEntry() != entry || !npc.GetPresent() || !npc.GetMapKnown() || npc.GetMapId() != self.GetMapId() ||
 		authority.GetSelfGuid() != body || authority.GetVisitRevision() != visit || !scope.GetVisitBound() ||
 		scope.GetConnectionId() == "" || scope.GetSelfGuid() != body || scope.GetMapId() != self.GetMapId() || scope.GetVisitRevision() == 0 {
 		return nil, 0

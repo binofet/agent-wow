@@ -48,6 +48,7 @@ func TestPolicyQueriesOneVisibleCreatureAndConsumesTheRealTemplate(t *testing.T)
 		t.Fatal(err)
 	}
 	worldReads := 0
+	differentVisit := false
 	conn, err := grpc.NewClient("passthrough:///creature-template-world", grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, result any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
 			lookup, ok := req.(*worldv1.SnapshotRequest)
@@ -56,6 +57,9 @@ func TestPolicyQueriesOneVisibleCreatureAndConsumesTheRealTemplate(t *testing.T)
 			}
 			worldReads++
 			view, err := w.Snapshot(ctx, lookup)
+			if differentVisit {
+				view.VisitRevision++
+			}
 			proto.Merge(result.(proto.Message), view)
 			return err
 		}))
@@ -124,5 +128,11 @@ func TestPolicyQueriesOneVisibleCreatureAndConsumesTheRealTemplate(t *testing.T)
 	receipt = step()
 	if writes != 1 || worldReads != 3 || receipt.Outcome != behavior.ActionNotDispatched || receipt.Payload["phase"] != "creature_not_observed" {
 		t.Fatal("absent creature was queried", receipt, writes, worldReads)
+	}
+	differentVisit = true
+	receipt = step()
+	if writes != 1 || worldReads != 4 || receipt.Outcome != behavior.ActionNotDispatched ||
+		receipt.Payload["phase"] != "creature_source_unavailable" || receipt.Payload["retryFreshObservation"] == true {
+		t.Fatal("a replaced visit was treated as an absent creature on the current visit", receipt)
 	}
 }

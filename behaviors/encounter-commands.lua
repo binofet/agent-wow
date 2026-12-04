@@ -323,10 +323,11 @@ local function on_event(event,current)
     if event.receipt then
         local payload, outcome = event.receipt.payload or {}, event.receipt.outcome
         if payload.capability=="query_creature_template" and outcome=="not_dispatched" and
-           payload.transport_written==false and payload.retryFreshObservation==true then
+           payload.transport_written==false and (payload.phase=="creature_not_observed" or payload.retryFreshObservation==true) then
             for _, row in ipairs(state.requests) do
                 if row.templateRequest and row.templateRequest==payload.policy_request_id and row.boundGuid==payload.target_guid then
                     row.templateRetry=true
+                    if later_revision(payload.worldObservationRevision,row.templateRevision) then row.templateRevision=payload.worldObservationRevision end
                 end
             end
         end
@@ -888,7 +889,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
             status.phase=state.banishCast and state.banishCast.refused and "control_cast_refused" or "waiting_for_control_aura"
         elseif request.technique=="banish" and not banishable(target) then
             status.phase = target.template and "ineligible_creature_type" or "waiting_for_creature_template"
-            if not target.template and obs.hostCreatureTemplateQuerySupported==true and spell and target.attackable and
+            if not target.template and obs.hostCreatureTemplateQuerySupported==true and guid(obs.worldObservationRevision) and spell and target.attackable and
                target.mapKnown and target.mapId==obs.mapId and spell_id(target.entry) and
                (not request.templateRequest or request.templateRetry and later_revision(obs.worldObservationRevision,request.templateRevision)) then
                 local query=action(obs,frame,"query_creature_template",request.boundGuid)

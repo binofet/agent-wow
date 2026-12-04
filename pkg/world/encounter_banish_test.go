@@ -92,6 +92,38 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 		t.Fatal("unreserved template query", requestID, err)
 	}
 	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: queryID, Outcome: behavior.ActionNotDispatched,
+		Payload: map[string]any{"capability": "query_creature_template", "policy_request_id": requestID,
+			"target_guid": id, "phase": "creature_not_observed", "transport_written": false, "worldObservationRevision": fallbackGUID(o.WorldObservationRevision + 2)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := action(tick()); a["capability"] == "query_creature_template" {
+		t.Fatal("same visibility revision repeated a definitely unwritten query", a)
+	}
+	o.WorldObservationRevision++
+	delete(o.Targets, id)
+	if a := action(tick()); a["capability"] == "query_creature_template" {
+		t.Fatal("absent target was queried after a visibility refusal", a)
+	}
+	o.WorldObservationRevision++
+	o.Targets[id] = target
+	if a := action(tick()); a["capability"] == "query_creature_template" {
+		t.Fatal("queued visibility from the selected lookup's own revision repeated the query", a)
+	}
+	o.WorldObservationRevision++
+	d = tick()
+	previous := requestID
+	requestID, _ = d.Output["actionRequestId"].(string)
+	if a := action(d); a["capability"] != "query_creature_template" || a["targetGuid"] != id || requestID == "" || requestID == previous {
+		t.Fatal("fresh visible secondary did not get a distinct query after a definite no-write", a, requestID)
+	}
+	queryID, err = p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
 		SessionID: fallbackSession, ActionID: queryID, Outcome: behavior.ActionSettledUnverified,
 		Payload: map[string]any{"capability": "query_creature_template", "policy_request_id": requestID, "phase": "write_outcome_unknown", "reconciliationRequired": true},
 	}})
@@ -101,6 +133,7 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- template wait", p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
+	o.WorldObservationRevision++
 	if a := action(tick()); a["capability"] == "query_creature_template" || a["capability"] == "cast_spell" {
 		t.Fatal("unanswered query was replayed or became a cast", a)
 	}
