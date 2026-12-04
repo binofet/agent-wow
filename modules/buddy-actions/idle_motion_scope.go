@@ -34,7 +34,7 @@ type idleMotionScope struct {
 	rawRevision, clientRevision, rawMovementRevision uint64
 	mapID                                            uint32
 	cleanupOnly, broken, landing, selfOnly           bool
-	groundTravel, initialGroundRoute                 bool
+	groundTravel, initialGroundRoute, newTripStop    bool
 	initialFlightmasterPackets                       uint64
 	writes                                           uint64
 	lastAttempt                                      string
@@ -88,7 +88,7 @@ func (s *Service) idleMotionLocalFailureLocked(b *idleMotionScope, now time.Time
 	if !s.encounterVisit.bound || s.encounterVisit.revision != b.binding.visit {
 		return "visit_changed"
 	}
-	if b.binding.token != "" && !b.cleanupOnly && s.interactionUntil.Sub(now) < time.Second {
+	if b.binding.token != "" && (!b.cleanupOnly || b.newTripStop) && s.interactionUntil.Sub(now) < time.Second {
 		return "lease_expiring"
 	}
 	if s.clientControlLost || s.clientControlRestoring {
@@ -203,10 +203,10 @@ func (s *Service) newBodyMotionScopeLocked(ctx context.Context, token string, w 
 			i, complete := movementinfo.OwnFrame(candidate.GetPayload(), s.selfGUID)
 			p, valid := idleMotionPacketPose(candidate.GetPayload(), s.selfGUID)
 			if readErr == nil && complete && valid && p == b.pose && (candidate.Opcode == opcode.MSGMoveHeartbeat || candidate.Opcode == opcode.MSGMoveStartForward || candidate.Opcode == opcode.MSGMoveSetFacing || candidate.Opcode == opcode.MSGMoveStop) &&
-				movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) && i.FallTime == 0 &&
+				movementflags.GroundCompatible(i.Flags, uint32(i.ExtraFlags)) &&
 				samePortalCoreVisit(b.initial, candidate.TransportScope) && candidate.TransportScope.MotionRevision <= b.initial.MotionRevision {
 				prior, err, stopPrior = candidate, nil, candidate
-				b.cleanupOnly = true
+				b.cleanupOnly, b.newTripStop = true, true
 				settled = true // Rebase only the new STOP, never the previous attempt.
 			}
 		}

@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -52,9 +53,9 @@ func (c *idleGroundStopSession) InvokeModule(ctx context.Context, r *modv1.Invok
 }
 
 func TestNewGroundTripWritesItsOwnStopFromCertifiedPriorFrame(t *testing.T) {
-	for _, mode := range []string{"known prior", "unknown", "control", "changed pose", "changed receipt", "wrong visit", "falling"} {
+	for _, mode := range []string{"known prior", "elapsed 200", "elapsed 850", "expired stop", "unknown", "control", "changed pose", "changed receipt", "wrong visit", "falling"} {
 		t.Run(mode, func(t *testing.T) {
-			s, f, r, ctx, _ := idleBodyFixture(t, true)
+			s, f, r, ctx, advance := idleBodyFixture(t, true)
 			s.refreshPositionLocked(f.world)
 			s.posEstimated = true
 			old := clonePortalScope(f.portalCoreScope)
@@ -70,14 +71,21 @@ func TestNewGroundTripWritesItsOwnStopFromCertifiedPriorFrame(t *testing.T) {
 			case "falling":
 				flags = 0x1000
 			}
-			prior := &modv1.WorldPacket{Opcode: opcode.MSGMoveHeartbeat, Payload: bodyMovementPacket(s.selfGUID, 12, p, flags, 0, 0, 0, 0, false, false), TransportScope: old}
+			elapsed := time.Duration(0)
+			if mode == "elapsed 200" {
+				elapsed = 200 * time.Millisecond
+			}
+			if mode == "elapsed 850" {
+				elapsed = 850 * time.Millisecond
+			}
+			prior := &modv1.WorldPacket{Opcode: opcode.MSGMoveHeartbeat, Payload: bodyMovementPacket(s.selfGUID, 12, p, flags, elapsed, 0, 0, 0, false, false), TransportScope: old}
 			f.ownMovementReport = prior
 			f.portalCoreScope.MotionRevision++
 			f.world.SelfMotionAuthority.TransportScope = clonePortalScope(f.portalCoreScope)
 			c := &idleGroundStopSession{sessionAPI: s.session, f: f, prior: prior, deny: mode == "control", changeLast: mode == "changed receipt"}
 			s.session = c
 			b, err := s.newBodyMotionScopeLocked(ctx, r.IdleToken, f.world, false, "ground_travel", nil)
-			if mode != "known prior" {
+			if mode != "known prior" && mode != "elapsed 200" && mode != "elapsed 850" && mode != "expired stop" {
 				if err == nil {
 					t.Fatal("unsafe prior admitted", mode, b)
 				}
@@ -91,6 +99,13 @@ func TestNewGroundTripWritesItsOwnStopFromCertifiedPriorFrame(t *testing.T) {
 			}
 			if !b.cleanupOnly || len(f.packets) != 0 || c.reads < 2 {
 				t.Fatal("prior was treated as already stopped", b, c.reads)
+			}
+			if mode == "expired stop" {
+				advance(30 * time.Second)
+				if s.movementLocked(context.WithValue(ctx, idleMotionScopeKey{}, b), opcode.MSGMoveStop, s.pos, false) || len(f.packets) != 0 {
+					t.Fatal("new request gained owed-cleanup expiry exemption", s.stateLocked(), f.packets)
+				}
+				return
 			}
 			if !s.movementLocked(context.WithValue(ctx, idleMotionScopeKey{}, b), opcode.MSGMoveStop, s.pos, false) {
 				t.Fatal(s.stateLocked())
