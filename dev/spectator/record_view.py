@@ -883,8 +883,6 @@ def start_encoder(window, outfile, env, audio, video, *, desktop_size=None):
                 command.extend(["-probesize", "32", "-analyzeduration", "0"])
             command.extend(["-thread_queue_size", "512", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", audio_url,
                             "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k"])
-            if desktop_size is not None:
-                command.append("-shortest")
         encode_video(command, outfile, env, video, input_pipe, pass_fds, desktop_recording=desktop_size is not None)
 
 
