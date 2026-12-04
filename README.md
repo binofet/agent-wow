@@ -110,7 +110,7 @@ Put new decisions in Lua. Add a reusable Go capability only when the harness lac
 
 ## Watch and record
 
-The viewer needs your own local stock 3.3.5a client assets, Wine/Proton, and recording dependencies. Game assets are not distributed in this repository. Recording additionally uses FFmpeg/ffprobe and X11 capture; game audio uses an isolated PipeWire setup. Optional DXVK/device selection requires a working Vulkan stack.
+The viewer needs your own local stock 3.3.5a client assets, Wine/Proton, and recording dependencies. Game assets are not distributed in this repository. Recording additionally uses FFmpeg/ffprobe and X11 capture; game-audio recording uses an isolated PipeWire setup. Optional DXVK/device selection requires a working Vulkan stack.
 
 Build the observer from the same reviewed source as the relevant client changes, then package the maintained launcher and matching addon:
 
@@ -133,7 +133,7 @@ Key launcher options:
 | `--party-chat` | Opt into observed, session-scoped party text |
 | `--record-desktop` | Record the owned desktop viewer window |
 | `--audio game` | Capture copied-client sound; default is no audio |
-| `--listen-game-audio` | Monitor the isolated game sound locally |
+| `--listen-game-audio` | Play game sound locally on the desktop; with `--audio game`, monitor its isolated capture |
 | `--viewport`, `--aspect` | Choose window dimensions or aspect ratio |
 | `--render-fps`, `--record-fps`, `--record-width` | Set explicit render and capture budgets |
 | `--render-backend dxvk`, `--render-device` | Select an optional tested Vulkan device |
