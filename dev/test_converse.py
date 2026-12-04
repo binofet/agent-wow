@@ -776,7 +776,7 @@ class ProfilePartyTests(unittest.TestCase):
             controls.actions["classKnown"]=False
             self.assertFalse(controls.context()["abilities"]["assisting"])
 
-    def test_warlock_assistance_requires_actual_class_and_known_shadow_bolt(self):
+    def test_warlock_assistance_advertises_identity_bound_intent_not_a_spell_choice(self):
         persona=converse.character_persona("Nixwick","warlock")
         self.assertIn("You are Nixwick",persona)
         self.assertIn("embodied as a\nwarlock",persona)
@@ -787,11 +787,17 @@ class ProfilePartyTests(unittest.TestCase):
         controls.actions={"classKnown":True,"classId":9,"knownShadowBolt":True}
         self.assertTrue(controls.context()["abilities"]["assisting"])
         self.assertNotIn("healing", controls.context()["abilities"])
-        for change in ({"knownShadowBolt":False},{"knownShadowBolt":None},{"classKnown":False},{"classId":8}):
+        # This compatibility intent is not learned-spell admission. The accepted
+        # Lua practice profile chooses its toolkit; Python must not choose it again.
+        for spells in ({"knownShadowBolt":False}, {"knownShadowBolt":None}, {"knownFireball":True}, {}):
+            with self.subTest(spells=spells):
+                controls.actions={"classKnown":True,"classId":9,**spells}
+                self.assertTrue(controls.context()["abilities"]["assisting"])
+        for change in ({"classKnown":False}, {"classId":8}):
             with self.subTest(change=change):
-                controls.actions={"classKnown":True,"classId":9,"knownShadowBolt":True,**change}
+                controls.actions={"classKnown":True,"classId":9,**change}
                 self.assertFalse(controls.context()["abilities"]["assisting"])
-        controls.actions={"classKnown":True,"classId":9,"knownFireball":True}
+        controls.actions_available=False
         self.assertFalse(controls.context()["abilities"]["assisting"])
         self.assertTrue(all(method in ("buddy-world.snapshot","buddy-chat.emotes") for method,_ in rpc.calls))
 
@@ -3852,6 +3858,7 @@ assert commission['taskStateDir']==state['mission_fault']['taskStateDir']
 assert commission['sessionId']==development['sessionId']=='aw-123'
 assert commission['selfGuid']==development['selfGuid']=='87' and commission['rpcUrl']==development['rpcUrl']
 assert 'bindings' in development['gmTasks'] and 'resume' in development['gmTasks']
+sys.path.insert(0,str(pathlib.Path(GM_FILE).parent))
 spec=importlib.util.spec_from_file_location('request_gm',GM_FILE)
 gm=importlib.util.module_from_spec(spec);spec.loader.exec_module(gm)
 attempt={}
