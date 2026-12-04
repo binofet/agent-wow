@@ -699,6 +699,7 @@ end
 
 function M.step(...)
     local view=step(...)
+    view.active=state.current~=nil or state.next~=nil
     if state.current and state.current.kind=="wait_here" then
         view.stationary,view.hold,view.task=true,true,state.current
     end

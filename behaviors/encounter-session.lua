@@ -1285,7 +1285,8 @@ local function decide(frame)
     if auto_equipment then auto_equipment.commit(out.action) end
     if commands and commands.body_input then
         commands.body_input(frame,current,out,task_view and (task_view.task or task_view.hold) or
-            spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active() or out.corpseLoot and out.corpseLoot.corpseGuid)
+            spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active() or out.corpseLoot and out.corpseLoot.corpseGuid,
+            task_view and task_view.active)
     end
     if loot_roll then loot_roll.commit(out.action) end
     if consumables and consumables.commit_wait_use then consumables.commit_wait_use(out.action) end
