@@ -121,6 +121,24 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertEqual(raised.exception.fields, {"reason": "display_exit", "child": "display", "returncode": -9,
                                                   "exitedChildren": {"display": -9, "desktop_capture": 1}})
 
+    def test_display_exit_during_teardown_keeps_terminal_failure(self):
+        for observed, display_outcome, failed in (
+            ({}, {"action": "SIGTERM", "returncode": 0}, False),
+            ({"display": -9}, {"action": "already_exited", "returncode": -9}, True),
+            ({}, {"action": "already_exited", "returncode": 0}, True),
+        ):
+            with self.subTest(observed=observed, display_outcome=display_outcome):
+                recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+                record = recorder["record"]
+                status = Mock()
+                overrides = {"status": status, "exited_children": Mock(return_value=observed),
+                             "check_stop": Mock(side_effect=recorder["RecordingEnded"]("observed_source_ended")),
+                             "cleanup": Mock(return_value={"display": display_outcome})}
+                with patch.dict(record.__globals__, overrides):
+                    self.assertEqual(record({"XAUTHORITY": "/private/auth"}), int(failed))
+                self.assertEqual(status.call_args.args, ("failed" if failed else "stopped",))
+                self.assertEqual(status.call_args.kwargs["reason"], "display_exit" if failed else "observed_source_ended")
+
     def test_detach_retains_job_identity_and_rejects_second_start(self):
         recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
         launcher = self.instance / "record_view.py"
@@ -137,6 +155,16 @@ class SpectatorPackageTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 recorder["detach"]()
             popen.assert_called_once()
+
+    def test_detach_rejects_conflicting_receipt_before_spawning(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        existing = self.root / "existing-receipt.json"
+        existing.write_text("retained\n")
+        (self.instance / "view-joel.launcher.json").symlink_to(existing)
+        with patch("subprocess.Popen") as popen, self.assertRaises(FileExistsError):
+            recorder["detach"]()
+        popen.assert_not_called()
+        self.assertEqual(existing.read_text(), "retained\n")
 
     def test_packet_follow_passes_exact_session_without_rpc(self):
         path = self.root / "future capture.ndjson"

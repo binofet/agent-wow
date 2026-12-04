@@ -845,7 +845,14 @@ def record(env):
         observed_exits = terminal.get("exitedChildren", {}) | before_cleanup
         transport_child_failed = any(observed_exits.get(role, 0) != 0
                                      for role in ("renderer", "observer", "desktop_capture"))
-        failed = (not clean_stop or transport_child_failed or "recordingError" in active.get("video", {})
+        display = outcomes.get("display", {})
+        display_code = observed_exits.get("display", display.get("returncode"))
+        display_failed = PRIVATE and ("display" in observed_exits or display.get("action") == "already_exited"
+                                      or display_code not in (None, 0, -signal.SIGTERM))
+        if display_failed and terminal["reason"] != "display_exit":
+            terminal.update(previousReason=terminal["reason"], reason="display_exit", child="display",
+                            returncode=display_code)
+        failed = (not clean_stop or transport_child_failed or display_failed or "recordingError" in active.get("video", {})
                   or any("error" in outcome for outcome in active.get("video", {}).get("recordingCleanup", {}).values())
                   or any("error" in outcome for outcome in outcomes.values()))
         status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
@@ -1039,14 +1046,19 @@ def detach():
     if os.path.lexists(WORK):
         raise FileExistsError(f"viewer output already exists: {WORK}")
     log = ROOT / f"{WORK.name}.launcher.log"
+    receipt_path = ROOT / f"{WORK.name}.launcher.json"
     command = [sys.executable, "-B", str(Path(__file__).resolve()),
                *(arg for arg in sys.argv[1:] if arg != "--detach")]
-    with log.open("xb") as output:
-        child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
-                                 stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
-    receipt = {"launcherPid": child.pid, "log": str(log), "status": str(WORK / "recording-status.json")}
-    (ROOT / f"{WORK.name}.launcher.json").write_text(json.dumps(receipt, indent=2) + "\n")
-    print(json.dumps(receipt), flush=True)
+    receipt = None
+    try:
+        with receipt_path.open("x") as retained, log.open("xb") as output:
+            child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output,
+                                     stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+            receipt = {"launcherPid": child.pid, "log": str(log), "status": str(WORK / "recording-status.json")}
+            retained.write(json.dumps(receipt, indent=2) + "\n")
+    finally:
+        if receipt is not None:
+            print(json.dumps(receipt), flush=True)
 
 
 if __name__ == "__main__":
