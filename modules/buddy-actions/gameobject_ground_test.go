@@ -17,7 +17,7 @@ import (
 )
 
 func TestObservedDoorGroundUsesSettledBodyAndRechecksSight(t *testing.T) {
-	for _, change := range []string{"current", "wrong token", "wrong visit", "out of range", "non door", "unknown flags", "already open", "not selectable", "no sight", "changed during sight", "missing body", "moving body"} {
+	for _, change := range []string{"current", "advancing ages", "wrong token", "wrong visit", "out of range", "non door", "unknown flags", "already open", "not selectable", "no sight", "changed during sight", "coordinates changed during sight", "flags changed during sight", "state changed during sight", "orientation changed during sight", "missing body", "moving body"} {
 		t.Run(change, func(t *testing.T) {
 			x := walkedToFlightmaster(t)
 			ctx := context.Background()
@@ -31,9 +31,26 @@ func TestObservedDoorGroundUsesSettledBodyAndRechecksSight(t *testing.T) {
 			object := &worldv1.GameObjectState{Guid: uint64(0xf110)<<48 | 177221<<24 | 1, Entry: 177221, Present: true, MapKnown: true, MapId: x.f.world.Self.MapId, PositionKnown: true, PositionRevision: 7, X: x.s.pos.x + 2, Y: x.s.pos.y, Z: x.s.pos.z, TypeKnown: true, GameObjectType: 0, FlagsKnown: true, Flags: 34, StateKnown: true, State: 1}
 			x.f.world.RequestedGameObjects = []*worldv1.GameObjectState{object}
 			r := &actionsv1.GameObjectGroundRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, VisitId: 1, Token: lease.Token, ObjectGuid: object.Guid, ObjectEntry: object.Entry, ExpectedPositionRevision: 7}
+			observedAt := time.Now().Add(-700 * time.Second)
+			object.PositionAgeMs = uint64(time.Since(observedAt).Milliseconds())
+			object.ObservationAgeMs = object.PositionAgeMs
 			x.s.crowdControlSight = func(context.Context, string, uint32, position, position) (bool, error) {
-				if change == "changed during sight" {
+				if change == "advancing ages" {
+					time.Sleep(2 * time.Millisecond)
+					object.PositionAgeMs = uint64(time.Since(observedAt).Milliseconds())
+					object.ObservationAgeMs = object.PositionAgeMs
+				}
+				switch change {
+				case "changed during sight":
 					object.PositionRevision++
+				case "coordinates changed during sight":
+					object.X += 0.1
+				case "flags changed during sight":
+					object.Flags ^= 2
+				case "state changed during sight":
+					object.State = 0
+				case "orientation changed during sight":
+					object.Orientation += 0.1
 				}
 				return change != "no sight", nil
 			}
@@ -62,7 +79,7 @@ func TestObservedDoorGroundUsesSettledBodyAndRechecksSight(t *testing.T) {
 			if len(x.f.packets) != before {
 				t.Fatal("inspection wrote physical packet")
 			}
-			if change == "current" {
+			if change == "current" || change == "advancing ages" {
 				if e != nil || v.WorldPacketCount == 0 || !proto.Equal(v.SourceScope, x.f.ownMovementReport.TransportScope) || v.Object.Guid != object.Guid {
 					t.Fatal(v, e)
 				}
@@ -85,7 +102,7 @@ func (f *guardedItemSession) SendPacket(ctx context.Context, r *modv1.SendPacket
 	return f.flightpathSession.SendPacket(ctx, r, opts...)
 }
 func TestGuardedItemHoldsExactLeaseThroughWriteAndUsesItsDeadline(t *testing.T) {
-	for _, mode := range []string{"current", "released before guard", "concurrent release", "untrusted", "expired"} {
+	for _, mode := range []string{"current", "advancing ages", "released before guard", "concurrent release", "untrusted", "expired"} {
 		t.Run(mode, func(t *testing.T) {
 			x := walkedToFlightmaster(t)
 			ctx := context.Background()
@@ -102,7 +119,15 @@ func TestGuardedItemHoldsExactLeaseThroughWriteAndUsesItsDeadline(t *testing.T) 
 			}
 			object := &worldv1.GameObjectState{Guid: uint64(0xf110)<<48 | 177221<<24 | 1, Entry: 177221, Present: true, MapKnown: true, MapId: x.f.world.Self.MapId, PositionKnown: true, PositionRevision: 7, X: x.s.pos.x + 2, Y: x.s.pos.y, Z: x.s.pos.z, TypeKnown: true, GameObjectType: 0, FlagsKnown: true, Flags: 34, StateKnown: true, State: 1}
 			x.f.world.RequestedGameObjects = []*worldv1.GameObjectState{object}
-			x.s.crowdControlSight = func(context.Context, string, uint32, position, position) (bool, error) { return true, nil }
+			observedAt := time.Now().Add(-700 * time.Second)
+			x.s.crowdControlSight = func(context.Context, string, uint32, position, position) (bool, error) {
+				if mode == "advancing ages" {
+					time.Sleep(2 * time.Millisecond)
+					object.PositionAgeMs = uint64(time.Since(observedAt).Milliseconds())
+					object.ObservationAgeMs = object.PositionAgeMs
+				}
+				return true, nil
+			}
 			p := make([]byte, 24)
 			p[0], p[1], p[2] = 255, 92, 1
 			binary.LittleEndian.PutUint32(p[3:], 3366)
@@ -157,7 +182,7 @@ func TestGuardedItemHoldsExactLeaseThroughWriteAndUsesItsDeadline(t *testing.T) 
 			if e != nil {
 				t.Fatal(e)
 			}
-			if mode == "current" || mode == "concurrent release" {
+			if mode == "current" || mode == "advancing ages" || mode == "concurrent release" {
 				if !result.TransportWritten || writes != 1 {
 					t.Fatal(result, writes)
 				}
