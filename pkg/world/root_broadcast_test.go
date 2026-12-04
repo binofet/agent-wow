@@ -24,7 +24,7 @@ func TestRootBroadcastForeignAttributionKeepsRequiredRateAck(t *testing.T) {
 				}
 				other := pos
 				if op == opcode.MSGMoveRoot {
-					other.Flags = 0x400
+					other.Flags = 0x800
 				}
 				body, err := movementinfo.MoverFrame(guid, other)
 				if err != nil {
