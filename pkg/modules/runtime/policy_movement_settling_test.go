@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -19,12 +21,45 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func TestOwnedWalkCommandUsesTypedBodyOnce(t *testing.T) {
 	ctx := context.Background()
 	m, native, cb := friendlyEncounterManager(t)
+	var requests []*actionsv1.BodyMovementRequest
+	var loseLanding bool
+	uncertainWrites := 0
+	m.session.SendScopedPacket = func(context.Context, uint32, []byte, *modv1.TransportScope) error {
+		uncertainWrites++
+		return status.Error(codes.Unknown, "directed landing write outcome unavailable")
+	}
+	original := m.instances[actionsModule].conn
+	conn, err := grpc.NewClient("passthrough:///directed-body-input", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, result any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, options ...grpc.CallOption) error {
+			if method == actionsv1.BuddyActions_MoveBody_FullMethodName {
+				raw, err := proto.Marshal(req.(proto.Message))
+				if err != nil {
+					t.Fatal(err)
+				}
+				body := new(actionsv1.BodyMovementRequest)
+				if err := proto.Unmarshal(raw, body); err != nil {
+					t.Fatal(err)
+				}
+				requests = append(requests, body)
+				if loseLanding {
+					attempt := instanceEntryIncoming(modcb.WithMovementAttempt(ctx, strings.Repeat("b", 64)))
+					return m.moduleScopedPacketWriter(friendlyEncounterSession, actionsModule)(attempt, opcode.MSGMoveSetFacing, policyMovementPacket(body.SelfGuid), instanceEntryScope())
+				}
+			}
+			return original.Invoke(ctx, method, req, result, options...)
+		}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.instances[actionsModule].conn = conn
+	t.Cleanup(func() { conn.Close() })
 	cb.world.ObservedPackets = 4
 	book := binary.LittleEndian.AppendUint32([]byte{0, 1, 0}, 585)
 	native.OnPacket(ctx, &modv1.WorldPacket{Opcode: opcode.SMSGInitialSpells, Payload: append(book, 0, 0, 0, 0)})
@@ -52,10 +87,11 @@ func TestOwnedWalkCommandUsesTypedBodyOnce(t *testing.T) {
 	}
 	const walk = `{"task":"move_body","id":"one-step","selfGuid":"22","visitId":"1","bearingRadians":-0.4,"durationMs":180,"jump":false}`
 	step()
-	send(strings.Replace(walk, `"jump":false`, `"jump":true`, 1))
+	send(strings.Replace(walk, `"jump":false`, `"jump":"true"`, 1))
+	send(strings.Replace(walk, `"jump":false`, `"landing":"follow_water"`, 1))
 	send(strings.Replace(walk, `"visitId":"1"`, `"visitId":"3"`, 1))
 	if _, r := step(); r != nil {
-		t.Fatal("unbound or jumping request entered", r)
+		t.Fatal("invalid selector or unbound body request entered", r)
 	}
 	send(walk)
 	out, r := step()
@@ -74,6 +110,46 @@ func TestOwnedWalkCommandUsesTypedBodyOnce(t *testing.T) {
 	send(walk)
 	if _, r = step(); r != nil {
 		t.Fatal("duplicate command reissued after reload", r)
+	}
+	if len(requests) != 1 || requests[0].Jump || requests[0].Landing != "" {
+		t.Fatal("original walk changed", requests)
+	}
+	for i, tc := range []struct {
+		id, options, landing string
+		jump                 bool
+	}{
+		{"ledge", `"landing":"ground_or_water"`, "ground_or_water", false},
+		{"jump", `"jump":true`, "", true},
+		{"jump-land", `"jump":true,"landing":"ground_or_water"`, "ground_or_water", true},
+	} {
+		command := fmt.Sprintf(`{"task":"move_body","id":%q,"selfGuid":"22","visitId":"1","bearingRadians":0.65,"durationMs":500,%s}`, tc.id, tc.options)
+		loseLanding = tc.id == "jump-land"
+		send(command)
+		out, receipt := step()
+		if len(requests) != i+2 || receipt == nil || receipt.Payload["policy_request_id"] != "move_body:"+tc.id {
+			t.Fatal("scoped input did not reach the native method", tc.id, out, receipt, requests)
+		}
+		req := requests[i+1]
+		if req.SessionId != friendlyEncounterSession || req.SelfGuid != 22 || req.VisitId != 1 || req.SequenceId == 0 ||
+			req.BearingRadians != float32(.65) || req.DurationMs != 500 || req.Jump != tc.jump || req.Landing != tc.landing {
+			t.Fatal("selected input changed at native dispatch", tc.id, req)
+		}
+		if loseLanding {
+			if uncertainWrites != 1 || receipt.Outcome != behavior.ActionSettledUnverified || receipt.Payload["phase"] != "transport_unconfirmed_no_retry" ||
+				receipt.Payload["reconciliationRequired"] != true || receipt.Payload["transport_written"] != false || receipt.Payload["effect_observed"] != false {
+				t.Fatal("uncertain physical input lost original custody", uncertainWrites, receipt)
+			}
+			if _, err := host.Reload(ctx, source+"\n-- reload uncertain landing\n", host.vm.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			send(command)
+			send(strings.Replace(walk, "one-step", "after-unknown", 1))
+			if _, next := step(); next != nil || len(requests) != i+2 || uncertainWrites != 1 {
+				t.Fatal("reloaded pending landing or unrelated walk wrote again", next, requests, uncertainWrites)
+			}
+		} else if receipt.Outcome != behavior.ActionNotDispatched || receipt.Payload["grpc_message"] != "observed normal movement speed required" {
+			t.Fatal("native motion readiness did not guard directed input", tc.id, receipt)
+		}
 	}
 }
 

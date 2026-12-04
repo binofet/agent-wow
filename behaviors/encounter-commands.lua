@@ -105,7 +105,7 @@ local function valid_body_input(v)
         guid(v.selfGuid) and guid(v.visitId) and type(v.bearingRadians)=="number" and
         v.bearingRadians>=-pi and v.bearingRadians<=pi and
         type(v.durationMs)=="number" and v.durationMs>=1 and v.durationMs<=500 and v.durationMs%1==0 and
-        (v.jump==nil or v.jump==false)
+        (v.jump==nil or type(v.jump)=="boolean") and (v.landing==nil or v.landing=="ground_or_water")
 end
 
 -- A leader authorizes a bounded area and creature entries. The encounter queue
@@ -436,7 +436,8 @@ local function body_input(frame,obs,out,other_task)
     out.followFormation=nil
     out.actionRequestId="move_body:"..r.id
     out.action={capability="move_body",sessionId=r.sessionId,selfGuid=r.selfGuid,visitId=r.visitId,
-                observationSequence=r.sequence,sequenceId=r.sequence,bearingRadians=r.bearingRadians,durationMs=r.durationMs,jump=false}
+                observationSequence=r.sequence,sequenceId=r.sequence,bearingRadians=r.bearingRadians,durationMs=r.durationMs,
+                jump=r.jump==true,landing=r.landing}
 end
 
 local function on_event(event,current)
@@ -638,7 +639,7 @@ local function on_event(event,current)
         local prev=state.bodyInput
         if prev and (prev.phase=="selected" or prev.unresolved) then return true end
         state.bodyInput={id=value.id,sessionId=state.session,selfGuid=value.selfGuid,visitId=value.visitId,
-            bearingRadians=value.bearingRadians,durationMs=value.durationMs,phase="requested"}
+            bearingRadians=value.bearingRadians,durationMs=value.durationMs,jump=value.jump or nil,landing=value.landing,phase="requested"}
         return true
     end
     if state.bodyInput and state.bodyInput.phase=="requested" then state.bodyInput.phase="superseded" end
