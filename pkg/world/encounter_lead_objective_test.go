@@ -543,6 +543,10 @@ func rangedLeadFixture(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterO
 }
 func settleRangedAim(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, target string, unknown bool) {
 	t.Helper()
+	reserveRangedAim(t, p, d, target, unknown)()
+}
+func reserveRangedAim(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, target string, unknown bool) func() {
+	t.Helper()
 	a, _ := d.Output["action"].(map[string]any)
 	if a["capability"] != "approach_target" || a["targetGuid"] != target || a["rangeYards"] != float64(35) || a["minRangeYards"] != float64(8) || a["requireLos"] != true {
 		t.Fatal("not exact bounded ranged aim", a)
@@ -557,9 +561,11 @@ func settleRangedAim(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, t
 		outcome = behavior.ActionUnknown
 		payload["phase"] = "transport_unconfirmed_no_retry"
 	}
-	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome, Payload: payload}})
-	if err != nil {
-		t.Fatal(err)
+	return func() {
+		t.Helper()
+		if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome, Payload: payload}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 func rangedReady(obs *actionsv1.EncounterObservationResponse, target uint64) {
@@ -648,6 +654,87 @@ func TestLeaderObjectiveRangedFirstRechecksAndPreservesUnknown(t *testing.T) {
 			d = rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
 			if d.Output["action"].(map[string]any)["capability"] != "approach_target" {
 				t.Fatal("stale endpoints authorized cast", d.Output)
+			}
+		})
+	}
+}
+
+func TestLeaderObjectiveRangedRefusedLane(t *testing.T) {
+	for _, mode := range []string{"unchanged", "view before receipt", "same XYZ new revision", "body moved", "patrol moved", "new range", "ready", "other refusal", "other shape", "unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := rangedLeadFixture(t)
+			target := fallbackGUID(fallbackNPC + 1)
+			rangedObjectiveTick(t, p, obs, "guardian_selected")
+			original := rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
+			settle := reserveRangedAim(t, p, original, target, mode == "unknown")
+			obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC + 1, VisitId: 1,
+				Phase: "range_band_route_unavailable", RequireLos: true, RangeYards: 35, MinRangeYards: 8}
+			switch mode {
+			case "other refusal":
+				obs.TargetMovement.Phase = "target_position_unavailable"
+			case "other shape":
+				obs.TargetMovement.RequireLos = false
+			case "view before receipt":
+				rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
+			}
+			settle()
+			if mode == "view before receipt" {
+				obs.TargetMovement.Phase = "awaiting_movement_decision"
+			}
+			if d := p.decide(observeRanged(t, p, obs, true)); d.Output["action"] != nil {
+				t.Fatal("action while observing original refusal", d.Output)
+			}
+			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			// The native finite intent expires even while both units stand still.
+			// Its visual phase changes without a different route or another write.
+			obs.TargetMovement.Phase = "awaiting_movement_decision"
+			want, maxRange := "", float64(35)
+			switch mode {
+			case "body moved":
+				obs.Players["4"].X++
+				obs.Players["4"].PositionRevision++
+				want = "approach_target"
+			case "patrol moved", "unknown":
+				obs.Targets[target].Y++
+				obs.Targets[target].PositionRevision++
+				if mode == "patrol moved" {
+					want = "approach_target"
+				}
+			case "same XYZ new revision":
+				obs.Targets[target].PositionRevision++
+			case "new range":
+				maxRange = 32
+				obs.Spells["3018"].MaxRange = 32
+				want = "approach_target"
+			case "ready":
+				rangedReady(obs, fallbackNPC+1)
+				want = "cast_spell"
+			case "other refusal", "other shape":
+				want = "approach_target"
+			}
+			d := p.decide(observeRanged(t, p, obs, true))
+			action, _ := d.Output["action"].(map[string]any)
+			request := d.Output["actionRequestId"]
+			if want == "" {
+				phase := "waiting_for_ranged_lane_change"
+				if mode == "unknown" {
+					phase = "waiting_for_action_receipt"
+				}
+				if action != nil || request != nil || d.Output["leadObjective"].(map[string]any)["phase"] != phase {
+					t.Fatal("reissued or misclassified the original check", d.Output)
+				}
+				return
+			}
+			if request == nil || request == original.Output["actionRequestId"] || action["capability"] != want {
+				t.Fatal("missing distinct authorized action", d.Output)
+			}
+			if want == "approach_target" && (action["targetGuid"] != target || action["rangeYards"] != maxRange || action["minRangeYards"] != float64(8) || action["requireLos"] != true) {
+				t.Fatal("changed position check lost its target or geometry", action)
+			}
+			if want == "cast_spell" && (action["spellId"] != float64(3018) || action["targets"].(map[string]any)["objectGuid"] != target) {
+				t.Fatal("fresh ready view authorized the wrong shot", action)
 			}
 		})
 	}

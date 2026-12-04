@@ -266,15 +266,39 @@ end
 local function same_endpoint(a,b)
     return ranged_endpoint(a) and ranged_endpoint(b) and a.x==b.x and a.y==b.y and a.z==b.z
 end
+local function observe_refused_ranged_lane(o,obs)
+    local view=obs.targetMovement or {}
+    if o.ended or not o.pullSpellId or not o.selected or obs.hostOwned~=true or
+       view.phase~="range_band_route_unavailable" or view.ready==true or not (movement and movement.matches_target_request) then return end
+    -- The native view can arrive on either side of the action receipt. Only the
+    -- correlated no-write result retains this geometry after the operation ends.
+    local check=o.operation or o.positionCheck
+    local aim=o.operation or o.rangedAim
+    local request=check and (check.approach or check.request)
+    local self=(obs.players or {})[o.selfGuid]
+    if not request or not aim or check.superseded or request.targetGuid~=o.selected or
+       not self or self.moving or not movement.matches_target_request(view,o.visitId,o.selected,request) then return end
+    if same_endpoint(aim.from,ranged_objective_pose(self,obs,true)) and
+       same_endpoint(aim.to,ranged_objective_pose((obs.targets or {})[o.selected],obs,false)) then
+        check.rangeUnavailable=true
+    end
+end
 local function ranged_objective_action(o,obs)
     local rank,from,to,minimum=ranged_objective_lane(o,obs,o.selected)
     if not rank then return nil,"waiting_for_ranged_lane" end
     local aim=o.rangedAim
-    local recheck=not aim or not same_endpoint(aim.from,from) or not same_endpoint(aim.to,to) or
-        (obs.targetMovement or {}).phase~="in_position"
+    local sameLane=aim and same_endpoint(aim.from,from) and same_endpoint(aim.to,to)
+    local recheck=not sameLane or (obs.targetMovement or {}).phase~="in_position"
     local step=movement.for_spell(obs,state.sequence,o.selected,rank,
         {minRangeYards=minimum,requireFacing=true,recheck=recheck})
-    if not step.ready then return step.action,"checking_ranged_pull_lane",from,to end
+    if not step.ready then
+        local check=o.positionCheck
+        if sameLane and check and check.target==o.selected and check.rangeUnavailable and not check.superseded and step.action and
+           movement.matches_target_request and movement.matches_target_request(step.action,o.visitId,o.selected,check.request) then
+            return nil,"waiting_for_ranged_lane_change"
+        end
+        return step.action,"checking_ranged_pull_lane",from,to
+    end
     if rank.ready~=true then return nil,"waiting_for_exact_pull_spell" end
     return {capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
         observationSequence=state.sequence,spellId=o.pullSpellId,targets={mask=2,objectGuid=o.selected}},nil,from,to
@@ -471,7 +495,7 @@ local function on_event(event,current)
                     -- A no-packet native range/LOS check has no later effect receipt.
                     -- Keep its outcome; only fresh exact readiness may authorize a different action.
                     o.positionCheck={target=o.selected,request=op.approach,receipt=event.receipt,swing=o.meleeStart and o.meleeStart.action_id,
-                        bodyPose=op.bodyPose,targetPose=op.targetPose}
+                        bodyPose=op.bodyPose,targetPose=op.targetPose,rangeUnavailable=op.rangeUnavailable}
                     if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
                     o.operation=nil
                 elseif outcome=="not_dispatched" or outcome=="failed" then
@@ -559,7 +583,10 @@ local function on_event(event,current)
     if event.kind == "encounter_observation" then
         state.sequence=event.sequence
         local obs=event.value or {}
-        if state.leadObjective and not state.leadObjective.ended then observe_objective(state.leadObjective,obs) end
+        if state.leadObjective and not state.leadObjective.ended then
+            observe_objective(state.leadObjective,obs)
+            observe_refused_ranged_lane(state.leadObjective,obs)
+        end
         if state.session and state.session~=obs.sessionId then state.pull=nil end
         local self=(obs.players or {})[obs.selfGuid]
         state.canStartPush=obs.mapId==230 and self and self.present and self.aliveKnown and self.alive and
