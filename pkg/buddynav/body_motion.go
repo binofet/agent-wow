@@ -78,6 +78,7 @@ type KnockbackContact struct {
 }
 
 type knockbackHorizontalStop struct {
+	wall    func(Point, Point, float64) (bool, error)
 	stopped bool
 	at      time.Duration
 }
@@ -226,6 +227,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		if gravity != nil {
 			feet := bodyFootprintFloor(floor)
 			if gravity.impulse {
+				gravity.horizontalStop.wall = func(a, b Point, bearing float64) (bool, error) { return p.floors.knockbackWall(ctx, a, b, bearing) }
 				path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, feet, clear, water, gravity.horizontalStop)
 				if err != nil {
 					return nil, err

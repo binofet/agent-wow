@@ -12,7 +12,7 @@ import (
 func TestKnockbackWallStopsHorizontalButRequiresMeasuredFloor(t *testing.T) {
 	for _, mode := range []string{"wall", "floor_only", "ceiling", "unknown_wall"} {
 		t.Run(mode, func(t *testing.T) {
-			stop := &knockbackHorizontalStop{}
+			stop := &knockbackHorizontalStop{wall: func(Point, Point, float64) (bool, error) { return mode == "wall", nil }}
 			floor := func(p Point, above, below float32) (float32, bool, error) {
 				return 0, 0 >= p.Z-below && 0 <= p.Z+above, nil
 			}

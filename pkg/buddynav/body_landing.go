@@ -182,6 +182,18 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 						return nil, check
 					}
 				}
+				// The earliest measured face must be a horizontal obstruction.
+				// A roof underside cannot acquire wall credit from a later nearby face.
+				if stop.wall == nil {
+					return nil, err
+				}
+				wall, classifyErr := stop.wall(previous, q, bearing)
+				if classifyErr != nil {
+					return nil, classifyErr
+				}
+				if !wall {
+					return nil, err
+				}
 				at := time.Duration(lo * float64(time.Second)).Truncate(time.Millisecond)
 				stop.at, stop.stopped = at, true
 				// The entire plan is measured before any continuation is written.
