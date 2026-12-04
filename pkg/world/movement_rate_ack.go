@@ -160,6 +160,9 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		(source == nil || p.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
 		source = p
 	}
+	if p := e.waterWalk.pose; sameBodyScope(p.GetTransportScope(), current) && (source == nil || p.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
+		source = p
+	}
 	if source == nil {
 		if e.lastWrittenPose.packet == nil && s.parsedOwnPose == nil {
 			return nil, movementinfo.Info{}, "own_source_absent"
@@ -169,6 +172,9 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 	// FallTime is elapsed movement history even on a received grounded landing.
 	// Actual airborne modes remain excluded by JumpPresent and the flags below.
 	i, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
+	if source == e.waterWalk.pose {
+		i, ok = movementinfo.ReadWaterWalkAcknowledgement(source.Payload, current.SelfGuid)
+	}
 	if !ok {
 		return nil, movementinfo.Info{}, "own_frame_parse_failed"
 	}
@@ -235,6 +241,12 @@ func (e *engine) rateAckDiagnostic() string {
 // Only the physical owner loop calls this, before selecting its next gameplay
 // write. A later committed parser observation wakes the same owner.
 func (e *engine) flushMovementRates() error {
+	if err := e.flushWaterWalk(); err != nil {
+		return err
+	}
+	if len(e.waterWalk.pending) != 0 || e.waterWalk.entered {
+		return nil
+	}
 	r := &e.rates
 	if r.overflow {
 		return fmt.Errorf("too many unacknowledged realm movement rate orders: %s", e.rateAckDiagnostic())

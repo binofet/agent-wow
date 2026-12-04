@@ -171,6 +171,10 @@ func (e *engine) observeCanFlyImage(op uint16, body []byte, before uint64) {
 		if len(body) != 1 || body[0] > 6 || err != nil || body[0] != 0 && i.Flags&0x1ff != 0 {
 			e.movement.canFlyInfo = nil
 		}
+	case opcode.SMSGMoveWaterWalk, opcode.SMSGMoveLandWalk:
+		if o, ok := movementinfo.ReadWaterWalkOrder(uint32(op), body); !ok || o.GUID != self {
+			e.movement.canFlyInfo = nil
+		}
 	case opcode.SMSGMoveUnsetCanFly:
 		if o, ok := movementinfo.ReadCanFlyOrder(uint32(op), body); !ok || !e.canFly.accepted(o) {
 			e.movement.canFlyInfo = nil
