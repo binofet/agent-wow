@@ -579,6 +579,11 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 			return false
 		}
 		f.expected = s.pos
+		if stride, ok := ctx.Value(ownedTargetStrideKey{}).(*ownedTargetStride); ok {
+			// Keep the actual route's prewrite guards, including a constrained
+			// approach or an escape from an observed ground hazard.
+			stride.ctx, stride.speed = ctx, speed
+		}
 		schedule()
 		s.state.Reason = "following_formation"
 		return true
