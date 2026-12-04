@@ -645,7 +645,9 @@ local function decide_encounter(frame)
             return commands and commands.ranged_options and commands.ranged_options(current,ranged_config,target,options)
         end})
         out.spellInvocation=status
-        if transient_tasks and transient_tasks.pull_spell_proposal then transient_tasks.pull_spell_proposal(task_view,requested,status) end
+        if transient_tasks and transient_tasks.pull_spell_proposal then
+            requested=transient_tasks.pull_spell_proposal(task_view,requested,status) or requested
+        end
         if requested then prior_requested_spell=requested;out.action=requested;return out end
     end
     local breaking = control_recovery and control_recovery.decide(frame,obs)

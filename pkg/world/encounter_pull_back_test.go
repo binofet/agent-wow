@@ -33,7 +33,7 @@ func pullAction(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObs
 	}
 	return d
 }
-func preparePullCast(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) behavior.Decision {
+func preparePullSpellLease(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) {
 	t.Helper()
 	d := pullAction(t, p, obs, "movement_owner")
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:back", "aim-token")
@@ -52,6 +52,10 @@ func preparePullCast(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.Encount
 	}
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "spell:pull:back", "spell-token")
 	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:pull:back", RemainingMs: 3000}
+}
+func preparePullCast(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) behavior.Decision {
+	t.Helper()
+	preparePullSpellLease(t, p, obs)
 	return pullAction(t, p, obs, "cast_spell")
 }
 func settlePullCast(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, outcome behavior.ActionOutcome, effect bool, target uint64) {
@@ -364,5 +368,171 @@ func TestPullBackCheckpointCannotRetargetBoundGuide(t *testing.T) {
 				t.Fatal(kind, d.Output, err)
 			}
 		})
+	}
+}
+
+func TestPullBackCastsOnceFromItsWrittenTurn(t *testing.T) {
+	p, obs := newFallbackPolicyTest(t, ""), pullBackObservation()
+	obs.Spells["10149"] = obs.Spells["585"]
+	delete(obs.Spells, "585")
+	target := fallbackGUID(fallbackNPC)
+	waitTaskCommand(t, p, map[string]any{"task": "pull_back", "id": "back", "targetGuid": target,
+		"tankGuid": "3", "spellId": 10149, "deadlineMonotonicMs": 999999999999})
+	self := obs.Players[fallbackGUID(fallbackSelf)]
+	self.Orientation = 3
+	acquire := pullAction(t, p, obs, "movement_owner")
+	settleWaitOwnership(t, p, acquire, behavior.ActionConfirmed, "acquire", "task:back", "aim-token")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:back", RemainingMs: 3000}
+	aim := pullAction(t, p, obs, "approach_target")
+	aimID, err := p.host.ReserveAction(aim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self.PositionEstimated, self.PositionRevision, self.Orientation = true, 17, 0
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: obs.VisitId, RangeYards: 28, RequireLos: true, Ready: true, Phase: "in_position"}
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: aimID, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "approach_target", "policy_request_id": aim.Output["actionRequestId"],
+			"phase": "transport_written", "transport_written": true, "self_guid": "4", "target_guid": target, "visit_id": "1"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := p.decide(observeSparseEncounter(t, p, obs))
+	action, _ := release.Output["action"].(map[string]any)
+	if action["capability"] != "movement_owner" || action["mode"] != "release" || action["owner"] != "task:back" {
+		t.Fatalf("completed own turn did not release its aim lease: %v, %v", release.Output["task"], action)
+	}
+	settleWaitOwnership(t, p, release, behavior.ActionConfirmed, "release", "task:back", "")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+	spellLease := pullAction(t, p, obs, "movement_owner")
+	settleWaitOwnership(t, p, spellLease, behavior.ActionConfirmed, "acquire", "spell:pull:back", "spell-token")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:pull:back", RemainingMs: 3000}
+
+	// Recheck the native target, LOS, actual facing and minimum range immediately
+	// before dispatch, including after the ordinary child spell has its lease.
+	obs.TargetMovement.RequireLos = false
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	obs.TargetMovement.RequireLos, obs.TargetMovement.TargetGuid = true, fallbackNPC+1
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	obs.TargetMovement.TargetGuid, self.Orientation = fallbackNPC, 3
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	self.Orientation, self.X = 0, 28
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	self.X, self.PositionInferred = 10, true
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	self.PositionInferred = false
+	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain exact aim", p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+
+	// Native targetMovement retains its ready row when another write moves the
+	// caster or the target changes position. Recheck each changed LOS segment
+	// using the existing spell lease and keep the same child through reload.
+	npc := obs.Targets[target]
+	for _, change := range []string{"caster", "target"} {
+		if change == "caster" {
+			self.X, self.PositionRevision = 11, 18
+		} else {
+			npc.X, npc.PositionRevision = 31, 19
+		}
+		recheck := pullAction(t, p, obs, "approach_target")
+		check := recheck.Output["action"].(map[string]any)
+		if check["targetGuid"] != target || check["requireLos"] != true || check["rangeYards"] != float64(28) ||
+			recheck.Output["actionRequestId"] == aim.Output["actionRequestId"] {
+			t.Fatal("changed endpoint reused the original check", change, recheck.Output)
+		}
+		checkID, err := p.host.ReserveAction(recheck)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.expectNoAction(observeSparseEncounter(t, p, obs))
+		if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain "+change+" check", p.host.Status().Revision); err != nil {
+			t.Fatal(err)
+		}
+		p.expectNoAction(observeSparseEncounter(t, p, obs))
+		if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+			SessionID: fallbackSession, ActionID: checkID, Outcome: behavior.ActionSettledUnverified,
+			Payload: map[string]any{"capability": "approach_target", "policy_request_id": recheck.Output["actionRequestId"],
+				"phase": "dispatch_unconfirmed_no_retry", "transport_written": false,
+				"self_guid": "4", "target_guid": target, "visit_id": "1"},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	npc.Protected = true
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	npc.Protected = false
+	cast := pullAction(t, p, obs, "cast_spell")
+	action = cast.Output["action"].(map[string]any)
+	if action["spellId"] != float64(10149) || action["targets"].(map[string]any)["objectGuid"] != target {
+		t.Fatal("changed directed spell", action)
+	}
+	castID, err := p.host.ReserveAction(cast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.expectNoAction(observeSparseEncounter(t, p, obs))
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: castID, Outcome: behavior.ActionConfirmed,
+		Payload: map[string]any{"capability": "cast_spell", "policy_request_id": cast.Output["actionRequestId"],
+			"spell_id": 10149, "target_guid": target, "transport_written": true, "server_cast_go": true, "effect_observed": true},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs.Targets[target].AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: 3}
+	releasePullSpell(t, p, obs)
+	out := p.decide(observeSparseEncounter(t, p, obs)).Output
+	if task := out["task"].(map[string]any); task["phase"] != "complete" || task["reason"] != "tank_handoff_observed" {
+		t.Fatal("known victim handoff did not complete the original pull", task)
+	}
+}
+
+func TestPullBackKeepsNewEngagementAheadOfUnissuedChild(t *testing.T) {
+	p, obs := beginPullBack(t)
+	preparePullSpellLease(t, p, obs)
+	obs.Targets[fallbackGUID(fallbackNPC)].AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: 3}
+	out := p.expectNoAction(observeSparseEncounter(t, p, obs))
+	if task := out["task"].(map[string]any); task["contact"] != nil {
+		t.Fatal("credited a party attack to an unissued pull", task)
+	}
+}
+
+func TestPullBackKeepsUncertainAimThroughReload(t *testing.T) {
+	p, obs := beginPullBack(t)
+	d := pullAction(t, p, obs, "movement_owner")
+	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:back", "aim")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:back", RemainingMs: 3000}
+	aim := pullAction(t, p, obs, "approach_target")
+	id, err := p.host.ReserveAction(aim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "approach_target", "policy_request_id": aim.Output["actionRequestId"],
+			"self_guid": "4", "target_guid": fallbackGUID(fallbackNPC), "visit_id": "1",
+			"phase": "dispatch_unconfirmed_no_retry", "transport_written": false, "grpc_status": "DeadlineExceeded"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The native position can still contain an older ready row for the same NPC.
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 28, RequireLos: true, Ready: true, Phase: "in_position"}
+	obs.Players["4"].PositionEstimated, obs.Players["4"].PositionRevision = true, 17
+	for _, reload := range []bool{false, true} {
+		if reload {
+			if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain uncertain aim", p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			obs.Players["4"].PositionEstimated = false
+		}
+		out := p.expectNoAction(observeSparseEncounter(t, p, obs))
+		if task := out["task"].(map[string]any); task["phase"] != "waiting_for_pull_aim_receipt" || task["cast"] != nil {
+			t.Fatal("ambiguous aim advanced or acquired a child", task)
+		}
 	}
 }
