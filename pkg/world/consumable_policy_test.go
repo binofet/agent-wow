@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -368,5 +369,129 @@ func TestConsumableLuaStopsWalkingFollowerBeforeOneExactUse(t *testing.T) {
 	ready := step()
 	if action := ready.Output["action"].(map[string]any); action["capability"] != "consume" || action["spellId"] != float64(431) || action["expectedInventoryRevision"] != "11" {
 		t.Fatal("observed stop did not reach chosen exact use", ready.Output)
+	}
+}
+
+func TestRefusedRestPlacementLeavesTheCurrentLootVoteAvailable(t *testing.T) {
+	ctx := context.Background()
+	bundle, err := exec.Command("../../dev/encounter-bundle").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, situation := range []string{"mana_recovered", "rest_still_needed"} {
+		t.Run(situation, func(t *testing.T) {
+			inventory, obs := consumablePolicyFixture()
+			sid := obs["sessionId"].(string)
+			host, err := behavior.NewSession(ctx, sid, string(bundle))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer host.Close()
+			self := obs["players"].(map[string]any)["6"].(map[string]any)
+			nav := obs["navigation"].(map[string]any)
+			obs["mapId"], obs["hostOwned"], obs["worldObservationRevision"], obs["spellbookKnown"] = float64(429), true, "7", true
+			self["guid"], self["mapId"], self["mapKnown"], self["classKnown"], self["classId"] = "6", float64(429), true, true, float64(9)
+			self["positionKnown"], self["movementKnown"] = true, true
+			offer := map[string]any{"rollGuid": "50001", "revision": "2", "visitId": "1", "mapId": float64(429), "lootSlot": float64(1), "itemEntry": float64(1234),
+				"itemCount": float64(1), "offeredMask": float64(15), "available": true, "phase": "pending"}
+			roll := map[string]any{"sessionId": sid, "selfGuid": "6", "visitId": "1", "offers": []any{}}
+			step := func(remaining string) behavior.Decision {
+				t.Helper()
+				if remaining != "" {
+					offer["remainingMs"] = remaining
+					roll["offers"] = []any{offer}
+				}
+				sequences := map[string]any{}
+				for _, feed := range []struct {
+					name string
+					view map[string]any
+				}{{"loot_roll", roll}, {"inventory", inventory}, {"encounter", obs}} {
+					seq, err := host.Enqueue(behavior.Event{Kind: feed.name + "_observation", Value: feed.view})
+					if err != nil {
+						t.Fatal(err)
+					}
+					sequences[feed.name] = fmt.Sprint(seq)
+				}
+				d, err := host.Decide(ctx, map[string]any{"kind": "encounter", "observationSequence": sequences["encounter"], "observationSequences": sequences})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return d
+			}
+			action := func(d behavior.Decision) map[string]any { a, _ := d.Output["action"].(map[string]any); return a }
+			request := step("")
+			prepare := action(request)
+			if prepare["capability"] != "movement_owner" || prepare["mode"] != "acquire" {
+				t.Fatal("expected initial drink placement", request.Output)
+			}
+			id, err := host.ReserveAction(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d := step("1400"); action(d) != nil || host.Status().Pending != 1 {
+				t.Fatal("live roll displaced an entered lease", d.Output)
+			}
+			_, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: sid, ActionID: id, Outcome: behavior.ActionNotDispatched,
+				Payload: map[string]any{"capability": "movement_owner", "mode": "acquire", "owner": prepare["owner"], "error": "prior idle movement stop is not confirmed written"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = host.Drain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = host.Reload(ctx, string(bundle), host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			self["positionKnown"], self["movementKnown"] = false, false
+			nav["motionUnconfirmed"] = true
+			inventory["consumableContext"].(map[string]any)["bodyReady"] = false
+			if situation == "mana_recovered" {
+				self["power"] = self["maxPower"]
+			}
+			// A distinct new offer is observed just before its incomplete-facts fallback.
+			offer["rollGuid"] = "50002"
+			before := step("2020")
+			if candidate := action(before); candidate != nil {
+				if candidate["capability"] != "movement_owner" || candidate["mode"] != "acquire" {
+					t.Fatal("unexpected earlier action", candidate)
+				}
+				if _, err = host.ReserveAction(before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			due := step("1200")
+			vote := action(due)
+			if vote["capability"] != "loot_roll" || vote["choice"] != "pass" || vote["rollGuid"] != "50002" || vote["offerRevision"] != "2" {
+				t.Fatalf("live roll was not selected at the fallback deadline; previous action=%v, current=%v, pending=%d", action(before), vote, host.Status().Pending)
+			}
+			voteID, err := host.ReserveAction(due)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: sid, ActionID: voteID, Outcome: behavior.ActionUnknown, Payload: vote}}); err != nil {
+				t.Fatal(err)
+			}
+			if d := step("700"); action(d) != nil || host.Status().Pending != 1 {
+				t.Fatal("replayed uncertain vote", d.Output)
+			}
+			if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: sid, ActionID: voteID, Outcome: behavior.ActionConfirmed, Payload: vote}}); err != nil {
+				t.Fatal(err)
+			}
+			if d := step("400"); action(d) != nil {
+				t.Fatal("duplicated vote or resumed unsafe placement", d.Output)
+			}
+			self["positionKnown"], self["movementKnown"] = true, true
+			nav["motionUnconfirmed"] = false
+			inventory["consumableContext"].(map[string]any)["bodyReady"] = true
+			recovered := step("0")
+			a := action(recovered)
+			if situation == "mana_recovered" {
+				if a != nil {
+					t.Fatal("obsolete drink reacquired movement", a)
+				}
+			} else if a["capability"] != "movement_owner" || a["mode"] != "acquire" || a["owner"] != prepare["owner"] {
+				t.Fatal("needed original rest did not resume on current body facts", recovered.Output)
+			}
+		})
 	}
 }
