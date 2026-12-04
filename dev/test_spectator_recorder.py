@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -101,6 +101,42 @@ class SpectatorPackageTest(unittest.TestCase):
                 self.assertIn("private X display :231 is already occupied", stderr.getvalue())
         self.assertFalse((self.instance / "view-mira").exists())
 
+
+    def test_private_xrender_recording_ignores_caller_display(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        env = recorder["launcher_environment"]({"DISPLAY": ":212", "XAUTHORITY": "/caller/auth",
+                                                  "WAYLAND_DISPLAY": "wayland-0", "WAYLAND_SOCKET": "9"})
+        self.assertTrue(recorder["RECORD_WINDOW"])
+        self.assertIsNone(recorder["DISPLAY"])
+        self.assertFalse({"DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"} & env.keys())
+        self.assertEqual(env["XAUTHORITY"], str(self.instance / "view-joel" / "capture.xauth"))
+        recorder["verify_package"]()
+
+    def test_display_exit_takes_precedence_over_capture_exit(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        recorder["children"].update(display=Mock(poll=Mock(return_value=-9)),
+                                    desktop_capture=Mock(poll=Mock(return_value=1)))
+        with self.assertRaises(recorder["RecordingEnded"]) as raised:
+            recorder["check_stop"]()
+        self.assertEqual(raised.exception.fields, {"reason": "display_exit", "child": "display", "returncode": -9,
+                                                  "exitedChildren": {"display": -9, "desktop_capture": 1}})
+
+    def test_detach_retains_job_identity_and_rejects_second_start(self):
+        recorder = self.run_launcher("Joel", "127.0.0.8", display="private")
+        launcher = self.instance / "record_view.py"
+        argv = [str(launcher), "Joel", "27841", "9001", "auto", "private", "127.0.0.8", "--detach"]
+        with patch.object(sys, "argv", argv), patch("subprocess.Popen", return_value=Mock(pid=123)) as popen:
+            with redirect_stdout(StringIO()) as output:
+                recorder["detach"]()
+            receipt = json.loads(output.getvalue())
+            self.assertEqual(receipt, json.loads((self.instance / "view-joel.launcher.json").read_text()))
+            self.assertEqual(receipt["launcherPid"], 123)
+            self.assertEqual(receipt["status"], str(self.instance / "view-joel" / "recording-status.json"))
+            self.assertEqual(popen.call_args.args[0], [sys.executable, "-B", *argv[:-1]])
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
+            with self.assertRaises(FileExistsError):
+                recorder["detach"]()
+            popen.assert_called_once()
 
     def test_packet_follow_passes_exact_session_without_rpc(self):
         path = self.root / "future capture.ndjson"
