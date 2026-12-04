@@ -433,7 +433,7 @@ func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
 }
 
 func TestLeaderObjectiveOldIdleApproachDoesNotBlockCurrentStoppedBody(t *testing.T) {
-	for _, mode := range []string{"old idle", "old stopped", "old approaching", "current approaching", "moving", "unknown movement", "uncertain transport"} {
+	for _, mode := range []string{"old idle", "old stopped", "old completed", "old incomplete", "old completed unknown visit", "old approaching", "current approaching", "moving", "unknown movement", "uncertain transport", "completed but moving", "completed but unknown", "completed but owned", "completed but active"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: 999, VisitId: 2, Phase: "awaiting_movement_decision"}
@@ -441,6 +441,29 @@ func TestLeaderObjectiveOldIdleApproachDoesNotBlockCurrentStoppedBody(t *testing
 			switch mode {
 			case "old stopped":
 				obs.TargetMovement.Phase = "stopped"
+			case "old completed", "old incomplete", "old completed unknown visit", "completed but moving", "completed but unknown", "completed but owned", "completed but active":
+				obs.TargetMovement.Phase = "in_position"
+				obs.TargetMovement.Ready = true
+				switch mode {
+				case "old incomplete":
+					obs.TargetMovement.Ready = false
+					want = "waiting_for_stopped_body"
+				case "old completed unknown visit":
+					obs.TargetMovement.VisitId = 0
+					want = "waiting_for_stopped_body"
+				case "completed but moving":
+					obs.Players["4"].Moving = true
+					want = "waiting_for_stopped_body"
+				case "completed but unknown":
+					obs.Players["4"].MovementKnown = false
+					want = "waiting_for_stopped_body"
+				case "completed but owned":
+					obs.Navigation = &actionsv1.NavigationObservation{MovementOwner: &actionsv1.MovementOwnerState{Active: true, Owner: "other"}}
+					want = "waiting_for_body"
+				case "completed but active":
+					obs.ActiveMeleeTargetGuid = 999
+					want = "waiting_for_body"
+				}
 			case "old approaching":
 				obs.TargetMovement.Phase = "approaching"
 				want = "waiting_for_stopped_body"
@@ -459,7 +482,12 @@ func TestLeaderObjectiveOldIdleApproachDoesNotBlockCurrentStoppedBody(t *testing
 				want = "waiting_for_body"
 			}
 			d := objectiveTick(t, p, obs, want)
-			if d.Output["action"] != nil {
+			if mode == "completed but active" {
+				a, _ := d.Output["action"].(map[string]any)
+				if a["capability"] != "melee_stop" || a["targetGuid"] != "999" || d.Output["actionRequestId"] != nil {
+					t.Fatal("current active swing lost its ordinary cleanup", d.Output)
+				}
+			} else if d.Output["action"] != nil {
 				t.Fatal("issued before selecting guardian", d.Output)
 			}
 			if want == "guardian_selected" {
@@ -774,5 +802,28 @@ func TestLeaderObjectiveRangedFirstNewMoonAfterReturnedAim(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLeaderObjectiveOldCompletedApproachRequiresNewRangedAim(t *testing.T) {
+	p, obs := rangedLeadFixture(t)
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: 999, VisitId: 2, RangeYards: 3.5, RequireLos: true, Phase: "in_position", Ready: true}
+	rangedObjectiveTick(t, p, obs, "guardian_selected")
+	if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+		t.Fatal(e)
+	}
+	d := rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
+	a := d.Output["action"].(map[string]any)
+	if a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackNPC+1) || a["visitId"] != "1" || a["rangeYards"] != float64(35) || a["requireLos"] != true {
+		t.Fatal("old ready row was used as current aim", d.Output)
+	}
+	settleRangedAim(t, p, d, fallbackGUID(fallbackNPC+1), true)
+	rangedReady(obs, fallbackNPC+1)
+	if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+		t.Fatal(e)
+	}
+	d = rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
+	if d.Output["action"] != nil || p.host.Status().Pending != 1 {
+		t.Fatal("completed old approach overrode new UNKNOWN", d.Output)
 	}
 }
