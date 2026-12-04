@@ -1,6 +1,7 @@
 package buddyactions
 
 import (
+	"bytes"
 	"context"
 	"strings"
 	"testing"
@@ -107,6 +108,60 @@ func TestIdleMotionTravelUsesSameScopedSourceAndRefusesLateCoreReplacement(t *te
 				if p.TransportScope == nil || p.TransportScope.VisitRevision != 9 {
 					t.Fatal("188travel bypassed its physicalsource", p)
 				}
+			}
+		})
+	}
+}
+
+func TestGroundTravelWrittenReportAcrossDispatchMargin(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		delay       time.Duration
+		loseControl bool
+		badReport   bool
+		known       bool
+	}{
+		{name: "same lease still active", delay: 12 * time.Millisecond, known: true},
+		{name: "exact lease expiry", delay: 1006 * time.Millisecond},
+		{name: "control lost before report returned", delay: 12 * time.Millisecond, loseControl: true},
+		{name: "different packet bytes", delay: 12 * time.Millisecond, badReport: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, advance, req := instanceEntryIdleTravelFixture(t)
+			beforeRead := 1006 * time.Millisecond
+			advance(s.interactionUntil.Sub(s.now()) - beforeRead)
+			read := false
+			f.onOwnMovementReport = func(packet *modv1.WorldPacket) {
+				if read || packet.Opcode != opcode.MSGMoveStartForward {
+					return
+				}
+				if len(f.packets) != 1 || f.ownMovementAttempt == "" ||
+					!bytes.Equal(packet.Payload, f.packets[0].Payload) ||
+					packet.TransportScope.MotionRevision != f.packets[0].TransportScope.MotionRevision+1 ||
+					s.interactionUntil.Sub(s.now()) != beforeRead {
+					t.Fatal("expected the original admitted START at its exact next revision")
+				}
+				read = true
+				advance(tc.delay)
+				if tc.loseControl {
+					s.clientControlLost = true
+				}
+				if tc.badReport {
+					packet.Payload[len(packet.Payload)-1] ^= 1
+				}
+			}
+			got, err := s.TravelTo(context.Background(), req)
+			if err != nil || !read || countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveHeartbeat) != 0 {
+				t.Fatal("expected one admitted START and no further forward input", got, err, f.packets)
+			}
+			if tc.known {
+				if got.MotionUnconfirmed || got.Moving || !got.GetPosition().GetKnown() || countPackets(f, opcode.MSGMoveStop) != 1 ||
+					got.Reason == "exploration_within_distance" {
+					t.Fatal("written position must remain known through its owed STOP without claiming arrival", got, f.packets)
+				}
+			} else if !got.MotionUnconfirmed || countPackets(f, opcode.MSGMoveStop) != 0 ||
+				!strings.Contains(got.NavReason, "packet written; source report unavailable") {
+				t.Fatal("invalidated post-write proof must retain original uncertainty", got, f.packets)
 			}
 		})
 	}
