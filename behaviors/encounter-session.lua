@@ -707,7 +707,10 @@ local function decide_encounter(frame)
         resurrection,out.resurrectionPosition=support_policy.resurrect(obs,frame,drinking,movement,
             encounter_movement_points and encounter_movement_points.aggro_tuning)
     end
-    if resurrection then
+    -- A routine corpse approach cannot spend the turn on a move the task
+    -- will discard, or displace the task's own selected action.
+    if resurrection and (resurrection.capability~="approach_target" or not task_view or
+       not task_view.action and transient_tasks.allow(task_view,obs,resurrection)) then
         resurrection.observationSequence = state.sequence
         out.action = resurrection
         return out
