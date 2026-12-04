@@ -38,7 +38,7 @@ func TestPolicyDeathRecoveryRealNativePacketsReloadAndUnknownCustody(t *testing.
 		t.Fatal(err)
 	}
 	source := recoveryRuntimeSource(t)
-	policy, err := m.StartPolicy(context.Background(), source)
+	policy, err := m.StartPolicy(context.Background(), withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestPolicyDeathRecoveryRealNativePacketsReloadAndUnknownCustody(t *testing.
 	if receipt, _ := step(); receipt != nil || policy.vm.Status().Pending != 0 {
 		t.Fatal("release blocked unrelated global actions", policy.vm.Status())
 	}
-	if _, err := policy.vm.Reload(context.Background(), source+"\n-- same body edit", policy.vm.Status().Revision); err != nil {
+	if _, err := policy.vm.Reload(context.Background(), withClassModules(source+"\n-- same body edit"), policy.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if receipt, _ := step(); receipt != nil || len(cb.writes) != 1 {
@@ -86,7 +86,7 @@ func TestPolicyDeathRecoveryRealNativePacketsReloadAndUnknownCustody(t *testing.
 	if receipt == nil || receipt.Outcome != behavior.ActionSettledUnverified || receipt.Payload["phase"] != "transport_unconfirmed_no_retry" || len(cb.writes) != 2 || cb.writes[1].Opcode != opcode.MSGCorpseQuery || len(cb.writes[1].Payload) != 0 {
 		t.Fatal(out, receipt, cb.writes, policy.vm.Status())
 	}
-	if _, err := policy.vm.Reload(context.Background(), source+"\n-- unknown query retained", policy.vm.Status().Revision); err != nil {
+	if _, err := policy.vm.Reload(context.Background(), withClassModules(source+"\n-- unknown query retained"), policy.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if receipt, _ := step(); receipt != nil || len(cb.writes) != 2 || policy.vm.Status().Pending != 0 {
@@ -120,7 +120,7 @@ func TestPolicyDeathRecoveryPacketFenceAndEpochValidation(t *testing.T) {
 		}
 	}
 	m, _, _ := friendlyEncounterManager(t)
-	p, err := m.StartPolicy(context.Background(), `return {decide=function()return {}end,on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	p, err := m.StartPolicy(context.Background(), withClassModules(`return {decide=function()return {}end,on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestPolicyDeathRecoveryDefiniteCoreRefusalAllowsSameDeathFreshRetry(t *test
 	if _, err := native.Recovery(context.Background(), &actionsv1.ToggleRequest{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	policy, err := m.StartPolicy(context.Background(), recoveryRuntimeSource(t))
+	policy, err := m.StartPolicy(context.Background(), withClassModules(recoveryRuntimeSource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +203,7 @@ func TestPolicyGhostRecoveryRealReclaimAndUnknownOutcomeWaitForActualLife(t *tes
 			corpse := uint64(0xf101000000000001)
 			cb.world.OwnCorpse = &worldv1.CorpseState{Guid: corpse, OwnerGuid: self.Guid, Present: true, MapKnown: true, PositionKnown: true, PositionRevision: 1, X: 10, FlagsKnown: true}
 			source := recoveryRuntimeSource(t)
-			p, err := m.StartPolicy(context.Background(), source)
+			p, err := m.StartPolicy(context.Background(), withClassModules(source))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -251,7 +251,7 @@ func TestPolicyGhostRecoveryRealReclaimAndUnknownOutcomeWaitForActualLife(t *tes
 			if r == nil || r.Outcome != behavior.ActionSettledUnverified || len(cb.writes) != 2 || cb.writes[1].Opcode != opcode.CMSGReclaimCorpse || len(cb.writes[1].Payload) != 8 || binary.LittleEndian.Uint64(cb.writes[1].Payload) != corpse || r.Payload["effect_observed"] != false {
 				t.Fatal("exact typed reclaim did not reach real native wire", r, cb.writes)
 			}
-			if _, err = p.vm.Reload(context.Background(), source+"\n-- same-session death tuning", p.vm.Status().Revision); err != nil {
+			if _, err = p.vm.Reload(context.Background(), withClassModules(source+"\n-- same-session death tuning"), p.vm.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			if r = step(); r != nil || len(cb.writes) != 2 || p.vm.Status().Pending != 0 {
@@ -285,7 +285,7 @@ func TestPolicyGhostApproachAndStopRouteToActualNativeDescriptor(t *testing.T) {
 	self.MovementFlags = 0x10000000
 	self.SpeedsKnown = true
 	self.RunSpeed = 8.75
-	p, err := m.StartPolicy(context.Background(), recoveryRuntimeSource(t))
+	p, err := m.StartPolicy(context.Background(), withClassModules(recoveryRuntimeSource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ func TestPolicyGhostApproachAndStopRouteToActualNativeDescriptor(t *testing.T) {
 	action := func(capability string) string {
 		return `return {on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end,decide=function(f)return {action={capability="` + capability + `",sessionId=f.session_id,selfGuid="22",deathEpoch="1",expectedPositionRevision="2",corpseQueryRevision="1",rangeYards=5}}end}`
 	}
-	if _, err = p.Reload(context.Background(), action("approach_corpse"), p.vm.Status().Revision); err != nil {
+	if _, err = p.Reload(context.Background(), withClassModules(action("approach_corpse")), p.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	r := step()
@@ -329,7 +329,7 @@ func TestPolicyGhostApproachAndStopRouteToActualNativeDescriptor(t *testing.T) {
 	if r == nil || r.Outcome != behavior.ActionNotDispatched || r.Payload["grpc_status"] != "FailedPrecondition" || r.Payload["grpc_message"] != "verified corpse route unavailable" || len(cb.writes) != 1 {
 		t.Fatal("approach alias/descriptor did not reach native executor", r, cb.writes)
 	}
-	if _, err = p.Reload(context.Background(), action("stop_corpse"), p.vm.Status().Revision); err != nil {
+	if _, err = p.Reload(context.Background(), withClassModules(action("stop_corpse")), p.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	r = step()
@@ -340,7 +340,7 @@ func TestPolicyGhostApproachAndStopRouteToActualNativeDescriptor(t *testing.T) {
 
 func TestPolicyDeathDungeonEntryUsesExistingTypedRouteAndExactPacketFence(t *testing.T) {
 	m, _, cb := friendlyEncounterManager(t)
-	p, err := m.StartPolicy(context.Background(), `return {decide=function()return {}end,on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	p, err := m.StartPolicy(context.Background(), withClassModules(`return {decide=function()return {}end,on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -465,7 +465,7 @@ func TestPolicyDeathDungeonEntryRealManagerLuaRetriesOnlyUnenteredTrigger(t *tes
 	for _, mode := range []string{"stop_only", "trigger_not_dispatched", "trigger_unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			x := newInstanceEntryFixture(t)
-			if _, err := x.p.vm.Reload(context.Background(), recoveryRuntimeSource(t), x.p.vm.Status().Revision); err != nil {
+			if _, err := x.p.vm.Reload(context.Background(), withClassModules(recoveryRuntimeSource(t)), x.p.vm.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			entered := 0

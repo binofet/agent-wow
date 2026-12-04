@@ -48,7 +48,7 @@ decide=function(f) local out=auto.decide(f,{sessionId=f.session_id,selfGuid="6",
 			}
 			// The RPC response contains no correlated operation: never infer a failed
 			// send or retry an uncertain request, including through source checkpoint.
-			if _, err = host.Reload(context.Background(), source+"\n-- accepted edit", host.vm.Status().Revision); err != nil {
+			if _, err = host.Reload(context.Background(), withClassModules(source+"\n-- accepted edit"), host.vm.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			if _, err = host.Enqueue(behavior.Event{Kind: "inventory_observation", Value: view}); err != nil {

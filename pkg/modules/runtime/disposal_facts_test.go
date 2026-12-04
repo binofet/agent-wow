@@ -105,6 +105,8 @@ func disposalPythonContext(t *testing.T, f disposalFactFrame) map[string]any {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, "python3", "-B", "-c", `import importlib.util,json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).resolve().parent))
 spec=importlib.util.spec_from_file_location("production_disposal",sys.argv[1])
 module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 json.dump(module.project_context(json.load(sys.stdin)),sys.stdout,allow_nan=False)`, filepath.Join("..", "..", "..", "dev", "item_disposal.py"))

@@ -51,7 +51,7 @@ decide=function(f) local out=auto.decide(f,{sessionId=f.session_id,selfGuid="6",
 	if r.Source.Entry != 11285 || r.Source.StackCount != 200 || r.ExpectedAmmoRevision != 1 || r.ExpectedAmmoEntry != 0 || r.ExpectedRangedItemGuid != peer.state.Equipment[17].ItemGuid {
 		t.Fatal(r)
 	}
-	if _, err = host.Reload(context.Background(), source+"\n-- source changed without clearing custody", host.vm.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source+"\n-- source changed without clearing custody"), host.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	for n := 0; n < 3; n++ {

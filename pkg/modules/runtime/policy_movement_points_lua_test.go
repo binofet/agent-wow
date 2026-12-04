@@ -111,7 +111,7 @@ func TestMovementPointsFullAcceptedBundleCastThenEscapeThenResume(t *testing.T) 
 	if unknown.Output["action"] != nil || vm.Status().Pending != 1 {
 		t.Fatal("unknown cast was cleared or retried", unknown.Output, vm.Status())
 	}
-	if _, err := vm.Reload(context.Background(), source+"\n-- source handoff\n", vm.Status().Revision); err != nil {
+	if _, err := vm.Reload(context.Background(), withClassModules(source+"\n-- source handoff\n"), vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	reloaded := pointObserve(t, vm, obs, "movement_points")
