@@ -69,22 +69,24 @@ func (f *floorReader) knockbackFace(ctx context.Context, from, to Point) (float3
 				local = floorMul(spawn.inv, Point{local.X / spawn.scale, local.Y / spawn.scale, local.Z / spawn.scale})
 				direction := floorMul(spawn.inv, dir)
 				for i := range model.groups {
-					d, normal, found, err := model.groups[i].rayContact(ctx, local, direction, (best+.002)/spawn.scale, false)
+					wallDistance, otherDistance, err := model.groups[i].knockbackFaceDistances(ctx, local, direction, length/spawn.scale, spawn.inv)
 					if err != nil {
 						return 0, false, false, err
 					}
-					if !found {
-						continue
-					}
-					d *= spawn.scale
-					norm := math.Sqrt(float64(normal.X*normal.X + normal.Y*normal.Y + normal.Z*normal.Z))
-					nz := spawn.inv[0][2]*normal.X + spawn.inv[1][2]*normal.Y + spawn.inv[2][2]*normal.Z
-					isWall := norm > 0 && math.Abs(float64(nz))/norm <= .01
-					if !hit || d < best-.002 {
-						best, hit, vertical = d, true, isWall
-					} else if d <= best+.002 {
-						best = min(best, d)
-						vertical = vertical && isWall
+					for _, face := range []struct {
+						distance float32
+						wall     bool
+					}{{wallDistance, true}, {otherDistance, false}} {
+						if face.distance == float32(math.MaxFloat32) {
+							continue
+						}
+						d := face.distance * spawn.scale
+						if !hit || d < best-.002 {
+							best, hit, vertical = d, true, face.wall
+						} else if d <= best+.002 {
+							best = min(best, d)
+							vertical = vertical && face.wall
+						}
 					}
 				}
 			}
@@ -94,4 +96,42 @@ func (f *floorReader) knockbackFace(ctx context.Context, from, to Point) (float3
 		}
 	}
 	return best, vertical, hit, ctx.Err()
+}
+
+// Keep both classes of actual first face. Returning one nearest triangle can
+// hide a co-located underside behind the same group's vertical triangle.
+func (g *floorGeometry) knockbackFaceDistances(ctx context.Context, origin, direction Point, reach float32, inv [3][3]float32) (float32, float32, error) {
+	wall, other := float32(math.MaxFloat32), float32(math.MaxFloat32)
+	end := Point{origin.X + direction.X*reach, origin.Y + direction.Y*reach, origin.Z + direction.Z*reach}
+	lo := Point{min(origin.X, end.X) - .01, min(origin.Y, end.Y) - .01, min(origin.Z, end.Z) - .01}
+	hi := Point{max(origin.X, end.X) + .01, max(origin.Y, end.Y) + .01, max(origin.Z, end.Z) + .01}
+	for i := 0; i < len(g.triangles); i += floorBlockSize {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return wall, other, err
+			}
+		}
+		if g.blocks != nil {
+			b := g.blocks[i/floorBlockSize]
+			if hi.X < b.low.X || lo.X > b.high.X || hi.Y < b.low.Y || lo.Y > b.high.Y || hi.Z < b.low.Z || lo.Z > b.high.Z {
+				continue
+			}
+		}
+		for _, tri := range g.triangles[i:min(i+floorBlockSize, len(g.triangles))] {
+			a, b, c := g.vertices[tri[0]], g.vertices[tri[1]], g.vertices[tri[2]]
+			d, hit := floorTriangle(origin, direction, a, b, c, reach)
+			if !hit {
+				continue
+			}
+			normal := floorCross(floorSub(b, a), floorSub(c, a))
+			norm := math.Sqrt(float64(normal.X*normal.X + normal.Y*normal.Y + normal.Z*normal.Z))
+			nz := inv[0][2]*normal.X + inv[1][2]*normal.Y + inv[2][2]*normal.Z
+			if norm > 0 && math.Abs(float64(nz))/norm <= .01 {
+				wall = min(wall, d)
+			} else {
+				other = min(other, d)
+			}
+		}
+	}
+	return wall, other, ctx.Err()
 }

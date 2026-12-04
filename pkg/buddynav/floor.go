@@ -63,12 +63,6 @@ func (g *floorGeometry) indexBounds(available int) int {
 }
 
 func (g *floorGeometry) ray(ctx context.Context, origin, direction Point, reach float32, anyHit bool) (float32, bool, error) {
-	d, _, hit, err := g.rayContact(ctx, origin, direction, reach, anyHit)
-	return d, hit, err
-}
-
-func (g *floorGeometry) rayContact(ctx context.Context, origin, direction Point, reach float32, anyHit bool) (float32, Point, bool, error) {
-	var normal Point
 	end := Point{origin.X + direction.X*reach, origin.Y + direction.Y*reach, origin.Z + direction.Z*reach}
 	lo := Point{min(origin.X, end.X) - .01, min(origin.Y, end.Y) - .01, min(origin.Z, end.Z) - .01}
 	hi := Point{max(origin.X, end.X) + .01, max(origin.Y, end.Y) + .01, max(origin.Z, end.Z) + .01}
@@ -76,7 +70,7 @@ func (g *floorGeometry) rayContact(ctx context.Context, origin, direction Point,
 	for i := 0; i < len(g.triangles); i += floorBlockSize {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
-				return 0, Point{}, false, err
+				return 0, false, err
 			}
 		}
 		if g.blocks != nil {
@@ -89,14 +83,13 @@ func (g *floorGeometry) rayContact(ctx context.Context, origin, direction Point,
 			t, ok := floorTriangle(origin, direction, g.vertices[tri[0]], g.vertices[tri[1]], g.vertices[tri[2]], best)
 			if ok {
 				if anyHit {
-					return t, floorCross(floorSub(g.vertices[tri[1]], g.vertices[tri[0]]), floorSub(g.vertices[tri[2]], g.vertices[tri[0]])), true, nil
+					return t, true, nil
 				}
 				best, hit = t, true
-				normal = floorCross(floorSub(g.vertices[tri[1]], g.vertices[tri[0]]), floorSub(g.vertices[tri[2]], g.vertices[tri[0]]))
 			}
 		}
 	}
-	return best, normal, hit, nil
+	return best, hit, nil
 }
 
 type floorModel struct {

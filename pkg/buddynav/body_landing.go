@@ -187,7 +187,7 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 				if stop.wall == nil {
 					return nil, err
 				}
-				wall, classifyErr := stop.wall(previous, q, bearing)
+				wall, classifyErr := stop.wall(previous, pose(hi), bearing)
 				if classifyErr != nil {
 					return nil, classifyErr
 				}
