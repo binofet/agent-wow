@@ -236,3 +236,46 @@ func TestFollowGaitUsesOnlyKnownFiniteSourceSplineExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestFollowGaitDistinctSettledStopHasNoNewGait(t *testing.T) {
+	g, first := testGroundGait(t)
+	next := first
+	next.X++
+	g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
+	g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 1), 1200*time.Millisecond, 0)
+	next.X += .25
+	op, body := g.project(opcode.MSGMoveStop, gaitSample(t, 3, next, 0), 1450*time.Millisecond, 0)
+	if op != opcode.MSGMoveTeleportAck || !bytes.Equal(body, liveSelfMove(g.character, next, 1, 1450)) {
+		t.Fatalf("settled stop did not land exactly without starting gait: %#x %x", op, body)
+	}
+}
+
+func TestFollowGaitStopsOnlyForAuthorityOverTheOwnActiveSpline(t *testing.T) {
+	for _, authority := range []uint16{opcode.SMSGClientControlUpdate, opcode.SMSGForceMoveRoot} {
+		g, first := testGroundGait(t)
+		next := first
+		next.X++
+		at := 1200 * time.Millisecond
+		g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
+		g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 1), at, 0)
+		payload := func(guid uint64) []byte {
+			mover := packedGUID(guid)
+			if authority == opcode.SMSGForceMoveRoot {
+				return binary.LittleEndian.AppendUint32(mover, 0)
+			}
+			return append(mover, 0)
+		}
+		if stop := g.stopBeforeAuthority(capturePacket{Opcode: authority, Payload: payload(7)}, at); stop != nil {
+			t.Fatal("foreign authority altered the watched avatar")
+		}
+		end := liveWorldPosition(next)
+		want := append(liveSplinePrefix(3, end[4:16], 1), 1)
+		packet := capturePacket{Opcode: authority, Payload: payload(3)}
+		if stop := g.stopBeforeAuthority(packet, at); !bytes.Equal(stop, want) {
+			t.Fatalf("did not stop at last known endpoint: %x, want %x", stop, want)
+		}
+		if stop := g.stopBeforeAuthority(packet, at); stop != nil {
+			t.Fatal("repeated authority stopped a spline twice")
+		}
+	}
+}

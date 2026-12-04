@@ -337,31 +337,36 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 			return err
 		}
 		if packet.Direction == "client" {
-			op, pose := gait.project(packet.Opcode, packet.Payload, elapsed, time.Since(due))
-			if pose != nil {
-				var writeErr error
-				if op == opcode.MSGMoveTeleportAck {
-					writeErr = world.writeThenDisableLocalInput(op, pose, f.character.GUID)
-				} else {
-					writeErr = world.write(op, pose)
+			projectedAt := time.Now()
+			op, pose := gait.project(packet.Opcode, packet.Payload, elapsed, projectedAt.Sub(due))
+			if pose == nil {
+				continue
+			}
+			if op == opcode.MSGMoveTeleportAck {
+				if err := world.writeThenDisableLocalInput(op, pose, f.character.GUID); err != nil {
+					return err
 				}
-				if writeErr != nil {
-					return writeErr
+			} else {
+				if err := world.write(op, pose); err != nil {
+					return err
 				}
+				gait.activeTo += time.Since(projectedAt)
 			}
 			continue
 		}
-		created := gait.observeServer(packet, elapsed+max(time.Since(due), 0))
+		if stop := gait.stopBeforeAuthority(packet, time.Since(f.startedAt)); stop != nil {
+			if err := world.write(opcode.SMSGMonsterMove, stop); err != nil {
+				return err
+			}
+		}
 		if mover := controlOffAfter(packet, f.character.GUID); mover != 0 {
 			if err := world.writeThenDisableLocalInput(packet.Opcode, packet.Payload, mover); err != nil {
 				return err
 			}
-			continue
-		}
-		if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
+		} else if err := world.writeCapturedFrame(ctx, packet.Opcode, packet.Payload); err != nil {
 			return err
 		}
-		if created {
+		if gait.observeServer(packet, time.Since(f.startedAt)) {
 			if err := world.write(opcode.SMSGClientControlUpdate, append(packedGUID(f.character.GUID), 0)); err != nil {
 				return err
 			}

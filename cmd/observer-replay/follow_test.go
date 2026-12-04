@@ -340,3 +340,73 @@ func TestFollowCaptureRejectsSessionAndUnsupportedFrames(t *testing.T) {
 		t.Fatalf("unscoped chat was accepted or did not fail promptly: %v", err)
 	}
 }
+
+func TestFollowFiniteSourceSplineStartsAtSuccessfulDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	who := ViewCharacter{GUID: 3, Name: "Joel", Race: 1, Class: 1}
+	start := ViewPose{MapID: 429, X: 5, Y: -14, Z: 17, Orientation: 2}
+	path := filepath.Join(t.TempDir(), "observed.ndjson")
+	source, err := observercapture.CreateLive(path, who.GUID, who.Name, "aw-fixture",
+		&observercapture.SyntheticSelection{Race: who.Race, Class: who.Class})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			_ = source.Finish(false)
+		}
+	}()
+	source.Server(opcode.SMSGLoginVerifyWorld, liveWorldPosition(start))
+	source.Server(opcode.SMSGUpdateObject, liveSelfCreate(who, start, 0))
+	feed, err := openFollowCapture(ctx, path, who, "aw-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer feed.file.Close()
+	server, viewer := net.Pipe()
+	defer server.Close()
+	defer viewer.Close()
+	done := make(chan error, 1)
+	go func() { done <- feed.send(ctx, &worldWire{Conn: server}) }()
+	wire := worldconn.New(viewer)
+	read := func(want uint16) []byte {
+		t.Helper()
+		viewer.SetReadDeadline(time.Now().Add(time.Second))
+		op, body, err := wire.ReadPacket()
+		if err != nil || op != want {
+			t.Fatalf("got %#x (%v), want %#x", op, err, want)
+		}
+		return body
+	}
+	read(opcode.SMSGLoginVerifyWorld)
+	read(opcode.SMSGUpdateObject)
+	read(opcode.SMSGClientControlUpdate)
+	next := start
+	next.X++
+	raw := liveFacingSplineDuration(who.GUID, start, next, 9, 250)
+	source.Server(opcode.SMSGMonsterMove, raw)
+	source.ClientMovement(opcode.MSGMoveHeartbeat, gaitSample(t, who.GUID, next, 0))
+	// No reader means net.Pipe cannot send the raw spline yet. Waiting
+	// longer than its duration must not exhaust that duration before delivery.
+	time.Sleep(2 * followSplineWindow)
+	if body := read(opcode.SMSGMonsterMove); !bytes.Equal(body, raw) {
+		t.Fatal("source spline changed on the wire")
+	}
+	viewer.SetReadDeadline(time.Now().Add(followSplineWindow / 2))
+	if op, _, err := wire.ReadPacket(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("source spline was overridden before it ran on the viewer: %#x %v", op, err)
+	}
+	time.Sleep(followSplineWindow)
+	source.ClientMovement(opcode.MSGMoveHeartbeat, gaitSample(t, who.GUID, next, 0))
+	read(opcode.MSGMoveTeleportAck)
+	read(opcode.SMSGClientControlUpdate)
+	finished = true
+	if err := source.Finish(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, errObservedEnded) {
+		t.Fatalf("wrong source terminal result %v", err)
+	}
+}

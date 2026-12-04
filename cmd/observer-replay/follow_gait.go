@@ -221,6 +221,36 @@ func validSplineXYZ(xyz []byte) bool {
 	return validPose(pose[:])
 }
 
+// A control-off or ground root may carry no replacement pose. Stop the
+// local interpolation at its last recorded endpoint before replaying the
+// original order. There is no extrapolation beyond that observed point.
+func (g *followGroundGait) stopBeforeAuthority(packet capturePacket, now time.Duration) []byte {
+	if !g.inVisit || !g.self || now >= g.activeTo {
+		return nil
+	}
+	switch packet.Opcode {
+	case opcode.SMSGClientControlUpdate:
+		mover, size := capturedControl(packet.Payload)
+		if mover != g.character.GUID || packet.Payload[size] != 0 {
+			return nil
+		}
+	case opcode.SMSGForceMoveRoot:
+		mover, size := movementinfo.CanonicalMover(packet.Payload)
+		if mover != g.character.GUID || len(packet.Payload) != size+4 {
+			return nil
+		}
+	case opcode.MSGMoveRoot:
+		if _, ok := movementinfo.OwnFrame(packet.Payload, g.character.GUID); !ok {
+			return nil
+		}
+	default:
+		return nil
+	}
+	pose := liveWorldPosition(g.previous)
+	g.activeTo = 0
+	return append(liveSplinePrefix(g.character.GUID, pose[4:16], g.splineID), 1)
+}
+
 func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness time.Duration) (uint16, []byte) {
 	info, ok := movementinfo.OwnFrame(body, g.character.GUID)
 	ground := ok && movementflags.GroundCompatible(info.Flags, uint32(info.ExtraFlags)) &&
@@ -258,7 +288,7 @@ func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness tim
 	// A delayed sample or a sample still overlapping a previous local spline
 	// proves its own endpoint only. An explicit stop also cuts a live spline.
 	duration := delta - max(lateness, 0)
-	if !anchored || active || duration < time.Millisecond || delta > 2*followSplineWindow ||
+	if !anchored || active || op == opcode.MSGMoveStop || duration < time.Millisecond || delta > 2*followSplineWindow ||
 		math.Hypot(math.Hypot(float64(next.X-previous.X), float64(next.Y-previous.Y)), float64(next.Z-previous.Z)) > maxViewerSplineDistance {
 		g.activeTo = 0
 		body := liveSelfMove(g.character, next, g.moveID, uint32(elapsed.Milliseconds()))
