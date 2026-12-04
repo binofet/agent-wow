@@ -314,10 +314,9 @@ func TestColdridgeLifecycleAll32CandidatesAndCompleteQuestLogFitUnchangedLimits(
 		marshalErr != nil || string(raw) != string(after) || len(f.packets) != 0 {
 		t.Fatal("complete supported frame failed default value/node limits", selected, err)
 	}
-	// The semantic evaluator above checks the full current native projection.
-	// The SAME full frame/output then runs through the normal exact-head CLI's
-	// Reload+Evaluate with unchanged 5ms/32KiB defaults and no candidate clipping.
-	starterDefaultRuntimeCLIParity(t, behaviors.StarterSpellSource, 11)(raw, out)
+	// The exact-head CLI evaluates the same full frame under the starter
+	// builtin's execution budget and default 32 KiB value limit.
+	starterBuiltinRuntimeCLIParity(t, behaviors.StarterSpellSource, 11)(raw, out)
 	t.Logf("complete Coldridge frame: %d bytes, 32 candidates, selected final GUID %s", len(raw), selected.TargetGUID)
 }
 

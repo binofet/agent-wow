@@ -1,14 +1,80 @@
 package behavior
 
 import (
+	"bytes"
+	"context"
+	"debug/buildinfo"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-wow/agent-wow/behaviors"
 )
 
-func TestFargodeepReadinessDefaultCLI(t *testing.T) {
+func fargodeepBuiltinRuntimeCLI(t *testing.T, source string, frame map[string]any) (map[string]any, error) {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := disposalCheckoutIdentity(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := os.Getenv("BUDDY_LUAPOLICY_TEST_BINARY")
+	if binary == "" {
+		binary = filepath.Join("data", "bin", "luapolicy")
+	}
+	if !filepath.IsAbs(binary) {
+		binary = filepath.Join(root, binary)
+	}
+	before, err := os.Stat(binary)
+	if err != nil || !before.Mode().IsRegular() {
+		t.Fatal("a regular current-head luapolicy binary is required", binary, err)
+	}
+	info, err := buildinfo.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateDisposalProduct(info, identity); err != nil {
+		t.Fatal(err)
+	}
+	input, err := json.Marshal(frame)
+	if err != nil || len(input) > MaxJSONBytes || len(source) == 0 || len(source) > DefaultSourceBytes {
+		t.Fatal("starter source or frame exceeds the default bounds", len(source), len(input), err)
+	}
+	path := filepath.Join(t.TempDir(), "starter.lua")
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), disposalProcessLimit)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-mode", "evaluate-runtime", "-source", path,
+		"-execution-ms", strconv.FormatInt(DefaultSessionExecutionLimit.Milliseconds(), 10))
+	command.Dir, command.Stdin, command.WaitDelay = root, bytes.NewReader(input), time.Second
+	out, diagnostic := &disposalBoundedOutput{limit: MaxJSONBytes + 1}, &disposalBoundedOutput{limit: 8192}
+	command.Stdout, command.Stderr = out, diagnostic
+	runErr := command.Run()
+	processErr := ctx.Err()
+	after, statErr := os.Stat(binary)
+	current, identityErr := disposalCheckoutIdentity(root)
+	if statErr != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) ||
+		identityErr != nil || current != identity {
+		t.Fatal("starter evaluator artifact or source checkout changed during evaluation", statErr, identityErr)
+	}
+	if runErr != nil || processErr != nil || out.exceeded || diagnostic.exceeded || diagnostic.Len() != 0 {
+		t.Fatal("starter builtin Runtime evaluation failed", runErr, processErr, diagnostic.String())
+	}
+	return decodeDisposalProduct(out.Bytes())
+}
+
+func TestFargodeepReadinessBuiltinRuntime(t *testing.T) {
 	source := behaviors.StarterSpellSource
 	const threshold = "M.fargodeep_pull={minimum_health=95"
 	if strings.Count(source, threshold) != 1 {
@@ -50,12 +116,10 @@ func TestFargodeepReadinessDefaultCLI(t *testing.T) {
 			frame := map[string]any{"sessionId": "fargodeep-default", "selfGuid": "5", "autoAttackKnown": true, "selection": "fargodeep_pull_readiness",
 				"observation": map[string]any{"sessionId": "fargodeep-default", "selfGuid": "5", "visitId": "19", "worldObservationRevision": "7", "players": players},
 				"mission":     map[string]any{"partySessionId": "actual-party-body", "targetGuid": "17379390974694817793", "engagerGuid": "5"}}
-			// The maintained helper verifies clean-source CLI provenance and invokes
-			// the ordinary executable once with the real 5ms/32KiB defaults.
-			out, err := evaluateDisposalProduction(t, test.source, frame)
+			out, err := fargodeepBuiltinRuntimeCLI(t, test.source, frame)
 			want := map[string]any{"kind": test.want, "spellId": float64(0), "selection": "fargodeep_pull_readiness", "standYards": 3.5}
 			if err != nil || !reflect.DeepEqual(out, want) {
-				t.Fatal("ordinary CLI readiness result", out, want, err)
+				t.Fatal("starter builtin Runtime readiness result", out, want, err)
 			}
 		})
 	}

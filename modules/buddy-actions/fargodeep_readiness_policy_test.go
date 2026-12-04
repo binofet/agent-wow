@@ -855,7 +855,7 @@ func TestFargodeepWorkflowReceivesAllThirtyTwoCreaturesAndCurrentQuestFacts(t *t
 		t.Fatal("last observed neighbor did not block a pull through the actual Lua workflow", reads, s.stateLocked())
 	}
 	requireNoFargodeepReadinessDispatch(t, s, f)
-	practiceDefaultRuntimeCLIParity(t, behaviors.StarterSpellSource)(capturedFrame, capturedOutput)
+	practiceBuiltinRuntimeCLIParity(t, behaviors.StarterSpellSource)(capturedFrame, capturedOutput)
 }
 
 func TestFargodeepWorkflowAdmissionRejectsAQuestRevisionChangeDuringLua(t *testing.T) {

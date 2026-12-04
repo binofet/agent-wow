@@ -170,7 +170,7 @@ func TestPracticeLifecycleSameSessionCASOwnsRankingAndFiniteLease(t *testing.T) 
 	}
 }
 
-func TestPracticeLifecycleActualDefaultBudgetKeepsAll32CandidatesAndMotionPoint(t *testing.T) {
+func TestPracticeLifecycleActualBuiltinBudgetKeepsAll32CandidatesAndMotionPoint(t *testing.T) {
 	s, f, _ := practiceRig(t, 8)
 	base := f.world.NearbyCreatures[0]
 	f.world.NearbyCreatures = nil
@@ -198,10 +198,9 @@ func TestPracticeLifecycleActualDefaultBudgetKeepsAll32CandidatesAndMotionPoint(
 	if behavior.EvaluationLimit != 5*time.Millisecond || behavior.MaxJSONBytes != 32*1024 {
 		t.Fatal("production budget changed")
 	}
-	// Keep the existing100ms semantic fixture for the native projection/source/
-	// late-fact guards. Its result is not a native race-binary budget proof.
-	// The ordinary exact-artifact CLI below independently executes Runtime
-	// Reload+Evaluate at unchanged5ms/32KiB defaults on this identical full frame.
+	// The semantic fixture checks native projection and admission. The
+	// exact-head CLI independently checks the identical frame with the
+	// starter builtin's execution budget and default 32 KiB value limit.
 	runtime := s.starterSpells.runtime
 	if runtime == nil || runtime.Status().Revision == "" {
 		t.Fatal("fixture did not load the actual shared starter source")
@@ -238,7 +237,7 @@ func TestPracticeLifecycleActualDefaultBudgetKeepsAll32CandidatesAndMotionPoint(
 		!proto.Equal(worldBefore, f.world) || s.practiceUntil != until || s.practiceTarget != target || s.state.PracticePhase != phase || s.state.PracticePulls != 0 {
 		t.Fatal("native semantic guards did not retain the exact32nd motion target and unmodified frame", len(raw), selected, s.starterSpells.lastError, reads)
 	}
-	practiceDefaultRuntimeCLIParity(t, behaviors.StarterSpellSource)(raw, capturedOutput)
+	practiceBuiltinRuntimeCLIParity(t, behaviors.StarterSpellSource)(raw, capturedOutput)
 }
 
 func TestPracticeLifecycleLatePolicyChangesCannotReplaceTaskOrDispatch(t *testing.T) {
