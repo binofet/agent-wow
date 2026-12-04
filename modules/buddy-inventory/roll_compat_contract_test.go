@@ -160,6 +160,7 @@ func TestRollCompatibilityPublishedDescriptorsAndAllCurrentRPCsMatchCompiledServ
 		t.Fatal("Inventory manifest unavailable")
 	}
 	for _, expected := range []struct{ alias, method, input, output string }{
+		{"roll_results", "RollResults", "google.protobuf.Empty", "warcraftbuddy.inventory.v1.GroupRollResults"},
 		{"state", "GetState", "google.protobuf.Empty", "warcraftbuddy.inventory.v1.State"},
 		{"raw_gear_facts", "RawGearFacts", "google.protobuf.Empty", "warcraftbuddy.inventory.v1.State"},
 		{"discover", "Discover", "warcraftbuddy.inventory.v1.DiscoverRequest", "warcraftbuddy.inventory.v1.Discovery"},
@@ -178,12 +179,14 @@ func TestRollCompatibilityPublishedDescriptorsAndAllCurrentRPCsMatchCompiledServ
 			t.Fatal("restoring rolls changed or removed an Inventory capability", expected, method)
 		}
 	}
-	for alias, effect := range map[string]string{"rolls": moddisc.EffectRead, "roll": moddisc.EffectMutation, "raw_gear_facts": moddisc.EffectRead, "drink": moddisc.EffectMutation, "eat_buff_food": moddisc.EffectMutation} {
+	for alias, effect := range map[string]string{"rolls": moddisc.EffectRead, "roll_results": moddisc.EffectRead, "roll": moddisc.EffectMutation, "raw_gear_facts": moddisc.EffectRead, "drink": moddisc.EffectMutation, "eat_buff_food": moddisc.EffectMutation} {
 		if definition.Manifest().ScriptAPI[alias].Effect != effect {
 			t.Fatal("manifest lost combined explicit observational/mutation metadata", alias, effect)
 		}
 	}
 	if definition.Manifest().Packets["SMSG_LOOT_START_ROLL"] != "/warcraftbuddy.inventory.v1.BuddyInventory/OnPacket" ||
+		definition.Manifest().Packets["SMSG_LOOT_ROLL_WON"] != "/warcraftbuddy.inventory.v1.BuddyInventory/OnPacket" ||
+		definition.Manifest().Packets["SMSG_LOOT_ALL_PASSED"] != "/warcraftbuddy.inventory.v1.BuddyInventory/OnPacket" ||
 		definition.Manifest().Packets["SMSG_LOOT_ROLL"] != "/warcraftbuddy.inventory.v1.BuddyInventory/OnPacket" ||
 		definition.Manifest().Packets["SMSG_CAST_FAILED"] != "/warcraftbuddy.inventory.v1.BuddyInventory/OnPacket" ||
 		definition.Manifest().Lifecycle.BeforeLogout != "/warcraftbuddy.inventory.v1.BuddyInventory/BeforeLogout" {

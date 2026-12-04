@@ -25,6 +25,7 @@ type groupRoll struct {
 	offer    *inventoryv1.RollOffer
 	deadline time.Time
 	attempt  *rollAttempt
+	result   *inventoryv1.ObservedRollResult
 }
 
 type rollAttempt struct {
@@ -119,6 +120,12 @@ func (s *Service) rollBoundaryLocked(code uint32, p []byte) bool {
 
 func (s *Service) observeRollPacketLocked(p *modv1.WorldPacket) bool {
 	if s.rollBoundaryLocked(p.Opcode, p.Payload) {
+		return true
+	}
+	if p.Opcode == opcode.SMSGLootRollWon || p.Opcode == opcode.SMSGLootAllPassed {
+		if !s.closed {
+			s.observeRollResultLocked(p.Opcode, p.Payload)
+		}
 		return true
 	}
 	if p.Opcode != opcode.SMSGLootStartRoll && p.Opcode != opcode.SMSGLootRoll {
