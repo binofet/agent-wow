@@ -127,6 +127,7 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 		identity.Reason = "world_visit_unbound"
 		return identity, nil
 	}
+	s.observeWrittenPoseBaselineLocked(w)
 	// If this exact operation receives GO during the read, already-observed
 	// life must remain unattributed even on later reads of that retained fact.
 	// Reuse normal death-custody settlement without claiming this cast's effect.
@@ -270,14 +271,15 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 		}
 		if guid == s.selfGUID && s.matchesCurrentEncounterVisitLocked(w) && p.Present && p.MapKnown && view.PositionKnown &&
 			s.posKnown && finite(s.pos) && s.posMap == p.MapId && s.positionRevision == p.PositionRevision &&
+			s.posEstimated && s.posWrittenVisit == w.VisitRevision &&
 			!s.state.MotionUnconfirmed && !s.clientControlLost && !s.clientControlRestoring {
 			// Own movement is not echoed by the server. World retains the
 			// raw baseline; Actions knows the pose it actually wrote against
 			// that same map/revision. Lua must plan from that current pose.
 			view.X, view.Y, view.Z, view.Orientation = s.pos.x, s.pos.y, s.pos.z, s.pos.o
 			view.MovementKnown, view.Moving, view.Swimming = true, s.state.Moving, s.swimming
-			current := s.clientPositionLocked()
-			view.PositionAgeMs, view.PositionEstimated = current.AgeMs, current.Estimated
+			view.PositionAgeMs = uint64(max(s.now().Sub(s.posAt).Milliseconds(), 0))
+			view.PositionEstimated, view.PositionInferred = true, false
 		}
 		if p.AliveKnown {
 			view.Alive = proto.Bool(p.Alive)

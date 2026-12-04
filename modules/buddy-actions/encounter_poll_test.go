@@ -11,6 +11,7 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -127,5 +128,103 @@ func TestEncounterObservationUsesCurrentWrittenPoseForLuaApproach(t *testing.T) 
 	out, err = s.EncounterObservation(context.Background(), &emptypb.Empty{})
 	if err != nil || out.Players["1"].X != 40 {
 		t.Fatal("stale estimate hid a correction", out, err)
+	}
+}
+
+func TestEncounterObservationDistinguishesWrittenPoseFromInferredSplineEndpoint(t *testing.T) {
+	s, f, request, ctx, advance := targetMovementFixture(t)
+	f.party.Group.GroupGuid, f.party.Group.LeaderGuid = 71, 3
+	f.world.Self.PositionInferred = true
+	f.world.Owner.PositionInferred = true
+	f.world.RequestedCreature.X = 6
+	observe := func() *actionsv1.EncounterObservationResponse {
+		t.Helper()
+		out, err := s.EncounterObservation(context.Background(), &emptypb.Empty{})
+		if err != nil || out == nil || out.Players["1"] == nil {
+			t.Fatalf("encounter observation missing own body: %v %v", out, err)
+		}
+		return out
+	}
+	if own := observe().Players["1"]; !own.PositionKnown || !own.PositionInferred || own.X != f.world.Self.X {
+		t.Fatal("the unwritten spline endpoint lost its provenance", own)
+	}
+	for step := 0; step < 4; step++ {
+		if _, err := s.ApproachTarget(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if s.targetMovement.view.Ready {
+			break
+		}
+		advance(200 * time.Millisecond)
+	}
+	if !s.targetMovement.view.Ready || len(f.movementObservations) == 0 {
+		t.Fatal("expected a completed approach with a written movement frame")
+	}
+	written := f.movementObservations[len(f.movementObservations)-1]
+	out := observe()
+	own, peer := out.Players["1"], out.Players["3"]
+	if !written.Valid || written.X == f.world.Self.X || !own.PositionKnown || !own.PositionEstimated ||
+		own.PositionInferred || own.Moving || own.X != written.X || own.Y != written.Y || own.Z != written.Z {
+		t.Fatalf("written stationary pose inherits the unrelated spline endpoint: own=%v write=%v", own, written)
+	}
+	if peer == nil || !peer.PositionInferred || peer.PositionEstimated || !f.world.Self.PositionInferred {
+		t.Fatal("foreign or raw World provenance changed", peer, f.world.Self)
+	}
+	f.failSnapshot = true
+	if st, err := s.Status(context.Background(), &emptypb.Empty{}); err != nil || st.Position.GetKnown() {
+		t.Fatal("failed snapshot did not invalidate the status cache", st, err)
+	}
+	f.failSnapshot = false
+	if fresh := observe().Players["1"]; fresh.PositionInferred || !fresh.PositionEstimated ||
+		fresh.X != written.X || fresh.PositionAgeMs != own.PositionAgeMs {
+		t.Fatal("fresh encounter used a failed status read to label its written pose", fresh)
+	}
+	checkRaw := func(label string) {
+		t.Helper()
+		if own := observe().Players["1"]; !own.PositionInferred || own.X != f.world.Self.X || own.PositionEstimated {
+			t.Fatalf("%s exposed a stale write: %v", label, own)
+		}
+	}
+	s.state.MotionUnconfirmed = true
+	checkRaw("unknown movement")
+	s.state.MotionUnconfirmed, s.clientControlLost = false, true
+	checkRaw("lost control")
+	s.clientControlLost = false
+	earlier, err := s.readWorldSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.world.Self.PositionRevision++
+	checkRaw("new World position revision")
+	delayed := &actionsv1.EncounterObservationResponse{Players: map[string]*actionsv1.EncounterPlayer{}}
+	s.encounterPlayers(earlier, nil, delayed)
+	if stale := delayed.Players["1"]; stale.PositionEstimated || !stale.PositionInferred || stale.X != earlier.Self.X {
+		t.Fatal("an older read restored the superseded write", stale)
+	}
+	// A replacement same-map visit can expose the same raw coordinates and
+	// revision. Its first body observation must not inherit the previous write.
+	f.world.Self.PositionRevision--
+	f.world.VisitRevision++
+	s.encounterVisit.revision = f.world.VisitRevision
+	checkRaw("replacement visit")
+}
+
+func TestUnwrittenEndpointCannotReplaceAReceivedPoseOnTheNextVisit(t *testing.T) {
+	s, f, request, ctx, _ := targetMovementFixture(t)
+	f.world.Self.PositionInferred = true
+	f.world.RequestedCreature.X = 2
+	st, err := s.ApproachTarget(ctx, request)
+	if err != nil || !st.GetTargetMovement().GetReady() || len(f.packets) != 0 {
+		t.Fatalf("in-range target should require no movement: %v, %v", st, err)
+	}
+	encounterTestPacket(t, s, opcode.SMSGTransferPending, make([]byte, 4))
+	encounterTestPacket(t, s, opcode.SMSGNewWorld, make([]byte, 20))
+	f.world.VisitRevision++
+	f.world.Self.X = 95
+	f.world.Self.PositionInferred = false
+	obs, err := s.EncounterObservation(ctx, &emptypb.Empty{})
+	own := obs.GetPlayers()["1"]
+	if err != nil || !own.GetPositionKnown() || own.X != 95 || own.PositionEstimated || own.PositionInferred {
+		t.Fatalf("the new visit lost its received position: %v %v", own, err)
 	}
 }
