@@ -24,6 +24,194 @@ func beginPullBack(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterObser
 	waitTaskCommand(t, p, map[string]any{"task": "pull_back", "id": "back", "targetGuid": fallbackGUID(fallbackNPC), "tankGuid": "3", "spellId": 585, "deadlineMonotonicMs": 999999999999})
 	return p, obs
 }
+
+func boundedPullBack(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	p, obs := newFallbackPolicyTest(t, ""), pullBackObservation()
+	obs.Players["3"].X = 10
+	obs.Players["4"].PositionRevision = 16
+	waitTaskCommand(t, p, map[string]any{"task": "pull_back", "id": "back", "targetGuid": fallbackGUID(fallbackNPC),
+		"tankGuid": "3", "spellId": 585, "responseYards": 7, "maxOutwardYards": 12, "deadlineMonotonicMs": 999999999999})
+	return p, obs
+}
+
+func settlePullLaneAim(t *testing.T, p *fallbackPolicyTest, aim behavior.Decision, written bool, grpc string) {
+	t.Helper()
+	id, err := p.host.ReserveAction(aim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase := "dispatch_unconfirmed_no_retry"
+	if written {
+		phase = "transport_written"
+	}
+	payload := map[string]any{"capability": "approach_target", "policy_request_id": aim.Output["actionRequestId"],
+		"self_guid": "4", "target_guid": fallbackGUID(fallbackNPC), "visit_id": "1", "phase": phase, "transport_written": written}
+	if grpc != "" {
+		payload["grpc_status"] = grpc
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPullBackBoundsPatrolApproachAtOriginalTank(t *testing.T) {
+	for _, mode := range []string{"patrol_outside", "insufficient_step_room", "tank_relocated", "unresolved_aim", "stale_raw_after_write"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := boundedPullBack(t)
+			self, tank, npc := obs.Players["4"], obs.Players["3"], obs.Targets[fallbackGUID(fallbackNPC)]
+			self.X, npc.X = 18, 48
+			acquire := pullAction(t, p, obs, "movement_owner")
+			settleWaitOwnership(t, p, acquire, behavior.ActionConfirmed, "acquire", "task:back", "aim-token")
+			obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:back", RemainingMs: 3000}
+			aim := pullAction(t, p, obs, "approach_target")
+			if mode == "unresolved_aim" {
+				settlePullLaneAim(t, p, aim, false, "DeadlineExceeded")
+			} else {
+				settlePullLaneAim(t, p, aim, true, "")
+			}
+			// The patrol moves between decisions; our last known stride moved
+			// two yards. A reload must keep the same original tank location.
+			self.PositionEstimated, self.PositionRevision, self.X = true, 17, 20
+			npc.PositionRevision++
+			npc.X = 49.5
+			if mode == "patrol_outside" || mode == "unresolved_aim" {
+				npc.X = 60
+			} else if mode == "tank_relocated" {
+				tank.X = 19
+			} else if mode == "stale_raw_after_write" {
+				self.PositionEstimated, self.PositionRevision, self.X = false, 16, 18
+			}
+			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- reload the armed patrol pull", p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			out := p.decide(observeSparseEncounter(t, p, obs)).Output
+			action, _ := out["action"].(map[string]any)
+			task := out["task"].(map[string]any)
+			if mode == "stale_raw_after_write" {
+				if action != nil || task["phase"] != "waiting_for_pull_position_after_aim" {
+					t.Fatalf("another stride used the pre-write position: task=%v action=%v", task, action)
+				}
+				self.PositionRevision, self.X = 17, 20
+				cleanup := pullAction(t, p, obs, "movement_owner")
+				if a := cleanup.Output["action"].(map[string]any); a["mode"] != "release" || a["token"] != "aim-token" {
+					t.Fatal("authoritative correction failed to retire the lane", a)
+				}
+				return
+			}
+			if mode == "unresolved_aim" {
+				if action != nil || task["phase"] != "waiting_for_pull_aim_receipt" || task["cast"] != nil {
+					t.Fatalf("unresolved aim lost custody: task=%v action=%v", task, action)
+				}
+				return
+			}
+			if action["capability"] != "movement_owner" || action["mode"] != "release" || action["token"] != "aim-token" ||
+				task["reason"] != "pull_outward_lane_unavailable" || task["cast"] != nil {
+				t.Fatalf("patrol chase did not retire its exact lease: task=%v action=%v", task, action)
+			}
+		})
+	}
+}
+
+func TestPullBackBoundedLanePreservesOneSpellChild(t *testing.T) {
+	for _, mode := range []string{"stable_target", "patrol_leaves_before_cast", "entered_cast_unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			p, obs := boundedPullBack(t)
+			self, npc := obs.Players["4"], obs.Targets[fallbackGUID(fallbackNPC)]
+			npc.X = 39.5 // Target outside the 12-yard lane, within range after one two-yard stride.
+			tank := obs.Players["3"]
+			tank.MovementKnown = false
+			p.expectNoAction(observeSparseEncounter(t, p, obs))
+			tank.MovementKnown, tank.Moving = true, true
+			p.expectNoAction(observeSparseEncounter(t, p, obs))
+			tank.Moving, tank.PositionInferred = false, true
+			p.expectNoAction(observeSparseEncounter(t, p, obs))
+			tank.PositionInferred = false
+			acquire := pullAction(t, p, obs, "movement_owner")
+			settleWaitOwnership(t, p, acquire, behavior.ActionConfirmed, "acquire", "task:back", "aim-token")
+			obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:back", RemainingMs: 3000}
+			settlePullLaneAim(t, p, pullAction(t, p, obs, "approach_target"), true, "")
+			// Own writes are normally not echoed. Actions supplies its actually
+			// written XYZ; the encounter row retains the raw World revision.
+			self.X, self.PositionEstimated = 12, true
+			obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: obs.VisitId, RangeYards: 28, RequireLos: true, Ready: true, Phase: "in_position"}
+			// Check LOS at the new physical endpoint. Only the matching receipt
+			// authorizes handing off the aim lease to the existing spell child.
+			settlePullLaneAim(t, p, pullAction(t, p, obs, "approach_target"), false, "")
+			if mode == "stable_target" {
+				// A later no-write LOS check cannot make the old raw start
+				// current again. The independent written endpoint can return.
+				self.PositionEstimated, self.X = false, 10
+				out := p.expectNoAction(observeSparseEncounter(t, p, obs))
+				if task := out["task"].(map[string]any); task["phase"] != "waiting_for_pull_position_after_aim" {
+					t.Fatal("used the raw start after the returned stride", task)
+				}
+				self.PositionEstimated, self.X = true, 12
+			}
+			release := pullAction(t, p, obs, "movement_owner")
+			if a := release.Output["action"].(map[string]any); a["mode"] != "release" || a["token"] != "aim-token" {
+				t.Fatal("wrong aim cleanup", a)
+			}
+			settleWaitOwnership(t, p, release, behavior.ActionConfirmed, "release", "task:back", "")
+			obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+			child := pullAction(t, p, obs, "movement_owner")
+			settleWaitOwnership(t, p, child, behavior.ActionConfirmed, "acquire", "spell:pull:back", "spell-token")
+			obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:pull:back", RemainingMs: 3000}
+			if mode == "patrol_leaves_before_cast" {
+				npc.X, npc.PositionRevision = 70, 19
+				out := pullAction(t, p, obs, "movement_owner").Output
+				if a := out["action"].(map[string]any); a["mode"] != "release" || a["token"] != "spell-token" {
+					t.Fatal("armed child chased patrol or released another token", a)
+				}
+				return
+			}
+			cast := pullAction(t, p, obs, "cast_spell")
+			if a := cast.Output["action"].(map[string]any); a["spellId"] != float64(585) ||
+				a["targets"].(map[string]any)["objectGuid"] != fallbackGUID(fallbackNPC) {
+				t.Fatal("cast changed the selected spell or creature", a)
+			}
+			if mode == "entered_cast_unknown" {
+				settlePullCast(t, p, cast, behavior.ActionUnknown, false, fallbackNPC)
+				tank.X, npc.X = 40, 70
+				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- keep original spell", p.host.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+				out := p.expectNoAction(observeSparseEncounter(t, p, obs))
+				if p.host.Status().Pending != 1 || out["task"].(map[string]any)["phase"] != "pull_cast_outcome_unknown" {
+					t.Fatal("lane change retired the entered cast", out["task"])
+				}
+				return
+			}
+			settlePullCast(t, p, cast, behavior.ActionConfirmed, true, fallbackNPC)
+			npc.AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: 3}
+			releasePullSpell(t, p, obs)
+			out := p.decide(observeSparseEncounter(t, p, obs)).Output
+			if task := out["task"].(map[string]any); task["reason"] != "tank_handoff_observed" || task["contact"] == nil {
+				t.Fatal("committed cast lost its observed tank handoff", task)
+			}
+		})
+	}
+}
+
+func TestPullBackBoundedChildRechecksInitiallyReadyPatrol(t *testing.T) {
+	p, obs := boundedPullBack(t)
+	npc := obs.Targets[fallbackGUID(fallbackNPC)]
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: obs.VisitId, RangeYards: 28, RequireLos: true, Ready: true, Phase: "in_position"}
+	child := pullAction(t, p, obs, "movement_owner")
+	settleWaitOwnership(t, p, child, behavior.ActionConfirmed, "acquire", "spell:pull:back", "spell-token")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:pull:back", RemainingMs: 3000}
+	// The old native ready row does not carry endpoints. Even a small
+	// still-in-range patrol move can change the line of sight.
+	npc.Y, npc.PositionRevision = 12, 18
+	recheck := pullAction(t, p, obs, "approach_target")
+	settlePullLaneAim(t, p, recheck, false, "")
+	cast := pullAction(t, p, obs, "cast_spell")
+	if cast.Output["actionRequestId"] != "spell:cast:pull:back" {
+		t.Fatal("recheck replaced the original child", cast.Output["actionRequestId"])
+	}
+}
 func pullAction(t *testing.T, p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse, capability string) behavior.Decision {
 	t.Helper()
 	d := p.decide(observeSparseEncounter(t, p, obs))
