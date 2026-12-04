@@ -112,9 +112,13 @@ func (s *Service) Recovery(ctx context.Context, request *actionsv1.ToggleRequest
 	return s.stateLocked(), nil
 }
 
-func recoverySelf(w *worldv1.SnapshotResponse, self uint64) bool {
+func recoveryLifeSelf(w *worldv1.SnapshotResponse, self uint64) bool {
 	p := w.GetSelf()
-	return p != nil && p.Guid == self && p.Present && p.MapKnown && p.PositionKnown && finite(playerPosition(p)) && p.AliveKnown && p.HealthKnown && p.MaxHealth > 0 && p.Health <= p.MaxHealth
+	return p != nil && p.Guid == self && p.Present && p.MapKnown && p.AliveKnown && p.HealthKnown && p.MaxHealth > 0 && p.Health <= p.MaxHealth
+}
+
+func recoverySelf(w *worldv1.SnapshotResponse, self uint64) bool {
+	return recoveryLifeSelf(w, self) && w.Self.PositionKnown && finite(playerPosition(w.Self))
 }
 func ghostSelf(w *worldv1.SnapshotResponse, self uint64) bool {
 	if !recoverySelf(w, self) {

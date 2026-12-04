@@ -38,7 +38,13 @@ func (s *Service) deathAction(ctx context.Context, request *actionsv1.DeathActio
 		return nil, status.Error(codes.FailedPrecondition, "another physical interaction owns this body")
 	}
 	w, err := s.snapshot(ctx)
-	if err != nil || !recoverySelf(w, s.selfGUID) || w.Self.Alive || request.DeathEpoch != s.recovery.state.DeathEpoch {
+	// Only release is coordinate-free. Corpse queries and all spatial recovery
+	// retain the existing positively observed position requirement.
+	validSelf := recoverySelf(w, s.selfGUID)
+	if !query {
+		validSelf = recoveryLifeSelf(w, s.selfGUID)
+	}
+	if err != nil || !validSelf || w.Self.Alive || request.DeathEpoch != s.recovery.state.DeathEpoch {
 		return nil, status.Error(codes.FailedPrecondition, "current observed death required")
 	}
 	r, p := &s.recovery, w.Self
@@ -68,7 +74,9 @@ func (s *Service) deathAction(ctx context.Context, request *actionsv1.DeathActio
 		if p.PlayerFlags&ghostFlag != 0 || p.Health != 0 {
 			return nil, status.Error(codes.FailedPrecondition, "actual unreleased zero-health body required")
 		}
-		s.refreshPositionLocked(w)
+		if p.PositionKnown && finite(playerPosition(p)) {
+			s.refreshPositionLocked(w)
+		}
 		r.releasePositionRevision, r.releaseMap = p.PositionRevision, p.MapId
 		r.state.ReleaseAttempted = true
 		r.state.Phase = "release_requested"
