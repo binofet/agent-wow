@@ -593,6 +593,117 @@ func TestMovementPointsObservedSphereUsesOwnReachAndPreservesUnknownAction(t *te
 	}
 }
 
+func TestMovementPointsVisibleHostileVolley(t *testing.T) {
+	bundle := strings.TrimPrefix(acceptedMovementPointsSource(t), retainedPointProvider)
+	const direct = `local last
+local encounter_intent={movement_points=function(frame,obs)
+ local points={{x=40,y=0,z=0,radiusYards=5,expiresAtUnixMs=frame.clock.unixMs+20000}}
+ if obs.worldObservationRevision=="2" then
+  local e=obs.groundEffects[2]
+  if e then last={x=e.x,y=e.y,z=e.z,radiusYards=e.radiusYards,groundEffectGuid=e.guid,expiresAtUnixMs=frame.clock.unixMs+20000} end
+ end
+ if last then points[#points+1]=last end
+ return points
+end}
+`
+	for _, tc := range []struct{ name, provider string }{{"cloud", retainedPointProvider}, {"direct", direct}} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newMovementPointsActorRig(t, tc.provider+bundle, "4")
+			vm := rig.host.vm
+			obs := pointActorObservation("4")
+			obs["sessionId"] = vm.Status().SessionID
+			obs["mapId"] = 429
+			own := obs["players"].(map[string]any)["4"].(map[string]any)
+			own["mapId"] = obs["mapId"]
+			own["x"] = 8.75 // Inside an eight-yard sphere only when this body's reach is included.
+			obs["targets"].(map[string]any)["100"].(map[string]any)["mapId"] = obs["mapId"]
+			caster := map[string]any{"guid": "101", "entry": 11488, "present": true, "mapKnown": true, "mapId": obs["mapId"]}
+			obs["targets"].(map[string]any)["101"] = caster
+			caster["activeCast"] = map[string]any{"spellId": 22908, "remainingMs": 500, "revision": "1"}
+			caster["factionTemplateHostileToSelf"] = true
+			created := time.Now().UnixMilli() - 1000
+			other, volley := pointObject(created), pointObject(created)
+			other["x"] = 40
+			const volleyGUID = "17365880163140632901"
+			volley["guid"], volley["spellId"], volley["radiusYards"] = volleyGUID, 22908, 8
+			volley["casterGuid"] = caster["guid"]
+			obs["groundEffects"] = []any{other}
+
+			check := func(phase, wantAction string, present bool) {
+				t.Helper()
+				out := pointObserve(t, vm, obs, "encounter").Output
+				action, _ := out["action"].(map[string]any)
+				if action["capability"] != wantAction {
+					t.Fatalf("%s selected %v, want %s", phase, action, wantAction)
+				}
+				rows := out["movementPoints"].(map[string]any)["points"].([]any)
+				var seen, kept int
+				for _, value := range rows {
+					point := value.(map[string]any)
+					if point["groundEffectGuid"] == volleyGUID {
+						seen++
+						if point["x"] != float64(0) || point["y"] != float64(0) || point["z"] != float64(0) ||
+							point["radiusYards"] != float64(8) || point["expiresAtUnixMs"] != float64(created+6000) {
+							t.Fatalf("%s lost received Volley geometry or first-seen clock: %v", phase, point)
+						}
+					} else if point["x"] == float64(40) && point["radiusYards"] == float64(5) {
+						kept++
+					}
+				}
+				if kept != 1 || seen > 1 || (seen == 1) != present || len(rows) != kept+seen {
+					t.Fatalf("%s: unexpectedly changed active points %v", phase, rows)
+				}
+			}
+			check("START without an area object", "offense", false)
+			obs["groundEffects"] = []any{other, volley}
+			check("CREATE", "movement_points_step", true)
+			obs["worldObservationRevision"] = "2"
+			check("repeated area with an actor-retained point", "movement_points_step", true)
+			if tc.name == "direct" {
+				obs["groundEffectsOverflow"] = true
+				check("incomplete area feed retains only the independent authored point", "offense", false)
+				delete(obs, "groundEffectsOverflow")
+			}
+			nav := obs["navigation"].(map[string]any)
+			nav["movementOwner"] = map[string]any{"active": true, "owner": "other"}
+			check("foreign movement owner", "offense", true)
+			nav["movementOwner"] = map[string]any{"active": false}
+			delete(caster, "factionTemplateHostileToSelf")
+			check("unclassified caster", "offense", false)
+			caster["factionTemplateHostileToSelf"] = false
+			check("friendly caster", "offense", false)
+			caster["factionTemplateHostileToSelf"] = true
+			caster["mapId"] = 1
+			check("foreign map", "offense", false)
+			caster["mapId"] = obs["mapId"]
+			volley["firstObservedAtUnixMs"] = strconv.FormatInt(created-6000, 10)
+			check("expired while still visible", "offense", false)
+			volley["firstObservedAtUnixMs"] = strconv.FormatInt(created, 10)
+			obs["groundEffects"] = []any{other}
+			check("DESTROY", "offense", false)
+
+			obs["groundEffects"] = []any{other, volley}
+			seq, err := vm.Enqueue(behavior.Event{Kind: "encounter_observation", Value: obs})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := strconv.FormatUint(seq, 10)
+			rig.stepResponse = map[string]any{"sessionId": vm.Status().SessionID, "selfGuid": "4", "movementPoints": map[string]any{"reason": "already_clear"}}
+			ctx := context.WithValue(context.Background(), policyEncounterVisitKey{}, policyEncounterObservation{visit: 1, sequence: s})
+			_, receipt, err := rig.host.Step(ctx, map[string]any{"kind": "encounter", "observationSequence": s}, nil)
+			if err != nil || receipt == nil || receipt.Outcome != behavior.ActionNotDispatched ||
+				strings.Join(rig.callOrder, ",") != "lease,set,step" || len(rig.stepRequests) != 1 || rig.stepRequests[0]["sequenceId"] != s {
+				t.Fatalf("typed geometry and bounded step: %v, receipt=%v, calls=%v, writes=%v", err, receipt, rig.callOrder, rig.stepRequests)
+			}
+			point := rig.updates[0]["points"].([]any)[0].(map[string]any)
+			if point["groundEffectGuid"] != volleyGUID || point["radiusYards"] != float64(8) ||
+				point["expiresAtUnixMs"] != strconv.FormatInt(created+6000, 10) {
+				t.Fatal("reflected setter lost the original area geometry", point)
+			}
+		})
+	}
+}
+
 func TestMovementPointsExplicitActorProviderRetainsObservedSphereTag(t *testing.T) {
 	bundle := strings.TrimPrefix(acceptedMovementPointsSource(t), retainedPointProvider)
 	for _, tagged := range []bool{false, true} {

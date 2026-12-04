@@ -86,16 +86,41 @@ function M.bind_visible(points,sightings)
     end
     return bound
 end
-function M.project(frame,obs,points)
+function M.project(frame,obs,points,authored)
     if type(points)~="table" or not number(frame.clock.unixMs) then return nil end
-    local active={}
+    local now,active,visible=frame.clock.unixMs,{},authored and {} or nil
+    if visible and obs.groundEffectsSupported==true and obs.groundEffectsOverflow~=true then
+        -- Volley lasts six seconds. Its current area object supplies the center
+        -- and radius; a cast observation alone does not locate the effect.
+        for _,effect in ipairs(obs.groundEffects or {}) do
+            if type(effect)=="table" and type(effect.guid)=="string" and effect.guid~="" and effect.guid~="0" then
+                visible[effect.guid]=effect.spellId
+                if effect.spellId==22908 then
+                    local caster=(obs.targets or {})[effect.casterGuid]
+                    local first=unix_ms(effect.firstObservedAtUnixMs)
+                    if caster and caster.guid==effect.casterGuid and caster.present==true and caster.mapKnown==true and
+                       caster.mapId==obs.mapId and caster.factionTemplateHostileToSelf==true and first and first<=now and now<first+6000 and
+                       number(effect.x) and number(effect.y) and number(effect.z) and number(effect.radiusYards) and effect.radiusYards>0 then
+                        active[#active+1]={x=effect.x,y=effect.y,z=effect.z,radiusYards=effect.radiusYards,
+                            expiresAtUnixMs=first+6000,groundEffectGuid=effect.guid}
+                    end
+                end
+            end
+        end
+    end
     for _,p in ipairs(points) do
         if type(p)~="table" then return nil end
         local expires=p.expiresAtUnixMs or p.expiresAtMs
         if not (number(p.x) and number(p.y) and number(p.z) and number(p.radiusYards) and p.radiusYards>0 and number(expires)) then
             return nil
         end
-        if expires>frame.clock.unixMs then active[#active+1]={x=p.x,y=p.y,z=p.z,radiusYards=p.radiusYards,expiresAtUnixMs=expires,groundEffectGuid=p.groundEffectGuid} end
+        local id=p.groundEffectGuid
+        local spell=visible and visible[tostring(id)]
+        -- Keep ordinary authored points. Object-bound points follow current
+        -- visibility; the Volley rule above already projected that exact GUID.
+        if expires>now and (not visible or not id or id=="0" or id==0 or spell and spell~=22908) then
+            active[#active+1]={x=p.x,y=p.y,z=p.z,radiusYards=p.radiusYards,expiresAtUnixMs=expires,groundEffectGuid=id}
+        end
     end
     return {sessionId=obs.sessionId,selfGuid=obs.selfGuid,mapId=obs.mapId,visitId=obs.visitId,points=active}
 end
