@@ -29,15 +29,16 @@ type writtenPose struct {
 const knockbackGroundSampleAge = 50 * time.Millisecond
 
 type knockbackMotion struct {
-	order     movementinfo.Knockback
-	source    *modv1.WorldPacket
-	launch    movementinfo.Info
-	start     time.Time
-	ackAt     time.Time
-	lastScope *modv1.TransportScope
-	contact   *movementinfo.Info
-	next      <-chan time.Time
-	finished  bool
+	order          movementinfo.Knockback
+	source         *modv1.WorldPacket
+	launch         movementinfo.Info
+	start          time.Time
+	ackAt          time.Time
+	lastScope      *modv1.TransportScope
+	contact        *movementinfo.Info
+	next           <-chan time.Time
+	finished       bool
+	horizontalStop *time.Duration
 }
 
 // All fields are protected by the Session mutex. A new received order
@@ -45,6 +46,7 @@ type knockbackMotion struct {
 type knockbackReports struct {
 	order, ack, land *modv1.WorldPacket
 	contact          *movementinfo.Info
+	horizontalStop   *uint32
 }
 
 func (s *Session) recordOwnPose(scope *modv1.TransportScope, wire []byte) {
@@ -91,10 +93,10 @@ func (s *Session) readKnockback(p *modv1.WorldPacket, landing bool) *modv1.World
 }
 
 func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) {
-	if len(data) > 128 || order.GetTransportScope() == nil {
+	if len(data) > movementinfo.MaxMeasuredKnockbackContact || order.GetTransportScope() == nil {
 		return
 	}
-	i, ok := movementinfo.OwnFrame(data, order.TransportScope.SelfGuid)
+	i, stop, ok := movementinfo.ReadMeasuredKnockbackContact(data, order.TransportScope.SelfGuid)
 	if !ok || i.Time == 0 || i.ExtraFlags != 0 || i.FallTime != 0 || !(i.Flags == 0 || i.BodyWaterEntry(false)) {
 		return
 	}
@@ -105,6 +107,7 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 		return
 	}
 	r.contact = &i
+	r.horizontalStop = stop
 	select {
 	case s.knockbackReady <- struct{}{}:
 	default:
@@ -113,7 +116,14 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 
 func (k *knockbackMotion) point(age time.Duration) buddynav.Point {
 	i := k.launch
-	return buddynav.KnockbackPoint(buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}, math.Atan2(float64(k.order.Sin), float64(k.order.Cos)), float64(k.order.Horizontal), -float64(k.order.Vertical), age)
+	start := buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
+	bearing := math.Atan2(float64(k.order.Sin), float64(k.order.Cos))
+	point := buddynav.KnockbackPoint(start, bearing, float64(k.order.Horizontal), -float64(k.order.Vertical), age)
+	if k.horizontalStop != nil && age >= *k.horizontalStop {
+		clipped := buddynav.KnockbackPoint(start, bearing, float64(k.order.Horizontal), -float64(k.order.Vertical), *k.horizontalStop)
+		point.X, point.Y = clipped.X, clipped.Y
+	}
+	return point
 }
 
 func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
@@ -227,15 +237,28 @@ func (e *engine) startKnockbackPlan() {
 	}
 	i := r.contact
 	age := time.Duration(i.Time) * time.Millisecond
-	q := k.point(age)
+	candidate := *k
+	if r.horizontalStop != nil {
+		at := time.Duration(*r.horizontalStop) * time.Millisecond
+		if k.order.Horizontal <= 0 || at >= age {
+			return
+		}
+		candidate.horizontalStop = &at
+	}
+	q := candidate.point(age)
+	inRange := buddynav.BodyFlightInRange(age, float64(k.order.Horizontal), -float64(k.order.Vertical))
+	if candidate.horizontalStop != nil {
+		inRange = buddynav.BodyFlightInRange(age, 0, -float64(k.order.Vertical)) && buddynav.BodyFlightInRange(*candidate.horizontalStop, float64(k.order.Horizontal), -float64(k.order.Vertical))
+	}
 	// The module rounded first contact up to the next millisecond. Accept
 	// the measured surface within that physical chord and the floor tolerance.
 	tolerance := .06 + (.001 * math.Hypot(float64(k.order.Horizontal), math.Max(61, math.Abs(float64(k.order.Vertical)))))
-	if k.launch.Orientation != i.Orientation || !buddynav.BodyFlightInRange(age, float64(k.order.Horizontal), -float64(k.order.Vertical)) ||
+	if k.launch.Orientation != i.Orientation || !inRange ||
 		math.Hypot(math.Hypot(float64(i.X-q.X), float64(i.Y-q.Y)), float64(i.Z-q.Z)) > tolerance {
 		return
 	}
 	k.contact = i
+	k.horizontalStop = candidate.horizontalStop
 	k.next = time.After(0)
 }
 
@@ -254,13 +277,20 @@ func (e *engine) advanceKnockback() error {
 		i = *k.contact
 		age = end
 		op = opcode.MSGMoveFallLand
+		// The realm's HandleFall consumes elapsed milliseconds even though the
+		// terminal frame no longer carries FALLING or its optional jump fields.
+		i.FallTime = uint32(age.Milliseconds())
 		if i.PitchPresent {
+			i.FallTime = 0
 			op = opcode.MSGMoveStartSwim
 		}
 	} else {
 		q := k.point(age)
 		i.X, i.Y, i.Z = q.X, q.Y, q.Z
 		i.FallTime = uint32(age.Milliseconds())
+		if k.horizontalStop != nil && age >= *k.horizontalStop {
+			i.Jump.XYSpeed = 0
+		}
 	}
 	i.Time = k.launch.Time + uint32(age.Milliseconds())
 	wire, err := movementinfo.MoverFrame(k.order.Mover, i)
@@ -285,7 +315,11 @@ func (e *engine) advanceKnockback() error {
 		}
 		e.s.mu.Unlock()
 	} else {
-		k.next = time.After(max(0, time.Until(k.start.Add(min(age+100*time.Millisecond, end)))))
+		next := min(age+100*time.Millisecond, end)
+		if k.horizontalStop != nil && age < *k.horizontalStop {
+			next = min(next, *k.horizontalStop)
+		}
+		k.next = time.After(max(0, time.Until(k.start.Add(next))))
 	}
 	return nil
 }

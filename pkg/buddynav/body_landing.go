@@ -48,12 +48,20 @@ func traceBodyLanding(ctx context.Context, points []BodyMotionSample, bearing, s
 }
 
 func traceBodyFall(ctx context.Context, points []BodyMotionSample, bearing, speed, initial float64, age time.Duration, settling bool, floor bodyFloor, clear bodyClear, water bodyWater) ([]BodyMotionSample, error) {
+	return traceBodyFallWithHorizontalStop(ctx, points, bearing, speed, initial, age, settling, floor, clear, water, nil)
+}
+
+func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSample, bearing, speed, initial float64, age time.Duration, settling bool, floor bodyFloor, clear bodyClear, water bodyWater, stop *knockbackHorizontalStop) ([]BodyMotionSample, error) {
 	takeoff := points[len(points)-1]
 	offset := age.Seconds()
 	startHeight := bodyElevation(offset, initial)
 	dx, dy := speed*math.Cos(bearing), speed*math.Sin(bearing)
 	pose := func(t float64) Point {
-		return Point{takeoff.Point.X + float32(dx*t), takeoff.Point.Y + float32(dy*t), takeoff.Point.Z + float32(bodyElevation(offset+t, initial)-startHeight)}
+		horizontalAge := t
+		if stop != nil && stop.stopped {
+			horizontalAge = min(horizontalAge, stop.at.Seconds())
+		}
+		return Point{takeoff.Point.X + float32(dx*horizontalAge), takeoff.Point.Y + float32(dy*horizontalAge), takeoff.Point.Z + float32(bodyElevation(offset+t, initial)-startHeight)}
 	}
 	previous := takeoff.Point
 	up := math.Max(0, initial-BodyGravity*offset)
@@ -159,6 +167,46 @@ func traceBodyFall(ctx context.Context, points []BodyMotionSample, bearing, spee
 			q.Z = h
 		}
 		if err := clearBodyMotionSegment(previous, q, bearing, clear); err != nil {
+			if stop != nil && !stop.stopped && speed > 0 && errors.Is(err, errBodyCollision) {
+				// Localize the first blocked swept body chord, then round DOWN to
+				// the physical millisecond clock. No point is pushed through the wall.
+				lo, hi := t, next
+				for n := 0; n < 16; n++ {
+					mid := (lo + hi) / 2
+					check := clearBodyMotionSegment(previous, pose(mid), bearing, clear)
+					if check == nil {
+						lo = mid
+					} else if errors.Is(check, errBodyCollision) {
+						hi = mid
+					} else {
+						return nil, check
+					}
+				}
+				// The earliest measured face must be a horizontal obstruction.
+				// A roof underside cannot acquire wall credit from a later nearby face.
+				if stop.wall == nil {
+					return nil, err
+				}
+				wall, classifyErr := stop.wall(previous, pose(hi), bearing)
+				if classifyErr != nil {
+					return nil, classifyErr
+				}
+				if !wall {
+					return nil, err
+				}
+				at := time.Duration(lo * float64(time.Second)).Truncate(time.Millisecond)
+				stop.at, stop.stopped = at, true
+				// The entire plan is measured before any continuation is written.
+				// Remove an unreported sub-millisecond sample beyond the clipped point.
+				for len(points) > 1 && points[len(points)-1].At > takeoff.At+at {
+					points = points[:len(points)-1]
+				}
+				previous, t = pose(at.Seconds()), at.Seconds()
+				if takeoff.At+at > points[len(points)-1].At {
+					points = append(points, BodyMotionSample{At: takeoff.At + at, Point: previous, Settling: settling, FallTime: age + at})
+				}
+				continue
+			}
 			return nil, fmt.Errorf("body landing corridor at %gs: %v to %v: %w", next, previous, q, err)
 		}
 		elapsed := time.Duration(next * float64(time.Second))

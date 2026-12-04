@@ -34,7 +34,8 @@ func (s *Service) measureKnockback(ctx context.Context, packet *modv1.WorldPacke
 		return
 	}
 	start := buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
-	points, err := buddynav.PlanKnockbackContext(ctx, dir, packet.TransportScope.MapId, start, math.Atan2(float64(k.Sin), float64(k.Cos)), float64(k.Horizontal), -float64(k.Vertical))
+	plan, err := buddynav.PlanKnockbackContactContext(ctx, dir, packet.TransportScope.MapId, start, math.Atan2(float64(k.Sin), float64(k.Cos)), float64(k.Horizontal), -float64(k.Vertical))
+	points := plan.Path
 	if err != nil || len(points) < 2 {
 		return
 	}
@@ -48,7 +49,7 @@ func (s *Service) measureKnockback(ctx context.Context, packet *modv1.WorldPacke
 		contact.Flags = movementinfo.SwimmingFlag
 		contact.PitchPresent = true
 	}
-	wire, err := movementinfo.MoverFrame(k.Mover, contact)
+	wire, err := movementinfo.MeasuredKnockbackContact(k.Mover, contact, plan.HorizontalStopped, uint32(plan.HorizontalStopAt/time.Millisecond))
 	if err == nil {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.KnockbackContactTrailer, string(wire)))
 	}

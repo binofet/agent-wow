@@ -480,6 +480,11 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 	if !noopClear && !waterNoop {
 		e.transport.observe(op, body)
 	}
+	if k := e.impulse; k != nil && k.lastScope != nil && !sameTransferVisit(k.lastScope, e.transport.scope) {
+		// The old physical visit is gone, not landed. Retain its actual ACK and
+		// absence of a landing; it cannot own a later body's protocol or input.
+		k.finished, k.next = true, nil
+	}
 	e.canFly.enterVisit(e.transport.scope)
 	e.waterWalk.enterVisit(e.transport.scope)
 	e.rates.enterVisit(e.transport.scope)

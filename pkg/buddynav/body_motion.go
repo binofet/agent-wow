@@ -52,9 +52,10 @@ func KnockbackPoint(start Point, bearing, horizontal, initial float64, elapsed t
 }
 
 type bodyFallSource struct {
-	elapsed time.Duration
-	initial float64
-	impulse bool
+	elapsed        time.Duration
+	initial        float64
+	impulse        bool
+	horizontalStop *knockbackHorizontalStop
 }
 
 // PlanBodyGravityContext measures gravity from an unsupported observed pose
@@ -70,12 +71,37 @@ func PlanBodyGravityContext(ctx context.Context, dataDir string, mapID uint32, s
 
 // PlanKnockbackContext measures an actual server impulse to its first
 // physical contact. Initial velocity is positive upward in world coordinates.
+type KnockbackContact struct {
+	Path              []BodyMotionSample
+	HorizontalStopped bool
+	HorizontalStopAt  time.Duration
+}
+
+type knockbackHorizontalStop struct {
+	wall    func(Point, Point, float64) (bool, error)
+	stopped bool
+	at      time.Duration
+}
+
 func PlanKnockbackContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, horizontal, initial float64) ([]BodyMotionSample, error) {
+	contact, err := PlanKnockbackContactContext(ctx, dataDir, mapID, start, bearing, horizontal, initial)
+	return contact.Path, err
+}
+
+// A swept wall can cancel horizontal momentum without becoming a ground
+// contact. Vertical gravity retains the original impulse's elapsed clock.
+// A ceiling or any remaining blocked vertical corridor is still rejected.
+func PlanKnockbackContactContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, horizontal, initial float64) (KnockbackContact, error) {
 	if math.IsNaN(horizontal) || math.IsInf(horizontal, 0) || horizontal < 0 || horizontal > MaxRouteLength ||
 		math.IsNaN(initial) || math.IsInf(initial, 0) || math.Abs(initial) > math.Sqrt(4*BodyGravity*worldVerticalLimit) {
-		return nil, errors.New("impulse exceeds measured map envelope")
+		return KnockbackContact{}, errors.New("impulse exceeds measured map envelope")
 	}
-	return planBodyMotionContext(ctx, dataDir, mapID, start, bearing, horizontal, 0, false, true, &bodyFallSource{initial: initial, impulse: true})
+	stop := &knockbackHorizontalStop{}
+	path, err := planBodyMotionContext(ctx, dataDir, mapID, start, bearing, horizontal, 0, false, true, &bodyFallSource{initial: initial, impulse: true, horizontalStop: stop})
+	if err != nil {
+		return KnockbackContact{}, err
+	}
+	return KnockbackContact{Path: path, HorizontalStopped: stop.stopped, HorizontalStopAt: stop.at}, nil
 }
 
 func planBodyMotionContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, speed float64, duration time.Duration, jump, allowDrop bool, gravity *bodyFallSource) ([]BodyMotionSample, error) {
@@ -180,7 +206,15 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 				return false, nil
 			}
 		}
-		clear, err := p.floors.lineOfSight(ctx, a, b)
+		var clear bool
+		var err error
+		if gravity != nil && gravity.impulse {
+			// Collision localization must not turn a sub-centimetre wall chord
+			// into the ordinary spell-LOS short-distance shortcut.
+			clear, err = p.floors.lineOfSightAtMinimum(ctx, a, b, 0)
+		} else {
+			clear, err = p.floors.lineOfSight(ctx, a, b)
+		}
 		if err != nil || !clear || surface == nil {
 			return clear, err
 		}
@@ -193,7 +227,8 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		if gravity != nil {
 			feet := bodyFootprintFloor(floor)
 			if gravity.impulse {
-				path, err := traceBodyFall(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, feet, clear, water)
+				gravity.horizontalStop.wall = func(a, b Point, bearing float64) (bool, error) { return p.floors.knockbackWall(ctx, a, b, bearing) }
+				path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, feet, clear, water, gravity.horizontalStop)
 				if err != nil {
 					return nil, err
 				}
