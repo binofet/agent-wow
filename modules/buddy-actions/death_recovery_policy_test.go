@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -193,5 +194,73 @@ func TestDeathActionsValidateIdentityAndNeverReplayUnknown(t *testing.T) {
 	}
 	if countOpcode(f, opcode.CMSGRepopRequest) != 2 {
 		t.Fatal(f.packets)
+	}
+}
+
+func TestReleaseObservedDeathWithoutPositionKeepsItsOneShotCustody(t *testing.T) {
+	for _, mode := range []string{"written", "unknown", "nonfinite", "alive", "ghost", "unknown life", "unknown health", "foreign body", "old epoch", "interaction"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _ := recoveryRig(t)
+			s.EncounterObservation(context.Background(), &emptypb.Empty{})
+			q := &actionsv1.DeathActionRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, DeathEpoch: s.recovery.state.DeathEpoch}
+			f.world.Self.PositionKnown = false
+			f.world.Self.PositionRevision++
+			f.world.Self.X = 99
+			if mode == "written" {
+				s.posKnown = false
+			} else if mode == "unknown" {
+				s.posKnown = true
+				s.pos = position{x: 12, y: 13, z: 14}
+			}
+			priorPosition, priorKnown := s.pos, s.posKnown
+			switch mode {
+			case "unknown":
+				f.failSend = true
+			case "nonfinite":
+				f.world.Self.PositionKnown = true
+				f.world.Self.X = float32(math.Inf(1))
+			case "alive":
+				f.world.Self.Alive = true
+				f.world.Self.Health = 100
+			case "ghost":
+				f.world.Self.PlayerFlags = ghostFlag
+			case "unknown life":
+				f.world.Self.AliveKnown = false
+			case "unknown health":
+				f.world.Self.HealthKnown = false
+			case "foreign body":
+				f.world.Self.Guid++
+			case "old epoch":
+				q.DeathEpoch++
+			case "interaction":
+				s.state.InteractionOwner = "trade"
+			}
+			_, err := s.ReleaseSpirit(context.Background(), q)
+			allowed := mode == "written" || mode == "unknown" || mode == "nonfinite"
+			if !allowed {
+				if status.Code(err) != codes.FailedPrecondition || countOpcode(f, opcode.CMSGRepopRequest) != 0 {
+					t.Fatal("unsafe release", err, f.packets)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal("coordinate-free release rejected known death", err)
+			}
+			if s.pos != priorPosition || s.posKnown != priorKnown {
+				t.Fatal("coordinate-free release invented or replaced native position", s.pos, s.posKnown, priorPosition, priorKnown)
+			}
+			for i := 0; i < 3; i++ {
+				if _, err = s.ReleaseSpirit(context.Background(), q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if countOpcode(f, opcode.CMSGRepopRequest) != 1 || !s.recovery.state.ReleaseAttempted || s.recovery.state.ReleaseWritten != (mode != "unknown") {
+				t.Fatal("lost release custody", s.stateLocked(), f.packets)
+			}
+			f.world.Self.PlayerFlags = ghostFlag
+			if _, err = s.QueryCorpse(context.Background(), q); status.Code(err) != codes.FailedPrecondition || countOpcode(f, opcode.MSGCorpseQuery) != 0 {
+				t.Fatal("weakened coordinate-dependent query", err, f.packets)
+			}
+		})
 	}
 }
