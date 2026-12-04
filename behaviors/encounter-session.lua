@@ -775,10 +775,12 @@ local function decide_encounter(frame)
     end
     if active_melee then
         local held = targets[active_melee]
+        -- A pending approach still owns the unengaged swing it was moving.
+        local hold=directive.holdObjectiveSwing==active_melee and (not out.focusGuid or out.focusGuid==active_melee)
         if obs.targetProtectionOverflow == true or not alive(held) or held.protected or pulse_radius(obs,active_melee) or
-           not (held.engaged or held.pullRequested) or active_melee ~= out.focusGuid then
+           not hold and (not (held.engaged or held.pullRequested) or active_melee ~= out.focusGuid) then
             out.action = proposal(obs, "melee_stop", active_melee)
-        else
+        elseif not hold then
             local strike = damage_spell(obs, obs.targets[active_melee], {instant_only=true})
             local rank = strike and (obs.spells or {})[tostring(strike)]
             if rank and rank.weaponStrike == true then

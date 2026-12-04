@@ -308,12 +308,12 @@ func TestOrdinaryMeleePullRequiresCurrentRangeAndLOS(t *testing.T) {
 }
 
 func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
-	for _, mode := range []string{"active", "stopped", "stopped_in_reach", "ambiguous_idle"} {
+	for _, mode := range []string{"active", "active_unresolved", "stopped", "stopped_in_reach", "stopped_then_moved", "ambiguous_idle"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			target := fallbackGUID(fallbackNPC)
 			npc := obs.Targets[target]
-			npc.MeleeReady = true
+			npc.MeleeReady, npc.PositionRevision = true, 4
 			obs.MeleeKnown, obs.Spells = true, nil
 			ready := &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Ready: true, Phase: "in_position"}
 			obs.TargetMovement = ready
@@ -341,10 +341,10 @@ func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
 			// still far away. A moving target can create the same state today.
 			npc.X = 10
 			obs.TargetMovement = nil
-			if mode == "stopped_in_reach" {
+			if mode == "stopped_in_reach" || mode == "stopped_then_moved" {
 				npc.X, obs.TargetMovement = 1, ready
 			}
-			if mode == "active" {
+			if mode == "active" || mode == "active_unresolved" {
 				obs.ActiveMeleeTargetGuid = fallbackNPC
 				npc.MeleeReady = false
 			}
@@ -367,8 +367,31 @@ func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
 			if a := get(q); a["capability"] != "approach_target" || a["targetGuid"] != target || a["requireLos"] != true || q.Output["actionRequestId"] == nil {
 				t.Fatal("did not approach the already authorized target", a)
 			}
-			if mode == "stopped_in_reach" {
+			if mode == "active_unresolved" {
+				receipt(q, behavior.ActionSettledUnverified, "transport_unconfirmed_no_retry")
+				for i := 0; i < 2; i++ {
+					q = objectiveTick(t, p, obs, "waiting_for_action_receipt")
+					if get(q) != nil {
+						t.Fatal("uncertain approach emitted a new input", get(q))
+					}
+				}
+				return
+			}
+			if mode == "stopped_in_reach" || mode == "stopped_then_moved" {
 				receipt(q, behavior.ActionSettledUnverified, "dispatch_unconfirmed_no_retry")
+				if mode == "stopped_then_moved" {
+					npc.X = 10
+					q = objectiveTick(t, p, obs, "waiting_for_checked_target_position")
+					if get(q) != nil {
+						t.Fatal("changed coordinates without a fresh revision authorized a repeat", get(q))
+					}
+					npc.PositionRevision++
+					q = objectiveTick(t, p, obs, "waiting_for_action_receipt")
+					if get(q)["capability"] != "approach_target" {
+						t.Fatal("did not track positively displaced guardian", get(q))
+					}
+					receipt(q, behavior.ActionSettledUnverified, "transport_written")
+				}
 			} else {
 				receipt(q, behavior.ActionSettledUnverified, "transport_written")
 			}

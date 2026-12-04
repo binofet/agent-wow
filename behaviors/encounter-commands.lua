@@ -144,10 +144,27 @@ local function confirmed_swing(o)
        p.target_guid==o.selected and p.visit_id==o.visitId then return receipt end
 end
 
-local function current_position_check(o)
+local function objective_pose(unit,map)
+    if not unit or not unit.present or not unit.positionKnown or unit.positionInferred or unit.positionEstimated or
+       not unit.mapKnown or unit.mapId~=map or not guid(unit.positionRevision) then return end
+    return {revision=unit.positionRevision,x=unit.x or 0,y=unit.y or 0,z=unit.z or 0,o=unit.orientation or 0}
+end
+
+local function changed_pose(old,unit,map)
+    if type(old)~="table" or not guid(old.revision) then return false end
+    local p=objective_pose(unit,map)
+    return p and (#p.revision>#old.revision or #p.revision==#old.revision and p.revision>old.revision) and
+        (p.x~=old.x or p.y~=old.y or p.z~=old.z or p.o~=old.o)
+end
+
+local function current_position_check(o,obs)
     local check=o.positionCheck
     local swing=confirmed_swing(o)
-    if check and check.target==o.selected and check.swing==(swing and swing.action_id) then return check end
+    if check and not check.superseded and check.target==o.selected and check.swing==(swing and swing.action_id) then
+        if changed_pose(check.bodyPose,(obs.players or {})[o.selfGuid],o.mapId) or
+           changed_pose(check.targetPose,(obs.targets or {})[o.selected],o.mapId) then return nil,true end
+        return check
+    end
 end
 
 local function objective_wait(o,frame,obs,in_combat)
@@ -160,7 +177,7 @@ local function objective_wait(o,frame,obs,in_combat)
     if in_combat then return "defending_current_encounter" end
     local self=(obs.players or {})[o.selfGuid]
     local move=obs.targetMovement or {}
-    local check=current_position_check(o)
+    local check=current_position_check(o,obs)
     if check and not o.defeated[o.selected] and
        (not self or not self.movementKnown or self.moving or move.phase~="in_position" or not movement or
         not movement.matches_target_position or not movement.matches_target_position(move,o.visitId,o.selected,check.request)) then
@@ -224,7 +241,7 @@ local function objective_status(frame,obs,out,busy,directive)
         if o.issued and (not swing or a.capability~="approach_target" and
             (a.capability~="melee_start" or o.positionedSwing~=swing.action_id)) then
             out.action=nil;reason="waiting_for_engagement"
-        elseif a.capability=="approach_target" and current_position_check(o) then
+        elseif a.capability=="approach_target" and current_position_check(o,obs) then
             out.action=nil;reason="waiting_for_checked_target_position"
         elseif busy or (out.consumable or {}).hold then out.action=nil;reason="waiting_for_current_work"
         else
@@ -234,6 +251,10 @@ local function objective_status(frame,obs,out,busy,directive)
             end
             out.actionRequestId="lead:"..o.id..":"..state.sequence
             o.operation={id=out.actionRequestId,kind=a.capability,approach=a.capability=="approach_target" and a or nil}
+            if o.operation.approach then
+                o.operation.bodyPose=objective_pose((obs.players or {})[o.selfGuid],o.mapId)
+                o.operation.targetPose=objective_pose((obs.targets or {})[o.selected],o.mapId)
+            end
             if a.capability~="approach_target" then o.issued=true end
         end
     end
@@ -284,6 +305,7 @@ local function on_event(event,current)
                    payload.phase~="outcome_unconfirmed_no_retry" and payload.phase~="transport_unconfirmed_no_retry" then
                     if op.kind=="approach_target" then
                         o.approach=o.selected
+                        if o.positionCheck then o.positionCheck.superseded=true end
                         if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
                     elseif op.kind=="melee_start" and outcome=="confirmed" then
                         o.meleeStart=event.receipt
@@ -295,7 +317,8 @@ local function on_event(event,current)
                        payload.phase=="dispatch_unconfirmed_no_retry" then
                     -- A no-packet native range/LOS check has no later effect receipt.
                     -- Keep its outcome; only fresh exact readiness may authorize a different action.
-                    o.positionCheck={target=o.selected,request=op.approach,receipt=event.receipt,swing=o.meleeStart and o.meleeStart.action_id}
+                    o.positionCheck={target=o.selected,request=op.approach,receipt=event.receipt,swing=o.meleeStart and o.meleeStart.action_id,
+                        bodyPose=op.bodyPose,targetPose=op.targetPose}
                     if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
                     o.operation=nil
                 elseif outcome=="not_dispatched" or outcome=="failed" then
@@ -596,11 +619,18 @@ local function queue_intent(obs,frame,in_combat)
         local swing=o.issued and confirmed_swing(o)
         local pursuing=swing and obs.meleeKnown==true and (obs.activeMeleeTargetGuid==id or npc and npc.meleeReady==true)
         if id and state.sequence~=o.selectedAt and not o.defeated[id] and (not o.issued or pursuing) and not out.pullGuid and
-           not objective_wait(o,frame,obs,in_combat) and alive(npc) and npc.entry==o.observed[id] and
+           alive(npc) and npc.entry==o.observed[id] and
            npc.attackable and not npc.protected and not out.controlTargets[id] and inside_objective(o,npc) and
            (not encounter_priors or encounter_priors.admission(obs,id)) then
-            out.pullGuid,out.objectivePull=id,id
-            out.recheckMeleeStart=swing and obs.activeMeleeTargetGuid~=id and o.positionedSwing~=swing.action_id
+            local waiting=objective_wait(o,frame,obs,in_combat)
+            if not waiting then
+                out.pullGuid,out.objectivePull=id,id
+                local _,moved=current_position_check(o,obs)
+                out.recheckMeleeStart=moved or swing and obs.activeMeleeTargetGuid~=id and o.positionedSwing~=swing.action_id
+            elseif waiting=="waiting_for_action_receipt" and o.operation and swing and not in_combat and
+                   obs.activeMeleeTargetGuid==id then
+                out.holdObjectiveSwing=id
+            end
         end
     end
     return out
