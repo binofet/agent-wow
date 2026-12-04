@@ -1090,7 +1090,8 @@ local function movement_points(frame)
     local current=observation
     if not encounter_movement_points or not current or current.sessionId~=frame.session_id or
        frame.input.observationSequence~=state.sequence or not host_can_decide(current) or not current_visit(current) then return nil end
-    local input=encounter_movement_points.project(frame,current,authored_points(frame,current))
+    local authored=type(intent.cloud_points)=="function" or type(intent.movement_points)=="function"
+    local input=encounter_movement_points.project(frame,current,authored_points(frame,current),authored)
     if input then
         if (current.navigation or {}).creatureClearancesSupported==true then
             local engaged={}
@@ -1107,7 +1108,6 @@ local function movement_points(frame)
             for _,aura in ipairs(current.protectedAuras or {}) do engaged[aura.targetGuid]=false end
             input.creatureClearances=encounter_movement_points.creature_clearances(current,engaged)
         end
-        local authored=type(intent.cloud_points)=="function" or type(intent.movement_points)=="function"
         for _,p in ipairs(authored and pulse_points(frame,current) or {}) do
             -- Native ordinary points are level disks. Project the pulse's
             -- sphere onto this body's current elevation; the source NPC is
