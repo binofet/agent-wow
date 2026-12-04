@@ -37,6 +37,7 @@ const (
 	BuddyInventory_EatBuffFood_FullMethodName          = "/warcraftbuddy.inventory.v1.BuddyInventory/EatBuffFood"
 	BuddyInventory_OnPacket_FullMethodName             = "/warcraftbuddy.inventory.v1.BuddyInventory/OnPacket"
 	BuddyInventory_BeforeLogout_FullMethodName         = "/warcraftbuddy.inventory.v1.BuddyInventory/BeforeLogout"
+	BuddyInventory_RollResults_FullMethodName          = "/warcraftbuddy.inventory.v1.BuddyInventory/RollResults"
 )
 
 // BuddyInventoryClient is the client API for BuddyInventory service.
@@ -59,6 +60,7 @@ type BuddyInventoryClient interface {
 	EatBuffFood(ctx context.Context, in *EatBuffFoodRequest, opts ...grpc.CallOption) (*EatBuffFoodReceipt, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	BeforeLogout(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	RollResults(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GroupRollResults, error)
 }
 
 type buddyInventoryClient struct {
@@ -229,6 +231,16 @@ func (c *buddyInventoryClient) BeforeLogout(ctx context.Context, in *emptypb.Emp
 	return out, nil
 }
 
+func (c *buddyInventoryClient) RollResults(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GroupRollResults, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GroupRollResults)
+	err := c.cc.Invoke(ctx, BuddyInventory_RollResults_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // BuddyInventoryServer is the server API for BuddyInventory service.
 // All implementations must embed UnimplementedBuddyInventoryServer
 // for forward compatibility.
@@ -249,6 +261,7 @@ type BuddyInventoryServer interface {
 	EatBuffFood(context.Context, *EatBuffFoodRequest) (*EatBuffFoodReceipt, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	BeforeLogout(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
+	RollResults(context.Context, *emptypb.Empty) (*GroupRollResults, error)
 	mustEmbedUnimplementedBuddyInventoryServer()
 }
 
@@ -306,6 +319,9 @@ func (UnimplementedBuddyInventoryServer) OnPacket(context.Context, *v1.WorldPack
 }
 func (UnimplementedBuddyInventoryServer) BeforeLogout(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method BeforeLogout not implemented")
+}
+func (UnimplementedBuddyInventoryServer) RollResults(context.Context, *emptypb.Empty) (*GroupRollResults, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method RollResults not implemented")
 }
 func (UnimplementedBuddyInventoryServer) mustEmbedUnimplementedBuddyInventoryServer() {}
 func (UnimplementedBuddyInventoryServer) testEmbeddedByValue()                        {}
@@ -616,6 +632,24 @@ func _BuddyInventory_BeforeLogout_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyInventory_RollResults_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyInventoryServer).RollResults(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyInventory_RollResults_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyInventoryServer).RollResults(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // BuddyInventory_ServiceDesc is the grpc.ServiceDesc for BuddyInventory service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -686,6 +720,10 @@ var BuddyInventory_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "BeforeLogout",
 			Handler:    _BuddyInventory_BeforeLogout_Handler,
+		},
+		{
+			MethodName: "RollResults",
+			Handler:    _BuddyInventory_RollResults_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
