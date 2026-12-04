@@ -535,16 +535,19 @@ local function action(obs,sequence,target,options,stop)
         selfGuid=obs.selfGuid,targetGuid=target,visitId=obs.visitId,observationSequence=sequence,
         rangeYards=options.rangeYards,minRangeYards=options.minRangeYards,clearanceTargetGuids=options.clearanceTargetGuids,clearanceYards=options.clearanceYards,requireLos=options.requireLos == true,behind=options.behind == true}
 end
-function M.matches_target_position(view,visit,target,options)
+function M.matches_target_request(view,visit,target,options)
     local radius=options.rangeYards
     if not number(radius) or radius<=0 then return false end
-    local validated = view.targetGuid == target and view.visitId == visit and view.ready == true and
+    local validated = view.targetGuid == target and view.visitId == visit and
         math.abs((view.rangeYards or 0)-radius)<=.00001*math.max(1,radius) and math.abs((view.minRangeYards or 0)-(options.minRangeYards or 0))<=.00001*math.max(1,radius) and
         math.abs((view.clearanceYards or 0)-(options.clearanceYards or 0))<=.00001*math.max(1,radius) and (view.requireLos == true) == (options.requireLos == true) and
         (view.behind == true) == (options.behind == true)
     local expected,actual=options.clearanceTargetGuids or {},view.clearanceTargetGuids or {}
     if #expected~=#actual then validated=false else for i,id in ipairs(expected) do if actual[i]~=id then validated=false end end end
     return validated
+end
+function M.matches_target_position(view,visit,target,options)
+    return view.ready == true and M.matches_target_request(view,visit,target,options)
 end
 local clearance_melee
 function M.decide(obs,sequence,target,options)

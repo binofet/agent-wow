@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Send public worldserver console commands over the maintained Quasar SSH transport."""
-import os,subprocess,sys,json
+"""Send public worldserver console commands over the configured SSH transport."""
+import os,subprocess,sys,json,shlex
 commands=sys.argv[1:]
 assert commands and all('\n' not in x and '\r' not in x for x in commands)
 script='''import socket,subprocess,time,re,json
@@ -21,4 +21,10 @@ s.close()
 text=re.sub(r'\\x1b\\[[0-9;?]*[A-Za-z]','',out.decode(errors='replace'))
 print(text[:12000])
 '''.replace('COMMANDS',repr(commands))
-subprocess.run(['ssh','-i',os.path.expanduser('~/.ssh/id_ed5519_quasar'),'-o','IdentitiesOnly=yes','-o','BatchMode=yes','quasar','cd /home/jmax/dev/warcraft_buddy && python3 -'],input=script,text=True,check=True)
+host = os.environ.get("AGENT_WOW_SERVER_SSH_HOST", "")
+root = os.environ.get("AGENT_WOW_SERVER_ROOT", "")
+if not host or host.startswith("-") or not root.startswith("/"):
+    raise SystemExit("Set AGENT_WOW_SERVER_SSH_HOST and absolute AGENT_WOW_SERVER_ROOT before using the remote console")
+identity = os.environ.get("AGENT_WOW_SERVER_SSH_IDENTITY")
+ssh = ["ssh"] + (["-i", os.path.expanduser(identity), "-o", "IdentitiesOnly=yes"] if identity else [])
+subprocess.run(ssh + ["-o", "BatchMode=yes", host, "cd " + shlex.quote(root) + " && python3 -"], input=script, text=True, check=True)
