@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""General public realm-console and Quasar SSH access for existing developer tools."""
+"""General public realm-console and configured SSH access for existing developer tools."""
 import argparse
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-HOST = 'quasar'
-REMOTE_ROOT = '/home/jmax/dev/warcraft_buddy'
+HOST = os.environ.get("AGENT_WOW_SERVER_SSH_HOST", "")
+REMOTE_ROOT = os.environ.get("AGENT_WOW_SERVER_ROOT", "")
 TRANSPORT = ROOT/'dev/realm-console'
-SSH = ['ssh', '-i', str(Path.home()/'.ssh/id_ed5519_quasar'), '-o', 'IdentitiesOnly=yes',
-       '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', HOST]
+IDENTITY = os.environ.get("AGENT_WOW_SERVER_SSH_IDENTITY")
+SSH = ["ssh"] + (["-i", str(Path(IDENTITY).expanduser()), "-o", "IdentitiesOnly=yes"] if IDENTITY else [])
+SSH += ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", HOST]
 NAMES = {1:'Arlen', 3:'Joel', 4:'Mira', 5:'Rook', 8:'Nixwick'}
 
 
@@ -20,7 +22,7 @@ def capabilities():
     return dict(cli=str(ROOT/'dev/server-admin'), sshHost=HOST, remoteProjectRoot=REMOTE_ROOT,
         console='dev/server-admin console "help" "server info"',
         ssh='dev/server-admin ssh "uname -a; pwd"', rescue='dev/server-admin rescue --guid 8',
-        connectionVerified=False,
+        connectionVerified=False, connectionConfigured=bool(HOST and not HOST.startswith("-") and Path(REMOTE_ROOT).is_absolute()),
         boundary='Use public realm commands and client project tools; project agreements prohibit server database/configuration/source changes and secret access.')
 
 
@@ -40,9 +42,11 @@ def console(commands):
 
 
 def ssh(commands):
+    if not HOST or HOST.startswith("-") or not Path(REMOTE_ROOT).is_absolute():
+        raise ValueError("Set AGENT_WOW_SERVER_SSH_HOST and absolute AGENT_WOW_SERVER_ROOT before SSH")
     if not commands or any('\0' in x for x in commands):raise ValueError('SSH command required')
     command=commands[0] if len(commands)==1 else shlex.join(commands)
-    return dict(run([*SSH,'cd '+shlex.quote(REMOTE_ROOT)+' && '+command]), channel='quasar_ssh')
+    return dict(run([*SSH,'cd '+shlex.quote(REMOTE_ROOT)+' && '+command]), channel='configured_ssh')
 
 
 def rescue(guid, owner_guid=3):
