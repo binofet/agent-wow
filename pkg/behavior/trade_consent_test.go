@@ -16,7 +16,7 @@ func tradeConsentSource(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return withClassModules(string(data))
+	return string(data)
 }
 
 func tradeConsentFrame() map[string]any {

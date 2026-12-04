@@ -48,7 +48,7 @@ func tradeServicePriorAttempt(frame map[string]any) map[string]any {
 }
 
 func TestTradeServicePreparationActualFactsAndRetainedAttempt(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	cases := []struct {
 		name string
 		edit func(map[string]any)
@@ -115,7 +115,7 @@ func TestTradeServicePreparationActualFactsAndRetainedAttempt(t *testing.T) {
 }
 
 func TestTradeServicePreparationSignedSkillAndKnownReference(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	for _, tc := range []struct {
 		name                 string
 		temporary, permanent int
@@ -146,7 +146,7 @@ func TestTradeServicePreparationSignedSkillAndKnownReference(t *testing.T) {
 }
 
 func TestTradeServicePreparationIncompleteMalformedOrForeignFactsWait(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	cases := map[string]func(map[string]any){
 		"missing_mode":            func(f map[string]any) { delete(f, "kind") },
 		"wrong_mode":              func(f map[string]any) { f["kind"] = "accept" },
@@ -229,7 +229,7 @@ func tradeServiceMissingCastTimeInitializationResult(t *testing.T, source string
 }
 
 func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	r := disposalArmorSemanticRuntime(t, source)
 	frame := tradeServicePreparationFrame()
 	// This standalone turn can exhaust its 5ms decision budget without output.
@@ -262,7 +262,7 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 }
 
 func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedGUID(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	frame := tradeServicePreparationFrame()
 	trade := frame["trade"].(map[string]any)
 	own, partner := make([]any, 6), make([]any, 7)
@@ -288,4 +288,12 @@ func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedG
 	tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "prepare")
 	frame["service"].(map[string]any)["itemGuid"] = "4611686018427387905"
 	tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+}
+
+// A standalone ordinary-consent policy stays usable without class modules;
+// its class-specific service path must retain the item and refuse preparation.
+func TestTradeServicePreparationWithoutClassDependencyRefuses(t *testing.T) {
+	source := tradeConsentSource(t)
+	r := disposalArmorSemanticRuntime(t, source)
+	tradeConsentResult(t, r, source, tradeServicePreparationFrame(), "wait")
 }
