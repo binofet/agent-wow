@@ -62,17 +62,21 @@ func (p *worldWire) read() (uint32, []byte, error) {
 	return op, body, nil
 }
 
-func (p *worldWire) write(op uint16, body []byte) error {
-	size := len(body) + 2
-	if size > worldconn.MaxPacketSize {
-		return errors.New("playback packet exceeds the supported size")
-	}
+func worldHeader(op uint16, size int) []byte {
 	header := make([]byte, 0, 5)
 	if size > 0x7fff {
 		header = append(header, 0x80|byte(size>>16))
 	}
 	header = append(header, byte(size>>8), byte(size))
-	header = binary.LittleEndian.AppendUint16(header, op)
+	return binary.LittleEndian.AppendUint16(header, op)
+}
+
+func (p *worldWire) write(op uint16, body []byte) error {
+	size := len(body) + 2
+	if size > worldconn.MaxPacketSize {
+		return errors.New("playback packet exceeds the supported size")
+	}
+	header := worldHeader(op, size)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -96,6 +100,29 @@ func (p *worldWire) write(op uint16, body []byte) error {
 		p.wireCapture.SyntheticServer(op, body)
 	}
 	return nil
+}
+
+// Carry a real control-return frame without allowing the copied viewer to
+// retain input. The original and local control-off frame share one socket write.
+func (p *worldWire) relayControlWithoutLocalMovement(original []byte, guidSize int) error {
+	off := append(bytes.Clone(original[:guidSize]), 0)
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	first := worldHeader(opcode.SMSGClientControlUpdate, len(original)+2)
+	second := worldHeader(opcode.SMSGClientControlUpdate, len(off)+2)
+	if p.send != nil {
+		p.send.XORKeyStream(first, first)
+		p.send.XORKeyStream(second, second)
+	}
+	if p.trace {
+		log.Print("replay → viewer SMSG_CLIENT_CONTROL_UPDATE (source and local control off)")
+	}
+	packet := append(first, original...)
+	packet = append(packet, second...)
+	return writeFull(p.Conn, append(packet, off...))
 }
 
 func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr error) {

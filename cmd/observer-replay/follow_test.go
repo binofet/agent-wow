@@ -127,7 +127,7 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	read(opcode.SMSGLoginVerifyWorld, position)
 	read(opcode.SMSGActionButtons, buttons)
 	read(opcode.SMSGCompressedUpdateObject, create)
-	read(opcode.SMSGForceMoveRoot, append(packedGUID(who.GUID), 0, 0, 0, 0))
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
 	nextPose := ViewPose{MapID: 430, X: 5, Y: -17, Z: 19, Orientation: 1}
 	nextPosition := liveWorldPosition(nextPose)
 	transfer := binary.LittleEndian.AppendUint32(nil, nextPose.MapID)
@@ -146,16 +146,21 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	}
 	_, _ = handleViewerRequest(world, opcode.MSGMoveWorldportAck, nil)
 	read(opcode.SMSGCompressedUpdateObject, nextCreate)
-	read(opcode.SMSGForceMoveRoot, append(packedGUID(who.GUID), 1, 0, 0, 0))
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
 	move = append(packedGUID(who.GUID), liveMovementInfo(nextPosition[4:], 6)...)
 	file.ClientMovement(opcode.MSGMoveHeartbeat, move)
 	_ = b.SetReadDeadline(time.Now().Add(time.Second))
 	op, body, err := copied.ReadPacket()
-	groundPose := viewerMovement(packedGUID(who.GUID), move, 2, 0)
+	groundPose := liveSelfMove(who, nextPose, 0, 0)
 	if err != nil || op != opcode.MSGMoveTeleportAck || len(body) != len(groundPose) ||
+		!bytes.Equal(body[:len(packedGUID(who.GUID))+10], groundPose[:len(packedGUID(who.GUID))+10]) ||
 		!bytes.Equal(body[len(body)-20:], groundPose[len(groundPose)-20:]) {
 		t.Fatalf("own pose projection %x opcode=%#x err=%v", body, op, err)
 	}
+	sourceControl := append(packedGUID(who.GUID), 1)
+	file.Server(opcode.SMSGClientControlUpdate, sourceControl)
+	read(opcode.SMSGClientControlUpdate, sourceControl)
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
 	nameBody := append(packedGUID(3), []byte("\x00Joel\x00\x00\x01\x00\x01\x00")...)
 	file.Server(opcode.SMSGNameQueryResponse, nameBody)
 	err = file.Finish(true)
@@ -224,7 +229,7 @@ func TestFollowCaptureDistinguishesViewerSocketCloseFromSourceEnd(t *testing.T) 
 
 			_ = client.SetReadDeadline(time.Now().Add(time.Second))
 			copied := worldconn.New(client)
-			for _, want := range []uint16{opcode.SMSGLoginVerifyWorld, opcode.SMSGUpdateObject, opcode.SMSGForceMoveRoot} {
+			for _, want := range []uint16{opcode.SMSGLoginVerifyWorld, opcode.SMSGUpdateObject, opcode.SMSGClientControlUpdate} {
 				if op, _, err := copied.ReadPacket(); err != nil || op != want {
 					t.Fatalf("world entry got %#x, want %#x: %v", op, want, err)
 				}

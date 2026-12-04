@@ -44,6 +44,10 @@ func liveFacingSpline(character ViewCharacter, start, destination ViewPose, spli
 }
 
 func liveFacingSplineGUID(guid uint64, start, destination ViewPose, splineID uint32) []byte {
+	return liveFacingSplineDuration(guid, start, destination, splineID, viewerSplineMillis)
+}
+
+func liveFacingSplineDuration(guid uint64, start, destination ViewPose, splineID, duration uint32) []byte {
 	first, last := liveWorldPosition(start), liveWorldPosition(destination)
 	if first == nil || last == nil || start.MapID != destination.MapID || guid == 0 {
 		return nil
@@ -58,7 +62,6 @@ func liveFacingSplineGUID(guid uint64, start, destination ViewPose, splineID uin
 	packet = append(packet, 4) // explicit final facing angle
 	packet = binary.LittleEndian.AppendUint32(packet, math.Float32bits(float32(angle)))
 	packet = binary.LittleEndian.AppendUint32(packet, 0) // linear, ordinary ground spline
-	duration := viewerSplineMillis
 	if start.X == destination.X && start.Y == destination.Y && start.Z == destination.Z {
 		duration = 1
 	}
