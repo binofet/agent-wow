@@ -102,23 +102,27 @@ func (p *worldWire) write(op uint16, body []byte) error {
 	return nil
 }
 
-// Carry a real control-return frame without allowing the copied viewer to
-// retain input. The original and local control-off frame share one socket write.
-func (p *worldWire) relayControlWithoutLocalMovement(original []byte, guidSize int) error {
-	off := append(bytes.Clone(original[:guidSize]), 0)
+// A source control return or an own near teleport can enable local movement.
+// Keep both the triggering packet and the local control-off frame serialized.
+func (p *worldWire) writeThenDisableLocalInput(op uint16, original []byte, mover uint64) error {
+	if len(original)+2 > worldconn.MaxPacketSize {
+		return errors.New("playback packet exceeds the supported size")
+	}
+	off := append(packedGUID(mover), 0)
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
 	if err := p.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return err
 	}
-	first := worldHeader(opcode.SMSGClientControlUpdate, len(original)+2)
+	first := worldHeader(op, len(original)+2)
 	second := worldHeader(opcode.SMSGClientControlUpdate, len(off)+2)
 	if p.send != nil {
 		p.send.XORKeyStream(first, first)
 		p.send.XORKeyStream(second, second)
 	}
 	if p.trace {
-		log.Print("replay → viewer SMSG_CLIENT_CONTROL_UPDATE (source and local control off)")
+		log.Printf("replay → viewer %s (%#x)", opcode.WorldName(uint32(op)), op)
+		log.Print("replay → viewer SMSG_CLIENT_CONTROL_UPDATE (local input off)")
 	}
 	packet := append(first, original...)
 	packet = append(packet, second...)

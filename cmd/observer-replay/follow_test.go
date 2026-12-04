@@ -157,10 +157,20 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 		!bytes.Equal(body[len(body)-20:], groundPose[len(groundPose)-20:]) {
 		t.Fatalf("own pose projection %x opcode=%#x err=%v", body, op, err)
 	}
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
 	sourceControl := append(packedGUID(who.GUID), 1)
 	file.Server(opcode.SMSGClientControlUpdate, sourceControl)
 	read(opcode.SMSGClientControlUpdate, sourceControl)
 	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
+	ownTeleport := liveSelfMove(who, nextPose, 804, 71)
+	file.Server(opcode.MSGMoveTeleportAck, ownTeleport)
+	read(opcode.MSGMoveTeleportAck, ownTeleport)
+	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
+	foreign := who
+	foreign.GUID++
+	foreignTeleport := liveSelfMove(foreign, nextPose, 805, 73)
+	file.Server(opcode.MSGMoveTeleportAck, foreignTeleport)
+	read(opcode.MSGMoveTeleportAck, foreignTeleport)
 	nameBody := append(packedGUID(3), []byte("\x00Joel\x00\x00\x01\x00\x01\x00")...)
 	file.Server(opcode.SMSGNameQueryResponse, nameBody)
 	err = file.Finish(true)

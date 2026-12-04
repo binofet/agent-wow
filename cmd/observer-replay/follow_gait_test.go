@@ -15,8 +15,8 @@ func testGroundGait(t *testing.T) (*followGroundGait, ViewPose) {
 	actor := ViewCharacter{GUID: 3, Race: 1, Class: 1}
 	start := ViewPose{MapID: 1, X: 10, Y: 11, Z: 20, Orientation: 0.25}
 	g := &followGroundGait{character: actor}
-	g.observeServer(capturePacket{Opcode: opcode.SMSGLoginVerifyWorld, Payload: liveWorldPosition(start)})
-	if !g.observeServer(capturePacket{Opcode: opcode.SMSGUpdateObject, Payload: liveSelfCreate(actor, start, 0)}) {
+	g.observeServer(capturePacket{Opcode: opcode.SMSGLoginVerifyWorld, Payload: liveWorldPosition(start)}, 0)
+	if !g.observeServer(capturePacket{Opcode: opcode.SMSGUpdateObject, Payload: liveSelfCreate(actor, start, 0)}, 0) {
 		t.Fatal("fixture did not establish own CREATE")
 	}
 	return g, start
@@ -133,7 +133,7 @@ func TestFollowGaitYieldsToSourceControlAndEpochs(t *testing.T) {
 	}
 	server := func(op uint16, body []byte) {
 		t.Helper()
-		g.observeServer(capturePacket{Opcode: op, Payload: body})
+		g.observeServer(capturePacket{Opcode: op, Payload: body}, now)
 	}
 	self := packedGUID(3)
 	foreign := packedGUID(7)
@@ -149,14 +149,29 @@ func TestFollowGaitYieldsToSourceControlAndEpochs(t *testing.T) {
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGForceMoveUnroot, binary.LittleEndian.AppendUint32(self, 1))
 	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
-	server(opcode.SMSGMonsterMove, liveFacingSplineGUID(3, p, p, 2))
+	server(opcode.SMSGMonsterMoveTransport, self)
+	check(opcode.MSGMoveHeartbeat, 0)
+	server(opcode.SMSGClientControlUpdate, append(self, 1))
 	check(opcode.MSGMoveHeartbeat, 0)
 	stop := liveFacingSplineGUID(3, p, p, 2)
 	server(opcode.SMSGMonsterMove, append(stop[:len(self)+17], 1))
 	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
 	server(opcode.SMSGMoveKnockBack, append(self, make([]byte, 20)...))
 	check(opcode.MSGMoveHeartbeat, 0)
-	check(opcode.MSGMoveFallLand, 0)
+	server(opcode.SMSGClientControlUpdate, append(self, 1))
+	check(opcode.MSGMoveHeartbeat, 0)
+	server(opcode.SMSGForceMoveRoot, binary.LittleEndian.AppendUint32(self, 2))
+	server(opcode.SMSGClientControlUpdate, append(self, 0))
+	landing, err := movementinfo.MoverFrame(3, movementinfo.Info{X: p.X, Y: p.Y, Z: p.Z, Orientation: p.Orientation, FallTime: 183})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if op, _ := g.project(opcode.MSGMoveFallLand, landing, now+time.Millisecond, 0); op != 0 {
+		t.Fatal("landing overrode the authoritative knockback")
+	}
+	check(opcode.MSGMoveHeartbeat, 0)
+	server(opcode.SMSGClientControlUpdate, append(self, 1))
+	server(opcode.SMSGForceMoveUnroot, binary.LittleEndian.AppendUint32(self, 3))
 	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
 	server(opcode.MSGMoveTeleportAck, liveSelfMove(g.character, p, 9, 12))
 	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
@@ -168,4 +183,56 @@ func TestFollowGaitYieldsToSourceControlAndEpochs(t *testing.T) {
 	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
 	server(opcode.SMSGUpdateObject, []byte{1}) // No partial lineage from a malformed batch.
 	check(opcode.MSGMoveHeartbeat, 0)
+}
+
+func TestFollowGaitCutsAnActiveSplineToAnExactStopOrOverlappingPose(t *testing.T) {
+	for _, input := range []uint16{opcode.MSGMoveStop, opcode.MSGMoveHeartbeat} {
+		g, first := testGroundGait(t)
+		next := first
+		next.X++
+		g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
+		op, body := g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 1), 1200*time.Millisecond, 22*time.Millisecond)
+		if op != opcode.SMSGMonsterMove || !bytes.Equal(body, liveFacingSplineDuration(3, first, next, 1, 178)) {
+			t.Fatalf("spline did not deduct positive lateness: %#x %x", op, body)
+		}
+		if input == opcode.MSGMoveHeartbeat {
+			next.X += .5
+		}
+		op, body = g.project(input, gaitSample(t, 3, next, 0), 1250*time.Millisecond, 0)
+		if op != opcode.MSGMoveTeleportAck || !bytes.Equal(body, liveSelfMove(g.character, next, 1, 1250)) || g.activeTo != 0 {
+			t.Fatalf("active spline did not yield to the exact new sample: %#x %x", op, body)
+		}
+		if op, _ := g.project(opcode.MSGMoveStop, gaitSample(t, 3, next, 0), 1450*time.Millisecond, 0); op != 0 {
+			t.Fatal("a settled duplicate STOP emitted another frame")
+		}
+	}
+}
+
+func TestFollowGaitUsesOnlyKnownFiniteSourceSplineExpiry(t *testing.T) {
+	for _, name := range []string{"finite movement", "finite facing", "unknown tail"} {
+		t.Run(name, func(t *testing.T) {
+			g, prior := testGroundGait(t)
+			next := prior
+			next.Orientation += 1
+			if name == "finite movement" {
+				next.X++
+			}
+			body := liveFacingSplineGUID(3, prior, next, 2)
+			if name == "unknown tail" {
+				body = append(body, 0)
+			}
+			g.observeServer(capturePacket{Opcode: opcode.SMSGMonsterMove, Payload: body}, time.Second)
+			sample := gaitSample(t, 3, next, 0)
+			if op, _ := g.project(opcode.MSGMoveHeartbeat, sample, time.Second, 0); op != 0 {
+				t.Fatal("active source spline was overwritten")
+			}
+			want := uint16(opcode.MSGMoveTeleportAck)
+			if name == "unknown tail" {
+				want = 0
+			}
+			if op, _ := g.project(opcode.MSGMoveHeartbeat, sample, 1250*time.Millisecond, 0); op != want {
+				t.Fatalf("source spline completion opcode %#x, want %#x", op, want)
+			}
+		})
+	}
 }

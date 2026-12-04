@@ -24,11 +24,13 @@ type followGroundGait struct {
 	sourceControl bool
 	rooted        bool
 	forcedSpline  bool
+	forcedUntil   time.Duration
 	knockback     bool
 
 	anchored bool
 	previous ViewPose
 	lastAt   time.Duration
+	activeTo time.Duration
 	moveID   uint32
 	splineID uint32
 }
@@ -38,6 +40,7 @@ func (g *followGroundGait) resetVisit(packet capturePacket) {
 	g.self = false
 	g.sourceControl = g.inVisit
 	g.rooted, g.forcedSpline, g.knockback = false, false, false
+	g.forcedUntil, g.activeTo = 0, 0
 	g.anchored = false
 	if g.inVisit {
 		g.mapID = binary.LittleEndian.Uint32(packet.Payload)
@@ -46,7 +49,7 @@ func (g *followGroundGait) resetVisit(packet capturePacket) {
 
 // observeServer returns true only when the capture proves the viewer's own
 // living player was created. It never replaces, edits or suppresses a frame.
-func (g *followGroundGait) observeServer(packet capturePacket) bool {
+func (g *followGroundGait) observeServer(packet capturePacket, now time.Duration) bool {
 	switch packet.Opcode {
 	case opcode.SMSGLoginVerifyWorld, opcode.SMSGTransferPending, opcode.SMSGNewWorld:
 		g.resetVisit(packet)
@@ -57,9 +60,6 @@ func (g *followGroundGait) observeServer(packet capturePacket) bool {
 		if mover == g.character.GUID {
 			g.anchored = false
 			g.sourceControl = packet.Payload[size] == 1
-			if g.sourceControl {
-				g.forcedSpline, g.knockback = false, false
-			}
 		} else if mover == 0 {
 			g.anchored = false
 		}
@@ -69,7 +69,7 @@ func (g *followGroundGait) observeServer(packet capturePacket) bool {
 			g.self, g.anchored = false, false
 		}
 	default:
-		g.observeMotion(packet)
+		g.observeMotion(packet, now)
 	}
 	return false
 }
@@ -101,6 +101,7 @@ func (g *followGroundGait) observeObjects(packet capturePacket) bool {
 		if len(move.LivingWire) != 0 {
 			g.rooted = move.Living.Flags&0x800 != 0
 			g.forcedSpline = move.Living.Flags&0x08000000 != 0
+			g.forcedUntil = 0
 		}
 	}
 	return created
@@ -119,7 +120,21 @@ func capturedControl(body []byte) (uint64, int) {
 	return mover, size
 }
 
-func (g *followGroundGait) observeMotion(packet capturePacket) {
+func controlOffAfter(packet capturePacket, self uint64) uint64 {
+	switch packet.Opcode {
+	case opcode.SMSGClientControlUpdate:
+		if mover, size := capturedControl(packet.Payload); mover != 0 && packet.Payload[size] == 1 {
+			return mover
+		}
+	case opcode.MSGMoveTeleport, opcode.MSGMoveTeleportAck:
+		if mover, _ := movementinfo.CanonicalMover(packet.Payload); mover == self {
+			return self
+		}
+	}
+	return 0
+}
+
+func (g *followGroundGait) observeMotion(packet capturePacket, now time.Duration) {
 	op, body := packet.Opcode, packet.Payload
 	subject, relevant := movementinfo.HullPacketSubject(uint32(op), body)
 	if !relevant {
@@ -150,37 +165,81 @@ func (g *followGroundGait) observeMotion(packet capturePacket) {
 			if info, consumed, err := movementinfo.DecodePrefix(body[size+4:]); err == nil && info.AllFinite() &&
 				len(body) == size+4+consumed && movementflags.GroundCompatible(info.Flags, uint32(info.ExtraFlags)) {
 				g.forcedSpline, g.knockback = false, false
+				g.forcedUntil, g.activeTo = 0, 0
 			}
 		}
 	case opcode.SMSGMoveKnockBack, opcode.MSGMoveKnockBack:
 		g.knockback = true
+		g.activeTo = 0
 	case opcode.SMSGMonsterMove, opcode.SMSGMonsterMoveTransport:
-		g.forcedSpline = true
-		if op == opcode.SMSGMonsterMove {
-			// The untransported stop packet has no route after its kind.
-			_, size := movementinfo.CanonicalMover(body)
-			payload := body[size:]
-			if subject == g.character.GUID && len(payload) == 18 && payload[0] <= 1 && payload[17] == 1 {
-				g.forcedSpline = false
+		g.forcedSpline, g.forcedUntil, g.activeTo = true, 0, 0
+		mover, size := movementinfo.CanonicalMover(body)
+		if op == opcode.SMSGMonsterMove && mover == g.character.GUID {
+			if duration, known := finiteFollowSpline(body[size:]); known {
+				g.forcedSpline = duration > 0
+				g.forcedUntil = now + duration
 			}
 		}
 	}
 }
 
-func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness time.Duration) (uint16, []byte) {
-	if !g.inVisit || !g.self || !g.sourceControl || g.rooted || g.forcedSpline {
-		return 0, nil
+// Recognize only the complete, untransported stop and the ordinary linear
+// single-endpoint layouts emitted by the maintained spline writer. Packed
+// paths, transport, and other spline flags have no guessed expiry.
+func finiteFollowSpline(body []byte) (time.Duration, bool) {
+	if len(body) < 18 || body[0] > 1 || !validSplineXYZ(body[1:13]) {
+		return 0, false
 	}
+	flagsAt := 18
+	switch body[17] {
+	case 0:
+	case 1:
+		return 0, len(body) == flagsAt
+	case 4:
+		flagsAt += 4
+		if len(body) < flagsAt {
+			return 0, false
+		}
+		angle := math.Float32frombits(binary.LittleEndian.Uint32(body[18:22]))
+		if !(math.Abs(float64(angle)) <= 40000) {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if len(body) != flagsAt+24 || binary.LittleEndian.Uint32(body[flagsAt:]) != 0 ||
+		binary.LittleEndian.Uint32(body[flagsAt+8:]) != 1 || !validSplineXYZ(body[flagsAt+12:]) {
+		return 0, false
+	}
+	duration := binary.LittleEndian.Uint32(body[flagsAt+4:])
+	return time.Duration(duration) * time.Millisecond, duration != 0
+}
+
+func validSplineXYZ(xyz []byte) bool {
+	var pose [16]byte
+	copy(pose[:], xyz)
+	return validPose(pose[:])
+}
+
+func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness time.Duration) (uint16, []byte) {
 	info, ok := movementinfo.OwnFrame(body, g.character.GUID)
 	ground := ok && movementflags.GroundCompatible(info.Flags, uint32(info.ExtraFlags)) &&
-		info.Flags&movementflags.PassiveModifiers == 0 && info.FallTime == 0
-	if g.knockback {
-		if op == opcode.MSGMoveFallLand && ground {
+		info.Flags&movementflags.PassiveModifiers == 0
+	if op == opcode.MSGMoveFallLand {
+		if g.inVisit && g.self && ground {
 			g.knockback = false
 		}
+		g.anchored = false
 		return 0, nil
 	}
-	if !ground || !movementinfo.OrdinaryFollowMovement(uint32(op)) {
+	now := elapsed + max(lateness, 0)
+	if g.forcedSpline && g.forcedUntil != 0 && now >= g.forcedUntil {
+		g.forcedSpline, g.forcedUntil = false, 0
+	}
+	if !g.inVisit || !g.self || !g.sourceControl || g.rooted || g.forcedSpline || g.knockback {
+		return 0, nil
+	}
+	if !ground || info.FallTime != 0 || !movementinfo.OrdinaryFollowMovement(uint32(op)) {
 		g.anchored = false
 		return 0, nil
 	}
@@ -192,19 +251,25 @@ func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness tim
 	previous, anchored := g.previous, g.anchored
 	delta := elapsed - g.lastAt
 	g.previous, g.lastAt, g.anchored = next, elapsed, true
-	if anchored && previous == next {
-		// A finite final spline already stops at this exact endpoint.
+	active := now < g.activeTo
+	if anchored && previous == next && !(active && op == opcode.MSGMoveStop) {
 		return 0, nil
 	}
-	// An isolated or delayed sample is itself a real position. It is not
-	// evidence of the path or cadence between it and the previous sample.
-	if !anchored || delta < time.Millisecond || delta > 2*followSplineWindow || lateness >= delta ||
+	// A delayed sample or a sample still overlapping a previous local spline
+	// proves its own endpoint only. An explicit stop also cuts a live spline.
+	duration := delta - max(lateness, 0)
+	if !anchored || active || duration < time.Millisecond || delta > 2*followSplineWindow ||
 		math.Hypot(math.Hypot(float64(next.X-previous.X), float64(next.Y-previous.Y)), float64(next.Z-previous.Z)) > maxViewerSplineDistance {
+		g.activeTo = 0
 		body := liveSelfMove(g.character, next, g.moveID, uint32(elapsed.Milliseconds()))
 		g.moveID++
 		return opcode.MSGMoveTeleportAck, body
 	}
+	millis := uint32(duration.Milliseconds())
+	if next.X == previous.X && next.Y == previous.Y && next.Z == previous.Z {
+		millis = 1 // Native in-place facing packet has no translational duration.
+	}
+	g.activeTo = now + time.Duration(millis)*time.Millisecond
 	g.splineID++
-	return opcode.SMSGMonsterMove, liveFacingSplineDuration(g.character.GUID, previous, next, g.splineID,
-		uint32(delta.Milliseconds()))
+	return opcode.SMSGMonsterMove, liveFacingSplineDuration(g.character.GUID, previous, next, g.splineID, millis)
 }
