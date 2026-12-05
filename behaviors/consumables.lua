@@ -19,11 +19,38 @@ local function aura(set,id,caster)
        (a.durationKnown~=true or value(a.remainingMs)>0) then return a end
   end
 end
-local function quiet(obs,keep_drinking)
+local function class_consumables(self)
+  local class=self and self.classKnown==true and classes.get(self.classId)
+  return class and class.consumables or tuning
+end
+
+local function nearby_followed_owner(obs,self,owner,policy)
+  local nav=obs.navigation
+  if not number(policy.drink_follow_yards) or policy.drink_follow_yards<=0 or not number(policy.drink_follow_health_percent) or
+     not nav or nav.following~=true or nav.motionUnconfirmed==true or not alive(owner) or
+     nav.ownerGuid~=owner.guid or owner.guid==obs.selfGuid or owner.combatKnown~=true or owner.inCombat==true or
+     self.combatKnown~=true or self.movementKnown~=true or owner.movementKnown~=true or
+     owner.healthKnown~=true or value(owner.maxHealth)<=0 or
+     value(owner.health)*100<owner.maxHealth*policy.drink_follow_health_percent then return false end
+  if self.positionKnown~=true or self.positionInferred==true or self.mapKnown~=true or self.mapId~=obs.mapId or
+     owner.positionKnown~=true or owner.positionInferred==true or owner.positionEstimated==true or
+     owner.mapKnown~=true or owner.mapId~=obs.mapId or
+     not (number(self.x) and number(self.y) and number(self.z) and number(owner.x) and number(owner.y) and number(owner.z)) then return false end
+  local dx,dy,dz=owner.x-self.x,owner.y-self.y,owner.z-self.z
+  return dx*dx+dy*dy+dz*dz<=policy.drink_follow_yards^2
+end
+
+local function quiet(obs,keep_drinking,drink,follow_owner)
   local self=(obs.players or {})[obs.selfGuid]
   if not alive(self) or self.inCombat==true then return false end
   for _,npc in pairs(obs.targets or {}) do if alive(npc) and npc.engaged==true then return false end end
-  local owner=(obs.players or {})[(obs.navigation or {}).ownerGuid]
+  local nav=obs.navigation or {}
+  local owner=(obs.players or {})[nav.ownerGuid]
+  local policy=class_consumables(self)
+  if follow_owner or drink and policy.drink_follow_yards and (nav.following==true or owner and owner.moving==true) then
+    return policy.drink_follow_yards~=nil and (not follow_owner or follow_owner==nav.ownerGuid) and
+      nearby_followed_owner(obs,self,owner,policy)
+  end
   if owner and owner.present==true and (owner.inCombat==true or not keep_drinking and (owner.movementKnown~=true or owner.moving==true)) then return false end
   return true
 end
@@ -35,16 +62,23 @@ end
 
 local function needs_drink(self,requested)
   if self.powerKnown~=true or not number(self.powerType) or value(self.maxPower)<=0 then return nil end
-  local threshold=requested=="drink" and 100 or tuning.drink_below_percent
+  local threshold=requested=="drink" and 100 or class_consumables(self).drink_below_percent or tuning.drink_below_percent
   return self.powerType==0 and value(self.power)*100/value(self.maxPower)<threshold
+end
+
+local function drink_until(self,attempt)
+  return attempt.requested=="drink" and 100 or class_consumables(self).drink_until_percent or tuning.drink_until_percent
 end
 
 -- The same selector is used by automatic resting and explicit legacy requests.
 function M.choose(view,obs,requested,fallback_food)
   if not view or view.sessionId~=obs.sessionId or view.selfGuid~=obs.selfGuid or view.inventoryKnown~=true or
-     type(view.consumableContext)~="table" or not quiet(obs) then return end
+     type(view.consumableContext)~="table" then return end
   local self=(obs.players or {})[obs.selfGuid]
+  if not alive(self) then return end
   local want_drink=needs_drink(self,requested)
+  local kind=fallback_food and "eat_buff_food" or requested or (want_drink and "drink" or "eat_buff_food")
+  if not quiet(obs,false,kind=="drink") then return end
   local set=(view.consumableContext or {}).selfAuras
   local food_count,food_known=0,true
   for _,item in ipairs(view.items or {}) do
@@ -54,12 +88,10 @@ function M.choose(view,obs,requested,fallback_food)
     end
   end
   local food_only_in_dungeons=tuning.food_only_in_dungeons
-  local class_policy
-  if self.classKnown==true then local class=classes.get(self.classId);class_policy=class and class.consumables end
-  if class_policy and class_policy.food_only_in_dungeons~=nil then
+  local class_policy=class_consumables(self)
+  if class_policy.food_only_in_dungeons~=nil then
     food_only_in_dungeons=class_policy.food_only_in_dungeons
   end
-  local kind=fallback_food and "eat_buff_food" or requested or (want_drink and "drink" or "eat_buff_food")
   if kind=="drink" and not want_drink then return end
   if kind=="eat_buff_food" and (not requested and (tuning.automatic_buff_food~=true or
      food_only_in_dungeons and (view.consumableContext or {}).dungeon~=true) or not set or set.complete~=true or (view.consumableContext or {}).foodBuffKnown~=true or (view.consumableContext or {}).foodBuffPresent==true) then return end
@@ -154,14 +186,14 @@ function M.active_drink(frame,obs)
   if not attempt or attempt.kind~="drink" or not attempt.sent or state.finished or state.restAbandoned or
      state.session~=frame.session_id or state.self~=obs.selfGuid or attempt.visit~=obs.visitId or
      not view or view.sessionId~=frame.session_id or view.selfGuid~=obs.selfGuid or
-     inventory_sequence~=(frame.input.observationSequences or {}).inventory or not quiet(obs,true) or
+     inventory_sequence~=(frame.input.observationSequences or {}).inventory or not quiet(obs,true,true,attempt.followOwner) or
      owner.active~=true or not (state.token and owner.owner==state.owner or attempt.waitOwner and owner.owner==attempt.waitOwner) then return false end
   local receipt,set=view.lastConsumableUse,(view.consumableContext or {}).selfAuras
   local self=(obs.players or {})[obs.selfGuid] or {}
   return receipt and receipt.requestId==attempt.id and receipt.serverRejected~=true and
     receipt.inventoryConfirmed==true and receipt.auraObserved==true and set and set.targetGuid==obs.selfGuid and
     aura(set,attempt.spellId,obs.selfGuid)~=nil and self.powerKnown==true and self.powerType==0 and
-    value(self.maxPower)>0 and value(self.power)*100<value(self.maxPower)*tuning.drink_until_percent or false
+    value(self.maxPower)>0 and value(self.power)*100<value(self.maxPower)*drink_until(self,attempt) or false
 end
 
 function M.decide(frame,obs,available,wait_owner)
@@ -198,7 +230,7 @@ function M.decide(frame,obs,available,wait_owner)
   if attempt and attempt.waitOwner and attempt.waitOwner~=held_wait and not attempt.sent then
     return release(frame,obs,available,"wait_anchor_released",true)
   end
-  local interrupted=attempt and (attempt.visit~=obs.visitId or not quiet(obs,M.active_drink(frame,obs)))
+  local interrupted=attempt and (attempt.visit~=obs.visitId or not quiet(obs,M.active_drink(frame,obs),attempt.kind=="drink",attempt.followOwner))
   if attempt and attempt.sent then
     local receipt=view.lastConsumableUse
     local set=(view.consumableContext or {}).selfAuras
@@ -210,7 +242,7 @@ function M.decide(frame,obs,available,wait_owner)
       if receipt.inventoryConfirmed==true and receipt.auraObserved==true then
         if attempt.kind=="eat_buff_food" then return release(frame,obs,available,"food_buff_observed",true) end
         local self=(obs.players or {})[obs.selfGuid] or {}
-        if self.powerKnown==true and value(self.maxPower)>0 and value(self.power)*100>=value(self.maxPower)*tuning.drink_until_percent then
+        if self.powerKnown==true and self.powerType==0 and value(self.maxPower)>0 and value(self.power)*100>=value(self.maxPower)*drink_until(self,attempt) then
           return release(frame,obs,available,"mana_restored",true)
         end
         if set and set.targetGuid==obs.selfGuid and set.complete==true and not use_aura then return release(frame,obs,available,"drink_aura_ended",true) end
@@ -244,6 +276,10 @@ function M.decide(frame,obs,available,wait_owner)
     choice.visit=obs.visitId
     choice.requested=state.requested
     choice.waitOwner=held_wait
+    local followed=obs.players[(obs.navigation or {}).ownerGuid]
+    if choice.kind=="drink" and class_consumables(obs.players[obs.selfGuid]).drink_follow_yards and obs.navigation.following==true and followed then
+      choice.followOwner=followed.guid
+    end
     state.restAbandoned=nil;state.attempt=choice;state.requested=nil;attempt=choice
     if not held_wait then state.owner="consumable:"..choice.id end
   end
@@ -277,7 +313,7 @@ function M.decide(frame,obs,available,wait_owner)
   local selected,reason=M.choose(view,obs,attempt.requested)
   if not selected then return release(frame,obs,available,reason or "rest_no_longer_needed",true) end
   selected.id,selected.visit,selected.requested=attempt.id,attempt.visit,attempt.requested
-  selected.waitOwner=attempt.waitOwner
+  selected.waitOwner,selected.followOwner=attempt.waitOwner,attempt.followOwner
   state.attempt=selected;attempt=selected
   return {phase="using_selected_item",hold=true,action={capability="consume",sessionId=frame.session_id,selfGuid=obs.selfGuid,
     kind=attempt.kind,requestId=attempt.id,source=attempt.source,spellId=attempt.spellId,expectedInventoryRevision=attempt.inventoryRevision}}

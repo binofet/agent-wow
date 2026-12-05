@@ -8,7 +8,7 @@ M.prefer_behind=false
 M.gear={}
 M.spells={mana_reserve_fraction=.15}
 M.buffs={reserve_fraction=.30}
-M.consumables={}
+M.consumables={drink_below_percent=80,drink_until_percent=90,drink_follow_yards=20,drink_follow_health_percent=80}
 M.follow_offset={3.8,-3.1}
 M.inn_trainer=377
 M.practice={quest_required=true,mana_percent=45,fargodeep_stand_yards=28,fargodeep_requires_healing=true,fargodeep_approach_before_pull=false,required_families={585},scenario="northshire",combat="caster",power_type=0}
