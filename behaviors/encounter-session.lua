@@ -23,6 +23,7 @@ local movement = encounter_movement
 local commands = encounter_commands
 local spell_invocation = encounter_spell_invocation
 local transient_tasks = encounter_tasks
+local patrol_policy = encounter_patrol
 local flightpoint = encounter_flightpoint
 local intent = encounter_intent or {}
 if encounter_priors and encounter_priors.set_role then encounter_priors.set_role(intent.role) end
@@ -576,6 +577,28 @@ local function decide_encounter(frame)
     -- The global queue still retains future candidates during a fight. They
     -- are not the next pull until the present encounter (including CC) ends.
     out.nextPullGuid = not in_combat and queue.queue[1] and queue.queue[1].targetGuid or nil
+    -- Guidance never admits an enemy, changes the queue or cancels an action.
+    -- A leader executes it with the existing finite wait/pull task lifecycle.
+    if patrol_policy and intent.patrol and frame.input.kind=="encounter" and
+       frame.input.observationSequence==state.sequence and host_can_decide(obs) and type(frame.clock)=="table" then
+        local clearances={}
+        if encounter_movement_points then
+            for _,member in ipairs(group.members or {}) do
+                local view={}
+                for k,v in pairs(obs) do view[k]=v end
+                view.selfGuid=member.guid
+                for id,radius in pairs(encounter_movement_points.creature_clearances(view,{})) do
+                    clearances[id]=math.max(clearances[id] or 0,radius)
+                end
+            end
+        end
+        local patrol=patrol_policy.decide({observation=observation,specification=intent.patrol,
+            nowMs=frame.clock.monotonicMs,sequence=state.sequence,memory=state.patrol,
+            clearances=clearances,queue=queue.queue,inCombat=in_combat,pending=#frame.pending>0})
+        out.patrolPlan,state.patrol=patrol.plan,patrol.memory
+    elseif patrol_policy and intent.patrol then
+        out.patrolPlan={phase="hold",reason="current_encounter_sequence_required",gameEffectClaimed=false}
+    end
     for _, row in ipairs(queue.queue) do
         if row.protected then out.protected[#out.protected+1] = row.targetGuid end
     end
