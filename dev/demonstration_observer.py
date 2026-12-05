@@ -26,11 +26,15 @@ FAILURES = {
     "observer RPC unavailable or response too large": "rpc_unavailable_or_response_too_large",
     "invalid observer RPC result": "invalid_rpc_result",
     "observer body replaced": "observer_body_replaced",
+    "invalid required context schema": "invalid_required_context_schema",
     "installed read reflection required": "installed_read_reflection_required",
     "known different group observed": "known_different_group",
     "invalid observed actor roster": "invalid_actor_roster",
     "observer self marker mismatch": "observer_self_mismatch",
-    "current observer body unavailable": "observer_body_unavailable",
+    "invalid observer player projection": "invalid_observer_player_projection",
+    "known observer player GUID changed": "known_observer_guid_changed",
+    "invalid target observation projection": "invalid_target_projection",
+    "target observation bound exceeded": "target_observation_bound_exceeded",
     "visit regressed or map changed without transition": "invalid_visit_transition",
     "combat observer replaced": "combat_observer_replaced",
     "noncontiguous or regressing combat page": "combat_page_regressed_or_noncontiguous",
@@ -93,6 +97,28 @@ def facts(row):
     return out
 
 
+def identity_ready(value, session, observer=None, field="selfGuid"):
+    """Unknown required identity can wait; known mismatches and bad types cannot."""
+    if not isinstance(value, dict):
+        raise ValueError("invalid required context schema")
+    sid = value.get("sessionId")
+    ready = sid not in (None, "")
+    if ready:
+        if not isinstance(sid, str):
+            raise ValueError("invalid required context schema")
+        if sid != session:
+            raise ValueError("observer body replaced")
+    if observer is not None:
+        candidate = value.get(field)
+        if candidate is not None and (isinstance(candidate, bool) or not isinstance(candidate, (str, int))):
+            raise ValueError("invalid required context schema")
+        if candidate in (None, "0", 0):
+            ready = False
+        elif guid(candidate) != observer:
+            raise ValueError("observer body replaced")
+    return ready
+
+
 def observe(binding, write, once=False):
     """Start at a verified current watermark; never replay pre-handoff combat."""
     decoder = None
@@ -103,64 +129,108 @@ def observe(binding, write, once=False):
         group_id = guid(binding["groupGuid"])
         if len(decoder.actors) > 40:
             raise ValueError("actor bound exceeded")
-        catalog = read(url, "session.describe", {})
-        if catalog.get("sessionId") != decoder.session or guid(catalog.get("characterGuid")) != decoder.observer:
-            raise ValueError("observer body replaced")
-        rows = catalog.get("methods", []) + catalog.get("hostMethods", [])
-        methods = {row["name"]: row for row in rows}
-        if len(methods) != len(rows) or any(methods.get(name, {}).get("effect") != "read" for name in METHODS):
-            raise ValueError("installed read reflection required")
+        def inspect_catalog():
+            catalog = read(url, "session.describe", {})
+            ready = identity_ready(catalog, decoder.session, decoder.observer, "characterGuid")
+            rows = catalog.get("methods", []) + catalog.get("hostMethods", [])
+            methods = {row["name"]: row for row in rows}
+            if len(methods) != len(rows) or any(methods.get(name, {}).get("effect") != "read" for name in METHODS):
+                raise ValueError("installed read reflection required")
+            return ready
+
+        catalog_ready = inspect_catalog()
         visit = None
         started, binding_gap, recovery_gap, recovery_through = False, None, None, None
 
+        def gap_sample(reason, before, after):
+            return dict(type="binding_gap_sample", reason=reason, beforeUtc=before, afterUtc=after,
+                        sessionId=decoder.session, selfGuid=decoder.observer, expectedGroupGuid=group_id,
+                        stateSamples="unknown", humanControl="not_established_by_feed", intent="unavailable",
+                        uninterruptedBenchmark=False)
+
         def sample():
-            nonlocal visit
+            nonlocal visit, catalog_ready
             before = utc_now()
+            if not catalog_ready:
+                catalog_ready = inspect_catalog()
             party = read(url, "buddy-party.state", {})
             observation = read(url, "buddy-actions.encounter_observation", {})
             after = utc_now()
-            if (party.get("sessionId") != decoder.session or observation.get("sessionId") != decoder.session
-                    or guid(observation.get("selfGuid")) != decoder.observer):
-                raise ValueError("observer body replaced")
+            identities_ready = [catalog_ready, identity_ready(party, decoder.session),
+                                identity_ready(observation, decoder.session, decoder.observer)]
             players, targets = observation.get("players", {}), observation.get("targets", {})
-            if (len(targets) > 4096 or players.get(decoder.observer, {}).get("present") is not True
-                    or guid(players[decoder.observer].get("guid")) != decoder.observer):
-                raise ValueError("current observer body unavailable")
+            if not isinstance(players, dict) or not isinstance(players.get(decoder.observer, {}), dict):
+                raise ValueError("invalid observer player projection")
+            if not isinstance(targets, dict):
+                raise ValueError("invalid target observation projection")
+            if len(targets) > 4096:
+                raise ValueError("target observation bound exceeded")
+            own = players.get(decoder.observer, {})
+            if own.get("present") is not None and not isinstance(own["present"], bool):
+                raise ValueError("invalid observer player projection")
+            own_guid = own.get("guid")
+            if own_guid is not None and (isinstance(own_guid, bool) or not isinstance(own_guid, (str, int))):
+                raise ValueError("invalid observer player projection")
+            if own_guid not in (None, "0", 0):
+                try:
+                    own_guid = guid(own_guid)
+                except ValueError:
+                    raise ValueError("invalid observer player projection") from None
+                if own_guid != decoder.observer:
+                    raise ValueError("known observer player GUID changed")
             rosters = []
-            unavailable = None
+            unavailable = "observer_identity_unavailable" if not all(identities_ready) else None
+            if own_guid in (None, "0", 0) or own.get("present") is not True:
+                unavailable = unavailable or "observer_view_unavailable"
             for group in (party.get("group", {}), observation.get("party", {}).get("group", {})):
+                if not isinstance(group, dict):
+                    raise ValueError("invalid required context schema")
+                if any(group.get(key) is not None and not isinstance(group[key], bool) for key in ("known", "inGroup")):
+                    raise ValueError("invalid required context schema")
                 reported = group.get("groupGuid")
+                if reported is not None:
+                    try:
+                        reported = str(integer(reported))
+                    except ValueError:
+                        raise ValueError("invalid required context schema") from None
                 if group.get("known") is True and reported not in (None, "0", 0) and str(reported) != group_id:
                     raise ValueError("known different group observed")
                 members = group.get("members", [])
                 identities = {guid(member["guid"]): member for member in members}
-                if len(identities) != len(members) or len(members) > 40:
+                if (len(identities) != len(members) or len(members) > 40 or
+                        any(member.get("self") is not None and not isinstance(member["self"], bool)
+                            for member in identities.values())):
                     raise ValueError("invalid observed actor roster")
                 marked_self = {actor for actor, member in identities.items() if member.get("self") is True}
-                if (marked_self - {decoder.observer} or decoder.observer in identities and
-                        identities[decoder.observer].get("self") is not True):
+                if marked_self - {decoder.observer}:
                     raise ValueError("observer self marker mismatch")
+                if decoder.observer not in marked_self:
+                    unavailable = unavailable or "observer_self_marker_unavailable"
                 if (group.get("known") is not True or group.get("inGroup") is not True
                         or reported in (None, "0", 0)):
-                    unavailable = "group_context_unavailable"
+                    unavailable = unavailable or "group_context_unavailable"
                 elif not decoder.actors.issubset(identities):
                     unavailable = unavailable or "configured_actor_membership_unavailable"
                 rosters.append(identities)
+            visit_id = integer(0 if observation.get("visitId") is None else observation["visitId"])
+            map_id = observation.get("mapId", 0)  # A positive bound visit establishes map context; map zero is valid.
+            map_id = integer(map_id) if map_id is not None else None
+            if visit is not None and visit_id and visit_id < int(visit[0]):
+                raise ValueError("visit regressed or map changed without transition")
+            current = (str(visit_id), map_id) if visit_id and map_id is not None else None
+            if current is None:
+                unavailable = unavailable or "observer_visit_or_map_unavailable"
+            elif visit is not None and current != visit and int(current[0]) <= int(visit[0]):
+                raise ValueError("visit regressed or map changed without transition")
             if unavailable:
-                return dict(type="binding_gap_sample", reason=unavailable, beforeUtc=before, afterUtc=after,
-                            sessionId=decoder.session, selfGuid=decoder.observer, expectedGroupGuid=group_id,
-                            stateSamples="unknown", humanControl="not_established_by_feed", intent="unavailable",
-                            uninterruptedBenchmark=False)
+                return gap_sample(unavailable, before, after)
             availability = {}
             for actor in decoder.actors:
                 online = [roster[actor].get("online") for roster in rosters]
                 online = [value if isinstance(value, bool) else None for value in online]
                 availability[actor] = dict(partyOnline=online[0], encounterOnline=online[1],
                                            confirmedOnline=all(value is True for value in online))
-            current = (str(integer(observation["visitId"], 1)), integer(observation["mapId"]))
             if visit is not None and current != visit:
-                if int(current[0]) <= int(visit[0]):
-                    raise ValueError("visit regressed or map changed without transition")
                 write(dict(type="visit_transition", fromVisitId=visit[0], fromMapId=visit[1], visitId=current[0], mapId=current[1]))
                 decoder.related.clear()
             visit = current
@@ -194,10 +264,10 @@ def observe(binding, write, once=False):
                     if guid(row["targetGuid"]) in decoder.actors])
             return result
 
-        def wait_for_context():
+        def wait_for_context(row=None):
             nonlocal binding_gap, recovery_gap, recovery_through
             while True:
-                row = sample()
+                row = sample() if row is None else row
                 if row["type"] == "binding_gap_sample":
                     if binding_gap is None:
                         binding_gap = dict(fromUtc=row["beforeUtc"],
@@ -206,6 +276,7 @@ def observe(binding, write, once=False):
                     if once:
                         return None
                     time.sleep(1)
+                    row = None
                     continue
                 if binding_gap is not None:
                     restored = dict(binding_gap, throughUtc=row["afterUtc"])
@@ -221,9 +292,15 @@ def observe(binding, write, once=False):
         initial = wait_for_context()
         if initial is None:
             return 2
-        head = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence="0", limit=1))
-        if head.get("sessionId") != decoder.session or guid(head.get("selfGuid")) != decoder.observer:
-            raise ValueError("combat observer replaced")
+        while True:
+            before = utc_now()
+            head = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence="0", limit=1))
+            integer(head.get("latestSequence", 0))
+            if identity_ready(head, decoder.session, decoder.observer):
+                break
+            initial = wait_for_context(gap_sample("combat_identity_unavailable", before, utc_now()))
+            if initial is None:
+                return 2
         watermark = integer(head.get("latestSequence", 0))
         decoder.sequence = watermark
         started = True
@@ -240,9 +317,9 @@ def observe(binding, write, once=False):
                 write(current_sample)
                 next_sample = time.monotonic() + 1
             after = decoder.sequence
+            before = utc_now()
             page = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence=str(after), limit=128))
-            if page.get("sessionId") != decoder.session or guid(page.get("selfGuid")) != decoder.observer:
-                raise ValueError("combat observer replaced")
+            page_ready = identity_ready(page, decoder.session, decoder.observer)
             head = integer(page.get("latestSequence", 0))
             events = page.get("events", [])
             end = integer(page.get("nextSequence", after))
@@ -250,13 +327,26 @@ def observe(binding, write, once=False):
                     or bool(page.get("hasMore", False)) != (end < head)
                     or any(integer(event["sequence"], 1) != after + i + 1 for i, event in enumerate(events))):
                 raise ValueError("noncontiguous or regressing combat page")
-            watermark = head
-            if recovery_gap is not None and recovery_through is None:
-                recovery_through = head
-            for gap in page.get("gaps", []):
+            gaps = page.get("gaps", [])
+            if not isinstance(gaps, list):
+                raise ValueError("invalid reported combat gap")
+            reported_gaps = []
+            for gap in gaps:
                 first, last = integer(gap["fromSequence"], 1), integer(gap["throughSequence"], 1)
                 if not after < first <= last <= end:
                     raise ValueError("invalid reported combat gap")
+                reported_gaps.append((first, last))
+            if not page_ready:
+                current_sample = wait_for_context(gap_sample("combat_identity_unavailable", before, utc_now()))
+                if current_sample is None:
+                    return 2
+                write(current_sample)
+                next_sample = time.monotonic() + 1
+                continue
+            watermark = head
+            if recovery_gap is not None and recovery_through is None:
+                recovery_through = head
+            for first, last in reported_gaps:
                 write(dict(type="coverage_gap", reason="native_reported_durability_gap",
                            fromSequence=str(first), throughSequence=str(last)))
             for event in events:
