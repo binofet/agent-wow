@@ -18,8 +18,10 @@ import (
 
 func patrolFacts() map[string]any {
 	p := func(x, y float64) map[string]any { return map[string]any{"x": x, "y": y, "z": 0} }
-	player := func(x float64) map[string]any {
-		return map[string]any{"x": x, "y": 0, "z": 0, "present": true, "aliveKnown": true, "alive": true, "positionKnown": true, "mapKnown": true, "mapId": 0}
+	player := func(guid string, x float64) map[string]any {
+		return map[string]any{"guid": guid, "x": x, "y": 0, "z": 0, "present": true, "aliveKnown": true, "alive": true,
+			"positionKnown": true, "positionRevision": "1", "positionAgeKnown": true, "positionAgeMs": "0",
+			"movementKnown": true, "levelKnown": true, "level": 10, "mapKnown": true, "mapId": 0}
 	}
 	return map[string]any{
 		"nowMs": 1000, "sequence": "1", "clearances": map[string]any{"100": 3},
@@ -29,7 +31,7 @@ func patrolFacts() map[string]any {
 		"observation": map[string]any{"sessionId": "patrol", "selfGuid": "4", "visitId": "1", "mapId": 0, "nearbyCreaturesComplete": true,
 			"party": map[string]any{"group": map[string]any{"known": true, "inGroup": true, "groupGuid": "7", "leaderGuid": "3",
 				"members": []any{map[string]any{"guid": "4", "online": true}, map[string]any{"guid": "3", "online": true}}}},
-			"players": map[string]any{"4": player(0), "3": player(0)},
+			"players": map[string]any{"4": player("4", 0), "3": player("3", 0)},
 			"targets": map[string]any{"100": map[string]any{"entry": 1, "present": true, "aliveKnown": true, "alive": true, "attackable": true,
 				"mapKnown": true, "mapId": 0, "factionTemplateHostileToSelf": true, "positionKnown": true, "positionRevision": "1", "positionAgeMs": "0",
 				"x": -10, "y": 0, "z": 0, "trajectory": map[string]any{"known": true, "durationMs": 1000, "destinationKnown": true, "destinationX": 20}}}},
@@ -57,23 +59,29 @@ func TestPatrolObservedCrossingRecommendsExistingQueueWithoutMutatingIt(t *testi
 		input["memory"] = out.Output["memory"]
 		return out.Output["plan"].(map[string]any)
 	}
-	if out := decide(); out["phase"] != "no_observed_patrol_conflict" {
+	if out := decide(); out["phase"] != "hold" {
 		t.Fatal(out)
 	}
-	// Both received endpoints are outside the lane. The observed segment
-	// crosses it; neither a straight endpoint prediction nor a period is needed.
+	// Both received endpoints are outside. Their chord is only a possible
+	// route: an unreported turn could pass around the working area instead.
 	input["nowMs"], input["sequence"] = 1100, "2"
 	patrolNPC(input)["x"], patrolNPC(input)["positionRevision"] = 20, "2"
 	out := decide()
-	if out["phase"] != "isolate_patrol" || out["targetGuid"] != "100" {
+	if out["phase"] != "hold" || out["targetGuid"] != nil {
 		t.Fatal(out)
+	}
+	input["nowMs"], input["sequence"] = 1200, "3"
+	patrolNPC(input)["x"], patrolNPC(input)["positionRevision"] = 5, "3"
+	out = decide()
+	if out["phase"] != "isolate_patrol" || out["targetGuid"] != "100" {
+		t.Fatal("actual in-area sample did not permit isolation guidance", out)
 	}
 	if out["gameEffectClaimed"] != false {
 		t.Fatal(out)
 	}
 	// Re-reading the same pose is not a new sighting, even if a caller
 	// incorrectly gives its age as zero or advances health/sequence.
-	input["nowMs"], input["sequence"] = 2200, "3"
+	input["nowMs"], input["sequence"] = 2300, "4"
 	patrolNPC(input)["health"] = 900
 	if out = decide(); out["phase"] != "hold" {
 		t.Fatal("duplicate pose refreshed history", out)
@@ -85,6 +93,7 @@ func TestPatrolUncertainAndOwnedWorkDoNotBecomeNewPulls(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
 			input := patrolFacts()
+			patrolNPC(input)["x"] = 5
 			step := func() map[string]any {
 				t.Helper()
 				out, err := host.Decide(context.Background(), input)
@@ -96,7 +105,7 @@ func TestPatrolUncertainAndOwnedWorkDoNotBecomeNewPulls(t *testing.T) {
 			}
 			step()
 			input["nowMs"] = 1100
-			patrolNPC(input)["x"], patrolNPC(input)["positionRevision"] = 20, "2"
+			patrolNPC(input)["x"], patrolNPC(input)["positionRevision"] = 8, "2"
 			if got := step(); got["phase"] != "isolate_patrol" {
 				t.Fatal(got)
 			}
@@ -138,7 +147,7 @@ func TestPatrolUsesPartyFootprintAndResetsDifferentScope(t *testing.T) {
 	input := patrolFacts()
 	obs := input["observation"].(map[string]any)
 	obs["players"].(map[string]any)["3"].(map[string]any)["y"] = 20
-	patrolNPC(input)["x"], patrolNPC(input)["y"] = 0, 15
+	patrolNPC(input)["x"], patrolNPC(input)["y"] = 0, 18
 	decide := func() map[string]any {
 		t.Helper()
 		out, err := host.Decide(context.Background(), input)
@@ -150,7 +159,7 @@ func TestPatrolUsesPartyFootprintAndResetsDifferentScope(t *testing.T) {
 	}
 	decide()
 	input["nowMs"] = 1100
-	patrolNPC(input)["y"], patrolNPC(input)["positionRevision"] = 25, "2"
+	patrolNPC(input)["y"], patrolNPC(input)["positionRevision"] = 22, "2"
 	if got := decide(); got["phase"] != "isolate_patrol" {
 		t.Fatal("ignored support position", got)
 	}
@@ -158,6 +167,97 @@ func TestPatrolUsesPartyFootprintAndResetsDifferentScope(t *testing.T) {
 	input["specification"].(map[string]any)["id"] = "another-inspected-door"
 	if got := decide(); got["targetGuid"] != nil {
 		t.Fatal("old motion admitted in new area", got)
+	}
+}
+
+func TestPatrolOldPoseReplayCannotManufactureMotion(t *testing.T) {
+	host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+	input := patrolFacts()
+	npc := patrolNPC(input)
+	npc["x"], npc["trajectory"] = 5, map[string]any{"known": true, "stopped": true}
+	for _, step := range []struct {
+		at       int
+		revision string
+		x        int
+	}{{1000, "10", 5}, {1100, "11", 5}, {1200, "9", -10}, {1300, "11", 5}} {
+		input["nowMs"], npc["positionRevision"], npc["x"] = step.at, step.revision, step.x
+		out, err := host.Decide(context.Background(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input["memory"] = out.Output["memory"]
+		if out.Output["plan"].(map[string]any)["targetGuid"] != nil {
+			t.Fatal("stale replay became observed movement", out.Output)
+		}
+		if step.revision == "9" {
+			tracks := out.Output["memory"].(map[string]any)["tracks"].(map[string]any)
+			if tracks["100"].(map[string]any)["revision"] != "11" {
+				t.Fatal("regressed revision replaced accepted sighting", tracks)
+			}
+		}
+	}
+}
+
+func TestPatrolPartyPoseProvenanceAndCombatChase(t *testing.T) {
+	for _, mode := range []string{"moving", "unknown-movement", "unknown-age", "unknown-level", "peer-estimate", "own-estimate-without-nav", "own-written", "old-stopped", "combat-chase"} {
+		t.Run(mode, func(t *testing.T) {
+			host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+			input := patrolFacts()
+			patrolNPC(input)["x"] = 5
+			obs := input["observation"].(map[string]any)
+			peer := obs["players"].(map[string]any)["3"].(map[string]any)
+			own := obs["players"].(map[string]any)["4"].(map[string]any)
+			want := "hold"
+			switch mode {
+			case "moving":
+				peer["moving"] = true
+			case "unknown-movement":
+				delete(peer, "movementKnown")
+			case "unknown-age":
+				delete(peer, "positionAgeKnown")
+			case "unknown-level":
+				delete(peer, "levelKnown")
+			case "peer-estimate":
+				peer["positionEstimated"] = true
+			case "own-estimate-without-nav":
+				own["positionEstimated"] = true
+			case "own-written":
+				own["positionEstimated"] = true
+				obs["navigation"] = map[string]any{"motionUnconfirmed": false}
+				want = "isolate_patrol"
+			case "old-stopped":
+				peer["positionAgeMs"] = "1000000"
+				want = "isolate_patrol"
+			case "combat-chase":
+				input["engaged"] = map[string]any{"100": true}
+				input["inCombat"] = true
+				want = "current_encounter"
+			}
+			for n := 0; n < 2; n++ {
+				input["nowMs"] = 1000 + n*100
+				patrolNPC(input)["x"], patrolNPC(input)["positionRevision"] = 5+n*3, []string{"1", "2"}[n]
+				out, err := host.Decide(context.Background(), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input["memory"] = out.Output["memory"]
+				if n == 1 && out.Output["plan"].(map[string]any)["phase"] != want {
+					t.Fatal(out.Output)
+				}
+			}
+			if mode == "combat-chase" {
+				input["engaged"], input["inCombat"], input["nowMs"] = map[string]any{}, false, 1200
+				patrolNPC(input)["trajectory"] = map[string]any{"known": true, "stopped": true}
+				patrolNPC(input)["positionRevision"] = "3"
+				out, err := host.Decide(context.Background(), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out.Output["plan"].(map[string]any)["phase"] != "no_observed_patrol_conflict" {
+					t.Fatal("combat chase became a patrol after reset", out.Output)
+				}
+			}
+		})
 	}
 }
 
@@ -184,6 +284,7 @@ func TestPatrolFullBundleKeepsActualFightAndQueueAcrossPolicyReload(t *testing.T
 	o.Players["3"] = fallbackPlayer(3)
 	for _, player := range o.Players {
 		player.PositionKnown, player.LevelKnown, player.Level = true, true, 10
+		player.PositionRevision, player.PositionAgeKnown, player.MovementKnown = 1, true, true
 	}
 	addFallbackTarget(o, fallbackNPC, 0, 500)
 	npc := o.Targets[fallbackGUID(fallbackNPC)]

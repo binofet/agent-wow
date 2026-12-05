@@ -61,10 +61,11 @@ local function scope(obs,spec)
 end
 local function record(v)
     return type(v)=="table" and point(v) and decimal(v.revision) and uint(v.atMs) and
-        uint(v.entry) and type(v.moving)=="boolean" and type(v.crossed)=="boolean" and
+        uint(v.entry) and type(v.moving)=="boolean" and type(v.exposed)=="boolean" and type(v.ambiguous)=="boolean" and
         type(v.observedMotion)=="boolean" and (v.previousRevision==nil or decimal(v.previousRevision))
 end
 local function newer(a,b) return #a>#b or #a==#b and a>b end
+local function risk(v) return v.exposed or v.ambiguous end
 local function motion_hint(unit)
     local t=unit.trajectory
     if type(t)=="table" and t.known==true then return t.stopped~=true end
@@ -74,18 +75,20 @@ end
 function M.decide(input)
     if type(input)~="table" then return {plan={phase="hold",reason="current_observation_required",gameEffectClaimed=false}} end
     local obs,spec=input.observation,input.specification
+    local party_sources
     local function result(phase,reason,memory,target,evidence)
         if spec~=nil and input.inCombat==true then
             phase,reason,target,evidence="current_encounter","observed_fight_or_control_survivor",nil,nil
         end
         return {plan={phase=phase,reason=reason,targetGuid=target,evidence=evidence,
-            observationSequence=input.sequence,gameEffectClaimed=false},memory=memory}
+            observationSequence=input.sequence,partyPoseSources=party_sources,gameEffectClaimed=false},memory=memory}
     end
     if spec==nil then return result("disabled","working_area_not_authored") end
     if type(obs)~="table" or not uint(input.nowMs) then return result("hold","current_observation_required") end
     local key,members=scope(obs,spec)
     if not key then return result("hold","patrol_scope_changed_or_unknown") end
-    if type(input.clearances)~="table" or type(input.queue)~="table" then
+    if type(input.clearances)~="table" or type(input.queue)~="table" or
+       input.engaged~=nil and type(input.engaged)~="table" then
         return result("hold","queue_and_clearances_required")
     end
     local prior=input.memory
@@ -93,13 +96,23 @@ function M.decide(input)
        type(prior.tracks)~="table" then prior={tracks={}} end
     local memory={scope=key,nowMs=input.nowMs,tracks={}}
     local paths={{a=spec.laneStart,b=spec.laneEnd},{a=spec.anchor,b=spec.anchor}}
+    party_sources={}
     for guid in pairs(members) do
         local p=(obs.players or {})[guid]
-        if type(p)~="table" or p.present~=true or p.aliveKnown~=true or p.alive~=true or
+        local age=type(p)=="table" and tonumber(p.positionAgeMs==nil and "0" or p.positionAgeMs)
+        local nav=obs.navigation
+        if type(p)~="table" or p.guid~=guid or p.present~=true or p.aliveKnown~=true or p.alive~=true or
            p.mapKnown~=true or (p.mapId or 0)~=(obs.mapId or 0) or p.positionKnown~=true or
-           p.positionInferred==true or not point(copy(p)) then
+           p.positionInferred==true or not point(copy(p)) or not decimal(p.positionRevision) or
+           p.positionAgeKnown~=true or not uint(age) or p.movementKnown~=true or p.moving==true or
+           p.levelKnown~=true or not uint(p.level) or p.level<=0 or
+           p.positionEstimated==true and (guid~=obs.selfGuid or type(nav)~="table" or nav.motionUnconfirmed==true) then
             return result("hold","party_position_unknown",{scope=key,nowMs=input.nowMs,tracks=prior.tracks})
         end
+        -- Actions authenticates the current observer's written, stopped pose
+        -- against this same visit/raw revision. Other bodies require received
+        -- poses. Unchanged stationary positions do not expire by age alone.
+        party_sources[guid]=p.positionEstimated==true and "client_written" or "received"
         local where=copy(p)
         paths[#paths+1]={a=where,b=where}
     end
@@ -114,7 +127,9 @@ function M.decide(input)
     for guid,unit in pairs(obs.targets) do
         local old=prior.tracks[guid]
         if not record(old) then old=nil end
-        if decimal(guid) and type(unit)=="table" and unit.present==true and
+        if (input.engaged or {})[guid]==true then
+            -- Combat chase and evade motion are not patrol observations.
+        elseif decimal(guid) and type(unit)=="table" and unit.present==true and
            unit.mapKnown==true and (unit.mapId or 0)==(obs.mapId or 0) and
            unit.aliveKnown==true and unit.alive==true and unit.attackable==true and
            unit.factionTemplateHostileToSelf==true then
@@ -125,7 +140,13 @@ function M.decide(input)
             local fresh=unit.positionKnown==true and point(sample) and decimal(unit.positionRevision) and
                 uint(age) and age<=spec.freshnessMs and age<=input.nowMs and uint(unit.entry) and unit.entry>0
             if sameSample and input.nowMs-old.atMs>spec.freshnessMs then fresh=false end
-            if fresh then
+            local rejected=old and (old.entry~=unit.entry or
+                decimal(unit.positionRevision) and (newer(old.revision,unit.positionRevision) or
+                    old.revision==unit.positionRevision and point(sample) and distance(sample,old)~=0 or
+                    newer(unit.positionRevision,old.revision) and uint(age) and input.nowMs-age<=old.atMs))
+            if rejected then
+                memory.tracks[guid]=old;unknown=true
+            elseif fresh then
                 local current=sample
                 current.revision,current.entry,current.atMs=unit.positionRevision,unit.entry,input.nowMs-age
                 local same=old and old.entry==current.entry
@@ -134,39 +155,44 @@ function M.decide(input)
                 local moved=changed and distance(current,old)>0
                 local stop=changed and type(unit.trajectory)=="table" and unit.trajectory.known==true and unit.trajectory.stopped==true
                 current.moving=motion_hint(unit) or same and old.moving or false
-                current.crossed=old and old.crossed or false
+                current.exposed=old and old.exposed or false
+                current.ambiguous=old and old.ambiguous or false
                 if moved then current.moving=true end
                 local knownRadius=number(radius) and radius>0
                 if current.moving and not knownRadius then unknown=true end
-                if current.moving and knownRadius and (intersects(current,current,radius) or moved and intersects(old,current,radius)) then
-                    -- A witnessed crossing stays relevant for this authored area.
-                    -- It is not a claim that the patrol repeats or will turn back.
-                    current.crossed=true
+                if current.moving and knownRadius then
+                    if intersects(current,current,radius) then current.exposed=true
+                    elseif moved and intersects(old,current,radius) then
+                        -- The chord is a possible route, not an observed path.
+                        current.ambiguous=true
+                    end
                 end
-                if current.crossed then
+                if current.ambiguous and not current.exposed then unknown=true end
+                if current.exposed then
                     if not knownRadius then unknown=true
                     elseif moved or (sameSample or stop) and old.observedMotion==true then
                         risks[guid]={positionRevision=current.revision,previousPositionRevision=moved and old.revision or old.previousRevision}
                     else unknown=true end
                 end
                 current.observedMotion=moved or (sameSample or stop) and old.observedMotion==true or false
+                if current.moving and not current.observedMotion then unknown=true end
                 current.previousRevision=moved and old.revision or same and old.previousRevision or nil
                 memory.tracks[guid]=current
-            elseif old and old.crossed then memory.tracks[guid]=old;unknown=true
+            elseif old and risk(old) then memory.tracks[guid]=old;unknown=true
             elseif motion_hint(unit) then unknown=true end
-        elseif old and old.crossed and not (type(unit)=="table" and unit.present==true and unit.aliveKnown==true and unit.alive==false) then
+        elseif old and risk(old) and not (type(unit)=="table" and unit.present==true and unit.aliveKnown==true and unit.alive==false) then
             memory.tracks[guid]=old;unknown=true
         end
     end
     for guid,old in pairs(prior.tracks) do
-        if record(old) and old.crossed and not (obs.targets or {})[guid] then memory.tracks[guid]=old;unknown=true end
+        if record(old) and risk(old) and not (input.engaged or {})[guid] and not obs.targets[guid] then memory.tracks[guid]=old;unknown=true end
     end
     if input.inCombat==true then return result("current_encounter","observed_fight_or_control_survivor",memory) end
     if input.pending==true then return result("hold","existing_operation_pending",memory) end
     if obs.nearbyCreaturesComplete~=true or unknown then return result("hold","patrol_observation_incomplete",memory) end
     for _,row in ipairs(input.queue or {}) do
         if risks[row.targetGuid] and row.protected~=true and row.encounterScope=="future_pull" then
-            return result("isolate_patrol","observed_roamer_crosses_working_area",memory,row.targetGuid,risks[row.targetGuid])
+            return result("isolate_patrol","observed_roamer_visited_working_area",memory,row.targetGuid,risks[row.targetGuid])
         end
     end
     if next(risks) then return result("hold","patrol_has_no_unprotected_queue_candidate",memory) end

@@ -594,7 +594,7 @@ local function decide_encounter(frame)
         end
         local patrol=patrol_policy.decide({observation=observation,specification=intent.patrol,
             nowMs=frame.clock.monotonicMs,sequence=state.sequence,memory=state.patrol,
-            clearances=clearances,queue=queue.queue,inCombat=in_combat,pending=#frame.pending>0})
+            clearances=clearances,queue=queue.queue,engaged=state.engaged,inCombat=in_combat,pending=#frame.pending>0})
         out.patrolPlan,state.patrol=patrol.plan,patrol.memory
     elseif patrol_policy and intent.patrol then
         out.patrolPlan={phase="hold",reason="current_encounter_sequence_required",gameEffectClaimed=false}
