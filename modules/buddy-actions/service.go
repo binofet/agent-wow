@@ -1305,6 +1305,16 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 			return false
 		}
 	}
+	if g, measured := ctx.Value(groundStrideKey{}).(movementinfo.GroundStride); measured && moving && swim == nil &&
+		!s.state.MotionUnconfirmed && !s.swimming && !s.recoveryOwnsLocked() && snapshotErr == nil &&
+		w.GetSelf().GetAliveKnown() && w.Self.Alive && s.matchesCurrentEncounterVisitLocked(w) &&
+		observedRunSpeed(w.Self) == float64(g.Speed) {
+		if frame, ok := movementinfo.OwnFrame(payload, s.selfGUID); ok {
+			if _, valid := g.At(frame, 0); valid {
+				ctx = modcb.WithGroundStride(ctx, portalObservedWorldScope(w, s.selfGUID), g)
+			}
+		}
+	}
 	before := s.transportSequence
 	if s.sendPacketLocked(ctx, op, payload, scopes...) != nil {
 		if failure := s.state.LastTransportFailure; failure != nil && failure.Sequence > before && !failure.OutcomeUnknown {
