@@ -164,7 +164,7 @@ func (s *Service) cancelGift(ctx context.Context, g *partyGift) {
 		s.release(ctx)
 		return
 	}
-	if g.waitWorld == w.ObservedPackets && g.waitWindow == windows {
+	if g.waitWorld == giftWorldPacketCount(w) && g.waitWindow == windows {
 		s.mu.Unlock()
 		s.release(ctx)
 		return
@@ -236,7 +236,7 @@ func (s *Service) giftTick(ctx context.Context, g *partyGift) {
 		return
 	}
 	s.mu.Lock()
-	if s.gift != g || windows != s.tradeWindows || s.state.Phase != phase || s.pendingCancel || g.unknown || !s.now().Before(s.deadline) || g.waitWorld == facts.world.ObservedPackets && g.waitWindow == windows {
+	if s.gift != g || windows != s.tradeWindows || s.state.Phase != phase || s.pendingCancel || g.unknown || !s.now().Before(s.deadline) || g.waitWorld == giftWorldPacketCount(facts.world) && g.waitWindow == windows {
 		s.mu.Unlock()
 		return
 	}

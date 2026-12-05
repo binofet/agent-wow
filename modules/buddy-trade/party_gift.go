@@ -2,6 +2,8 @@ package buddytrade
 
 import (
 	"context"
+	"math"
+	"math/bits"
 	"strconv"
 	"time"
 
@@ -107,10 +109,20 @@ func giftPlayerCurrent(row *actionsv1.EncounterPlayer, raw *worldv1.PlayerState,
 		(own && row.PositionEstimated || !raw.PositionInferred && raw.MovementFlagsKnown && raw.MovementFlags&0xff == 0)
 }
 
+// The socket owner counts every queued World callback, before World classifies it.
+func giftWorldPacketCount(w *worldv1.SnapshotResponse) uint64 {
+	n, carry := bits.Add64(w.GetObservedPackets(), w.GetIgnoredPackets(), 0)
+	total, carry2 := bits.Add64(n, w.GetMalformedPackets(), 0)
+	if carry != 0 || carry2 != 0 || total == math.MaxUint64 {
+		return 0
+	}
+	return total
+}
+
 func giftScope(w *worldv1.SnapshotResponse) *modv1.TransportScope {
 	a, p := w.GetSelfMotionAuthority(), w.GetSelf()
 	scope := a.GetTransportScope()
-	if w.GetObservedPackets() == 0 || a.GetSelfGuid() != p.GetGuid() || p.GetGuid() == 0 || !p.GetPresent() || !p.GetMapKnown() ||
+	if w.GetObservedPackets() == 0 || giftWorldPacketCount(w) == 0 || a.GetSelfGuid() != p.GetGuid() || p.GetGuid() == 0 || !p.GetPresent() || !p.GetMapKnown() ||
 		w.GetVisitRevision() == 0 || a.GetVisitRevision() != w.VisitRevision || !scope.GetVisitBound() || scope.GetSelfGuid() != p.Guid ||
 		scope.GetVisitRevision() == 0 || scope.GetMotionRevision() == 0 || scope.GetConnectionId() == "" || scope.GetMapId() != p.MapId {
 		return nil
@@ -240,7 +252,7 @@ func (s *Service) finalGift(ctx context.Context, g *partyGift) (*giftObservation
 }
 
 func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObservation, windows uint64, op uint32, data []byte) {
-	proof := modcb.PartyGiftWindow{World: facts.world.ObservedPackets, Windows: windows, Group: g.group, Partner: g.request.PartnerGuid}
+	proof := modcb.PartyGiftWindow{World: giftWorldPacketCount(facts.world), Windows: windows, Group: g.group, Partner: g.request.PartnerGuid}
 	_, err := s.session.SendPacket(proof.With(ctx), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: facts.scope})
 	s.mu.Lock()
 	defer s.mu.Unlock()
