@@ -22,11 +22,48 @@ type writtenPose struct {
 	packet           *modv1.WorldPacket
 	at               time.Time
 	actionsHeartbeat bool
+	groundStride     *movementinfo.GroundStride
 }
 
 // The body simulation samples ground and liquid at 50 ms intervals. Only a
 // forward checkpoint within one such step can locate an ordinary moving launch.
 const knockbackGroundSampleAge = 50 * time.Millisecond
+
+// Only the authenticated Actions callback can supply the next straight piece
+// of its admitted route. Check its World source before the physical write
+// advances the scope. Without a witness ordinary movement still works.
+func (e *engine) groundStrideForWrite(ctx context.Context, op uint32, payload []byte) *movementinfo.GroundStride {
+	if op != opcode.MSGMoveStartForward && op != opcode.MSGMoveHeartbeat {
+		return nil
+	}
+	origin := modsession.WriteOriginFromContext(ctx)
+	if origin.Module != "buddy-actions" || origin.SessionID == "" || (origin.Writer != "module" && origin.Writer != "lua") {
+		return nil
+	}
+	g, before, ok := modcb.IncomingGroundStride(ctx)
+	current := e.transport.scope
+	if !ok || e.taxiBody.active() || e.transport.exhausted || current.GetSplineActive() || before.GetMotionRevision() == 0 {
+		return nil
+	}
+	frame, ok := movementinfo.OwnFrame(payload, current.GetSelfGuid())
+	if !ok {
+		return nil
+	}
+	if _, valid := g.At(frame, 0); !valid {
+		return nil
+	}
+	e.s.mu.RLock()
+	reason, _ := e.s.poseProofLocked(modsession.WithSelfBodyInput(ctx), before, current)
+	controlClear := e.s.bodyUpdates.stationaryControlClear(current)
+	e.s.mu.RUnlock()
+	if reason != "" || !controlClear {
+		return nil
+	}
+	if run, exists := e.rates.current[opcode.SMSGForceRunSpeedChange]; exists && (run.revision > before.MotionRevision || run.rate != g.Speed) {
+		return nil
+	}
+	return &g
+}
 
 type knockbackMotion struct {
 	source         *modv1.WorldPacket
@@ -221,6 +258,19 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string)
 	const stationary = uint32(0x100) | movementinfo.SwimmingFlag // walk mode or resting in water
 	if i.Flags & ^stationary == 0 {
 		return i, ""
+	}
+	if g := last.groundStride; g != nil && source == last.packet {
+		if receivedAt.IsZero() || last.at.Before(e.s.started) ||
+			uint32(last.at.Sub(e.s.started)/time.Millisecond)-i.Time > uint32(knockbackGroundSampleAge/time.Millisecond) {
+			return movementinfo.Info{}, "ground_stride_write_clock_unproven"
+		}
+		if run, known := e.rates.current[opcode.SMSGForceRunSpeedChange]; known && (run.revision > source.TransportScope.MotionRevision || run.rate != g.Speed) {
+			return movementinfo.Info{}, "ground_stride_run_rate_changed"
+		}
+		if at, ok := g.At(i, receivedAt.Sub(last.at)); ok {
+			return at, ""
+		}
+		return movementinfo.Info{}, "order_outside_measured_ground_stride"
 	}
 	if source != last.packet || !last.actionsHeartbeat {
 		return movementinfo.Info{}, "moving_origin_requires_written_actions_heartbeat"

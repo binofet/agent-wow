@@ -8,7 +8,14 @@ import (
 	"testing"
 	"time"
 
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 func followNavRig(t *testing.T) (*Service, *fakeSession, func(time.Duration), position) {
@@ -26,6 +33,56 @@ func followNavRig(t *testing.T) (*Service, *fakeSession, func(time.Duration), po
 	target := s.pos
 	target.x += 10
 	return s, f, advance, target
+}
+
+type groundStrideSend struct {
+	*fakeSession
+	check func(context.Context, *modv1.SendPacketRequest)
+}
+
+func (f *groundStrideSend) SendPacket(ctx context.Context, req *modv1.SendPacketRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	f.check(metadata.NewIncomingContext(ctx, md), req)
+	return f.fakeSession.SendPacket(ctx, req, opts...)
+}
+
+func TestFollowGroundStrideAtPhysicalStart(t *testing.T) {
+	for _, mode := range []string{"measured", "unmeasured_join", "speed_changed_at_clock", "visit_unobserved"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _, target := followNavRig(t)
+			f.world.VisitRevision = 1
+			s.encounterVisit = encounterVisit{bound: true, revision: 1, mapID: s.posMap}
+			seedSyntheticPortalWorldScope(f, 9)
+			corner := s.pos
+			corner.x += 1
+			s.planPath = func(_ context.Context, _ string, from, to position) ([]position, error) {
+				if mode == "unmeasured_join" {
+					from.x += .2
+				}
+				turn := corner
+				turn.y++
+				return []position{from, corner, turn, to}, nil
+			}
+			if mode == "speed_changed_at_clock" {
+				f.onClock = func() { f.world.Self.RunSpeed = 4 }
+			}
+			if mode == "visit_unobserved" {
+				f.world.SelfMotionAuthority = nil
+			}
+			s.session = &groundStrideSend{f, func(ctx context.Context, req *modv1.SendPacketRequest) {
+				g, before, ok := modcb.IncomingGroundStride(ctx)
+				if req.Opcode != opcode.MSGMoveStartForward || ok != (mode == "measured") {
+					t.Fatal("unexpected ordinary frame or stride", req.Opcode, ok)
+				}
+				if ok && (g.Speed != 7 || g.End != (movementinfo.FollowPosition{corner.x, corner.y, corner.z}) || !proto.Equal(before, f.world.SelfMotionAuthority.TransportScope)) {
+					t.Fatal("the witness must end at the first turn in the same observed scope", g, before)
+				}
+			}}
+			if !s.followFormationStepLocked(context.Background(), target, .8) || len(f.packets) != 1 {
+				t.Fatal("missing ordinary START", s.state.Reason, f.packets)
+			}
+		})
+	}
 }
 
 func TestFollowPathStepCoalescesSamplesWithoutCuttingCorners(t *testing.T) {

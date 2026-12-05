@@ -115,6 +115,7 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 			return "", false, modcb.PacketNotDispatchedError("scoped gameplay write requires the uncanceled current live world session")
 		}
 	}
+	groundStride := e.groundStrideForWrite(ctx, op, body)
 	// No callback, deadline setter or owner-state transition follows the final
 	// scope comparison and attempt reservation before entering WritePacket.
 	if err := e.reserveGameplayPacket(ctx, op, body, requested, e.ownMovementReport); err != nil {
@@ -193,7 +194,7 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 	if ownMovementReportOpcode(op) {
 		origin := modsession.WriteOriginFromContext(ctx)
 		e.ownMovementAttempt = origin.MovementAttempt
-		e.lastWrittenPose = writtenPose{packet: e.ownMovementReport, at: e.bodyWrittenAt,
+		e.lastWrittenPose = writtenPose{packet: e.ownMovementReport, at: e.bodyWrittenAt, groundStride: groundStride,
 			actionsHeartbeat: op == opcode.MSGMoveHeartbeat && origin.Module == "buddy-actions" && origin.SessionID != "" &&
 				(origin.Writer == "module" || origin.Writer == "lua")}
 	}
