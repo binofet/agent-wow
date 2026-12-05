@@ -1109,7 +1109,7 @@ class DirectModel:
 
     def _generate_natural(self, system, messages, reply_schema, tools, dispatch, *, cancelled,
                           request_id, progress, transcript_path, conversation_key, assistant_text, read_only_tools, archive_read,
-                          archive_history=None, allow_empty=False):
+                          archive_history=None, allow_empty=False, preflight_resume=None):
         identifier = request_id or uuid.uuid4().hex
         self.last_receipt = dict(requestId=identifier, execution="direct_api", provider=self.provider,
             requestedModel=self.model, baseURL=self.base_url, outcome="in_progress", httpRequests=0,
@@ -1181,11 +1181,28 @@ class DirectModel:
                 prior = state["requests"].get(identifier)
                 if prior is not None:
                     if prior["inputSHA256"] != digest: raise ModelError("conversation_request_identity_changed")
-                    raise ModelError("conversation_request_already_entered")
-                owner_turn_start = len(conversation)
-                state["requests"][identifier] = dict(inputSHA256=digest,firstMessage=owner_turn_start)
-                conversation.extend(incoming)
-                state["seen"][identifier] = {}
+                    proof = dict(requestId=identifier, reason="local_prompt_protected_floor_exceeds_budget", httpRequests=0, toolCalls=0)
+                    first = prior.get("firstMessage")
+                    # The host supplies this only after reading the original bound
+                    # private failure receipt. Old journals have no phase marker;
+                    # exact original user-only input and zero seen tools are also
+                    # required. Once HTTP may enter, no old receipt can reopen it.
+                    valid_proof = (isinstance(preflight_resume,dict) and preflight_resume == proof
+                        and type(preflight_resume.get("httpRequests")) is int and type(preflight_resume.get("toolCalls")) is int)
+                    if (not valid_proof or prior.get("httpEntered") is not False and "httpEntered" in prior
+                            or "httpEntered" in prior and prior.get("preflightFailure") != proof
+                            or "endMessage" in prior or type(first) is not int or first < 0
+                            or conversation[first:] != incoming or state["seen"].get(identifier) != {}
+                            or state["pending"] is not None):
+                        raise ModelError("conversation_request_already_entered")
+                    owner_turn_start = first
+                    prior.setdefault("preflightAttempts", []).append(dict(proof, legacy="httpEntered" not in prior))
+                else:
+                    if preflight_resume is not None: raise ModelError("original_preflight_request_required")
+                    owner_turn_start = len(conversation)
+                    state["requests"][identifier] = dict(inputSHA256=digest,firstMessage=owner_turn_start,httpEntered=False)
+                    conversation.extend(incoming)
+                    state["seen"][identifier] = {}
                 seen = state["seen"][identifier]
                 journal.save()
                 local_window = None
@@ -1221,6 +1238,14 @@ class DirectModel:
                                 audit["reason"] = "retained_overflow_projection"
                                 self.last_receipt["promptBudget"] = audit
                             return prepared
+                        except ModelError as error:
+                            if (error.reason == "local_prompt_protected_floor_exceeds_budget"
+                                    and self.last_receipt["httpRequests"] == 0 and self.last_receipt["toolCalls"] == 0
+                                    and state["requests"][identifier].get("httpEntered") is not True):
+                                state["requests"][identifier]["preflightFailure"] = dict(
+                                    requestId=identifier,reason=error.reason,httpRequests=0,toolCalls=0)
+                                journal.save()
+                            raise
                         finally:
                             audit = copy.deepcopy(self.last_receipt.get("promptBudget"))
                             if audit is not None:
@@ -1229,6 +1254,8 @@ class DirectModel:
                                 journal.save()  # References only; never changes original messages/results.
                     payload = prepare() if enabled else self._payload(system, active, list(functions.values()), natural=True)
                     try:
+                        state["requests"][identifier]["httpEntered"] = True
+                        journal.save()  # Before any provider request can leave this process.
                         value = self._natural_http(payload, cancelled, deadline, progress)
                     except ModelError as error:
                         if not enabled or not self._local_context_overflow(error) or "contextOverflowRecovery" in self.last_receipt:
@@ -1340,12 +1367,13 @@ class DirectModel:
 
     def generate(self, system, messages, reply_schema, tools, dispatch, *, cancelled=None, request_id=None, progress=None,
                  natural=False, transcript_path=None, conversation_key=None, assistant_text=None, read_only_tools=None,
-                 archive_read=None, archive_history=None, allow_empty=False):
+                 archive_read=None, archive_history=None, allow_empty=False, preflight_resume=None):
         if natural:
             return self._generate_natural(system, messages, reply_schema, tools, dispatch, cancelled=cancelled,
                 request_id=request_id, progress=progress, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=assistant_text, read_only_tools=read_only_tools, archive_read=archive_read,
-                archive_history=archive_history, allow_empty=allow_empty)
+                archive_history=archive_history, allow_empty=allow_empty, preflight_resume=preflight_resume)
+        if preflight_resume is not None: raise ModelError("natural_preflight_resume_required")
         identifier = request_id or uuid.uuid4().hex
         self.last_receipt = dict(requestId=identifier,execution="direct_api",provider=self.provider,
             requestedModel=self.model,baseURL=self.base_url,outcome="in_progress",httpRequests=0,

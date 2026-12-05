@@ -5196,6 +5196,37 @@ class RetainedOwnerContinuationTests(unittest.TestCase):
             ensure.assert_not_called()
 
 
+    def test_party_preflight_continuation_reuses_original_input_and_custody(self):
+        for channel in ('PARTY','PARTY_LEADER'):
+            with self.subTest(channel=channel):
+                self.rows[0]['channel']=channel
+                receipt=json.loads(self.receipt_path.read_text())
+                receipt.update(reason='local_prompt_protected_floor_exceeds_budget',tools=[],pendingTools=[],
+                    omittedTools=0,omittedPendingTools=0,counts=dict(completedTools=0,failedTools=0),
+                    api=dict(requestId='a'*32,reason='local_prompt_protected_floor_exceeds_budget',httpRequests=0,toolCalls=0))
+                converse.write_json(self.receipt_path,receipt);before=self.receipt_path.read_bytes()
+                self.loop(continue_owner_whisper=self.binding).tick()
+                current=self.requests[-1]
+                self.assertEqual(current['messages'],[dict(role='user',content=self.rows[0]['text'])])
+                self.assertEqual(current['toolRequestId'],'a'*32)
+                self.assertEqual(current['kwargs']['request_id'],'a'*32)
+                self.assertEqual(current['kwargs']['preflight_resume']['httpRequests'],0)
+                self.assertEqual(self.receipt_path.read_bytes(),before)
+
+    def test_party_continuation_does_not_reinterpret_entered_or_unproven_failure(self):
+        self.rows[0]['channel']='PARTY_LEADER'
+        for api in (None,dict(requestId='a'*32,reason='provider_http_error',httpRequests=1,toolCalls=0),
+                    dict(requestId='a'*32,reason='local_prompt_protected_floor_exceeds_budget',httpRequests=0,toolCalls=1)):
+            with self.subTest(api=api):
+                receipt=json.loads(self.receipt_path.read_text())
+                receipt.update(reason='local_prompt_protected_floor_exceeds_budget',tools=[],pendingTools=[],
+                    omittedTools=0,omittedPendingTools=0,counts=dict(completedTools=0,failedTools=0),api=api)
+                converse.write_json(self.receipt_path,receipt)
+                with self.assertRaises(converse.ConversationError):self.loop(continue_owner_whisper=self.binding).tick()
+                self.assertEqual(self.requests,[])
+
+
+
 TACTICAL_ORDER=('Those Creedping Sludge enemies have an AoE effect that is deadly. '
        'We will use ranged damage only to bring them down. '
        'Casters use wands, not melee if you run out of mana. Rook, no melee!')
