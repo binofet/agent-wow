@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -26,6 +27,11 @@ func goToCommand(p *instanceEntryPolicyFixture, dx float32) map[string]any {
 
 func prepareGoTo(t *testing.T, offset float32) *instanceEntryPolicyFixture {
 	t.Helper()
+	return prepareGoToWith(t, offset, nil)
+}
+
+func prepareGoToWith(t *testing.T, offset float32, configure func(map[string]any)) *instanceEntryPolicyFixture {
+	t.Helper()
 	p := newInstanceEntryPolicyFixture(t)
 	p.s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
 		end := goal
@@ -41,7 +47,11 @@ func prepareGoTo(t *testing.T, offset float32) *instanceEntryPolicyFixture {
 		p.advance(d)
 		return ctx.Err()
 	}
-	p.command(goToCommand(p, offset))
+	cmd := goToCommand(p, offset)
+	if configure != nil {
+		configure(cmd)
+	}
+	p.command(cmd)
 	p.dispatch("instance_entry_status")
 	p.dispatch("acquire_idle_interaction")
 	return p
@@ -78,6 +88,198 @@ func TestGoToUsesFreshBoundRouteLegsAndReleases(t *testing.T) {
 	if out := p.step(); out["action"] != nil || p.currentTask() != nil {
 		t.Fatal("replayed completed task ID", out)
 	}
+}
+
+func TestGoToArrivalHold(t *testing.T) {
+	for _, mode := range []string{"hold", "drift during release", "drift after acquire", "unknown travel", "unknown acquire", "cancel during acquire", "replaced lease", "foreign receipt", "visit"} {
+		t.Run(mode, func(t *testing.T) {
+			p := prepareGoToWith(t, 5, func(cmd map[string]any) {
+				cmd["onArrival"] = map[string]any{"task": "wait_here", "id": "corner-hold"}
+				cmd["deadlineMonotonicMs"] = 1e9
+			})
+			reload := func() {
+				t.Helper()
+				if _, err := p.vm.Reload(t.Context(), p.source, p.vm.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			drift := func() { p.f.world.Self.X -= 10; p.f.world.Self.PositionRevision++ }
+			p.dispatch("plan_route_leg")
+			if mode == "unknown travel" {
+				a := p.action("travel_to")
+				p.receipt(p.reserve(), a, nil, true)
+				reload()
+				for range 2 {
+					out := p.step()
+					if out["action"] != nil || out["task"].(map[string]any)["phase"] != "reconcile_travel_to" || p.s.interactionToken == "" {
+						t.Fatal("unknown travel or its exploration token was replaced", out)
+					}
+				}
+				return
+			}
+			p.dispatch("travel_to")
+			p.dispatch("instance_entry_status")
+			if phase := p.step()["task"].(map[string]any)["phase"]; phase != "settled_at_destination" {
+				t.Fatal(phase)
+			}
+			a := p.action("release_interaction")
+			lease := p.s.interactionToken
+			if lease == "" || a["token"] != lease {
+				t.Fatal("wrong exploration release", a)
+			}
+			p.receipt(p.reserve(), a, p.native(a), false)
+			reload()
+			if mode == "drift during release" {
+				drift()
+				out := p.step()
+				if p.currentTask() != nil || out["action"] != nil || out["task"].(map[string]any)["reason"] != "arrival_hold_position_changed" {
+					t.Fatal("drift during exploration cleanup rearmed the trip or the hold", out, p.currentTask())
+				}
+				return
+			}
+			a = p.action("movement_owner")
+			if a["owner"] != "task:corner-hold" || a["mode"] != "acquire" || a["token"] != nil || p.s.interactionToken != "" ||
+				p.decision.Output["task"].(map[string]any)["arrivalHoldReady"] == true {
+				t.Fatal("fresh hold improperly inherited travel custody or claimed readiness", a, p.decision.Output["task"])
+			}
+			reservation := p.reserve()
+			if mode == "unknown acquire" {
+				p.receipt(reservation, a, nil, true)
+				reload()
+				for range 2 {
+					out := p.step()
+					if out["action"] != nil || out["task"].(map[string]any)["phase"] != "reconciling_movement_ownership" || p.currentTask()["id"] != "corner-hold" {
+						t.Fatal("unknown hold was replaced or reported ready", out)
+					}
+				}
+				return
+			}
+			if mode == "cancel during acquire" {
+				p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+			}
+			grant := p.native(a)
+			if mode == "foreign receipt" {
+				_, err := p.vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+					SessionID: p.s.sessionID, ActionID: reservation, Outcome: behavior.ActionConfirmed,
+					Payload: map[string]any{"capability": "movement_owner", "owner": a["owner"], "mode": "acquire",
+						"policy_request_id": "another-stage", "result": instanceEntryPolicyJSON(t, grant)},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reload()
+				out := p.step()
+				if out["action"] != nil || out["task"].(map[string]any)["phase"] != "waiting_for_movement_ownership" ||
+					p.currentTask()["token"] != nil {
+					t.Fatal("unrelated receipt proved the stage's custody", out)
+				}
+				return
+			}
+			p.receipt(reservation, a, grant, false)
+			reload()
+			if mode == "drift after acquire" {
+				drift()
+			}
+			if mode == "replaced lease" {
+				p.advance(4 * time.Second)
+				replacement, err := p.s.AcquireMovement(t.Context(), &actionsv1.MovementOwnerRequest{
+					SessionId: p.s.sessionID, SelfGuid: p.s.selfGUID, Owner: "task:corner-hold", LeaseMs: 3000})
+				if err != nil || replacement.Token == grant.(*actionsv1.MovementOwnerLease).Token {
+					t.Fatal("fixture did not replace the lease", err)
+				}
+				out := p.step()
+				if out["action"] != nil || out["task"].(map[string]any)["arrivalHoldReady"] == true || p.currentTask()["token"] != nil {
+					t.Fatal("adopted or released the same-label replacement", out, p.currentTask())
+				}
+				return
+			}
+			if mode == "visit" {
+				p.f.world.VisitRevision++
+				p.s.encounterVisit.revision = p.f.world.VisitRevision
+			}
+			if mode != "hold" {
+				out := p.step()
+				task := out["task"].(map[string]any)
+				if task["arrivalHoldReady"] == true || task["phase"] == "waiting_here" {
+					t.Fatal("unverified anchor was reported ready", out)
+				}
+				if mode != "visit" {
+					r, _ := out["action"].(map[string]any)
+					if r["mode"] != "release" || r["token"] != grant.(*actionsv1.MovementOwnerLease).Token {
+						t.Fatal("original hold token not cleaned up", out)
+					}
+					p.receipt(p.reserve(), r, p.native(r), false)
+					if next := p.step(); p.currentTask() != nil || next["task"].(map[string]any)["arrivalHoldReady"] == true || p.s.movementOwner.token != "" {
+						t.Fatal("settled release kept the stage active", next, p.currentTask())
+					}
+				}
+				return
+			}
+			out := p.step()
+			task := out["task"].(map[string]any)
+			if task["arrivalHoldReady"] != true || task["id"] != "corner-hold" || task["parentId"] != "trip-1" || task["deadlineMonotonicMs"] != float64(1e9) ||
+				task["phase"] != "waiting_here" || task["arrival"].(map[string]any)["position"].(map[string]any)["estimated"] != true ||
+				p.s.interactionToken != "" || p.currentTask()["token"] != grant.(*actionsv1.MovementOwnerLease).Token || out["action"] != nil {
+				t.Fatal("standing at fresh task-owned goal not reported", out, p.currentTask())
+			}
+		})
+	}
+}
+
+func TestGoToArrivalHoldDeadlineAndInput(t *testing.T) {
+	p := newInstanceEntryPolicyFixture(t)
+	cmd := goToCommand(p, 0)
+	cmd["onArrival"] = map[string]any{"task": "wait_here", "id": "trip-1"}
+	p.command(cmd)
+	if out := p.step(); out["action"] != nil || out["task"].(map[string]any)["phase"] != "invalid_go_to_intent" || p.currentTask() != nil {
+		t.Fatal("reused stage admitted", out)
+	}
+	cmd["onArrival"] = map[string]any{"task": "wait_here", "id": "rear"}
+	cmd["deadlineMonotonicMs"] = 0
+	p.command(cmd)
+	if out := p.step(); out["action"] != nil || out["task"].(map[string]any)["reason"] != "deadline" || p.currentTask() != nil {
+		t.Fatal("expired trip authorized a hold", out)
+	}
+	p.command(map[string]any{"task": "wait_here", "id": "plain-wait", "deadlineMonotonicMs": 1000})
+	if out := p.step(); out["action"] != nil || out["task"].(map[string]any)["phase"] != "invalid_wait_here_intent" {
+		t.Fatal("ordinary wait changed its contract", out)
+	}
+}
+
+func TestGoToArrivalHoldExpiresAtOriginalDeadline(t *testing.T) {
+	p := newInstanceEntryPolicyFixture(t)
+	synctest.Test(t, func(t *testing.T) {
+		// The clock belongs to this persistent Lua session and advances independently
+		// of the native fixture's lease clock, including across source reload.
+		vm, err := behavior.NewSession(t.Context(), p.s.sessionID, p.source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vm.Close()
+		p.vm, p.t = vm, t
+		cmd := goToCommand(p, 0)
+		cmd["onArrival"] = map[string]any{"task": "wait_here", "id": "clock-hold"}
+		cmd["deadlineMonotonicMs"] = 1000
+		p.command(cmd)
+		p.dispatch("instance_entry_status")
+		if phase := p.step()["task"].(map[string]any)["phase"]; phase != "settled_at_destination" {
+			t.Fatal(phase)
+		}
+		grant := p.dispatch("movement_owner").(*actionsv1.MovementOwnerLease)
+		if out := p.step(); out["task"].(map[string]any)["arrivalHoldReady"] != true {
+			t.Fatal("missing verified hold before deadline", out)
+		}
+		if _, err := vm.Reload(t.Context(), p.source, vm.Status().Revision); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second)
+		out := p.step()
+		task := out["task"].(map[string]any)
+		a, _ := out["action"].(map[string]any)
+		if task["reason"] != "deadline" || task["arrivalHoldReady"] == true || a["mode"] != "release" || a["token"] != grant.Token {
+			t.Fatal("deadline failed to disarm the verified hold", out)
+		}
+	})
 }
 
 func TestGoToReplansAfterBoundStartChanges(t *testing.T) {
