@@ -61,7 +61,8 @@ class MockHTTP:
         self.on_state, self.on_attempt, self.on_cancel, self.raw_reply = None, None, None, None
         self.source, self.generation, self.faulted = accepted_source(), "1", False
         self.on_source, self.on_attach = None, None
-        self.source_fields = {}
+        self.source_fields, self.attach_fields = {}, {}
+        self.on_response = None
 
     @property
     def source_revision(self):
@@ -122,9 +123,12 @@ class MockHTTP:
                     self.on_attach(self)
                 result = dict(sessionId="body1", characterGuid="7", policy=dict(
                     revision=self.source_revision, generation=self.generation, faulted=self.faulted))
+                result.update(copy.deepcopy(self.attach_fields))
             else:
                 raise AssertionError(method)
             raw = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result}).encode()
+        if self.on_response:
+            raw = self.on_response(payload, raw)
         owner = self
 
         class Response:
@@ -327,6 +331,70 @@ end}
         self.assertEqual((attempt["skillId"], attempt["spellId"]), (129, 3275))
         self.assertIn(m.MAX_SOURCE_RESPONSE + 1, self.http.read_bounds)
         self.assertIn(m.MAX_RESPONSE + 1, self.http.read_bounds)
+
+    @staticmethod
+    def reflected_catalog():
+        # Real CatalogMessage/CatalogField shape, entirely synthetic identities.
+        return {f"fixture.Message{index}": dict(protobufName=f"fixture.Message{index}", syntax="proto3",
+            fields=[dict(name=f"value{field}", number=field+1, kind="string", type="string",
+                repeated=False, map=False, optional=True, required=False) for field in range(10)])
+            for index in range(512)}
+
+    def test_full_reflected_attachment_uses_its_own_bound_and_allows_one_attempt(self):
+        self.http.attach_fields = dict(messages=self.reflected_catalog())
+        encoded = json.dumps(self.http.attach_fields).encode()
+        self.assertGreater(len(encoded), m.MAX_RESPONSE)
+        self.assertLess(len(encoded), m.MAX_ATTACH_RESPONSE)
+        result = self.practice()
+        self.assertEqual(result["phase"], "bounded_practice_finished")
+        self.assertEqual(self.http.methods().count("buddy-professions.attempt"), 1)
+        for call, bound in zip(self.http.calls, self.http.read_bounds, strict=True):
+            expected = {"session.attach": m.MAX_ATTACH_RESPONSE,
+                "session.policy_source": m.MAX_SOURCE_RESPONSE}.get(call["method"], m.MAX_RESPONSE)
+            self.assertEqual(bound, expected+1)
+
+    def test_attachment_response_retains_a_finite_method_specific_limit(self):
+        self.http.attach_fields = dict(messages=self.reflected_catalog())
+        with mock.patch.object(m, "MAX_ATTACH_RESPONSE", m.MAX_RESPONSE):
+            with self.assertRaisesRegex(m.Error, "rpc_response_too_large"):
+                self.rpc().call("session.attach", dict(sessionId="body1", characterGuid="7"))
+        self.assertEqual(self.http.read_bounds, [m.MAX_RESPONSE+1])
+        self.assertNotIn("buddy-professions.attempt", self.http.methods())
+
+    def test_large_final_attachment_faults_preserve_the_no_write_reservation(self):
+        for fault in ("oversize", "truncated", "session", "character", "revision", "generation", "faulted"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                self.path, self.http, self.clock = Path(directory)/"receipt.json", MockHTTP(), Clock()
+                self.http.attach_fields = dict(messages=self.reflected_catalog())
+                final = []
+                def change_final_attachment(http):
+                    if not self.path.exists() or not json.loads(self.path.read_text())["attempts"][-1].get("request"):
+                        return
+                    final.append(http.calls[-1]["id"])
+                    if fault == "oversize":
+                        http.attach_fields["messages"]["fixture.Oversize"] = dict(protobufName="fixture.Oversize",
+                            syntax="proto3", fields=[dict(name="value", number=1, kind="string", type="string",
+                                repeated=False, map=False, optional=True, required=False,
+                                hasDefault=True, default="x"*m.MAX_ATTACH_RESPONSE)])
+                    elif fault == "session": http.attach_fields["sessionId"] = "replaced-body"
+                    elif fault == "character": http.attach_fields["characterGuid"] = "8"
+                    elif fault in ("revision", "generation", "faulted"):
+                        policy = dict(revision=http.source_revision, generation=http.generation, faulted=False)
+                        policy[fault] = {"revision": "0"*64, "generation": str(int(http.generation)+1), "faulted": True}[fault]
+                        http.attach_fields["policy"] = policy
+                self.http.on_attach = change_final_attachment
+                self.http.on_response = lambda request, raw: raw[:-1] if final and fault == "truncated" and request["method"] == "session.attach" else raw
+                result = self.practice(maximum=3)
+                self.assertEqual(len(final), 1)
+                self.assertEqual(result["phase"], "blocked")
+                self.assertEqual(result["reason"], "accepted_profession_policy_changed_or_unhealthy")
+                self.assertNotIn("buddy-professions.attempt", self.http.methods())
+                self.assertEqual(self.http.methods()[-1], "session.attach")
+                rows = json.loads(self.path.read_text())["attempts"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["phase"], "preflight_blocked")
+                self.assertNotIn("operationId", rows[0])
+                self.assertFalse(any(row["method"] == "buddy-professions.cancel" for row in self.http.calls))
 
     def test_source_response_has_its_own_finite_bound_without_widening_native_reads(self):
         with mock.patch.object(m, "MAX_SOURCE_RESPONSE", 128):
