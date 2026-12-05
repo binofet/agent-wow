@@ -415,7 +415,7 @@ local function objective_status(frame,obs,out,busy,directive)
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated}
 end
 
-local function body_input(frame,obs,out,other_task)
+local function body_input(frame,obs,out,other_task,task_active)
     local r=state.bodyInput
     if not r or r.phase~="requested" or frame.input.kind~="encounter" or not obs or
        frame.input.observationSequence~=state.sequence then return end
@@ -425,12 +425,14 @@ local function body_input(frame,obs,out,other_task)
     local nav,own=obs.navigation or {},out.encounterOwnership
     local self=(obs.players or {})[r.selfGuid]
     local ground,hold=state.rangedGround,state.rangedHold
+    -- Older task callers only supplied a display status.
+    if task_active==nil then task_active=out.task and out.task.id and out.task.phase~="complete" end
     if not own or own.visitId~=r.visitId or own.observationSequence~=state.sequence or obs.hostOwned~=true or
        nav.bodyMovementSupported~=true or nav.motionUnconfirmed or (nav.movementOwner or {}).active or
        not self or self.combatKnown~=true or self.inCombat or (obs.recovery or {}).active or
        (obs.interaction or {}).owner and obs.interaction.owner~="" or #frame.pending~=0 or state.settledAt==state.sequence or
        ground and (ground.operation or ground.uncertain or ground.awaiting) or hold and (hold.operation or hold.uncertain) or
-       out.task and out.task.id and out.task.phase~="complete" or
+       task_active or
        out.action or out.actionRequestId or out.focusGuid or out.portalCatchup or other_task or (out.consumable or {}).hold then
         r.phase="not_selected_busy";return
     end

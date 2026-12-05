@@ -470,4 +470,33 @@ return b`
 		step(g, nil, "movement_owner", "releasing_movement_ownership")
 		step(g, nil, "", expected)
 	}
+	walk := map[string]any{"task": "move_body", "id": "after-regroup", "bearingRadians": .4, "durationMs": 250, "landing": "ground_or_water"}
+	// A live wait can return just its status while its movement owner is unavailable.
+	actors[two].o.MeleeKnown = true
+	actors[two].o.Navigation.BodyMovementSupported = true
+	actors[two].o.Navigation.MovementOwner = nil
+	step(two, map[string]any{"task": "wait_for_pull", "id": "live-wait", "ownerGuid": "11"}, "", "movement_owner_unavailable")
+	step(two, walk, "", "movement_owner_unavailable")
+
+	// Reload the real completed task. Its displayed phase is still the ritual's
+	// observed outcome. Its original finite owner and operations are gone.
+	after := actors[caster]
+	after.o.MeleeKnown = true
+	after.o.Navigation.BodyMovementSupported = true
+	after.deferred = true
+	if _, err := after.vm.Reload(ctx, source+"\n-- after observed regroup", after.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	if action := step(caster, walk, "move_body", "regroup_observed"); action["landing"] != "ground_or_water" || after.requestID != "move_body:after-regroup" {
+		t.Fatal("completed ritual changed the new directed request", action, after.requestID)
+	}
+	deliver(after, behavior.ActionUnknown, false)
+	if _, err := after.vm.Reload(ctx, source+"\n-- after uncertain movement", after.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	step(caster, walk, "", "regroup_observed")
+	state, err := after.vm.State(ctx)
+	if err != nil || len(state.Pending) != 1 || state.Pending[0].ActionID != after.actionID || state.Pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("completed display lost the new movement's original uncertain action", state.Pending, err)
+	}
 }
