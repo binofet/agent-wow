@@ -23,8 +23,13 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 			gift.Partner == requested.GetSelfGuid() || e.transport.exhausted || !modsession.PartyGiftCurrent(ctx) {
 			return modcb.PacketNotDispatchedError("party gift body, inventory or trade window changed")
 		}
-		if op != opcode.CMSGCancelTrade && (requested.GetMotionRevision() != e.transport.scope.GetMotionRevision() || e.taxiBody.active()) {
-			return modcb.PacketNotDispatchedError("trade body movement changed")
+		if op != opcode.CMSGCancelTrade {
+			if !modsession.HasTradeLeaseGuard(ctx) || ctx.Err() != nil {
+				return modcb.PacketNotDispatchedError("current native trade interaction required")
+			}
+			if requested.GetMotionRevision() != e.transport.scope.GetMotionRevision() || e.taxiBody.active() {
+				return modcb.PacketNotDispatchedError("trade body movement changed")
+			}
 		}
 		if op != opcode.CMSGCancelTrade && gift.Group != 0 {
 			e.s.mu.RLock()

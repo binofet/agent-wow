@@ -448,6 +448,19 @@ class SupplyTest(unittest.TestCase):
                     self.assertEqual(state['memory']['pending'],original)
                     self.assertNotIn('lastGiftNoWrite',state['memory'])
 
+    def test_present_invalid_gift_baseline_never_inherits_legacy_aggregate_proof(self):
+        for value in ('invalid', '18446744073709551616', False):
+            with self.subTest(value=value):
+                self.__dict__.pop('rpc',None);self.setUp()
+                self.mira['trade']['giftTransportWrites']=value
+                state=self.native_never_written_gift()
+                original=copy.deepcopy(state['memory']['pending'])
+                self.terminal_native_reservation()
+                state=json.loads(json.dumps(state))
+                self.turn(state,now=22000)
+                self.assertEqual(state['memory']['pending'],original)
+                self.assertNotIn('lastGiftNoWrite',state['memory'])
+
     def test_accepted_unfinished_gift_survives_body_replacement_as_unresolved(self):
         state=self.native_never_written_gift();original=copy.deepcopy(state['memory']['pending']);last=copy.deepcopy(state['last'])
         for name in ('actions','trade','inventory','party'):self.mira[name]['sessionId']='replacement'

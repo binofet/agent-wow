@@ -256,7 +256,7 @@ func (s *Service) finalGift(ctx context.Context, g *partyGift) (*giftObservation
 
 func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObservation, windows uint64, op uint32, data []byte) {
 	proof := modcb.PartyGiftWindow{World: giftWorldPacketCount(facts.world), Windows: windows, Group: g.group, Partner: g.request.PartnerGuid}
-	_, err := s.session.SendPacket(proof.With(ctx), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: facts.scope})
+	_, err := s.session.SendPacket(s.windowContext(ctx, proof, op), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: facts.scope})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil {

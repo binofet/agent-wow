@@ -12,7 +12,7 @@ import (
 )
 
 func TestPartyGiftFinalSocketUsesCurrentRosterBodyAndTradeWindow(t *testing.T) {
-	for _, change := range []string{"current", "world or trade window advanced", "party dissolved", "offline partner", "other group", "new visit", "own control loss", "untrusted callback", "wrong trade slot", "expired context"} {
+	for _, change := range []string{"current", "world or trade window advanced", "party dissolved", "offline partner", "other group", "new visit", "own control loss", "untrusted callback", "absent lease guard", "wrong trade slot", "expired context"} {
 		t.Run(change, func(t *testing.T) {
 			c := &scopeWriteConn{}
 			e := scopedBodyEngine(t, c)
@@ -28,6 +28,9 @@ func TestPartyGiftFinalSocketUsesCurrentRosterBodyAndTradeWindow(t *testing.T) {
 			current := true
 			if change != "untrusted callback" {
 				ctx = modsession.WithPartyGiftCheck(ctx, func() bool { return current })
+			}
+			if change != "absent lease guard" {
+				ctx = modsession.WithTradeLeaseGuard(ctx)
 			}
 			p := []byte{0, 19, 33}
 			if change == "wrong trade slot" {
@@ -83,6 +86,7 @@ func TestPlayerTradeSocketRequiresCapturedBodyWindowAndExactFrame(t *testing.T) 
 		{"changed visit", opcode.CMSGAcceptTrade, nil, false},
 		{"lost body control", opcode.CMSGAcceptTrade, nil, false},
 		{"absent callback proof", opcode.CMSGAcceptTrade, nil, false},
+		{"absent lease guard", opcode.CMSGAcceptTrade, nil, false},
 		{"old unbound marker", opcode.CMSGAcceptTrade, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,6 +104,9 @@ func TestPlayerTradeSocketRequiresCapturedBodyWindowAndExactFrame(t *testing.T) 
 			current := true
 			if tc.name != "absent callback proof" {
 				ctx = modsession.WithPartyGiftCheck(ctx, func() bool { return current })
+			}
+			if tc.name != "absent lease guard" {
+				ctx = modsession.WithTradeLeaseGuard(ctx)
 			}
 			e.beforeScopedWrite = func() error {
 				switch tc.name {

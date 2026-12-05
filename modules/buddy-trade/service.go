@@ -10,6 +10,7 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
@@ -87,7 +88,7 @@ func (s *Service) invoke(ctx context.Context, module, method string, input, outp
 	return response.Result.UnmarshalTo(output)
 }
 func (s *Service) send(ctx context.Context, op uint32, payload []byte) error {
-	if ordinaryTradeInput(op) {
+	if modcb.TradeWindowInput(op) {
 		return status.Error(codes.FailedPrecondition, "original trade window proof required")
 	}
 	if s.session == nil {

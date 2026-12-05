@@ -134,6 +134,18 @@ func PartyGiftCurrent(ctx context.Context) bool {
 	return ok && current != nil && current()
 }
 
+// Only the Actions callback re-enters the physical writer while its native
+// trade interaction is held. A scope or module-provided header cannot set this.
+type tradeLeaseGuardKey struct{}
+
+func WithTradeLeaseGuard(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tradeLeaseGuardKey{}, true)
+}
+func HasTradeLeaseGuard(ctx context.Context) bool {
+	held, _ := ctx.Value(tradeLeaseGuardKey{}).(bool)
+	return held
+}
+
 // MeleeStart identifies one Lua-selected START on the ordered physical writer.
 // It is kept out of the public trace and has no effect on ordinary ACKed STOPs.
 type MeleeStart struct{ Revision, TargetGUID uint64 }

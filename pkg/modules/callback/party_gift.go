@@ -33,6 +33,25 @@ func (g PartyGiftWindow) WithPeerTrade(ctx context.Context) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, partyGiftKey, string(b))
 }
 
+// Preserve the original selection when re-issuing its private callback under
+// Actions' interaction mutex. A party gift always keeps its roster binding.
+func (g PartyGiftWindow) WithWindow(ctx context.Context) context.Context {
+	if g.Group != 0 {
+		return g.With(ctx)
+	}
+	return g.WithPeerTrade(ctx)
+}
+
+// Version two requests an Actions-held write. Older Cores reject the length,
+// even for a party gift, instead of silently ignoring the lease token.
+func (g PartyGiftWindow) WithLeaseRequest(ctx context.Context, token string) context.Context {
+	b := binary.LittleEndian.AppendUint64([]byte{2}, g.World)
+	b = binary.LittleEndian.AppendUint64(b, g.Windows)
+	b = binary.LittleEndian.AppendUint64(b, g.Group)
+	b = binary.LittleEndian.AppendUint64(b, g.Partner)
+	return WithTradeLease(metadata.AppendToOutgoingContext(ctx, partyGiftKey, string(b)), token)
+}
+
 func IncomingPartyGift(ctx context.Context) (PartyGiftWindow, bool, bool) {
 	v := metadata.ValueFromIncomingContext(ctx, partyGiftKey)
 	if len(v) != 1 {
@@ -48,6 +67,8 @@ func IncomingPartyGift(ctx context.Context) (PartyGiftWindow, bool, bool) {
 		}
 	case len(b) == 25 && b[0] == 1:
 		g = PartyGiftWindow{World: binary.LittleEndian.Uint64(b[1:]), Windows: binary.LittleEndian.Uint64(b[9:]), Partner: binary.LittleEndian.Uint64(b[17:])}
+	case len(b) == 33 && b[0] == 2:
+		g = PartyGiftWindow{World: binary.LittleEndian.Uint64(b[1:]), Windows: binary.LittleEndian.Uint64(b[9:]), Group: binary.LittleEndian.Uint64(b[17:]), Partner: binary.LittleEndian.Uint64(b[25:])}
 	default:
 		return PartyGiftWindow{}, false, true
 	}
@@ -56,6 +77,18 @@ func IncomingPartyGift(ctx context.Context) (PartyGiftWindow, bool, bool) {
 
 func PartyGiftEvent(op uint32) bool {
 	return op == opcode.SMSGTradeStatus || op == opcode.SMSGTradeStatusExtended
+}
+
+// Frame families that Trade must bind to its selected window. The cast is
+// this module’s existing non-traded-slot service; other modules own their casts.
+func TradeWindowInput(op uint32) bool {
+	switch op {
+	case opcode.CMSGCastSpell, opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGAcceptTrade,
+		opcode.CMSGUnacceptTrade, opcode.CMSGSetTradeItem, opcode.CMSGClearTradeItem,
+		opcode.CMSGSetTradeGold, opcode.CMSGBusyTrade, opcode.CMSGIgnoreTrade, opcode.CMSGCancelTrade:
+		return true
+	}
+	return false
 }
 
 func (g PartyGiftWindow) Allows(op uint32, p []byte) bool {

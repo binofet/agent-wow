@@ -518,7 +518,9 @@ function M.plan(frame,disposal,gear)
             if not pending_source_current(mage,p) then return result(m,'awaiting_current_water_source') end
             p.stage='offered';p.offerRevision=id(mage.trade.revision)
             p.offerTransportWrites=counter(mage.trade.transportWrites)
-            p.offerGiftWrites=counter(mage.trade.giftTransportWrites)
+            if mage.trade.giftTransportWrites~=nil then
+                p.offerGiftWrites=counter(mage.trade.giftTransportWrites) or false
+            end
             p.offerCompleted=counter(mage.trade.completedTrades)
             local params={sessionId=p.mageSession,revision=id(mage.trade.revision),partnerGuid=p.recipientGuid,
                 itemEntry=p.entry,itemCount=p.count,expectedItemGuid=p.itemGuid}
@@ -530,10 +532,12 @@ function M.plan(frame,disposal,gear)
         -- A pending native retry is not terminal. This reason is emitted
         -- only after the original reservation ends before any INITIATE wrote.
         local function same_writes(trade)
-            if p.offerGiftWrites then
-                return p.offerGiftWrites~='18446744073709551615' and counter(trade.giftTransportWrites)==p.offerGiftWrites
+            if p.offerGiftWrites~=nil then
+                return type(p.offerGiftWrites)=='string' and p.offerGiftWrites~='18446744073709551615' and
+                    counter(trade.giftTransportWrites)==p.offerGiftWrites
             end
-            return p.offerTransportWrites and counter(trade.transportWrites)==p.offerTransportWrites
+            return trade.giftTransportWrites==nil and p.offerTransportWrites and p.offerTransportWrites~='18446744073709551615' and
+                counter(trade.transportWrites)==p.offerTransportWrites
         end
         local never_written=p.offerCompleted and
             returned.sessionId==p.mageSession and id(returned.partnerGuid)==p.recipientGuid and

@@ -38,13 +38,22 @@ func (s *Service) sendPeer(ctx context.Context, w *worldv1.SnapshotResponse, pee
 		return modcb.PacketNotDispatchedError("original trade participant, visit or window changed")
 	}
 	proof := modcb.PartyGiftWindow{World: giftWorldPacketCount(w), Windows: window, Partner: peer}
-	_, err := s.session.SendPacket(proof.WithPeerTrade(ctx), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: scope})
+	_, err := s.session.SendPacket(s.windowContext(ctx, proof, op), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: scope})
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil {
 		s.state.TransportWrites++
 	}
 	return err
+}
+
+// Cancellation abandons the originally observed window. Every forward action
+// carries the original token so Actions can retain it through the socket write.
+func (s *Service) windowContext(ctx context.Context, proof modcb.PartyGiftWindow, op uint32) context.Context {
+	if op != opcode.CMSGCancelTrade {
+		return proof.WithLeaseRequest(ctx, s.token)
+	}
+	return proof.WithWindow(ctx)
 }
 
 func (s *Service) finishOpening(peer uint64, err error) {
@@ -109,18 +118,6 @@ func (s *Service) completePeerTradeLocked() {
 	if s.pickLock.accepted && s.pickLock.castGo {
 		s.state.Reason = "server_confirmed_trade_and_pick_lock_cast"
 	}
-}
-
-// Unscoped legacy sends are limited to operations outside the ordinary trade
-// window. Stack, gold and accept packets use the captured peer-window proof.
-func ordinaryTradeInput(op uint32) bool {
-	switch op {
-	case opcode.CMSGCastSpell, opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGAcceptTrade,
-		opcode.CMSGUnacceptTrade, opcode.CMSGSetTradeItem, opcode.CMSGClearTradeItem,
-		opcode.CMSGSetTradeGold, opcode.CMSGBusyTrade, opcode.CMSGIgnoreTrade, opcode.CMSGCancelTrade:
-		return true
-	}
-	return false
 }
 
 // The GUID on an incoming invitation is an observation. Only the current Lua
