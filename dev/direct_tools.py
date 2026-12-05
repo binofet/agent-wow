@@ -516,6 +516,10 @@ def _lua_numeric_tuning(source, selector):
 
 
 
+# Existing authenticated GM role; shared with ordinary party-input exclusion.
+GM_ACTOR_GUID = '87'
+
+
 class DirectTools:
     def __init__(self, rpc, session_id, self_guid, workspace, root, *,
                  allowed=lambda: False, cancelled=lambda: False, request_id=None,
@@ -569,7 +573,7 @@ class DirectTools:
 
     def _authorise_gm(self):
         self._authorise()
-        require(self.self_guid == "87" and self.gm_allowed() is True,
+        require(self.self_guid == GM_ACTOR_GUID and self.gm_allowed() is True,
                 "current_owner_gm_authority_required")
 
     def _authorise_owner(self):
@@ -2151,6 +2155,11 @@ end}
                  "item_guid": string, "recipient_guid": string, **paging}, ["item_entry"]))
         if self.owner_allowed() is True:
             specs += [
+                ('party_summon_observe', 'Read current configured nonhuman participant body/visit/group/summon facts for an explicit ritual plan. No remote URL, chat or game write.',
+                 {'guids':dict(type='array',minItems=1,maxItems=4,items=string)}, ['guids']),
+                ('party_summon', 'Summoning moves an existing party member; it is not a party invitation. Group membership alone neither completes nor prevents a summon. Read current facts, then deliver ONE explicit party_summon plan to the four configured roles through their accepted Lua. Only the acting warlock submits; no role selection or ritual cast is performed by this tool. All roles must be distinct managed nonhuman clients in the same observed group. Lua owns ritual, helpers and arrival. Partial/UNKNOWN delivery is retained and never automatically retried; same id reads original receipts. Recipient must separately use its own gameplay_command {task:"summon_decision",id,sessionId,selfGuid,visitId,offerSequence,summonerGuid,accept} for its actual fresh offer. Queued delivery is not summon completion.',
+                 {key:string for key in ('id','groupGuid','warlockGuid','helperOneGuid','helperTwoGuid','recipientGuid')},
+                 ['id','groupGuid','warlockGuid','helperOneGuid','helperTwoGuid','recipientGuid']),
                 ('gameplay_command', 'Send structured intent to your current accepted Lua: value is an object with task. '
                  'Stock handlers: engage/control/cancel_control/focus/kill_order; wait_here/resume_follow/wait_for_pull/cancel_task; cast_spell/cancel_spell. '
                  'Examples: {task:"engage",targetGuid:"123"}; {task:"control",technique:"polymorph",mark:"moon",maintain:true}; '
@@ -2187,6 +2196,7 @@ end}
                      maxRangeYards=dict(type='number',exclusiveMinimum=0,description='Greater than minRangeYards.'),
                      clearanceYards=dict(type='number',minimum=0),durationMs=dict(type='number',exclusiveMinimum=0),
                      ownerGuid=string, responseYards=dict(type='number'), order=dict(type='array',items=string),
+                     sessionId=string, selfGuid=string, offerSequence=string, summonerGuid=string, accept=dict(type='boolean'),
                      targets=obj, trajectory=obj, requirements=obj, expectedOperationRevision=string, channel=dict(type='boolean')),
                      required=['task'])}, ['value']),
                 ('request_buffs', 'Ask your current Lua policy to check useful buffs. Lua selects spells, targets and timing. '
@@ -2227,7 +2237,7 @@ end}
                         "events":{"type":"array","maxItems":64,"items":obj},"frame":obj},"additionalProperties":False}},
                      "apply":{"type":"boolean"}}, ["expected_revision","steps"]))
             if self.self_guid == "87" and self.request_id and self.gm_allowed() is True:
-                specs += [("gm_task_start", "Optional ordered Lua recovery/regroup task, not a prerequisite for gm_execute. Goal uses current observed original roster/bindings; one task per owner request, never overwrite/replay. Inspect status for actual arrivals/health/cleanup.", {"goal": {"type":"object", "description":"Recovery goal: members=[{guid,name,rpcUrl?}] for the currently observed original party, plus destination={mapId,x,y,z,tolerance?} OR player={guid,name,tolerance?}. Companion rpcUrl must match current bindings. The shared Lua initializer validates admission before any hold or child starts."}}, ["goal"]),
+                specs += [("gm_task_start", "Optional ordered Lua recovery/regroup task, not a prerequisite for gm_execute. If the realm refuses an individual summon into an instance (even after party leadership is established), the existing recovery Lua can temporarily join/lead the observed original group, use group transport, and restore the original leader/full roster, verifying each stage. Do not repeat a rejected individual command as proof of arrival. Goal uses current observed original roster/bindings; one task per owner request, never overwrite/replay. Inspect status for actual arrivals/health/cleanup.", {"goal": {"type":"object", "description":"Recovery goal: members=[{guid,name,rpcUrl?}] for the currently observed original party, plus destination={mapId,x,y,z,tolerance?} OR player={guid,name,tolerance?}. Companion rpcUrl must match current bindings. The shared Lua initializer validates admission before any hold or child starts."}}, ["goal"]),
                           ("gm_task_cancel", "Request existing task's observed cleanup. Accepts a direct task ID or the exact gm_current_task ID; never a path. This is not a completion receipt.", {"task_id": string}, ["task_id"]),
                           ("gm_task_resume", "Resume only gm_current_task's same stored goal/invocation and receipts. Runner started is not a GM effect; no new task or replay of uncertain actions.", {"task_id": string}, ["task_id"]),
                           ("gm_execute", "Send one native dot command through this exact GM session. Optional select_guid binds an intentional UI-selection change; zero clears selection. ONLY when select_guid is supplied, the command waits for that GUID to be observed at the final packet boundary. Explicit named commands need no select_guid; each realm handler resolves its own arguments. Local visibility/resolution is reported separately because command families resolve selected units differently; GPS retains its selected-unit/self caveat below. If selection was written but not observed, no command is queued: inspect facts before a fresh tool invocation. Each actual tool call has its own host operation identity; exact-operation receipt/unknown is never replayed. Equivalent same-request effects also retain their original receipt until substantive observed context changes; a new tool call alone is not retry authority. Returns a fresh Chat baseline/window within the same writer, with explicit no-reply/cursor loss/read failure; SYSTEM text is temporal evidence, never target/effect proof. Active task writers still block competing commands; realm permissions apply. " + GM_COMMAND_REFERENCE, {"command": string, "select_guid": string}, ["command"])]
@@ -2360,6 +2370,9 @@ end}
                 result = self._policy_patch(args)
             elif name == "policy_input":
                 result = self._policy_input(args)
+            elif name in ('party_summon', 'party_summon_observe'):
+                import party_summon_tools
+                result = (party_summon_tools.submit if name == 'party_summon' else party_summon_tools.observe)(self, args)
             elif name == 'party_invite':
                 result = self._party_invite(args, operation_id)
             elif name in ('follow', 'gameplay_command', 'request_buffs'):
