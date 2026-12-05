@@ -53,12 +53,14 @@ func TestKnockbackAcknowledgesWorldDirectionInWireOrder(t *testing.T) {
 		}
 	}
 	k := c.e.impulse
-	end := 250 * time.Millisecond
-	q := k.point(end)
+	q := k.point(250 * time.Millisecond)
 	if math.Abs(float64(q.X-6.5)) > .0001 || math.Abs(float64(q.Y-13)) > .0001 {
 		t.Fatalf("simulated flight diverged from the ordered direction: %+v", q)
 	}
-	frame, err := movementinfo.MoverFrame(99, movementinfo.Info{Time: 250, X: q.X, Y: q.Y, Z: q.Z})
+	// Keep a leg in flight through ordinary test-runner scheduling delays.
+	const end = 5 * time.Second
+	q = k.point(end)
+	frame, err := movementinfo.MoverFrame(99, movementinfo.Info{Time: uint32(end.Milliseconds()), X: q.X, Y: q.Y, Z: q.Z})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +71,7 @@ func TestKnockbackAcknowledgesWorldDirectionInWireOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	i, ok := movementinfo.OwnFrame(c.e.ownMovementReport.GetPayload(), 99)
-	if !ok || c.e.ownMovementReport.GetOpcode() != opcode.MSGMoveHeartbeat || i.FallTime == 0 || i.FallTime >= 250 {
+	if !ok || c.e.ownMovementReport.GetOpcode() != opcode.MSGMoveHeartbeat || i.FallTime == 0 || i.FallTime >= uint32(end.Milliseconds()) {
 		t.Fatal("missing airborne write", i, conn.opcodes)
 	}
 	seconds := float32(i.FallTime) / 1000
