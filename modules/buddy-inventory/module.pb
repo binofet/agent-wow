@@ -2828,7 +2828,7 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 ObserveSummoning.google.protobuf.Empty..warcraftbuddy.actions.v1.SummoningObservationy
 UseSummoningObject3.warcraftbuddy.actions.v1.UseSummoningObjectRequest..warcraftbuddy.actions.v1.SummoningObservations
 RespondToSummon0.warcraftbuddy.actions.v1.RespondToSummonRequest..warcraftbuddy.actions.v1.SummoningObservationBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1bproto3
-À0
+¶1
 modules/buddy-trade/trade.protowarcraftbuddy.trade.v1api/module/v1/session.protogoogle/protobuf/empty.proto"ž
 Item
 slot (Rslot
@@ -2836,7 +2836,8 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 count (Rcount
 	item_guid (RitemGuid
 name (	Rname%
-metadata_known (RmetadataKnown"û	
+metadata_known (RmetadataKnown"Î
+
 State
 
 session_id (	R	sessionId
@@ -2869,8 +2870,10 @@ limitation!
 junk_stacks_destroyed (RjunkStacksDestroyed
 junk_reason (	R
 junkReason(
-water_gift_armed (RwaterGiftArmedM
-junk_operations# (2$.warcraftbuddy.trade.v1.JunkDisposalRjunkOperations"À
+water_gift_armed (RwaterGiftArmed7
+gift_transport_writes$ (H RgiftTransportWritesˆM
+junk_operations# (2$.warcraftbuddy.trade.v1.JunkDisposalRjunkOperationsB
+_gift_transport_writes"À
 JunkDisposal#
 backpack_slot (RbackpackSlot
 	item_guid (RitemGuid
@@ -2908,11 +2911,12 @@ sourceSlot-
 request_id	 (	R	requestId>
 expected_equipment_revision
  (RexpectedEquipmentRevision=
-expected_quest_log_revision (RexpectedQuestLogRevision"I
+expected_quest_log_revision (RexpectedQuestLogRevision"l
 BoundRequest
 
 session_id (	R	sessionId
-revision (Rrevision"ç
+revision (Rrevision!
+partner_guid (RpartnerGuid"ç
 ItemRequest
 
 session_id (	R	sessionId

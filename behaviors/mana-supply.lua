@@ -518,6 +518,7 @@ function M.plan(frame,disposal,gear)
             if not pending_source_current(mage,p) then return result(m,'awaiting_current_water_source') end
             p.stage='offered';p.offerRevision=id(mage.trade.revision)
             p.offerTransportWrites=counter(mage.trade.transportWrites)
+            p.offerGiftWrites=counter(mage.trade.giftTransportWrites)
             p.offerCompleted=counter(mage.trade.completedTrades)
             local params={sessionId=p.mageSession,revision=id(mage.trade.revision),partnerGuid=p.recipientGuid,
                 itemEntry=p.entry,itemCount=p.count,expectedItemGuid=p.itemGuid}
@@ -528,15 +529,19 @@ function M.plan(frame,disposal,gear)
         local returned=last.id==p.actionId and last.outcome=='rpc_result' and last.result or {}
         -- A pending native retry is not terminal. This reason is emitted
         -- only after the original reservation ends before any INITIATE wrote.
-        local never_written=p.offerTransportWrites and p.offerCompleted and
+        local function same_writes(trade)
+            if p.offerGiftWrites then return counter(trade.giftTransportWrites)==p.offerGiftWrites end
+            return p.offerTransportWrites and counter(trade.transportWrites)==p.offerTransportWrites
+        end
+        local never_written=p.offerCompleted and
             returned.sessionId==p.mageSession and id(returned.partnerGuid)==p.recipientGuid and
             returned.phase=='REQUESTED' and returned.reason=='party_gift_not_dispatched' and
             after(returned.revision,p.offerRevision) and after(a.revision,returned.revision) and
-            counter(returned.transportWrites)==p.offerTransportWrites and
+            same_writes(returned) and
             counter(returned.completedTrades)==p.offerCompleted and
             a.phase=='IDLE' and a.reason=='party_gift_reservation_canceled' and
             id(a.partnerGuid or '0')=='0' and a.waterGiftArmed~=true and
-            counter(a.transportWrites)==p.offerTransportWrites and counter(a.completedTrades)==p.offerCompleted and
+            same_writes(a) and counter(a.completedTrades)==p.offerCompleted and
             #(a.ownRequestedItems or {})==0 and n(a.ownRequestedCopper)==0
         if never_written then
             m.lastGiftNoWrite={pending=p,last=last,terminal=a,reason='native_reservation_ended_without_gift_write'}

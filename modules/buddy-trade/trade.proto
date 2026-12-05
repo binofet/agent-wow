@@ -42,6 +42,8 @@ message State {
   uint64 junk_stacks_destroyed = 25;
   string junk_reason = 26;
   bool water_gift_armed = 27;
+  // Confirmed writes from explicitly requested party gifts, excluding unrelated traffic.
+  optional uint64 gift_transport_writes = 36;
   repeated JunkDisposal junk_operations = 35;
 }
 message JunkDisposal {
@@ -73,7 +75,12 @@ message JunkRequest {
   uint64 expected_equipment_revision = 10;
   uint64 expected_quest_log_revision = 11;
 }
-message BoundRequest { string session_id = 1; uint64 revision = 2; }
+message BoundRequest {
+  string session_id = 1;
+  uint64 revision = 2;
+  // Open may target a visible player. An omitted target uses the observed owner.
+  uint64 partner_guid = 3;
+}
 message ItemRequest {
   string session_id = 1;
   uint64 revision = 2;

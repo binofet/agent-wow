@@ -19,7 +19,6 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-const ownerGUID = 3
 const cancelIndicatedAndWritten = "server_cancel_indicated_cleanup_written"
 const cancelWritePending = "server_cancel_indicated_cleanup_pending"
 
@@ -31,7 +30,6 @@ type Service struct {
 	tradev1.UnimplementedBuddyTradeServer
 	session                     sessionAPI
 	selfGUID                    uint64
-	independent                 bool
 	opMu                        sync.Mutex
 	mu                          sync.Mutex
 	state                       *tradev1.State
@@ -41,6 +39,10 @@ type Service struct {
 	pendingBegin, pendingCancel bool
 	cancelWritten               bool
 	tradeWindows                uint64
+	windowScope                 *modv1.TransportScope // retained for the original ordinary trade
+	opening                     bool
+	openObserved                bool
+	beginWritten                bool
 	gift                        *partyGift
 	partnerSpell                uint32
 	serviceItem                 tradeServiceItem
@@ -57,16 +59,13 @@ type Service struct {
 }
 
 func NewService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
-	return &Service{session: session, selfGUID: selfGUID, now: time.Now, names: map[uint32]string{}, queried: map[uint32]bool{}, metadata: map[uint32]itemMetadata{}, state: &tradev1.State{SessionId: sessionID, Phase: "IDLE", Limitation: "Owner trades with Joel; explicit whole-stack party gifts use their separately bound recipient and source. Owner offers use whole backpack stacks; no equipment, bag contents or splitting. Rogues can pick eligible locks in the nontraded slot. Own requested offers are transport intentions. Completion requires server confirmation. Opt-in junk disposal removes one full gray miscellaneous junk stack only when all sixteen backpack slots are occupied."}}
+	return &Service{session: session, selfGUID: selfGUID, now: time.Now, names: map[uint32]string{}, queried: map[uint32]bool{}, metadata: map[uint32]itemMetadata{}, state: &tradev1.State{SessionId: sessionID, Phase: "IDLE", GiftTransportWrites: proto.Uint64(0), Limitation: "Open accepts a visible player GUID. Ordinary offers use whole backpack stacks or copper. Explicit party gifts bind the source stack and recipient. Each trade requires realm confirmation."}}
 }
 
-// NewIndependentService retains own inventory operations without owner trades.
+// Both launch modes expose the same trade mechanics. Existing launchers may
+// still call this constructor for an independently controlled character.
 func NewIndependentService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
-	s := NewService(session, sessionID, selfGUID)
-	s.independent = true
-	s.state.Reason = "trading_disabled_independent"
-	s.state.Limitation = "Independent mode disables trades. Own wallet, backpack observations and opt-in junk disposal remain available; disposal requires server inventory confirmation."
-	return s
+	return NewService(session, sessionID, selfGUID)
 }
 func (s *Service) invoke(ctx context.Context, module, method string, input, output proto.Message) error {
 	if s.session == nil {
@@ -86,11 +85,8 @@ func (s *Service) invoke(ctx context.Context, module, method string, input, outp
 	return response.Result.UnmarshalTo(output)
 }
 func (s *Service) send(ctx context.Context, op uint32, payload []byte) error {
-	if s.independent {
-		switch op {
-		case opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGBusyTrade, opcode.CMSGIgnoreTrade, opcode.CMSGAcceptTrade, opcode.CMSGUnacceptTrade, opcode.CMSGSetTradeItem, opcode.CMSGClearTradeItem, opcode.CMSGSetTradeGold:
-			return status.Error(codes.FailedPrecondition, "trading is disabled in independent mode")
-		}
+	if ordinaryTradeInput(op) {
+		return status.Error(codes.FailedPrecondition, "original trade window proof required")
 	}
 	if s.session == nil {
 		return status.Error(codes.FailedPrecondition, "session unavailable")
@@ -206,30 +202,49 @@ func (s *Service) release(ctx context.Context) {
 	s.token = ""
 	_ = s.invoke(ctx, "buddy-actions", "release_interaction", &actionsv1.InteractionRelease{Owner: "trade", Token: token}, &actionsv1.State{})
 }
-func (s *Service) nearby(ctx context.Context) error {
-	w, err := s.world(ctx)
-	if err != nil {
-		return err
-	}
+func (s *Service) nearbyPeer(ctx context.Context, guid uint64, observedOwner bool) (*worldv1.SnapshotResponse, uint64, error) {
 	a := &actionsv1.State{}
 	if err := s.invoke(ctx, "buddy-actions", "status", &emptypb.Empty{}, a); err != nil {
-		return err
+		return nil, 0, err
 	}
-	o, p := w.Owner, a.Position
-	if !w.Self.Present || !w.Self.MapKnown || !w.Self.AliveKnown || !w.Self.Alive || o == nil || o.Guid != ownerGUID || !o.Present || !o.AliveKnown || !o.Alive || !o.MapKnown || !o.PositionKnown || p == nil || !p.Known || !p.MapKnown || p.MapId != o.MapId || p.MapId != w.Self.MapId || a.Moving || a.MotionUnconfirmed || a.CastPending {
-		return status.Error(codes.FailedPrecondition, "Joel must be alive nearby and Arlen stopped")
+	w, err := s.world(ctx)
+	if err != nil {
+		return nil, 0, err
 	}
-	dx, dy, dz := float64(p.X-o.X), float64(p.Y-o.Y), float64(p.Z-o.Z)
-	distance := math.Sqrt(dx*dx + dy*dy + dz*dz)
-	if math.IsNaN(distance) || math.IsInf(distance, 0) || distance > 10 || (o.MovementFlags&0xff != 0 && o.PositionAgeMs > 1500) {
-		return status.Error(codes.FailedPrecondition, "Joel is outside conservative trade range")
+	if guid == 0 && observedOwner {
+		guid = w.GetOwner().GetGuid()
 	}
-	return nil
+	other, point := giftWorldPeer(w, guid), a.Position
+	if !s.validPeer(guid) || giftScope(w) == nil || !w.Self.AliveKnown || !w.Self.Alive ||
+		!other.GetPresent() || !other.GetAliveKnown() || !other.GetAlive() || !other.GetMapKnown() || !other.GetPositionKnown() || other.GetPositionInferred() ||
+		!point.GetKnown() || !point.GetMapKnown() || point.MapId != other.MapId || point.MapId != w.Self.MapId || a.Moving || a.MotionUnconfirmed || a.CastPending {
+		return nil, 0, status.Error(codes.FailedPrecondition, "current stopped self and visible trade partner required")
+	}
+	dx, dy, dz := float64(point.X-other.X), float64(point.Y-other.Y), float64(point.Z-other.Z)
+	if !(dx*dx+dy*dy+dz*dz <= 100) || (other.MovementFlags&0xff != 0 && other.PositionAgeMs > 1500) {
+		return nil, 0, status.Error(codes.FailedPrecondition, "observed partner outside trade range")
+	}
+	return w, guid, nil
 }
+
+func (s *Service) validPeer(guid uint64) bool {
+	return guid != 0 && guid != s.selfGUID && guid>>48 == 0
+}
+
+func (s *Service) nearby(ctx context.Context) error {
+	s.mu.Lock()
+	partner := s.state.PartnerGuid
+	s.mu.Unlock()
+	_, _, err := s.nearbyPeer(ctx, partner, false)
+	return err
+}
+
 func (s *Service) resetLocked(phase string) {
 	s.pendingBegin, s.pendingCancel, s.cancelWritten = false, false, false
 	s.state.Phase = phase
-	s.state.PartnerGuid = ownerGUID
+	s.state.PartnerGuid = 0
+	s.windowScope = nil
+	s.opening, s.openObserved, s.beginWritten = false, false, false
 	s.state.PartnerAccepted = false
 	s.state.AcceptTransportWritten = false
 	s.state.OwnRequestedItems = nil
@@ -241,9 +256,6 @@ func (s *Service) resetLocked(phase string) {
 	s.state.Revision++
 }
 func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.State, error) {
-	if s.independent {
-		return nil, status.Error(codes.FailedPrecondition, "trading is disabled in independent mode")
-	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	if r == nil {
@@ -251,7 +263,7 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 	}
 	s.mu.Lock()
 	err := s.boundLocked(r.SessionId, r.Revision)
-	busy := s.gift != nil || active(s.state.Phase) || s.pendingCancel || s.cancelUnconfirmedLocked() || s.junkPending != nil
+	busy := s.gift != nil || s.state.Phase == "WINDOW_UNCONFIRMED" || active(s.state.Phase) || s.pendingCancel || s.cancelUnconfirmedLocked() || s.junkPending != nil
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -264,7 +276,8 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 	if err := s.acquire(call); err != nil {
 		return nil, err
 	}
-	if err := s.nearby(call); err != nil {
+	world, partner, err := s.nearbyPeer(call, r.PartnerGuid, r.PartnerGuid == 0)
+	if err != nil {
 		s.release(call)
 		return nil, err
 	}
@@ -275,11 +288,14 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 		return nil, err
 	}
 	s.resetLocked("REQUESTED")
+	s.state.PartnerGuid = partner
+	s.windowScope = giftScope(world)
+	s.opening = true
+	window := s.tradeWindows
 	s.deadline = s.now().Add(20 * time.Second)
 	s.mu.Unlock()
-	if err := s.send(call, opcode.CMSGInitiateTrade, u64(ownerGUID)); err != nil {
-		s.fail("trade_request_write_unconfirmed")
-	}
+	err = s.sendPeer(call, world, partner, window, opcode.CMSGInitiateTrade, u64(partner))
+	s.finishOpening(partner, err)
 	return s.snapshot(), nil
 }
 func (s *Service) fail(reason string) {
@@ -290,15 +306,12 @@ func (s *Service) fail(reason string) {
 	s.mu.Unlock()
 }
 func (s *Service) offerGate(session string, revision uint64) error {
-	if s.independent {
-		return status.Error(codes.FailedPrecondition, "trading is disabled in independent mode")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.boundLocked(session, revision); err != nil {
 		return err
 	}
-	if s.gift != nil || s.state.Phase != "OPEN" || s.state.PartnerGuid != ownerGUID || s.state.AcceptTransportWritten {
+	if s.gift != nil || s.state.Phase != "OPEN" || !s.validPeer(s.state.PartnerGuid) || s.state.AcceptTransportWritten {
 		return status.Error(codes.FailedPrecondition, "trade is not open for changes")
 	}
 	return nil
@@ -350,8 +363,9 @@ func (s *Service) OfferItem(ctx context.Context, r *tradev1.ItemRequest) (*trade
 	s.state.PartnerAccepted = false
 	s.state.Revision++
 	s.state.OwnRequestedItems = append(s.state.OwnRequestedItems, &tradev1.Item{Slot: r.TradeSlot, ItemGuid: selected.ItemGuid, Entry: selected.Entry, Count: selected.StackCount, Name: s.names[selected.Entry], MetadataKnown: true})
+	partner, window := s.state.PartnerGuid, s.tradeWindows
 	s.mu.Unlock()
-	if err := s.send(call, opcode.CMSGSetTradeItem, []byte{byte(r.TradeSlot), 255, byte(23 + r.BackpackSlot)}); err != nil {
+	if err := s.sendPeer(call, w, partner, window, opcode.CMSGSetTradeItem, []byte{byte(r.TradeSlot), 255, byte(23 + r.BackpackSlot)}); err != nil {
 		s.fail("item_offer_write_unconfirmed")
 	}
 	return s.snapshot(), nil
@@ -370,7 +384,9 @@ func (s *Service) OfferGold(ctx context.Context, r *tradev1.GoldRequest) (*trade
 	if err := s.acquire(call); err != nil {
 		return nil, err
 	}
-	if err := s.nearby(call); err != nil {
+	partner := s.snapshot().PartnerGuid
+	w, _, err := s.nearbyPeer(call, partner, false)
+	if err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
@@ -378,18 +394,19 @@ func (s *Service) OfferGold(ctx context.Context, r *tradev1.GoldRequest) (*trade
 		s.mu.Unlock()
 		return nil, err
 	}
+	window := s.tradeWindows
 	s.state.OwnRequestedCopper = r.Copper
 	s.state.PartnerAccepted = false
 	s.state.Revision++
 	s.mu.Unlock()
-	if err := s.send(call, opcode.CMSGSetTradeGold, u32(r.Copper)); err != nil {
+	if err := s.sendPeer(call, w, partner, window, opcode.CMSGSetTradeGold, u32(r.Copper)); err != nil {
 		s.fail("gold_offer_write_unconfirmed")
 	}
 	return s.snapshot(), nil
 }
 func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 	s.mu.Lock()
-	if queued && !s.pendingCancel {
+	if s.state.Phase == "WINDOW_UNCONFIRMED" || s.windowScope == nil || queued && !s.pendingCancel {
 		s.mu.Unlock()
 		return nil
 	}
@@ -400,6 +417,7 @@ func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 		return nil
 	}
 	// Reserve before the write so a concurrent realm reply or new invitation wins.
+	partner, window := s.state.PartnerGuid, s.tradeWindows
 	s.state.Phase = "CANCEL_SENT"
 	if s.state.LastServerStatus == 3 && s.state.Reason == "server_closed_or_rejected_trade" {
 		s.state.Reason = cancelWritePending
@@ -410,7 +428,15 @@ func (s *Service) cancelTrade(ctx context.Context, queued bool) error {
 	s.pendingBegin = false
 	s.pendingCancel = false
 	s.mu.Unlock()
-	err := s.send(ctx, opcode.CMSGCancelTrade, nil)
+	w, err := s.world(ctx)
+	if err == nil {
+		err = s.sendPeer(ctx, w, partner, window, opcode.CMSGCancelTrade, nil)
+	}
+	if err != nil {
+		s.mu.Lock()
+		if s.state.PartnerGuid == partner && s.state.Phase == "CANCEL_SENT" { s.state.Reason = "transport_unconfirmed_no_retry" }
+		s.mu.Unlock()
+	}
 	if err == nil {
 		s.mu.Lock()
 		// Status 3 can also be sent when accept rejects an untradeable item.
@@ -485,17 +511,16 @@ func (s *Service) Tick(ctx context.Context) {
 		s.junkTick(call)
 		return
 	}
-	if s.independent {
-		s.fail("trading_disabled_independent")
-		_ = s.cancelTrade(call, false)
-		return
-	}
 	if !deadline.IsZero() && !s.now().Before(deadline) {
 		s.fail("trade_timed_out")
 		_ = s.cancelTrade(call, false)
 		return
 	}
-	if pendingBegin || s.token == "" || !s.now().Before(s.renewAt) {
+	if pendingBegin {
+		s.beginInvitedTrade(call)
+		return
+	}
+	if s.token == "" || !s.now().Before(s.renewAt) {
 		if err := s.acquire(call); err != nil {
 			s.fail("trade_pause_unavailable")
 			_ = s.cancelTrade(call, false)
@@ -505,23 +530,10 @@ func (s *Service) Tick(ctx context.Context) {
 	// A trade must yield promptly if an enemy engages either companion. The
 	// combat/healing controller resumes as soon as this lease is released.
 	wCombat, err := s.world(call)
-	if err != nil || !wCombat.Self.AliveKnown || !wCombat.Self.Alive || wCombat.Self.UnitFlags&0x80000 != 0 || (wCombat.Owner != nil && wCombat.Owner.UnitFlags&0x80000 != 0) {
+	peer := giftWorldPeer(wCombat, s.snapshot().PartnerGuid)
+	if err != nil || !wCombat.GetSelf().GetAliveKnown() || !wCombat.Self.Alive || wCombat.Self.UnitFlags&0x80000 != 0 || !peer.GetPresent() || !peer.GetAliveKnown() || !peer.GetAlive() || peer.UnitFlags&0x80000 != 0 {
 		s.fail("trade_preempted_by_combat_or_unknown_state")
 		_ = s.cancelTrade(call, false)
-		return
-	}
-	if pendingBegin {
-		if err := s.nearby(call); err != nil {
-			s.fail("trade_partner_not_nearby")
-			_ = s.cancelTrade(call, false)
-			return
-		}
-		s.mu.Lock()
-		s.pendingBegin = false
-		s.mu.Unlock()
-		if err := s.send(call, opcode.CMSGBeginTrade, nil); err != nil {
-			s.fail("begin_trade_write_unconfirmed")
-		}
 		return
 	}
 	if phase != "OPEN" || s.prepareTradePickLock(call, wCombat) || !accepted {
@@ -576,11 +588,12 @@ func (s *Service) Tick(ctx context.Context) {
 		return
 	}
 	s.state.Phase = "ACCEPT_SENT"
+	partner, window := s.state.PartnerGuid, s.tradeWindows
 	s.pickLock.accepted = s.pickLock.queued
 	s.state.PartnerAccepted = false
 	s.state.Revision++
 	s.mu.Unlock()
-	if err := s.send(call, opcode.CMSGAcceptTrade, nil); err != nil {
+	if err := s.sendPeer(call, w, partner, window, opcode.CMSGAcceptTrade, nil); err != nil {
 		s.fail("accept_trade_write_unconfirmed")
 		return
 	}
@@ -597,6 +610,12 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 	if p.Opcode == uint32(opcode.SMSGTradeStatus) || p.Opcode == uint32(opcode.SMSGTradeStatusExtended) {
 		if s.tradeWindows < math.MaxUint64 {
 			s.tradeWindows++
+		}
+		if s.gift == nil && s.windowScope != nil && active(s.state.Phase) && !sameTradeVisit(s.windowScope, p.TransportScope) {
+			s.pendingBegin, s.pendingCancel, s.opening = false, false, false
+			s.state.Phase, s.state.Reason = "WINDOW_UNCONFIRMED", "trade_visit_changed"
+			s.state.Revision++
+			return &emptypb.Empty{}, nil
 		}
 		if g := s.gift; g != nil && !g.sameScope(p.TransportScope) {
 			g.unknown = true
@@ -624,6 +643,9 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			s.giftStatusLocked(s.gift, code, guid)
 			break
 		}
+		if s.state.Phase == "WINDOW_UNCONFIRMED" {
+			break
+		}
 		// A later status remains observable. Only a fresh invitation or open
 		// window identifies work distinct from an uncertain cancellation.
 		if !s.pendingCancel && s.cancelUnconfirmedLocked() && code != 1 && code != 2 {
@@ -633,43 +655,45 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 		if code == 1 || code == 2 || code == 4 || code == 7 {
 			s.cancelWritten = false
 		}
-		if s.independent {
-			s.state.Phase = "CLOSED"
-			s.state.PartnerGuid = 0
-			s.state.PartnerAccepted = false
-			s.state.AcceptTransportWritten = false
-			s.state.Reason = "trading_disabled_independent"
-			s.pendingBegin = false
-			// Refuse any server-allocated trade without opening or consenting.
-			if code == 1 || code == 2 || code == 4 || code == 7 {
-				s.pendingCancel = true
-			}
-			break
-		}
 		switch code {
 		case 1:
+			if active(s.state.Phase) {
+				s.pendingBegin, s.pendingCancel, s.opening = false, false, false
+				s.state.Phase, s.state.Reason = "WINDOW_UNCONFIRMED", "unexpected_trade_invitation"
+				break
+			}
 			if s.junkPending != nil {
 				s.pendingCancel = true
 				s.state.Reason = "inventory_mutation_awaits_confirmation"
 				break
 			}
-			if guid != ownerGUID {
+			if !s.validPeer(guid) || !p.GetTransportScope().GetVisitBound() || p.TransportScope.SelfGuid != s.selfGUID {
 				s.pendingCancel = true
-				s.state.Reason = "only_Joel_may_trade"
+				s.state.Reason = "current_trade_invitation_required"
 				break
 			}
 			s.resetLocked("INVITED")
+			s.state.PartnerGuid = guid
+			s.windowScope = proto.Clone(p.TransportScope).(*modv1.TransportScope)
 			s.pendingBegin = true
 			s.deadline = s.now().Add(20 * time.Second)
 		case 2:
-			if s.state.PartnerGuid != ownerGUID || !active(s.state.Phase) {
+			if !s.validPeer(s.state.PartnerGuid) || !active(s.state.Phase) {
+				s.pendingCancel = true
+				break
+			}
+			if s.opening {
+				s.openObserved = true
+				break
+			}
+			if !s.beginWritten {
 				s.pendingCancel = true
 				break
 			}
 			s.state.Phase = "OPEN"
 			s.deadline = s.now().Add(5 * time.Minute)
 		case 4:
-			if s.state.Phase == "OPEN" && s.state.PartnerGuid == ownerGUID {
+			if s.state.Phase == "OPEN" && s.validPeer(s.state.PartnerGuid) {
 				s.state.PartnerAccepted = true
 			}
 		case 7:
@@ -681,7 +705,7 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 				// Preserve custody until an exact TRY_AGAIN or changed service.
 			}
 		case 8:
-			if s.state.PartnerGuid == ownerGUID && s.state.Phase == "ACCEPT_SENT" {
+			if s.validPeer(s.state.PartnerGuid) && s.state.Phase == "ACCEPT_SENT" {
 				s.state.Phase = "COMPLETE"
 				s.state.CompletedTrades++
 				s.state.Reason = "server_confirmed_trade_complete"
@@ -725,18 +749,7 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			s.giftTermsLocked(s.gift, view)
 			break
 		}
-		if s.independent {
-			s.pendingCancel = true
-			s.pendingBegin = false
-			s.state.Revision++
-			s.state.Phase = "CLOSED"
-			s.state.PartnerGuid = 0
-			s.state.PartnerAccepted = false
-			s.state.AcceptTransportWritten = false
-			s.state.Reason = "trading_disabled_independent"
-			break
-		}
-		if !active(s.state.Phase) || s.state.PartnerGuid != ownerGUID {
+		if s.state.Phase != "OPEN" && s.state.Phase != "ACCEPT_SENT" || !s.validPeer(s.state.PartnerGuid) {
 			break
 		}
 		s.state.Revision++

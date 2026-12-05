@@ -23,14 +23,35 @@ func (g PartyGiftWindow) With(ctx context.Context) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, partyGiftKey, string(b))
 }
 
+// WithPeerTrade binds an ordinary player trade to the same World and window
+// counters without asserting a party roster. Older Cores reject this version.
+func (g PartyGiftWindow) WithPeerTrade(ctx context.Context) context.Context {
+	b := []byte{1}
+	b = binary.LittleEndian.AppendUint64(b, g.World)
+	b = binary.LittleEndian.AppendUint64(b, g.Windows)
+	b = binary.LittleEndian.AppendUint64(b, g.Partner)
+	return metadata.AppendToOutgoingContext(ctx, partyGiftKey, string(b))
+}
+
 func IncomingPartyGift(ctx context.Context) (PartyGiftWindow, bool, bool) {
 	v := metadata.ValueFromIncomingContext(ctx, partyGiftKey)
-	if len(v) != 1 || len(v[0]) != 32 {
+	if len(v) != 1 {
 		return PartyGiftWindow{}, false, len(v) != 0
 	}
 	b := []byte(v[0])
-	g := PartyGiftWindow{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:]), binary.LittleEndian.Uint64(b[16:]), binary.LittleEndian.Uint64(b[24:])}
-	return g, g.World != 0 && g.World != math.MaxUint64 && g.Windows != math.MaxUint64 && g.Group != 0 && g.Partner != 0 && g.Partner>>48 == 0, true
+	var g PartyGiftWindow
+	switch {
+	case len(b) == 32:
+		g = PartyGiftWindow{binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:]), binary.LittleEndian.Uint64(b[16:]), binary.LittleEndian.Uint64(b[24:])}
+		if g.Group == 0 {
+			return PartyGiftWindow{}, false, true
+		}
+	case len(b) == 25 && b[0] == 1:
+		g = PartyGiftWindow{World: binary.LittleEndian.Uint64(b[1:]), Windows: binary.LittleEndian.Uint64(b[9:]), Partner: binary.LittleEndian.Uint64(b[17:])}
+	default:
+		return PartyGiftWindow{}, false, true
+	}
+	return g, g.World != 0 && g.World != math.MaxUint64 && g.Windows != math.MaxUint64 && g.Partner != 0 && g.Partner>>48 == 0, true
 }
 
 func PartyGiftEvent(op uint32) bool {
@@ -43,8 +64,10 @@ func (g PartyGiftWindow) Allows(op uint32, p []byte) bool {
 		return len(p) == 8 && binary.LittleEndian.Uint64(p) == g.Partner
 	case opcode.CMSGBeginTrade, opcode.CMSGAcceptTrade, opcode.CMSGCancelTrade:
 		return len(p) == 0
+	case opcode.CMSGSetTradeGold:
+		return g.Group == 0 && len(p) == 4 && binary.LittleEndian.Uint32(p) <= math.MaxInt32
 	case opcode.CMSGSetTradeItem:
-		return len(p) == 3 && p[0] == 0 && (p[1] == 255 && p[2] >= 23 && p[2] < 39 || p[1] >= 19 && p[1] <= 22 && p[2] < 36)
+		return len(p) == 3 && (p[0] == 0 || g.Group == 0 && p[0] < 6) && (p[1] == 255 && p[2] >= 23 && p[2] < 39 || p[1] >= 19 && p[1] <= 22 && p[2] < 36)
 	}
 	return false
 }

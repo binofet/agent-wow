@@ -73,7 +73,7 @@ func (s *Service) tradeConsentWait(reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Never replace a server terminal, cleanup or changed-terms explanation.
-	if s.state.Phase == "OPEN" && s.state.PartnerAccepted && !s.pendingCancel {
+	if !s.pendingCancel && (s.state.Phase == "OPEN" && s.state.PartnerAccepted || s.state.Phase == "INVITED" && s.pendingBegin) {
 		s.state.Reason = reason
 	}
 }
@@ -88,8 +88,12 @@ func (s *Service) requestTradeConsent(ctx context.Context, before *worldv1.Snaps
 	admission := &tradeConsentAdmission{frame: frame, token: s.token, deadline: s.deadline,
 		service: s.serviceItem, partnerSpell: s.partnerSpell, pickLock: s.pickLock,
 		mapKnown: before.GetSelf().GetMapKnown(), mapID: before.GetSelf().GetMapId()}
-	ready := s.state.Phase == "OPEN" && s.state.PartnerGuid == ownerGUID && s.state.PartnerAccepted &&
-		!s.state.AcceptTransportWritten && !s.pendingCancel && s.token != ""
+	want := "accept"
+	ready := s.state.Phase == "OPEN" && s.state.PartnerAccepted && s.token != ""
+	if s.state.Phase == "INVITED" && s.pendingBegin && !s.beginWritten && !s.opening {
+		want, ready = "begin", true
+	}
+	ready = ready && s.validPeer(s.state.PartnerGuid) && !s.state.AcceptTransportWritten && !s.pendingCancel
 	s.mu.Unlock()
 	if err != nil || !ready {
 		return nil, "trade_consent_window_changed"
@@ -101,7 +105,7 @@ func (s *Service) requestTradeConsent(ctx context.Context, before *worldv1.Snaps
 		len(reason) == 0 || len(reason) > 128 || !utf8.ValidString(reason) {
 		return nil, unavailable
 	}
-	if decision["kind"] != "accept" {
+	if decision["kind"] != want {
 		if decision["kind"] == "wait" {
 			return nil, "trade_consent_wait:" + reason
 		}
@@ -149,14 +153,21 @@ func (p *tradeConsentAdmission) readyLocked(ctx context.Context, s *Service, wor
 		return false
 	}
 	current, _, err := tradeConsentFrame(s.state)
+	peer := giftWorldPeer(world, p.frame.GetPartnerGuid())
 	if err != nil || !proto.Equal(p.frame, current) || world.GetSelf().GetGuid() != s.selfGUID ||
 		!world.GetSelf().GetPresent() || !world.GetSelf().GetAliveKnown() || !world.GetSelf().GetAlive() ||
-		!p.mapKnown || !world.GetSelf().GetMapKnown() || !world.GetOwner().GetMapKnown() ||
-		world.GetSelf().GetMapId() != p.mapID || world.GetOwner().GetMapId() != world.GetSelf().GetMapId() ||
-		world.GetSelf().GetUnitFlags()&0x80000 != 0 || world.GetOwner().GetGuid() != ownerGUID ||
-		!world.GetOwner().GetPresent() || !world.GetOwner().GetAliveKnown() || !world.GetOwner().GetAlive() || world.GetOwner().GetUnitFlags()&0x80000 != 0 ||
+		!p.mapKnown || !world.GetSelf().GetMapKnown() || !peer.GetMapKnown() ||
+		world.GetSelf().GetMapId() != p.mapID || !sameTradeVisit(s.windowScope, giftScope(world)) || peer.GetMapId() != world.GetSelf().GetMapId() ||
+		world.GetSelf().GetUnitFlags()&0x80000 != 0 || !s.validPeer(peer.GetGuid()) ||
+		!peer.GetPresent() || !peer.GetAliveKnown() || !peer.GetAlive() || peer.GetUnitFlags()&0x80000 != 0 ||
 		world.GetSelf().GetMovementFlagsKnown() && world.GetSelf().GetMovementFlags()&0xff != 0 {
 		return false
+	}
+	if point := p.lastLeasePosition; point == nil || !point.Known || !point.MapKnown || point.MapId != p.mapID || !peer.GetPositionKnown() || peer.GetPositionInferred() {
+		return false
+	} else {
+		dx, dy, dz := float64(point.X-peer.X), float64(point.Y-peer.Y), float64(point.Z-peer.Z)
+		if !(dx*dx+dy*dy+dz*dz <= 100) { return false }
 	}
 	now := s.now()
 	return ctx.Err() == nil && p.token != "" && s.token == p.token && now.Before(p.until) &&

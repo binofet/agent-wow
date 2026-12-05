@@ -36,8 +36,8 @@ func (s *Service) serviceOfferReadyLocked() bool {
 		s.pickLock.queued && s.pickLock.item == s.serviceItem)
 }
 
-func canPickTradeLock(w *worldv1.SnapshotResponse, required uint32) bool {
-	self, owner := w.GetSelf(), w.GetOwner()
+func canPickTradeLock(w *worldv1.SnapshotResponse, owner *worldv1.PlayerState, required uint32) bool {
+	self := w.GetSelf()
 	const combatOrCombatPet = 0x80000 | 0x2000
 	if !self.GetClassKnown() || self.GetClassId() != 4 || !self.GetAlive() ||
 		!self.GetUnitFlagsKnown() || self.GetUnitFlags()&combatOrCombatPet != 0 ||

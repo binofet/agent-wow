@@ -3,10 +3,10 @@ local classes=encounter_classes
 -- Ordinary owner-trade consent. Native trade execution retains ownership,
 -- service-item, lease and final-frame checks; preparation and consent are
 -- separate choices in this same editable export.
-local accept_owner_trades = true
-local prepare_owner_trade_services = true
+local accept_trades = true
+local prepare_trade_services = true
 local retry_trade_service_try_again = true
-local owner_guid = "3"
+local preferred_partner_guid = nil
 
 local UINT32 = 4294967295
 local INPUT_KEYS = {sessionId=true, selfGuid=true, trade=true}
@@ -68,7 +68,7 @@ local ATTEMPT_KEYS = {item=true, castCount=true, queued=true, accepted=true, cas
   deadlineKnown=true, remainingMs=true}
 local ATTEMPT_ITEM_KEYS = {entry=true, count=true, wrapped=true, lockId=true}
 local WINDOW_KEYS = {deadlineKnown=true, remainingMs=true}
-local WORLD_KEYS = {visitId=true, mapKnown=true, mapId=true, self=true, owner=true, skills=true}
+local WORLD_KEYS = {visitId=true, mapKnown=true, mapId=true, self=true, owner=true, partner=true, skills=true}
 local SELF_KEYS = {guid=true, present=true, aliveKnown=true, alive=true, mapKnown=true, mapId=true,
   positionKnown=true, positionRevision=true, classKnown=true, classId=true, unitFlagsKnown=true,
   unitFlags=true, movementFlagsKnown=true, movementFlags=true}
@@ -132,12 +132,13 @@ local function prepare(input)
   if not attempt.deadlineKnown and attempt.remainingMs ~= 0 or attempt.item.entry ~= 0 and attempt.castCount == 0 then
     return wait("current_service_attempt_facts_required")
   end
+  local partner=world and (world.partner or world.owner)
   if not object(world, WORLD_KEYS, 6) or not decimal(world.visitId, true) or type(world.mapKnown) ~= "boolean" or
       not uint(world.mapId, UINT32) or not unit_fields(world.self, SELF_KEYS, 14) or
-      not unit_fields(world.owner, OWNER_KEYS, 13) or world.self.guid ~= input.selfGuid or
+      not unit_fields(partner, OWNER_KEYS, 13) or world.self.guid ~= input.selfGuid or
       type(world.self.classKnown) ~= "boolean" or not uint(world.self.classId, UINT32) or
       type(world.self.movementFlagsKnown) ~= "boolean" or not uint(world.self.movementFlags, UINT32) or
-      not coordinate(world.owner.x) or not coordinate(world.owner.y) or not coordinate(world.owner.z) then
+      not coordinate(partner.x) or not coordinate(partner.y) or not coordinate(partner.z) then
     return wait("current_service_world_required")
   end
   local skills = world.skills
@@ -162,9 +163,9 @@ local function prepare(input)
       type(reference.known) ~= "boolean" or not uint(reference.requiredSkillRank, UINT32) then
     return wait("known_lockpicking_spell_and_reference_required")
   end
-  if prepare_owner_trade_services ~= true or not decimal(owner_guid, true) then return wait("owner_trade_preparation_disabled") end
+  if prepare_trade_services ~= true then return wait("owner_trade_preparation_disabled") end
   local trade = input.trade
-  if trade.partnerGuid ~= owner_guid or world.owner.guid ~= owner_guid then return wait("owner_trade_partner_required") end
+  if not decimal(trade.partnerGuid,true) or trade.partnerGuid==input.selfGuid or partner.guid~=trade.partnerGuid or preferred_partner_guid and trade.partnerGuid~=preferred_partner_guid then return wait("owner_trade_partner_required") end
   if trade.phase ~= "OPEN" or trade.acceptTransportWritten or not window.deadlineKnown or window.remainingMs == 0 then
     return wait("open_service_trade_required")
   end
@@ -172,7 +173,7 @@ local function prepare(input)
   for _, row in ipairs(trade.partnerItems) do if row.slot == 6 then slot = row end end
   if not slot or slot.entry ~= item.entry or slot.count ~= item.count or item.entry == 0 or item.count ~= 1 or
       item.wrapped or item.lockId == 0 or item.partnerSpell ~= 0 then return wait("actual_unwrapped_service_slot_required") end
-  if not world.mapKnown or not safe_unit(world.self, world.mapId) or not safe_unit(world.owner, world.mapId) or
+  if not world.mapKnown or not safe_unit(world.self, world.mapId) or not safe_unit(partner, world.mapId) or
       type(classes)~="table" or type(classes.for_player)~="function" or
       not classes.for_player(world.self) or classes.for_player(world.self).trade_lockpicking~=true or
       world.self.movementFlagsKnown and world.self.movementFlags % 256 ~= 0 then return wait("safe_service_body_required") end
@@ -201,12 +202,14 @@ local function decide(input)
   if not trade_facts(trade, input.sessionId) then
     return wait("current_trade_facts_required")
   end
-  if accept_owner_trades ~= true or not decimal(owner_guid, true) then return wait("owner_trade_consent_disabled") end
-  if trade.partnerGuid ~= owner_guid then return wait("owner_trade_partner_required") end
+  if accept_trades ~= true then return wait("owner_trade_consent_disabled") end
+  if not decimal(trade.partnerGuid,true) or trade.partnerGuid==input.selfGuid or
+      preferred_partner_guid and trade.partnerGuid~=preferred_partner_guid then return wait("trade_partner_required") end
+  if trade.phase=="INVITED" and not trade.acceptTransportWritten then return {kind="begin",reason="current_invitation"} end
   if trade.phase ~= "OPEN" then return wait("open_trade_required") end
   if trade.acceptTransportWritten then return wait("trade_accept_already_written") end
   if not trade.partnerAccepted then return wait("partner_consent_required") end
-  return {kind="accept", reason="owner_accepted_current_trade"}
+  return {kind="accept", reason="partner_accepted_current_trade"}
 end
 
 return {decide=decide}

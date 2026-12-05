@@ -2,6 +2,7 @@ package buddytrade
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"time"
 
@@ -246,6 +247,9 @@ func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObserva
 	defer s.mu.Unlock()
 	if err == nil {
 		s.state.TransportWrites++
+		if s.state.GiftTransportWrites != nil && *s.state.GiftTransportWrites < math.MaxUint64 {
+			*s.state.GiftTransportWrites++
+		}
 	}
 	if s.gift != g {
 		return

@@ -23,7 +23,10 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 			gift.Partner == requested.GetSelfGuid() || e.transport.exhausted || !modsession.PartyGiftCurrent(ctx) {
 			return modcb.PacketNotDispatchedError("party gift body, inventory or trade window changed")
 		}
-		if op != opcode.CMSGCancelTrade {
+		if op != opcode.CMSGCancelTrade && (requested.GetMotionRevision() != e.transport.scope.GetMotionRevision() || e.taxiBody.active()) {
+			return modcb.PacketNotDispatchedError("trade body movement changed")
+		}
+		if op != opcode.CMSGCancelTrade && gift.Group != 0 {
 			e.s.mu.RLock()
 			group := e.s.partyRoster
 			online := false
@@ -34,8 +37,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 				}
 			}
 			e.s.mu.RUnlock()
-			if !online || !group.GetInGroup() || group.GetGroupGuid() != gift.Group ||
-				requested.GetMotionRevision() != e.transport.scope.GetMotionRevision() || e.taxiBody.active() {
+			if !online || !group.GetInGroup() || group.GetGroupGuid() != gift.Group {
 				return modcb.PacketNotDispatchedError("party gift needs the current stationary body and online party member")
 			}
 		}
