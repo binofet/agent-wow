@@ -26,6 +26,7 @@ class FakeBridge:
                         'vendor.buy': 'mutation', 'vendor.unsafe': 'unspecified'}
         self.revision, self.inputs, self.validations, self.sources, self.descriptions = 'a' * 64, [], [], [], 0
         self.decide = lambda value: dict(memory=value['memory'], phase='waiting')
+        self.execution_profiles = []
 
     def describe(self):
         self.descriptions += 1
@@ -37,7 +38,8 @@ class FakeBridge:
             raise m.Error('typed_bridge_rejected')
         return copy.deepcopy(params)
 
-    def evaluate(self, source, value):
+    def evaluate(self, source, value, *, default_execution_profile=None):
+        self.execution_profiles.append(default_execution_profile)
         self.inputs.append(copy.deepcopy(value)); self.sources.append(source)
         if 'BROKEN' in source: raise m.Error('typed_bridge_rejected')
         return self.decide(copy.deepcopy(value))
@@ -293,6 +295,26 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.bridge.sources), 1)
         self.assertNotIn('quest_rewards', self.bridge.sources[0])
         self.assertEqual(self.purchases(), [])
+
+    def test_reward_composition_defaults_only_its_evaluations_to_session(self):
+        with m.Store(self.folder) as store:
+            runner = m.Runner(store, self.bridge, self.rpc, 87, 'aw-test', self.goal,
+                self.source, self.library, shared=self.shared,
+                reward_policy=m.ROOT/'behaviors/quest-rewards.lua')
+            runner.tick()
+            revision = runner.data['goodRevision']
+            self.source.write_text('BROKEN')
+            runner.tick()
+        self.assertEqual(self.bridge.execution_profiles, ['session', 'session', 'session'])
+        self.assertEqual(runner.data['goodRevision'], revision)
+        self.assertNotEqual(runner.data['rejectedRevision'], revision)
+        self.assertEqual(runner.data['phase'], 'waiting')
+        self.assertEqual(self.purchases(), [])
+
+    def test_generic_runner_does_not_select_an_execution_profile(self):
+        with m.Store(self.folder) as store:
+            self.runner(store).tick()
+        self.assertEqual(self.bridge.execution_profiles, [None])
 
     def test_native_failure_keeps_exact_private_frame_and_preserves_pending(self):
         self.bridge.decide = lambda _: self.buy()
@@ -943,6 +965,71 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(all(method == 'buddy-actions.status' for method, _ in self.rpc.calls))
 
 
+class ClassDomainProfileTests(unittest.TestCase):
+    def _host(self, name, filename):
+        spec = importlib.util.spec_from_file_location(name, m.ROOT/'dev'/filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def binary(self):
+        binary = os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY')
+        if not binary or not Path(binary).is_file():
+            self.fail('set BUDDY_LUAPOLICY_TEST_BINARY to the compiled Lua evaluator')
+        return binary
+
+    def test_standalone_quest_and_starter_hosts_use_named_session_profile(self):
+        quest = self._host('profile_quest_rewards', 'quest-rewards.py')
+        starter = self._host('profile_starter_objectives', 'starter-objective-policy.py')
+        with patch.dict(os.environ, {'BUDDY_LUAPOLICY_BINARY': self.binary()}), \
+                patch.object(subprocess, 'run', wraps=subprocess.run) as calls:
+            self.assertEqual(quest._evaluate({})['status'], 'invalid')
+            self.assertEqual(starter.evaluate({})['status'], 'invalid')
+        self.assertEqual(len(calls.call_args_list), 2)
+        for call in calls.call_args_list:
+            command = call.args[0]
+            self.assertEqual(command[command.index('--execution-profile')+1], 'session')
+            self.assertNotIn('--execution-ms', command)
+            self.assertNotIn('--value-bytes', command)
+
+    def test_old_worker_profile_failure_never_retries_at_the_default_budget(self):
+        failure = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'flag provided but not defined: -execution-profile')
+        for filename, entry in [('quest-rewards.py', '_evaluate'), ('starter-objective-policy.py', 'evaluate')]:
+            with self.subTest(filename=filename):
+                host = self._host('profile_failure_' + entry, filename)
+                with patch.object(subprocess, 'run', return_value=failure) as calls:
+                    self.assertEqual(getattr(host, entry)({})['status'], 'pending')
+                self.assertEqual(calls.call_count, 1)
+                self.assertIn('--execution-profile', calls.call_args.args[0])
+
+    def test_reward_runner_preserves_explicit_budget_and_profile(self):
+        class CatalogBridge(m.Bridge):
+            def describe(self):
+                return FakeBridge().describe()
+        for settings, flags in [({}, ['--execution-profile', 'session']),
+                ({'execution_ms': 1000}, ['--execution-ms', '1000']),
+                ({'execution_profile': 'standalone'}, ['--execution-profile', 'standalone'])]:
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)
+                source, library = path/'source.lua', path/'library.lua'
+                source.write_text('return {decide=function(frame)return {memory=frame.memory,phase="waiting"}end}')
+                library.write_text('return {}')
+                bridge = CatalogBridge(self.binary(), m.ROOT/'modules', **settings)
+                goal = dict(id='profile', kind='query', params={}, observations={}, allow=[])
+                with m.Store(path/'state') as store:
+                    runner = m.Runner(store, bridge, FakeRPC(), 87, 'aw-test', goal,
+                        source, library, shared=m.SharedBoard(path/'shared'), reward_policy=m.ROOT/'behaviors/quest-rewards.lua')
+                    with patch.object(m.subprocess, 'run', wraps=m.subprocess.run) as calls:
+                        result = runner.evaluate({'memory': {}})
+                self.assertEqual(result['phase'], 'waiting')
+                self.assertEqual(calls.call_count, 1)
+                command = calls.call_args.args[0]
+                self.assertEqual(command[5:command.index('--source')], flags)
+                self.assertNotIn('--value-bytes', command)
+
+
+
+from test_item_disposal import ItemDisposalProfileTests
 from test_flightpath_parent import FlightpathParentGoalTests, FlightpathParentRuntimeTests
 
 if __name__ == '__main__': unittest.main()

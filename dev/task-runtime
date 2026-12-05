@@ -649,6 +649,7 @@ class Runner:
 
     def evaluate(self, value):
         error = ''
+        options = {"default_execution_profile": "session"} if self.reward_policy is not None else {}
         try:
             code = ('local tasks=(function()\n' + read_file(self.library, self.source_bytes).decode() + '\nend)()\n'
                     + read_file(self.source, self.source_bytes).decode())
@@ -661,7 +662,7 @@ class Runner:
             # produced a valid result. Retry only its pure decision on this
             # frame; invalid new candidates still fall back without reloading.
             require(revision != self.data['rejectedRevision'] or revision == self.data['goodRevision'], 'candidate_quarantined')
-            result = self.output(self.bridge.evaluate(code, value))
+            result = self.output(self.bridge.evaluate(code, value, **options))
             self.store.write('policy-' + revision + '.lua', code.encode(), self.source_bytes)
             self.data.update(goodRevision=revision, policyError='')
             return result
@@ -677,7 +678,7 @@ class Runner:
         code = read_file(self.store.folder / ('policy-' + revision + '.lua'), self.source_bytes, True)
         require(hashlib.sha256(code).hexdigest() == revision, 'retained_policy_hash_changed')
         try:
-            return self.output(self.bridge.evaluate(code.decode(), value))
+            return self.output(self.bridge.evaluate(code.decode(), value, **options))
         except BridgeFailure as failure:
             self.bridge_failure(failure, revision, 'fallback')
             raise

@@ -344,7 +344,8 @@ def classify(item, mode="vendor_sale", *, bridge=None, policy=None, context=None
         frame["context"] = projected
     if bridge is None:
         bridge = runtime.Bridge(os.environ.get("BUDDY_LUAPOLICY_BINARY",
-            os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy")), ROOT / "modules")
+            os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy")), ROOT / "modules",
+            execution_profile="session" if mode == "gray_armor_destroy" else None)
     path = Path(policy) if policy is not None else ROOT / "behaviors/item-disposal.lua"
     try:
         code = runtime.read_file(path, runtime.MAX_SOURCE).decode("utf-8")

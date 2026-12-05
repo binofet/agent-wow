@@ -19,7 +19,7 @@ def evaluate(facts):
     loader.exec_module(runtime)
     binary = os.environ.get("BUDDY_LUAPOLICY_BINARY", os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy"))
     try:
-        return runtime.Bridge(binary, ROOT / "modules").evaluate(class_bundle_source(ROOT/"behaviors")+SOURCE.read_text(), facts)
+        return runtime.Bridge(binary, ROOT / "modules", execution_profile="session").evaluate(class_bundle_source(ROOT/"behaviors")+SOURCE.read_text(), facts)
     except (runtime.Error, OSError, UnicodeError):
         return {"status": "pending"}
 

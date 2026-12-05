@@ -60,7 +60,7 @@ def quest_route_menu(value, entry, quests=(), expires="30000"):
 @unittest.skipUnless(BINARY.is_file(), "set BUDDY_LUAPOLICY_TEST_BINARY to the local compiled bridge")
 class StarterObjectivePolicyTests(unittest.TestCase):
     def setUp(self):
-        self.bridge = runtime.Bridge(BINARY, ROOT / "modules")
+        self.bridge = runtime.Bridge(BINARY, ROOT / "modules", execution_profile="session")
         self.source = class_policy.bundle_source(ROOT / "behaviors") + (ROOT / "behaviors/starter-objectives.lua").read_text()
 
     def evaluate(self, value):

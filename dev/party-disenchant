@@ -160,9 +160,13 @@ class Scanner:
         self.policy = Path(policy) if policy is not None else ROOT/'behaviors/professions/enchanting.lua'
         self.gear_policy = Path(gear_policy) if gear_policy is not None else ROOT/'behaviors/gear.lua'
 
-    def evaluate(self, code, phase, **facts):
+    def evaluate(self, code, phase, *, default_execution_profile=None, **facts):
+        frame = dict(phase=phase, **facts)
         try:
-            result = self.bridge.evaluate(code, dict(phase=phase, **facts))
+            if default_execution_profile is not None:
+                result = self.bridge.evaluate(code, frame, default_execution_profile=default_execution_profile)
+            else:
+                result = self.bridge.evaluate(code, frame)
         except runtime.Error as exc:
             raise Error(str(exc)) from exc
         if (not isinstance(result, dict) or not isinstance(result.get('reason', ''), str)
@@ -377,6 +381,7 @@ class Scanner:
                 if entry in metadata:
                     current[entry] = project(metadata[entry], TEMPLATE_FIELDS)
             result = self.evaluate(comparison_code, 'compare',
+                default_execution_profile='session' if wanted_slots else None,
                 source=dict(town.ref(actual), **project(actual, ('metadataKnown', 'enhancementsKnown', 'hasEnhancements'))),
                 item=project(metadata[number(actual['entry'])], TEMPLATE_FIELDS), party=party,
                 current=list(current.values()), questItems=sorted(quest_items),

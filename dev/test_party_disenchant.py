@@ -3,6 +3,7 @@ import copy
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -138,6 +139,38 @@ class DisenchantTests(unittest.TestCase):
             now=self.clock.now, sleep=self.clock.sleep, **kwargs)
     def attempts(self): return [p for _, method, p in self.fixture.calls if method == 'buddy-professions.attempt']
     def scan(self): return m.Scanner(self.fixture.client).scan(self.fixture.inventories[4])
+
+    def test_session_profile_is_the_default_only_for_composed_gear_comparison(self):
+        for slotted, settings, explicit_args in (
+            (True, {}, []),
+            (False, {}, []),
+            (True, {'execution_profile': 'standalone'}, ['--execution-profile', 'standalone']),
+            (True, {'execution_ms': 100}, ['--execution-ms', '100']),
+        ):
+            with self.subTest(slotted=slotted, settings=settings):
+                fixture = Fixture()
+                if not slotted:
+                    fixture.metadata[5000]['inventoryType'] = 99
+                binary = os.environ['BUDDY_LUAPOLICY_TEST_BINARY']
+                bridge = m.runtime.Bridge(binary, m.ROOT/'modules', **settings) if settings else None
+                scanner = m.Scanner(fixture.client, bridge=bridge)
+                with patch.object(m.runtime.subprocess, 'run', wraps=m.runtime.subprocess.run) as invokes:
+                    selected, reason, _ = scanner.scan(fixture.inventories[4])
+                if slotted:
+                    self.assertEqual(m.town.ref(selected), m.town.ref(fixture.source))
+                    self.assertEqual(reason, '')
+                else:
+                    self.assertIsNone(selected)
+                    self.assertEqual(reason, 'unsupported_party_equipment_comparison')
+                actual = []
+                for call in invokes.call_args_list:
+                    argv = call.args[0]
+                    phase = json.loads(call.kwargs['input'])['phase']
+                    actual.append((phase, argv[5:argv.index('--source')]))
+                compare_args = explicit_args or (['--execution-profile', 'session'] if slotted else [])
+                self.assertEqual(actual, [('candidates', explicit_args), ('plan', explicit_args),
+                    ('compare', compare_args), ('select', explicit_args)])
+
     def test_all_actual_eligible_party_armor_is_dominated_then_one_normal_de_receipt(self):
         with m.Journal(self.path) as journal:
             result = self.worker(journal).run()
@@ -208,12 +241,13 @@ class DisenchantTests(unittest.TestCase):
         self.assertFalse(result['comparisons'])
         original, comparisons = scanner.bridge, []
         class CapturingBridge:
-            def evaluate(self, code, value):
-                if value.get('phase') == 'compare': comparisons.append((code, copy.deepcopy(value)))
-                return original.evaluate(code, value)
+            def evaluate(self, code, value, **options):
+                if value.get('phase') == 'compare': comparisons.append((code, copy.deepcopy(value), options))
+                return original.evaluate(code, value, **options)
         scanner.bridge = CapturingBridge()
         self.assertIsNotNone(scanner.scan(self.fixture.inventories[4])[0])
-        comparison_code, comparison = comparisons[0]
+        comparison_code, comparison, options = comparisons[0]
+        self.assertEqual(options, {'default_execution_profile': 'session'})
         comparison['current'].append(copy.deepcopy(comparison['current'][0]))
         result = original.evaluate(comparison_code, comparison)
         self.assertEqual(result['reason'], 'party_upgrade_or_unknown_comparison_retained')
