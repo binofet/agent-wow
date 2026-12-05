@@ -1,0 +1,47 @@
+.DEFAULT_GOAL := all
+
+ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+BUILD ?= $(ROOT)/build
+CXX ?= g++
+MINGW_CXX ?= i686-w64-mingw32-g++-posix
+PKG_CONFIG ?= pkg-config
+PYTHON ?= python3
+FFMPEG ?= ffmpeg
+FFMPEG_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libavformat libavcodec libavutil 2>/dev/null)
+FFMPEG_LIBS ?= $(shell $(PKG_CONFIG) --libs libavformat libavcodec libavutil 2>/dev/null)
+
+CPPFLAGS += -I$(ROOT)/interop/include -I$(ROOT)/front/include $(FFMPEG_CFLAGS)
+CXXFLAGS += -std=c++20 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers
+CROSS_CPPFLAGS := -I$(ROOT)/front/include
+CROSS_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror
+VULKAN_HEADERS := $(wildcard $(ROOT)/front/include/vulkan/*.h $(ROOT)/front/include/vk_video/*.h)
+CODEC_HEADERS := $(wildcard $(ROOT)/interop/include/ffnvcodec/*.h)
+
+.PHONY: all test help
+all: $(BUILD)/libwb_gpu_capture.so $(BUILD)/d3d9.dll $(BUILD)/VkLayer_wb_gpu_capture.json $(BUILD)/verify-slots.o
+
+$(BUILD):
+	mkdir -p "$@"
+
+$(BUILD)/libwb_gpu_capture.so: $(ROOT)/layer/capture_layer.cpp $(ROOT)/interop/host_encoder.cpp $(ROOT)/interop/host_encoder.h $(VULKAN_HEADERS) $(CODEC_HEADERS) $(ROOT)/Makefile | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fPIC -shared -Wl,-Bsymbolic -o "$@" $(ROOT)/layer/capture_layer.cpp $(ROOT)/interop/host_encoder.cpp $(FFMPEG_LIBS) -ldl
+
+$(BUILD)/d3d9.dll: $(ROOT)/front/shim/d3d9_shim.cpp $(ROOT)/front/shim/d3d9_shim.def $(ROOT)/front/dxvk_d3d9_interop.hpp $(VULKAN_HEADERS) $(ROOT)/Makefile | $(BUILD)
+	$(MINGW_CXX) $(CROSS_CPPFLAGS) $(CROSS_CXXFLAGS) -shared -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" $(ROOT)/front/shim/d3d9_shim.cpp $(ROOT)/front/shim/d3d9_shim.def -luser32
+
+$(BUILD)/VkLayer_wb_gpu_capture.json: $(ROOT)/layer/VkLayer_wb_gpu_capture.json | $(BUILD)
+	cp "$<" "$@"
+
+$(BUILD)/verify-slots.o: $(ROOT)/front/shim/verify_slots.cpp $(ROOT)/Makefile | $(BUILD)
+	$(MINGW_CXX) $(CROSS_CXXFLAGS) -c "$<" -o "$@"
+
+$(BUILD)/mux-test: $(ROOT)/interop/mux-test/mux_test.cpp $(ROOT)/interop/host_encoder.cpp $(ROOT)/interop/host_encoder.h $(VULKAN_HEADERS) $(CODEC_HEADERS) $(ROOT)/Makefile | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -Wno-subobject-linkage -ffunction-sections -fdata-sections -Wl,--gc-sections,-z,defs -o "$@" "$<" $(FFMPEG_LIBS) -ldl
+
+# Builds both bridges, but runs only the local-media software mux/decoder tests.
+# No Wine, game client, display, CUDA or NVIDIA driver is needed for this target.
+test: all $(BUILD)/mux-test
+	$(PYTHON) -B $(ROOT)/tests/test_mux.py --mux-test "$(BUILD)/mux-test" --ffmpeg "$(FFMPEG)"
+
+help:
+	@printf '%s\n' 'make all: build the bounded RTX 4090 capture layer and PE32 D3D9 bridge' 'make test: compile both targets and run CPU-only timestamp/output tests' 'Builds are not installed or enabled globally. Runtime use needs an explicitly scoped copied client.' 'Current runtime scope: fixed 30 fps cap, finite frame limit, no presentation surface.'

@@ -1,0 +1,22 @@
+LIBRARY d3d9.dll
+EXPORTS
+  Direct3D9ForceHybridEnumeration=Direct3D9ForceHybridEnumeration@4 @16 NONAME PRIVATE
+  Direct3DCreate9On12=Direct3DCreate9On12@12 @20
+  Direct3DCreate9On12Ex=Direct3DCreate9On12Ex@16 @21
+  Direct3DShaderValidatorCreate9=Direct3DShaderValidatorCreate9@0 @24
+  PSGPError=PSGPError@12 @25
+  PSGPSampleTexture=PSGPSampleTexture@20 @26
+  D3DPERF_BeginEvent=D3DPERF_BeginEvent@8 @27
+  D3DPERF_EndEvent=D3DPERF_EndEvent@0 @28
+  D3DPERF_GetStatus=D3DPERF_GetStatus@0 @29
+  D3DPERF_QueryRepeatFrame=D3DPERF_QueryRepeatFrame@0 @30
+  D3DPERF_SetMarker=D3DPERF_SetMarker@8 @31
+  D3DPERF_SetOptions=D3DPERF_SetOptions@4 @32
+  D3DPERF_SetRegion=D3DPERF_SetRegion@8 @33
+  DebugSetLevel=DebugSetLevel@0 @34
+  DebugSetMute=DebugSetMute@0 @35
+  Direct3D9EnableMaximizedWindowedModeShim=Direct3D9EnableMaximizedWindowedModeShim@4 @36
+  Direct3DCreate9=Direct3DCreate9@4 @37
+  Direct3DCreate9Ex=Direct3DCreate9Ex@8 @38
+  DXVK_RegisterAnnotation=DXVK_RegisterAnnotation@4 @28257 NONAME
+  DXVK_UnRegisterAnnotation=DXVK_UnRegisterAnnotation@4 @28258 NONAME
