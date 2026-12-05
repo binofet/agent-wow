@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from spectator import gpu_capture
 from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture, copy_game_data,
                                    copied_profile_is_private, prepare_prefix, synthetic_input,
                                    validate_video, verify_runtime)
@@ -140,6 +141,44 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertIn('"Audio"="pulse"', copied)
         self.assertIn('[Other]', copied)
         self.assertEqual((prefix / "user.reg").read_text(), original)
+
+    def test_reused_template_backend_is_replaced_only_in_offscreen_mode(self):
+        source = self.launcher("--render-backend", "dxvk")
+        template, work, proton = source["TEMPLATE"], source["WORK"], source["PROTON"]
+        (template / "Interface/AddOns").mkdir(parents=True)
+        (template / "WTF").mkdir()
+        (template / "WTF/Config.wtf").write_text('SET gxResolution "960x600"\n')
+        (template / "Data").mkdir()
+        (template / "Data/test.MPQ").write_bytes(b"synthetic asset")
+        reserved = ("D3D9.DLL", "WB-DXVK-D3D9.DLL", "WB-SCOPED-INPUT.EXE")
+        for name in (*reserved, "Wow.exe", "ordinary.dll"):
+            (template / name).write_bytes(b"old private template file")
+        original = {name: (template / name).read_bytes() for name in reserved}
+        work.mkdir()
+        with patch.dict(sys.modules, {"gpu_capture": gpu_capture}):
+            source["prepare"]({}, self.video)
+        self.assertFalse(any((work / name).exists() for name in reserved))
+        self.assertEqual((work / "ordinary.dll").read_bytes(), b"old private template file")
+        (self.package / "gpu").mkdir()
+        for name in GPU_FILES:
+            (self.package / "gpu" / name).write_bytes(b"pinned " + name.encode())
+        runtime_dll = proton.parent / "files/lib/wine/dxvk/i386-windows/d3d9.dll"
+        runtime_dll.parent.mkdir(parents=True)
+        runtime_dll.write_bytes(b"pinned runtime DXVK")
+        default = proton.parent / "files/share/default_pfx"
+        default.mkdir(parents=True)
+        (default / "user.reg").write_text("WINE REGISTRY Version 2\n")
+        gpu = GpuCapture(work, self.package, "Nvenc", "ffmpeg")
+        gpu.stage(proton)  # O_EXCL staging must succeed, without deleting prior source files.
+        self.assertEqual((work / "wb-dxvk-d3d9.dll").read_bytes(), b"pinned runtime DXVK")
+        self.assertEqual((work / "d3d9.dll").read_bytes(), b"pinned d3d9.dll")
+        self.assertEqual((work / "wb-scoped-input.exe").read_bytes(), b"pinned wb-scoped-input.exe")
+        self.assertEqual({name: (template / name).read_bytes() for name in reserved}, original)
+        legacy = self.root / "legacy"
+        legacy.mkdir()
+        with patch.dict(source["prepare"].__globals__, {"OFFSCREEN": False, "OWNED_WINDOW": True, "WORK": legacy}):
+            source["prepare"]({}, self.video)
+        self.assertTrue(all((legacy / name).read_bytes() == original[name] for name in reserved))
 
     def test_frame_ledger_is_incremental_and_close_count_is_verified(self):
         gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")

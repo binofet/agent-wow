@@ -504,6 +504,8 @@ def prepare(env, video):
     (WORK / ".runtime").mkdir(mode=0o700)
     for item in TEMPLATE.iterdir():
         if item.is_file() and item.suffix.lower() in (".exe", ".dll"):
+            if OFFSCREEN and item.name.lower() in ("d3d9.dll", "wb-dxvk-d3d9.dll", "wb-scoped-input.exe"):
+                continue  # These are supplied only by the pinned backend/runtime stage.
             shutil.copy2(item, WORK / item.name)
     if OFFSCREEN:
         from gpu_capture import copy_game_data
