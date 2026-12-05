@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/agent-wow/agent-wow/internal/observercapture"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/modules/runtime"
 	"github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -62,6 +63,7 @@ type Session struct {
 	liveCapture                *observercapture.Recorder // staged before startupDone and startLogin close
 	visualEvents               visualEventRing
 	visualParty                visualPartyEvents
+	partyRoster                *partyv1.Group // last complete roster from the physical connection
 }
 
 // Options configures the session runtime, startup budgets and optional capture.

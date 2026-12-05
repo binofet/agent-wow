@@ -41,6 +41,7 @@ message State {
   JunkDisposal last_junk_disposal = 24;
   uint64 junk_stacks_destroyed = 25;
   string junk_reason = 26;
+  bool water_gift_armed = 27;
   repeated JunkDisposal junk_operations = 35;
 }
 message JunkDisposal {
@@ -82,6 +83,21 @@ message ItemRequest {
   uint32 trade_slot = 6;
 }
 message GoldRequest { string session_id = 1; uint64 revision = 2; uint32 copper = 3; }
+// A receiver reserves exact partner and terms. A donor additionally binds one
+// whole stack to its observed inventory location and revision.
+message WaterGiftRequest {
+  string session_id = 1;
+  uint64 revision = 2;
+  uint64 partner_guid = 3;
+  uint32 item_entry = 4;
+  uint32 item_count = 5;
+  uint64 expected_item_guid = 6;
+  uint64 backpack_revision = 7;
+  uint32 backpack_slot = 8;
+  uint32 source_bag = 9;
+  uint32 source_slot = 10;
+  uint64 inventory_revision = 11;
+}
 message ItemStat { uint32 type = 1; sint32 value = 2; }
 message WeaponDamage { float minimum = 1; float maximum = 2; uint32 school = 3; }
 // Present only after a complete requested normal item-template response.
@@ -146,6 +162,7 @@ service BuddyTrade {
   rpc Open(BoundRequest) returns (State);
   rpc OfferItem(ItemRequest) returns (State);
   rpc OfferGold(GoldRequest) returns (State);
+  rpc WaterGift(WaterGiftRequest) returns (State);
   rpc Cancel(BoundRequest) returns (State);
   rpc JunkDisposal(JunkToggle) returns (State);
   rpc DestroyJunk(JunkRequest) returns (State);

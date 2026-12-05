@@ -1,6 +1,6 @@
 api_version: 1
 enabled: true
-description: Normal trades with Joel, bound backpack offers and server completion
+description: Owner trades and explicit whole-stack gifts between observed party members
 requires: [buddy-world, buddy-actions]
 compose:
   file: compose.yaml
@@ -12,6 +12,7 @@ rpc:
   open: /warcraftbuddy.trade.v1.BuddyTrade/Open
   offer_item: /warcraftbuddy.trade.v1.BuddyTrade/OfferItem
   offer_gold: /warcraftbuddy.trade.v1.BuddyTrade/OfferGold
+  water_gift: /warcraftbuddy.trade.v1.BuddyTrade/WaterGift
   cancel: /warcraftbuddy.trade.v1.BuddyTrade/Cancel
   junk_disposal: /warcraftbuddy.trade.v1.BuddyTrade/JunkDisposal
   destroy_junk: /warcraftbuddy.trade.v1.BuddyTrade/DestroyJunk

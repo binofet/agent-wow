@@ -48,7 +48,14 @@ func parseStatus(data []byte) (uint32, uint64, error) {
 // Extended trade data has seven fixed 73-byte slots, including the nontraded
 // enchantment slot. Only the first six slots can transfer items.
 func parseExtended(data []byte) (extendedTrade, error) {
-	if len(data) != 532 || data[0] > 1 || binary.LittleEndian.Uint32(data[5:]) != 7 || binary.LittleEndian.Uint32(data[9:]) != 7 {
+	return parseWindowTerms(data, false)
+}
+
+// The selected recipient and exact one-way terms authorize gifts. At offset
+// five some Wrath realms send the mutable client state index; the following
+// word and the seven complete, distinct slots still describe the layout.
+func parseWindowTerms(data []byte, gift bool) (extendedTrade, error) {
+	if len(data) != 532 || data[0] > 1 || !gift && binary.LittleEndian.Uint32(data[5:]) != 7 || binary.LittleEndian.Uint32(data[9:]) != 7 {
 		return extendedTrade{}, malformed
 	}
 	view := extendedTrade{

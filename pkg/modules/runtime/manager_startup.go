@@ -140,6 +140,20 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 		if scope == nil || m.session.SendScopedPacket == nil {
 			return modcb.PacketNotDispatchedError("transport scope is unsupported by this host")
 		}
+		if gift, valid, supplied := modcb.IncomingPartyGift(ctx); supplied {
+			if !valid || module != "buddy-trade" || !routeScopeBound(scope) || scope.SelfGuid == gift.Partner || !gift.Allows(opcode, payload) {
+				return modcb.PacketNotDispatchedError("invalid party gift writer or frame")
+			}
+			if _, bounded := ctx.Deadline(); !bounded {
+				return modcb.PacketNotDispatchedError("party gift requires its bounded native operation")
+			}
+			ctx = modsession.WithPartyGiftCheck(ctx, func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				return m.currentRouteSessionLocked(sessionID, scope.SelfGuid) && m.instances["buddy-world"] != nil &&
+					m.worldPackets == gift.World && m.tradeWindows == gift.Windows
+			})
+		}
 		if world, valid, supplied := modcb.IncomingOwnedKeyItem(ctx); supplied || modcb.KeyringItemInput(opcode, payload) {
 			if module != actionsModule || !valid || !modcb.ValidOwnedKeyItem(opcode, payload) || !routeScopeBound(scope) {
 				return modcb.PacketNotDispatchedError("current owned key, observed object and physical body required")
@@ -259,6 +273,9 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 
 func (m *Manager) modulePacketWriter(sessionID, module string) func(context.Context, uint32, []byte) error {
 	return func(ctx context.Context, opcode uint32, payload []byte) error {
+		if _, _, supplied := modcb.IncomingPartyGift(ctx); supplied {
+			return modcb.PacketNotDispatchedError("party gift requires its physical body and trade window")
+		}
 		if modcb.KeyringItemInput(opcode, payload) {
 			return modcb.PacketNotDispatchedError("keyring use requires its physical body and observed object")
 		}

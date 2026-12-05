@@ -18,6 +18,29 @@ import (
 // the owner loop writes it. World/Actions queues can lag a same-map entry.
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
+	if gift, valid, supplied := modcb.IncomingPartyGift(ctx); supplied {
+		if !valid || !gift.Allows(op, body) || !sameTransferVisit(e.transport.scope, requested) ||
+			gift.Partner == requested.GetSelfGuid() || e.transport.exhausted || !modsession.PartyGiftCurrent(ctx) {
+			return modcb.PacketNotDispatchedError("party gift body, inventory or trade window changed")
+		}
+		if op != opcode.CMSGCancelTrade {
+			e.s.mu.RLock()
+			group := e.s.partyRoster
+			online := false
+			for _, member := range group.GetMembers() {
+				if member.GetGuid() == gift.Partner && member.GetOnline() {
+					online = true
+					break
+				}
+			}
+			e.s.mu.RUnlock()
+			if !online || !group.GetInGroup() || group.GetGroupGuid() != gift.Group ||
+				requested.GetMotionRevision() != e.transport.scope.GetMotionRevision() || e.taxiBody.active() {
+				return modcb.PacketNotDispatchedError("party gift needs the current stationary body and online party member")
+			}
+		}
+		return nil
+	}
 	if _, valid, supplied := modcb.IncomingOwnedKeyItem(ctx); supplied || modcb.KeyringItemInput(op, body) {
 		if _, ok := ctx.Deadline(); !ok {
 			return modcb.PacketNotDispatchedError("owned item requires its actual lease deadline")

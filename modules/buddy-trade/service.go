@@ -40,6 +40,8 @@ type Service struct {
 	token                       string // protected by opMu, never returned through status
 	pendingBegin, pendingCancel bool
 	cancelWritten               bool
+	tradeWindows                uint64
+	gift                        *partyGift
 	partnerSpell                uint32
 	serviceItem                 tradeServiceItem
 	pickLock                    tradePickLock
@@ -55,7 +57,7 @@ type Service struct {
 }
 
 func NewService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
-	return &Service{session: session, selfGUID: selfGUID, now: time.Now, names: map[uint32]string{}, queried: map[uint32]bool{}, metadata: map[uint32]itemMetadata{}, state: &tradev1.State{SessionId: sessionID, Phase: "IDLE", Limitation: "Joel only; whole backpack stacks; no equipment, bag contents or splitting. Rogues can pick eligible locks in the nontraded slot. Own requested offers are transport intentions. Completion requires server confirmation. Opt-in junk disposal removes one full gray miscellaneous junk stack only when all sixteen backpack slots are occupied."}}
+	return &Service{session: session, selfGUID: selfGUID, now: time.Now, names: map[uint32]string{}, queried: map[uint32]bool{}, metadata: map[uint32]itemMetadata{}, state: &tradev1.State{SessionId: sessionID, Phase: "IDLE", Limitation: "Owner trades with Joel; explicit whole-stack party gifts use their separately bound recipient and source. Owner offers use whole backpack stacks; no equipment, bag contents or splitting. Rogues can pick eligible locks in the nontraded slot. Own requested offers are transport intentions. Completion requires server confirmation. Opt-in junk disposal removes one full gray miscellaneous junk stack only when all sixteen backpack slots are occupied."}}
 }
 
 // NewIndependentService retains own inventory operations without owner trades.
@@ -249,7 +251,7 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 	}
 	s.mu.Lock()
 	err := s.boundLocked(r.SessionId, r.Revision)
-	busy := active(s.state.Phase) || s.pendingCancel || s.cancelUnconfirmedLocked() || s.junkPending != nil
+	busy := s.gift != nil || active(s.state.Phase) || s.pendingCancel || s.cancelUnconfirmedLocked() || s.junkPending != nil
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -296,7 +298,7 @@ func (s *Service) offerGate(session string, revision uint64) error {
 	if err := s.boundLocked(session, revision); err != nil {
 		return err
 	}
-	if s.state.Phase != "OPEN" || s.state.PartnerGuid != ownerGUID || s.state.AcceptTransportWritten {
+	if s.gift != nil || s.state.Phase != "OPEN" || s.state.PartnerGuid != ownerGUID || s.state.AcceptTransportWritten {
 		return status.Error(codes.FailedPrecondition, "trade is not open for changes")
 	}
 	return nil
@@ -440,7 +442,14 @@ func (s *Service) Cancel(ctx context.Context, r *tradev1.BoundRequest) (*tradev1
 	}
 	call, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_ = s.cancelTrade(call, false)
+	s.mu.Lock()
+	g := s.gift
+	s.mu.Unlock()
+	if g != nil {
+		s.cancelGift(call, g)
+	} else {
+		_ = s.cancelTrade(call, false)
+	}
 	return s.snapshot(), nil
 }
 func (s *Service) Run(ctx context.Context) {
@@ -462,7 +471,12 @@ func (s *Service) Tick(ctx context.Context) {
 	defer cancel()
 	s.mu.Lock()
 	phase, pendingBegin, pendingCancel, accepted, deadline := s.state.Phase, s.pendingBegin, s.pendingCancel, s.state.PartnerAccepted, s.deadline
+	g := s.gift
 	s.mu.Unlock()
+	if g != nil {
+		s.giftTick(call, g)
+		return
+	}
 	if pendingCancel {
 		_ = s.cancelTrade(call, true)
 		return
@@ -580,15 +594,36 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p.Opcode == uint32(opcode.SMSGTradeStatus) || p.Opcode == uint32(opcode.SMSGTradeStatusExtended) {
+		if s.tradeWindows < math.MaxUint64 {
+			s.tradeWindows++
+		}
+		if g := s.gift; g != nil && !g.sameScope(p.TransportScope) {
+			g.unknown = true
+			s.pendingCancel = false
+			s.state.WaterGiftArmed = false
+			s.state.Phase, s.state.Reason = "GIFT_UNCONFIRMED", "original_trade_window_unconfirmed"
+			s.state.Revision++
+			return &emptypb.Empty{}, nil
+		}
+	}
 	switch p.Opcode {
 	case uint32(opcode.SMSGTradeStatus):
 		code, guid, err := parseStatus(p.Payload)
 		if err != nil {
+			if s.gift != nil {
+				s.pendingCancel = true
+				s.state.Revision++
+			}
 			s.state.MalformedPackets++
 			break
 		}
 		s.state.LastServerStatus = code
 		s.state.Revision++
+		if s.gift != nil {
+			s.giftStatusLocked(s.gift, code, guid)
+			break
+		}
 		// A later status remains observable. Only a fresh invitation or open
 		// window identifies work distinct from an uncertain cancellation.
 		if !s.pendingCancel && s.cancelUnconfirmedLocked() && code != 1 && code != 2 {
@@ -676,9 +711,18 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			s.pendingBegin = false
 		}
 	case uint32(opcode.SMSGTradeStatusExtended):
-		view, err := parseExtended(p.Payload)
+		view, err := parseWindowTerms(p.Payload, s.gift != nil)
 		if err != nil {
+			if s.gift != nil {
+				s.pendingCancel = true
+				s.state.Revision++
+			}
 			s.state.MalformedPackets++
+			break
+		}
+		if s.gift != nil {
+			s.state.Revision++
+			s.giftTermsLocked(s.gift, view)
 			break
 		}
 		if s.independent {
@@ -766,7 +810,12 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 func (s *Service) BeforeLogout(ctx context.Context, _ *emptypb.Empty) (*emptypb.Empty, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if active(s.snapshot().Phase) {
+	s.mu.Lock()
+	g := s.gift
+	s.mu.Unlock()
+	if g != nil {
+		s.cancelGift(ctx, g)
+	} else if active(s.snapshot().Phase) {
 		_ = s.cancelTrade(ctx, false)
 	} else {
 		s.release(ctx)

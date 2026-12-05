@@ -122,6 +122,18 @@ func FlightpathWorldCurrent(ctx context.Context) bool {
 	return ok && current != nil && current()
 }
 
+type partyGiftCheckKey struct{}
+
+// Installed by the authenticated Trade callback. Evaluated after the physical
+// socket drain, when both subscribers must still have the selected observations.
+func WithPartyGiftCheck(ctx context.Context, current func() bool) context.Context {
+	return context.WithValue(ctx, partyGiftCheckKey{}, current)
+}
+func PartyGiftCurrent(ctx context.Context) bool {
+	current, ok := ctx.Value(partyGiftCheckKey{}).(func() bool)
+	return ok && current != nil && current()
+}
+
 // MeleeStart identifies one Lua-selected START on the ordered physical writer.
 // It is kept out of the public trace and has no effect on ordinary ACKed STOPs.
 type MeleeStart struct{ Revision, TargetGUID uint64 }

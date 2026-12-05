@@ -137,6 +137,7 @@ type State struct {
 	LastJunkDisposal    *JunkDisposal   `protobuf:"bytes,24,opt,name=last_junk_disposal,json=lastJunkDisposal,proto3" json:"last_junk_disposal,omitempty"`
 	JunkStacksDestroyed uint64          `protobuf:"varint,25,opt,name=junk_stacks_destroyed,json=junkStacksDestroyed,proto3" json:"junk_stacks_destroyed,omitempty"`
 	JunkReason          string          `protobuf:"bytes,26,opt,name=junk_reason,json=junkReason,proto3" json:"junk_reason,omitempty"`
+	WaterGiftArmed      bool            `protobuf:"varint,27,opt,name=water_gift_armed,json=waterGiftArmed,proto3" json:"water_gift_armed,omitempty"`
 	JunkOperations      []*JunkDisposal `protobuf:"bytes,35,rep,name=junk_operations,json=junkOperations,proto3" json:"junk_operations,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
@@ -352,6 +353,13 @@ func (x *State) GetJunkReason() string {
 		return x.JunkReason
 	}
 	return ""
+}
+
+func (x *State) GetWaterGiftArmed() bool {
+	if x != nil {
+		return x.WaterGiftArmed
+	}
+	return false
 }
 
 func (x *State) GetJunkOperations() []*JunkDisposal {
@@ -865,6 +873,132 @@ func (x *GoldRequest) GetCopper() uint32 {
 	return 0
 }
 
+// A receiver reserves exact partner and terms. A donor additionally binds one
+// whole stack to its observed inventory location and revision.
+type WaterGiftRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	SessionId         string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Revision          uint64                 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	PartnerGuid       uint64                 `protobuf:"varint,3,opt,name=partner_guid,json=partnerGuid,proto3" json:"partner_guid,omitempty"`
+	ItemEntry         uint32                 `protobuf:"varint,4,opt,name=item_entry,json=itemEntry,proto3" json:"item_entry,omitempty"`
+	ItemCount         uint32                 `protobuf:"varint,5,opt,name=item_count,json=itemCount,proto3" json:"item_count,omitempty"`
+	ExpectedItemGuid  uint64                 `protobuf:"varint,6,opt,name=expected_item_guid,json=expectedItemGuid,proto3" json:"expected_item_guid,omitempty"`
+	BackpackRevision  uint64                 `protobuf:"varint,7,opt,name=backpack_revision,json=backpackRevision,proto3" json:"backpack_revision,omitempty"`
+	BackpackSlot      uint32                 `protobuf:"varint,8,opt,name=backpack_slot,json=backpackSlot,proto3" json:"backpack_slot,omitempty"`
+	SourceBag         uint32                 `protobuf:"varint,9,opt,name=source_bag,json=sourceBag,proto3" json:"source_bag,omitempty"`
+	SourceSlot        uint32                 `protobuf:"varint,10,opt,name=source_slot,json=sourceSlot,proto3" json:"source_slot,omitempty"`
+	InventoryRevision uint64                 `protobuf:"varint,11,opt,name=inventory_revision,json=inventoryRevision,proto3" json:"inventory_revision,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *WaterGiftRequest) Reset() {
+	*x = WaterGiftRequest{}
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaterGiftRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaterGiftRequest) ProtoMessage() {}
+
+func (x *WaterGiftRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaterGiftRequest.ProtoReflect.Descriptor instead.
+func (*WaterGiftRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *WaterGiftRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *WaterGiftRequest) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetPartnerGuid() uint64 {
+	if x != nil {
+		return x.PartnerGuid
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetItemEntry() uint32 {
+	if x != nil {
+		return x.ItemEntry
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetItemCount() uint32 {
+	if x != nil {
+		return x.ItemCount
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetExpectedItemGuid() uint64 {
+	if x != nil {
+		return x.ExpectedItemGuid
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetBackpackRevision() uint64 {
+	if x != nil {
+		return x.BackpackRevision
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetBackpackSlot() uint32 {
+	if x != nil {
+		return x.BackpackSlot
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetSourceBag() uint32 {
+	if x != nil {
+		return x.SourceBag
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetSourceSlot() uint32 {
+	if x != nil {
+		return x.SourceSlot
+	}
+	return 0
+}
+
+func (x *WaterGiftRequest) GetInventoryRevision() uint64 {
+	if x != nil {
+		return x.InventoryRevision
+	}
+	return 0
+}
+
 type ItemStat struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Type          uint32                 `protobuf:"varint,1,opt,name=type,proto3" json:"type,omitempty"`
@@ -875,7 +1009,7 @@ type ItemStat struct {
 
 func (x *ItemStat) Reset() {
 	*x = ItemStat{}
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[8]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -887,7 +1021,7 @@ func (x *ItemStat) String() string {
 func (*ItemStat) ProtoMessage() {}
 
 func (x *ItemStat) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[8]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -900,7 +1034,7 @@ func (x *ItemStat) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ItemStat.ProtoReflect.Descriptor instead.
 func (*ItemStat) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{8}
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ItemStat) GetType() uint32 {
@@ -928,7 +1062,7 @@ type WeaponDamage struct {
 
 func (x *WeaponDamage) Reset() {
 	*x = WeaponDamage{}
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[9]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -940,7 +1074,7 @@ func (x *WeaponDamage) String() string {
 func (*WeaponDamage) ProtoMessage() {}
 
 func (x *WeaponDamage) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[9]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -953,7 +1087,7 @@ func (x *WeaponDamage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WeaponDamage.ProtoReflect.Descriptor instead.
 func (*WeaponDamage) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{9}
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *WeaponDamage) GetMinimum() float32 {
@@ -999,7 +1133,7 @@ type RawTemplateFacts struct {
 
 func (x *RawTemplateFacts) Reset() {
 	*x = RawTemplateFacts{}
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[10]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1011,7 +1145,7 @@ func (x *RawTemplateFacts) String() string {
 func (*RawTemplateFacts) ProtoMessage() {}
 
 func (x *RawTemplateFacts) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[10]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1024,7 +1158,7 @@ func (x *RawTemplateFacts) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RawTemplateFacts.ProtoReflect.Descriptor instead.
 func (*RawTemplateFacts) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{10}
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *RawTemplateFacts) GetContainerSlots() uint32 {
@@ -1135,7 +1269,7 @@ type ItemDetails struct {
 
 func (x *ItemDetails) Reset() {
 	*x = ItemDetails{}
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[11]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1147,7 +1281,7 @@ func (x *ItemDetails) String() string {
 func (*ItemDetails) ProtoMessage() {}
 
 func (x *ItemDetails) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[11]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1160,7 +1294,7 @@ func (x *ItemDetails) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ItemDetails.ProtoReflect.Descriptor instead.
 func (*ItemDetails) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{11}
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ItemDetails) GetItemId() uint32 {
@@ -1396,7 +1530,7 @@ type LookupItemsRequest struct {
 
 func (x *LookupItemsRequest) Reset() {
 	*x = LookupItemsRequest{}
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[12]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1408,7 +1542,7 @@ func (x *LookupItemsRequest) String() string {
 func (*LookupItemsRequest) ProtoMessage() {}
 
 func (x *LookupItemsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[12]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1421,7 +1555,7 @@ func (x *LookupItemsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LookupItemsRequest.ProtoReflect.Descriptor instead.
 func (*LookupItemsRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{12}
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *LookupItemsRequest) GetItemIds() []uint32 {
@@ -1441,7 +1575,7 @@ type LookupItemsResponse struct {
 
 func (x *LookupItemsResponse) Reset() {
 	*x = LookupItemsResponse{}
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[13]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1453,7 +1587,7 @@ func (x *LookupItemsResponse) String() string {
 func (*LookupItemsResponse) ProtoMessage() {}
 
 func (x *LookupItemsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_trade_trade_proto_msgTypes[13]
+	mi := &file_modules_buddy_trade_trade_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1466,7 +1600,7 @@ func (x *LookupItemsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LookupItemsResponse.ProtoReflect.Descriptor instead.
 func (*LookupItemsResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{13}
+	return file_modules_buddy_trade_trade_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *LookupItemsResponse) GetSessionId() string {
@@ -1494,7 +1628,7 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x05count\x18\x03 \x01(\rR\x05count\x12\x1b\n" +
 	"\titem_guid\x18\x04 \x01(\x04R\bitemGuid\x12\x12\n" +
 	"\x04name\x18\x05 \x01(\tR\x04name\x12%\n" +
-	"\x0emetadata_known\x18\x06 \x01(\bR\rmetadataKnown\"\xd1\t\n" +
+	"\x0emetadata_known\x18\x06 \x01(\bR\rmetadataKnown\"\xfb\t\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -1526,7 +1660,8 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x12last_junk_disposal\x18\x18 \x01(\v2$.warcraftbuddy.trade.v1.JunkDisposalR\x10lastJunkDisposal\x122\n" +
 	"\x15junk_stacks_destroyed\x18\x19 \x01(\x04R\x13junkStacksDestroyed\x12\x1f\n" +
 	"\vjunk_reason\x18\x1a \x01(\tR\n" +
-	"junkReason\x12M\n" +
+	"junkReason\x12(\n" +
+	"\x10water_gift_armed\x18\x1b \x01(\bR\x0ewaterGiftArmed\x12M\n" +
 	"\x0fjunk_operations\x18# \x03(\v2$.warcraftbuddy.trade.v1.JunkDisposalR\x0ejunkOperations\"\xc0\x03\n" +
 	"\fJunkDisposal\x12#\n" +
 	"\rbackpack_slot\x18\x01 \x01(\rR\fbackpackSlot\x12\x1b\n" +
@@ -1583,7 +1718,25 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\x12\x16\n" +
-	"\x06copper\x18\x03 \x01(\rR\x06copper\"4\n" +
+	"\x06copper\x18\x03 \x01(\rR\x06copper\"\x9d\x03\n" +
+	"\x10WaterGiftRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
+	"\brevision\x18\x02 \x01(\x04R\brevision\x12!\n" +
+	"\fpartner_guid\x18\x03 \x01(\x04R\vpartnerGuid\x12\x1d\n" +
+	"\n" +
+	"item_entry\x18\x04 \x01(\rR\titemEntry\x12\x1d\n" +
+	"\n" +
+	"item_count\x18\x05 \x01(\rR\titemCount\x12,\n" +
+	"\x12expected_item_guid\x18\x06 \x01(\x04R\x10expectedItemGuid\x12+\n" +
+	"\x11backpack_revision\x18\a \x01(\x04R\x10backpackRevision\x12#\n" +
+	"\rbackpack_slot\x18\b \x01(\rR\fbackpackSlot\x12\x1d\n" +
+	"\n" +
+	"source_bag\x18\t \x01(\rR\tsourceBag\x12\x1f\n" +
+	"\vsource_slot\x18\n" +
+	" \x01(\rR\n" +
+	"sourceSlot\x12-\n" +
+	"\x12inventory_revision\x18\v \x01(\x04R\x11inventoryRevision\"4\n" +
 	"\bItemStat\x12\x12\n" +
 	"\x04type\x18\x01 \x01(\rR\x04type\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x11R\x05value\"Z\n" +
@@ -1646,13 +1799,14 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x13LookupItemsResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x129\n" +
-	"\x05items\x18\x02 \x03(\v2#.warcraftbuddy.trade.v1.ItemDetailsR\x05items2\xa0\x06\n" +
+	"\x05items\x18\x02 \x03(\v2#.warcraftbuddy.trade.v1.ItemDetailsR\x05items2\xf6\x06\n" +
 	"\n" +
 	"BuddyTrade\x12A\n" +
 	"\bGetState\x12\x16.google.protobuf.Empty\x1a\x1d.warcraftbuddy.trade.v1.State\x12K\n" +
 	"\x04Open\x12$.warcraftbuddy.trade.v1.BoundRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12O\n" +
 	"\tOfferItem\x12#.warcraftbuddy.trade.v1.ItemRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12O\n" +
-	"\tOfferGold\x12#.warcraftbuddy.trade.v1.GoldRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12M\n" +
+	"\tOfferGold\x12#.warcraftbuddy.trade.v1.GoldRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12T\n" +
+	"\tWaterGift\x12(.warcraftbuddy.trade.v1.WaterGiftRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12M\n" +
 	"\x06Cancel\x12$.warcraftbuddy.trade.v1.BoundRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12Q\n" +
 	"\fJunkDisposal\x12\".warcraftbuddy.trade.v1.JunkToggle\x1a\x1d.warcraftbuddy.trade.v1.State\x12Q\n" +
 	"\vDestroyJunk\x12#.warcraftbuddy.trade.v1.JunkRequest\x1a\x1d.warcraftbuddy.trade.v1.State\x12f\n" +
@@ -1672,7 +1826,7 @@ func file_modules_buddy_trade_trade_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_trade_trade_proto_rawDescData
 }
 
-var file_modules_buddy_trade_trade_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_modules_buddy_trade_trade_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_modules_buddy_trade_trade_proto_goTypes = []any{
 	(*Item)(nil),                // 0: warcraftbuddy.trade.v1.Item
 	(*State)(nil),               // 1: warcraftbuddy.trade.v1.State
@@ -1682,14 +1836,15 @@ var file_modules_buddy_trade_trade_proto_goTypes = []any{
 	(*BoundRequest)(nil),        // 5: warcraftbuddy.trade.v1.BoundRequest
 	(*ItemRequest)(nil),         // 6: warcraftbuddy.trade.v1.ItemRequest
 	(*GoldRequest)(nil),         // 7: warcraftbuddy.trade.v1.GoldRequest
-	(*ItemStat)(nil),            // 8: warcraftbuddy.trade.v1.ItemStat
-	(*WeaponDamage)(nil),        // 9: warcraftbuddy.trade.v1.WeaponDamage
-	(*RawTemplateFacts)(nil),    // 10: warcraftbuddy.trade.v1.RawTemplateFacts
-	(*ItemDetails)(nil),         // 11: warcraftbuddy.trade.v1.ItemDetails
-	(*LookupItemsRequest)(nil),  // 12: warcraftbuddy.trade.v1.LookupItemsRequest
-	(*LookupItemsResponse)(nil), // 13: warcraftbuddy.trade.v1.LookupItemsResponse
-	(*emptypb.Empty)(nil),       // 14: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),      // 15: agentwow.module.v1.WorldPacket
+	(*WaterGiftRequest)(nil),    // 8: warcraftbuddy.trade.v1.WaterGiftRequest
+	(*ItemStat)(nil),            // 9: warcraftbuddy.trade.v1.ItemStat
+	(*WeaponDamage)(nil),        // 10: warcraftbuddy.trade.v1.WeaponDamage
+	(*RawTemplateFacts)(nil),    // 11: warcraftbuddy.trade.v1.RawTemplateFacts
+	(*ItemDetails)(nil),         // 12: warcraftbuddy.trade.v1.ItemDetails
+	(*LookupItemsRequest)(nil),  // 13: warcraftbuddy.trade.v1.LookupItemsRequest
+	(*LookupItemsResponse)(nil), // 14: warcraftbuddy.trade.v1.LookupItemsResponse
+	(*emptypb.Empty)(nil),       // 15: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),      // 16: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_trade_trade_proto_depIdxs = []int32{
 	0,  // 0: warcraftbuddy.trade.v1.State.own_requested_items:type_name -> warcraftbuddy.trade.v1.Item
@@ -1697,32 +1852,34 @@ var file_modules_buddy_trade_trade_proto_depIdxs = []int32{
 	0,  // 2: warcraftbuddy.trade.v1.State.backpack:type_name -> warcraftbuddy.trade.v1.Item
 	2,  // 3: warcraftbuddy.trade.v1.State.last_junk_disposal:type_name -> warcraftbuddy.trade.v1.JunkDisposal
 	2,  // 4: warcraftbuddy.trade.v1.State.junk_operations:type_name -> warcraftbuddy.trade.v1.JunkDisposal
-	8,  // 5: warcraftbuddy.trade.v1.ItemDetails.stats:type_name -> warcraftbuddy.trade.v1.ItemStat
-	9,  // 6: warcraftbuddy.trade.v1.ItemDetails.damages:type_name -> warcraftbuddy.trade.v1.WeaponDamage
-	10, // 7: warcraftbuddy.trade.v1.ItemDetails.raw_template_facts:type_name -> warcraftbuddy.trade.v1.RawTemplateFacts
-	11, // 8: warcraftbuddy.trade.v1.LookupItemsResponse.items:type_name -> warcraftbuddy.trade.v1.ItemDetails
-	14, // 9: warcraftbuddy.trade.v1.BuddyTrade.GetState:input_type -> google.protobuf.Empty
+	9,  // 5: warcraftbuddy.trade.v1.ItemDetails.stats:type_name -> warcraftbuddy.trade.v1.ItemStat
+	10, // 6: warcraftbuddy.trade.v1.ItemDetails.damages:type_name -> warcraftbuddy.trade.v1.WeaponDamage
+	11, // 7: warcraftbuddy.trade.v1.ItemDetails.raw_template_facts:type_name -> warcraftbuddy.trade.v1.RawTemplateFacts
+	12, // 8: warcraftbuddy.trade.v1.LookupItemsResponse.items:type_name -> warcraftbuddy.trade.v1.ItemDetails
+	15, // 9: warcraftbuddy.trade.v1.BuddyTrade.GetState:input_type -> google.protobuf.Empty
 	5,  // 10: warcraftbuddy.trade.v1.BuddyTrade.Open:input_type -> warcraftbuddy.trade.v1.BoundRequest
 	6,  // 11: warcraftbuddy.trade.v1.BuddyTrade.OfferItem:input_type -> warcraftbuddy.trade.v1.ItemRequest
 	7,  // 12: warcraftbuddy.trade.v1.BuddyTrade.OfferGold:input_type -> warcraftbuddy.trade.v1.GoldRequest
-	5,  // 13: warcraftbuddy.trade.v1.BuddyTrade.Cancel:input_type -> warcraftbuddy.trade.v1.BoundRequest
-	3,  // 14: warcraftbuddy.trade.v1.BuddyTrade.JunkDisposal:input_type -> warcraftbuddy.trade.v1.JunkToggle
-	4,  // 15: warcraftbuddy.trade.v1.BuddyTrade.DestroyJunk:input_type -> warcraftbuddy.trade.v1.JunkRequest
-	12, // 16: warcraftbuddy.trade.v1.BuddyTrade.LookupItems:input_type -> warcraftbuddy.trade.v1.LookupItemsRequest
-	15, // 17: warcraftbuddy.trade.v1.BuddyTrade.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	14, // 18: warcraftbuddy.trade.v1.BuddyTrade.BeforeLogout:input_type -> google.protobuf.Empty
-	1,  // 19: warcraftbuddy.trade.v1.BuddyTrade.GetState:output_type -> warcraftbuddy.trade.v1.State
-	1,  // 20: warcraftbuddy.trade.v1.BuddyTrade.Open:output_type -> warcraftbuddy.trade.v1.State
-	1,  // 21: warcraftbuddy.trade.v1.BuddyTrade.OfferItem:output_type -> warcraftbuddy.trade.v1.State
-	1,  // 22: warcraftbuddy.trade.v1.BuddyTrade.OfferGold:output_type -> warcraftbuddy.trade.v1.State
-	1,  // 23: warcraftbuddy.trade.v1.BuddyTrade.Cancel:output_type -> warcraftbuddy.trade.v1.State
-	1,  // 24: warcraftbuddy.trade.v1.BuddyTrade.JunkDisposal:output_type -> warcraftbuddy.trade.v1.State
-	1,  // 25: warcraftbuddy.trade.v1.BuddyTrade.DestroyJunk:output_type -> warcraftbuddy.trade.v1.State
-	13, // 26: warcraftbuddy.trade.v1.BuddyTrade.LookupItems:output_type -> warcraftbuddy.trade.v1.LookupItemsResponse
-	14, // 27: warcraftbuddy.trade.v1.BuddyTrade.OnPacket:output_type -> google.protobuf.Empty
-	14, // 28: warcraftbuddy.trade.v1.BuddyTrade.BeforeLogout:output_type -> google.protobuf.Empty
-	19, // [19:29] is the sub-list for method output_type
-	9,  // [9:19] is the sub-list for method input_type
+	8,  // 13: warcraftbuddy.trade.v1.BuddyTrade.WaterGift:input_type -> warcraftbuddy.trade.v1.WaterGiftRequest
+	5,  // 14: warcraftbuddy.trade.v1.BuddyTrade.Cancel:input_type -> warcraftbuddy.trade.v1.BoundRequest
+	3,  // 15: warcraftbuddy.trade.v1.BuddyTrade.JunkDisposal:input_type -> warcraftbuddy.trade.v1.JunkToggle
+	4,  // 16: warcraftbuddy.trade.v1.BuddyTrade.DestroyJunk:input_type -> warcraftbuddy.trade.v1.JunkRequest
+	13, // 17: warcraftbuddy.trade.v1.BuddyTrade.LookupItems:input_type -> warcraftbuddy.trade.v1.LookupItemsRequest
+	16, // 18: warcraftbuddy.trade.v1.BuddyTrade.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	15, // 19: warcraftbuddy.trade.v1.BuddyTrade.BeforeLogout:input_type -> google.protobuf.Empty
+	1,  // 20: warcraftbuddy.trade.v1.BuddyTrade.GetState:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 21: warcraftbuddy.trade.v1.BuddyTrade.Open:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 22: warcraftbuddy.trade.v1.BuddyTrade.OfferItem:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 23: warcraftbuddy.trade.v1.BuddyTrade.OfferGold:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 24: warcraftbuddy.trade.v1.BuddyTrade.WaterGift:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 25: warcraftbuddy.trade.v1.BuddyTrade.Cancel:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 26: warcraftbuddy.trade.v1.BuddyTrade.JunkDisposal:output_type -> warcraftbuddy.trade.v1.State
+	1,  // 27: warcraftbuddy.trade.v1.BuddyTrade.DestroyJunk:output_type -> warcraftbuddy.trade.v1.State
+	14, // 28: warcraftbuddy.trade.v1.BuddyTrade.LookupItems:output_type -> warcraftbuddy.trade.v1.LookupItemsResponse
+	15, // 29: warcraftbuddy.trade.v1.BuddyTrade.OnPacket:output_type -> google.protobuf.Empty
+	15, // 30: warcraftbuddy.trade.v1.BuddyTrade.BeforeLogout:output_type -> google.protobuf.Empty
+	20, // [20:31] is the sub-list for method output_type
+	9,  // [9:20] is the sub-list for method input_type
 	9,  // [9:9] is the sub-list for extension type_name
 	9,  // [9:9] is the sub-list for extension extendee
 	0,  // [0:9] is the sub-list for field type_name
@@ -1733,14 +1890,14 @@ func file_modules_buddy_trade_trade_proto_init() {
 	if File_modules_buddy_trade_trade_proto != nil {
 		return
 	}
-	file_modules_buddy_trade_trade_proto_msgTypes[10].OneofWrappers = []any{}
+	file_modules_buddy_trade_trade_proto_msgTypes[11].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_trade_trade_proto_rawDesc), len(file_modules_buddy_trade_trade_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   14,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

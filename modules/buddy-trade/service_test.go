@@ -25,6 +25,7 @@ type fakeSession struct {
 	mu               sync.Mutex
 	world            *worldv1.SnapshotResponse
 	actions          *actionsv1.State
+	encounter        *actionsv1.EncounterObservationResponse
 	toolkit          *actionsv1.SpellToolkitState
 	packets          []*modv1.SendPacketRequest
 	fail             uint32
@@ -32,6 +33,7 @@ type fakeSession struct {
 	leaseChange      func()
 	toolkitChange    func()
 	beforeCancel     func()
+	beforeSend       func(*modv1.SendPacketRequest) error
 }
 
 func fixture() (*Service, *fakeSession) {
@@ -49,6 +51,11 @@ func fixture() (*Service, *fakeSession) {
 func (f *fakeSession) SendPacket(_ context.Context, r *modv1.SendPacketRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.beforeSend != nil {
+		if err := f.beforeSend(r); err != nil {
+			return nil, err
+		}
+	}
 	f.packets = append(f.packets, proto.Clone(r).(*modv1.SendPacketRequest))
 	if r.Opcode == opcode.CMSGCancelTrade && f.beforeCancel != nil {
 		f.beforeCancel()
@@ -76,6 +83,8 @@ func (f *fakeSession) InvokeModule(_ context.Context, r *modv1.InvokeModuleReque
 			"decision": map[string]any{"kind": kind, "reason": "fixture_" + kind}})
 	case "buddy-world.snapshot":
 		result = f.world
+	case "buddy-actions.encounter_observation":
+		result = f.encounter
 	case "buddy-actions.status":
 		result = f.actions
 	case "buddy-actions.spell_toolkit":

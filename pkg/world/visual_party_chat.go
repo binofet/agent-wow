@@ -53,6 +53,7 @@ func (s *Session) observeVisualPartyRoster(op uint16, body []byte) {
 	}
 	// The leader-change packet contains only a name. Require the next full
 	// roster before attributing any lines to that group again.
+	s.partyRoster = group
 	s.visualParty.observeGroup(group, self.GUID)
 }
 

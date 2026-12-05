@@ -327,6 +327,14 @@ func (s *Session) poseProofLocked(ctx context.Context, before, current *modv1.Tr
 
 const unobservedBodyUpdate = "intervening_motion_or_unobserved_update"
 
+// Call after poseProofLocked has checked the body, visit and revision order.
+// Every counted revision was positively classified as harmless to self since
+// this original write. A replacement report resets the counter.
+func (s *Session) writtenSelfReceiptsLocked(report *modv1.WorldPacket, current *modv1.TransportScope) bool {
+	return report != nil && report == s.ownMovementReportSnapshot &&
+		s.bodyUpdates.ownHarmless == current.MotionRevision-report.TransportScope.MotionRevision
+}
+
 // A pending non-displacing rate cannot cancel a previously verified server
 // impulse. Gameplay still requires bodyProof and the completed rate ACK.
 func (s *Session) protocolPoseRefusal(ctx context.Context, before, current *modv1.TransportScope) string {
@@ -399,7 +407,7 @@ func (s *Session) bodyInputReport(ctx context.Context, id string) (*modv1.WorldP
 		// Every intervening revision must have independently cleared self.
 		// New movement still goes through its ordinary dispatch checks.
 		if reason == unobservedBodyUpdate && id != "" && modsession.IsSelfBodyInput(ctx) &&
-			s.bodyUpdates.ownHarmless == scope.MotionRevision-report.TransportScope.MotionRevision {
+			s.writtenSelfReceiptsLocked(report, scope) {
 			reason = ""
 		}
 		if reason == "" {
