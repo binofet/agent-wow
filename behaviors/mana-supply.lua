@@ -158,11 +158,11 @@ local function compatible(all,p)
     for entry,rank in pairs(all) do if rank.requiredLevel<=n(p.level) then out[entry]=rank end end
     return out
 end
-local function carried(v,usable,spare,destination)
+local function carried(v,usable,spare,destination,excluded)
     local world=v.world or {};local choices={}
     local function add(item,source)
         local entry,amount=n(item.entry),n(item.stackCount);local rank=usable[entry]
-        if rank and item.metadataKnown==true and math.floor(n(item.itemGuid)/281474976710656)==16384
+        if rank and not (excluded or {})[id(item.itemGuid)] and item.metadataKnown==true and math.floor(n(item.itemGuid)/281474976710656)==16384
             and amount>0 and amount<=spare and capacity(destination,entry,rank.meta,amount)>=amount then
             choices[#choices+1]={item=item,source=source,rank=rank.rank,count=amount,entry=entry}
         end
@@ -379,6 +379,39 @@ function M.plan(frame,disposal,gear)
     if not mage or not current(mage,guid) then return result(m,'waiting_for_current_mage') end
     if frame.query=='space_pressure' then return {bagPressure=space_pressure(frame,mage,b)} end
     local p=m.pending;local last=frame.last or {}
+    local request=frame.request
+    if p and type(request)=='table' and request.id~=m.completedRequestId and
+        (not m.request or request.id~=m.request.id) and request.supersedesActionId~=nil then
+        local peer=views[p.recipientPort]
+        if type(request.id)~='string' or #request.id==0 or #request.id>128 or
+            request.sessionId~=mage.actions.sessionId or id(request.groupGuid)~=group(mage,guid,b.ownerGuid) then
+            return result(m,'requested_supply_body_or_party_changed')
+        end
+        if p.kind~='gift' or p.stage~='offered' or request.supersedesActionId~=p.actionId or
+            last.id~=p.actionId or last.outcome~='transport_unconfirmed' then
+            return result(m,'superseded_supply_attempt_does_not_match')
+        end
+        if not peer or not current(peer,p.recipientGuid) or mage.actions.sessionId~=p.mageSession or
+            peer.actions.sessionId~=p.recipientSession or not free(mage,guid) or not free(peer,p.recipientGuid) or
+            mage.trade.phase~='IDLE' or peer.trade.phase~='IDLE' or not body(mage.world.self,guid) or
+            not body(peer.world.self,p.recipientGuid) or group(peer,p.recipientGuid,b.ownerGuid)~=group(mage,guid,b.ownerGuid) then
+            return result(m,'awaiting_safe_distinct_supply_intent')
+        end
+        local wanted=false
+        if type(request.recipientGuids)=='table' then
+            for _,binding in ipairs(b.recipients or {}) do
+                for _,recipient in ipairs(request.recipientGuids) do
+                    if id(recipient)=='0' or id(recipient)==id(binding.guid) then wanted=true end
+                end
+            end
+        end
+        if not wanted then return result(m,'requested_supply_recipient_unbound') end
+        m.unresolvedGifts=m.unresolvedGifts or {}
+        if #m.unresolvedGifts>=16 then return result(m,'unresolved_supply_retention_full') end
+        m.unresolvedGifts[#m.unresolvedGifts+1]={pending=p,last=last,
+            reason='explicit_new_intent_original_unknown',supersededBy=request.id}
+        m.pending=nil;p=nil
+    end
     if p then
         if last.id==p.actionId and last.outcome=='not_dispatched' then
             if p.kind=='conjure' and last.reason=='create_item_failed_precondition' then
@@ -393,6 +426,13 @@ function M.plan(frame,disposal,gear)
         local peer=p.recipientPort and views[p.recipientPort]
         if p.recipientSession and not peer then return result(m,'awaiting_recipient_observations') end
         if mage.actions.sessionId~=p.mageSession or p.recipientSession and (peer.actions or {}).sessionId~=p.recipientSession then
+            if p.kind=='gift' and p.stage=='offered' and last.id==p.actionId and last.outcome=='transport_unconfirmed' then
+                m.unresolvedGifts=m.unresolvedGifts or {}
+                if #m.unresolvedGifts>=16 then return result(m,'unresolved_supply_retention_full') end
+                m.unresolvedGifts[#m.unresolvedGifts+1]={pending=p,last=last,reason='previous_body_replaced_original_unknown'}
+                m.pending=nil
+                return result(m,'previous_body_replaced_unknown_retained')
+            end
             m.pending=nil;return result(m,'previous_body_replaced')
         end
         if peer and not current(peer,p.recipientGuid) then return result(m,'awaiting_current_recipient_body') end
@@ -464,14 +504,24 @@ function M.plan(frame,disposal,gear)
                 return result(m,'awaiting_safe_trade_continuation')
             end
             if not pending_source_current(mage,p) then return result(m,'awaiting_current_water_source') end
-            p.stage='offered'
+            p.stage='offered';p.offerRevision=id(mage.trade.revision)
             local params={sessionId=p.mageSession,revision=id(mage.trade.revision),partnerGuid=p.recipientGuid,
                 itemEntry=p.entry,itemCount=p.count,expectedItemGuid=p.itemGuid}
             for key,value in pairs(p.source) do params[key]=value end
             return issue(m,b.magePort,'buddy-trade.water_gift',params,'water_gift_offer_requested')
         end
         local a,c=mage.trade,peer.trade
-        if a.phase=='COMPLETE' and c.phase=='COMPLETE' and id(a.partnerGuid)==p.recipientGuid
+        local returned=last.id==p.actionId and last.outcome=='rpc_result' and last.result or {}
+        local own,received=a.ownRequestedItems or {},c.partnerItems or {}
+        local ownItem,receivedItem=own[1] or {},received[1] or {}
+        local matching=returned.sessionId==p.mageSession and id(returned.partnerGuid)==p.recipientGuid and
+            p.offerRevision and after(returned.revision,p.offerRevision) and not after(returned.revision,a.revision) and
+            id(returned.completedTrades or '0')==p.mageCompleted and
+            #own==1 and ownItem.metadataKnown==true and id(ownItem.itemGuid)==p.itemGuid and
+            n(ownItem.entry)==p.entry and n(ownItem.count)==p.count and n(a.ownRequestedCopper)==0 and
+            #received==1 and receivedItem.metadataKnown==true and n(receivedItem.entry)==p.entry and
+            n(receivedItem.count)==p.count and n(c.partnerCopper)==0
+        if matching and a.phase=='COMPLETE' and c.phase=='COMPLETE' and id(a.partnerGuid)==p.recipientGuid
             and id(c.partnerGuid)==guid and n(a.lastServerStatus)==8 and n(c.lastServerStatus)==8
             and after(a.completedTrades,p.mageCompleted) and after(c.completedTrades,p.recipientCompleted) then
             -- Completion belongs to the actual native transaction. Current stock
@@ -484,7 +534,6 @@ function M.plan(frame,disposal,gear)
         end
         return result(m,last.id==p.actionId and last.outcome=='transport_unconfirmed' and 'water_gift_outcome_unconfirmed' or 'awaiting_peer_trade')
     end
-    local request=frame.request
     if type(request)=='table' and type(request.id)=='string' and #request.id>0 and #request.id<=128
         and request.id~=m.completedRequestId and (not m.request or request.id~=m.request.id) then
         if request.sessionId~=mage.actions.sessionId or id(request.groupGuid)~=group(mage,guid,b.ownerGuid) then
@@ -536,7 +585,11 @@ function M.plan(frame,disposal,gear)
         chosen[index]=true
         local available=compatible(all,peer.view.world.self);local receiving=slots(peer.view)
         local spare=peer.count==0 and stock or stock-M.stock_minimum
-        local stack=carried(mage,available,spare,receiving)
+        local excluded={}
+        for _,unresolved in ipairs(m.unresolvedGifts or {}) do
+            local original=unresolved.pending or {};excluded[original.itemGuid or '']=true
+        end
+        local stack=carried(mage,available,spare,receiving,excluded)
         if stack then
             if not advertised(frame,b.magePort,'buddy-trade.water_gift') or not advertised(frame,peer.port,'buddy-trade.water_gift') then
                 return result(m,'water_gift_capability_unavailable')

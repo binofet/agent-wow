@@ -8,6 +8,12 @@ M.prefer_behind=false
 M.gear={}
 M.spells={mana_reserve_fraction=.15}
 M.buffs={reserve_fraction=.30}
+-- Prayer and single-target Fortitude have separate rank chains. Their
+-- corresponding levels grant the same base Stamina, regardless of caster.
+function M.buffs.covered_by(spell,aura)
+ local paired=spell.familyId==1243 and aura.familyId==21562 or spell.familyId==21562 and aura.familyId==1243
+ return paired and type(spell.level)=="number" and spell.level>0 and type(aura.level)=="number" and aura.level>=spell.level
+end
 M.consumables={drink_below_percent=80,drink_until_percent=90,drink_follow_yards=20,drink_follow_health_percent=80}
 M.follow_offset={3.8,-3.1}
 M.inn_trainer=377
