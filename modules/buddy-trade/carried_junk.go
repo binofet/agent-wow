@@ -14,13 +14,13 @@ type carriedJunkProof struct {
 	unversionedEquipmentPresence bool
 }
 
-func carriedJunkItemGUID(guid uint64) bool {
+func carriedItemGUID(guid uint64) bool {
 	return guid>>48 == 0x4000 && guid&0x0000ffffffffffff != 0
 }
 
 // Validate the complete carried layout before using either an occupied source
 // or an empty receipt slot. Container references share the same GUID namespace.
-func knownCarriedJunkSlots(w *worldv1.SnapshotResponse) ([]*worldv1.BackpackSlot, bool) {
+func knownCarriedSlots(w *worldv1.SnapshotResponse, requireMetadata bool) ([]*worldv1.BackpackSlot, bool) {
 	if w == nil || !w.InventoryKnown || w.InventoryRevision == 0 || len(w.InventoryBags) != 5 {
 		return nil, false
 	}
@@ -42,8 +42,8 @@ func knownCarriedJunkSlots(w *worldv1.SnapshotResponse) ([]*worldv1.BackpackSlot
 				return nil, false
 			}
 		default:
-			if !carriedJunkItemGUID(bag.ContainerGuid) || guids[bag.ContainerGuid] ||
-				!bag.MetadataKnown || bag.Entry == 0 || bag.SlotCount == 0 {
+			if !carriedItemGUID(bag.ContainerGuid) || guids[bag.ContainerGuid] ||
+				requireMetadata && (!bag.MetadataKnown || bag.Entry == 0) || bag.SlotCount == 0 {
 				return nil, false
 			}
 			guids[bag.ContainerGuid] = true
@@ -67,8 +67,8 @@ func knownCarriedJunkSlots(w *worldv1.SnapshotResponse) ([]*worldv1.BackpackSlot
 					return nil, false
 				}
 			} else {
-				if !carriedJunkItemGUID(item.ItemGuid) || guids[item.ItemGuid] ||
-					!item.MetadataKnown || item.Entry == 0 || item.StackCount == 0 {
+				if !carriedItemGUID(item.ItemGuid) || guids[item.ItemGuid] ||
+					requireMetadata && !item.MetadataKnown || item.MetadataKnown && (item.Entry == 0 || item.StackCount == 0) {
 					return nil, false
 				}
 				guids[item.ItemGuid] = true
@@ -90,7 +90,7 @@ func junkSource(w *worldv1.SnapshotResponse, request *tradev1.JunkRequest) *worl
 			return nil
 		}
 		var known bool
-		slots, known = knownCarriedJunkSlots(w)
+		slots, known = knownCarriedSlots(w, true)
 		if !known {
 			return nil
 		}
@@ -125,7 +125,7 @@ func carriedJunkRemovalConfirmed(w *worldv1.SnapshotResponse, pending *tradev1.J
 		pending.SourceBag > 4 || pending.SourceSlot >= 36 {
 		return false
 	}
-	slots, known := knownCarriedJunkSlots(w)
+	slots, known := knownCarriedSlots(w, true)
 	if !known || w.InventoryRevision <= pending.InventoryRevision {
 		return false
 	}
@@ -168,7 +168,7 @@ func carriedJunkRemovalConfirmed(w *worldv1.SnapshotResponse, pending *tradev1.J
 				return false
 			}
 		} else {
-			if !carriedJunkItemGUID(item.ItemGuid) || item.ItemGuid == pending.ItemGuid || guids[item.ItemGuid] ||
+			if !carriedItemGUID(item.ItemGuid) || item.ItemGuid == pending.ItemGuid || guids[item.ItemGuid] ||
 				!item.MetadataKnown || item.Entry == 0 || item.StackCount != 1 {
 				return false
 			}

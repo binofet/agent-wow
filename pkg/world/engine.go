@@ -452,6 +452,7 @@ func (e *engine) processIncoming(p packet) (bool, error) {
 	if complete {
 		e.s.mu.Lock()
 		e.s.visualParty.reset()
+		e.s.partyRoster = nil
 		e.s.mu.Unlock()
 	} else {
 		e.s.observeVisualPartyRoster(p.opcode, p.body)

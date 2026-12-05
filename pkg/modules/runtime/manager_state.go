@@ -50,6 +50,7 @@ type Manager struct {
 	pendingPackets                        int
 	worldPackets                          uint64
 	gossipPackets                         uint64
+	tradeWindows                          uint64
 	packetsIdle                           chan struct{}
 	healthInterval, timeHealth            time.Duration
 	policyObserver                        PolicyObserver

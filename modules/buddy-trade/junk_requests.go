@@ -92,7 +92,7 @@ func junkRequestContextSafe(w *worldv1.SnapshotResponse, r *tradev1.JunkRequest)
 			if row.Entry != 0 || row.StackCount != 0 || row.MetadataKnown {
 				return status.Error(codes.FailedPrecondition, "empty_equipment_context_inconsistent")
 			}
-		} else if !carriedJunkItemGUID(row.ItemGuid) || guids[row.ItemGuid] || owned[row.ItemGuid] ||
+		} else if !carriedItemGUID(row.ItemGuid) || guids[row.ItemGuid] || owned[row.ItemGuid] ||
 			row.ItemGuid == r.ExpectedItemGuid ||
 			!row.MetadataKnown || row.Entry == 0 || row.StackCount != 1 {
 			return status.Error(codes.FailedPrecondition, "owned_equipment_context_inconsistent")

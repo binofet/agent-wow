@@ -25,6 +25,7 @@ const (
 	BuddyTrade_Open_FullMethodName         = "/warcraftbuddy.trade.v1.BuddyTrade/Open"
 	BuddyTrade_OfferItem_FullMethodName    = "/warcraftbuddy.trade.v1.BuddyTrade/OfferItem"
 	BuddyTrade_OfferGold_FullMethodName    = "/warcraftbuddy.trade.v1.BuddyTrade/OfferGold"
+	BuddyTrade_WaterGift_FullMethodName    = "/warcraftbuddy.trade.v1.BuddyTrade/WaterGift"
 	BuddyTrade_Cancel_FullMethodName       = "/warcraftbuddy.trade.v1.BuddyTrade/Cancel"
 	BuddyTrade_JunkDisposal_FullMethodName = "/warcraftbuddy.trade.v1.BuddyTrade/JunkDisposal"
 	BuddyTrade_DestroyJunk_FullMethodName  = "/warcraftbuddy.trade.v1.BuddyTrade/DestroyJunk"
@@ -41,6 +42,7 @@ type BuddyTradeClient interface {
 	Open(ctx context.Context, in *BoundRequest, opts ...grpc.CallOption) (*State, error)
 	OfferItem(ctx context.Context, in *ItemRequest, opts ...grpc.CallOption) (*State, error)
 	OfferGold(ctx context.Context, in *GoldRequest, opts ...grpc.CallOption) (*State, error)
+	WaterGift(ctx context.Context, in *WaterGiftRequest, opts ...grpc.CallOption) (*State, error)
 	Cancel(ctx context.Context, in *BoundRequest, opts ...grpc.CallOption) (*State, error)
 	JunkDisposal(ctx context.Context, in *JunkToggle, opts ...grpc.CallOption) (*State, error)
 	DestroyJunk(ctx context.Context, in *JunkRequest, opts ...grpc.CallOption) (*State, error)
@@ -91,6 +93,16 @@ func (c *buddyTradeClient) OfferGold(ctx context.Context, in *GoldRequest, opts 
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(State)
 	err := c.cc.Invoke(ctx, BuddyTrade_OfferGold_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyTradeClient) WaterGift(ctx context.Context, in *WaterGiftRequest, opts ...grpc.CallOption) (*State, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(State)
+	err := c.cc.Invoke(ctx, BuddyTrade_WaterGift_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -165,6 +177,7 @@ type BuddyTradeServer interface {
 	Open(context.Context, *BoundRequest) (*State, error)
 	OfferItem(context.Context, *ItemRequest) (*State, error)
 	OfferGold(context.Context, *GoldRequest) (*State, error)
+	WaterGift(context.Context, *WaterGiftRequest) (*State, error)
 	Cancel(context.Context, *BoundRequest) (*State, error)
 	JunkDisposal(context.Context, *JunkToggle) (*State, error)
 	DestroyJunk(context.Context, *JunkRequest) (*State, error)
@@ -192,6 +205,9 @@ func (UnimplementedBuddyTradeServer) OfferItem(context.Context, *ItemRequest) (*
 }
 func (UnimplementedBuddyTradeServer) OfferGold(context.Context, *GoldRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method OfferGold not implemented")
+}
+func (UnimplementedBuddyTradeServer) WaterGift(context.Context, *WaterGiftRequest) (*State, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method WaterGift not implemented")
 }
 func (UnimplementedBuddyTradeServer) Cancel(context.Context, *BoundRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Cancel not implemented")
@@ -300,6 +316,24 @@ func _BuddyTrade_OfferGold_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BuddyTradeServer).OfferGold(ctx, req.(*GoldRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyTrade_WaterGift_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WaterGiftRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyTradeServer).WaterGift(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyTrade_WaterGift_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyTradeServer).WaterGift(ctx, req.(*WaterGiftRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -434,6 +468,10 @@ var BuddyTrade_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "OfferGold",
 			Handler:    _BuddyTrade_OfferGold_Handler,
+		},
+		{
+			MethodName: "WaterGift",
+			Handler:    _BuddyTrade_WaterGift_Handler,
 		},
 		{
 			MethodName: "Cancel",
