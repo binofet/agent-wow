@@ -6,109 +6,109 @@ import (
 	"math"
 )
 
-// Only a measured vertical first face can cancel horizontal momentum. A tied
-// or earlier overhead/sloped face stays ambiguous, even if a wall is nearby.
-func (f *floorReader) knockbackWall(ctx context.Context, from, to Point, bearing float64) (bool, error) {
-	best := float32(math.MaxFloat32)
-	wall := false
-	for _, height := range []float32{.1, .9, 1.7} {
-		for _, side := range []float64{-.25, 0, .25} {
-			a, b := from, to
-			dx, dy := float32(-math.Sin(bearing)*side), float32(math.Cos(bearing)*side)
-			a.X, a.Y, a.Z = a.X+dx, a.Y+dy, a.Z+height
-			b.X, b.Y, b.Z = b.X+dx, b.Y+dy, b.Z+height
-			d, vertical, hit, err := f.knockbackFace(ctx, a, b)
-			if err != nil {
-				return false, err
-			}
-			if !hit {
-				continue
-			}
-			if d < best-.002 {
-				best, wall = d, vertical
-			} else if d <= best+.002 {
-				wall = wall && vertical
-				best = min(best, d)
-			}
-		}
-	}
-	return best < float32(math.MaxFloat32) && wall, nil
+// Different normals at a corner have no unique slide direction. A nearby
+// overhead face also prevents using the wall as the first contact.
+type knockbackFaces struct {
+	wall, other, cap float32
+	normal           Point
 }
 
-func (f *floorReader) knockbackFace(ctx context.Context, from, to Point) (float32, bool, bool, error) {
+func newKnockbackFaces() knockbackFaces {
+	return knockbackFaces{wall: math.MaxFloat32, other: math.MaxFloat32, cap: math.MaxFloat32}
+}
+
+func (h knockbackFaces) oneWall() bool {
+	return h.wall < math.MaxFloat32 && h.other > h.wall+.002
+}
+
+func (h *knockbackFaces) considerWall(d float32, normal Point) {
+	if h.wall != math.MaxFloat32 && (math.Abs(float64(h.normal.X-normal.X)) > .0001 || math.Abs(float64(h.normal.Y-normal.Y)) > .0001) {
+		h.other = min(h.other, max(d, h.wall))
+	}
+	if d < h.wall {
+		h.wall, h.normal = d, normal
+	}
+}
+
+type knockbackBodyContact struct {
+	fraction  float64
+	normal    Point
+	wall, top bool
+}
+
+func (f *floorReader) knockbackBodyContact(ctx context.Context, from, to Point) (knockbackBodyContact, bool, error) {
+	faces := newKnockbackFaces()
+	if err := f.knockbackFacesInChord(ctx, from, to, &faces); err != nil {
+		return knockbackBodyContact{}, false, err
+	}
+	first := min(faces.wall, faces.other)
+	if first == math.MaxFloat32 {
+		return knockbackBodyContact{}, false, nil
+	}
+	// Retain the cap only when the swept face actually joins the first
+	// contact. A triangle hitting the side below head height cannot qualify.
+	return knockbackBodyContact{fraction: float64(first) / distance(from, to), normal: faces.normal,
+		wall: faces.oneWall(), top: faces.cap <= first+1.0/720}, true, nil
+}
+
+func (f *floorReader) knockbackFacesInChord(ctx context.Context, from, to Point, faces *knockbackFaces) error {
 	length := float32(distance(from, to))
 	if length == 0 {
-		return 0, false, false, ctx.Err()
+		return ctx.Err()
 	}
 	origin := Point{vmapMid - from.X, vmapMid - from.Y, from.Z}
 	end := Point{vmapMid - to.X, vmapMid - to.Y, to.Z}
 	dir := Point{(from.X - to.X) / length, (from.Y - to.Y) / length, (to.Z - from.Z) / length}
-	best, hit, vertical := length, false, false
-	x1, y1 := mapGrid(from)
-	x2, y2 := mapGrid(to)
+	const radius, height = knockbackBodyRadius, knockbackBodyHeight
+	low := Point{min(origin.X, end.X) - radius, min(origin.Y, end.Y) - radius, min(origin.Z, end.Z)}
+	high := Point{max(origin.X, end.X) + radius, max(origin.Y, end.Y) + radius, max(origin.Z, end.Z) + height}
+	x1, y1 := mapGrid(Point{X: min(from.X, to.X) - radius, Y: min(from.Y, to.Y) - radius})
+	x2, y2 := mapGrid(Point{X: max(from.X, to.X) + radius, Y: max(from.Y, to.Y) + radius})
 	for x := min(x1, x2); x <= max(x1, x2); x++ {
 		for y := min(y1, y2); y <= max(y1, y2); y++ {
 			spawns, err := f.spawns(fmt.Sprintf("%03d_%02d_%02d.vmtile", f.mapID, y, x))
 			if err != nil {
-				return 0, false, false, err
+				return err
 			}
 			for n, spawn := range spawns {
 				if n%64 == 0 {
 					if err := ctx.Err(); err != nil {
-						return 0, false, false, err
+						return err
 					}
 				}
-				if max(origin.X, end.X) < spawn.lo.X || min(origin.X, end.X) > spawn.hi.X || max(origin.Y, end.Y) < spawn.lo.Y || min(origin.Y, end.Y) > spawn.hi.Y || max(origin.Z, end.Z) < spawn.lo.Z || min(origin.Z, end.Z) > spawn.hi.Z {
+				if high.X < spawn.lo.X || low.X > spawn.hi.X || high.Y < spawn.lo.Y || low.Y > spawn.hi.Y || high.Z < spawn.lo.Z || low.Z > spawn.hi.Z {
 					continue
 				}
 				model, err := f.model(spawn.name)
 				if err != nil {
-					return 0, false, false, err
+					return err
 				}
 				local := floorSub(origin, spawn.pos)
 				local = floorMul(spawn.inv, Point{local.X / spawn.scale, local.Y / spawn.scale, local.Z / spawn.scale})
 				direction := floorMul(spawn.inv, dir)
 				for i := range model.groups {
-					wallDistance, otherDistance, err := model.groups[i].knockbackFaceDistances(ctx, local, direction, length/spawn.scale, spawn.inv)
-					if err != nil {
-						return 0, false, false, err
-					}
-					for _, face := range []struct {
-						distance float32
-						wall     bool
-					}{{wallDistance, true}, {otherDistance, false}} {
-						if face.distance == float32(math.MaxFloat32) {
-							continue
-						}
-						d := face.distance * spawn.scale
-						if !hit || d < best-.002 {
-							best, hit, vertical = d, true, face.wall
-						} else if d <= best+.002 {
-							best = min(best, d)
-							vertical = vertical && face.wall
-						}
+					if err := model.groups[i].measureKnockbackFaces(ctx, local, direction, length/spawn.scale, spawn, floorSub(to, from), faces); err != nil {
+						return err
 					}
 				}
 			}
 			if !f.globalTiled {
-				return best, vertical, hit, ctx.Err()
+				return ctx.Err()
 			}
 		}
 	}
-	return best, vertical, hit, ctx.Err()
+	return ctx.Err()
 }
 
-// Keep both classes of actual first face. Returning one nearest triangle can
-// hide a co-located underside behind the same group's vertical triangle.
-func (g *floorGeometry) knockbackFaceDistances(ctx context.Context, origin, direction Point, reach float32, inv [3][3]float32) (float32, float32, error) {
-	wall, other := float32(math.MaxFloat32), float32(math.MaxFloat32)
+func (g *floorGeometry) measureKnockbackFaces(ctx context.Context, origin, direction Point, reach float32, spawn floorSpawn, step Point, faces *knockbackFaces) error {
 	end := Point{origin.X + direction.X*reach, origin.Y + direction.Y*reach, origin.Z + direction.Z*reach}
-	lo := Point{min(origin.X, end.X) - .01, min(origin.Y, end.Y) - .01, min(origin.Z, end.Z) - .01}
-	hi := Point{max(origin.X, end.X) + .01, max(origin.Y, end.Y) + .01, max(origin.Z, end.Z) + .01}
+	padding := .01 + (knockbackBodyHeight+2*knockbackBodyRadius)/spawn.scale
+	lo := Point{min(origin.X, end.X) - padding, min(origin.Y, end.Y) - padding, min(origin.Z, end.Z) - padding}
+	hi := Point{max(origin.X, end.X) + padding, max(origin.Y, end.Y) + padding, max(origin.Z, end.Z) + padding}
 	for i := 0; i < len(g.triangles); i += floorBlockSize {
 		if i%1024 == 0 {
 			if err := ctx.Err(); err != nil {
-				return wall, other, err
+				return err
 			}
 		}
 		if g.blocks != nil {
@@ -119,19 +119,44 @@ func (g *floorGeometry) knockbackFaceDistances(ctx context.Context, origin, dire
 		}
 		for _, tri := range g.triangles[i:min(i+floorBlockSize, len(g.triangles))] {
 			a, b, c := g.vertices[tri[0]], g.vertices[tri[1]], g.vertices[tri[2]]
-			d, hit := floorTriangle(origin, direction, a, b, c, reach)
-			if !hit {
+			if max(a.X, b.X, c.X) < lo.X || min(a.X, b.X, c.X) > hi.X || max(a.Y, b.Y, c.Y) < lo.Y || min(a.Y, b.Y, c.Y) > hi.Y ||
+				max(a.Z, b.Z, c.Z) < lo.Z || min(a.Z, b.Z, c.Z) > hi.Z {
 				continue
 			}
+			world := func(p Point) Point {
+				v := floorSub(p, origin)
+				inv := spawn.inv
+				return Point{-(inv[0][0]*v.X + inv[1][0]*v.Y + inv[2][0]*v.Z) * spawn.scale,
+					-(inv[0][1]*v.X + inv[1][1]*v.Y + inv[2][1]*v.Z) * spawn.scale,
+					(inv[0][2]*v.X + inv[1][2]*v.Y + inv[2][2]*v.Z) * spawn.scale}
+			}
+			side, cap := knockbackTriangleContact(world(a), world(b), world(c), step)
+			fraction := min(side, cap)
+			if fraction > 1 {
+				continue
+			}
+			d := fraction * reach * spawn.scale
+			if cap <= 1 {
+				faces.cap = min(faces.cap, cap*reach*spawn.scale)
+			}
 			normal := floorCross(floorSub(b, a), floorSub(c, a))
+			// Choose the orientation opposite the incident ray before applying
+			// the inverse transpose and the VMAP-to-world XY sign change.
+			if floorDot(normal, direction) > 0 {
+				normal = Point{-normal.X, -normal.Y, -normal.Z}
+			}
 			norm := math.Sqrt(float64(normal.X*normal.X + normal.Y*normal.Y + normal.Z*normal.Z))
+			inv := spawn.inv
 			nz := inv[0][2]*normal.X + inv[1][2]*normal.Y + inv[2][2]*normal.Z
 			if norm > 0 && math.Abs(float64(nz))/norm <= .01 {
-				wall = min(wall, d)
+				nx := -(inv[0][0]*normal.X + inv[1][0]*normal.Y + inv[2][0]*normal.Z)
+				ny := -(inv[0][1]*normal.X + inv[1][1]*normal.Y + inv[2][1]*normal.Z)
+				xy := float32(math.Hypot(float64(nx), float64(ny)))
+				faces.considerWall(d, Point{X: nx / xy, Y: ny / xy})
 			} else {
-				other = min(other, d)
+				faces.other = min(faces.other, d)
 			}
 		}
 	}
-	return wall, other, ctx.Err()
+	return ctx.Err()
 }

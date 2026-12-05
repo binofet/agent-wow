@@ -53,15 +53,16 @@ func TestKnockbackSameGroupMixedFirstFaces(t *testing.T) {
 		wallFirst, want bool
 	}{
 		{"one_vertical", 1, 0, true, true},
-		{"roof_only", 0, 2.7, true, false},
-		{"exact_coincident_wall_first", 1, 2.7, true, false},
-		{"exact_coincident_roof_first", 1, 2.7, false, false},
-		{"wall_then_roof_by_one_mm", 1, 2.7005, true, false},
-		{"wall_separated_before_roof", 1, 2.72, true, true},
+		{"roof_only", 0, 2.45, true, false},
+		{"exact_coincident_wall_first", 1, 2.45, true, false},
+		{"exact_coincident_roof_first", 1, 2.45, false, false},
+		{"wall_then_roof_by_one_mm", 1, 2.4505, true, false},
+		{"wall_separated_before_roof", 1, 2.47, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := knockbackSurfaceReader(tc.wx, .1, tc.rz, tc.wallFirst)
-			wall, err := f.knockbackWall(context.Background(), Point{0, 0, 0}, Point{2, 0, 2}, 0)
+			contact, hit, err := f.knockbackBodyContact(context.Background(), Point{}, Point{2, 0, 2})
+			wall := hit && contact.wall
 			if err != nil || wall != tc.want {
 				t.Fatalf("wrong disposition for two planes in one real model group: wall=%v err=%v", wall, err)
 			}
@@ -78,13 +79,13 @@ func TestKnockbackGravityArcRoofBeforeLaterWall(t *testing.T) {
 		wx, rz float32
 		want   bool
 	}{
-		{"wall_only", 1.016, 0, true},
+		{"wall_only", 1.266, 0, true},
 		{"roof_only", 0, z, false},
-		{"roof_touched_before_wall", 1.016, z, false},
+		{"roof_touched_before_wall", 1.266, z, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := knockbackSurfaceReader(tc.wx, 1.001, tc.rz, true)
-			stop := &knockbackHorizontalStop{wall: func(a, b Point, bearing float64) (bool, error) { return f.knockbackWall(ctx, a, b, bearing) }}
+			stop := &knockbackHorizontalStop{sweep: func(a, b Point) (knockbackBodyContact, bool, error) { return f.knockbackBodyContact(ctx, a, b) }}
 			floor := func(p Point, above, below float32) (float32, bool, error) {
 				return 0, 0 >= p.Z-below && 0 <= p.Z+above, nil
 			}
@@ -92,7 +93,7 @@ func TestKnockbackGravityArcRoofBeforeLaterWall(t *testing.T) {
 			clear := func(a, b Point) (bool, error) { return f.lineOfSightAtMinimum(ctx, a, b, 0) }
 			path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: Point{Z: 2}}}, 0, 4, 8, 0, true, floor, clear, water, stop)
 			if tc.want {
-				if err != nil || !stop.stopped || len(path) < 2 || path[len(path)-1].Point.Z != 0 {
+				if err != nil || stop.impact == nil || !stop.impact.RestartFall || len(path) < 2 || path[len(path)-1].Point.Z != 0 {
 					t.Fatalf("genuine vertical wall did not fall: %v %v", err, stop)
 				}
 				return

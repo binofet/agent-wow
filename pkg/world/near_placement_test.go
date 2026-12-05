@@ -46,7 +46,7 @@ func deliverPlacementWorld(t *testing.T, c *bodyContinuitySession, order *modv1.
 }
 
 func TestNearPlacementRequiresCurrentReceivedBodyAndWrittenFallingFrame(t *testing.T) {
-	for _, mode := range []string{"dry", "no_world", "no_geometry", "foreign_mover", "dead", "lost_control", "replaced_at_final_read", "partial_fall", "previous_impulse", "knockback_before_first_fall", "hull_visible", "new_visit", "midfall_control", "malformed_mode"} {
+	for _, mode := range []string{"dry", "no_world", "no_geometry", "foreign_mover", "dead", "lost_control", "replaced_at_final_read", "partial_fall", "previous_impulse", "knockback_before_first_fall", "hull_visible", "new_visit", "midfall_control", "malformed_mode", "wall_measurement"} {
 		t.Run(mode, func(t *testing.T) {
 			c, conn := newBodyContinuitySession(t)
 			c.e.s.started = time.Now()
@@ -102,6 +102,13 @@ func TestNearPlacementRequiresCurrentReceivedBodyAndWrittenFallingFrame(t *testi
 			const flight = 500 * time.Millisecond
 			q := start.point(flight)
 			contact, _ := movementinfo.MoverFrame(99, movementinfo.Info{Time: 500, X: q.X, Y: q.Y, Z: q.Z, Orientation: start.launch.Orientation})
+			if mode == "wall_measurement" {
+				var err error
+				contact, err = movementinfo.MeasuredSlidingKnockbackContact(99, movementinfo.Info{Time: 500, X: q.X, Y: q.Y, Z: q.Z, Orientation: start.launch.Orientation}, movementinfo.KnockbackImpact{AtMs: 50, NormalX: 1, RestartFall: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			if mode != "no_geometry" {
 				c.e.s.acceptKnockbackContact(order, contact)
 			}
@@ -110,7 +117,7 @@ func TestNearPlacementRequiresCurrentReceivedBodyAndWrittenFallingFrame(t *testi
 			}
 			before := conn.writes
 			c.e.startKnockbackPlan()
-			if mode == "no_geometry" || mode == "no_world" || mode == "dead" || mode == "lost_control" || mode == "hull_visible" {
+			if mode == "wall_measurement" || mode == "no_geometry" || mode == "no_world" || mode == "dead" || mode == "lost_control" || mode == "hull_visible" {
 				if c.e.impulse != nil || c.e.s.readKnockback(order, true) != nil || conn.writes != before {
 					t.Fatal("unproved source started a fall")
 				}

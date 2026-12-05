@@ -73,9 +73,9 @@ func TestCopiedWallImpulseRunsActualOwnerClockToRealFloor(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatal("native geometry did not emit a measured contact", stream.md)
 	}
-	contact, clip, ok := movementinfo.ReadMeasuredKnockbackContact([]byte(rows[0]), 99)
-	if !ok || clip == nil || *clip < 900 || *clip > 1100 || contact.Time < 2000 || contact.Z > 0 {
-		t.Fatal("wall became a landing or lost its clock", contact, clip)
+	contact, stopTime, impact, ok := movementinfo.ReadKnockbackMeasurement([]byte(rows[0]), 99)
+	if !ok || stopTime != nil || impact == nil || impact.RestartFall || impact.AtMs < 900 || impact.AtMs > 1100 || contact.Time < 2000 || contact.Time > 2200 || contact.Z > 0 {
+		t.Fatal("wall became a landing or lost its measured phase", contact, impact)
 	}
 	e.s.acceptKnockbackContact(order, []byte(rows[0]))
 	var land *modv1.WorldPacket

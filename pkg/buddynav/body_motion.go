@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"time"
+
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 )
 
 // Normal client jump/fall physics. MovementInfo carries initial vertical speed,
@@ -44,11 +46,46 @@ func PlanBodyLandingContext(ctx context.Context, dataDir string, mapID uint32, s
 	return planBodyMotionContext(ctx, dataDir, mapID, start, bearing, speed, duration, jump, true, nil)
 }
 
+// KnockbackFlight is one ballistic phase. Planning and the physical packet
+// clock evaluate the same displacement, including the age of a continuing fall.
+type KnockbackFlight struct {
+	Start                    Point
+	Bearing, Speed, Vertical float64
+	FallAge                  time.Duration
+}
+
+func (f KnockbackFlight) position(elapsed float64) Point {
+	prior := f.FallAge.Seconds()
+	sin, cos := math.Sincos(f.Bearing)
+	return Point{
+		X: f.Start.X + float32(cos*f.Speed*elapsed),
+		Y: f.Start.Y + float32(sin*f.Speed*elapsed),
+		Z: f.Start.Z + float32(bodyElevation(prior+elapsed, f.Vertical)-bodyElevation(prior, f.Vertical)),
+	}
+}
+
+func (f KnockbackFlight) Point(elapsed time.Duration) Point {
+	return f.position(elapsed.Seconds())
+}
+
+// Slide retains only the velocity parallel to the measured wall. Side contact
+// keeps the original gravity clock. A qualified top contact starts a new fall.
+func (f KnockbackFlight) Slide(impact movementinfo.KnockbackImpact) KnockbackFlight {
+	at := time.Duration(impact.AtMs) * time.Millisecond
+	sin, cos := math.Sincos(f.Bearing)
+	x, y := impact.Tangent(f.Speed*cos, f.Speed*sin)
+	next := KnockbackFlight{Start: f.Point(at), Bearing: math.Atan2(y, x), Speed: math.Hypot(x, y),
+		Vertical: f.Vertical, FallAge: f.FallAge + at}
+	if impact.RestartFall {
+		next.Vertical, next.FallAge = 0, 0
+	}
+	return next
+}
+
 // KnockbackPoint is the free-flight position at the given age. Only a fully
 // collision-measured trajectory authorizes reporting this position.
 func KnockbackPoint(start Point, bearing, horizontal, initial float64, elapsed time.Duration) Point {
-	t := elapsed.Seconds()
-	return Point{X: start.X + float32(math.Cos(bearing)*horizontal*t), Y: start.Y + float32(math.Sin(bearing)*horizontal*t), Z: start.Z + float32(bodyElevation(t, initial))}
+	return (KnockbackFlight{Start: start, Bearing: bearing, Speed: horizontal, Vertical: initial}).Point(elapsed)
 }
 
 type bodyFallSource struct {
@@ -75,12 +112,15 @@ type KnockbackContact struct {
 	Path              []BodyMotionSample
 	HorizontalStopped bool
 	HorizontalStopAt  time.Duration
+	Impact            *movementinfo.KnockbackImpact
 }
 
 type knockbackHorizontalStop struct {
-	wall    func(Point, Point, float64) (bool, error)
-	stopped bool
-	at      time.Duration
+	sweep        func(Point, Point) (knockbackBodyContact, bool, error)
+	impact       *movementinfo.KnockbackImpact
+	continuation bool
+	stopped      bool
+	at           time.Duration
 }
 
 func PlanKnockbackContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, horizontal, initial float64) ([]BodyMotionSample, error) {
@@ -103,9 +143,9 @@ func KnockbackContactRefusal(err error) string {
 	}
 }
 
-// A swept wall can cancel horizontal momentum without becoming a ground
-// contact. Vertical gravity retains the original impulse's elapsed clock.
-// A ceiling or any remaining blocked vertical corridor is still rejected.
+// Follow the actual impulse to a measured floor or water entry. One unique
+// vertical wall may remove normal momentum. The remaining corridor, including
+// any fall from an ascending body-cap contact, must also be clear.
 func PlanKnockbackContactContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, horizontal, initial float64) (KnockbackContact, error) {
 	if math.IsNaN(horizontal) || math.IsInf(horizontal, 0) || horizontal < 0 || horizontal > MaxRouteLength ||
 		math.IsNaN(initial) || math.IsInf(initial, 0) || math.Abs(initial) > math.Sqrt(4*BodyGravity*worldVerticalLimit) {
@@ -116,7 +156,7 @@ func PlanKnockbackContactContext(ctx context.Context, dataDir string, mapID uint
 	if err != nil {
 		return KnockbackContact{}, err
 	}
-	return KnockbackContact{Path: path, HorizontalStopped: stop.stopped, HorizontalStopAt: stop.at}, nil
+	return KnockbackContact{Path: path, HorizontalStopped: stop.stopped, HorizontalStopAt: stop.at, Impact: stop.impact}, nil
 }
 
 func planBodyMotionContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, speed float64, duration time.Duration, jump, allowDrop bool, gravity *bodyFallSource) ([]BodyMotionSample, error) {
@@ -242,7 +282,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		if gravity != nil {
 			feet := bodyFootprintFloor(floor)
 			if gravity.impulse {
-				gravity.horizontalStop.wall = func(a, b Point, bearing float64) (bool, error) { return p.floors.knockbackWall(ctx, a, b, bearing) }
+				gravity.horizontalStop.sweep = func(a, b Point) (knockbackBodyContact, bool, error) { return p.floors.knockbackBodyContact(ctx, a, b) }
 				path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, floor, clear, water, gravity.horizontalStop)
 				if err != nil {
 					return nil, err
