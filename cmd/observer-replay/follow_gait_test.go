@@ -12,7 +12,12 @@ import (
 
 func testGroundGait(t *testing.T) (*followGroundGait, ViewPose) {
 	t.Helper()
-	actor := ViewCharacter{GUID: 3, Race: 1, Class: 1}
+	return testGroundGaitFor(t, 3)
+}
+
+func testGroundGaitFor(t *testing.T, guid uint64) (*followGroundGait, ViewPose) {
+	t.Helper()
+	actor := ViewCharacter{GUID: guid, Race: 1, Class: 1}
 	start := ViewPose{MapID: 1, X: 10, Y: 11, Z: 20, Orientation: 0.25}
 	g := &followGroundGait{character: actor}
 	g.observeServer(capturePacket{Opcode: opcode.SMSGLoginVerifyWorld, Payload: liveWorldPosition(start)}, 0)
@@ -24,8 +29,13 @@ func testGroundGait(t *testing.T) (*followGroundGait, ViewPose) {
 
 func gaitSample(t *testing.T, who uint64, pose ViewPose, flags uint32) []byte {
 	t.Helper()
+	return gaitSampleAt(t, who, pose, flags, 1)
+}
+
+func gaitSampleAt(t *testing.T, who uint64, pose ViewPose, flags, clock uint32) []byte {
+	t.Helper()
 	data, err := movementinfo.MoverFrame(who, movementinfo.Info{
-		Flags: flags, Time: 1, X: pose.X, Y: pose.Y, Z: pose.Z, Orientation: pose.Orientation,
+		Flags: flags, Time: clock, X: pose.X, Y: pose.Y, Z: pose.Z, Orientation: pose.Orientation,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -33,68 +43,81 @@ func gaitSample(t *testing.T, who uint64, pose ViewPose, flags uint32) []byte {
 	return data
 }
 
-func TestFollowGaitProjectsOwnedGroundStartTurnAndStop(t *testing.T) {
-	g, start := testGroundGait(t)
-	second := start
-	second.X += 1
-	turn := second
-	turn.Orientation = 1.25
-	for _, row := range []struct {
-		op, expected   uint16
-		pose           ViewPose
-		flags          uint32
-		at             time.Duration
-		splineDuration uint32
-	}{
-		{opcode.MSGMoveStartForward, opcode.MSGMoveTeleportAck, start, 1, time.Second, 0},
-		{opcode.MSGMoveHeartbeat, opcode.SMSGMonsterMove, second, 1, 1150 * time.Millisecond, 150},
-		{opcode.MSGMoveSetFacing, opcode.SMSGMonsterMove, turn, 0, 1350 * time.Millisecond, 1},
-		{opcode.MSGMoveStop, 0, turn, 0, 1450 * time.Millisecond, 0},
-	} {
-		body := gaitSample(t, g.character.GUID, row.pose, row.flags)
-		op, got := g.project(row.op, body, row.at, 0)
-		if op != row.expected {
-			t.Fatalf("projected opcode %#x, want %#x", op, row.expected)
+func TestFollowGaitRelaysContinuousOwnedGroundMovement(t *testing.T) {
+	for _, guid := range []uint64{1, 3} {
+		g, p := testGroundGaitFor(t, guid)
+		check := func(op uint16, flags, clock uint32, at, late time.Duration) {
+			t.Helper()
+			original := gaitSampleAt(t, guid, p, flags, clock)
+			out, body := g.relay(op, original, at, late)
+			if out != op || !bytes.Equal(body, original) {
+				t.Fatalf("GUID %d at %s: got %#x %x, want original %#x %x", guid, at, out, body, op, original)
+			}
 		}
-		switch op {
-		case opcode.MSGMoveTeleportAck:
-			if !bytes.Equal(got, liveSelfMove(g.character, row.pose, 0, 1000)) {
-				t.Fatalf("first owned pose was not anchored exactly without root: %x", got)
+		at := time.Second
+		clock := uint32(731000)
+		check(opcode.MSGMoveStartForward, 1, clock, at, 0)
+		for i := 0; i < 33; i++ {
+			gap := []time.Duration{214*time.Millisecond + 73*time.Microsecond, 213*time.Millisecond + 147*time.Microsecond,
+				232*time.Millisecond + 19*time.Microsecond, 215*time.Millisecond + 511*time.Microsecond}[i%4]
+			at += gap
+			clock += uint32(gap.Milliseconds())
+			p.X += .98
+			p.Z -= .03
+			check(opcode.MSGMoveHeartbeat, 1, clock, at, 5*time.Millisecond)
+			if i == 4 {
+				p.Orientation += .01
+				check(opcode.MSGMoveSetFacing, 1, clock, at, 5*time.Millisecond)
 			}
-		case opcode.SMSGMonsterMove:
-			previous := start
-			if row.op == opcode.MSGMoveSetFacing {
-				previous = second
-			}
-			want := liveFacingSplineDuration(g.character.GUID, previous, row.pose, g.splineID, row.splineDuration)
-			if !bytes.Equal(got, want) {
-				t.Fatalf("spline changed pose, heading or cadence: got %x want %x", got, want)
-			}
-		default:
-			if got != nil {
-				t.Fatal("same-pose stop replaced a finite spline unnecessarily")
-			}
+		}
+		check(opcode.MSGMoveStartStrafeLeft, 5, clock, at, 5*time.Millisecond)
+		check(opcode.MSGMoveStopStrafe, 1, clock, at, 5*time.Millisecond)
+		if !g.moving {
+			t.Fatal("strafe release retired retained forward motion")
+		}
+		check(opcode.MSGMoveStartTurnLeft, 0x11, clock, at, 5*time.Millisecond)
+		check(opcode.MSGMoveStop, 0, clock, at, 5*time.Millisecond)
+		if g.moving {
+			t.Fatal("ordinary STOP left local prediction active")
 		}
 	}
 }
 
 func TestFollowGaitReanchorsAfterUnsupportedOrDiscontinuousGround(t *testing.T) {
-	for _, test := range []string{"wrong mover", "flight", "truncated", "queued", "simultaneous", "gap", "large jump"} {
-		t.Run(test, func(t *testing.T) {
-			g, p := testGroundGait(t)
-			_, _ = g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, p, 1), time.Second, 0)
-			next := p
+	for _, name := range []string{"wrong mover", "flight", "truncated", "transport", "swim opcode", "jump opcode", "queued", "simultaneous", "gap", "large jump"} {
+		t.Run(name, func(t *testing.T) {
+			g, first := testGroundGait(t)
+			const lastClock, nextClock = 411923, 412123
+			g.relay(opcode.MSGMoveStartForward, gaitSampleAt(t, 3, first, 1, lastClock), time.Second, 0)
+			next := first
 			next.X++
 			at, late := 1200*time.Millisecond, time.Duration(0)
-			move := gaitSample(t, 3, next, 1)
-			var want uint16 = opcode.MSGMoveTeleportAck
-			switch test {
+			in := uint16(opcode.MSGMoveHeartbeat)
+			move := gaitSampleAt(t, 3, next, 1, nextClock)
+			stopAt, stopClock := next, uint32(nextClock)
+			switch name {
 			case "wrong mover":
-				move, want = gaitSample(t, 7, next, 1), 0
+				move = gaitSample(t, 7, next, 1)
 			case "flight":
-				move, want = gaitSample(t, 3, next, 0x01000000), 0
+				move = gaitSampleAt(t, 3, next, 0x01000000, nextClock)
+				stopAt, stopClock = first, lastClock
 			case "truncated":
-				move, want = move[:len(move)-1], 0
+				move = move[:len(move)-1]
+				stopAt, stopClock = first, lastClock
+			case "transport":
+				var err error
+				move, err = movementinfo.MoverFrame(3, movementinfo.Info{
+					Flags: 0x201, Time: nextClock, X: next.X, Y: next.Y, Z: next.Z, Orientation: next.Orientation,
+					TransportPresent: true, Transport: movementinfo.Transport{GUID: 4},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stopAt, stopClock = first, lastClock
+			case "swim opcode":
+				in, stopAt, stopClock = opcode.MSGMoveStartSwim, first, lastClock
+			case "jump opcode":
+				in, stopAt, stopClock = opcode.MSGMoveJump, first, lastClock
 			case "queued":
 				late = 200 * time.Millisecond
 			case "simultaneous":
@@ -103,17 +126,22 @@ func TestFollowGaitReanchorsAfterUnsupportedOrDiscontinuousGround(t *testing.T) 
 				at = 2 * time.Second
 			case "large jump":
 				next.X += 30
-				move = gaitSample(t, 3, next, 1)
+				move, stopAt = gaitSampleAt(t, 3, next, 1, nextClock), next
 			}
-			got, _ := g.project(opcode.MSGMoveHeartbeat, move, at, late)
-			if got != want {
-				t.Fatalf("opcode %#x, want %#x", got, want)
-			}
-			if want == 0 {
-				got, _ = g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 0), at+time.Second/4, 0)
-				if got != opcode.MSGMoveTeleportAck {
-					t.Fatalf("valid self resumption after unknown lineage did not anchor: %#x", got)
+			op, body := g.relay(in, move, at, late)
+			if name == "wrong mover" {
+				if op != 0 || body != nil || !g.moving {
+					t.Fatal("foreign movement changed the owned prediction")
 				}
+				return
+			}
+			want := liveSelfMove(g.character, stopAt, 0, stopClock)
+			if op != opcode.MSGMoveTeleportAck || !bytes.Equal(body, want) || g.moving {
+				t.Fatalf("ground prediction did not stop at the trusted pose: %#x %x, want %#x %x", op, body, opcode.MSGMoveTeleportAck, want)
+			}
+			move = gaitSampleAt(t, 3, next, 1, nextClock+250)
+			if op, body := g.relay(opcode.MSGMoveHeartbeat, move, at+time.Second/4, 0); op != opcode.MSGMoveHeartbeat || !bytes.Equal(body, move) {
+				t.Fatalf("valid movement did not resume after requalification: %#x %x", op, body)
 			}
 		})
 	}
@@ -125,8 +153,8 @@ func TestFollowGaitYieldsToSourceControlAndEpochs(t *testing.T) {
 	check := func(opcodeIn, want uint16) {
 		t.Helper()
 		p.X++
-		now += followSplineWindow
-		got, _ := g.project(opcodeIn, gaitSample(t, 3, p, 0), now, 0)
+		now += snapshotInterval
+		got, _ := g.relay(opcodeIn, gaitSample(t, 3, p, 0), now, 0)
 		if got != want {
 			t.Fatalf("sample %v opcode %#x, want %#x", now, got, want)
 		}
@@ -137,25 +165,25 @@ func TestFollowGaitYieldsToSourceControlAndEpochs(t *testing.T) {
 	}
 	self := packedGUID(3)
 	foreign := packedGUID(7)
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGClientControlUpdate, append(foreign, 0))
 	server(opcode.SMSGMonsterMove, liveFacingSplineGUID(7, p, p, 1))
-	check(opcode.MSGMoveHeartbeat, opcode.SMSGMonsterMove)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGClientControlUpdate, append(self, 0))
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGClientControlUpdate, append(self, 1))
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGForceMoveRoot, binary.LittleEndian.AppendUint32(self, 0))
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGForceMoveUnroot, binary.LittleEndian.AppendUint32(self, 1))
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGMonsterMoveTransport, self)
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGClientControlUpdate, append(self, 1))
 	check(opcode.MSGMoveHeartbeat, 0)
 	stop := liveFacingSplineGUID(3, p, p, 2)
 	server(opcode.SMSGMonsterMove, append(stop[:len(self)+17], 1))
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGMoveKnockBack, append(self, make([]byte, 20)...))
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGClientControlUpdate, append(self, 1))
@@ -166,46 +194,23 @@ func TestFollowGaitYieldsToSourceControlAndEpochs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if op, _ := g.project(opcode.MSGMoveFallLand, landing, now+time.Millisecond, 0); op != 0 {
+	if op, _ := g.relay(opcode.MSGMoveFallLand, landing, now+time.Millisecond, 0); op != 0 {
 		t.Fatal("landing overrode the authoritative knockback")
 	}
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGClientControlUpdate, append(self, 1))
 	server(opcode.SMSGForceMoveUnroot, binary.LittleEndian.AppendUint32(self, 3))
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.MSGMoveTeleportAck, liveSelfMove(g.character, p, 9, 12))
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGTransferPending, binary.LittleEndian.AppendUint32(nil, p.MapID))
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGNewWorld, liveWorldPosition(p)) // Same map is still a new visit.
 	check(opcode.MSGMoveHeartbeat, 0)
 	server(opcode.SMSGUpdateObject, liveSelfCreate(g.character, p, 0))
-	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveTeleportAck)
+	check(opcode.MSGMoveHeartbeat, opcode.MSGMoveHeartbeat)
 	server(opcode.SMSGUpdateObject, []byte{1}) // No partial lineage from a malformed batch.
 	check(opcode.MSGMoveHeartbeat, 0)
-}
-
-func TestFollowGaitCutsAnActiveSplineToAnExactStopOrOverlappingPose(t *testing.T) {
-	for _, input := range []uint16{opcode.MSGMoveStop, opcode.MSGMoveHeartbeat} {
-		g, first := testGroundGait(t)
-		next := first
-		next.X++
-		g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
-		op, body := g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 1), 1200*time.Millisecond, 22*time.Millisecond)
-		if op != opcode.SMSGMonsterMove || !bytes.Equal(body, liveFacingSplineDuration(3, first, next, 1, 178)) {
-			t.Fatalf("spline did not deduct positive lateness: %#x %x", op, body)
-		}
-		if input == opcode.MSGMoveHeartbeat {
-			next.X += .5
-		}
-		op, body = g.project(input, gaitSample(t, 3, next, 0), 1250*time.Millisecond, 0)
-		if op != opcode.MSGMoveTeleportAck || !bytes.Equal(body, liveSelfMove(g.character, next, 1, 1250)) || g.activeTo != 0 {
-			t.Fatalf("active spline did not yield to the exact new sample: %#x %x", op, body)
-		}
-		if op, _ := g.project(opcode.MSGMoveStop, gaitSample(t, 3, next, 0), 1450*time.Millisecond, 0); op != 0 {
-			t.Fatal("a settled duplicate STOP emitted another frame")
-		}
-	}
 }
 
 func TestFollowGaitUsesOnlyKnownFiniteSourceSplineExpiry(t *testing.T) {
@@ -223,102 +228,72 @@ func TestFollowGaitUsesOnlyKnownFiniteSourceSplineExpiry(t *testing.T) {
 			}
 			g.observeServer(capturePacket{Opcode: opcode.SMSGMonsterMove, Payload: body}, time.Second)
 			sample := gaitSample(t, 3, next, 0)
-			if op, _ := g.project(opcode.MSGMoveHeartbeat, sample, time.Second, 0); op != 0 {
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, sample, time.Second, 0); op != 0 {
 				t.Fatal("active source spline was overwritten")
 			}
-			want := uint16(opcode.MSGMoveTeleportAck)
+			want := uint16(opcode.MSGMoveHeartbeat)
 			if name == "unknown tail" {
 				want = 0
 			}
-			if op, _ := g.project(opcode.MSGMoveHeartbeat, sample, 1250*time.Millisecond, 0); op != want {
+			if op, _ := g.relay(opcode.MSGMoveHeartbeat, sample, 1250*time.Millisecond, 0); op != want {
 				t.Fatalf("source spline completion opcode %#x, want %#x", op, want)
 			}
 		})
 	}
 }
 
-func TestFollowGaitDistinctSettledStopHasNoNewGait(t *testing.T) {
+func TestFollowGaitRelaysAFirstStopAfterCreate(t *testing.T) {
 	g, first := testGroundGait(t)
-	next := first
-	next.X++
-	g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
-	g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 1), 1200*time.Millisecond, 0)
-	next.X += .25
-	op, body := g.project(opcode.MSGMoveStop, gaitSample(t, 3, next, 0), 1450*time.Millisecond, 0)
-	if op != opcode.MSGMoveTeleportAck || !bytes.Equal(body, liveSelfMove(g.character, next, 1, 1450)) {
-		t.Fatalf("settled stop did not land exactly without starting gait: %#x %x", op, body)
+	first.X += .25
+	body := gaitSampleAt(t, 3, first, 0, 13000)
+	if op, got := g.relay(opcode.MSGMoveStop, body, time.Second, 0); op != opcode.MSGMoveStop || !bytes.Equal(got, body) || g.moving {
+		t.Fatalf("first ground stop lost its original frame: %#x %x", op, got)
 	}
 }
 
-func TestFollowGaitStopsOnlyForAuthorityOverTheOwnActiveSpline(t *testing.T) {
-	for _, authority := range []uint16{opcode.SMSGClientControlUpdate, opcode.SMSGForceMoveRoot} {
+func TestFollowGaitStopsOnlyForAuthorityOverTheOwnPrediction(t *testing.T) {
+	for _, authority := range []uint16{opcode.SMSGClientControlUpdate, opcode.SMSGForceMoveRoot, opcode.MSGMoveRoot} {
 		g, first := testGroundGait(t)
 		next := first
 		next.X++
 		at := 1200 * time.Millisecond
-		g.project(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
-		g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 1), at, 0)
+		g.relay(opcode.MSGMoveStartForward, gaitSample(t, 3, first, 1), time.Second, 0)
+		const recordedClock = 218412
+		g.relay(opcode.MSGMoveHeartbeat, gaitSampleAt(t, 3, next, 1, recordedClock), at, 0)
 		payload := func(guid uint64) []byte {
 			mover := packedGUID(guid)
-			if authority == opcode.SMSGForceMoveRoot {
+			switch authority {
+			case opcode.SMSGForceMoveRoot:
 				return binary.LittleEndian.AppendUint32(mover, 0)
+			case opcode.MSGMoveRoot:
+				return gaitSample(t, guid, next, 0x800)
+			default:
+				return append(mover, 0)
 			}
-			return append(mover, 0)
 		}
-		if stop := g.stopBeforeAuthority(capturePacket{Opcode: authority, Payload: payload(7)}, at); stop != nil {
+		if stop := g.stopBeforeAuthority(capturePacket{Opcode: authority, Payload: payload(7)}); stop != nil {
 			t.Fatal("foreign authority altered the watched avatar")
 		}
-		end := liveWorldPosition(next)
-		want := append(liveSplinePrefix(3, end[4:16], 1), 1)
+		want := liveSelfMove(g.character, next, 0, recordedClock)
 		packet := capturePacket{Opcode: authority, Payload: payload(3)}
-		if stop := g.stopBeforeAuthority(packet, at); !bytes.Equal(stop, want) {
+		if stop := g.stopBeforeAuthority(packet); !bytes.Equal(stop, want) {
 			t.Fatalf("did not stop at last known endpoint: %x, want %x", stop, want)
 		}
-		if stop := g.stopBeforeAuthority(packet, at); stop != nil {
-			t.Fatal("repeated authority stopped a spline twice")
+		if stop := g.stopBeforeAuthority(packet); stop != nil {
+			t.Fatal("repeated authority stopped prediction twice")
 		}
 	}
 }
 
-func TestFollowGaitStrafeStopOnlyEndsGaitWithoutTranslation(t *testing.T) {
-	for _, test := range []struct {
-		name  string
-		at    time.Duration
-		shift float32
-		flags uint32
-		want  uint16
-	}{
-		{"same pose while active", 1250 * time.Millisecond, 0, 0, opcode.MSGMoveTeleportAck},
-		{"new endpoint while active", 1250 * time.Millisecond, .25, 0, opcode.MSGMoveTeleportAck},
-		{"same pose after settling", 1450 * time.Millisecond, 0, 0, 0},
-		{"new endpoint after settling", 1450 * time.Millisecond, .25, 0x10, opcode.MSGMoveTeleportAck},
-		{"still forward", 1450 * time.Millisecond, .25, 1, opcode.SMSGMonsterMove},
-		{"still backward", 1450 * time.Millisecond, .25, 2, opcode.SMSGMonsterMove},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			g, first := testGroundGait(t)
-			next := first
-			next.X++
-			g.project(opcode.MSGMoveStartStrafeLeft, gaitSample(t, 3, first, 4), time.Second, 0)
-			g.project(opcode.MSGMoveHeartbeat, gaitSample(t, 3, next, 4), 1200*time.Millisecond, 0)
-			end := next
-			end.X += test.shift
-			op, body := g.project(opcode.MSGMoveStopStrafe, gaitSample(t, 3, end, test.flags), test.at, 0)
-			if op != test.want {
-				t.Fatalf("projected opcode %#x, want %#x", op, test.want)
-			}
-			switch op {
-			case opcode.MSGMoveTeleportAck:
-				want := liveSelfMove(g.character, end, 1, uint32(test.at.Milliseconds()))
-				if !bytes.Equal(body, want) || g.activeTo != 0 {
-					t.Fatalf("strafe stop did not cut to its exact endpoint: %x, want %x", body, want)
-				}
-			case opcode.SMSGMonsterMove:
-				want := liveFacingSplineDuration(3, next, end, 2, 250)
-				if !bytes.Equal(body, want) {
-					t.Fatalf("remaining translation lost its ordinary spline: %x, want %x", body, want)
-				}
-			}
-		})
+func TestFollowGaitIgnoresClientAcknowledgmentsDuringPrediction(t *testing.T) {
+	g, first := testGroundGait(t)
+	start := gaitSampleAt(t, 3, first, 1, 52000)
+	g.relay(opcode.MSGMoveStartForward, start, time.Second, 0)
+	before := *g
+	for _, op := range []uint16{opcode.CMSGForceMoveRootAck, opcode.CMSGForceMoveUnrootAck,
+		opcode.MSGMoveTeleportAck, opcode.CMSGSetActiveMover, opcode.CMSGAttackswing} {
+		if got, body := g.relay(op, start, 2*time.Second, 0); got != 0 || body != nil || *g != before {
+			t.Fatalf("client-only opcode %#x entered the movement relay or altered its state", op)
+		}
 	}
 }

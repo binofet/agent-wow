@@ -337,25 +337,23 @@ func (f *followCapture) stream(ctx context.Context, world *worldWire, partyReady
 			return err
 		}
 		if packet.Direction == "client" {
-			projectedAt := time.Now()
-			op, pose := gait.project(packet.Opcode, packet.Payload, elapsed, projectedAt.Sub(due))
-			if pose == nil {
+			op, body := gait.relay(packet.Opcode, packet.Payload, elapsed, time.Since(due))
+			if body == nil {
 				continue
 			}
 			if op == opcode.MSGMoveTeleportAck {
-				if err := world.writeThenDisableLocalInput(op, pose, f.character.GUID); err != nil {
+				if err := world.writeThenDisableLocalInput(op, body, f.character.GUID); err != nil {
 					return err
 				}
 			} else {
-				if err := world.write(op, pose); err != nil {
+				if err := world.write(op, body); err != nil {
 					return err
 				}
-				gait.activeTo += time.Since(projectedAt)
 			}
 			continue
 		}
-		if stop := gait.stopBeforeAuthority(packet, time.Since(f.startedAt)); stop != nil {
-			if err := world.write(opcode.SMSGMonsterMove, stop); err != nil {
+		if stop := gait.stopBeforeAuthority(packet); stop != nil {
+			if err := world.writeThenDisableLocalInput(opcode.MSGMoveTeleportAck, stop, f.character.GUID); err != nil {
 				return err
 			}
 		}

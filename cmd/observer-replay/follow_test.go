@@ -148,17 +148,28 @@ func TestFollowCaptureRelaysGrowingPrefixInOrder(t *testing.T) {
 	_, _ = handleViewerRequest(world, opcode.MSGMoveWorldportAck, nil)
 	read(opcode.SMSGCompressedUpdateObject, nextCreate)
 	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
-	move = append(packedGUID(who.GUID), liveMovementInfo(nextPosition[4:], 6)...)
-	file.ClientMovement(opcode.MSGMoveHeartbeat, move)
+	move = gaitSampleAt(t, who.GUID, nextPose, 1, 60127)
+	file.ClientMovement(opcode.MSGMoveStartForward, move)
+	read(opcode.MSGMoveStartForward, move)
+	foreignRoot := binary.LittleEndian.AppendUint32(packedGUID(who.GUID+1), 15)
+	file.Server(opcode.SMSGForceMoveRoot, foreignRoot)
+	read(opcode.SMSGForceMoveRoot, foreignRoot)
+	ownRoot := binary.LittleEndian.AppendUint32(packedGUID(who.GUID), 16)
+	file.Server(opcode.SMSGForceMoveRoot, ownRoot)
 	_ = b.SetReadDeadline(time.Now().Add(time.Second))
 	op, body, err := copied.ReadPacket()
-	groundPose := liveSelfMove(who, nextPose, 0, 0)
-	if err != nil || op != opcode.MSGMoveTeleportAck || len(body) != len(groundPose) ||
-		!bytes.Equal(body[:len(packedGUID(who.GUID))+10], groundPose[:len(packedGUID(who.GUID))+10]) ||
-		!bytes.Equal(body[len(body)-20:], groundPose[len(groundPose)-20:]) {
-		t.Fatalf("own pose projection %x opcode=%#x err=%v", body, op, err)
+	groundPose := liveSelfMove(who, nextPose, 0, 60127)
+	if err != nil || op != opcode.MSGMoveTeleportAck || !bytes.Equal(body, groundPose) {
+		t.Fatalf("root did not stop the owned prediction at its last exact pose: %#x %x (%v)", op, body, err)
 	}
 	read(opcode.SMSGClientControlUpdate, append(packedGUID(who.GUID), 0))
+	read(opcode.SMSGForceMoveRoot, ownRoot)
+	file.ClientMovement(opcode.MSGMoveHeartbeat, move) // Root has authority over this otherwise valid body.
+	file.Server(opcode.SMSGForceMoveUnroot, ownRoot)
+	read(opcode.SMSGForceMoveUnroot, ownRoot)
+	stop := gaitSampleAt(t, who.GUID, nextPose, 0, 60227)
+	file.ClientMovement(opcode.MSGMoveStop, stop)
+	read(opcode.MSGMoveStop, stop)
 	sourceControl := append(packedGUID(who.GUID), 1)
 	file.Server(opcode.SMSGClientControlUpdate, sourceControl)
 	read(opcode.SMSGClientControlUpdate, sourceControl)
@@ -428,18 +439,20 @@ func TestFollowFiniteSourceSplineStartsAtSuccessfulDelivery(t *testing.T) {
 	source.ClientMovement(opcode.MSGMoveHeartbeat, gaitSample(t, who.GUID, next, 0))
 	// No reader means net.Pipe cannot send the raw spline yet. Waiting
 	// longer than its duration must not exhaust that duration before delivery.
-	time.Sleep(2 * followSplineWindow)
+	time.Sleep(2 * snapshotInterval)
 	if body := read(opcode.SMSGMonsterMove); !bytes.Equal(body, raw) {
 		t.Fatal("source spline changed on the wire")
 	}
-	viewer.SetReadDeadline(time.Now().Add(followSplineWindow / 2))
+	viewer.SetReadDeadline(time.Now().Add(snapshotInterval / 2))
 	if op, _, err := wire.ReadPacket(); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("source spline was overridden before it ran on the viewer: %#x %v", op, err)
 	}
-	time.Sleep(followSplineWindow)
-	source.ClientMovement(opcode.MSGMoveHeartbeat, gaitSample(t, who.GUID, next, 0))
-	read(opcode.MSGMoveTeleportAck)
-	read(opcode.SMSGClientControlUpdate)
+	time.Sleep(snapshotInterval)
+	resumed := gaitSample(t, who.GUID, next, 0)
+	source.ClientMovement(opcode.MSGMoveHeartbeat, resumed)
+	if body := read(opcode.MSGMoveHeartbeat); !bytes.Equal(body, resumed) {
+		t.Fatal("resumed movement did not keep its original frame")
+	}
 	finished = true
 	if err := source.Finish(true); err != nil {
 		t.Fatal(err)
