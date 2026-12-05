@@ -93,10 +93,7 @@ function M.decide(input)
     if type(obs)~="table" or not uint(input.nowMs) then return result("hold","current_observation_required") end
     local key,members=scope(obs,spec)
     if not key then return result("hold","patrol_scope_changed_or_unknown") end
-    if type(input.clearances)~="table" or type(input.queue)~="table" or
-       input.engaged~=nil and type(input.engaged)~="table" then
-        return result("hold","queue_and_clearances_required")
-    end
+    if input.engaged~=nil and type(input.engaged)~="table" then return result("hold","engagement_observation_required") end
     local prior=input.memory
     if type(prior)~="table" or prior.scope~=key or not uint(prior.nowMs) or prior.nowMs>input.nowMs or
        type(prior.tracks)~="table" then prior={tracks={}} end
@@ -109,6 +106,14 @@ function M.decide(input)
     end
     prior={tracks=retained}
     local memory={scope=key,nowMs=input.nowMs,tracks={}}
+    local function interrupted_memory()
+        local tracks={}
+        for guid,row in pairs(prior.tracks) do tracks[guid]=interrupted(row) end
+        return {scope=key,nowMs=input.nowMs,tracks=tracks}
+    end
+    if type(input.clearances)~="table" or type(input.queue)~="table" then
+        return result("hold","queue_and_clearances_required",interrupted_memory())
+    end
     local paths={{a=spec.laneStart,b=spec.laneEnd},{a=spec.anchor,b=spec.anchor}}
     party_sources={}
     for guid in pairs(members) do
@@ -121,7 +126,7 @@ function M.decide(input)
            p.positionAgeKnown~=true or not uint(age) or p.movementKnown~=true or p.moving==true or
            p.levelKnown~=true or not uint(p.level) or p.level<=0 or
            p.positionEstimated==true and (guid~=obs.selfGuid or type(nav)~="table" or nav.motionUnconfirmed==true) then
-            return result("hold","party_position_unknown",{scope=key,nowMs=input.nowMs,tracks=prior.tracks})
+            return result("hold","party_position_unknown",interrupted_memory())
         end
         -- Actions authenticates the current observer's written, stopped pose
         -- against this same visit/raw revision. Other bodies require received
@@ -137,7 +142,7 @@ function M.decide(input)
         return false
     end
     local risks,unknown={},false
-    if type(obs.targets)~="table" then return result("hold","creature_observation_required",memory) end
+    if type(obs.targets)~="table" then return result("hold","creature_observation_required",interrupted_memory()) end
     for guid,unit in pairs(obs.targets) do
         local old=prior.tracks[guid]
         if not record(old) then old=nil end

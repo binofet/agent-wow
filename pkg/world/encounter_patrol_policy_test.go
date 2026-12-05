@@ -333,6 +333,55 @@ func TestPatrolFightRetiresHistoryBeforeUnverifiedPartyEarlyReturn(t *testing.T)
 	}
 }
 
+func TestPatrolReadinessGapRequiresTwoNewSightings(t *testing.T) {
+	for _, missing := range []string{"moving-party", "missing-targets", "missing-queue"} {
+		t.Run(missing, func(t *testing.T) {
+			host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+			input := patrolFacts()
+			npc := patrolNPC(input)
+			obs := input["observation"].(map[string]any)
+			npc["x"], npc["trajectory"] = 5, map[string]any{"known": true, "stopped": true}
+			step := func() map[string]any {
+				t.Helper()
+				out, err := host.Decide(context.Background(), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				input["memory"] = out.Output["memory"]
+				return out.Output["plan"].(map[string]any)
+			}
+			npc["positionRevision"] = "10"
+			step()
+			input["nowMs"], npc["positionRevision"] = 1100, "11"
+			step()
+			peer := obs["players"].(map[string]any)["3"].(map[string]any)
+			queue := input["queue"]
+			input["nowMs"] = 1200
+			switch missing {
+			case "moving-party":
+				peer["moving"] = true
+				obs["targets"] = map[string]any{}
+			case "missing-targets":
+				delete(obs, "targets")
+			case "missing-queue":
+				delete(input, "queue")
+			}
+			step()
+			peer["moving"] = false
+			obs["targets"] = map[string]any{"100": npc}
+			input["queue"] = queue
+			input["nowMs"], npc["x"], npc["positionRevision"], npc["trajectory"] = 1300, 8, "12", map[string]any{"known": true}
+			if got := step(); got["targetGuid"] != nil {
+				t.Fatal("first post-gap sighting used interrupted baseline", got)
+			}
+			input["nowMs"], npc["x"], npc["positionRevision"] = 1400, 9, "13"
+			if got := step(); got["phase"] != "isolate_patrol" {
+				t.Fatal("two genuine new sightings failed", got)
+			}
+		})
+	}
+}
+
 func TestPatrolUnknownMovingCreatureFactsHold(t *testing.T) {
 	for _, field := range []string{"factionTemplateHostileToSelf", "aliveKnown"} {
 		t.Run(field, func(t *testing.T) {
