@@ -73,9 +73,9 @@ class SupplyTest(unittest.TestCase):
         methods=[dict(name='buddy-actions.create_item',effect='mutation',inputType='CreateItem'),
             dict(name='buddy-trade.state',effect='read',outputType='TradeState')]
         methods.append(dict(name='buddy-trade.destroy_junk',effect='mutation',inputType='Junk'))
-        if self.gift_available:methods.append(dict(name='buddy-trade.water_gift',effect='mutation',inputType='Gift'))
+        if self.gift_available:methods.append(dict(name='buddy-trade.water_gift',effect='mutation',inputType='Gift',outputType='TradeState'))
         return dict(sessionId=view['actions']['sessionId'],characterGuid=guid,revision='c'*64,methods=methods,
-            messages=dict(TradeState=dict(fields=fields([('sessionId','string'),('revision','uint64'),('phase','enum')])),CreateItem=dict(fields=fields([('sessionId','string'),('selfGuid','uint64'),('spellId','uint32')])),
+            messages=dict(TradeState=dict(fields=fields([('sessionId','string'),('revision','uint64'),('phase','enum'),('transportWrites','uint64'),('completedTrades','uint64')])),CreateItem=dict(fields=fields([('sessionId','string'),('selfGuid','uint64'),('spellId','uint32')])),
                 Junk=dict(fields=fields([('sessionId','string'),('revision','uint64'),('backpackRevision','uint64'),
                     ('backpackSlot','uint32'),('expectedItemGuid','uint64'),('inventoryRevision','uint64'),('sourceBag','uint32'),('sourceSlot','uint32')])),
                 Gift=dict(fields=fields([('sessionId','string'),('revision','uint64'),('partnerGuid','uint64'),
@@ -291,6 +291,155 @@ class SupplyTest(unittest.TestCase):
             with patch.object(client.opener,'open',return_value=response):
                 return client.call(request_method or method,params)
         return call
+
+    def rejected_gift_rpc(self, changes=None, *, code=-32000, response_id=1, wrong_method=False):
+        ordinary=self.rpc
+        def call(port,method,params):
+            if method!='buddy-trade.water_gift' or port!=supply.MIRA:return ordinary(port,method,params)
+            self.calls.append((port,method,copy.deepcopy(params)))
+            data=dict(module='buddy-trade',method='water_gift',grpc_status='FailedPrecondition',
+                grpc_message='party gift recipient outside observed trade range')
+            if changes:data.update(changes)
+            client=supply.runtime.RPC(f'http://127.0.0.1:{port}/rpc')
+            response=io.BytesIO(json.dumps(dict(jsonrpc='2.0',id=response_id,error=dict(
+                code=code,message='native rejection',data=data))).encode())
+            with patch.object(client.opener,'open',return_value=response):
+                return client.call('buddy-trade.cancel' if wrong_method else method,params)
+        return call
+
+    def test_exact_gift_preflight_rejection_replans_same_stack_after_fresh_arm(self):
+        carried(self.mira,2136,8);state={};saved=[]
+        self.assertEqual(self.turn(state),'recipient_water_reservation_requested')
+        self.rpc=self.rejected_gift_rpc()
+        self.assertEqual(self.turn(state,persist=lambda v:saved.append(copy.deepcopy(v))),'water_supply_not_dispatched')
+        rejected=copy.deepcopy(state['last']);original=copy.deepcopy(state['memory']['pending'])
+        self.assertEqual(rejected['outcome'],'not_dispatched')
+        self.assertEqual(rejected['reason'],'water_gift_admission_rejected')
+        self.assertEqual(saved[0]['last']['outcome'],'transport_unconfirmed')
+        self.assertEqual(self.turn(state,now=1001),'water_gift_admission_rejected')
+        self.assertNotIn('pending',state['memory']);self.assertFalse(state['memory'].get('unresolvedGifts'))
+        self.assertEqual(state['memory']['lastGiftNoWrite']['pending'],original)
+        self.__dict__.pop('rpc',None)
+        self.arlen['trade'].update(phase='IDLE',waterGiftArmed=False,partnerGuid='0',revision='4')
+        self.turn(state,now=4000)
+        self.assertEqual(len([c for c in self.calls if c[0]==8087 and c[1]=='buddy-trade.water_gift']),1)
+        self.assertEqual(self.turn(state,now=5001),'recipient_water_reservation_requested')
+        self.assertEqual(self.turn(state,now=5002),'water_gift_offer_requested')
+        self.assertEqual(state['memory']['pending']['itemGuid'],original['itemGuid'])
+        self.assertNotEqual(state['last']['id'],rejected['id'])
+
+    def test_every_exact_public_gift_preflight_has_same_request_no_write_provenance(self):
+        for status,messages in supply._GIFT_PREFLIGHT.items():
+            for message in messages:
+                with self.subTest(status=status,message=message):
+                    self.__dict__.pop('rpc',None);self.setUp();carried(self.mira,2136,8);state={}
+                    self.turn(state);self.rpc=self.rejected_gift_rpc(dict(grpc_status=status,grpc_message=message))
+                    self.assertEqual(self.turn(state),'water_supply_not_dispatched')
+                    self.assertEqual(state['last']['outcome'],'not_dispatched')
+                    self.assertEqual(state['last']['rejection']['grpc_message'],message)
+
+    def test_gift_refusal_not_durable_keeps_original_unknown(self):
+        carried(self.mira,2136,8);state={};self.turn(state);self.rpc=self.rejected_gift_rpc();saved=[]
+        def persist(value):
+            saved.append(copy.deepcopy(value));return len(saved)<2
+        self.assertEqual(self.turn(state,persist=persist),'water_supply_persistence_unconfirmed')
+        self.assertEqual(state['last']['outcome'],'transport_unconfirmed')
+        self.assertEqual(saved[0]['last']['outcome'],'transport_unconfirmed')
+        self.assertEqual(saved[1]['last']['outcome'],'not_dispatched')
+
+    def test_gift_error_provenance_and_original_invalid_argument_remain_unknown(self):
+        cases=[dict(changes=dict(module='buddy-actions')),dict(changes=dict(method='cancel')),
+            dict(changes=dict(grpc_status='Unknown')),dict(changes=dict(grpc_status=[])),
+            dict(changes=dict(grpc_message={})),dict(changes=dict(grpc_message=[])),
+            dict(changes=dict(grpc_message='stationary caster required')),dict(code=7),dict(response_id=2),
+            dict(wrong_method=True),dict(changes=dict(grpc_status='InvalidArgument',
+                grpc_message='Mira needs an exact carried stack and approved recipient'))]
+        for options in cases:
+            with self.subTest(options=options):
+                self.__dict__.pop('rpc',None);self.setUp();carried(self.mira,2136,8);state={}
+                self.turn(state);self.rpc=self.rejected_gift_rpc(**options)
+                self.assertEqual(self.turn(state),'water_supply_rpc_unconfirmed')
+                original=copy.deepcopy(state['memory']['pending']);last=copy.deepcopy(state['last'])
+                self.turn(state,now=30000)
+                self.assertEqual(state['memory']['pending'],original);self.assertEqual(state['last'],last)
+                self.assertEqual(last['outcome'],'transport_unconfirmed')
+
+    def native_never_written_gift(self):
+        carried(self.mira,2136,8);ordinary=self.rpc
+        def call(port,method,params):
+            if port!=8087 or method!='buddy-trade.water_gift':return ordinary(port,method,params)
+            self.calls.append((port,method,copy.deepcopy(params)))
+            self.mira['trade'].update(phase='REQUESTED',partnerGuid='1',waterGiftArmed=False,
+                revision='3',reason='party_gift_not_dispatched')
+            return copy.deepcopy(self.mira['trade']) # real proto3 zero counters omitted
+        self.rpc=call;state=self.gift();return state
+
+    def terminal_native_reservation(self):
+        self.mira['trade'].update(phase='IDLE',reason='party_gift_reservation_canceled',
+            revision='4',partnerGuid='0',waterGiftArmed=False)
+
+    def test_native_retry_stays_pending_until_exact_never_written_terminal_then_replans(self):
+        state=self.native_never_written_gift();original=copy.deepcopy(state['memory']['pending'])
+        self.assertEqual(state['last']['result']['transportWrites'],'0')
+        self.assertEqual(original['offerTransportWrites'],'0')
+        self.assertEqual(self.turn(state,now=2000),'awaiting_peer_trade')
+        self.assertEqual(state['memory']['pending'],original)
+        self.terminal_native_reservation()
+        state=json.loads(json.dumps(state))
+        self.assertEqual(self.turn(state,now=22000),'water_gift_not_dispatched')
+        self.assertNotIn('pending',state['memory']);self.assertFalse(state['memory'].get('unresolvedGifts'))
+        self.assertEqual(state['memory']['lastGiftNoWrite']['pending'],original)
+        self.__dict__.pop('rpc',None)
+        self.arlen['trade'].update(phase='IDLE',waterGiftArmed=False,partnerGuid='0',revision='4')
+        self.assertEqual(self.turn(state,now=26000),'recipient_water_reservation_requested')
+        self.assertEqual(self.turn(state,now=26001),'water_gift_offer_requested')
+        self.assertEqual(state['memory']['pending']['itemGuid'],original['itemGuid'])
+
+    def test_idle_or_counter_or_foreign_or_unknown_never_retires_offered_custody(self):
+        cases=('reason','write','complete','malformed counter','old revision','foreign partner','armed',
+            'own offer','foreign reply','wrong action','unknown','entered reply','partial reply','no counter schema')
+        for case in cases:
+            with self.subTest(case=case):
+                self.__dict__.pop('rpc',None);self.setUp()
+                if case=='no counter schema':
+                    catalog=self.catalog
+                    def no_counters(port):
+                        c=catalog(port);c['messages']['TradeState']['fields']=[f for f in c['messages']['TradeState']['fields'] if f['name'] not in ('transportWrites','completedTrades')];return c
+                    self.catalog=no_counters
+                state=self.native_never_written_gift();self.terminal_native_reservation()
+                if case=='reason':self.mira['trade']['reason']='ordinary_idle'
+                if case=='write':self.mira['trade']['transportWrites']='1'
+                if case=='complete':self.mira['trade']['completedTrades']='1'
+                if case=='malformed counter':self.mira['trade']['transportWrites']='invalid'
+                if case=='old revision':self.mira['trade']['revision']='3'
+                if case=='foreign partner':self.mira['trade']['partnerGuid']='8'
+                if case=='armed':self.mira['trade']['waterGiftArmed']=True
+                if case=='own offer':self.mira['trade']['ownRequestedItems']=[dict(entry=2136,count=8)]
+                if case=='foreign reply':state['last']['result']['sessionId']='foreign'
+                if case=='wrong action':state['last']['id']='different'
+                if case=='unknown':state['last']['outcome']='transport_unconfirmed'
+                if case=='entered reply':state['last']['result']['transportWrites']='1'
+                if case=='partial reply':state['last']['result']['reason']='transport_unconfirmed_no_retry'
+                original=copy.deepcopy(state['memory']['pending'])
+                self.turn(state,now=22000)
+                self.assertEqual(state['memory']['pending'],original)
+                self.assertNotIn('lastGiftNoWrite',state['memory'])
+                if case=='no counter schema':self.__dict__.pop('catalog',None)
+
+    def test_accepted_unfinished_gift_survives_body_replacement_as_unresolved(self):
+        state=self.native_never_written_gift();original=copy.deepcopy(state['memory']['pending']);last=copy.deepcopy(state['last'])
+        for name in ('actions','trade','inventory','party'):self.mira[name]['sessionId']='replacement'
+        self.toolkit['sessionId']='replacement'
+        original_rpc=self.rpc
+        def current_rpc(port,method,params):
+            result=original_rpc(port,method,params)
+            if port==8087 and method in ('session.policy_source','session.attach','buddy-trade.lookup_items'):result['sessionId']='replacement'
+            return result
+        self.rpc=current_rpc
+        self.assertEqual(self.turn(state),'previous_body_replaced_unknown_retained')
+        self.assertNotIn('pending',state['memory'])
+        self.assertEqual(state['memory']['unresolvedGifts'][0]['pending'],original)
+        self.assertEqual(state['memory']['unresolvedGifts'][0]['last'],last)
 
     def test_create_refusal_keeps_same_id_durable_reason_and_cooldown_without_replay(self):
         self.rpc=self.rejected_create_rpc();state={};saved=[]
