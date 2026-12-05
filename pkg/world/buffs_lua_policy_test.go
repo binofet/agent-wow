@@ -11,6 +11,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -23,6 +24,89 @@ func buffsPolicySource(t *testing.T) string {
 	return classassets.ClassPolicySource + "local module=(function()\n" + string(data) + "\nend)()\n" +
 		`return {decide=function(frame)return {action=module.choose(frame.input,{clock=frame.input.clock})} end,
         on_event=module.on_event,export_state=module.export_state,import_state=module.import_state}`
+}
+
+func TestPriestFortitudeCoverageLeavesOrdinaryRestAvailable(t *testing.T) {
+	meta := func(id uint32) *actionsv1.EncounterSpell {
+		t.Helper()
+		s, ok := spellcatalog.Default().Lookup(id)
+		if !ok {
+			t.Fatalf("missing catalog row %d", id)
+		}
+		return &actionsv1.EncounterSpell{MetadataKnown: true, FamilyId: s.Family, Rank: s.Rank, Level: s.Level, FamilySet: s.FamilySet, FamilyFlags: s.FamilyFlags[:]}
+	}
+	for _, tc := range []struct {
+		name          string
+		learned, aura uint32
+		covered       bool
+	}{
+		{"same strength", 10937, 21562, true}, {"stronger prayer", 10937, 21564, true},
+		{"weaker prayer", 10938, 21562, false}, {"unrelated spirit", 10937, 14819, false},
+		{"absent on self", 10937, 21562, false}, {"expired", 10937, 21562, false}, {"unknown metadata", 10937, 21562, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			source := withClassModules(readEncounterWithDrink(t))
+			host, err := behavior.NewSession(ctx, fallbackSession, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(host.Close)
+			p := &fallbackPolicyTest{t: t, host: host}
+			obs := standingHealObservation()
+			obs.Healing = nil
+			for _, v := range obs.Players {
+				v.HealthKnown, v.Health, v.MaxHealth = true, 100, 100
+				v.MovementKnown, v.PositionKnown, v.CombatKnown = true, true, true
+				v.PowerKnown, v.Power, v.MaxPower = true, 70, 100
+			}
+			obs.Players["4"].ClassKnown, obs.Players["4"].ClassId = true, 5
+			obs.Navigation = &actionsv1.NavigationObservation{MovementOwner: &actionsv1.MovementOwnerState{}}
+			s := meta(tc.learned)
+			s.Known, s.Available, s.Ready, s.Capability, s.TargetRule, s.MaxRange, s.Cost = true, true, true, "buff", "ally", 30, 10
+			obs.Spells = map[string]*actionsv1.EncounterSpell{fallbackGUID(uint64(tc.learned)): s}
+			obs.Support = &actionsv1.EncounterSupport{AuraSpells: map[uint32]*actionsv1.EncounterSpell{tc.aura: meta(tc.aura)}}
+			for _, id := range []uint64{fallbackSelf, fallbackLeader} {
+				a := &actionsv1.ObservedAura{SpellId: tc.aura, Positive: true, DurationKnown: true, RemainingMs: 150000, CasterGuid: 99}
+				row := &actionsv1.PlayerAuras{TargetGuid: id, Complete: true, Revision: 3, Auras: []*actionsv1.ObservedAura{a}}
+				if tc.name == "absent on self" && id == fallbackSelf {
+					row.Auras = nil
+				}
+				if tc.name == "expired" {
+					a.RemainingMs = 0
+				}
+				obs.Support.PlayerAuras = append(obs.Support.PlayerAuras, row)
+			}
+			if tc.name == "unknown metadata" {
+				obs.Support.AuraSpells[tc.aura].MetadataKnown = false
+			}
+			view, _ := consumablePolicyFixture()
+			view["sessionId"], view["selfGuid"] = fallbackSession, "4"
+			for tick := 0; tick < 2; tick++ {
+				if tick == 1 {
+					if _, err := host.Reload(ctx, source+"\n-- same received auras", host.Status().Revision); err != nil {
+						t.Fatal(err)
+					}
+				}
+				seq, err := host.Enqueue(behavior.Event{Kind: "inventory_observation", Value: view})
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := host.Decide(ctx, map[string]any{"kind": "encounter", "observationSequence": p.observe(obs), "observationSequences": map[string]any{"inventory": fallbackGUID(seq)}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				act, _ := d.Output["action"].(map[string]any)
+				if tc.covered {
+					if act["capability"] != "movement_owner" || act["mode"] != "acquire" {
+						t.Fatalf("observed Prayer still displaced rest: %v", act)
+					}
+				} else if act["capability"] != "buff" || act["spellId"] != float64(tc.learned) || act["targetGuid"] != "4" {
+					t.Fatalf("uncovered recipient lost Fortitude: %v", act)
+				}
+			}
+		})
+	}
 }
 func buffPolicyObservation() map[string]any {
 	player := func(x float64) map[string]any {
@@ -48,6 +132,55 @@ func newBuffPolicy(t *testing.T, source string) *behavior.Session {
 	}
 	t.Cleanup(host.Close)
 	return host
+}
+
+func TestFortitudeServerRefusalAndFreshPrayerAcrossReload(t *testing.T) {
+	source := buffsPolicySource(t)
+	host := newBuffPolicy(t, source)
+	obs := buffPolicyObservation()
+	self := obs["players"].(map[string]any)["4"].(map[string]any)
+	self["classKnown"], self["classId"] = true, 5
+	s := obs["spells"].(map[string]any)["1244"].(map[string]any)
+	s["rank"], s["level"] = 5, 48
+	obs["spells"] = map[string]any{"10937": s}
+	ctx := context.Background()
+	d, err := host.Decide(ctx, obs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := d.Output["action"].(map[string]any); a["spellId"] != float64(10937) || a["targetGuid"] != "4" {
+		t.Fatal(a)
+	}
+	id, err := host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: "buffs-lua", ActionID: id, Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": "buff", "spell_id": 10937, "target_guid": "4", "phase": "server_rejected_no_replay"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	support := obs["support"].(map[string]any)
+	prayer := map[string]any{"spellId": 21562, "positive": true, "durationKnown": true, "remainingMs": 90000}
+	support["auraSpells"] = map[string]any{"21562": map[string]any{"metadataKnown": true, "familyId": 21562, "rank": 1, "level": 48}}
+	support["playerAuras"] = []any{
+		map[string]any{"targetGuid": "3", "complete": true, "auras": []any{prayer}},
+		map[string]any{"targetGuid": "4", "complete": true, "auras": []any{prayer}},
+	}
+	if a := decideBuff(t, host, obs); a != nil {
+		t.Fatal("cast into fresh Prayer", a)
+	}
+	if _, err := host.Reload(ctx, withClassModules(source+"\n-- retain the original refusal"), host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	obs["clock"].(map[string]any)["monotonicMs"] = 60000
+	if a := decideBuff(t, host, obs); a != nil {
+		t.Fatal("retry timer displaced observed Prayer", a)
+	}
+	// Only self actually lost the aura. Keep the separate recipient protected.
+	support["playerAuras"].([]any)[1].(map[string]any)["auras"] = []any{}
+	if a := decideBuff(t, host, obs); a["targetGuid"] != "4" || a["spellId"] != float64(10937) {
+		t.Fatal("needed buff did not resume", a)
+	}
 }
 func decideBuff(t *testing.T, host *behavior.Session, obs map[string]any) map[string]any {
 	t.Helper()
