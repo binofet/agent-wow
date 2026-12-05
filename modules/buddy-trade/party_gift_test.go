@@ -108,7 +108,7 @@ func TestPartyGiftRequiresCurrentPartySourceAndFreeCustody(t *testing.T) {
 				s.independent = true
 			}
 			result, err := s.WaterGift(context.Background(), r)
-			if change == "backpack" || change == "unrelated unknown metadata" {
+			if change == "backpack" || change == "unrelated unknown metadata" || change == "independent" {
 				if err != nil || result.GetPhase() != "REQUESTED" || f.count(opcode.CMSGInitiateTrade) != 1 {
 					t.Fatal(result, err)
 				}

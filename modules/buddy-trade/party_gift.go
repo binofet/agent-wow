@@ -163,9 +163,6 @@ func (s *Service) observeGift(ctx context.Context, r *tradev1.WaterGiftRequest) 
 }
 
 func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*tradev1.State, error) {
-	if s.independent {
-		return nil, status.Error(codes.FailedPrecondition, "trading is disabled in independent mode")
-	}
 	if !giftRequestValid(r, s.selfGUID) {
 		return nil, status.Error(codes.InvalidArgument, "exact party recipient, whole-stack terms and one source encoding required")
 	}
