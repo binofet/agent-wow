@@ -38,9 +38,10 @@ class ObserverTests(unittest.TestCase):
             if mutate:
                 mutate(method, params, value, count)
             return value
-        with patch.object(observer, "read", side_effect=read), patch.object(observer.time, "sleep"), \
+        with patch.object(observer, "read", side_effect=read), patch.object(observer.time, "sleep") as sleeper, \
              patch.object(observer.time, "monotonic", side_effect=range(100)):
             code = observer.observe(BINDING, emitted.append, once=once)
+            self.sleeps = sleeper.call_args_list
         return code, emitted, calls
 
     def test_current_watermark_skips_old_events_and_exports_sanitized_effect_semantics(self):
@@ -116,7 +117,8 @@ class ObserverTests(unittest.TestCase):
                 code, rows, _ = self.run_observer(mutate)
                 self.assertEqual(code, 2)
                 self.assertFalse(any(row["type"] == "monitoring_start" for row in rows))
-                self.assertEqual(rows[-1]["reason"], "configured_actor_membership_lost")
+                self.assertEqual(rows[-1]["reason"], "configured_actor_membership_unavailable")
+                self.assertEqual(rows[-1]["type"], "binding_gap_sample")
 
     def test_untrusted_json_decode_failure_keeps_generic_safe_diagnostic(self):
         def mutate(method, params, value, count):
@@ -168,12 +170,90 @@ class ObserverTests(unittest.TestCase):
     def test_continuous_sample_rechecks_party_and_stops_before_more_combat(self):
         def mutate(method, params, value, count):
             if method == "buddy-party.state" and count >= 1:
-                value["group"]["members"] = value["group"]["members"][:-1]
+                value["group"]["groupGuid"] = "8"
         code, rows, _ = self.run_observer(mutate, once=False)
         self.assertEqual(code, 2)
         self.assertTrue(any(row["type"] == "monitoring_start" for row in rows))
         self.assertFalse(any(row["type"] == "observation" for row in rows))
-        self.assertEqual(rows[-1]["reason"], "configured_actor_membership_lost")
+        self.assertEqual(rows[-1]["reason"], "known_different_group")
+
+    def test_temporary_context_loss_restores_original_cursor_and_labels_recovered_events(self):
+        edits = [lambda group: group.update(known=False), lambda group: group.update(inGroup=False),
+                 lambda group: group.update(groupGuid="0"),
+                 lambda group: group.update(members=group["members"][:-1])]
+        for edit in edits:
+            attempts = 0
+            def mutate(method, params, value, count):
+                nonlocal attempts
+                if method == "buddy-party.state":
+                    attempts += 1
+                    if attempts == 2:
+                        edit(value["group"])
+                if method == observer.METHODS[0] and count == 3:
+                    raise KeyboardInterrupt
+            code, rows, calls = self.run_observer(mutate, once=False)
+            self.assertEqual(code, 0)
+            gaps = [row for row in rows if row["type"] == "binding_gap_sample"]
+            self.assertEqual(len(gaps), 1)
+            self.assertEqual(gaps[0]["afterSequence"], "10")
+            self.assertEqual(gaps[0]["stateSamples"], "unknown")
+            self.assertFalse(set(gaps[0]) & {"actors", "targets", "support", "position"})
+            restored = next(row for row in rows if row["type"] == "binding_restored")
+            self.assertEqual(restored["afterSequence"], "10")
+            self.assertFalse(restored["uninterruptedBenchmark"])
+            event = next(row for row in rows if row["type"] == "observation")
+            self.assertEqual(event["sourceSequence"], "11")
+            self.assertEqual(event["groupContextGap"]["afterSequence"], "10")
+            self.assertEqual(event["groupContextGap"]["eventGroupContext"], "unverified")
+            self.assertEqual([params["afterSequence"] for method, params in calls if method == observer.METHODS[0]],
+                             ["0", "10", "11"])
+            self.assertTrue(any(call.args == (1,) for call in self.sleeps))
+            self.assertNotIn("PRIVATE", json.dumps(rows))
+
+    def test_initial_context_waits_for_verification_before_first_watermark(self):
+        attempts, head_attempts = 0, []
+        def mutate(method, params, value, count):
+            nonlocal attempts
+            if method == "buddy-party.state":
+                attempts += 1
+                if attempts == 1:
+                    value["group"].update(known=False, inGroup=False, groupGuid="0", members=[])
+            if method == observer.METHODS[0]:
+                head_attempts.append(attempts)
+                if count == 3:
+                    raise KeyboardInterrupt
+        code, rows, _ = self.run_observer(mutate, once=False)
+        self.assertEqual(code, 0)
+        self.assertGreaterEqual(head_attempts[0], 2)
+        self.assertEqual(rows[0]["type"], "binding_gap_sample")
+        self.assertIsNone(rows[0]["afterSequence"])
+        self.assertEqual(sum(row["type"] == "monitoring_start" for row in rows), 1)
+
+    def test_unavailable_once_returns_without_sleep_or_event_read(self):
+        def mutate(method, params, value, count):
+            if method == "buddy-party.state":
+                value["group"].update(known=False, inGroup=False, groupGuid="0", members=[])
+        code, rows, calls = self.run_observer(mutate)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[-1]["type"], "binding_gap_sample")
+        self.assertFalse(self.sleeps)
+        self.assertFalse(any(method == observer.METHODS[0] for method, _ in calls))
+
+    def test_changed_body_or_known_other_group_during_gap_cannot_auto_rebind(self):
+        for failure in ("body", "group"):
+            def mutate(method, params, value, count):
+                if count == 1 and method == "buddy-party.state":
+                    value["group"]["known"] = False
+                if count == 1 and method == "buddy-actions.encounter_observation":
+                    if failure == "body":
+                        value["sessionId"] = "replacement"
+                    else:
+                        value["party"]["group"]["groupGuid"] = "8"
+            code, rows, calls = self.run_observer(mutate, once=False)
+            self.assertEqual(code, 2)
+            self.assertEqual(rows[-1]["reason"], "observer_body_replaced" if failure == "body" else "known_different_group")
+            self.assertFalse(any(row["type"] in ("binding_restored", "observation") for row in rows))
+            self.assertFalse(self.sleeps)
 
     def test_false_online_then_true_continues_and_preserves_both_projection_flags(self):
         for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
@@ -210,9 +290,10 @@ class ObserverTests(unittest.TestCase):
 
     def test_group_roster_and_observer_self_have_exact_separate_diagnostics(self):
         cases = [
-            (lambda group: group.update(known=False), "group_unknown_or_changed"),
-            (lambda group: group.update(groupGuid="8"), "group_unknown_or_changed"),
-            (lambda group: group.update(members=group["members"][:-1]), "configured_actor_membership_lost"),
+            (lambda group: group.update(known=False), "group_context_unavailable"),
+            (lambda group: group.update(groupGuid="8"), "known_different_group"),
+            (lambda group: group.update(members=group["members"][:-1]), "configured_actor_membership_unavailable"),
+            (lambda group: group["members"].append(group["members"][0]), "invalid_actor_roster"),
             (lambda group: group["members"][0].update(self=False), "observer_self_mismatch"),
             (lambda group: group["members"][1].update(self=True), "observer_self_mismatch"),
         ]
