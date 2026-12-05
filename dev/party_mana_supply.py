@@ -58,6 +58,20 @@ def _trade_state_revision(view,catalog,identity):
     trade['revision']='0' # Canonical protobuf JSON representation of uint64 zero.
 
 
+def _trade_counter_zeros(trade,catalog,identity,method='buddy-trade.state'):
+    # Omitted proto3 counters are zero only under this exact reflected State.
+    if (not isinstance(trade,dict) or trade.get('sessionId')!=identity['sessionId']
+            or not isinstance(trade.get('phase'),str) or not trade['phase']):return
+    methods=[row for row in catalog['methods'] if isinstance(row,dict) and row.get('name')==method]
+    schema=catalog['messages'].get(methods[0].get('outputType'),{}) if len(methods)==1 else {}
+    for name in ('transportWrites','completedTrades'):
+        fields=[row for row in schema.get('fields',[]) if isinstance(row,dict) and row.get('name')==name]
+        if (name not in trade and len(fields)==1 and fields[0].get('kind')=='uint64'
+                and all(fields[0].get(key) is False for key in ('repeated','map','optional','required'))
+                and fields[0].get('hasDefault',False) is False and not fields[0].get('oneof')):
+            trade[name]='0'
+
+
 def _metadata(rpc,mage,observations):
     toolkit=mage.get('spell_toolkit')
     if toolkit is None:toolkit=rpc(MIRA,'buddy-actions.spell_toolkit',{})
@@ -139,7 +153,9 @@ def _evaluate(rpc,observations,state,bridge,now_ms,query=None):
     for port,guid in RECIPIENTS.items():
         if port in observations:identities[port]=_identity(observations[port],guid)
     catalogs={str(port):_catalog(rpc,port,body) for port,body in identities.items()}
-    for port,body in identities.items():_trade_state_revision(views[str(port)],catalogs[str(port)],body)
+    for port,body in identities.items():
+        _trade_state_revision(views[str(port)],catalogs[str(port)],body)
+        _trade_counter_zeros(views[str(port)].get('trade'),catalogs[str(port)],body)
     toolkit,metadata=_metadata(rpc,mage,observations);views[str(MIRA)]['spell_toolkit']=toolkit
     wrapped=('local policy=(function()\n'+source+'\nend)()\nreturn {decide=function(input) '
         'if type(policy.mana_supply_plan)~="function" then return {available=false} end '
@@ -204,6 +220,33 @@ def _create_item_refusal(error,port,method):
     return {key:copy.deepcopy(data[key]) for key in ('module','method','grpc_status','grpc_message')}
 
 
+# These public WaterGift returns all precede sendGift. Nested dependency errors,
+# generic FailedPrecondition and older private-handler messages prove nothing.
+_GIFT_PREFLIGHT = {
+    'FailedPrecondition': frozenset({
+        'trading is disabled in independent mode',
+        'trade session or revision changed',
+        'trade or inventory operation already active',
+        'current party and body visit required',
+        'current stopped living party participants outside combat required',
+        'party gift recipient outside observed trade range',
+        'original whole carried stack or inventory revision changed',
+        'party gift body, visit, lease or party changed',
+    }),
+    'InvalidArgument': frozenset({'exact party recipient, whole-stack terms and one source encoding required'}),
+}
+
+def _gift_admission_refusal(error,port,method):
+    if not isinstance(error,runtime.RPCRejected) or method!='buddy-trade.water_gift':return None
+    data=error.data
+    if (error.method!=method or error.url!=f'http://127.0.0.1:{port}/rpc' or error.code!=-32000
+            or not isinstance(data,dict) or data.get('module')!='buddy-trade'
+            or data.get('method')!='water_gift' or not isinstance(data.get('grpc_status'),str)
+            or not isinstance(data.get('grpc_message'),str)
+            or data['grpc_message'] not in _GIFT_PREFLIGHT.get(data['grpc_status'],())):return None
+    return {key:copy.deepcopy(data[key]) for key in ('module','method','grpc_status','grpc_message')}
+
+
 def _persist(persist,state):
     if persist is None:return # Existing in-memory callers retain their API.
     try:
@@ -263,14 +306,20 @@ def maintain_supply(rpc,observations,state,*,bridge=None,now_ms=None,persist=Non
                 reply=rpc(int(action['port']),action['method'],action['params'])
             except runtime.RPCRejected as error:
                 refusal=_create_item_refusal(error,port,action['method'])
+                reason='create_item_failed_precondition'
+                if refusal is None:
+                    refusal=_gift_admission_refusal(error,port,action['method'])
+                    reason='water_gift_admission_rejected'
                 if refusal is None:raise
                 settled=copy.deepcopy(state)
                 settled['last']=dict(id=action['id'],outcome='not_dispatched',
-                    reason='create_item_failed_precondition',rejection=refusal)
+                    reason=reason,rejection=refusal)
                 settled['phase']='water_supply_not_dispatched'
                 _persist(persist,settled) # Failed storage retains original UNKNOWN.
                 state.clear();state.update(settled)
                 return state['phase']
+            if action['method']=='buddy-trade.water_gift':
+                _trade_counter_zeros(reply,catalog,identities[port],action['method'])
             settled=copy.deepcopy(state)
             settled['last']=dict(id=action['id'],outcome='rpc_result',result=reply)
             _persist(persist,settled) # Never use an unpersisted reply next turn.
