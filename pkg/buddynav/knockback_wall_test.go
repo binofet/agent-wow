@@ -12,7 +12,12 @@ import (
 func TestKnockbackWallStopsHorizontalButRequiresMeasuredFloor(t *testing.T) {
 	for _, mode := range []string{"wall", "floor_only", "ceiling", "unknown_wall"} {
 		t.Run(mode, func(t *testing.T) {
-			stop := &knockbackHorizontalStop{wall: func(Point, Point, float64) (bool, error) { return mode == "wall", nil }}
+			stop := &knockbackHorizontalStop{sweep: func(a, b Point) (knockbackBodyContact, bool, error) {
+				if mode != "wall" || a.X >= 1 || b.X < 1 {
+					return knockbackBodyContact{}, false, nil
+				}
+				return knockbackBodyContact{wall: true, normal: Point{X: -1}, fraction: float64((1 - a.X) / (b.X - a.X))}, true, nil
+			}}
 			floor := func(p Point, above, below float32) (float32, bool, error) {
 				return 0, 0 >= p.Z-below && 0 <= p.Z+above, nil
 			}
@@ -80,12 +85,23 @@ func TestCopiedWestKnockbackWallFindsRealFloor(t *testing.T) {
 	}
 	start := Point{37.30794906616211, 194.79364013671875, -3.474928855895996}
 	bearing := math.Atan2(float64(float32(-.8769416213035583)), float64(float32(-.4805968403816223)))
-	path, err := PlanKnockbackContext(context.Background(), dir, 429, start, bearing, 12.5, -float64(float32(-20.399999618530273)))
+	contact, err := PlanKnockbackContactContext(context.Background(), dir, 429, start, bearing, 12.5, -float64(float32(-20.399999618530273)))
+	path := contact.Path
 	if err != nil || len(path) < 2 {
 		t.Fatal("actual impulse did not reach a physical floor", err, path)
 	}
 	last := path[len(path)-1]
-	if last.Swimming || math.Abs(float64(last.Point.Z)-float64(start.Z)) > .05 || last.At < 2*time.Second || last.At > 2200*time.Millisecond || last.Point.Y < 183 || last.Point.Y > 185 {
-		t.Fatal("wrong floor/flight at blocked wall", last)
+	impact := contact.Impact
+	if impact == nil || impact.RestartFall || impact.AtMs < 900 || impact.AtMs > 1100 {
+		t.Fatal("original rising side contact lost its vertical flight", impact)
+	}
+	at := time.Duration(impact.AtMs) * time.Millisecond
+	vx, vy := 12.5*math.Cos(bearing), 12.5*math.Sin(bearing)
+	tx, ty := impact.Tangent(vx, vy)
+	wantX := float64(start.X) + vx*at.Seconds() + tx*(last.At-at).Seconds()
+	wantY := float64(start.Y) + vy*at.Seconds() + ty*(last.At-at).Seconds()
+	if last.Swimming || math.Abs(float64(last.Point.Z)-float64(start.Z)) > .05 || last.At < 2*time.Second || last.At > 2200*time.Millisecond || last.FallTime != last.At ||
+		math.Hypot(tx, ty) < 1 || math.Hypot(float64(last.Point.X)-wantX, float64(last.Point.Y)-wantY) > .01 {
+		t.Fatal("wrong floor, slide or elapsed fall at wall", last, impact)
 	}
 }

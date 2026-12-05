@@ -69,7 +69,12 @@ func (s *Service) measureKnockback(ctx context.Context, packet *modv1.WorldPacke
 		contact.Flags = movementinfo.SwimmingFlag
 		contact.PitchPresent = true
 	}
-	wire, err := movementinfo.MeasuredKnockbackContact(self, contact, plan.HorizontalStopped, uint32(plan.HorizontalStopAt/time.Millisecond))
+	var wire []byte
+	if plan.Impact != nil {
+		wire, err = movementinfo.MeasuredSlidingKnockbackContact(self, contact, *plan.Impact)
+	} else {
+		wire, err = movementinfo.MeasuredKnockbackContact(self, contact, plan.HorizontalStopped, uint32(plan.HorizontalStopAt/time.Millisecond))
+	}
 	if err == nil {
 		_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.KnockbackContactTrailer, string(wire)))
 	}

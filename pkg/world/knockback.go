@@ -39,6 +39,7 @@ type knockbackMotion struct {
 	finished       bool
 	firstFallFrame bool
 	horizontalStop *time.Duration
+	impact         *movementinfo.KnockbackImpact
 }
 
 // All fields are protected by the Session mutex. A new received order
@@ -47,6 +48,7 @@ type knockbackReports struct {
 	order, ack, land  *modv1.WorldPacket
 	contact           *movementinfo.Info
 	horizontalStop    *uint32
+	impact            *movementinfo.KnockbackImpact
 	observedPlacement bool
 }
 
@@ -97,7 +99,7 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 	if len(data) > movementinfo.MaxMeasuredKnockbackContact || order.GetTransportScope() == nil {
 		return
 	}
-	i, stop, ok := movementinfo.ReadMeasuredKnockbackContact(data, order.TransportScope.SelfGuid)
+	i, stop, impact, ok := movementinfo.ReadKnockbackMeasurement(data, order.TransportScope.SelfGuid)
 	if !ok || i.Time == 0 || i.ExtraFlags != 0 || i.FallTime != 0 || !(i.Flags == 0 || i.BodyWaterEntry(false)) {
 		return
 	}
@@ -109,23 +111,46 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 	}
 	r.contact = &i
 	r.horizontalStop = stop
+	r.impact = impact
 	select {
 	case s.knockbackReady <- struct{}{}:
 	default:
 	}
 }
 
-func (k *knockbackMotion) point(age time.Duration) buddynav.Point {
+func (k *knockbackMotion) airborne(age time.Duration) movementinfo.Info {
 	i := k.launch
-	start := buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
-	// Knockback.Launch preserves the ordered world X then Y on the wire.
-	bearing := math.Atan2(float64(i.Jump.CosAngle), float64(i.Jump.SinAngle))
-	point := buddynav.KnockbackPoint(start, bearing, float64(i.Jump.XYSpeed), -float64(i.Jump.Velocity), age)
-	if k.horizontalStop != nil && age >= *k.horizontalStop {
-		clipped := buddynav.KnockbackPoint(start, bearing, float64(i.Jump.XYSpeed), -float64(i.Jump.Velocity), *k.horizontalStop)
-		point.X, point.Y = clipped.X, clipped.Y
+	// Ordered world X and Y occupy the two historical jump direction words.
+	flight := buddynav.KnockbackFlight{Start: buddynav.Point{X: i.X, Y: i.Y, Z: i.Z},
+		Bearing: math.Atan2(float64(i.Jump.CosAngle), float64(i.Jump.SinAngle)),
+		Speed:   float64(i.Jump.XYSpeed), Vertical: -float64(i.Jump.Velocity)}
+	phaseAge := age
+	if impact := k.impact; impact != nil && age >= time.Duration(impact.AtMs)*time.Millisecond {
+		phaseAge -= time.Duration(impact.AtMs) * time.Millisecond
+		flight = flight.Slide(*impact)
+		i.Jump.XYSpeed = float32(flight.Speed)
+		if flight.Speed > 0 {
+			i.Jump.SinAngle, i.Jump.CosAngle = float32(math.Cos(flight.Bearing)), float32(math.Sin(flight.Bearing))
+		}
+		if impact.RestartFall {
+			i.Jump.Velocity = 0
+			i.Flags |= 0x2000 // FALLING_FAR
+		}
 	}
-	return point
+	point := flight.Point(phaseAge)
+	i.FallTime = uint32((phaseAge + flight.FallAge).Milliseconds())
+	if k.horizontalStop != nil && age >= *k.horizontalStop {
+		clipped := flight.Point(*k.horizontalStop)
+		point.X, point.Y = clipped.X, clipped.Y
+		i.Jump.XYSpeed = 0
+	}
+	i.X, i.Y, i.Z = point.X, point.Y, point.Z
+	return i
+}
+
+func (k *knockbackMotion) point(age time.Duration) buddynav.Point {
+	i := k.airborne(age)
+	return buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
 }
 
 func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string) {
@@ -280,6 +305,16 @@ func (e *engine) startKnockbackPlan() {
 	i := r.contact
 	age := time.Duration(i.Time) * time.Millisecond
 	candidate := *k
+	if impact := r.impact; impact != nil {
+		at := time.Duration(impact.AtMs) * time.Millisecond
+		j := k.launch.Jump
+		intoWall := float64(j.SinAngle)*float64(impact.NormalX) + float64(j.CosAngle)*float64(impact.NormalY)
+		if k.source.Opcode != opcode.SMSGMoveKnockBack || j.XYSpeed <= 0 || intoWall >= 0 || at >= age ||
+			impact.RestartFall && -float64(j.Velocity) < buddynav.BodyGravity*at.Seconds() {
+			return
+		}
+		candidate.impact = impact
+	}
 	if r.horizontalStop != nil {
 		at := time.Duration(*r.horizontalStop) * time.Millisecond
 		if k.launch.Jump.XYSpeed <= 0 || at >= age {
@@ -308,6 +343,7 @@ func (e *engine) startKnockbackPlan() {
 	}
 	k.contact = i
 	k.horizontalStop = candidate.horizontalStop
+	k.impact = candidate.impact
 	k.next = time.After(0)
 }
 
@@ -324,26 +360,20 @@ func (e *engine) advanceKnockback() error {
 		// at the first physical falling frame even if geometry arrived late.
 		k.launch.Time, age = e.timestamp(), 0
 	}
-	i := k.launch
+	i := k.airborne(min(age, end))
 	op := uint32(opcode.MSGMoveHeartbeat)
 	final := age >= end
 	if final {
+		fallAge := i.FallTime
 		i = *k.contact
 		age = end
 		op = opcode.MSGMoveFallLand
 		// The realm's HandleFall consumes elapsed milliseconds even though the
 		// terminal frame no longer carries FALLING or its optional jump fields.
-		i.FallTime = uint32(age.Milliseconds())
+		i.FallTime = fallAge
 		if i.PitchPresent {
 			i.FallTime = 0
 			op = opcode.MSGMoveStartSwim
-		}
-	} else {
-		q := k.point(age)
-		i.X, i.Y, i.Z = q.X, q.Y, q.Z
-		i.FallTime = uint32(age.Milliseconds())
-		if k.horizontalStop != nil && age >= *k.horizontalStop {
-			i.Jump.XYSpeed = 0
 		}
 	}
 	i.Time = k.launch.Time + uint32(age.Milliseconds())
@@ -376,6 +406,12 @@ func (e *engine) advanceKnockback() error {
 		next := min(age+100*time.Millisecond, end)
 		if k.horizontalStop != nil && age < *k.horizontalStop {
 			next = min(next, *k.horizontalStop)
+		}
+		if k.impact != nil {
+			at := time.Duration(k.impact.AtMs) * time.Millisecond
+			if age < at {
+				next = min(next, at)
+			}
 		}
 		k.next = time.After(max(0, time.Until(k.start.Add(next))))
 	}
