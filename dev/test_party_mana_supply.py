@@ -112,6 +112,11 @@ class SupplyTest(unittest.TestCase):
         state={};self.assertEqual(self.turn(state),'recipient_water_reservation_requested')
         self.assertEqual(self.turn(state),'water_gift_offer_requested');return state
 
+    def correlate_completed_gift(self,state):
+        p=state['memory']['pending']
+        self.mira['trade']['ownRequestedItems']=[dict(itemGuid=p['itemGuid'],entry=p['entry'],count=p['count'],metadataKnown=True)]
+        self.arlen['trade']['partnerItems']=[dict(entry=p['entry'],count=p['count'],metadataKnown=True)]
+
     def cleanup_fixture(self):
         carried(self.mira,2136,8)
         row=self.arlen['inventory']['inventoryBags'][0]['slots'][0]
@@ -388,12 +393,118 @@ class SupplyTest(unittest.TestCase):
         self.mira['actions']['lastSpellOperation']['phase']='outcome_unconfirmed_no_retry';self.calls.clear()
         self.assertEqual(self.turn({}),'conjure_outcome_unconfirmed');self.assertEqual(self.calls,[])
 
+    def unknown_donor(self):
+        carried(self.mira,2136,8);state={}
+        self.assertEqual(self.turn(state),'recipient_water_reservation_requested')
+        self.fail_method='buddy-trade.water_gift'
+        self.assertEqual(self.turn(state),'water_supply_rpc_unconfirmed')
+        self.assertEqual(state['memory']['pending']['stage'],'offered')
+        return state
+
+    def test_distinct_same_peer_completion_never_resolves_original_unknown(self):
+        state=self.unknown_donor();original=copy.deepcopy(state['memory']['pending'])
+        for view,partner in ((self.mira,'1'),(self.arlen,'4')):
+            view['trade'].update(phase='COMPLETE',partnerGuid=partner,lastServerStatus=8,completedTrades='1')
+        self.mira['trade']['ownRequestedItems']=[dict(itemGuid=str(0x4000000000000042),entry=8079,count=10,metadataKnown=True)]
+        self.arlen['trade']['partnerItems']=[dict(entry=8079,count=10,metadataKnown=True)]
+        self.assertEqual(self.turn(state),'water_gift_outcome_unconfirmed')
+        self.assertEqual(state['memory']['pending'],original)
+        self.assertEqual(len(self.calls),2)
+
+    def test_explicit_distinct_intent_preserves_unknown_and_excludes_original_stack(self):
+        state=self.unknown_donor();original=copy.deepcopy(state['memory']['pending']);unknown=copy.deepcopy(state['last'])
+        self.fail_method=None
+        for v in (self.mira,self.arlen):v['trade'].update(phase='IDLE',waterGiftArmed=False)
+        new=copy.deepcopy(self.mira['world']['backpack'][0]);new.update(slot=9,itemGuid=str(0x4000000000000042))
+        self.mira['world']['backpack'].append(new)
+        state['request']=dict(id='independent-restock',sessionId='aw-4',groupGuid='77',recipientGuids=['1'],supersedesActionId=original['actionId'])
+        self.assertEqual(self.turn(state),'recipient_water_reservation_requested')
+        tombstone=copy.deepcopy(state['memory']['unresolvedGifts'][0])
+        self.assertEqual(tombstone['pending'],original);self.assertEqual(tombstone['last'],unknown)
+        self.assertEqual(tombstone['reason'],'explicit_new_intent_original_unknown')
+        self.assertNotEqual(state['memory']['pending']['itemGuid'],original['itemGuid'])
+        # Export/import is the real host's persisted JSON path; no private state reset.
+        state=json.loads(json.dumps(state))
+        self.assertEqual(self.turn(state),'water_gift_offer_requested')
+        self.assertEqual(self.calls[-1][2]['expectedItemGuid'],new['itemGuid'])
+        for view,partner in ((self.mira,'1'),(self.arlen,'4')):
+            view['trade'].update(phase='COMPLETE',partnerGuid=partner,lastServerStatus=8,completedTrades='1')
+        self.correlate_completed_gift(state)
+        self.assertEqual(self.turn(state),'server_confirmed_peer_trade')
+        self.assertEqual(state['memory']['unresolvedGifts'][0],tombstone)
+        self.assertEqual(state['memory']['completedRequestId'],'independent-restock')
+
+    def test_replaced_body_retains_offered_unknown_and_holds_at_retention_cap(self):
+        for who in ('mage','recipient','full'):
+            with self.subTest(who=who):
+                self.__dict__.pop('rpc',None) # Each synthetic body uses its own original transport.
+                self.setUp();state=self.unknown_donor();original=copy.deepcopy(state['memory']['pending']);last=copy.deepcopy(state['last'])
+                replaced=self.mira if who=='mage' else self.arlen
+                for name in ('actions','inventory','party','trade'):replaced[name]['sessionId']='new-body'
+                if who=='mage':
+                    self.toolkit['sessionId']='new-body'
+                    base_rpc=self.rpc
+                    def current_rpc(port,method,params):
+                        result=base_rpc(port,method,params)
+                        if port==8087 and method in ('session.policy_source','session.attach','buddy-trade.lookup_items'):
+                            result['sessionId']='new-body'
+                        return result
+                    self.rpc=current_rpc
+                if who=='full':state['memory']['unresolvedGifts']=[dict(pending=copy.deepcopy(original),last=copy.deepcopy(last)) for _ in range(16)]
+                phase=self.turn(state)
+                if who=='full':
+                    self.assertEqual(phase,'unresolved_supply_retention_full');self.assertEqual(state['memory']['pending'],original)
+                    self.assertEqual(len(state['memory']['unresolvedGifts']),16)
+                else:
+                    self.assertEqual(phase,'previous_body_replaced_unknown_retained');self.assertNotIn('pending',state['memory'])
+                    retained=state['memory']['unresolvedGifts'][0]
+                    self.assertEqual(retained,dict(pending=original,last=last,reason='previous_body_replaced_original_unknown'))
+                    state=json.loads(json.dumps(state))
+                    for _ in range(2):self.turn(state)
+                    self.assertEqual(state['memory']['unresolvedGifts'][0],retained)
+                self.assertEqual(len(self.calls),2)
+
+    def test_supersession_requires_exact_unknown_current_idle_party(self):
+        for fault in ('action','session','group','recipient','armed','active','original_not_unknown'):
+            with self.subTest(fault=fault):
+                self.setUp();state=self.unknown_donor();old=copy.deepcopy(state['memory']['pending'])
+                for v in (self.mira,self.arlen):v['trade'].update(phase='IDLE',waterGiftArmed=False)
+                state['request']=dict(id='new-explicit',sessionId='aw-4',groupGuid='77',recipientGuids=['1'],supersedesActionId=old['actionId'])
+                if fault=='action':state['request']['supersedesActionId']='foreign'
+                elif fault=='session':state['request']['sessionId']='old-body'
+                elif fault=='group':state['request']['groupGuid']='other'
+                elif fault=='recipient':state['request']['recipientGuids']=['999']
+                elif fault=='armed':self.arlen['trade']['waterGiftArmed']=True
+                elif fault=='active':self.mira['trade']['phase']='OPEN'
+                elif fault=='original_not_unknown':state['last']['outcome']='rpc_result'
+                self.turn(state)
+                self.assertEqual(state['memory']['pending'],old)
+                self.assertFalse(state['memory'].get('unresolvedGifts'))
+                self.assertEqual(len(self.calls),2)
+
+    def test_completed_gift_requires_exact_donor_and_receiver_items(self):
+        for fault in ('guid','entry','count','missing','recipient','reply'):
+            with self.subTest(fault=fault):
+                self.setUp();carried(self.mira,2136,8);state=self.gift();old=copy.deepcopy(state['memory']['pending'])
+                for view,partner in ((self.mira,'1'),(self.arlen,'4')):
+                    view['trade'].update(phase='COMPLETE',partnerGuid=partner,lastServerStatus=8,completedTrades='1')
+                self.correlate_completed_gift(state)
+                if fault=='guid':self.mira['trade']['ownRequestedItems'][0]['itemGuid']=str(0x4000000000000042)
+                elif fault=='entry':self.mira['trade']['ownRequestedItems'][0]['entry']=8079
+                elif fault=='count':self.mira['trade']['ownRequestedItems'][0]['count']=12
+                elif fault=='missing':self.mira['trade'].pop('ownRequestedItems')
+                elif fault=='recipient':self.arlen['trade']['partnerItems'][0]['entry']=8079
+                elif fault=='reply':state['last']['result']['sessionId']='other-body'
+                self.assertEqual(self.turn(state),'awaiting_peer_trade')
+                self.assertEqual(state['memory']['pending'],old)
+
     def test_completion_uses_native_transaction_not_brittle_whole_inventory_conservation(self):
         carried(self.mira,2136,8);state=self.gift()
         for view,partner in [(self.mira,'1'),(self.arlen,'4')]:
             view['trade'].update(phase='COMPLETE',partnerGuid=partner,lastServerStatus=8,completedTrades='1')
         self.arlen['inventory']['manaDrinkCount']=7 # One received drink already consumed.
         self.mira['inventory']['manaDrinkCount']=15 # Another stack was created/looted.
+        self.correlate_completed_gift(state)
         self.assertEqual(self.turn(state,now=3000),'server_confirmed_peer_trade')
         self.assertNotIn('pending',state['memory']);self.assertEqual(len(self.calls),2)
 
@@ -480,6 +591,7 @@ class SupplyTest(unittest.TestCase):
         self.assertNotIn('partnerGuid',self.arlen['trade'])
         for view,partner in ((self.mira,'1'),(self.arlen,'4')):
             view['trade'].update(phase='COMPLETE',partnerGuid=partner,lastServerStatus=8,completedTrades='1')
+        self.correlate_completed_gift(state)
         self.assertEqual(self.turn(state),'server_confirmed_peer_trade');self.assertNotIn('pending',state['memory'])
 
     def test_native_idle_anonymous_arm_expired_without_donor_replay(self):
@@ -532,6 +644,7 @@ class SupplyTest(unittest.TestCase):
         self.assertEqual(self.turn(state),'water_gift_offer_requested')
         for view,partner in [(self.mira,'1'),(self.arlen,'4')]:
             view['trade'].update(phase='COMPLETE',partnerGuid=partner,lastServerStatus=8,completedTrades='1',waterGiftArmed=False)
+        self.correlate_completed_gift(state)
         self.assertEqual(self.turn(state),'server_confirmed_peer_trade')
         self.assertEqual(state['memory']['completedRequestId'],'owner-water-1');self.assertNotIn('request',state['memory'])
         self.assertEqual(self.turn(state,now=5000),'water_stock_sufficient');self.assertEqual(len(self.calls),2)

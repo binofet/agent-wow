@@ -36,7 +36,7 @@ local function water(s) return effect(s,82) end
 local function positive(a)
     return a.positive==true and (not a.durationKnown or (a.remainingMs or 0)>0)
 end
-local function observed_buff(obs,target,spell)
+local function observed_buff(obs,target,spell,class_buffs)
     local support=obs.support or {}
     for _,row in ipairs(support.playerAuras or {}) do
         if row.targetGuid==target then
@@ -46,7 +46,8 @@ local function observed_buff(obs,target,spell)
                     local same=known.familyId==spell.familyId and (known.rank or 0)>=(spell.rank or 0)
                     if water(spell) then
                         if water(known) and (not aura.durationKnown or (aura.remainingMs or 0)>=M.tuning.water_refresh_ms) then return true end
-                    elseif same or alternate_stronger(known,spell) then return true end
+                    elseif same or alternate_stronger(known,spell) or
+                       class_buffs.covered_by and class_buffs.covered_by(spell,known) then return true end
                 end
             end
         end
@@ -181,7 +182,7 @@ function M.choose(obs,frame,following)
                 if (self.power or 0)>=(s.cost or 0)+reserve and
                    p and not (state.refusedTargets and state.refusedTargets[target]) and
                    (target==obs.selfGuid or s.targetRule=='ally') and mana_ok and follow_range_ok(following,self,target==obs.selfGuid,p,s) and
-                   (not retry or now>=retry.at) and not observed_buff(obs,target,s) then
+                   (not retry or now>=retry.at) and not observed_buff(obs,target,s,class_buffs) then
                     local candidate={target=target,spell=s,water=wet,selfOnly=s.targetRule=='self',selfTarget=target==obs.selfGuid}
                     if prefer(candidate,best) then best=candidate end
                 end
