@@ -142,6 +142,60 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertIn('[Other]', copied)
         self.assertEqual((prefix / "user.reg").read_text(), original)
 
+    def test_relocated_prefix_has_private_dll_bytes_and_fresh_drive_mappings(self):
+        runtime, work = self.root / "proton", self.root / "work"
+        source = runtime / "files/share/default_pfx"
+        (source / "drive_c/windows/system32").mkdir(parents=True)
+        library = runtime / "files/lib/wine/x86_64-windows/kernel32.dll"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"synthetic runtime DLL")
+        link = source / "drive_c/windows/system32/kernel32.dll"
+        link.symlink_to("../../../../../lib/wine/x86_64-windows/kernel32.dll")
+        (source / "user.reg").write_text("WINE REGISTRY Version 2\n")
+        (source / "dosdevices").mkdir()
+        (source / "dosdevices/z:").symlink_to("/")  # Must not traverse an existing root drive.
+        (work / ".proton").mkdir(parents=True)
+        prepare_prefix(work, runtime / "proton")
+        copied = work / ".proton/pfx"
+        dll = copied / "drive_c/windows/system32/kernel32.dll"
+        self.assertFalse(dll.is_symlink())
+        self.assertEqual(dll.read_bytes(), library.read_bytes())
+        self.assertNotEqual(dll.stat().st_ino, library.stat().st_ino)
+        self.assertEqual(os.readlink(copied / "dosdevices/c:"), "../drive_c")
+        self.assertEqual(os.readlink(copied / "dosdevices/z:"), "/")
+        self.assertEqual((copied / "dosdevices/c:").resolve(), copied / "drive_c")
+        self.assertIn('"Graphics"="null"', (copied / "user.reg").read_text())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(library.read_bytes(), b"synthetic runtime DLL")
+        self.assertNotIn("null", (source / "user.reg").read_text())
+        with self.assertRaises(FileExistsError):
+            prepare_prefix(work, runtime / "proton")
+
+    def test_invalid_prefix_links_refuse_before_any_copy(self):
+        for variant in ("missing", "escape", "loop", "directory"):
+            with self.subTest(variant=variant):
+                runtime, work = self.root / variant, self.root / (variant + "-work")
+                source = runtime / "files/share/default_pfx"
+                source.mkdir(parents=True)
+                (source / "user.reg").write_text("registry")
+                (work / ".proton").mkdir(parents=True)
+                link = source / "invalid"
+                if variant == "missing":
+                    link.symlink_to("missing-file")
+                elif variant == "escape":
+                    outside = self.root / "outside.dll"
+                    outside.write_bytes(b"unrelated file")
+                    link.symlink_to(outside)
+                elif variant == "loop":
+                    link.symlink_to("invalid")
+                else:
+                    directory = runtime / "some-directory"
+                    directory.mkdir()
+                    link.symlink_to(directory, target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    prepare_prefix(work, runtime / "proton")
+                self.assertFalse((work / ".proton/pfx").exists())
+
     def test_reused_template_backend_is_replaced_only_in_offscreen_mode(self):
         source = self.launcher("--render-backend", "dxvk")
         template, work, proton = source["TEMPLATE"], source["WORK"], source["PROTON"]

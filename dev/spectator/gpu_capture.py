@@ -110,7 +110,42 @@ def verify_runtime(manifest, proton, wineserver):
 
 def prepare_prefix(work, proton):
     prefix = work / ".proton/pfx"
-    shutil.copytree(proton.parent / "files/share/default_pfx", prefix, symlinks=True)
+    runtime = proton.parent.resolve(strict=True)
+    source = runtime / "files/share/default_pfx"
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError("the installed default prefix must be a regular directory")
+
+    def runtime_file(path):
+        try:
+            target = path.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise ValueError("default prefix has a missing or looping file target") from error
+        if not target.is_relative_to(runtime) or not target.is_file():
+            raise ValueError("default prefix files must resolve inside the installed runtime")
+        return target
+
+    # Installed DLL links leave default_pfx for the adjacent runtime library
+    # directories. Validate the closure before copying; their relative links
+    # cannot be retained in an unrelated run directory. Drive mappings are made
+    # afresh below, so never traverse a template Z: or copy its other mappings.
+    for directory, names, files in os.walk(source, followlinks=False):
+        if Path(directory) == source:
+            names[:] = [name for name in names if name != "dosdevices"]
+            files = [name for name in files if name != "dosdevices"]
+        if any((Path(directory) / name).is_symlink() for name in names):
+            raise ValueError("default prefix directory links are unsupported")
+        for name in files:
+            runtime_file(Path(directory) / name)
+
+    def copy_file(original, destination):
+        return shutil.copy2(runtime_file(Path(original)), destination)
+
+    shutil.copytree(source, prefix, symlinks=False, copy_function=copy_file,
+                    ignore=lambda directory, _: ["dosdevices"] if Path(directory) == source else [])
+    drives = prefix / "dosdevices"
+    drives.mkdir()
+    (drives / "c:").symlink_to("../drive_c", target_is_directory=True)
+    (drives / "z:").symlink_to("/", target_is_directory=True)
     registry = prefix / "user.reg"
     if registry.is_symlink():
         raise ValueError("the copied default user registry is a symbolic link")
