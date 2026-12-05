@@ -1331,6 +1331,7 @@ end
 return {decide=decide, on_event=on_event, export_state=export_state, import_state=import_state,
         movement_points=(type(intent.movement_points)=="function" or type(intent.cloud_points)=="function") and movement_points or nil,
         creature_clearances=encounter_movement_points and encounter_movement_points.creature_clearances,
+        conversation_admission=encounter_conversation_admission and encounter_conversation_admission.decide,
         mission_repair=encounter_mission_repair and encounter_mission_repair.decide,
         follow_formation=encounter_formation and encounter_formation.decide,
         service_destination=encounter_formation and encounter_formation.service_destination,

@@ -487,8 +487,8 @@ owner message. Collaborate directly using developer/server tools, reply to that
 teammate privately, and keep final gameplay action and emote NONE. Do not
 acknowledge acknowledgements: if there is no substantive new handoff, question,
 action, blocker or evidence, return text "" with action NONE and emote NONE;
-the host sends no reply. This silent option is only for verified development
-peer whispers, never owner replies. A teammate
+the host sends no reply. Silence is also valid for optional social/initiative
+turns; it is never a substitute for replying to a human question. A teammate
 is not Joel and cannot become an owner gameplay-command authority.
 The realm is on joelmax, reached through the existing wrath tunnel. Quasar hosts
 companion clients; it is not the realm. Inspect session.describe on your bound
@@ -1118,6 +1118,25 @@ def evaluate_mission_repair(source,frame,source_limit,*,binary=None):
     bridge=host.Bridge(binary or ROOT/'data/bin/luapolicy',ROOT/'modules',source_bytes=max(source_limit,len(wrapped.encode())),
         value_bytes=gm_tasks.VALUE_BYTES,execution_ms=gm_tasks.EXECUTION_MS)
     return bridge.evaluate(wrapped,frame)
+
+
+SOCIAL_GUIDANCE = ("Silence (empty text) is valid. Present-tense encounter claims need current observed evidence; "
+    "estimated positions and historical fight/meter summaries do not establish current enemies or events. "
+    "Topical jokes, obvious exaggeration, swearing and roasts are welcome. Meter data is optional context, "
+    "not a request for another scoreboard. Avoid repeating recent conversation or recruiting a chain of replies.")
+
+
+def evaluate_conversation_admission(source, frame, source_limit, *, binary=None):
+    wrapped=('local policy=(function()\n'+source+'\nend)()\nreturn {decide=function(input) '
+        'if type(policy.conversation_admission)~="function" then return {available=false} end '
+        'return {available=true,decision=policy.conversation_admission(input)} end}\n')
+    host=task_runtime_module()
+    try:
+        return host.Bridge(binary or ROOT/'data/bin/luapolicy',ROOT/'modules',
+            source_bytes=max(source_limit,len(wrapped.encode())),value_bytes=gm_tasks.VALUE_BYTES,
+            execution_ms=gm_tasks.EXECUTION_MS).evaluate(wrapped,frame)
+    except host.Error as error:
+        raise ConversationError('Accepted conversation admission unavailable') from error
 
 
 PARTY_INVITATION_SOURCE = ROOT / 'behaviors/party-invitation.lua'
@@ -2171,7 +2190,7 @@ def validate_reply(value, emotes=None, allow_silent=False, allow_gm=False, natur
         raise ConversationError("Model response does not match the reply schema")
     silent = allow_silent and value["text"] == ""
     if silent and (value.get("action", "NONE") != "NONE" or value["emote"] != "NONE"):
-        raise ConversationError("Silent development reply must have no action or emote")
+        raise ConversationError("Silent reply must have no action or emote")
     if natural and not silent:
         text = value["text"]
         if not isinstance(text, str) or not text.strip():
@@ -2865,7 +2884,7 @@ class DirectBrain(AgentBrain):
             raise ConversationError("Internal developer binding changed")
         allow_gm = (self.character_name.casefold() == "lotharen" and request.get("source") == "owner"
                     and state.get("gm_controls_available") is True)
-        allow_silent = developer and (request.get("source") in ("combat_review", "spell_learning")
+        allow_silent = request.get("social_only") is True or request.get("source") == "initiative" or developer and (request.get("source") in ("combat_review", "spell_learning")
             or request.get("source") == "party_agent" and request.get("verifiedPeer") is True
             and request.get("developmentWhisper") is True)
         emotes = supported_emotes(state)
@@ -3256,7 +3275,7 @@ class CodexBrain(AgentBrain):
         request = (control_state or {}).get("current_request", {})
         allow_gm = (self.character_name.casefold() == "lotharen" and request.get("source") == "owner"
                     and (control_state or {}).get("gm_controls_available") is True)
-        allow_silent = (developer and (request.get("source") in ("combat_review","spell_learning") or
+        allow_silent = request.get("social_only") is True or request.get("source") == "initiative" or (developer and (request.get("source") in ("combat_review","spell_learning") or
             request.get("source") == "party_agent" and request.get("verifiedPeer") is True and request.get("developmentWhisper") is True))
         emotes = supported_emotes(control_state)
         self._generation['stage']='preparing'
@@ -4790,12 +4809,14 @@ class Conversation:
         self.player_name = player_name
         self.character_name, self.character_class, self.character_guid = character_name, character_class, character_guid
         self.party_agents = dict(party_agents or {})
-        self.peer_remaining, self.peer_until, self.next_peer = 0, 0, 0
+        self.social_message_scope = None
+        self.social_authority = None
         self.controls = controls
         self.poll_seconds = poll_seconds
         self.next_water_poll = 0
         self.peer_banter, self.social_stamp, self.social_scope = peer_banter, None, None
         self.social_initiative_scope = None
+        self.social_observed_session, self.social_messages = None, []
         self.banter_seconds = banter_seconds
         self.last_activity = time.monotonic()
         self.next_banter = self.last_activity + banter_seconds
@@ -5088,7 +5109,7 @@ class Conversation:
         self.continue_owner_whisper = self.active_owner_continuation = None
         self.initialized = False
         self.session_id = ""
-        self.peer_remaining = 0
+        self.social_observed_session, self.social_messages, self.social_message_scope = None, [], None
         if self.peer_banter:
             self.social_stamp, self.social_scope = None, None
             self.social_initiative_scope = None
@@ -5414,6 +5435,10 @@ class Conversation:
         selected = []
         development_replies = []
         previous = self.cursor
+        if self.party_agents:
+            scope,_=self.social_party()
+            if scope != self.social_message_scope:
+                self.social_message_scope, self.social_messages = scope, []
         for message in messages:
             if not isinstance(message, dict):
                 raise ConversationError("Chat poll message is invalid")
@@ -5422,6 +5447,7 @@ class Conversation:
                     or continuation is not None and (sequence != continuation['sequence'] or sequence > next_sequence)):
                 raise ConversationError("Chat poll sequences are not increasing")
             previous = sequence
+            self.observe_social_message(message, result.get("sessionId"))
             if message.get("self", False) is not False:
                 continue
             sender = integer(message.get("senderGuid", "0"), "sender GUID")
@@ -5437,8 +5463,6 @@ class Conversation:
             if sender == self.player_guid:
                 # Joel can address one character, several named characters, or
                 # the whole party. Other characters consume the cursor quietly.
-                if channel in ("PARTY", "PARTY_LEADER"):
-                    self.peer_remaining, self.peer_until = 2, time.monotonic() + 120
                 if not self.owner_message_applies(message,text):continue
                 selected.append({"speaker": self.player_name, "channel": channel, "text": text, "sender_guid": str(sender),
                     "sequence":sequence,"receiverGuid":message.get('receiverGuid','0')})
@@ -5456,8 +5480,8 @@ class Conversation:
                 selected.append({"speaker": DEVELOPMENT_PEERS[sender], "channel": channel,
                     "text": text, "sender_guid": str(sender), "development_whisper": True})
             elif sender in self.party_agents and channel in ("PARTY", "PARTY_LEADER"):
-                entry = {"speaker": self.party_agents[sender], "channel": channel, "text": text, "sender_guid": str(sender)}
-                if named(text, self.character_name) and self.peer_reply_ready():
+                entry = {"speaker": self.party_agents[sender], "channel": channel, "text": text, "sender_guid": str(sender), "sequence":sequence}
+                if named(text, self.character_name) and self.peer_reply_ready(sequence):
                     selected.append(entry)
                 elif (self.peer_banter and self.social_scope is not None
                       and self.peer_member(sender, expected_session=self.social_scope[1])
@@ -5508,9 +5532,6 @@ class Conversation:
         if peer:
             selected = selected[-1:]
             if not development_whisper:
-                if self.peer_remaining > 0 and time.monotonic() < self.peer_until:
-                    self.peer_remaining -= 1
-                self.next_peer = time.monotonic() + 30
                 if social:
                     self.reserve_social()
         channel = reply_channel(selected[-1])
@@ -5600,6 +5621,7 @@ class Conversation:
         if social:
             state['party_agents'] = social_peers
             state['current_request'].update(controls_allowed=False, repair_requests_allowed=False, social_only=True)
+            state['current_request']['conversationGuidance']=SOCIAL_GUIDANCE
             state['current_request'].pop('channel', None)  # No streamed chat; one bounded final utterance.
             if not self.social_current(social_scope):
                 return
@@ -5609,7 +5631,7 @@ class Conversation:
                 **({'still_current': lambda: self.social_current(social_scope), 'background': True} if social else {}),
                 tool_request_id=continuation['requestId'] if continuation is not None else None,
                 **({'literal_gm':direct_literal} if direct_literal is not None else {})),self.reply_emotes,
-                allow_silent=development_whisper and development.get("enabled") is True, allow_gm=bool(allow_gm),
+                allow_silent=social or development_whisper and development.get("enabled") is True, allow_gm=bool(allow_gm),
                 natural=isinstance(self.brain, DirectBrain))
         except OwnerInputPending:
             return
@@ -5665,7 +5687,9 @@ class Conversation:
         if social:
             if not self.social_current(social_scope):
                 return
+            if not self.conversation_admission('reply',selected[-1].get('sequence'),reserved=True,proposed=reply['text']):return
             reply = self.social_reply(reply)
+            if not reply['text']:return
         if reply.get("gm_command"):
             self.run_gm_command(reply["gm_command"], channel, sender, history_key)
             return
@@ -5742,12 +5766,65 @@ class Conversation:
         self.status(ownerAcknowledgement=outcome,ownerRequestSequence=sequence)
         return outcome
 
-    def peer_reply_ready(self):
-        now = time.monotonic()
-        owner_window = self.peer_remaining > 0 and now < self.peer_until
-        social_slot = (self.peer_banter and self.banter_seconds > 0
-            and (self.social_stamp is None or now >= self.social_stamp + self.banter_seconds))
-        return now >= self.next_peer and (owner_window or social_slot)
+    def observe_social_message(self, message, session):
+        if self.social_observed_session != session:
+            self.social_observed_session, self.social_messages = session, []
+        if message.get('channel') not in ('PARTY','PARTY_LEADER'):return
+        sender=integer(message.get('senderGuid',0))
+        if sender not in {self.player_guid,self.character_guid,*self.party_agents}:return
+        sequence=integer(message.get('sequence',0))
+        if any(row['sequence']==sequence for row in self.social_messages):return
+        text=message.get('text','')
+        if not isinstance(text,str):return
+        identities={**self.party_agents,self.character_guid:self.character_name}
+        self.social_messages.append(dict(sequence=sequence,receivedAtMs=time.monotonic()*1000,
+            agent=sender!=self.player_guid,textKey=' '.join(text.casefold().split()),addressedGuids=[str(guid) for guid,name in sorted(identities.items()) if named(text,name)]))
+        self.social_messages=self.social_messages[-64:]
+
+    def conversation_admission(self, kind, opening=None, *, reserved=False, proposed=None):
+        scope,peers=self.social_party()
+        if scope is None:return False
+        if self.social_message_scope != scope:
+            self.social_message_scope, self.social_messages = scope, []
+        try:
+            if reserved:
+                page=self.rpc.call('buddy-chat.poll',dict(sessionId=self.session_id,afterSequence=str(self.cursor),limit=256))
+                if page.get('sessionId')!=self.session_id or page.get('cursorLost') is True:return False
+                rows=page.get('messages',[])
+                if not isinstance(rows,list) or len(rows)>256:return False
+                for row in rows:
+                    if not isinstance(row,dict):return False
+                    if integer(row.get('senderGuid',0))==self.player_guid:return False
+                    self.observe_social_message(row,self.session_id)
+            identity=dict(sessionId=scope[1],characterGuid=str(self.character_guid))
+            view=self.rpc.call('session.policy_source',identity)
+            source,revision=view.get('source'),view.get('revision')
+            generation=str(view.get('generation',''))
+            limit=view.get('sourceLimitBytes',gm_tasks.SOURCE_BYTES)
+            if (view.get('sessionId')!=identity['sessionId'] or str(view.get('characterGuid'))!=identity['characterGuid']
+                    or not isinstance(source,str) or not source or hashlib.sha256(source.encode()).hexdigest()!=revision
+                    or not generation.isdecimal() or type(limit) is not int or not 0<len(source.encode())<=limit):return False
+            binding=dict(identity,revision=revision,generation=generation)
+            authority=(binding,scope,kind,opening)
+            if reserved and self.social_authority != authority:return False
+            roster={str(self.character_guid):dict(guid=str(self.character_guid),name=self.character_name)}
+            roster.update({row['guid']:row for row in peers})
+            result=evaluate_conversation_admission(source,dict(kind=kind,openingSequence=opening,
+                enabled=self.peer_banter if kind=='reply' else self.banter_seconds>0,
+                selfGuid=str(self.character_guid),nowMs=time.monotonic()*1000,
+                intervalMs=self.banter_seconds*1000,messages=self.social_messages,
+                proposalKey=' '.join(proposed.casefold().split()) if isinstance(proposed,str) else None,
+                reservedAtMs=None if reserved or self.social_stamp is None else self.social_stamp*1000,
+                peers=sorted(roster.values(),key=lambda row:int(row['guid']))),limit)
+            allowed=(self.social_current(scope) and self.mission_repair_policy_current(binding)
+                and isinstance(result,dict) and result.get('available') is True
+                and isinstance(result.get('decision'),dict) and result['decision'].get('allow') is True)
+            if allowed and not reserved:self.social_authority=authority
+            return allowed
+        except (ConversationError,OSError,ValueError,TypeError,KeyError,RuntimeError,AttributeError):return False
+
+    def peer_reply_ready(self, opening=None):
+        return self.conversation_admission('reply',opening)
 
     def reserve_social(self):
         self.social_stamp = time.monotonic()
@@ -5758,6 +5835,7 @@ class Conversation:
             return None, []
         try:
             core = getattr(self.controls, 'party_session', None)
+            if not isinstance(core,str) or not core:return None, []
             actions = self.rpc.call('buddy-actions.status', {})
             party = self.rpc.call('buddy-party.state', {})
             if (not isinstance(core, str) or not core or actions.get('sessionId') != core
@@ -6145,10 +6223,8 @@ class Conversation:
             channel=message.get('channel')
             if channel=='WHISPER' and sender in DEVELOPMENT_PEERS:
                 return True
-            if (sender in self.party_agents and channel in ('PARTY','PARTY_LEADER')
-                    and self.peer_remaining>0 and time.monotonic()<self.peer_until and time.monotonic()>=self.next_peer
-                    and named(str(message.get('text','')),self.character_name) and self.peer_member(sender)):
-                return True
+            # Unsolicited peer chat never interrupts a useful gameplay review.
+            # It remains in the chat ring for the ordinary Lua admission path.
         return False
 
     def combat_review_current(self, guid, sid, url, key):
@@ -6332,16 +6408,7 @@ class Conversation:
         social_scope, social_peers = self.social_party() if self.peer_banter else (None, [])
         if self.peer_banter and (social_scope is None or not self.social_current(social_scope)):
             return
-        if self.peer_banter and self.social_initiative_scope != social_scope:
-            self.social_initiative_scope = social_scope
-            # Only the first unused initiative is phased. Named replies retain
-            # their immediately available slot, and never refill the interval.
-            if self.social_stamp is None:
-                identities = sorted({self.character_guid, *(integer(peer['guid']) for peer in social_peers)})
-                delay = self.banter_seconds * identities.index(self.character_guid) / len(identities)
-                self.next_banter = now + delay
-                if delay:
-                    return
+        if not self.conversation_admission('initiative'):return
         # Reserve before generation/write, including ambiguous errors. Incoming
         # peer traffic never replenishes this shared, per-actor social slot.
         if self.peer_banter:
@@ -6350,18 +6417,18 @@ class Conversation:
             self.next_banter = now + self.banter_seconds
         channel = "PARTY" if online_in_party else "WHISPER"
         cue = {"speaker": "Conversation cue", "channel": channel,
-               "text": "Joel asked for occasional natural conversation. Initiate one brief thought or question as his friend. Use actual own quest journal objectives and progress when available, or other supplied observations/events; otherwise choose a casual topic. Never invent quests, enemies, scenery or successful actions. Set action NONE. Avoid repetitive check-ins or offers of help."}
+               "text": "Joel asked for occasional natural conversation. Silence (empty text) is valid; speak only with a worthwhile opening. Use actual own quest journal objectives and progress when available, or other supplied observations/events; otherwise choose a casual topic. Never invent quests, enemies, scenery or successful actions. Set action NONE. Avoid repetitive check-ins or offers of help."}
         if self.peer_banter:
             channel = 'PARTY'
             cue['channel'] = channel
-            cue['text'] = ('Initiate one brief contextual thought or question to a current companion, addressing '
-                'that companion by their supplied name. Choose your own content and personality from the observed '
+            cue['text'] = ('You may offer one brief contextual thought or question, or stay silent (empty text). Do not force a name or a reply. Address '
+                'a companion only when there is a real opening. Choose your own content and personality from the observed '
                 'party and world facts; continue the public conversation rather than repeat old questions. '
                 'Do not invent events or successful actions. No commands or emotes; action NONE.')
-        state = dict(state, character={"name": self.character_name, "class": self.character_class,
+        state = dict(state, conversation_guidance=SOCIAL_GUIDANCE, character={"name": self.character_name, "class": self.character_class,
                                        "guid": str(self.character_guid)},
                      party_agents=[{"name": name, "guid": str(guid)} for guid, name in self.party_agents.items()],
-                     development={"enabled":False}, current_request={"source": "initiative", "controls_allowed": False})
+                     development={"enabled":False}, current_request={"source": "initiative", "controls_allowed": False, "conversationGuidance":SOCIAL_GUIDANCE})
         history_key = self.social_history(social_scope) if self.peer_banter else channel
         if self.peer_banter:
             state['party_agents'] = social_peers
@@ -6374,7 +6441,7 @@ class Conversation:
         try:
             reply = validate_reply(self.generate_reply(self.history[history_key][-19:] + [cue], state, background=True,
                 **({'still_current': lambda: self.social_current(social_scope)} if self.peer_banter else {})),self.reply_emotes,
-                natural=isinstance(self.brain,DirectBrain))
+                allow_silent=True, natural=isinstance(self.brain,DirectBrain))
         except OwnerInputPending:
             return
         if self.stopped():
@@ -6386,7 +6453,9 @@ class Conversation:
         if self.peer_banter:
             if not self.social_current(social_scope):
                 return
-            reply = self.social_reply(reply)
+        reply = self.social_reply(reply)
+        if not self.conversation_admission('initiative',reserved=True,proposed=reply['text']):return
+        if not reply['text']:return
         self.send_reply(reply, channel, history_key=history_key)
         if not self.peer_banter:
             self.controls.events.clear()

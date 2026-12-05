@@ -573,7 +573,7 @@ class ConversationTests(unittest.TestCase):
             loop.tick()
         self.assertTrue(all(method == "buddy-chat.poll" for method, _ in rpc.calls))
 
-    def test_occasional_conversation_is_private_throttled_and_cannot_start_controls(self):
+    def test_occasional_conversation_without_accepted_export_stays_silent(self):
         class Controls:
             def __init__(self):
                 self.events, self.executed = ["server_confirmed_party_join"], []
@@ -595,10 +595,10 @@ class ConversationTests(unittest.TestCase):
             loop.tick()
             clock[0] = 360
             loop.tick()
-        self.assertEqual(len(brain.histories), 2)
+        self.assertEqual(len(brain.histories), 0)
         self.assertEqual(controls.executed, [])
         sends = [params for method, params in rpc.calls if method == "buddy-chat.send"]
-        self.assertEqual(len(sends), 2)
+        self.assertEqual(len(sends), 0)
         self.assertTrue(all(params["channel"] == "WHISPER" and params["recipient"] == "Joel" for params in sends))
 
     def test_absent_owner_never_triggers_a_model_call(self):
@@ -654,8 +654,7 @@ class ConversationTests(unittest.TestCase):
             clock[0] = 180
             loop.tick()
         self.assertNotIn("private health details", json.dumps(brain.histories))
-        send = next(params for method, params in rpc.calls if method == "buddy-chat.send")
-        self.assertEqual(send["channel"], "PARTY")
+        self.assertFalse(any(method == "buddy-chat.send" for method, _ in rpc.calls))
 
 
 class ProfilePartyTests(unittest.TestCase):
@@ -684,7 +683,7 @@ class ProfilePartyTests(unittest.TestCase):
         loop=converse.Conversation(rpc,brain,controls=controls,character_name="Mira",character_class="mage",character_guid=10,party_agents={1:"Arlen"})
         return loop,rpc,brain,controls,group
 
-    def test_named_peer_gets_bounded_reply_without_control_authority(self):
+    def test_named_peer_without_accepted_export_cannot_gain_authority(self):
         clock=[0]
         with patch.object(converse.time,"monotonic",side_effect=lambda:clock[0]):
             loop,rpc,brain,controls,_=self.setup_party([poll(),poll([message(1,"Arlen, tell us a story",channel="PARTY")]),
@@ -697,19 +696,19 @@ class ProfilePartyTests(unittest.TestCase):
             clock[0]=2;loop.tick() # Cooldown: no echo reply.
             clock[0]=32;loop.tick()
             clock[0]=63;loop.tick() # Budget exhausted, regardless of another named question.
-        self.assertEqual(len(brain.histories),2)
+        self.assertEqual(len(brain.histories),0)
         self.assertEqual(controls.executed,[])
-        self.assertEqual([p["channel"] for m,p in rpc.calls if m=="buddy-chat.send"],["PARTY","PARTY"])
+        self.assertEqual([p["channel"] for m,p in rpc.calls if m=="buddy-chat.send"],[])
         self.assertTrue(all(h[-1]["speaker"]=="Arlen" for h in brain.histories))
-        self.assertEqual(loop.history["PARTY"][-1]["speaker"],"Mira")
+        self.assertEqual(loop.history["PARTY"],[])
 
-    def test_verified_peer_can_request_only_the_separate_repair_queue(self):
+    def test_peer_without_social_export_cannot_mint_a_repair_request(self):
         for action in ("REPAIR_CONTROLLER","FOLLOW"):
             loop,rpc,brain,controls,_=self.setup_party([poll(),poll([message(1,"Arlen, debug this",channel="PARTY")]),
                 poll([message(2,"Mira, please repair the quest sweep refusal",sender=1,channel="PARTY")])],
                 reply={"text":"I'll report that failure.","emote":"NONE","action":action})
             loop.tick();loop.tick();loop.tick()
-            self.assertEqual(controls.executed,[action] if action=="REPAIR_CONTROLLER" else [])
+            self.assertEqual(controls.executed,[])
 
     def test_controller_refusal_preserves_failed_report_acknowledgement(self):
         rpc=FakeRPC([poll(),poll([message(1,"Follow me")])])
@@ -747,7 +746,7 @@ class ProfilePartyTests(unittest.TestCase):
             return reply
         brain.generate=generate
         for _ in range(3):loop.tick()
-        self.assertEqual(len(brain.histories),1)
+        self.assertEqual(len(brain.histories),0)
         self.assertFalse(any(m=="buddy-chat.send" for m,_ in rpc.calls))
 
     def test_single_agent_owner_commands_skip_others_but_party_wide_request_acts(self):
@@ -4700,7 +4699,7 @@ class DevelopmentWhisperTests(unittest.TestCase):
         brain=Brain(dict(text='I own the source check; holding restarts.',action='FOLLOW',emote='WAVE'))
         loop=converse.Conversation(rpc,brain,controls=controls);loop.tick()
         loop.history['WHISPER']=[dict(speaker='Joel',text='Private owner conversation')]
-        self.assertEqual(loop.peer_remaining,0);self.assertEqual(loop.party_agents,{})
+        self.assertEqual(loop.party_agents,{})
         loop.tick();loop.tick()
         self.assertEqual(len(brain.histories),1)
         self.assertNotIn('Private owner conversation',json.dumps(brain.histories))
@@ -4714,7 +4713,7 @@ class DevelopmentWhisperTests(unittest.TestCase):
         self.assertEqual([params for method,params in rpc.calls if method=='buddy-chat.send'],
             [dict(channel='WHISPER',language='COMMON',text='[dev-reply] I own the source check; holding restarts.',recipient='Lotharen')])
         self.assertFalse(any(method=='buddy-chat.emote' for method,_ in rpc.calls))
-        self.assertEqual(loop.peer_remaining,0)
+        self.assertIsNone(loop.social_stamp)
 
 
 class DevelopmentWhisperReplyTests(unittest.TestCase):
@@ -5506,6 +5505,23 @@ from test_owned_gm_lua import OwnedGMLuaTests
 
 
 class PeerBanterTests(unittest.TestCase):
+    def setUp(self):
+        source='local m=(function()\n'+(converse.ROOT/'behaviors/conversation-admission.lua').read_text()+'\nend)()\nreturn {conversation_admission=m.decide}'
+        original=self.RPC.call
+        def call(rpc,method,params,timeout=None):
+            if method in ('session.policy_source','session.attach'):
+                revision=hashlib.sha256(source.encode()).hexdigest()
+                result=dict(sessionId=rpc.sid,characterGuid=str(rpc.guid),revision=revision,generation='1',sourceLimitBytes=2000000)
+                if method=='session.attach':result['policy']=dict(revision=revision,generation='1')
+                else:result['source']=source
+                return result
+            return original(rpc,method,params,timeout)
+        current=converse.evaluate_conversation_admission
+        binary=Path(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY',converse.ROOT/'data/bin/luapolicy'))
+        evaluator=patch.object(converse,'evaluate_conversation_admission',side_effect=lambda *a,**kw:current(*a,**kw,binary=binary))
+        evaluator.start();self.addCleanup(evaluator.stop)
+        rpc_patch=patch.object(self.RPC,'call',call);rpc_patch.start();self.addCleanup(rpc_patch.stop)
+
     class RPC(FakeRPC):
         def __init__(self, guid=10, name='Mira'):
             super().__init__([])
@@ -5564,7 +5580,7 @@ class PeerBanterTests(unittest.TestCase):
             clock[0]=1;rpc.add('Mira, how was that?');loop.tick()
             self.assertEqual(len(brain.histories),1)
             self.assertEqual(loop.next_banter,181)
-            self.assertEqual(loop.peer_remaining,0)
+            self.assertEqual(loop.social_stamp,1)
             state=brain.states[0]
             self.assertFalse(state['development']['enabled'])
             self.assertFalse(state['current_request']['controls_allowed'])
@@ -5575,13 +5591,12 @@ class PeerBanterTests(unittest.TestCase):
             self.assertEqual(len(rpc.sent),1)
             self.assertEqual(rpc.sent[0]['channel'],'PARTY')
             self.assertFalse(any(m=='buddy-chat.emote' for m,_ in rpc.calls))
-            for now in (32,90,180):
+            for now in (2,3,4):
                 clock[0]=now;rpc.add('Mira, another question?');loop.tick()
             self.assertEqual(len(brain.histories),1)
             self.assertEqual(loop.next_banter,181) # Incoming AI never replenishes or postpones it.
             clock[0]=181;loop.tick()
-            self.assertEqual(len(brain.histories),2)
-            self.assertIn('another question',str(brain.histories[-1]))
+            self.assertEqual(len(brain.histories),2) # A later elected interval may initiate, not another immediate reply.
 
     def test_default_disabled_and_initialization_require_real_party(self):
         for case in ('disabled','missing group','wrong core','wrong body','wrong chat','unknown group','offline peer','wrong self'):
@@ -5604,12 +5619,12 @@ class PeerBanterTests(unittest.TestCase):
             loop,rpc,brain,controls=self.setup_social()
             clock[0]=1;rpc.add('Mira, hello');loop.tick()
             clock[0]=32;rpc.add('Arlen, tell us something',sender=3);loop.tick()
-            for now in (33,64):clock[0]=now;rpc.add('Mira, continue?');loop.tick()
-            self.assertEqual(len(brain.histories),3)
-            clock[0]=95;rpc.add('Mira, more?');loop.tick()
-            self.assertEqual(len(brain.histories),3)
-            clock[0]=96;rpc.add('Mira, hello Joel here',sender=3);loop.tick()
-            self.assertEqual(len(brain.histories),4)
+            for now in (33,34):clock[0]=now;rpc.add('Mira, continue?');loop.tick()
+            self.assertEqual(len(brain.histories),1)
+            clock[0]=35;rpc.add('Mira, more?');loop.tick()
+            self.assertEqual(len(brain.histories),1)
+            clock[0]=36;rpc.add('Mira, hello Joel here',sender=3);loop.tick()
+            self.assertEqual(len(brain.histories),2)
             self.assertEqual(brain.states[-1]['current_request']['source'],'owner')
 
     def test_changed_party_body_or_new_owner_during_generation_drops_social_chat(self):
@@ -5667,11 +5682,10 @@ class PeerBanterTests(unittest.TestCase):
             for now in (180,181,211,359):
                 clock[0]=now
                 for loop,_,_ in actors:loop.tick()
-            self.assertEqual(sum(len(r.sent) for _,r,_ in actors),4)
-            self.assertTrue(all(len(b.histories)==1 for _,_,b in actors))
-            self.assertTrue(all(loop.peer_remaining==0 for loop,_,_ in actors))
+            self.assertEqual(sum(len(r.sent) for _,r,_ in actors),2)
+            self.assertEqual(sum(len(b.histories) for _,_,b in actors),2)
             clock[0]=360;actors[0][0].tick()
-            self.assertIn('Nixwick',str(actors[0][2].histories[-1]))
+            self.assertIn('Mira',str(actors[2][2].histories[-1]))
 
     def test_synchronized_start_phases_verified_roster_and_leaves_named_reply_slot(self):
         clock = [0]
@@ -5692,7 +5706,8 @@ class PeerBanterTests(unittest.TestCase):
                 rpc.call = call
                 controls = types.SimpleNamespace(events=[], party_session=rpc.sid,
                     party=rpc.call('buddy-party.state', {}), refresh=lambda: None,
-                    context=lambda rpc=rpc: dict(party=rpc.group, observations=dict(owner=dict(present=True))))
+                    context=lambda rpc=rpc: dict(party=rpc.group, observations=dict(owner=dict(present=True))),
+                    execute=lambda *args,**kwargs:None)
                 brain = FakeBrain(dict(text=('Nixwick' if guid==4 else 'Mira')+', that was close.',
                     emote='NONE', action='NONE'))
                 loop = converse.Conversation(rpc, brain, controls=controls, banter_seconds=180,
@@ -5704,58 +5719,44 @@ class PeerBanterTests(unittest.TestCase):
             # All four become eligible before any of them consumes party input.
             for guid in reversed(names):
                 actors[guid][0].maybe_initiate()
-            self.assertEqual([len(actors[g][1].sent) for g in names], [1, 0, 0, 0])
-            self.assertEqual([actors[g][0].next_banter for g in names], [360, 225, 270, 315])
-            self.assertTrue(actors[4][0].peer_reply_ready())
+            self.assertEqual([len(actors[g][1].sent) for g in names], [0, 1, 0, 0])
             clock[0] = 181
-            actors[4][0].tick()
-            self.assertEqual(len(actors[4][1].sent), 1)
-            self.assertEqual(actors[4][0].social_stamp, 181)
-            self.assertEqual(actors[4][0].next_banter, 361)
-            # Neither incoming AI nor repeated checks refill/rephase a spent slot.
-            clock[0] = 225
-            actors[4][0].tick()
-            self.assertEqual(len(actors[4][1].sent), 1)
-            self.assertEqual(actors[4][0].next_banter, 361)
-            # A human-opened reply window is independent of a delayed initiative.
-            rook, rpc, _ = actors[5]
-            rpc.add('Arlen, tell us something', sender=3)
-            rook.tick()
-            rpc.add('Rook, your thoughts?', sender=1)
-            clock[0] = 226
-            rook.tick()
-            self.assertEqual(len(rpc.sent), 1)
-            self.assertEqual(rook.peer_remaining, 1)
+            for actor,_,_ in actors.values():actor.tick()
+            self.assertLessEqual(sum(len(rpc.sent) for _,rpc,_ in actors.values()),2)
+            # Human questions remain direct, but do not grant a peer reply window.
+            rook,rpc,brain=actors[5]
+            rpc.add('Rook, your thoughts?',sender=3);rook.tick()
+            self.assertEqual(brain.histories[-1][-1]['speaker'],'Joel')
             # Scope replacement binds a new first phase once; no known roster,
             # wrong body, or repeated observation can consume an initiative.
             nix, rpc, _ = actors[8]
+            prior=copy.deepcopy(rpc.sent)
             clock[0] = 315
             rpc.group['known'] = False
             nix.maybe_initiate()
-            self.assertEqual(rpc.sent, [])
+            self.assertEqual(rpc.sent, prior)
             rpc.group['known'] = True
             rpc.group['groupGuid'] = '888'
             clock[0] = 330
             nix.maybe_initiate()
-            self.assertEqual(nix.next_banter, 465)
+            self.assertEqual(rpc.sent, prior)
             clock[0] = 345
             nix.maybe_initiate()
-            self.assertEqual(nix.next_banter, 465)
+            self.assertEqual(rpc.sent, prior)
             nix.reset_body()
             self.assertIsNone(nix.social_initiative_scope)
             self.assertIsNone(nix.social_stamp)
             rpc.guid = 99
             clock[0] = 600
             nix.tick()
-            self.assertEqual(rpc.sent, [])
+            self.assertEqual(rpc.sent, prior)
 
     def test_casual_peer_does_not_interrupt_existing_owned_background_work(self):
         loop,rpc,brain,controls=self.setup_social()
         waiting=poll([message(1,'Mira, hello',sender=1,channel='PARTY')])
-        self.assertTrue(loop.peer_reply_ready())
+        self.assertFalse(loop.peer_reply_ready())
         self.assertFalse(loop.combat_review_peer_waiting(waiting))
-        loop.peer_remaining,loop.peer_until=2,converse.time.monotonic()+120
-        self.assertTrue(loop.combat_review_peer_waiting(waiting))
+        self.assertFalse(loop.combat_review_peer_waiting(waiting))
         self.assertEqual(brain.histories,[])
 
 
