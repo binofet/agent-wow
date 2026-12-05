@@ -28,6 +28,8 @@ TERMINAL = frozenset(STATUSES[6:])
 METHODS = frozenset(("buddy-professions.state", "buddy-professions.attempt", "buddy-professions.cancel",
                      "session.policy_source", "session.attach"))
 MAX_RESPONSE, MAX_CALLS = 262144, 128
+# Attach carries the reflected catalog; match the maintained conversation client.
+MAX_ATTACH_RESPONSE = 8 * 1024 * 1024
 # The maintained source contract defaults to 8MiB; JSON escaping can use six
 # bytes per source byte. Native observations keep their smaller existing bound.
 MAX_SOURCE_RESPONSE = 6 * 8 * 1024 * 1024 + MAX_RESPONSE
@@ -118,7 +120,8 @@ class RPC:
         except (ValueError, TypeError) as error:
             raise NotDispatched("rpc_request_invalid") from error
         try:
-            bound = MAX_SOURCE_RESPONSE if method == "session.policy_source" else MAX_RESPONSE
+            bound = {"session.policy_source": MAX_SOURCE_RESPONSE,
+                     "session.attach": MAX_ATTACH_RESPONSE}.get(method, MAX_RESPONSE)
             with self.opener.open(request, timeout=min(5, remaining)) as response:
                 raw = response.read(bound + 1)
             if len(raw) > bound:

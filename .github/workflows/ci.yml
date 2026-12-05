@@ -63,6 +63,7 @@ jobs:
             ExpeditionTests.test_reward_value_tie_uses_omitted_zero_index_and_composition_catalog \
             ExpeditionTests.test_shared_useful_reward_policy_claims_exact_choice_and_keeps_uncertain_receipt
           python3 -B dev/test_task_runtime.py
+          python3 -B dev/test_secondary_professions.py
 
       - name: Test in-game conversation loop
         if: matrix.partition == 'core'
