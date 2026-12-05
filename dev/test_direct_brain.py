@@ -1761,7 +1761,7 @@ end}
                 "Current observations and control state JSON:\n", 1)[1])
             self.assertIs(prepared["current_request"]["repair_requests_allowed"], False)
             tools = {tool["function"]["name"]: tool["function"] for tool in request["tools"]}
-            self.assertEqual(set(tools), {"context_read", "chat_read", "session_catalog", "read_observation", "party_invite",
+            self.assertEqual(set(tools), {"context_read", "chat_read", "session_catalog", "read_observation", "party_invite", "party_summon", "party_summon_observe",
                 "gameplay_command", "request_buffs", "spell_inspect", "find_usable_items", "check_gear_upgrade"})
             self.assertNotIn("final_reply", tools)
             self.assertFalse(brain.model_selection()["codexInvoked"])
