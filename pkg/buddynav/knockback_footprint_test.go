@@ -43,7 +43,7 @@ func TestKnockbackGrazingOverheadFootprint(t *testing.T) {
 
 			contact, err := PlanKnockbackContactContext(ctx, dir, 1, start, 0, speed, upward)
 			if tc.hitsHead {
-				if !errors.Is(err, errBodyCollision) || len(contact.Path) != 0 {
+				if !errors.Is(err, errBodyCollision) || len(contact.Path) != 0 || KnockbackContactRefusal(err) != "static_body_obstruction" {
 					t.Fatalf("head strike returned %d samples, error %v", len(contact.Path), err)
 				}
 				return
