@@ -32,6 +32,55 @@ func impulseOrder(guid byte, counter uint32, cos, sin, xy, z float32) []byte {
 	return b
 }
 
+func TestKnockbackAcknowledgesWorldDirectionInWireOrder(t *testing.T) {
+	c, conn := newBodyContinuitySession(t)
+	c.e.s.started = time.Now()
+	knockbackToWorld(t, c, opcode.SMSGLoginVerifyWorld, positionBody(429, 5, 15, 3, 0))
+	knockbackToWorld(t, c, opcode.SMSGUpdateObject, bodyPlayerCreate(99, 5, 15, 3, 0))
+	const counter = 0x38270041
+	order := knockbackToWorld(t, c, opcode.SMSGMoveKnockBack, impulseOrder(99, counter, .6, -.8, 10, -6))
+	ack := c.e.s.readKnockback(order, false).GetPayload()
+	if len(ack) != 52 || !bytes.Equal(ack[:2], []byte{1, 99}) || binary.LittleEndian.Uint32(ack[2:6]) != counter ||
+		!slices.Equal(conn.opcodes, []uint32{opcode.CMSGMoveKnockBackAck}) {
+		t.Fatalf("missing original mover/counter ACK: %x, opcodes %v", ack, conn.opcodes)
+	}
+	// The two direction words in the stock client's falling tail are world X
+	// then world Y, regardless of their historical MovementInfo field names.
+	for n, want := range []float32{-6, .6, -.8, 10} {
+		got := math.Float32frombits(binary.LittleEndian.Uint32(ack[len(ack)-16+4*n:]))
+		if got != want {
+			t.Errorf("ACK jump word %d = %g, want %g", n, got, want)
+		}
+	}
+	k := c.e.impulse
+	q := k.point(250 * time.Millisecond)
+	if math.Abs(float64(q.X-6.5)) > .0001 || math.Abs(float64(q.Y-13)) > .0001 {
+		t.Fatalf("simulated flight diverged from the ordered direction: %+v", q)
+	}
+	// Keep a leg in flight through ordinary test-runner scheduling delays.
+	const end = 5 * time.Second
+	q = k.point(end)
+	frame, err := movementinfo.MoverFrame(99, movementinfo.Info{Time: uint32(end.Milliseconds()), X: q.X, Y: q.Y, Z: q.Z})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.e.s.acceptKnockbackContact(order, frame)
+	c.e.startKnockbackPlan()
+	k.start = time.Now().Add(-100 * time.Millisecond)
+	if err := c.e.advanceKnockback(); err != nil {
+		t.Fatal(err)
+	}
+	i, ok := movementinfo.OwnFrame(c.e.ownMovementReport.GetPayload(), 99)
+	if !ok || c.e.ownMovementReport.GetOpcode() != opcode.MSGMoveHeartbeat || i.FallTime == 0 || i.FallTime >= uint32(end.Milliseconds()) {
+		t.Fatal("missing airborne write", i, conn.opcodes)
+	}
+	seconds := float32(i.FallTime) / 1000
+	if math.Abs(float64(i.X-(5+6*seconds))) > .0001 || math.Abs(float64(i.Y-(15-8*seconds))) > .0001 ||
+		i.Jump.SinAngle != .6 || i.Jump.CosAngle != -.8 {
+		t.Errorf("heartbeat did not report the same world direction it followed: %+v", i)
+	}
+}
+
 type knockbackTestClient struct {
 	*bodyContinuitySession
 	landing bool

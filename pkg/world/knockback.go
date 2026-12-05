@@ -118,7 +118,8 @@ func (s *Session) acceptKnockbackContact(order *modv1.WorldPacket, data []byte) 
 func (k *knockbackMotion) point(age time.Duration) buddynav.Point {
 	i := k.launch
 	start := buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}
-	bearing := math.Atan2(float64(i.Jump.SinAngle), float64(i.Jump.CosAngle))
+	// Knockback.Launch preserves the ordered world X then Y on the wire.
+	bearing := math.Atan2(float64(i.Jump.CosAngle), float64(i.Jump.SinAngle))
 	point := buddynav.KnockbackPoint(start, bearing, float64(i.Jump.XYSpeed), -float64(i.Jump.Velocity), age)
 	if k.horizontalStop != nil && age >= *k.horizontalStop {
 		clipped := buddynav.KnockbackPoint(start, bearing, float64(i.Jump.XYSpeed), -float64(i.Jump.Velocity), *k.horizontalStop)
