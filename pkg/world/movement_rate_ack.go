@@ -201,7 +201,13 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		return nil, movementinfo.Info{}, "taxi_body_not_current"
 	}
 	if reason, _ := s.poseProofLocked(proof, source.TransportScope, current); reason != "" {
-		return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
+		// World may classify an earlier object after the socket has already
+		// classified a later owner heartbeat. Only the exact written frame
+		// can use its own complete, non-displacing receipt history here.
+		if reason != unobservedBodyUpdate || source != e.lastWrittenPose.packet ||
+			!s.writtenSelfReceiptsLocked(source, current) || !s.bodyUpdates.receivedCoverage.covers(source.TransportScope, current) {
+			return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
+		}
 	}
 	return source, i, "ready"
 }
