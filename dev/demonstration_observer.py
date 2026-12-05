@@ -1,0 +1,217 @@
+"""Bounded, read-only observation of one explicitly handed-off companion."""
+import http.client
+import ipaddress
+import json
+import math
+import re
+import time
+from urllib.parse import urlsplit
+
+from demonstration_ingest import NativeJournal, integer, utc_now
+from recount_events import guid
+
+
+METHODS = ("buddy-world.combat_events", "buddy-actions.encounter_observation", "buddy-party.state")
+MAX_RESPONSE = 2 * 1024 * 1024
+FACTS = set("guid entry present mapKnown mapId aliveKnown alive healthKnown health maxHealth "
+            "classKnown classId raceKnown raceId levelKnown level powerKnown powerType power maxPower "
+            "positionKnown positionRevision positionAgeKnown positionAgeMs positionInferred positionEstimated "
+            "x y z orientation movementKnown moving combatKnown inCombat selectedTargetGuid "
+            "unitFlagsKnown unitFlags observationAgeMs attackable victimKnown victimGuid attackAgeMs ageMs targetKnown targetGuid "
+            "spellId castId remainingMs durationMs startedAtUnixMs known expiresAtUnixMs casterGuid "
+            "stacks auraTypeKnown debuff harmful complete revision fullRevision slot flags casterLevel "
+            "stacksOrCharges maxDurationMs positive negative durationKnown metadataKnown dispelType castCount".split())
+FAILURES = {
+    "explicit numeric loopback HTTP RPC required": "invalid_observer_endpoint",
+    "observer RPC unavailable or response too large": "rpc_unavailable_or_response_too_large",
+    "invalid observer RPC result": "invalid_rpc_result",
+    "observer body replaced": "observer_body_replaced",
+    "installed read reflection required": "installed_read_reflection_required",
+    "party or subject binding changed": "party_or_actor_binding_changed",
+    "current observer body unavailable": "observer_body_unavailable",
+    "visit regressed or map changed without transition": "invalid_visit_transition",
+    "combat observer replaced": "combat_observer_replaced",
+    "noncontiguous or regressing combat page": "combat_page_regressed_or_noncontiguous",
+    "invalid reported combat gap": "invalid_reported_combat_gap",
+}
+
+
+def endpoint(url):
+    value = urlsplit(url)
+    if (value.scheme != "http" or value.username is not None or value.password is not None
+            or value.query or value.fragment or value.path != "/rpc" or not value.port
+            or not ipaddress.ip_address(value.hostname).is_loopback):
+        raise ValueError("explicit numeric loopback HTTP RPC required")
+    return value
+
+
+def read(url, method, params):
+    """No environment proxies, redirects, game writes or unbounded responses."""
+    if method not in ("session.describe", *METHODS):
+        raise ValueError("read-only observer method required")
+    target = endpoint(url)
+    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=5)
+    try:
+        connection.request("POST", target.path, json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params)),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        body = response.read(MAX_RESPONSE + 1)
+        if response.status != 200 or len(body) > MAX_RESPONSE:
+            raise ValueError("observer RPC unavailable or response too large")
+        value = json.loads(body)
+        if (not isinstance(value, dict) or value.get("jsonrpc") != "2.0" or value.get("id") != 1
+                or "error" in value or not isinstance(value.get("result"), dict)):
+            raise ValueError("invalid observer RPC result")
+        return value["result"]
+    finally:
+        connection.close()
+
+
+def facts(row):
+    """Explicit semantic fields only; names and arbitrary source strings leave RAM here."""
+    if not isinstance(row, dict):
+        raise ValueError("semantic object required")
+    out = {}
+    for key, value in row.items():
+        if key in FACTS and (isinstance(value, (bool, int, float)) or
+                             isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", value)):
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError("invalid semantic number")
+            out[key] = value
+        elif key in ("attackObservation", "activeCast", "visibleAuras"):
+            out[key] = facts(value)
+        elif key in ("auras", "slots") and isinstance(value, list):
+            if len(value) > 256:
+                raise ValueError("semantic aura bound exceeded")
+            out[key] = [facts(aura) for aura in value]
+        elif key in ("clearedSlots", "auraTypes") and isinstance(value, list):
+            if len(value) > 256 or any(integer(number) >= 2**32 for number in value):
+                raise ValueError("invalid semantic aura number list")
+            out[key] = list(value)
+    return out
+
+
+def observe(binding, write, once=False):
+    """Start at a verified current watermark; never replay pre-handoff combat."""
+    decoder = None
+    try:
+        url = binding["rpcUrl"]
+        endpoint(url)
+        decoder = NativeJournal(binding)
+        group_id = guid(binding["groupGuid"])
+        if len(decoder.actors) > 40:
+            raise ValueError("actor bound exceeded")
+        catalog = read(url, "session.describe", {})
+        if catalog.get("sessionId") != decoder.session or guid(catalog.get("characterGuid")) != decoder.observer:
+            raise ValueError("observer body replaced")
+        rows = catalog.get("methods", []) + catalog.get("hostMethods", [])
+        methods = {row["name"]: row for row in rows}
+        if len(methods) != len(rows) or any(methods.get(name, {}).get("effect") != "read" for name in METHODS):
+            raise ValueError("installed read reflection required")
+        visit = None
+
+        def sample():
+            nonlocal visit
+            before = utc_now()
+            party = read(url, "buddy-party.state", {})
+            observation = read(url, "buddy-actions.encounter_observation", {})
+            after = utc_now()
+            if (party.get("sessionId") != decoder.session or observation.get("sessionId") != decoder.session
+                    or guid(observation.get("selfGuid")) != decoder.observer):
+                raise ValueError("observer body replaced")
+            for group in (party.get("group", {}), observation.get("party", {}).get("group", {})):
+                members = group.get("members", [])
+                identities = {guid(member["guid"]): member for member in members}
+                if (group.get("known") is not True or group.get("inGroup") is not True
+                        or guid(group.get("groupGuid")) != group_id or len(identities) != len(members) or len(members) > 40
+                        or not decoder.actors.issubset(identities)
+                        or identities.get(decoder.subject, {}).get("online") is not True
+                        or identities.get(decoder.observer, {}).get("self") is not True):
+                    raise ValueError("party or subject binding changed")
+            players, targets = observation.get("players", {}), observation.get("targets", {})
+            if (len(targets) > 4096 or players.get(decoder.observer, {}).get("present") is not True
+                    or guid(players[decoder.observer].get("guid")) != decoder.observer):
+                raise ValueError("current observer body unavailable")
+            current = (str(integer(observation["visitId"], 1)), integer(observation["mapId"]))
+            if visit is not None and current != visit:
+                if int(current[0]) <= int(visit[0]):
+                    raise ValueError("visit regressed or map changed without transition")
+                write(dict(type="visit_transition", fromVisitId=visit[0], fromMapId=visit[1], visitId=current[0], mapId=current[1]))
+                decoder.related.clear()
+            visit = current
+            relevant = set(decoder.related)
+            for actor in decoder.actors:
+                selected = players.get(actor, {}).get("selectedTargetGuid")
+                if selected not in (None, "0", 0):
+                    relevant.add(guid(selected))
+            for target, row in targets.items():
+                attack = row.get("attackObservation", {})
+                if attack.get("victimKnown") is True and str(attack.get("victimGuid")) in decoder.actors:
+                    relevant.add(guid(target))
+            result = dict(type="semantic_sample", observedAtUtc=after, beforeUtc=before, afterUtc=after,
+                        sessionId=decoder.session,
+                        selfGuid=decoder.observer, subjectGuid=decoder.subject, groupGuid=group_id,
+                        visitId=visit[0], mapId=visit[1],
+                        actors={actor: facts(players[actor]) for actor in decoder.actors if actor in players},
+                        targets={target: facts(row) for target, row in targets.items() if target in relevant},
+                        nearbyCreaturesComplete=observation.get("nearbyCreaturesComplete") is True,
+                        positionEvidence="companion_observed_state; may_be_stale_inferred_or_estimated",
+                        humanControl="not_established_by_feed", intent="unavailable", dungeonCompletion="not_inferred")
+            support = observation.get("support", {})
+            if "playerAuras" in support:
+                auras = support["playerAuras"]
+                if not isinstance(auras, list) or len(auras) > 40:
+                    raise ValueError("player aura target bound exceeded")
+                result["support"] = dict(playerAuras=[facts(row) for row in auras
+                    if guid(row["targetGuid"]) in decoder.actors])
+            return result
+
+        initial = sample()
+        head = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence="0", limit=1))
+        if head.get("sessionId") != decoder.session or guid(head.get("selfGuid")) != decoder.observer:
+            raise ValueError("combat observer replaced")
+        watermark = integer(head.get("latestSequence", 0))
+        decoder.sequence = watermark
+        write(dict(type="monitoring_start", sessionId=decoder.session, selfGuid=decoder.observer,
+                   subjectGuid=decoder.subject, groupGuid=group_id, startAfterSequence=str(watermark),
+                   humanControl="not_established_by_feed", humanControlEvidence=binding.get("humanControlEvidence")))
+        write(initial)
+        next_sample = time.monotonic() + 1
+        while True:
+            if time.monotonic() >= next_sample:
+                write(sample())
+                next_sample = time.monotonic() + 1
+            after = decoder.sequence
+            page = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence=str(after), limit=128))
+            if page.get("sessionId") != decoder.session or guid(page.get("selfGuid")) != decoder.observer:
+                raise ValueError("combat observer replaced")
+            head = integer(page.get("latestSequence", 0))
+            events = page.get("events", [])
+            end = integer(page.get("nextSequence", after))
+            if (head < watermark or len(events) > 128 or end != after + len(events) or end > head
+                    or bool(page.get("hasMore", False)) != (end < head)
+                    or any(integer(event["sequence"], 1) != after + i + 1 for i, event in enumerate(events))):
+                raise ValueError("noncontiguous or regressing combat page")
+            watermark = head
+            for gap in page.get("gaps", []):
+                first, last = integer(gap["fromSequence"], 1), integer(gap["throughSequence"], 1)
+                if not after < first <= last <= end:
+                    raise ValueError("invalid reported combat gap")
+                write(dict(type="coverage_gap", reason="native_reported_durability_gap",
+                           fromSequence=str(first), throughSequence=str(last)))
+            for event in events:
+                for row in decoder.parse(json.dumps(event)):
+                    write(row)
+            if once:
+                write(dict(type="snapshot_end", throughSequence=str(decoder.sequence), remainingEvents=head - end))
+                return 0
+            if not page.get("hasMore"):
+                time.sleep(0.25)
+    except KeyboardInterrupt:
+        write(dict(type="stopped", reason="operator_interrupt"))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as error:
+        reason = FAILURES.get(str(error)) if type(error) is ValueError else None
+        write(dict(type="coverage_gap", reason=reason or "observer_unavailable_or_identity_changed", errorType=type(error).__name__,
+                   throughSequence=str(decoder.sequence) if decoder else None))
+        return 2

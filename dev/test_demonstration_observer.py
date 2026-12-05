@@ -1,0 +1,223 @@
+import copy
+import json
+import unittest
+from unittest.mock import patch
+
+import demonstration_observer as observer
+
+
+BINDING = dict(rpcUrl="http://127.0.0.1:8086/rpc", sessionId="current", selfGuid="1", subjectGuid="3",
+               groupGuid="7", observedAtUtc="2026-12-05T18:00:00+00:00", actorGuids=["1", "3", "4"])
+GROUP = dict(known=True, inGroup=True, groupGuid="7", members=[dict(guid="1", self=True, online=True),
+             dict(guid="3", online=True), dict(guid="4", online=True)])
+SAMPLE = dict(sessionId="current", selfGuid="1", visitId="1", mapId=1, party=dict(group=GROUP),
+              players={"1": dict(guid="1", present=True), "3": dict(guid="3", present=True, selectedTargetGuid="100",
+              positionKnown=True, x=12, positionAgeMs="250", positionEstimated=True, name="PRIVATE")},
+              targets={"100": dict(guid="100", present=True, name="PRIVATE", healthKnown=True, health=80),
+                       "101": dict(guid="101", present=True)}, nearbyCreaturesComplete=True)
+EVENT = dict(sequence="11", receivedAtUnixMs="1796490000000", kind="cast_go", spellId=3018,
+             sourceGuid="3", targetGuid="100", rawPayload="PRIVATE")
+
+
+class ObserverTests(unittest.TestCase):
+    def run_observer(self, mutate=None, once=True):
+        emitted, calls, count = [], [], 0
+        def read(url, method, params):
+            nonlocal count
+            calls.append((method, params))
+            if method == "session.describe":
+                value = dict(sessionId="current", characterGuid="1", methods=[dict(name=name, effect="read") for name in observer.METHODS])
+            elif method == "buddy-party.state":
+                value = dict(sessionId="current", group=copy.deepcopy(GROUP))
+            elif method == "buddy-actions.encounter_observation":
+                value = copy.deepcopy(SAMPLE)
+            else:
+                count += 1
+                value = dict(sessionId="current", selfGuid="1", latestSequence="10" if count == 1 else "11",
+                             nextSequence="1" if count == 1 else "11", events=[] if count == 1 else [copy.deepcopy(EVENT)])
+            if mutate:
+                mutate(method, params, value, count)
+            return value
+        with patch.object(observer, "read", side_effect=read), patch.object(observer.time, "sleep"), \
+             patch.object(observer.time, "monotonic", side_effect=range(100)):
+            code = observer.observe(BINDING, emitted.append, once=once)
+        return code, emitted, calls
+
+    def test_current_watermark_skips_old_events_and_exports_sanitized_effect_semantics(self):
+        code, rows, calls = self.run_observer()
+        self.assertEqual(code, 0)
+        start = next(row for row in rows if row["type"] == "monitoring_start")
+        self.assertEqual(start["startAfterSequence"], "10")
+        events = [row for row in rows if row["type"] == "observation"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["sourceSequence"], events[0]["phase"]), ("11", "server_launch"))
+        self.assertFalse(events[0]["effectConfirmed"])
+        self.assertNotIn("PRIVATE", json.dumps(rows))
+        self.assertTrue(all(method in ("session.describe", *observer.METHODS) for method, _ in calls))
+        self.assertEqual([params for method, params in calls if method == observer.METHODS[0]],
+                         [dict(sessionId="current", afterSequence="0", limit=1), dict(sessionId="current", afterSequence="10", limit=128)])
+
+    def test_semantic_sample_preserves_uncertainty_and_ignores_unrelated_nearby(self):
+        _, rows, _ = self.run_observer()
+        row = next(row for row in rows if row["type"] == "semantic_sample")
+        self.assertEqual(set(row["targets"]), {"100"})
+        player = row["actors"]["3"]
+        self.assertEqual((player["positionAgeMs"], player["positionEstimated"]), ("250", True))
+        self.assertEqual(row["humanControl"], "not_established_by_feed")
+        self.assertEqual(row["intent"], "unavailable")
+
+    def test_actual_cast_attack_and_visible_aura_contracts_and_timing_bracket(self):
+        attack = dict(victimKnown=True, victimGuid="3", ageMs="149", targetKnown=True, targetGuid="4")
+        cast = dict(spellId=118, castCount=0, remainingMs=1200, targetGuid="3", revision="23")
+        visible = dict(complete=True, revision="7", fullRevision="5", clearedSlots=[2, 3], slots=[
+            dict(slot=1, spellId=18647, flags=31, casterLevel=55, stacksOrCharges=1, casterGuid="8",
+                 maxDurationMs=30000, remainingMs=27800, positive=False, negative=True)])
+        def mutate(method, params, value, count):
+            if method == "buddy-actions.encounter_observation":
+                value["targets"]["100"].update(attackObservation=attack, activeCast=cast, visibleAuras=visible)
+                value["targets"]["100"]["visibleAuras"]["slots"][0]["name"] = "PRIVATE aura"
+        with patch.object(observer, "utc_now", side_effect=["before-1", "after-1", "before-2", "after-2"]):
+            code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 0)
+        sample = next(row for row in rows if row["type"] == "semantic_sample")
+        self.assertEqual((sample["beforeUtc"], sample["afterUtc"], sample["observedAtUtc"]),
+                         ("before-1", "after-1", "after-1"))
+        target = sample["targets"]["100"]
+        self.assertEqual(target["attackObservation"], attack)
+        self.assertEqual(target["activeCast"], cast)
+        self.assertEqual(target["visibleAuras"], {**visible, "slots": [
+            {key: value for key, value in visible["slots"][0].items() if key != "name"}]})
+        self.assertNotIn("PRIVATE", json.dumps(rows))
+
+    def test_player_drink_aura_contract_filtered_to_actors_preserves_partial_and_absent(self):
+        aura = dict(slot=4, spellId=430, casterGuid="1", positive=True, negative=False, durationKnown=True,
+                    remainingMs=18000, revision="9", metadataKnown=True, dispelType=0, auraTypes=[21, 24])
+        complete = dict(targetGuid="1", complete=True, revision="10", auras=[aura])
+        partial = dict(targetGuid="3", complete=False, revision="11", auras=[])
+        def mutate(method, params, value, count):
+            if method == "buddy-actions.encounter_observation":
+                value["support"] = dict(playerAuras=[complete, partial, dict(targetGuid="999", complete=True,
+                    revision="1", auras=[dict(aura, name="PRIVATE")])], resurrections=[dict(name="PRIVATE")])
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 0)
+        sample = next(row for row in rows if row["type"] == "semantic_sample")
+        self.assertEqual(sample["support"], dict(playerAuras=[complete, partial]))
+        self.assertNotIn("PRIVATE", json.dumps(rows))
+        _, absent, _ = self.run_observer()
+        self.assertNotIn("support", next(row for row in absent if row["type"] == "semantic_sample"))
+
+    def test_every_bound_actor_must_remain_in_both_group_projections(self):
+        for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
+            def mutate(method, params, value, count):
+                if method == projection:
+                    group = value["group"] if projection == "buddy-party.state" else value["party"]["group"]
+                    group["members"] = [member for member in group["members"] if member["guid"] != "4"]
+            with self.subTest(projection=projection):
+                code, rows, _ = self.run_observer(mutate)
+                self.assertEqual(code, 2)
+                self.assertFalse(any(row["type"] == "monitoring_start" for row in rows))
+                self.assertEqual(rows[-1]["reason"], "party_or_actor_binding_changed")
+
+    def test_untrusted_json_decode_failure_keeps_generic_safe_diagnostic(self):
+        def mutate(method, params, value, count):
+            if method == "session.describe":
+                raise json.JSONDecodeError("PRIVATE", "PRIVATE", 0)
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[-1]["reason"], "observer_unavailable_or_identity_changed")
+        self.assertNotIn("PRIVATE", json.dumps(rows))
+
+    def test_missing_reflection_identity_group_and_online_binding_stop_before_monitoring(self):
+        cases = [
+            ("session.describe", lambda value: value.update(characterGuid="9")),
+            ("session.describe", lambda value: value["methods"][0].update(effect="write")),
+            ("buddy-party.state", lambda value: value["group"].update(groupGuid="8")),
+            ("buddy-party.state", lambda value: value["group"]["members"][1].update(online=False)),
+            ("buddy-actions.encounter_observation", lambda value: value.update(sessionId="replacement")),
+        ]
+        for method, change in cases:
+            def mutate(current, params, value, count):
+                if current == method:
+                    change(value)
+            with self.subTest(method=method):
+                code, rows, _ = self.run_observer(mutate)
+                self.assertEqual(code, 2)
+                self.assertFalse(any(row["type"] == "monitoring_start" for row in rows))
+                self.assertEqual(rows[-1]["type"], "coverage_gap")
+
+    def test_replaced_or_noncontiguous_pages_emit_gap_and_stop_without_event(self):
+        for edit in (lambda value: value.update(sessionId="replacement"),
+                     lambda value: value.update(latestSequence="9"),
+                     lambda value: value["events"][0].update(sequence="12"),
+                     lambda value: value.update(nextSequence="12")):
+            def mutate(method, params, value, count):
+                if method == observer.METHODS[0] and count == 2:
+                    edit(value)
+            code, rows, _ = self.run_observer(mutate)
+            self.assertEqual(code, 2)
+            self.assertFalse(any(row["type"] == "observation" for row in rows))
+
+    def test_native_reported_gap_is_explicit_and_has_no_arbitrary_text(self):
+        def mutate(method, params, value, count):
+            if method == observer.METHODS[0] and count == 2:
+                value["gaps"] = [dict(fromSequence="11", throughSequence="11", reason="PRIVATE")]
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(row.get("reason") == "native_reported_durability_gap" for row in rows))
+        self.assertNotIn("PRIVATE", json.dumps(rows))
+
+    def test_continuous_sample_rechecks_party_and_stops_before_more_combat(self):
+        def mutate(method, params, value, count):
+            if method == "buddy-party.state" and count >= 1:
+                value["group"]["members"][1]["online"] = False
+        code, rows, _ = self.run_observer(mutate, once=False)
+        self.assertEqual(code, 2)
+        self.assertTrue(any(row["type"] == "monitoring_start" for row in rows))
+        self.assertFalse(any(row["type"] == "observation" for row in rows))
+
+    def test_visit_change_is_explicit_and_operator_interrupt_is_clean(self):
+        def mutate(method, params, value, count):
+            if method == "buddy-actions.encounter_observation" and count >= 1:
+                value.update(visitId="2", mapId=429)
+            if method == observer.METHODS[0] and count == 3:
+                raise KeyboardInterrupt
+        code, rows, _ = self.run_observer(mutate, once=False)
+        self.assertEqual(code, 0)
+        transitions = [row for row in rows if row["type"] == "visit_transition"]
+        self.assertEqual(len(transitions), 1)
+        self.assertEqual((transitions[0]["fromVisitId"], transitions[0]["visitId"], transitions[0]["mapId"]), ("1", "2", 429))
+        self.assertEqual(rows[-1], dict(type="stopped", reason="operator_interrupt"))
+
+    def test_empty_initial_combat_journal_uses_zero_watermark(self):
+        def mutate(method, params, value, count):
+            if method == observer.METHODS[0]:
+                value.pop("latestSequence", None)
+                value.update(events=[], nextSequence="0")
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 0)
+        self.assertEqual(next(row for row in rows if row["type"] == "monitoring_start")["startAfterSequence"], "0")
+
+    def test_loopback_and_rpc_allowlist_are_checked_before_transport(self):
+        for url in ("http://example.com/rpc", "http://127.0.0.1/rpc", "http://127.0.0.1:8/rpc?secret=1",
+                    "http://name:pass@127.0.0.1:8/rpc", "https://127.0.0.1:8/rpc"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                observer.endpoint(url)
+        with self.assertRaises(ValueError):
+            observer.read(BINDING["rpcUrl"], "buddy-actions.follow", {})
+
+    def test_transport_enforces_response_limit_and_no_rpc_error_text(self):
+        for body in (b"x" * (observer.MAX_RESPONSE + 1), b'{"jsonrpc":"2.0","id":1,"error":{"message":"PRIVATE"}}'):
+            with patch.object(observer.http.client, "HTTPConnection") as constructor:
+                connection = constructor.return_value
+                response = connection.getresponse.return_value
+                response.status, response.read.return_value = 200, body
+                with self.assertRaises(ValueError) as caught:
+                    observer.read(BINDING["rpcUrl"], "session.describe", {})
+                self.assertNotIn("PRIVATE", str(caught.exception))
+                self.assertEqual(constructor.call_args.kwargs["timeout"], 5)
+                response.read.assert_called_once_with(observer.MAX_RESPONSE + 1)
+                connection.close.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
