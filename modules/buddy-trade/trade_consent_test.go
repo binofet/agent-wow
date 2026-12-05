@@ -172,7 +172,7 @@ func TestTradeConsentAcceptReadsPolicyBeforeFinalGuardsAndReservesOneEmptyPacket
 			acceptAt = index
 		}
 	}
-	if policyAt < 0 || acceptAt <= policyAt+5 || wrapper.calls[policyAt+1] != "buddy-actions.acquire_interaction" || wrapper.calls[policyAt+2] != "buddy-world.snapshot" || wrapper.calls[policyAt+3] != "buddy-actions.status" ||
+	if policyAt < 0 || acceptAt <= policyAt+5 || wrapper.calls[policyAt+1] != "buddy-actions.acquire_interaction" || wrapper.calls[policyAt+2] != "buddy-actions.status" || wrapper.calls[policyAt+3] != "buddy-world.snapshot" ||
 		wrapper.calls[policyAt+4] != "buddy-actions.acquire_interaction" || wrapper.calls[policyAt+5] != "buddy-world.snapshot" {
 		t.Fatal("policy evaluation followed native final guards", wrapper.calls)
 	}

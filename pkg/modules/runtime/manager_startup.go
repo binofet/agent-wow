@@ -140,12 +140,20 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 		if scope == nil || m.session.SendScopedPacket == nil {
 			return modcb.PacketNotDispatchedError("transport scope is unsupported by this host")
 		}
-		if gift, valid, supplied := modcb.IncomingPartyGift(ctx); supplied {
-			if !valid || module != "buddy-trade" || !routeScopeBound(scope) || scope.SelfGuid == gift.Partner || !gift.Allows(opcode, payload) {
+		if gift, valid, supplied := modcb.IncomingPartyGift(ctx); supplied || module == "buddy-trade" && modcb.TradeWindowInput(opcode) {
+			forward := opcode != worldOpcode.CMSGCancelTrade
+			if !valid || !routeScopeBound(scope) || scope.SelfGuid == gift.Partner || !gift.Allows(opcode, payload) ||
+				module != "buddy-trade" && !(forward && module == actionsModule) {
 				return modcb.PacketNotDispatchedError("invalid party gift writer or frame")
 			}
 			if _, bounded := ctx.Deadline(); !bounded {
 				return modcb.PacketNotDispatchedError("party gift requires its bounded native operation")
+			}
+			if forward && module == "buddy-trade" {
+				return m.guardTradePacket(ctx, sessionID, gift, &modv1.SendPacketRequest{Opcode: opcode, Payload: payload, TransportScope: scope})
+			}
+			if forward {
+				ctx = modsession.WithTradeLeaseGuard(ctx)
 			}
 			ctx = modsession.WithPartyGiftCheck(ctx, func() bool {
 				m.mu.Lock()
@@ -251,6 +259,9 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 			return m.writePolicyInstanceEntryScoped(ctx, token, sessionID, module, opcode, payload, scope)
 		}
 		origin := modsession.WriteOrigin{SessionID: sessionID, Module: module, Writer: "module"}
+		if modsession.HasTradeLeaseGuard(ctx) {
+			origin.Module = "buddy-trade"
+		}
 		if module == actionsModule {
 			origin.MovementAttempt = modcb.IncomingMovementAttempt(ctx)
 		}
@@ -273,7 +284,7 @@ func (m *Manager) moduleScopedPacketWriter(sessionID, module string) func(contex
 
 func (m *Manager) modulePacketWriter(sessionID, module string) func(context.Context, uint32, []byte) error {
 	return func(ctx context.Context, opcode uint32, payload []byte) error {
-		if _, _, supplied := modcb.IncomingPartyGift(ctx); supplied {
+		if _, _, supplied := modcb.IncomingPartyGift(ctx); supplied || module == "buddy-trade" && modcb.TradeWindowInput(opcode) {
 			return modcb.PacketNotDispatchedError("party gift requires its physical body and trade window")
 		}
 		if modcb.KeyringItemInput(opcode, payload) {

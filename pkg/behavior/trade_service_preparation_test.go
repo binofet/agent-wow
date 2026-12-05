@@ -202,8 +202,8 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 	// Prove source edits through the same session callback profile as native preparation.
 	tradeServiceSessionResult(t, r, source, frame, "prepare")
 	tradeServiceSessionResult(t, r, source, tradeConsentFrame(), "accept")
-	const serviceTuning = "local prepare_owner_trade_services = true"
-	disabled := strings.Replace(source, serviceTuning, "local prepare_owner_trade_services = false", 1)
+	const serviceTuning = "local prepare_trade_services = true"
+	disabled := strings.Replace(source, serviceTuning, "local prepare_trade_services = false", 1)
 	if disabled == source {
 		t.Fatal("actual preparation tuning missing")
 	}

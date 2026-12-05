@@ -148,7 +148,7 @@ func (s *Service) destroyJunk(ctx context.Context, r *tradev1.JunkRequest) error
 	if err == nil && r.RequestId != "" && len(s.junkRequests) >= junkRequestHistoryLimit {
 		err = status.Error(codes.ResourceExhausted, "junk_request_history_full")
 	}
-	busy := s.gift != nil || active(s.state.Phase) || s.state.Phase == "CANCEL_SENT" || s.pendingBegin || s.pendingCancel || s.junkPending != nil
+	busy := s.gift != nil || active(s.state.Phase) || s.state.Phase == "WINDOW_UNCONFIRMED" || s.state.Phase == "CANCEL_SENT" || s.pendingBegin || s.pendingCancel || s.junkPending != nil
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -205,7 +205,7 @@ func (s *Service) destroyJunk(ctx context.Context, r *tradev1.JunkRequest) error
 		s.mu.Unlock()
 		return err
 	}
-	if s.gift != nil || active(s.state.Phase) || s.state.Phase == "CANCEL_SENT" || s.pendingBegin || s.pendingCancel || s.junkPending != nil {
+	if s.gift != nil || active(s.state.Phase) || s.state.Phase == "WINDOW_UNCONFIRMED" || s.state.Phase == "CANCEL_SENT" || s.pendingBegin || s.pendingCancel || s.junkPending != nil {
 		s.mu.Unlock()
 		return status.Error(codes.FailedPrecondition, "trade or inventory mutation awaits confirmation")
 	}

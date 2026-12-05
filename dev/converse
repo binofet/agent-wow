@@ -78,6 +78,7 @@ PICK_LOCK_ORDER = re.compile(
     r"(?:pick(?: the lock on)?|lockpick|unlock|open) (?:this |that |the )?(?:locked )?chest"
     r"|pick (?:this |that |the )?lock)(?: please)?[.!?]?", re.IGNORECASE)
 NUMERIC_ARGS = ("quest_id", "item_entry", "gold_copper")
+TRADE_PARTNER_ARG = "trade_partner_guid"
 LEGACY_EMOTES = {"WAVE": 101, "BOW": 17, "CHEER": 21}
 DEVELOPMENT_PEERS = {1:"Arlen", 4:"Mira", 5:"Rook", 8:"Nixwick", 87:"Lotharen"}
 DEVELOPMENT_REPLY_PREFIX = "[dev-reply] "
@@ -112,6 +113,7 @@ REPLY_SCHEMA = {
         "emote": {"type": "string", "enum": ["NONE", "WAVE", "BOW", "CHEER"]},
         "action": {"type": "string", "enum": list(ACTIONS)},
         **{key: {"type": "integer", "minimum": 0, "maximum": 2**32 - 1} for key in NUMERIC_ARGS},
+        TRADE_PARTNER_ARG: {"type": "integer", "minimum": 0, "maximum": 2**48 - 1},
     }, "required": ["text", "emote", "action", *NUMERIC_ARGS], "additionalProperties": False,
 }
 DISABLED_CODE_MODE_WARNING = (
@@ -129,7 +131,7 @@ DISCOVER_QUESTS reads the nearest interactable NPC's actual offers. ACCEPT_QUEST
 requests one offered quest: quest_id is the exact observed ID, or0 only for a
 unique available offer. Looting eligible corpses, including quest drops, is
 automatic. Use the observed loot state to explain current progress or waits.
-TURN_IN_QUEST requests completion of an own active quest: use its exact quest_id, or0 only for a unique completed own quest. Reward choices are selected automatically from actual item facts for useful class-compatible equipment/stats, or sell value when none is known usable. Missing item facts cause a short wait, never a request for item IDs. CLAIM_QUEST_REWARD uses quest_id and an optional actual item_entry only when Joel explicitly chose it; otherwise leave item_entry0 for automatic selection. reward_items contains actual observed item names and facts; use those names when discussing rewards. Never call a reward an upgrade without an equipped comparison or claim an unknown weapon proficiency. PLAN_QUEST uses quest_id from the own journal to discuss a next objective; it does not move or start combat. OPEN_TRADE/CANCEL_TRADE controls a trade with Joel. OFFER_TRADE_ITEM
+TURN_IN_QUEST requests completion of an own active quest: use its exact quest_id, or0 only for a unique completed own quest. Reward choices are selected automatically from actual item facts for useful class-compatible equipment/stats, or sell value when none is known usable. Missing item facts cause a short wait, never a request for item IDs. CLAIM_QUEST_REWARD uses quest_id and an optional actual item_entry only when Joel explicitly chose it; otherwise leave item_entry0 for automatic selection. reward_items contains actual observed item names and facts; use those names when discussing rewards. Never call a reward an upgrade without an equipped comparison or claim an unknown weapon proficiency. PLAN_QUEST uses quest_id from the own journal to discuss a next objective; it does not move or start combat. OPEN_TRADE can name the requested visible player by trade_partner_guid. Omit it or use 0 to trade with the current observed owner. CANCEL_TRADE applies to the current window. OFFER_TRADE_ITEM
 uses item_entry from an observed backpack item explicitly requested by Joel;
 it offers one whole stack, never equipment or bag contents. OFFER_TRADE_GOLD
 uses an exact gold_copper amount explicitly stated by Joel (1gold=10000copper,
@@ -2182,7 +2184,7 @@ def plain_text(text, limit=255):
 
 
 def validate_reply(value, emotes=None, allow_silent=False, allow_gm=False, natural=False):
-    allowed = {"text", "emote", "action", *NUMERIC_ARGS}
+    allowed = {"text", "emote", "action", *NUMERIC_ARGS, TRADE_PARTNER_ARG}
     if allow_gm:
         allowed.add("gm_command")
     if (not isinstance(value, dict) or not {"text", "emote"}.issubset(value)
@@ -2213,10 +2215,11 @@ def validate_reply(value, emotes=None, allow_silent=False, allow_gm=False, natur
                 not valid_gm_command(command) or action != "NONE" or value["emote"] != "NONE"):
             raise ConversationError("Model returned an invalid GM command")
         result["gm_command"] = command
-    for key in NUMERIC_ARGS:
+    for key in (*NUMERIC_ARGS, TRADE_PARTNER_ARG):
         if key in value:
             arg = value[key]
-            if type(arg) is not int or not 0 <= arg <= 2**32 - 1:
+            limit = 2**48 if key == TRADE_PARTNER_ARG else 2**32
+            if type(arg) is not int or not 0 <= arg < limit or key == TRADE_PARTNER_ARG and arg and action != "OPEN_TRADE":
                 raise ConversationError("Model returned an invalid numeric game argument")
             result[key] = arg
     return result
@@ -4281,14 +4284,20 @@ class BuddyControls:
             return "The questgiver says I haven't met the turn-in requirements yet."
         return self.claim_quest_offer(quest_id, item_entry)
 
-    def execute_trade(self, action, item_entry, gold_copper):
+    def execute_trade(self, action, item_entry, gold_copper, partner_guid=0):
         if not self.trade_available:
             return "Trading isn't ready yet."
         state = self.rpc.call("buddy-trade.state", {})
         bound = self.bound(state)
         if action == "OPEN_TRADE":
+            if partner_guid:
+                if type(partner_guid) is not int or not 0 < partner_guid < 2**48 or partner_guid == self.character_guid:
+                    raise ConversationError("A current player is required for that trade")
+                bound["partnerGuid"] = str(partner_guid)
             self.trade = self.rpc.call("buddy-trade.open", bound)
-            return "I've requested a trade with you. Check your trade window."
+            if self.trade.get("phase") not in ("REQUESTED", "OPEN"):
+                return "The trade request is unconfirmed."
+            return "I've requested the trade. Check the trade window."
         if action == "CANCEL_TRADE":
             self.trade = self.rpc.call("buddy-trade.cancel", bound)
             return "I've requested that our trade be canceled."
@@ -4653,7 +4662,7 @@ class BuddyControls:
                 return "I sent the Pick Lock cast. I lost the connection before I saw the result.", None
 
     def execute(self, action, quest_id=0, item_entry=0, gold_copper=0, problem_text="", report_source="owner",
-                owner_text="", known_players=None, owner_guid=3):
+                owner_text="", known_players=None, owner_guid=3, trade_partner_guid=0):
         if action in ("ENABLE_LOOTING", "DISABLE_LOOTING"):
             return "I automatically loot eligible corpses, including quest drops."
         if action == "RESURRECT_TARGET":
@@ -4748,7 +4757,7 @@ class BuddyControls:
             if action in ("DISCOVER_QUESTS", "ACCEPT_QUEST"):
                 return self.execute_quest(action, quest_id)
             if action in ("OPEN_TRADE", "OFFER_TRADE_ITEM", "OFFER_TRADE_GOLD", "CANCEL_TRADE"):
-                return self.execute_trade(action, item_entry, gold_copper)
+                return self.execute_trade(action, item_entry, gold_copper, trade_partner_guid)
         except ConversationError:
             return "I couldn't confirm that request. I won't retry it automatically."
         if not self.actions_available:
@@ -5711,7 +5720,7 @@ class Conversation:
         if direct and reply["action"]=="REPAIR_CONTROLLER":
             reply["action"]="NONE" # Direct generation owns the repair; no queued second agent.
         if self.controls and (not peer or reply["action"] in ("REPORT_PROBLEM","REPAIR_CONTROLLER")):
-            arguments = {key: reply[key] for key in NUMERIC_ARGS if key in reply}
+            arguments = {key: reply[key] for key in (*NUMERIC_ARGS, TRADE_PARTNER_ARG) if key in reply}
             if reply["action"] == "RESURRECT_TARGET":
                 arguments.update(owner_text=request, known_players=self.party_agents, owner_guid=self.player_guid)
             if reply["action"] in ("REPORT_PROBLEM","REPAIR_CONTROLLER"):
