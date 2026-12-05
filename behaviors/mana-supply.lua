@@ -426,6 +426,13 @@ function M.plan(frame,disposal,gear)
         local peer=p.recipientPort and views[p.recipientPort]
         if p.recipientSession and not peer then return result(m,'awaiting_recipient_observations') end
         if mage.actions.sessionId~=p.mageSession or p.recipientSession and (peer.actions or {}).sessionId~=p.recipientSession then
+            if p.kind=='gift' and p.stage=='offered' and last.id==p.actionId and last.outcome=='transport_unconfirmed' then
+                m.unresolvedGifts=m.unresolvedGifts or {}
+                if #m.unresolvedGifts>=16 then return result(m,'unresolved_supply_retention_full') end
+                m.unresolvedGifts[#m.unresolvedGifts+1]={pending=p,last=last,reason='previous_body_replaced_original_unknown'}
+                m.pending=nil
+                return result(m,'previous_body_replaced_unknown_retained')
+            end
             m.pending=nil;return result(m,'previous_body_replaced')
         end
         if peer and not current(peer,p.recipientGuid) then return result(m,'awaiting_current_recipient_body') end

@@ -434,6 +434,36 @@ class SupplyTest(unittest.TestCase):
         self.assertEqual(state['memory']['unresolvedGifts'][0],tombstone)
         self.assertEqual(state['memory']['completedRequestId'],'independent-restock')
 
+    def test_replaced_body_retains_offered_unknown_and_holds_at_retention_cap(self):
+        for who in ('mage','recipient','full'):
+            with self.subTest(who=who):
+                self.__dict__.pop('rpc',None) # Each synthetic body uses its own original transport.
+                self.setUp();state=self.unknown_donor();original=copy.deepcopy(state['memory']['pending']);last=copy.deepcopy(state['last'])
+                replaced=self.mira if who=='mage' else self.arlen
+                for name in ('actions','inventory','party','trade'):replaced[name]['sessionId']='new-body'
+                if who=='mage':
+                    self.toolkit['sessionId']='new-body'
+                    base_rpc=self.rpc
+                    def current_rpc(port,method,params):
+                        result=base_rpc(port,method,params)
+                        if port==8087 and method in ('session.policy_source','session.attach','buddy-trade.lookup_items'):
+                            result['sessionId']='new-body'
+                        return result
+                    self.rpc=current_rpc
+                if who=='full':state['memory']['unresolvedGifts']=[dict(pending=copy.deepcopy(original),last=copy.deepcopy(last)) for _ in range(16)]
+                phase=self.turn(state)
+                if who=='full':
+                    self.assertEqual(phase,'unresolved_supply_retention_full');self.assertEqual(state['memory']['pending'],original)
+                    self.assertEqual(len(state['memory']['unresolvedGifts']),16)
+                else:
+                    self.assertEqual(phase,'previous_body_replaced_unknown_retained');self.assertNotIn('pending',state['memory'])
+                    retained=state['memory']['unresolvedGifts'][0]
+                    self.assertEqual(retained,dict(pending=original,last=last,reason='previous_body_replaced_original_unknown'))
+                    state=json.loads(json.dumps(state))
+                    for _ in range(2):self.turn(state)
+                    self.assertEqual(state['memory']['unresolvedGifts'][0],retained)
+                self.assertEqual(len(self.calls),2)
+
     def test_supersession_requires_exact_unknown_current_idle_party(self):
         for fault in ('action','session','group','recipient','armed','active','original_not_unknown'):
             with self.subTest(fault=fault):
