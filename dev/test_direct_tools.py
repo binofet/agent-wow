@@ -2577,8 +2577,6 @@ return {decide=function(f) return {output={value=tuning.threshold}} end}'''
         self.assertEqual(result['result']['testCoverage']['kind'], 'idle')
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class PartySummonToolTests(unittest.TestCase):
@@ -2709,3 +2707,7 @@ class PartySummonToolTests(unittest.TestCase):
         self.assertTrue(retained['result']['historicalReceipt'])
         self.assertEqual(retained['result']['participants'][0]['outcome'], 'transport_unconfirmed')
         self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
