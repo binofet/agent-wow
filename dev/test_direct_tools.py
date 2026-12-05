@@ -2694,3 +2694,18 @@ class PartySummonToolTests(unittest.TestCase):
                        owner_allowed=lambda:True,gm_allowed=lambda:True,request_id='utility')
         gm_specs={r['function']['name']:r['function'] for r in gm.tool_schemas()}
         self.assertIn('restore the original leader/full roster',gm_specs['gm_task_start']['description'])
+
+    def test_persistence_failure_after_delivery_keeps_unknown_and_no_replay(self):
+        original = self.runtime.Store.save
+        def fail_after_first(store, value, *args, **kwargs):
+            if 'party-inputs' in str(store.folder) and any(r.get('outcome') == 'delivered' for r in value.get('participants', [])):
+                raise OSError('synthetic persistence failure')
+            return original(store, value, *args, **kwargs)
+        with mock.patch.object(self.runtime.Store, 'save', fail_after_first):
+            with self.assertRaises(ToolOutcomeUnknown):
+                self.tools.dispatch('party_summon', self.plan)
+        self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()), 1)
+        retained = self.make_tools().dispatch('party_summon', self.plan)
+        self.assertTrue(retained['result']['historicalReceipt'])
+        self.assertEqual(retained['result']['participants'][0]['outcome'], 'transport_unconfirmed')
+        self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()), 1)

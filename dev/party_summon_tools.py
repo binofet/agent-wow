@@ -109,11 +109,18 @@ def submit(tools, args):
             require(set(guids) <= online, 'all_explicit_roles_online_required')
         record = dict(plan=plan, requestId=tools.request_id, initiator=dict(selfGuid=tools.self_guid, sessionId=tools.session_id),
             participants=[dict(selfGuid=g, sessionId=children[g].session_id, visitId=views[g]['visitId'], outcome='not_attempted') for g in guids], deliveryOnly=True)
-        store.save(record)
+        def save():
+            try:
+                store.save(record)
+            except Exception as error:
+                if any(row['outcome'] in ('delivered', 'transport_unconfirmed') for row in record['participants']):
+                    tools._unknown('party_summon', dict(stateDir=str(folder), taskId=plan['id']), error)
+                raise
+        save()
         for g, row in zip(guids, record['participants']):
             child, view = children[g], views[g]
             row['outcome'] = 'reserved'
-            store.save(record)  # Before the only possible delivery; crash means UNKNOWN.
+            save()  # Before the only possible delivery; crash means UNKNOWN.
             try:
                 tools._authorise_owner()
                 fresh = _observe(child)
@@ -121,16 +128,16 @@ def submit(tools, args):
                 value = dict(plan, task='party_summon', selfGuid=g,
                              sessionId=child.session_id, visitId=view['visitId'])
                 row['outcome'] = 'transport_unconfirmed'
-                store.save(record)
+                save()
                 result = child._ordinary_control('gameplay_command', {'value': value},
                                                   'party-summon:' + plan['id'])
                 row.update(outcome='delivered', receipt=result)
-                store.save(record)
+                save()
             except Exception as error:
                 # A pre-dispatch read failure is distinct; an entered child owns its
                 # own durable UNKNOWN. Never replay or continue a partial batch.
                 if row['outcome'] == 'reserved': row['outcome'] = 'not_dispatched'
                 row['errorType'] = type(error).__name__
-                store.save(record)
+                save()
                 break
         return dict(record, gameEffectClaimed=False)
