@@ -198,6 +198,48 @@ func TestPatrolOldPoseReplayCannotManufactureMotion(t *testing.T) {
 	}
 }
 
+func TestPatrolVisibilityGapRetainsRevisionFloorAndBreaksContinuity(t *testing.T) {
+	host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+	input := patrolFacts()
+	npc := patrolNPC(input)
+	npc["x"], npc["trajectory"] = 5, map[string]any{"known": true, "stopped": true}
+	obs := input["observation"].(map[string]any)
+	step := func() map[string]any {
+		t.Helper()
+		out, err := host.Decide(context.Background(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input["memory"] = out.Output["memory"]
+		return out.Output["plan"].(map[string]any)
+	}
+	npc["positionRevision"] = "10"
+	step()
+	input["nowMs"], npc["positionRevision"] = 1100, "11"
+	step()
+	input["nowMs"], obs["targets"] = 1200, map[string]any{}
+	step()
+	tracks := input["memory"].(map[string]any)["tracks"].(map[string]any)
+	if tracks["100"].(map[string]any)["revision"] != "11" {
+		t.Fatal("lost the accepted floor", tracks)
+	}
+	obs["targets"] = map[string]any{"100": npc}
+	input["nowMs"], npc["x"], npc["positionRevision"], npc["positionAgeMs"] = 1300, 20, "9", "430"
+	if got := step(); got["targetGuid"] != nil {
+		t.Fatal(got)
+	}
+	input["nowMs"], npc["x"], npc["positionRevision"], npc["positionAgeMs"] = 1400, 5, "11", "300"
+	if got := step(); got["targetGuid"] != nil {
+		t.Fatal("replayed old pose counted as movement", got)
+	}
+	input["nowMs"], npc["positionRevision"], npc["positionAgeMs"] = 1500, "12", "0"
+	step()
+	input["nowMs"], npc["x"], npc["positionRevision"], npc["trajectory"] = 1600, 8, "13", map[string]any{"known": true}
+	if got := step(); got["phase"] != "isolate_patrol" {
+		t.Fatal("fresh movement did not restore guidance", got)
+	}
+}
+
 func TestPatrolPartyPoseProvenanceAndCombatChase(t *testing.T) {
 	for _, mode := range []string{"moving", "unknown-movement", "unknown-age", "unknown-level", "peer-estimate", "own-estimate-without-nav", "own-written", "old-stopped", "combat-chase"} {
 		t.Run(mode, func(t *testing.T) {
@@ -256,6 +298,53 @@ func TestPatrolPartyPoseProvenanceAndCombatChase(t *testing.T) {
 				if out.Output["plan"].(map[string]any)["phase"] != "no_observed_patrol_conflict" {
 					t.Fatal("combat chase became a patrol after reset", out.Output)
 				}
+			}
+		})
+	}
+}
+
+func TestPatrolFightRetiresHistoryBeforeUnverifiedPartyEarlyReturn(t *testing.T) {
+	host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+	input := patrolFacts()
+	npc := patrolNPC(input)
+	npc["x"], npc["trajectory"] = 5, map[string]any{"known": true, "stopped": true}
+	step := func() map[string]any {
+		t.Helper()
+		out, err := host.Decide(context.Background(), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input["memory"] = out.Output["memory"]
+		return out.Output["plan"].(map[string]any)
+	}
+	step()
+	peer := input["observation"].(map[string]any)["players"].(map[string]any)["3"].(map[string]any)
+	peer["moving"] = true
+	input["nowMs"], input["inCombat"], input["engaged"] = 1100, true, map[string]any{"100": true}
+	npc["x"], npc["positionRevision"], npc["trajectory"] = 8, "2", map[string]any{"known": true}
+	if got := step(); got["phase"] != "current_encounter" {
+		t.Fatal(got)
+	}
+	peer["moving"] = false
+	input["nowMs"], input["inCombat"], input["engaged"] = 1200, false, map[string]any{}
+	npc["positionRevision"], npc["trajectory"] = "3", map[string]any{"known": true, "stopped": true}
+	if got := step(); got["phase"] != "no_observed_patrol_conflict" {
+		t.Fatal("hidden combat chase survived early return", got)
+	}
+}
+
+func TestPatrolUnknownMovingCreatureFactsHold(t *testing.T) {
+	for _, field := range []string{"factionTemplateHostileToSelf", "aliveKnown"} {
+		t.Run(field, func(t *testing.T) {
+			host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+			input := patrolFacts()
+			delete(patrolNPC(input), field)
+			out, err := host.Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Output["plan"].(map[string]any)["phase"] != "hold" {
+				t.Fatal(out.Output)
 			}
 		})
 	}

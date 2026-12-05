@@ -62,7 +62,13 @@ end
 local function record(v)
     return type(v)=="table" and point(v) and decimal(v.revision) and uint(v.atMs) and
         uint(v.entry) and type(v.moving)=="boolean" and type(v.exposed)=="boolean" and type(v.ambiguous)=="boolean" and
-        type(v.observedMotion)=="boolean" and (v.previousRevision==nil or decimal(v.previousRevision))
+        type(v.observedMotion)=="boolean" and type(v.continuous)=="boolean" and (v.previousRevision==nil or decimal(v.previousRevision))
+end
+local function interrupted(row)
+    local saved={}
+    for k,v in pairs(row) do saved[k]=v end
+    saved.continuous,saved.observedMotion=false,false
+    return saved
 end
 local function newer(a,b) return #a>#b or #a==#b and a>b end
 local function risk(v) return v.exposed or v.ambiguous end
@@ -94,6 +100,14 @@ function M.decide(input)
     local prior=input.memory
     if type(prior)~="table" or prior.scope~=key or not uint(prior.nowMs) or prior.nowMs>input.nowMs or
        type(prior.tracks)~="table" then prior={tracks={}} end
+    -- Retire owned-fight motion before any footprint/readiness early return.
+    -- Otherwise an unverified moving teammate could retain a pre-fight sample
+    -- that later turns an evade displacement into false patrol evidence.
+    local retained={}
+    for guid,row in pairs(prior.tracks) do
+        if decimal(guid) and record(row) and not (input.engaged or {})[guid] then retained[guid]=row end
+    end
+    prior={tracks=retained}
     local memory={scope=key,nowMs=input.nowMs,tracks={}}
     local paths={{a=spec.laneStart,b=spec.laneEnd},{a=spec.anchor,b=spec.anchor}}
     party_sources={}
@@ -145,15 +159,17 @@ function M.decide(input)
                     old.revision==unit.positionRevision and point(sample) and distance(sample,old)~=0 or
                     newer(unit.positionRevision,old.revision) and uint(age) and input.nowMs-age<=old.atMs))
             if rejected then
-                memory.tracks[guid]=old;unknown=true
+                memory.tracks[guid]=interrupted(old);unknown=true
             elseif fresh then
                 local current=sample
                 current.revision,current.entry,current.atMs=unit.positionRevision,unit.entry,input.nowMs-age
                 local same=old and old.entry==current.entry
                 if sameSample then current.atMs=old.atMs end
-                local changed=same and newer(current.revision,old.revision) and current.atMs>old.atMs and input.nowMs-old.atMs<=spec.freshnessMs
+                local newerSample=same and newer(current.revision,old.revision) and current.atMs>old.atMs
+                local changed=newerSample and old.continuous and input.nowMs-old.atMs<=spec.freshnessMs
                 local moved=changed and distance(current,old)>0
                 local stop=changed and type(unit.trajectory)=="table" and unit.trajectory.known==true and unit.trajectory.stopped==true
+                current.continuous=not old or newerSample or sameSample and old.continuous or false
                 current.moving=motion_hint(unit) or same and old.moving or false
                 current.exposed=old and old.exposed or false
                 current.ambiguous=old and old.ambiguous or false
@@ -170,22 +186,33 @@ function M.decide(input)
                 if current.ambiguous and not current.exposed then unknown=true end
                 if current.exposed then
                     if not knownRadius then unknown=true
-                    elseif moved or (sameSample or stop) and old.observedMotion==true then
+                    elseif moved or (sameSample or stop) and old.continuous and old.observedMotion==true then
                         risks[guid]={positionRevision=current.revision,previousPositionRevision=moved and old.revision or old.previousRevision}
                     else unknown=true end
                 end
-                current.observedMotion=moved or (sameSample or stop) and old.observedMotion==true or false
+                current.observedMotion=moved or (sameSample or stop) and old.continuous and old.observedMotion==true or false
                 if current.moving and not current.observedMotion then unknown=true end
                 current.previousRevision=moved and old.revision or same and old.previousRevision or nil
                 memory.tracks[guid]=current
-            elseif old and risk(old) then memory.tracks[guid]=old;unknown=true
+            elseif old then
+                memory.tracks[guid]=interrupted(old)
+                if risk(old) or old.moving then unknown=true end
             elseif motion_hint(unit) then unknown=true end
-        elseif old and risk(old) and not (type(unit)=="table" and unit.present==true and unit.aliveKnown==true and unit.alive==false) then
-            memory.tracks[guid]=old;unknown=true
+        elseif type(unit)=="table" and unit.present==true and unit.mapKnown==true and
+               (unit.mapId or 0)==(obs.mapId or 0) and motion_hint(unit) and
+               (unit.factionTemplateHostileToSelf==nil or unit.factionTemplateHostileToSelf==true and unit.aliveKnown~=true) then
+            if old then memory.tracks[guid]=interrupted(old) end
+            unknown=true
+        elseif old and not (type(unit)=="table" and unit.present==true and unit.aliveKnown==true and unit.alive==false) then
+            memory.tracks[guid]=interrupted(old)
+            if risk(old) or old.moving then unknown=true end
         end
     end
     for guid,old in pairs(prior.tracks) do
-        if record(old) and risk(old) and not (input.engaged or {})[guid] and not obs.targets[guid] then memory.tracks[guid]=old;unknown=true end
+        if record(old) and not (input.engaged or {})[guid] and not obs.targets[guid] then
+            memory.tracks[guid]=interrupted(old)
+            if risk(old) or old.moving then unknown=true end
+        end
     end
     if input.inCombat==true then return result("current_encounter","observed_fight_or_control_survivor",memory) end
     if input.pending==true then return result("hold","existing_operation_pending",memory) end
