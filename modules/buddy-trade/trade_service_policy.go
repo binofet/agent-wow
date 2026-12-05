@@ -84,7 +84,9 @@ func tradeServiceSkills(w *worldv1.SnapshotResponse) (map[string]any, *worldv1.S
 func tradeServiceWorldFacts(w *worldv1.SnapshotResponse, partner uint64) map[string]any {
 	p, o := w.GetSelf(), giftWorldPeer(w, partner)
 	key := "partner"
-	if o != nil && o == w.GetOwner() { key = "owner" }
+	if o != nil && o == w.GetOwner() {
+		key = "owner"
+	}
 	skills, _ := tradeServiceSkills(w)
 	return map[string]any{"visitId": strconv.FormatUint(w.GetVisitRevision(), 10), "mapKnown": p.GetMapKnown(), "mapId": float64(p.GetMapId()),
 		"self": map[string]any{"guid": strconv.FormatUint(p.GetGuid(), 10), "present": p.GetPresent(), "aliveKnown": p.GetAliveKnown(), "alive": p.GetAlive(),

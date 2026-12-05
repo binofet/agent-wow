@@ -321,7 +321,7 @@ func TestTradeServicePreparationUnknownTransportNeverReplays(t *testing.T) {
 		}
 	})
 	t.Run("confirmed_preaccept_queue_cancellation_can_prepare_new_own_terms", func(t *testing.T) {
-		s, f, _ := tradeServicePolicyFixture()
+		s, f, w := tradeServicePolicyFixture()
 		ctx := context.Background()
 		s.Tick(ctx)
 		packet(s, opcode.SMSGTradeStatusExtended, extended(false, 0, 0, 0, 1804))
@@ -330,6 +330,7 @@ func TestTradeServicePreparationUnknownTransportNeverReplays(t *testing.T) {
 		}
 		state := s.snapshot()
 		source := f.world.Backpack[2]
+		w.response = tradeConsentResponse("offer_item")
 		if _, err := s.OfferItem(ctx, &tradev1.ItemRequest{SessionId: state.SessionId, Revision: state.Revision,
 			BackpackRevision: f.world.BackpackRevision, BackpackSlot: source.Slot, ExpectedItemGuid: source.ItemGuid, TradeSlot: 1}); err != nil {
 			t.Fatal("explicit own offer could not change the open window", err)
@@ -338,6 +339,7 @@ func TestTradeServicePreparationUnknownTransportNeverReplays(t *testing.T) {
 		if s.pickLock.item.entry != 0 || f.count(opcode.CMSGSetTradeItem) != 1 {
 			t.Fatal("confirmed pre-accept queue removal did not retire only the old stage", s.pickLock)
 		}
+		w.response = tradeConsentResponse("prepare")
 		s.Tick(ctx)
 		if f.count(opcode.CMSGCastSpell) != 2 || s.pickLock.count != 2 || f.count(opcode.CMSGAcceptTrade) != 0 || s.serviceItem.entry != 4632 {
 			t.Fatal("new Lua preparation did not stage the same service against the explicit changed own terms", s.snapshot(), s.pickLock)

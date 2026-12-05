@@ -85,6 +85,9 @@ func giftStack(w *worldv1.SnapshotResponse, r *tradev1.WaterGiftRequest) *worldv
 }
 
 func giftWorldPeer(w *worldv1.SnapshotResponse, guid uint64) *worldv1.PlayerState {
+	if w == nil || guid == 0 {
+		return nil
+	}
 	if w.GetOwner().GetGuid() == guid {
 		return w.Owner
 	}
@@ -259,7 +262,7 @@ func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObserva
 	if err == nil {
 		s.state.TransportWrites++
 		if s.state.GiftTransportWrites != nil && *s.state.GiftTransportWrites < math.MaxUint64 {
-			*s.state.GiftTransportWrites++
+			(*s.state.GiftTransportWrites)++
 		}
 	}
 	if s.gift != g {

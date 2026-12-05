@@ -1,92 +1,176 @@
 package buddytrade
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"testing"
 
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-func TestIndependentTradeRefusesExplicitOffersEvenWithOwnerObserved(t *testing.T) {
-	for _, self := range []uint64{3, 6} {
-		t.Run(fmt.Sprint(self), func(t *testing.T) {
-			_, f := fixture()
-			f.world.Self.Guid = self
-			s := NewIndependentService(f, "independent", self)
-			if _, err := s.Open(context.Background(), &tradev1.BoundRequest{SessionId: "independent"}); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("independent Open reached owner trade", err)
+func TestTradeModesOpenObservedNonpartyPeerAndOfferExactTerms(t *testing.T) {
+	for _, independent := range []bool{false, true} {
+		t.Run(fmt.Sprint(independent), func(t *testing.T) {
+			s, f := fixture()
+			peer := proto.Clone(f.world.Owner).(*worldv1.PlayerState)
+			peer.Guid = 27
+			f.world.Owner = nil
+			f.world.NearbyPlayers = []*worldv1.PlayerState{peer}
+			if independent {
+				s = NewIndependentService(f, "session-A", 1)
 			}
-			// A leaked or unexpected open state must not grant offer authority.
-			s.state.Phase, s.state.PartnerGuid = "OPEN", ownerGUID
-			if _, err := s.OfferItem(context.Background(), &tradev1.ItemRequest{SessionId: "independent", ExpectedItemGuid: 7}); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("independent item offer reached owner trade", err)
+			ctx := context.Background()
+			request := &tradev1.BoundRequest{SessionId: "session-A"}
+			if _, err := s.Open(ctx, request); err == nil || f.count(opcode.CMSGInitiateTrade) != 0 {
+				t.Fatal("missing owner resolved to a fabricated player")
 			}
-			if _, err := s.OfferGold(context.Background(), &tradev1.GoldRequest{SessionId: "independent", Copper: 100}); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("independent gold offer reached owner trade", err)
+			request.PartnerGuid = 27
+			if _, err := s.Open(ctx, request); err != nil {
+				t.Fatal(err)
 			}
-			if len(f.packets) != 0 || f.leases != 0 {
-				t.Fatal("disabled trade acquired a lease or wrote a packet", f.packets, f.leases)
+			if f.count(opcode.CMSGInitiateTrade) != 1 || binary.LittleEndian.Uint64(f.packets[len(f.packets)-1].Payload) != peer.Guid {
+				t.Fatal("explicit peer not used", f.packets)
+			}
+			statusPacket(s, 2)
+			st, err := s.OfferGold(ctx, &tradev1.GoldRequest{SessionId: "session-A", Revision: s.snapshot().Revision, Copper: 9})
+			if err != nil || st.OwnRequestedCopper != 9 || f.count(opcode.CMSGSetTradeGold) != 1 {
+				t.Fatal(st, err)
+			}
+			item := f.world.Backpack[2]
+			st, err = s.OfferItem(ctx, &tradev1.ItemRequest{SessionId: "session-A", Revision: st.Revision, BackpackRevision: f.world.BackpackRevision, BackpackSlot: 2, ExpectedItemGuid: item.ItemGuid, TradeSlot: 5})
+			if err != nil || len(st.GetOwnRequestedItems()) != 1 || f.count(opcode.CMSGSetTradeItem) != 1 || !bytes.Equal(f.packets[len(f.packets)-1].Payload, []byte{5, 255, 25}) {
+				t.Fatal(st, err)
+			}
+			statusPacket(s, 4)
+			s.Tick(ctx)
+			if f.count(opcode.CMSGAcceptTrade) != 1 || s.snapshot().CompletedTrades != 0 {
+				t.Fatal(s.snapshot())
+			}
+			statusPacket(s, 8)
+			if st = s.snapshot(); st.CompletedTrades != 1 || st.PartnerGuid != 27 || st.Phase != "COMPLETE" {
+				t.Fatal(st)
 			}
 		})
 	}
 }
 
-func TestIndependentTradeIncomingServerFramesCannotOpenAcceptOrComplete(t *testing.T) {
+func TestIndependentTradeInvitationWaitsForLuaAndExactCurrentPeer(t *testing.T) {
 	_, f := fixture()
-	s := NewIndependentService(f, "independent", 1)
-	// The real status-specific wire layouts cover a Joel invitation, window
-	// opening, partner acceptance, unaccept, extended offer and completion.
-	frames := []struct {
-		op      uint32
-		payload []byte
-	}{
-		{opcode.SMSGTradeStatus, append(u32(1), u64(ownerGUID)...)},
-		{opcode.SMSGTradeStatus, append(u32(2), u32(0)...)},
-		{opcode.SMSGTradeStatus, u32(4)},
-		{opcode.SMSGTradeStatus, u32(7)},
-		{opcode.SMSGTradeStatusExtended, extended(true, 117, 2, 0, 0)},
-		{opcode.SMSGTradeStatus, u32(8)},
+	peer := proto.Clone(f.world.Owner).(*worldv1.PlayerState)
+	peer.Guid = 27
+	f.world.NearbyPlayers = []*worldv1.PlayerState{peer}
+	f.world.Owner = nil
+	policy := &tradeConsentSession{fakeSession: f, response: tradeConsentResponse("wait")}
+	s := NewIndependentService(policy, "session-A", 1)
+	ctx := context.Background()
+	packet(s, opcode.SMSGTradeStatus, append(u32(1), u64(27)...))
+	s.Tick(ctx)
+	if f.count(opcode.CMSGBeginTrade) != 0 || len(policy.inputs) != 1 || f.leases != 0 || s.snapshot().PartnerGuid != 27 {
+		t.Fatal(s.snapshot(), policy.inputs)
 	}
-	for _, frame := range frames {
-		packet(s, frame.op, frame.payload)
-		s.Tick(context.Background())
-		s.Tick(context.Background())
-		st := s.snapshot()
-		if st.PartnerGuid != 0 || st.PartnerAccepted || st.AcceptTransportWritten || st.CompletedTrades != 0 || active(st.Phase) || len(st.PartnerItems) != 0 {
-			t.Fatal("server frame granted owner trade authority", st)
-		}
+	policy.response = tradeConsentResponse("begin")
+	s.Tick(ctx)
+	if f.count(opcode.CMSGBeginTrade) != 1 {
+		t.Fatal(s.snapshot())
 	}
-	if f.leases != 0 || f.count(opcode.CMSGCancelTrade) != 5 {
-		t.Fatal("unsolicited trades must only be canceled once per allocated frame", f.packets, f.leases)
+	statusPacket(s, 2)
+	statusPacket(s, 4)
+	policy.response = tradeConsentResponse("wait")
+	s.Tick(ctx)
+	if f.count(opcode.CMSGAcceptTrade) != 0 {
+		t.Fatal("declined consent wrote acceptance")
 	}
-	for _, p := range f.packets {
-		if p.Opcode != opcode.CMSGCancelTrade {
-			t.Fatal("incoming trade generated an opening, offer or acceptance packet", p)
-		}
+	policy.response = tradeConsentResponse("accept")
+	peer.Present = false
+	s.Tick(ctx)
+	if f.count(opcode.CMSGAcceptTrade) != 0 || s.snapshot().CompletedTrades != 0 {
+		t.Fatal("departed peer accepted")
 	}
 }
 
-func TestIndependentTradeBlocksUnexpectedControllerAndDirectTradeWrites(t *testing.T) {
-	_, f := fixture()
-	s := NewIndependentService(f, "independent", 1)
-	s.state.Phase, s.state.PartnerGuid, s.state.PartnerAccepted = "OPEN", ownerGUID, true
-	s.pendingBegin = true
-	s.Tick(context.Background())
-	if f.count(opcode.CMSGCancelTrade) != 1 || f.leases != 0 {
-		t.Fatal("unexpected active state was not closed without a trade lease", f.packets, f.leases)
-	}
-	for _, op := range []uint32{opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGBusyTrade, opcode.CMSGIgnoreTrade, opcode.CMSGAcceptTrade, opcode.CMSGUnacceptTrade, opcode.CMSGSetTradeItem, opcode.CMSGClearTradeItem, opcode.CMSGSetTradeGold} {
+func TestOrdinaryTradeRequiresScopedOriginalWindow(t *testing.T) {
+	s, f := fixture()
+	for _, op := range []uint32{opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGBusyTrade, opcode.CMSGIgnoreTrade, opcode.CMSGAcceptTrade, opcode.CMSGUnacceptTrade, opcode.CMSGSetTradeItem, opcode.CMSGClearTradeItem, opcode.CMSGSetTradeGold, opcode.CMSGCancelTrade} {
 		if err := s.send(context.Background(), op, nil); status.Code(err) != codes.FailedPrecondition {
-			t.Fatal("trade packet bypassed independent mode", op, err)
+			t.Fatal(op, err)
 		}
 	}
-	if len(f.packets) != 1 {
-		t.Fatal("disabled trade write reached transport", f.packets)
+	if len(f.packets) != 0 {
+		t.Fatal(f.packets)
+	}
+}
+
+func TestOrdinaryTradeAcceptCorrelatesRealmCompletionToItsWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		writeErr error
+		during   bool
+		want     string
+	}{
+		{"confirmed", nil, true, "COMPLETE"},
+		{"entered unknown", errors.New("partial callback"), true, "COMPLETE"},
+		{"definite no write", modcb.PacketNotDispatchedError("window advanced"), true, "WINDOW_UNCONFIRMED"},
+		{"late confirmed", nil, false, "COMPLETE"},
+		{"late entered unknown", errors.New("partial callback"), false, "COMPLETE"},
+		{"late no write", modcb.PacketNotDispatchedError("window advanced"), false, "OPEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := fixture()
+			openIncoming(s)
+			statusPacket(s, 4)
+			calls := 0
+			f.beforeSend = func(p *modv1.SendPacketRequest) error {
+				if p.Opcode != opcode.CMSGAcceptTrade {
+					return nil
+				}
+				calls++
+				if tc.during {
+					statusPacket(s, 8)
+					if s.snapshot().CompletedTrades != 0 {
+						t.Fatal("completed before original write outcome")
+					}
+				}
+				return tc.writeErr
+			}
+			s.Tick(context.Background())
+			if !tc.during {
+				statusPacket(s, 8)
+			}
+			s.Tick(context.Background())
+			got := s.snapshot()
+			wantCount := uint64(0)
+			if tc.want == "COMPLETE" {
+				wantCount = 1
+			}
+			if got.Phase != tc.want || got.CompletedTrades != wantCount || calls != 1 || got.AcceptTransportWritten != (tc.writeErr == nil) {
+				t.Fatal(got, calls)
+			}
+		})
+	}
+}
+
+func TestOrdinaryTradeUnknownAcceptSurvivesChangedTerms(t *testing.T) {
+	s, f := fixture()
+	openIncoming(s)
+	statusPacket(s, 4)
+	f.fail = opcode.CMSGAcceptTrade
+	s.Tick(context.Background())
+	packet(s, opcode.SMSGTradeStatusExtended, extended(true, 159, 5, 0, 0))
+	statusPacket(s, 4)
+	statusPacket(s, 8)
+	s.Tick(context.Background())
+	if got := s.snapshot(); got.Phase != "WINDOW_UNCONFIRMED" || got.CompletedTrades != 0 || f.count(opcode.CMSGAcceptTrade) != 1 {
+		t.Fatal(got)
 	}
 }
 

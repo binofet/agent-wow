@@ -7,6 +7,7 @@ import (
 
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/protobuf/proto"
 )
 
 // Exercise real constructor modes, not a post-construction admission override.
@@ -138,9 +139,9 @@ func TestExplicitIndependentGiftKeepsEnteredUnknownAndDoesNotReplay(t *testing.T
 			if p.from.count(failed) != before || state.CompletedTrades != 0 || state.Reason != "transport_unconfirmed_no_retry" || p.donor.gift == nil {
 				t.Fatal("unknown was retired, completed or replayed", state)
 			}
-			next := *p.request
+			next := proto.Clone(p.request).(*tradev1.WaterGiftRequest)
 			next.Revision = state.Revision
-			if _, err := p.donor.WaterGift(context.Background(), &next); err == nil {
+			if _, err := p.donor.WaterGift(context.Background(), next); err == nil {
 				t.Fatal("fresh request bypassed the original unknown")
 			}
 			if p.from.count(opcode.CMSGInitiateTrade) != 1 {

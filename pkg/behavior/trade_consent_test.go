@@ -130,7 +130,13 @@ func TestTradeConsentDefaultOwnerAndConsentFacts(t *testing.T) {
 			row["metadataKnown"], row["name"], row["itemGuid"] = false, "", "0"
 			f["trade"].(map[string]any)["partnerItems"] = []any{row}
 		}, "accept"},
-		{"other_partner", func(f map[string]any) { f["trade"].(map[string]any)["partnerGuid"] = "4" }, "wait"},
+		{"other_partner", func(f map[string]any) { f["trade"].(map[string]any)["partnerGuid"] = "4" }, "accept"},
+		{"self_partner", func(f map[string]any) { f["trade"].(map[string]any)["partnerGuid"] = f["selfGuid"] }, "wait"},
+		{"observed_invitation", func(f map[string]any) {
+			v := f["trade"].(map[string]any)
+			v["phase"] = "INVITED"
+			v["partnerAccepted"] = false
+		}, "begin"},
 		{"unknown_partner", func(f map[string]any) { f["trade"].(map[string]any)["partnerGuid"] = "0" }, "wait"},
 		{"partner_not_accepted", func(f map[string]any) { f["trade"].(map[string]any)["partnerAccepted"] = false }, "wait"},
 		{"accept_written", func(f map[string]any) { f["trade"].(map[string]any)["acceptTransportWritten"] = true }, "wait"},
@@ -286,22 +292,22 @@ func TestTradeConsentEditableTuningUsesCurrentSource(t *testing.T) {
 	revision := r.Status().Revision
 	frame := tradeConsentFrame()
 	tradeConsentSemanticAndProductionPhases(t, r, source, frame, "accept", true, true)
-	const tuning = "local accept_owner_trades = true"
+	const tuning = "local accept_trades = true"
 	if strings.Count(source, tuning) != 1 {
 		t.Fatal("editable consent tuning is not unique")
 	}
-	disabled := strings.Replace(source, tuning, "local accept_owner_trades = false", 1)
+	disabled := strings.Replace(source, tuning, "local accept_trades = false", 1)
 	next, err := r.Reload(disabled, revision)
 	if err != nil || next == revision {
 		t.Fatal("consent edit was not accepted", next, err)
 	}
 	tradeConsentSemanticAndProductionPhases(t, r, disabled, frame, "wait", true, true)
-	const owner = `local owner_guid = "3"`
+	const owner = `local preferred_partner_guid = nil`
 	if strings.Count(source, owner) != 1 {
 		t.Fatal("editable owner tuning is not unique")
 	}
 	large := "18446744073709551615"
-	largeOwner := strings.Replace(source, owner, `local owner_guid = "`+large+`"`, 1)
+	largeOwner := strings.Replace(source, owner, `local preferred_partner_guid = "`+large+`"`, 1)
 	if _, err := r.Reload(largeOwner, next); err != nil {
 		t.Fatal(err)
 	}

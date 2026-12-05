@@ -21,6 +21,8 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
+const ownerGUID uint64 = 3 // The observed owner in these fixtures.
+
 type fakeSession struct {
 	mu               sync.Mutex
 	world            *worldv1.SnapshotResponse
@@ -38,9 +40,9 @@ type fakeSession struct {
 
 func fixture() (*Service, *fakeSession) {
 	f := &fakeSession{world: &worldv1.SnapshotResponse{
-		Self:          &worldv1.PlayerState{Guid: 1, Present: true, AliveKnown: true, Alive: true, MapKnown: true},
-		Owner:         &worldv1.PlayerState{Guid: 3, Present: true, AliveKnown: true, Alive: true, MapKnown: true, PositionKnown: true, X: 1},
-		BackpackKnown: true, BackpackRevision: 4,
+		Self:          &worldv1.PlayerState{Guid: 1, Present: true, AliveKnown: true, Alive: true, UnitFlagsKnown: true, MovementFlagsKnown: true, MapKnown: true, PositionKnown: true, PositionRevision: 1},
+		Owner:         &worldv1.PlayerState{Guid: 3, Present: true, AliveKnown: true, Alive: true, MapKnown: true, PositionKnown: true, PositionRevision: 1, UnitFlagsKnown: true, MovementFlagsKnown: true, X: 1},
+		BackpackKnown: true, BackpackRevision: 4, ObservedPackets: 1, VisitRevision: 1, SelfCopperKnown: true, SelfCopper: 50000, SelfMotionAuthority: &worldv1.OwnMotionAuthority{SelfGuid: 1, VisitRevision: 1, TransportScope: &modv1.TransportScope{SelfGuid: 1, ConnectionId: "fixture-wire", VisitBound: true, VisitRevision: 1, MotionRevision: 1}},
 	}, actions: &actionsv1.State{Position: &actionsv1.ClientPosition{Known: true, MapKnown: true}}}
 	for i := range 16 {
 		f.world.Backpack = append(f.world.Backpack, &worldv1.BackpackSlot{Slot: uint32(i)})
@@ -75,8 +77,14 @@ func (f *fakeSession) InvokeModule(_ context.Context, r *modv1.InvokeModuleReque
 		kind := "accept"
 		input := &structpb.Struct{}
 		if r.GetRequest().UnmarshalTo(input) == nil {
-			if body, ok := input.AsMap()["input"].(map[string]any); ok && body["kind"] == "prepare_trade_service" {
-				kind = "prepare"
+			if body, ok := input.AsMap()["input"].(map[string]any); ok {
+				if body["kind"] == "prepare_trade_service" {
+					kind = "prepare"
+				} else if body["kind"] == "outgoing_trade" {
+					kind, _ = body["request"].(map[string]any)["kind"].(string)
+				} else if trade, ok := body["trade"].(map[string]any); ok && trade["phase"] == "INVITED" {
+					kind = "begin"
+				}
 			}
 		}
 		result, _ = structpb.NewStruct(map[string]any{"available": true, "revision": strings.Repeat("ab", 32),
@@ -129,7 +137,7 @@ func (f *fakeSession) count(op uint32) int {
 	return n
 }
 func packet(s *Service, op uint32, data []byte) {
-	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: op, Payload: data})
+	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: op, Payload: data, TransportScope: &modv1.TransportScope{SelfGuid: s.selfGUID, ConnectionId: "fixture-wire", VisitBound: true, VisitRevision: 1, MotionRevision: 1}})
 }
 func statusPacket(s *Service, code uint32) {
 	data := u32(code)

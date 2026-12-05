@@ -66,6 +66,10 @@ func (g PartyGiftWindow) Allows(op uint32, p []byte) bool {
 		return len(p) == 0
 	case opcode.CMSGSetTradeGold:
 		return g.Group == 0 && len(p) == 4 && binary.LittleEndian.Uint32(p) <= math.MaxInt32
+	case opcode.CMSGCastSpell:
+		// The existing Pick Lock service targets the non-traded window slot.
+		return g.Group == 0 && len(p) == 12 && p[0] != 0 && binary.LittleEndian.Uint32(p[1:]) == 1804 &&
+			p[5] == 0 && binary.LittleEndian.Uint32(p[6:]) == 0x1000 && p[10] == 1 && p[11] == 6
 	case opcode.CMSGSetTradeItem:
 		return len(p) == 3 && (p[0] == 0 || g.Group == 0 && p[0] < 6) && (p[1] == 255 && p[2] >= 23 && p[2] < 39 || p[1] >= 19 && p[1] <= 22 && p[2] < 36)
 	}

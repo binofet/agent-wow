@@ -530,7 +530,9 @@ function M.plan(frame,disposal,gear)
         -- A pending native retry is not terminal. This reason is emitted
         -- only after the original reservation ends before any INITIATE wrote.
         local function same_writes(trade)
-            if p.offerGiftWrites then return counter(trade.giftTransportWrites)==p.offerGiftWrites end
+            if p.offerGiftWrites then
+                return p.offerGiftWrites~='18446744073709551615' and counter(trade.giftTransportWrites)==p.offerGiftWrites
+            end
             return p.offerTransportWrites and counter(trade.transportWrites)==p.offerTransportWrites
         end
         local never_written=p.offerCompleted and

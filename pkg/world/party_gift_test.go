@@ -64,3 +64,63 @@ func TestPartyGiftFinalSocketUsesCurrentRosterBodyAndTradeWindow(t *testing.T) {
 		})
 	}
 }
+
+func TestPlayerTradeSocketRequiresCapturedBodyWindowAndExactFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		op      uint32
+		payload []byte
+		ok      bool
+	}{
+		{"nonparty open", opcode.CMSGInitiateTrade, []byte{27, 0, 0, 0, 0, 0, 0, 0}, true},
+		{"alien open target", opcode.CMSGInitiateTrade, []byte{28, 0, 0, 0, 0, 0, 0, 0}, false},
+		{"sixth transfer slot", opcode.CMSGSetTradeItem, []byte{5, 255, 25}, true},
+		{"nontraded item slot", opcode.CMSGSetTradeItem, []byte{6, 255, 25}, false},
+		{"gold", opcode.CMSGSetTradeGold, []byte{9, 0, 0, 0}, true},
+		{"service", opcode.CMSGCastSpell, []byte{1, 12, 7, 0, 0, 0, 0, 16, 0, 0, 1, 6}, true},
+		{"incorrect service target", opcode.CMSGCastSpell, []byte{1, 12, 7, 0, 0, 0, 0, 16, 0, 0, 1, 5}, false},
+		{"expired observation", opcode.CMSGAcceptTrade, nil, false},
+		{"changed visit", opcode.CMSGAcceptTrade, nil, false},
+		{"lost body control", opcode.CMSGAcceptTrade, nil, false},
+		{"absent callback proof", opcode.CMSGAcceptTrade, nil, false},
+		{"old unbound marker", opcode.CMSGAcceptTrade, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &scopeWriteConn{}
+			e := scopedBodyEngine(t, conn)
+			scope := e.transport.snapshot()
+			proof := modcb.PartyGiftWindow{World: 17, Windows: 2, Partner: 27}
+			out := proof.WithPeerTrade(context.Background())
+			if tc.name == "old unbound marker" {
+				out = proof.With(context.Background())
+			}
+			md, _ := metadata.FromOutgoingContext(out)
+			ctx, cancel := context.WithTimeout(metadata.NewIncomingContext(context.Background(), md), time.Second)
+			defer cancel()
+			current := true
+			if tc.name != "absent callback proof" {
+				ctx = modsession.WithPartyGiftCheck(ctx, func() bool { return current })
+			}
+			e.beforeScopedWrite = func() error {
+				switch tc.name {
+				case "expired observation":
+					current = false
+				case "changed visit":
+					e.observeTransportScope(opcode.SMSGNewWorld, positionBody(scope.MapId, 1, 2, 3, 0))
+				case "lost body control":
+					e.observeTransportScope(opcode.SMSGClientControlUpdate, append(scopePackedGUID(scope.SelfGuid), 0))
+				}
+				return nil
+			}
+			before := conn.writes
+			_, entered, err := e.writeContext(ctx, tc.op, tc.payload, scope)
+			if tc.ok {
+				if err != nil || !entered || conn.writes != before+1 {
+					t.Fatal(entered, conn.writes, err)
+				}
+			} else if !modcb.PacketWasNotDispatched(err) || entered || conn.writes != before {
+				t.Fatal(entered, conn.writes, err)
+			}
+		})
+	}
+}

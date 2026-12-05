@@ -136,6 +136,19 @@ return actual`
 	check := func(revision, kind string) { checkInput(input, revision, kind) }
 	initial := host.vm.Status().Revision
 	check(initial, "accept")
+	outgoing := tradeConsentHostInput(sid, "4")
+	outgoing["kind"] = "outgoing_trade"
+	outgoingTrade := outgoing["trade"].(map[string]any)
+	outgoingTrade["phase"], outgoingTrade["partnerGuid"], outgoingTrade["partnerAccepted"] = "IDLE", "0", false
+	outgoing["request"] = map[string]any{"kind": "open", "partnerGuid": "27"}
+	checkInput(outgoing, initial, "open")
+	outgoingTrade["phase"], outgoingTrade["partnerGuid"] = "OPEN", "27"
+	outgoing["request"] = map[string]any{"kind": "offer_item", "partnerGuid": "27", "backpackSlot": float64(2), "tradeSlot": float64(5), "itemGuid": "4611686018427388101", "entry": float64(159), "count": float64(8)}
+	checkInput(outgoing, initial, "offer_item")
+	outgoing["request"].(map[string]any)["partnerGuid"] = "28"
+	checkInput(outgoing, initial, "wait")
+	outgoing["request"] = map[string]any{"kind": "offer_gold", "partnerGuid": "27", "copper": float64(9)}
+	checkInput(outgoing, initial, "offer_gold")
 	preparation := tradeServicePreparationHostInput(sid, "4")
 	checkInput(preparation, initial, "prepare")
 	// This actual native callback must return wait at its unchanged accepted
@@ -150,8 +163,8 @@ return actual`
 		"deadlineKnown": true, "remainingMs": float64(7000),
 	}
 	checkInput(accepted, initial, "wait")
-	const preparationTuning = "local prepare_owner_trade_services = true"
-	servicesDisabled := strings.Replace(source, preparationTuning, "local prepare_owner_trade_services = false", 1)
+	const preparationTuning = "local prepare_trade_services = true"
+	servicesDisabled := strings.Replace(source, preparationTuning, "local prepare_trade_services = false", 1)
 	if servicesDisabled == source {
 		t.Fatal("actual shared preparation tuning was not edited")
 	}
@@ -187,7 +200,7 @@ return actual`
 			t.Fatal("pure consent/preparation read waited for persistent dispatch")
 		}
 	}
-	changed := strings.Replace(source, "local accept_owner_trades = true", "local accept_owner_trades = false", 1)
+	changed := strings.Replace(source, "local accept_trades = true", "local accept_trades = false", 1)
 	if changed == source {
 		t.Fatal("actual shared consent tuning was not edited")
 	}
@@ -196,6 +209,7 @@ return actual`
 		t.Fatal("same-body accepted edit failed", revision, err)
 	}
 	check(revision, "wait")
+	checkInput(outgoing, revision, "wait")
 	checkInput(preparation, revision, "prepare") // Ordinary opt-out does not disable service preparation.
 	if _, err := host.Reload(ctx, "return {", revision); err == nil {
 		t.Fatal("invalid candidate replaced current consent policy")

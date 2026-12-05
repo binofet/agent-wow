@@ -11,6 +11,8 @@ import (
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -31,7 +33,7 @@ type tradeConsentAdmission struct {
 }
 
 func tradeConsentFrame(state *tradev1.State) (*tradev1.State, map[string]any, error) {
-	if state == nil || state.SessionId == "" || len(state.SessionId) > 128 || !utf8.ValidString(state.SessionId) || state.Revision == 0 {
+	if state == nil || state.SessionId == "" || len(state.SessionId) > 128 || !utf8.ValidString(state.SessionId) || state.Revision == 0 && state.Phase != "IDLE" {
 		return nil, nil, errors.New("current_trade_identity_required")
 	}
 	items := func(rows []*tradev1.Item, limit int, lastSlot uint32) ([]*tradev1.Item, []any, error) {
@@ -90,7 +92,7 @@ func (s *Service) requestTradeConsent(ctx context.Context, before *worldv1.Snaps
 		mapKnown: before.GetSelf().GetMapKnown(), mapID: before.GetSelf().GetMapId()}
 	want := "accept"
 	ready := s.state.Phase == "OPEN" && s.state.PartnerAccepted && s.token != ""
-	if s.state.Phase == "INVITED" && s.pendingBegin && !s.beginWritten && !s.opening {
+	if s.state.Phase == "INVITED" && s.pendingBegin && !s.state.PartnerAccepted && !s.beginWritten && !s.opening {
 		want, ready = "begin", true
 	}
 	ready = ready && s.validPeer(s.state.PartnerGuid) && !s.state.AcceptTransportWritten && !s.pendingCancel
@@ -99,20 +101,48 @@ func (s *Service) requestTradeConsent(ctx context.Context, before *worldv1.Snaps
 		return nil, "trade_consent_window_changed"
 	}
 	input := map[string]any{"sessionId": frame.SessionId, "selfGuid": strconv.FormatUint(s.selfGUID, 10), "trade": view}
-	available, revision, decision, err := modcb.TradeConsentDecision(ctx, s.session, frame.SessionId, s.selfGUID, input)
-	reason, reasonKnown := decision["reason"].(string)
-	if err != nil || ctx.Err() != nil || !available || revision == "" || len(decision) != 2 || !reasonKnown ||
-		len(reason) == 0 || len(reason) > 128 || !utf8.ValidString(reason) {
-		return nil, unavailable
-	}
-	if decision["kind"] != want {
-		if decision["kind"] == "wait" {
-			return nil, "trade_consent_wait:" + reason
-		}
-		return nil, unavailable
+	revision, reason := s.policyChoice(ctx, frame.SessionId, input, want)
+	if revision == "" {
+		return nil, reason
 	}
 	admission.sourceRevision = revision
 	return admission, ""
+}
+
+// The explicit RPC supplies the intended recipient and exact offer. The same
+// editable consent export sees those terms before native window reservation.
+func (s *Service) consentToRequest(ctx context.Context, sid string, revision, peer uint64, kind string, offer map[string]any) error {
+	st := s.snapshot()
+	if st.Revision != revision || st.SessionId != sid || !s.validPeer(peer) {
+		return status.Error(codes.FailedPrecondition, "trade session or revision changed")
+	}
+	_, view, err := tradeConsentFrame(st)
+	if err != nil {
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	offer["kind"], offer["partnerGuid"] = kind, strconv.FormatUint(peer, 10)
+	input := map[string]any{"kind": "outgoing_trade", "sessionId": sid, "selfGuid": strconv.FormatUint(s.selfGUID, 10), "trade": view, "request": offer}
+	if source, reason := s.policyChoice(ctx, sid, input, kind); source == "" {
+		return status.Error(codes.FailedPrecondition, reason)
+	}
+	return nil
+}
+
+func (s *Service) policyChoice(ctx context.Context, sid string, input map[string]any, want string) (string, string) {
+	const unavailable = "trade_consent_policy_unavailable"
+	available, revision, decision, err := modcb.TradeConsentDecision(ctx, s.session, sid, s.selfGUID, input)
+	reason, reasonKnown := decision["reason"].(string)
+	if err != nil || ctx.Err() != nil || !available || revision == "" || len(decision) != 2 || !reasonKnown ||
+		len(reason) == 0 || len(reason) > 128 || !utf8.ValidString(reason) {
+		return "", unavailable
+	}
+	if decision["kind"] != want {
+		if decision["kind"] == "wait" {
+			return "", "trade_consent_wait:" + reason
+		}
+		return "", unavailable
+	}
+	return revision, ""
 }
 
 // General Trade.acquire historically accepted any nonempty token. Tighten only
@@ -155,11 +185,10 @@ func (p *tradeConsentAdmission) readyLocked(ctx context.Context, s *Service, wor
 	current, _, err := tradeConsentFrame(s.state)
 	peer := giftWorldPeer(world, p.frame.GetPartnerGuid())
 	if err != nil || !proto.Equal(p.frame, current) || world.GetSelf().GetGuid() != s.selfGUID ||
-		!world.GetSelf().GetPresent() || !world.GetSelf().GetAliveKnown() || !world.GetSelf().GetAlive() ||
+		!giftAliveOutOfCombat(world.GetSelf()) || !giftAliveOutOfCombat(peer) ||
 		!p.mapKnown || !world.GetSelf().GetMapKnown() || !peer.GetMapKnown() ||
 		world.GetSelf().GetMapId() != p.mapID || !sameTradeVisit(s.windowScope, giftScope(world)) || peer.GetMapId() != world.GetSelf().GetMapId() ||
-		world.GetSelf().GetUnitFlags()&0x80000 != 0 || !s.validPeer(peer.GetGuid()) ||
-		!peer.GetPresent() || !peer.GetAliveKnown() || !peer.GetAlive() || peer.GetUnitFlags()&0x80000 != 0 ||
+		!s.validPeer(peer.GetGuid()) ||
 		world.GetSelf().GetMovementFlagsKnown() && world.GetSelf().GetMovementFlags()&0xff != 0 {
 		return false
 	}
@@ -167,7 +196,9 @@ func (p *tradeConsentAdmission) readyLocked(ctx context.Context, s *Service, wor
 		return false
 	} else {
 		dx, dy, dz := float64(point.X-peer.X), float64(point.Y-peer.Y), float64(point.Z-peer.Z)
-		if !(dx*dx+dy*dy+dz*dz <= 100) { return false }
+		if !(dx*dx+dy*dy+dz*dz <= 100) {
+			return false
+		}
 	}
 	now := s.now()
 	return ctx.Err() == nil && p.token != "" && s.token == p.token && now.Before(p.until) &&

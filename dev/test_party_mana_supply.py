@@ -426,6 +426,28 @@ class SupplyTest(unittest.TestCase):
                 self.assertNotIn('lastGiftNoWrite',state['memory'])
                 if case=='no counter schema':self.__dict__.pop('catalog',None)
 
+    def test_gift_counter_distinguishes_item_queries_from_an_entered_gift(self):
+        for case in ('item queries', 'another gift write', 'missing current', 'changed reply', 'saturated'):
+            with self.subTest(case=case):
+                self.__dict__.pop('rpc',None);self.setUp()
+                count='18446744073709551615' if case=='saturated' else '0'
+                self.mira['trade']['giftTransportWrites']=count
+                state=self.native_never_written_gift()
+                original=copy.deepcopy(state['memory']['pending'])
+                self.assertEqual(original['offerGiftWrites'],count)
+                self.terminal_native_reservation()
+                self.mira['trade']['transportWrites']='5'
+                if case=='another gift write': self.mira['trade']['giftTransportWrites']='1'
+                if case=='missing current': del self.mira['trade']['giftTransportWrites']
+                if case=='changed reply': state['last']['result']['giftTransportWrites']='1'
+                phase=self.turn(state,now=22000)
+                if case=='item queries':
+                    self.assertEqual(phase,'water_gift_not_dispatched')
+                    self.assertEqual(state['memory']['lastGiftNoWrite']['pending'],original)
+                else:
+                    self.assertEqual(state['memory']['pending'],original)
+                    self.assertNotIn('lastGiftNoWrite',state['memory'])
+
     def test_accepted_unfinished_gift_survives_body_replacement_as_unresolved(self):
         state=self.native_never_written_gift();original=copy.deepcopy(state['memory']['pending']);last=copy.deepcopy(state['last'])
         for name in ('actions','trade','inventory','party'):self.mira[name]['sessionId']='replacement'

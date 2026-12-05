@@ -9,6 +9,18 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
+// The ordinary request may acquire a new lease only once. Each subsequent
+// write must still own the same live token after its final policy read.
+func (s *Service) peerLease(ctx context.Context) error {
+	if s.token == "" {
+		if err := s.acquire(ctx); err != nil {
+			return err
+		}
+	}
+	lease := tradeConsentAdmission{token: s.token}
+	return lease.renew(ctx, s)
+}
+
 // A realm OPEN carries no peer. Retain the original participant and visit
 // from the outgoing request or the GUID-bearing incoming invitation.
 func sameTradeVisit(a, b *modv1.TransportScope) bool {
@@ -25,7 +37,7 @@ func (s *Service) sendPeer(ctx context.Context, w *worldv1.SnapshotResponse, pee
 	if !current || s.session == nil {
 		return modcb.PacketNotDispatchedError("original trade participant, visit or window changed")
 	}
-	proof := modcb.PartyGiftWindow{World: w.ObservedPackets, Windows: window, Partner: peer}
+	proof := modcb.PartyGiftWindow{World: giftWorldPacketCount(w), Windows: window, Partner: peer}
 	_, err := s.session.SendPacket(proof.WithPeerTrade(ctx), &modv1.SendPacketRequest{Opcode: op, Payload: data, TransportScope: scope})
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -60,11 +72,50 @@ func (s *Service) finishOpening(peer uint64, err error) {
 	}
 }
 
+// COMPLETE can arrive during SendPacket. A definite pre-write refusal cannot
+// take credit for an anonymous realm completion observed during that call.
+func (s *Service) finishAccept(peer uint64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.accepting || s.state.PartnerGuid != peer {
+		return
+	}
+	s.accepting = false
+	if s.state.Phase != "ACCEPT_SENT" {
+		return
+	}
+	if modcb.PacketWasNotDispatched(err) {
+		if s.completeObserved {
+			s.state.Phase, s.state.Reason = "WINDOW_UNCONFIRMED", "original_trade_accept_not_dispatched"
+		} else {
+			s.state.Phase, s.state.Reason = "OPEN", "trade_accept_not_dispatched"
+		}
+		s.pickLock.accepted = false
+	} else {
+		s.state.AcceptTransportWritten = err == nil
+		if s.completeObserved {
+			s.completePeerTradeLocked()
+		} else if err != nil {
+			s.state.Reason = "accept_trade_write_unconfirmed"
+		}
+	}
+	s.state.Revision++
+}
+
+func (s *Service) completePeerTradeLocked() {
+	s.state.Phase = "COMPLETE"
+	s.state.CompletedTrades++
+	s.state.Reason = "server_confirmed_trade_complete"
+	if s.pickLock.accepted && s.pickLock.castGo {
+		s.state.Reason = "server_confirmed_trade_and_pick_lock_cast"
+	}
+}
+
 // Unscoped legacy sends are limited to operations outside the ordinary trade
 // window. Stack, gold and accept packets use the captured peer-window proof.
 func ordinaryTradeInput(op uint32) bool {
 	switch op {
-	case opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGAcceptTrade,
+	case opcode.CMSGCastSpell, opcode.CMSGInitiateTrade, opcode.CMSGBeginTrade, opcode.CMSGAcceptTrade,
 		opcode.CMSGUnacceptTrade, opcode.CMSGSetTradeItem, opcode.CMSGClearTradeItem,
 		opcode.CMSGSetTradeGold, opcode.CMSGBusyTrade, opcode.CMSGIgnoreTrade, opcode.CMSGCancelTrade:
 		return true

@@ -115,13 +115,14 @@ func (s *Service) prepareTradePickLock(ctx context.Context, w *worldv1.SnapshotR
 	count := s.pickLockCount
 	s.pickLock = tradePickLock{item: admission.lease.service, count: count, until: admission.reserveAt.Add(admission.castTime + 3*time.Second)}
 	s.state.Reason = "preparing_trade_pick_lock"
+	partner, window := s.state.PartnerGuid, s.tradeWindows
 	s.mu.Unlock()
 	// The trade target is a packed slot number, not an item GUID.
 	p := append([]byte{count}, u32(pickLockSpell)...)
 	p = append(p, 0)
 	p = append(p, u32(targetFlagTradeItem)...)
 	if ctx.Err() == nil {
-		_ = s.send(ctx, opcode.CMSGCastSpell, append(p, 1, nonTradedSlot))
+		_ = s.sendPeer(ctx, fresh, partner, window, opcode.CMSGCastSpell, append(p, 1, nonTradedSlot))
 	}
 	return true
 }

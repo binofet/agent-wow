@@ -1002,6 +1002,17 @@ class ControlsTests(unittest.TestCase):
         self.assertEqual(rpc.calls[-1], ("buddy-trade.offer_item", {"sessionId": "trade-session", "revision": "8",
             "backpackRevision": "11", "backpackSlot": 2, "expectedItemGuid": "4611686018427387970", "tradeSlot": 0}))
 
+    def test_open_trade_routes_exact_observed_player_or_legacy_default(self):
+        controls,rpc=self.trade_controls()
+        for peer in (0,2**40+27):
+            reply=converse.validate_reply(dict(text='Opening the trade.',emote='NONE',action='OPEN_TRADE',trade_partner_guid=peer))
+            controls.execute(reply['action'],trade_partner_guid=reply['trade_partner_guid'])
+            bound=dict(sessionId='trade-session',revision='8')
+            if peer:bound['partnerGuid']=str(peer)
+            self.assertEqual(rpc.calls[-1],('buddy-trade.open',bound))
+        with self.assertRaises(converse.ConversationError):
+            converse.validate_reply(dict(text='Checking.',emote='NONE',action='CANCEL_TRADE',trade_partner_guid=27))
+
     def test_trade_rejects_ambiguous_or_unknown_stacks_and_unspecified_gold(self):
         row = {"slot": 2, "entry": 159, "count": 3, "itemGuid": "42", "metadataKnown": True}
         for backpack in ([], [row, dict(row, slot=3, itemGuid="43")], [dict(row, metadataKnown=False)]):

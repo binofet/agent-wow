@@ -1,6 +1,6 @@
 -- Ordinary consent needs no class data; service preparation refuses without it.
 local classes=encounter_classes
--- Ordinary owner-trade consent. Native trade execution retains ownership,
+-- Ordinary player-trade consent. Native trade execution retains ownership,
 -- service-item, lease and final-frame checks; preparation and consent are
 -- separate choices in this same editable export.
 local accept_trades = true
@@ -82,7 +82,7 @@ local REFERENCE_KEYS = {catalog=true, lockId=true, known=true, requiredSkillRank
 
 local function trade_facts(trade, session_id)
   return object(trade, TRADE_KEYS, 10) and session(trade.sessionId) and trade.sessionId == session_id and
-    decimal(trade.revision, true) and decimal(trade.partnerGuid, false) and
+    decimal(trade.revision, trade.phase ~= "IDLE") and decimal(trade.partnerGuid, false) and
     type(trade.phase) == "string" and #trade.phase > 0 and #trade.phase <= 64 and
     type(trade.partnerAccepted) == "boolean" and type(trade.acceptTransportWritten) == "boolean" and
     uint(trade.ownRequestedCopper, UINT32) and uint(trade.partnerCopper, UINT32) and
@@ -132,7 +132,7 @@ local function prepare(input)
   if not attempt.deadlineKnown and attempt.remainingMs ~= 0 or attempt.item.entry ~= 0 and attempt.castCount == 0 then
     return wait("current_service_attempt_facts_required")
   end
-  local partner=world and (world.partner or world.owner)
+  local partner=type(world)=="table" and (world.partner or world.owner) or nil
   if not object(world, WORLD_KEYS, 6) or not decimal(world.visitId, true) or type(world.mapKnown) ~= "boolean" or
       not uint(world.mapId, UINT32) or not unit_fields(world.self, SELF_KEYS, 14) or
       not unit_fields(partner, OWNER_KEYS, 13) or world.self.guid ~= input.selfGuid or
@@ -193,8 +193,37 @@ local function prepare(input)
   return {kind="prepare", reason=same and "correlated_try_again_service_retry" or "owner_trade_service_ready"}
 end
 
+local function allowed_peer(peer, self)
+  return decimal(peer, true) and peer ~= self and (not preferred_partner_guid or peer == preferred_partner_guid)
+end
+
+local function outgoing(input)
+  local keys = {kind=true, sessionId=true, selfGuid=true, trade=true, request=true}
+  if not object(input, keys, 5) or not session(input.sessionId) or not decimal(input.selfGuid,true) or
+      not trade_facts(input.trade,input.sessionId) or type(input.request) ~= "table" then
+    return wait("current_trade_facts_required")
+  end
+  local r, t = input.request, input.trade
+  if not accept_trades or not allowed_peer(r.partnerGuid,input.selfGuid) then return wait("trade_consent_disabled_or_partner_declined") end
+  if r.kind == "open" and object(r,{kind=true,partnerGuid=true},2) and
+      (t.phase=="IDLE" or t.phase=="CLOSED" or t.phase=="COMPLETE") then
+    return {kind="open",reason="requested_trade_partner"}
+  end
+  if t.partnerGuid ~= r.partnerGuid or t.phase ~= "OPEN" or t.acceptTransportWritten then return wait("open_trade_required") end
+  if r.kind == "offer_gold" and object(r,{kind=true,partnerGuid=true,copper=true},3) and uint(r.copper,2147483647) then
+    return {kind=r.kind,reason="requested_copper"}
+  end
+  if r.kind == "offer_item" and object(r,{kind=true,partnerGuid=true,backpackSlot=true,tradeSlot=true,itemGuid=true,entry=true,count=true},7) and
+      uint(r.backpackSlot,15) and uint(r.tradeSlot,5) and decimal(r.itemGuid,true) and
+      uint(r.entry,UINT32) and r.entry>0 and uint(r.count,UINT32) and r.count>0 then
+    return {kind=r.kind,reason="requested_stack"}
+  end
+  return wait("exact_trade_request_required")
+end
+
 local function decide(input)
   if type(input) == "table" and input.kind == "prepare_trade_service" then return prepare(input) end
+  if type(input) == "table" and input.kind == "outgoing_trade" then return outgoing(input) end
   if not object(input, INPUT_KEYS, 3) or not session(input.sessionId) or not decimal(input.selfGuid, true) then
     return wait("current_trade_identity_required")
   end
@@ -205,7 +234,9 @@ local function decide(input)
   if accept_trades ~= true then return wait("owner_trade_consent_disabled") end
   if not decimal(trade.partnerGuid,true) or trade.partnerGuid==input.selfGuid or
       preferred_partner_guid and trade.partnerGuid~=preferred_partner_guid then return wait("trade_partner_required") end
-  if trade.phase=="INVITED" and not trade.acceptTransportWritten then return {kind="begin",reason="current_invitation"} end
+  if trade.phase=="INVITED" and not trade.partnerAccepted and not trade.acceptTransportWritten then
+    return {kind="begin",reason="current_invitation"}
+  end
   if trade.phase ~= "OPEN" then return wait("open_trade_required") end
   if trade.acceptTransportWritten then return wait("trade_accept_already_written") end
   if not trade.partnerAccepted then return wait("partner_consent_required") end

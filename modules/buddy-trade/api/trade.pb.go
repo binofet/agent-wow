@@ -116,31 +116,31 @@ type State struct {
 	PartnerAccepted        bool                   `protobuf:"varint,5,opt,name=partner_accepted,json=partnerAccepted,proto3" json:"partner_accepted,omitempty"`
 	AcceptTransportWritten bool                   `protobuf:"varint,6,opt,name=accept_transport_written,json=acceptTransportWritten,proto3" json:"accept_transport_written,omitempty"`
 	// Our requested offers are transport intentions; the server does not always
-	// echo them to their sender. Joel reviews them in his normal trade window.
-	OwnRequestedItems   []*Item       `protobuf:"bytes,7,rep,name=own_requested_items,json=ownRequestedItems,proto3" json:"own_requested_items,omitempty"`
-	OwnRequestedCopper  uint32        `protobuf:"varint,8,opt,name=own_requested_copper,json=ownRequestedCopper,proto3" json:"own_requested_copper,omitempty"`
-	PartnerItems        []*Item       `protobuf:"bytes,9,rep,name=partner_items,json=partnerItems,proto3" json:"partner_items,omitempty"`
-	PartnerCopper       uint32        `protobuf:"varint,10,opt,name=partner_copper,json=partnerCopper,proto3" json:"partner_copper,omitempty"`
-	LastServerStatus    uint32        `protobuf:"varint,11,opt,name=last_server_status,json=lastServerStatus,proto3" json:"last_server_status,omitempty"`
-	Reason              string        `protobuf:"bytes,12,opt,name=reason,proto3" json:"reason,omitempty"`
-	CompletedTrades     uint64        `protobuf:"varint,13,opt,name=completed_trades,json=completedTrades,proto3" json:"completed_trades,omitempty"`
-	TransportWrites     uint64        `protobuf:"varint,14,opt,name=transport_writes,json=transportWrites,proto3" json:"transport_writes,omitempty"`
-	MalformedPackets    uint64        `protobuf:"varint,15,opt,name=malformed_packets,json=malformedPackets,proto3" json:"malformed_packets,omitempty"`
-	BackpackKnown       bool          `protobuf:"varint,16,opt,name=backpack_known,json=backpackKnown,proto3" json:"backpack_known,omitempty"`
-	BackpackRevision    uint64        `protobuf:"varint,17,opt,name=backpack_revision,json=backpackRevision,proto3" json:"backpack_revision,omitempty"`
-	Backpack            []*Item       `protobuf:"bytes,18,rep,name=backpack,proto3" json:"backpack,omitempty"`
-	Limitation          string        `protobuf:"bytes,19,opt,name=limitation,proto3" json:"limitation,omitempty"`
-	CopperKnown         bool          `protobuf:"varint,20,opt,name=copper_known,json=copperKnown,proto3" json:"copper_known,omitempty"`
-	Copper              uint32        `protobuf:"varint,21,opt,name=copper,proto3" json:"copper,omitempty"`
-	CopperRevision      uint64        `protobuf:"varint,22,opt,name=copper_revision,json=copperRevision,proto3" json:"copper_revision,omitempty"`
-	JunkDisposalEnabled bool          `protobuf:"varint,23,opt,name=junk_disposal_enabled,json=junkDisposalEnabled,proto3" json:"junk_disposal_enabled,omitempty"`
-	LastJunkDisposal    *JunkDisposal `protobuf:"bytes,24,opt,name=last_junk_disposal,json=lastJunkDisposal,proto3" json:"last_junk_disposal,omitempty"`
-	JunkStacksDestroyed uint64        `protobuf:"varint,25,opt,name=junk_stacks_destroyed,json=junkStacksDestroyed,proto3" json:"junk_stacks_destroyed,omitempty"`
-	JunkReason          string        `protobuf:"bytes,26,opt,name=junk_reason,json=junkReason,proto3" json:"junk_reason,omitempty"`
-	WaterGiftArmed      bool          `protobuf:"varint,27,opt,name=water_gift_armed,json=waterGiftArmed,proto3" json:"water_gift_armed,omitempty"`
-	// Confirmed writes from explicitly requested party gifts, excluding unrelated traffic.
-	GiftTransportWrites *uint64         `protobuf:"varint,36,opt,name=gift_transport_writes,json=giftTransportWrites,proto3,oneof" json:"gift_transport_writes,omitempty"`
+	// echo them to their sender. The peer sees them in the normal trade window.
+	OwnRequestedItems   []*Item         `protobuf:"bytes,7,rep,name=own_requested_items,json=ownRequestedItems,proto3" json:"own_requested_items,omitempty"`
+	OwnRequestedCopper  uint32          `protobuf:"varint,8,opt,name=own_requested_copper,json=ownRequestedCopper,proto3" json:"own_requested_copper,omitempty"`
+	PartnerItems        []*Item         `protobuf:"bytes,9,rep,name=partner_items,json=partnerItems,proto3" json:"partner_items,omitempty"`
+	PartnerCopper       uint32          `protobuf:"varint,10,opt,name=partner_copper,json=partnerCopper,proto3" json:"partner_copper,omitempty"`
+	LastServerStatus    uint32          `protobuf:"varint,11,opt,name=last_server_status,json=lastServerStatus,proto3" json:"last_server_status,omitempty"`
+	Reason              string          `protobuf:"bytes,12,opt,name=reason,proto3" json:"reason,omitempty"`
+	CompletedTrades     uint64          `protobuf:"varint,13,opt,name=completed_trades,json=completedTrades,proto3" json:"completed_trades,omitempty"`
+	TransportWrites     uint64          `protobuf:"varint,14,opt,name=transport_writes,json=transportWrites,proto3" json:"transport_writes,omitempty"`
+	MalformedPackets    uint64          `protobuf:"varint,15,opt,name=malformed_packets,json=malformedPackets,proto3" json:"malformed_packets,omitempty"`
+	BackpackKnown       bool            `protobuf:"varint,16,opt,name=backpack_known,json=backpackKnown,proto3" json:"backpack_known,omitempty"`
+	BackpackRevision    uint64          `protobuf:"varint,17,opt,name=backpack_revision,json=backpackRevision,proto3" json:"backpack_revision,omitempty"`
+	Backpack            []*Item         `protobuf:"bytes,18,rep,name=backpack,proto3" json:"backpack,omitempty"`
+	Limitation          string          `protobuf:"bytes,19,opt,name=limitation,proto3" json:"limitation,omitempty"`
+	CopperKnown         bool            `protobuf:"varint,20,opt,name=copper_known,json=copperKnown,proto3" json:"copper_known,omitempty"`
+	Copper              uint32          `protobuf:"varint,21,opt,name=copper,proto3" json:"copper,omitempty"`
+	CopperRevision      uint64          `protobuf:"varint,22,opt,name=copper_revision,json=copperRevision,proto3" json:"copper_revision,omitempty"`
+	JunkDisposalEnabled bool            `protobuf:"varint,23,opt,name=junk_disposal_enabled,json=junkDisposalEnabled,proto3" json:"junk_disposal_enabled,omitempty"`
+	LastJunkDisposal    *JunkDisposal   `protobuf:"bytes,24,opt,name=last_junk_disposal,json=lastJunkDisposal,proto3" json:"last_junk_disposal,omitempty"`
+	JunkStacksDestroyed uint64          `protobuf:"varint,25,opt,name=junk_stacks_destroyed,json=junkStacksDestroyed,proto3" json:"junk_stacks_destroyed,omitempty"`
+	JunkReason          string          `protobuf:"bytes,26,opt,name=junk_reason,json=junkReason,proto3" json:"junk_reason,omitempty"`
+	WaterGiftArmed      bool            `protobuf:"varint,27,opt,name=water_gift_armed,json=waterGiftArmed,proto3" json:"water_gift_armed,omitempty"`
 	JunkOperations      []*JunkDisposal `protobuf:"bytes,35,rep,name=junk_operations,json=junkOperations,proto3" json:"junk_operations,omitempty"`
+	// Confirmed writes from explicitly requested party gifts, excluding unrelated traffic.
+	GiftTransportWrites *uint64 `protobuf:"varint,36,opt,name=gift_transport_writes,json=giftTransportWrites,proto3,oneof" json:"gift_transport_writes,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -364,18 +364,18 @@ func (x *State) GetWaterGiftArmed() bool {
 	return false
 }
 
-func (x *State) GetGiftTransportWrites() uint64 {
-	if x != nil && x.GiftTransportWrites != nil {
-		return *x.GiftTransportWrites
-	}
-	return 0
-}
-
 func (x *State) GetJunkOperations() []*JunkDisposal {
 	if x != nil {
 		return x.JunkOperations
 	}
 	return nil
+}
+
+func (x *State) GetGiftTransportWrites() uint64 {
+	if x != nil && x.GiftTransportWrites != nil {
+		return *x.GiftTransportWrites
+	}
+	return 0
 }
 
 type JunkDisposal struct {
@@ -1680,9 +1680,9 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x15junk_stacks_destroyed\x18\x19 \x01(\x04R\x13junkStacksDestroyed\x12\x1f\n" +
 	"\vjunk_reason\x18\x1a \x01(\tR\n" +
 	"junkReason\x12(\n" +
-	"\x10water_gift_armed\x18\x1b \x01(\bR\x0ewaterGiftArmed\x127\n" +
-	"\x15gift_transport_writes\x18$ \x01(\x04H\x00R\x13giftTransportWrites\x88\x01\x01\x12M\n" +
-	"\x0fjunk_operations\x18# \x03(\v2$.warcraftbuddy.trade.v1.JunkDisposalR\x0ejunkOperationsB\x18\n" +
+	"\x10water_gift_armed\x18\x1b \x01(\bR\x0ewaterGiftArmed\x12M\n" +
+	"\x0fjunk_operations\x18# \x03(\v2$.warcraftbuddy.trade.v1.JunkDisposalR\x0ejunkOperations\x127\n" +
+	"\x15gift_transport_writes\x18$ \x01(\x04H\x00R\x13giftTransportWrites\x88\x01\x01B\x18\n" +
 	"\x16_gift_transport_writes\"\xc0\x03\n" +
 	"\fJunkDisposal\x12#\n" +
 	"\rbackpack_slot\x18\x01 \x01(\rR\fbackpackSlot\x12\x1b\n" +

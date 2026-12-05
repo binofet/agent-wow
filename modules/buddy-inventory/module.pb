@@ -2870,9 +2870,9 @@ limitation!
 junk_stacks_destroyed (RjunkStacksDestroyed
 junk_reason (	R
 junkReason(
-water_gift_armed (RwaterGiftArmed7
-gift_transport_writes$ (H RgiftTransportWritesˆM
-junk_operations# (2$.warcraftbuddy.trade.v1.JunkDisposalRjunkOperationsB
+water_gift_armed (RwaterGiftArmedM
+junk_operations# (2$.warcraftbuddy.trade.v1.JunkDisposalRjunkOperations7
+gift_transport_writes$ (H RgiftTransportWritesˆB
 _gift_transport_writes"À
 JunkDisposal#
 backpack_slot (RbackpackSlot

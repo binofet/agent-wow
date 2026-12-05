@@ -105,7 +105,7 @@ func TestPartyGiftRequiresCurrentPartySourceAndFreeCustody(t *testing.T) {
 			case "busy":
 				s.junkPending = &tradev1.JunkDisposal{ItemGuid: r.ExpectedItemGuid}
 			case "independent":
-				s.independent = true
+				s = NewIndependentService(f, r.SessionId, s.selfGUID)
 			}
 			result, err := s.WaterGift(context.Background(), r)
 			if change == "backpack" || change == "unrelated unknown metadata" || change == "independent" {
