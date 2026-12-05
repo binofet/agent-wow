@@ -26,8 +26,10 @@ func DecodeKnockback(b []byte) (Knockback, error) {
 
 // Launch replaces voluntary movement with the realm's world-space impulse.
 func (k Knockback) Launch(origin Info, clock uint32) Info {
+	// The client repeats the order's world X then Y in the first and second
+	// falling-direction words. MovementInfo retains the realm's field names.
 	return Info{Flags: flagFalling, Time: clock, X: origin.X, Y: origin.Y, Z: origin.Z, Orientation: origin.Orientation,
-		JumpPresent: true, Jump: Jump{Velocity: k.Vertical, SinAngle: k.Sin, CosAngle: k.Cos, XYSpeed: k.Horizontal}}
+		JumpPresent: true, Jump: Jump{Velocity: k.Vertical, SinAngle: k.Cos, CosAngle: k.Sin, XYSpeed: k.Horizontal}}
 }
 
 func (k Knockback) Acknowledgement(launch Info) []byte {
