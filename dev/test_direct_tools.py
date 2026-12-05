@@ -2579,3 +2579,118 @@ return {decide=function(f) return {output={value=tuning.threshold}} end}'''
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class PartySummonToolTests(unittest.TestCase):
+    class PartyRPC(OwnerControlToolTests.ControlRPC):
+        def __init__(self, guid):
+            super().__init__()
+            self.guid, self.sid = guid, 'aw-party-' + guid
+            self.url = 'http://127.0.0.1:' + str(8800 + int(guid)) + '/rpc'
+            self.state.update(sessionId=self.sid, selfGuid=guid)
+            self.visit = '2'
+            self.group = '77'
+            self.reads = 0
+            self.fail_read_at = None
+
+        def catalog(self):
+            result = super().catalog()
+            result['methods'].append(dict(name='buddy-actions.encounter_observation', effect='read',
+                                          inputType='request', outputType='response'))
+            return result
+
+        def call(self, method, params, **kwargs):
+            if method == 'buddy-actions.encounter_observation':
+                self.reads += 1
+                if self.fail_read_at == self.reads: self.visit = '3'
+                return dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit, mapId=429,
+                    party=dict(group=dict(known=True, inGroup=True, groupGuid=self.group,
+                        members=[dict(guid=g, online=True) for g in ('1','4','5','8')])),
+                    summoning=dict(sessionId=self.sid, selfGuid=self.guid, visitId=self.visit),
+                    players={self.guid:dict(guid=self.guid,present=True,aliveKnown=True,alive=True,combatKnown=True,inCombat=False,positionKnown=True,x=1,y=2,z=3)},
+                    summoningObjects=[dict(guid='999',entry=194108)],
+                    navigation=dict(ageMs=self.reads))
+            return super().call(method, params, **kwargs)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.rpcs = {g:self.PartyRPC(g) for g in ('1','4','5','8')}
+        self.owner = True
+        self.runtime = load_helper(ROOT/'dev/task-runtime', 'party_summon_test_runtime')
+        self.gm = load_helper(ROOT/'dev/gm_tasks.py', 'party_summon_test_gm')
+        self.plan = dict(id='ritual-1', groupGuid='77', warlockGuid='8', helperOneGuid='4',
+                         helperTwoGuid='5', recipientGuid='1')
+        self.tools = self.make_tools()
+
+    def make_tools(self, guid='8'):
+        rpc = self.rpcs[guid]
+        return DirectTools(rpc, rpc.sid, guid, None, self.root, request_id='owner-summon',
+            owner_allowed=lambda:self.owner,
+            helpers=dict(task_runtime=self.runtime, gm_tasks=self.gm,
+                party_bindings=lambda:[dict(guid=g,name='Fixture',rpc_url=r.url) for g,r in self.rpcs.items()],
+                party_rpc=lambda url:next(r for r in self.rpcs.values() if r.url==url)))
+
+    def test_one_explicit_plan_queues_each_current_role_once_and_survives_reload(self):
+        specs={r['function']['name'] for r in self.tools.tool_schemas()}
+        self.assertIn('party_summon',specs); self.assertNotIn('gm_execute',specs)
+        observed=self.tools.dispatch('party_summon_observe',dict(guids=['8','4','5','1']))
+        self.assertTrue(observed['ok'],observed)
+        self.assertNotIn('rpc',json.dumps(observed))
+        self.assertEqual(observed['result']['participants'][0]['selfPlayer']['guid'],'8')
+        self.assertEqual(observed['result']['participants'][0]['summoningObjects'][0]['entry'],194108)
+        reply=self.tools.dispatch('party_summon',self.plan)
+        self.assertTrue(reply['ok'],reply)
+        self.assertEqual([r['outcome'] for r in reply['result']['participants']],['delivered']*4)
+        for g,rpc in self.rpcs.items():
+            self.assertEqual(len(rpc.writes),1)
+            method,args=rpc.writes[0]
+            self.assertEqual(method,'session.send_event')
+            self.assertEqual((args['sessionId'],args['characterGuid']),(rpc.sid,g))
+            self.assertEqual(args['value'],dict(self.plan,task='party_summon',sessionId=rpc.sid,selfGuid=g,visitId='2'))
+        again=self.make_tools().dispatch('party_summon',self.plan)
+        self.assertTrue(again['result']['historicalReceipt'])
+        self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()),4)
+
+    def test_partial_unknown_is_never_replayed_or_completed_by_reload(self):
+        self.rpcs['4'].fail_method='session.send_event'
+        first=self.tools.dispatch('party_summon',self.plan)
+        self.assertTrue(first['ok'],first)
+        self.assertEqual([r['outcome'] for r in first['result']['participants']],['delivered','transport_unconfirmed','not_attempted','not_attempted'])
+        self.assertEqual(len(self.rpcs['5'].writes),0); self.assertEqual(len(self.rpcs['1'].writes),0)
+        self.rpcs['4'].fail_method=None
+        after=self.make_tools().dispatch('party_summon',self.plan)
+        self.assertEqual(first['result']['participants'],after['result']['participants'])
+        self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()),2)
+
+    def test_no_human_unconfigured_foreign_party_or_nonwarlock_dispatch(self):
+        for change in (dict(helperOneGuid='3'),dict(helperOneGuid='999'),dict(recipientGuid='8'),dict(groupGuid='78')):
+            with self.subTest(change=change):
+                reply=self.tools.dispatch('party_summon',dict(self.plan,**change))
+                self.assertFalse(reply['ok'],reply)
+                self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()),0)
+        reply=self.make_tools('4').dispatch('party_summon',self.plan)
+        self.assertFalse(reply['ok'],reply)
+        self.owner=False
+        self.assertFalse(self.tools.dispatch('party_summon',self.plan)['ok'])
+
+    def test_changed_visit_before_delivery_stops_partial_plan_without_replay(self):
+        self.rpcs['4'].fail_read_at=2
+        first=self.tools.dispatch('party_summon',self.plan)
+        self.assertTrue(first['ok'],first)
+        self.assertEqual([r['outcome'] for r in first['result']['participants']],['delivered','not_dispatched','not_attempted','not_attempted'])
+        self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()),1)
+        self.make_tools().dispatch('party_summon',self.plan)
+        self.assertEqual(sum(len(r.writes) for r in self.rpcs.values()),1)
+
+    def test_tool_context_distinguishes_transport_from_invite_and_exposes_recipient_decision(self):
+        specs={r['function']['name']:r['function'] for r in self.tools.tool_schemas()}
+        self.assertIn('not a party invitation',specs['party_summon']['description'])
+        self.assertIn('Partial/UNKNOWN',specs['party_summon']['description'])
+        fields=specs['gameplay_command']['parameters']['properties']['value']['properties']
+        self.assertTrue({'sessionId','selfGuid','visitId','offerSequence','summonerGuid','accept'} <= fields.keys())
+        # Same normal tool schema, expressly authorized GM fixture; no new GM route.
+        gm=DirectTools(RPC('87'),'aw-123','87',self.root,self.root,allowed=lambda:True,
+                       owner_allowed=lambda:True,gm_allowed=lambda:True,request_id='utility')
+        gm_specs={r['function']['name']:r['function'] for r in gm.tool_schemas()}
+        self.assertIn('restore the original leader/full roster',gm_specs['gm_task_start']['description'])
