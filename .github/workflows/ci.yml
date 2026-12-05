@@ -95,7 +95,11 @@ jobs:
           lua5.1 dev/test_warrior_action_bars.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
 
   native:
-    name: Native checks
+    name: Native checks (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [actions, runtime, world, rest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -110,6 +114,7 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Check formatting
+        if: matrix.partition == 'rest'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -123,14 +128,37 @@ jobs:
           go build -o "$RUNNER_TEMP/buddy-inventory" ./modules/buddy-inventory/cmd
 
       - name: Vet
+        if: matrix.partition == 'rest'
         run: go vet ./...
 
       - name: Test
         env:
           BUDDY_INVENTORY_PACKAGED_BINARY: ${{ runner.temp }}/buddy-inventory
-        run: go test -race -count=1 -timeout=5m ./...
+          NATIVE_PARTITION: ${{ matrix.partition }}
+        shell: bash
+        run: |
+          listed=$(go list ./...)
+          packages=()
+          while IFS= read -r package; do
+            case "$package" in
+              github.com/agent-wow/agent-wow/modules/buddy-actions) partition=actions ;;
+              github.com/agent-wow/agent-wow/pkg/modules/runtime) partition=runtime ;;
+              github.com/agent-wow/agent-wow/pkg/world) partition=world ;;
+              *) partition=rest ;;
+            esac
+            if [ "$partition" = "$NATIVE_PARTITION" ]; then
+              packages+=("$package")
+            fi
+          done <<< "$listed"
+          if [ "${#packages[@]}" -eq 0 ]; then
+            printf 'No packages selected for %s\n' "$NATIVE_PARTITION" >&2
+            exit 1
+          fi
+          printf 'Testing %s packages in %s\n' "${#packages[@]}" "$NATIVE_PARTITION"
+          go test -race -count=1 -timeout=5m "${packages[@]}"
 
       - name: Build
+        if: matrix.partition == 'rest'
         run: ./run build
 
   check:
