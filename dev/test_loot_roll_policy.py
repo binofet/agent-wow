@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from class_policy import bundle_source as class_bundle_source
 from test_gear_check import tuned_class_source
@@ -53,7 +54,8 @@ end}
         binary = os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY')
         if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
             raise RuntimeError('build cmd/luapolicy and set BUDDY_LUAPOLICY_TEST_BINARY to its executable')
-        cls.bridge = host.Bridge(binary, ROOT/'modules')
+        # Roll decisions execute inside the accepted encounter session.
+        cls.bridge = host.Bridge(binary, ROOT/'modules', execution_profile='session')
         cls.gear_source = (ROOT/'behaviors/gear.lua').read_text()
         cls.source = cls.compose(cls.gear_source)
 
@@ -105,6 +107,15 @@ end}
         self.assertNotIn('action', self.tick())
         self.view['offers'][0]['remainingMs'] = '1500'
         self.assertEqual(self.tick()['action']['choice'], expected)
+
+    def test_component_bridge_matches_the_native_session_profile(self):
+        with patch.object(host.subprocess, 'run', wraps=host.subprocess.run) as calls:
+            self.choice('need')
+        self.assertEqual(calls.call_count, 1)
+        command = calls.call_args.args[0]
+        self.assertEqual(command[command.index('--execution-profile')+1], 'session')
+        self.assertNotIn('--execution-ms', command)
+        self.assertNotIn('--value-bytes', command)
 
     def test_current_full_bundle_preserves_roll_winner_checkpoint_and_pure_exports(self):
         bundle = subprocess.check_output(
