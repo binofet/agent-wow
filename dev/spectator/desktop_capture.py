@@ -524,14 +524,15 @@ class ScaledWindow:
         if self.conn.error_code:
             raise CaptureError(f"{action} failed (X11 error {self.conn.error_code})")
 
-    def release_source(self):
+    def release_source(self, *, clear_geometry=True):
         if self.source:
             self.render.XRenderFreePicture(self.conn.display, self.source)
             self.source = 0
         if self.source_pixmap:
             self.conn.x11.XFreePixmap(self.conn.display, self.source_pixmap)
             self.source_pixmap = 0
-        self.geometry = None
+        if clear_geometry:
+            self.geometry = None
 
     def close(self):
         self.release_source()
@@ -551,25 +552,20 @@ class ScaledWindow:
             require_window(self.conn, self.window, 0, 0, capturing=True, allow_resize=True)
             raise CaptureError("owned viewer window changed X11 process identity")
         validate_visual(attrs)
-        format_ = self.render.XRenderFindVisualFormat(self.conn.display, attrs.visual)
-        if not format_:
+        self.source_format = self.render.XRenderFindVisualFormat(self.conn.display, attrs.visual)
+        if not self.source_format:
             raise CaptureError("owned viewer window has no XRender picture format")
-        self.source_pixmap = self.conn.name_pixmap(self.window, self.composite, allow_resize=True)
-        if not self.source_pixmap:
-            return False
-        self.source = self.render.XRenderCreatePicture(self.conn.display, self.source_pixmap, format_, 0, None)
         x, y, width, height = fitted_region(*geometry[:2], *self.size)
         # Render transforms destination sample coordinates to source pixels.
         transform = RenderTransform()
         transform.matrix[0][:] = round(attrs.width * 65536 / width), 0, attrs.border_width << 16
         transform.matrix[1][:] = 0, round(attrs.height * 65536 / height), attrs.border_width << 16
         transform.matrix[2][2] = 1 << 16
-        self.render.XRenderSetPictureTransform(self.conn.display, self.source, ct.byref(transform))
-        self.render.XRenderSetPictureFilter(self.conn.display, self.source, b"bilinear", None, 0)
+        self.transform = transform
         black = RenderColor(0, 0, 0, 65535)
         self.render.XRenderFillRectangle(self.conn.display, PICT_OP_SRC, self.output, ct.byref(black), 0, 0,
                                          *self.size)
-        self.check_render("mapping the owned viewer pixmap")
+        self.check_render("preparing the owned viewer capture buffer")
         self.geometry = geometry
         self.region = x, y, width, height
         return True
@@ -581,12 +577,24 @@ class ScaledWindow:
         geometry = attrs.width, attrs.height, attrs.border_width, attrs.depth
         if self.geometry != geometry and not self.bind(attrs, geometry, owner, work):
             return False
-        display = self.conn.display
-        self.conn.error_code = 0
-        self.render.XRenderComposite(display, PICT_OP_SRC, self.source, 0, self.output,
-                                     0, 0, 0, 0, *self.region)
-        self.check_render("scaling the owned viewer pixmap")
-        return True
+        # A named pixmap retains one backing allocation, not the window's
+        # current surface. Obtain the current backing for every captured frame,
+        # even when its window identity and geometry have not changed.
+        try:
+            display = self.conn.display
+            self.source_pixmap = self.conn.name_pixmap(self.window, self.composite, allow_resize=True)
+            if not self.source_pixmap:
+                return False
+            self.conn.error_code = 0
+            self.source = self.render.XRenderCreatePicture(display, self.source_pixmap, self.source_format, 0, None)
+            self.render.XRenderSetPictureTransform(display, self.source, ct.byref(self.transform))
+            self.render.XRenderSetPictureFilter(display, self.source, b"bilinear", None, 0)
+            self.render.XRenderComposite(display, PICT_OP_SRC, self.source, 0, self.output,
+                                         0, 0, 0, 0, *self.region)
+            self.check_render("scaling the owned viewer pixmap")
+            return True
+        finally:
+            self.release_source(clear_geometry=False)
 
 
 def capture(display, work, window, width, height, fps, output_fd, *,

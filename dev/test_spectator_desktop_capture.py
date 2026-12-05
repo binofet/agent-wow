@@ -58,6 +58,11 @@ with Connection(display) as conn:
             elif command.strip() == "wide":
                 x.XSetWindowBackground(dpy, window, 0x00C000)
                 x.XResizeWindow(dpy, window, 96, 32)
+            elif command.strip() == "green":
+                x.XSetWindowBackground(dpy, window, 0x00C000)
+                x.XClearWindow(dpy, window)
+                conn.x11.XSync(dpy, 0)
+                print("painted green", flush=True)
             else:
                 break
         x.XClearWindow(dpy, window)
@@ -224,6 +229,66 @@ class DesktopCaptureX11Test(unittest.TestCase):
                 _, error = worker.communicate(timeout=4)
                 self.assertEqual(worker.returncode, returncode, error)
                 self.assertIn(diagnostic, error)
+
+    def test_scaled_draw_follows_replaced_backing_without_structure_event(self):
+        painter, resource = self.painter(self.work, "c00000")
+        window = int(resource, 16)
+        red, green = b"\0\0\xc0", b"\0\xc0\0"
+
+        with patch.dict(os.environ, self.env, clear=True), capture.Connection(self.display) as conn:
+            owner = capture.owned_process(conn.owner_pid(window), self.work)
+            self.assertIsNotNone(owner)
+            self.assertEqual(owner[0], painter.pid)
+            attrs = capture.require_window(conn, window, 64, 48)
+            conn.select_structure_events(window)
+            composite = conn.redirect_window(window)
+            unredirect = capture.load_library("libXcomposite.so.1", (
+                ("XCompositeUnredirectWindow", None, (capture.Display, capture.XID, ct.c_int)),
+            )).XCompositeUnredirectWindow
+            old_pixmap = conn.name_pixmap(window, composite)
+            scaler = capture.ScaledWindow(conn, window, (32, 24), composite)
+
+            def pixel(drawable, x, y):
+                image = conn.x11.XGetImage(conn.display, drawable, x, y, 1, 1,
+                                           ct.c_ulong(-1).value, capture.Z_PIXMAP)
+                self.assertTrue(image)
+                try:
+                    return bytes(capture.frame_pixels(image.contents, 1, 1, 24)[:3])
+                finally:
+                    conn.x11.XDestroyImage(image)
+
+            try:
+                self.assertTrue(scaler.draw(attrs, owner, self.work))
+                self.assertEqual(pixel(scaler.output_pixmap, 16, 12), red)
+
+                # Reallocate the window backing on this same capture connection.
+                # Our retained name still reads the old pixmap after the swap.
+                unredirect(conn.display, window, capture.AUTOMATIC_REDIRECT)
+                composite.XCompositeRedirectWindow(conn.display, window, capture.AUTOMATIC_REDIRECT)
+                conn.x11.XSync(conn.display, 0)
+                self.assertEqual(conn.error_code, 0)
+                self.command(painter, b"green")
+                self.assertEqual(self.read_ready(painter.stdout.fileno(), None), b"painted green\n")
+
+                current = capture.require_window(conn, window, 64, 48)
+                self.assertEqual((current.x, current.y, current.border_width, current.depth, current.map_state),
+                                 (attrs.x, attrs.y, attrs.border_width, attrs.depth, attrs.map_state))
+                self.assertEqual(capture.owned_process(conn.owner_pid(window), self.work), owner)
+                self.assertEqual(conn.x11.XPending(conn.display), 0, "backing swap emitted a structure event")
+                self.assertEqual(pixel(old_pixmap, 32, 24), red)
+                fresh_pixmap = conn.name_pixmap(window, composite)
+                try:
+                    self.assertEqual(pixel(fresh_pixmap, 32, 24), green)
+                finally:
+                    conn.x11.XFreePixmap(conn.display, fresh_pixmap)
+
+                self.assertFalse(scaler.changed())
+                self.assertTrue(scaler.draw(current, owner, self.work))
+                self.assertEqual(pixel(scaler.output_pixmap, 16, 12), green)
+            finally:
+                scaler.close()
+                conn.x11.XFreePixmap(conn.display, old_pixmap)
+
     def test_scaled_capture_rebinds_owned_pixmap_after_move_resize_and_remap(self):
         owner, window = self.painter(self.work, "c00000")
         _, foreign = self.painter(self.root / "foreign", "0000ca")

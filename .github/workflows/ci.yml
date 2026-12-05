@@ -104,7 +104,7 @@ jobs:
         if: matrix.partition == 'core'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y lua5.1
+          sudo apt-get install -y lua5.1 xvfb libx11-6 libxres1 libxcomposite1 libxrender1
           lua5.1 dev/test_quest_addon.lua addons/WarcraftBuddyQuestSync/WarcraftBuddyQuestSync.lua
           lua5.1 dev/test_gear_swap.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
           lua5.1 dev/test_gear_preparation.lua addons/WarcraftBuddyQuestSync/GearSwap.lua addons/WarcraftBuddyQuestSync/GearSwapConfig.lua
@@ -112,6 +112,14 @@ jobs:
           lua5.1 dev/test_protection31.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
           lua5.1 dev/test_prep_audit.lua addons/WarcraftBuddyQuestSync/PrepAudit.lua
           lua5.1 dev/test_warrior_action_bars.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
+
+      - name: Test spectator owned-window capture
+        if: matrix.partition == 'core'
+        env:
+          WB_TEST_XVFB: /usr/bin/Xvfb
+        run: |
+          test -x "$WB_TEST_XVFB"
+          python3 -B dev/test_spectator_desktop_capture.py -v
 
   native:
     name: Native checks (${{ matrix.partition }})
