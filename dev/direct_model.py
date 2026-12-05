@@ -774,6 +774,20 @@ class DirectModel:
                        if isinstance(part, dict) and isinstance(part.get("text"), str)
                        and (part.get("type")=="text" if self.provider=="claude" else part.get("thought") is not True))
 
+    def _explicit_empty_completion(self, value, native):
+        # Silence must be an explicit successful textual completion, not a
+        # missing payload, truncated generation, refusal, or empty tool turn.
+        if self.provider in ('local','openai'):
+            return (value['choices'][0].get('finish_reason') == 'stop'
+                and isinstance(native.get('content'),str) and native['content'] == '')
+        parts = native.get('content',[]) if self.provider == 'claude' else native.get('parts',[])
+        if not parts:return False
+        if self.provider == 'claude':
+            return value.get('stop_reason') == 'end_turn' and all(isinstance(part,dict)
+                and part.get('type') == 'text' and part.get('text') == '' for part in parts)
+        return all(isinstance(part,dict) and part.get('text') == ''
+            and part.get('thought') is not True and set(part) <= {'text','thought','thoughtSignature'} for part in parts)
+
     @staticmethod
     def _read_only_call(name, args, read_only_tools):
         if name not in read_only_tools or not isinstance(args, dict):
@@ -1095,7 +1109,7 @@ class DirectModel:
 
     def _generate_natural(self, system, messages, reply_schema, tools, dispatch, *, cancelled,
                           request_id, progress, transcript_path, conversation_key, assistant_text, read_only_tools, archive_read,
-                          archive_history=None):
+                          archive_history=None, allow_empty=False):
         identifier = request_id or uuid.uuid4().hex
         self.last_receipt = dict(requestId=identifier, execution="direct_api", provider=self.provider,
             requestedModel=self.model, baseURL=self.base_url, outcome="in_progress", httpRequests=0,
@@ -1241,7 +1255,8 @@ class DirectModel:
                     self._check(cancelled, deadline)
                     if not calls:
                         text = self._text(native)
-                        if not text: raise ModelError("provider_empty_reply")
+                        if not text and (allow_empty is not True or not self._explicit_empty_completion(value,native)):
+                            raise ModelError("provider_empty_reply")
                         conversation.append(native)
                         state["requests"][identifier]["endMessage"] = len(conversation)
                         journal.save()
@@ -1325,12 +1340,12 @@ class DirectModel:
 
     def generate(self, system, messages, reply_schema, tools, dispatch, *, cancelled=None, request_id=None, progress=None,
                  natural=False, transcript_path=None, conversation_key=None, assistant_text=None, read_only_tools=None,
-                 archive_read=None, archive_history=None):
+                 archive_read=None, archive_history=None, allow_empty=False):
         if natural:
             return self._generate_natural(system, messages, reply_schema, tools, dispatch, cancelled=cancelled,
                 request_id=request_id, progress=progress, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=assistant_text, read_only_tools=read_only_tools, archive_read=archive_read,
-                archive_history=archive_history)
+                archive_history=archive_history, allow_empty=allow_empty)
         identifier = request_id or uuid.uuid4().hex
         self.last_receipt = dict(requestId=identifier,execution="direct_api",provider=self.provider,
             requestedModel=self.model,baseURL=self.base_url,outcome="in_progress",httpRequests=0,
