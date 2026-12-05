@@ -3160,9 +3160,10 @@ class DirectBrain(AgentBrain):
             publish()  # Prepared bytes/phase only; no HTTP write or effect inferred.
             value = self.client.generate(
                 system, messages, None, schemas, dispatch,
-                cancelled=interrupted, request_id=self.last_request_id, progress=api_progress,
+                cancelled=interrupted, request_id=(private_context.get('preflightResume') or {}).get('requestId',self.last_request_id), progress=api_progress,
                 natural=True, allow_empty=allow_silent, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=getattr(self, "_assistant_text", None),
+                **({'preflight_resume':private_context['preflightResume']} if private_context.get('preflightResume') is not None else {}),
                 **(dict(archive_read=archive_read) if self.client.provider=='local' and
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
                 **(dict(archive_history=archive_history) if self.client.provider=='local' and
@@ -5030,8 +5031,12 @@ class Conversation:
                     and message.get('self', False) is False)
                 channel = message.get('channel')
                 if sequence == continuation['sequence']:
-                    if not owner or channel != 'WHISPER' or not self.owner_whisper_recipient(message):
+                    if (not owner or channel not in ('WHISPER','PARTY','PARTY_LEADER')
+                            or channel == 'WHISPER' and not self.owner_whisper_recipient(message)):
                         raise ConversationError("Explicit continuation is not this body's retained owner whisper")
+                    if channel != 'WHISPER' and (self.check_owner_continuation_receipt(continuation) is None
+                            or not self.owner_message_applies(message,plain_text(message.get('text')))):
+                        raise ConversationError("Party continuation requires the original admitted preflight-only owner request")
                     plain_text(message.get('text'))
                     retained = message
                 elif sequence > continuation['sequence'] and owner and channel in ('SAY','PARTY','PARTY_LEADER','WHISPER'):
@@ -5077,7 +5082,8 @@ class Conversation:
         self.initialized = True
         if continuation is not None:
             self.check_owner_continuation_body(continuation)
-            self.check_owner_continuation_receipt(continuation)
+            proof = self.check_owner_continuation_receipt(continuation)
+            if proof is not None: continuation = dict(continuation, preflightResume=proof)
             self.active_owner_continuation = continuation
             return dict(result, messages=[retained]) # Keep the actual latest cursor; never rewind it.
         if retained:
@@ -5116,6 +5122,19 @@ class Conversation:
                 or receipt.get('requestSource') != 'owner' or receipt.get('execution') != 'direct_api'
                 or receipt.get('receiptStored') is not True):
             raise ConversationError('Original owner continuation receipt binding differs')
+        api, counts = receipt.get('api'), receipt.get('counts')
+        reason = 'local_prompt_protected_floor_exceeds_budget'
+        if (receipt.get('reason') == reason and isinstance(api,dict) and api.get('requestId') == continuation['requestId']
+                and api.get('reason') == reason and type(api.get('httpRequests')) is int and api['httpRequests'] == 0
+                and type(api.get('toolCalls')) is int and api['toolCalls'] == 0
+                and isinstance(counts,dict) and type(counts.get('completedTools')) is int and counts['completedTools'] == 0
+                and type(counts.get('failedTools')) is int and counts['failedTools'] == 0
+                and receipt.get('tools') == [] and receipt.get('pendingTools') == []
+                and type(receipt.get('omittedTools')) is int and receipt['omittedTools'] == 0
+                and type(receipt.get('omittedPendingTools')) is int and receipt['omittedPendingTools'] == 0
+                and (receipt.get('mutationToolEntered') is None or receipt.get('mutationToolEntered') is False)):
+            return dict(requestId=continuation['requestId'],reason=reason,httpRequests=0,toolCalls=0)
+        return None
 
     def reset_body(self):
         self.continue_owner_whisper = self.active_owner_continuation = None
@@ -5172,7 +5191,7 @@ class Conversation:
     def publish_brain_failure(self, context, previous_request):
         self.publish_brain_evidence(context,previous_request,getattr(self.brain,'last_failure_receipt',None),'brainFailure')
 
-    def generate_reply(self, history, state, still_current=None, *, tool_request_id=None, literal_gm=None, background=False):
+    def generate_reply(self, history, state, still_current=None, *, tool_request_id=None, literal_gm=None, background=False, preflight_resume=None):
         # One synchronous model process remains; a cheap read interrupts it
         # without advancing the chat cursor or undoing already-written code.
         next_poll = [0.0]
@@ -5281,6 +5300,7 @@ class Conversation:
             except ConversationError:
                 pass  # Conversation remains available; no ordinary mutation tool is granted.
         if tool_request_id is not None:context['toolCustodyRequestId'] = tool_request_id
+        if preflight_resume is not None:context['preflightResume'] = copy.deepcopy(preflight_resume)
         if literal_gm is not None:
             if (not isinstance(self.brain,DirectBrain) or not valid_gm_command(literal_gm)
                     or request.get('source')!='owner' or request.get('senderGuid')!='3'
@@ -5642,6 +5662,7 @@ class Conversation:
             reply = validate_reply(self.generate_reply(self.history[history_key], state,
                 **({'still_current': lambda: self.social_current(social_scope), 'background': True} if social else {}),
                 tool_request_id=continuation['requestId'] if continuation is not None else None,
+                **({'preflight_resume':continuation['preflightResume']} if continuation is not None and continuation.get('preflightResume') is not None else {}),
                 **({'literal_gm':direct_literal} if direct_literal is not None else {})),self.reply_emotes,
                 allow_silent=social or development_whisper and development.get("enabled") is True, allow_gm=bool(allow_gm),
                 natural=isinstance(self.brain, DirectBrain))
@@ -6602,7 +6623,7 @@ def main(argv=None):
                         help="Override the registered in-game Lua development worktree")
     parser.add_argument("--resume-whispers", action="store_true",
                         help="Handle the latest unanswered owner whisper in the current live chat body once")
-    parser.add_argument("--continue-owner-whisper", nargs=4, metavar=("CORE_SESSION", "CHAT_SESSION", "SEQUENCE", "ORIGINAL_REQUEST_ID"),
+    parser.add_argument("--continue-owner-whisper", "--continue-owner-request", dest="continue_owner_whisper", nargs=4, metavar=("CORE_SESSION", "CHAT_SESSION", "SEQUENCE", "ORIGINAL_REQUEST_ID"),
                         help="Explicitly continue one genuine retained owner whisper on this exact body; preserve prior tool outcomes")
     parser.add_argument("--poll-seconds", type=float, default=1)
     parser.add_argument("--reply-timeout", type=float, default=None,
