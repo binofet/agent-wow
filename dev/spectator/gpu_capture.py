@@ -140,8 +140,12 @@ def prepare_prefix(work, proton):
     def copy_file(original, destination):
         return shutil.copy2(runtime_file(Path(original)), destination)
 
+    update_timestamp = str(int(runtime_file(runtime / "files/share/wine/wine.inf").stat().st_mtime))
     shutil.copytree(source, prefix, symlinks=False, copy_function=copy_file,
                     ignore=lambda directory, _: ["dosdevices"] if Path(directory) == source else [])
+    # Match Proton copy_pfx: prevent Wine from updating this fresh prefix at
+    # client startup merely because the installed template stamp is stale.
+    (prefix / ".update-timestamp").write_text(update_timestamp)
     drives = prefix / "dosdevices"
     drives.mkdir()
     (drives / "c:").symlink_to("../drive_c", target_is_directory=True)

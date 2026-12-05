@@ -36,6 +36,12 @@ class OffscreenRecorderTest(unittest.TestCase):
         stage(self.observer, self.package)
         self.video = VideoSettings(960, 600, 30, 30, 30, None, False)
 
+    def runtime_wine_inf(self, runtime):
+        wine_inf = runtime / "files/share/wine/wine.inf"
+        wine_inf.parent.mkdir(parents=True)
+        wine_inf.write_text("synthetic installed Wine initialization recipe")
+        return wine_inf
+
     def launcher(self, *options, session="aw-synthetic", observed=True):
         argv = [str(self.package / "record_view.py"), "Nvenc", "20001", "10001", session,
                 "offscreen", "127.0.0.52", *options]
@@ -128,6 +134,7 @@ class OffscreenRecorderTest(unittest.TestCase):
 
     def test_null_driver_is_set_only_in_fresh_copied_prefix(self):
         runtime, work = self.root / "proton", self.root / "work"
+        self.runtime_wine_inf(runtime)
         prefix = runtime / "files/share/default_pfx"
         prefix.mkdir(parents=True)
         work.mkdir()
@@ -144,6 +151,7 @@ class OffscreenRecorderTest(unittest.TestCase):
 
     def test_relocated_prefix_has_private_dll_bytes_and_fresh_drive_mappings(self):
         runtime, work = self.root / "proton", self.root / "work"
+        self.runtime_wine_inf(runtime)
         source = runtime / "files/share/default_pfx"
         (source / "drive_c/windows/system32").mkdir(parents=True)
         library = runtime / "files/lib/wine/x86_64-windows/kernel32.dll"
@@ -171,10 +179,30 @@ class OffscreenRecorderTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prepare_prefix(work, runtime / "proton")
 
+    def test_copied_prefix_timestamp_matches_runtime_recipe_not_stale_template(self):
+        runtime, work = self.root / "proton", self.root / "work"
+        wine_inf = self.runtime_wine_inf(runtime)
+        os.utime(wine_inf, (1234.75, 1234.75))
+        source = runtime / "files/share/default_pfx"
+        source.mkdir()
+        (source / "user.reg").write_text("WINE REGISTRY Version 2\n")
+        (source / ".update-timestamp").write_text("1")
+        original_inf = wine_inf.read_bytes()
+        (work / ".proton").mkdir(parents=True)
+        prepare_prefix(work, runtime / "proton")
+        copied = work / ".proton/pfx/.update-timestamp"
+        self.assertEqual(copied.read_text(), str(int(wine_inf.stat().st_mtime)))
+        self.assertEqual(copied.read_text(), "1234")
+        self.assertFalse(copied.is_symlink())
+        self.assertEqual((source / ".update-timestamp").read_text(), "1")
+        self.assertEqual(wine_inf.read_bytes(), original_inf)
+        self.assertEqual(wine_inf.stat().st_mtime, 1234.75)
+
     def test_invalid_prefix_links_refuse_before_any_copy(self):
         for variant in ("missing", "escape", "loop", "directory"):
             with self.subTest(variant=variant):
                 runtime, work = self.root / variant, self.root / (variant + "-work")
+                self.runtime_wine_inf(runtime)
                 source = runtime / "files/share/default_pfx"
                 source.mkdir(parents=True)
                 (source / "user.reg").write_text("registry")
@@ -219,6 +247,7 @@ class OffscreenRecorderTest(unittest.TestCase):
         runtime_dll = proton.parent / "files/lib/wine/dxvk/i386-windows/d3d9.dll"
         runtime_dll.parent.mkdir(parents=True)
         runtime_dll.write_bytes(b"pinned runtime DXVK")
+        self.runtime_wine_inf(proton.parent)
         default = proton.parent / "files/share/default_pfx"
         default.mkdir(parents=True)
         (default / "user.reg").write_text("WINE REGISTRY Version 2\n")

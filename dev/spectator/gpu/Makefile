@@ -8,6 +8,7 @@ MINGW_CC ?= i686-w64-mingw32-gcc-posix
 PKG_CONFIG ?= pkg-config
 PYTHON ?= python3
 FFMPEG ?= ffmpeg
+OBJDUMP ?= objdump
 FFMPEG_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libavformat libavcodec libavutil 2>/dev/null)
 FFMPEG_LIBS ?= $(shell $(PKG_CONFIG) --libs libavformat libavcodec libavutil 2>/dev/null)
 
@@ -28,7 +29,7 @@ $(BUILD)/libwb_gpu_capture.so: $(ROOT)/layer/capture_layer.cpp $(ROOT)/layer/cap
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fPIC -shared -Wl,-Bsymbolic -o "$@" $(ROOT)/layer/capture_layer.cpp $(ROOT)/interop/host_encoder.cpp $(FFMPEG_LIBS) -ldl
 
 $(BUILD)/d3d9.dll: $(ROOT)/front/shim/d3d9_shim.cpp $(ROOT)/front/shim/d3d9_shim.def $(ROOT)/front/dxvk_d3d9_interop.hpp $(VULKAN_HEADERS) $(ROOT)/Makefile | $(BUILD)
-	$(MINGW_CXX) $(CROSS_CPPFLAGS) $(CROSS_CXXFLAGS) -shared -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp -o "$@" $(ROOT)/front/shim/d3d9_shim.cpp $(ROOT)/front/shim/d3d9_shim.def -luser32
+	$(MINGW_CXX) $(CROSS_CPPFLAGS) $(CROSS_CXXFLAGS) -shared -static -Wl,--no-insert-timestamp -o "$@" $(ROOT)/front/shim/d3d9_shim.cpp $(ROOT)/front/shim/d3d9_shim.def -luser32
 
 $(BUILD)/VkLayer_wb_gpu_capture.json: $(ROOT)/layer/VkLayer_wb_gpu_capture.json | $(BUILD)
 	cp "$<" "$@"
@@ -49,7 +50,7 @@ $(BUILD)/control-test: $(ROOT)/interop/mux-test/control_test.cpp $(ROOT)/layer/c
 # No Wine, game client, display, CUDA or NVIDIA driver is needed for this target.
 test: all $(BUILD)/mux-test $(BUILD)/control-test
 	"$(BUILD)/control-test"
-	$(PYTHON) -B $(ROOT)/tests/test_mux.py --mux-test "$(BUILD)/mux-test" --ffmpeg "$(FFMPEG)"
+	$(PYTHON) -B $(ROOT)/tests/test_mux.py --mux-test "$(BUILD)/mux-test" --ffmpeg "$(FFMPEG)" --bridge "$(BUILD)/d3d9.dll" --objdump "$(OBJDUMP)"
 
 help:
 	@printf '%s\n' 'make all: build the RTX 4090 capture layer and PE32 D3D9 bridge' 'make test: compile both targets and run CPU-only capture-control/timestamp/output tests' 'Builds are not installed or enabled globally. Runtime use needs an explicitly scoped copied client.' 'Fixed 30 fps cap; bounded by default, explicit unlimited mode requires an owned stop file.'
