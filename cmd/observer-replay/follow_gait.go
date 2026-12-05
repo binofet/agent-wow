@@ -6,16 +6,17 @@ import (
 	"slices"
 	"time"
 
+	"github.com/agent-wow/agent-wow/internal/observercapture"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
-const followSplineWindow = time.Duration(viewerSplineMillis) * time.Millisecond
-const followGroundTranslation uint32 = 0x0f // forward, backward, and either strafe direction
+const followDiscontinuityInterval = 2 * snapshotInterval
+const followGroundDirections uint32 = 0xff // Translation, turn and pitch flags, excluding walk mode.
 
-// Observed gait owns only the interpolation between trusted, recorded self
-// samples. The capture's original server frames still own the world and modes.
+// The copied client drives its own ground animation from recorded movement.
+// The capture's original server frames still own the world and modes.
 type followGroundGait struct {
 	character ViewCharacter
 	mapID     uint32
@@ -31,9 +32,9 @@ type followGroundGait struct {
 	anchored bool
 	previous ViewPose
 	lastAt   time.Duration
-	activeTo time.Duration
+	lastTime uint32
+	moving   bool
 	moveID   uint32
-	splineID uint32
 }
 
 func (g *followGroundGait) resetVisit(packet capturePacket) {
@@ -41,8 +42,8 @@ func (g *followGroundGait) resetVisit(packet capturePacket) {
 	g.self = false
 	g.sourceControl = g.inVisit
 	g.rooted, g.forcedSpline, g.knockback = false, false, false
-	g.forcedUntil, g.activeTo = 0, 0
-	g.anchored = false
+	g.forcedUntil = 0
+	g.anchored, g.moving = false, false
 	if g.inVisit {
 		g.mapID = binary.LittleEndian.Uint32(packet.Payload)
 	}
@@ -59,7 +60,7 @@ func (g *followGroundGait) observeServer(packet capturePacket, now time.Duration
 	case opcode.SMSGClientControlUpdate:
 		mover, size := capturedControl(packet.Payload)
 		if mover == g.character.GUID {
-			g.anchored = false
+			g.anchored, g.moving = false, false
 			g.sourceControl = packet.Payload[size] == 1
 		} else if mover == 0 {
 			g.anchored = false
@@ -67,7 +68,7 @@ func (g *followGroundGait) observeServer(packet capturePacket, now time.Duration
 	case opcode.SMSGDestroyObject:
 		subject, _ := movementinfo.HullPacketSubject(uint32(packet.Opcode), packet.Payload)
 		if subject == g.character.GUID || subject == 0 {
-			g.self, g.anchored = false, false
+			g.self, g.anchored, g.moving = false, false, false
 		}
 	default:
 		g.observeMotion(packet, now)
@@ -78,18 +79,18 @@ func (g *followGroundGait) observeServer(packet capturePacket, now time.Duration
 func (g *followGroundGait) observeObjects(packet capturePacket) bool {
 	blocks, err := movementinfo.ObjectUpdateBlocks(packet.Payload, packet.Opcode == opcode.SMSGCompressedUpdateObject)
 	if err != nil {
-		g.self, g.anchored = false, false
+		g.self, g.anchored, g.moving = false, false, false
 		return false
 	}
 	created := false
 	for _, block := range blocks {
 		if slices.Contains(block.GUIDs, g.character.GUID) {
-			g.self, g.anchored, created = false, false, false
+			g.self, g.anchored, g.moving, created = false, false, false, false
 		}
 		if block.GUID != g.character.GUID || block.Kind == 0 {
 			continue
 		}
-		g.anchored = false
+		g.anchored, g.moving = false, false
 		move, _, err := movementinfo.DecodeObjectMovementPrefix(block.Movement)
 		if err != nil {
 			g.self, created = false, false
@@ -149,7 +150,7 @@ func (g *followGroundGait) observeMotion(packet capturePacket, now time.Duration
 	if subject != 0 && subject != g.character.GUID {
 		return
 	}
-	g.anchored = false
+	g.anchored, g.moving = false, false
 	switch op {
 	case opcode.SMSGForceMoveRoot, opcode.MSGMoveRoot:
 		g.rooted = true
@@ -166,14 +167,13 @@ func (g *followGroundGait) observeMotion(packet capturePacket, now time.Duration
 			if info, consumed, err := movementinfo.DecodePrefix(body[size+4:]); err == nil && info.AllFinite() &&
 				len(body) == size+4+consumed && movementflags.GroundCompatible(info.Flags, uint32(info.ExtraFlags)) {
 				g.forcedSpline, g.knockback = false, false
-				g.forcedUntil, g.activeTo = 0, 0
+				g.forcedUntil = 0
 			}
 		}
 	case opcode.SMSGMoveKnockBack, opcode.MSGMoveKnockBack:
 		g.knockback = true
-		g.activeTo = 0
 	case opcode.SMSGMonsterMove, opcode.SMSGMonsterMoveTransport:
-		g.forcedSpline, g.forcedUntil, g.activeTo = true, 0, 0
+		g.forcedSpline, g.forcedUntil = true, 0
 		mover, size := movementinfo.CanonicalMover(body)
 		if op == opcode.SMSGMonsterMove && mover == g.character.GUID {
 			if duration, known := finiteFollowSpline(body[size:]); known {
@@ -222,11 +222,10 @@ func validSplineXYZ(xyz []byte) bool {
 	return validPose(pose[:])
 }
 
-// A control-off or ground root may carry no replacement pose. Stop the
-// local interpolation at its last recorded endpoint before replaying the
-// original order. There is no extrapolation beyond that observed point.
-func (g *followGroundGait) stopBeforeAuthority(packet capturePacket, now time.Duration) []byte {
-	if !g.inVisit || !g.self || now >= g.activeTo {
+// A control-off or root can lack a replacement pose. Stop local prediction at
+// the last recorded ground position before forwarding that authority.
+func (g *followGroundGait) stopBeforeAuthority(packet capturePacket) []byte {
+	if !g.inVisit || !g.self || !g.moving {
 		return nil
 	}
 	switch packet.Opcode {
@@ -247,61 +246,68 @@ func (g *followGroundGait) stopBeforeAuthority(packet capturePacket, now time.Du
 	default:
 		return nil
 	}
-	pose := liveWorldPosition(g.previous)
-	g.activeTo = 0
-	return append(liveSplinePrefix(g.character.GUID, pose[4:16], g.splineID), 1)
+	return g.place(g.previous, g.lastTime)
 }
 
-func (g *followGroundGait) project(op uint16, body []byte, elapsed, lateness time.Duration) (uint16, []byte) {
+func (g *followGroundGait) place(pose ViewPose, movementTime uint32) []byte {
+	g.moving = false
+	body := liveSelfMove(g.character, pose, g.moveID, movementTime)
+	g.moveID++
+	return body
+}
+
+func (g *followGroundGait) relay(op uint16, body []byte, elapsed, lateness time.Duration) (uint16, []byte) {
+	if !observercapture.MovementOpcode(uint32(op)) {
+		return 0, nil
+	}
+	mover, _ := movementinfo.CanonicalMover(body)
+	if mover == 0 || mover != g.character.GUID {
+		return 0, nil
+	}
 	info, ok := movementinfo.OwnFrame(body, g.character.GUID)
 	ground := ok && movementflags.GroundCompatible(info.Flags, uint32(info.ExtraFlags)) &&
 		info.Flags&movementflags.PassiveModifiers == 0
-	if op == opcode.MSGMoveFallLand {
-		if g.inVisit && g.self && ground {
-			g.knockback = false
-		}
-		g.anchored = false
-		return 0, nil
+	if op == opcode.MSGMoveFallLand && g.inVisit && g.self && ground {
+		g.knockback = false
 	}
-	now := elapsed + max(lateness, 0)
+	late := max(lateness, 0)
+	now := elapsed + late
 	if g.forcedSpline && g.forcedUntil != 0 && now >= g.forcedUntil {
 		g.forcedSpline, g.forcedUntil = false, 0
 	}
 	if !g.inVisit || !g.self || !g.sourceControl || g.rooted || g.forcedSpline || g.knockback {
 		return 0, nil
 	}
-	if !ground || info.FallTime != 0 || !movementinfo.OrdinaryFollowMovement(uint32(op)) {
-		g.anchored = false
-		return 0, nil
-	}
 	next := ViewPose{MapID: g.mapID, X: info.X, Y: info.Y, Z: info.Z, Orientation: info.Orientation}
-	if liveWorldPosition(next) == nil {
+	if !ground || info.FallTime != 0 || !relayGroundOpcode(op) || liveWorldPosition(next) == nil {
 		g.anchored = false
+		if g.moving {
+			return opcode.MSGMoveTeleportAck, g.place(g.previous, g.lastTime)
+		}
 		return 0, nil
 	}
+
 	previous, anchored := g.previous, g.anchored
 	delta := elapsed - g.lastAt
-	g.previous, g.lastAt, g.anchored = next, elapsed, true
-	active := now < g.activeTo
-	stop := op == opcode.MSGMoveStop || op == opcode.MSGMoveStopStrafe && info.Flags&followGroundTranslation == 0
-	if anchored && previous == next && !(active && stop) {
-		return 0, nil
+	g.previous, g.lastAt, g.lastTime, g.anchored = next, elapsed, info.Time, true
+	if anchored {
+		// Backlog and discontinuities still place the avatar at an observed point.
+		// Same-position movement transitions remain original frames.
+		distance := math.Hypot(math.Hypot(float64(next.X)-float64(previous.X), float64(next.Y)-float64(previous.Y)), float64(next.Z)-float64(previous.Z))
+		if distance > 0 && (delta-late < time.Millisecond || delta > followDiscontinuityInterval || distance > maxViewerSplineDistance) {
+			return opcode.MSGMoveTeleportAck, g.place(next, info.Time)
+		}
 	}
-	// A delayed sample or a sample still overlapping a previous local spline
-	// proves its own endpoint only. An explicit stop also cuts a live spline.
-	duration := delta - max(lateness, 0)
-	if !anchored || active || stop || duration < time.Millisecond || delta > 2*followSplineWindow ||
-		math.Hypot(math.Hypot(float64(next.X-previous.X), float64(next.Y-previous.Y)), float64(next.Z-previous.Z)) > maxViewerSplineDistance {
-		g.activeTo = 0
-		body := liveSelfMove(g.character, next, g.moveID, uint32(elapsed.Milliseconds()))
-		g.moveID++
-		return opcode.MSGMoveTeleportAck, body
+	g.moving = info.Flags&followGroundDirections != 0
+	return op, body
+}
+
+func relayGroundOpcode(op uint16) bool {
+	switch op {
+	case opcode.MSGMoveStartSwim, opcode.MSGMoveStopSwim, opcode.MSGMoveStartAscend,
+		opcode.MSGMoveStartDescend, opcode.MSGMoveStopAscend:
+		return false
+	default:
+		return movementinfo.OrdinaryFollowMovement(uint32(op))
 	}
-	millis := uint32(duration.Milliseconds())
-	if next.X == previous.X && next.Y == previous.Y && next.Z == previous.Z {
-		millis = 1 // Native in-place facing packet has no translational duration.
-	}
-	g.activeTo = now + time.Duration(millis)*time.Millisecond
-	g.splineID++
-	return opcode.SMSGMonsterMove, liveFacingSplineDuration(g.character.GUID, previous, next, g.splineID, millis)
 }
