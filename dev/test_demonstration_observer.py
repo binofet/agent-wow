@@ -77,7 +77,7 @@ class ObserverTests(unittest.TestCase):
             if method == "buddy-actions.encounter_observation":
                 value["targets"]["100"].update(attackObservation=attack, activeCast=cast, visibleAuras=visible)
                 value["targets"]["100"]["visibleAuras"]["slots"][0]["name"] = "PRIVATE aura"
-        with patch.object(observer, "utc_now", side_effect=["before-1", "after-1", "before-2", "after-2"]):
+        with patch.object(observer, "utc_now", side_effect=["before-1", "after-1", "head-before", "before-2", "after-2", "page-before"]):
             code, rows, _ = self.run_observer(mutate)
         self.assertEqual(code, 0)
         sample = next(row for row in rows if row["type"] == "semantic_sample")
@@ -255,6 +255,190 @@ class ObserverTests(unittest.TestCase):
             self.assertFalse(any(row["type"] in ("binding_restored", "observation") for row in rows))
             self.assertFalse(self.sleeps)
 
+    def test_temporary_missing_or_absent_own_view_restores_original_cursor(self):
+        edits = [lambda players: players.pop("1"), lambda players: players["1"].pop("guid"),
+                 lambda players: players["1"].update(guid="0"),
+                 lambda players: players["1"].update(present=False)]
+        for edit in edits:
+            attempts = 0
+            def mutate(method, params, value, count):
+                nonlocal attempts
+                if method == "buddy-actions.encounter_observation":
+                    attempts += 1
+                    if attempts == 2:
+                        edit(value["players"])
+                if method == observer.METHODS[0] and count == 3:
+                    raise KeyboardInterrupt
+            code, rows, calls = self.run_observer(mutate, once=False)
+            self.assertEqual(code, 0)
+            gap = next(row for row in rows if row["type"] == "binding_gap_sample")
+            self.assertEqual((gap["reason"], gap["afterSequence"]), ("observer_view_unavailable", "10"))
+            self.assertFalse(set(gap) & {"actors", "targets", "support", "position"})
+            self.assertEqual(next(row for row in rows if row["type"] == "binding_restored")["afterSequence"], "10")
+            event = next(row for row in rows if row["type"] == "observation")
+            self.assertEqual((event["sourceSequence"], event["groupContextGap"]["afterSequence"]), ("11", "10"))
+            self.assertEqual([params["afterSequence"] for method, params in calls if method == observer.METHODS[0]],
+                             ["0", "10", "11"])
+
+    def test_known_identity_and_group_failures_remain_fatal_when_own_view_unavailable(self):
+        cases = [
+            (lambda value: value["players"]["1"].update(guid="9", present=False), "known_observer_guid_changed"),
+            (lambda value: value["players"]["1"].update(guid="PRIVATE"), "invalid_observer_player_projection"),
+            (lambda value: value["players"]["1"].update(guid=False), "invalid_observer_player_projection"),
+            (lambda value: value["players"]["1"].update(guid=0.0), "invalid_observer_player_projection"),
+            (lambda value: value["players"].update({"1": None}), "invalid_observer_player_projection"),
+            (lambda value: value.update(sessionId="replacement"), "observer_body_replaced"),
+            (lambda value: value["party"]["group"].update(groupGuid="8"), "known_different_group"),
+            (lambda value: value["party"]["group"]["members"].append(value["party"]["group"]["members"][0]), "invalid_actor_roster"),
+            (lambda value: value["party"]["group"]["members"][1].update(self=True), "observer_self_mismatch"),
+        ]
+        for edit, reason in cases:
+            def mutate(method, params, value, count):
+                if method == "buddy-actions.encounter_observation":
+                    value["players"]["1"]["present"] = False
+                    edit(value)
+            code, rows, _ = self.run_observer(mutate)
+            self.assertEqual(code, 2)
+            self.assertEqual(rows[-1]["reason"], reason)
+            self.assertEqual(rows[-1]["type"], "coverage_gap")
+            self.assertFalse(self.sleeps)
+            self.assertNotIn("PRIVATE", json.dumps(rows))
+        for failure in ("party_session", "party_group"):
+            def mutate(method, params, value, count):
+                if method == "buddy-actions.encounter_observation":
+                    value["players"].pop("1")
+                if method == "buddy-party.state":
+                    if failure == "party_session":
+                        value["sessionId"] = "replacement"
+                    else:
+                        value["group"]["groupGuid"] = "8"
+            code, rows, _ = self.run_observer(mutate)
+            self.assertEqual(code, 2)
+            self.assertEqual(rows[-1]["reason"], "observer_body_replaced" if failure == "party_session" else "known_different_group")
+            self.assertEqual(rows[-1]["type"], "coverage_gap")
+
+    def test_target_bound_stays_fatal_with_exact_diagnostic_during_own_view_gap(self):
+        def mutate(method, params, value, count):
+            if method == "buddy-actions.encounter_observation":
+                value["players"].pop("1")
+                value["targets"] = {str(number): {} for number in range(4097)}
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[-1]["reason"], "target_observation_bound_exceeded")
+        self.assertEqual(rows[-1]["type"], "coverage_gap")
+
+    def test_required_identity_visit_map_and_self_marker_absence_share_cursor_recovery(self):
+        edits = [
+            lambda party, view: party.pop("sessionId"),
+            lambda party, view: view.pop("sessionId"),
+            lambda party, view: view.update(selfGuid="0"),
+            lambda party, view: view.pop("visitId"),
+            lambda party, view: view.update(visitId="0"),
+            lambda party, view: view.update(mapId=None),
+            lambda party, view: party["group"]["members"][0].pop("self"),
+            lambda party, view: view["party"]["group"]["members"][0].update(self=False),
+        ]
+        for edit in edits:
+            attempts, latest_party = 0, None
+            def mutate(method, params, value, count):
+                nonlocal attempts, latest_party
+                if method == "buddy-party.state":
+                    attempts += 1
+                    latest_party = value
+                if method == "buddy-actions.encounter_observation" and attempts == 2:
+                    edit(latest_party, value)
+                if method == observer.METHODS[0] and count == 3:
+                    raise KeyboardInterrupt
+            code, rows, calls = self.run_observer(mutate, once=False)
+            self.assertEqual(code, 0)
+            gap = next(row for row in rows if row["type"] == "binding_gap_sample")
+            self.assertEqual(gap["afterSequence"], "10")
+            self.assertFalse(set(gap) & {"actors", "targets", "support"})
+            event = next(row for row in rows if row["type"] == "observation")
+            self.assertEqual(event["groupContextGap"]["afterSequence"], "10")
+            self.assertEqual([params["afterSequence"] for method, params in calls if method == observer.METHODS[0]],
+                             ["0", "10", "11"])
+
+    def test_bound_map_zero_can_be_omitted_and_sparse_vitals_are_not_context_gates(self):
+        def mutate(method, params, value, count):
+            if method == "buddy-actions.encounter_observation":
+                value.pop("mapId")
+                value["players"]["1"] = dict(guid="1", present=True)
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 0)
+        sample = next(row for row in rows if row["type"] == "semantic_sample")
+        self.assertEqual(sample["mapId"], 0)
+        self.assertEqual(sample["actors"]["1"], dict(guid="1", present=True))
+        self.assertFalse(any(row["type"] == "binding_gap_sample" for row in rows))
+
+    def test_known_mismatches_and_bad_schema_are_not_hidden_by_unknown_context(self):
+        cases = [
+            (lambda party, view: view["party"]["group"].update(groupGuid="8"), "known_different_group"),
+            (lambda party, view: party.update(sessionId="replacement"), "observer_body_replaced"),
+            (lambda party, view: view["players"]["1"].update(guid="9"), "known_observer_guid_changed"),
+            (lambda party, view: view["party"]["group"]["members"][1].update(self=True), "observer_self_mismatch"),
+            (lambda party, view: view["party"]["group"]["members"].append(view["party"]["group"]["members"][0]), "invalid_actor_roster"),
+            (lambda party, view: view.update(visitId=False), "observer_unavailable_or_identity_changed"),
+        ]
+        for edit, reason in cases:
+            latest_party = None
+            def mutate(method, params, value, count):
+                nonlocal latest_party
+                if method == "buddy-party.state":
+                    latest_party = value
+                if method == "buddy-actions.encounter_observation":
+                    value.pop("sessionId")
+                    value["selfGuid"] = "0"
+                    edit(latest_party, value)
+            code, rows, _ = self.run_observer(mutate)
+            self.assertEqual(code, 2)
+            self.assertEqual((rows[-1]["type"], rows[-1]["reason"]), ("coverage_gap", reason))
+            self.assertFalse(self.sleeps)
+        def regress(method, params, value, count):
+            if method == "buddy-actions.encounter_observation":
+                value["visitId"] = "2" if count == 0 else "1"
+                if count:
+                    value.update(mapId=None, selfGuid="0")
+        code, rows, _ = self.run_observer(regress, once=False)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[-1]["reason"], "invalid_visit_transition")
+
+    def test_missing_combat_identity_retries_original_cursor_without_exporting_unbound_rows(self):
+        def mutate(method, params, value, count):
+            if method == observer.METHODS[0] and count == 2:
+                value.pop("sessionId")
+            if method == observer.METHODS[0] and count == 4:
+                raise KeyboardInterrupt
+        code, rows, calls = self.run_observer(mutate, once=False)
+        self.assertEqual(code, 0)
+        self.assertEqual([params["afterSequence"] for method, params in calls if method == observer.METHODS[0]],
+                         ["0", "10", "10", "11"])
+        events = [row for row in rows if row["type"] == "observation"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["groupContextGap"]["afterSequence"], "10")
+        def corrupt(method, params, value, count):
+            if method == observer.METHODS[0] and count == 2:
+                value.pop("sessionId")
+                value["nextSequence"] = "12"
+        code, rows, _ = self.run_observer(corrupt)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[-1]["reason"], "combat_page_regressed_or_noncontiguous")
+
+    def test_missing_descriptor_identity_waits_for_same_bound_identity(self):
+        catalogs = 0
+        def mutate(method, params, value, count):
+            nonlocal catalogs
+            if method == "session.describe":
+                catalogs += 1
+                if catalogs <= 2:
+                    value.pop("sessionId")
+            if method == observer.METHODS[0] and count == 3:
+                raise KeyboardInterrupt
+        code, rows, _ = self.run_observer(mutate, once=False)
+        self.assertEqual(code, 0)
+        self.assertEqual(rows[0]["reason"], "observer_identity_unavailable")
+        self.assertEqual(sum(row["type"] == "monitoring_start" for row in rows), 1)
+
     def test_false_online_then_true_continues_and_preserves_both_projection_flags(self):
         for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
             def mutate(method, params, value, count):
@@ -294,7 +478,7 @@ class ObserverTests(unittest.TestCase):
             (lambda group: group.update(groupGuid="8"), "known_different_group"),
             (lambda group: group.update(members=group["members"][:-1]), "configured_actor_membership_unavailable"),
             (lambda group: group["members"].append(group["members"][0]), "invalid_actor_roster"),
-            (lambda group: group["members"][0].update(self=False), "observer_self_mismatch"),
+            (lambda group: group["members"][0].update(self=False), "observer_self_marker_unavailable"),
             (lambda group: group["members"][1].update(self=True), "observer_self_mismatch"),
         ]
         for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
@@ -349,6 +533,39 @@ class ObserverTests(unittest.TestCase):
                 self.assertEqual(constructor.call_args.kwargs["timeout"], 5)
                 response.read.assert_called_once_with(observer.MAX_RESPONSE + 1)
                 connection.close.assert_called_once()
+
+    def test_invalid_present_and_group_guid_types_are_fatal_not_unavailable(self):
+        for present in (1, "bad"):
+            def mutate(method, params, value, count):
+                if method == "buddy-actions.encounter_observation":
+                    value["players"]["1"]["present"] = present
+            code, rows, _ = self.run_observer(mutate)
+            self.assertEqual(code, 2)
+            self.assertEqual((rows[-1]["type"], rows[-1]["reason"]),
+                             ("coverage_gap", "invalid_observer_player_projection"))
+            self.assertFalse(self.sleeps)
+        for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
+            for group_guid in (False, 0.0):
+                def mutate(method, params, value, count):
+                    if method == projection:
+                        group = value["group"] if projection == "buddy-party.state" else value["party"]["group"]
+                        group.update(known=False, groupGuid=group_guid)
+                code, rows, _ = self.run_observer(mutate)
+                self.assertEqual(code, 2)
+                self.assertEqual((rows[-1]["type"], rows[-1]["reason"]),
+                                 ("coverage_gap", "invalid_required_context_schema"))
+                self.assertFalse(self.sleeps)
+
+    def test_unavailable_page_identity_cannot_mask_invalid_reported_gap_range(self):
+        def mutate(method, params, value, count):
+            if method == observer.METHODS[0] and count == 2:
+                value.pop("sessionId")
+                value["gaps"] = [dict(fromSequence="12", throughSequence="11")]
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 2)
+        self.assertEqual(rows[-1]["reason"], "invalid_reported_combat_gap")
+        self.assertFalse(any(row["type"] in ("binding_gap_sample", "observation") for row in rows))
+        self.assertFalse(self.sleeps)
 
 
 if __name__ == "__main__":
