@@ -69,6 +69,13 @@ jobs:
         if: matrix.partition == 'core'
         run: python3 -B dev/test_converse.py
 
+      - name: Test demonstration evidence ingestion
+        if: matrix.partition == 'core'
+        run: |
+          python3 -B dev/test_demonstration_events.py
+          python3 -B dev/test_demonstration_ingest.py
+          python3 -B dev/test_demonstration_observer.py
+
       - name: Test companion repair queue and review gates
         if: matrix.partition == 'core'
         run: |
