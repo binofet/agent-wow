@@ -6,9 +6,8 @@ local starter_movement = encounter_movement
 local starter_objectives = encounter_starter_objectives
 local encounter_button_policy = encounter_buttons
 local M = {}
-M.coldridge_pull = {health_percent=95, base_mana_percent=60}
+local classes=assert(encounter_classes,"class policy closure required")
 M.starter_combat = {max_level_above_self=3}
-M.stealth_approach = {enabled=true, rank_order="level_rank"}
 
 local function decimal(value)
     if type(value) ~= "string" or #value == 0 or #value > 20 or #value>1 and byte_at(value, 1) == 48 or
@@ -23,20 +22,6 @@ local function uint(value)
     return type(value)=="number" and value>=0 and value<=4294967295 and value%1==0
 end
 
-local function pull_readiness(self)
-    local wait={kind="wait",spellId=0}
-    local tuning=M.coldridge_pull
-    if type(tuning)~="table" or not uint(tuning.health_percent) or tuning.health_percent>100 or
-       not uint(tuning.base_mana_percent) or tuning.base_mana_percent>100 or
-       self.classId~=9 or self.healthKnown~=true or not uint(self.health) or
-       not uint(self.maxHealth) or self.maxHealth==0 or self.health>self.maxHealth or
-       self.powerKnown~=true or self.powerType~=0 or not uint(self.power) or
-       self.baseManaKnown~=true or not uint(self.baseMana) or self.baseMana==0 then return wait end
-    -- uint32 observations multiplied by a percentage remain exact Lua numbers.
-    local mana=math.floor((self.baseMana*tuning.base_mana_percent+99)/100)
-    if self.health*100<self.maxHealth*tuning.health_percent or self.power<mana then return wait end
-    return {kind="ready",spellId=0}
-end
 
 local function scalar(value, integral)
     return value==nil or type(value)=="number" and value>=0 and value<=
@@ -99,48 +84,11 @@ local function orientation(unit)
     return value==nil or type(value)=="number" and value-value==0
 end
 
-local function weapon_choice(obs, target, self, override)
-    local wait={kind="wait",spellId=0}
-    if obs.meleeInRange==false then
-        local tuning=M.stealth_approach
-        if self.classId==4 and self.inCombat==false and obs.activeMeleeTargetGuid=="0" and
-           obs.castPending==false and obs.autoAttackUnconfirmed==false and obs.stealthed==false and
-           type(tuning)=="table" and tuning.enabled==true then
-            local id=spells.highest_rank(obs,"stealth",nil,
-                {rank_order=tuning.rank_order,require_metadata=true})
-            if id then return {kind="cast_self",spellId=id} end
-        end
-        return {kind="melee",spellId=0}
-    end
-    if self.classId~=4 or self.powerType~=3 or not offense_mechanics(obs,3) or
-       not orientation(self) or not orientation(target) or not boolean(self.comboKnown) then return wait end
-    if self.comboKnown==true then
-        local points,combo_target=self.comboPoints or 0,self.comboTargetGuid or "0"
-        if not uint(points) or points>5 or not decimal(combo_target) or points>0 and not guid(combo_target) then return wait end
-    end
-    local projected,eligible={},{}
-    for key,value in pairs(obs) do projected[key]=value end
-    for key,row in pairs(obs.spells) do
-        if type(row)=="table" and row.known==true and row.capability=="offense" and row.powerType==3 then
-            for _,field in ipairs({"weaponStrike","damageModelKnown","requiresComboPoints","requiresBehind","requiresFacing","requiresStealth","ready","available"}) do
-                if not boolean(row[field]) then return wait end
-            end
-            if not scalar(row.weaponDamageMultiplier,false) or not scalar(row.comboPointsGenerated,true) or
-               row.weaponBonusDamage~=nil and (type(row.weaponBonusDamage)~="number" or row.weaponBonusDamage-row.weaponBonusDamage~=0) then return wait end
-            -- A combo finisher's unknown scaling is handled by the existing
-            -- exact-target/five-point guard. Unknown base weapon damage has
-            -- no invented score and cannot compete with an observed model.
-            if row.weaponStrike==true and (row.damageModelKnown==true or row.requiresComboPoints==true) then eligible[key]=row end
-        end
-    end
-    projected.spells=eligible
-    local selected=spells.damage_spell(projected,target,override,
-        {instant_only=true,require_metadata=true,power_type=3,max_cost=self.power})
-    if selected then return {kind="cast",spellId=selected} end
-    return {kind="melee",spellId=0}
-end
 
 function M.decide(input, override, movement, objectives)
+    if type(input)=="table" and input.selection=="practice_profile" then
+        return encounter_class_host and encounter_class_host.decide(input) or {available=false}
+    end
     if type(input)=="table" and input.selection=="cave_cohort" then
         objectives=objectives or starter_objectives
         return type(objectives)=="table" and type(objectives.cave_cohort)=="function" and objectives.cave_cohort(input) or {status="invalid"}
@@ -180,7 +128,9 @@ function M.decide(input, override, movement, objectives)
     if type(self)~="table" or self.guid~=input.selfGuid or self.classKnown~=true or
        not uint(self.classId) or self.classId==0 or self.powerKnown~=true or
        not uint(self.power) or not uint(self.powerType) then return wait end
-    if input.selection=="coldridge_pull_readiness" then return pull_readiness(self) end
+    local class=classes.for_player(self)
+    local function pull_ready() return class and class.pull_ready and class.pull_ready(self,{uint=uint}) or wait end
+    if input.selection=="coldridge_pull_readiness" then return pull_ready() end
     if type(obs.spells)~="table" or type(target)~="table" or not guid(target.guid) or
        not pose(self) or not pose(target) then return wait end
     if input.selection==nil then
@@ -190,13 +140,15 @@ function M.decide(input, override, movement, objectives)
            (not uint(self.level) or not uint(target.level) or target.level>self.level+tuning.max_level_above_self) then return wait end
     end
     if input.selection~=nil then
-        if input.selection=="weapon_strike" then return weapon_choice(obs,target,self,override) end
-        if input.selection~="coldridge_cast" or self.classId~=9 or type(input.pullRequired)~="boolean" then return wait end
-        if input.pullRequired and pull_readiness(self).kind~="ready" then return {kind="pull_wait",spellId=0} end
+        if input.selection=="weapon_strike" then
+            return class and class.weapon_choice and class.weapon_choice(obs,target,self,override,{spells=spells,offense_mechanics=offense_mechanics,orientation=orientation,boolean=boolean,uint=uint,decimal=decimal,guid=guid,scalar=scalar}) or wait
+        end
+        if input.selection~="coldridge_cast" or not (class and class.pull_ready) or type(input.pullRequired)~="boolean" then return wait end
+        if input.pullRequired and pull_ready().kind~="ready" then return {kind="pull_wait",spellId=0} end
     end
     local reserve=healing.resource_reserve(obs)
     if reserve==nil or not offense_mechanics(obs) then return wait end
-    if self.classId==4 then return {kind="melee",spellId=0} end
+    if class and class.practice and class.practice.combat=="melee" then return {kind="melee",spellId=0} end
     local options={}
     for key,value in pairs(spells.starter_options) do options[key]=value end
     options.mana_reserve=reserve

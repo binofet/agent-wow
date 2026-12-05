@@ -3834,7 +3834,7 @@ class BuddyControls:
                               "buffing": self.actions_available,
                               "quests": self.quests_available, "looting": self.loot_available,
                               "trading": self.trade_available,
-                              "assisting": self.actions_available and self.actions.get("classKnown") is True and self.actions.get("classId") == CLASS_IDS[self.character_class] and self.actions.get({"priest":"knownSmite","mage":"knownFireball","rogue":"knownAutoAttack","warlock":"knownShadowBolt"}.get(self.character_class,"unsupported")) is True,
+                              "assisting": self.actions_available and self.actions.get("classKnown") is True and self.actions.get("classId") == CLASS_IDS[self.character_class],
                               "quest_sync_stop": goal.get("active") is True or standing.get("active") is True,
                               "area_quests": self.actions_available and self.quests_available,
                               "area_quests_stop": area.get("active") is True,
@@ -4447,101 +4447,188 @@ class BuddyControls:
         except (ConversationError, TypeError, AttributeError):
             return "I couldn't confirm a resurrection attempt."
 
+    @staticmethod
+    def settled_pick_lock(operation):
+        if operation.get("transportWritten") is not True:
+            return False
+        phase = operation.get("phase")
+        if phase == "confirmed_loot_window":
+            return operation.get("effectObserved") is True
+        return (phase == "server_rejected_no_replay" and operation.get("serverCastGo") is not True
+                and operation.get("effectObserved") is not True)
+
     def pick_chest(self, owner_guid):
         session = self.actions.get("sessionId")
         if not self.actions_available or not session or integer(self.actions.get("selfGuid", 0)) != self.character_guid:
             return "I couldn't verify my current body to pick the chest."
-        # The dedicated chest RPC handles Pick Lock's object target. The generic
-        # spell selector's blockedReason does not describe that native action.
-        spell = next((row for row in self.spell_toolkit.get("spells", [])
-                      if row.get("spellId") == 1804 and row.get("rangeYards")), None)
-        if spell is None:
-            return "I couldn't verify my learned Pick Lock spell or its range."
+        pending = getattr(self, "_pending_pick_lock", None)
+        if pending and pending[0] == session:
+            _, target, visit, revision = pending
+            if revision and visit:
+                try:
+                    state = self.rpc.call("buddy-actions.status", {}, timeout=0.5)
+                    world = self.rpc.call("buddy-world.snapshot", {})
+                    operation = state.get("lastSpellOperation") or {}
+                    if (state.get("sessionId") == session and integer(state.get("selfGuid", 0)) == self.character_guid
+                            and integer(world.get("self", {}).get("guid", 0)) == self.character_guid
+                            and integer(world.get("visitRevision", 0)) == visit
+                            and operation.get("capability") == "pick_lock" and operation.get("spellId") == 1804
+                            and str(integer(operation.get("targetGuid", 0))) == target
+                            and integer(operation.get("operationRevision", 0)) == revision
+                            and integer(operation.get("visitId", 0)) == visit and self.settled_pick_lock(operation)):
+                        self._pending_pick_lock = None
+                        self.actions = state
+                        if operation["phase"] == "confirmed_loot_window":
+                            return "I picked the lock. The game opened the chest."
+                        return "The game rejected my previous Pick Lock cast."
+                except (ConversationError, TypeError, AttributeError):
+                    pass
+            return "My previous Pick Lock attempt is still unconfirmed."
+        previous = self.actions.get("lastSpellOperation") or {}
+        if previous.get("capability") == "pick_lock" and not self.settled_pick_lock(previous):
+            return "My previous Pick Lock attempt is still unconfirmed."
 
-        def position(entity, map_id):
-            coords = tuple(entity.get(axis, 0) for axis in ("x", "y", "z"))
-            if (entity.get("present") is True and entity.get("positionKnown") is True
-                    and entity.get("mapKnown") is True and entity.get("mapId", 0) == map_id
-                    and all(type(value) in (float, int) and math.isfinite(value) for value in coords)):
-                return coords
-            return None
-
+        loader = importlib.machinery.SourceFileLoader("converse_profession_policy", str(ROOT / "dev/secondary-professions"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        secondary_professions = importlib.util.module_from_spec(spec)
+        loader.exec_module(secondary_professions)
         try:
             world = self.rpc.call("buddy-world.snapshot", {})
             own, owner = world.get("self", {}), world.get("owner", {})
-            map_id = own.get("mapId", 0)
-            if integer(own.get("guid", 0)) != self.character_guid or own.get("mapKnown") is not True:
+            if integer(own.get("guid", 0)) != self.character_guid:
                 return "I couldn't verify my position near the chest."
-            # Action state tracks our latest controlled pose. Object and owner
-            # observations can arrive with an older copy of our own location.
-            pose = self.actions.get("position", {})
-            origin = position(dict(pose, present=True, positionKnown=pose.get("known")), map_id)
-            if origin is None:
-                origin = position(own, map_id)
-            if origin is None:
-                return "I couldn't verify my position near the chest."
-            reference = position(owner, map_id) if integer(owner.get("guid", 0)) == owner_guid else None
-            reference = reference if reference is not None else origin
-            candidates = []
+            visit = integer(world.get("visitRevision", 0))
+            observed = []
             for chest in world.get("questObjects", []):
-                point = position(chest, map_id)
-                if (point is None or chest.get("typeKnown") is not True or chest.get("gameObjectType") != 3
-                        or chest.get("flagsKnown") is not True or chest.get("flags") != 2
-                        or chest.get("stateKnown") is not True or chest.get("state") != 1):
-                    continue
                 guid, entry = integer(chest.get("guid", 0)), integer(chest.get("entry", 0))
-                if guid >> 48 != 0xf110 or (guid >> 24 & 0xffffff) != entry:
-                    continue
-                record = game_catalog.lookup("gameobjects", entry)
-                if record and record.get("type") == 3 and game_catalog.pick_lock_requirement(record.get("lockId")) is not None:
-                    candidates.append((math.dist(reference, point), math.dist(origin, point), guid))
-            if not candidates:
+                exact = guid >> 48 == 0xf110 and (guid >> 24 & 0xffffff) == entry
+                record = game_catalog.lookup("gameobjects", entry) if exact else None
+                observed.append(dict(chest, guid=str(guid), exactGameObject=exact,
+                    catalogType=record.get("type") if record else None,
+                    lockpickingRequired=game_catalog.pick_lock_requirement(record.get("lockId")) if record else None))
+            spells = self.spell_toolkit.get("spells", [])
+            try:
+                policy = secondary_professions.AcceptedPracticePolicy(
+                    self.rpc, session, self.character_guid, choice_export="profession_lockpicking_choice")
+                decision = policy.evaluate(dict(phase="select", self=own,
+                    owner=dict(owner, guid=str(integer(owner.get("guid", 0)))), ownerGuid=str(owner_guid),
+                    pose=self.actions.get("position", {}), objects=observed, spells=spells))
+            except (secondary_professions.Error, ConversationError):
+                return "I couldn't read my accepted Lua lockpicking policy."
+            status = decision.get("status")
+            if status == "spell_unknown":
+                return "I couldn't verify my learned Pick Lock spell or its range."
+            if status == "position_unknown":
+                return "I couldn't verify my position near the chest."
+            if status == "chest_unknown":
                 return "I don't see a ready locked chest that Pick Lock can open."
-            _, distance, target = min(candidates)
-            if distance > spell["rangeYards"]:
+            spell = next((row for row in spells if row.get("spellId") == 1804), {})
+            if status == "out_of_range" and decision.get("rangeYards") == spell.get("rangeYards") and spell.get("rangeYards"):
                 return f"I see the locked chest. I need to get within {spell['rangeYards']:g} yards of it."
-            for _ in range(3):
-                reply = self.pick_lock_attempt(session, target, spell)
+            target = decision.get("targetGuid")
+            if (status != "selected" or not spell or not isinstance(target, str)
+                    or sum(row["guid"] == target and row["exactGameObject"] for row in observed) != 1):
+                return "My accepted Lua lockpicking policy didn't identify one observed chest."
+            # Bound the number of writes one invocation can hold even if an
+            # edited policy repeatedly requests a retry. Lua owns the normal
+            # retry count and classification of a correlated failure.
+            for attempts in range(1, 17):
+                if attempts > 1 and not visit:
+                    return "I couldn't verify my current world visit before retrying the lock."
+                try:
+                    publication_current = policy.current()
+                except (secondary_professions.Error, ConversationError):
+                    publication_current = False
+                if not publication_current:
+                    return "My accepted Lua lockpicking policy changed before the attempt."
+                current = self.rpc.call("buddy-world.snapshot", {})
+                if (integer(current.get("self", {}).get("guid", 0)) != self.character_guid
+                        or integer(current.get("visitRevision", 0)) != visit):
+                    return "My world visit changed before I could pick the lock."
+                reply, failure = self.pick_lock_attempt(session, target, spell, visit)
                 if reply is not None:
                     return reply
-            return "The lock didn't give after three attempts."
+                try:
+                    retry = policy.evaluate(dict(phase="retry", attempts=attempts, failureCode=failure)).get("status")
+                except secondary_professions.Error:
+                    return "The game rejected the cast. I couldn't read my accepted Lua retry policy."
+                if retry == "exhausted":
+                    noun = "attempt" if attempts == 1 else "attempts"
+                    return f"The lock didn't give after {attempts} {noun}."
+                if retry != "retry":
+                    return "The game rejected the Pick Lock cast."
+            return "The lock didn't give. I reached the controller's attempt limit."
         except CapabilityUnavailable:
             return "Pick Lock isn't installed on this controller."
         except (ConversationError, AttributeError, TypeError, ValueError):
-            reason = (getattr(self.rpc, "last_failure", None) or {}).get("reason", "")
+            failure = getattr(self.rpc, "last_failure", None) or {}
+            reason = failure.get("reason", "") if failure.get("method") == "buddy-actions.pick_lock" else ""
             requirement = re.fullmatch(r"Lockpicking ([0-9]+) required; observed skill ([0-9]+)", reason)
             if requirement:
                 return f"That chest needs Lockpicking {requirement[1]}. I'm at {requirement[2]}."
             return "I couldn't start picking the chest. I need to be in range and out of combat."
 
-    def pick_lock_attempt(self, session, target, spell):
-        result = self.rpc.call("buddy-actions.pick_lock", {"sessionId": session, "targetGuid": str(target)})
-        deadline = time.monotonic() + min(spell.get("castTimeMs", 5000), 6000) / 1000 + 0.75
+    def pick_lock_attempt(self, session, target, spell, visit):
+        cast_ms = integer(spell.get("castTimeMs", 5000))
+        # Reserve before transport. An absent reply or an uncertain native
+        # outcome cannot authorize another write in this body.
+        self._pending_pick_lock = (session, target, visit, 0)
+        try:
+            result = self.rpc.call("buddy-actions.pick_lock", {"sessionId": session, "targetGuid": target})
+        except CapabilityUnavailable:
+            self._pending_pick_lock = None
+            raise
+        except ConversationError:
+            failure = getattr(self.rpc, "last_failure", None) or {}
+            if (failure.get("method") == "buddy-actions.pick_lock"
+                    and failure.get("grpcStatus") in ("InvalidArgument", "FailedPrecondition")):
+                self._pending_pick_lock = None
+                raise
+            return "I couldn't confirm whether the Pick Lock request reached the game.", None
+        deadline = time.monotonic() + min(cast_ms, 6000) / 1000 + 0.75
+        receipt_identity = None
         while True:
             if result.get("sessionId") != session or integer(result.get("selfGuid", 0)) != self.character_guid:
-                return "My connection changed before I could confirm the attempt."
+                return "My connection changed before I could confirm the attempt.", None
             self.actions = result
             operation = result.get("lastSpellOperation", {})
             if (operation.get("capability") != "pick_lock" or operation.get("spellId") != 1804
-                    or integer(operation.get("targetGuid", 0)) != target):
-                return "I couldn't confirm a Pick Lock attempt on that chest."
+                    or str(integer(operation.get("targetGuid", 0))) != target):
+                return "I couldn't confirm a Pick Lock attempt on that chest.", None
+            revision = integer(operation.get("operationRevision", 0))
+            receipt_visit = integer(operation.get("visitId", 0))
+            if receipt_visit and receipt_visit != visit:
+                return "My world visit changed before I could confirm the Pick Lock cast.", None
+            if receipt_identity is None:
+                receipt_identity = (revision, receipt_visit)
+                if revision and receipt_visit and operation.get("transportWritten") is True:
+                    self._pending_pick_lock = (session, target, visit, revision)
+            elif receipt_identity != (revision, receipt_visit):
+                return "I couldn't confirm the outcome of the Pick Lock cast.", None
             phase = operation.get("phase")
-            if phase == "confirmed_loot_window" and operation.get("effectObserved") is True:
-                return "I picked the lock. The game opened the chest."
-            if phase == "server_rejected_no_replay":
-                # Correlated SPELL_FAILED_TRY_AGAIN permits a fresh attempt.
-                if result.get("lastCastFailure") == 132 and operation.get("transportWritten") is True:
-                    return None
-                return "The game rejected the Pick Lock cast."
             if operation.get("transportWritten") is not True:
-                return "I couldn't confirm sending the Pick Lock cast."
+                return "I couldn't confirm sending the Pick Lock cast.", None
+            if self.settled_pick_lock(operation):
+                self._pending_pick_lock = None
+                if phase == "confirmed_loot_window":
+                    return "I picked the lock. The game opened the chest.", None
+                if (result.get("lastCastSpellId") != 1804
+                        or str(integer(result.get("lastCastTargetGuid", 0))) != target):
+                    return "The game rejected the Pick Lock cast.", None
+                return None, integer(result.get("lastCastFailure", 0))
+            if phase == "server_rejected_no_replay":
+                return "I couldn't confirm the outcome of the Pick Lock cast.", None
+            if not revision or not receipt_visit:
+                return "I sent the Pick Lock cast. Its outcome is unconfirmed because the controller omitted its attempt identity.", None
+            if phase == "outcome_unconfirmed_no_retry":
+                return "I sent the Pick Lock cast. The chest opening is still unconfirmed.", None
             if time.monotonic() >= deadline:
-                return "I sent the Pick Lock cast. I'm still waiting for the chest to open."
+                return "I sent the Pick Lock cast. I'm still waiting for the chest to open.", None
             time.sleep(0.25)
             try:
                 result = self.rpc.call("buddy-actions.status", {}, timeout=0.5)
             except ConversationError:
-                return "I sent the Pick Lock cast. I lost the connection before I saw the result."
+                return "I sent the Pick Lock cast. I lost the connection before I saw the result.", None
 
     def execute(self, action, quest_id=0, item_entry=0, gold_copper=0, problem_text="", report_source="owner",
                 owner_text="", known_players=None, owner_guid=3):
@@ -5469,8 +5556,7 @@ class Conversation:
                 direct_literal=literal
         control_request = None if isinstance(self.brain, DirectBrain) else parse_lua_control_request(request)
         if not peer and isinstance(self.controls, BuddyControls) and control_request:
-            expected_class = "rogue" if control_request["technique"] == "sap" else "mage"
-            if self.character_class == expected_class and self.same_body():
+            if self.same_body():
                 text = queue_lua_control(self.controls, **control_request)
                 if text is not None:
                     self.send_reply({"text": text, "emote": "NONE"}, channel, target_guid=sender, history_key=history_key)

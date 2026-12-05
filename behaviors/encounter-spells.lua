@@ -1,14 +1,11 @@
 -- Pure, reloadable spell selection. The catalog describes mechanics; this
 -- module owns rank preference, rotations, resource reserves and cooldown use.
 -- Compose as lexical encounter_spells before encounter-session.lua.
+local classes=assert(encounter_classes,"class policy closure required")
 local M = {}
 M.tuning = {damage_window_ms=8000, minimum_dot_ticks=2, long_cooldown_ms=10000,
             cooldown_min_health_fraction=0.15, mana_reserve_fraction=0,
             cast_pressure_weight=0.65, finish_at_combo=5}
-M.class_profiles = {
-    [2]={mana_reserve_fraction=0.15}, [5]={mana_reserve_fraction=0.15},
-    [7]={mana_reserve_fraction=0.15}, [11]={mana_reserve_fraction=0.15},
-}
 -- Race profiles and family weights can be authored without changing the host.
 M.race_profiles = {}
 -- Named starter missions use the same scorer with their established policy
@@ -45,7 +42,8 @@ local function profile(obs, options)
     local self = caster(obs)
     apply(M.tuning)
     if self.classKnown == true then
-        apply((options.class_profiles or M.class_profiles)[self.classId])
+        local class=classes.get(self.classId)
+        apply(class and class.spells)
     end
     if self.raceKnown == true then
         apply((options.race_profiles or M.race_profiles)[self.raceId])
@@ -259,10 +257,6 @@ end
 
 -- WotLK build 12340 Spell.dbc and SpellRadius.dbc. These are effect
 -- radii, including Blizzard/Rain's triggered damage, not cast distances.
-local pack_families={
-    [8]={{family=1449,radius=10,selfOnly=true},{family=2120,radius=5},{family=10,radius=8}},
-    [9]={{family=5740,radius=8}},
-}
 local function distance2(a,b)
     return (a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2
 end
@@ -287,7 +281,8 @@ local function collateral_distance2(center,unit)
 end
 function M.pack_spell(obs,focus,targets,reserved,pose)
     local self=caster(obs)
-    local families=self.classKnown and pack_families[self.classId]
+    local class=classes.for_player(self)
+    local families=class and class.pack_spells
     if not families or obs.spellbookKnown~=true or self.powerKnown~=true or (self.powerType or 0)~=0 or
        obs.targetProtectionOverflow or not pose or
        self.positionInferred or self.movementKnown~=true or (obs.navigation or {}).motionUnconfirmed then return end

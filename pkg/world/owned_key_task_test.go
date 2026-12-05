@@ -61,7 +61,7 @@ func TestOwnedKeyTaskUsesOneSelectedNativeItemAndObservedDoorEffect(t *testing.T
 				}
 				settle(next("release_interaction"), outcome, map[string]any{})
 				if mode != "cancel" {
-					if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+					if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); e != nil {
 						t.Fatal(e)
 					}
 					held := p.decide(observeSparseEncounter(t, p, obs))
@@ -98,7 +98,7 @@ func TestOwnedKeyTaskUsesOneSelectedNativeItemAndObservedDoorEffect(t *testing.T
 				outcome = behavior.ActionUnknown
 			}
 			settle(use, outcome, map[string]any{"transportWritten": mode != "unknown", "writeUnconfirmed": mode == "unknown"})
-			if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+			if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 			if mode == "unknown" {

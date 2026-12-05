@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-wow/agent-wow/behaviors"
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -38,7 +39,7 @@ func runGearPolicy(t *testing.T, input map[string]any, comparison bool) map[stri
 	if comparison {
 		export = `function(frame)local f=frame.input;local upgrade,score,reason=gear.compare(f.candidate,f.source,f.current,f.equipped,f.options);return {upgrade=upgrade,score=score,reason=reason}end`
 	}
-	source := "local gear=(function()\n" + string(raw) + "\nend)()\nreturn {on_event=function(e)return true end,export_state=function()return {version=1,data={}}end,import_state=function(c)return true end,decide=" + export + "}"
+	source := behaviors.ClassPolicySource + "local gear=(function()\n" + string(raw) + "\nend)()\nreturn {on_event=function(e)return true end,export_state=function()return {version=1,data={}}end,import_state=function(c)return true end,decide=" + export + "}"
 	vm, err := behavior.NewSessionWithOptions(context.Background(), "gear-test", source, behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)

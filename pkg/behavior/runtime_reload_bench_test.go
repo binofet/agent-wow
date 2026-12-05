@@ -19,7 +19,7 @@ func BenchmarkReloadActualStarterSource(b *testing.B) {
 	b.ResetTimer()
 	revision := ""
 	for range b.N {
-		revision, err = r.Reload(source, revision)
+		revision, err = r.Reload(withClassModules(source), revision)
 		if err != nil {
 			b.Fatal(err)
 		}

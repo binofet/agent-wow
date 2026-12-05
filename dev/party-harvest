@@ -31,7 +31,7 @@ PASSIVE_QUEST_PHASES = frozenset(('following_joels_quest_changes', 'waiting_for_
 METHODS = frozenset(('buddy-world.snapshot', 'buddy-actions.status', 'buddy-party.state', 'buddy-quests.state',
     'buddy-loot.state', 'buddy-trade.state', 'buddy-inventory.state', 'buddy-professions.state', 'buddy-professions.inspect_herb',
     'buddy-professions.attempt', 'buddy-professions.cancel', 'buddy-actions.acquire_interaction',
-    'buddy-actions.release_interaction', 'buddy-actions.travel_to'))
+    'buddy-actions.release_interaction', 'buddy-actions.travel_to', 'session.policy_source', 'session.attach'))
 
 class RPCFault(Error):
     def __init__(self,error):self.error=error;super().__init__('Harvest server request was rejected')
@@ -53,8 +53,9 @@ class RPC(prof.RPC):
         request = urllib.request.Request(self.url, data=json.dumps({'jsonrpc':'2.0','id':self.calls,
             'method':method,'params':params}, allow_nan=False).encode(), headers={'Content-Type':'application/json'})
         try:
-            with self.opener.open(request,timeout=min(5,remaining)) as response: raw=response.read(262145)
-            result=prof.decode_json(raw) if len(raw)<=262144 else None
+            bound=prof.MAX_SOURCE_RESPONSE if method=='session.policy_source' else 262144
+            with self.opener.open(request,timeout=min(5,remaining)) as response: raw=response.read(bound+1)
+            result=prof.decode_json(raw) if len(raw)<=bound else None
         except (OSError,ValueError,http.client.HTTPException): raise Error('Harvest response is unconfirmed') from None
         self.remaining()
         if (not isinstance(result,dict) or result.get('jsonrpc')!='2.0' or type(result.get('id')) is not int
@@ -66,9 +67,8 @@ class RPC(prof.RPC):
 
 def point(p, field='positionKnown'):
     return (isinstance(p,dict) and p.get(field) is True and p.get('mapKnown') is True
-        and all(type(p.get(k)) in (int,float) and math.isfinite(p[k]) and abs(p[k])<40000 for k in ('x','y','z')))
-
-def distance(a,b): return math.dist(tuple(a[k] for k in ('x','y','z')),tuple(b[k] for k in ('x','y','z')))
+        and all(type(p.get(k,0)) in (int,float) and math.isfinite(p.get(k,0)) and abs(p.get(k,0))<40000
+            for k in ('x','y','z')))
 
 def routine_locked(path):
     try:
@@ -143,7 +143,7 @@ TARGET_REASONS = {
 
 class Worker:
     def __init__(self,guid,rpc,save=lambda value:None,stored=None,now=time.monotonic,
-                 stopped=lambda:False,priority=None,sleep=time.sleep):
+                 stopped=lambda:False,priority=None,sleep=time.sleep,bridge=None):
         if guid not in ROLES: raise Error('Harvest is limited to learned Arlen herbalism and Rook skinning')
         name,port,self.skill,self.spell=ROLES[guid]
         self.guid,self.rpc,self.save,self.now,self.stopped,self.sleep=guid,rpc,save,now,stopped,sleep
@@ -172,12 +172,38 @@ class Worker:
         self.status={'guid':guid,'skillId':self.skill,'spellId':self.spell,'phase':'starting','reason':'starting','busy':False}
         self.probe,self.next_query,self.session,self.token,self.controls,self.anchor=0,0,None,None,None,None
         self.party_health=None
+        self.policy,self.bridge=None,bridge
 
     def persist(self): self.save(copy.deepcopy(self.data))
     def report_wait(self, exc):
-        self.status.update(phase='waiting_for_harvest',reason=WAIT_REASONS.get(str(exc),'observation_or_cleanup_unavailable'),
+        self.status.update(phase='waiting_for_harvest',reason=self.wait_reason(exc,'observation_or_cleanup_unavailable'),
                            busy=False,updatedAt=time.time())
         return self.status
+
+    @staticmethod
+    def wait_reason(exc, fallback):
+        reason=str(exc)
+        return WAIT_REASONS.get(reason,reason if reason in WAIT_REASONS.values() or reason in (
+            'profession_policy_unavailable','profession_policy_changed','native_gathering_unsupported','target_changed') else fallback)
+
+    def decision(self, mode, p, w, a, **fields):
+        if self.policy is None:
+            try:
+                self.policy=prof.AcceptedPracticePolicy(self.rpc,p['sessionId'],self.guid,bridge=self.bridge,
+                    choice_export='profession_harvest_choice')
+            except (Error,prof.Error,KeyError,TypeError,ValueError) as exc:
+                raise Error('profession_policy_unavailable') from exc
+            self.require_policy()
+        try:
+            world={key:w[key] for key in ('self','owner','nearbyPlayers','nearbyCreatures') if key in w}
+            return self.policy.evaluate(dict(mode=mode,sessionId=p['sessionId'],selfGuid=str(self.guid),
+                resource=dict(skillId=self.skill,spellId=self.spell),professionState=p,world=world,actions=a,**fields))
+        except (Error,prof.Error) as exc:
+            raise Error('profession_policy_unavailable') from exc
+
+    def require_policy(self):
+        if not self.policy.current():
+            raise Error('profession_policy_changed')
 
     def state(self):
         state=self.rpc.call('buddy-professions.state',{})
@@ -192,6 +218,9 @@ class Worker:
         if self.session is not None and p['sessionId']!=self.session: raise Error('Harvest body changed')
         w=self.rpc.call('buddy-world.snapshot',{'includeGatheringObjects':True})
         a=self.rpc.call('buddy-actions.status',{})
+        if (a.get('sessionId')!=p['sessionId'] or integer(a.get('selfGuid',0))!=self.guid
+                or integer((w.get('self') or {}).get('guid',0))!=self.guid):
+            raise Error('Harvest body changed')
         group=self.rpc.call('buddy-party.state',{})
         q=self.rpc.call('buddy-quests.state',{})
         loot=self.rpc.call('buddy-loot.state',{})
@@ -199,13 +228,6 @@ class Worker:
         inventory=self.rpc.call('buddy-inventory.state',{})
         if any(s.get('sessionId')!=p['sessionId'] for s in (group,q,loot,trade,inventory)) or not c.owner_party_known(group.get('group'),self.guid):
             raise Error('Harvest connected party or module identity is unconfirmed')
-        own=w.get('self',{})
-        if not c.BuddyControls.quest_scene_safe(a,w,self.guid): raise Error('Harvest yields to character danger')
-        if any(a.get(k) is True for k in ('practicing','castPending','autoAttacking','autoAttackRequested','autoAttackUnconfirmed')):
-            raise Error('Harvest yields to active actions')
-        if (not traveling and (a.get('traveling') is True
-                or a.get('moving') is True and not (allow_follow_motion and a.get('following') is True))):
-            raise Error('Harvest waits for stopped movement')
         owner=a.get('interactionOwner','')
         if owner and not (traveling and owner=='exploration' and a.get('interactionHarvest') is True): raise Error('Harvest yields to another lease')
         if q.get('actionInFlight') is True or loot.get('phase') not in ('idle','disabled') or integer(loot.get('pendingCorpseGuid',0)) or integer(loot.get('pendingGameObjectGuid',0)):
@@ -219,8 +241,6 @@ class Worker:
                 or inventory.get('inventoryKnown') is not True or integer(inventory.get('inventoryRevision',0))!=integer(w.get('inventoryRevision',0))
                 or operation and (operation.get('status') not in ('CONFIRMED','BLOCKED','SERVER_REJECTED') or operation.get('leaseReleased') is not True)):
             raise Error('Harvest yields to unsettled inventory work')
-        if p.get('active') is True or p.get('closing') is True or p.get('operation',{}).get('cleanupUnconfirmed') is True or p.get('operation',{}).get('status')=='OUTCOME_UNCONFIRMED':
-            raise Error('Harvest waits for existing profession cleanup')
         inv=c.inventory_context({'selfGuid':str(self.guid),'sessionId':p['sessionId'],'inventoryKnown':w.get('inventoryKnown'),
             'inventoryRevision':w.get('inventoryRevision'),'inventoryBags':w.get('inventoryBags')},self.guid)
         if inv.get('known') is not True or inv.get('freeSlots',0)<1 or integer(w.get('inventoryRevision',0))!=integer(p.get('inventoryRevision',0)):
@@ -228,33 +248,17 @@ class Worker:
         items=[item for bag in w.get('inventoryBags',[]) for item in bag.get('slots',[]) if integer(item.get('itemGuid',0))]
         if any(item.get('metadataKnown') is not True for item in items) or self.skill==393 and not any(integer(i.get('entry',0))==7005 for i in items):
             raise Error('Harvest needs actual known carried items and skinning knife')
-        if p.get('skillsKnown') is not True or p.get('spellsKnown') is not True or not any(integer(s.get('skillId',0))==self.skill and integer(s.get('rank',0))>0 for s in p.get('skills',[])) or not any(integer(r.get('spellId',0))==self.spell and integer(r.get('skillId',0))==self.skill and r.get('known') is True for r in p.get('recipes',[])):
-            raise Error('Harvest needs actual learned skill and known fixed spell')
-        protected={integer(m['guid']) for m in group['group']['members'] if m.get('online') is True}
-        players=[own,w.get('owner') or {}]+w.get('nearbyPlayers',[])
-        health={}
-        for player in players:
-            if player.get('present') is True and integer(player.get('guid',0)) in protected:
-                if (player.get('unitFlagsKnown') is not True or integer(player.get('unitFlags',0))&0x80000
-                        or player.get('aliveKnown') is not True or player.get('alive') is not True
-                        or player.get('healthKnown') is not True or not integer(player.get('maxHealth',0))
-                        or integer(player.get('health',0))>integer(player.get('maxHealth',0))
-                        or integer(player.get('health',0))*100<integer(player.get('maxHealth',0))*85):
-                    raise Error('Harvest yields to observed party combat or healing')
-                health[integer(player['guid'])]=integer(player.get('health',0))
-        if self.party_health is not None and any(guid not in health or health[guid]<hp for guid,hp in self.party_health.items()):
-            raise Error('Harvest yields to observed party combat or healing')
-        if self.party_health is None:self.party_health=health
-        creatures=w.get('nearbyCreatures',[])
-        if not isinstance(creatures,list) or len(creatures)>32: raise Error('Harvest threat observation exceeds its bound')
-        if any(n.get('present') is True and n.get('alive') is True and n.get('attackVictimKnown') is True and integer(n.get('attackVictimGuid',0)) in protected and integer(n.get('attackAgeMs',0))<=5000 for n in creatures):
-            raise Error('Harvest yields to an actual current attacker')
+        for field in ('nearbyPlayers','nearbyCreatures'):
+            entries=w.get(field,[])
+            if not isinstance(entries,list) or len(entries)>32 or any(not isinstance(entry,dict) for entry in entries):
+                raise Error('Harvest threat observation exceeds its bound')
+        admission=self.decision('admit',p,w,a,ownerGuid='3',onlinePartyGuids=[str(integer(m['guid']))
+            for m in group['group']['members'] if m.get('online') is True],previousHealth=self.party_health or {},
+            traveling=traveling,allowFollowMotion=allow_follow_motion)
+        if admission.get('status')!='ready' or not isinstance(admission.get('health'),dict):
+            raise Error(admission.get('reason','profession_policy_unavailable'))
+        if self.party_health is None:self.party_health=admission['health']
         owner=w.get('owner') or {}
-        if owner.get('present') is not True or not point(owner) or integer(owner.get('guid',0))!=3 or owner.get('movementFlagsKnown') is not True or integer(owner.get('movementFlags',0))&~0x700001ff or integer(owner.get('mapId',0))!=integer(own.get('mapId',0)):
-            raise Error('Harvest waits for the observed owner to stop')
-        if integer(owner.get('movementFlags',0))&0xff and integer(owner.get('positionAgeMs',0))>2000:
-            raise Error('Harvest waits for the observed owner to stop')
-        if distance(owner,a['position'])>60:raise Error('Harvest stays near the observed owner')
         anchor=tuple(owner.get(k,0) for k in ('guid','mapId'))
         controls=tuple(a.get(k,False) for k in ('following','healing','assisting','buffing'))+(loot.get('enabled',False),)
         if self.anchor is not None and anchor!=self.anchor or self.controls is not None and controls!=self.controls:
@@ -264,12 +268,9 @@ class Worker:
     def target(self,row):
         key='creature' if self.skill==393 else 'object'
         target=row.get(key,{})
-        if row.get('approachable') is not True or self.skill==393 and row.get('fullyLootedObserved') is not True:
-            return None
         guid,entry=integer(target.get('guid',0)),integer(target.get('entry',0))
         if guid>>48!=(0xf130 if self.skill==393 else 0xf110) or not guid&0xffffff or not entry or guid>>24&0xffffff!=entry:
             return None
-        if self.skill==182 and not integer(row.get('lockId',0)):return None
         if not point(target) or target.get('present') is not True or not integer(target.get('positionRevision',0)):
             return None
         return target
@@ -289,18 +290,24 @@ class Worker:
                 rows.extend(r for r in state.get('herbTargets',[]) if integer(r.get('object',{}).get('guid',0))==integer(g['guid']))
             self.probe=(self.probe+4)%max(1,len(candidates))
         if not isinstance(rows,list) or len(rows)>32: raise Error('Harvest target bound exceeded')
-        attempted={(r['session'],integer(r['guid'])) for r in self.data['attempts']}
-        choices=[self.target(r) for r in rows]
-        choices=[t for t in choices if t is not None and (p['sessionId'],integer(t['guid'])) not in attempted
-            and integer(t.get('mapId',0))==integer(a['position'].get('mapId',0)) and distance(t,a['position'])<=40 and distance(t,w['owner'])<=60 and abs(t['z']-a['position']['z'])<=1.5]
-        if not choices and self.skill==393:
-            nearby=[r for r in rows if isinstance(r,dict) and point(r.get('creature'))
-                and r['creature'].get('present') is True and integer(r['creature'].get('mapId',0))==integer(a['position'].get('mapId',0))
-                and distance(r['creature'],a['position'])<=40]
-            if nearby:
-                nearest=min(nearby,key=lambda r:distance(r['creature'],a['position']))
-                self.status['reason']=TARGET_REASONS.get(nearest.get('approachReason') or nearest.get('reason'),'no_verified_target')
-        return min(choices,key=lambda t:(distance(t,a['position']),integer(t['guid']))) if choices else None
+        targets={}
+        for row in rows:
+            if not isinstance(row,dict):raise Error('Harvest target bound exceeded')
+            target=self.target(row)
+            if target is not None:
+                guid=str(integer(target['guid']))
+                if guid in targets:raise Error('Actual harvest target is ambiguous')
+                targets[guid]=target
+        key='skinningTargets' if self.skill==393 else 'herbTargets'
+        decision=self.decision('choose',dict(p,**{key:rows}),w,a,attempts=[dict(targetGuid=str(r['guid']))
+            for r in self.data['attempts'] if r['session']==p['sessionId']])
+        if decision.get('status')=='none':
+            self.status['reason']=TARGET_REASONS.get(decision.get('detail'),'no_verified_target')
+            return None
+        guid=decision.get('guid')
+        if decision.get('status')!='selected' or not isinstance(guid,str) or guid not in targets:
+            raise Error('profession_policy_unavailable')
+        return targets[guid]
 
     def exact_target(self,scene,row,traveling=False):
         p,w,a,_,_=scene
@@ -312,11 +319,12 @@ class Worker:
         if len(matches)!=1:raise Error('Actual harvest target changed')
         current=matches[0]
         target=current.get('creature' if self.skill==393 else 'object',{})
-        if (binding(target)!=binding(row['target']) or not point(target) or target.get('present') is not True
-                or distance(target,w['owner'])>60
-                or self.skill==393 and current.get('fullyLootedObserved') is not True
-                or not traveling and self.target(current) is None):raise Error('Actual harvest target changed')
-        return p,matches[0]
+        if self.target(current) is None or binding(target)!=binding(row['target']):raise Error('Actual harvest target changed')
+        plan=self.decision('validate',p,w,a,targetGuid=str(row['guid']),traveling=traveling)
+        radius=plan.get('arrivalDistance')
+        if plan.get('status')!='ready' or type(plan.get('approach')) is not bool or type(radius) not in (int,float) or not 0<radius<=40:
+            raise Error('Actual harvest target changed')
+        return p,current,plan
 
     def release_route(self,row):
         if not self.token: return True
@@ -329,7 +337,9 @@ class Worker:
         if clean:self.token=None
         return clean
 
-    def approach(self,row):
+    def approach(self,row,arrival_distance):
+        self.require_policy()
+        if self.stopped() or self.priority() or self.now()>=self.deadline:raise Error('Harvest yields to stop or higher-priority work')
         lease=self.rpc.call('buddy-actions.acquire_interaction',{'owner':'exploration','leaseMs':15000,'harvest':True})
         self.token=lease.get('token')
         if not isinstance(self.token,str) or not 1<=len(self.token)<=128 or lease.get('state',{}).get('interactionHarvest') is not True:
@@ -341,11 +351,13 @@ class Worker:
         target=row['target']
         token=self.token
         def route():
-            try:result.put((traveler.call('buddy-actions.travel_to',dict(token=token,mapId=target.get('mapId',0),x=target['x'],y=target['y'],z=target['z'],arrivalDistance=2.5)),None))
+            try:result.put((traveler.call('buddy-actions.travel_to',dict(token=token,mapId=target.get('mapId',0),x=target.get('x',0),y=target.get('y',0),z=target.get('z',0),arrivalDistance=arrival_distance)),None))
             except Exception as exc:result.put((None,exc))
             finally:done.set()
         try:
             self.exact_target(self.read(traveling=True),row,traveling=True)
+            self.require_policy()
+            if self.stopped() or self.priority() or self.now()>=limit:raise Error('Harvest yields to stop or higher-priority work')
             threading.Thread(target=route,daemon=True).start()
             while not done.wait(.1):
                 if self.now()>=limit:raise Error('Harvest finite approach time limit')
@@ -432,7 +444,7 @@ class Worker:
         if self.now()<self.next_query:return self.status
         self.next_query=self.now()+2
         if len(self.data['attempts'])>=128:self.status.update(phase='harvest_reservation_bound',reason='reservation_bound');return self.status
-        self.session,self.anchor,self.controls,self.party_health=None,None,None,None
+        self.session,self.anchor,self.controls,self.party_health,self.policy=None,None,None,None,None
         scene=self.read(allow_follow_motion=True);self.session=scene[0]['sessionId'];self.anchor,self.controls=scene[3:]
         target=self.candidates(scene)
         if target is None:self.status.update(phase='no_verified_harvest_opportunity',reason=self.status['reason'] or 'no_verified_target');return self.status
@@ -445,12 +457,13 @@ class Worker:
             self.data['attempts'].append(row);self.persist()
             sent=False
             try:
-                current=self.read(allow_follow_motion=True);self.exact_target(current,row)
-                if distance(target,current[2]['position'])>3 or current[2].get('moving') is True:self.approach(row)
-                state,ready=self.exact_target(self.read(),row)
-                if ready.get('ready') is not True:raise Error('Harvest cast target is not ready')
+                current=self.read(allow_follow_motion=True);_,_,plan=self.exact_target(current,row)
+                if plan['approach']:self.approach(row,plan['arrivalDistance'])
+                state,ready,plan=self.exact_target(self.read(),row)
+                if plan['approach'] or ready.get('ready') is not True:raise Error('Harvest cast target is not ready')
                 row.update(phase='attempt_reserved',attempted=True,inventory=integer(state.get('inventoryRevision',0)),skills=integer(state.get('skillsRevision',0)))
                 self.persist()
+                self.require_policy()
                 if self.stopped() or self.priority() or self.now()>=self.deadline:raise Error('Harvest yielded before its attempt write')
                 sent=True
                 response=self.rpc.call('buddy-professions.attempt',dict(sessionId=self.session,requestId=row['request'],skillId=self.skill,spellId=self.spell,targetGuid=str(row['guid']),targetPositionRevision=str(integer(target['positionRevision'])),expectedRevision=str(integer(state['revision'])),expectedSkillsRevision=str(row['skills']),expectedInventoryRevision=str(row['inventory'])))
@@ -465,6 +478,6 @@ class Worker:
                 if row['attempted'] and row.get('operationId'):
                     try:self.cancel_owned(row)
                     except (Error,prof.Error):pass
-                self.status['reason']=WAIT_REASONS.get(str(exc),'attempt_unconfirmed' if row['phase']=='unconfirmed' else 'attempt_blocked')
+                self.status['reason']=self.wait_reason(exc,'attempt_unconfirmed' if row['phase']=='unconfirmed' else 'attempt_blocked')
             finally:self.status.update(phase='harvest_'+row['phase'],busy=False)
         return self.status

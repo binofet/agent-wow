@@ -7,7 +7,7 @@
 -- reflected game feed supplies observations; it never authors a plan.
 local tactics = assert(encounter_tactics)
 local spells = assert(encounter_spells)
-local warrior = encounter_warrior
+local classes=assert(encounter_classes,"class policy closure required")
 local healing = encounter_healing
 local starter_spells = encounter_starter_spells
 local self_mana = encounter_self_mana
@@ -67,7 +67,7 @@ local function host_can_decide(obs)
 end
 
 local function on_event(event)
-    if warrior and not warrior.on_event(event) then return false end
+    if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
     if control_recovery and not control_recovery.on_event(event) then return false end
     if movement and not movement.on_event(event) then return false end
@@ -129,7 +129,8 @@ local function on_event(event)
 end
 
 local function export_state()
-    return {version=1, data={warrior=warrior and warrior.export_state(),controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
+    local class_state=classes.export_state()
+    return {version=1, data={classPolicies=class_state,warrior=class_state.classes.warrior,controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
                             selfMana=self_mana and self_mana.export_state(), commands=commands and commands.export_state(),
                             tasks=transient_tasks and transient_tasks.export_state(),
                             flightpoint=flightpoint and flightpoint.export_state(),
@@ -146,7 +147,9 @@ local function import_state(checkpoint)
     if checkpoint.version ~= 1 or type(checkpoint.data) ~= "table" then return false end
     if checkpoint.data.deathRecovery and (not death_recovery or not death_recovery.import_state(checkpoint.data.deathRecovery)) then return false end
     if checkpoint.data.buffs and (not buffs or not buffs.import_state(checkpoint.data.buffs)) then return false end
-    if checkpoint.data.warrior and (not warrior or not warrior.import_state(checkpoint.data.warrior)) then return false end
+    local class_state=checkpoint.data.classPolicies
+    if not class_state and checkpoint.data.warrior then class_state={version=1,classes={warrior=checkpoint.data.warrior}} end
+    if class_state and not classes.import_state(class_state) then return false end
     local saved = checkpoint.data.encounter
     if type(saved) ~= "table" or type(saved.bindings) ~= "table" or type(saved.defeated) ~= "table"
        or type(saved.controls) ~= "table" then return false end
@@ -729,10 +732,11 @@ local function decide_encounter(frame)
     local function planned_control_action()
         if control and control.casterGuid == obs.selfGuid then
             for _, row in ipairs(plan.controls or {}) do
-                if control.mark == row.mark and (row.technique == "polymorph" or row.technique == "sap") and
+                local strategy=classes.control(row.technique)
+                if control.mark == row.mark and strategy and strategy.planned==true and
                    row.casterGuid == obs.selfGuid and alive(targets[control.targetGuid]) and
                    (obs.targets[control.targetGuid] or {}).positionKnown == true and usable_spell(obs, row.spellId, row.technique) then
-                    return position_for(control.targetGuid, row.spellId, {behind=row.technique == "sap"}) or
+                    return position_for(control.targetGuid, row.spellId, {behind=strategy.behind==true}) or
                         proposal(obs, row.technique, control.targetGuid, row.spellId)
                 end
             end
@@ -790,8 +794,8 @@ local function decide_encounter(frame)
             end
         end
     end
-    if warrior and out.focusGuid and not pulse_radius(obs,out.focusGuid) and (not active_melee or active_melee==out.focusGuid) then
-        local class_action=warrior.choose(frame,obs,obs.targets[out.focusGuid],state.sequence,intent,active_melee~=nil,
+    if out.focusGuid and not pulse_radius(obs,out.focusGuid) and (not active_melee or active_melee==out.focusGuid) then
+        local class_action=classes.choose(frame,obs,obs.targets[out.focusGuid],state.sequence,intent,active_melee~=nil,
             targets,movement and movement.current_pose,out.queue,pulse_radius)
         if class_action then out.action=class_action;return out end
     end
@@ -817,7 +821,7 @@ local function decide_encounter(frame)
             elseif movement and obs.worldObservationRevision then
             local approach = movement.decide(obs, state.sequence, active_melee,
                 {rangeYards=intent.meleeRange or 3.5, requireLos=true, requireFacing=true,
-                 preferBehind=self.classKnown == true and self.classId == 4})
+                 preferBehind=classes.for_player(self) and classes.for_player(self).prefer_behind==true})
             out.action = approach.action
             end
         end
@@ -913,7 +917,7 @@ local function decide_encounter(frame)
             elseif obs.meleeKnown == true and movement and obs.worldObservationRevision then
                 local step = movement.decide(obs, state.sequence, out.focusGuid,
                     {rangeYards=intent.meleeRange or 3.5, requireLos=true, requireFacing=true,
-                     preferBehind=self.classKnown == true and self.classId == 4})
+                     preferBehind=classes.for_player(self) and classes.for_player(self).prefer_behind==true})
                 out.action = step.action or (step.ready and focus.meleeReady == true and proposal(obs, "melee_start", out.focusGuid) or nil)
             elseif focus.meleeReady == true then
                 out.action = begin_melee()
@@ -1281,7 +1285,7 @@ local function decide(frame)
         out.actionRequestId=transient_tasks.commit(task_view,out.action)
     end
     if spell_invocation then out.actionRequestId=spell_invocation.commit(out.action) or out.actionRequestId end
-    if warrior then warrior.commit(out.action) end
+    classes.commit(out.action)
     if auto_equipment then auto_equipment.commit(out.action) end
     if commands and commands.body_input then
         commands.body_input(frame,current,out,task_view and (task_view.task or task_view.hold) or
@@ -1310,6 +1314,9 @@ return {decide=decide, on_event=on_event, export_state=export_state, import_stat
         spell_learning_review=spell_invocation and spell_invocation.learning_review,
         mana_supply_plan=encounter_mana_supply and function(input) return encounter_mana_supply.plan(input,encounter_disposal,encounter_gear) end,
         profession_practice_choice=encounter_gathering and encounter_gathering.practice_choice,
+        profession_harvest_choice=encounter_gathering and encounter_gathering.harvest_choice,
+        profession_lockpicking_choice=encounter_professions and encounter_professions.lockpicking
+            and encounter_professions.lockpicking.choose,
         gear_evaluation=encounter_gear and encounter_gear.evaluate,
         trade_consent=encounter_trade_consent and encounter_trade_consent.decide,
         stipend_selection=encounter_stipend_selection and encounter_stipend_selection.decide,

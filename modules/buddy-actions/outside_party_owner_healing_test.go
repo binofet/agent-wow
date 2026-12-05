@@ -69,7 +69,7 @@ func TestOutsidePartyGMProjectsOwnerIntoActualLuaHealing(t *testing.T) {
 		t.Fatal(e)
 	}
 	source.Write(b)
-	vm, e := behavior.NewSession(context.Background(), s.sessionID, source.String())
+	vm, e := behavior.NewSession(context.Background(), s.sessionID, withClassModules(source.String()))
 	if e != nil {
 		t.Fatal(e)
 	}

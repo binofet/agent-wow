@@ -124,7 +124,7 @@ func TestActiveDrinkDefersRoutineResurrectionButKeepsRealHelp(t *testing.T) {
 			case "aura ended":
 				set["auras"] = []any{}
 			case "reload":
-				if _, e := p.host.Reload(context.Background(), readEncounterWithDrink(t)+"\n-- preserve active drink", p.host.Status().Revision); e != nil {
+				if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterWithDrink(t)+"\n-- preserve active drink"), p.host.Status().Revision); e != nil {
 					t.Fatal(e)
 				}
 			}

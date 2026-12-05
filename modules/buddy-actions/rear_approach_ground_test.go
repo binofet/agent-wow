@@ -57,7 +57,7 @@ func TestRearApproachRecoversAcrossMeasuredLedge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm, err := behavior.NewSession(ctx, s.sessionID, string(source))
+	vm, err := behavior.NewSession(ctx, s.sessionID, withClassModules(string(source)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -35,6 +35,7 @@ func (s *Service) PickLock(ctx context.Context, r *actionsv1.PickLockRequest) (*
 	if err != nil || safeSelfCombat(w, s.selfGUID) != "" || w.Self.GetClassId() != 4 || w.Self.UnitFlags&(0x80000|0x2000) != 0 || !s.refreshPositionLocked(w) {
 		return nil, status.Error(codes.FailedPrecondition, "observed rogue must be alive and out of combat")
 	}
+	visit := w.GetVisitRevision()
 	target, err := s.pickableChestLocked(w, r.TargetGuid, spell.MaxHostile)
 	if err != nil {
 		return nil, err
@@ -43,14 +44,20 @@ func (s *Service) PickLock(ctx context.Context, r *actionsv1.PickLockRequest) (*
 		return nil, status.Error(codes.FailedPrecondition, "could not stop and face chest")
 	}
 	w, err = s.snapshot(ctx)
-	if err != nil || safeSelfCombat(w, s.selfGUID) != "" || w.Self.UnitFlags&(0x80000|0x2000) != 0 || !s.refreshPositionLocked(w) {
+	if err != nil || w.GetVisitRevision() != visit || safeSelfCombat(w, s.selfGUID) != "" || w.Self.UnitFlags&(0x80000|0x2000) != 0 || !s.refreshPositionLocked(w) {
 		return nil, status.Error(codes.FailedPrecondition, "character state changed before cast")
 	}
 	if _, err := s.pickableChestLocked(w, r.TargetGuid, spell.MaxHostile); err != nil {
 		return nil, err
 	}
+	lifecycle := &supportAttempt{}
+	if err := s.initializeSpellLifecycleLocked(lifecycle, false, visit); err != nil {
+		return nil, err
+	}
 	s.state.LastCastFailure = 0
 	s.castTargetedSupportLocked(ctx, spell, r.TargetGuid, 0, pickLockCapability)
+	s.supportOp.view.OperationRevision = lifecycle.view.OperationRevision
+	s.supportOp.view.VisitId = lifecycle.view.VisitId
 	return s.stateLocked(), nil
 }
 
@@ -91,9 +98,18 @@ func (s *Service) pickableChestLocked(w *worldv1.SnapshotResponse, guid uint64, 
 	return position{}, status.Error(codes.FailedPrecondition, "exact ready locked chest is not observed")
 }
 
-func (s *Service) observePickLockLootLocked(p []byte) {
+func (s *Service) pickLockAwaitingLootLocked() *supportAttempt {
 	op := s.supportOp
-	if op == nil || op.view.Capability != pickLockCapability || !op.view.TransportWritten ||
+	if op != nil && op.view.Capability == pickLockCapability &&
+		(op.view.Phase == "waiting_server" || op.view.Phase == "server_cast_go_effect_unverified") {
+		return op
+	}
+	return nil
+}
+
+func (s *Service) observePickLockLootLocked(p []byte) {
+	op := s.pickLockAwaitingLootLocked()
+	if op == nil || !op.view.TransportWritten ||
 		!s.now().Before(op.until) || len(p) < 14 || p[8] != 6 || len(p) != 14+int(p[13])*22 ||
 		binary.LittleEndian.Uint64(p) != op.view.TargetGuid {
 		return

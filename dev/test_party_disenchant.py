@@ -3,11 +3,15 @@ import copy
 import hashlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from class_policy import bundle_source as class_bundle_source
 
 
 def load(name, filename):
@@ -18,6 +22,8 @@ def load(name, filename):
 
 m = load('tested_party_disenchant', 'party-disenchant')
 f = load('disenchant_inventory_fakes', 'test_party_gear.py')
+ENCHANTING_POLICY = m.ROOT / 'behaviors/professions/enchanting.lua'
+CLASS_BEHAVIORS = m.ROOT / 'behaviors'
 SOURCE = 0x4000000000009871
 CASTERS = (1 << 4) | (1 << 7) | (1 << 8)
 
@@ -133,6 +139,38 @@ class DisenchantTests(unittest.TestCase):
             now=self.clock.now, sleep=self.clock.sleep, **kwargs)
     def attempts(self): return [p for _, method, p in self.fixture.calls if method == 'buddy-professions.attempt']
     def scan(self): return m.Scanner(self.fixture.client).scan(self.fixture.inventories[4])
+
+    def test_session_profile_is_the_default_only_for_composed_gear_comparison(self):
+        for slotted, settings, explicit_args in (
+            (True, {}, []),
+            (False, {}, []),
+            (True, {'execution_profile': 'standalone'}, ['--execution-profile', 'standalone']),
+            (True, {'execution_ms': 100}, ['--execution-ms', '100']),
+        ):
+            with self.subTest(slotted=slotted, settings=settings):
+                fixture = Fixture()
+                if not slotted:
+                    fixture.metadata[5000]['inventoryType'] = 99
+                binary = os.environ['BUDDY_LUAPOLICY_TEST_BINARY']
+                bridge = m.runtime.Bridge(binary, m.ROOT/'modules', **settings) if settings else None
+                scanner = m.Scanner(fixture.client, bridge=bridge)
+                with patch.object(m.runtime.subprocess, 'run', wraps=m.runtime.subprocess.run) as invokes:
+                    selected, reason, _ = scanner.scan(fixture.inventories[4])
+                if slotted:
+                    self.assertEqual(m.town.ref(selected), m.town.ref(fixture.source))
+                    self.assertEqual(reason, '')
+                else:
+                    self.assertIsNone(selected)
+                    self.assertEqual(reason, 'unsupported_party_equipment_comparison')
+                actual = []
+                for call in invokes.call_args_list:
+                    argv = call.args[0]
+                    phase = json.loads(call.kwargs['input'])['phase']
+                    actual.append((phase, argv[5:argv.index('--source')]))
+                compare_args = explicit_args or (['--execution-profile', 'session'] if slotted else [])
+                self.assertEqual(actual, [('candidates', explicit_args), ('plan', explicit_args),
+                    ('compare', compare_args), ('select', explicit_args)])
+
     def test_all_actual_eligible_party_armor_is_dominated_then_one_normal_de_receipt(self):
         with m.Journal(self.path) as journal:
             result = self.worker(journal).run()
@@ -141,8 +179,15 @@ class DisenchantTests(unittest.TestCase):
             proof=journal.data['attempts'][0]['partyProof']
             self.assertEqual(proof['chatModuleSessionId'],self.fixture.owner_feed['bodySessionId'])
             self.assertNotEqual(proof['chatModuleSessionId'],self.attempts()[0]['sessionId'])
+            self.assertEqual(proof['policySHA256'], hashlib.sha256(ENCHANTING_POLICY.read_bytes()).hexdigest())
         with m.Journal(self.path) as journal:
             self.worker(journal).run(); self.assertEqual(len(self.attempts()), 1)
+
+    def test_legacy_disenchant_policy_path_uses_same_source_hash(self):
+        scanner = m.Scanner(self.fixture.client, policy=m.ROOT / 'behaviors/disenchant.lua')
+        source, reason, proof = scanner.scan(self.fixture.inventories[4])
+        self.assertEqual(source['itemGuid'], str(SOURCE), reason)
+        self.assertEqual(proof['policySHA256'], hashlib.sha256(ENCHANTING_POLICY.read_bytes()).hexdigest())
 
     def retag_templates(self, candidate, current):
         offered = self.fixture.metadata.pop(5000)
@@ -181,7 +226,7 @@ class DisenchantTests(unittest.TestCase):
     def test_string_keyed_templates_still_reject_duplicate_and_invalid_metadata(self):
         self.retag_templates(99000, 2**32-1)
         scanner = m.Scanner(self.fixture.client)
-        code = (m.ROOT/'behaviors/disenchant.lua').read_text()
+        code = class_bundle_source(CLASS_BEHAVIORS)+ENCHANTING_POLICY.read_text(encoding='utf-8')
         source = m.town.ref(self.fixture.source)
         for bad_id in (0, -1, 2**32, 1.5, True, '99000'):
             with self.subTest(bad_id=bad_id):
@@ -196,12 +241,13 @@ class DisenchantTests(unittest.TestCase):
         self.assertFalse(result['comparisons'])
         original, comparisons = scanner.bridge, []
         class CapturingBridge:
-            def evaluate(self, code, value):
-                if value.get('phase') == 'compare': comparisons.append((code, copy.deepcopy(value)))
-                return original.evaluate(code, value)
+            def evaluate(self, code, value, **options):
+                if value.get('phase') == 'compare': comparisons.append((code, copy.deepcopy(value), options))
+                return original.evaluate(code, value, **options)
         scanner.bridge = CapturingBridge()
         self.assertIsNotNone(scanner.scan(self.fixture.inventories[4])[0])
-        comparison_code, comparison = comparisons[0]
+        comparison_code, comparison, options = comparisons[0]
+        self.assertEqual(options, {'default_execution_profile': 'session'})
         comparison['current'].append(copy.deepcopy(comparison['current'][0]))
         result = original.evaluate(comparison_code, comparison)
         self.assertEqual(result['reason'], 'party_upgrade_or_unknown_comparison_retained')
@@ -411,14 +457,15 @@ class DisenchantTests(unittest.TestCase):
         scanner = m.Scanner(self.fixture.client)
         value = dict(phase='candidates', sources=list(reversed(sources)), offset=156)
         self.assertLess(len(m.runtime.packed(value, m.runtime.MAX_INPUT)), 32768)
-        result = scanner.bridge.evaluate((m.ROOT/'behaviors/disenchant.lua').read_text(), value)
+        code = class_bundle_source(CLASS_BEHAVIORS)+ENCHANTING_POLICY.read_text(encoding='utf-8')
+        result = scanner.bridge.evaluate(code, value)
         self.assertEqual(result['sources'], sources[156:]+sources[:4])
         self.assertEqual(result['offset'], 164)
         self.assertEqual(result['reason'], '')
         self.assertFalse(self.attempts())
 
     def test_lua_failure_and_invalid_output_retain_source_without_reservation(self):
-        original = (m.ROOT/'behaviors/disenchant.lua').read_text()
+        original = ENCHANTING_POLICY.read_text()
         wrapper = 'local base=(function()\n'+original+'\nend)()\n'
         policies = {
             'syntax': 'return { decide = function(',
@@ -456,7 +503,7 @@ class DisenchantTests(unittest.TestCase):
     def test_edited_lua_source_changes_decision_for_same_validated_facts(self):
         with tempfile.TemporaryDirectory() as folder:
             policy = Path(folder)/'disenchant.lua'
-            original = (m.ROOT/'behaviors/disenchant.lua').read_text()
+            original = ENCHANTING_POLICY.read_text()
             policy.write_text(original)
             scanner = m.Scanner(self.fixture.client, policy=policy)
             self.assertIsNotNone(scanner.scan(self.fixture.inventories[4])[0])
@@ -473,7 +520,7 @@ class DisenchantTests(unittest.TestCase):
     def test_policy_edit_between_shared_comparisons_aborts_before_reservation(self):
         with tempfile.TemporaryDirectory() as folder:
             policy = Path(folder)/'disenchant.lua'
-            original = (m.ROOT/'behaviors/disenchant.lua').read_text()
+            original = ENCHANTING_POLICY.read_text()
             policy.write_text(original)
             def edit_before_second_comparison(guid, method, params):
                 if method == 'buddy-professions.inspect_disenchant':
@@ -487,31 +534,45 @@ class DisenchantTests(unittest.TestCase):
             self.assertFalse(self.attempts())
 
 
+    def copied_class_closure(self, folder):
+        behaviors = Path(folder)/'behaviors'
+        behaviors.mkdir()
+        shutil.copytree(CLASS_BEHAVIORS/'classes', behaviors/'classes')
+        shutil.copyfile(CLASS_BEHAVIORS/'class-registry.lua', behaviors/'class-registry.lua')
+        return behaviors
+
     def copied_policies(self, folder):
-        policy, gear = Path(folder)/'disenchant.lua', Path(folder)/'gear.lua'
-        policy.write_bytes((m.ROOT/'behaviors/disenchant.lua').read_bytes())
-        gear.write_bytes((m.ROOT/'behaviors/gear.lua').read_bytes())
+        policy = Path(folder)/'disenchant.lua'
+        gear = self.copied_class_closure(folder)/'gear.lua'
+        policy.write_bytes(ENCHANTING_POLICY.read_bytes())
+        gear.write_bytes((CLASS_BEHAVIORS/'gear.lua').read_bytes())
         return policy, gear
 
-    def test_same_scanner_actual_shared_class_profile_changes_selection_and_proof(self):
+    def gear_revision(self, gear):
+        return hashlib.sha256((class_bundle_source(gear.parent)+gear.read_text(encoding='utf-8')).encode()).hexdigest()
+
+    def test_same_scanner_canonical_priest_gear_changes_selection_and_proof(self):
         policy, gear = self.copied_policies(self.temp.name)
-        original_de, original_gear = policy.read_bytes(), gear.read_text()
+        priest = gear.parent/'classes/priest.lua'
+        original_de, original_gear, original_priest = policy.read_bytes(), gear.read_bytes(), priest.read_text()
         scanner = m.Scanner(self.fixture.client, policy=policy, gear_policy=gear)
         source, reason, proof = scanner.scan(self.fixture.inventories[4])
         self.assertEqual(m.town.ref(source), m.town.ref(self.fixture.source))
         self.assertEqual(reason, '')
         self.assertEqual(proof['policySHA256'], hashlib.sha256(original_de).hexdigest())
-        self.assertEqual(proof['gearSHA256'], hashlib.sha256(original_gear.encode()).hexdigest())
-        # This edits the actual shared scorer's priest profile, not a DE stub.
+        self.assertEqual(proof['gearSHA256'], self.gear_revision(gear))
+        # This edits the canonical class module used by the shared scorer.
         # Worn intellect 3 versus carried 1 is a negative gain under this profile.
-        self.assertIn('M.class_profiles = {}', original_gear)
-        gear.write_text(original_gear.replace('M.class_profiles = {}',
-            'M.class_profiles = {[5]={statWeights={[5]=-100},armorWeight=0}}', 1))
+        self.assertIn('M.gear={}', original_priest)
+        priest.write_text(original_priest.replace('M.gear={}',
+            'M.gear={statWeights={[5]=-100},armorWeight=0}', 1))
+        self.assertNotEqual(self.gear_revision(gear), proof['gearSHA256'])
         source, reason, _ = scanner.scan(self.fixture.inventories[4])
         self.assertIsNone(source)
         self.assertEqual(reason, 'party_upgrade_or_unknown_comparison_retained')
         self.assertEqual(policy.read_bytes(), original_de)
-        gear.write_text(original_gear)
+        self.assertEqual(gear.read_bytes(), original_gear)
+        priest.write_text(original_priest)
         source, reason, restored = scanner.scan(self.fixture.inventories[4])
         self.assertIsNotNone(source)
         self.assertEqual(reason, '')
@@ -519,34 +580,40 @@ class DisenchantTests(unittest.TestCase):
         self.assertFalse(self.attempts())
 
     def test_shared_gear_revision_change_between_scans_blocks_before_reservation(self):
-        policy, gear = self.copied_policies(self.temp.name)
-        original = gear.read_text()
-        scanner = m.Scanner(self.fixture.client, policy=policy, gear_policy=gear)
-        proofs, scan = [], scanner.scan
-        def record(*args, **kwargs):
-            result = scan(*args, **kwargs)
-            proofs.append(copy.deepcopy(result))
-            return result
-        scanner.scan = record
-        def edit(guid, method, params):
-            if method == 'buddy-professions.inspect_disenchant':
-                gear.write_text(original+'\n-- freshly reviewed shared gear revision\n')
-        self.fixture.before_call = edit
-        with m.Journal(self.path) as journal:
-            result = self.worker(journal, scanner=scanner).run()
-            self.assertEqual((result['phase'], result['reason']), ('blocked', 'party_comparison_changed'))
-            self.assertFalse(journal.data['attempts'])
-        self.assertEqual(len(proofs), 2)
-        self.assertTrue(all(row[0] is not None and row[1] == '' for row in proofs))
-        self.assertEqual(proofs[0][2]['policySHA256'], proofs[1][2]['policySHA256'])
-        self.assertNotEqual(proofs[0][2]['gearSHA256'], proofs[1][2]['gearSHA256'])
-        self.assertFalse(self.attempts())
+        for edited in ('gear.lua', 'classes/priest.lua'):
+            with self.subTest(edited=edited), tempfile.TemporaryDirectory() as folder:
+                self.fixture = Fixture()
+                policy, gear = self.copied_policies(folder)
+                source = gear.parent/edited
+                original, before_revision = source.read_text(), self.gear_revision(gear)
+                scanner = m.Scanner(self.fixture.client, policy=policy, gear_policy=gear)
+                proofs, scan = [], scanner.scan
+                def record(*args, **kwargs):
+                    result = scan(*args, **kwargs)
+                    proofs.append(copy.deepcopy(result))
+                    return result
+                scanner.scan = record
+                def edit(guid, method, params):
+                    if method == 'buddy-professions.inspect_disenchant':
+                        source.write_text(original+'\n-- freshly reviewed shared gear revision\n')
+                self.fixture.before_call = edit
+                with m.Journal(Path(folder).resolve()/'de.json') as journal:
+                    result = self.worker(journal, scanner=scanner).run()
+                    self.assertEqual((result['phase'], result['reason']), ('blocked', 'party_comparison_changed'))
+                    self.assertFalse(journal.data['attempts'])
+                self.assertEqual(len(proofs), 2)
+                self.assertTrue(all(row[0] is not None and row[1] == '' for row in proofs))
+                self.assertEqual(proofs[0][2]['policySHA256'], proofs[1][2]['policySHA256'])
+                self.assertEqual(proofs[0][2]['gearSHA256'], before_revision)
+                self.assertEqual(proofs[1][2]['gearSHA256'], self.gear_revision(gear))
+                self.assertNotEqual(proofs[0][2]['gearSHA256'], proofs[1][2]['gearSHA256'])
+                self.assertFalse(self.attempts())
 
     def test_missing_or_invalid_shared_gear_keeps_comparison_without_reservation(self):
         for mode in ('missing', 'syntax', 'missing_preview'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 self.fixture = Fixture()
-                gear = Path(folder)/'gear.lua'
+                gear = self.copied_class_closure(folder)/'gear.lua'
                 if mode == 'syntax': gear.write_text('return {preview=function(')
                 elif mode == 'missing_preview': gear.write_text('return {}')
                 scanner = m.Scanner(self.fixture.client, gear_policy=gear)
@@ -565,7 +632,7 @@ class DisenchantTests(unittest.TestCase):
                     self.fixture.inventories[4]['inventoryBags'][0]['slots'][2] = dict(bag=0, slot=2)
                 elif mode == 'not_ordinary_armor': self.fixture.metadata[5000]['itemClass'] = 2
                 else: self.fixture.metadata[5000]['inventoryType'] = 99
-                missing = Path(folder)/'absent-gear.lua'
+                missing = self.copied_class_closure(folder)/'absent-gear.lua'
                 scanner = m.Scanner(self.fixture.client, gear_policy=missing)
                 with patch.object(m.runtime, 'read_file', wraps=m.runtime.read_file) as reads:
                     with m.Journal(Path(folder).resolve()/'de.json') as journal:
@@ -587,6 +654,9 @@ class DisenchantTests(unittest.TestCase):
             request = copy.deepcopy(journal.data['attempts'][0]['request'])
         operation = copy.deepcopy(self.fixture.operation)
         gear.write_text('return {preview=function() error("must not run for retained receipt") end}')
+        registry = gear.parent/'class-registry.lua'
+        registry_source = registry.read_bytes()
+        registry.unlink()
         self.fixture.operation = None
         with patch.object(m.runtime, 'read_file', wraps=m.runtime.read_file) as reads:
             with m.Journal(self.path) as journal:
@@ -601,20 +671,22 @@ class DisenchantTests(unittest.TestCase):
                 self.assertEqual((result['phase'], result['newConfirmedOperations']), ('complete', 1))
                 self.assertEqual(journal.data['attempts'][0]['request'], request)
                 self.assertEqual(journal.data['attempts'][0]['receipt'], operation)
+            registry.write_bytes(registry_source)
             with m.Journal(self.path) as journal:
                 self.assertEqual(self.worker(journal, scanner=scanner).run()['phase'], 'blocked')
                 self.assertEqual(journal.data['attempts'][0]['phase'], 'completed')
         self.assertNotIn(gear, [Path(call.args[0]) for call in reads.call_args_list])
         self.assertEqual(len(self.attempts()), 1)
 
-    def test_pending_unknown_and_replaced_body_never_replay_after_shared_gear_edit(self):
+    def test_pending_unknown_and_replaced_body_never_replay_after_class_gear_edit(self):
         _, gear = self.copied_policies(self.temp.name)
+        priest = gear.parent/'classes/priest.lua'
         scanner = m.Scanner(self.fixture.client, gear_policy=gear)
         self.fixture.mode = 'unknown'
         with m.Journal(self.path) as journal:
             self.assertEqual(self.worker(journal, scanner=scanner).run(max_seconds=.3)['phase'], 'unconfirmed')
             request = copy.deepcopy(journal.data['attempts'][0]['request'])
-        gear.write_text('return {}')
+        priest.write_text('return {}')
         self.fixture.backend['sessionId'] = 'replacement-body'
         with patch.object(m.runtime, 'read_file', wraps=m.runtime.read_file) as reads:
             with m.Journal(self.path) as journal:

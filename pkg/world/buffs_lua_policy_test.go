@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,7 +20,7 @@ func buffsPolicySource(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "local module=(function()\n" + string(data) + "\nend)()\n" +
+	return classassets.ClassPolicySource + "local module=(function()\n" + string(data) + "\nend)()\n" +
 		`return {decide=function(frame)return {action=module.choose(frame.input,{clock=frame.input.clock})} end,
         on_event=module.on_event,export_state=module.export_state,import_state=module.import_state}`
 }
@@ -41,7 +42,7 @@ func buffPolicyObservation() map[string]any {
 }
 func newBuffPolicy(t *testing.T, source string) *behavior.Session {
 	t.Helper()
-	host, err := behavior.NewSession(context.Background(), "buffs-lua", source)
+	host, err := behavior.NewSession(context.Background(), "buffs-lua", withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +244,7 @@ func TestLuaWaterBreathingRefreshRetryAndSameSessionTuning(t *testing.T) {
 	}
 	before := host.Status()
 	changed := strings.Replace(source, "retry_ms=5000", "retry_ms=1", 1)
-	if _, err := host.Reload(context.Background(), changed, host.Status().Revision); err != nil {
+	if _, err := host.Reload(context.Background(), withClassModules(changed), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	// Existing retry deadline survives reload; tuning applies to later attempts.
@@ -376,7 +377,7 @@ func TestEncounterBuffPolicyYieldsToHealingAndApproachesSelectedAlly(t *testing.
 	if out["action"] != nil || p.host.Status().Pending != 1 {
 		t.Fatal("ensure request bypassed pending healing custody", out, p.host.Status())
 	}
-	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- same-session buff request", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- same-session buff request"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if p.host.Status().Pending != 1 {

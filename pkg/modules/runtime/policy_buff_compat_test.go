@@ -41,7 +41,7 @@ func buffEnsureInput() map[string]any {
 func TestLegacyBuffEnsureReachesEditedCurrentLuaWithoutClaimingCast(t *testing.T) {
 	m, peer := healInputManager(t)
 	source := buffEnsureSource(t)
-	host, err := m.StartPolicy(context.Background(), source)
+	host, err := m.StartPolicy(context.Background(), withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestLegacyBuffEnsureReachesEditedCurrentLuaWithoutClaimingCast(t *testing.T
 		t.Fatal("actual shared comparator was not edited")
 	}
 	before := host.vm.Status()
-	if _, err = host.Reload(context.Background(), edited, before.Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(edited), before.Revision); err != nil {
 		t.Fatal(err)
 	}
 	out, err := host.vm.Decide(context.Background(), buffEnsureInput())
@@ -94,7 +94,7 @@ func TestLegacyBuffEnsureRejectsAbsentOrReplacedCurrentPolicy(t *testing.T) {
 	if _, err := m.InvokeJSON(context.Background(), "buddy-actions.buffs", request); err == nil {
 		t.Fatal("new module invented a native buff selector without Lua")
 	}
-	host, err := m.StartPolicy(context.Background(), buffEnsureSource(t))
+	host, err := m.StartPolicy(context.Background(), withClassModules(buffEnsureSource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

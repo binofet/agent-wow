@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import unittest
 
+from class_policy import bundle_source as class_bundle_source
+
 
 ROOT = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader(
@@ -48,7 +50,8 @@ def facts(**fields):
 class StarterRewardsPolicyTests(unittest.TestCase):
     def setUp(self):
         self.bridge = runtime.Bridge(BINARY, ROOT / "modules")
-        self.source = (ROOT / "behaviors/quest-rewards.lua").read_text()
+        behaviors = ROOT / "behaviors"
+        self.source = class_bundle_source(behaviors) + (behaviors / "quest-rewards.lua").read_text()
 
     def evaluate(self, value, source=None):
         result = self.bridge.evaluate(self.source if source is None else source, value)
@@ -143,9 +146,11 @@ class StarterRewardsPolicyTests(unittest.TestCase):
         self.claim(value, 2)
 
     def test_editing_shared_quest33_preference_changes_starter_handoff(self):
-        old = "[33]={[5]=80,[8]=80,[4]=6070}"
-        self.assertEqual(self.source.count(old), 1)
-        changed = self.source.replace(old, "[33]={[5]=6070,[8]=80,[4]=6070}", 1)
+        priest = (ROOT / "behaviors/classes/priest.lua").read_text()
+        self.assertEqual(self.source.count(priest), 1)
+        before = "M.quest_rewards={[18]=5580,[21]=11192,[33]=80}"
+        self.assertEqual(priest.count(before), 1)
+        changed = self.source.replace(priest, priest.replace(before, before.replace("[33]=80", "[33]=6070")), 1)
         npc = candidate(196)
         value = facts(questId=33, ownQuestIds=[33], candidates=[npc],
                       turnInOffer=offer(npc, 33, [item(80, index=2), item(6070, index=5)]))

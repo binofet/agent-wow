@@ -1,7 +1,15 @@
 -- Starter mission objectives and practice lifecycle. The caller owns observed
 -- facts, exact native toggles, durable mutation reservations and receipt custody.
 local M = {}
-M.fargodeep_pull={minimum_health=95, minimum_mana=45, minimum_energy=90,stand_yards={[4]=3.5,[5]=28,[8]=33},quests={47,60},recheck_ms=250}
+local class_policies=encounter_classes
+local function class_practice(player)
+    local class=class_policies and class_policies.for_player(player)
+    return class and type(class.practice)=="table" and class.practice or nil
+end
+local function scenario(input,profile)
+    return type(input.acceptedScenario)=="string" and input.acceptedScenario~="" and input.acceptedScenario or profile.scenario
+end
+M.fargodeep_pull={minimum_health=95, minimum_mana=45, minimum_energy=90,quests={47,60},recheck_ms=250}
 local function array(v,max)
     if type(v)~="table" or #v>max then return false end
     local n=0
@@ -81,7 +89,7 @@ end
 local function unclaimed(c)
     return not bit(c.unitFlags,0x80000) and (c.dynamicFlags or 0)==0 and c.attackVictimKnown~=true and (c.targetKnown~=true or (c.targetGuid or "0")=="0")
 end
-M.practice_pull={minimum_health=95,priest_mana=45,mage_mana=40,minimum_energy=90,max_range=120,lease_ms=600000,prefer_nearest=true,target_entry=299,target_level=1}
+M.practice_pull={minimum_health=95,max_range=120,lease_ms=600000,prefer_nearest=true,target_entry=299,target_level=1}
 function M.practice_lifecycle(input)
     local p=type(input)=="table" and type(input.practice)=="table" and input.practice or {}
     local function out(kind,phase,target,quest,finishing,lease)
@@ -93,17 +101,23 @@ function M.practice_lifecycle(input)
        type(input.self)~="table" or input.self.guid~=input.selfGuid or input.self.classKnown~=true or input.self.levelKnown~=true or
        not uint(input.self.level) or input.self.level<1 or not decimal(p.targetGuid) or type(p.questGoal)~="boolean" or type(p.pullStarted)~="boolean" then return refuse end
     local self,tuning=input.self,M.practice_pull
-    if self.classId~=4 and self.classId~=5 and self.classId~=8 then return refuse end
+    local profile=class_practice(self)
+    if not profile or scenario(input,profile)~="northshire" or type(profile.quest_required)~="boolean" then return refuse end
+    if profile.power_type==0 then
+        if not uint(profile.mana_percent) or profile.mana_percent>100 then return refuse end
+    elseif profile.power_type==3 then
+        if not uint(profile.minimum_energy) then return refuse end
+    else return refuse end
     if type(tuning)~="table" or type(tuning.prefer_nearest)~="boolean" then return refuse end
-    for _,key in ipairs({"minimum_health","priest_mana","mage_mana","minimum_energy","max_range","lease_ms","target_entry","target_level"}) do if not uint(tuning[key]) then return refuse end end
-    if tuning.target_entry==0 or tuning.target_level==0 or tuning.minimum_health>100 or tuning.priest_mana>100 or tuning.mage_mana>100 or tuning.max_range>240 or tuning.lease_ms==0 or tuning.lease_ms>600000 then return refuse end
+    for _,key in ipairs({"minimum_health","max_range","lease_ms","target_entry","target_level"}) do if not uint(tuning[key]) then return refuse end end
+    if tuning.target_entry==0 or tuning.target_level==0 or tuning.minimum_health>100 or tuning.max_range>240 or tuning.lease_ms==0 or tuning.lease_ms>600000 then return refuse end
     local rows=quest_rows(input)
     local q=rows and rows[33]
     local active,needed=active_quest(q),incomplete(q)
     local quest=p.questGoal or active
     if input.stage=="start" then
         if self.level>5 or not northshire(self) then return refuse end
-        if not needed and (active or self.level~=1 or self.classId==5) then return out("stop","own_quest_33_absent_or_unknown","0",quest) end
+        if not needed and (active or self.level~=1 or profile.quest_required) then return out("stop","own_quest_33_absent_or_unknown","0",quest) end
         return out("start","waiting_for_safe_pull","0",needed,false,tuning.lease_ms)
     end
     if not number(p.remainingMs) or p.remainingMs<=0 then return out("stop","goal_expired","0",quest) end
@@ -116,7 +130,7 @@ function M.practice_lifecycle(input)
         end
     end
     local target=input.selected
-    local goal=needed and self.level<=5 or not active and self.level==1 and self.classId~=5 and not p.questGoal
+    local goal=needed and self.level<=5 or not active and self.level==1 and not profile.quest_required and not p.questGoal
     local finishing=not goal and practice_target(target,tuning) and owned_fight(input,target)
     if not goal and not finishing then
         local phase="level_two_observed"
@@ -138,12 +152,13 @@ function M.practice_lifecycle(input)
     end
     if bit(self.unitFlags,0x80000) then return out(input.stage=="pull" and "stop" or "wait",input.stage=="pull" and "pull_prerequisites_changed" or "waiting_out_of_combat",p.targetGuid,quest) end
     local ready=self.healthKnown==true and uint(self.health) and uint(self.maxHealth) and self.maxHealth>0 and self.health*100>=self.maxHealth*tuning.minimum_health
-    if self.classId==4 then ready=ready and self.powerKnown==true and self.powerType==3 and uint(self.power) and self.power>=tuning.minimum_energy
-    else
+    if profile.power_type==3 then
+        ready=ready and uint(profile.minimum_energy) and self.powerKnown==true and self.powerType==profile.power_type and uint(self.power) and self.power>=profile.minimum_energy
+    elseif profile.power_type==0 then
         local pool=self.baseManaKnown==true and (self.baseMana or 0)>0 and self.baseMana or self.maxPower
-        local percent=self.classId==5 and tuning.priest_mana or tuning.mage_mana
-        ready=ready and self.powerKnown==true and (self.powerType or 0)==0 and uint(self.power) and uint(pool) and self.power>=math.floor((pool*percent+99)/100)
-    end
+        local percent=profile.mana_percent
+        ready=ready and uint(percent) and percent<=100 and self.powerKnown==true and (self.powerType or 0)==profile.power_type and uint(self.power) and uint(pool) and self.power>=math.floor((pool*percent+99)/100)
+    else ready=false end
     if not ready then return out("wait","recovering_before_next_pull",p.targetGuid,quest) end
     if input.stage=="pull" then return out("pull",phase,p.targetGuid,quest,finishing) end
     if input.stage~="tick" then return refuse end
@@ -209,7 +224,7 @@ function M.coldridge_lifecycle(input)
     end
     local bad=out("wait","coldridge_goal_policy_invalid",g.questId,g.counts,false,false,{},"0",false,0,false)
     if type(input)~="table" or type(input.self)~="table" or not decimal(input.selfGuid) or input.selfGuid=="0" or input.self.guid~=input.selfGuid or
-       input.self.present~=true or input.self.classKnown~=true or input.self.classId~=9 or input.self.levelKnown~=true or not uint(input.self.level) or
+       input.self.present~=true or input.self.classKnown~=true or not class_practice(input.self) or scenario(input,class_practice(input.self))~="coldridge" or input.self.levelKnown~=true or not uint(input.self.level) or
        not uint(g.questId or 0) or not array(g.counts,2) or #g.counts~=2 or not uint(g.counts[1]) or not uint(g.counts[2]) or
        not array(input.nearby,32) or not point(input.clientPosition) or not decimal(input.targetGuid) then return bad end
     local tuning=M.coldridge_practice
@@ -296,13 +311,15 @@ local function fargodeep_resources(players,tuning,mana_pool)
            player.maxPower==0 or player.power>player.maxPower or type(player.baseManaKnown)~="boolean" or
            not uint(player.baseMana) then return false end
         if player.health*100<player.maxHealth*tuning.minimum_health then return false end
-        if member.class==4 then
-            if player.powerType~=3 or player.power<tuning.minimum_energy then return false end
-        else
-            if player.powerType~=0 then return false end
+        local profile=class_practice(player)
+        if not profile then return false end
+        if profile.power_type==3 then
+            if player.powerType~=profile.power_type or player.power<tuning.minimum_energy then return false end
+        elseif profile.power_type==0 then
+            if player.powerType~=profile.power_type then return false end
             local pool=mana_pool~="maximum" and player.baseManaKnown and player.baseMana>0 and player.baseMana or player.maxPower
             if player.power<math.floor((pool*tuning.minimum_mana+99)/100) then return false end
-        end
+        else return false end
     end
     return true
 end
@@ -324,10 +341,11 @@ local function fargodeep_readiness(input)
        (mission.engagerGuid~="1" and mission.engagerGuid~="4" and mission.engagerGuid~="5") then return hold end
     local tuning=M.fargodeep_pull
     if type(tuning)~="table" or not uint(tuning.minimum_health) or tuning.minimum_health>100 or
-       not uint(tuning.minimum_mana) or tuning.minimum_mana>100 or not uint(tuning.minimum_energy) or
-       type(tuning.stand_yards)~="table" then return hold end
+       not uint(tuning.minimum_mana) or tuning.minimum_mana>100 or not uint(tuning.minimum_energy) then return hold end
     local self=obs.players[input.selfGuid]
-    local stand=type(self)=="table" and self.classKnown==true and tuning.stand_yards[self.classId]
+    local profile=class_practice(self)
+    local stand=profile and profile.fargodeep_stand_yards
+    if type(stand)=="function" then stand=stand(self) end
     if not number(stand) or stand<=0 or stand>240 then return hold end
     hold.standYards=stand
     if not fargodeep_resources(obs.players,tuning) then return hold end
@@ -460,7 +478,7 @@ function M.fargodeep_lifecycle(input)
             local pos=guid==input.selfGuid and w.clientPosition or v
             if distance2(pos,p)>28*28 then return out("hold","companions_outside_support_range",pulled) end
             if v.healthKnown~=true or (v.health or 0)==0 or bit(v.unitFlags,0x80000) or v.powerKnown~=true or
-               (class==4 and v.powerType~=3 or class~=4 and (v.powerType or 0)~=0) then
+               (not class_practice(v) or (v.powerType or 0)~=class_practice(v).power_type) then
                 return out("hold","companions_recovering_before_pull",pulled)
             end
         end
@@ -483,10 +501,12 @@ function M.fargodeep_lifecycle(input)
         end
         if readiness.kind~="ready" then return out("hold","companions_recovering_before_pull",pulled) end
     end
-    if self.classId==5 and w.learnedHealing~=true then return stop("priest_healing_intent_required") end
+    local profile=class_practice(self)
+    if not profile or type(profile.fargodeep_requires_healing)~="boolean" or type(profile.fargodeep_approach_before_pull)~="boolean" then return stop("class_policy_unavailable") end
+    if profile.fargodeep_requires_healing and w.learnedHealing~=true then return stop("priest_healing_intent_required") end
     if w.stage=="tick" and w.castPending==true then return out("hold","waiting_for_actual_cast_result",pulled) end
     if w.stage=="tick" and w.autoAttackUnconfirmed==true then return out("hold","waiting_for_server_attack_stop",pulled) end
-    if m.engagerGuid==input.selfGuid and (self.classId==4 and not pulled or distance2(w.clientPosition,p)>stand*stand) then
+    if m.engagerGuid==input.selfGuid and (profile.fargodeep_approach_before_pull and not pulled or distance2(w.clientPosition,p)>stand*stand) then
         if w.routeKnown~=true or not pulled and w.routeTargetDrift>.25 then return out("plan","waiting_for_verified_route",pulled) end
         if distance2(w.clientPosition,p)>stand*stand or w.routeRemaining>stand or w.routeDirect~=true then
             return out("approach","approaching_designated_kobold_on_verified_route",pulled)

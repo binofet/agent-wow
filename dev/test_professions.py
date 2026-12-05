@@ -31,7 +31,7 @@ def offered(skill, cost=10):
     primary = skill not in p.SECONDARY
     wrapper, learned = SPELLS[skill]
     return dict(spellId=wrapper, learnedSpellId=learned, professionSkillId=skill,
-                professionName=p.NAMES[skill], primaryProfession=primary, pointCost=[0, 1] if primary else [0, 0],
+                professionName=f"Profession {skill}", primaryProfession=primary, pointCost=[0, 1] if primary else [0, 0],
                 usable=0, costCopper=cost, requiredLevel=5 if primary else 1, requiredAbilities=[0, 0, 0])
 
 
@@ -576,7 +576,7 @@ class ProfessionTests(unittest.TestCase):
 
     def test_missing_profession_trainer_purpose_is_explicit_and_never_uses_class_default(self):
         actor,rpc,now,_=self.rig()
-        rpc.policy_source=rpc.policy_source.replace('return {trainers=vendors,purpose="profession"}','return {trainers=vendors}')
+        rpc.policy_source=rpc.policy_source.replace('return {trainers=selected,purpose="profession"}','return {trainers=selected}')
         self.step(actor,now)
         self.assertEqual(actor.status['phase'],'waiting_for_accepted_profession_trainer_policy')
         self.assertIn('accepted_profession_trainer_destination_required',actor.status['policyError'])
@@ -702,7 +702,7 @@ class ProfessionTests(unittest.TestCase):
 
     def test_missing_accepted_profession_mode_reports_unknown_without_python_fallback(self):
         actor,rpc,now,_=self.rig()
-        rpc.policy_source=rpc.policy_source.replace('or input.kind=="profession_training"','')
+        rpc.policy_source=rpc.policy_source.replace('return encounter_professions.training.purchase(input)','return {}')
         self.step(actor,now)
         self.assertEqual(actor.status['phase'],'waiting_for_accepted_profession_policy')
         self.assertEqual(self.buys(rpc),[])
@@ -710,7 +710,7 @@ class ProfessionTests(unittest.TestCase):
         rpc.policy_source=service_source();rpc.generation='2';self.step(actor,now)
         self.assertEqual(len(self.buys(rpc)),1)
 
-    def test_current_full_bundle_exposes_profession_mode_without_new_export(self):
+    def test_current_full_bundle_exposes_profession_training(self):
         actor,rpc,now,_=self.rig()
         rpc.policy_source=subprocess.check_output([sys.executable,'-B',str(Path(__file__).with_name('encounter-bundle'))],text=True)
         self.step(actor,now)

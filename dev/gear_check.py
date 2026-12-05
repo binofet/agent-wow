@@ -4,6 +4,7 @@ inspect(rpc, session_id=..., character_guid=..., item_entry=..., item_guid=None)
 returns upgrade/not_upgrade/unknown. It never equips, changes policy or ranks
 items itself. check_inventory accepts already captured facts for code callers.
 """
+from class_policy import bundle_source as class_bundle_source
 import argparse
 import copy
 import hashlib
@@ -397,7 +398,7 @@ def compare_set(sheet, *, item_entry, lookup=None, evaluate=None, policy_source=
     if lookup is None:
         from gear_reference import lookup
     if policy_source is None:
-        policy_source='local gear=(function()\n'+(ROOT/'behaviors/gear.lua').read_text()+'\nend)()\nreturn {gear_evaluation=gear.evaluate}'
+        policy_source=class_bundle_source(ROOT/'behaviors')+'local gear=(function()\n'+(ROOT/'behaviors/gear.lua').read_text()+'\nend)()\nreturn {gear_evaluation=gear.evaluate}'
     result['policySHA256']=hashlib.sha256(policy_source.encode()).hexdigest()
     result['sheetAssumptions']={key:sheet.get(key) is True for key in ('emptyUnlistedSlots','assumeUnmodifiedWornBase','skillsComplete')}
     if evaluate is None:

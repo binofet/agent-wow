@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -65,15 +66,14 @@ func validatePracticeRuntimeArtifact(info *debug.BuildInfo, identity practiceRun
 	return nil
 }
 
-// The same complete native frame goes to the ordinary artifact once. This
-// explicitly exercises Runtime.Reload plus Runtime.Evaluate, rather than the
-// one-shot mode, and never supplies an execution/value budget override.
-func practiceDefaultRuntimeCLIParity(t *testing.T, source string) func([]byte, map[string]any) {
+// The exact-head executable evaluates the complete native frame with the
+// starter builtin's Runtime options, including the default value bounds.
+func practiceBuiltinRuntimeCLIParity(t *testing.T, source string) func([]byte, map[string]any) {
 	t.Helper()
-	return starterDefaultRuntimeCLIParity(t, source, 6)
+	return starterBuiltinRuntimeCLIParity(t, source, 6)
 }
 
-func starterDefaultRuntimeCLIParity(t *testing.T, source string, outputFields int) func([]byte, map[string]any) {
+func starterBuiltinRuntimeCLIParity(t *testing.T, source string, outputFields int) func([]byte, map[string]any) {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -152,17 +152,18 @@ func starterDefaultRuntimeCLIParity(t *testing.T, source string, outputFields in
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		command := exec.CommandContext(ctx, binary, "-mode", "evaluate-runtime", "-source", path)
+		command := exec.CommandContext(ctx, binary, "-mode", "evaluate-runtime", "-source", path,
+			"-execution-ms", strconv.FormatInt(behavior.DefaultSessionExecutionLimit.Milliseconds(), 10))
 		command.Dir, command.Stdin = root, bytes.NewReader(input)
 		var diagnostic bytes.Buffer
 		command.Stderr = &diagnostic
 		out, err := command.Output()
 		if err != nil {
-			t.Fatalf("ordinary default Runtime rejected complete frame: source=%x frame=%x bytes=%d err=%v stderr=%q", sha256.Sum256([]byte(source)), sha256.Sum256(input), len(input), err, diagnostic.String())
+			t.Fatalf("starter builtin Runtime rejected complete frame: source=%x frame=%x bytes=%d err=%v stderr=%q", sha256.Sum256([]byte(source)), sha256.Sum256(input), len(input), err, diagnostic.String())
 		}
 		var actual map[string]any
 		if err := json.Unmarshal(out, &actual); err != nil || !reflect.DeepEqual(actual, expected) {
-			t.Fatal("complete ordinary Runtime output differs from native semantic guard flow", actual, expected, err)
+			t.Fatal("complete starter builtin Runtime output differs from native semantic guard flow", actual, expected, err)
 		}
 	}
 }

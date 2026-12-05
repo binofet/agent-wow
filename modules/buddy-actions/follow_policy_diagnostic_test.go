@@ -263,3 +263,34 @@ func TestFollowPolicyFailurePublishedStateContractMatchesGeneratedAPI(t *testing
 		}
 	}
 }
+
+func TestBuiltinCanonicalFormationBudgetAndRunawayCustody(t *testing.T) {
+	s, fake, _ := rig(t)
+	fake.world.Owner.Health = fake.world.Owner.MaxHealth
+	if initial := s.formation.Target(s.now(), s.selfGUID, 5, position{}, false); !initial.Valid || s.formation.runtime == nil {
+		t.Fatal("production fallback failed to initialize", initial, s.formation.lastFailure)
+	}
+	toggle(t, s, true)
+	revision, err := s.formation.runtime.Reload("return {decide=function(input) input.memory.marker='mutated' while true do end end}", s.formation.sourceRevision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.formation.memory = map[string]any{"guid": fmt.Sprint(s.selfGUID), "marker": "committed"}
+	s.Tick(context.Background())
+	view := s.stateLocked()
+	failure := view.GetLastFollowPolicyFailure()
+	if !view.Following || view.Moving || view.MotionUnconfirmed || len(fake.packets) != 0 || s.formation.runtime != nil {
+		t.Fatal("watchdog authorized movement, installed fallback, or revoked standing follow", view, fake.packets)
+	}
+	if !reflect.DeepEqual(s.formation.memory, map[string]any{"guid": fmt.Sprint(s.selfGUID), "marker": "committed"}) {
+		t.Fatal("committed formation memory changed", s.formation.memory)
+	}
+	assertFollowFailureText(t, failure)
+	if failure.Mode != "near_owner" || failure.Stage != "evaluate" || failure.SourceRevision != revision ||
+		!strings.Contains(failure.Error, "(50ms configured)") {
+		t.Fatal("canonical production bound, watchdog cause or revision missing", failure)
+	}
+	if got := s.formation.Target(s.now(), s.selfGUID, 5, position{}, false); !got.Valid || s.formation.lastFailure.SourceRevision != revision {
+		t.Fatal("normal next read did not recover without erasing diagnostic", got, s.formation.lastFailure)
+	}
+}

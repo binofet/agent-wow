@@ -35,9 +35,9 @@ func TestPolicyFollowFormationReloadsInTheSameSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(bundle)
-	changed := strings.Replace(source, "[8]={5.1,.2}", "[8]={7.1,1.2}", 1)
+	changed := strings.Replace(source, "M.follow_offset={5.1,.2}", "M.follow_offset={7.1,1.2}", 1)
 	changed = strings.Replace(changed, "local reaction=200+50*last", "local reaction=0", 1)
-	if source == changed || strings.Contains(changed, "[8]={5.1,.2}") || strings.Contains(changed, "local reaction=200+50*last") {
+	if source == changed || strings.Contains(changed, "M.follow_offset={5.1,.2}") || strings.Contains(changed, "local reaction=200+50*last") {
 		t.Fatal("the complete bundle did not contain the expected editable role and reaction policy")
 	}
 

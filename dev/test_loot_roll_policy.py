@@ -7,6 +7,10 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
+
+from class_policy import bundle_source as class_bundle_source
+from test_gear_check import tuned_class_source
 
 ROOT = Path(__file__).resolve().parent.parent
 loader = importlib.machinery.SourceFileLoader('roll_policy_host', str(ROOT/'dev/task-runtime'))
@@ -31,9 +35,11 @@ def weapon(entry=6000, **fields):
 
 class LootRollPolicyTests(unittest.TestCase):
     @staticmethod
-    def compose(gear, finalize="policy.commit(result.action)"):
+    def compose(gear, finalize="policy.commit(result.action)", *, classes=None):
         code = (ROOT/'behaviors/loot-roll.lua').read_text()
-        return 'local gear=(function()\n'+gear+'\nend)()\nlocal policy=(function()\n'+code+'\nend)()\n'+"""
+        if classes is None:
+            classes = class_bundle_source(ROOT/'behaviors')
+        return classes+'local gear=(function()\n'+gear+'\nend)()\nlocal policy=(function()\n'+code+'\nend)()\n'+"""
 return {decide=function(frame)
     if frame.checkpoint then assert(policy.import_state(frame.checkpoint)) end
     for _,event in ipairs(frame.events or {}) do assert(policy.on_event(event)) end
@@ -48,7 +54,8 @@ end}
         binary = os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY')
         if not binary or not Path(binary).is_file() or not os.access(binary, os.X_OK):
             raise RuntimeError('build cmd/luapolicy and set BUDDY_LUAPOLICY_TEST_BINARY to its executable')
-        cls.bridge = host.Bridge(binary, ROOT/'modules')
+        # Roll decisions execute inside the accepted encounter session.
+        cls.bridge = host.Bridge(binary, ROOT/'modules', execution_profile='session')
         cls.gear_source = (ROOT/'behaviors/gear.lua').read_text()
         cls.source = cls.compose(cls.gear_source)
 
@@ -100,6 +107,15 @@ end}
         self.assertNotIn('action', self.tick())
         self.view['offers'][0]['remainingMs'] = '1500'
         self.assertEqual(self.tick()['action']['choice'], expected)
+
+    def test_component_bridge_matches_the_native_session_profile(self):
+        with patch.object(host.subprocess, 'run', wraps=host.subprocess.run) as calls:
+            self.choice('need')
+        self.assertEqual(calls.call_count, 1)
+        command = calls.call_args.args[0]
+        self.assertEqual(command[command.index('--execution-profile')+1], 'session')
+        self.assertNotIn('--execution-ms', command)
+        self.assertNotIn('--value-bytes', command)
 
     def test_current_full_bundle_preserves_roll_winner_checkpoint_and_pure_exports(self):
         bundle = subprocess.check_output(
@@ -298,9 +314,8 @@ end}
         self.view['metadata'][0]['stats'] = [dict(type=5, value=3)]
         self.view['metadata'].append(armor(5001, armor=20))
         self.choice('disenchant')
-        actual = 'local gear=(function()\n'+self.gear_source+'\nend)()\n'
-        actual += 'gear.class_profiles[8]={armorWeight=1,statWeights={[5]=20}}\nreturn gear'
-        self.source = self.compose(actual)
+        classes = tuned_class_source('mage', '{armorWeight=1,statWeights={[5]=20}}')
+        self.source = self.compose(self.gear_source, classes=classes)
         self.assertNotIn('action', self.tick())
         self.view['offers'] = [self.offer(rollGuid=str(int(GUID)+1), revision='2')]
         self.assertEqual(self.tick()['action']['choice'], 'need')

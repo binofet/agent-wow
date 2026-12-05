@@ -61,6 +61,27 @@ class FakeRPC:
         return {"transportWritten": True}
 
 
+class AcceptedLockPolicyRPC(FakeRPC):
+    def __init__(self, responses):
+        super().__init__(responses)
+        self.source = subprocess.check_output(
+            [sys.executable, "-B", str(converse.ROOT / "dev/encounter-bundle")], text=True)
+        self.generation = "1"
+
+    def call(self, method, params, timeout=None):
+        if method in ("session.policy_source", "session.attach"):
+            self.calls.append((method, params))
+            identity = {"sessionId": "aw-body", "characterGuid": "5"}
+            if params != identity:
+                raise AssertionError("Lockpicking policy must bind the current actor")
+            revision = hashlib.sha256(self.source.encode()).hexdigest()
+            publication = {"revision": revision, "generation": self.generation}
+            if method == "session.policy_source":
+                return dict(identity, source=self.source, **publication)
+            return dict(identity, policy=publication)
+        return super().call(method, params, timeout)
+
+
 class FakeBrain:
     def __init__(self, reply=None):
         self.histories = []
@@ -147,6 +168,7 @@ class ConversationTests(unittest.TestCase):
         chest = dict(pose, entry=74447, typeKnown=True, gameObjectType=3,
                      flagsKnown=True, flags=2, stateKnown=True, state=1)
         world = {
+            "visitRevision": "12",
             "self": dict(pose, guid="5", x=104), "owner": dict(pose, guid="3", x=4.5),
             "questObjects": [dict(chest, guid=str(base_guid+1), x=1.0),
                              dict(chest, guid=str(base_guid+2), x=4.0)],
@@ -156,28 +178,44 @@ class ConversationTests(unittest.TestCase):
             "castTimeMs": 5000, "blockedReason": "target_selector_26",
         }])
 
-        class ChestRPC(FakeRPC):
+        class ChestRPC(AcceptedLockPolicyRPC):
             def call(self, method, params, timeout=None):
                 if method in ("buddy-world.snapshot", "buddy-actions.pick_lock", "buddy-actions.status"):
                     self.calls.append((method, params))
                     if method == "buddy-world.snapshot":
+                        if changed == "visit" and any(name == "buddy-actions.pick_lock" for name, _ in self.calls):
+                            return dict(world, visitRevision="13")
+                        if changed == "visit-unknown":
+                            return dict(world, visitRevision="0")
                         return world
-                    operation = {"capability": "pick_lock", "spellId": 1804, "targetGuid": str(base_guid+2),
-                                 "transportWritten": True}
-                    if method == "buddy-actions.pick_lock":
-                        return dict(body, castPending=True, lastSpellOperation=dict(operation, phase="waiting_server"))
                     attempts = sum(name == "buddy-actions.pick_lock" for name, _ in self.calls)
+                    operation = {"capability": "pick_lock", "spellId": 1804, "targetGuid": str(base_guid+2),
+                                 "transportWritten": True, "operationRevision": str(attempts), "visitId": "12"}
+                    if method == "buddy-actions.pick_lock":
+                        if changed == "visit-unknown":
+                            return dict(body, lastCastFailure=failure, lastCastSpellId=1804, lastCastTargetGuid=str(base_guid+2),
+                                lastSpellOperation=dict(operation, phase="server_rejected_no_replay", visitId="0"))
+                        return dict(body, castPending=True, lastSpellOperation=dict(operation, phase="waiting_server"))
                     if attempts <= rejected:
-                        return dict(body, lastCastFailure=failure,
+                        if changed == "publication":
+                            self.generation = "2"
+                        return dict(body, lastCastFailure=failure, lastCastTargetGuid=str(base_guid+2),
+                                    lastCastSpellId=1459 if changed == "unrelated-failure" else 1804,
                                     lastSpellOperation=dict(operation, phase="server_rejected_no_replay"))
                     return dict(body, lastSpellOperation=dict(operation, effectObserved=True, phase="confirmed_loot_window"))
                 return super().call(method, params)
 
-        for rejected, failure, expected_attempts, text in (
-                (0, 132, 1, "game opened the chest"),
-                (2, 132, 3, "game opened the chest"),
-                (3, 132, 3, "after three attempts"),
-                (1, 131, 1, "game rejected")):
+        for rejected, failure, maximum, changed, expected_attempts, text in (
+                (0, 132, 3, "", 1, "game opened the chest"),
+                (2, 132, 3, "", 3, "game opened the chest"),
+                (3, 132, 3, "", 3, "after 3 attempts"),
+                (3, 132, 1, "", 1, "after 1 attempt"),
+                (1, 131, 3, "", 1, "game rejected"),
+                (1, 132, 3, "visit", 1, "world visit changed"),
+                (1, 132, 3, "visit-unknown", 1, "couldn't verify my current world visit"),
+                (1, 132, 3, "publication", 1, "lockpicking policy changed"),
+                (1, 132, 3, "unrelated-failure", 1, "game rejected"),
+                (16, 132, None, "", 16, "controller's attempt limit")):
             with self.subTest(rejected=rejected, failure=failure):
                 rpc = ChestRPC([
                     poll(sessionId="chat"),
@@ -185,6 +223,12 @@ class ConversationTests(unittest.TestCase):
                     poll([message(2, "Rook, can you pick this chest?", channel="PARTY_LEADER")], sessionId="chat"),
                     poll(latest=2, sessionId="chat"),
                 ])
+                if maximum is None:
+                    rpc.source = rpc.source.replace("input.attempts < MAX_ATTEMPTS", "true")
+                    rpc.generation = "2"
+                elif maximum != 3:
+                    rpc.source = rpc.source.replace("MAX_ATTEMPTS = 3", f"MAX_ATTEMPTS = {maximum}")
+                    rpc.generation = "2"
                 controls = converse.BuddyControls(rpc, character_class="rogue", character_guid=5)
                 controls.refresh = lambda: None
                 controls.actions_available, controls.actions = True, body
@@ -207,7 +251,7 @@ class ConversationTests(unittest.TestCase):
         pose = {"present": True, "mapKnown": True, "positionKnown": True}
         chest = dict(pose, entry=74447, typeKnown=True, gameObjectType=3, flagsKnown=True, flags=2, stateKnown=True, state=1)
 
-        class ChestRPC(FakeRPC):
+        class ChestRPC(AcceptedLockPolicyRPC):
             def call(self, method, params, timeout=None):
                 if method == "buddy-world.snapshot":
                     return {"self": dict(pose, guid="5"), "owner": dict(pose, guid="3", x=8),
@@ -222,6 +266,111 @@ class ConversationTests(unittest.TestCase):
         controls.spell_toolkit = {"spells": [{"spellId": 1804, "rangeYards": 5}]}
         self.assertIn("within 5 yards", controls.pick_chest(3))
         self.assertFalse(any(method == "buddy-actions.pick_lock" for method, _ in rpc.calls))
+
+    def test_pick_chest_requires_exact_accepted_choice_and_never_replays_unknown(self):
+        chest_guid = str((0xf110 << 48) | (74447 << 24) | 1)
+        pose = dict(present=True, mapKnown=True, positionKnown=True)
+        body = dict(sessionId="aw-body", selfGuid="5")
+
+        class ChestRPC(AcceptedLockPolicyRPC):
+            def call(self, method, params, timeout=None):
+                if method == "buddy-world.snapshot":
+                    return dict(self=dict(pose, guid="5"), owner=dict(pose, guid="3"), visitRevision="1",
+                        questObjects=[dict(pose, guid=chest_guid, x=1, entry=74447, typeKnown=True, gameObjectType=3,
+                                           flagsKnown=True, flags=2, stateKnown=True, state=1)])
+                if method == "buddy-actions.pick_lock":
+                    self.calls.append((method, params))
+                    if interrupted == "send":
+                        raise converse.ConversationError("cast dispatch response lost")
+                    identity = {} if interrupted == "legacy" else dict(operationRevision="901", visitId="1")
+                    return dict(body, lastSpellOperation=dict(capability="pick_lock", spellId=1804,
+                        targetGuid=chest_guid, transportWritten=True, phase="waiting_server", **identity))
+                if method == "buddy-actions.status":
+                    self.calls.append((method, params))
+                    raise converse.ConversationError("cast poll response lost")
+                return super().call(method, params, timeout)
+
+        for interrupted in ("send", "poll", "legacy", "unknown-export", "unobserved-target"):
+            with self.subTest(interrupted=interrupted):
+                rpc = ChestRPC([])
+                if interrupted == "unknown-export":
+                    rpc.source = "return {}"
+                if interrupted == "unobserved-target":
+                    rpc.source = ("return {profession_lockpicking_choice=function() "
+                                  "return {status='selected',targetGuid='999'} end}")
+                controls = converse.BuddyControls(rpc, character_class="rogue", character_guid=5)
+                controls.actions_available, controls.actions = True, body
+                controls.spell_toolkit = {"spells": [{"spellId": 1804, "rangeYards": 5}]}
+                with patch.object(converse.time, "sleep", return_value=None):
+                    result = controls.pick_chest(3)
+                if interrupted in ("send", "poll", "legacy"):
+                    reason = {"send": "couldn't confirm", "poll": "lost the connection", "legacy": "omitted its attempt identity"}
+                    self.assertIn(reason[interrupted], result)
+                    self.assertIn("previous Pick Lock attempt is still unconfirmed", controls.pick_chest(3))
+                    if interrupted == "legacy":
+                        self.assertFalse(any(method == "buddy-actions.status" for method, _ in rpc.calls))
+                    if interrupted == "poll":
+                        replacement = converse.BuddyControls(rpc, character_class="rogue", character_guid=5)
+                        replacement.actions_available, replacement.actions = True, controls.actions
+                        self.assertIn("previous Pick Lock attempt is still unconfirmed", replacement.pick_chest(3))
+                    self.assertEqual([params for method, params in rpc.calls if method == "buddy-actions.pick_lock"],
+                                     [dict(sessionId="aw-body", targetGuid=chest_guid)])
+                else:
+                    self.assertIn("accepted Lua lockpicking policy", result)
+                    self.assertFalse(any(method == "buddy-actions.pick_lock" for method, _ in rpc.calls))
+
+    def test_pick_chest_reconciles_only_acknowledged_exact_late_receipt(self):
+        chest_guid = str((0xf110 << 48) | (74447 << 24) | 1)
+        pose = dict(present=True, mapKnown=True, positionKnown=True)
+        body = dict(sessionId="aw-body", selfGuid="5")
+        receipt = dict(capability="pick_lock", spellId=1804, targetGuid=chest_guid,
+                       transportWritten=True, operationRevision="319", visitId="71")
+
+        class ChestRPC(AcceptedLockPolicyRPC):
+            def call(self, method, params, timeout=None):
+                if method == "buddy-world.snapshot":
+                    return dict(self=dict(pose, guid="5"), owner=dict(pose, guid="3"),
+                        visitRevision="72" if self.late and outcome == "wrong_world_visit" else "71",
+                        questObjects=[dict(pose, guid=chest_guid, x=1, entry=74447, typeKnown=True, gameObjectType=3,
+                                           flagsKnown=True, flags=2, stateKnown=True, state=1)])
+                if method == "buddy-actions.pick_lock":
+                    self.calls.append((method, params))
+                    return dict(body, lastSpellOperation=dict(receipt, phase="waiting_server"))
+                if method == "buddy-actions.status":
+                    self.calls.append((method, params))
+                    if not self.late:
+                        raise converse.ConversationError("cast poll response lost")
+                    operation = dict(receipt, phase="confirmed_loot_window", effectObserved=True)
+                    if outcome == "rejected":
+                        operation.update(phase="server_rejected_no_replay", effectObserved=False)
+                    if outcome == "wrong_revision":
+                        operation["operationRevision"] = "318"
+                    if outcome == "wrong_receipt_visit":
+                        operation["visitId"] = "72"
+                    if outcome == "wrong_target":
+                        operation["targetGuid"] = str(int(chest_guid) + 1)
+                    return dict(body, lastSpellOperation=operation, lastCastFailure=132)
+                return super().call(method, params, timeout)
+
+        for outcome, expected in (
+                ("opened", "game opened the chest"),
+                ("rejected", "game rejected my previous Pick Lock cast"),
+                ("wrong_revision", "still unconfirmed"),
+                ("wrong_receipt_visit", "still unconfirmed"),
+                ("wrong_world_visit", "still unconfirmed"),
+                ("wrong_target", "still unconfirmed")):
+            with self.subTest(outcome=outcome):
+                rpc = ChestRPC([])
+                rpc.late = False
+                controls = converse.BuddyControls(rpc, character_class="rogue", character_guid=5)
+                controls.actions_available, controls.actions = True, body
+                controls.spell_toolkit = {"spells": [{"spellId": 1804, "rangeYards": 5}]}
+                with patch.object(converse.time, "sleep", return_value=None):
+                    self.assertIn("lost the connection", controls.pick_chest(3))
+                rpc.late = True
+                self.assertIn(expected, controls.pick_chest(3))
+                self.assertEqual([params for method, params in rpc.calls if method == "buddy-actions.pick_lock"],
+                                 [dict(sessionId="aw-body", targetGuid=chest_guid)])
 
     def test_only_joel_plain_chat_triggers_one_reply_per_burst(self):
         entries = [message(1, sender=99), message(2, self=True),
@@ -627,7 +776,7 @@ class ProfilePartyTests(unittest.TestCase):
             controls.actions["classKnown"]=False
             self.assertFalse(controls.context()["abilities"]["assisting"])
 
-    def test_warlock_assistance_requires_actual_class_and_known_shadow_bolt(self):
+    def test_warlock_assistance_advertises_identity_bound_intent_not_a_spell_choice(self):
         persona=converse.character_persona("Nixwick","warlock")
         self.assertIn("You are Nixwick",persona)
         self.assertIn("embodied as a\nwarlock",persona)
@@ -638,11 +787,19 @@ class ProfilePartyTests(unittest.TestCase):
         controls.actions={"classKnown":True,"classId":9,"knownShadowBolt":True}
         self.assertTrue(controls.context()["abilities"]["assisting"])
         self.assertNotIn("healing", controls.context()["abilities"])
-        for change in ({"knownShadowBolt":False},{"knownShadowBolt":None},{"classKnown":False},{"classId":8}):
+        # This compatibility intent is not learned-spell admission. The accepted
+        # Lua practice profile chooses its toolkit; Python must not choose it again.
+        for spells in ({"knownShadowBolt":False}, {"knownShadowBolt":None}, {"knownFireball":True}, {}):
+            with self.subTest(spells=spells):
+                controls.actions={"classKnown":True,"classId":9,**spells}
+                self.assertTrue(controls.context()["abilities"]["assisting"])
+        for change in ({"classKnown":False}, {"classId":8}):
             with self.subTest(change=change):
-                controls.actions={"classKnown":True,"classId":9,"knownShadowBolt":True,**change}
+                controls.actions={"classKnown":True,"classId":9,**change}
                 self.assertFalse(controls.context()["abilities"]["assisting"])
-        controls.actions={"classKnown":True,"classId":9,"knownFireball":True}
+        controls.actions={"classKnown":True,"classId":9}
+        self.assertTrue(controls.context()["abilities"]["assisting"])
+        controls.actions_available=False
         self.assertFalse(controls.context()["abilities"]["assisting"])
         self.assertTrue(all(method in ("buddy-world.snapshot","buddy-chat.emotes") for method,_ in rpc.calls))
 
@@ -3703,6 +3860,7 @@ assert commission['taskStateDir']==state['mission_fault']['taskStateDir']
 assert commission['sessionId']==development['sessionId']=='aw-123'
 assert commission['selfGuid']==development['selfGuid']=='87' and commission['rpcUrl']==development['rpcUrl']
 assert 'bindings' in development['gmTasks'] and 'resume' in development['gmTasks']
+sys.path.insert(0,str(pathlib.Path(GM_FILE).parent))
 spec=importlib.util.spec_from_file_location('request_gm',GM_FILE)
 gm=importlib.util.module_from_spec(spec);spec.loader.exec_module(gm)
 attempt={}

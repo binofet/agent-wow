@@ -8,7 +8,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 )
 
 func tradeConsentSource(t *testing.T) string {
@@ -37,23 +36,6 @@ func tradeConsentItem(slot int) map[string]any {
 		"name": "Observed item", "metadataKnown": true}
 }
 
-func tradeConsentFixtureRuntime(t *testing.T, source string) *Runtime {
-	t.Helper()
-	// Only fixture Reload validation has extra allowance under instrumentation.
-	// Evaluate still initializes the chunk and decides within the default 5ms.
-	r, err := NewWithInitializationLimit(SessionOptions{}, 100*time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bytes, inputNodes, outputNodes := r.valueBudget()
-	if r.evaluationBudget() != EvaluationLimit || EvaluationLimit != 5*time.Millisecond ||
-		MaxJSONBytes != 32*1024 || bytes != MaxJSONBytes || inputNodes != MaxInputNodes || outputNodes != MaxNodes {
-		t.Fatal("fixture changed the actual evaluation or value budgets")
-	}
-	load(t, r, source)
-	return r
-}
-
 func tradeConsentResult(t *testing.T, r *Runtime, source string, input map[string]any, want string) map[string]any {
 	t.Helper()
 	return tradeConsentSemanticAndProductionTurn(t, r, source, input, want, false)
@@ -78,7 +60,17 @@ func tradeConsentSemanticAndProductionTurn(t *testing.T, r *Runtime, source stri
 	return tradeConsentSemanticAndProductionPhases(t, r, source, input, want, resourceTurn, false)
 }
 
+func tradeServiceSessionResult(t *testing.T, r *Runtime, source string, input map[string]any, want string) map[string]any {
+	t.Helper()
+	return tradePolicySemanticAndProduction(t, r, source, input, want, false, false, "session")
+}
+
 func tradeConsentSemanticAndProductionPhases(t *testing.T, r *Runtime, source string, input map[string]any, want string, resourceTurn, initializationResource bool) map[string]any {
+	t.Helper()
+	return tradePolicySemanticAndProduction(t, r, source, input, want, resourceTurn, initializationResource, "")
+}
+
+func tradePolicySemanticAndProduction(t *testing.T, r *Runtime, source string, input map[string]any, want string, resourceTurn, initializationResource bool, profile string) map[string]any {
 	t.Helper()
 	before, err := json.Marshal(input)
 	if err != nil {
@@ -94,8 +86,8 @@ func tradeConsentSemanticAndProductionPhases(t *testing.T, r *Runtime, source st
 		t.Fatalf("got %v, want bounded two-key %s decision", out, want)
 	}
 	// Independently invoke the exact source/full frame ONCE in the clean-head
-	// ordinary CLI, with default initialization and evaluation limits.
-	production, err := evaluateDisposalProductionWithInitializationResource(t, source, input, initializationResource)
+	// ordinary CLI with this caller's explicit execution contract.
+	production, err := evaluateDisposalProductionProfile(t, source, input, initializationResource, "", profile)
 	var unavailable *disposalProductionResourceError
 	if errors.As(err, &unavailable) && (resourceTurn && unavailable.phase == "decide" || initializationResource && unavailable.phase == "chunk_initialize") {
 		if production != nil || !errors.Is(err, ErrExecutionBudget) {
@@ -145,13 +137,9 @@ func TestTradeConsentDefaultOwnerAndConsentFacts(t *testing.T) {
 		{"other_session", func(f map[string]any) { f["trade"].(map[string]any)["sessionId"] = "replaced" }, "wait"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixtureRuntime := tradeConsentFixtureRuntime
-			if tc.name == "explicit_outgoing" || tc.name == "accept_written" {
-				// Separate observed instrumented semantic cases from their
-				// unchanged normal default-5ms CLI proof below.
-				fixtureRuntime = disposalArmorSemanticRuntime
-			}
-			r := fixtureRuntime(t, source)
+			// Race instrumentation proves semantics here; the separate exact
+			// ordinary CLI invocation below still requires its default limits.
+			r := disposalArmorSemanticRuntime(t, source)
 			frame := tradeConsentFrame()
 			tc.edit(frame)
 			tradeConsentResult(t, r, source, frame, tc.want)
@@ -159,13 +147,7 @@ func TestTradeConsentDefaultOwnerAndConsentFacts(t *testing.T) {
 	}
 	for _, phase := range []string{"IDLE", "REQUESTED", "INVITED", "ACCEPT_SENT", "COMPLETED", "unknown"} {
 		t.Run(phase, func(t *testing.T) {
-			fixtureRuntime := tradeConsentFixtureRuntime
-			if phase == "IDLE" {
-				// This observed instrumented resource miss tests wait semantics
-				// separately; the exact frame still requires the default CLI wait.
-				fixtureRuntime = disposalArmorSemanticRuntime
-			}
-			r := fixtureRuntime(t, source)
+			r := disposalArmorSemanticRuntime(t, source)
 			frame := tradeConsentFrame()
 			frame["trade"].(map[string]any)["phase"] = phase
 			tradeConsentResult(t, r, source, frame, "wait")

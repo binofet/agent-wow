@@ -81,7 +81,7 @@ func TestPracticeNeverPullsUnhealthyUnreadyWrongOrClaimedCreatures(t *testing.T)
 			case "combat":
 				f.world.Self.UnitFlags = 0x80000
 			case "no_spell":
-				s.state.KnownFireball = false
+				s.setKnownSpell(fireball, false)
 			case "spline":
 				c.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 1000, AgeMs: 100}
 			}

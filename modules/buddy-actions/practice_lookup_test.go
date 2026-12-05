@@ -96,6 +96,9 @@ func TestPracticeLookupAbsenceClaimsAndUnsafeStateNeverAuthorizePull(t *testing.
 			if s.state.Moving || s.state.PracticePulls != 0 || countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 || s.state.PracticeKills != 0 {
 				t.Fatal("unusable observation authorized movement or combat", s.stateLocked(), f.packets)
 			}
+			if mode == "lookup_error" && (countPackets(f, opcode.MSGMoveStartForward) != 1 || countPackets(f, opcode.MSGMoveStop) != 1) {
+				t.Fatal("failed observation did not clean up exactly its original START", f.packets)
+			}
 			waiting := mode == "active_trajectory" || mode == "stale_movement"
 			if s.state.Practicing != waiting {
 				t.Fatal("missing/unsafe target was not stopped; position uncertainty must wait", s.stateLocked())

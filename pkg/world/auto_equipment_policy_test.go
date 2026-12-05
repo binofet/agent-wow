@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -63,7 +64,7 @@ func TestEquipmentProposalReplacedByRealLootCleanupDoesNotBecomeUnsentAttempt(t 
 		}
 		return string(b)
 	}
-	source := "local encounter_gear=(function()\n" + read("gear.lua") + "\nend)()\nlocal encounter_auto_equipment=(function()\n" + read("auto-equipment.lua") + "\nend)()\nlocal encounter_corpse_loot=(function()\n" + read("corpse-loot.lua") + "\nend)()\n"
+	source := classassets.ClassPolicySource + "local encounter_gear=(function()\n" + read("gear.lua") + "\nend)()\nlocal encounter_auto_equipment=(function()\n" + read("auto-equipment.lua") + "\nend)()\nlocal encounter_corpse_loot=(function()\n" + read("corpse-loot.lua") + "\nend)()\n"
 	p := newFallbackPolicyTest(t, source)
 	obs := fallbackObservation()
 	obs.Players["4"].CombatKnown = true

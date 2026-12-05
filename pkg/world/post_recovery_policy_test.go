@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,8 +20,8 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := "local encounter_consumables=(function()\n" + string(module) + "\nend)()\n" + readEncounterBundle(t)
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	source := classassets.ClassPolicySource + "local encounter_consumables=(function()\n" + string(module) + "\nend)()\n" + readEncounterBundle(t)
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +80,7 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 	}
 	healPayload := map[string]any{"capability": "heal", "target_guid": key, "spell_id": action["spellId"]}
 	receive(id, behavior.ActionUnknown, healPayload)
-	if _, err = p.host.Reload(context.Background(), source+"\n-- same-body resource recovery", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(source+"\n-- same-body resource recovery"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	self.Health, patient.Health = 100, 100
@@ -112,7 +113,7 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 		t.Fatal(err)
 	}
 	receive(useID, behavior.ActionSettledUnverified, map[string]any{"capability": "consume", "requestId": item["requestId"], "reconciliationRequired": true})
-	if _, err = p.host.Reload(context.Background(), source+"\n-- preserve uncertain item", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(source+"\n-- preserve uncertain item"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs.Spells["585"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true,

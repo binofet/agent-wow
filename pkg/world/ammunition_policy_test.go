@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -19,7 +20,7 @@ func TestNormalEncounterLuaSelectsAmmoAndKeepsUnknownAcrossReload(t *testing.T) 
 				}
 				return string(b)
 			}
-			source := "local encounter_gear=(function()\n" + read("gear.lua") + "\nend)()\nlocal encounter_auto_equipment=(function()\n" + read("auto-equipment.lua") + "\nend)()\n"
+			source := classassets.ClassPolicySource + "local encounter_gear=(function()\n" + read("gear.lua") + "\nend)()\nlocal encounter_auto_equipment=(function()\n" + read("auto-equipment.lua") + "\nend)()\n"
 			p := newFallbackPolicyTest(t, source)
 			obs := fallbackObservation()
 			obs.Players["4"].CombatKnown = true
@@ -42,7 +43,7 @@ func TestNormalEncounterLuaSelectsAmmoAndKeepsUnknownAcrossReload(t *testing.T) 
 				t.Fatal(err)
 			}
 			before := p.host.Status()
-			if _, err := p.host.Reload(context.Background(), source+readEncounterBundle(t)+"\n-- retained ammo attempt", before.Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(source+readEncounterBundle(t)+"\n-- retained ammo attempt"), before.Revision); err != nil {
 				t.Fatal(err)
 			}
 			again := p.decide(p.observe(obs))

@@ -21,7 +21,7 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-CATALOG = {3275: 129, 2538: 185, 2540: 185, 7620: 356, 8613: 393, 2366: 182, 13262: 333}
+MAX_RECIPE_ROWS = 128
 STATUSES = ("STATUS_UNSPECIFIED", "RESERVED", "WAITING_CAST", "WAITING_BOBBER", "WAITING_LOOT",
             "WAITING_OBSERVATIONS", "COMPLETED", "BLOCKED", "SERVER_REJECTED", "CANCELLED", "OUTCOME_UNCONFIRMED")
 TERMINAL = frozenset(STATUSES[6:])
@@ -151,7 +151,7 @@ def checked_state(raw, guid):
     if result["inventoryKnown"] and result["inventoryRevision"] == 0:
         raise Error("known_carried_inventory_revision_required")
     skills, recipes = result.get("skills", []), result.get("recipes", [])
-    if not isinstance(skills, list) or len(skills) > 128 or not isinstance(recipes, list) or len(recipes) > len(CATALOG):
+    if not isinstance(skills, list) or len(skills) > 128 or not isinstance(recipes, list) or len(recipes) > MAX_RECIPE_ROWS:
         raise Error("profession_evidence_exceeds_bound")
     seen = set()
     for row in skills:
@@ -161,14 +161,14 @@ def checked_state(raw, guid):
         if skill == 0 or skill in seen or not 0 < rank <= maximum:
             raise Error("invalid_skill_evidence")
         seen.add(skill)
-    seen = set()
+    recipe_skills = {}
     for recipe in recipes:
         if not isinstance(recipe, dict):
             raise Error("invalid_recipe_evidence")
         spell, skill = number(recipe.get("spellId", 0), 2**31 - 1), number(recipe.get("skillId", 0), 65535)
-        if CATALOG.get(spell) != skill or spell in seen:
-            raise Error("recipe_outside_starter_catalog")
-        seen.add(spell)
+        if not spell or not skill or spell in recipe_skills:
+            raise Error("invalid_recipe_binding")
+        recipe_skills[spell] = skill
         for field in ("known", "ready", "requirementsVerified"):
             if type(recipe.get(field, False)) is not bool:
                 raise Error("invalid_recipe_boolean")
@@ -186,8 +186,10 @@ def checked_state(raw, guid):
         if status not in STATUSES or status == "STATUS_UNSPECIFIED":
             raise Error("invalid_operation_status")
         operation["status"] = status
-        if CATALOG.get(number(operation.get("spellId", 0), 2**31 - 1)) != number(operation.get("skillId", 0), 65535):
-            raise Error("operation_outside_starter_catalog")
+        spell = number(operation.get("spellId", 0), 2**31 - 1)
+        skill = number(operation.get("skillId", 0), 65535)
+        if not spell or not skill or recipe_skills.get(spell, skill) != skill:
+            raise Error("invalid_operation_recipe_binding")
         for field in ("baselineInventoryRevision", "observedInventoryRevision"):
             operation[field] = number(operation.get(field, 0))
         for field in ("cleanupUnconfirmed", "skillIncreased", "cancelRequested", "leaseReleased"):
@@ -276,7 +278,7 @@ class Journal:
             if not isinstance(row, dict) or row.get("kind") not in ("attempt", "cancel"):
                 raise Error("invalid_private_attempt")
             token(row.get("sessionId")); token(row.get("requestId"))
-            if CATALOG.get(number(row.get("spellId", 0), 2**31 - 1)) != number(row.get("skillId", 0), 65535):
+            if not number(row.get("spellId", 0), 2**31 - 1) or not number(row.get("skillId", 0), 65535):
                 raise Error("invalid_private_recipe_binding")
             if row.get("operationId"):
                 token(row["operationId"])
@@ -309,7 +311,10 @@ class Journal:
 class AcceptedPracticePolicy:
     """Evaluate one actor publication through the maintained pure helper."""
 
-    def __init__(self, rpc, session_id, guid, *, bridge=None):
+    def __init__(self, rpc, session_id, guid, *, bridge=None, choice_export="profession_practice_choice"):
+        if choice_export not in ("profession_practice_choice", "profession_harvest_choice", "profession_lockpicking_choice"):
+            raise Error("invalid_profession_policy_export")
+        self.choice_export = choice_export
         self.rpc, self.identity = rpc, dict(sessionId=token(session_id), characterGuid=str(guid))
         loader = importlib.machinery.SourceFileLoader("secondary_profession_runtime", str(ROOT / "dev/task-runtime"))
         spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -318,8 +323,9 @@ class AcceptedPracticePolicy:
         self.source, self.revision, self.generation, limit = self._accepted()
         self.wrapped = ("local policy=(function()\n" + self.source + "\nend)()\n"
             "return {decide=function(input) "
-            "if type(policy.profession_practice_choice)~='function' then return {available=false} end "
-            "return {available=true,decision=policy.profession_practice_choice(input)} end}\n")
+            f"local choose=policy.{choice_export} "
+            "if type(choose)~='function' then return {available=false} end "
+            "return {available=true,decision=choose(input)} end}\n")
         self.bridge = bridge or self.runtime.Bridge(os.environ.get("BUDDY_LUAPOLICY_BINARY",
             os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy")), ROOT / "modules",
             source_bytes=max(limit, len(self.wrapped.encode())), execution_ms=1000)
@@ -346,7 +352,7 @@ class AcceptedPracticePolicy:
             raise Error("accepted_profession_policy_unavailable") from error
         if (not isinstance(result, dict) or result.get("available") is not True
                 or not isinstance(result.get("decision"), dict)):
-            raise Error("profession_practice_choice_export_required")
+            raise Error(f"{self.choice_export}_export_required")
         return result["decision"]
 
     def current(self):
@@ -487,9 +493,10 @@ class Worker:
         wanted = "ready" if selected is not None else "selected"
         skill, spell = decision.get("skillId"), decision.get("spellId")
         if (decision.get("status") != wanted or type(skill) is not int or type(spell) is not int
-                or skill not in self.skills or CATALOG.get(spell) != skill
+                or skill not in self.skills
                 or selected is not None and (skill != selected["skillId"] or spell != selected["spellId"])
                 or not any(number(row["skillId"]) == skill and number(row["spellId"]) == spell
+                           and all(row.get(field) is True for field in ("known", "ready", "requirementsVerified"))
                            for row in state.get("recipes", []))):
             raise Error("accepted_profession_choice_not_current_recipe")
         return dict(skillId=skill, spellId=spell)

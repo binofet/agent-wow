@@ -9,6 +9,7 @@ Enums and use restrictions follow AzerothCore ItemTemplate.h / PlayerStorage.cpp
 https://github.com/azerothcore/azerothcore-wotlk/tree/master/src/server/game/Entities
 """
 
+from class_policy import bundle_source as class_bundle_source
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -104,8 +105,8 @@ def _evaluate(facts):
     root = Path(__file__).resolve().parent.parent
     binary = os.environ.get("BUDDY_LUAPOLICY_BINARY", os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", root / "data/bin/luapolicy"))
     try:
-        return runtime.Bridge(binary, root / "modules").evaluate(
-            (root / "behaviors/quest-rewards.lua").read_text(), facts)
+        return runtime.Bridge(binary, root / "modules", execution_profile="session").evaluate(
+            class_bundle_source(root/"behaviors")+(root / "behaviors/quest-rewards.lua").read_text(), facts)
     except (runtime.Error, OSError, UnicodeError):
         return {"status": "pending", "reason": "Waiting for the shared Lua reward policy."}
 

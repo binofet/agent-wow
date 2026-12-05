@@ -20,7 +20,7 @@ func TestDeathRecoveryComposedPolicyTuningReloadAndPendingCustody(t *testing.T) 
 	source := func(delay string) string {
 		return "local encounter_death_recovery=(function()\n" + string(module) + "\nend)()\nencounter_death_recovery.tuning.release_delay_ms=" + delay + "\n" + readEncounterBundle(t)
 	}
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source("60000"), behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source("60000")), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestDeathRecoveryComposedPolicyTuningReloadAndPendingCustody(t *testing.T) 
 	if delayed := step(); delayed.Output["action"] != nil {
 		t.Fatal("editable release delay ignored", delayed.Output)
 	}
-	if _, err = host.Reload(context.Background(), source("0"), host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source("0")), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	release := step()
@@ -58,7 +58,7 @@ func TestDeathRecoveryComposedPolicyTuningReloadAndPendingCustody(t *testing.T) 
 	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{"capability": "release_spirit", "self_guid": fallbackGUID(fallbackSelf), "death_epoch": "1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = host.Reload(context.Background(), source("60000"), host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source("60000")), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs.Recovery.GhostObserved = true
@@ -82,7 +82,7 @@ func TestDeathRecoveryComposedPolicyTuningReloadAndPendingCustody(t *testing.T) 
 	if _, e = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: queryID, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "query_corpse", "self_guid": fallbackGUID(fallbackSelf), "death_epoch": "1"}}}); e != nil {
 		t.Fatal(e)
 	}
-	if _, err = host.Reload(context.Background(), source("0"), host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source("0")), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(); d.Output["action"] != nil {
@@ -115,7 +115,7 @@ func TestDeathRecoveryDoesNotReserveReleaseBeforeActualLootWindowCleanup(t *test
 		return string(b)
 	}
 	source := "local encounter_death_recovery=(function()\n" + read("death-recovery.lua") + "\nend)()\nlocal encounter_corpse_loot=(function()\n" + read("corpse-loot.lua") + "\nend)()\n" + readEncounterBundle(t)
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestDeathRecoveryHoldFilteredProposalDoesNotInventPrivatePacketCustody(t *t
 	}
 	original := "local encounter_death_recovery=(function()\n" + read("death-recovery.lua") + "\nend)()\n" + readEncounterBundle(t)
 	held := "local original=(function()\n" + original + "\nend)()\nlocal hold=(function()\n" + read("gm-recovery-hold.lua") + "\nend)()\nreturn hold(original)"
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, held, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(held), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func TestDeathRecoveryHoldFilteredProposalDoesNotInventPrivatePacketCustody(t *t
 	if d := step(); d.Output["action"] != nil || d.Output["phase"] != "gm_recovery_hold" || host.Status().Pending != 0 {
 		t.Fatal("fixture did not suppress an unreserved proposal", d.Output, host.Status())
 	}
-	if _, err = host.Reload(context.Background(), original, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(original), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	release := step()
@@ -214,7 +214,7 @@ func TestDeathRecoveryHoldFilteredProposalDoesNotInventPrivatePacketCustody(t *t
 	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "release_spirit", "self_guid": fallbackGUID(fallbackSelf), "death_epoch": "1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = host.Reload(context.Background(), original, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(original), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(); d.Output["action"] != nil {

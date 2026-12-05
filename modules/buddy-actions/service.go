@@ -163,6 +163,7 @@ type Service struct {
 	planColdridgePath                    func(context.Context, string, position, position) ([]position, error)
 	planColdridge182Path                 func(context.Context, string, position, position) ([]position, error)
 	practiceUntil                        time.Time
+	practiceScenario                     string
 	practiceRoute                        []position
 	practiceRouteIndex                   int
 	practiceTarget                       uint64
@@ -1281,6 +1282,10 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	}
 	// Refuse before callback entry while retaining the prior physical state and
 	// receipt. Errors from a callback already entered keep UNKNOWN handling.
+	if ctx.Value(ordinaryFollowMovementKey{}) == true && moving && !s.followUntil.IsZero() && !s.now().Before(s.followUntil) {
+		s.state.Reason = "ordinary_follow_lease_expired_before_packet"
+		return false
+	}
 	if ctx.Value(ordinaryFollowMovementKey{}) == true && ctx.Err() != nil {
 		s.state.Reason = "ordinary_follow_context_ended_before_packet"
 		return false
@@ -1288,6 +1293,17 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	if attempt != nil && attempt.explorationToken != "" && ctx.Err() != nil {
 		s.state.Reason = "exploration_stop_context_ended_before_packet"
 		return false
+	}
+	// A fresh approach cannot outlive the standing assist lease while Lua,
+	// route checks, or World callbacks run. STOP remains available for cleanup.
+	if moving && s.thermaplugg.approaching {
+		x := s.thermaplugg.executing
+		now := s.now()
+		if x == nil || !now.Before(x.binding.assistUntil) || !x.binding.current(s, ctx, w, true) ||
+			!x.sameSelection(s) || !s.thermapluggPolicySourceCurrent(x.source) {
+			s.state.Reason = "thermaplugg_assist_expired_or_changed_before_packet"
+			return false
+		}
 	}
 	before := s.transportSequence
 	if s.sendPacketLocked(ctx, op, payload, scopes...) != nil {

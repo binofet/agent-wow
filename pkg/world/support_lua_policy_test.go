@@ -26,7 +26,7 @@ return {
     return {action=support.` + decision + `(observation,frame)} end,
   export_state=support.export_state,import_state=support.import_state,
 }`
-	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestPausedResurrectionRetainsRequestedPatientAndHealing(t *testing.T) {
 	if paused == source {
 		t.Fatal("missing resurrection tuning")
 	}
-	if _, err := p.host.Reload(ctx, paused, p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(ctx, withClassModules(paused), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs := supportResObservation()

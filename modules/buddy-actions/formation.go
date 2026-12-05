@@ -80,7 +80,13 @@ func (f *followFormation) decide(input map[string]any) map[string]any {
 		}
 	}
 	if f.runtime == nil {
-		runtime := behavior.New()
+		// The composed builtin uses the same bounded Lua allowance as attached
+		// policies. Keep a fresh stateless VM and the existing value limits.
+		runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
+		if err != nil {
+			f.recordFailure(mode, "initialize", "", err.Error())
+			return nil
+		}
 		if _, err := runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
 			digest := sha256.Sum256([]byte(behaviors.FollowFormationSource))
 			f.recordFailure(mode, "reload", hex.EncodeToString(digest[:]), err.Error())

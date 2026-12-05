@@ -71,9 +71,13 @@ func (s *Service) pendingSelfChannelLocked() *supportAttempt {
 // An actual world transfer retires this visit's cast custody without making
 // a claim about a spell effect or an observed channel end in the old world.
 func (s *Service) finishSpellLifecycleLocked(phase string) {
-	if op := s.pendingSpellLifecycleLocked(); op != nil && (op.genericSpell || op.view.Capability == selfCastCapability) {
+	if op := s.pendingSpellLifecycleLocked(); op != nil &&
+		(op.genericSpell || op.view.Capability == selfCastCapability || op.view.Capability == pickLockCapability) {
 		op.view.Phase = phase
 		s.pendingSpell, s.pendingTarget, s.state.CastPending = 0, 0, false
+	} else if op := s.pickLockAwaitingLootLocked(); op != nil {
+		// Spell GO settles casting, but the loot receipt still belongs to the old visit.
+		op.view.Phase = phase
 	}
 }
 

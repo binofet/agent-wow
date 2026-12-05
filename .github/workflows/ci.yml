@@ -15,7 +15,11 @@ concurrency:
 
 jobs:
   host:
-    name: Host checks
+    name: Host checks (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [core, party-quests]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -30,17 +34,20 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Check development launchers
+        if: matrix.partition == 'core'
         run: |
           bash -n run
           python3 -B -c 'from pathlib import Path; [compile(p.read_text(), str(p), "exec") for p in (Path("dev/realm"), Path("dev/buddy"), Path("dev/converse"), Path("dev/sync-quests"), Path("dev/party-quests"), Path("dev/party-maintenance"))]'
           REALM_DB_ROOT_PASSWORD=ci-validation-only docker compose --file dev/realm.compose.yaml config --quiet
 
       - name: Test buddy launcher lifecycle
+        if: matrix.partition == 'core'
         run: |
           python3 -B dev/test_buddy.py
           python3 -B dev/test_companion_recovery.py
 
       - name: Build evaluator and test shared quest reward policy
+        if: matrix.partition == 'core'
         run: |
           go build -o data/bin/luapolicy ./cmd/luapolicy
           export BUDDY_LUAPOLICY_TEST_BINARY="$GITHUB_WORKSPACE/data/bin/luapolicy"
@@ -58,31 +65,42 @@ jobs:
           python3 -B dev/test_task_runtime.py
 
       - name: Test in-game conversation loop
+        if: matrix.partition == 'core'
         run: python3 -B dev/test_converse.py
 
       - name: Test companion repair queue and review gates
+        if: matrix.partition == 'core'
         run: |
           python3 -B dev/test_workshop.py
           python3 -B dev/test_behavior.py
 
       - name: Test automatic starter quest synchronization
+        if: matrix.partition == 'core'
         run: python3 -B dev/test_sync_quests.py
 
+      - name: Build evaluator for party quest tests
+        if: matrix.partition == 'party-quests'
+        run: go build -o data/bin/luapolicy ./cmd/luapolicy
+
       - name: Test ongoing party quest synchronization
+        if: matrix.partition == 'party-quests'
         run: |
           export BUDDY_LUAPOLICY_TEST_BINARY="$GITHUB_WORKSPACE/data/bin/luapolicy"
           python3 -B dev/test_party_quest_policy.py
           python3 -B dev/test_party_quests.py
 
       - name: Test training and stipend maintenance
+        if: matrix.partition == 'core'
         run: python3 -B dev/test_party_maintenance.py
 
       - name: Test Lua party disenchant decisions
+        if: matrix.partition == 'core'
         run: |
           go build -o "${RUNNER_TEMP}/luapolicy" ./cmd/luapolicy
           BUDDY_LUAPOLICY_TEST_BINARY="${RUNNER_TEMP}/luapolicy" python3 -B dev/test_party_disenchant.py
 
       - name: Test legacy client quest addon
+        if: matrix.partition == 'core'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y lua5.1
@@ -95,7 +113,11 @@ jobs:
           lua5.1 dev/test_warrior_action_bars.lua addons/WarcraftBuddyQuestSync/GearSwap.lua
 
   native:
-    name: Native checks
+    name: Native checks (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [actions, runtime, world, rest]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -110,6 +132,7 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Check formatting
+        if: matrix.partition == 'rest'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -123,14 +146,37 @@ jobs:
           go build -o "$RUNNER_TEMP/buddy-inventory" ./modules/buddy-inventory/cmd
 
       - name: Vet
+        if: matrix.partition == 'rest'
         run: go vet ./...
 
       - name: Test
         env:
           BUDDY_INVENTORY_PACKAGED_BINARY: ${{ runner.temp }}/buddy-inventory
-        run: go test -race -count=1 -timeout=5m ./...
+          NATIVE_PARTITION: ${{ matrix.partition }}
+        shell: bash
+        run: |
+          listed=$(go list ./...)
+          packages=()
+          while IFS= read -r package; do
+            case "$package" in
+              github.com/agent-wow/agent-wow/modules/buddy-actions) partition=actions ;;
+              github.com/agent-wow/agent-wow/pkg/modules/runtime) partition=runtime ;;
+              github.com/agent-wow/agent-wow/pkg/world) partition=world ;;
+              *) partition=rest ;;
+            esac
+            if [ "$partition" = "$NATIVE_PARTITION" ]; then
+              packages+=("$package")
+            fi
+          done <<< "$listed"
+          if [ "${#packages[@]}" -eq 0 ]; then
+            printf 'No packages selected for %s\n' "$NATIVE_PARTITION" >&2
+            exit 1
+          fi
+          printf 'Testing %s packages in %s\n' "${#packages[@]}" "$NATIVE_PARTITION"
+          go test -race -count=1 -timeout=5m "${packages[@]}"
 
       - name: Build
+        if: matrix.partition == 'rest'
         run: ./run build
 
   check:

@@ -126,6 +126,12 @@ class AcceptedRewardConsumerTests(unittest.TestCase):
                                 classKnown=True, classId=rpc.class_id)
         return controls
 
+    def tune_mage(self, before, after):
+        mage = (ROOT / 'behaviors/classes/mage.lua').read_text()
+        self.assertEqual(self.bundle.count(mage), 1)
+        self.assertEqual(mage.count(before), 1)
+        return self.bundle.replace(mage, mage.replace(before, after, 1), 1)
+
     def claim(self, controls, rpc, **arguments):
         return controls.execute('CLAIM_QUEST_REWARD',
             quest_id=rpc.state['turnInOffer']['questId'], **arguments)
@@ -135,7 +141,7 @@ class AcceptedRewardConsumerTests(unittest.TestCase):
         controls = self.controls(rpc)
         before, _, publication = controls.automatic_reward_choice(rpc.state['turnInOffer'])
         self.assertEqual(before['itemId'], 900)
-        tuned = self.bundle.replace('[5]=4,[6]=3', '[5]=1,[6]=5', 1)
+        tuned = self.tune_mage('[5]=4,[6]=3', '[5]=1,[6]=5')
         self.assertNotEqual(tuned, self.bundle)
         rpc.publish(tuned, publication.revision)
         self.assertFalse(publication.current())
@@ -172,8 +178,7 @@ class AcceptedRewardConsumerTests(unittest.TestCase):
                 controls = self.controls(rpc)
                 before, _, publication = controls.automatic_reward_choice(rpc.state['turnInOffer'])
                 self.assertEqual(before['itemId'], 11192)
-                tuned = self.bundle.replace('[21]={[5]=11192,[8]=11192,[4]=2186}',
-                                            '[21]={[5]=11192,[8]=2186,[4]=2186}', 1)
+                tuned = self.tune_mage('[21]=11192', '[21]=2186')
                 self.assertNotEqual(tuned, self.bundle)
                 rpc.publish(tuned, publication.revision)
                 with patch.object(converse.quest_rewards, 'preferred_reward',

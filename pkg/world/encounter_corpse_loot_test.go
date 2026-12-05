@@ -16,7 +16,7 @@ func TestEncounterCorpseLootYieldsCustodyForHealingAndPreservesSameSessionState(
 		t.Fatal(err)
 	}
 	source := "local encounter_corpse_loot=(function()\n" + string(raw) + "\nend)()\n" + readEncounterBundle(t)
-	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +87,7 @@ func TestEncounterCorpseLootYieldsCustodyForHealingAndPreservesSameSessionState(
 	loot["state"].(map[string]any)["phase"] = "waiting_release"
 	obs.Healing.Patients, obs.Healing.Spells, obs.Healing.Caster.Ready = patients, ranks, true
 	obs.Spells["6063"].Ready = true
-	if _, err = host.Reload(context.Background(), source, host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(source), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	a, _ = decide().Output["action"].(map[string]any)

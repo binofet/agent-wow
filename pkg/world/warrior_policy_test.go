@@ -62,7 +62,7 @@ func TestWarriorProtectionUsesKnownRankRageAndExistingJournalSoloOrParty(t *test
 				t.Fatal(err)
 			}
 			before := p.host.Status().Revision
-			if _, err := p.host.Reload(context.Background(), "local encounter_warrior=(function()\n"+func() string { b, _ := os.ReadFile("../../behaviors/classes/warrior.lua"); return string(b) }()+"\nend)()\nlocal encounter_intent={spec='protection',role='tank'}\n"+readEncounterBundle(t), before); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules("local encounter_warrior=(function()\n"+func() string { b, _ := os.ReadFile("../../behaviors/classes/warrior.lua"); return string(b) }()+"\nend)()\nlocal encounter_intent={spec='protection',role='tank'}\n"+readEncounterBundle(t)), before); err != nil {
 				t.Fatal(err)
 			}
 			out := p.decide(p.observe(obs)).Output

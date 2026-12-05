@@ -139,7 +139,7 @@ func TestStarterStealthLostReplyReconcilesOnlyAnExactCurrentNativeGO(t *testing.
 			if positive {
 				_, err := reloadStarterSemanticBehavior(t, s, context.Background(), &actionsv1.BehaviorReloadRequest{
 					SessionId: s.sessionID, SelfGuid: s.selfGUID, ExpectedRevision: s.behavior.Status().Revision,
-					Source: strings.Replace(source, "enabled=true, rank_order=", "enabled=false, rank_order=", 1)})
+					Source: strings.Replace(source, "enabled=true,rank_order=", "enabled=false,rank_order=", 1)})
 				if err != nil || s.starterSpells.uncertainStrike != op {
 					t.Fatal("source edit changed an entered operation's custody", err)
 				}
@@ -191,7 +191,7 @@ func TestStarterStealthAcceptedSameSessionChoiceAndRankReachActualSelfPacket(t *
 			if !before.valid || before.kind != "cast_self" || before.spell.ID != 1785 || len(f.packets) != 0 {
 				t.Fatal("shared Lua did not select the highest learned Stealth", before, s.starterSpells.failure())
 			}
-			changed := strings.Replace(source, "enabled=true, rank_order=", "enabled=false, rank_order=", 1)
+			changed := strings.Replace(source, "enabled=true,rank_order=", "enabled=false,rank_order=", 1)
 			if mode == "lower rank" {
 				changed = strings.Replace(source, `if id then return {kind="cast_self",spellId=id} end`,
 					`if id then return {kind="cast_self",spellId=1784} end`, 1)
@@ -248,7 +248,7 @@ func TestStarterStealthRevalidatesAfterActualStop(t *testing.T) {
 				stops++
 				switch mode {
 				case "source":
-					_, err := s.behavior.Reload(strings.Replace(source, "enabled=true, rank_order=", "enabled=false, rank_order=", 1), s.behavior.Status().Revision)
+					_, err := s.behavior.Reload(withClassModules(strings.Replace(source, "enabled=true,rank_order=", "enabled=false,rank_order=", 1)), s.behavior.Status().Revision)
 					if err != nil {
 						t.Fatal(err)
 					}

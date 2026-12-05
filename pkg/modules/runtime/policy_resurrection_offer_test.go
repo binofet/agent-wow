@@ -48,7 +48,7 @@ func TestPolicyResurrectionOfferCurrentLuaChoosesAndUnknownResponseSurvivesReloa
 	// The default policy does not select an unsolicited nonparty offer. Keep
 	// this fixture's corpse release delayed while the agent edits that choice.
 	source := strings.Replace(recoveryRuntimeSource(t), "release_delay_ms=0", "release_delay_ms=3600000", 1)
-	policy, err := m.StartPolicy(context.Background(), source)
+	policy, err := m.StartPolicy(context.Background(), withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestPolicyResurrectionOfferCurrentLuaChoosesAndUnknownResponseSurvivesReloa
 		t.Fatal("native or old policy selected nonparty offer", r, out, cb.writes)
 	}
 	edited := strings.Replace(source, "offer_scope='party'", "offer_scope='any_offer'", 1)
-	if _, err := policy.vm.Reload(context.Background(), edited, policy.vm.Status().Revision); err != nil {
+	if _, err := policy.vm.Reload(context.Background(), withClassModules(edited), policy.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	send := m.session.SendPacket
@@ -72,7 +72,7 @@ func TestPolicyResurrectionOfferCurrentLuaChoosesAndUnknownResponseSurvivesReloa
 		binary.LittleEndian.Uint64(cb.writes[0].Payload) != 7 || cb.writes[0].Payload[8] != 1 {
 		t.Fatal("real current VM did not reach exact native response", out, r, cb.writes)
 	}
-	if _, err := policy.vm.Reload(context.Background(), edited+"\n-- preserve offer custody", policy.vm.Status().Revision); err != nil {
+	if _, err := policy.vm.Reload(context.Background(), withClassModules(edited+"\n-- preserve offer custody"), policy.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if r, out := offerPolicyStep(t, m, policy); r != nil || len(cb.writes) != 1 || policy.vm.Status().Pending != 0 || out["phase"] != "waiting_for_actual_life_after_offer_acceptance" {
@@ -95,7 +95,7 @@ func TestPolicyResurrectionOfferCoreNoWriteAllowsSameOfferFreshDecision(t *testi
 	cb.world.Self.Alive, cb.world.Self.Health = false, 0
 	runtimeResurrectionOffer(t, native, 7)
 	source := strings.Replace(recoveryRuntimeSource(t), "offer_scope='party'", "offer_scope='any_offer'", 1)
-	p, err := m.StartPolicy(context.Background(), source)
+	p, err := m.StartPolicy(context.Background(), withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}

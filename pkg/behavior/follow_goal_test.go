@@ -2,6 +2,7 @@ package behavior
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,7 +14,7 @@ func followGoalSource(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "local movement=(function()\n" + string(raw) + "\nend)()\n" +
+	return classassets.ClassPolicySource + "local movement=(function()\n" + string(raw) + "\nend)()\n" +
 		`return {decide=function(frame)
     assert(frame.session_id==frame.input.observation.sessionId)
     if frame.input.restore then assert(movement.import_state(frame.input.restore)) end
@@ -112,7 +113,7 @@ func TestFollowGoalPersistsOnlineHistoryAndSightingThroughReloadAndReconnect(t *
 	member["online"] = false
 	decideFollowGoal(t, s, obs, false, "owner_offline")
 	revision := s.Status().Revision
-	if _, err = s.Reload(ctx, source+"\n-- new authored revision\n", revision); err != nil {
+	if _, err = s.Reload(ctx, withClassModules(source+"\n-- new authored revision\n"), revision); err != nil {
 		t.Fatal(err)
 	}
 	state, err := s.State(ctx)

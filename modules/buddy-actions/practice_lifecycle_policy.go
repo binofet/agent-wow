@@ -232,7 +232,7 @@ func (s *Service) practiceLifecycleFactsLocked(w *worldv1.SnapshotResponse, stag
 	if now.Before(s.practiceUntil) {
 		remaining = s.practiceUntil.Sub(now).Milliseconds()
 	}
-	return map[string]any{"selection": practiceLifecycleSelection, "stage": stage, "sessionId": s.sessionID,
+	return map[string]any{"selection": practiceLifecycleSelection, "acceptedScenario": s.practiceScenario, "stage": stage, "sessionId": s.sessionID,
 		"selfGuid": strconv.FormatUint(s.selfGUID, 10), "visitId": strconv.FormatUint(w.VisitRevision, 10), "nowMs": now.UnixMilli(),
 		"self": self, "selected": selected, "nearby": nearby, "questLogKnown": w.SelfQuestLogKnown, "questLog": quests,
 		"clientPosition": map[string]any{"x": s.pos.x, "y": s.pos.y, "z": s.pos.z},

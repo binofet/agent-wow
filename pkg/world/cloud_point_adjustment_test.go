@@ -16,7 +16,7 @@ func cloudPointPolicy(t *testing.T, provider string) (*fallbackPolicyTest, *acti
 	t.Helper()
 	source := "local authored=" + provider + "\nlocal encounter_intent={movement_points=function(frame) return authored(frame.clock.unixMs) end}\n" + withStandingRange(readEncounterBundle(t))
 	source = strings.Replace(source, "local function decide(frame)", "local function decide(frame)\nframe.clock={monotonicMs=frame.input.now or 100000,unixMs=frame.input.now or 100000}", 1)
-	h, e := behavior.NewSession(context.Background(), fallbackSession, source)
+	h, e := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -109,7 +109,7 @@ func TestCloudPointDefaultRouteAndFollowExpiry(t *testing.T) {
 	p, o := cloudPointPolicy(t, "function()return {{x=2,y=0,z=0,radiusYards=5,expiresAtMs=120000}} end")
 	source := "local encounter_formation=(function()\n" + string(raw) + "\nend)()\nlocal encounter_intent={movement_points=function()return {{x=2,y=0,z=0,radiusYards=5,expiresAtMs=120000}} end}\n" + readEncounterBundle(t)
 	source = strings.Replace(source, "local function decide(frame)", "local function decide(frame)\nframe.clock={monotonicMs=frame.input.now,unixMs=frame.input.now}", 1)
-	h, e := behavior.NewSession(context.Background(), fallbackSession, source)
+	h, e := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}

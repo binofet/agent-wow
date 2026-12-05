@@ -17,7 +17,7 @@ type coldridgePracticeGoal struct {
 func (g *coldridgePracticeGoal) observationCounts(w *worldv1.SnapshotResponse, selfGUID uint64) ([2]uint32, bool) {
 	previous := g.counts
 	if selfGUID == 0 || selfGUID>>48 != 0 || w == nil || w.Self == nil || w.Self.Guid != selfGUID || !w.Self.Present ||
-		!w.Self.ClassKnown || w.Self.ClassId != 9 || !w.Self.LevelKnown || w.Self.Level < 1 ||
+		!w.Self.ClassKnown || !w.Self.LevelKnown || w.Self.Level < 1 ||
 		!w.SelfQuestLogKnown || len(w.SelfQuestLog) != 25 {
 		return previous, false
 	}

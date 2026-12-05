@@ -14,3 +14,7 @@
 !.env.example
 !.env.sample
 !.env.template
+
+# Python interpreter caches are generated locally.
+__pycache__/
+*.py[cod]

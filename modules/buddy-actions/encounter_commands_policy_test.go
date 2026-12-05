@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"encoding/json"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"testing"
 
@@ -23,7 +24,7 @@ func commandPolicySource(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "local encounter_tactics=(function()\n" + string(tactics) + "\nend)()\nlocal commands=(function()\n" + string(source) + "\nend)()\n" + `
+	return classassets.ClassPolicySource + "local encounter_tactics=(function()\n" + string(tactics) + "\nend)()\nlocal commands=(function()\n" + string(source) + "\nend)()\n" + `
 local observation
 return {
   on_event=function(event)
@@ -99,7 +100,7 @@ func expectControlAction(t *testing.T, out map[string]any, capability, target st
 }
 
 func TestAutomaticLuaPolymorphMaintainsHealthyAddWithoutACommandOrHealthPressure(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +168,7 @@ func TestAutomaticPolymorphRespondsToPartyPressure(t *testing.T) {
 		{"victim absent", 50, 5, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+			host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -212,7 +213,7 @@ func TestAutomaticPolymorphRespondsToPartyPressure(t *testing.T) {
 }
 
 func TestGenericLuaControlAndExplicitMarkOverrideDefaultSelection(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestGenericLuaControlAndExplicitMarkOverrideDefaultSelection(t *testing.T) 
 }
 
 func TestLuaControlCommandPersistsThroughApproachAndReloadUntilActualAura(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +240,7 @@ func TestLuaControlCommandPersistsThroughApproachAndReloadUntilActualAura(t *tes
 	seq := observeCommandPolicy(t, host, obs)
 	expectControlAction(t, commandDecision(t, host, seq, "2"), "approach_target", target)
 	// The binding and outstanding request survive a source revision while moving.
-	if _, err := host.Reload(context.Background(), commandPolicySource(t)+"\n-- revision two", host.Status().Revision); err != nil {
+	if _, err := host.Reload(context.Background(), withClassModules(commandPolicySource(t)+"\n-- revision two"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs.Players["1"].Moving = true
@@ -261,7 +262,7 @@ func TestLuaControlCommandPersistsThroughApproachAndReloadUntilActualAura(t *tes
 }
 
 func TestLuaControlCommandNeverSheepsKillFocusAndKeepsExactMarkBinding(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +290,7 @@ func TestLuaControlCommandNeverSheepsKillFocusAndKeepsExactMarkBinding(t *testin
 }
 
 func TestLuaSapCommandPreparesStealthAndWaitsForObservedAura(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -324,7 +325,7 @@ func TestLuaSapCommandPreparesStealthAndWaitsForObservedAura(t *testing.T) {
 }
 
 func TestLuaControlCommandKeepsRequestAfterReadOnlyPreparation(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +360,7 @@ func TestLuaControlCommandKeepsRequestAfterReadOnlyPreparation(t *testing.T) {
 }
 
 func TestLuaMaintainedControlReappliesAfterBreakUntilKillFocusOrDeath(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +393,7 @@ func TestLuaMaintainedControlReappliesAfterBreakUntilKillFocusOrDeath(t *testing
 }
 
 func TestLuaControlCommandStopsOwnSwingBeforeReservingCast(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

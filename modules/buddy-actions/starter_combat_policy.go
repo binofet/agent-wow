@@ -285,7 +285,7 @@ func (s *Service) starterApproachMeleeLocked(ctx context.Context, w *worldv1.Sna
 func (s *Service) starterSelfSpellAvailableLocked(w *worldv1.SnapshotResponse) bool {
 	self := w.GetSelf()
 	return s.starterSpells.uncertainStrike == nil && s.state.Practicing && !s.fargodeep.active &&
-		safeSelfCombat(w, s.selfGUID) == "" && self.ClassKnown && self.ClassId == 4 && self.UnitFlagsKnown &&
+		safeSelfCombat(w, s.selfGUID) == "" && self.ClassKnown && self.UnitFlagsKnown &&
 		self.UnitFlags&0x80000 == 0 && s.autoTarget == 0 && !s.state.CastPending &&
 		!s.state.AutoAttackUnconfirmed && !s.stealthedLocked()
 }

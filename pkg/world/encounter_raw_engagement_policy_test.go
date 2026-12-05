@@ -107,7 +107,7 @@ func TestRawEncounterFreshnessTuningReloadsInSameSession(t *testing.T) {
 	if source == readEncounterBundle(t) {
 		t.Fatal("test did not change the Lua policy tuning")
 	}
-	revision, err := p.host.Reload(context.Background(), source, before.Revision)
+	revision, err := p.host.Reload(context.Background(), withClassModules(source), before.Revision)
 	if err != nil {
 		t.Fatal(err)
 	}

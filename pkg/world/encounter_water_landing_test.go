@@ -37,7 +37,7 @@ func TestFollowWaterHistoricalCheckpointAndLateReceipt(t *testing.T) {
 		t.Fatal(e)
 	}
 	source := "local movement=(function()\n" + string(module) + waterCheckpointFixture
-	h, e := behavior.NewSession(context.Background(), "water-history", source)
+	h, e := behavior.NewSession(context.Background(), "water-history", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -48,7 +48,7 @@ func TestFollowWaterHistoricalCheckpointAndLateReceipt(t *testing.T) {
 			t.Fatal(d, e)
 		}
 		if i == 0 {
-			if _, e = h.Reload(context.Background(), source+"\n-- reload", h.Status().Revision); e != nil {
+			if _, e = h.Reload(context.Background(), withClassModules(source+"\n-- reload"), h.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 		}

@@ -41,7 +41,7 @@ end
 		t.Fatal("regular tactics call site unavailable")
 	}
 	ctx := context.Background()
-	host, err := behavior.NewSession(ctx, fallbackSession, strings.Replace(source, before, probe+before, 1))
+	host, err := behavior.NewSession(ctx, fallbackSession, withClassModules(strings.Replace(source, before, probe+before, 1)))
 	if err != nil {
 		t.Fatal(err)
 	}

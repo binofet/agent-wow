@@ -3,7 +3,7 @@
 local M = {}
 M.tuning = {allow_enhanced_comparison=false, allow_unknown_enhancements=false,
             allow_special_templates=false, require_usable_durability=true, minimum_score_gain=0}
-M.class_profiles = {}
+local classes=assert(encounter_classes,"class policy closure required")
 local function number(v)
  local n=tonumber(v)
  return n and n==n and n-n==0 and n or nil
@@ -13,7 +13,8 @@ local function copy(t)
 end
 local function options_for(context,options)
  local out=copy(M.tuning)
- for k,v in pairs(M.class_profiles[(context or {}).classId] or {}) do out[k]=v end
+ local class=classes.get((context or {}).classId)
+ for k,v in pairs(class and class.gear or {}) do out[k]=v end
  for k,v in pairs(options or {}) do out[k]=v end
  return out
 end
@@ -128,14 +129,9 @@ function M.compare(candidate,carried,current,equipped,options)
   local nd,pd=dps(candidate),dps(current)
   if not nd or not pd then return false,0,"weapon_damage_unknown" end
   local cost=0
-  if not dominates and options.classId==4 and candidate.subclass==15 and current.subclass==15 and candidate.delayMs==current.delayMs then
-   dominates=(candidate.armor or 0)>=(current.armor or 0)
-   for kind,value in pairs(losses) do
-    if kind==4 or kind==38 then cost=cost+value/14
-    elseif kind==19 or kind==32 then cost=cost+value/4
-    else dominates=false end
-   end
-   for i=1,6 do dominates=dominates and (nr[i] or 0)>=(pr[i] or 0) end
+  local class=classes.get(options.classId)
+  if not dominates and class and class.weapon_tradeoff then
+   dominates,cost=class.weapon_tradeoff(candidate,current,losses,nr,pr)
   end
   gain=(nd-pd-cost)*(options.weaponDpsWeight or 1)
  end

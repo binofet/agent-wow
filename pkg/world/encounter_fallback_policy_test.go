@@ -70,7 +70,7 @@ type fallbackPolicyTest struct {
 
 func newFallbackPolicyTest(t *testing.T, intent string) *fallbackPolicyTest {
 	t.Helper()
-	host, err := behavior.NewSession(context.Background(), fallbackSession, intent+readEncounterBundle(t))
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(intent+readEncounterBundle(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -58,7 +58,7 @@ func newCombatExecutionFixture(t *testing.T, catalog string, learned ...uint32) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm, err := behavior.NewSessionWithOptions(context.Background(), s.sessionID, string(source), behavior.SessionOptions{ExecutionLimit: time.Second})
+	vm, err := behavior.NewSessionWithOptions(context.Background(), s.sessionID, withClassModules(string(source)), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,9 +200,13 @@ func TestSharedLuaRetunesKnownOffenseRankInSameBodyAndNativeAddsNoReserve(t *tes
 		x.t.Fatal(err)
 	}
 	tuned := strings.Replace(string(source), "return ar > br", "return ar < br", 1)
-	tuned = strings.Replace(tuned, "[5]={mana_reserve_fraction=0.15}", "[5]={mana_reserve_fraction=0}", 1)
+	reserveAnchor := "local encounter_spells = (function()"
+	if !strings.Contains(tuned, reserveAnchor) {
+		x.t.Fatal("canonical priest reserve edit anchor missing")
+	}
+	tuned = strings.Replace(tuned, reserveAnchor, "encounter_classes.get(5).spells.mana_reserve_fraction=0\n"+reserveAnchor, 1)
 	before := x.vm.Status()
-	if _, err = x.vm.Reload(context.Background(), tuned, before.Revision); err != nil {
+	if _, err = x.vm.Reload(context.Background(), withClassModules(tuned), before.Revision); err != nil {
 		x.t.Fatal(err)
 	}
 	x.f.world.Self.Power = 10 // Exact known rank cost, no hidden native healing reserve.

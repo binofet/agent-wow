@@ -48,7 +48,7 @@ func tradeServicePriorAttempt(frame map[string]any) map[string]any {
 }
 
 func TestTradeServicePreparationActualFactsAndRetainedAttempt(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	cases := []struct {
 		name string
 		edit func(map[string]any)
@@ -95,27 +95,13 @@ func TestTradeServicePreparationActualFactsAndRetainedAttempt(t *testing.T) {
 			frame := tradeServicePreparationFrame()
 			tc.edit(frame)
 			r := disposalArmorSemanticRuntime(t, source)
-			// These two actual CI turns exhausted decide at the unchanged 5ms
-			// limit. Prove the full retained-attempt semantics separately;
-			// invoke the ordinary CLI once and classify only its strict typed
-			// empty-output resource refusal as NO decision, never a retry.
-			if tc.name == "accepted_awaiting_cast_go" {
-				// This exact frame measured chunk_initialize refusal. Preserve
-				// full retained-attempt semantics and the native default-budget
-				// callback's strict wait proof; this single standalone invocation
-				// may report only its exact empty-output initialization refusal.
-				tradeConsentSemanticAndProductionPhases(t, r, source, frame, tc.want, false, true)
-			} else if tc.name == "cast_go_does_not_rearm" || tc.name == "queued_retry_stays_held" {
-				tradeConsentResourceTurnResult(t, r, source, frame, tc.want)
-			} else {
-				tradeConsentResult(t, r, source, frame, tc.want)
-			}
+			tradeServiceSessionResult(t, r, source, frame, tc.want)
 		})
 	}
 }
 
 func TestTradeServicePreparationSignedSkillAndKnownReference(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	for _, tc := range []struct {
 		name                 string
 		temporary, permanent int
@@ -133,20 +119,13 @@ func TestTradeServicePreparationSignedSkillAndKnownReference(t *testing.T) {
 			row := frame["world"].(map[string]any)["skills"].(map[string]any)["rows"].([]any)[0].(map[string]any)
 			row["value"], row["temporaryBonus"], row["permanentBonus"] = 50, tc.temporary, tc.permanent
 			r := disposalArmorSemanticRuntime(t, source)
-			if tc.name == "bonuses_meet_actual_lock17_rank75" {
-				// This exact default-CLI case measured a decide resource turn.
-				// Keep the full signed-skill semantics proof, but require either
-				// its real production decision or the typed zero-output refusal.
-				tradeConsentResourceTurnResult(t, r, source, frame, tc.want)
-			} else {
-				tradeConsentResult(t, r, source, frame, tc.want)
-			}
+			tradeServiceSessionResult(t, r, source, frame, tc.want)
 		})
 	}
 }
 
 func TestTradeServicePreparationIncompleteMalformedOrForeignFactsWait(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	cases := map[string]func(map[string]any){
 		"missing_mode":            func(f map[string]any) { delete(f, "kind") },
 		"wrong_mode":              func(f map[string]any) { f["kind"] = "accept" },
@@ -208,34 +187,21 @@ func TestTradeServicePreparationIncompleteMalformedOrForeignFactsWait(t *testing
 		t.Run(name, func(t *testing.T) {
 			frame := tradeServicePreparationFrame()
 			edit(frame)
-			if name == "missing_cast_time" {
-				// This exact malformed frame measured an Evaluate initialization
-				// resource turn in the ordinary 5ms CLI. Prove its semantic wait
-				// separately, never replace a production refusal with that result.
-				tradeServiceMissingCastTimeInitializationResult(t, source, frame)
-				return
+			out := tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+			if name == "missing_cast_time" && out["reason"] != "known_lockpicking_capability_required" {
+				t.Fatal("missing cast time lost its refusal", out)
 			}
-			tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
 		})
 	}
 }
 
-func tradeServiceMissingCastTimeInitializationResult(t *testing.T, source string, frame map[string]any) {
-	t.Helper()
-	out := tradeConsentSemanticAndProductionPhases(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait", false, true)
-	if out["reason"] != "known_lockpicking_capability_required" {
-		t.Fatal("missing cast time lost its semantic refusal", out)
-	}
-}
-
 func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	r := disposalArmorSemanticRuntime(t, source)
 	frame := tradeServicePreparationFrame()
-	// This standalone turn can exhaust its 5ms decision budget without output.
-	// The native callback separately requires prepare on the accepted source.
-	tradeConsentResourceTurnResult(t, r, source, frame, "prepare")
-	tradeConsentResult(t, r, source, tradeConsentFrame(), "accept")
+	// Prove source edits through the same session callback profile as native preparation.
+	tradeServiceSessionResult(t, r, source, frame, "prepare")
+	tradeServiceSessionResult(t, r, source, tradeConsentFrame(), "accept")
 	const serviceTuning = "local prepare_owner_trade_services = true"
 	disabled := strings.Replace(source, serviceTuning, "local prepare_owner_trade_services = false", 1)
 	if disabled == source {
@@ -245,8 +211,8 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	tradeConsentResult(t, r, disabled, frame, "wait")
-	tradeConsentResult(t, r, disabled, tradeConsentFrame(), "accept")
+	tradeServiceSessionResult(t, r, disabled, frame, "wait")
+	tradeServiceSessionResult(t, r, disabled, tradeConsentFrame(), "accept")
 	const retryTuning = "local retry_trade_service_try_again = true"
 	noRetry := strings.Replace(source, retryTuning, "local retry_trade_service_try_again = false", 1)
 	if noRetry == source {
@@ -256,13 +222,13 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 		t.Fatal(err)
 	}
 	tradeServicePriorAttempt(frame)["retry"] = true
-	tradeConsentResult(t, r, noRetry, frame, "wait")
-	tradeConsentResult(t, r, noRetry, tradeServicePreparationFrame(), "prepare")
-	tradeConsentResult(t, r, noRetry, tradeConsentFrame(), "accept")
+	tradeServiceSessionResult(t, r, noRetry, frame, "wait")
+	tradeServiceSessionResult(t, r, noRetry, tradeServicePreparationFrame(), "prepare")
+	tradeServiceSessionResult(t, r, noRetry, tradeConsentFrame(), "accept")
 }
 
 func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedGUID(t *testing.T) {
-	source := tradeConsentSource(t)
+	source := withClassModules(tradeConsentSource(t))
 	frame := tradeServicePreparationFrame()
 	trade := frame["trade"].(map[string]any)
 	own, partner := make([]any, 6), make([]any, 7)
@@ -285,7 +251,49 @@ func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedG
 	world["visitId"] = "18446744073709551615"
 	world["skills"].(map[string]any)["revision"] = "18446744073709551613"
 	frame["spell"].(map[string]any)["selfGuid"] = frame["selfGuid"]
-	tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "prepare")
+	tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "prepare")
 	frame["service"].(map[string]any)["itemGuid"] = "4611686018427387905"
-	tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+	tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+}
+
+// A standalone ordinary-consent policy stays usable without class modules;
+// its class-specific service path must retain the item and refuse preparation.
+func TestTradeServicePreparationWithoutClassDependencyRefuses(t *testing.T) {
+	source := tradeConsentSource(t)
+	r := disposalArmorSemanticRuntime(t, source)
+	out := tradeConsentResult(t, r, source, tradeServicePreparationFrame(), "wait")
+	if out["reason"] != "safe_service_body_required" {
+		t.Fatal("missing class dependency did not refuse safely", out)
+	}
+}
+
+func TestTradeServicePreparationCanonicalClassEditChangesSameRuntime(t *testing.T) {
+	source := withClassModules(tradeConsentSource(t))
+	r := disposalArmorSemanticRuntime(t, source)
+	frame := tradeServicePreparationFrame()
+	// This test isolates the existing VM and accepted revision. The preceding
+	// preparation matrices retain the independent default-budget CLI proofs.
+	check := func(kind, reason string) {
+		t.Helper()
+		before := r.Status()
+		out, err := r.Evaluate(frame)
+		after := r.Status()
+		if err != nil || len(out) != 2 || out["kind"] != kind || out["reason"] != reason ||
+			after.Revision != before.Revision || after.LastGoodRevision != before.Revision ||
+			after.Failures != before.Failures || after.Evaluations != before.Evaluations+1 {
+			t.Fatal("same-runtime class choice or revision changed unexpectedly", out, after, err)
+		}
+	}
+	check("prepare", "owner_trade_service_ready")
+	const enabled = "M.trade_lockpicking=true"
+	if strings.Count(source, enabled) != 1 {
+		t.Fatal("canonical class capability anchor missing or ambiguous")
+	}
+	edited := strings.Replace(source, enabled, "M.trade_lockpicking=false", 1)
+	before := r.Status().Revision
+	after, err := r.Reload(edited, before)
+	if err != nil || after == before {
+		t.Fatal("canonical class edit was not accepted", after, err)
+	}
+	check("wait", "safe_service_body_required")
 }

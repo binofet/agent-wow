@@ -1,7 +1,6 @@
 package behavior
 
 import (
-	"errors"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -34,20 +33,13 @@ func TestItemDisposalActualEncounterBundleUsesItsSharedGear(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := "local policy=(function()\n" + tc.source + "\nend)()\nreturn {decide=policy.disposal_evaluation}"
-			// Both full bundles can exhaust the 5ms standalone decide budget.
-			// Check the expected classification and call the ordinary CLI once.
-			// The native default-budget test requires a decision for each scorer.
+			// Evaluate the actual shared actor export with its session callback
+			// profile, independently from the instrumented semantic VM.
 			before := disposalArmorClone(t, frame)
 			semantic := disposalArmorResult(t, disposalArmorSemanticRuntime(t, source), frame, tc.want)
-			production, err := evaluateDisposalProduction(t, source, frame)
-			var unavailable *disposalProductionResourceError
-			if errors.As(err, &unavailable) && unavailable.phase == "decide" {
-				if production != nil || !errors.Is(err, ErrExecutionBudget) {
-					t.Fatal("resource refusal published a disposal decision", production, err)
-				}
-				t.Log("default standalone decide resource turn: NO decision; no retry or production-success claim", err)
-			} else if err != nil || !reflect.DeepEqual(production, semantic) {
-				t.Fatal("ordinary CLI returned a different decision or unsupported failure", production, semantic, err)
+			production, err := evaluateClassPolicyProduction(t, source, frame)
+			if err != nil || !reflect.DeepEqual(production, semantic) {
+				t.Fatal("session callback classification differs", production, semantic, err)
 			}
 			if !reflect.DeepEqual(frame, before) {
 				t.Fatal("evaluation changed the observed frame")

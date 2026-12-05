@@ -62,7 +62,13 @@ func (s *Service) ReloadBehavior(_ context.Context, r *actionsv1.BehaviorReloadR
 		return s.behaviorStatusLocked(), nil
 	}
 	if s.behavior == nil {
-		s.behavior = behavior.New()
+		runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
+		if err != nil {
+			return nil, status.Error(codes.Internal, "Behavior runtime configuration rejected")
+		}
+		// Retain the authored runtime even if its first source is invalid. An
+		// invalid authored attempt must not fall through to builtin policy.
+		s.behavior = runtime
 	}
 	if _, err := s.behavior.Reload(r.Source, r.ExpectedRevision); err != nil {
 		if errors.Is(err, behavior.ErrRevisionConflict) {
