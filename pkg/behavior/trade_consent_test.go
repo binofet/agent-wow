@@ -60,7 +60,17 @@ func tradeConsentSemanticAndProductionTurn(t *testing.T, r *Runtime, source stri
 	return tradeConsentSemanticAndProductionPhases(t, r, source, input, want, resourceTurn, false)
 }
 
+func tradeServiceSessionResult(t *testing.T, r *Runtime, source string, input map[string]any, want string) map[string]any {
+	t.Helper()
+	return tradePolicySemanticAndProduction(t, r, source, input, want, false, false, "session")
+}
+
 func tradeConsentSemanticAndProductionPhases(t *testing.T, r *Runtime, source string, input map[string]any, want string, resourceTurn, initializationResource bool) map[string]any {
+	t.Helper()
+	return tradePolicySemanticAndProduction(t, r, source, input, want, resourceTurn, initializationResource, "")
+}
+
+func tradePolicySemanticAndProduction(t *testing.T, r *Runtime, source string, input map[string]any, want string, resourceTurn, initializationResource bool, profile string) map[string]any {
 	t.Helper()
 	before, err := json.Marshal(input)
 	if err != nil {
@@ -76,8 +86,8 @@ func tradeConsentSemanticAndProductionPhases(t *testing.T, r *Runtime, source st
 		t.Fatalf("got %v, want bounded two-key %s decision", out, want)
 	}
 	// Independently invoke the exact source/full frame ONCE in the clean-head
-	// ordinary CLI, with default initialization and evaluation limits.
-	production, err := evaluateDisposalProductionWithInitializationResource(t, source, input, initializationResource)
+	// ordinary CLI with this caller's explicit execution contract.
+	production, err := evaluateDisposalProductionProfile(t, source, input, initializationResource, "", profile)
 	var unavailable *disposalProductionResourceError
 	if errors.As(err, &unavailable) && (resourceTurn && unavailable.phase == "decide" || initializationResource && unavailable.phase == "chunk_initialize") {
 		if production != nil || !errors.Is(err, ErrExecutionBudget) {

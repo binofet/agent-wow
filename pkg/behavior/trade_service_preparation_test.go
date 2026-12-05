@@ -106,9 +106,9 @@ func TestTradeServicePreparationActualFactsAndRetainedAttempt(t *testing.T) {
 				// may report only its exact empty-output initialization refusal.
 				tradeConsentSemanticAndProductionPhases(t, r, source, frame, tc.want, false, true)
 			} else if tc.name == "cast_go_does_not_rearm" || tc.name == "queued_retry_stays_held" {
-				tradeConsentResourceTurnResult(t, r, source, frame, tc.want)
+				tradeServiceSessionResult(t, r, source, frame, tc.want)
 			} else {
-				tradeConsentResult(t, r, source, frame, tc.want)
+				tradeServiceSessionResult(t, r, source, frame, tc.want)
 			}
 		})
 	}
@@ -137,9 +137,9 @@ func TestTradeServicePreparationSignedSkillAndKnownReference(t *testing.T) {
 				// This exact default-CLI case measured a decide resource turn.
 				// Keep the full signed-skill semantics proof, but require either
 				// its real production decision or the typed zero-output refusal.
-				tradeConsentResourceTurnResult(t, r, source, frame, tc.want)
+				tradeServiceSessionResult(t, r, source, frame, tc.want)
 			} else {
-				tradeConsentResult(t, r, source, frame, tc.want)
+				tradeServiceSessionResult(t, r, source, frame, tc.want)
 			}
 		})
 	}
@@ -215,7 +215,7 @@ func TestTradeServicePreparationIncompleteMalformedOrForeignFactsWait(t *testing
 				tradeServiceMissingCastTimeInitializationResult(t, source, frame)
 				return
 			}
-			tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+			tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
 		})
 	}
 }
@@ -234,8 +234,8 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 	frame := tradeServicePreparationFrame()
 	// This standalone turn can exhaust its 5ms decision budget without output.
 	// The native callback separately requires prepare on the accepted source.
-	tradeConsentResourceTurnResult(t, r, source, frame, "prepare")
-	tradeConsentResult(t, r, source, tradeConsentFrame(), "accept")
+	tradeServiceSessionResult(t, r, source, frame, "prepare")
+	tradeServiceSessionResult(t, r, source, tradeConsentFrame(), "accept")
 	const serviceTuning = "local prepare_owner_trade_services = true"
 	disabled := strings.Replace(source, serviceTuning, "local prepare_owner_trade_services = false", 1)
 	if disabled == source {
@@ -245,8 +245,8 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	tradeConsentResult(t, r, disabled, frame, "wait")
-	tradeConsentResult(t, r, disabled, tradeConsentFrame(), "accept")
+	tradeServiceSessionResult(t, r, disabled, frame, "wait")
+	tradeServiceSessionResult(t, r, disabled, tradeConsentFrame(), "accept")
 	const retryTuning = "local retry_trade_service_try_again = true"
 	noRetry := strings.Replace(source, retryTuning, "local retry_trade_service_try_again = false", 1)
 	if noRetry == source {
@@ -256,9 +256,9 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 		t.Fatal(err)
 	}
 	tradeServicePriorAttempt(frame)["retry"] = true
-	tradeConsentResult(t, r, noRetry, frame, "wait")
-	tradeConsentResult(t, r, noRetry, tradeServicePreparationFrame(), "prepare")
-	tradeConsentResult(t, r, noRetry, tradeConsentFrame(), "accept")
+	tradeServiceSessionResult(t, r, noRetry, frame, "wait")
+	tradeServiceSessionResult(t, r, noRetry, tradeServicePreparationFrame(), "prepare")
+	tradeServiceSessionResult(t, r, noRetry, tradeConsentFrame(), "accept")
 }
 
 func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedGUID(t *testing.T) {
@@ -285,9 +285,9 @@ func TestTradeServicePreparationFullBoundedOffersPreserveServiceWithoutInventedG
 	world["visitId"] = "18446744073709551615"
 	world["skills"].(map[string]any)["revision"] = "18446744073709551613"
 	frame["spell"].(map[string]any)["selfGuid"] = frame["selfGuid"]
-	tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "prepare")
+	tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "prepare")
 	frame["service"].(map[string]any)["itemGuid"] = "4611686018427387905"
-	tradeConsentResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+	tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
 }
 
 // A standalone ordinary-consent policy stays usable without class modules;

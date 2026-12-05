@@ -220,7 +220,7 @@ func disposalArmorRuntime(t *testing.T) *Runtime {
 func disposalArmorProductionResult(t *testing.T, source string, frame map[string]any, want string) map[string]any {
 	t.Helper()
 	before := disposalArmorClone(t, frame)
-	out, err := evaluateDisposalProduction(t, source, frame)
+	out, err := evaluateClassPolicyProduction(t, source, frame)
 	if err != nil {
 		t.Fatalf("production disposal evaluation failed: %v", err)
 	}

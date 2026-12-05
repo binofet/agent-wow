@@ -220,8 +220,23 @@ func evaluateDisposalProductionWithInitializationResource(t *testing.T, source s
 	return evaluateDisposalProductionMode(t, source, frame, initializationResource, "")
 }
 
+// Shared class-domain callers explicitly select the same bounded callback
+// profile as production. Generic standalone proofs above retain their defaults.
+func evaluateClassPolicyProduction(t *testing.T, source string, frame map[string]any) (map[string]any, error) {
+	t.Helper()
+	return evaluateDisposalProductionProfile(t, source, frame, false, "", "session")
+}
+
 func evaluateDisposalProductionMode(t *testing.T, source string, frame map[string]any, initializationResource bool, mode string) (map[string]any, error) {
 	t.Helper()
+	return evaluateDisposalProductionProfile(t, source, frame, initializationResource, mode, "")
+}
+
+func evaluateDisposalProductionProfile(t *testing.T, source string, frame map[string]any, initializationResource bool, mode, profile string) (map[string]any, error) {
+	t.Helper()
+	if profile != "" && profile != "session" {
+		t.Fatal("unsupported production execution profile", profile)
+	}
 	if mode != "" && mode != "evaluate-runtime" {
 		t.Fatal("unsupported production evaluator proof mode", mode)
 	}
@@ -273,8 +288,12 @@ func evaluateDisposalProductionMode(t *testing.T, source string, frame map[strin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), disposalProcessLimit)
 	defer cancel()
-	// No execution/value/source override, retry, shell or validation mode.
+	// Only the explicit caller execution profile may differ. Source/value bounds,
+	// single invocation, identity pinning and no-retry behavior stay unchanged.
 	args := []string{"-source", path}
+	if profile != "" {
+		args = append(args, "-execution-profile", profile)
+	}
 	if mode != "" {
 		args = append(args, "-mode", mode)
 	}
