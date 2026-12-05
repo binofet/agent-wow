@@ -3077,7 +3077,7 @@ class DirectBrain(AgentBrain):
                 raise OwnerInputPending("Fresh owner input is waiting")
             entered()
             serial[0] += 1
-            if name in ("workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
+            if name in ("workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "party_summon", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
                 mutation_entered[0] = True
                 record["mutationToolEntered"] = True
             identity = (self._generation['toolCustodyRequestId'] if literal_command is not None else self.last_request_id) + ":" + str(serial[0])
@@ -3167,7 +3167,7 @@ class DirectBrain(AgentBrain):
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
                 **(dict(archive_history=archive_history) if self.client.provider=='local' and
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
-                read_only_tools={"policy_show", "context_read", "chat_read", "session_catalog", "read_observation", "spell_inspect", "find_usable_items", "check_gear_upgrade",
+                read_only_tools={"policy_show", "context_read", "chat_read", "session_catalog", "read_observation", "party_summon_observe", "spell_inspect", "find_usable_items", "check_gear_upgrade",
                     "workspace_read", "lua_evaluate", "gm_task_status", "gm_current_task", "gm_inspect"})
             if interrupted():
                 raise OwnerInputPending("Fresh owner input is waiting")
