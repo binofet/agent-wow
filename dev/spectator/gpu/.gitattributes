@@ -1,0 +1,2 @@
+# Keep the pinned upstream SDK header byte-identical, including its final blank line.
+interop/include/ffnvcodec/nvEncodeAPI.h whitespace=-blank-at-eof

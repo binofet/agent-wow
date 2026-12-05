@@ -129,6 +129,12 @@ jobs:
           python3 -B dev/test_spectator_desktop_capture.py -v
           python3 -B dev/test_spectator_recorder.py SpectatorUIProfileTest -v
 
+      - name: Build and test offscreen graphics backend
+        if: matrix.partition == 'core'
+        run: |
+          sudo apt-get install -y g++ g++-mingw-w64-i686-posix pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev
+          make -C dev/spectator/gpu BUILD="$RUNNER_TEMP/spectator-gpu" test
+
   native:
     name: Native checks (${{ matrix.partition }})
     strategy:
