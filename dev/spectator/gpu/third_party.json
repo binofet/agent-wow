@@ -1,0 +1,50 @@
+{
+  "components": [
+    {
+      "distributionPackage": "libvulkan-dev 1.4.341.0-1",
+      "files": {
+        "front/include/vk_video/vulkan_video_codec_av1std.h": "9b4ebcef0d6844b226803fa91b4c4c8bf9eb941aa31b19cea48ded0886a8f9e2",
+        "front/include/vk_video/vulkan_video_codec_av1std_decode.h": "f03abf49fcaf2bd179d48d768164f9494264b58401b98899e8860ba297a1e7aa",
+        "front/include/vk_video/vulkan_video_codec_av1std_encode.h": "40f84c98d0341246ead3e864e1378df47d861505c5c139da5ed85c352d5e2300",
+        "front/include/vk_video/vulkan_video_codec_h264std.h": "f6691f82e4637adda20e56d56951c673cc1ecdf2fa77e09cc8eba4b1f45118c1",
+        "front/include/vk_video/vulkan_video_codec_h264std_decode.h": "8c4682860954d6bfc603e200d9e12586bc57265bd37b73a12b1ecf0c1ad42721",
+        "front/include/vk_video/vulkan_video_codec_h264std_encode.h": "75cc54e489b1ec7e3c635680cabaf7c9c2ddd4071a485440e5368e76ede30a85",
+        "front/include/vk_video/vulkan_video_codec_h265std.h": "01b5f3d0fd9d273a68ed90f898ba94c05c0305280a753bf95fab60d60727c22e",
+        "front/include/vk_video/vulkan_video_codec_h265std_decode.h": "926a24d94afed2b1ab030e81c3b9e2e6730cca530f7a5a5bd821e7b896b93a41",
+        "front/include/vk_video/vulkan_video_codec_h265std_encode.h": "8a56e0c78496affa84eca39ec0f5636df681c04623dd0291aeeadd012df324be",
+        "front/include/vk_video/vulkan_video_codec_vp9std.h": "e18e20b197945929d5871836bfde923e38b350b09e1cbe430f1bd802d9eda34e",
+        "front/include/vk_video/vulkan_video_codec_vp9std_decode.h": "c3929bbdd0ab79128c7f9bfb9641c9a017b3983529315b771caaafc74fdbb89a",
+        "front/include/vk_video/vulkan_video_codecs_common.h": "be6d2495d19e96aca6aa5c11e5c418d1cd72beac23fe19eb9169c06e2843f0af",
+        "front/include/vulkan/vk_layer.h": "bfe6804d3f527138fcfebb0845c1c0077c5718725bf338be09b0f9be3e8dede5",
+        "front/include/vulkan/vk_platform.h": "949d517bb83e1d88fd4f1cef02bd3cb9ab50d44e8354cc68227cf2dccfdd3307",
+        "front/include/vulkan/vulkan.h": "72b952cc6de70ee12d118d3095e80346b42ff01cfc6f2bbb37ec01800eab1da6",
+        "front/include/vulkan/vulkan_core.h": "03964df1e28a162285726ec7cf9098e5e0271cb1df21933e7bfef9f6fa08937f"
+      },
+      "headerVersion": 341,
+      "license": "Apache-2.0",
+      "name": "Vulkan-Headers",
+      "upstream": "https://github.com/KhronosGroup/Vulkan-Headers"
+    },
+    {
+      "files": {
+        "interop/include/ffnvcodec/dynlink_cuda.h": "2c74cf9b0ace0503ca18d2c43645d6cb1ec0dd7ea7163f7880bba5141586f275",
+        "interop/include/ffnvcodec/nvEncodeAPI.h": "4fe4094541ef0f8a13249d97a8692dc5f835a6e9dd42eeadb3e2f7321d54dc7e"
+      },
+      "license": "permissive notices in each header",
+      "name": "nv-codec-headers",
+      "upstream": "https://github.com/FFmpeg/nv-codec-headers/tree/n13.0.19.0"
+    },
+    {
+      "adaptedFromRevision": "2af99a7fe0e0e6370e5ebaa267459ba4fc639751",
+      "files": {
+        "front/LICENSE-DXVK": "a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64",
+        "front/dxvk_d3d9_interop.hpp": "e1eb08bd67dfe099a2912a89b687e21e635837094d08049c3c03c9115ce1f763"
+      },
+      "license": "zlib/libpng",
+      "name": "DXVK interoperability declarations",
+      "upstream": "https://github.com/doitsujin/dxvk",
+      "validatedRuntimeRevision": "9e57fa0b2c5b495ba1c890017d659935e5f1df65"
+    }
+  ],
+  "formatVersion": 1
+}
