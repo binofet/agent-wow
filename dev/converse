@@ -3155,7 +3155,7 @@ class DirectBrain(AgentBrain):
             value = self.client.generate(
                 system, messages, None, schemas, dispatch,
                 cancelled=interrupted, request_id=self.last_request_id, progress=api_progress,
-                natural=True, transcript_path=transcript_path, conversation_key=conversation_key,
+                natural=True, allow_empty=allow_silent, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=getattr(self, "_assistant_text", None),
                 **(dict(archive_read=archive_read) if self.client.provider=='local' and
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
@@ -5810,11 +5810,11 @@ class Conversation:
             roster={str(self.character_guid):dict(guid=str(self.character_guid),name=self.character_name)}
             roster.update({row['guid']:row for row in peers})
             result=evaluate_conversation_admission(source,dict(kind=kind,openingSequence=opening,
-                enabled=self.peer_banter if kind=='reply' else self.banter_seconds>0,
+                enabled=self.peer_banter if kind=='reply' else self.banter_seconds>0,continuing=reserved,
                 selfGuid=str(self.character_guid),nowMs=time.monotonic()*1000,
                 intervalMs=self.banter_seconds*1000,messages=self.social_messages,
                 proposalKey=' '.join(proposed.casefold().split()) if isinstance(proposed,str) else None,
-                reservedAtMs=None if reserved or self.social_stamp is None else self.social_stamp*1000,
+                reservedAtMs=None if self.social_stamp is None else self.social_stamp*1000,
                 peers=sorted(roster.values(),key=lambda row:int(row['guid']))),limit)
             allowed=(self.social_current(scope) and self.mission_repair_policy_current(binding)
                 and isinstance(result,dict) and result.get('available') is True

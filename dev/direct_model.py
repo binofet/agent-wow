@@ -1095,7 +1095,7 @@ class DirectModel:
 
     def _generate_natural(self, system, messages, reply_schema, tools, dispatch, *, cancelled,
                           request_id, progress, transcript_path, conversation_key, assistant_text, read_only_tools, archive_read,
-                          archive_history=None):
+                          archive_history=None, allow_empty=False):
         identifier = request_id or uuid.uuid4().hex
         self.last_receipt = dict(requestId=identifier, execution="direct_api", provider=self.provider,
             requestedModel=self.model, baseURL=self.base_url, outcome="in_progress", httpRequests=0,
@@ -1241,7 +1241,7 @@ class DirectModel:
                     self._check(cancelled, deadline)
                     if not calls:
                         text = self._text(native)
-                        if not text: raise ModelError("provider_empty_reply")
+                        if not text and allow_empty is not True: raise ModelError("provider_empty_reply")
                         conversation.append(native)
                         state["requests"][identifier]["endMessage"] = len(conversation)
                         journal.save()
@@ -1325,12 +1325,12 @@ class DirectModel:
 
     def generate(self, system, messages, reply_schema, tools, dispatch, *, cancelled=None, request_id=None, progress=None,
                  natural=False, transcript_path=None, conversation_key=None, assistant_text=None, read_only_tools=None,
-                 archive_read=None, archive_history=None):
+                 archive_read=None, archive_history=None, allow_empty=False):
         if natural:
             return self._generate_natural(system, messages, reply_schema, tools, dispatch, cancelled=cancelled,
                 request_id=request_id, progress=progress, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=assistant_text, read_only_tools=read_only_tools, archive_read=archive_read,
-                archive_history=archive_history)
+                archive_history=archive_history, allow_empty=allow_empty)
         identifier = request_id or uuid.uuid4().hex
         self.last_receipt = dict(requestId=identifier,execution="direct_api",provider=self.provider,
             requestedModel=self.model,baseURL=self.base_url,outcome="in_progress",httpRequests=0,

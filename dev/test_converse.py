@@ -2703,7 +2703,7 @@ class DeveloperBrainTests(unittest.TestCase):
             self.assertNotIn('--modules',data['policyCommands']['test'])
             self.assertIn('not native API validation',data['spellCasting']['testInput'])
 
-    def test_peer_tools_need_fresh_membership_in_the_same_core_body(self):
+    def test_party_peer_without_social_export_cannot_gain_developer_tools(self):
         for fresh_sid in ('aw-current','replacement'):
             loop,rpc,brain,controls,_=ProfilePartyTests().setup_party([poll(),
                 poll([message(1,'Arlen, tell us a story',channel='PARTY')]),
@@ -2722,11 +2722,8 @@ class DeveloperBrainTests(unittest.TestCase):
                 return result
             rpc.call=call
             loop.tick();loop.tick();loop.tick()
-            self.assertEqual(len(brain.histories),1 if fresh_sid=='aw-current' else 0)
+            self.assertEqual(len(brain.histories),0)
             self.assertEqual(controls.executed,[])
-            if fresh_sid=='aw-current':
-                self.assertTrue(brain.state['current_request']['verifiedPeer'])
-                self.assertTrue(brain.state['development']['enabled'])
 
 
 class MissionRuntimeContextTests(unittest.TestCase):
@@ -5758,6 +5755,94 @@ class PeerBanterTests(unittest.TestCase):
         self.assertFalse(loop.combat_review_peer_waiting(waiting))
         self.assertFalse(loop.combat_review_peer_waiting(waiting))
         self.assertEqual(brain.histories,[])
+
+
+SOCIAL_ROOT=Path(__file__).resolve().parent.parent
+SOCIAL_SOURCE='local m=(function()\n'+(SOCIAL_ROOT/'behaviors/conversation-admission.lua').read_text()+'\nend)()\nreturn {conversation_admission=m.decide}'
+SOCIAL_BINARY=Path(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY',SOCIAL_ROOT/'data/bin/luapolicy'))
+SOCIAL_EVALUATE=converse.evaluate_conversation_admission
+
+class ConversationAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.clock=[0]
+        self.clock_patch=patch.object(converse.time,'monotonic',side_effect=lambda:self.clock[0]);self.clock_patch.start();self.addCleanup(self.clock_patch.stop)
+        self.eval_patch=patch.object(converse,'evaluate_conversation_admission',side_effect=lambda *a,**kw:SOCIAL_EVALUATE(*a,**kw,binary=SOCIAL_BINARY));self.eval_patch.start();self.addCleanup(self.eval_patch.stop)
+        self.helper=PeerBanterTests()
+        original=PeerBanterTests.RPC.call
+        def call(rpc,method,params,timeout=None):
+            source=getattr(rpc,'source',SOCIAL_SOURCE)
+            if method in ('session.policy_source','session.attach'):
+                revision=hashlib.sha256(source.encode()).hexdigest()
+                result=dict(sessionId=rpc.sid,characterGuid=str(rpc.guid),revision=revision,generation='1',sourceLimitBytes=2000000)
+                if method=='session.attach':result['policy']=dict(revision=revision,generation='1')
+                else:result['source']=source
+                return result
+            return original(rpc,method,params,timeout)
+        self.rpc_patch=patch.object(PeerBanterTests.RPC,'call',call);self.rpc_patch.start();self.addCleanup(self.rpc_patch.stop)
+    def setup(self,reply=None):return self.helper.setup_social(reply=reply)
+    def test_missing_export_fails_closed_but_human_reply_is_immediate(self):
+        loop,rpc,brain,_=self.setup();rpc.source='return {}'
+        self.clock[0]=1;rpc.add('Mira, hello');loop.tick()
+        self.assertEqual(rpc.sent,[])
+        rpc.add('Mira, what happened?',sender=3);loop.tick()
+        self.assertEqual(len(rpc.sent),1)
+        self.assertEqual(brain.states[-1]['current_request']['source'],'owner')
+    def test_real_named_opening_one_reply_no_owner_window_or_chain(self):
+        loop,rpc,brain,_=self.setup(reply=dict(text='That wall won the damage meter.',emote='NONE',action='NONE'))
+        self.clock[0]=1;rpc.add('Mira, how was that?');loop.tick()
+        self.assertEqual(len(rpc.sent),1)
+        # Human addressing someone else does not mint free recursive AI turns.
+        self.clock[0]=2;rpc.add('Arlen, tell us something',sender=3);loop.tick()
+        self.clock[0]=33;rpc.add('Mira, again?');loop.tick()
+        self.assertEqual(len(rpc.sent),1)
+        self.assertIn('optional context',brain.states[0]['current_request']['conversationGuidance'])
+        self.assertEqual(brain.states[0]['current_request']['controls_allowed'],False)
+    def test_silence_is_valid_no_transport_and_reservation_survives(self):
+        loop,rpc,brain,_=self.setup(reply=dict(text='',emote='NONE',action='NONE'))
+        self.clock[0]=1;rpc.add('Mira, hello');loop.tick()
+        self.assertEqual(len(brain.histories),1);self.assertEqual(rpc.sent,[])
+        self.clock[0]=2;rpc.add('Mira, hello again');loop.tick()
+        self.assertEqual(len(brain.histories),1)
+        self.assertEqual(loop.social_stamp,1)
+    def test_late_party_message_or_policy_change_suppresses_generated_output(self):
+        for kind in ('chat','source','body','owner'):
+            with self.subTest(kind=kind):
+                loop,rpc,brain,_=self.setup(reply=dict(text='A grounded joke.',emote='NONE',action='NONE'))
+                def change():
+                    if kind=='chat':rpc.add('A new public party remark',sender=1)
+                    if kind=='source':rpc.source='return {}'
+                    if kind=='body':rpc.guid=99
+                    if kind=='owner':rpc.add('Mira, stop',sender=3)
+                brain.during=change
+                self.clock[0]+=1;rpc.add('Mira, hello');loop.tick()
+                self.assertEqual(rpc.sent,[])
+    def test_reserved_reply_can_finish_after_model_latency_without_reopening_admission(self):
+        loop,rpc,brain,_=self.setup(reply=dict(text='A late but relevant joke.',emote='NONE',action='NONE'))
+        brain.during=lambda:self.clock.__setitem__(0,self.clock[0]+20)
+        self.clock[0]=1;rpc.add('Mira, your thoughts?');loop.tick()
+        self.assertEqual(len(rpc.sent),1)
+        self.assertEqual(loop.social_stamp,1)
+    def test_full_bundle_export_and_party_speaker_election(self):
+        source=subprocess.check_output(['python3',str(SOCIAL_ROOT/'dev/encounter-bundle')],text=True)
+        peers=[dict(guid=str(i)) for i in (1,4,5,8)]
+        frame=dict(kind='initiative',enabled=True,nowMs=180000,intervalMs=180000,peers=peers,messages=[])
+        admitted=[]
+        for guid in (1,4,5,8):
+            result=SOCIAL_EVALUATE(source,dict(frame,selfGuid=str(guid)),len(source.encode())+4096,binary=SOCIAL_BINARY)
+            if result['decision']['allow']:admitted.append(guid)
+        self.assertEqual(admitted,[4])
+        frame.update(nowMs=120000,intervalMs=120000,selfGuid='4')
+        self.assertTrue(SOCIAL_EVALUATE(source,frame,len(source.encode())+4096,binary=SOCIAL_BINARY)['decision']['allow'])
+        frame.update(nowMs=180000,intervalMs=180000)
+        frame.update(selfGuid='4',messages=[dict(sequence=1,agent=True,receivedAtMs=179999,textKey='same joke')])
+        self.assertFalse(SOCIAL_EVALUATE(source,frame,len(source.encode())+4096,binary=SOCIAL_BINARY)['decision']['allow'])
+    def test_exact_repeat_and_multiple_addressees_are_not_a_new_opening(self):
+        loop,rpc,brain,_=self.setup(reply=dict(text='Same joke',emote='NONE',action='NONE'))
+        self.clock[0]=1;rpc.add('Same joke',sender=3);loop.tick();rpc.sent.clear()
+        self.clock[0]=61;rpc.add('Mira, your turn');loop.tick()
+        self.assertEqual(rpc.sent,[])
+        self.clock[0]=121;rpc.add('Mira, Arlen, your turn');loop.tick()
+        self.assertEqual(rpc.sent,[])
 
 
 if __name__ == "__main__":

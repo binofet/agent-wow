@@ -119,12 +119,37 @@ class PublicRPC:
 
 class DirectBrainIntegrationTests(unittest.TestCase):
     def test_peer_social_turn_has_only_context_reads_and_one_bounded_final_chat(self):
-        with self.rig([spoken('Arlen, '+('é'*400))], developer=False) as (loop, brain, state, http):
+        self.social_turn_fixture('Arlen, '+('é'*400),1)
+
+    def test_peer_social_turn_can_choose_actual_provider_silence(self):
+        self.social_turn_fixture('',0)
+
+    def test_owner_turn_keeps_default_empty_provider_rejection(self):
+        with self.rig([spoken('')],developer=False) as (loop,brain,state,http):
+            with self.assertRaisesRegex(converse.ConversationError,'provider_empty_reply'):brain.generate([dict(text='Are you there?')],state)
+            self.assertEqual(self.rpc.replies,[])
+
+    def social_turn_fixture(self, text, expected):
+        public=Path(__file__).resolve().parent
+        source='local m=(function()\n'+(public.parent/'behaviors/conversation-admission.lua').read_text()+'\nend)()\nreturn {conversation_admission=m.decide}'
+        binary=Path(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY',public.parent/'data/bin/luapolicy'))
+        (self.workspace/'dev').mkdir()
+        (self.workspace/'dev/task-runtime').write_bytes((public/'task-runtime').read_bytes())
+        (self.workspace/'data/bin').mkdir(parents=True)
+        (self.workspace/'data/bin/luapolicy').symlink_to(binary)
+        (self.workspace/'modules').symlink_to(public.parent/'modules',target_is_directory=True)
+        with self.rig([spoken(text)], developer=False) as (loop, brain, state, http):
             group = dict(known=True, inGroup=True, groupGuid='777', members=[
                 dict(guid='3', name='Joel', online=True), dict(guid='4', name='Mira', online=True, self=True),
                 dict(guid='1', name='Arlen', online=True)])
             original = self.rpc.call
             def call(method, params, timeout=None):
+                if method in ('session.policy_source','session.attach'):
+                    revision=hashlib.sha256(source.encode()).hexdigest()
+                    result=dict(sessionId=self.rpc.core,characterGuid=self.rpc.guid,revision=revision,generation='1',sourceLimitBytes=2000000)
+                    if method=='session.attach':result['policy']=dict(revision=revision,generation='1')
+                    else:result['source']=source
+                    return result
                 if method == 'buddy-party.state':return dict(sessionId=self.rpc.core, group=group)
                 if method == 'buddy-chat.poll':
                     messages = ([dict(sequence='2', senderGuid='1', channel='PARTY', text='Mira, what do you think?')]
@@ -142,8 +167,8 @@ class DirectBrainIntegrationTests(unittest.TestCase):
             self.assertEqual(len(http.requests), 1)
             tools = {row['function']['name'] for row in http.requests[0]['body']['tools']}
             self.assertEqual(tools, {'context_read'})
-            self.assertEqual(len(self.rpc.replies), 1)
-            self.assertLessEqual(len(self.rpc.replies[0]['text'].encode()), 255)
+            self.assertEqual(len(self.rpc.replies), expected)
+            if expected:self.assertLessEqual(len(self.rpc.replies[0]['text'].encode()), 255)
             self.assertFalse(self.rpc.commands)
             self.assertFalse(any(method == 'buddy-chat.emote' for method, _ in self.rpc.calls))
             self.assertEqual(loop.controls.events, ['existing-UNKNOWN-gameplay-observation'])
