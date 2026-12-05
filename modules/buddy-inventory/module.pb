@@ -2828,7 +2828,7 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 ObserveSummoning.google.protobuf.Empty..warcraftbuddy.actions.v1.SummoningObservationy
 UseSummoningObject3.warcraftbuddy.actions.v1.UseSummoningObjectRequest..warcraftbuddy.actions.v1.SummoningObservations
 RespondToSummon0.warcraftbuddy.actions.v1.RespondToSummonRequest..warcraftbuddy.actions.v1.SummoningObservationBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1bproto3
-†,
+¿0
 modules/buddy-trade/trade.protowarcraftbuddy.trade.v1api/module/v1/session.protogoogle/protobuf/empty.proto"û
 Item
 slot (Rslot
@@ -2836,7 +2836,7 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 count (Rcount
 	item_guid (RitemGuid
 name (	Rname%
-metadata_known (RmetadataKnown"—	
+metadata_known (RmetadataKnown"˚	
 State
 
 session_id (	R	sessionId
@@ -2868,7 +2868,8 @@ limitation!
 last_junk_disposal (2$.warcraftbuddy.trade.v1.JunkDisposalRlastJunkDisposal2
 junk_stacks_destroyed (RjunkStacksDestroyed
 junk_reason (	R
-junkReasonM
+junkReason(
+water_gift_armed (RwaterGiftArmedM
 junk_operations# (2$.warcraftbuddy.trade.v1.JunkDisposalRjunkOperations"¿
 JunkDisposal#
 backpack_slot (RbackpackSlot
@@ -2925,7 +2926,25 @@ trade_slot (R	tradeSlot"`
 
 session_id (	R	sessionId
 revision (Rrevision
-copper (Rcopper"4
+copper (Rcopper"ù
+WaterGiftRequest
+
+session_id (	R	sessionId
+revision (Rrevision!
+partner_guid (RpartnerGuid
+
+item_entry (R	itemEntry
+
+item_count (R	itemCount,
+expected_item_guid (RexpectedItemGuid+
+backpack_revision (RbackpackRevision#
+backpack_slot (RbackpackSlot
+
+source_bag	 (R	sourceBag
+source_slot
+ (R
+sourceSlot-
+inventory_revision (RinventoryRevision"4
 ItemStat
 type (Rtype
 value (Rvalue"Z
@@ -2988,13 +3007,14 @@ sell_price (R	sellPrice'
 LookupItemsResponse
 
 session_id (	R	sessionId9
-items (2#.warcraftbuddy.trade.v1.ItemDetailsRitems2†
+items (2#.warcraftbuddy.trade.v1.ItemDetailsRitems2ˆ
 
 BuddyTradeA
 GetState.google.protobuf.Empty.warcraftbuddy.trade.v1.StateK
 Open$.warcraftbuddy.trade.v1.BoundRequest.warcraftbuddy.trade.v1.StateO
 	OfferItem#.warcraftbuddy.trade.v1.ItemRequest.warcraftbuddy.trade.v1.StateO
-	OfferGold#.warcraftbuddy.trade.v1.GoldRequest.warcraftbuddy.trade.v1.StateM
+	OfferGold#.warcraftbuddy.trade.v1.GoldRequest.warcraftbuddy.trade.v1.StateT
+	WaterGift(.warcraftbuddy.trade.v1.WaterGiftRequest.warcraftbuddy.trade.v1.StateM
 Cancel$.warcraftbuddy.trade.v1.BoundRequest.warcraftbuddy.trade.v1.StateQ
 JunkDisposal".warcraftbuddy.trade.v1.JunkToggle.warcraftbuddy.trade.v1.StateQ
 DestroyJunk#.warcraftbuddy.trade.v1.JunkRequest.warcraftbuddy.trade.v1.Statef
