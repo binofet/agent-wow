@@ -86,7 +86,7 @@ func TestSharedLuaInteractionKeepsFuturePackAndRetunesSameSession(t *testing.T) 
 	if tuned == string(source) {
 		t.Fatal("missing authored tuning")
 	}
-	if _, err = x.vm.Reload(context.Background(), tuned, x.vm.Status().Revision); err != nil {
+	if _, err = x.vm.Reload(context.Background(), withClassModules(tuned), x.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	c.AttackVictimKnown, c.AttackVictimGuid, c.TargetKnown, c.TargetGuid = true, x.s.selfGUID, true, x.s.selfGUID
@@ -97,7 +97,7 @@ func TestSharedLuaInteractionKeepsFuturePackAndRetunesSameSession(t *testing.T) 
 	if a["capability"] == "release_interaction" || x.s.interactionToken != lease.Token {
 		t.Fatal("native policy overrode accepted tuning", d.Output)
 	}
-	if _, err = x.vm.Reload(context.Background(), string(source), x.vm.Status().Revision); err != nil {
+	if _, err = x.vm.Reload(context.Background(), withClassModules(string(source)), x.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	releaseLuaInteraction(t, x, x.decide())

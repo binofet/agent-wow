@@ -1,4 +1,5 @@
 """Evaluate the shared disposal template policy on typed item-lookup facts."""
+from class_policy import bundle_source as class_bundle_source
 import importlib.machinery
 import importlib.util
 import math
@@ -343,14 +344,15 @@ def classify(item, mode="vendor_sale", *, bridge=None, policy=None, context=None
         frame["context"] = projected
     if bridge is None:
         bridge = runtime.Bridge(os.environ.get("BUDDY_LUAPOLICY_BINARY",
-            os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy")), ROOT / "modules")
+            os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy")), ROOT / "modules",
+            execution_profile="session" if mode == "gray_armor_destroy" else None)
     path = Path(policy) if policy is not None else ROOT / "behaviors/item-disposal.lua"
     try:
         code = runtime.read_file(path, runtime.MAX_SOURCE).decode("utf-8")
         if mode == "gray_armor_destroy":
             gear_path = Path(gear_policy) if gear_policy is not None else ROOT / "behaviors/gear.lua"
             gear = runtime.read_file(gear_path, runtime.MAX_SOURCE).decode("utf-8")
-            code = ("local gear=(function()\n" + gear + "\nend)()\nlocal disposal=(function()\n" + code +
+            code = (class_bundle_source(ROOT/"behaviors")+"local gear=(function()\n" + gear + "\nend)()\nlocal disposal=(function()\n" + code +
                     "\nend)()\nreturn {decide=function(input) return disposal.classify(input.mode,input.item,input.context,gear) end}\n")
             runtime.require(0 < len(code.encode()) <= runtime.MAX_SOURCE, "combined_source_size_bound")
             runtime.packed(frame, runtime.MAX_INPUT)

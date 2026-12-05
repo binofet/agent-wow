@@ -191,7 +191,7 @@ func TestRangedLegacyGroundRefusalUnknownReloadAndVisit(t *testing.T) {
 					o.Navigation.BodyMovement = &actionsv1.BodyMovementState{SequenceId: n, VisitId: 1, Phase: phase, TransportWritten: true}
 				}
 			}
-			if _, e := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- ground state retained", p.host.Status().Revision); e != nil {
+			if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- ground state retained"), p.host.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 			next, b := groundAction(t, p, o)

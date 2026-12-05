@@ -300,7 +300,7 @@ func TestStarterWeaponNativeSharedSourceCASChangesAbilityInSameBody(t *testing.T
 	if !initial.valid || initial.kind != "cast" || initial.spell.ID != 53 {
 		t.Fatal("initial shared Lua weapon choice unavailable", initial, s.starterSpells.failure())
 	}
-	source := strings.Replace(behaviors.StarterSpellSource, "M.race_profiles = {}", "M.race_profiles = {}\nM.tuning.family_weights={[53]=0}", 1)
+	source := strings.Replace(behaviors.StarterSpellSource, "M.race_profiles = {}", "M.race_profiles = {}\nencounter_classes.get(4).spells.family_weights={[53]=0}", 1)
 	if source == behaviors.StarterSpellSource {
 		t.Fatal("test did not edit the real shared selector tuning")
 	}

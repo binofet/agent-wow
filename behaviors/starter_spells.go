@@ -21,7 +21,7 @@ var starterObjectives string
 var encounterButtons string
 
 // StarterSpellSource composes the same editable modules as the full session.
-var StarterSpellSource = "local encounter_spells = (function()\n" + starterEncounterSpells + "\nend)()\n" +
+var StarterSpellSource = ClassPolicySource + "local encounter_class_host=(function()\n" + classHost + "\nend)()\n" + "local encounter_spells = (function()\n" + starterEncounterSpells + "\nend)()\n" +
 	"local encounter_healing = (function()\n" + starterHealing + "\nend)()\n" +
 	"local encounter_movement = (function()\n" + starterMovement + "\nend)()\n" +
 	"local encounter_starter_objectives = (function()\n" + starterObjectives + "\nend)()\n" +

@@ -4,6 +4,9 @@
 import argparse
 from pathlib import Path
 import sys
+sys.dont_write_bytecode = True
+from class_policy import bundle_source as class_bundle_source
+import profession_policy
 
 
 def main():
@@ -22,8 +25,8 @@ def main():
         ("encounter_quest_rewards", behaviors / "quest-rewards.lua"),
         ("encounter_corpse_loot", behaviors / "corpse-loot.lua"),
         ("encounter_gathering", behaviors / "gathering.lua"),
+        ("encounter_class_host", behaviors / "class-host.lua"),
         ("encounter_spells", behaviors / "encounter-spells.lua"),
-        ("encounter_warrior", behaviors / "classes/warrior.lua"),
         ("encounter_healing", behaviors / "healing.lua"),
         ("encounter_starter_objectives", behaviors / "starter-objectives.lua"),
         ("encounter_buttons", behaviors / "encounter-buttons.lua"),
@@ -47,11 +50,15 @@ def main():
         ("encounter_tasks", behaviors / "encounter-tasks.lua"),
         ("encounter_loot_roll", behaviors / "loot-roll.lua"),
     ]
+    if args.intent and not args.intent.exists() and args.intent.resolve()==(behaviors/"classes/warrior-protection-intent.lua").resolve():
+        args.intent=behaviors/"intents/warrior-protection.lua"
     if args.intent:
         modules.append(("encounter_intent", args.intent))
     try:
-        parts = [f"local {name} = (function()\n{source.read_text(encoding='utf-8')}\nend)()\n"
-                 for name, source in modules]
+        parts = [class_bundle_source(behaviors), profession_policy.bundle_source(behaviors)]
+        parts.extend(f"local {name} = (function()\n{source.read_text(encoding='utf-8')}\nend)()\n"
+                     for name, source in modules)
+
         parts.append((behaviors / "encounter-session.lua").read_text(encoding="utf-8"))
     except (OSError, UnicodeError) as error:
         parser.exit(1, f"{error}\n")

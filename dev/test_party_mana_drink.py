@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import party_mana_drink as drink
+from class_policy import bundle_source as class_bundle_source
 from party_mana_supply import runtime
 
 
@@ -21,7 +22,8 @@ class RestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.module = (ROOT / 'behaviors/consumables.lua').read_text()
-        cls.source = ('local m=(function()\n' + cls.module + '\nend)()\n' + '''
+        cls.source = (class_bundle_source(ROOT / 'behaviors')
+                      + 'local m=(function()\n' + cls.module + '\nend)()\n' + '''
 return {decide=function(input)
   if input.saved then assert(m.import_state(input.saved)) end
   for _,event in ipairs(input.events) do m.on_event(event) end

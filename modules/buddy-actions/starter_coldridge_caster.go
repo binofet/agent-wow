@@ -102,7 +102,7 @@ func (s *Service) coldridgeCasterWriteAllowedLocked(ctx context.Context, origina
 		s.stopColdridgeUnreadyPullLocked(ctx, w, current)
 		return spellcatalog.Spell{}, false
 	}
-	if !s.starterNamedOffenseAvailableLocked(w, target) || w.Self.ClassId != 9 || !observedOffenseCaster(w.Self) ||
+	if !s.starterNamedOffenseAvailableLocked(w, target) || !observedOffenseCaster(w.Self) ||
 		selected.spell.Capability().Kind != spellcatalog.Damage || !s.offenseRankReadyLocked(w.Self, selected.spell) ||
 		!offenseLineInRange(s.pos, point, selected.spell) {
 		return spellcatalog.Spell{}, false

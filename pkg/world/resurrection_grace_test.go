@@ -23,7 +23,7 @@ return {on_event=r.on_event,export_state=r.export_state,import_state=r.import_st
     return r.decide(f,f.input.obs,"1")
 end}`
 	ctx := context.Background()
-	host, err := behavior.NewSessionWithOptions(ctx, "rescue", source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	host, err := behavior.NewSessionWithOptions(ctx, "rescue", withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ end}`
 		t.Fatal(err)
 	}
 	step(20100, wait, "")
-	if _, err := host.Reload(ctx, source, host.Status().Revision); err != nil {
+	if _, err := host.Reload(ctx, withClassModules(source), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	step(60099, wait, "")

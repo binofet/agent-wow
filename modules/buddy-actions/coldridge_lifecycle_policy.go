@@ -143,7 +143,7 @@ func (s *Service) coldridgeLifecycleFacts(w *worldv1.SnapshotResponse, stage str
 	if creature := practiceTargetObservation(w, s.practiceTarget); creature != nil {
 		selected = project(creature)
 	}
-	return map[string]any{"selection": coldridgeLifecycleSelection, "stage": stage, "sessionId": s.sessionID,
+	return map[string]any{"selection": coldridgeLifecycleSelection, "acceptedScenario": s.practiceScenario, "stage": stage, "sessionId": s.sessionID,
 		"selfGuid": strconv.FormatUint(s.selfGUID, 10), "visitId": strconv.FormatUint(w.VisitRevision, 10), "self": self,
 		"questLogKnown": w.SelfQuestLogKnown, "questLog": quests,
 		"goal":       map[string]any{"questId": goal.questID, "counts": []any{goal.counts[0], goal.counts[1]}, "neededEntries": entries},

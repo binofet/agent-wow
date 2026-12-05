@@ -21,7 +21,7 @@ func followLegRig(t *testing.T) (*Service, *fakeSession, func(time.Duration)) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = r.Reload(behaviors.FollowFormationSource, ""); err != nil {
+	if _, err = r.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 		t.Fatal(err)
 	}
 	s.formation.runtime = r

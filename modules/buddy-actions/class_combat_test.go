@@ -101,7 +101,7 @@ func TestMageUsesActualClassKnownFireballAndBaseManaWithoutHealReserve(t *testin
 	if _, err := castSelectedForTest(s, fireball, enemyGUID); err != nil {
 		t.Fatal(err)
 	}
-	if lastCast(f) != 133 || state(t, s).CombatStyle != "mage_fireball" || state(t, s).HealAttempts != 0 || !state(t, s).KnownFireball {
+	if lastCast(f) != 133 || state(t, s).CombatStyle != "lua" || state(t, s).HealAttempts != 0 || !state(t, s).KnownFireball {
 		t.Fatal(state(t, s), f.packets)
 	}
 	if state(t, s).ServerAssistGo != 0 || state(t, s).FireballDamageEvents != 0 {

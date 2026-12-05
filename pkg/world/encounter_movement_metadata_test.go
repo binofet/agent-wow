@@ -24,7 +24,7 @@ end,
    if not requested then requested=true;return {action={capability="movement_owner",sessionId=frame.session_id,selfGuid="4",owner="wait:123",mode="acquire",leaseMs=2000}} end
    local out=original.decide(frame);out.taskStillUncertain=unknown;return out
  end,export_state=original.export_state,import_state=original.import_state}`
-	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}

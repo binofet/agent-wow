@@ -80,7 +80,7 @@ func TestEncounterTemporaryWaitPreservesQueueAndDefendsActualIncomingAttack(t *t
 
 func TestEncounterTemporaryWaitKeepsRealHealingAndReloadState(t *testing.T) {
 	p, obs := beginWaitTask(t)
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- task reload", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- task reload"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if out := p.decide(observeSparseEncounter(t, p, obs)).Output; out["action"] != nil || out["task"].(map[string]any)["phase"] != "waiting_for_owner_pull" {
@@ -231,7 +231,7 @@ func TestEncounterWaitHereHoldsThroughPullAndKeepsReachableHealing(t *testing.T)
 	if out["action"] != nil || out["followFormation"] != nil || out["task"].(map[string]any)["phase"] != "waiting_here" {
 		t.Fatal("wait chased an injured owner", out)
 	}
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- held task", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- held task"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	heal.Players[fallbackGUID(fallbackSelf)].X += 20
@@ -300,7 +300,7 @@ func TestEncounterRallyWalksToVisibleGuideUntilDestinationIsObserved(t *testing.
 	}
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:walk-back", "lease")
 	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:walk-back", RemainingMs: 3000, Revision: 1}
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain rally", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain rally"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out := p.decide(observeSparseEncounter(t, p, obs)).Output

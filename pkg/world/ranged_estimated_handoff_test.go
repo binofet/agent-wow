@@ -116,7 +116,7 @@ func TestRangedFirstNativeEstimateHandoffKeepsGroundCorrelation(t *testing.T) {
 			if kind == "wrong_completed_pose" {
 				o.Navigation.BodyMovement.X += 10
 			}
-			if _, e = p.host.Reload(context.Background(), withStandingRange(readEncounterBundle(t))+"\n-- retained handoff", p.host.Status().Revision); e != nil {
+			if _, e = p.host.Reload(context.Background(), withClassModules(withStandingRange(readEncounterBundle(t))+"\n-- retained handoff"), p.host.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 			d = p.decide(observeRanged(t, p, o, false))

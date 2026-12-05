@@ -1,16 +1,38 @@
 import contextlib,copy,hashlib,io,json,os,unittest
+import shutil
+import tempfile
 from types import SimpleNamespace
 import direct_tools
 from unittest.mock import patch
 from pathlib import Path
 import gear_check as g
+from class_policy import bundle_source as class_bundle_source
+
 R=Path(__file__).resolve().parents[1];SID='aw-4';GUID='4';ITEM='4611686018427389000';OLD='4611686018427389001'
+
+
+def tuned_class_source(name, tuning):
+    behaviors = R / 'behaviors'
+    with tempfile.TemporaryDirectory() as directory:
+        fixture = Path(directory)
+        shutil.copytree(behaviors / 'classes', fixture / 'classes')
+        shutil.copyfile(behaviors / 'class-registry.lua', fixture / 'class-registry.lua')
+        module = fixture / 'classes' / (name + '.lua')
+        original = module.read_text()
+        marker = 'M.gear={}'
+        if original.count(marker) != 1:
+            raise AssertionError(f'Expected one gear tuning field in {name}')
+        module.write_text(original.replace(marker, 'M.gear=' + tuning, 1))
+        return class_bundle_source(fixture)
+
+
 def template(entry,armor=0):
  return dict(itemId=entry,available=True,itemClass=4,subclass=2,inventoryType=7,quality=2,maxCount=0,armor=armor,stats=[],damages=[],delayMs=0,resistances=[0]*6,armorComparisonKnown=True,flags=0,flags2=0,hasSpell=False,scalingDistribution=0,scalingValue=0,allowableClass=-1,allowableRace=-1,requiredLevel=1,requiredSkill=0,requiredSkillRank=0,requiredSpell=0,requiredHonorRank=0,requiredCityRank=0,requiredReputationFaction=0,requiredReputationRank=0,area=0,map=0,holiday=0)
 class Check(unittest.TestCase):
  @classmethod
  def setUpClass(cls):
   cls.bridge=g._runtime().Bridge(Path(os.environ['BUDDY_LUAPOLICY_TEST_BINARY']),R/'modules',source_bytes=8*1024*1024,value_bytes=8*1024*1024,execution_ms=1000);cls.gear=(R/'behaviors/gear.lua').read_text()
+  cls.classes=class_bundle_source(R/'behaviors')
  def setUp(self):
   equipment=[dict(slot=i,slotKnown=True) for i in range(19)];equipment[6].update(itemGuid=OLD,entry=101,metadataKnown=True,enhancementsKnown=True,hasEnhancements=False,durabilityKnown=True,durability=10,maxDurability=10)
   source=dict(itemGuid=ITEM,entry=100,stackCount=1,bag=0,slot=2,metadataKnown=True)
@@ -20,8 +42,9 @@ class Check(unittest.TestCase):
   for i,k in enumerate((414,173,118,54,136)):skills[i].update(skillId=k,value=100,maxValue=100)
   self.world=dict(self=dict(guid=GUID,present=True,classKnown=True,classId=4,raceKnown=True,raceId=1,levelKnown=True,level=20),selfSkillsKnown=True,selfSkillsRevision='3',selfSkills=skills,selfEquipmentKnown=True,selfEquipmentRevision='8')
   self.code('')
- def code(self,tuning):
-  self.source='local gear=(function()\n'+self.gear+'\nend)()\n'+tuning+'\nreturn {gear_evaluation=gear.evaluate}';self.rev=hashlib.sha256(self.source.encode()).hexdigest();self.inv['gearContext']['policyRevision']=self.rev
+ def code(self,tuning='',*,classes=None):
+  if classes is None: classes=self.classes
+  self.source=classes+'local gear=(function()\n'+self.gear+'\nend)()\n'+tuning+'\nreturn {gear_evaluation=gear.evaluate}';self.rev=hashlib.sha256(self.source.encode()).hexdigest();self.inv['gearContext']['policyRevision']=self.rev
  def evaluate(self,frame):return self.bridge.evaluate('local p=(function()\n'+self.source+'\nend)()\nreturn {decide=p.gear_evaluation}',frame)
  def check(self,entry=100,exact=None):return g.check_inventory(self.inv,session_id=SID,character_guid=GUID,item_entry=entry,item_guid=exact,world=self.world,lookup=self.templates.get,evaluate=self.evaluate,policy_revision=self.rev)
  def test_owned_actual_lua_exact_guid_source_and_worn(self):
@@ -31,7 +54,7 @@ class Check(unittest.TestCase):
   self.inv['items']=[];r=self.check();self.assertEqual(r['status'],'upgrade');self.assertFalse(r['comparisons'][0]['candidate']['owned']);self.assertIn('Hypothetical',r['candidateAssumption']);self.assertFalse(r['gameEffectClaimed']);self.assertEqual(self.check(exact=ITEM)['reason'],'exact_owned_item_not_observed')
  def test_tradeoff_and_role_weights_use_actual_actor_lua(self):
   self.inv['items']=[];self.templates[100]['stats']=[dict(type=4,value=5)];self.templates[101]['stats']=[dict(type=7,value=5)];self.assertEqual(self.check()['status'],'not_upgrade')
-  self.code('gear.class_profiles[4]={statWeights={[4]=10,[7]=0},armorWeight=0}');self.assertEqual(self.check()['status'],'upgrade')
+  self.code(classes=tuned_class_source('rogue','{statWeights={[4]=10,[7]=0},armorWeight=0}'));self.assertEqual(self.check()['status'],'upgrade')
  def test_worn_enhancements_remain_actual_and_policy_tuning_preserved(self):
   self.inv['items']=[];worn=self.inv['equipment'][6];worn.pop('enhancementsKnown');self.assertEqual(self.check()['reason'],'enhancement_context_pending')
   worn.update(enhancementsKnown=True,hasEnhancements=True);self.assertEqual(self.check()['status'],'unknown');self.code('gear.tuning.allow_enhanced_comparison=true');self.assertEqual(self.check()['status'],'unknown')

@@ -32,7 +32,7 @@ local encounter_intent = {
 }
 ` + readEncounterBundle(t)
 	ctx := context.Background()
-	host, err := behavior.NewSession(ctx, session, source)
+	host, err := behavior.NewSession(ctx, session, withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ local encounter_intent = {
 		action["targetGuid"] != "3" || action["spellId"] != float64(2050) || action["observationSequence"] != seq {
 		t.Fatalf("unexpected heal proposal: %+v", proposal.Output)
 	}
-	loaded, err := host.Reload(ctx, source+"\n-- replacement\n", revision)
+	loaded, err := host.Reload(ctx, withClassModules(source+"\n-- replacement\n"), revision)
 	if err != nil || loaded == revision {
 		t.Fatalf("reload did not install a new policy revision: %s %v", loaded, err)
 	}

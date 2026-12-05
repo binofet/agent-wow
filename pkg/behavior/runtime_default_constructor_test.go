@@ -5,12 +5,10 @@ import (
 	"time"
 )
 
-func TestNativeAndOrdinaryRuntimeConstructorDefaultsMatch(t *testing.T) {
-	// starterSpellPolicy's lazy native route constructs New(). The ordinary
-	// CLI normalizes its default source limit, then supplies zero value/time
-	// overrides to NewWithOptions. Compare the actual constructor budgets;
-	// this is not a wall-time or semantic allowance.
-	native := New()
+func TestRuntimeConstructorDefaultsMatchOrdinaryCLIOptions(t *testing.T) {
+	// The ordinary CLI normalizes the default source limit and passes zero
+	// execution and value overrides to NewWithOptions.
+	defaultRuntime := New()
 	limit, err := SourceLimit(0)
 	if err != nil {
 		t.Fatal(err)
@@ -19,7 +17,7 @@ func TestNativeAndOrdinaryRuntimeConstructorDefaultsMatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, runtime := range map[string]*Runtime{"native": native, "ordinary": ordinary} {
+	for name, runtime := range map[string]*Runtime{"default": defaultRuntime, "ordinary CLI": ordinary} {
 		bytes, inputNodes, outputNodes := runtime.valueBudget()
 		source, err := SourceLimit(runtime.sourceBytes)
 		if err != nil || source != limit || runtime.evaluationBudget() != 5*time.Millisecond || runtime.initializationBudget() != 5*time.Millisecond ||

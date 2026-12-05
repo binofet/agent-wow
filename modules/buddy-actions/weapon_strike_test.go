@@ -188,7 +188,7 @@ func TestWeaponStrikeReflectionAndLuaEnergyComboPositionChoices(t *testing.T) {
 	if row := obs.Spells["6762"]; !row.RequiresComboPoints || row.DamageModelKnown {
 		t.Fatal("finisher advertised invented combo damage", row)
 	}
-	host, err := behavior.NewSession(context.Background(), "weapon-policy", spellSelectorSource(t, ""))
+	host, err := behavior.NewSession(context.Background(), "weapon-policy", withClassModules(spellSelectorSource(t, "")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestWeaponStrikeReflectionAndLuaEnergyComboPositionChoices(t *testing.T) {
 func TestLuaInstantFilterRequiresKnownMetadataAndRejectsCastTime(t *testing.T) {
 	for _, mode := range []string{"omitted_zero", "explicit_zero", "cast_time", "unknown_metadata", "invalid_cast_time"} {
 		t.Run(mode, func(t *testing.T) {
-			host, err := behavior.NewSession(context.Background(), "instant-filter", spellSelectorSource(t, ""))
+			host, err := behavior.NewSession(context.Background(), "instant-filter", withClassModules(spellSelectorSource(t, "")))
 			if err != nil {
 				t.Fatal(err)
 			}

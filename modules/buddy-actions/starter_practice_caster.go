@@ -18,13 +18,13 @@ func (s *Service) starterNamedOffenseAvailableLocked(w *worldv1.SnapshotResponse
 
 func (s *Service) practiceCasterMechanicsLocked(w *worldv1.SnapshotResponse, target *worldv1.CreatureState, point position, rank spellcatalog.Spell) bool {
 	self := w.GetSelf()
-	return s.starterNamedOffenseAvailableLocked(w, target) && (self.ClassId == 5 || self.ClassId == 8) &&
+	return s.starterNamedOffenseAvailableLocked(w, target) &&
 		observedOffenseCaster(self) && rank.Capability().Kind == spellcatalog.Damage &&
 		s.offenseRankReadyLocked(self, rank) && offenseLineInRange(s.pos, point, rank)
 }
 
 func (s *Service) practiceCasterWriteAllowedLocked(ctx context.Context, targetGUID uint64, spell uint32) bool {
-	w, target, point, valid := s.practiceOffenseAuthorityLocked(ctx, targetGUID)
+	w, target, point, valid := s.practiceOffenseAuthorityLocked(ctx, targetGUID, "caster")
 	if !valid {
 		return false
 	}
@@ -32,7 +32,7 @@ func (s *Service) practiceCasterWriteAllowedLocked(ctx context.Context, targetGU
 	if !selected.valid || selected.kind != "cast" || selected.spell.ID != spell {
 		return false
 	}
-	w, target, point, valid = s.practiceOffenseAuthorityLocked(ctx, targetGUID)
+	w, target, point, valid = s.practiceOffenseAuthorityLocked(ctx, targetGUID, "caster")
 	return valid && s.starterSpellFactsMatchLocked(selected, w, target, point) &&
 		s.practiceCasterMechanicsLocked(w, target, point, selected.spell)
 }

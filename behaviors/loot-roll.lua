@@ -1,3 +1,4 @@
+local classes=assert(encounter_classes,"class policy closure required")
 -- This policy compares observed gear. The native roll capability owns the
 -- immutable offer, current body/visit, deadline, one vote and server receipt.
 -- Joel's assigned disenchanter is the verified Mira body GUID4. This role is
@@ -11,7 +12,6 @@ local state = {reservations = {}}
 local UINT32 = 4294967295
 local armor_slots = {[1]=0,[3]=2,[5]=4,[20]=4,[6]=5,[7]=6,[8]=7,[9]=8,[10]=9,[16]=14}
 local armor_skills = {[1]=415,[2]=414,[3]=413,[4]=293}
-local max_armor = {[1]=4,[2]=4,[3]=3,[4]=2,[5]=1,[6]=4,[7]=3,[8]=1,[9]=1,[11]=2}
 
 local function uint(n, limit)
     return type(n)=="number" and n>=0 and n<=limit and n==math.floor(n)
@@ -89,11 +89,13 @@ local function classification(view,offer,templates,gear)
     local player=view.player
     if type(player)~="table" or player.guid~=view.selfGuid or player.present~=true or player.mapKnown~=true or
         (player.mapId or 0)~=(offer.mapId or 0) or player.classKnown~=true or player.raceKnown~=true or player.levelKnown~=true or
-        not uint(player.classId,11) or not max_armor[player.classId] or not uint(player.raceId,11) or player.raceId==0 or
+        not uint(player.classId,11) or not classes.get(player.classId) or not uint(player.raceId,11) or player.raceId==0 or
         not uint(player.level,UINT32) or player.level==0 then return "unknown" end
+    local armor=classes.get(player.classId).max_armor
+    if next.kind=="armor" and (not uint(armor,4) or armor<1) then return "unknown" end
     if not uint(item.allowableClass,UINT32) or not uint(item.allowableRace,UINT32) then return "unknown" end
     if not bit(item.allowableClass,player.classId-1) or not bit(item.allowableRace,player.raceId-1) or
-        next.kind=="armor" and item.subclass>max_armor[player.classId] then return "not_useful" end
+        next.kind=="armor" and item.subclass>armor then return "not_useful" end
     for _,field in ipairs({"requiredSpell","requiredHonorRank","requiredCityRank","requiredReputationFaction","requiredReputationRank"}) do
         if (item[field] or 0)~=0 then return "unknown" end
     end

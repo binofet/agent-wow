@@ -7,7 +7,7 @@ local tuning={drink_below_percent=95,drink_until_percent=100,drink_reserve=0,
 local state={}
 local inventory,inventory_sequence,encounter_sequence
 -- Rogues prepare buff food outdoors too; absent class choices retain the default.
-local class_food_policy={[4]={food_only_in_dungeons=false}}
+local classes=assert(encounter_classes,"class policy closure required")
 local function number(v) return type(v)=="number" and v==v and v-v==0 end
 local function value(v) return tonumber(v) or 0 end
 local function guid(v) return type(v)=="string" and #v>0 and v~="0" end
@@ -55,7 +55,7 @@ function M.choose(view,obs,requested,fallback_food)
   end
   local food_only_in_dungeons=tuning.food_only_in_dungeons
   local class_policy
-  if self.classKnown==true then class_policy=class_food_policy[self.classId] end
+  if self.classKnown==true then local class=classes.get(self.classId);class_policy=class and class.consumables end
   if class_policy and class_policy.food_only_in_dungeons~=nil then
     food_only_in_dungeons=class_policy.food_only_in_dungeons
   end

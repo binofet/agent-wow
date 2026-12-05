@@ -229,6 +229,67 @@ class CoachTests(unittest.TestCase):
         self.assertEqual(resumed.step()["phase"], "complete")
         self.assertEqual(len(self.mutations(realm)), before)
 
+    def test_practice_wire_admission_refusal_releases_only_known_no_write(self):
+        class Response:
+            def __init__(self, value):
+                self.value = value
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def read(self, limit):
+                return json.dumps(self.value).encode()
+
+        for status, message, module, method, known in (
+            ("FailedPrecondition", "current Lua class practice profile unavailable", "buddy-actions", "practice", True),
+            ("FailedPrecondition", ["wrapped native message"], "buddy-actions", "practice", False),
+            ("FailedPrecondition", {"status": "not decoded"}, "buddy-actions", "practice", False),
+            ("Unknown", "current Lua class practice profile unavailable", "buddy-actions", "practice", False),
+            ("DeadlineExceeded", "current Lua class practice profile unavailable", "buddy-actions", "practice", False),
+            ("FailedPrecondition", "practice stop is unconfirmed", "buddy-actions", "practice", False),
+            ("FailedPrecondition", "current Lua class practice profile unavailable", "buddy-quests", "practice", False),
+            ("FailedPrecondition", "current Lua class practice profile unavailable", "buddy-actions", "other", False),
+        ):
+            with self.subTest(status=status, message=message, module=module, method=method):
+                realm = Realm()
+                realm.add(33)
+                realm.loot.update(enabled=True, phase="idle")
+                coach, _, saved = self.rig(realm)
+                wire = progress.RPC("http://127.0.0.1:8192/rpc")
+                requests = []
+                class Opener:
+                    def open(self, req, timeout):
+                        request = json.loads(req.data)
+                        requests.append(request)
+                        return Response({"id": request["id"], "error": {"code": -32000,
+                            "message": "native refusal", "data": {"module": module, "method": method,
+                            "grpc_status": status, "grpc_message": message}}})
+                wire.opener = Opener()
+                original = realm.call
+                def call(name, params):
+                    if name == "buddy-actions.practice":
+                        return wire.call(name, params)
+                    return original(name, params)
+                realm.call = call
+                coach.step()
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["method"], "buddy-actions.practice")
+                self.assertEqual(requests[0]["params"], {"enabled": True})
+                self.assertEqual(coach.data["pending"] is None, known)
+                resumed, _, _ = self.rig(realm, saved[-1])
+                if known:
+                    # A genuinely later learned toolkit can now admit the ordinary intent.
+                    realm.call = original
+                    resumed.step()
+                    self.assertTrue(realm.actions["practicing"])
+                    self.assertEqual(sum(m == "buddy-actions.practice" for m, _ in realm.calls), 1)
+                    self.assertEqual(resumed.data["reservations"][0]["outcome"], "admission_rejected_no_write")
+                else:
+                    for _ in range(3):
+                        resumed.step()
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(resumed.data["reservations"][0]["outcome"], "unconfirmed_no_retry")
+
     def test_reservation_exists_before_mutation_and_lost_accept_reconciles_without_retry(self):
         realm = Realm()
         realm.add(7)
@@ -397,13 +458,14 @@ class CoachTests(unittest.TestCase):
         self.advance(coach, until=lambda status: 33 in realm.active)
         self.assertEqual(sum(m == "buddy-quests.accept" for m, _ in realm.calls), 1)
 
-    def test_missing_fireball_blocks_training_without_trainer_movement(self):
+    def test_missing_legacy_fireball_flag_defers_to_lua_practice_admission(self):
         coach, realm, _ = self.rig()
         realm.add(33)
         realm.loot.update(enabled=True, phase="idle")
         realm.actions["knownFireball"] = False
-        self.assertEqual(coach.step()["phase"], "blocked_training_required_fireball")
-        self.assertEqual(self.mutations(realm), [])
+        coach.step()
+        self.assertEqual([(m,p) for m,p in realm.calls if m=="buddy-actions.practice"],
+                         [("buddy-actions.practice", {"enabled": True})])
 
     def test_unconfirmed_reward_is_not_completion_and_is_never_reclaimed(self):
         coach, realm, saved = self.rig()

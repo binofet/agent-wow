@@ -27,7 +27,7 @@ func TestWarlockShadowBoltUsesVerifiedRankManaAndActualClass(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := state(t, s)
-	if lastCast(f) != 686 || !got.KnownShadowBolt || got.ClassName != "warlock" || got.CombatStyle != "warlock_shadow_bolt" || got.CombatSpellId != 686 || got.HealAttempts != 0 || got.ShadowBoltDamageEvents != 0 {
+	if lastCast(f) != 686 || !got.KnownShadowBolt || got.ClassName != "warlock" || got.CombatStyle != "lua" || got.CombatSpellId != 0 || got.HealAttempts != 0 || got.ShadowBoltDamageEvents != 0 {
 		t.Fatal(got, f.packets)
 	}
 	rank := s.selectedSpellLocked(shadowBolt)

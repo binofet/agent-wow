@@ -1,3 +1,4 @@
+local classes=assert(encounter_classes,"class policy closure required")
 -- Model-editable encounter knowledge. Engage means assist/focus, not pull.
 -- A deliberate `engage {pull=true}` overrides this default for that exact GUID.
 -- The exact current explicit cast_spell proposal also wins; automatic casts do not.
@@ -79,7 +80,7 @@ local function caster_standoff(obs)
     if tank or obs.mapId~=sonic.mapId or
        (obs.navigation or {}).motionUnconfirmed==true or not self or
        self.movementKnown~=true or self.swimming==true or type(self.groundRunSpeed)~="number" or self.groundRunSpeed<=0 or
-       self.classKnown~=true or self.classId~=5 and self.classId~=8 and self.classId~=9 or
+       not classes.for_player(self) or not classes.for_player(self).caster_prior or
        self.aliveKnown~=true or self.alive~=true or self.mapKnown~=true or self.mapId~=obs.mapId or
        self.positionInferred==true or not encounter_movement or not encounter_movement.current_pose(self) then return end
     local prior
@@ -91,13 +92,14 @@ local function caster_standoff(obs)
         if obs.hostTargetRangeBandSupported==true and fighting_carrier(obs,id,n,sonic) then prior=sonic end
     end
     if not prior then return end
-    local capability=self.classId==5 and "heal" or "offense"
+    local caster_policy=classes.for_player(self).caster_prior
+    local capability=caster_policy.capability
     local reach=0
     for _,spell in pairs(obs.spells or {}) do
         if spell.known==true and spell.metadataKnown==true and spell.capability==capability and spell.weaponStrike~=true and
            type(spell.maxRange)=="number" and spell.maxRange>reach then reach=spell.maxRange end
     end
-    if self.classId~=5 then return prior,nil,reach>0 and reach or nil end
+    if not caster_policy.anchor_healing then return prior,nil,reach>0 and reach or nil end
     -- Use a currently visible party tank. The followed owner is the ordinary
     -- party's anchor when its roster carries no tank assignment.
     local group=(obs.party or {}).group or {}

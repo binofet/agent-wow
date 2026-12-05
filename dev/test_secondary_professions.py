@@ -13,6 +13,8 @@ import types
 import unittest
 from unittest import mock
 
+from profession_policy import bundle_source
+
 loader = importlib.machinery.SourceFileLoader("secondary_professions_test", str(Path(__file__).with_name("secondary-professions")))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 m = importlib.util.module_from_spec(spec)
@@ -26,7 +28,7 @@ BINARY = Path(os.environ.get("BUDDY_LUAPOLICY_BINARY",
 def accepted_source():
     # An actor publication fixture, not a fallback used by the consumer.
     gathering = (ROOT / "behaviors/gathering.lua").read_text()
-    return ("local gathering=(function()\n" + gathering + "\nend)()\n"
+    return bundle_source(ROOT / "behaviors") + ("local gathering=(function()\n" + gathering + "\nend)()\n"
             "return {decide=function() return {} end, "
             "profession_practice_choice=gathering.practice_choice}\n")
 
@@ -37,7 +39,8 @@ def initial_state():
             "spellsKnown": True, "backpackKnown": True, "backpackRevision": "11",
             "inventoryKnown": True, "inventoryRevision": "23", "recipes": [
                 {"skillId": skill, "spellId": spell, "known": True, "ready": True, "requirementsVerified": True}
-                for spell, skill in m.CATALOG.items()]}
+                for spell, skill in ((3275, 129), (2538, 185), (2540, 185), (7620, 356),
+                                    (8613, 393), (2366, 182), (13262, 333))]}
 
 
 class Clock:
@@ -250,9 +253,11 @@ class SecondaryProfessionTests(unittest.TestCase):
     def test_same_body_accepted_lua_edit_changes_the_exact_selected_recipe(self):
         original, revision = self.http.source, self.http.source_revision
         self.assertEqual(self.practice()["phase"], "bounded_practice_finished")
-        tuned = original.replace(
-            'local practice_tuning={spells={["3275"]=129,["2538"]=185,["2540"]=185,["7620"]=356}}',
-            "local practice_tuning={spells={[7620]=356}}", 1)
+        tuned = original
+        for spell in (3275, 2538, 2540):
+            prefix = f'["{spell}"] = {{mode = "craft", practice = '
+            self.assertIn(prefix + "true", tuned)
+            tuned = tuned.replace(prefix + "true", prefix + "false", 1)
         self.assertNotEqual(tuned, original)
         self.http.publish(tuned)
         with mock.patch.object(m.Path, "read_text", side_effect=AssertionError("FILE chooser fallback is forbidden")):
@@ -291,6 +296,26 @@ class SecondaryProfessionTests(unittest.TestCase):
         facts["professionState"]["recipes"][0]["ready"] = False
         self.assertEqual(policy.evaluate(facts),
             dict(status="blocked", reason="no_currently_ready_known_recipe"))
+
+    def test_additional_unconfigured_native_recipe_preserves_ready_practice(self):
+        self.http.state["recipes"].append(
+            dict(skillId=186, spellId=44444, known=True, ready=True, requirementsVerified=True))
+        result = self.practice()
+        self.assertEqual(result["phase"], "bounded_practice_finished")
+        attempts = [row["params"] for row in self.http.calls if row["method"] == "buddy-professions.attempt"]
+        self.assertEqual([(row["skillId"], row["spellId"]) for row in attempts], [(129, 3275)])
+
+    def test_edited_policy_cannot_dispatch_an_unready_native_recipe(self):
+        self.http.state["recipes"][0]["ready"] = False
+        self.http.publish("""
+return {profession_practice_choice=function()
+    return {status="selected",skillId=129,spellId=3275}
+end}
+""")
+        result = self.practice()
+        self.assertEqual(result["phase"], "blocked")
+        self.assertEqual(result["reason"], "accepted_profession_choice_not_current_recipe")
+        self.assertNotIn("buddy-professions.attempt", self.http.methods())
 
     def test_full_maintained_encounter_bundle_exports_the_same_practice_choice(self):
         self.http.source = subprocess.check_output(
@@ -582,7 +607,7 @@ class SecondaryProfessionTests(unittest.TestCase):
         self.assertEqual(events.count("cancel"), 1)
 
     def test_failed_directory_barrier_forbids_mutation(self):
-        self.path.parent.mkdir()
+        self.path.parent.mkdir(mode=0o700)
         original_fsync = m.os.fsync
 
         def fail_directory(descriptor):

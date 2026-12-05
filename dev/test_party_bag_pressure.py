@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 import party_bag_pressure as bags
+from class_policy import bundle_source as class_bundle_source
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,8 @@ class BagPressureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         parts = [('disposal', 'item-disposal.lua'), ('gear', 'gear.lua'), ('supply', 'mana-supply.lua')]
-        cls.source = ''.join('local ' + name + '=(function()\n' + (ROOT / 'behaviors' / file).read_text()
+        cls.source = class_bundle_source(ROOT / 'behaviors') + ''.join(
+            'local ' + name + '=(function()\n' + (ROOT / 'behaviors' / file).read_text()
             + '\nend)()\n' for name, file in parts)
         cls.source += 'return {mana_supply_plan=function(input)return supply.plan(input,disposal,gear)end}'
         cls.bridge = bags.runtime.Bridge(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY', ROOT / 'data/bin/luapolicy'),

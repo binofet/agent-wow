@@ -33,7 +33,7 @@ func TestEncounterKeepsFightingAfterOriginalVictimDiesAndReloads(t *testing.T) {
 	delete(o.Engagement, fallbackGUID(fallbackNPC))
 	p.expectOffense(p.observe(o), "engaged_defense", fallbackNPC, 133)
 	revision := p.host.Status().Revision
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- memory survives policy edits\n", revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- memory survives policy edits\n"), revision); err != nil {
 		t.Fatal(err)
 	}
 	p.expectOffense(p.observe(o), "engaged_defense", fallbackNPC, 133)
@@ -97,7 +97,7 @@ func TestEncounterResetLifecycleRetainsQueueAndDoesNotChaseAfterWipe(t *testing.
 					t.Fatal("reset NPC was automatically repulled", out)
 				}
 				revision := p.host.Status().Revision
-				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- reset lifecycle survives reload\n", revision); err != nil {
+				if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- reset lifecycle survives reload\n"), revision); err != nil {
 					t.Fatal(err)
 				}
 				p.expectNoAction(p.observe(o))

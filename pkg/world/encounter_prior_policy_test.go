@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -21,7 +22,7 @@ func withStandingRange(source string) string {
 
 func standingRangePolicy(t *testing.T, prefix string) *fallbackPolicyTest {
 	t.Helper()
-	host, err := behavior.NewSession(context.Background(), fallbackSession, prefix+withStandingRange(readEncounterBundle(t)))
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(prefix+withStandingRange(readEncounterBundle(t))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +251,7 @@ func TestEncounterPriorStaleObservationAndCancellationScope(t *testing.T) {
 		}
 		return string(b)
 	}
-	source := "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
+	source := classassets.ClassPolicySource + "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
 end)()
 return {on_event=commands.on_event,export_state=commands.export_state,import_state=commands.import_state,decide=function(frame)
  local obs={sessionId="fixture",selfGuid="4",mapId=349,visitId="1",targets={a={guid="9",entry=12222,present=true,aliveKnown=true,alive=true}}}
@@ -272,7 +273,7 @@ return {on_event=commands.on_event,export_state=commands.export_state,import_sta
  obs.sessionId="new-body";obs.selfGuid="5";capture();local bodyTransition=active(600006)
  return {first=first,checkpoint=checkpoint,expired=expired,later=later,cancelled=cancelled,visitTransition=visitTransition,visitCancelled=visitCancelled,bodyTransition=bodyTransition}
 end}`
-	host, e := behavior.NewSession(context.Background(), "prior-lifecycle", source)
+	host, e := behavior.NewSession(context.Background(), "prior-lifecycle", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -321,7 +322,7 @@ func TestEncounterPriorReacquireUnknownRetainsSelectedLeaseHorizon(t *testing.T)
 		}
 		return string(b)
 	}
-	source := "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
+	source := classassets.ClassPolicySource + "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
 end)()
 return {on_event=commands.on_event,export_state=commands.export_state,import_state=commands.import_state,decide=function(frame)
  local owner="ranged:maraudon_sludge_backline"
@@ -348,7 +349,7 @@ return {on_event=commands.on_event,export_state=commands.export_state,import_sta
  local later,status=step(600003,true)
  return {oldHorizon=oldHorizon,newHorizon=newHorizon,unselected=unselected.action,reacquire=reacquire.action,later=later.action,phase=status.phase}
 end}`
-	host, e := behavior.NewSession(context.Background(), "prior-renewal", source)
+	host, e := behavior.NewSession(context.Background(), "prior-renewal", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -376,7 +377,7 @@ func TestStandingPriorFreshObservationsTuningAndExplicitOverlay(t *testing.T) {
 		}
 		return string(b)
 	}
-	source := "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
+	source := classassets.ClassPolicySource + "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
 end)()
 return {on_event=commands.on_event,export_state=commands.export_state,import_state=commands.import_state,decide=function(frame)
  local obs={sessionId="fixture",selfGuid="4",mapId=349,visitId="1",targets={a={guid="9",entry=12222,present=true,aliveKnown=true,alive=true}}}
@@ -410,7 +411,7 @@ return {on_event=commands.on_event,export_state=commands.export_state,import_sta
   cancelled=cancelled~=nil,stillcancelled=stillcancelled~=nil,nextVisit=nextVisit~=nil,nextBody=nextBody~=nil,
   checkpoint=commands.import_state(commands.export_state())}
 end}`
-	host, e := behavior.NewSession(context.Background(), "standing-prior", source)
+	host, e := behavior.NewSession(context.Background(), "standing-prior", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -442,7 +443,7 @@ func TestStandingPriorRefreshCannotMoveCommittedUnknownLeaseHorizon(t *testing.T
 		}
 		return string(b)
 	}
-	source := "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
+	source := classassets.ClassPolicySource + "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
 end)()
 return {on_event=commands.on_event,export_state=commands.export_state,import_state=commands.import_state,decide=function(frame)
  local owner="ranged:maraudon_sludge_backline"
@@ -469,7 +470,7 @@ return {on_event=commands.on_event,export_state=commands.export_state,import_sta
  return {held=held.action,phase=status.phase,horizon=horizon,eligible=eligible.action,unselected=unselected,
  selected=selected.action,freshHorizon=freshHorizon,later=later.action,laterPhase=laterStatus.phase}
 end}`
-	host, e := behavior.NewSession(context.Background(), "standing-unknown", source)
+	host, e := behavior.NewSession(context.Background(), "standing-unknown", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -497,7 +498,7 @@ func TestStandingPriorAcceptedTuningReloadAndLegacyFiniteMigration(t *testing.T)
 		}
 		return string(b)
 	}
-	source := "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
+	source := classassets.ClassPolicySource + "local encounter_priors=(function()\n" + withStandingRange(read("encounter-priors.lua")) + "\nend)()\nlocal commands=(function()\n" + read("encounter-commands.lua") + `
 end)()
 return {on_event=commands.on_event,export_state=commands.export_state,import_state=commands.import_state,decide=function(frame)
  local obs={sessionId=frame.session_id,selfGuid="4",mapId=349,visitId="1",targets={a={guid="9",entry=12222,present=true,aliveKnown=true,alive=true}}}
@@ -508,7 +509,7 @@ return {on_event=commands.on_event,export_state=commands.export_state,import_sta
  local row,status=commands.ranged_stance(obs,{session_id=frame.session_id,input={observationSequence=frame.input.sequence},clock={monotonicMs=frame.input.now,unixMs=frame.input.now}})
  return {row=row,status=status}
 end}`
-	host, e := behavior.NewSession(context.Background(), "tuning-reload", source)
+	host, e := behavior.NewSession(context.Background(), "tuning-reload", withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -525,7 +526,7 @@ end}`
 	if changed == source {
 		t.Fatal("editable prior tuning not found")
 	}
-	if _, e = host.Reload(context.Background(), changed, host.Status().Revision); e != nil {
+	if _, e = host.Reload(context.Background(), withClassModules(changed), host.Status().Revision); e != nil {
 		t.Fatal(e)
 	}
 	d, e = host.Decide(context.Background(), map[string]any{"now": float64(1), "sequence": "2"})
@@ -557,7 +558,7 @@ end}`
 
 func TestStandingPriorRealOldNativeEntryRetreatsAfterTenMinuteBoundary(t *testing.T) {
 	source := strings.Replace(withStandingRange(readEncounterBundle(t)), "local function decide(frame)", "local function decide(frame)\nframe.clock={monotonicMs=frame.input.fixtureClock or 0,unixMs=frame.input.fixtureClock or 0}", 1)
-	host, e := behavior.NewSession(context.Background(), fallbackSession, source)
+	host, e := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -622,7 +623,7 @@ func TestStandingPriorRealOldNativeEntryRetreatsAfterTenMinuteBoundary(t *testin
 	if changed == source {
 		t.Fatal("prior source tuning not found")
 	}
-	if _, e = p.host.Reload(context.Background(), changed, p.host.Status().Revision); e != nil {
+	if _, e = p.host.Reload(context.Background(), withClassModules(changed), p.host.Status().Revision); e != nil {
 		t.Fatal(e)
 	}
 	seq = observeRanged(t, p, o, false)
@@ -867,7 +868,7 @@ func TestCreepingSludgeKeepsReadyRangedDamageAndOrdinaryCare(t *testing.T) {
 	for _, kind := range []string{"cast", "shoot", "shot_refused", "shot_not_dispatched", "shot_unknown", "inside", "not_ready", "no_ranged_option", "normal_melee", "heal"} {
 		t.Run(kind, func(t *testing.T) {
 			source := strings.Replace(readEncounterBundle(t), "local function decide(frame)", "local function decide(frame)\nif frame.input.testUnixMs then frame.clock.unixMs=frame.input.testUnixMs end", 1)
-			host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+			host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -932,7 +933,7 @@ func TestCreepingSludgeKeepsReadyRangedDamageAndOrdinaryCare(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if _, err = p.host.Reload(context.Background(), source+"\n-- retained shot", p.host.Status().Revision); err != nil {
+					if _, err = p.host.Reload(context.Background(), withClassModules(source+"\n-- retained shot"), p.host.Status().Revision); err != nil {
 						t.Fatal(err)
 					}
 					again := p.decide(observeRanged(t, p, o, false))

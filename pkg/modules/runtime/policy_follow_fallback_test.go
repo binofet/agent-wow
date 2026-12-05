@@ -205,11 +205,11 @@ func TestPolicyFollowFallbackUsesCurrentFullBundleWithoutAdvancingSession(t *tes
 	if _, err := host.Reload(ctx, "return {", initialRevision); err == nil || host.followFallback.Load() != oldCache {
 		t.Fatal("broken Lua changed the accepted fallback source", err)
 	}
-	changed := strings.Replace(source, "[8]={5.1,.2}", "[8]={7.1,.2}", 1)
+	changed := strings.Replace(source, "M.follow_offset={5.1,.2}", "M.follow_offset={7.1,.2}", 1)
 	changed = strings.Replace(changed, "local near_stop, near_limit = 3,30", "local near_stop, near_limit = 2,30", 1)
 	changed = strings.Replace(changed, "local portal_ahead, portal_side = {8,12,16}, {-6,6}",
 		"local portal_ahead, portal_side = {8,12,16}, {6,-6}", 1)
-	if changed == source || strings.Contains(changed, "[8]={5.1,.2}") ||
+	if changed == source || strings.Contains(changed, "M.follow_offset={5.1,.2}") ||
 		strings.Contains(changed, "local near_stop, near_limit = 3,30") || strings.Contains(changed, "local portal_ahead, portal_side = {8,12,16}, {-6,6}") {
 		t.Fatal("test did not update all three editable follow choices")
 	}

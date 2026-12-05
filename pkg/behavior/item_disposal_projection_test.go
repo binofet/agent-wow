@@ -29,6 +29,7 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+sys.path.insert(0,str(Path(sys.argv[1]).resolve().parent))
 spec = importlib.util.spec_from_file_location("checked_item_disposal", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

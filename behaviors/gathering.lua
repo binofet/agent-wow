@@ -18,6 +18,15 @@ local function point(p)
     return true
 end
 local function distance(a,b) return math.sqrt((n(a.x)-n(b.x))^2+(n(a.y)-n(b.y))^2+(n(a.z)-n(b.z))^2) end
+local harvest_tuning={approachDistance=40,ownerDistance=60,maxHeight=1.5,castDistance=3,
+    arrivalDistance=2.5,minimumHealth=85,attackAgeMs=5000,ownerMovementAgeMs=2000,preferNearest=true}
+local function definition(r)
+    local registry=encounter_professions
+    local skill=registry and registry.bySkill[r.skillId]
+    local gathering=skill and skill.gathering
+    if gathering and (r.targetKind==nil or r.targetKind==gathering.targetKind)
+       and registry.recipe(r.skillId,r.spellId) then return gathering end
+end
 local function config(c,f)
     local p=f.data.resources and f.data or c.state.goal.params
     assert(type(p.resources)=="table" and #p.resources>0 and #p.resources<=4,"bounded gathering resources required")
@@ -34,11 +43,11 @@ local function config(c,f)
     assert(type(prefix)=="string" and #prefix>0 and #prefix<=48,"bounded native request prefix required")
     return p,limit,range,prefix
 end
-local function safe(c,lease)
+local function body_safe(c)
     local a,w=c.observations.actions or {},(c.observations.world or {}).self or {}
-    if not same(c,a) or not eq(w.guid,c.state.body.selfGuid) or not w.present or not w.aliveKnown or not w.alive
+    if not eq(w.guid,c.state.body.selfGuid) or not w.present or not w.aliveKnown or not w.alive
        or not w.healthKnown or n(w.health)<=0 or n(w.maxHealth)<=0 or n(w.health)>n(w.maxHealth)
-       or n(w.health)/n(w.maxHealth)<0.85 or not w.unitFlagsKnown or not w.mapKnown then return false end
+       or n(w.health)*100<n(w.maxHealth)*harvest_tuning.minimumHealth or not w.unitFlagsKnown or not w.mapKnown then return false end
     for _,bit in ipairs({1,4,0x40000,0x80000,0x100000,0x400000,0x800000,0x1000000,0x2000000,0x8000000}) do
         if flag(w.unitFlags,bit) then return false end
     end
@@ -46,9 +55,13 @@ local function safe(c,lease)
     if not w.movementFlagsKnown or movement<0 or movement>=0x80000000
        or movement%0x10000000>0x1ff or n(w.extraMovementFlags)~=0 then return false end
     local p=a.position or {}
-    return p.known and point(p) and eq(p.mapId or 0,w.mapId or 0) and not a.moving and not a.traveling
-       and not a.motionUnconfirmed and not a.castPending and not a.autoAttacking and not a.autoAttackRequested
-       and not a.autoAttackUnconfirmed and not a.practicing and not (a.recovery or {}).active
+    return p.known and point(p) and eq(p.mapId or 0,w.mapId or 0)
+end
+local function safe(c,lease)
+    local a=c.observations.actions or {}
+    return same(c,a) and body_safe(c) and not a.moving and not a.traveling and not a.motionUnconfirmed
+       and not a.castPending and not a.autoAttacking and not a.autoAttackRequested and not a.autoAttackUnconfirmed
+       and not a.practicing and not (a.recovery or {}).active
        and ((a.interactionOwner or "")=="" or lease and a.interactionOwner=="exploration" and a.interactionHarvest)
 end
 local function settled(s)
@@ -59,6 +72,7 @@ local function settled(s)
         or o.status=="SERVER_REJECTED" or o.status=="CANCELLED")
 end
 local function known(s,r)
+    if not definition(r) then return false end
     if not s.skillsKnown or not s.spellsKnown or not s.inventoryKnown or n(s.inventoryRevision)<=0
        or n(s.skillsRevision)<=0 or n(s.revision)<=0 or not settled(s) then return false end
     local rank,recipe
@@ -73,16 +87,22 @@ local function known(s,r)
     return rank and rank>0 and recipe and recipe.known and recipe.requirementsVerified and rank,recipe
 end
 local function source(row,r)
-    return row[r.targetKind=="corpse" and "creature" or "object"]
+    local d=definition(r)
+    return d and type(row)=="table" and row[d.subject]
 end
-local function rows(s,r) return s[r.targetKind=="corpse" and "skinningTargets" or "herbTargets"] or {} end
-local function qualified(c,row,r,range)
+local function rows(s,r)
+    local d=definition(r)
+    return d and s[d.rows] or {}
+end
+local function qualified(c,row,r,range,owner,traveling)
     local t=source(row,r);local p=(c.observations.actions or {}).position or {}
-    if not row.approachable or type(t)~="table" or not id(t.guid) or n(t.entry)<=0 or not t.present
+    if type(t)~="table" or not traveling and row.approachable~=true or not id(t.guid) or n(t.entry)<=0 or not t.present
        or not t.positionKnown or not point(t) or n(t.positionRevision)<=0 or not p.known or not point(p)
-       or not eq(t.mapId or 0,p.mapId or 0) or distance(t,p)>range or math.abs(n(t.z)-n(p.z))>1.5 then return false end
-    if r.targetKind=="corpse" and (not row.fullyLootedObserved or not t.aliveKnown or t.alive
+       or not eq(t.mapId or 0,p.mapId or 0) or not traveling and (distance(t,p)>range or math.abs(n(t.z)-n(p.z))>harvest_tuning.maxHeight)
+       or owner and distance(t,owner)>harvest_tuning.ownerDistance then return false end
+    if definition(r).targetKind=="corpse" and (not row.fullyLootedObserved or not t.aliveKnown or t.alive
        or not t.healthKnown or n(t.health)~=0) then return false end
+    if owner and definition(r).targetKind=="node" and n(row.lockId)<=0 then return false end
     return true
 end
 local function exact(c,f,s,range)
@@ -107,26 +127,120 @@ local function attempted(c,guid)
     for _,row in ipairs(c.memory.gatheringAttempts or {}) do if eq(row.targetGuid,guid) then return true end end
     return false
 end
-local function select(c,p,range)
+local function guid_before(a,b)
+    return #a<#b or #a==#b and a<b
+end
+local function preferred(d,guid,previous)
+    return not previous or (harvest_tuning.preferNearest and d<previous.distance
+        or not harvest_tuning.preferNearest and d>previous.distance)
+        or d==previous.distance and guid_before(guid,previous.target.guid)
+end
+local function select(c,p,range,owner)
     local s=c.observations.professions or {}
     if not same(c,s) then return nil,"gathering_body_observations_unknown" end
     if not settled(s) then return nil,"gathering_prior_operation_unsettled" end
-    local selected
+    local selected,unavailable
     for _,r in ipairs(p.resources) do
         local rank=known(s,r)
         local candidates=rows(s,r)
-        if #candidates>32 then return nil,"gathering_target_bound" end
+        if type(candidates)~="table" or #candidates>32 then return nil,"gathering_target_bound" end
         if rank then for _,row in ipairs(candidates) do
             local t=source(row,r)
-            if qualified(c,row,r,range) and rank>=n(row.requiredSkill) and not attempted(c,t.guid) then
+            if qualified(c,row,r,range,owner) and rank>=n(row.requiredSkill) and not attempted(c,t.guid) then
                 local d=distance(t,c.observations.actions.position)
-                if not selected or d<selected.distance or d==selected.distance and t.guid<selected.target.guid then
+                if preferred(d,t.guid,selected) then
                     selected={target=t,resource=r,distance=d}
+                end
+            elseif owner and definition(r).targetKind=="corpse" and type(t)=="table" and id(t.guid)
+               and t.present and t.positionKnown and point(t)
+               and eq(t.mapId or 0,c.observations.actions.position.mapId or 0) then
+                local d=distance(t,c.observations.actions.position)
+                if d<=range and preferred(d,t.guid,unavailable) then
+                    unavailable={target=t,distance=d,reason=row.approachReason or row.reason}
                 end
             end
         end end
     end
-    return selected,"no_verified_gathering_opportunity"
+    return selected,"no_verified_gathering_opportunity",unavailable and unavailable.reason
+end
+local function party_ready(c,input)
+    local w,a=c.observations.world,c.observations.actions
+    if a.sessionId and not same(c,a) or not body_safe(c) then return nil,"own_state_unsafe" end
+    if a.practicing or a.castPending or a.autoAttacking or a.autoAttackRequested or a.autoAttackUnconfirmed
+       or a.motionUnconfirmed or (a.recovery or {}).active then return nil,"active_actions" end
+    if not input.traveling and (a.traveling or a.moving and not (input.allowFollowMotion and a.following)) then
+        return nil,"stopped_movement"
+    end
+    local owner=w.owner or {}
+    local movement=n(owner.movementFlags)
+    if not owner.present or not owner.positionKnown or not point(owner) or not eq(owner.guid,input.ownerGuid)
+       or not owner.movementFlagsKnown or movement<0 or movement>=0x80000000 or movement%0x10000000>0x1ff
+       or movement%256~=0 and n(owner.positionAgeMs)>harvest_tuning.ownerMovementAgeMs
+       or not eq(owner.mapId or 0,(w.self or {}).mapId or 0) then return nil,"owner_not_stopped" end
+    if distance(owner,a.position)>harvest_tuning.ownerDistance then return nil,"owner_too_far" end
+    local protected,health={},{}
+    for _,guid in ipairs(input.onlinePartyGuids) do protected[guid]=true end
+    local function observed(player)
+        local guid=tostring(player.guid or "")
+        if not player.present or not protected[guid] then return true end
+        if not player.unitFlagsKnown or flag(player.unitFlags,0x80000) or not player.aliveKnown or not player.alive
+           or not player.healthKnown or n(player.maxHealth)<=0 or n(player.health)>n(player.maxHealth)
+           or n(player.health)*100<n(player.maxHealth)*harvest_tuning.minimumHealth then return false end
+        health[guid]=n(player.health)
+        return true
+    end
+    if not observed(w.self or {}) or not observed(owner) then return nil,"combat_or_healing" end
+    for _,player in ipairs(w.nearbyPlayers or {}) do
+        if not observed(player) then return nil,"combat_or_healing" end
+    end
+    for guid,hp in pairs(input.previousHealth or {}) do
+        if not health[guid] or health[guid]<hp then return nil,"combat_or_healing" end
+    end
+    for _,enemy in ipairs(w.nearbyCreatures or {}) do
+        if enemy.present and enemy.alive and enemy.attackVictimKnown and protected[tostring(enemy.attackVictimGuid or "")]
+           and n(enemy.attackAgeMs)<=harvest_tuning.attackAgeMs then return nil,"active_attacker" end
+    end
+    return health
+end
+local function harvest_choice(input)
+    local function blocked(reason) return {status="blocked",reason=reason} end
+    local r,s=input.resource,input.professionState
+    if type(input.sessionId)~="string" or not id(input.selfGuid) or type(r)~="table" or type(s)~="table"
+       or type(input.actions)~="table" or type(input.world)~="table" then return blocked("invalid_harvest_facts") end
+    local c={state={body={sessionId=input.sessionId,selfGuid=input.selfGuid}},
+        observations={professions=s,actions=input.actions,world=input.world},
+        memory={gatheringAttempts=input.attempts or {}}}
+    if not same(c,s) then return blocked("body_changed") end
+    if not definition(r) then return blocked("native_gathering_unsupported") end
+    if not settled(s) then return blocked("profession_cleanup") end
+    if not known(s,r) then return blocked("learning_unknown") end
+    if input.mode=="admit" then
+        if type(input.onlinePartyGuids)~="table" or #input.onlinePartyGuids>40 then return blocked("invalid_harvest_facts") end
+        local health,reason=party_ready(c,input)
+        if not health then return blocked(reason) end
+        return {status="ready",health=health}
+    end
+    local owner=input.world.owner
+    if not point(owner) then return blocked("owner_not_stopped") end
+    if input.mode=="choose" then
+        local chosen,reason,detail=select(c,{resources={r}},harvest_tuning.approachDistance,owner)
+        if not chosen then return {status="none",reason=reason,detail=detail} end
+        return {status="selected",guid=chosen.target.guid}
+    end
+    if input.mode~="validate" or not id(input.targetGuid) then return blocked("invalid_harvest_facts") end
+    local rank=known(s,r)
+    local current
+    for _,row in ipairs(rows(s,r)) do
+        local t=source(row,r)
+        if t and eq(t.guid,input.targetGuid) then
+            if current or not qualified(c,row,r,harvest_tuning.approachDistance,owner,input.traveling)
+               or rank<n(row.requiredSkill) then return blocked("target_changed") end
+            current=t
+        end
+    end
+    if not current then return blocked("target_changed") end
+    return {status="ready",approach=distance(current,input.actions.position)>harvest_tuning.castDistance
+        or input.actions.moving==true,arrivalDistance=harvest_tuning.arrivalDistance}
 end
 local function finish(c,f,status,reason)
     tasks.pop(c,{status=status,reason=reason,confirmed=n(f.confirmed),attempted=n(f.count)})
@@ -160,7 +274,7 @@ handlers.gathering=function(c,f)
             targetPositionRevision=f.target.positionRevision,phase="selected"}
         c.memory.gatheringAttempts[#c.memory.gatheringAttempts+1]=row
         f.rowIndex=#c.memory.gatheringAttempts
-        f.stage=selected.distance>3 and "acquire" or "attempt"
+        f.stage=selected.distance>harvest_tuning.castDistance and "acquire" or "attempt"
     end
     -- JSON memory clones do not preserve shared table identity across ticks.
     local record=c.memory.gatheringAttempts[f.rowIndex]
@@ -187,11 +301,11 @@ handlers.gathering=function(c,f)
         else
             local t=f.target
             local reply,out=tasks.call(c,f,"buddy-actions.travel_to",{token=f.token,mapId=t.mapId or 0,
-                x=t.x,y=t.y,z=t.z,arrivalDistance=2.5},"gathering_approaching_observed_target")
+                x=t.x,y=t.y,z=t.z,arrivalDistance=harvest_tuning.arrivalDistance},"gathering_approaching_observed_target")
             if out then return out end
             local pos=reply.position or {}
             if not same(c,reply) or reply.reason~="exploration_within_distance" or not pos.known or not point(pos)
-               or not eq(pos.mapId or 0,t.mapId or 0) or distance(pos,t)>3 or reply.moving or reply.traveling
+               or not eq(pos.mapId or 0,t.mapId or 0) or distance(pos,t)>harvest_tuning.castDistance or reply.moving or reply.traveling
                or reply.motionUnconfirmed then f.blocked="gathering_route_not_confirmed" end
             f.stage="release"
         end
@@ -218,7 +332,7 @@ handlers.gathering=function(c,f)
     end
     if f.stage=="attempt" then
         if not f.waiting then
-            local row=exact(c,f,s,3);local _,recipe=known(s,f.resource)
+            local row=exact(c,f,s,harvest_tuning.castDistance);local _,recipe=known(s,f.resource)
             if not safe(c,false) or not row or not row.ready or not recipe or not recipe.ready then
                 record.phase="blocked";finish(c,f,"blocked","gathering_final_target_or_guard_changed");return
             end
@@ -256,8 +370,6 @@ end
 -- Practice is the same profession policy's pure choice surface. The caller
 -- retains durable reservations; native Attempt validates the exact recipe and
 -- current body, inventory, skill and resulting game receipts.
--- Spell IDs are sparse dictionary keys, not dense VM array indices.
-local practice_tuning={spells={["3275"]=129,["2538"]=185,["2540"]=185,["7620"]=356}}
 local function practice_uint(v,maximum)
     return type(v)=="number" and v>=0 and v<=maximum and v==math.floor(v)
 end
@@ -296,7 +408,7 @@ local function practice_choice(input)
     local rawRecipes=s.recipes==nil and {} or s.recipes
     if not practice_decimal(s.revision,false) or not practice_decimal(s.skillsRevision,false)
        or not practice_decimal(s.inventoryRevision,false) or not practice_decimal(s.backpackRevision,false)
-       or not practice_array(rawSkills,128) or not practice_array(rawRecipes,7) then
+       or not practice_array(rawSkills,128) or not practice_array(rawRecipes,128) then
         return practice_blocked(invalid)
     end
     local requested,counts,skills,recipes={},{},{},{}
@@ -329,16 +441,6 @@ local function practice_choice(input)
         if row.reason~=nil and (type(row.reason)~="string" or #row.reason>1024) then return practice_blocked(invalid) end
         recipes[row.spellId]=row
     end
-    if type(practice_tuning.spells)~="table" then return practice_blocked("invalid_practice_tuning") end
-    local configured,seen=0,{}
-    for key,skill in pairs(practice_tuning.spells) do
-        local spell=type(key)=="string" and tonumber(key) or key
-        if not practice_uint(spell,2147483647) or spell==0 or type(key)=="string" and tostring(spell)~=key
-           or not practice_uint(skill,65535) or skill==0 then return practice_blocked("invalid_practice_tuning") end
-        local canonical=tostring(spell)
-        if not seen[canonical] then configured=configured+1;seen[canonical]=true end
-        if configured>7 then return practice_blocked("invalid_practice_tuning") end
-    end
     if s.closing then return practice_blocked("module_closing") end
     if s.active then return practice_blocked("another_operation_active") end
     local operation=s.operation
@@ -359,10 +461,9 @@ local function practice_choice(input)
         return practice_blocked("no_currently_ready_known_recipe")
     end
     local function eligible(row)
-        local configured=row and practice_tuning.spells[row.spellId]
-        if row and configured==nil then configured=practice_tuning.spells[tostring(row.spellId)] end
+        local configured=row and encounter_professions and encounter_professions.recipe(row.skillId,row.spellId)
         return row and requested[row.skillId] and skills[row.skillId]
-           and configured==row.skillId
+           and configured and configured.practice==true
            and row.known==true and row.ready==true and row.requirementsVerified==true
     end
     if input.mode=="validate" then
@@ -384,7 +485,7 @@ local function practice_choice(input)
     if not chosen then return practice_blocked("no_currently_ready_known_recipe") end
     return {status="selected",skillId=chosen.skillId,spellId=chosen.spellId}
 end
-return {handlers=handlers,practice_choice=practice_choice,practice_tuning=practice_tuning,
+return {handlers=handlers,practice_choice=practice_choice,harvest_choice=harvest_choice,
     push=function(context,params) tasks.push(context,"gathering",params) end,
     decide=function(state)
         if #(state.pending or {})>0 then return {memory=state.memory,phase="blocked_on_ambiguous_call",done=false} end

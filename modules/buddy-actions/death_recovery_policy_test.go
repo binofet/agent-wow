@@ -29,7 +29,7 @@ func deathPolicySource(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return "local recovery=(function()\n" + string(src) + "\nend)();local obs,seq\nreturn {on_event=function(e) recovery.on_event(e); if e.kind=='encounter_observation' then obs=e.value;seq=e.sequence end return true end,decide=function(f)return recovery.decide(f,obs,seq)end,export_state=recovery.export_state,import_state=recovery.import_state}"
+	return withClassModules("local recovery=(function()\n" + string(src) + "\nend)();local obs,seq\nreturn {on_event=function(e) recovery.on_event(e); if e.kind=='encounter_observation' then obs=e.value;seq=e.sequence end return true end,decide=function(f)return recovery.decide(f,obs,seq)end,export_state=recovery.export_state,import_state=recovery.import_state}")
 }
 
 // Existing corpse-route fixtures invoke the real shared release/query policy.
@@ -38,7 +38,7 @@ func tickDeathLua(t *testing.T, s *Service) {
 	t.Helper()
 	raw, ok := recoveryPolicies.Load(s)
 	if !ok {
-		vm, err := behavior.NewSessionWithOptions(context.Background(), s.sessionID, deathPolicySource(t), behavior.SessionOptions{ExecutionLimit: time.Second})
+		vm, err := behavior.NewSessionWithOptions(context.Background(), s.sessionID, withClassModules(deathPolicySource(t)), behavior.SessionOptions{ExecutionLimit: time.Second})
 		if err != nil {
 			t.Fatal(err)
 		}

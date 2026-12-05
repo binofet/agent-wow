@@ -2,6 +2,15 @@
 -- observed native power unit (tenths), compared directly with catalog cost.
 -- Generic casts retain the same native learned-spell and operation journal.
 local M={}
+M.id=1; M.name="warrior"
+M.power_type=1; M.max_armor=4
+M.can_resurrect=false
+M.cloth_caster=false
+M.prefer_behind=false
+M.gear={}
+M.spells={}
+M.buffs={}
+M.consumables={}
 M.profiles={
  protection={23922,6572,20243,7386,78},
  arms={12294,7384,5308,772,78},

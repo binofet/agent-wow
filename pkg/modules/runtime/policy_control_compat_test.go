@@ -82,7 +82,7 @@ func controlInputObservation() map[string]any {
 func TestLegacyControlUsesExistingCurrentLuaLifecycleWithoutNativePrepare(t *testing.T) {
 	m, peer := controlInputManager(t)
 	source := controlInputSource(t)
-	host, err := m.StartPolicy(context.Background(), source)
+	host, err := m.StartPolicy(context.Background(), withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestLegacyControlUsesExistingCurrentLuaLifecycleWithoutNativePrepare(t *tes
 	if action["capability"] != "approach_target" {
 		t.Fatal(first.Output)
 	}
-	if _, err = host.vm.Reload(context.Background(), source+"\n-- same body while approaching", host.vm.Status().Revision); err != nil {
+	if _, err = host.vm.Reload(context.Background(), withClassModules(source+"\n-- same body while approaching"), host.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	obs := input["obs"].(map[string]any)
@@ -138,7 +138,7 @@ func TestLegacyControlUsesExistingCurrentLuaLifecycleWithoutNativePrepare(t *tes
 	if _, err = m.InvokeJSON(context.Background(), "buddy-actions.polymorph", request); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = host.vm.Reload(context.Background(), source+"\n-- preserve pending control", host.vm.Status().Revision); err != nil {
+	if _, err = host.vm.Reload(context.Background(), withClassModules(source+"\n-- preserve pending control"), host.vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	input["observationSequence"] = "3"
@@ -161,7 +161,7 @@ func TestLegacyControlRejectsMissingPolicyAndForeignOrMalformedRequests(t *testi
 	if _, err := m.InvokeJSON(context.Background(), "buddy-actions.sap", request); err == nil {
 		t.Fatal("missing policy restored native preparation")
 	}
-	host, err := m.StartPolicy(context.Background(), controlInputSource(t))
+	host, err := m.StartPolicy(context.Background(), withClassModules(controlInputSource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}

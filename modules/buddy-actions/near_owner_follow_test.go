@@ -78,7 +78,7 @@ func TestNearOwnerFollowNeverFallsBackFromIncompleteOrBlockedRoute(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+		if _, err := runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 			t.Fatal(err)
 		}
 		s.formation.runtime = runtime

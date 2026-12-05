@@ -130,7 +130,7 @@ func TestAutomaticControlPendingUnknownReloadAndCancellationKeepExactStop(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- preserve automatic custody\n", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- preserve automatic custody\n"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if out := p.decide(p.observe(o)).Output; out["action"] != nil || p.host.Status().Pending != 1 {

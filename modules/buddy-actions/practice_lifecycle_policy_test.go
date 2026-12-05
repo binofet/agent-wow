@@ -41,8 +41,8 @@ func TestPracticeLifecycleSameSessionCASOwnsReadinessAndGoalContinuation(t *test
 	if !valid || before.kind != "wait" || before.phase != "recovering_before_next_pull" {
 		t.Fatal(before, s.starterSpells.lastError)
 	}
-	source := strings.Replace(behaviors.StarterSpellSource,
-		"M.practice_pull={minimum_health=95,priest_mana=45,mage_mana=40", "M.practice_pull={minimum_health=90,priest_mana=45,mage_mana=30", 1)
+	source := strings.Replace(behaviors.StarterSpellSource, "M.practice_pull={minimum_health=95", "M.practice_pull={minimum_health=90", 1)
+	source = strings.Replace(source, "mana_percent=40", "mana_percent=30", 1)
 	if source == behaviors.StarterSpellSource {
 		t.Fatal("practice tuning anchor missing")
 	}
@@ -61,7 +61,7 @@ func TestPracticeLifecycleSameSessionCASOwnsReadinessAndGoalContinuation(t *test
 	if !valid || before.kind != "stop" || before.phase != "level_two_observed" {
 		t.Fatal(before, s.starterSpells.lastError)
 	}
-	source = strings.Replace(behaviors.StarterSpellSource, "self.level==1 and self.classId~=5", "self.level<=2 and self.classId~=5", 1)
+	source = strings.Replace(behaviors.StarterSpellSource, "self.level==1 and not profile.quest_required", "self.level<=2 and not profile.quest_required", 1)
 	if source == behaviors.StarterSpellSource {
 		t.Fatal("XP lifecycle anchor missing")
 	}
@@ -170,7 +170,7 @@ func TestPracticeLifecycleSameSessionCASOwnsRankingAndFiniteLease(t *testing.T) 
 	}
 }
 
-func TestPracticeLifecycleActualDefaultBudgetKeepsAll32CandidatesAndMotionPoint(t *testing.T) {
+func TestPracticeLifecycleActualBuiltinBudgetKeepsAll32CandidatesAndMotionPoint(t *testing.T) {
 	s, f, _ := practiceRig(t, 8)
 	base := f.world.NearbyCreatures[0]
 	f.world.NearbyCreatures = nil
@@ -198,10 +198,9 @@ func TestPracticeLifecycleActualDefaultBudgetKeepsAll32CandidatesAndMotionPoint(
 	if behavior.EvaluationLimit != 5*time.Millisecond || behavior.MaxJSONBytes != 32*1024 {
 		t.Fatal("production budget changed")
 	}
-	// Keep the existing100ms semantic fixture for the native projection/source/
-	// late-fact guards. Its result is not a native race-binary budget proof.
-	// The ordinary exact-artifact CLI below independently executes Runtime
-	// Reload+Evaluate at unchanged5ms/32KiB defaults on this identical full frame.
+	// The semantic fixture checks native projection and admission. The
+	// exact-head CLI independently checks the identical frame with the
+	// starter builtin's execution budget and default 32 KiB value limit.
 	runtime := s.starterSpells.runtime
 	if runtime == nil || runtime.Status().Revision == "" {
 		t.Fatal("fixture did not load the actual shared starter source")
@@ -238,7 +237,7 @@ func TestPracticeLifecycleActualDefaultBudgetKeepsAll32CandidatesAndMotionPoint(
 		!proto.Equal(worldBefore, f.world) || s.practiceUntil != until || s.practiceTarget != target || s.state.PracticePhase != phase || s.state.PracticePulls != 0 {
 		t.Fatal("native semantic guards did not retain the exact32nd motion target and unmodified frame", len(raw), selected, s.starterSpells.lastError, reads)
 	}
-	practiceDefaultRuntimeCLIParity(t, behaviors.StarterSpellSource)(raw, capturedOutput)
+	practiceBuiltinRuntimeCLIParity(t, behaviors.StarterSpellSource)(raw, capturedOutput)
 }
 
 func TestPracticeLifecycleLatePolicyChangesCannotReplaceTaskOrDispatch(t *testing.T) {
@@ -542,5 +541,44 @@ func TestPracticeLifecycleAcceptedSourceCannotExceedExecutionLeaseEnvelope(t *te
 	reloadPracticeLifecycleSource(t, s, source)
 	if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: true}); err == nil || s.practiceUntil != until || s.practiceTarget != target || !s.state.Practicing || len(f.packets) != 0 {
 		t.Fatal("accepted Lua source escaped the finite native execution envelope", err, s.stateLocked(), f.packets)
+	}
+}
+
+func TestPracticePriestQuestAdmissionComesFromItsClassLeaf(t *testing.T) {
+	s, f, _, _, _ := practiceCasterRig(t, 5)
+	if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	f.world.SelfQuestLog[0].QuestId = 0
+	if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: true}); err == nil {
+		t.Fatal("default priest quest requirement disappeared")
+	}
+	const old = "quest_required=true"
+	if strings.Count(behaviors.StarterSpellSource, old) != 1 {
+		t.Fatal("canonical priest quest policy missing or ambiguous")
+	}
+	source := strings.Replace(behaviors.StarterSpellSource, old, "quest_required=false", 1)
+	reloadPracticeLifecycleSource(t, s, source)
+	if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: true}); err != nil {
+		t.Fatal("native class gate overrode accepted priest policy", err)
+	}
+	s.Tick(context.Background())
+	if countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.LastCastTargetGuid != f.world.NearbyCreatures[0].Guid {
+		t.Fatal("class leaf did not reach its one actual selected cast", s.stateLocked(), f.packets)
+	}
+}
+
+func TestPracticeClassLeafMalformedReadinessRefusesGoalAdmission(t *testing.T) {
+	s, _, _ := practiceRig(t, 8)
+	if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: false}); err != nil {
+		t.Fatal(err)
+	}
+	const old = "mana_percent=40"
+	if strings.Count(behaviors.StarterSpellSource, old) != 1 {
+		t.Fatal("actual mage resource policy missing")
+	}
+	reloadPracticeLifecycleSource(t, s, strings.Replace(behaviors.StarterSpellSource, old, "mana_percent=101", 1))
+	if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: true}); err == nil || s.state.Practicing {
+		t.Fatal("malformed Lua readiness admitted a task", err, s.stateLocked())
 	}
 }

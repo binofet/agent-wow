@@ -28,7 +28,7 @@ func TestActorEquipmentUsesAcceptedLuaAndExactNativeRequest(t *testing.T) {
 			source := "local gear=(function()\n" + string(gear) + "\nend)()\nlocal auto=(function()\n" + string(auto) + "\nend)()\n" + `
 return {on_event=auto.on_event,export_state=auto.export_state,import_state=auto.import_state,
 decide=function(f) local out=auto.decide(f,{sessionId=f.session_id,selfGuid="6",party={leaderGuid="` + leader + `"},players={["6"]={present=true,aliveKnown=true,alive=true,combatKnown=true,inCombat=false,movementKnown=true,moving=false}}},#f.pending==0,gear);auto.commit(out.action);return out end}`
-			host, err := m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{})
+			host, err := m.StartPolicyWithOptions(context.Background(), withClassModules(source), behavior.SessionOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -48,7 +48,7 @@ decide=function(f) local out=auto.decide(f,{sessionId=f.session_id,selfGuid="6",
 			}
 			// The RPC response contains no correlated operation: never infer a failed
 			// send or retry an uncertain request, including through source checkpoint.
-			if _, err = host.Reload(context.Background(), source+"\n-- accepted edit", host.vm.Status().Revision); err != nil {
+			if _, err = host.Reload(context.Background(), withClassModules(source+"\n-- accepted edit"), host.vm.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			if _, err = host.Enqueue(behavior.Event{Kind: "inventory_observation", Value: view}); err != nil {
@@ -118,7 +118,7 @@ func TestActorEquipmentWaitsForActiveUnknownAndLegalDestination(t *testing.T) {
 			source := "local gear=(function()\n" + string(gear) + "\nend)()\nlocal auto=(function()\n" + string(auto) + "\nend)()\n" + `
 return {on_event=auto.on_event,export_state=auto.export_state,import_state=auto.import_state,
 decide=function(f)local out=auto.decide(f,{sessionId=f.session_id,selfGuid="6",players={["6"]={present=true,aliveKnown=true,alive=true,combatKnown=true,inCombat=false,movementKnown=true,moving=false}}},f.input.available,gear);auto.commit(out.action);return out end}`
-			host, err := m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{})
+			host, err := m.StartPolicyWithOptions(context.Background(), withClassModules(source), behavior.SessionOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}

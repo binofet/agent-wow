@@ -44,7 +44,7 @@ func ordinaryLuaFollowsLastSighting(t *testing.T, mounted bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm, err := behavior.NewSession(ctx, s.sessionID, string(bundle))
+	vm, err := behavior.NewSession(ctx, s.sessionID, withClassModules(string(bundle)))
 	if err != nil {
 		t.Fatal(err)
 	}

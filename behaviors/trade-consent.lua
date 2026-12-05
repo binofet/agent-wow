@@ -1,3 +1,5 @@
+-- Ordinary consent needs no class data; service preparation refuses without it.
+local classes=encounter_classes
 -- Ordinary owner-trade consent. Native trade execution retains ownership,
 -- service-item, lease and final-frame checks; preparation and consent are
 -- separate choices in this same editable export.
@@ -171,7 +173,8 @@ local function prepare(input)
   if not slot or slot.entry ~= item.entry or slot.count ~= item.count or item.entry == 0 or item.count ~= 1 or
       item.wrapped or item.lockId == 0 or item.partnerSpell ~= 0 then return wait("actual_unwrapped_service_slot_required") end
   if not world.mapKnown or not safe_unit(world.self, world.mapId) or not safe_unit(world.owner, world.mapId) or
-      not world.self.classKnown or world.self.classId ~= 4 or
+      type(classes)~="table" or type(classes.for_player)~="function" or
+      not classes.for_player(world.self) or classes.for_player(world.self).trade_lockpicking~=true or
       world.self.movementFlagsKnown and world.self.movementFlags % 256 ~= 0 then return wait("safe_service_body_required") end
   if not skills.known or not skills.complete or not decimal(skills.revision, true) or rank == nil or
       not reference.known or rank < reference.requiredSkillRank or not spell.spellbookKnown or

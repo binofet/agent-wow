@@ -1,3 +1,4 @@
+local classes=assert(encounter_classes,"class policy closure required")
 -- Spatial policy for a caller-selected action. This module never chooses a
 -- combat target or interrupts autoswing. The encounter queue remains the one
 -- authority; positioning advances alongside its active attack.
@@ -655,9 +656,9 @@ function M.practice_approach(input)
     local self=(obs.players or {})[obs.selfGuid]
     local tuning=M.practice_tuning
     if type(self)~="table" or self.classKnown~=true or
-       (self.classId~=4 and self.classId~=5 and self.classId~=8) or
+       (not classes.for_player(self) or not classes.for_player(self).practice or ((type(input.acceptedScenario)=="string" and input.acceptedScenario~="" and input.acceptedScenario) or classes.for_player(self).practice.scenario)~="northshire") or
        type(tuning)~="table" or type(route)~="table" or type(route.known)~="boolean" then return wait end
-    local radius=self.classId==4 and tuning.melee_yards or tuning.caster_yards
+    local radius=classes.for_player(self).practice.combat=="melee" and tuning.melee_yards or tuning.caster_yards
     if not number(radius) or radius<=0 or radius>240 then return wait end
     local from,to=pose(self),pose(target)
     if not from or not to or self.mapKnown~=true or target.mapKnown~=true or

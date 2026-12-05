@@ -40,7 +40,7 @@ func TestExpiredLearnedPriorKeepsComposedFriendlyActions(t *testing.T) {
 					t.Fatal("post-filter probe marker missing or ambiguous")
 				}
 				source = strings.Replace(source, marker, "        out.fixtureHoldRetained=commands.export_state().data.rangedHold~=nil\n"+marker, 1)
-				h, e := behavior.NewSession(context.Background(), fallbackSession, source)
+				h, e := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 				if e != nil {
 					t.Fatal(e)
 				}

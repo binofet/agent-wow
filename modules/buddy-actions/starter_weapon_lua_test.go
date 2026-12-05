@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"strings"
 	"testing"
 
 	"github.com/agent-wow/agent-wow/behaviors"
@@ -227,11 +226,11 @@ func TestStarterWeaponLuaSourceEditChangesSharedFamilyWeightsInSameRuntime(t *te
 	runtime := starterLuaRuntime(t, source)
 	assertStarterLuaChoice(t, runtime, input, "cast", 53)
 	before := runtime.Status().Revision
-	edited := strings.Replace(source, "finish_at_combo=5}", "finish_at_combo=5, family_weights={[53]=0}}", 1)
+	edited := editClassLeafSource(t, source, "rogue", "M.spells={}", "M.spells={family_weights={[53]=0}}")
 	if edited == source {
 		t.Fatal("test did not edit the actual shared offense profile")
 	}
-	after, err := runtime.Reload(edited, before)
+	after, err := runtime.Reload(withClassModules(edited), before)
 	if err != nil || after == before {
 		t.Fatal("same-runtime shared source edit failed", after, err)
 	}

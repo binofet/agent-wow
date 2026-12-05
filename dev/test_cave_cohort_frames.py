@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import test_cave_catchup as fixture
 from test_starter_objective_policy import BINARY, runtime
+from class_policy import bundle_source as class_bundle_source
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -237,7 +238,7 @@ class CaveCohortAcceptedQueryFrameTests(unittest.TestCase):
 class CaveCohortSelectorParityFrameTests(unittest.TestCase):
     """Actual-query selector parity; historical cohort-at-5ms is unqualified."""
     def compare(self,party,frame,want):
-        source=(ROOT/'behaviors/starter-objectives.lua').read_text()
+        source=class_bundle_source(ROOT/'behaviors')+(ROOT/'behaviors/starter-objectives.lua').read_text()
         before=copy.deepcopy(frame);raw=runtime.packed(frame,runtime.MAX_INPUT)
         self.assertLessEqual(len(raw),32768)
         commands=[];actual_run=subprocess.run

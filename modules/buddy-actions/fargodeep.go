@@ -392,15 +392,22 @@ func (s *Service) fargodeepObservedActionAllowedLocked(ctx context.Context, targ
 			distance(f.routeTarget, p) <= 1.5
 	}
 	self := w.Self
-	if self.ClassId == 4 {
+	rank := s.learnedContractsLocked()[spell]
+	if spell == 0 || instantWeaponStrike(rank) {
 		if !s.state.KnownAutoAttack || !s.weaponReady(self) || self.UnitFlags&(0x20000|0x200000) != 0 || !self.BaseAttackTimeKnown ||
 			!self.CombatReachKnown || !c.CombatReachKnown || distance(s.pos, p) > math.Max(5, float64(self.CombatReach+c.CombatReach)+4.0/3.0)-.5 {
 			return refuse()
 		}
 		if spell == 0 {
-			return true
+			if selected != nil {
+				return selected.kind == "melee" && s.starterSpellFactsMatchLocked(*selected, w, c, p)
+			}
+			decision := s.starterSpellDecisionLocked(ctx, w, c, p)
+			if !s.fargodeepAttemptCurrentLocked(ctx) || !s.fargodeepSelectionRevisionLocked(ctx) || !decision.valid || decision.kind != "melee" {
+				return refuse()
+			}
+			return s.fargodeepObservedActionAllowedLocked(ctx, targetGUID, spell, false, &decision, nil)
 		}
-		rank := s.learnedContractsLocked()[spell]
 		if !s.starterWeaponMechanicsLocked(w, c, p, rank) {
 			return refuse()
 		}
@@ -420,8 +427,7 @@ func (s *Service) fargodeepObservedActionAllowedLocked(ctx context.Context, targ
 	cost := spellCost(rank, self)
 	if !learned || rank.Capability().Kind != spellcatalog.Damage || self.UnitFlags&0x2000 != 0 ||
 		!self.PowerKnown || int32(self.PowerType) != rank.Power || cost == 0 || uint64(self.Power) < cost ||
-		!s.encounterRankResourcesAvailable(rank, self) || distance(s.pos, p) < rank.MinHostile || distance(s.pos, p) > rank.MaxHostile ||
-		self.ClassId == 5 && !s.hasLearnedHealingLocked() {
+		!s.encounterRankResourcesAvailable(rank, self) || distance(s.pos, p) < rank.MinHostile || distance(s.pos, p) > rank.MaxHostile {
 		return refuse()
 	}
 	if selected != nil {

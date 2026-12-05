@@ -244,7 +244,7 @@ func TestFargodeepReadinessLuaFinalChoiceRechecksNativeCustodyAndSource(t *testi
 				if readiness {
 					reads++
 					if reads == 2 && mode == "source" {
-						if _, err := runtime.Reload(behaviors.StarterSpellSource+"\n-- accepted readiness revision S\n", runtime.Status().Revision); err != nil {
+						if _, err := runtime.Reload(withClassModules(behaviors.StarterSpellSource+"\n-- accepted readiness revision S\n"), runtime.Status().Revision); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -617,7 +617,7 @@ func TestFargodeepReadinessInnerOffenseRefusalPreservesReplacementCustody(t *tes
 							packetsAtReplacement, attemptsAtReplacement = len(f.packets), s.state.AssistAttempts
 							if outcome == "invalid" {
 								out = nil
-							} else if _, reloadErr := runtime.Reload(behaviors.StarterSpellSource+"\n-- accepted inner offense revision S\n", runtime.Status().Revision); reloadErr != nil {
+							} else if _, reloadErr := runtime.Reload(withClassModules(behaviors.StarterSpellSource+"\n-- accepted inner offense revision S\n"), runtime.Status().Revision); reloadErr != nil {
 								t.Fatal(reloadErr)
 							}
 						}
@@ -663,10 +663,10 @@ func TestFargodeepStancePublicCASChangesTheSameMissionRouteWithoutNativeThreshol
 	s, f, target, request, _ := fargodeepReadinessRig(t, 1)
 	target.X += 22 // Twenty-five yards: inside the old Priest stance, outside the edited stance.
 	armFargodeep(t, s, request)
-	if strings.Count(behaviors.StarterSpellSource, "[4]=3.5,[5]=28,[8]=33") != 1 {
+	if strings.Count(behaviors.StarterSpellSource, "fargodeep_stand_yards=28") != 1 {
 		t.Fatal("actual shared stance tuning is missing or ambiguous")
 	}
-	edited := strings.Replace(behaviors.StarterSpellSource, "[4]=3.5,[5]=28,[8]=33", "[4]=3.5,[5]=20,[8]=33", 1)
+	edited := strings.Replace(behaviors.StarterSpellSource, "fargodeep_stand_yards=28", "fargodeep_stand_yards=20", 1)
 	accepted, err := reloadStarterSemanticBehavior(t, s, context.Background(), &actionsv1.BehaviorReloadRequest{
 		SessionId: s.sessionID, SelfGuid: s.selfGUID, Source: edited})
 	if err != nil {
@@ -751,11 +751,11 @@ func TestFargodeepStanceFactsCannotChangeAcrossAnEngagedCastWrite(t *testing.T) 
 	armFargodeep(t, s, request)
 	f.world.Self.UnitFlags |= 0x80000
 	target.AttackVictimKnown, target.AttackVictimGuid, target.AttackAgeMs = true, s.selfGUID, 100
-	const stance = "local stand=type(self)==\"table\" and self.classKnown==true and tuning.stand_yards[self.classId]"
+	const stance = "fargodeep_stand_yards=33"
 	if strings.Count(behaviors.StarterSpellSource, stance) != 1 {
 		t.Fatal("actual shared stance expression is missing or ambiguous")
 	}
-	edited := strings.Replace(behaviors.StarterSpellSource, stance, stance+"\n    if stand and self.health<100 then stand=20 end", 1)
+	edited := strings.Replace(behaviors.StarterSpellSource, stance, "fargodeep_stand_yards=function(self) return self.health<100 and 20 or 33 end", 1)
 	runtime := starterLuaRuntime(t, edited)
 	stanceRead, changed := false, false
 	s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
@@ -855,7 +855,7 @@ func TestFargodeepWorkflowReceivesAllThirtyTwoCreaturesAndCurrentQuestFacts(t *t
 		t.Fatal("last observed neighbor did not block a pull through the actual Lua workflow", reads, s.stateLocked())
 	}
 	requireNoFargodeepReadinessDispatch(t, s, f)
-	practiceDefaultRuntimeCLIParity(t, behaviors.StarterSpellSource)(capturedFrame, capturedOutput)
+	practiceBuiltinRuntimeCLIParity(t, behaviors.StarterSpellSource)(capturedFrame, capturedOutput)
 }
 
 func TestFargodeepWorkflowAdmissionRejectsAQuestRevisionChangeDuringLua(t *testing.T) {

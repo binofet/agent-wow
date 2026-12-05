@@ -112,7 +112,7 @@ func TestEncounterRangedOnlyScopeCancelAndCheckpointPreserveDefaults(t *testing.
 	o := rangedObservation()
 	queueRanged(t, p, o, 765432)
 	out := p.decide(observeRanged(t, p, o, true)).Output
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out = p.decide(observeRanged(t, p, o, true)).Output

@@ -10,6 +10,9 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+from class_policy import bundle_source as class_bundle_source
+from profession_policy import bundle_source
+
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location('vendor_policy_test_subject', ROOT/'dev/town_policy.py')
 policy = importlib.util.module_from_spec(spec)
@@ -19,8 +22,17 @@ VENDOR = 0xf130000a23000001
 
 
 def service_source():
-    return ('local services=(function()\n'+(ROOT/'behaviors/follow-formation.lua').read_text()+
+    return class_bundle_source(ROOT/'behaviors')+bundle_source(ROOT/'behaviors') + ('local services=(function()\n'+(ROOT/'behaviors/follow-formation.lua').read_text()+
         '\nend)()\nreturn {service_destination=services.service_destination}')
+
+
+def swap_inn_trainers(source):
+    priest = (ROOT/'behaviors/classes/priest.lua').read_text()
+    mage = (ROOT/'behaviors/classes/mage.lua').read_text()
+    assert source.count(priest) == source.count(mage) == 1
+    assert priest.count('M.inn_trainer=377') == mage.count('M.inn_trainer=328') == 1
+    return (source.replace(priest, priest.replace('M.inn_trainer=377', 'M.inn_trainer=328'), 1)
+                  .replace(mage, mage.replace('M.inn_trainer=328', 'M.inn_trainer=377'), 1))
 
 
 def source_reply(source, state, generation='1'):
@@ -82,7 +94,7 @@ class TrainerDestinationTests(unittest.TestCase):
         self.assertEqual(choose(True,5),[guid(377),guid(9000)])
         self.assertEqual(choose(False,5),[guid(9000)])
         self.assertEqual(choose(True,9),[guid(9000)])
-        rpc.source=rpc.source.replace('[5]=377,[8]=328','[5]=328,[8]=377');rpc.generation='2'
+        rpc.source=swap_inn_trainers(rpc.source);rpc.generation='2'
         self.assertEqual(choose(True,5),[guid(328),guid(9000)])
         self.assertTrue(all(m.startswith('session.') or m=='buddy-training.state' for m,_ in rpc.calls))
 

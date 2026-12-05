@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import party_mana_supply as supply
+from class_policy import bundle_source as class_bundle_source
 
 
 def observation(guid,count,x,level=20):
@@ -43,7 +44,9 @@ class SupplyTest(unittest.TestCase):
         binary=Path(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY',root/'data/bin/luapolicy'))
         if not binary.is_file():raise RuntimeError('Actual Lua evaluator required; set BUDDY_LUAPOLICY_TEST_BINARY')
         cls.root=root;cls.lua=(root/'behaviors/mana-supply.lua').read_text()
-        cls.dependencies='local disposal=(function()\n'+(root/'behaviors/item-disposal.lua').read_text()+'\nend)()\nlocal gear=(function()\n'+(root/'behaviors/gear.lua').read_text()+'\nend)()\n'
+        cls.dependencies = class_bundle_source(root / 'behaviors') + (
+            'local disposal=(function()\n' + (root / 'behaviors/item-disposal.lua').read_text()
+            + '\nend)()\nlocal gear=(function()\n' + (root / 'behaviors/gear.lua').read_text() + '\nend)()\n')
         cls.bridge=supply.runtime.Bridge(binary,root/'modules',value_bytes=supply.VALUE_BYTES,execution_ms=1000)
 
     def setUp(self):

@@ -27,7 +27,7 @@ func orphanedTaskHost(t *testing.T) *behavior.Session {
  local buff=not view.hold and buffs.choose(i.obs,{clock=i.clock}) or nil
  return {status=view.status,action=view.action,buff=buff,saved=module.export_state()}
  end,on_event=function(event)return true end,export_state=module.export_state,import_state=module.import_state}`
-	h, err := behavior.NewSession(context.Background(), "buffs-lua", source)
+	h, err := behavior.NewSession(context.Background(), "buffs-lua", withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}

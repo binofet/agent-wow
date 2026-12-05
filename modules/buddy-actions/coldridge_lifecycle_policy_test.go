@@ -37,7 +37,7 @@ func coldridgeGoalFixtureDecision(w *worldv1.SnapshotResponse, self uint64, goal
 		if err != nil {
 			panic(err)
 		}
-		if _, err = coldridgeGoalFixture.runtime.Reload(behaviors.StarterSpellSource, ""); err != nil {
+		if _, err = coldridgeGoalFixture.runtime.Reload(withClassModules(behaviors.StarterSpellSource), ""); err != nil {
 			panic(err)
 		}
 	})
@@ -103,7 +103,7 @@ func TestColdridgeLifecycleAcceptedLuaEditsGoalPriorityAndObjectiveNeed(t *testi
 	if changed == behaviors.StarterSpellSource {
 		t.Fatal("actual objective tuning anchor missing")
 	}
-	revision, err := s.starterSpells.runtime.Reload(changed, before)
+	revision, err := s.starterSpells.runtime.Reload(withClassModules(changed), before)
 	if err != nil || revision == before {
 		t.Fatal(revision, err)
 	}
@@ -120,7 +120,7 @@ func TestColdridgeLifecycleAcceptedLuaEditsGoalPriorityAndObjectiveNeed(t *testi
 	if priority == changed {
 		t.Fatal("actual goal priority anchor missing")
 	}
-	if _, err := s.starterSpells.runtime.Reload(priority, revision); err != nil {
+	if _, err := s.starterSpells.runtime.Reload(withClassModules(priority), revision); err != nil {
 		t.Fatal(err)
 	}
 	chosen, _, owned := s.coldridgeLifecycleLocked(ctx, f.world, "start")
@@ -314,10 +314,9 @@ func TestColdridgeLifecycleAll32CandidatesAndCompleteQuestLogFitUnchangedLimits(
 		marshalErr != nil || string(raw) != string(after) || len(f.packets) != 0 {
 		t.Fatal("complete supported frame failed default value/node limits", selected, err)
 	}
-	// The semantic evaluator above checks the full current native projection.
-	// The SAME full frame/output then runs through the normal exact-head CLI's
-	// Reload+Evaluate with unchanged 5ms/32KiB defaults and no candidate clipping.
-	starterDefaultRuntimeCLIParity(t, behaviors.StarterSpellSource, 11)(raw, out)
+	// The exact-head CLI evaluates the same full frame under the starter
+	// builtin's execution budget and default 32 KiB value limit.
+	starterBuiltinRuntimeCLIParity(t, behaviors.StarterSpellSource, 11)(raw, out)
 	t.Logf("complete Coldridge frame: %d bytes, 32 candidates, selected final GUID %s", len(raw), selected.TargetGUID)
 }
 

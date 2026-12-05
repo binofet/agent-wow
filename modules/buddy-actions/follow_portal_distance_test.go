@@ -215,7 +215,7 @@ func TestPortalDistanceMalformedRemoteCannotReuseOldSightingOrEnter(t *testing.T
 				if name == "wrong catchingUp type" {
 					decision = `{catchingUp="false"}`
 				}
-				source := strings.Replace(behaviors.FollowFormationSource, "return M", `
+				source := replaceFinalFollowPolicyReturn(t, behaviors.FollowFormationSource, "return M", `
 local original=M.decide
 M.decide=function(input)
     if input.mode=="portal_sighting" then return `+decision+` end

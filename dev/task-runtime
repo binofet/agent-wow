@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run bounded pure-Lua task decisions against explicitly admitted public RPCs."""
 import argparse
+from class_policy import bundle_source as class_bundle_source
 import copy
 import fcntl
 import hashlib
@@ -25,6 +26,10 @@ MAX_CONTROLLER_STATE, MAX_CONTROLLER_LIMIT = 16*1024*1024, 256*1024*1024
 LIFECYCLE_HEADROOM = 128*1024
 MAX_SOURCE = 8 * 1024 * 1024  # Default Lua source budget; independent of JSON state.
 ALIAS = re.compile(r'[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*')
+POLICY_SOURCE_ALIASES = {
+    ROOT / 'behaviors/fishing.lua': ROOT / 'behaviors/professions/fishing.lua',
+    ROOT / 'behaviors/disenchant.lua': ROOT / 'behaviors/professions/enchanting.lua',
+}
 
 
 class Error(Exception): pass
@@ -93,6 +98,20 @@ def read_file(path, limit, private=False):
         result = stream.read(limit + 1)
     require(len(result) <= limit, 'file_size_bound')
     return result
+
+
+def policy_source_path(path):
+    source = Path(path)
+    legacy = Path(os.path.abspath(source))
+    canonical = POLICY_SOURCE_ALIASES.get(legacy)
+    # Match a maintained alias without following the source leaf or changing a custom path.
+    if canonical is not None and source.parent.resolve() == legacy.parent:
+        return canonical
+    return source
+
+
+def read_policy_source(path, limit):
+    return read_file(policy_source_path(path), limit)
 
 
 class Store:
@@ -274,19 +293,26 @@ class RPC:
 
 
 class Bridge:
-    def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None):
+    def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None, execution_profile=None):
         require(type(source_bytes) is int and source_bytes>0,'positive_source_budget_required')
         require(type(value_bytes) is int and value_bytes>0,'positive_value_budget_required')
         require(execution_ms is None or (type(execution_ms) is int and 0<execution_ms<=(2**63-1)//1000000),
                 'positive_execution_budget_required')
+        require(execution_profile in (None, 'standalone', 'session'), 'known_execution_profile_required')
+        require(execution_profile is None or execution_ms is None, 'exclusive_execution_budget_required')
+        self.execution_profile = execution_profile
         self.binary, self.modules, self.source_bytes = str(binary), str(modules), source_bytes
         self.value_bytes = value_bytes
         self.execution_ms = execution_ms
 
-    def call(self, mode, value=None, method=None, source=None):
+    def call(self, mode, value=None, method=None, source=None, default_execution_profile=None):
+        require(default_execution_profile in (None, 'standalone', 'session'), 'known_execution_profile_required')
         command = [self.binary, '--mode', mode, '--modules', self.modules]
         if self.value_bytes != MAX_INPUT: command += ['--value-bytes',str(self.value_bytes)]
         if self.execution_ms is not None: command += ['--execution-ms',str(self.execution_ms)]
+        elif mode in ('evaluate', 'evaluate-runtime'):
+            profile = self.execution_profile if self.execution_profile is not None else default_execution_profile
+            if profile is not None: command += ['--execution-profile', profile]
         raw_input = packed(value, self.value_bytes) if value is not None else None
         if method is not None: command += ['--method', method]
         with tempfile.TemporaryDirectory(prefix='buddy-task-policy-') as folder:
@@ -312,7 +338,9 @@ class Bridge:
 
     def describe(self): return self.call('describe')
     def validate(self, method, params): return self.call('validate', params, method=method)
-    def evaluate(self, source, value): return self.call('evaluate', value, source=source)
+    def evaluate(self, source, value, *, default_execution_profile=None):
+        # A domain default never replaces the caller's explicit budget.
+        return self.call('evaluate', value, source=source, default_execution_profile=default_execution_profile)
 
 
 def path_parts(path):
@@ -432,7 +460,8 @@ class Runner:
                 and re.fullmatch(r'[A-Za-z0-9._-]{1,128}', sid), 'explicit_body_identity_required')
         self.store, self.bridge, self.rpc = store, bridge, rpc
         self.guid, self.sid, self.goal = guid, sid, checked_goal(goal)
-        self.source, self.library, self.deadline, self.stopped = Path(source), Path(library), deadline, stopped
+        self.source = policy_source_path(source)
+        self.library, self.deadline, self.stopped = Path(library), deadline, stopped
         if reward_policy is None and self.source.resolve() == (ROOT / 'behaviors/expedition.lua').resolve():
             reward_policy = ROOT / 'behaviors/quest-rewards.lua'
         self.reward_policy = Path(reward_policy) if reward_policy is not None else None
@@ -620,18 +649,20 @@ class Runner:
 
     def evaluate(self, value):
         error = ''
+        options = {"default_execution_profile": "session"} if self.reward_policy is not None else {}
         try:
-            code = 'local tasks=(function()\n' + read_file(self.library, self.source_bytes).decode() + '\nend)()\n' + read_file(self.source, self.source_bytes).decode()
+            code = ('local tasks=(function()\n' + read_file(self.library, self.source_bytes).decode() + '\nend)()\n'
+                    + read_file(self.source, self.source_bytes).decode())
             if self.reward_policy is not None:
                 rewards = read_file(self.reward_policy, self.source_bytes).decode()
-                code = 'local quest_rewards=(function()\n' + rewards + '\nend)()\n' + code
+                code = class_bundle_source(ROOT/'behaviors')+'local quest_rewards=(function()\n' + rewards + '\nend)()\n' + code
             require(0 < len(code.encode()) <= self.source_bytes, 'combined_source_size_bound')
             revision = hashlib.sha256(code.encode()).hexdigest()
             # Input-dependent failure does not revoke a source that already
             # produced a valid result. Retry only its pure decision on this
             # frame; invalid new candidates still fall back without reloading.
             require(revision != self.data['rejectedRevision'] or revision == self.data['goodRevision'], 'candidate_quarantined')
-            result = self.output(self.bridge.evaluate(code, value))
+            result = self.output(self.bridge.evaluate(code, value, **options))
             self.store.write('policy-' + revision + '.lua', code.encode(), self.source_bytes)
             self.data.update(goodRevision=revision, policyError='')
             return result
@@ -647,7 +678,7 @@ class Runner:
         code = read_file(self.store.folder / ('policy-' + revision + '.lua'), self.source_bytes, True)
         require(hashlib.sha256(code).hexdigest() == revision, 'retained_policy_hash_changed')
         try:
-            return self.output(self.bridge.evaluate(code.decode(), value))
+            return self.output(self.bridge.evaluate(code.decode(), value, **options))
         except BridgeFailure as failure:
             self.bridge_failure(failure, revision, 'fallback')
             raise

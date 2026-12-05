@@ -94,8 +94,8 @@ func (s *Service) startColdridgePracticeLocked(ctx context.Context, w *worldv1.S
 	goal.applyLifecycle(chosen)
 	w = fresh
 	incomplete := chosen.Active && chosen.Needed
-	if !incomplete || safeQuestCharacter(w, s.selfGUID) != "" || !w.Self.MapKnown || w.Self.MapId != 0 || !goal.baselineContains(playerPosition(w.Self)) || !s.state.KnownShadowBolt {
-		return nil, status.Error(codes.FailedPrecondition, "Coldridge practice requires actual level1..5 warlock (quest182 level4..6), knownShadowBolt and own supported incompletequest179,170,183 or182")
+	if !incomplete || safeQuestCharacter(w, s.selfGUID) != "" || !w.Self.MapKnown || w.Self.MapId != 0 || !goal.baselineContains(playerPosition(w.Self)) {
+		return nil, status.Error(codes.FailedPrecondition, "Coldridge practice requires its current Lua-selected goal, actual body and supported incomplete quest")
 	}
 	if goal.questID == 182 && (!s.refreshPositionLocked(w) || !goal.contains(s.pos)) {
 		return nil, status.Error(codes.FailedPrecondition, "quest182 practice requires a stopped client position in its verified troll area")
@@ -163,7 +163,7 @@ func (s *Service) coldridgeObservedPracticeTickLocked(ctx context.Context, w *wo
 		s.stopPracticeLocked(ctx, "coldridge_authoritative_position_changed")
 		return
 	}
-	if safePracticeCharacter(w, s.selfGUID) != "" || !self.ClassKnown || self.ClassId != 9 || !self.LevelKnown || self.Level < 1 || !self.HealthKnown || !self.PowerKnown || !self.BaseManaKnown || self.BaseMana == 0 || self.PowerType != 0 || !self.SpeedsKnown || math.Abs(float64(self.RunSpeed)-7) > .01 || !goal.baselineContains(playerPosition(self)) || !s.refreshPositionLocked(w) || !goal.contains(s.pos) || s.state.MotionUnconfirmed || self.UnitFlags&0x2000 != 0 || !s.state.KnownShadowBolt {
+	if safePracticeCharacter(w, s.selfGUID) != "" || !self.ClassKnown || !self.LevelKnown || self.Level < 1 || !self.HealthKnown || !self.PowerKnown || !self.BaseManaKnown || self.BaseMana == 0 || self.PowerType != 0 || !self.SpeedsKnown || math.Abs(float64(self.RunSpeed)-7) > .01 || !goal.baselineContains(playerPosition(self)) || !s.refreshPositionLocked(w) || !goal.contains(s.pos) || s.state.MotionUnconfirmed || self.UnitFlags&0x2000 != 0 {
 		s.stopPracticeLocked(ctx, "coldridge_own_state_unknown_or_unsafe")
 		return
 	}
@@ -424,7 +424,7 @@ func (s *Service) coldridgeCastObservationsLocked(ctx context.Context, original 
 		!goal.baselineContains(playerPosition(self)) || !goal.contains(s.pos) || s.state.MotionUnconfirmed {
 		return reject("physical_baseline_changed")
 	}
-	if !self.PowerKnown || !self.BaseManaKnown || self.BaseMana == 0 || self.PowerType != 0 || !self.SpeedsKnown || math.Abs(float64(self.RunSpeed)-7) > .01 || self.UnitFlags&0x2000 != 0 || !s.state.KnownShadowBolt {
+	if !self.PowerKnown || !self.BaseManaKnown || self.BaseMana == 0 || self.PowerType != 0 || !self.SpeedsKnown || math.Abs(float64(self.RunSpeed)-7) > .01 || self.UnitFlags&0x2000 != 0 {
 		return reject("own_combat_prerequisites_changed")
 	}
 	source := s.starterSpells.revision

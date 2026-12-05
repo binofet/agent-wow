@@ -1,21 +1,36 @@
 """Independent harvest coordinator tests: in-memory RPC only, never a realm."""
 import copy
 import fcntl
+import hashlib
 import importlib.machinery
 import importlib.util
+import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 import types
 import unittest
 from unittest.mock import patch
 
+import profession_policy
+
 
 loader = importlib.machinery.SourceFileLoader("tested_party_harvest", str(Path(__file__).with_name("party-harvest")))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 m = importlib.util.module_from_spec(spec)
 loader.exec_module(m)
+ROOT = Path(__file__).resolve().parent.parent
+BRIDGE_BINARY = Path(os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy"))
+runtime = m.load("tested_party_harvest_runtime", "task-runtime")
+
+
+def accepted_source():
+    behaviors = ROOT / "behaviors"
+    gathering = (behaviors / "gathering.lua").read_text(encoding="utf-8")
+    return (profession_policy.bundle_source(behaviors) + "\nlocal harvest = (function()\n"
+            + gathering + "\nend)()\nreturn {profession_harvest_choice = harvest.harvest_choice}\n")
 
 
 class Clock:
@@ -36,6 +51,9 @@ class FakeRPC:
         self.guid, self.skill, self.spell = guid, m.ROLES[guid][2], m.ROLES[guid][3]
         self.url = f"http://127.0.0.1:{m.ROLES[guid][1]}/rpc"
         self.session, self.calls, self.saved = "body1", [], []
+        self.policy_source = accepted_source()
+        self.policy_generation = 1
+        self.policy_faulted = False
         self.inventory, self.skills, self.revision = 23, 8, 5
         self.own, self.owner = player(guid), player(3, 1.)
         self.actions = dict(following=True, healing=True, assisting=True,
@@ -58,6 +76,7 @@ class FakeRPC:
                            state=1, createdByKnown=True)
         self.approachable, self.fully_looted, self.metadata = True, True, True
         self.inventory_known, self.spells_known, self.skills_known = True, True, True
+        self.extra_skinning_targets = []
         self.nearby_players, self.creatures, self.operation = [], [], None
         self.active, self.closing = False, False
         self.fail_attempt, self.attempt_status = False, "COMPLETED"
@@ -67,10 +86,11 @@ class FakeRPC:
         self.route_reason, self.fail_release, self.token = "exploration_within_distance", False, None
         self.age = 0
 
-    def target_row(self):
-        target = copy.deepcopy(self.target)
+    def target_row(self, target=None):
+        target = copy.deepcopy(self.target if target is None else target)
         target["positionAgeMs"] = self.age  # Changing ages must not invalidate stable identity.
-        ready = m.distance(target, self.actions["position"]) <= 3 and not self.token
+        ready = math.dist([target[axis] for axis in ('x','y','z')],
+                          [self.actions['position'][axis] for axis in ('x','y','z')]) <= 3 and not self.token
         return {"creature" if self.guid == 5 else "object": target,
                 "approachable": self.approachable and not self.token and self.metadata,
                 "ready": ready and self.approachable and self.metadata,
@@ -81,9 +101,12 @@ class FakeRPC:
                      inventoryKnown=self.inventory_known, inventoryRevision=str(self.inventory),
                      skillsKnown=self.skills_known, skillsRevision=str(self.skills), spellsKnown=self.spells_known,
                      skills=[dict(skillId=self.skill, rank=75, maximum=75)],
-                     recipes=[dict(skillId=self.skill, spellId=self.spell, known=self.spells_known)],
+                     recipes=[dict(skillId=self.skill, spellId=self.spell, known=self.spells_known,
+                                   requirementsVerified=True)],
                      active=self.active, closing=self.closing)
         state["skinningTargets" if self.guid == 5 else "herbTargets"] = [self.target_row()]
+        if self.guid == 5:
+            state["skinningTargets"].extend(self.target_row(target) for target in self.extra_skinning_targets)
         if self.operation is not None: state["operation"] = copy.deepcopy(self.operation)
         return state
 
@@ -108,12 +131,21 @@ class FakeRPC:
     def call(self, method, params):
         self.calls.append((method, copy.deepcopy(params)))
         if self.before_call: self.before_call(method, params)
+        if method in ("session.policy_source", "session.attach"):
+            identity = dict(sessionId=self.session, characterGuid=str(self.guid))
+            assert params == identity
+            published = dict(revision=hashlib.sha256(self.policy_source.encode()).hexdigest(),
+                             generation=str(self.policy_generation), faulted=self.policy_faulted)
+            if method == "session.policy_source":
+                return dict(identity, **published, source=self.policy_source, sourceLimitBytes=runtime.MAX_SOURCE)
+            return dict(identity, policy=published)
         if method == "buddy-professions.state": return self.state()
         if method == "buddy-professions.inspect_herb":
             assert self.guid == 1 and params == dict(sessionId=self.session, targetGuid=self.target["guid"])
             return self.state()
         if method == "buddy-world.snapshot": return self.world()
-        if method == "buddy-actions.status": return copy.deepcopy(self.actions)
+        if method == "buddy-actions.status":
+            return dict(dict(sessionId=self.session, selfGuid=str(self.guid)), **copy.deepcopy(self.actions))
         if method == "buddy-party.state": return dict(sessionId=self.session, group=copy.deepcopy(self.group))
         if method == "buddy-loot.state": return dict(sessionId=self.session, **copy.deepcopy(self.loot))
         if method == "buddy-trade.state": return dict(sessionId=self.session, **copy.deepcopy(self.trade))
@@ -170,11 +202,14 @@ class HarvestTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root_patch = patch.object(m, "ROOT", Path(self.temp.name))
         self.root_patch.start(); self.addCleanup(self.root_patch.stop)
+        self.bridge = runtime.Bridge(BRIDGE_BINARY, ROOT / "modules",
+                                     value_bytes=8 * 1024 * 1024, execution_ms=1000)
 
     def rig(self, guid=5, x=2., stored=None, priority=None):
         rpc, clock = FakeRPC(guid, x), Clock()
         worker = m.Worker(guid, rpc, save=lambda value: rpc.saved.append(copy.deepcopy(value)),
-                          stored=stored, now=clock.now, sleep=clock.sleep, priority=priority or (lambda: False))
+                          stored=stored, now=clock.now, sleep=clock.sleep, priority=priority or (lambda: False),
+                          bridge=self.bridge)
         return worker, rpc, clock
 
     def pre_attempt(self,guid=5):
@@ -183,6 +218,18 @@ class HarvestTests(unittest.TestCase):
             request='harvest_prior_unattempted',phase='unconfirmed',attempted=False)
         worker.data['attempts'].append(row);rpc.session='new-body'
         return worker,rpc,clock,row
+
+    def test_foreign_actions_body_never_reaches_policy_or_writes(self):
+        for field, value in (("sessionId", "replacement"), ("selfGuid", "999")):
+            with self.subTest(field=field):
+                worker, rpc, _ = self.rig()
+                rpc.actions[field] = value
+                with self.assertRaisesRegex(m.Error, "Harvest body changed"):
+                    worker.tick()
+                methods = [method for method, _ in rpc.calls]
+                self.assertNotIn("session.policy_source", methods)
+                self.assertNotIn("buddy-actions.acquire_interaction", methods)
+                self.assertNotIn("buddy-professions.attempt", methods)
 
     def test_roles_endpoint_and_malformed_ledger_fail_closed(self):
         rpc = FakeRPC()
@@ -237,6 +284,50 @@ class HarvestTests(unittest.TestCase):
                 self.assertTrue(rpc.actions["following"] and rpc.actions["healing"] and rpc.actions["assisting"] and rpc.loot["enabled"])
                 clock.sleep(3); worker.tick()
                 self.assertEqual(sum(method == "buddy-professions.attempt" for method, _ in rpc.calls), 1)
+
+    def test_attached_lua_owns_selection_between_observed_corpses(self):
+        for prefer_nearest in (True, False):
+            with self.subTest(prefer_nearest=prefer_nearest):
+                worker, rpc, _ = self.rig(x=1.)
+                alternate = dict(rpc.target, guid=str(int(rpc.target["guid"]) + 1), x=2.5)
+                rpc.extra_skinning_targets.append(alternate)
+                if not prefer_nearest:
+                    rpc.policy_source, changed = re.subn(r"\bpreferNearest\s*=\s*true\b",
+                                                         "preferNearest = false", rpc.policy_source, count=1)
+                    self.assertEqual(changed, 1)
+                worker.tick()
+                attempts = [params for method, params in rpc.calls if method == "buddy-professions.attempt"]
+                chosen = rpc.target if prefer_nearest else alternate
+                self.assertEqual([request["targetGuid"] for request in attempts], [chosen["guid"]])
+                self.assertEqual(worker.data["attempts"][0]["phase"], "completed")
+
+    def test_missing_attached_harvest_export_never_falls_back(self):
+        worker, rpc, _ = self.rig()
+        rpc.policy_source = "return {decide = function() return {} end}\n"
+        with self.assertRaises((m.Error, m.prof.Error)):
+            worker.tick()
+        self.assertIn("session.policy_source", [method for method, _ in rpc.calls])
+        self.assertEqual(worker.data["attempts"], [])
+        self.assertFalse(any(method in ("buddy-professions.attempt", "buddy-actions.acquire_interaction")
+                             for method, _ in rpc.calls))
+
+    def test_policy_publication_replaced_after_reservation_prevents_dispatch(self):
+        worker, rpc, _ = self.rig()
+        prior_save = worker.save
+
+        def replace_policy_after_reservation(value):
+            prior_save(value)
+            if value["attempts"][-1]["phase"] == "attempt_reserved":
+                rpc.policy_source += "\n-- Reloaded while the attempt was reserved.\n"
+                rpc.policy_generation += 1
+
+        worker.save = replace_policy_after_reservation
+        worker.tick()
+        self.assertGreater(rpc.policy_generation, 1)
+        row, = worker.data["attempts"]
+        self.assertEqual(row["phase"], "blocked")
+        self.assertIs(row["attempted"], False)
+        self.assertFalse(any(method == "buddy-professions.attempt" for method, _ in rpc.calls))
 
     def test_idle_followup_quest_wait_allows_harvest_but_current_safety_still_blocks(self):
         phase = "waiting_for_joel_at_followup_giver_or_server_offer"
@@ -397,7 +488,8 @@ class HarvestTests(unittest.TestCase):
                 worker.tick()
                 self.assertEqual(worker.data["attempts"][0]["phase"], "unconfirmed")
                 count = sum(method == "buddy-professions.attempt" for method, _ in rpc.calls)
-                restarted = m.Worker(5, rpc, stored=copy.deepcopy(worker.data), now=clock.now, sleep=clock.sleep, priority=lambda: False)
+                restarted = m.Worker(5, rpc, stored=copy.deepcopy(worker.data), now=clock.now, sleep=clock.sleep,
+                                     priority=lambda: False, bridge=self.bridge)
                 rpc.session = "new-body"
                 restarted.tick()
                 self.assertEqual(sum(method == "buddy-professions.attempt" for method, _ in rpc.calls), count)
@@ -427,7 +519,7 @@ class HarvestTests(unittest.TestCase):
                 self.assertEqual(len(rpc.saved),1)
                 stored=copy.deepcopy(worker.data)
                 restarted=m.Worker(guid,rpc,stored=stored,save=lambda value:rpc.saved.append(copy.deepcopy(value)),
-                    now=clock.now,sleep=clock.sleep,priority=lambda:False)
+                    now=clock.now,sleep=clock.sleep,priority=lambda:False,bridge=self.bridge)
                 rpc.target['guid']=str(int(rpc.target['guid'])+1);rpc.target['positionRevision']='10'
                 restarted.tick()
                 attempts=[req for method,req in rpc.calls if method=='buddy-professions.attempt']

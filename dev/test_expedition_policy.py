@@ -686,7 +686,9 @@ return mission
             self.assertEqual(self.count('buddy-quests.claim_reward'),1)
         # Complete modules exceed the JSON frame budget, but use the distinct
         # bounded source budget rather than trimming reviewed implementation.
-        raw=code+(ROOT/'behaviors/gathering.lua').read_text()+(ROOT/'behaviors/task-stack.lua').read_text()
+        from profession_policy import bundle_source
+        raw=(bundle_source(ROOT/'behaviors')+code+(ROOT/'behaviors/gathering.lua').read_text()
+             +(ROOT/'behaviors/task-stack.lua').read_text())
         self.assertGreater(len(raw.encode()),host.MAX_INPUT)
         self.assertLess(len(raw.encode()),host.MAX_SOURCE)
 
@@ -706,8 +708,10 @@ return mission
         self.goal['params']['opportunities']=[dict(kind='gathering',maxRuns=1,cooldownSeconds=60,params=dict(
             resources=[dict(skillId=resource.skill,spellId=resource.spell,targetKind=resource.kind)],maxAttempts=1,
             approachDistance=40,requestPrefix='nested_fixture'))]
+        from profession_policy import bundle_source
         code=self.source.read_text();self.source=self.folder.parent/'full-modules.lua'
-        self.source.write_text('local mission=(function()\n'+code+'\nend)()\nlocal child=(function()\n'+
+        self.source.write_text(bundle_source(ROOT/'behaviors') +
+            'local mission=(function()\n'+code+'\nend)()\nlocal child=(function()\n'+
             (ROOT/'behaviors/gathering.lua').read_text()+'\nend)()\nreturn mission.attach(child)\n')
         with host.Store(self.folder) as store:
             runner=self.runner(store);self.until(runner,lambda:self.count('buddy-quests.claim_reward')==1,limit=20)

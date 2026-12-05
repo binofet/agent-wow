@@ -12,7 +12,7 @@ import (
 )
 
 func TestLuaLegacySapKeepsSelectedStealthThroughDuplicateAndReload(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestLuaLegacySapKeepsSelectedStealthThroughDuplicateAndReload(t *testing.T)
 		t.Fatal(err)
 	}
 	sendPolicyCommand(t, host, request)
-	if _, err = host.Reload(context.Background(), commandPolicySource(t)+"\n-- preserve legacy Stealth custody", host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(commandPolicySource(t)+"\n-- preserve legacy Stealth custody"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out := commandDecision(t, host, observeCommandPolicy(t, host, obs), "2")
@@ -83,7 +83,7 @@ func TestLuaLegacySapKeepsSelectedStealthThroughDuplicateAndReload(t *testing.T)
 	expectControlAction(t, commandDecision(t, host, observeCommandPolicy(t, host, obs), "2"), "sap", target)
 }
 func TestLuaLegacyControlCancellationStopsOnceUntilPhysicalReconciliation(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), "commands-body", commandPolicySource(t))
+	host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicySource(t)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestLuaLegacyControlCancellationStopsOnceUntilPhysicalReconciliation(t *tes
 	// the Lua cancellation or authorizing a second STOP.
 	obs.Players["1"].Moving = false
 	obs.Navigation = &actionsv1.NavigationObservation{MotionUnconfirmed: true}
-	if _, err = host.Reload(context.Background(), commandPolicySource(t)+"\n-- uncertain STOP survives", host.Status().Revision); err != nil {
+	if _, err = host.Reload(context.Background(), withClassModules(commandPolicySource(t)+"\n-- uncertain STOP survives"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	out := commandDecision(t, host, observeCommandPolicy(t, host, obs), "2")

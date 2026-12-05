@@ -51,7 +51,7 @@ func newFollowPolicySession(t *testing.T, s *Service, f *fakeSession) *followPol
 
 func (f *followPolicySession) reload(t *testing.T, source string) string {
 	t.Helper()
-	revision, err := f.runtime.Reload(source, f.runtime.Status().Revision)
+	revision, err := f.runtime.Reload(withClassModules(source), f.runtime.Status().Revision)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestFollowPolicyStandaloneAndExplicitUnavailableKeepDefaults(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			revision, err := runtime.Reload(behaviors.FollowFormationSource, "")
+			revision, err := runtime.Reload(withClassModules(behaviors.FollowFormationSource), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -174,7 +174,7 @@ func TestFollowPolicyForwardsOwnerPlayerFlagsToLua(t *testing.T) {
 	if !s.refreshPositionLocked(f.world) {
 		t.Fatal("could not observe planning pose")
 	}
-	source := strings.Replace(behaviors.FollowFormationSource, "return M", `
+	source := replaceFinalFollowPolicyReturn(t, behaviors.FollowFormationSource, "return M", `
 local original=M.decide
 M.decide=function(input)
     local out=original(input)
@@ -216,7 +216,7 @@ func TestFollowPolicyEditedSourceReachesFallbackAfterFiniteGoalExpiry(t *testing
 			if !before.Valid || s.formation.sourceRevision != firstRevision || len(host.inputs) != 1 {
 				t.Fatal("expired host goal did not consult the current source", before, host.inputs, s.formation.sourceRevision)
 			}
-			old, replacement := "[5]={3.8,-3.1}", "[5]={6.2,-3.1}"
+			old, replacement := "M.follow_offset={3.8,-3.1}", "M.follow_offset={6.2,-3.1}"
 			if mode == "near_owner" {
 				old, replacement = "local near_stop, near_limit = 3,30", "local near_stop, near_limit = 1,30"
 			}

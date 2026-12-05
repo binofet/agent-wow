@@ -2,6 +2,7 @@
 import copy
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -160,11 +161,25 @@ class Endpoint:
         raise AssertionError(method)
 
 
+class FishingSourceTests(unittest.TestCase):
+    def test_legacy_fishing_source_alias_uses_canonical_bytes_and_rejects_other_symlinks(self):
+        canonical = ROOT / 'behaviors/professions/fishing.lua'
+        legacy = ROOT / 'behaviors/fishing.lua'
+        self.assertEqual(host.read_policy_source(legacy, host.MAX_SOURCE), canonical.read_bytes())
+        dotted = ROOT / 'dev/../behaviors/fishing.lua'
+        self.assertEqual(host.read_policy_source(dotted, host.MAX_SOURCE), canonical.read_bytes())
+        with tempfile.TemporaryDirectory() as folder:
+            custom = Path(folder) / 'fishing.lua'
+            custom.symlink_to(canonical)
+            with self.assertRaises(OSError):
+                host.read_policy_source(custom, host.MAX_SOURCE)
+
+
 @unittest.skipUnless(BINARY, 'set BUDDY_LUAPOLICY_TEST_BINARY to the compiled local bridge')
 class FishingTests(unittest.TestCase):
     def setUp(self):
-        temp=tempfile.TemporaryDirectory(dir='/private/tmp');self.addCleanup(temp.cleanup)
-        self.root=Path(temp.name);self.rpc=Endpoint();self.clock=1700000000.
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.root=Path(temp.name).resolve();self.rpc=Endpoint();self.clock=1700000000.
         self.board=host.SharedBoard(self.root/'shared')
         self.bridge=host.Bridge(BINARY,ROOT/'modules')
 
@@ -194,6 +209,33 @@ class FishingTests(unittest.TestCase):
         self.fail(str(host.status(runner.data)))
 
     def calls(self,method):return [p for name,p in self.rpc.calls if name==method]
+
+    def test_legacy_cli_publishes_the_canonical_editable_source(self):
+        goal = self.root / 'goal.json'
+        goal.write_text(json.dumps(self.goal()))
+        folder = self.root / 'runtime'
+        canonical = ROOT / 'behaviors/professions/fishing.lua'
+
+        def stop_after_tick(_seconds):
+            data = host.Store(folder).load()
+            self.assertTrue(data['run']['active'])
+            self.assertEqual(data['run']['sourcePath'], str(canonical))
+            self.assertTrue(data['goodRevision'])
+            host.request_stop(host.Store(folder), int(self.rpc.guid), self.rpc.sid, self.rpc.url)
+
+        with (patch.object(host, 'RPC', return_value=self.rpc),
+              patch.object(host, 'SharedBoard', return_value=self.board),
+              patch.object(host.signal, 'signal'),
+              patch.object(host.time, 'sleep', side_effect=stop_after_tick),
+              patch('builtins.print')):
+            self.assertEqual(host.main(['run', '--guid', self.rpc.guid, '--session-id', self.rpc.sid,
+                '--rpc-url', self.rpc.url, '--goal', str(goal), '--state-dir', str(folder),
+                '--policy-binary', BINARY, '--source', str(ROOT/'behaviors/fishing.lua')]), 0)
+
+        run = host.Store(folder).load()['run']
+        self.assertFalse(run['active'])
+        self.assertEqual(run['sourcePath'], str(canonical))
+        self.assertTrue(Path(run['sourcePath']).is_file())
 
     def test_purchase_before_learning_exact_owned_equip_actual_rank_and_winner_purchase(self):
         with host.Store(self.root/'runtime') as store:

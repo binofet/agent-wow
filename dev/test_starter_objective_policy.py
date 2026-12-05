@@ -16,6 +16,9 @@ loader = importlib.machinery.SourceFileLoader(
 spec = importlib.util.spec_from_loader(loader.name, loader)
 runtime = importlib.util.module_from_spec(spec)
 loader.exec_module(runtime)
+_classes_spec=importlib.util.spec_from_file_location("starter_objective_class_policy",ROOT / "dev/class_policy.py")
+class_policy=importlib.util.module_from_spec(_classes_spec)
+_classes_spec.loader.exec_module(class_policy)
 BINARY = Path(os.environ.get("BUDDY_LUAPOLICY_BINARY",
                  os.environ.get("BUDDY_LUAPOLICY_TEST_BINARY", ROOT / "data/bin/luapolicy")))
 
@@ -57,8 +60,8 @@ def quest_route_menu(value, entry, quests=(), expires="30000"):
 @unittest.skipUnless(BINARY.is_file(), "set BUDDY_LUAPOLICY_TEST_BINARY to the local compiled bridge")
 class StarterObjectivePolicyTests(unittest.TestCase):
     def setUp(self):
-        self.bridge = runtime.Bridge(BINARY, ROOT / "modules")
-        self.source = (ROOT / "behaviors/starter-objectives.lua").read_text()
+        self.bridge = runtime.Bridge(BINARY, ROOT / "modules", execution_profile="session")
+        self.source = class_policy.bundle_source(ROOT / "behaviors") + (ROOT / "behaviors/starter-objectives.lua").read_text()
 
     def evaluate(self, value):
         result = self.bridge.evaluate(self.source, value)

@@ -18,7 +18,7 @@ func nativeFollowPrior(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterO
 		}
 		source = string(b)
 	}
-	h, e := behavior.NewSession(context.Background(), fallbackSession, source)
+	h, e := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -153,7 +153,7 @@ func TestNativeFollowLeaseReleaseUnknownSurvivesReloadAndInactiveSample(t *testi
 		t.Fatal(d.Output)
 	}
 	id := settleFollowPrior(t, p, d, "release", behavior.ActionUnknown)
-	if _, e := p.host.Reload(context.Background(), source+"\n-- retain unknown exact lease release", p.host.Status().Revision); e != nil {
+	if _, e := p.host.Reload(context.Background(), withClassModules(source+"\n-- retain unknown exact lease release"), p.host.Status().Revision); e != nil {
 		t.Fatal(e)
 	}
 	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
@@ -175,7 +175,7 @@ func TestRetiredSludgeLeaseReleasesFromEstimatedFollowWithoutLosingCustody(t *te
 		t.Run(kind, func(t *testing.T) {
 			p, o, _ := nativeFollowPrior(t)
 			// Start from a genuinely acquired, acknowledged legacy checkpoint.
-			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			o.Navigation.Following = true

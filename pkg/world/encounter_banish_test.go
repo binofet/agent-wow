@@ -130,7 +130,7 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- template wait", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- template wait"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	o.WorldObservationRevision++
@@ -177,7 +177,7 @@ func TestExplicitBanishHoldsOnlyTheEngagedSecondary(t *testing.T) {
 	}
 	receipt(behavior.ActionUnknown)
 	noBanish("pending unknown")
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- reload", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- reload"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	waitTaskCommand(t, p, assigned)

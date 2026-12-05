@@ -24,7 +24,7 @@ func healthyServiceTravelRuntime(t *testing.T) *behavior.Runtime {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtime.Reload(behaviors.FollowFormationSource, ""); err != nil {
+	if _, err := runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
 		t.Fatal(err)
 	}
 	return runtime
@@ -209,7 +209,7 @@ func TestServiceTravelPolicyMalformedOrUnavailableHostNeverUsesStaticArrival(t *
 					if failure == "wrong arrived type" {
 						decision = `{arrived="true"}`
 					}
-					source := strings.Replace(behaviors.FollowFormationSource, "return M", `
+					source := replaceFinalFollowPolicyReturn(t, behaviors.FollowFormationSource, "return M", `
 local original=M.decide
 M.decide=function(input)
     if input.mode=="service_travel" then return `+decision+` end

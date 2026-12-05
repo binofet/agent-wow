@@ -1,3 +1,4 @@
+local classes=assert(encounter_classes,"class policy closure required")
 -- Shared, transport-free encounter decisions. A chat or autonomous leader
 -- supplies the same structured plan. The executor owns all game API writes.
 local icon = {star=1,circle=2,diamond=3,triangle=4,moon=5,square=6,x=7,skull=8}
@@ -289,7 +290,7 @@ local peel_health_percent = 75
 local function needs_peel(player, map, attackers)
     if not alive(player) or player.mapKnown~=true or player.mapId~=map or player.healthKnown~=true or
        type(player.health)~="number" or type(player.maxHealth)~="number" or player.maxHealth<=0 then return true end
-    local cloth = player.classKnown and (player.classId==5 or player.classId==8 or player.classId==9)
+    local cloth = classes.for_player(player) and classes.for_player(player).cloth_caster
     return player.health*100<=player.maxHealth*peel_health_percent or cloth and attackers>=2
 end
 

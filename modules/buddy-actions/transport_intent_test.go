@@ -53,7 +53,7 @@ return {decide=function(frame)
   return {action=movement.decide(frame.input,frame.cursor,frame.input.goalGuid,{rangeYards=4.5}).action}
 end,on_event=movement.on_event,export_state=function()return {version=1,data={}} end,
 import_state=function(v)return v.version==1 end}`
-	vm, err := behavior.NewSession(context.Background(), s.sessionID, source)
+	vm, err := behavior.NewSession(context.Background(), s.sessionID, withClassModules(source))
 	if err != nil {
 		t.Fatal(err)
 	}

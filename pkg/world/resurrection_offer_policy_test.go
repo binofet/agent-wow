@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,8 +17,8 @@ func TestDeathRecoveryLuaOwnsOfferScopeAgeStopAndReloadCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := "local r=(function()\n" + string(module) + "\nend)();return {on_event=r.on_event,export_state=r.export_state,import_state=r.import_state,decide=function(f)return r.decide(f,f.input.obs,'1')end}"
-	vm, err := behavior.NewSessionWithOptions(context.Background(), "offer-policy", source, behavior.SessionOptions{ExecutionLimit: time.Second})
+	source := classassets.ClassPolicySource + "local r=(function()\n" + string(module) + "\nend)();return {on_event=r.on_event,export_state=r.export_state,import_state=r.import_state,decide=function(f)return r.decide(f,f.input.obs,'1')end}"
+	vm, err := behavior.NewSessionWithOptions(context.Background(), "offer-policy", withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func TestDeathRecoveryLuaOwnsOfferScopeAgeStopAndReloadCustody(t *testing.T) {
 	offer["ageMs"] = "60001"
 	want("release_spirit")
 	edited := strings.Replace(source, "offer_max_age_ms=60000", "offer_max_age_ms=120000", 1)
-	if _, err := vm.Reload(context.Background(), edited, vm.Status().Revision); err != nil {
+	if _, err := vm.Reload(context.Background(), withClassModules(edited), vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	d := want("accept_resurrection")
@@ -66,7 +67,7 @@ func TestDeathRecoveryLuaOwnsOfferScopeAgeStopAndReloadCustody(t *testing.T) {
 	if d := step(); d.Output["action"] != nil || d.Output["phase"] != "waiting_for_actual_life_after_offer_acceptance" || vm.Status().Pending != 0 {
 		t.Fatal("write receipt claimed life or lost private custody", d.Output, vm.Status())
 	}
-	if _, err := vm.Reload(context.Background(), source, vm.Status().Revision); err != nil {
+	if _, err := vm.Reload(context.Background(), withClassModules(source), vm.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	if d := step(); d.Output["action"] != nil || d.Output["phase"] != "waiting_for_actual_life_after_offer_acceptance" {

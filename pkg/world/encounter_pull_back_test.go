@@ -84,7 +84,7 @@ func TestPullBackBoundsPatrolApproachAtOriginalTank(t *testing.T) {
 			} else if mode == "stale_raw_after_write" {
 				self.PositionEstimated, self.PositionRevision, self.X = false, 16, 18
 			}
-			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- reload the armed patrol pull", p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- reload the armed patrol pull"), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			out := p.decide(observeSparseEncounter(t, p, obs)).Output
@@ -175,7 +175,7 @@ func TestPullBackBoundedLanePreservesOneSpellChild(t *testing.T) {
 			if mode == "entered_cast_unknown" {
 				settlePullCast(t, p, cast, behavior.ActionUnknown, false, fallbackNPC)
 				tank.X, npc.X = 40, 70
-				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- keep original spell", p.host.Status().Revision); err != nil {
+				if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- keep original spell"), p.host.Status().Revision); err != nil {
 					t.Fatal(err)
 				}
 				out := p.expectNoAction(observeSparseEncounter(t, p, obs))
@@ -303,7 +303,7 @@ func TestPullBackOneActualCastThenInCombatReturnAndTankHandoff(t *testing.T) {
 	if out["task"].(map[string]any)["phase"] != "complete" {
 		t.Fatal(out)
 	}
-	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain exact pull", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain exact pull"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "pull_back", "id": "back", "targetGuid": fallbackGUID(fallbackNPC), "tankGuid": "3", "spellId": 585, "deadlineMonotonicMs": 999999999999})
@@ -325,7 +325,7 @@ func TestPullBackUnknownCastPersistsWithoutRetry(t *testing.T) {
 	if p.host.Status().Pending != 1 {
 		t.Fatal("UNKNOWN was cleared", p.host.Status())
 	}
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- unknown remains", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- unknown remains"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "back"})
@@ -483,7 +483,7 @@ func TestPullBackRejectsPreexistingChildWithoutBorrowingItsEffect(t *testing.T) 
 	for _, last := range []string{",last={id='pull:back',spellId=133,phase='transport_receipt',receipt={actionId='old-cast',outcome='confirmed',targetGuid='" + fallbackGUID(fallbackNPC) + "',effectObserved=true}}", ""} {
 		t.Run(map[bool]string{true: "old_receipt", false: "retired_only"}[last != ""], func(t *testing.T) {
 			source := strings.Replace(readEncounterBundle(t), "local function decide(frame)", "local seeded=encounter_spell_invocation.import_state({version=1,data={seen={['pull:back']='transport_receipt'}"+last+"}})\nlocal function decide(frame)", 1)
-			host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+			host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -533,7 +533,7 @@ func TestPullBackCheckpointCannotRetargetBoundGuide(t *testing.T) {
 	source := "local m=(function()\n" + string(raw) + "\nend)();return {on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end,decide=function(f)return {accepted=m.import_state(f.input.checkpoint)} end}"
 	for _, kind := range []string{"valid", "guide", "destination", "child", "malformed_child_state"} {
 		t.Run(kind, func(t *testing.T) {
-			vm, err := behavior.NewSession(context.Background(), "pull-import", source)
+			vm, err := behavior.NewSession(context.Background(), "pull-import", withClassModules(source))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -611,7 +611,7 @@ func TestPullBackCastsOnceFromItsWrittenTurn(t *testing.T) {
 	self.X, self.PositionInferred = 10, true
 	p.expectNoAction(observeSparseEncounter(t, p, obs))
 	self.PositionInferred = false
-	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain exact aim", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain exact aim"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 
@@ -636,7 +636,7 @@ func TestPullBackCastsOnceFromItsWrittenTurn(t *testing.T) {
 			t.Fatal(err)
 		}
 		p.expectNoAction(observeSparseEncounter(t, p, obs))
-		if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain "+change+" check", p.host.Status().Revision); err != nil {
+		if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain "+change+" check"), p.host.Status().Revision); err != nil {
 			t.Fatal(err)
 		}
 		p.expectNoAction(observeSparseEncounter(t, p, obs))
@@ -713,7 +713,7 @@ func TestPullBackKeepsUncertainAimThroughReload(t *testing.T) {
 	obs.Players["4"].PositionEstimated, obs.Players["4"].PositionRevision = true, 17
 	for _, reload := range []bool{false, true} {
 		if reload {
-			if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain uncertain aim", p.host.Status().Revision); err != nil {
+			if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain uncertain aim"), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			obs.Players["4"].PositionEstimated = false

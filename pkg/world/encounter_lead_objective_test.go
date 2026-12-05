@@ -94,7 +94,7 @@ func TestLeaderObjectivePullsSuccessiveObservedGuardians(t *testing.T) {
 	if d.Output["leadObjective"].(map[string]any)["selectedGuid"] != first || d.Output["action"] != nil {
 		t.Fatal(d.Output)
 	}
-	if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- keep chosen guardian", p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- keep chosen guardian"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	// A separately engaged add attacking our party outranks the staged pull.
@@ -250,7 +250,7 @@ func TestLeaderObjectiveScopeCancelAndUnknown(t *testing.T) {
 						d := objectiveTick(t, p, obs, "waiting_for_action_receipt")
 						target := d.Output["leadObjective"].(map[string]any)["selectedGuid"].(string)
 						settleObjectiveAction(t, p, d, target, behavior.ActionUnknown)
-						if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain unknown", p.host.Status().Revision); err != nil {
+						if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain unknown"), p.host.Status().Revision); err != nil {
 							t.Fatal(err)
 						}
 						objectiveTick(t, p, obs, "waiting_for_action_receipt")
@@ -354,7 +354,7 @@ func TestLeaderKeepsConfirmedMeleePullUntilObservedEngagement(t *testing.T) {
 			if mode == "ambiguous_idle" {
 				npc.MeleeReady = false
 			}
-			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retain issued start", p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retain issued start"), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			if mode == "ambiguous_idle" {
@@ -491,7 +491,7 @@ func TestLeaderObjectiveOldIdleApproachDoesNotBlockCurrentStoppedBody(t *testing
 				t.Fatal("issued before selecting guardian", d.Output)
 			}
 			if want == "guardian_selected" {
-				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- old idle approach", p.host.Status().Revision); err != nil {
+				if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- old idle approach"), p.host.Status().Revision); err != nil {
 					t.Fatal(err)
 				}
 				d = objectiveTick(t, p, obs, "waiting_for_action_receipt")
@@ -503,7 +503,7 @@ func TestLeaderObjectiveOldIdleApproachDoesNotBlockCurrentStoppedBody(t *testing
 				if pending != 1 || id == 0 {
 					t.Fatal("missing actual reservation", pending)
 				}
-				if _, err := p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- retained reservation", p.host.Status().Revision); err != nil {
+				if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- retained reservation"), p.host.Status().Revision); err != nil {
 					t.Fatal(err)
 				}
 				if d = objectiveTick(t, p, obs, "waiting_for_action_receipt"); d.Output["action"] != nil {
@@ -597,7 +597,7 @@ func TestLeaderObjectiveRangedFirstUsesCheckedQueueAndObservedDeaths(t *testing.
 	if d = rangedObjectiveTick(t, p, obs, "waiting_for_engagement"); d.Output["action"] != nil {
 		t.Fatal("GO repeated pull or retired target", d.Output)
 	}
-	if _, err = p.host.Reload(context.Background(), readEncounterBundle(t)+"\n-- ranged goal reload", p.host.Status().Revision); err != nil {
+	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- ranged goal reload"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
 	rangedObjectiveTick(t, p, obs, "waiting_for_engagement")
@@ -639,7 +639,7 @@ func TestLeaderObjectiveRangedFirstRechecksAndPreservesUnknown(t *testing.T) {
 				obs.Players["4"].X = 1
 				obs.Players["4"].PositionRevision = 2
 			}
-			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			if kind == "unknown" {
@@ -684,7 +684,7 @@ func TestLeaderObjectiveRangedRefusedLane(t *testing.T) {
 			if d := p.decide(observeRanged(t, p, obs, true)); d.Output["action"] != nil {
 				t.Fatal("action while observing original refusal", d.Output)
 			}
-			if _, err := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			// The native finite intent expires even while both units stand still.
@@ -785,7 +785,7 @@ func TestLeaderObjectiveRangedFirstWaitsForFreshSafeLane(t *testing.T) {
 				}
 			}
 			rangedReady(obs, fallbackNPC+1)
-			if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+			if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 			for range 2 {
@@ -812,7 +812,7 @@ func TestLeaderObjectiveRangedFirstReconsidersOnlyUnattemptedPatrol(t *testing.T
 			obs.Targets[first].PositionRevision = 2
 			obs.Targets[next].X = 29
 			obs.Targets[next].PositionRevision = 2
-			if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+			if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); e != nil {
 				t.Fatal(e)
 			}
 			if attempted {
@@ -896,7 +896,7 @@ func TestLeaderObjectiveOldCompletedApproachRequiresNewRangedAim(t *testing.T) {
 	p, obs := rangedLeadFixture(t)
 	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: 999, VisitId: 2, RangeYards: 3.5, RequireLos: true, Phase: "in_position", Ready: true}
 	rangedObjectiveTick(t, p, obs, "guardian_selected")
-	if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+	if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); e != nil {
 		t.Fatal(e)
 	}
 	d := rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
@@ -906,7 +906,7 @@ func TestLeaderObjectiveOldCompletedApproachRequiresNewRangedAim(t *testing.T) {
 	}
 	settleRangedAim(t, p, d, fallbackGUID(fallbackNPC+1), true)
 	rangedReady(obs, fallbackNPC+1)
-	if _, e := p.host.Reload(context.Background(), readEncounterBundle(t), p.host.Status().Revision); e != nil {
+	if _, e := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)), p.host.Status().Revision); e != nil {
 		t.Fatal(e)
 	}
 	d = rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")

@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from class_policy import bundle_source as class_bundle_source
+
 
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = Path(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY', ROOT / 'data/bin/luapolicy'))
@@ -29,9 +31,13 @@ class EncounterTacticsTests(unittest.TestCase):
         )
 
     def evaluate(self, frame, source=None):
-        return json.loads(subprocess.check_output(
-            [str(BINARY), '-source', str(source or ROOT / 'behaviors/encounter-tactics.lua')],
-            input=json.dumps(frame), text=True, timeout=5))
+        behaviors = ROOT / 'behaviors'
+        tactics = (source or behaviors/'encounter-tactics.lua').read_text()
+        with tempfile.TemporaryDirectory() as workspace:
+            script = Path(workspace) / 'tactics-with-classes.lua'
+            script.write_text(class_bundle_source(behaviors) + tactics)
+            return json.loads(subprocess.check_output(
+                [str(BINARY), '-source', str(script)], input=json.dumps(frame), text=True, timeout=5))
 
     def tick(self):
         out = self.evaluate(self.frame)
@@ -99,7 +105,9 @@ class EncounterTacticsTests(unittest.TestCase):
 
     def test_queue_preserves_next_pull_and_switches_among_active_targets(self):
         near, runner, next_pull = '17379391034265436410', '17379391034265436411', '17379391034265436412'
-        targets = {near: self.enemy(800), runner: self.enemy(200), next_pull: self.enemy(40)}
+        # Keep both engaged rows above the emergency finish window so this
+        # fixture exercises ordinary owner guidance and switch time.
+        targets = {near: self.enemy(800), runner: self.enemy(250), next_pull: self.enemy(40)}
         frame = dict(kind='combat_queue', targets=targets, partyDPS=100)
         first = self.evaluate(frame)
         self.assertEqual([row['targetGuid'] for row in first['queue']], [next_pull, runner, near])
@@ -114,7 +122,8 @@ class EncounterTacticsTests(unittest.TestCase):
         targets[runner]['protected'] = True
         frame['explicitOrder'] = [runner, near]
         result = self.evaluate(frame)
-        self.assertEqual(result['queue'][0], dict(targetGuid=runner, engaged=True, protected=True))
+        self.assertEqual(result['queue'][0], dict(targetGuid=runner, engaged=True, protected=True,
+                                                  encounterScope='active_encounter', pullRequested=False))
         self.assertEqual(result['focusGuid'], near)
 
     def test_pull_marks_use_the_queue_for_the_pack(self):

@@ -1,7 +1,10 @@
 package buddyactions
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -27,7 +30,7 @@ func newStarterSemanticRuntime(t *testing.T) *behavior.Runtime {
 func useStarterSemanticPolicy(t *testing.T, s *Service) {
 	t.Helper()
 	runtime := newStarterSemanticRuntime(t)
-	if _, err := runtime.Reload(behaviors.StarterSpellSource, ""); err != nil {
+	if _, err := runtime.Reload(withClassModules(behaviors.StarterSpellSource), ""); err != nil {
 		t.Fatal(err)
 	}
 	s.starterSpells.runtime = runtime
@@ -121,5 +124,67 @@ func TestStarterNativeProductionWatchdogRejectsRestoredAuthoredFallback(t *testi
 		s.state.CastPending || s.pendingSpell != 0 || s.pendingTarget != 0 || s.state.AssistAttempts != 0 ||
 		s.state.ServerAssistGo != 0 || s.state.AssistDamageEvents != 0 || s.starterSpells.uncertainStrike != nil {
 		t.Fatal("corrective source changed gameplay intent or invented an offensive effect", s.stateLocked(), fake.packets)
+	}
+}
+
+func TestStarterBuiltinWatchdogRetainsPendingUseAndMemory(t *testing.T) {
+	for _, phase := range []string{"init", "decide", "caller"} {
+		t.Run(phase, func(t *testing.T) {
+			s, f, advance := thermapluggRig(t)
+			s.starterSpells.runtime = nil // Actual lazy production constructor.
+			f.objects[142211].State = 0
+			if !s.thermapluggButtonsTickLocked(context.Background(), f.world) || len(f.packets) != 1 {
+				t.Fatal("bounded built-in failed", s.starterSpells.lastError, f.packets)
+			}
+			a := s.thermaplugg.attempt
+			if a == nil || !a.pending {
+				t.Fatal("missing physical receipt", a)
+			}
+			before := *a
+			memory, _ := json.Marshal(s.thermaplugg.memory)
+			runtime := s.starterSpells.runtime
+			source := `return {decide=function(input)while true do end end}`
+			if phase == "init" {
+				source = `while true do end;return {decide=function(input)return {}end}`
+			}
+			_, err := runtime.Reload(source, runtime.Status().Revision)
+			if phase == "init" {
+				if !errors.Is(err, behavior.ErrExecutionBudget) || !strings.Contains(err.Error(), "(50ms configured)") {
+					t.Fatal("built-in initialization escaped its standard watchdog", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := context.Background()
+				if phase == "caller" {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 10*time.Millisecond)
+					defer cancel()
+				}
+				if s.thermapluggButtonsTickLocked(ctx, f.world) {
+					t.Fatal("runaway returned an admitted decision")
+				}
+				if phase == "decide" && !strings.Contains(s.starterSpells.lastError, "(50ms configured)") {
+					t.Fatal("wrong built-in decision watchdog", s.starterSpells.lastError)
+				}
+				if phase == "caller" && (ctx.Err() == nil || !strings.Contains(s.starterSpells.lastError, "context deadline exceeded")) {
+					t.Fatal("caller deadline lost", ctx.Err(), s.starterSpells.lastError)
+				}
+			}
+			afterMemory, _ := json.Marshal(s.thermaplugg.memory)
+			if len(f.packets) != 1 || s.thermaplugg.attempt != a || *a != before || !bytes.Equal(memory, afterMemory) {
+				t.Fatal("budget failure changed a receipt, memory, or write", a, f.packets, string(afterMemory))
+			}
+			// The same body can recover through explicit accepted source only.
+			if _, err := runtime.Reload(behaviors.StarterSpellSource, runtime.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			advance(time.Second)
+			f.objects[142211].State = 1
+			if !s.thermapluggButtonsTickLocked(context.Background(), f.world) || a.pending || !a.written || len(f.packets) != 1 {
+				t.Fatal("explicit recovery lost original use custody", a, f.packets, s.starterSpells.lastError)
+			}
+		})
 	}
 }
