@@ -16,6 +16,40 @@ from unittest.mock import Mock, patch
 from spectator.audio_capture import GameAudio
 from spectator.desktop_capture import TimestampedFrames
 from spectator.package_recorder import stage
+from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_settings
+
+
+class SpectatorUIProfileTest(unittest.TestCase):
+    def test_imported_recount_layout_resets_new_instances_without_confirmation(self):
+        for saved_layout in (False, True):
+            with self.subTest(saved_layout=saved_layout), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                source, target = root / "regular", root / "viewer"
+                character = source / "WTF/Account/REGULAR/OriginalRealm/Joel"
+                character.mkdir(parents=True)
+                (source / "Interface/AddOns/Recount").mkdir(parents=True)
+                saved = character.parent.parent / "SavedVariables/Recount.lua"
+                if saved_layout:
+                    saved.parent.mkdir()
+                    saved.write_text("RecountDB = " + lua_literal({
+                        "profileKeys": {"Joel - OriginalRealm": "Original"},
+                        "profiles": {"Original": {"MainWindowWidth": 240,
+                            "AutoDeleteNewInstance": False, "ConfirmDeleteInstance": True,
+                            "DeleteNewInstanceOnly": False, "LastInstanceName": "Old instance",
+                            "combatants": {"old": {"damage": 100}}}},
+                        "combatants": {"old": {"damage": 100}},
+                    }))
+                original = saved.read_bytes() if saved_layout else None
+                import_ui_profile(source, target, "Joel", "ObserverRealm")
+                copied = target / "WTF/Account/OBSERVER/SavedVariables/Recount.lua"
+                data = read_recount_settings(copied.read_text())
+                expected = {"MainWindowVis": True, "AutoDeleteNewInstance": True,
+                            "ConfirmDeleteInstance": False, "DeleteNewInstanceOnly": True}
+                if saved_layout:
+                    expected["MainWindowWidth"] = 240
+                self.assertEqual(data, {"profileKeys": {"Joel - ObserverRealm": "Copied UI"},
+                                        "profiles": {"Copied UI": expected}})
+                self.assertEqual(saved.read_bytes() if saved.exists() else None, original)
 
 
 class SpectatorPackageTest(unittest.TestCase):

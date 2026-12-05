@@ -120,6 +120,7 @@ jobs:
         run: |
           test -x "$WB_TEST_XVFB"
           python3 -B dev/test_spectator_desktop_capture.py -v
+          python3 -B dev/test_spectator_recorder.py SpectatorUIProfileTest -v
 
   native:
     name: Native checks (${{ matrix.partition }})

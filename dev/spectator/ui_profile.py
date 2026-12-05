@@ -133,15 +133,18 @@ def lua_literal(value):
 
 def copy_recount_layout(source, target, from_key, to_key):
     config = source / "Recount.lua"
-    if not config.is_file() or config.is_symlink():
-        return
-    if config.stat().st_size > 128 << 10:
-        raise RuntimeError("The source Recount account layout exceeds the UI import size limit")
-    data = read_recount_settings(config.read_text())
+    data = {}
+    if config.is_file() and not config.is_symlink():
+        if config.stat().st_size > 128 << 10:
+            raise RuntimeError("The source Recount account layout exceeds the UI import size limit")
+        data = read_recount_settings(config.read_text())
     selected = data.get("profileKeys", {}).get(from_key, from_key)
     profile = data.get("profiles", {}).get(selected, {})
     layout = {key: value for key, value in profile.items() if key in RECOUNT_UI_KEYS}
     layout["MainWindowVis"] = True
+    layout["AutoDeleteNewInstance"] = True
+    layout["ConfirmDeleteInstance"] = False
+    layout["DeleteNewInstanceOnly"] = True
     target_data = {"profileKeys": {to_key: "Copied UI"}, "profiles": {"Copied UI": layout}}
     (target / "Recount.lua").write_text("RecountDB = " + lua_literal(target_data) + "\n")
 
