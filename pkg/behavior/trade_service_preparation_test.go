@@ -95,21 +95,7 @@ func TestTradeServicePreparationActualFactsAndRetainedAttempt(t *testing.T) {
 			frame := tradeServicePreparationFrame()
 			tc.edit(frame)
 			r := disposalArmorSemanticRuntime(t, source)
-			// These two actual CI turns exhausted decide at the unchanged 5ms
-			// limit. Prove the full retained-attempt semantics separately;
-			// invoke the ordinary CLI once and classify only its strict typed
-			// empty-output resource refusal as NO decision, never a retry.
-			if tc.name == "accepted_awaiting_cast_go" {
-				// This exact frame measured chunk_initialize refusal. Preserve
-				// full retained-attempt semantics and the native default-budget
-				// callback's strict wait proof; this single standalone invocation
-				// may report only its exact empty-output initialization refusal.
-				tradeConsentSemanticAndProductionPhases(t, r, source, frame, tc.want, false, true)
-			} else if tc.name == "cast_go_does_not_rearm" || tc.name == "queued_retry_stays_held" {
-				tradeServiceSessionResult(t, r, source, frame, tc.want)
-			} else {
-				tradeServiceSessionResult(t, r, source, frame, tc.want)
-			}
+			tradeServiceSessionResult(t, r, source, frame, tc.want)
 		})
 	}
 }
@@ -133,14 +119,7 @@ func TestTradeServicePreparationSignedSkillAndKnownReference(t *testing.T) {
 			row := frame["world"].(map[string]any)["skills"].(map[string]any)["rows"].([]any)[0].(map[string]any)
 			row["value"], row["temporaryBonus"], row["permanentBonus"] = 50, tc.temporary, tc.permanent
 			r := disposalArmorSemanticRuntime(t, source)
-			if tc.name == "bonuses_meet_actual_lock17_rank75" {
-				// This exact default-CLI case measured a decide resource turn.
-				// Keep the full signed-skill semantics proof, but require either
-				// its real production decision or the typed zero-output refusal.
-				tradeServiceSessionResult(t, r, source, frame, tc.want)
-			} else {
-				tradeServiceSessionResult(t, r, source, frame, tc.want)
-			}
+			tradeServiceSessionResult(t, r, source, frame, tc.want)
 		})
 	}
 }
@@ -208,23 +187,11 @@ func TestTradeServicePreparationIncompleteMalformedOrForeignFactsWait(t *testing
 		t.Run(name, func(t *testing.T) {
 			frame := tradeServicePreparationFrame()
 			edit(frame)
-			if name == "missing_cast_time" {
-				// This exact malformed frame measured an Evaluate initialization
-				// resource turn in the ordinary 5ms CLI. Prove its semantic wait
-				// separately, never replace a production refusal with that result.
-				tradeServiceMissingCastTimeInitializationResult(t, source, frame)
-				return
+			out := tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
+			if name == "missing_cast_time" && out["reason"] != "known_lockpicking_capability_required" {
+				t.Fatal("missing cast time lost its refusal", out)
 			}
-			tradeServiceSessionResult(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait")
 		})
-	}
-}
-
-func tradeServiceMissingCastTimeInitializationResult(t *testing.T, source string, frame map[string]any) {
-	t.Helper()
-	out := tradeConsentSemanticAndProductionPhases(t, disposalArmorSemanticRuntime(t, source), source, frame, "wait", false, true)
-	if out["reason"] != "known_lockpicking_capability_required" {
-		t.Fatal("missing cast time lost its semantic refusal", out)
 	}
 }
 
@@ -232,8 +199,7 @@ func TestTradeServicePreparationTuningReloadAndOrdinaryConsentRemainSeparate(t *
 	source := withClassModules(tradeConsentSource(t))
 	r := disposalArmorSemanticRuntime(t, source)
 	frame := tradeServicePreparationFrame()
-	// This standalone turn can exhaust its 5ms decision budget without output.
-	// The native callback separately requires prepare on the accepted source.
+	// Prove source edits through the same session callback profile as native preparation.
 	tradeServiceSessionResult(t, r, source, frame, "prepare")
 	tradeServiceSessionResult(t, r, source, tradeConsentFrame(), "accept")
 	const serviceTuning = "local prepare_owner_trade_services = true"

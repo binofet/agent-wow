@@ -17,7 +17,7 @@ import (
 	"github.com/agent-wow/agent-wow/behaviors"
 )
 
-func fargodeepBuiltinRuntimeCLI(t *testing.T, source string, frame map[string]any) (map[string]any, error) {
+func fargodeepNativeRuntimeCLI(t *testing.T, source string, frame map[string]any) (map[string]any, error) {
 	t.Helper()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
@@ -74,7 +74,7 @@ func fargodeepBuiltinRuntimeCLI(t *testing.T, source string, frame map[string]an
 	return decodeDisposalProduct(out.Bytes())
 }
 
-func TestFargodeepReadinessBuiltinRuntime(t *testing.T) {
+func TestFargodeepReadinessNativeRuntime(t *testing.T) {
 	source := behaviors.StarterSpellSource
 	const threshold = "M.fargodeep_pull={minimum_health=95"
 	if strings.Count(source, threshold) != 1 {
@@ -116,12 +116,9 @@ func TestFargodeepReadinessBuiltinRuntime(t *testing.T) {
 			frame := map[string]any{"sessionId": "fargodeep-default", "selfGuid": "5", "autoAttackKnown": true, "selection": "fargodeep_pull_readiness",
 				"observation": map[string]any{"sessionId": "fargodeep-default", "selfGuid": "5", "visitId": "19", "worldObservationRevision": "7", "players": players},
 				"mission":     map[string]any{"partySessionId": "actual-party-body", "targetGuid": "17379390974694817793", "engagerGuid": "5"}}
-			evaluate := fargodeepBuiltinRuntimeCLI
-			if test.source != behaviors.StarterSpellSource {
-				// The edited source retains the default authored execution budget.
-				evaluate = evaluateDisposalProduction
-			}
-			out, err := evaluate(t, test.source, frame)
+			// Both canonical and freshly authored native runtimes now use
+			// the SDK session callback limit; standalone defaults stay separate.
+			out, err := fargodeepNativeRuntimeCLI(t, test.source, frame)
 			want := map[string]any{"kind": test.want, "spellId": float64(0), "selection": "fargodeep_pull_readiness", "standYards": 3.5}
 			if err != nil || !reflect.DeepEqual(out, want) {
 				t.Fatal("starter builtin Runtime readiness result", out, want, err)
