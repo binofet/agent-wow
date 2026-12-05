@@ -625,6 +625,15 @@ local function decide_encounter(frame)
             ranged_config and ranged_config.origin=="learned_prior" and not travel_safe)
         task_view.rangedTravelSafe=travel_safe
         out.task=task_view.status
+        if transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
+            local swinging=guid(obs.activeMeleeTargetGuid)
+            if available and alive(self) and swinging then
+                out.action=proposal(obs,"melee_stop",swinging)
+            elseif available then
+                out.action=task_view.action
+            end
+            return out
+        end
         if current and obs.sessionId==frame.session_id and current_visit(obs) and task_view.castLeaseRenewal then
             task_view.action=task_view.castLeaseRenewal
             out.task.phase="renewing_pending_cast_movement"
@@ -992,8 +1001,7 @@ local function quiet_for_mana(view, session_id, encounter)
         threat.attackingSelf == false and threat.attackingParty == false
 end
 
-local function decide_policy(frame)
-    local out = decide_encounter(frame)
+local function decide_policy(frame,out)
     if out.encounterOwnership and movement and policy_observation and not out.followFormation and
        not out.focusGuid and not (task_view and task_view.hold) and #frame.pending == 0 and
        (not out.action or out.action==optional_buff_action) then
@@ -1172,7 +1180,14 @@ local function decide(frame)
     prior_requested_spell=nil
     if commands and commands.ranged_stance and observation then ranged_config,ranged_status=commands.ranged_stance(observation,frame) end
     if spell_invocation then spell_invocation.capture(frame) end
-    local out=decide_policy(frame)
+    local out=decide_encounter(frame)
+    if transient_tasks and transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
+        if task_view and out.action and out.action==task_view.action then
+            out.actionRequestId=transient_tasks.commit(task_view,out.action)
+        end
+        return out
+    end
+    out=decide_policy(frame,out)
     local current=policy_observation or observation
     if spell_invocation and current and host_can_decide(current) and current.sessionId==frame.session_id and
        frame.input.observationSequence==state.sequence and state.settledAt~=state.sequence and current_visit(current) then
