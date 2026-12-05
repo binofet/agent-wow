@@ -116,7 +116,7 @@ class ObserverTests(unittest.TestCase):
                 code, rows, _ = self.run_observer(mutate)
                 self.assertEqual(code, 2)
                 self.assertFalse(any(row["type"] == "monitoring_start" for row in rows))
-                self.assertEqual(rows[-1]["reason"], "party_or_actor_binding_changed")
+                self.assertEqual(rows[-1]["reason"], "configured_actor_membership_lost")
 
     def test_untrusted_json_decode_failure_keeps_generic_safe_diagnostic(self):
         def mutate(method, params, value, count):
@@ -127,12 +127,11 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(rows[-1]["reason"], "observer_unavailable_or_identity_changed")
         self.assertNotIn("PRIVATE", json.dumps(rows))
 
-    def test_missing_reflection_identity_group_and_online_binding_stop_before_monitoring(self):
+    def test_missing_reflection_identity_and_group_binding_stop_before_monitoring(self):
         cases = [
             ("session.describe", lambda value: value.update(characterGuid="9")),
             ("session.describe", lambda value: value["methods"][0].update(effect="write")),
             ("buddy-party.state", lambda value: value["group"].update(groupGuid="8")),
-            ("buddy-party.state", lambda value: value["group"]["members"][1].update(online=False)),
             ("buddy-actions.encounter_observation", lambda value: value.update(sessionId="replacement")),
         ]
         for method, change in cases:
@@ -169,11 +168,63 @@ class ObserverTests(unittest.TestCase):
     def test_continuous_sample_rechecks_party_and_stops_before_more_combat(self):
         def mutate(method, params, value, count):
             if method == "buddy-party.state" and count >= 1:
-                value["group"]["members"][1]["online"] = False
+                value["group"]["members"] = value["group"]["members"][:-1]
         code, rows, _ = self.run_observer(mutate, once=False)
         self.assertEqual(code, 2)
         self.assertTrue(any(row["type"] == "monitoring_start" for row in rows))
         self.assertFalse(any(row["type"] == "observation" for row in rows))
+        self.assertEqual(rows[-1]["reason"], "configured_actor_membership_lost")
+
+    def test_false_online_then_true_continues_and_preserves_both_projection_flags(self):
+        for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
+            def mutate(method, params, value, count):
+                if method == projection and count == 1:
+                    group = value["group"] if projection == "buddy-party.state" else value["party"]["group"]
+                    group["members"][1]["online"] = False
+                if method == observer.METHODS[0] and count == 3:
+                    raise KeyboardInterrupt
+            with self.subTest(projection=projection):
+                code, rows, _ = self.run_observer(mutate, once=False)
+                self.assertEqual(code, 0)
+                samples = [row for row in rows if row["type"] == "semantic_sample"]
+                self.assertEqual([row["subjectConfirmedOnline"] for row in samples], [True, False, True])
+                unavailable = samples[1]["actorAvailability"]["3"]
+                self.assertEqual(unavailable["partyOnline"], projection != "buddy-party.state")
+                self.assertEqual(unavailable["encounterOnline"], projection != "buddy-actions.encounter_observation")
+                self.assertFalse(unavailable["confirmedOnline"])
+                self.assertEqual(samples[1]["intent"], "unavailable")
+                self.assertIn("cached_state", samples[1]["availabilityEvidence"])
+                self.assertTrue(any(row["type"] == "observation" for row in rows))
+                self.assertFalse(any(row["type"] == "coverage_gap" for row in rows))
+
+    def test_missing_online_is_unknown_nonfatal_and_never_confirmed(self):
+        def mutate(method, params, value, count):
+            if method == "buddy-party.state":
+                value["group"]["members"][1].pop("online")
+        code, rows, _ = self.run_observer(mutate)
+        self.assertEqual(code, 0)
+        sample = next(row for row in rows if row["type"] == "semantic_sample")
+        self.assertEqual(sample["actorAvailability"]["3"],
+                         dict(partyOnline=None, encounterOnline=True, confirmedOnline=False))
+        self.assertFalse(sample["subjectConfirmedOnline"])
+
+    def test_group_roster_and_observer_self_have_exact_separate_diagnostics(self):
+        cases = [
+            (lambda group: group.update(known=False), "group_unknown_or_changed"),
+            (lambda group: group.update(groupGuid="8"), "group_unknown_or_changed"),
+            (lambda group: group.update(members=group["members"][:-1]), "configured_actor_membership_lost"),
+            (lambda group: group["members"][0].update(self=False), "observer_self_mismatch"),
+            (lambda group: group["members"][1].update(self=True), "observer_self_mismatch"),
+        ]
+        for projection in ("buddy-party.state", "buddy-actions.encounter_observation"):
+            for edit, reason in cases:
+                def mutate(method, params, value, count):
+                    if method == projection:
+                        edit(value["group"] if projection == "buddy-party.state" else value["party"]["group"])
+                with self.subTest(projection=projection, reason=reason):
+                    code, rows, _ = self.run_observer(mutate)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(rows[-1]["reason"], reason)
 
     def test_visit_change_is_explicit_and_operator_interrupt_is_clean(self):
         def mutate(method, params, value, count):

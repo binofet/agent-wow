@@ -27,7 +27,10 @@ FAILURES = {
     "invalid observer RPC result": "invalid_rpc_result",
     "observer body replaced": "observer_body_replaced",
     "installed read reflection required": "installed_read_reflection_required",
-    "party or subject binding changed": "party_or_actor_binding_changed",
+    "observed group unknown or changed": "group_unknown_or_changed",
+    "configured actor membership lost": "configured_actor_membership_lost",
+    "invalid observed actor roster": "invalid_actor_roster",
+    "observer self marker mismatch": "observer_self_mismatch",
     "current observer body unavailable": "observer_body_unavailable",
     "visit regressed or map changed without transition": "invalid_visit_transition",
     "combat observer replaced": "combat_observer_replaced",
@@ -119,15 +122,26 @@ def observe(binding, write, once=False):
             if (party.get("sessionId") != decoder.session or observation.get("sessionId") != decoder.session
                     or guid(observation.get("selfGuid")) != decoder.observer):
                 raise ValueError("observer body replaced")
+            rosters = []
             for group in (party.get("group", {}), observation.get("party", {}).get("group", {})):
+                if (group.get("known") is not True or group.get("inGroup") is not True
+                        or str(group.get("groupGuid")) != group_id):
+                    raise ValueError("observed group unknown or changed")
                 members = group.get("members", [])
                 identities = {guid(member["guid"]): member for member in members}
-                if (group.get("known") is not True or group.get("inGroup") is not True
-                        or guid(group.get("groupGuid")) != group_id or len(identities) != len(members) or len(members) > 40
-                        or not decoder.actors.issubset(identities)
-                        or identities.get(decoder.subject, {}).get("online") is not True
-                        or identities.get(decoder.observer, {}).get("self") is not True):
-                    raise ValueError("party or subject binding changed")
+                if len(identities) != len(members) or len(members) > 40:
+                    raise ValueError("invalid observed actor roster")
+                if not decoder.actors.issubset(identities):
+                    raise ValueError("configured actor membership lost")
+                if {actor for actor, member in identities.items() if member.get("self") is True} != {decoder.observer}:
+                    raise ValueError("observer self marker mismatch")
+                rosters.append(identities)
+            availability = {}
+            for actor in decoder.actors:
+                online = [roster[actor].get("online") for roster in rosters]
+                online = [value if isinstance(value, bool) else None for value in online]
+                availability[actor] = dict(partyOnline=online[0], encounterOnline=online[1],
+                                           confirmedOnline=all(value is True for value in online))
             players, targets = observation.get("players", {}), observation.get("targets", {})
             if (len(targets) > 4096 or players.get(decoder.observer, {}).get("present") is not True
                     or guid(players[decoder.observer].get("guid")) != decoder.observer):
@@ -152,10 +166,13 @@ def observe(binding, write, once=False):
                         sessionId=decoder.session,
                         selfGuid=decoder.observer, subjectGuid=decoder.subject, groupGuid=group_id,
                         visitId=visit[0], mapId=visit[1],
+                        actorAvailability=availability,
+                        subjectConfirmedOnline=availability[decoder.subject]["confirmedOnline"],
                         actors={actor: facts(players[actor]) for actor in decoder.actors if actor in players},
                         targets={target: facts(row) for target, row in targets.items() if target in relevant},
                         nearbyCreaturesComplete=observation.get("nearbyCreaturesComplete") is True,
                         positionEvidence="companion_observed_state; may_be_stale_inferred_or_estimated",
+                        availabilityEvidence="sampled_group_flags; cached_state_does_not_establish_fresh_intent",
                         humanControl="not_established_by_feed", intent="unavailable", dungeonCompletion="not_inferred")
             support = observation.get("support", {})
             if "playerAuras" in support:
