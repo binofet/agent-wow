@@ -27,8 +27,7 @@ FAILURES = {
     "invalid observer RPC result": "invalid_rpc_result",
     "observer body replaced": "observer_body_replaced",
     "installed read reflection required": "installed_read_reflection_required",
-    "observed group unknown or changed": "group_unknown_or_changed",
-    "configured actor membership lost": "configured_actor_membership_lost",
+    "known different group observed": "known_different_group",
     "invalid observed actor roster": "invalid_actor_roster",
     "observer self marker mismatch": "observer_self_mismatch",
     "current observer body unavailable": "observer_body_unavailable",
@@ -112,6 +111,7 @@ def observe(binding, write, once=False):
         if len(methods) != len(rows) or any(methods.get(name, {}).get("effect") != "read" for name in METHODS):
             raise ValueError("installed read reflection required")
         visit = None
+        started, binding_gap, recovery_gap, recovery_through = False, None, None, None
 
         def sample():
             nonlocal visit
@@ -122,30 +122,41 @@ def observe(binding, write, once=False):
             if (party.get("sessionId") != decoder.session or observation.get("sessionId") != decoder.session
                     or guid(observation.get("selfGuid")) != decoder.observer):
                 raise ValueError("observer body replaced")
+            players, targets = observation.get("players", {}), observation.get("targets", {})
+            if (len(targets) > 4096 or players.get(decoder.observer, {}).get("present") is not True
+                    or guid(players[decoder.observer].get("guid")) != decoder.observer):
+                raise ValueError("current observer body unavailable")
             rosters = []
+            unavailable = None
             for group in (party.get("group", {}), observation.get("party", {}).get("group", {})):
-                if (group.get("known") is not True or group.get("inGroup") is not True
-                        or str(group.get("groupGuid")) != group_id):
-                    raise ValueError("observed group unknown or changed")
+                reported = group.get("groupGuid")
+                if group.get("known") is True and reported not in (None, "0", 0) and str(reported) != group_id:
+                    raise ValueError("known different group observed")
                 members = group.get("members", [])
                 identities = {guid(member["guid"]): member for member in members}
                 if len(identities) != len(members) or len(members) > 40:
                     raise ValueError("invalid observed actor roster")
-                if not decoder.actors.issubset(identities):
-                    raise ValueError("configured actor membership lost")
-                if {actor for actor, member in identities.items() if member.get("self") is True} != {decoder.observer}:
+                marked_self = {actor for actor, member in identities.items() if member.get("self") is True}
+                if (marked_self - {decoder.observer} or decoder.observer in identities and
+                        identities[decoder.observer].get("self") is not True):
                     raise ValueError("observer self marker mismatch")
+                if (group.get("known") is not True or group.get("inGroup") is not True
+                        or reported in (None, "0", 0)):
+                    unavailable = "group_context_unavailable"
+                elif not decoder.actors.issubset(identities):
+                    unavailable = unavailable or "configured_actor_membership_unavailable"
                 rosters.append(identities)
+            if unavailable:
+                return dict(type="binding_gap_sample", reason=unavailable, beforeUtc=before, afterUtc=after,
+                            sessionId=decoder.session, selfGuid=decoder.observer, expectedGroupGuid=group_id,
+                            stateSamples="unknown", humanControl="not_established_by_feed", intent="unavailable",
+                            uninterruptedBenchmark=False)
             availability = {}
             for actor in decoder.actors:
                 online = [roster[actor].get("online") for roster in rosters]
                 online = [value if isinstance(value, bool) else None for value in online]
                 availability[actor] = dict(partyOnline=online[0], encounterOnline=online[1],
                                            confirmedOnline=all(value is True for value in online))
-            players, targets = observation.get("players", {}), observation.get("targets", {})
-            if (len(targets) > 4096 or players.get(decoder.observer, {}).get("present") is not True
-                    or guid(players[decoder.observer].get("guid")) != decoder.observer):
-                raise ValueError("current observer body unavailable")
             current = (str(integer(observation["visitId"], 1)), integer(observation["mapId"]))
             if visit is not None and current != visit:
                 if int(current[0]) <= int(visit[0]):
@@ -183,12 +194,39 @@ def observe(binding, write, once=False):
                     if guid(row["targetGuid"]) in decoder.actors])
             return result
 
-        initial = sample()
+        def wait_for_context():
+            nonlocal binding_gap, recovery_gap, recovery_through
+            while True:
+                row = sample()
+                if row["type"] == "binding_gap_sample":
+                    if binding_gap is None:
+                        binding_gap = dict(fromUtc=row["beforeUtc"],
+                                           afterSequence=str(decoder.sequence) if started else None)
+                    write(dict(row, afterSequence=binding_gap["afterSequence"]))
+                    if once:
+                        return None
+                    time.sleep(1)
+                    continue
+                if binding_gap is not None:
+                    restored = dict(binding_gap, throughUtc=row["afterUtc"])
+                    write(dict(restored, type="binding_restored", sessionId=decoder.session,
+                               selfGuid=decoder.observer, groupGuid=group_id, uninterruptedBenchmark=False))
+                    if started:
+                        recovery_gap = dict(restored, **(dict(fromUtc=recovery_gap["fromUtc"],
+                            afterSequence=recovery_gap["afterSequence"]) if recovery_gap else {}))
+                        recovery_through = None
+                    binding_gap = None
+                return row
+
+        initial = wait_for_context()
+        if initial is None:
+            return 2
         head = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence="0", limit=1))
         if head.get("sessionId") != decoder.session or guid(head.get("selfGuid")) != decoder.observer:
             raise ValueError("combat observer replaced")
         watermark = integer(head.get("latestSequence", 0))
         decoder.sequence = watermark
+        started = True
         write(dict(type="monitoring_start", sessionId=decoder.session, selfGuid=decoder.observer,
                    subjectGuid=decoder.subject, groupGuid=group_id, startAfterSequence=str(watermark),
                    humanControl="not_established_by_feed", humanControlEvidence=binding.get("humanControlEvidence")))
@@ -196,7 +234,10 @@ def observe(binding, write, once=False):
         next_sample = time.monotonic() + 1
         while True:
             if time.monotonic() >= next_sample:
-                write(sample())
+                current_sample = wait_for_context()
+                if current_sample is None:
+                    return 2
+                write(current_sample)
                 next_sample = time.monotonic() + 1
             after = decoder.sequence
             page = read(url, METHODS[0], dict(sessionId=decoder.session, afterSequence=str(after), limit=128))
@@ -210,6 +251,8 @@ def observe(binding, write, once=False):
                     or any(integer(event["sequence"], 1) != after + i + 1 for i, event in enumerate(events))):
                 raise ValueError("noncontiguous or regressing combat page")
             watermark = head
+            if recovery_gap is not None and recovery_through is None:
+                recovery_through = head
             for gap in page.get("gaps", []):
                 first, last = integer(gap["fromSequence"], 1), integer(gap["throughSequence"], 1)
                 if not after < first <= last <= end:
@@ -218,7 +261,12 @@ def observe(binding, write, once=False):
                            fromSequence=str(first), throughSequence=str(last)))
             for event in events:
                 for row in decoder.parse(json.dumps(event)):
+                    if recovery_gap is not None and integer(event["sequence"]) <= recovery_through:
+                        row = dict(row, groupContextGap=dict(recovery_gap, throughSequence=str(recovery_through),
+                                   eventGroupContext="unverified", stateSamples="unknown", uninterruptedBenchmark=False))
                     write(row)
+            if recovery_gap is not None and end >= recovery_through:
+                recovery_gap, recovery_through = None, None
             if once:
                 write(dict(type="snapshot_end", throughSequence=str(decoder.sequence), remainingEvents=head - end))
                 return 0
