@@ -228,7 +228,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 			feet := bodyFootprintFloor(floor)
 			if gravity.impulse {
 				gravity.horizontalStop.wall = func(a, b Point, bearing float64) (bool, error) { return p.floors.knockbackWall(ctx, a, b, bearing) }
-				path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, feet, clear, water, gravity.horizontalStop)
+				path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, floor, clear, water, gravity.horizontalStop)
 				if err != nil {
 					return nil, err
 				}
@@ -254,7 +254,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 				return nil, errors.New("observed body is already at measured water contact")
 			}
 			points := []BodyMotionSample{{Point: start, Settling: true, FallTime: gravity.elapsed}}
-			return traceBodyFall(ctx, points, bearing, 0, gravity.initial, gravity.elapsed, true, feet, clear, water)
+			return traceBodyFall(ctx, points, bearing, 0, gravity.initial, gravity.elapsed, true, floor, clear, water)
 		}
 		return planBodyInput(ctx, start, bearing, speed, duration, jump, floor, clear, water)
 	}
@@ -274,25 +274,34 @@ type bodyWater func(Point, float32, float32) (float32, bool, error)
 // Its first supported point can touch a slope before the center ray does.
 func bodyFootprintFloor(floor bodyFloor) bodyFloor {
 	return func(q Point, above, below float32) (float32, bool, error) {
-		h, found, err := floor(q, above, below)
+		return highestBodyFloor(q, true, func(probe Point) (float32, bool, error) {
+			return floor(probe, above, below)
+		})
+	}
+}
+
+func highestBodyFloor(q Point, footprint bool, sample func(Point) (float32, bool, error)) (float32, bool, error) {
+	h, found, err := sample(q)
+	if err != nil {
+		return 0, false, err
+	}
+	if !footprint {
+		return h, found, nil
+	}
+	for i := 0; i < 8; i++ {
+		angle := float64(i) * math.Pi / 4
+		probe := q
+		probe.X += float32(.25 * math.Cos(angle))
+		probe.Y += float32(.25 * math.Sin(angle))
+		other, ok, err := sample(probe)
 		if err != nil {
 			return 0, false, err
 		}
-		for i := 0; i < 8; i++ {
-			angle := float64(i) * math.Pi / 4
-			probe := q
-			probe.X += float32(.25 * math.Cos(angle))
-			probe.Y += float32(.25 * math.Sin(angle))
-			other, ok, err := floor(probe, above, below)
-			if err != nil {
-				return 0, false, err
-			}
-			if ok && (!found || other > h) {
-				h, found = other, true
-			}
+		if ok && (!found || other > h) {
+			h, found = other, true
 		}
-		return h, found, nil
 	}
+	return h, found, nil
 }
 
 func planBodyInput(ctx context.Context, start Point, bearing, speed float64, duration time.Duration, jump bool,

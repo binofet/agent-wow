@@ -63,6 +63,11 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 		}
 		return Point{takeoff.Point.X + float32(dx*horizontalAge), takeoff.Point.Y + float32(dy*horizontalAge), takeoff.Point.Z + float32(bodyElevation(offset+t, initial)-startHeight)}
 	}
+	// Gravity and forced impulses measure support across the foot circle.
+	support := floor
+	if settling {
+		support = bodyFootprintFloor(floor)
+	}
 	previous := takeoff.Point
 	up := math.Max(0, initial-BodyGravity*offset)
 	ceiling := takeoff.Point.Z + float32(up*up/(2*BodyGravity)) + .025
@@ -83,48 +88,22 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 		// the highest surface preserves platforms above pools and rooms below them.
 		contact := func(p Point) (float32, bool, bool, error) {
 			top := max(previous.Z, p.Z) + .025
-			h, solid, err := floor(p, top-p.Z, .025)
+			h, solid, err := support(p, top-p.Z, .025)
 			if err != nil {
 				return 0, false, false, err
 			}
 			if !solid && ceiling > top {
-				// Rising MAP terrain can pass completely above the short
-				// falling-feet band in one chord. Check the swept column
-				// for a surface newly above us. A layer already overhead
-				// at the preceding XY is not a floor under this body.
-				for layer, n := ceiling, 0; layer > top; n++ {
-					if n >= maxGroundCandidates {
-						return 0, false, false, errors.New("overlapping landing surfaces exceed the bounded query")
-					}
-					upper, above, err := floor(p, layer-p.Z, .025)
-					if err != nil {
-						return 0, false, false, err
-					}
-					if !above || upper <= top {
-						break
-					}
-					// A thin VMAP bridge can begin above a body already
-					// passing under it. Its real triangle is covered by the
-					// swept body rays; do not promote overhead into a landing.
-					low, high := p, p
-					low.Z, high.Z = upper-.05, upper+.05
-					open, err := clear(low, high)
-					if err != nil {
-						return 0, false, false, err
-					}
-					if !open {
-						layer = upper - .025
-						continue
-					}
-					priorHeight, overhead, err := floor(previous, layer-previous.Z, .025)
-					if err != nil {
-						return 0, false, false, err
-					}
-					if !overhead || priorHeight <= previous.Z+.025 {
-						h, solid = upper, true
-						break
-					}
-					layer = min(priorHeight, upper) - .025
+				// Classify each candidate at the XY that measured it, including
+				// the same foot offset on the preceding sample. An off-centre
+				// roof can miss the centre ray entirely.
+				h, solid, err = highestBodyFloor(p, settling, func(probe Point) (float32, bool, error) {
+					prior := previous
+					prior.X += probe.X - p.X
+					prior.Y += probe.Y - p.Y
+					return risingBodyTerrain(prior, probe, top, ceiling, floor, clear)
+				})
+				if err != nil {
+					return 0, false, false, err
 				}
 			}
 			w, wet, err := water(p, top+swimImmersion, p.Z-.025+swimImmersion)
@@ -221,6 +200,39 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 		}
 		previous, t = q, next
 	}
+}
+
+// Rising MAP terrain can pass above both feet between samples. A VMAP
+// overhang has a measurable face and remains subject to the swept body rays.
+func risingBodyTerrain(previous, p Point, top, ceiling float32, floor bodyFloor, clear bodyClear) (float32, bool, error) {
+	for layer, n := ceiling, 0; layer > top; n++ {
+		if n >= maxGroundCandidates {
+			return 0, false, errors.New("overlapping landing surfaces exceed the bounded query")
+		}
+		upper, above, err := floor(p, layer-p.Z, .025)
+		if err != nil || !above || upper <= top {
+			return 0, false, err
+		}
+		low, high := p, p
+		low.Z, high.Z = upper-.05, upper+.05
+		open, err := clear(low, high)
+		if err != nil {
+			return 0, false, err
+		}
+		if !open {
+			layer = upper - .025
+			continue
+		}
+		priorHeight, overhead, err := floor(previous, layer-previous.Z, .025)
+		if err != nil {
+			return 0, false, err
+		}
+		if !overhead || priorHeight <= previous.Z+.025 {
+			return upper, true, nil
+		}
+		layer = min(priorHeight, upper) - .025
+	}
+	return 0, false, nil
 }
 
 // An impulse which never emerges from a deep pool cannot turn an underwater
