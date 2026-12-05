@@ -15,7 +15,11 @@ concurrency:
 
 jobs:
   host:
-    name: Host checks
+    name: Host checks (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [core, party-quests]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -30,17 +34,20 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Check development launchers
+        if: matrix.partition == 'core'
         run: |
           bash -n run
           python3 -B -c 'from pathlib import Path; [compile(p.read_text(), str(p), "exec") for p in (Path("dev/realm"), Path("dev/buddy"), Path("dev/converse"), Path("dev/sync-quests"), Path("dev/party-quests"), Path("dev/party-maintenance"))]'
           REALM_DB_ROOT_PASSWORD=ci-validation-only docker compose --file dev/realm.compose.yaml config --quiet
 
       - name: Test buddy launcher lifecycle
+        if: matrix.partition == 'core'
         run: |
           python3 -B dev/test_buddy.py
           python3 -B dev/test_companion_recovery.py
 
       - name: Build evaluator and test shared quest reward policy
+        if: matrix.partition == 'core'
         run: |
           go build -o data/bin/luapolicy ./cmd/luapolicy
           export BUDDY_LUAPOLICY_TEST_BINARY="$GITHUB_WORKSPACE/data/bin/luapolicy"
@@ -58,31 +65,42 @@ jobs:
           python3 -B dev/test_task_runtime.py
 
       - name: Test in-game conversation loop
+        if: matrix.partition == 'core'
         run: python3 -B dev/test_converse.py
 
       - name: Test companion repair queue and review gates
+        if: matrix.partition == 'core'
         run: |
           python3 -B dev/test_workshop.py
           python3 -B dev/test_behavior.py
 
       - name: Test automatic starter quest synchronization
+        if: matrix.partition == 'core'
         run: python3 -B dev/test_sync_quests.py
 
+      - name: Build evaluator for party quest tests
+        if: matrix.partition == 'party-quests'
+        run: go build -o data/bin/luapolicy ./cmd/luapolicy
+
       - name: Test ongoing party quest synchronization
+        if: matrix.partition == 'party-quests'
         run: |
           export BUDDY_LUAPOLICY_TEST_BINARY="$GITHUB_WORKSPACE/data/bin/luapolicy"
           python3 -B dev/test_party_quest_policy.py
           python3 -B dev/test_party_quests.py
 
       - name: Test training and stipend maintenance
+        if: matrix.partition == 'core'
         run: python3 -B dev/test_party_maintenance.py
 
       - name: Test Lua party disenchant decisions
+        if: matrix.partition == 'core'
         run: |
           go build -o "${RUNNER_TEMP}/luapolicy" ./cmd/luapolicy
           BUDDY_LUAPOLICY_TEST_BINARY="${RUNNER_TEMP}/luapolicy" python3 -B dev/test_party_disenchant.py
 
       - name: Test legacy client quest addon
+        if: matrix.partition == 'core'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y lua5.1
