@@ -321,3 +321,6 @@ setmetatable(isolationEnvironment, {__index = function(_, key)
 end})
 setfenv(isolation, isolationEnvironment)
 isolation()
+
+-- Exercise the separate regular-client recorder in a fresh mocked client environment.
+dofile("dev/test_human_demonstration.lua")

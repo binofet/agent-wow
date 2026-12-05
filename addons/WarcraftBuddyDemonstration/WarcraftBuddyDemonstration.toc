@@ -1,0 +1,5 @@
+## Interface: 30300
+## Title: Warcraft Buddy Demonstration
+## Notes: Record local teaching footage with /wbdemo start VIDEO-ID, /wbdemo mark and /wbdemo stop. Keeps the last three demonstrations per character.
+## SavedVariablesPerCharacter: WarcraftBuddyDemoDB
+Demonstration.lua
