@@ -24,6 +24,11 @@ typedef enum WbHostEncoderOutputFormat {
     WB_HOST_ENCODER_MATROSKA = 1,
 } WbHostEncoderOutputFormat;
 
+typedef enum WbHostEncoderCaptureMode {
+    WB_HOST_ENCODER_BOUNDED = 0,
+    WB_HOST_ENCODER_UNLIMITED = 1,
+} WbHostEncoderCaptureMode;
+
 typedef struct WbHostEncoderInfo {
     VkPhysicalDevice physical_device;
     PFN_vkGetPhysicalDeviceProperties2 get_physical_device_properties2;
@@ -39,6 +44,7 @@ typedef struct WbHostEncoderInfo {
     const char* output_path;
     WbHostEncoderOutputFormat output_format;
     uint32_t frame_limit;
+    WbHostEncoderCaptureMode capture_mode;
 } WbHostEncoderInfo;
 
 /* open consumes every supplied nonnegative descriptor, including on failure.
@@ -46,6 +52,9 @@ typedef struct WbHostEncoderInfo {
  * packed RGBA or BGRA UNORM/SRGB pixels (pitch = width * 4). Semaphore FDs are
  * distinct OPAQUE_FD binary semaphores. The original Vulkan objects stay owned
  * by the producer. The physical-device query must be the layer's next dispatch.
+ * BOUNDED with frame_limit zero retains the default of 60 frames. UNLIMITED
+ * requires frame_limit zero and continues until close; mode and limit conflicts
+ * are rejected. Producer and consumer must use the same version of this struct.
  * error may be NULL. All API calls for a handle must be serialized by the caller.
  */
 int wb_host_encoder_open(const WbHostEncoderInfo* info, WbHostEncoder** result, char* error, size_t error_size);
@@ -57,7 +66,8 @@ int wb_host_encoder_open(const WbHostEncoderInfo* info, WbHostEncoder** result, 
  * uses timestamp_us as elapsed time from the caller's monotonic capture origin,
  * rounded to the muxer's time base. The encoder does not choose a new origin.
  * With no frame reordering, PTS equals DTS. Raw H.264 has no container clock.
- * COMPLETE means the configured frame limit reached the output stream.
+ * COMPLETE means the configured bounded frame limit reached the output stream.
+ * Unlimited mode still refuses to wrap the NVENC uint32 frame index.
  * On ERROR or COMPLETE submit no further frames.
  */
 int wb_host_encoder_encode(WbHostEncoder* encoder, uint64_t sequence, uint64_t timestamp_us,

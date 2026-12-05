@@ -1,0 +1,321 @@
+"""CPU-only source, path, timestamp and owned-lifecycle checks. No native launch."""
+
+from contextlib import redirect_stderr
+from hashlib import sha256
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import runpy
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from spectator.gpu_capture import (DEVICE, GPU_FILES, RUNTIME_FILES, GpuCapture, copy_game_data,
+                                   copied_profile_is_private, prepare_prefix, synthetic_input,
+                                   validate_video, verify_runtime)
+from spectator.package_recorder import stage
+from spectator.video_settings import VideoSettings
+
+
+class OffscreenRecorderTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.observer = self.root / "observer"
+        self.observer.write_text("not executed")
+        self.observer.chmod(0o700)
+        self.package = self.root / "package"
+        stage(self.observer, self.package)
+        self.video = VideoSettings(960, 600, 30, 30, 30, None, False)
+
+    def launcher(self, *options, session="aw-synthetic", observed=True):
+        argv = [str(self.package / "record_view.py"), "Nvenc", "20001", "10001", session,
+                "offscreen", "127.0.0.52", *options]
+        if observed:
+            argv += ["--observed-packets", str(self.root / "synthetic-source.ndjson")]
+        env = {"WB_VIEWER_TEMPLATE": str(self.root / "template"), "WB_PROTON": str(self.root / "proton/proton")}
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", argv):
+            return runpy.run_path(str(self.package / "record_view.py"))
+
+    def test_offscreen_requires_exact_source_and_identity_before_launch(self):
+        for observed, session in ((False, "aw-synthetic"), (True, "auto"), (True, "")):
+            with self.subTest(observed=observed, session=session), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    self.launcher("--party-chat", observed=observed, session=session)
+        self.assertFalse(list(self.package.glob("view-*")))
+
+    def test_existing_observer_party_chat_route_and_identity_are_preserved(self):
+        source = self.launcher("--party-chat")
+        command = list(map(str, source["observer_command"]()))
+        for flag, expected in (("--buddy-session", "aw-synthetic"), ("--buddy-guid", "10001"),
+                               ("--buddy-rpc-port", "20001"), ("--capture", str(self.root / "synthetic-source.ndjson"))):
+            self.assertEqual(command[command.index(flag) + 1], expected)
+        self.assertIn("--party-chat", command)
+        self.assertNotIn("--live-buddy", command)
+
+    def test_environment_has_no_display_auth_inherited_driver_or_debugger(self):
+        source = self.launcher()
+        base = source["launcher_environment"]({"HOME": "/owned/home", "DISPLAY": ":0", "XAUTHORITY": "/caller/auth",
+                    "WAYLAND_DISPLAY": "wayland-0", "LD_PRELOAD": "/caller/hook", "LD_LIBRARY_PATH": "/caller/libs",
+                    "VK_LAYER_PATH": "/caller/layer", "PULSE_COOKIE": "not copied", "WINEPREFIX": "/caller/prefix"})
+        for name in ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "LD_PRELOAD", "LD_LIBRARY_PATH", "VK_LAYER_PATH", "PULSE_COOKIE", "WINEPREFIX"):
+            self.assertNotIn(name, base)
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        env = gpu.renderer_environment(base, self.video)
+        self.assertEqual(env["WB_GPU_CAPTURE_MODE"], "unlimited")
+        self.assertNotIn("WB_GPU_CAPTURE_FRAME_LIMIT", env)
+        self.assertEqual(env["DXVK_FILTER_DEVICE_NAME"], DEVICE)
+        self.assertEqual(env["WB_GPU_CAPTURE_STOP_FILE"], str(self.root / ".gpu-stop"))
+        self.assertEqual(env["PROTON_USE_WOW64"], "1")
+
+    def test_unqualified_rate_geometry_scaling_and_device_are_refused(self):
+        args = SimpleNamespace(render_backend="dxvk", render_device=DEVICE)
+        validate_video(self.video, args)
+        for changes in ({"width": 961}, {"height": 199}, {"width": 4098}, {"record_fps": 24},
+                        {"background_fps": 8}, {"render_fps": 0}, {"record_width": 640}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_video(SimpleNamespace(**{**self.video.__dict__, **changes}), args)
+        with self.assertRaises(ValueError):
+            validate_video(self.video, SimpleNamespace(render_backend="software", render_device=None))
+
+    def test_gpu_package_and_runtime_are_exact_and_legacy_package_is_not_sufficient(self):
+        build, runtime = self.root / "build", self.root / "proton"
+        build.mkdir()
+        for name in GPU_FILES:
+            (build / name).write_bytes(name.encode())
+        for name in RUNTIME_FILES:
+            path = runtime / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+        (runtime / "files/share/default_pfx").mkdir(parents=True)
+        gpu_package = self.root / "gpu-package"
+        stage(self.observer, gpu_package, gpu_build=build, gpu_proton=runtime / "proton")
+        manifest = json.loads((gpu_package / "manifest.json").read_text())
+        self.assertEqual(set(manifest["gpuFiles"]), {"gpu/" + name for name in GPU_FILES})
+        verify_runtime(manifest, runtime / "proton", runtime / "files/bin/wineserver")
+        (runtime / "proton").write_text("changed")
+        with self.assertRaisesRegex(ValueError, "runtime changed"):
+            verify_runtime(manifest, runtime / "proton", runtime / "files/bin/wineserver")
+        with self.assertRaisesRegex(ValueError, "stage GPU mode"):
+            verify_runtime({}, runtime / "proton", runtime / "files/bin/wineserver")
+
+    def test_assets_are_distinct_read_only_copies_and_ui_links_refuse(self):
+        template, work = self.root / "template", self.root / "work"
+        (template / "Data/enUS").mkdir(parents=True)
+        work.mkdir()
+        original = template / "Data/enUS/test.MPQ"
+        original.write_bytes(b"synthetic asset bytes")
+        copy_game_data(template, work, "127.0.0.52")
+        copied = work / "Data/enUS/test.MPQ"
+        self.assertEqual(copied.read_bytes(), original.read_bytes())
+        self.assertNotEqual(copied.stat().st_ino, original.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o444)
+        self.assertIn("127.0.0.52", (work / "Data/enUS/realmlist.wtf").read_text())
+        (work / "WTF").mkdir()
+        (work / "Interface/AddOns").mkdir(parents=True)
+        copied_profile_is_private(work)
+        (work / "WTF/linked").symlink_to(original)
+        with self.assertRaisesRegex(ValueError, "private copied"):
+            copied_profile_is_private(work)
+
+    def test_null_driver_is_set_only_in_fresh_copied_prefix(self):
+        runtime, work = self.root / "proton", self.root / "work"
+        prefix = runtime / "files/share/default_pfx"
+        prefix.mkdir(parents=True)
+        work.mkdir()
+        (work / ".proton").mkdir()
+        original = '[Software\\\\Wine\\\\Drivers]\n"Graphics"="x11"\n"Audio"="pulse"\n\n[Other]\n"Key"="value"\n'
+        (prefix / "user.reg").write_text(original)
+        prepare_prefix(work, runtime / "proton")
+        copied = (work / ".proton/pfx/user.reg").read_text()
+        self.assertIn('"Graphics"="null"', copied)
+        self.assertNotIn('"Graphics"="x11"', copied)
+        self.assertIn('"Audio"="pulse"', copied)
+        self.assertIn('[Other]', copied)
+        self.assertEqual((prefix / "user.reg").read_text(), original)
+
+    def test_frame_ledger_is_incremental_and_close_count_is_verified(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        origin = "WB GPU capture initialized native_bits=64 size=960x600 container=matroska origin_monotonic_us=1000000 origin_wall_before_us=9000000 origin_wall_after_us=9000002\n"
+        gpu.log.write_text(origin + "WB_GPU_FRAME sequence=1 monotonic_us=0 submit_to_write_ms=1.0\nWB_GPU_FRAME sequence=2")
+        self.assertEqual(gpu.poll()["frames"], 1)
+        with gpu.log.open("a") as log:
+            log.write(" monotonic_us=40000 submit_to_write_ms=3.0\n")
+        self.assertEqual(gpu.poll()["effectiveFps"], 25.0)
+        self.assertEqual(gpu.poll()["submitToWriteMsMean"], 2.0)
+        with gpu.log.open("a") as log:
+            log.write("WB GPU capture complete reason=stop_requested frames=1 output_closed=1\n")
+        self.assertIn("does not match", gpu.finish(Mock())["error"])
+
+    def test_close_requires_requested_gpu_eos_before_renderer_shutdown(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        renderer = Mock(poll=Mock(return_value=None))
+        def progress():
+            if gpu.stop_file.exists():
+                self.assertEqual(stat.S_IMODE(gpu.stop_file.stat().st_mode), 0o600)
+                gpu.closed = {"frames": 0, "outputClosed": True}
+            return {}
+        with patch.object(gpu, "poll", side_effect=progress):
+            self.assertTrue(gpu.finish(renderer)["outputClosed"])
+        renderer.send_signal.assert_not_called()
+
+    def test_checkpoint_decodes_only_encoded_file_not_native_screenshot(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        gpu.origin = {"originMonotonicUs": 1000}
+        gpu.recent.append((8, 2000))
+        def decode(argv, **_):
+            self.assertEqual(argv[argv.index("-i") + 1], str(gpu.output))
+            self.assertEqual(argv[argv.index("-hwaccel") + 1], "none")
+            self.assertNotIn("x11grab", argv)
+            Path(argv[-1]).write_bytes(b"synthetic JPEG")
+            return SimpleNamespace(returncode=0)
+        with patch.object(gpu, "poll"), patch("spectator.gpu_capture.subprocess.run", side_effect=decode):
+            result = gpu.checkpoint(3000 * 1000, {})
+        self.assertEqual(result["sequence"], 8)
+
+    def test_fenced_synthetic_input_uses_regular_stdin_and_retires_exited_helpers(self):
+        (self.root / "proton.log").write_text("WB_GPU_FRAME sequence=30 monotonic_us=1\n")
+        log = self.root / "observer.log"
+        log.write_text("Account OBSERVER, one-run password 0123456789ABCDEF\nSMSG_CHAR_ENUM\n")
+        target = {"win32Pid": 123, "hwnd": "0x10", "width": 960, "height": 600}
+        roles, forgotten = [], []
+        def spawn(role, argv, output, env, **options):
+            action = argv[3]
+            roles.append(role)
+            self.assertEqual(env, {"PRIVATE": "fixture"})
+            if action == "login":
+                stream = options["stdin"]
+                self.assertTrue(stat.S_ISREG(os.fstat(stream.fileno()).st_mode))
+                self.assertEqual(stream.read(), b"0123456789ABCDEF")
+                self.assertNotIn("0123456789ABCDEF", list(map(str, argv)))
+            rows = [{"phase": "target_verified", "action": action, **target}]
+            if action != "inspect":
+                rows.append({"phase": "messages_delivered"})
+            (self.root / output).write_text("\n".join(map(json.dumps, rows)))
+            return Mock(returncode=0)
+        result = synthetic_input(self.root, Path("proton"), {"PRIVATE": "fixture"}, spawn,
+            lambda role, process: forgotten.append(role), lambda predicate, *_: self.assertTrue(predicate()), log, Mock())
+        self.assertEqual(result["win32Pid"], 123)
+        self.assertEqual(roles, ["input_inspect", "input_login", "input_enter-world"])
+        self.assertEqual(forgotten, roles)
+
+    def lifecycle(self, *, finalize_error=False, audio_error=False):
+        source = self.launcher("--audio", "game", "--render-backend", "dxvk")
+        work = source["WORK"]
+        work.mkdir()
+        (work / ".viewer-playback.log").write_text("Loopback login fixture\nCMSG_TIME_SYNC_RESP\nViewer attached observed packets to Nvenc\n")
+        record = source["record_gpu"]
+        events = []
+        gpu = Mock(origin={"width": 960, "height": 600}, count=8)
+        gpu.poll.return_value = {"frames": 8}
+        gpu.renderer_environment.return_value = {"WOW64": "private"}
+        gpu.checkpoint.return_value = {"file": "encoded-only.jpg"}
+        def finish(*_, **__):
+            events.append("gpu_eos")
+            return {"error": "no EOS"} if finalize_error else {"outputClosed": True}
+        gpu.finish.side_effect = finish
+        audio = Mock(capture_env={"AUDIO": "private"}, root=self.root / "private-graph")
+        audio.renderer_environment.side_effect = lambda env: env
+        audio.inspect.return_value = {"trackReady": True}
+        def audio_finish(*_):
+            events.append("audio_flush")
+            if audio_error:
+                raise RuntimeError("audio flush failed")
+            return {"failed": False}
+        audio.finish_capture.side_effect = audio_finish
+        audio.release.return_value = {}
+        def spawn(role, *_):
+            child = Mock()
+            record.__globals__["children"][role] = child
+            return child
+        def wait(predicate, *_):
+            self.assertTrue(predicate())
+        overrides = {"status": Mock(), "verify_package": Mock(), "prepare": Mock(), "spawn": spawn,
+            "wait_for": wait, "check_stop": Mock(side_effect=[None, source["RecordingEnded"]("stop_marker")]),
+            "cleanup": Mock(side_effect=lambda *_: events.append("renderer_and_graph_cleanup") or {}),
+            "finalize_gpu_media": Mock(side_effect=lambda *_: events.append("mux"))}
+        modules = {"gpu_capture": SimpleNamespace(GpuCapture=Mock(return_value=gpu), synthetic_input=Mock(), validate_video=Mock()),
+                   "gpu_audio": SimpleNamespace(TimestampedGameAudio=Mock(return_value=audio)),
+                   "video_settings": SimpleNamespace(apply_video_settings=Mock(return_value=self.video))}
+        with patch.dict(sys.modules, modules), patch.dict(record.__globals__, overrides), \
+             patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="Demuxer pulse", stderr="")):
+            result = record({})
+        statuses = overrides["status"].call_args_list
+        return result, events, statuses[-1]
+
+    def test_cooperative_close_then_audio_flush_cleanup_and_mux(self):
+        result, events, final = self.lifecycle()
+        self.assertEqual(result, 0)
+        self.assertEqual(events, ["gpu_eos", "audio_flush", "renderer_and_graph_cleanup", "mux"])
+        self.assertEqual(final.args, ("stopped",))
+
+    def test_gpu_or_audio_finalization_failure_is_visible_and_cleanup_still_runs(self):
+        for gpu_error, audio_error in ((True, False), (False, True)):
+            with self.subTest(gpu_error=gpu_error, audio_error=audio_error):
+                result, events, final = self.lifecycle(finalize_error=gpu_error, audio_error=audio_error)
+                self.assertEqual(result, 1)
+                self.assertIn("renderer_and_graph_cleanup", events)
+                self.assertEqual(final.args, ("failed",))
+                self.assertEqual(final.kwargs["reason"], "stop_marker")
+                # Each subtest needs a fresh owned run.
+                import shutil
+                shutil.rmtree(self.package / "view-nvenc")
+
+    def test_finalization_signal_stops_owned_mux_and_restores_handlers(self):
+        source = self.launcher()
+        function = source["run_gpu_mux"]
+        handlers, events = {}, []
+        process = Mock(pid=111, poll=Mock(return_value=None))
+        def install(kind, handler):
+            previous = handlers.get(kind, "original")
+            handlers[kind] = handler
+            return previous
+        def wait(**_):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            raise subprocess.TimeoutExpired("owned-mux", .25)
+        process.wait.side_effect = wait
+        def stop(*_):
+            events.append("stop_mux")
+            process.poll.return_value = 255
+            return {"returncode": 255}
+        with patch.dict(function.__globals__, {"spawn": Mock(return_value=process), "status": Mock(), "stop_child": stop}), \
+             patch("signal.signal", side_effect=install):
+            with self.assertRaisesRegex(RuntimeError, "interrupted by SIGTERM"):
+                function({}, ["not-executed"], {})
+        self.assertEqual(events, ["stop_mux"])
+        self.assertEqual(set(handlers.values()), {"original"})
+
+    def test_final_file_uses_bounded_hashing_and_validates_actual_geometry(self):
+        source = self.launcher()
+        work = source["WORK"]
+        work.mkdir()
+        function = source["finalize_gpu_media"]
+        content = b"synthetic compressed data" * 60000
+        gpu = SimpleNamespace(output=work / "video-only.mkv", count=8, origin={"width": 960, "height": 600})
+        gpu.output.write_bytes(content)
+        metadata = {"streams": [{"codec_type": "video", "codec_name": "h264", "width": 960, "height": 600}],
+                    "packets": [{"stream_index": 0}]}
+        active = {"video": {}}
+        with patch("subprocess.run", return_value=SimpleNamespace(stdout=json.dumps(metadata))), \
+             patch.object(Path, "read_bytes", side_effect=AssertionError("whole recording read")):
+            function(active, gpu, None, {})
+        self.assertTrue(active["video"]["trackReady"])
+        self.assertEqual(active["outputSHA256"], sha256(content).hexdigest())
+        self.assertEqual(active["nativeClosedFrames"], 8)
+        (work / "nvenc-view.mkv").unlink()
+        gpu.output.write_bytes(b"another synthetic compressed file")
+        metadata["streams"][0]["width"] = 1280
+        with patch("subprocess.run", return_value=SimpleNamespace(stdout=json.dumps(metadata))):
+            with self.assertRaisesRegex(RuntimeError, "native-sized"):
+                function({"video": {}}, gpu, None, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

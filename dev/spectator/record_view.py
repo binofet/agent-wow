@@ -80,8 +80,8 @@ parser.add_argument("name", type=player_name, help="watched WoW player name")
 parser.add_argument("port", type=int, help="watched local Buddy RPC port")
 parser.add_argument("guid", help="expected watched character GUID")
 parser.add_argument("session", help="expected session ID, or auto for fresh binding in desktop mode or with --party-chat")
-parser.add_argument("display_number", metavar="private|display_number|desktop",
-                    help="private for an automatically allocated XRender recorder, a private display number for legacy recording, or desktop")
+parser.add_argument("display_number", metavar="private|display_number|desktop|offscreen",
+                    help="private or a display number for window capture, desktop for viewing, or opt-in offscreen GPU recording")
 parser.add_argument("address", type=loopback_address, help="IPv4 loopback address for the synthetic realm")
 parser.add_argument("--output-root", type=Path, default=Path(__file__).resolve().parent)
 parser.add_argument("--record-desktop", action="store_true",
@@ -127,6 +127,7 @@ NAME, PORT, GUID, SESSION = args.name, str(args.port), args.guid, args.session
 DISPLAY_NUMBER, ADDRESS = args.display_number, args.address
 DESKTOP = DISPLAY_NUMBER == "desktop"
 PRIVATE = DISPLAY_NUMBER == "private"
+OFFSCREEN = DISPLAY_NUMBER == "offscreen"
 OWNED_WINDOW = DESKTOP or PRIVATE
 RECORD_WINDOW = args.record_desktop or PRIVATE
 RECORDING = not DESKTOP or args.record_desktop
@@ -138,17 +139,17 @@ if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
         parser.error("desktop requires a local DISPLAY inherited from the desktop session")
-elif PRIVATE:
+elif PRIVATE or OFFSCREEN:
     DISPLAY = None
 else:
     if not re.fullmatch(r"[0-9]+", DISPLAY_NUMBER):
-        parser.error("expected private, a numeric X display, or desktop")
+        parser.error("expected private, a numeric X display, desktop, or offscreen")
     DISPLAY_NUMBER = DISPLAY_NUMBER.lstrip("0") or "0"
     DISPLAY = ":" + DISPLAY_NUMBER
 if args.record_desktop and not DESKTOP:
     parser.error("--record-desktop requires desktop mode")
-if args.detach and (not PRIVATE or "--detach" not in sys.argv[1:]):
-    parser.error("--detach requires private mode and the full option name")
+if args.detach and (not (PRIVATE or OFFSCREEN) or "--detach" not in sys.argv[1:]):
+    parser.error("--detach requires private or offscreen mode and the full option name")
 if args.audio == "game" and not RECORDING:
     parser.error("game-audio capture on the desktop requires --record-desktop")
 if args.listen_game_audio and not DESKTOP:
@@ -163,6 +164,8 @@ if args.observed_packets is not None:
     if not args.party_chat and SESSION in ("", "auto"):
         parser.error("--observed-packets requires an exact session ID without --party-chat")
     args.observed_packets = args.observed_packets.expanduser().resolve()
+if OFFSCREEN and (args.observed_packets is None or SESSION in ("", "auto")):
+    parser.error("offscreen requires --observed-packets and the exact watched session ID; no alternate source is selected")
 WORK = ROOT / ("view-" + NAME.lower())
 if not (PACKAGE / "manifest.json").is_file():
     parser.error("stage a recorder instance with package_recorder.py before launching")
@@ -173,6 +176,8 @@ TEMPLATE = Path(template).expanduser().resolve()
 VIEWER = Path(os.environ.get("WB_OBSERVER_BINARY", PACKAGE / "observer-replay")).resolve()
 ADDON = PACKAGE / "addons" / "WarcraftBuddySpectator"
 FFMPEG = os.environ.get("WB_FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("WB_FFPROBE", "ffprobe")
+GPU_AUDIO_LIBRARY_PATH = os.environ.get("WB_GPU_AUDIO_LIBRARY_PATH")
 XVFB = os.environ.get("WB_XVFB", "Xvfb")
 STEAM = Path(os.environ.get("WB_STEAM_ROOT", Path.home() / ".local/share/Steam")).expanduser().resolve()
 PROTON = Path(os.environ.get(
@@ -303,7 +308,7 @@ def wait_for(predicate, seconds, description, logfile=None):
 
 
 def status(phase, **fields):
-    kind = "observed-scene-spectator-desktop" if DESKTOP else "observed-scene-spectator-video"
+    kind = "observed-packets-offscreen-gpu" if OFFSCREEN else ("observed-scene-spectator-desktop" if DESKTOP else "observed-scene-spectator-video")
     value = {"at": time.time(), "character": NAME, "kind": kind,
              "limitation": "Scene coverage and animation fidelity require native visual verification", "phase": phase, **fields}
     temporary = WORK / ".recording-status.json.tmp"
@@ -402,9 +407,19 @@ def verify_package():
     for needed, name in ((args.ui_source is not None, "ui_profile.py"),
                          (args.audio == "game", "audio_capture.py"),
                          (OWNED_WINDOW, "desktop_capture.py"),
-                         (True, "video_settings.py"), (not OWNED_WINDOW, "isolated_input.py")):
+                         (True, "video_settings.py"), (not OWNED_WINDOW and not OFFSCREEN, "isolated_input.py"),
+                         (OFFSCREEN, "gpu_capture.py"), (OFFSCREEN and args.audio == "game", "gpu_audio.py")):
         if needed and sha256((PACKAGE / name).read_bytes()).hexdigest() != manifest["launcherFiles"][name]:
             raise RuntimeError(f"{name} does not match the spectator package")
+    if OFFSCREEN:
+        from gpu_capture import GPU_FILES, verify_runtime
+        expected_files = {f"gpu/{name}" for name in GPU_FILES}
+        if set(manifest.get("gpuFiles", {})) != expected_files:
+            raise RuntimeError("stage this instance with the built offscreen GPU backend")
+        for name, expected in manifest["gpuFiles"].items():
+            if sha256((PACKAGE / name).read_bytes()).hexdigest() != expected:
+                raise RuntimeError(f"{name} does not match the GPU package")
+        verify_runtime(manifest, PROTON, WINESERVER)
 
 
 def bind_viewer_session():
@@ -490,22 +505,26 @@ def prepare(env, video):
     for item in TEMPLATE.iterdir():
         if item.is_file() and item.suffix.lower() in (".exe", ".dll"):
             shutil.copy2(item, WORK / item.name)
-    (WORK / "Data").mkdir()
-    for item in (TEMPLATE / "Data").iterdir():
-        if item.is_dir() and (item / "realmlist.wtf").exists():
-            local = WORK / "Data" / item.name
-            local.mkdir()
-            for asset in item.iterdir():
-                if asset.name != "realmlist.wtf":
-                    (local / asset.name).symlink_to(asset, target_is_directory=asset.is_dir())
-            (local / "realmlist.wtf").write_text(f'SET realmlist "{ADDRESS}"\nSET patchlist "{ADDRESS}"\n')
-        else:
-            (WORK / "Data" / item.name).symlink_to(item, target_is_directory=item.is_dir())
-    shutil.copytree(TEMPLATE / "Interface", WORK / "Interface", symlinks=True, ignore=omit_template_spectator)
+    if OFFSCREEN:
+        from gpu_capture import copy_game_data
+        copy_game_data(TEMPLATE, WORK, ADDRESS)
+    else:
+        (WORK / "Data").mkdir()
+        for item in (TEMPLATE / "Data").iterdir():
+            if item.is_dir() and (item / "realmlist.wtf").exists():
+                local = WORK / "Data" / item.name
+                local.mkdir()
+                for asset in item.iterdir():
+                    if asset.name != "realmlist.wtf":
+                        (local / asset.name).symlink_to(asset, target_is_directory=asset.is_dir())
+                (local / "realmlist.wtf").write_text(f'SET realmlist "{ADDRESS}"\nSET patchlist "{ADDRESS}"\n')
+            else:
+                (WORK / "Data" / item.name).symlink_to(item, target_is_directory=item.is_dir())
+    shutil.copytree(TEMPLATE / "Interface", WORK / "Interface", symlinks=not OFFSCREEN, ignore=omit_template_spectator)
     addon_copy = WORK / "Interface" / "AddOns" / "WarcraftBuddySpectator"
     shutil.copytree(ADDON, addon_copy)
     open_recount = "true" if args.ui_source is not None else "false"
-    capture_screenshot = "false" if OWNED_WINDOW else "true"
+    capture_screenshot = "false" if OWNED_WINDOW or OFFSCREEN else "true"
     (addon_copy / "RecorderCamera.lua").write_text(
         f'WarcraftBuddyRecorderCamera = {{ zoomOut = {args.camera_zoom_out}, orbit = "{args.camera_orbit}", '
         f'openRecount = {open_recount}, captureScreenshot = {capture_screenshot} }}\n'
@@ -527,7 +546,7 @@ def prepare(env, video):
         from ui_profile import import_ui_profile
         realm = "Buddy Live (Party Chat)" if args.party_chat else "Buddy Live"
         import_ui_profile(args.ui_source, WORK, NAME, realm)
-    if not OWNED_WINDOW:
+    if not OWNED_WINDOW and not OFFSCREEN:
         input_source = (PACKAGE / "isolated_input.py").read_text().replace(":193", DISPLAY)
         (WORK / "input.py").write_text(input_source)
         cookie = secrets.token_hex(16)
@@ -687,8 +706,221 @@ def viewer_in_world(log):
     return f"Viewer attached live to {NAME}" in log
 
 
+def gpu_clock_sample():
+    before = time.time_ns()
+    monotonic = time.monotonic_ns()
+    return {"wallBeforeNs": before, "monotonicNs": monotonic, "wallAfterNs": time.time_ns()}
+
+
+def run_gpu_mux(active, command, env):
+    # Preserve the original recording stop reason. A new signal during finalizing
+    # cancels this owned mux, without leaving a child beyond the cleanup scope.
+    interrupted = []
+    def interrupt(signum, _frame):
+        if not interrupted:
+            interrupted.append(signum)
+    previous = {kind: signal.signal(kind, interrupt) for kind in (signal.SIGINT, signal.SIGTERM)}
+    muxer = None
+    try:
+        muxer = spawn("muxer", command, "gpu-mux.log", env)
+        status("finalizing", **active, muxerPid=muxer.pid)
+        while True:
+            if interrupted:
+                raise RuntimeError("media finalization interrupted by " + signal.Signals(interrupted[0]).name)
+            try:
+                code = muxer.wait(timeout=.25)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+        if code != 0:
+            raise RuntimeError("GPU/audio mux failed; original tracks remain preserved")
+    finally:
+        try:
+            if muxer is not None and muxer.poll() is None:
+                outcome = stop_child(muxer, signal.SIGINT, 10)
+                if "error" in outcome:
+                    raise RuntimeError("media mux cleanup failed: " + outcome["error"])
+        finally:
+            for kind, handler in previous.items():
+                signal.signal(kind, handler)
+
+
+def finalize_gpu_media(active, gpu, audio, env):
+    output = WORK / (NAME.lower() + "-view.mkv")
+    if audio is None:
+        gpu.output.replace(output)
+    else:
+        from gpu_audio import mux_plan
+        track = audio.inspect()
+        if not track.get("trackReady") or gpu.origin is None:
+            raise RuntimeError("closed GPU/audio tracks have no verified timestamp origins")
+        origin = gpu.origin
+        plan = mux_plan(gpu.output, audio.output, output,
+                        gpu_origin_monotonic_us=origin["originMonotonicUs"],
+                        gpu_wall_before_us=origin["originWallBeforeUs"],
+                        gpu_wall_after_us=origin["originWallAfterUs"],
+                        audio_first_pts_us=track["firstPtsUs"], ffmpeg=FFMPEG)
+        (WORK / "gpu-audio-clock.json").write_text(json.dumps(plan["clockMapping"], indent=2) + "\n")
+        active["audio"].update(clockMapping=plan["clockMapping"], audibleSoundQualified=False,
+                               synchronizationQualified=False)
+        run_gpu_mux(active, plan["argv"], audio.capture_env)
+    probe = subprocess.run([FFPROBE, "-v", "error", "-read_intervals", "%+#8", "-show_packets", "-show_streams", "-show_entries",
+                            "stream=codec_type,codec_name,width,height,sample_rate,channels:packet=stream_index",
+                            "-of", "json", output], env=env, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, check=True, timeout=20)
+    metadata = json.loads(probe.stdout)
+    streams = metadata.get("streams", [])
+    video = [stream for stream in streams if stream.get("codec_type") == "video"]
+    sound = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    if (len(video) != 1 or video[0].get("codec_name") != "h264" or not metadata.get("packets")
+            or (video[0].get("width"), video[0].get("height")) != (gpu.origin["width"], gpu.origin["height"])):
+        raise RuntimeError("finalized GPU video has no valid native-sized H264 stream")
+    if audio is not None and (len(sound) != 1 or (sound[0].get("codec_name"), sound[0].get("sample_rate"),
+                                                sound[0].get("channels")) != ("aac", "48000", 2)):
+        raise RuntimeError("finalized GPU recording has no expected game audio track")
+    digest = sha256()
+    with output.open("rb") as recording:
+        for block in iter(lambda: recording.read(1024 * 1024), b""):
+            digest.update(block)
+    active.update(output=str(output), outputSHA256=digest.hexdigest(), nativeClosedFrames=gpu.count)
+    active["video"]["trackReady"] = True
+
+
+def record_gpu(env):
+    from gpu_capture import GpuCapture, synthetic_input, validate_video
+    from video_settings import apply_video_settings
+    active = {"source": "observed_packets", "sourceSession": SESSION, "sourceGuid": GUID,
+              "audio": {"mode": args.audio}, "parentClockSamples": {"start": gpu_clock_sample()}}
+    gpu, audio = None, None
+    decode_env = env.copy()
+    if GPU_AUDIO_LIBRARY_PATH:
+        decode_env["LD_LIBRARY_PATH"] = str(Path(GPU_AUDIO_LIBRARY_PATH).expanduser().resolve())
+    try:
+        status("starting", **active)
+        check_stop()
+        verify_package()
+        video = apply_video_settings(args, TEMPLATE, False)
+        validate_video(video, args)
+        active["video"] = video.status(args.preset, True)
+        active["video"].update(captureBackend="gpu", renderBackend="dxvk", renderDeviceFilter="NVIDIA GeForce RTX 4090",
+                               captureMode="unlimited_until_owned_stop", presentationSurface=False, rawCpuPixelTransfer=False)
+        prepare(env, video)
+        gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG)
+        gpu.stage(PROTON)
+        renderer_env = gpu.renderer_environment(env, video)
+
+        def wait_gpu(predicate, seconds, description, logfile=None):
+            def checked():
+                health = gpu.poll()
+                if "error" in health:
+                    raise RuntimeError(health["error"])
+                if gpu.origin is not None and (gpu.origin["width"], gpu.origin["height"]) != (video.width, video.height):
+                    raise RuntimeError("native GPU capture geometry differs from the requested viewport")
+                return predicate()
+            wait_for(checked, seconds, description, logfile)
+
+        if args.audio == "game":
+            from gpu_audio import TimestampedGameAudio
+            audio = TimestampedGameAudio(WORK, env, FFMPEG, FFPROBE, GPU_AUDIO_LIBRARY_PATH)
+            capability = subprocess.run([FFMPEG, "-hide_banner", "-h", "demuxer=pulse"], env=audio.capture_env,
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            if capability.returncode or "Demuxer pulse" not in capability.stdout + capability.stderr:
+                raise RuntimeError("offscreen game audio requires a Pulse-enabled WB_FFMPEG binary")
+            audio.start(spawn, wait_gpu)
+            audio.start_capture(spawn)
+            wait_gpu(lambda: audio.inspect().get("trackReady"), 12,
+                     "offscreen audio did not produce timestamped private PCM packets")
+            renderer_env = audio.renderer_environment(renderer_env)
+            active["audio"].update(source="wb_game.monitor", format="timestamped PCM, finalized AAC/48000Hz/stereo",
+                                   runtime=str(audio.root), trackReady=True, audibleSoundQualified=False)
+        spawn("observer", observer_command(), ".viewer-playback.log", env)
+        logfile = WORK / ".viewer-playback.log"
+        status("awaiting_world_bootstrap", **active)
+        wait_gpu(lambda: "Loopback login " in logfile.read_text(), 15,
+                 "observed source did not provide a world bootstrap", logfile)
+        active["parentClockSamples"]["beforeRenderer"] = gpu_clock_sample()
+        spawn("renderer", [PROTON, "runinprefix", WORK / "Wow.exe"], "proton.log", renderer_env)
+
+        def forget(role, process):
+            if children.get(role) is process and process.poll() == 0:
+                del children[role]
+
+        active["syntheticWindow"] = synthetic_input(WORK, PROTON, renderer_env, spawn, forget, wait_gpu, logfile, check_stop)
+        wait_gpu(lambda: viewer_in_world(logfile.read_text()), 30, "offscreen spectator did not enter the world", logfile)
+        active["camera"] = {"zoomOut": args.camera_zoom_out, "orbit": args.camera_orbit,
+                            "checkpointSource": "GPU encoded file"}
+        status("framing", **active)
+        # The maintained addon settles its startup camera for four seconds.
+        checkpoint_after = time.monotonic_ns() + 4_000_000_000
+        def framed():
+            checkpoint = gpu.checkpoint(checkpoint_after, decode_env)
+            if checkpoint:
+                active["framingCheckpoint"] = checkpoint
+            return checkpoint
+        wait_gpu(framed, 15, "GPU stream did not yield a decoded world/camera checkpoint", logfile)
+        active["recordingStartedAt"] = time.time()
+        status("recording", **active)
+        while True:
+            check_stop(logfile)
+            health = gpu.poll()
+            if "error" in health:
+                raise RuntimeError(health["error"])
+            active["video"]["captureHealth"] = health
+            status("recording", **active)
+            time.sleep(1)
+    except RecordingEnded as ending:
+        terminal = ending.fields
+    except Exception as error:
+        terminal = {"reason": "launcher_error", "error": str(error), **operator_request()}
+    clean_stop = terminal["reason"] in ("signal", "stop_marker", "observed_source_ended", "viewer_disconnected")
+    outcomes = {}
+    try:
+        status("stopping", **active, **terminal)
+    except OSError as error:
+        outcomes["stopping_status"] = {"error": str(error)}
+    active["parentClockSamples"]["beforeFinalization"] = gpu_clock_sample()
+    if gpu is not None and "renderer" in children:
+        try:
+            outcomes["gpu_finalize"] = gpu.finish(children["renderer"],
+                canceled_before_capture=clean_stop and "recordingStartedAt" not in active)
+        except Exception as error:
+            outcomes["gpu_finalize"] = {"error": str(error)}
+    if audio is not None:
+        try:
+            outcomes["audio_finalize"] = audio.finish_capture(stop_child)
+            if outcomes["audio_finalize"].get("failed"):
+                outcomes["audio_finalize"]["error"] = "timestamped game audio failed to finalize"
+        except Exception as error:
+            outcomes["audio_finalize"] = {"error": str(error)}
+    try:
+        outcomes.update(cleanup(env))
+    except Exception as error:
+        outcomes["owned_cleanup"] = {"error": str(error)}
+    if audio is not None:
+        try:
+            outcomes["audio_runtime"] = audio.release(children)
+        except Exception as error:
+            outcomes["audio_runtime"] = {"error": str(error)}
+    active["parentClockSamples"]["afterOwnedCleanup"] = gpu_clock_sample()
+    if gpu is not None:
+        try:
+            active.setdefault("video", {})["captureHealth"] = gpu.poll()
+        except Exception as error:
+            outcomes["gpu_health"] = {"error": str(error)}
+        if outcomes.get("gpu_finalize", {}).get("outputClosed") and gpu.count:
+            try:
+                finalize_gpu_media(active, gpu, audio, audio.capture_env if audio is not None else decode_env)
+            except Exception as error:
+                outcomes["final_media"] = {"error": str(error)}
+    failed = not clean_stop or any("error" in result for result in outcomes.values())
+    status("failed" if failed else "stopped", **active, **terminal, cleanup=outcomes)
+    return int(failed)
+
+
 def record(env):
     global DISPLAY
+    if OFFSCREEN:
+        return record_gpu(env)
     active = {"display": DISPLAY}
     if PRIVATE:
         active.update(launcherPid=os.getpid(), xauthority=env["XAUTHORITY"])
@@ -1009,12 +1241,19 @@ def login_point(rect, x, y):
 
 
 def launcher_environment(caller_env):
-    env = caller_env.copy()
+    if OFFSCREEN:
+        env = {key: caller_env[key] for key in ("HOME", "USER", "LOGNAME", "LANG", "LC_CTYPE", "LC_MESSAGES")
+               if key in caller_env}
+        env.update(PATH=os.defpath, XDG_RUNTIME_DIR=str(WORK / ".runtime"),
+                   XDG_CONFIG_HOME=str(WORK / ".config"), XDG_CACHE_HOME=str(WORK / ".cache"),
+                   XDG_DATA_HOME=str(WORK / ".data"))
+    else:
+        env = caller_env.copy()
     if DESKTOP:
         # Open the viewer on the X display checked during desktop startup.
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("WAYLAND_SOCKET", None)
-    else:
+    elif not OFFSCREEN:
         env.update(XAUTHORITY=str(WORK / "capture.xauth"))
         if PRIVATE:
             for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"):
@@ -1062,7 +1301,7 @@ def detach():
 
 
 if __name__ == "__main__":
-    if not OWNED_WINDOW:
+    if not OWNED_WINDOW and not OFFSCREEN:
         socket_path = f"/tmp/.X11-unix/X{DISPLAY_NUMBER}"
         lock_path = f"/tmp/.X{DISPLAY_NUMBER}-lock"
         if os.path.lexists(socket_path) or os.path.lexists(lock_path):

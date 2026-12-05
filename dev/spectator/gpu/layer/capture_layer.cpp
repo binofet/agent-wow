@@ -3,9 +3,9 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include "../interop/host_encoder.h"
+#include "capture_control.h"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -22,26 +22,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr char Marker[] = "WB_OFFSCREEN_FRAME_V1:";
 constexpr char LayerName[] = "VK_LAYER_WB_gpu_capture";
-struct CaptureOptions {
-    WbHostEncoderOutputFormat format=WB_HOST_ENCODER_RAW_H264;
-    uint32_t frame_limit=WB_HOST_ENCODER_FRAME_LIMIT;
-};
-CaptureOptions capture_options() {
-    CaptureOptions result;
-    if(const char* text=std::getenv("WB_GPU_CAPTURE_FORMAT")) {
-        if(std::strcmp(text,"raw_h264")==0)result.format=WB_HOST_ENCODER_RAW_H264;
-        else if(std::strcmp(text,"matroska")==0)result.format=WB_HOST_ENCODER_MATROSKA;
-        else throw std::runtime_error("WB_GPU_CAPTURE_FORMAT must be raw_h264 or matroska");
-    }
-    if(const char* text=std::getenv("WB_GPU_CAPTURE_FRAME_LIMIT")) {
-        auto end=text+std::strlen(text);
-        auto parsed=std::from_chars(text,end,result.frame_limit);
-        if(parsed.ec!=std::errc{} || parsed.ptr!=end || !result.frame_limit ||
-           result.frame_limit>WB_HOST_ENCODER_MAX_FRAME_LIMIT)
-            throw std::runtime_error("WB_GPU_CAPTURE_FRAME_LIMIT must be decimal 1..108000");
-    }
-    return result;
-}
+using wb_capture::capture_options;
 void check(VkResult value, const char* operation) {
     if (value != VK_SUCCESS) throw std::runtime_error(std::string(operation)+": "+std::to_string(value));
 }
@@ -65,6 +46,7 @@ struct Capture {
     VkCommandBuffer commands{};
     VkFence fence{};
     WbHostEncoder* encoder{};
+    std::unique_ptr<wb_capture::StopFile> stop_file;
     VkDeviceSize allocation_size{};
     uint32_t width{},height{};
     VkFormat format{};
@@ -146,6 +128,10 @@ Capture::~Capture() {
 
 void Capture::initialize(uint32_t w,uint32_t h,VkFormat f) {
     const auto options=capture_options(); // Reject invalid settings before GPU allocation.
+    if(!options.stop_file.empty()) {
+        stop_file=std::make_unique<wb_capture::StopFile>(options.stop_file);
+        stop_file->requested(); // Validate an existing marker before allocating capture resources.
+    }
     if(!w||!h||w>4096||h>4096)throw std::runtime_error("unsupported capture dimensions");
     if(f!=VK_FORMAT_R8G8B8A8_UNORM && f!=VK_FORMAT_R8G8B8A8_SRGB &&
        f!=VK_FORMAT_B8G8R8A8_UNORM && f!=VK_FORMAT_B8G8R8A8_SRGB)
@@ -213,16 +199,18 @@ void Capture::initialize(uint32_t w,uint32_t h,VkFormat f) {
     consumer.allocation_size=allocation_size;consumer.width=width;consumer.height=height;consumer.pitch=width*4;
     consumer.fps=30;consumer.format=format;consumer.output_path=output;
     consumer.output_format=options.format;consumer.frame_limit=options.frame_limit;
+    consumer.capture_mode=options.mode;
     consumer.memory_fd=memory_fd.release();consumer.ready_fd=ready_fd.release();consumer.returned_fd=returned_fd.release();
     char error[512]{};
     if(wb_host_encoder_open(&consumer,&encoder,error,sizeof(error))!=WB_HOST_ENCODER_OK)
         throw std::runtime_error(std::string("open NVENC consumer: ")+error);
-    std::fprintf(stderr,"WB GPU capture initialized native_bits=%zu size=%ux%u format=%d device_only_bytes=%llu no_wsi=1 container=%s frame_limit=%u pid=%ld origin_monotonic_us=%lld origin_wall_before_us=%lld origin_wall_after_us=%lld\n",
+    std::fprintf(stderr,"WB GPU capture initialized native_bits=%zu size=%ux%u format=%d device_only_bytes=%llu no_wsi=1 container=%s frame_limit=%u pid=%ld origin_monotonic_us=%lld origin_wall_before_us=%lld origin_wall_after_us=%lld capture_mode=%s\n",
         sizeof(void*)*8,width,height,int(format),static_cast<unsigned long long>(allocation_size),
         options.format==WB_HOST_ENCODER_MATROSKA?"matroska":"raw_h264",options.frame_limit,long(getpid()),
         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch()).count()),
         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(wall_before.time_since_epoch()).count()),
-        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(wall_after.time_since_epoch()).count()));
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(wall_after.time_since_epoch()).count()),
+        options.mode==WB_HOST_ENCODER_UNLIMITED?"unlimited":"bounded");
 }
 
 bool Capture::frame(VkImage image,VkImageLayout layout,uint64_t sequence) {
@@ -420,6 +408,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkSetDebugUtilsObjectNameEXT(VkDevice device,cons
            layout==VK_IMAGE_LAYOUT_UNDEFINED || layout==VK_IMAGE_LAYOUT_PREINITIALIZED || layout==VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
             throw std::runtime_error("unsupported or inconsistent source image");
         if(!d->capture){d->capture=std::make_unique<Capture>(*d);d->capture->initialize(width,height,VkFormat(format));}
+        const bool stop_requested=d->capture->stop_file && d->capture->stop_file->requested();
+        if(stop_requested) {
+            const auto frames=d->capture->count;
+            d->capture->finish();
+            d->capture.reset();
+            d->complete=true;
+            std::fprintf(stderr,"WB GPU capture complete reason=stop_requested frames=%llu output_closed=1 no_surface=1 no_present=1 no_raw_cpu_pixels=1\n",
+                static_cast<unsigned long long>(frames));
+            return VK_SUCCESS;
+        }
         if(width!=d->capture->width || height!=d->capture->height || VkFormat(format)!=d->capture->format)
             throw std::runtime_error("back buffer resize not supported by bounded prototype");
         if(d->capture->frame(image,VkImageLayout(layout),sequence)) {

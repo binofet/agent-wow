@@ -1,0 +1,320 @@
+"""Opt-in copied-client GPU capture mechanics; no display or client starts on import."""
+
+from collections import deque
+import fcntl
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+
+
+GPU_FILES = ("d3d9.dll", "libwb_gpu_capture.so", "VkLayer_wb_gpu_capture.json", "wb-scoped-input.exe")
+RUNTIME_FILES = ("proton", "files/bin/wine", "files/bin/wineserver",
+                 "files/lib/wine/x86_64-unix/winevulkan.so", "files/lib/wine/dxvk/i386-windows/d3d9.dll")
+DEVICE = "NVIDIA GeForce RTX 4090"
+FRAME = re.compile(r"WB_GPU_FRAME sequence=(\d+) monotonic_us=(\d+) submit_to_write_ms=([0-9.]+)")
+ORIGIN = re.compile(r"WB GPU capture initialized native_bits=64 size=(\d+)x(\d+).*"
+                    r"container=matroska.*origin_monotonic_us=(\d+) "
+                    r"origin_wall_before_us=(\d+) origin_wall_after_us=(\d+)")
+CLOSED = re.compile(r"WB GPU capture complete reason=stop_requested frames=(\d+) output_closed=1")
+
+
+def validate_video(video, args):
+    if not (320 <= video.width <= 4096 and 200 <= video.height <= 4096
+            and video.width % 2 == 0 and video.height % 2 == 0):
+        raise ValueError("offscreen requires an even viewport between 320x200 and 4096x4096")
+    if (video.render_fps, video.background_fps, video.record_fps) != (30, 30, 30):
+        raise ValueError("offscreen currently requires --render-fps 30 --background-fps 30 --record-fps 30")
+    if video.record_width not in (None, video.width):
+        raise ValueError("offscreen records its native viewport; scaling with --record-width is unsupported")
+    if args.render_backend != "dxvk" or args.render_device not in (None, DEVICE):
+        raise ValueError(f"offscreen requires --render-backend dxvk and the qualified {DEVICE} device")
+
+
+def copy_asset(source, destination):
+    """Copy/reflink to a distinct read-only inode; never expose a writable original."""
+    source = Path(source).resolve(strict=True)
+    source_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    target_fd = None
+    try:
+        before = os.fstat(source_fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("copied client asset is not a regular file")
+        target_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.ioctl(target_fd, 0x40049409, source_fd)  # Linux FICLONE.
+        except OSError:
+            os.ftruncate(target_fd, 0)
+            os.lseek(source_fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(source_fd), "rb") as src, os.fdopen(os.dup(target_fd), "wb") as dst:
+                shutil.copyfileobj(src, dst, 8 * 1024 * 1024)
+        after, target = os.fstat(source_fd), os.fstat(target_fd)
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("original asset changed while making the private copy")
+        if target.st_size != before.st_size or (target.st_dev, target.st_ino) == (before.st_dev, before.st_ino):
+            raise ValueError("copied asset is incomplete or aliases the original")
+        os.fchmod(target_fd, 0o444)
+    finally:
+        if target_fd is not None:
+            os.close(target_fd)
+        os.close(source_fd)
+
+
+def copy_game_data(template, work, address):
+    source = template / "Data"
+    target = work / "Data"
+    target.mkdir()
+    directories = [(source, target)]
+    directories += [(path, target / path.name) for path in source.iterdir()
+                    if path.is_dir() and re.fullmatch(r"[a-z]{2}[A-Z]{2}", path.name)]
+    count = 0
+    for original, copied in directories:
+        copied.mkdir(exist_ok=True)
+        for path in original.iterdir():
+            if path.is_file() and path.suffix.lower() == ".mpq":
+                copy_asset(path, copied / path.name)
+                count += 1
+        (copied / "realmlist.wtf").write_text(f'SET realmlist "{address}"\nSET patchlist "{address}"\n')
+    if count == 0:
+        raise ValueError("the prepared client has no MPQ assets to copy")
+    (work / "realmlist.wtf").write_text(f'SET realmlist "{address}"\nSET patchlist "{address}"\n')
+
+
+def verify_runtime(manifest, proton, wineserver):
+    expected = manifest.get("gpuRuntimeFiles")
+    if not isinstance(expected, dict) or set(expected) != set(RUNTIME_FILES):
+        raise ValueError("stage GPU mode with --gpu-build and --gpu-proton before launching")
+    root = proton.parent
+    for relative, digest in expected.items():
+        if sha256((root / relative).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"the qualified GPU runtime changed: {relative}")
+    if sha256(wineserver.read_bytes()).hexdigest() != expected["files/bin/wineserver"]:
+        raise ValueError("the configured wineserver does not match the pinned GPU runtime")
+    if (root / "dist").exists() or (root / "user_settings.py").exists():
+        raise ValueError("offscreen refuses shared Proton legacy maintenance or custom startup code")
+    fixups = root / "steampipe_fixups.json"
+    if fixups.exists():
+        stamp = root / "files/steampipe_fixups_mtime"
+        if not stamp.is_file() or stamp.read_text().strip() != str(fixups.stat().st_mtime):
+            raise ValueError("shared Proton fixups are pending; offscreen will not apply them")
+    if not (root / "files/share/default_pfx").is_dir():
+        raise ValueError("offscreen requires the installed Proton default prefix")
+
+
+def prepare_prefix(work, proton):
+    prefix = work / ".proton/pfx"
+    shutil.copytree(proton.parent / "files/share/default_pfx", prefix, symlinks=True)
+    registry = prefix / "user.reg"
+    if registry.is_symlink():
+        raise ValueError("the copied default user registry is a symbolic link")
+    text = registry.read_text()
+    section = r"[Software\\Wine\\Drivers]"
+    if section in text:
+        start = text.index(section) + len(section)
+        end = text.find("\n[", start)
+        end = len(text) if end == -1 else end
+        block = text[start:end]
+        block = re.sub(r'(?m)^"Graphics"=.*\n?', "", block)
+        text = text[:start] + block.rstrip() + '\n"Graphics"="null"\n' + text[end:]
+    else:
+        text += '\n' + section + '\n"Graphics"="null"\n'
+    registry.write_text(text)
+
+
+def copied_profile_is_private(work):
+    for name in ("WTF", "Interface"):
+        if any(path.is_symlink() for path in (work / name).rglob("*")):
+            raise ValueError("offscreen requires private copied UI/profile files, not symbolic links")
+    for path in (work / "Interface/AddOns").rglob("*"):
+        if path.is_file() and len(("Z:" + str(path).replace("/", "\\")).encode("utf-16-le")) // 2 >= 260:
+            raise ValueError("copied addon path reaches the legacy Windows limit; choose a shorter --output-root")
+
+
+class GpuCapture:
+    def __init__(self, work, package, name, ffmpeg):
+        self.work, self.package, self.ffmpeg = work, package, ffmpeg
+        self.output = work / (name.lower() + "-view-video.mkv")
+        self.log = work / "proton.log"
+        self.stop_file = work / ".gpu-stop"
+        self.offset, self.partial = 0, ""
+        self.origin, self.closed, self.error = None, None, None
+        self.count, self.first_pts, self.last_pts = 0, None, None
+        self.copy_sum, self.copy_max = 0.0, 0.0
+        self.recent = deque(maxlen=240)
+
+    def stage(self, proton):
+        layer = self.work / ".gpu"
+        layer.mkdir()
+        for name in GPU_FILES:
+            target = self.work / name if name in ("d3d9.dll", "wb-scoped-input.exe") else layer / name
+            shutil.copyfile(self.package / "gpu" / name, target)
+        copy_asset(proton.parent / "files/lib/wine/dxvk/i386-windows/d3d9.dll", self.work / "wb-dxvk-d3d9.dll")
+        prepare_prefix(self.work, proton)
+        copied_profile_is_private(self.work)
+
+    def renderer_environment(self, env, video):
+        result = env.copy()
+        result.update(PROTON_USE_WOW64="1", DXVK_NO_VR="1", WINEDEBUG="-all",
+                      WINEDLLOVERRIDES="winemenubuilder.exe=d;wineopenxr=d;d3d9=n",
+                      DXVK_FILTER_DEVICE_NAME=DEVICE, DXVK_LOG_PATH=str(self.work), DXVK_LOG_LEVEL="info",
+                      DXVK_CONFIG="dxvk.enableDebugUtils = True; d3d9.enumerateByDisplays = False", DXVK_DEBUG="markers",
+                      VK_LAYER_PATH=str(self.work / ".gpu"), VK_INSTANCE_LAYERS="VK_LAYER_WB_gpu_capture",
+                      WB_GPU_CAPTURE_OUTPUT=str(self.output), WB_GPU_CAPTURE_FORMAT="matroska",
+                      WB_GPU_CAPTURE_MODE="unlimited", WB_GPU_CAPTURE_STOP_FILE=str(self.stop_file),
+                      WB_OFFSCREEN_WIDTH=str(video.width), WB_OFFSCREEN_HEIGHT=str(video.height))
+        result.pop("WB_GPU_CAPTURE_FRAME_LIMIT", None)
+        return result
+
+    def poll(self):
+        if self.log.exists():
+            with self.log.open() as stream:
+                stream.seek(self.offset)
+                text = self.partial + stream.read()
+                self.offset = stream.tell()
+            lines = text.split("\n")
+            self.partial = lines.pop()
+            for line in lines:
+                if "WB GPU frame error" in line or "WB GPU device error" in line:
+                    self.error = line
+                if match := ORIGIN.search(line):
+                    width, height, mono, before, after = map(int, match.groups())
+                    if self.origin is not None or before > after:
+                        self.error = "invalid or replaced GPU capture origin"
+                    self.origin = {"width": width, "height": height, "originMonotonicUs": mono,
+                                   "originWallBeforeUs": before, "originWallAfterUs": after}
+                if match := FRAME.fullmatch(line):
+                    sequence, pts, latency = int(match[1]), int(match[2]), float(match[3])
+                    if (not math.isfinite(latency) or latency < 0 or sequence != self.count + 1
+                            or self.last_pts is not None and pts <= self.last_pts):
+                        self.error = "nonconsecutive GPU frame or timestamp"
+                    self.count = sequence
+                    self.first_pts = pts if self.first_pts is None else self.first_pts
+                    self.last_pts = pts
+                    self.copy_sum += latency
+                    self.copy_max = max(self.copy_max, latency)
+                    self.recent.append((sequence, pts))
+                if match := CLOSED.search(line):
+                    self.closed = {"frames": int(match[1]), "outputClosed": True, "reason": "stop_requested"}
+        return self.health()
+
+    def health(self):
+        result = {"frames": self.count, "output": str(self.output), "unlimited": True,
+                  "rawCpuPixelTransfer": False, "presentationSurface": False}
+        if self.count > 1:
+            elapsed = (self.last_pts - self.first_pts) / 1_000_000
+            result.update(elapsedFrameSeconds=elapsed, effectiveFps=(self.count - 1) / elapsed,
+                          submitToWriteMsMean=self.copy_sum / self.count, submitToWriteMsMax=self.copy_max)
+        if self.origin is not None and self.last_pts is not None:
+            result["lastFrameAgeSeconds"] = (time.monotonic_ns() // 1000 - self.origin["originMonotonicUs"] - self.last_pts) / 1_000_000
+        if self.error:
+            result["error"] = self.error
+        return result
+
+    def checkpoint(self, earliest_monotonic_ns, env):
+        self.poll()
+        if self.error:
+            raise RuntimeError(self.error)
+        if self.origin is None:
+            return None
+        target = earliest_monotonic_ns // 1000 - self.origin["originMonotonicUs"]
+        frame = next(((sequence, pts) for sequence, pts in self.recent if pts >= target), None)
+        if frame is None:
+            return None
+        with tempfile.TemporaryDirectory(prefix="gpu-checkpoint-", dir=self.work) as directory:
+            image = Path(directory) / "frame.jpg"
+            command = [self.ffmpeg, "-n", "-v", "error", "-nostdin", "-hwaccel", "none", "-i", str(self.output),
+                       "-an", "-vf", f"select=eq(n\\,{frame[0] - 1})", "-frames:v", "1", str(image)]
+            process = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            if process.returncode or not image.is_file() or image.stat().st_size == 0:
+                return None
+            checkpoint = self.work / "framing-checkpoint.jpg"
+            image.replace(checkpoint)
+        return {"file": str(checkpoint), "sequence": frame[0], "ptsUs": frame[1],
+                "source": "GPU encoded file; software-decoded checkpoint only"}
+
+    def finish(self, renderer, timeout=10, canceled_before_capture=False):
+        self.poll()
+        if self.error:
+            return {"error": self.error}
+        if self.closed:
+            if self.closed["frames"] != self.count:
+                return {"error": "GPU closed-frame count does not match its frame ledger"}
+            return self.closed
+        if renderer.poll() is not None:
+            return {"error": "renderer exited before cooperative GPU finalization", "returncode": renderer.returncode}
+        descriptor = os.open(self.stop_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(descriptor)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.poll()
+            if self.error:
+                return {"error": self.error}
+            if self.closed:
+                if self.closed["frames"] != self.count:
+                    return {"error": "GPU closed-frame count does not match its frame ledger"}
+                return self.closed
+            if renderer.poll() is not None:
+                return {"error": "renderer exited before the checked GPU close marker", "returncode": renderer.returncode}
+            time.sleep(.1)
+        if canceled_before_capture and self.origin is None and not self.output.exists():
+            return {"action": "canceled_before_capture", "frames": 0, "outputClosed": False}
+        return {"error": "GPU close marker unavailable; preserved output may be partial", "frames": self.count}
+
+
+def synthetic_input(work, proton, env, spawn, forget, wait_for, logfile, check_stop):
+    def log():
+        return logfile.read_text(errors="replace")
+
+    wait_for(lambda: "WB_GPU_FRAME sequence=30 " in (work / "proton.log").read_text(errors="replace"),
+             30, "offscreen renderer did not produce initial GPU frames", logfile)
+    image = "Z:" + str(work / "Wow.exe").replace("/", "\\")
+    helper = work / "wb-scoped-input.exe"
+
+    def run(action, target=None, secret=None):
+        argv = [proton, "runinprefix", helper, action]
+        argv += [image] if target is None else [str(target["win32Pid"]), image, target["hwnd"]]
+        with tempfile.TemporaryFile(mode="w+b", dir=work) as stream:
+            if secret is not None:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(secret)
+                stream.flush()
+                stream.seek(0)
+            process = spawn("input_" + action, argv, "input-" + action + ".log", env,
+                            stdin=stream if secret is not None else subprocess.DEVNULL)
+            process.communicate(timeout=20)
+        if process.returncode:
+            raise RuntimeError(f"offscreen synthetic {action} input was refused; see its local log")
+        forget("input_" + action, process)
+        rows = [json.loads(line) for line in (work / ("input-" + action + ".log")).read_text().splitlines()
+                if line.startswith("{")]
+        selected = [row for row in rows if row.get("phase") == "target_verified" and row.get("action") == action]
+        if len(selected) != 1 or target is not None and any(selected[0].get(key) != target.get(key)
+                                                         for key in ("win32Pid", "hwnd", "width", "height")):
+            raise RuntimeError("offscreen synthetic input target changed")
+        if action != "inspect" and not any(row.get("phase") == "messages_delivered" for row in rows):
+            raise RuntimeError("offscreen synthetic input did not complete")
+        return selected[0]
+
+    target = run("inspect")
+    match = re.search(r"Account OBSERVER, one-run password ([0-9A-F]{16})", log())
+    if match is None:
+        raise RuntimeError("the local observer did not supply a one-run synthetic login")
+    secret = bytearray(match[1], "ascii")
+    try:
+        run("login", target, bytes(secret))
+    finally:
+        for i in range(len(secret)):
+            secret[i] = 0
+        match = None
+    wait_for(lambda: "SMSG_CHAR_ENUM" in log(), 20, "synthetic character selection did not load", logfile)
+    check_stop(logfile)
+    run("enter-world", target)
+    # Transient, successfully exited helpers are no longer active recording roles.
+    return target

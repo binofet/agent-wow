@@ -57,6 +57,15 @@ class TimestampedOutputTests(unittest.TestCase):
         self.assertIn("decoded=3", result.stdout)
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
 
+    def test_live_cluster_is_readable_before_trailer_close(self):
+        output = self.root / "live.mkv"
+        result = subprocess.run([
+            self.mux_test, "--live-check", str(self.input), str(output),
+        ], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pts=dts=200,234,1524ms", result.stdout)
+        self.assertIn("live_prefix=1", result.stdout)
+
     def test_existing_output_is_preserved(self):
         output = self.root / "existing.mkv"
         first = self.run_mux(output)
