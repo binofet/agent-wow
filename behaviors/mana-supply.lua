@@ -8,6 +8,13 @@ local function id(v)
     if type(v)=='number' and v>=0 and v<=9007199254740991 then return tostring(v) end
     return ''
 end
+local function counter(v)
+    local s=id(v)
+    if #s<1 or #s>20 or (#s>1 and byte_at(s,1)==48) then return nil end
+    for i=1,#s do local b=byte_at(s,i);if b<48 or b>57 then return nil end end
+    if #s==20 and s>'18446744073709551615' then return nil end
+    return s
+end
 local function after(a,b)
     a,b=id(a),id(b)
     return #a>#b or (#a==#b and a>b)
@@ -414,6 +421,10 @@ function M.plan(frame,disposal,gear)
     end
     if p then
         if last.id==p.actionId and last.outcome=='not_dispatched' then
+            if p.kind=='gift' and last.reason=='water_gift_admission_rejected' then
+                m.lastGiftNoWrite={pending=p,last=last,reason='exact_native_admission_rejection'}
+                m.nextAtMs=now+M.poll_ms
+            end
             if p.kind=='conjure' and last.reason=='create_item_failed_precondition' then
                 m.nextAtMs=now+M.poll_ms
             end
@@ -426,7 +437,8 @@ function M.plan(frame,disposal,gear)
         local peer=p.recipientPort and views[p.recipientPort]
         if p.recipientSession and not peer then return result(m,'awaiting_recipient_observations') end
         if mage.actions.sessionId~=p.mageSession or p.recipientSession and (peer.actions or {}).sessionId~=p.recipientSession then
-            if p.kind=='gift' and p.stage=='offered' and last.id==p.actionId and last.outcome=='transport_unconfirmed' then
+            if p.kind=='gift' and p.stage=='offered' and last.id==p.actionId
+                and (last.outcome=='transport_unconfirmed' or last.outcome=='rpc_result') then
                 m.unresolvedGifts=m.unresolvedGifts or {}
                 if #m.unresolvedGifts>=16 then return result(m,'unresolved_supply_retention_full') end
                 m.unresolvedGifts[#m.unresolvedGifts+1]={pending=p,last=last,reason='previous_body_replaced_original_unknown'}
@@ -505,6 +517,8 @@ function M.plan(frame,disposal,gear)
             end
             if not pending_source_current(mage,p) then return result(m,'awaiting_current_water_source') end
             p.stage='offered';p.offerRevision=id(mage.trade.revision)
+            p.offerTransportWrites=counter(mage.trade.transportWrites)
+            p.offerCompleted=counter(mage.trade.completedTrades)
             local params={sessionId=p.mageSession,revision=id(mage.trade.revision),partnerGuid=p.recipientGuid,
                 itemEntry=p.entry,itemCount=p.count,expectedItemGuid=p.itemGuid}
             for key,value in pairs(p.source) do params[key]=value end
@@ -512,6 +526,23 @@ function M.plan(frame,disposal,gear)
         end
         local a,c=mage.trade,peer.trade
         local returned=last.id==p.actionId and last.outcome=='rpc_result' and last.result or {}
+        -- A pending native retry is not terminal. This reason is emitted
+        -- only after the original reservation ends before any INITIATE wrote.
+        local never_written=p.offerTransportWrites and p.offerCompleted and
+            returned.sessionId==p.mageSession and id(returned.partnerGuid)==p.recipientGuid and
+            returned.phase=='REQUESTED' and returned.reason=='party_gift_not_dispatched' and
+            after(returned.revision,p.offerRevision) and after(a.revision,returned.revision) and
+            counter(returned.transportWrites)==p.offerTransportWrites and
+            counter(returned.completedTrades)==p.offerCompleted and
+            a.phase=='IDLE' and a.reason=='party_gift_reservation_canceled' and
+            id(a.partnerGuid or '0')=='0' and a.waterGiftArmed~=true and
+            counter(a.transportWrites)==p.offerTransportWrites and counter(a.completedTrades)==p.offerCompleted and
+            #(a.ownRequestedItems or {})==0 and n(a.ownRequestedCopper)==0
+        if never_written then
+            m.lastGiftNoWrite={pending=p,last=last,terminal=a,reason='native_reservation_ended_without_gift_write'}
+            m.pending=nil;m.nextAtMs=now+M.poll_ms
+            return result(m,'water_gift_not_dispatched')
+        end
         local own,received=a.ownRequestedItems or {},c.partnerItems or {}
         local ownItem,receivedItem=own[1] or {},received[1] or {}
         local matching=returned.sessionId==p.mageSession and id(returned.partnerGuid)==p.recipientGuid and
