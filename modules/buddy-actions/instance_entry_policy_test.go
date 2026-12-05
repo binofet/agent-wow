@@ -239,6 +239,12 @@ func (p *instanceEntryPolicyFixture) receipt(id uint64, action map[string]any, r
 	p.t.Helper()
 	capability := action["capability"].(string)
 	payload := map[string]any{"capability": capability}
+	if capability == "movement_owner" {
+		payload["owner"], payload["mode"] = action["owner"], action["mode"]
+		if requestID, ok := p.decision.Output["actionRequestId"].(string); ok {
+			payload["policy_request_id"] = requestID
+		}
+	}
 	outcome := behavior.ActionConfirmed
 	if lost {
 		// The actual Runtime adapter terminally settles its host call with

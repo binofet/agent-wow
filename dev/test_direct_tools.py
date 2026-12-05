@@ -1825,6 +1825,10 @@ class OwnerControlToolTests(unittest.TestCase):
         _schema(dict(value=value), schema['parameters'])
         with self.assertRaisesRegex(ModelError, 'json_schema_mismatch'):
             _schema(dict(value=dict(value, arrivalDistance=.25)), schema['parameters'])
+        value.update(onArrival=dict(task='wait_here',id='rear-hold'),deadlineMonotonicMs=60000)
+        _schema(dict(value=value), schema['parameters'])
+        with self.assertRaisesRegex(ModelError, 'json_schema_mismatch'):
+            _schema(dict(value=dict(value,onArrival=dict(task='engage',id='rear-hold'))),schema['parameters'])
         result=self.tools.dispatch('gameplay_command',dict(value=value),operation_id='verified-destination')
         self.assertTrue(result['ok'],result)
         self.assertFalse(result['result']['gameEffectClaimed'])
