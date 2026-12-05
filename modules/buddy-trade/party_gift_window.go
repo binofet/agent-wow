@@ -15,6 +15,14 @@ func (s *Service) endGiftArmLocked(reason string) {
 	s.state.Revision++
 }
 
+func (s *Service) holdGiftWindowLocked(g *partyGift, reason string) {
+	g.unknown = true
+	s.pendingCancel = false
+	s.state.WaterGiftArmed = false
+	s.state.Phase, s.state.Reason = "GIFT_UNCONFIRMED", reason
+	s.state.Revision++
+}
+
 // Called under mu. Bind realm status to the one local reservation and its
 // physical visit. OPEN and COMPLETE do not contain a participant GUID.
 func (s *Service) giftStatusLocked(g *partyGift, code uint32, peer uint64) {
@@ -30,17 +38,17 @@ func (s *Service) giftStatusLocked(g *partyGift, code uint32, peer uint64) {
 			return
 		}
 		// A different allocation cannot grant a BEGIN or settle this gift.
-		g.unknown = true
-		s.state.WaterGiftArmed = false
-		s.state.Phase, s.state.Reason = "GIFT_UNCONFIRMED", "unexpected_trade_invitation"
+		s.holdGiftWindowLocked(g, "unexpected_trade_invitation")
 	case 2:
-		if phase == "REQUESTED" && g.initiated || phase == "INVITED" && g.began {
+		if !g.unknown && (phase == "REQUESTED" && g.initiated || phase == "INVITED" && g.began) {
+			if g.writing {
+				g.openObserved = true
+				return
+			}
 			s.state.Phase = "OPEN"
 			s.state.Reason = "party_gift_window_observed"
-		} else if phase == "IDLE" || phase == "INVITED" {
-			g.unknown = true
-			s.state.Phase, s.state.Reason = "GIFT_UNCONFIRMED", "unexpected_trade_window"
-			s.state.WaterGiftArmed = false
+		} else if phase == "IDLE" || phase == "REQUESTED" || phase == "INVITED" {
+			s.holdGiftWindowLocked(g, "unexpected_trade_window")
 		}
 	case 4:
 		if phase == "OPEN" && g.offered && !s.pendingCancel {
@@ -95,7 +103,7 @@ func (s *Service) finishGiftLocked(g *partyGift) {
 }
 
 func (s *Service) giftTermsLocked(g *partyGift, v extendedTrade) {
-	if s.state.Phase != "OPEN" && s.state.Phase != "ACCEPT_SENT" {
+	if s.state.Phase != "OPEN" && s.state.Phase != "ACCEPT_SENT" && !g.openObserved {
 		return
 	}
 	receiving := g.request.ExpectedItemGuid == 0
@@ -236,9 +244,11 @@ func (s *Service) giftTick(ctx context.Context, g *partyGift) {
 	switch op {
 	case opcode.CMSGInitiateTrade:
 		g.initiated = true
+		g.writing = true
 		data = u64(g.request.PartnerGuid)
 	case opcode.CMSGBeginTrade:
 		g.began = true
+		g.writing = true
 	case opcode.CMSGSetTradeItem:
 		r := g.request
 		data = []byte{0, 255, byte(23 + r.BackpackSlot)}

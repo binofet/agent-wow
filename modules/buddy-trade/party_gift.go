@@ -20,13 +20,13 @@ import (
 // One explicit authorization on the normal Trade service. Selected entry, count
 // and recipient come from the caller; an invitation never supplies these terms.
 type partyGift struct {
-	request                                              *tradev1.WaterGiftRequest
-	group, visit                                         uint64
-	scope                                                *modv1.TransportScope
-	initiated, began, offered, accepted, cancelAttempted bool
-	waitWorld, waitWindow                                uint64
-	unknown                                              bool
-	writing, completeObserved, cancelObserved            bool
+	request                                                 *tradev1.WaterGiftRequest
+	group, visit                                            uint64
+	scope                                                   *modv1.TransportScope
+	initiated, began, offered, accepted, cancelAttempted    bool
+	waitWorld, waitWindow                                   uint64
+	unknown                                                 bool
+	writing, openObserved, completeObserved, cancelObserved bool
 }
 
 type giftObservation struct {
@@ -218,6 +218,7 @@ func (s *Service) WaterGift(ctx context.Context, r *tradev1.WaterGiftRequest) (*
 	}
 	s.state.Phase = "REQUESTED"
 	g.initiated = true
+	g.writing = true
 	window := s.tradeWindows
 	s.mu.Unlock()
 	s.sendGift(call, g, facts, window, opcode.CMSGInitiateTrade, u64(r.PartnerGuid))
@@ -253,6 +254,22 @@ func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObserva
 		return
 	}
 	g.writing = false
+	if g.openObserved {
+		g.openObserved = false
+		if err != nil || g.unknown {
+			// OPEN has no partner identity. Without a confirmed original
+			// INITIATE/BEGIN, no further operation may use this window.
+			s.holdGiftWindowLocked(g, "original_trade_window_unconfirmed")
+			return
+		}
+		if s.state.Phase == "REQUESTED" || s.state.Phase == "INVITED" {
+			s.state.Phase = "OPEN"
+			if !s.pendingCancel {
+				s.state.Reason = "party_gift_window_observed"
+			}
+			s.state.Revision++
+		}
+	}
 	if err == nil {
 		switch op {
 		case opcode.CMSGAcceptTrade:

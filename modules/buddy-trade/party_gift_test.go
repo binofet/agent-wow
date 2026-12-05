@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"strconv"
 	"testing"
@@ -389,6 +390,58 @@ func TestPartyGiftCompletionDuringAcceptWaitsForPhysicalResult(t *testing.T) {
 				t.Fatal(v)
 			}
 		})
+	}
+}
+
+func TestPartyGiftOpenWaitsForOriginalInitiateOrBegin(t *testing.T) {
+	for _, receiver := range []bool{false, true} {
+		for _, outcome := range []string{"written", "unwritten", "unknown"} {
+			t.Run(fmt.Sprintf("receiver=%t/%s", receiver, outcome), func(t *testing.T) {
+				s, f, r := giftFixture(41, 72)
+				start, next := uint32(opcode.CMSGInitiateTrade), uint32(opcode.CMSGSetTradeItem)
+				if receiver {
+					r.ExpectedItemGuid, r.InventoryRevision, r.SourceBag, r.SourceSlot = 0, 0, 0, 0
+					start, next = opcode.CMSGBeginTrade, opcode.CMSGAcceptTrade
+				}
+				f.beforeSend = func(p *modv1.SendPacketRequest) error {
+					if p.Opcode != start {
+						return nil
+					}
+					giftPacket(s, f, opcode.SMSGTradeStatus, append(u32(2), u32(0)...))
+					if receiver {
+						giftPacket(s, f, opcode.SMSGTradeStatusExtended, extended(true, r.ItemEntry, r.ItemCount, 0, 0))
+					}
+					if s.snapshot().Phase == "OPEN" {
+						t.Fatal("OPEN attributed before the original send returned")
+					}
+					switch outcome {
+					case "unwritten":
+						return modcb.PacketNotDispatchedError("window changed at final drain")
+					case "unknown":
+						return context.DeadlineExceeded
+					}
+					return nil
+				}
+				ctx := context.Background()
+				if _, err := s.WaterGift(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+				if receiver {
+					giftPacket(s, f, opcode.SMSGTradeStatus, append(u32(1), u64(r.PartnerGuid)...))
+					s.Tick(ctx)
+				}
+				s.Tick(ctx)
+				s.Tick(ctx)
+				v := s.snapshot()
+				if outcome == "written" {
+					if f.count(next) != 1 {
+						t.Fatal("confirmed original window lost its terms", v)
+					}
+				} else if f.count(next) != 0 || f.count(opcode.CMSGCancelTrade) != 0 || v.Phase != "GIFT_UNCONFIRMED" || v.CompletedTrades != 0 {
+					t.Fatal("unlinked window used by original request", v, f.packets)
+				}
+			})
+		}
 	}
 }
 
