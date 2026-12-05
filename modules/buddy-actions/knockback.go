@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	"log"
 	"math"
 	"time"
 
@@ -49,6 +50,10 @@ func (s *Service) measureKnockback(ctx context.Context, packet *modv1.WorldPacke
 			return
 		}
 		plan, err = buddynav.PlanKnockbackContactContext(ctx, dir, packet.TransportScope.MapId, buddynav.Point{X: i.X, Y: i.Y, Z: i.Z}, math.Atan2(float64(k.Sin), float64(k.Cos)), float64(k.Horizontal), -float64(k.Vertical))
+		if err != nil {
+			log.Printf("knockback contact withheld: %s", buddynav.KnockbackContactRefusal(err))
+			return
+		}
 	}
 	points := plan.Path
 	if err != nil || len(points) < 2 {

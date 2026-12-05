@@ -127,12 +127,9 @@ func (k *knockbackMotion) point(age time.Duration) buddynav.Point {
 	return point
 }
 
-func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
+func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string) {
 	ctx := modsession.WithSelfBodyInput(context.Background())
 	current := e.transport.scope
-	proved := func(p *modv1.WorldPacket) bool {
-		return p != nil && !e.rates.entered && !e.rates.overflow && e.s.protocolPoseCurrent(ctx, p.TransportScope, current)
-	}
 	// Give the ordered World parser its existing bounded window to commit a
 	// just-received CREATE/correction or classify intervening object updates.
 	if current != nil && current.MotionRevision > 1 {
@@ -143,45 +140,70 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
 	last := e.lastWrittenPose
 	if !receivedAt.IsZero() && last.at.After(receivedAt) {
 		// The reader had this order before the owner committed another move.
-		return movementinfo.Info{}, false
+		return movementinfo.Info{}, "order_precedes_written_pose"
 	}
-	if k := e.impulse; k != nil && !k.finished && !k.firstFallFrame && !e.rates.entered && !e.rates.overflow && e.s.protocolPoseCurrent(ctx, k.lastScope, current) {
-		if k.contact == nil || receivedAt.IsZero() || receivedAt.Before(k.ackAt) {
-			return movementinfo.Info{}, false
+	if e.rates.entered {
+		return movementinfo.Info{}, "rate_ack_entered"
+	}
+	if e.rates.overflow {
+		return movementinfo.Info{}, "rate_queue_overflow"
+	}
+	if k := e.impulse; k != nil && !k.finished && !k.firstFallFrame && e.s.protocolPoseRefusal(ctx, k.lastScope, current) == "" {
+		if k.contact == nil {
+			return movementinfo.Info{}, "prior_impulse_contact_unavailable"
+		}
+		if receivedAt.IsZero() || receivedAt.Before(k.ackAt) {
+			return movementinfo.Info{}, "prior_impulse_order_time_unproven"
 		}
 		age := receivedAt.Sub(k.start)
 		if age < 0 || age >= time.Duration(k.contact.Time)*time.Millisecond {
-			return movementinfo.Info{}, false
+			return movementinfo.Info{}, "outside_prior_impulse_interval"
 		}
 		q := k.point(age)
 		i := k.launch
 		i.X, i.Y, i.Z = q.X, q.Y, q.Z
-		return i, true
+		return i, ""
 	}
 	e.s.mu.RLock()
 	raw := e.s.parsedOwnPose
 	e.s.mu.RUnlock()
+	poseRefusal := func(p *modv1.WorldPacket) string {
+		if p == nil {
+			return "absent"
+		}
+		return e.s.protocolPoseRefusal(ctx, p.TransportScope, current)
+	}
 	source := last.packet
-	if !proved(source) {
+	writtenReason := poseRefusal(source)
+	if writtenReason != "" {
 		source = nil
 	}
-	if proved(raw) && (source == nil || raw.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
+	receivedReason := poseRefusal(raw)
+	if receivedReason == "" && (source == nil || raw.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
 		source = raw
 	}
 	if source == nil {
-		return movementinfo.Info{}, false
+		return movementinfo.Info{}, "origin_unproven written=" + writtenReason + " received=" + receivedReason
 	}
 	i, ok := movementinfo.OwnFrame(source.Payload, current.GetSelfGuid())
-	if !ok || i.ExtraFlags != 0 {
-		return movementinfo.Info{}, false
+	if !ok {
+		return movementinfo.Info{}, "own_frame_invalid"
+	}
+	if i.ExtraFlags != 0 {
+		return movementinfo.Info{}, "extra_movement_flags"
 	}
 	const stationary = uint32(0x100) | movementinfo.SwimmingFlag // walk mode or resting in water
 	if i.Flags & ^stationary == 0 {
-		return i, true
+		return i, ""
 	}
-	if source != last.packet || !last.actionsHeartbeat || i.Flags != 1 || i.FallTime != 0 ||
-		receivedAt.IsZero() || last.at.Before(e.s.started) || receivedAt.Sub(last.at) > knockbackGroundSampleAge {
-		return movementinfo.Info{}, false
+	if source != last.packet || !last.actionsHeartbeat {
+		return movementinfo.Info{}, "moving_origin_requires_written_actions_heartbeat"
+	}
+	if i.Flags != 1 || i.FallTime != 0 {
+		return movementinfo.Info{}, "unsupported_moving_heartbeat"
+	}
+	if receivedAt.IsZero() || last.at.Before(e.s.started) || receivedAt.Sub(last.at) > knockbackGroundSampleAge {
+		return movementinfo.Info{}, "moving_heartbeat_outside_read_window"
 	}
 	// Use both clocks at receipt. A delayed callback can put an old sample
 	// on the socket just before the order. Unsigned subtraction retains wrap
@@ -189,17 +211,27 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, bool) {
 	writeClock := uint32(last.at.Sub(e.s.started) / time.Millisecond)
 	orderClock := uint32(receivedAt.Sub(e.s.started) / time.Millisecond)
 	maxAge := uint32(knockbackGroundSampleAge.Milliseconds())
-	return i, writeClock-i.Time <= maxAge && orderClock-i.Time <= maxAge
+	if writeClock-i.Time > maxAge || orderClock-i.Time > maxAge {
+		return movementinfo.Info{}, "moving_heartbeat_outside_wire_clock_window"
+	}
+	return i, ""
 }
 
 // Unit::KnockbackFrom / WorldSession::HandleMoveKnockBackAck use the supplied
 // order counter and full MovementInfo, with the launch velocity signed down.
 func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 	k, err := movementinfo.DecodeKnockback(body)
-	ready := err == nil && e.scopedWriteAvailable(context.Background()) && k.Mover == e.s.state.Character.GUID
 	var origin movementinfo.Info
-	if ready {
-		origin, ready = e.impulseOrigin(receivedAt)
+	var reason string
+	switch {
+	case err != nil:
+		reason = "invalid_order"
+	case !e.scopedWriteAvailable(context.Background()):
+		reason = "scoped_write_unavailable"
+	case k.Mover != e.s.state.Character.GUID:
+		reason = "mover_mismatch"
+	default:
+		origin, reason = e.impulseOrigin(receivedAt)
 	}
 	e.observeTransportScope(opcode.SMSGMoveKnockBack, body)
 	e.impulse, e.pendingPlacement = nil, nil
@@ -207,7 +239,12 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 	e.s.mu.Lock()
 	e.s.knockbackReports = knockbackReports{}
 	e.s.mu.Unlock()
-	if !ready || e.transport.reserveBodySource(e.transport.scope) != nil {
+	if reason == "" && e.transport.reserveBodySource(e.transport.scope) != nil {
+		reason = "body_source_reservation_refused"
+	}
+	if reason != "" {
+		// One bounded diagnostic per refused order. No packet or body data.
+		e.s.logger.Debug("knockback ACK withheld", "reason", reason)
 		return nil
 	}
 	start := time.Now()

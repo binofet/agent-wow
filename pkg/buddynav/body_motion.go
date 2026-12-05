@@ -88,6 +88,21 @@ func PlanKnockbackContext(ctx context.Context, dataDir string, mapID uint32, sta
 	return contact.Path, err
 }
 
+// KnockbackContactRefusal classifies planner errors for the module log.
+// Geometry errors can contain coordinates and local asset paths.
+func KnockbackContactRefusal(err error) string {
+	switch {
+	case errors.Is(err, errBodyCollision):
+		return "static_body_obstruction"
+	case errors.Is(err, context.Canceled):
+		return "measurement_canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "measurement_deadline"
+	default:
+		return "contact_not_measured"
+	}
+}
+
 // A swept wall can cancel horizontal momentum without becoming a ground
 // contact. Vertical gravity retains the original impulse's elapsed clock.
 // A ceiling or any remaining blocked vertical corridor is still rejected.
