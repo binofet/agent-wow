@@ -245,6 +245,60 @@ func TestEncounterWaitHereHoldsThroughPullAndKeepsReachableHealing(t *testing.T)
 	}
 }
 
+func TestEncounterWaitHereWithoutAssistance(t *testing.T) {
+	p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
+	const owner = "task:observer"
+	obs.Spells["133"].Available, obs.Spells["133"].MaxRange = true, 30
+	addFallbackTarget(obs, fallbackNPC, fallbackSelf, 500)
+	npc := obs.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 11, 10, 10
+	waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "observer", "assist": false})
+	turn := p.decide(p.observe(obs))
+	action, _ := turn.Output["action"].(map[string]any)
+	if action["mode"] != "acquire" || action["owner"] != owner {
+		t.Fatal("first decision did not acquire the observer hold", turn.Output)
+	}
+	settleWaitOwnership(t, p, turn, behavior.ActionConfirmed, "acquire", owner, "held")
+	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: owner, RemainingMs: 3000, Revision: 1}
+	requireQuiet := func(out map[string]any) {
+		task, _ := out["task"].(map[string]any)
+		if task["phase"] != "waiting_here" || task["assist"] != false || out["action"] != nil ||
+			out["followFormation"] != nil || out["portalCatchup"] != nil {
+			t.Fatal("stationary observer assisted", out)
+		}
+	}
+	requireQuiet(p.decide(p.observe(obs)).Output)
+	obs.ActiveMeleeTargetGuid = fallbackNPC
+	turn = p.decide(p.observe(obs))
+	action, _ = turn.Output["action"].(map[string]any)
+	if action["capability"] != "melee_stop" || action["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("existing attack did not stop", turn.Output)
+	}
+	obs.ActiveMeleeTargetGuid = 0
+	heal := positionedHealObservation()
+	heal.Navigation = obs.Navigation
+	requireQuiet(p.decide(observeSparseEncounter(t, p, heal)).Output)
+	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- observer hold"), p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	heal.Navigation.MovementOwner.RemainingMs = 500
+	turn = p.decide(observeSparseEncounter(t, p, heal))
+	action, _ = turn.Output["action"].(map[string]any)
+	if action["mode"] != "renew" || action["token"] != "held" {
+		t.Fatal("lost the observer's finite lease", turn.Output)
+	}
+	settleWaitOwnership(t, p, turn, behavior.ActionConfirmed, "renew", owner, "held")
+	waitTaskCommand(t, p, map[string]any{"task": "resume_follow"})
+	turn = p.decide(observeSparseEncounter(t, p, heal))
+	settleWaitOwnership(t, p, turn, behavior.ActionConfirmed, "release", owner, "")
+	heal.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Revision: 2}
+	turn = p.decide(observeSparseEncounter(t, p, heal))
+	action, _ = turn.Output["action"].(map[string]any)
+	if action["capability"] != "heal" || action["targetGuid"] != "8" {
+		t.Fatal("normal healing did not resume after release", turn.Output)
+	}
+}
+
 func TestEncounterWaitHereResumesOnlyOnLaterIntentAfterOwnedCleanup(t *testing.T) {
 	for _, via := range []string{"command", "native_revision"} {
 		t.Run(via, func(t *testing.T) {

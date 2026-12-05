@@ -81,8 +81,8 @@ local function request(v)
                 responseYards=v.responseYards or 5,deadline=v.deadlineMonotonicMs}
     end
     if v.task=="wait_here" then
-        if v.deadlineMonotonicMs~=nil then return end
-        return {id=v.id,kind=v.task}
+        if v.deadlineMonotonicMs~=nil or v.assist~=nil and type(v.assist)~="boolean" then return end
+        return {id=v.id,kind=v.task,assist=v.assist}
     end
     return {id=v.id,kind="wait_for_pull",ownerGuid=v.ownerGuid,responseYards=v.responseYards,
             deadline=v.deadlineMonotonicMs,stage="requested"}
@@ -276,7 +276,7 @@ local function action(obs,task,mode)
             leaseMs=mode~="release" and M.tuning.lease_ms or nil}
 end
 local function status(task,phase)
-    return {id=task.id,kind=task.kind,phase=phase,ownerGuid=task.ownerGuid,
+    return {id=task.id,kind=task.kind,phase=phase,ownerGuid=task.ownerGuid,assist=task.assist,
             guideGuid=task.guideGuid,destinationGuid=task.destinationGuid,
             targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
             anchor=task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
@@ -780,6 +780,12 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     return {status=reported,task=task,hold=true,action=can_act and renew and action(obs,task,"renew") or nil}
 end
 
+function M.withholds_assistance()
+    local current,queued=state.current,state.next
+    return current and current.kind=="wait_here" and current.assist==false or
+           queued and queued.kind=="wait_here" and queued.assist==false or false
+end
+
 function M.step(...)
     local view=step(...)
     view.active=state.current~=nil or state.next~=nil
@@ -921,6 +927,7 @@ function M.import_state(checkpoint)
         local summon=summoning and summoning.validate(task)
         if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not summon and not key and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
+           task.assist~=nil and (task.kind~="wait_here" or type(task.assist)~="boolean") or
            task.holdId~=nil and (task.kind~="go_to" or not id(task.holdId) or task.holdId==task.id) or
            task.parentId~=nil and (task.kind~="wait_here" or not id(task.parentId) or task.parentId==task.id or
                not guid(task.selfGuid) or not guid(task.visitId) or type(task.sessionId)~="string" or not number(task.mapId) or
