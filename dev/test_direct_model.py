@@ -79,6 +79,28 @@ class DirectModelTests(unittest.TestCase):
         return client.generate("Read-only fixture. Never invent game effects.",copy.deepcopy(MESSAGES),
                                copy.deepcopy(SCHEMA),copy.deepcopy(TOOLS),dispatch,**kwargs)
 
+    def test_explicit_silence_never_converts_provider_failure_or_missing_text_to_success(self):
+        base=dict(model='fixture',choices=[dict(finish_reason='stop',message=dict(role='assistant',content=''))])
+        cases=[]
+        for finish in ('length','content_filter','tool_calls',None):
+            row=copy.deepcopy(base);row['choices'][0]['finish_reason']=finish;cases.append(row)
+        for content in (None,{},[],42):
+            row=copy.deepcopy(base);row['choices'][0]['message']['content']=content;cases.append(row)
+        row=copy.deepcopy(base);row['choices'][0]['message'].pop('content');cases.append(row)
+        row=copy.deepcopy(base);row['choices'][0]['message']['refusal']='declined';cases.append(row)
+        for row in cases:
+            with self.subTest(response=row),FakeHTTP([row]) as server:
+                client=DirectModel('local','fixture',server.base+'/v1')
+                with self.assertRaises(ModelError):
+                    self.generate(client,natural=True,allow_empty=True)
+                self.assertNotEqual(client.last_receipt['outcome'],'completed')
+                self.assertEqual(len(server.requests),1)
+                self.assertEqual(client.last_receipt['toolCalls'],0)
+        with FakeHTTP([base]) as server:
+            client=DirectModel('local','fixture',server.base+'/v1')
+            self.assertEqual(self.generate(client,natural=True,allow_empty=True)['text'],'')
+            self.assertEqual(client.last_receipt['outcome'],'completed')
+
     def test_natural_text_and_full_native_tool_history_survive_next_owner_and_client_restart(self):
         def text(value):
             return dict(model='fixture-served-model', choices=[dict(finish_reason='stop',
