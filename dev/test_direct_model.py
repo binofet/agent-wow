@@ -1143,4 +1143,103 @@ class LocalPromptBudgetTests(unittest.TestCase):
         self.assertEqual(checked.stdout.strip(),b'compatible')
 
 
+class KnownPreflightResumeTests(unittest.TestCase):
+    proof = dict(requestId='same-request',reason='local_prompt_protected_floor_exceeds_budget',httpRequests=0,toolCalls=0)
+
+    def call(self, client, path, proof=None, text='Original owner goal'):
+        return client.generate('Exact original system', [dict(role='user',content=text)], None,
+            ActiveContextTests.tools('observe','mutate'), self.dispatch, natural=True,
+            transcript_path=path, conversation_key='same-body-owner-party', request_id='same-request',
+            read_only_tools={'observe'}, **({'preflight_resume':proof} if proof is not None else {}))
+
+    def setUp(self): self.writes=[]
+    def dispatch(self,name,args):
+        self.writes.append((name,args)); return dict(ok=True,transportWritten=True,operationId='one-original')
+
+    def first_floor(self,path,client):
+        with self.assertRaises(ModelError) as caught:self.call(client,path)
+        self.assertEqual(caught.exception.reason,self.proof['reason'])
+        self.assertEqual(client.sent,[]);self.assertEqual(self.writes,[])
+        return json.loads(path.read_text())
+
+    def test_same_original_request_resumes_only_explicit_known_preflight_and_keeps_first_attempt(self):
+        done=dict(choices=[dict(finish_reason='stop',message=dict(role='assistant',content='Observed the result.'))])
+        client=LocalPromptBudgetTests.Transport([chat(('one','mutate',dict(key='original'))),done],local_prompt_budget_bytes=1)
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'journal.json';old=self.first_floor(path,client)
+            client.local_prompt_budget_bytes=200000
+            with self.assertRaises(ModelError) as blocked:self.call(client,path)
+            self.assertEqual(blocked.exception.reason,'conversation_request_already_entered')
+            self.call(client,path,self.proof)
+            current=json.loads(path.read_text())
+            self.assertEqual(current['messages'][:len(old['messages'])],old['messages'])
+            self.assertEqual(sum(m['role']=='user' for m in current['messages']),1)
+            request=current['requests']['same-request']
+            self.assertEqual(request['firstMessage'],old['requests']['same-request']['firstMessage'])
+            self.assertEqual(request['preflightFailure'],self.proof)
+            self.assertEqual(request['preflightAttempts'],[dict(self.proof,legacy=False)])
+            self.assertTrue(request['httpEntered']);self.assertEqual(len(self.writes),1)
+            with self.assertRaises(ModelError):self.call(client,path,self.proof)
+            self.assertEqual(len(client.sent),2);self.assertEqual(len(self.writes),1)
+
+    def test_real_http_zero_before_resume_then_one_exact_tool(self):
+        done=dict(choices=[dict(finish_reason='stop',message=dict(role='assistant',content='Verified.'))])
+        with FakeHTTP([chat(('one','mutate',dict(key='original'))),done]) as server,tempfile.TemporaryDirectory() as folder:
+            client=DirectModel('local','fixture',server.base+'/v1',local_prompt_budget_bytes=1)
+            path=Path(folder)/'journal.json'
+            with self.assertRaises(ModelError) as caught:self.call(client,path)
+            self.assertEqual(caught.exception.reason,self.proof['reason'])
+            self.assertEqual(server.requests,[]);self.assertEqual(self.writes,[])
+            client.local_prompt_budget_bytes=200000
+            self.call(client,path,self.proof)
+            self.assertEqual(len(server.requests),2);self.assertEqual(len(self.writes),1)
+            with self.assertRaises(ModelError):self.call(client,path,self.proof)
+            self.assertEqual(len(server.requests),2);self.assertEqual(len(self.writes),1)
+
+    def test_legacy_preflight_receipt_can_bind_original_user_only_journal(self):
+        done=dict(choices=[dict(finish_reason='stop',message=dict(role='assistant',content='Ready.'))])
+        client=LocalPromptBudgetTests.Transport([done],local_prompt_budget_bytes=1)
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'journal.json';old=self.first_floor(path,client)
+            original=old['requests']['same-request'];original.pop('httpEntered');original.pop('preflightFailure')
+            path.write_text(json.dumps(old));client.local_prompt_budget_bytes=200000
+            self.call(client,path,self.proof)
+            saved=json.loads(path.read_text())
+            self.assertTrue(saved['requests']['same-request']['preflightAttempts'][0]['legacy'])
+            self.assertEqual(saved['messages'][0],old['messages'][0]);self.assertEqual(len(client.sent),1)
+
+    def test_old_zero_receipt_never_reopens_http_or_uncertain_tool_attempt(self):
+        for entered_tool in (False,True):
+            with self.subTest(entered_tool=entered_tool),tempfile.TemporaryDirectory() as folder:
+                replies=[chat(('one','mutate',dict(key='one')))] if entered_tool else [(500,dict(message='connection uncertain'))]
+                client=LocalPromptBudgetTests.Transport(replies,local_prompt_budget_bytes=1)
+                path=Path(folder)/'journal.json';self.first_floor(path,client);client.local_prompt_budget_bytes=200000
+                if entered_tool:
+                    def uncertain(*args):self.writes.append(args);raise RuntimeError('entered uncertain')
+                    self.dispatch=uncertain
+                with self.assertRaises(ModelError):self.call(client,path,self.proof)
+                saved=path.read_bytes();calls=len(client.sent);writes=len(self.writes)
+                with self.assertRaises(ModelError):self.call(client,path,self.proof)
+                self.assertEqual(len(client.sent),calls);self.assertEqual(len(self.writes),writes)
+                if entered_tool:
+                    before,after=json.loads(saved),json.loads(path.read_text())
+                    self.assertEqual(after['unknown'],before['unknown'])
+                    self.assertEqual(after['requests'],before['requests'])
+                    self.assertEqual(after['messages'][:len(before['messages'])],before['messages'])
+                    self.assertEqual(json.loads(after['messages'][-1]['content']),next(iter(before['unknown'].values())))
+                else:self.assertEqual(path.read_bytes(),saved)
+
+    def test_wrong_input_or_nonzero_proof_cannot_resume(self):
+        for proof,text in ((dict(self.proof,httpRequests=1),'Original owner goal'),
+                           (dict(self.proof,httpRequests=False),'Original owner goal'),
+                           (dict(self.proof,toolCalls=1),'Original owner goal'),
+                           (dict(self.proof,reason='provider_http_error'),'Original owner goal'),
+                           (self.proof,'Different owner goal')):
+            with self.subTest(proof=proof,text=text),tempfile.TemporaryDirectory() as folder:
+                client=LocalPromptBudgetTests.Transport([],local_prompt_budget_bytes=1)
+                path=Path(folder)/'journal.json';self.first_floor(path,client);client.local_prompt_budget_bytes=200000
+                with self.assertRaises(ModelError):self.call(client,path,proof,text)
+                self.assertEqual(client.sent,[]);self.assertEqual(self.writes,[])
+
+
 if __name__=="__main__":unittest.main()
