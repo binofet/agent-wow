@@ -105,6 +105,42 @@ local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
+-- Shared receipt validation for ordinary coordinate travel and a task-owned
+-- combat route. Planned points never become an observed pose or permission.
+function M.route_leg(task,op,r,waypoints)
+    if type(r)~="table" or not result_bound(task,r) or r.mapId~=task.mapId or not point(r.endpoint) or
+       type(r.start)~="table" or r.start.revision~=op.expectedPositionRevision then return nil,"route_reply_unbound" end
+    if task.kind=="go_to" or waypoints then
+        if not point(r.start) or not ident(r.serverPositionRevision) then return nil,"route_reply_unbound" end
+    end
+    if not waypoints then return r end
+    if r.visitId~=task.visitId or r.start.known~=true or r.start.mapKnown~=true or r.start.mapId~=task.mapId or
+       r.endpoint.known~=true or r.endpoint.mapKnown~=true or r.endpoint.mapId~=task.mapId or
+       not finite(r.pathLength) or r.pathLength<0 or r.pathLength>180 then return nil,"route_reply_unbound" end
+    local rows=r.plannedPoints
+    if type(rows)~="table" or #rows<2 or #rows>256 or r.pointCount~=#rows then return nil,"route_waypoints_unavailable" end
+    local count,points,length=0,{},0
+    for key in pairs(rows) do
+        if not uint(key) or key<1 or key>#rows then return nil,"route_waypoints_malformed" end
+        count=count+1
+    end
+    if count~=#rows then return nil,"route_waypoints_malformed" end
+    for i,row in ipairs(rows) do
+        if type(row)~="table" then return nil,"route_waypoints_malformed" end
+        local q={x=row.x==nil and 0 or row.x,y=row.y==nil and 0 or row.y,z=row.z==nil and 0 or row.z}
+        if not bounded_point(q) or i>1 and (distance2(q,points[i-1])>4.00001 or math.abs(q.z-points[i-1].z)>1.00001) then
+            return nil,"route_waypoints_malformed"
+        end
+        if i>1 then length=length+math.sqrt(distance2(q,points[i-1])) end
+        points[i]=q
+    end
+    if length>180 or math.abs(length-r.pathLength)>math.max(.01,length*.00001) then return nil,"route_waypoints_malformed" end
+    if distance2(points[1],r.start)>4.00001 or distance2(points[#points],r.endpoint)>0 then return nil,"route_waypoints_malformed" end
+    local result={};for key,value in pairs(r) do result[key]=value end
+    result.plannedPoints=points
+    return result
+end
+
 local function destination_self(task,obs)
     if not obs or obs.sessionId~=task.sessionId or obs.selfGuid~=task.selfGuid or
        obs.visitId~=task.visitId or obs.mapId~=task.mapId then return end
@@ -268,12 +304,9 @@ function M.on_event(task,event)
         if p.phase~="interaction_released" then task.uncertain=op;task.error="release_reply_unverified";return end
         task.lastLease={token=task.token,visitId=task.leaseVisit};task.token=nil;task.leaseVisit=nil
     elseif op.capability=="plan_route_leg" then
-        if not result_bound(task,r) or r.mapId~=task.mapId or not point(r.endpoint) or
-           not r.start or r.start.revision~=op.expectedPositionRevision then task.error="route_reply_unbound";task.blocked=true;return end
-        if task.kind=="go_to" and (not point(r.start) or not ident(r.serverPositionRevision)) then
-            task.error="route_reply_unbound";task.blocked=true;return
-        end
-        task.route=r;task.stage="travel"
+        local route,reason=M.route_leg(task,op,r,false)
+        if not route then task.error=reason;task.blocked=true;return end
+        task.route=route;task.stage="travel"
     elseif op.capability=="travel_to" then
         if not result_bound(task,r) or r.motionUnconfirmed==true or task.kind=="go_to" and (r.moving==true or r.traveling==true) then
             task.uncertain=op;task.history[#task.history+1]={operation=op,receipt=receipt};task.error="travel_effect_unconfirmed";return

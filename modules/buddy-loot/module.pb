@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-зе
+Ќз
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"т
 SpellCastTargets
 mask (Rmask
@@ -1224,7 +1224,7 @@ session_id (	R	sessionId
 map_id (RmapId
 x (Rx
 y (Ry
-z (Rz"‚
+z (Rz"н
 RouteLeg
 
 session_id (	R	sessionId
@@ -1237,7 +1237,10 @@ pathLength
 point_count (R
 pointCount!
 goal_reached (RgoalReached8
-server_position_revision	 (RserverPositionRevision"(
+server_position_revision	 (RserverPositionRevisionN
+planned_points
+ (2'.warcraftbuddy.actions.v1.RouteLegPointRplannedPoints
+visit_id (RvisitId"(
 ExitCryptRequest
 token (	Rtoken"_
 InteractionLease
@@ -2763,7 +2766,11 @@ last_phase (	R	lastPhase9
 stop_written (RstopWritten4
 stop_transport_unknown (RstopTransportUnknown0
 server_stop_observed (RserverStopObserved
-phase (	Rphase2А7
+phase (	Rphase"9
+RouteLegPoint
+x (Rx
+y (Ry
+z (Rz2А7
 BuddyActions~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`

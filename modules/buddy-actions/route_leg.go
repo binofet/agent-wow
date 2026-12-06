@@ -36,7 +36,7 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 		return nil, status.Error(codes.InvalidArgument, "route leg destination must be finite")
 	}
 	s.mu.Lock()
-	start, rawRevision, err := s.routePositionLocked(ctx, sid, guid, mapID)
+	start, rawRevision, visit, err := s.routePositionLocked(ctx, sid, guid, mapID)
 	if err != nil {
 		s.mu.Unlock()
 		return nil, err
@@ -68,41 +68,46 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, currentRaw, err := s.routePositionLocked(ctx, sid, guid, mapID)
+	current, currentRaw, currentVisit, err := s.routePositionLocked(ctx, sid, guid, mapID)
 	if err != nil {
 		return nil, err
 	}
-	if currentRaw != rawRevision || current.Revision != revision || current.X != start.X || current.Y != start.Y || current.Z != start.Z || current.Orientation != start.Orientation || current.Estimated != start.Estimated {
+	if currentVisit != visit || currentRaw != rawRevision || current.Revision != revision || current.X != start.X || current.Y != start.Y || current.Z != start.Z || current.Orientation != start.Orientation || current.Estimated != start.Estimated {
 		return nil, status.Error(codes.FailedPrecondition, "route position changed during planning")
 	}
 	end := path[len(path)-1]
+	planned := make([]*actionsv1.RouteLegPoint, len(path))
+	for n, p := range path {
+		planned[n] = &actionsv1.RouteLegPoint{X: p.x, Y: p.y, Z: p.z}
+	}
 	return &actionsv1.RouteLeg{
 		SessionId: sid, SelfGuid: guid, MapId: mapID, Start: current,
 		// No revision/age is assigned to a planned geometry point.
 		Endpoint:   &actionsv1.ClientPosition{Known: true, MapKnown: true, MapId: mapID, X: end.x, Y: end.y, Z: end.z},
 		PathLength: float32(length), PointCount: uint32(len(path)),
 		GoalReached: distance(end, goal) <= 2, ServerPositionRevision: rawRevision,
+		PlannedPoints: planned, VisitId: visit,
 	}, nil
 }
 
-func (s *Service) routePositionLocked(ctx context.Context, sid string, guid uint64, mapID uint32) (*actionsv1.ClientPosition, uint64, error) {
+func (s *Service) routePositionLocked(ctx context.Context, sid string, guid uint64, mapID uint32) (*actionsv1.ClientPosition, uint64, uint64, error) {
 	if s.closed || s.sessionID != sid || s.selfGUID != guid {
-		return nil, 0, status.Error(codes.FailedPrecondition, "route body changed or closing")
+		return nil, 0, 0, status.Error(codes.FailedPrecondition, "route body changed or closing")
 	}
 	world, err := s.snapshot(ctx)
 	if err != nil {
-		return nil, 0, status.Error(codes.FailedPrecondition, "route world observation unavailable")
+		return nil, 0, 0, status.Error(codes.FailedPrecondition, "route world observation unavailable")
 	}
 	p := s.clientPositionLocked()
 	if !p.Known || !p.MapKnown || p.MapId != mapID {
-		return nil, 0, status.Error(codes.FailedPrecondition, "route current map or position unknown")
+		return nil, 0, 0, status.Error(codes.FailedPrecondition, "route current map or position unknown")
 	}
 	// Stationary baselines remain valid without recurring movement packets.
 	// An actively moving pose must be recent; quiet ability intent is unrelated.
 	if (s.state.Moving || world.Self.MovementFlags&0xff != 0) && p.AgeMs > 2000 {
-		return nil, 0, status.Error(codes.FailedPrecondition, "route moving position stale")
+		return nil, 0, 0, status.Error(codes.FailedPrecondition, "route moving position stale")
 	}
-	return p, world.Self.PositionRevision, nil
+	return p, world.Self.PositionRevision, world.VisitRevision, nil
 }
 
 func validRouteLeg(path []position, start, goal position) (float64, bool) {
