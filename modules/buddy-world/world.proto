@@ -669,6 +669,20 @@ message CreatureTrajectory {
   int32 transport_seat = 11;
   bool stopped = 12;
   uint32 flags = 13;
+  // Complete received ground-linear geometry, never a refreshed/estimated pose.
+  // False for unsupported modes. All nodes within the existing4096 wire-node
+  // decoder limit are retained, plus the start point; never truncated.
+  bool linear_path_known = 14;
+  repeated CreatureTrajectoryPoint linear_path = 15;
+  // MONSTER_MOVE wire count excludes the separately encoded start point.
+  // CREATE geometry is not retained; its default count is not a path claim.
+  uint32 node_count = 16;
+}
+
+message CreatureTrajectoryPoint {
+  float x = 1;
+  float y = 2;
+  float z = 3;
 }
 
 message QuestLogEntry {
