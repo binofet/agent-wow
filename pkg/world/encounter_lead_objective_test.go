@@ -534,7 +534,7 @@ func rangedLeadFixture(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterO
 		n := obs.Targets[fallbackGUID(fallbackNPC+i)]
 		n.Entry = 800
 		n.PositionRevision = 1
-		n.X = 52
+		n.X = 152 // Outside the authored area, rather than merely outside bow range.
 	}
 	obs.Targets[fallbackGUID(fallbackNPC+1)].X = 29
 	p.decide(observeRanged(t, p, obs, true))
@@ -576,7 +576,7 @@ func TestLeaderObjectiveRangedFirstUsesCheckedQueueAndObservedDeaths(t *testing.
 	first := fallbackGUID(fallbackNPC + 1)
 	d := rangedObjectiveTick(t, p, obs, "guardian_selected")
 	if d.Output["leadObjective"].(map[string]any)["selectedGuid"] != first {
-		t.Fatal("selected unreachable queue remnant", d.Output)
+		t.Fatal("selected a queue remnant outside the authored area", d.Output)
 	}
 	d = rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt")
 	settleRangedAim(t, p, d, first, false)
@@ -741,7 +741,7 @@ func TestLeaderObjectiveRangedRefusedLane(t *testing.T) {
 }
 
 func TestLeaderObjectiveRangedFirstWaitsForFreshSafeLane(t *testing.T) {
-	for _, kind := range []string{"party readiness", "lost lane", "unlearned", "wrong spell receipt", "uncertain aim"} {
+	for _, kind := range []string{"party readiness", "lost lane", "inside minimum", "unlearned", "wrong spell receipt", "uncertain aim"} {
 		t.Run(kind, func(t *testing.T) {
 			p, obs := rangedLeadFixture(t)
 			target := fallbackGUID(fallbackNPC + 1)
@@ -750,11 +750,13 @@ func TestLeaderObjectiveRangedFirstWaitsForFreshSafeLane(t *testing.T) {
 			case "party readiness":
 				obs.Players["3"].Power = 20
 			case "lost lane":
-				obs.Targets[target].X = 52
+				obs.Targets[target].X = 152 // Leaving the objective is not an authorized approach.
+			case "inside minimum":
+				obs.Targets[target].X = 4
 			case "unlearned":
 				obs.Spells["3018"].Known = false
 			}
-			if kind == "party readiness" || kind == "lost lane" || kind == "unlearned" {
+			if kind == "party readiness" || kind == "lost lane" || kind == "inside minimum" || kind == "unlearned" {
 				d := p.decide(observeRanged(t, p, obs, true))
 				if d.Output["action"] != nil || d.Output["actionRequestId"] != nil {
 					t.Fatal("unsafe lane fell back to ordinary melee", d.Output)
@@ -808,7 +810,7 @@ func TestLeaderObjectiveRangedFirstReconsidersOnlyUnattemptedPatrol(t *testing.T
 				settleRangedAim(t, p, rangedObjectiveTick(t, p, obs, "waiting_for_action_receipt"), first, false)
 				rangedReady(obs, fallbackNPC+1)
 			}
-			obs.Targets[first].X = 52
+			obs.Targets[first].X = 152 // Only an unentered choice leaving the area may yield.
 			obs.Targets[first].PositionRevision = 2
 			obs.Targets[next].X = 29
 			obs.Targets[next].PositionRevision = 2
@@ -816,9 +818,11 @@ func TestLeaderObjectiveRangedFirstReconsidersOnlyUnattemptedPatrol(t *testing.T
 				t.Fatal(e)
 			}
 			if attempted {
-				d := rangedObjectiveTick(t, p, obs, "waiting_for_ranged_lane")
+				// Leaving the authored area suppresses a new pull directive. It
+				// must not release the returned aim or select another guardian.
+				d := p.decide(observeRanged(t, p, obs, true))
 				if d.Output["action"] != nil || d.Output["leadObjective"].(map[string]any)["selectedGuid"] != first {
-					t.Fatal("retargeted a returned aim", d.Output)
+					t.Fatal("retargeted a returned aim or pursued it outside the authored area", d.Output)
 				}
 				return
 			}

@@ -234,11 +234,18 @@ func TestPatrolFirstLocalRecedingRoamerPrecedesReachableStationary(t *testing.T)
 	d := p.decide(observeRanged(t, p, o, true))
 	plan, _ := d.Output["patrolPlan"].(map[string]any)
 	leader, _ := d.Output["leadObjective"].(map[string]any)
-	if d.Output["nextPullGuid"] != fallbackGUID(fallbackNPC+1) || plan["priorityApplied"] != true || leader["phase"] != "waiting_for_patrol_lane" || d.Output["action"] != nil {
+	if d.Output["nextPullGuid"] != fallbackGUID(fallbackNPC+1) || plan["priorityApplied"] != true || leader["selectedGuid"] != fallbackGUID(fallbackNPC+1) || leader["phase"] != "guardian_selected" || d.Output["action"] != nil {
 		t.Fatal("local moving-away patrol was skipped for reachable stationary pack or chased", d.Output)
 	}
 	if d.Output["patrolMonitor"].(map[string]any)["holdNewPull"] != false {
 		t.Fatal("fixture is merely an imminent feet/lane collision", d.Output)
+	}
+	// Joel's progress requirement replaces the old passive wait outside bow
+	// range: an authorized in-area patrol gets the existing bounded approach.
+	d = p.decide(observeRanged(t, p, o, true))
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackNPC+1) || a["rangeYards"] != float64(35) || a["minRangeYards"] != float64(8) || a["requireLos"] != true || d.Output["actionRequestId"] == nil {
+		t.Fatal("authorized far patrol remained an indefinite passive wait", d.Output)
 	}
 }
 func TestPatrolFirstObservedDeathAllowsStationaryNext(t *testing.T) {
