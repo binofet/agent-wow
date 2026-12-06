@@ -131,9 +131,6 @@ func (s *Service) castFailedLocked(code uint32, reason string) {
 
 // Positive attack evidence for out-of-combat legality, without selecting a target.
 func (s *Service) hasObservedSelfAttackerLocked(w *worldv1.SnapshotResponse) bool {
-	if len(w.NearbyCreatures) > 32 {
-		return false
-	}
 	for _, view := range [][]*worldv1.CreatureState{w.NearbyCreatures, {w.OwnerTarget, w.RequestedCreature}} {
 		for _, c := range view {
 			if c == nil || !c.Present || !c.MapKnown || c.MapId != w.Self.MapId || !c.HealthKnown || !c.AliveKnown || !c.Alive || c.Health == 0 || !c.AttackVictimKnown || c.AttackVictimGuid != s.selfGUID || !ongoingAttack(c, w.Self) {
