@@ -2,7 +2,7 @@
 -- not infer a spawn group, a repeating route, or an unseen future position.
 -- Execution uses the existing queue, wait_for_pull and pull_back tasks.
 local M={}
-local received_path
+local received_path,same_path,track_scope
 local function number(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
 local function uint(v) return number(v) and v>=0 and v<=9007199254740991 and v%1==0 end
 local function decimal(v)
@@ -84,7 +84,7 @@ local function setting(spec,key,fallback)
     local v=type(spec)=="table" and spec[key]
     return number(v) and v>0 and v or fallback
 end
-local function ordinary_out_of_combat(unit,input,id)
+local function ordinary_out_of_combat(unit,input,id,old)
     local flags=unit.unitFlags or 0
     if unit.unitFlagsKnown~=true or not uint(flags) or flags>4294967295 or math.floor(flags/524288)%2~=0 then return false end
     local attack=unit.attackObservation
@@ -92,8 +92,22 @@ local function ordinary_out_of_combat(unit,input,id)
         attack.targetKnown==true and decimal(attack.targetGuid)) then return false end
     -- A flag or displacement alone can be combat chase/forced movement. The
     -- existing path decoder accepts only received ordinary ground geometry.
-    return received_path(unit,input.nowMs,input.nowMs,
-        setting(input.specification,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000,input.specification,nil,id)~=nil
+    local epoch,identity,observedAt=nil,nil,input.nowMs
+    local motion=input.motionMemory
+    if motion~=nil then
+        local row=type(motion)=="table" and type(motion.entities)=="table" and motion.entities[id]
+        if type(motion)~="table" or motion.scope~=track_scope(input.observation) or not uint(motion.nowMs) or motion.nowMs>input.nowMs or
+           type(row)~="table" or row.kind~="creature" or row.entry~=unit.entry or row.revision~=unit.positionRevision or
+           row.pathReference~=true or not point(row) or distance(row,copy(unit))~=0 or not uint(row.atMs) or type(row.pathIdentity)~="table" then return end
+        epoch,identity,observedAt=row.atMs,row.pathIdentity,motion.nowMs
+    elseif old and old.revision==unit.positionRevision then
+        if type(old.pathIdentity)~="table" then return end
+        epoch,identity=old.atMs,old.pathIdentity
+    end
+    local path=received_path(unit,input.nowMs,observedAt,
+        setting(input.specification,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000,input.specification,epoch,id)
+    if path and (not identity or same_path(path.pathIdentity,identity)) then return path end
+
 end
 function M.decide(input)
     if type(input)~="table" then return {plan={phase="hold",reason="current_observation_required",gameEffectClaimed=false}} end
@@ -177,7 +191,7 @@ function M.decide(input)
     if type(obs.targets)~="table" then return result("hold","creature_observation_required",interrupted_memory()) end
     for guid,unit in pairs(obs.targets) do
         local old=prior.tracks[guid]
-        local ordinary=input.requireOrdinaryOutOfCombatMotion==true and type(unit)=="table" and ordinary_out_of_combat(unit,input,guid) or nil
+        local ordinary=input.requireOrdinaryOutOfCombatMotion==true and type(unit)=="table" and ordinary_out_of_combat(unit,input,guid,old) or nil
         if not record(old) then old=nil end
         if (input.engaged or {})[guid]==true then
             -- Combat chase and evade motion are not patrol observations.
@@ -207,6 +221,7 @@ function M.decide(input)
                 current.revision,current.entry,current.atMs=unit.positionRevision,unit.entry,input.nowMs-age
                 local same=old and old.entry==current.entry
                 if sameSample then current.atMs=old.atMs end
+                if ordinary then current.atMs=input.nowMs-ordinary.ageMs;current.pathIdentity=ordinary.pathIdentity end
                 local newerSample=same and newer(current.revision,old.revision) and current.atMs>old.atMs
                 local changed=newerSample and old.continuous and input.nowMs-old.atMs<=spec.freshnessMs
                 local moved=changed and distance(current,old)>0
@@ -274,7 +289,7 @@ end
 -- The same patrol module also keeps continuous received-pose evidence. This
 -- runs at observation ingress, including while decisions are busy or fighting.
 -- Linear projections below are predictions, never an observed route/pack.
-local function track_scope(obs)
+track_scope=function(obs)
     if type(obs)~="table" or type(obs.sessionId)~="string" or obs.sessionId=="" or
        not decimal(obs.selfGuid) or not decimal(obs.visitId) or not uint(obs.mapId or 0) then return end
     local g=(obs.party or {}).group or {}
@@ -290,7 +305,7 @@ end
 -- length/duration. This is an estimate (including receipt-time and packing
 -- uncertainty), never a refreshed position observation or an unseen next leg.
 local path_cache_scope,path_cache=nil,{}
-local function same_path(a,b)
+same_path=function(a,b)
     if type(a)~="table" or type(b)~="table" or a.duration~=b.duration or a.flags~=b.flags or a.nodes~=b.nodes or
        type(a.points)~="table" or type(b.points)~="table" or #a.points~=#b.points then return false end
     for i,p in ipairs(a.points) do

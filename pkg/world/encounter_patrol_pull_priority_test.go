@@ -227,6 +227,7 @@ func TestPatrolFirstLocalRecedingRoamerPrecedesReachableStationary(t *testing.T)
 	waitTaskCommand(t, p, map[string]any{"task": "lead_objective", "id": "future-local-work", "sessionId": fallbackSession, "selfGuid": "4", "groupGuid": "7", "visitId": "1", "mapId": 0, "anchor": map[string]any{"x": 0, "y": 0, "z": 0}, "radiusYards": 100, "entries": []any{800}, "minHealthPercent": 80, "minManaPercent": 65, "pullSpellId": 3018, "pullMinRangeYards": 8})
 	n := o.Targets[fallbackGUID(fallbackNPC+1)]
 	n.X = 90
+	n.PositionRevision++ // A new received location cannot borrow the earlier revision.
 	ordinaryPatrol(n)
 	n.Trajectory.DestinationX = 95
 	n.Trajectory.LinearPath[1].X = 95
@@ -293,5 +294,63 @@ func TestPatrolFirstRetainsReceivedOrdinaryLegBeyondRawPoseFreshness(t *testing.
 	plan, _ := d.Output["patrolPlan"].(map[string]any)
 	if d.Output["nextPullGuid"] != fallbackGUID(fallbackNPC+1) || plan["priorityApplied"] != true || n.GetPositionAgeMs() != 5 {
 		t.Fatal("valid received OOC leg was erased or raw pose age fabricated", d.Output)
+	}
+}
+
+func TestPatrolFirstKeepsOriginalReceivedPathEpochAndIdentity(t *testing.T) {
+	for _, kind := range []string{"frozen_age", "regressed_age", "changed_duration", "changed_points"} {
+		t.Run(kind, func(t *testing.T) {
+			host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+			input := patrolFacts()
+			input["requireOrdinaryOutOfCombatMotion"] = true
+			n := patrolNPC(input)
+			n["x"], n["unitFlagsKnown"] = 5, true
+			n["trajectory"] = map[string]any{"known": true, "linearPathKnown": true, "nodeCount": 1, "linearPath": []any{map[string]any{"x": 5}, map[string]any{"x": 10}}, "durationMs": 1000, "ageMs": "0", "destinationKnown": true, "destinationX": 10}
+			first, err := host.Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.Output["plan"].(map[string]any)["phase"] != "isolate_patrol" {
+				t.Fatal("fixture lacks qualified received leg", first.Output)
+			}
+			input["memory"] = first.Output["memory"]
+			input["nowMs"], input["sequence"] = 3000, "2"
+			path := n["trajectory"].(map[string]any)
+			if kind == "regressed_age" {
+				n["positionAgeMs"] = "1"
+				path["ageMs"] = "1"
+			}
+			if kind == "changed_duration" {
+				path["durationMs"] = 10000
+			}
+			if kind == "changed_points" {
+				path["durationMs"] = 10000
+				path["linearPath"] = []any{map[string]any{"x": 5}, map[string]any{"x": 11}}
+				path["destinationX"] = 11
+			}
+			next, err := host.Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next.Output["plan"].(map[string]any)["phase"] == "isolate_patrol" {
+				t.Fatal("same-revision expired/changed leg was refreshed", kind, next.Output)
+			}
+			row := next.Output["memory"].(map[string]any)["tracks"].(map[string]any)["100"].(map[string]any)
+			if row["atMs"] != float64(1000) {
+				t.Fatal("old epoch was changed", row)
+			}
+			input["memory"] = next.Output["memory"]
+			input["nowMs"] = 3100
+			n["positionRevision"] = "2"
+			n["positionAgeMs"] = "0"
+			path["ageMs"] = "0"
+			resumed, err := host.Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resumed.Output["plan"].(map[string]any)["phase"] != "isolate_patrol" {
+				t.Fatal("new actual received leg remained permanently blocked", resumed.Output)
+			}
+		})
 	}
 }
