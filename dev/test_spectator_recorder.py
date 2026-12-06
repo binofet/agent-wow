@@ -80,7 +80,8 @@ class SpectatorPackageTest(unittest.TestCase):
     def test_private_instance_pins_binary_launcher_and_source(self):
         manifest = json.loads((self.instance / "manifest.json").read_text())
         self.assertEqual(set(manifest["launcherFiles"]),
-                         {"audio_capture.py", "desktop_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py"})
+                         {"audio_capture.py", "desktop_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py",
+                          "gpu_capture.py", "gpu_audio.py"})
         self.assertEqual(len(manifest["addonFiles"]), 3)
         self.assertTrue(os.access(self.instance / "observer-replay", os.X_OK))
         self.assertEqual((self.instance / "observer-replay").read_bytes(), self.observer.read_bytes())

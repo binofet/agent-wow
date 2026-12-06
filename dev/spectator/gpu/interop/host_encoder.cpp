@@ -30,6 +30,29 @@ static_assert(sizeof(void*) == 8, "the interop host must be a 64-bit Linux proce
 constexpr const char* GpuName = "NVIDIA GeForce RTX 4090";
 constexpr unsigned CudaMemoryDedicated = 0x1; // CUDA_EXTERNAL_MEMORY_DEDICATED
 
+uint32_t capture_frame_limit(const WbHostEncoderInfo& info) {
+    if(info.capture_mode==WB_HOST_ENCODER_UNLIMITED) {
+        if(info.frame_limit)throw std::runtime_error("unlimited host encoder cannot have a frame limit");
+        return 0;
+    }
+    if(info.capture_mode!=WB_HOST_ENCODER_BOUNDED)
+        throw std::runtime_error("unsupported host encoder capture mode");
+    if(info.frame_limit>WB_HOST_ENCODER_MAX_FRAME_LIMIT)
+        throw std::runtime_error("host encoder frame limit exceeds 108000");
+    return info.frame_limit?info.frame_limit:uint32_t{WB_HOST_ENCODER_FRAME_LIMIT};
+}
+
+void validate_frame_request(uint64_t frames,uint32_t frame_limit,uint64_t last_sequence,
+                            uint64_t last_timestamp,uint64_t sequence,uint64_t timestamp) {
+    if(frame_limit && frames>=frame_limit)
+        throw std::runtime_error("host encoder frame limit was already reached");
+    if(frames>std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("host encoder NVENC frame index would overflow");
+    if(frames && (last_sequence==std::numeric_limits<uint64_t>::max() ||
+        sequence!=last_sequence+1 || timestamp<=last_timestamp))
+        throw std::runtime_error("host encoder frame sequence or timestamp regressed or skipped");
+}
+
 struct Library {
     void* handle;
     explicit Library(const char* name) : handle(dlopen(name, RTLD_NOW | RTLD_LOCAL)) {
@@ -320,7 +343,7 @@ private:
             throw std::bad_alloc();
         }
         format_->pb = io_;
-        format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+        format_->flags |= AVFMT_FLAG_CUSTOM_IO | AVFMT_FLAG_FLUSH_PACKETS;
         format_->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
         track_ = avformat_new_stream(format_, nullptr);
         packet_ = av_packet_alloc();
@@ -338,7 +361,17 @@ private:
         std::memcpy(codec.extradata, sequence_parameters.data(), sequence_parameters.size());
         // libavformat writes AVC codec private data and converts the Annex B
         // packet NAL units for Matroska. It may choose a coarser time base.
-        check_av(avformat_write_header(format_, nullptr), "write Matroska header");
+        AVDictionary* options=nullptr;
+        const int configured=av_dict_set(&options,"cluster_time_limit","1000",0);
+        if(configured<0) {
+            av_dict_free(&options);
+            check_av(configured,"set Matroska cluster time limit");
+        }
+        const int header=avformat_write_header(format_,&options);
+        const bool unused=av_dict_count(options)!=0;
+        av_dict_free(&options);
+        check_av(header,"write Matroska header");
+        if(unused)throw std::runtime_error("Matroska cluster time limit was not accepted");
         check_av(io_->error, "write Matroska header");
     }
 };
@@ -493,8 +526,8 @@ struct WbHostEncoder {
     Cuda cuda;
     Encoder encoder;
     EncodedOutput output;
-    uint32_t width{}, height{}, pitch{}, frames{}, frame_limit{};
-    uint64_t last_sequence{}, last_timestamp{};
+    uint32_t width{}, height{}, pitch{}, frame_limit{};
+    uint64_t frames{},last_sequence{},last_timestamp{};
     bool failed{};
 
     ~WbHostEncoder() {
@@ -508,11 +541,11 @@ struct WbHostEncoder {
         }
     }
 
-    void open(const WbHostEncoderInfo& info, ImportedFds& fds, NV_ENC_BUFFER_FORMAT format) {
+    void open(const WbHostEncoderInfo& info, ImportedFds& fds, NV_ENC_BUFFER_FORMAT format,uint32_t limit) {
         width = info.width;
         height = info.height;
         pitch = info.pitch;
-        frame_limit = info.frame_limit ? info.frame_limit : uint32_t{WB_HOST_ENCODER_FRAME_LIMIT};
+        frame_limit = limit;
         cuda.create_context(info);
         CurrentContext current(cuda);
         cuda.import(info, fds, size_t(pitch) * height);
@@ -540,11 +573,10 @@ extern "C" int wb_host_encoder_open(const WbHostEncoderInfo* info, WbHostEncoder
             throw std::runtime_error("bounded even dimensions, a tight 4-byte pixel pitch and adequate dedicated allocation are required");
         if (info->output_format != WB_HOST_ENCODER_RAW_H264 && info->output_format != WB_HOST_ENCODER_MATROSKA)
             throw std::runtime_error("unsupported host encoder output format");
-        if (info->frame_limit > WB_HOST_ENCODER_MAX_FRAME_LIMIT)
-            throw std::runtime_error("host encoder frame limit exceeds 108000");
+        const auto limit=capture_frame_limit(*info);
         auto format = input_format(info->format);
         auto consumer = std::make_unique<WbHostEncoder>();
-        consumer->open(*info, descriptors, format);
+        consumer->open(*info, descriptors, format,limit);
         *result = consumer.release();
         return WB_HOST_ENCODER_OK;
     } catch (const std::exception& exception) {
@@ -556,20 +588,18 @@ extern "C" int wb_host_encoder_encode(WbHostEncoder* consumer, uint64_t sequence
                                       char* error, size_t length) {
     if (!consumer || consumer->failed)
         return report(error, length, "host encoder is unavailable");
-    if (consumer->frames >= consumer->frame_limit)
-        return report(error, length, "host encoder frame limit was already reached");
     try {
-        if (consumer->frames && (consumer->last_sequence == std::numeric_limits<uint64_t>::max() ||
-            sequence != consumer->last_sequence + 1 || timestamp <= consumer->last_timestamp))
-            throw std::runtime_error("host encoder frame sequence or timestamp regressed or skipped");
+        validate_frame_request(consumer->frames,consumer->frame_limit,consumer->last_sequence,
+                               consumer->last_timestamp,sequence,timestamp);
         CurrentContext current(consumer->cuda);
         consumer->cuda.transfer(size_t(consumer->pitch) * consumer->height);
         consumer->encoder.encode(consumer->width, consumer->height, consumer->pitch,
-                                 consumer->frames, timestamp, consumer->output);
+                                 static_cast<uint32_t>(consumer->frames), timestamp, consumer->output);
         current.restore();
         consumer->last_sequence = sequence;
         consumer->last_timestamp = timestamp;
-        return ++consumer->frames == consumer->frame_limit ? WB_HOST_ENCODER_COMPLETE : WB_HOST_ENCODER_OK;
+        ++consumer->frames;
+        return consumer->frame_limit && consumer->frames==consumer->frame_limit ? WB_HOST_ENCODER_COMPLETE : WB_HOST_ENCODER_OK;
     } catch (const std::exception& exception) {
         consumer->failed = true;
         return report(error, length, exception.what());

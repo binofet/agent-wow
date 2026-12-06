@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -26,6 +27,21 @@ class ThirdPartySourceTests(unittest.TestCase):
                 self.assertEqual(sha256((root / relative).read_bytes()).hexdigest(), expected)
         self.assertEqual(len(seen), 20)
         self.assertIn("Apache License", (root / "front/include/LICENSE-APACHE-2.0").read_text())
+
+
+class BridgeImportTests(unittest.TestCase):
+    bridge = None
+    objdump = None
+
+    def test_pe_bridge_requires_only_stock_windows_dlls(self):
+        result = subprocess.run([self.objdump, "-p", self.bridge], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=True, timeout=10)
+        self.assertIn("file format pei-i386", result.stdout)
+        imports = {name.lower() for name in re.findall(r"DLL Name: ([^\s]+)", result.stdout)}
+        self.assertTrue({"kernel32.dll", "msvcrt.dll"} <= imports, imports)
+        # MinGW's static C++/GCC options alone leave a POSIX-thread runtime
+        # import. The copied client must not depend on unstaged compiler DLLs.
+        self.assertFalse(imports - {"kernel32.dll", "msvcrt.dll", "user32.dll"}, imports)
 
 
 class TimestampedOutputTests(unittest.TestCase):
@@ -56,6 +72,15 @@ class TimestampedOutputTests(unittest.TestCase):
         self.assertIn("pts=dts=200,234,524ms", result.stdout)
         self.assertIn("decoded=3", result.stdout)
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+
+    def test_live_cluster_is_readable_before_trailer_close(self):
+        output = self.root / "live.mkv"
+        result = subprocess.run([
+            self.mux_test, "--live-check", str(self.input), str(output),
+        ], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pts=dts=200,234,1524ms", result.stdout)
+        self.assertIn("live_prefix=1", result.stdout)
 
     def test_existing_output_is_preserved(self):
         output = self.root / "existing.mkv"
@@ -91,9 +116,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mux-test", required=True, type=Path)
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--bridge", required=True, type=Path)
+    parser.add_argument("--objdump", default="objdump")
     args, tests = parser.parse_known_args()
     TimestampedOutputTests.mux_test = str(args.mux_test.resolve(strict=True))
     TimestampedOutputTests.ffmpeg = args.ffmpeg
+    BridgeImportTests.bridge = str(args.bridge.resolve(strict=True))
+    BridgeImportTests.objdump = args.objdump
     unittest.main(argv=[__file__, *tests])
 
 
