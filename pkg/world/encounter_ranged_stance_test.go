@@ -181,8 +181,12 @@ func TestEncounterRangedOnlyUnknownMotionAndEdgeDoNotPermitCloseFallback(t *test
 	}
 	o.Navigation.MotionUnconfirmed = true
 	out = p.decide(observeRanged(t, p, o, true)).Output
-	if out["action"] != nil || out["rangedStance"].(map[string]any)["phase"] != "waiting_for_native_custody" {
-		t.Fatal("unknown motion became permission to cast", out)
+	a, _ = out["action"].(map[string]any)
+	if a["capability"] != "offense" || a["spellId"] != float64(133) || a["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("motion uncertainty suppressed distinct selected ranged press", out)
+	}
+	if !o.Navigation.MotionUnconfirmed || out["followFormation"] != nil || out["portalCatchup"] != nil || out["rangedStance"].(map[string]any)["positionReady"] == true {
+		t.Fatal("spell press resolved/used unknown movement", out)
 	}
 }
 

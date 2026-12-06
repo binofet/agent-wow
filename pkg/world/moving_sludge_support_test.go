@@ -58,8 +58,9 @@ func TestMovingSludgePriorKeepsStationaryCareAndTracksNearHazard(t *testing.T) {
 					if a["capability"] != "heal" || a["targetGuid"] != "8" {
 						t.Fatal("stationary current care acquired unrelated range hold", out)
 					}
+
 				} else if a["capability"] == "heal" {
-					t.Fatal("unsafe or protected observation bypassed custody/positioning", out)
+					t.Fatal("known tactical hazard/positioning was bypassed", out)
 				}
 			})
 		}
@@ -106,7 +107,16 @@ func TestMovingSludgePriorRechecksEveryVisibleCreatureAcrossVisit(t *testing.T) 
 	// reserves it. A visit change must not retire that unanswered operation.
 	o.VisitId = 2
 	n.X = self.X + 170
-	check(false)
+	out := p.decide(observeRanged(t, p, o, false)).Output
+	a, _ := out["action"].(map[string]any)
+	if a["capability"] != "heal" || a["targetGuid"] != "8" {
+		t.Fatal("old-visit movement operation suppressed distinct friendly press", out)
+	}
+	hold := rangedCommandCheckpoint(t, p)["rangedHold"].(map[string]any)
+	op, _ := hold["operation"].(map[string]any)
+	if hold["visitId"] != "1" || op["mode"] != "acquire" {
+		t.Fatal("new visit falsely retired/rebound unanswered acquire", hold)
+	}
 	// With no outstanding operation, a fresh body/visit remains free to care.
 	p = passivePriorPolicy(t, "")
 	check(true)

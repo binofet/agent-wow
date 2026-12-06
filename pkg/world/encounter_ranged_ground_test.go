@@ -35,6 +35,22 @@ func groundReceipt(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, a m
 		t.Fatal(e)
 	}
 }
+func rangedCommandCheckpoint(t *testing.T, p *fallbackPolicyTest) map[string]any {
+	t.Helper()
+	view, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return view.Checkpoint["data"].(map[string]any)["commands"].(map[string]any)["data"].(map[string]any)
+}
+func requireRangedGroundAwaiting(t *testing.T, p *fallbackPolicyTest, sequence string) {
+	t.Helper()
+	ground, _ := rangedCommandCheckpoint(t, p)["rangedGround"].(map[string]any)
+	awaiting, _ := ground["awaiting"].(map[string]any)
+	if awaiting["sequence"] != sequence || ground["operation"] != nil {
+		t.Fatal("separate spell press erased/replaced the unobserved ground input", ground)
+	}
+}
 func TestRangedLegacyGroundAffordableRetreatAndTargetedCast(t *testing.T) {
 	p, o := legacyGround(t)
 	d, a := groundAction(t, p, o)
@@ -232,8 +248,34 @@ func TestRangedLegacyGroundActualGenericCastReceiptShape(t *testing.T) {
 				if b["capability"] != "cast_spell" {
 					t.Fatal("settled cast permanently blocked next ordinary cast", next.Output)
 				}
+			} else if outcome == behavior.ActionUnknown {
+				if b["capability"] != "offense" || b["spellId"] != float64(133) || b["targetGuid"] != fallbackGUID(fallbackNPC) {
+					t.Fatal("unknown generic cast suppressed distinct selected defense", next.Output)
+				}
+				ground := rangedCommandCheckpoint(t, p)["rangedGround"].(map[string]any)
+				op := ground["operation"].(map[string]any)
+				if ground["uncertain"] != true || op["actionId"] != fallbackGUID(id) || op["kind"] != "cast_spell" {
+					t.Fatal("new defense erased old generic UNKNOWN", ground)
+				}
+				newID, err := p.host.ReserveAction(next)
+				if err != nil || newID == id {
+					t.Fatal("new defense was not a distinct operation", newID, id, err)
+				}
+				view, err := p.host.State(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				retained := false
+				for _, pending := range view.Pending {
+					if pending.ActionID == id && pending.Outcome == behavior.ActionUnknown {
+						retained = true
+					}
+				}
+				if !retained {
+					t.Fatal("new reservation removed original UNKNOWN", view.Pending)
+				}
 			} else if b != nil {
-				t.Fatal("refused/unknown cast repeated", next.Output)
+				t.Fatal("definitively refused same ranged cast repeated", next.Output)
 			}
 		})
 	}
@@ -265,8 +307,13 @@ func TestRangedLegacyGroundRejectsMismatchedCompletedPose(t *testing.T) {
 	}
 	o.Navigation.BodyMovement = &actionsv1.BodyMovementState{SequenceId: seq, VisitId: 1, Phase: "body_input_written", TransportWritten: true, PositionEstimated: true, X: 999}
 	next, b := groundAction(t, p, o)
-	if b != nil || next.Output["rangedStance"].(map[string]any)["phase"] != "waiting_for_ground_input_observation" {
-		t.Fatal("borrowed unrelated estimated pose", next.Output)
+	if b["capability"] != "offense" || b["spellId"] != float64(133) || b["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("mismatched movement pose suppressed separate defense", next.Output)
+	}
+	requireRangedGroundAwaiting(t, p, a["sequenceId"].(string))
+	stance := next.Output["rangedStance"].(map[string]any)
+	if stance["positionReady"] == true || stance["poseSource"] == "client_written_pose" {
+		t.Fatal("borrowed unrelated estimated pose as movement progress", next.Output)
 	}
 }
 

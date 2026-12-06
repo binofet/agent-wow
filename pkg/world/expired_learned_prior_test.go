@@ -108,8 +108,32 @@ func TestExpiredLearnedPriorKeepsComposedFriendlyActions(t *testing.T) {
 					if out["fixtureHoldRetained"] != true {
 						t.Fatal("protected hold was removed", out)
 					}
-					if a["capability"] == action {
-						t.Fatal("protected custody unexpectedly retired", out)
+					movementPending := guard == "unknown" || guard == "operation" || guard == "ground" || guard == "awaiting" || guard == "visit" || guard == "motion"
+					if movementPending {
+						if a["capability"] != action {
+							t.Fatal("movement custody suppressed independently selected friendly press", out)
+						}
+						commands := rangedCommandCheckpoint(t, p)
+						hold := commands["rangedHold"].(map[string]any)
+						if hold["token"] != "original-token" || hold["owner"] != "ranged:maraudon_sludge_backline" {
+							t.Fatal("friendly press changed original movement token", hold)
+						}
+						if guard == "unknown" && hold["uncertain"] != true || guard == "visit" && hold["visitId"] != "2" {
+							t.Fatal("friendly press resolved uncertain/old-visit hold", hold)
+						}
+						if guard == "operation" {
+							if op, _ := hold["operation"].(map[string]any); op["mode"] != "release" {
+								t.Fatal("friendly press replaced original release", hold)
+							}
+						}
+						if guard == "ground" || guard == "awaiting" {
+							ground := commands["rangedGround"].(map[string]any)
+							if guard == "ground" && ground["uncertain"] != true || guard == "awaiting" && ground["awaiting"] != true {
+								t.Fatal("friendly press erased ground custody", ground)
+							}
+						}
+					} else if a["capability"] == action {
+						t.Fatal("known tactical hold unexpectedly retired", out)
 					}
 				}
 			})

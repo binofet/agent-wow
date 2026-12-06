@@ -97,8 +97,16 @@ func TestPrincessDustBodyOnlyWithdrawalAndRoleResumption(t *testing.T) {
 				o.Healing.Patients[0].Distance = proto.Float64(24.5)
 			}
 			d, a = step()
-			if a != nil {
-				t.Fatal("used the new estimate before its exact native observation", d.Output)
+			wantCap, wantTarget, wantSpell := "offense", fallbackGUID(fallbackNPC), float64(133)
+			if class == 5 {
+				wantCap, wantTarget, wantSpell = "heal", "3", 6063
+			}
+			if a["capability"] != wantCap || a["targetGuid"] != wantTarget || a["spellId"] != wantSpell {
+				t.Fatal("missing movement witness suppressed separate role press", d.Output)
+			}
+			requireRangedGroundAwaiting(t, p, fallbackGUID(seq))
+			if d.Output["rangedStance"].(map[string]any)["positionReady"] == true {
+				t.Fatal("unobserved estimate became arrival", d.Output)
 			}
 			o.Navigation.BodyMovement = &actionsv1.BodyMovementState{SequenceId: seq, VisitId: 1,
 				Phase: "body_input_written", TransportWritten: true, PositionEstimated: true, X: self.X}
