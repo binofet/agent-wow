@@ -20,7 +20,7 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 		proficiency = [5]uint32{0, 415, 414, 413, 293}[m.subclass]
 	}
 	var out []*inventoryv1.GearPlacement
-	for _, slot := range gearDestinationSlots(w, m, equipment, templates) {
+	for _, slot := range gearDestinationSlotsWithGrip(w, m, equipment, templates, grip) {
 		old := equipment[slot]
 		if old == nil {
 			continue
@@ -42,10 +42,10 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 		// Prove all non-level checks against the actual current body/loadout. Never
 		// raise observed level or invent a future skill/hand/storage state.
 		otherReason := gearUsabilityWithLevel(w, m, proficiency, false)
-		if otherReason == "" && m.shield() && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
+		if otherReason == "" && m.shield() && !knownOffhandCompatibleMain(equipment[mainhandSlot], templates, grip) {
 			otherReason = "shield_requires_known_empty_or_one_handed_mainhand"
 		}
-		if otherReason == "" && m.inventoryType == 23 && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
+		if otherReason == "" && m.inventoryType == 23 && !knownOffhandCompatibleMain(equipment[mainhandSlot], templates, grip) {
 			otherReason = "held_item_requires_known_empty_or_one_handed_mainhand"
 		}
 		if otherReason == "" {

@@ -162,6 +162,24 @@ func hasOffhand(w *worldv1.SnapshotResponse) bool {
 	return false
 }
 
+// Even an empty offhand can receive a two-hander; actual dual-wield and a
+// current mainhand make the learned passive relevant to that observation.
+func needsTitanGrip(w *worldv1.SnapshotResponse) bool {
+	if hasOffhand(w) {
+		return true
+	}
+	skills, known := ownedSkills(w)
+	if !known || skills[dualWieldSkill] == 0 {
+		return false
+	}
+	for _, slot := range w.GetSelfEquipment() {
+		if slot.GetSlot() == mainhandSlot && slot.GetItemGuid() != 0 && slot.GetMetadataKnown() {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) readTitanGrip(ctx context.Context) titanGrip {
 	book := &actionsv1.SpellToolkitState{}
 	if s.invoke(ctx, "buddy-actions", "spell_toolkit", &emptypb.Empty{}, book) != nil {

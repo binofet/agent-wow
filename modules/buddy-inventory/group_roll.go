@@ -316,7 +316,7 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out.Metadata = s.rollItemMetadata(call, ids)
 	grip := gripUnknown
-	if hasOffhand(w) {
+	if needsTitanGrip(w) {
 		grip = s.readTitanGrip(call)
 	}
 	checkedWorld, checkedErr := s.rollWorld(call)
