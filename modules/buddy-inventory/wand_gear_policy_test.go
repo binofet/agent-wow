@@ -21,24 +21,31 @@ import (
 // damage/healing aura. The displaced wand instead lists Intellect and Spirit.
 func wandQueryFixture(entry uint32, passive bool) []byte {
 	const prefix = 16 + len("Fixture") + 4
+	minimum, maximum, school := float32(44), float32(82), uint32(2)
+	if passive {
+		minimum, maximum, school = 65, 122, 6
+	}
+	wire := weaponMetadataFrame(entry, 19, 26, minimum, maximum, 1600)
+	damage := prefix + 88 + 8
 	if !passive {
-		wire := weaponMetadataFrame(entry, 19, 26, 44, 82, 1600)
 		binary.LittleEndian.PutUint32(wire[prefix+21*4:], 2)
 		var stats []byte
 		for _, word := range []uint32{5, 6, 6, 3} {
 			stats = binary.LittleEndian.AppendUint32(stats, word)
 		}
 		wire = append(wire[:prefix+88], append(stats, wire[prefix+88:]...)...)
-		damage := prefix + 88 + len(stats) + 8
-		binary.LittleEndian.PutUint32(wire[damage+8:], 2)
-		return wire
+		damage += len(stats)
 	}
-	wire := weaponMetadataFrame(entry, 19, 26, 65, 122, 1600)
-	damage := prefix + 88 + 8
-	binary.LittleEndian.PutUint32(wire[damage+8:], 6)
-	spell := damage + 24 + 28 + 12
-	binary.LittleEndian.PutUint32(wire[spell:], 9342)
-	binary.LittleEndian.PutUint32(wire[spell+4:], 1)
+	binary.LittleEndian.PutUint32(wire[damage+8:], school)
+	rangeModifier := damage + 24 + 28 + 8
+	binary.LittleEndian.PutUint32(wire[rangeModifier:], math.Float32bits(100))
+	if passive {
+		spell := rangeModifier + 4
+		binary.LittleEndian.PutUint32(wire[spell:], 9342)
+		binary.LittleEndian.PutUint32(wire[spell+4:], 1)
+		binary.LittleEndian.PutUint32(wire[spell+12:], math.MaxUint32)
+		binary.LittleEndian.PutUint32(wire[spell+20:], math.MaxUint32)
+	}
 	return wire
 }
 
@@ -62,6 +69,15 @@ func TestWandFullBundleNeedsAndEquipsTheSameUpgrade(t *testing.T) {
 	}
 	rollTestPacket(t, s, opcode.SMSGLootStartRoll, rollTestOffer(rollTestGUID, candidate, 0, 0, 60000, 15))
 	view := readRollTest(t, s)
+	if len(view.Metadata) != 2 {
+		t.Fatal("both solicited replies required", view.Metadata)
+	}
+	for _, item := range view.Metadata {
+		facts := view.GearTemplates[strconv.FormatUint(uint64(item.ItemId), 10)]
+		if item.WeaponComparisonKnown || !facts.GetWeaponComparisonKnown() || facts.GetRangeModifier() != 100 {
+			t.Fatal("represented range must remain distinct from legacy comparison coverage", item, facts)
+		}
+	}
 	bundle, err := exec.Command("python3", "-B", "../../dev/encounter-bundle").Output()
 	if err != nil {
 		t.Fatal(err)
