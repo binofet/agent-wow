@@ -43,6 +43,7 @@ struct Decode {
     AVCodecContext* context{};
     AVFrame* frame{};
     size_t received{};
+    std::array<int64_t,3> expected=ExpectedMs;
 
     ~Decode() {
         av_frame_free(&frame);
@@ -68,8 +69,8 @@ struct Decode {
             if (result == AVERROR(EAGAIN) && packet) return;
             if (result == AVERROR_EOF && !packet) return;
             check_av(result, "receive decoded H.264 frame");
-            require(received < ExpectedMs.size(), "extra decoded frame");
-            require(frame->best_effort_timestamp == ExpectedMs[received], "decoded frame timestamp changed");
+            require(received < expected.size(), "extra decoded frame");
+            require(frame->best_effort_timestamp == expected[received], "decoded frame timestamp changed");
             require(frame->width == context->width && frame->height == context->height && frame->data[0],
                     "decoded frame pixels or size are missing");
             ++received;
@@ -78,7 +79,13 @@ struct Decode {
     }
 };
 
-void write_and_verify(const char* input_path, const char* output_path) {
+void write_and_verify(const char* input_path, const char* output_path,bool live_check) {
+    auto capture_us=CaptureUs;
+    auto expected_ms=ExpectedMs;
+    if(live_check) {
+        capture_us.back()=1'523'612;
+        expected_ms.back()=1524;
+    }
     Input input;
     input.open(input_path, "h264");
     check_av(avformat_find_stream_info(input.context, nullptr), "read synthetic Annex B H.264 stream metadata");
@@ -98,12 +105,21 @@ void write_and_verify(const char* input_path, const char* output_path) {
     {
         EncodedOutput output;
         output.open(config, {raw.extradata, static_cast<size_t>(raw.extradata_size)});
-        for (size_t i = 0; i < CaptureUs.size(); ++i) {
+        for (size_t i = 0; i < capture_us.size(); ++i) {
             check_av(av_read_frame(input.context, packet.get()), "demux consecutive synthetic H.264 packet");
             require(packet->stream_index == 0 && packet->size > 0, "synthetic H.264 packet is missing");
             const bool keyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
             require(i != 0 || keyframe, "first synthetic H.264 packet must be a keyframe");
-            output.write({packet->data, static_cast<size_t>(packet->size)}, CaptureUs[i], keyframe);
+            output.write({packet->data, static_cast<size_t>(packet->size)}, capture_us[i], keyframe);
+            av_packet_unref(packet.get());
+        }
+        if(live_check) {
+            Input prefix;
+            prefix.open(output_path,"matroska");
+            check_av(av_read_frame(prefix.context,packet.get()),"read live Matroska cluster before close");
+            require(packet->pts==expected_ms.front(),"live Matroska first PTS changed");
+            require(prefix.h264_track().codecpar->width==raw.width &&
+                    prefix.h264_track().codecpar->height==raw.height,"live Matroska dimensions changed");
             av_packet_unref(packet.get());
         }
         output.finish();
@@ -118,7 +134,7 @@ void write_and_verify(const char* input_path, const char* output_path) {
     // Before reading packets, libavformat must already see the seekable trailer's
     // duration writeback from the track ending at the last timestamp.
     const int64_t duration = readback.context->duration;
-    require(duration >= ExpectedMs.back() * 1000, "missing or short Matroska duration in the finalized header");
+    require(duration >= expected_ms.back() * 1000, "missing or short Matroska duration in the finalized header");
     // The Matroska block carries a video PTS. Let FFmpeg's H.264 stream probe
     // establish zero reorder delay before checking its inferred packet DTS.
     check_av(avformat_find_stream_info(readback.context, nullptr), "probe muxed H.264 for DTS readback");
@@ -130,11 +146,12 @@ void write_and_verify(const char* input_path, const char* output_path) {
             "Matroska dimension, timestamp base, or AVC codec header mismatch");
 
     Decode decoder;
+    decoder.expected=expected_ms;
     decoder.open(track);
-    for (size_t i = 0; i < ExpectedMs.size(); ++i) {
+    for (size_t i = 0; i < expected_ms.size(); ++i) {
         check_av(av_read_frame(readback.context, packet.get()), "read Matroska packet back");
         require(packet->stream_index == 0, "unexpected stream in Matroska packet");
-        const int64_t expected = ExpectedMs[i];
+        const int64_t expected = expected_ms[i];
         if (packet->pts != expected || packet->dts != expected)
             throw std::runtime_error("Matroska packet " + std::to_string(i + 1) + " expected PTS and DTS " +
                 std::to_string(expected) + " ms, got PTS " + std::to_string(packet->pts) + " and DTS " +
@@ -144,21 +161,24 @@ void write_and_verify(const char* input_path, const char* output_path) {
     }
     require(av_read_frame(readback.context, packet.get()) == AVERROR_EOF, "expected clean EOF after three packets");
     decoder.send(nullptr);
-    require(decoder.received == ExpectedMs.size(), "software decoder did not receive all three frames");
-    std::printf("Matroska PASS: %zux%zu, pts=dts=200,234,524ms, duration=%lldus, decoded=%zu, bytes=%lld\n",
-                static_cast<size_t>(muxed.width), static_cast<size_t>(muxed.height), static_cast<long long>(duration),
-                decoder.received, static_cast<long long>(status.st_size));
+    require(decoder.received == expected_ms.size(), "software decoder did not receive all three frames");
+    std::printf("Matroska PASS: %zux%zu, pts=dts=%lld,%lld,%lldms, duration=%lldus, decoded=%zu, bytes=%lld live_prefix=%d\n",
+                static_cast<size_t>(muxed.width), static_cast<size_t>(muxed.height),
+                static_cast<long long>(expected_ms[0]),static_cast<long long>(expected_ms[1]),
+                static_cast<long long>(expected_ms[2]),static_cast<long long>(duration),
+                decoder.received, static_cast<long long>(status.st_size),live_check?1:0);
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 3) {
-        std::fputs("usage: mux-test SYNTHETIC_ANNEXB_H264 FRESH_OUTPUT_MKV\n", stderr);
+    const bool live_check=argc==4 && std::strcmp(argv[1],"--live-check")==0;
+    if (argc != 3 && !live_check) {
+        std::fputs("usage: mux-test [--live-check] SYNTHETIC_ANNEXB_H264 FRESH_OUTPUT_MKV\n", stderr);
         return 2;
     }
     try {
-        write_and_verify(argv[1], argv[2]);
+        write_and_verify(argv[live_check?2:1], argv[live_check?3:2],live_check);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Matroska test failed: %s\n", error.what());
