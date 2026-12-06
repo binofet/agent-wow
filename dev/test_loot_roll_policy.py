@@ -366,6 +366,21 @@ return gear
         self.view['metadata'][0]['allowableClass'] = 1
         self.choice('disenchant')
 
+    def test_future_need_requires_every_other_placement_check(self):
+        for level_only in (None, False, True):
+            with self.subTest(level_only=level_only):
+                self.setUp()
+                self.view['metadata'][0]['requiredLevel']=11
+                placement=dict(equipmentSlot=4,blockedReason='item_required_level_not_met',
+                               proficiencyKnown=True,requiredProficiency=415,observedProficiency=75)
+                if level_only is not None:
+                    placement['levelOnlyBlocker']=level_only
+                self.view['gearPlacements']={'5000':dict(placements=[placement])}
+                if level_only:
+                    self.choice('need')
+                else:
+                    self.assert_wait_then_fallback()
+
     def test_unknown_identity_proficiency_equipment_or_metadata_waits_then_role_fallback(self):
         for fault in ('class', 'race', 'level', 'skills', 'incomplete_skills', 'equipment', 'missing', 'omitted', 'special'):
             with self.subTest(fault=fault):

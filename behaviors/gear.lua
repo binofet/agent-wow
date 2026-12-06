@@ -488,7 +488,7 @@ local function assess_placement(candidate,instance,p,rows,templates,options,lega
  local executable=p.mechanicalExecutable==true or legacy and p.eligible==true
  if not executable then
   local level=options.futureLevel
-  if blocked=="item_required_level_not_met" and level and (candidate.requiredLevel or 0)<=level
+  if blocked=="item_required_level_not_met" and p.levelOnlyBlocker==true and level and (candidate.requiredLevel or 0)<=level
      and p.proficiencyKnown==true and ((p.requiredProficiency or 0)==0 or (p.observedProficiency or 0)>0) then
    executable=true
   else
