@@ -20,13 +20,15 @@ for i=0,63 do
             intersections[#intersections+1]=a[1]+(y-a[2])*(b[1]-a[1])/(b[2]-a[2])
         end
     end
-    if #intersections==2 then
+    if #intersections>0 and #intersections % 2==0 then
         table.sort(intersections)
         local shade=math.max(0,math.min(1,(y-10)/105))
-        rows[#rows+1]={y=i*2,left=intersections[1],right=intersections[2],
+        for j=1,#intersections,2 do
+        rows[#rows+1]={y=i*2,left=intersections[j],right=intersections[j+1],
             edge=solid(.025,.04,.05,1,"BACKGROUND"),
             gold=solid(.80,.67,.39,1,"BORDER"),
             fill=solid(1-.23*shade,1-.15*shade,.98-.10*shade,1,"ARTWORK")}
+        end
     end
 end
 local function clamp(size)
