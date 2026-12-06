@@ -57,8 +57,13 @@ function M.decide(frame,obs,available,gear)
  local self=(obs.players or {})[obs.selfGuid]
  if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.combatKnown~=true or self.inCombat~=false or self.movementKnown~=true or self.moving~=false or (obs.navigation or {}).motionUnconfirmed==true or ((obs.interaction or {}).owner or "")~="" then return {phase="equipment_waits_for_quiet"} end
  for _,t in pairs(obs.targets or {}) do if t.engaged==true and t.alive~=false then return {phase="equipment_waits_for_engagement"} end end
+ local assessment
  if not blocked or state.blockedKind=="select_ammo" then
  for _,row in ipairs(gear.evaluate({inventory=v}).items or {}) do
+  local entry=(row.item or {}).entry
+  if row.roleComparison and (not assessment or assessment.comparison and not row.gearComparison) then
+   assessment={itemEntry=entry,reason=row.gearBlockedReason,comparison=row.gearComparison}
+  end
   if row.metadataKnown==true and row.gearEquipEligible==true and row.conservativeUpgrade==true then
    local source=row.item or {}
    if type(source.itemGuid)=="string" and source.itemGuid~="0" and n(source.stackCount)==1 then
@@ -67,7 +72,7 @@ function M.decide(frame,obs,available,gear)
      expectedRevision=v.revision,expectedInventoryRevision=v.inventoryRevision,source=source,
      equipmentSlot=row.gearEquipmentSlot,expectedEquipmentRevision=v.equipmentRevision,expectedEquippedItemGuid=row.expectedEquippedItemGuid,vector=key(v)}
     proposed=request
-    return {phase="equipment_requested",action=request}
+    return {phase="equipment_requested",action=request,comparison=row.gearComparison}
    end
   end
  end
@@ -93,7 +98,10 @@ function M.decide(frame,obs,available,gear)
    end
   end
  end
- return {phase=blocked and "equipment_waits_for_changed_items" or "no_equipment_upgrade"}
+ if assessment and not assessment.comparison then
+  return {phase="equipment_comparison_unresolved",assessment=assessment}
+ end
+ return {phase=blocked and "equipment_waits_for_changed_items" or "no_equipment_upgrade",assessment=assessment}
 end
 -- Only final arbitration may turn a proposal into a retained native intent.
 -- A loot close, requested-spell maintenance or cancellation may supersede it.

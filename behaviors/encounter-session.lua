@@ -1023,6 +1023,7 @@ local function decide_policy(frame,out)
             (frame.input.observationSequences or {}).loot_roll
         local roll = loot_roll.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending,
             input={kind="loot_roll", observationSequence=expected}},encounter_gear)
+        out.lootRollAssessment=roll.assessment
         if roll.action then out.action=roll.action end
     end
     if consumables and (policy_observation or observation) then

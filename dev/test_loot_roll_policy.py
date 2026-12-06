@@ -411,6 +411,100 @@ return gear
         self.view['offers'][0]['itemEntry'] = 6000
         self.assert_wait_then_fallback()
 
+    def wand_observation(self):
+        # The comparison has the same damage, listed stats and passive effect
+        # as the two queried wands. The source GUIDs and entries are synthetic.
+        old = weapon(6001, subclass=19, inventoryType=26, delayMs=1600,
+                     damages=[dict(minimum=44, maximum=82, school=2), {}],
+                     stats=[dict(type=5, value=6), dict(type=6, value=3)])
+        new = weapon(6000, subclass=19, inventoryType=26, delayMs=1600,
+                     damages=[dict(minimum=65, maximum=122, school=6), {}], hasSpell=True)
+        self.view['metadata'] = [dict(x, weaponComparisonKnown=False, armorComparisonKnown=False) for x in (old, new)]
+        for item in (old, new):
+            item.update(itemSpellsKnown=True, itemSpells=[dict(slot=i) for i in range(5)],
+                        rangeModifier=100.0, resistances=[0]*6)
+        effect = dict(kind=6, points=13, dice=1, miscValue=126, targetA=1)
+        new['itemSpells'][0].update(spellId=9342, trigger=1, cooldownMs=-1, categoryCooldownMs=-1,
+            clientDefinitionKnown=True, clientBuild=12340, durationIndex=21, attributes=[192]+[0]*7,
+            conditions=[0]*8, effects=[dict(effect, aura=13), dict(effect, aura=135)])
+        self.view['gearTemplates'] = {str(row['itemId']):row for row in (old,new)}
+        self.view['player']['classId'] = 9
+        self.view['skills'] = [dict(skillId=228, value=50, maxValue=75)]
+        self.view['offers'][0]['itemEntry'] = new['itemId']
+        self.equip(17, old['itemId'])
+        return old,new
+
+    def test_wand_roll_values_queried_passive_at_role_weights(self):
+        self.wand_observation()
+        classes = tuned_class_source('warlock', '{statWeights={[5]=.8,[6]=.5,[45]=1.4},rangedDpsWeight=0}')
+        self.source = self.compose(self.gear_source, classes=classes)
+        decision = self.tick()
+        self.assertEqual((decision.get('action') or {}).get('choice'), 'need')
+        self.assertAlmostEqual(decision['assessment']['comparison']['scoreGain'], 11.9)
+        self.assertNotIn('action', self.tick())
+
+    def test_stock_caster_roles_value_wand_upgrades(self):
+        for class_id in (5, 8, 9):
+            with self.subTest(class_id=class_id):
+                self.setUp()
+                self.wand_observation()
+                self.view['player']['classId'] = class_id
+                decision = self.tick()
+                self.assertEqual(decision['action']['choice'], 'need')
+                self.assertAlmostEqual(decision['assessment']['comparison']['scoreGain'], 51.0625)
+
+    def robe_observation(self):
+        old, new = self.wand_observation()
+        for item in (old, new, *self.view['metadata']):
+            item.update(itemClass=4, subclass=1, inventoryType=20, armor=12,
+                        delayMs=0, damages=[], rangeModifier=0, comparisonPropertiesKnown=True)
+        self.view['metadata'][0]['armorComparisonKnown'] = True
+        self.view['skills'] = [dict(skillId=415, value=75, maxValue=75)]
+        self.view['equipment'][17] = dict(slot=17, slotKnown=True)
+        self.equip(4, old['itemId'])
+        return old, new
+
+    def test_permanent_spell_on_a_robe_uses_the_same_role_score(self):
+        self.robe_observation()
+        decision = self.tick()
+        self.assertEqual((decision.get('action') or {}).get('choice'), 'need')
+        self.assertAlmostEqual(decision['assessment']['comparison']['scoreGain'], 32)
+
+    def test_robe_with_unresolved_comparison_is_kept(self):
+        for field in ('comparisonPropertiesKnown', 'itemSpellsKnown'):
+            with self.subTest(field=field):
+                self.setUp()
+                old, new = self.robe_observation()
+                new[field] = False
+                self.view['offers'][0]['remainingMs'] = '1500'
+                decision = self.tick()
+                self.assertEqual(decision['assessment']['classification'], 'unknown')
+                self.assertEqual(decision['action']['choice'], 'pass')
+
+    def test_unvalued_wand_effect_cannot_be_disenchanted_at_the_deadline(self):
+        for fault in ('absent_query', 'on_use', 'proc', 'unrecognized_aura', 'unmatched_spell_power',
+                      'conditional', 'variable_dice', 'stacking', 'old_client', 'stale_template', 'hidden_properties'):
+            with self.subTest(fault=fault):
+                self.setUp()
+                old,new = self.wand_observation()
+                spell = new['itemSpells'][0]
+                if fault == 'absent_query': del self.view['gearTemplates']
+                elif fault == 'on_use': spell['trigger'] = 0
+                elif fault == 'proc': spell['trigger'] = 2
+                elif fault == 'unrecognized_aura': spell['effects'][0]['aura'] = 100
+                elif fault == 'unmatched_spell_power': spell['effects'][0]['points'] = 9
+                elif fault == 'conditional': spell['conditions'][0] = 1
+                elif fault == 'variable_dice': spell['effects'][0]['dice'] = 2
+                elif fault == 'stacking': new['itemSpells'][1] = dict(spell, slot=1)
+                elif fault == 'old_client': spell['clientDefinitionKnown'] = False
+                elif fault == 'stale_template': new['itemId'] = old['itemId']
+                else: new['weaponComparisonKnown'] = False
+                decision = self.tick()
+                self.assertNotIn('action', decision)
+                self.assertTrue(decision['assessment']['reason'])
+                self.view['offers'][0]['remainingMs'] = '1500'
+                self.assertEqual(self.tick()['action']['choice'], 'pass')
+
     def test_weapon_never_invents_missing_actual_proficiency_or_generic_coverage(self):
         for fault in ('proficiency', 'coverage'):
             with self.subTest(fault=fault):

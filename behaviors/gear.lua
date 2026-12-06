@@ -34,16 +34,137 @@ local function resistances(item)
  -- properties zero. A missing coverage fact does not establish zero.
  if item.armorComparisonKnown==true then return {0,0,0,0,0,0} end
 end
+function M.is_wand(item)
+ return type(item)=="table" and item.itemClass==2 and item.subclass==19 and item.inventoryType==26
+end
+local armor_slots={[1]=1,[3]=3,[5]=5,[20]=5,[6]=6,[7]=7,[8]=8,[9]=9,[10]=10,[16]=16}
+local function role_slot(item)
+ if type(item)~="table" then return end
+ if item.itemClass==4 then return armor_slots[item.inventoryType] end
+ if M.is_wand(item) then return "wand" end
+ if item.itemClass==2 then
+  if (item.inventoryType==13 or item.inventoryType==21) and (item.subclass==4 or item.subclass==15) then return "mainhand" end
+  if item.inventoryType==17 and item.subclass==10 then return "staff" end
+ end
+end
+function M.role_comparison(item)
+ return M.is_wand(item) or role_slot(item)~=nil and item.hasSpell==true
+end
 local function dps(item)
  local delay=number(item.delayMs)
  if not delay or delay<=0 then return end
  local total=0
  for _,row in ipairs(item.damages or {}) do
   local low,high=number(row.minimum or 0),number(row.maximum or 0)
-  if not low or not high or low<0 or high<low or (row.school or 0)~=0 then return end
+  local school=number(row.school or 0)
+  if not low or not high or low<0 or high<low or not school or school%1~=0 or
+     school<0 or school>6 or school~=0 and not M.is_wand(item) then return end
   total=total+(low+high)/2
  end
  return total>0 and total*1000/delay or nil
+end
+
+-- The query binds a real on-equip spell. Its build-12340 definition can
+-- describe equal flat damage and healing as two effects of one spell.
+local function flat_spell_power(spell)
+ local attrs=spell.attributes
+ if spell.trigger~=1 or (spell.charges or 0)~=0 or spell.clientDefinitionKnown~=true or
+    spell.clientBuild~=12340 or spell.durationIndex~=21 or (spell.category or 0)~=0 or
+    ((spell.cooldownMs or 0)~=0 and spell.cooldownMs~=-1) or
+    ((spell.categoryCooldownMs or 0)~=0 and spell.categoryCooldownMs~=-1) or type(attrs)~="table" or #attrs~=8 or
+    (attrs[1]~=64 and attrs[1]~=192) or type(spell.conditions)~="table" or #spell.conditions~=8 or
+    (spell.stances or 0)~=0 or (spell.stancesNot or 0)~=0 or (spell.targetMask or 0)~=0 or
+    (spell.focus or 0)~=0 or type(spell.effects)~="table" or #spell.effects~=2 then return end
+ for i=1,8 do if spell.conditions[i]~=0 or i>1 and attrs[i]~=0 then return end end
+ local values={}
+ for _,e in ipairs(spell.effects) do
+  if type(e)~="table" or e.kind~=6 or e.targetA~=1 or (e.targetB or 0)~=0 or
+     (e.aura~=13 and e.aura~=135) or values[e.aura]~=nil or e.miscValue~=126 or
+     e.dice~=1 or not number(e.points) or e.points<=0 or (e.perLevel or 0)~=0 or
+     (e.triggerSpell or 0)~=0 or (e.periodMs or 0)~=0 or (e.chain or 0)~=0 or
+     (e.radiusIndex or 0)~=0 or (e.itemType or 0)~=0 then return end
+  values[e.aura]=e.points
+ end
+ -- The catalog stores base points + 1, exactly the fixed DieSides=1 roll.
+ if values[13]==values[135] then return values[13] end
+end
+
+local function role_values(item,weights)
+ if item.itemSpellsKnown~=true or type(item.itemSpells)~="table" or #item.itemSpells~=5 then
+  return nil,"item_spell_slots_unknown"
+ end
+ local power,count=0,0
+ for i,spell in ipairs(item.itemSpells) do
+  if type(spell)~="table" or (spell.slot or 0)~=i-1 then return nil,"item_spell_slots_unknown" end
+  local id=spell.spellId or 0
+  if type(id)~="number" or id<0 or id>4294967295 or id%1~=0 then return nil,"item_spell_slots_unknown" end
+  if id~=0 then
+   if count>0 then return nil,"item_effect_stacking_unknown" end
+   local bonus=flat_spell_power(spell)
+   if not bonus then return nil,"item_effect_unvalued" end
+   power,count=power+bonus,count+1
+  end
+ end
+ if (count>0)~=(item.hasSpell==true) then return nil,"item_spell_slots_unknown" end
+ local covered=item.comparisonPropertiesKnown==true or item.itemClass==2 and item.weaponComparisonKnown==true
+ if not covered or (item.flags or 0)~=0 or (item.flags2 or 0)~=0 or (item.ammoType or 0)~=0 or not number(item.rangeModifier or 0) then
+  return nil,"item_comparison_properties_unknown"
+ end
+ local damage=0
+ if item.itemClass==2 then
+  damage=dps(item)
+  if not damage then return nil,"weapon_damage_unknown" end
+ else
+  if (item.delayMs or 0)~=0 or (item.rangeModifier or 0)~=0 then return nil,"armor_weapon_properties_unvalued" end
+  for _,row in ipairs(item.damages or {}) do
+   if (row.minimum or 0)~=0 or (row.maximum or 0)~=0 or (row.school or 0)~=0 then return nil,"armor_weapon_properties_unvalued" end
+  end
+ end
+ local listed=stats(item)
+ if not listed then return nil,"candidate_stats_unknown" end
+ local score=0
+ for kind,value in pairs(listed) do
+  local weight=number(weights[kind] or weights[tostring(kind)] or 0)
+  if not weight then return nil,"gear_role_weights_unknown" end
+  score=score+value*weight
+ end
+ return {statScore=score,spellPower=power,dps=damage}
+end
+
+local function compare_role_gear(candidate,current,options)
+ local class=classes.get(options.classId)
+ local weights=options.statWeights or (class and class.cloth_caster and class.reward_stats)
+ if type(weights)~="table" then return false,0,"gear_role_weights_unknown" end
+ local next,why=role_values(candidate,weights)
+ if not next then return false,0,why end
+ local old={statScore=0,spellPower=0,dps=0}
+ if current then
+  if role_slot(current)~=role_slot(candidate) then return false,0,"incomparable_equipment_types" end
+  old,why=role_values(current,weights)
+  if not old then return false,0,why end
+  if (candidate.rangeModifier or 0)~=(current.rangeModifier or 0) then return false,0,"range_tradeoff_unvalued" end
+  local after,before=resistances(candidate),resistances(current)
+  if not after or not before then return false,0,"comparison_facts_unknown" end
+  for i=1,6 do if after[i]~=before[i] then return false,0,"resistance_tradeoff_unvalued" end end
+ end
+ local dpsWeight=M.is_wand(candidate) and options.rangedDpsWeight or nil
+ if dpsWeight==nil then dpsWeight=options.weaponDpsWeight or 1 end
+ local powerWeight=weights[45] or weights["45"] or 0
+ if not number(dpsWeight) or not number(powerWeight) then return false,0,"gear_role_weights_unknown" end
+ local armorGain=(candidate.armor or 0)-((current or {}).armor or 0)
+ local armorWeight=options.armorWeight or (options.statWeights and 0 or 1)
+ if not number(armorWeight) then return false,0,"gear_role_weights_unknown" end
+ local statGain=next.statScore-old.statScore+armorGain*armorWeight
+ local powerGain=next.spellPower-old.spellPower
+ local dpsGain=next.dps-old.dps
+ local gain=statGain+powerGain*powerWeight+dpsGain*dpsWeight
+ local detail={scoreGain=gain,statScoreGain=statGain,spellPowerGain=powerGain,spellPowerWeight=powerWeight,
+               weaponDpsGain=dpsGain,weaponDpsWeight=dpsWeight}
+ if not current then return gain>=0,gain,gain>=0 and "empty_equipment_slot" or "comparison_not_an_upgrade",detail end
+ local oldScore=old.statScore+old.spellPower*powerWeight+old.dps*dpsWeight+(current.armor or 0)*armorWeight
+ local threshold=math.max(options.minimum_score_gain or 0,math.abs(oldScore)*(options.minimum_relative_gain or 0))
+ local upgrade=gain>threshold
+ return upgrade,gain,upgrade and "" or "comparison_not_an_upgrade",detail
 end
 local function item_known(item)
  return type(item)=="table" and item.available==true and number(item.itemId) and item.itemId>0
@@ -81,7 +202,8 @@ function M.compare(candidate,carried,current,equipped,options)
    (carried.durabilityKnown~=true or (carried.durability or 0)==0) then return false,0,"repair_before_automatic_equip" end
  local reason=enhanced_block(carried,options)
  if reason then return false,0,reason end
- if not options.allow_special_templates and ((candidate.flags2 or 0)~=0 or candidate.hasSpell==true or
+ local role=M.role_comparison(candidate) or M.role_comparison(current)
+ if not options.allow_special_templates and ((candidate.flags2 or 0)~=0 or candidate.hasSpell==true and not role or
     (candidate.scalingDistribution or 0)~=0 or (candidate.scalingValue or 0)~=0 or candidate.armorComparisonKnown~=true) then
   return false,0,"special_template_requires_policy_choice"
  end
@@ -90,6 +212,7 @@ function M.compare(candidate,carried,current,equipped,options)
  local occupancy=M.occupancy(equipped)
  if occupancy=="unknown" then return false,0,"equipment_slot_observation_pending" end
  if occupancy=="empty" then
+  if role then return compare_role_gear(candidate,nil,options) end
   if candidate.itemClass==2 and not dps(candidate) then return false,0,"weapon_damage_unknown" end
   for _,value in pairs(next) do if value<0 and not options.statWeights then return false,0,"comparison_not_an_upgrade" end end
   return true,1,"empty_equipment_slot"
@@ -98,9 +221,10 @@ function M.compare(candidate,carried,current,equipped,options)
  if equipped.entry~=nil and equipped.entry~=current.itemId then return false,0,"displaced_item_template_mismatch" end
  reason=enhanced_block(equipped,options)
  if reason then return false,0,reason end
- if not options.allow_special_templates and (current.hasSpell==true or current.armorComparisonKnown~=true or
+ if not options.allow_special_templates and (current.hasSpell==true and not role or current.armorComparisonKnown~=true or
     (current.flags2 or 0)~=0 or (current.scalingDistribution or 0)~=0 or (current.scalingValue or 0)~=0) then return false,0,"special_baseline_requires_policy_choice" end
  if not same_slot(candidate,current) then return false,0,"incomparable_equipment_types" end
+ if role then return compare_role_gear(candidate,current,options) end
  local old=stats(current)
  local nr,pr=resistances(candidate),resistances(current)
  if not old or not nr or not pr then return false,0,"comparison_facts_unknown" end
@@ -141,8 +265,8 @@ end
 function M.preview(frame)
  local options=options_for(frame.context,frame.options)
  options.classId=(frame.context or {}).classId or options.classId
- local upgrade,gain,reason=M.compare(frame.candidate,frame.candidateFacts,frame.current,frame.currentFacts,options)
- return {upgrade=upgrade,scoreGain=gain,reason=reason}
+ local upgrade,gain,reason,comparison=M.compare(frame.candidate,frame.candidateFacts,frame.current,frame.currentFacts,options)
+ return {upgrade=upgrade,scoreGain=gain,reason=reason,comparison=comparison}
 end
 function M.evaluate(frame)
  if frame.mode=="preview" then return M.preview(frame) end
@@ -169,11 +293,12 @@ function M.evaluate(frame)
     local worn=equipment[slot]
     if worn and tostring(worn.itemGuid or "0")==tostring(dest.expectedEquippedItemGuid or "0") then
      local current=templates[tostring(worn.entry or 0)]
-     local upgrade,gain,reason=M.compare(candidate,facts,current,worn,options)
+     local upgrade,gain,reason,comparison=M.compare(candidate,facts,current,worn,options)
      local empty=M.occupancy(worn)=="empty"
      if not best or upgrade and not best.upgrade or upgrade==best.upgrade and
        (empty and not best.empty or empty==best.empty and (gain>best.gain or gain==best.gain and slot<best.slot)) then
-      best={slot=slot,old=dest.expectedEquippedItemGuid or "0",upgrade=upgrade,gain=gain,reason=reason,empty=empty}
+      best={slot=slot,old=dest.expectedEquippedItemGuid or "0",upgrade=upgrade,gain=gain,reason=reason,empty=empty,
+            comparison=comparison,role=M.role_comparison(candidate) or M.role_comparison(current)}
      end
     end
    elseif row.gearBlockedReason=="no_observed_legal_equipment_destination" and dest.blockedReason then row.gearBlockedReason=dest.blockedReason end
@@ -183,6 +308,8 @@ function M.evaluate(frame)
    row.conservativeUpgrade=best.upgrade
    row.gearEquipmentSlot,row.expectedEquippedItemGuid=best.slot,best.old
    row.gearBlockedReason=best.reason or ""
+   row.gearComparison=best.comparison
+   row.roleComparison=best.role or nil
    -- Empty-slot infinity is only an internal ordering value, never JSON data.
    row.gearScoreGain=best.empty and 0 or best.gain
   end

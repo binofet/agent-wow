@@ -39,22 +39,48 @@ local function millis(v)
     end
     if uint(v,600000) then return v end
 end
-local function profile(item)
+local function profile(item,gear)
     if type(item)~="table" or item.available~=true or not absent_false(item.pending) or
         not uint(item.itemId,UINT32) or item.itemId==0 or not uint(item.quality or 0,4) or
-        (item.flags or 0)~=0 or (item.flags2 or 0)~=0 or not absent_false(item.hasSpell) or
+        (item.flags or 0)~=0 or (item.flags2 or 0)~=0 or
         not uint(item.itemLevel or 0,UINT32) or not uint(item.armor or 0,UINT32) then return nil end
-    if item.itemClass==4 and item.armorComparisonKnown==true and armor_skills[item.subclass] and
+    if gear and gear.is_wand and gear.is_wand(item) then return {kind="wand",slot=17,skill=228} end
+    local equipped_effect=gear and gear.role_comparison and gear.role_comparison(item)
+    if not absent_false(item.hasSpell) and not equipped_effect then return nil end
+    if item.itemClass==4 and (item.armorComparisonKnown==true or equipped_effect) and armor_skills[item.subclass] and
         armor_slots[item.inventoryType]~=nil and (item.inventoryType~=16 or item.subclass==1) then
         return {kind="armor",slot=armor_slots[item.inventoryType],skill=armor_skills[item.subclass]}
     end
-    if item.itemClass==2 and item.weaponComparisonKnown==true then
+    if item.itemClass==2 and (item.weaponComparisonKnown==true or equipped_effect) then
         local skill
         if item.inventoryType==13 or item.inventoryType==21 then
             if item.subclass==4 then skill=54 elseif item.subclass==15 then skill=173 end
         elseif item.inventoryType==17 and item.subclass==10 then skill=136 end
         if skill then return {kind="weapon",slot=15,skill=skill,twohand=item.inventoryType==17} end
     end
+end
+
+-- The roll metadata carries requirements. The same solicited query in
+-- gearTemplates also exposes the five spell slots, resistances and range.
+local function joined_gear_template(view,item)
+    local facts=type(view.gearTemplates)=="table" and view.gearTemplates[tostring(item.itemId)]
+    if type(facts)~="table" or facts.available~=true or facts.itemId~=item.itemId or
+       facts.itemClass~=item.itemClass or facts.subclass~=item.subclass or facts.inventoryType~=item.inventoryType or
+       facts.quality~=item.quality or (facts.requiredLevel or 0)~=(item.requiredLevel or 0) or
+       (facts.flags or 0)~=(item.flags or 0) or (facts.flags2 or 0)~=(item.flags2 or 0) or
+       (facts.armor or 0)~=(item.armor or 0) or (facts.hasSpell==true)~=(item.hasSpell==true) or facts.delayMs~=item.delayMs then return end
+    for _,fields in ipairs({{"stats","type","value"},{"damages","minimum","maximum","school"}}) do
+        local a,b=facts[fields[1]] or {},item[fields[1]] or {}
+        if type(a)~="table" or type(b)~="table" or #a~=#b then return end
+        for index,row in ipairs(a) do
+            if type(row)~="table" or type(b[index])~="table" then return end
+            for j=2,#fields do
+                local field=fields[j]
+                if (row[field] or 0)~=(b[index][field] or 0) then return end
+            end
+        end
+    end
+    return facts
 end
 local function equipment(view)
     if view.equipmentKnown~=true or not revision(view.equipmentRevision) or not list(view.equipment,19) or
@@ -84,7 +110,7 @@ local function skills(view)
 end
 local function classification(view,offer,templates,gear)
     local item=templates[tostring(offer.itemEntry)]
-    local next=profile(item)
+    local next=profile(item,gear)
     if not next or offer.itemCount~=1 or (offer.randomSuffix or 0)~=0 or (offer.randomProperty or 0)~=0 then return "unknown" end
     local player=view.player
     if type(player)~="table" or player.guid~=view.selfGuid or player.present~=true or player.mapKnown~=true or
@@ -114,10 +140,16 @@ local function classification(view,offer,templates,gear)
         (equipped.maxDurability or 0)>0 and ((equipped.durability or 0)==0 or equipped.durability>equipped.maxDurability)) then return "unknown" end
     local current=templates[tostring(equipped.entry)]
     if (equipped.itemGuid or "0")~="0" then
-        local old=profile(current)
+        local old=profile(current,gear)
         if not old or old.kind~=next.kind or old.slot~=next.slot then return "unknown" end
     end
     if type(gear)~="table" or type(gear.preview)~="function" then return "unknown" end
+    local role=gear.role_comparison and (gear.role_comparison(item) or gear.role_comparison(current))
+    if role then
+        item=joined_gear_template(view,item)
+        if current then current=joined_gear_template(view,current) end
+        if not item or (equipped.itemGuid or "0")~="0" and not current then return "unknown","item_query_join_unavailable",nil,true end
+    end
     -- The candidate is an unowned offer, with no invented item GUID or
     -- instance enhancements. Actual worn facts were validated above.
     local compared=gear.preview{candidate=item,candidateFacts={},current=current,currentFacts=equipped,
@@ -125,9 +157,9 @@ local function classification(view,offer,templates,gear)
     if type(compared)~="table" or type(compared.upgrade)~="boolean" or type(compared.scoreGain)~="number" or
         compared.scoreGain~=compared.scoreGain or compared.scoreGain-compared.scoreGain~=0 or
         type(compared.reason)~="string" or #compared.reason>128 then return "unknown" end
-    if compared.upgrade then return "useful" end
-    if compared.reason=="" or compared.reason=="comparison_not_an_upgrade" then return "not_useful" end
-    return "unknown"
+    if compared.upgrade then return "useful",compared.reason,compared.comparison,role end
+    if compared.reason=="" or compared.reason=="comparison_not_an_upgrade" then return "not_useful",compared.reason,compared.comparison,role end
+    return "unknown",compared.reason,nil,role
 end
 local function offer_valid(o,visit)
     return type(o)=="table" and decimal(o.rollGuid) and decimal(o.revision) and o.visitId==visit and
@@ -177,13 +209,22 @@ function M.decide(frame,gear)
     local count=0
     for _ in pairs(state.reservations) do count=count+1 end
     if count>=256 then return {} end
+    local firstAssessment
     for _,o in ipairs(ordered) do
         if millis(o.remainingMs)>0 and not state.reservations[key(o)] then
-            local result=classification(view,o,templates,gear)
+            local result,reason,comparison,role=classification(view,o,templates,gear)
+            local entry=tostring(o.itemEntry)
+            local item=templates[entry]
+            local observed=type(view.gearTemplates)=="table" and view.gearTemplates[entry]
+            role=role or type(item)=="table" and item.hasSpell==true or type(observed)=="table" and observed.hasSpell==true or
+                gear and gear.is_wand and (gear.is_wand(item) or gear.is_wand(observed))
+            local assessment=role and {itemEntry=o.itemEntry,classification=result,
+                reason=reason or "item_requirements_or_equipment_unknown",comparison=comparison} or nil
+            firstAssessment=firstAssessment or assessment
             local choice
             if result=="useful" and bit(o.offeredMask,1) then choice="need"
             elseif result~="unknown" or millis(o.remainingMs)<=M.tuning.pass_below_ms then
-                if view.selfGuid==M.tuning.disenchanter_guid and bit(o.offeredMask,3) then choice="disenchant"
+                if view.selfGuid==M.tuning.disenchanter_guid and bit(o.offeredMask,3) and not (role and result=="unknown") then choice="disenchant"
                 elseif bit(o.offeredMask,0) then choice="pass" end
             end
             if choice then
@@ -192,11 +233,11 @@ function M.decide(frame,gear)
                     mapId=o.mapId or 0,itemEntry=o.itemEntry,randomSuffix=o.randomSuffix or 0,
                     randomProperty=o.randomProperty or 0,count=o.itemCount,offeredMask=o.offeredMask}
                 proposed={action=action,key=key(o),choice=choice,sessionId=view.sessionId,selfGuid=view.selfGuid}
-                return {action=action}
+                return {action=action,assessment=assessment}
             end
         end
     end
-    return {}
+    return {assessment=firstAssessment}
 end
 -- Only the final scheduler winner reserves a vote. A cancellation, loot
 -- close or interaction release can replace this proposal before transport.
