@@ -207,12 +207,12 @@ func TestCastPressReopenedCCAuraWindowActuallyExpires(t *testing.T) {
 	s.stateLocked()
 	emitPolymorph(s, opcode.SMSGSpellGo, polymorphGo(s.castCount, s.selfGUID, sheepTarget, true))
 	if !s.state.CastPending || op.view.Phase != "waiting_control_aura" || !op.view.ServerCastGo {
-		t.Fatal("late GO did not open factual aura window", op.view)
+		t.Fatal("late GO did not open factual aura window", &op.view)
 	}
 	advance(4 * time.Second)
 	s.stateLocked()
 	if s.state.CastPending || op.view.Phase != "outcome_unconfirmed_no_retry" || !op.view.ServerCastGo || op.view.EffectObserved {
-		t.Fatal("expired independent aura window left sticky pending or lost GO", op.view)
+		t.Fatal("expired independent aura window left sticky pending or lost GO", &op.view)
 	}
 }
 func TestCastPressExactResurrectionExecuteOutweighsMissingPatientHit(t *testing.T) {
@@ -233,10 +233,10 @@ func TestCastPressExactResurrectionExecuteOutweighsMissingPatientHit(t *testing.
 	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: goPacket})
 	op := s.supportOp
 	if !op.view.ServerCastGo || op.view.EffectObserved {
-		t.Fatal("GO alone became offer", op.view)
+		t.Fatal("GO alone became offer", &op.view)
 	}
 	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpelllogexecute, Payload: resurrectionExecute(s.selfGUID, 10324, 113, patient)})
 	if !op.view.EffectObserved || op.view.Phase != "confirmed_resurrection_offer_effect" || s.state.CastPending {
-		t.Fatal("exact offer execution was hidden behind absent GO hit", op.view)
+		t.Fatal("exact offer execution was hidden behind absent GO hit", &op.view)
 	}
 }

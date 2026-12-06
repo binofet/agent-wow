@@ -429,7 +429,7 @@ func TestPackagedActionsPolicySpellAttribution(t *testing.T) {
 	}
 }
 
-func TestPackagedActionsTransferSettlesPriorVisitCast(t *testing.T) {
+func TestPackagedActionsTransferPreservesPriorVisitUnknownWithoutReplay(t *testing.T) {
 	manager, ctx, writes := startPackagedPolicySpell(t)
 	policy, err := manager.StartPolicy(ctx, spellFixturePolicy("transfer"))
 	if err != nil {
@@ -449,10 +449,10 @@ func TestPackagedActionsTransferSettlesPriorVisitCast(t *testing.T) {
 	deliverPolicySpellPacket(t, ctx, manager, opcode.SMSGNewWorld, make([]byte, 20))
 	out, other, err := policy.Step(ctx, nil, nil)
 	last, _ := out["last"].(map[string]any)
-	if err != nil || other != nil || out["results"] != "/transport_accepted:1/settled_unverified:1" ||
+	if err != nil || other != nil || out["results"] != "/transport_accepted:1/unknown:1" ||
 		last["phase"] != "world_transfer_outcome_unconfirmed" || last["effect_observed"] != false ||
-		policy.vm.Status().Pending != 0 {
-		t.Fatalf("retired visit left a pending cast or invented an effect: %+v %+v %v", out, other, err)
+		policy.vm.Status().Pending != 1 {
+		t.Fatalf("transfer erased unanswered cast custody or invented an effect: %+v %+v %v", out, other, err)
 	}
 	noPackagedWrites(t, writes)
 }

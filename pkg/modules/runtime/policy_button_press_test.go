@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -62,6 +63,71 @@ func TestLuaDistinctSpellPressAfterUnknownReachesNativeWithoutVisitOrLease(t *te
 	_, pending := p.vm.Inspect()
 	if len(pending) != 1 || pending[0].ActionID != first.ActionID || pending[0].Outcome != behavior.ActionUnknown {
 		t.Fatal("new rejection changed earlier UNKNOWN", pending)
+	}
+}
+
+func TestLocalCastExpiryRetainsTokenForLateServerReply(t *testing.T) {
+	for _, unknown := range []bool{false, true} {
+		name := "written"
+		if unknown {
+			name = "unknown"
+		}
+		t.Run(name, func(t *testing.T) {
+			m, native, cb := friendlyEncounterManager(t)
+			p, err := m.StartPolicy(context.Background(), `return {
+ on_event=function()return true end,
+ decide=function(f)if f.input.press then return {action={capability="cast_spell",sessionId=f.session_id,selfGuid="22",spellId=1449}}end;return {}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.close()
+			send := m.session.SendPacket
+			m.session.SendPacket = func(ctx context.Context, code uint32, body []byte) error {
+				if err := send(ctx, code, body); err != nil {
+					return err
+				}
+				if unknown && len(cb.writes) == 1 {
+					return errors.New("unknown first delivery")
+				}
+				return nil
+			}
+			_, first, err := p.Step(context.Background(), map[string]any{"press": true}, nil)
+			if err != nil || first == nil {
+				t.Fatal(first, err)
+			}
+			// Exercise the real native deadline and ordinary trailer path.
+			time.Sleep(3200 * time.Millisecond)
+			poll := func() {
+				t.Helper()
+				if _, err := m.InvokeJSON(context.Background(), "buddy-actions.encounter_observation", nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.vm.Drain(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			poll()
+			poll() // repeated UNKNOWN observations must not delete the token
+			_, pending := p.vm.Inspect()
+			if len(pending) != 1 || pending[0].ActionID != first.ActionID || pending[0].Outcome != behavior.ActionUnknown {
+				t.Fatal("local deadline retired unanswered press", pending)
+			}
+			_, second, err := p.Step(context.Background(), map[string]any{"press": true}, nil)
+			if err != nil || second == nil || second.ActionID == first.ActionID || len(cb.writes) != 2 {
+				t.Fatal("old UNKNOWN vetoed new press", second, err, cb.writes)
+			}
+			failure := binary.LittleEndian.AppendUint32([]byte{cb.writes[0].Payload[0]}, 1449)
+			failure = append(failure, 47)
+			if _, err = native.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failure}); err != nil {
+				t.Fatal(err)
+			}
+			poll()
+			_, pending = p.vm.Inspect()
+			if len(pending) != 1 || pending[0].ActionID != second.ActionID || len(cb.writes) != 2 {
+				t.Fatal("late exact failure lost old token or changed new press", pending, cb.writes)
+			}
+		})
 	}
 }
 

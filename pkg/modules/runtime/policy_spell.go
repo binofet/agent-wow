@@ -37,37 +37,38 @@ type policySpellRegistry struct {
 }
 
 type policySpell struct {
-	vm             *behavior.Session
-	capability     string
-	spell          uint32
-	target         uint64
-	castTarget     uint64 // Resurrection may target the observed corpse owned by target.
-	encounterVisit uint64
-	auraSlot       uint32
-	auraSpell      uint32
-	auraRevision   uint64
-	controlItem    uint64
-	controlSlot    uint32
-	melee          *policyMelee
-	movement       *policyMovement
-	recovery       *policyRecovery
-	consumable     *policyConsumable
-	corpse         *policyCorpse
-	gather         *policyGather
-	instanceEntry  *policyInstanceEntry
-	summoning      *policySummoning
-	flightpath     *actionsv1.FlightpathQueryRequest
-	genericRequest *actionsv1.CastSpellRequest
-	cancelRequest  *actionsv1.CancelSpellRequest
-	dismount       *actionsv1.DismountGroundRequest
-	roll           *policyRoll
-	token          string
-	origin         modsession.WriteOrigin
-	admitted       bool
-	attempted      bool
-	written        bool
-	transport      *behavior.ActionReceipt
-	effect         *behavior.ActionReceipt
+	vm              *behavior.Session
+	capability      string
+	spell           uint32
+	target          uint64
+	castTarget      uint64 // Resurrection may target the observed corpse owned by target.
+	encounterVisit  uint64
+	auraSlot        uint32
+	auraSpell       uint32
+	auraRevision    uint64
+	controlItem     uint64
+	controlSlot     uint32
+	melee           *policyMelee
+	movement        *policyMovement
+	recovery        *policyRecovery
+	consumable      *policyConsumable
+	corpse          *policyCorpse
+	gather          *policyGather
+	instanceEntry   *policyInstanceEntry
+	summoning       *policySummoning
+	flightpath      *actionsv1.FlightpathQueryRequest
+	genericRequest  *actionsv1.CastSpellRequest
+	cancelRequest   *actionsv1.CancelSpellRequest
+	dismount        *actionsv1.DismountGroundRequest
+	roll            *policyRoll
+	token           string
+	origin          modsession.WriteOrigin
+	admitted        bool
+	attempted       bool
+	written         bool
+	transport       *behavior.ActionReceipt
+	effect          *behavior.ActionReceipt
+	unknownReported bool // a nonterminal uncertainty receipt was already queued
 }
 
 func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch, error) {
@@ -607,9 +608,16 @@ func (p *SessionPolicy) recordSpellTransport(op *policySpell, receipt *behavior.
 	owned := *receipt
 	owned.Payload = maps.Clone(receipt.Payload)
 	op.transport = &owned
+	if receipt.Outcome == behavior.ActionUnknown {
+		op.unknownReported = true
+	}
 	spells.pending = append(spells.pending, &owned)
 	if op.effect != nil && !(receipt.Outcome == behavior.ActionUnknown && op.effect.Outcome == behavior.ActionUnknown) {
 		spells.pending = append(spells.pending, op.effect)
+	}
+	if op.effect != nil && op.effect.Outcome == behavior.ActionUnknown {
+		op.unknownReported = true
+		op.effect = nil // A later exact server fact still owns this same token.
 	}
 	if op.effect != nil || !op.attempted || op.cancelRequest != nil || op.withdrawingMelee() || op.dismount != nil && op.written {
 		delete(spells.active, op.token)
@@ -640,7 +648,7 @@ func (m *Manager) recordPolicyEffect(module, token string, body []byte, melee bo
 	spells.mu.Lock()
 	defer spells.mu.Unlock()
 	op := spells.active[token]
-	if op == nil || op.moduleName() != module || !op.attempted || op.effect != nil || (op.melee != nil) != melee {
+	if op == nil || op.moduleName() != module || !op.attempted || op.effect != nil && op.effect.Outcome != behavior.ActionUnknown || (op.melee != nil) != melee {
 		return
 	}
 	outcome, payload, err := op.decodeEffect(body)
@@ -651,8 +659,7 @@ func (m *Manager) recordPolicyEffect(module, token string, body []byte, melee bo
 	if outcome == "" {
 		return
 	}
-	if op.transport != nil && op.transport.Outcome == behavior.ActionUnknown && outcome == behavior.ActionUnknown {
-		delete(spells.active, token)
+	if outcome == behavior.ActionUnknown && op.unknownReported {
 		return
 	}
 	id, _ := strconv.ParseUint(op.origin.ActionID, 10, 64)
@@ -661,8 +668,14 @@ func (m *Manager) recordPolicyEffect(module, token string, body []byte, melee bo
 		Payload: payload,
 	}
 	if op.transport != nil {
-		delete(spells.active, token)
+		if outcome != behavior.ActionUnknown {
+			delete(spells.active, token)
+		}
 		spells.pending = append(spells.pending, op.effect)
+		if outcome == behavior.ActionUnknown {
+			op.unknownReported = true
+			op.effect = nil
+		}
 		// Enqueue does not call Lua. Leave a blocked receipt for the next
 		// policy boundary rather than replaying the packet or the cast.
 		if err := spells.flush(op.vm); err != nil && !errors.Is(err, behavior.ErrEventBackpressure) {
@@ -713,6 +726,14 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 }
 
 func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome {
+	// A local observation deadline or transfer says nothing about a still
+	// unanswered spell. Keep custody and its token for later exact replies.
+	if !effect.ServerCastGo && !effect.EffectObserved && !effect.ServerFailureKnown {
+		switch effect.Phase {
+		case "outcome_unconfirmed_no_retry", "target_lost_outcome_unconfirmed", "map_changed_outcome_unconfirmed", "world_transfer_outcome_unconfirmed":
+			return behavior.ActionUnknown
+		}
+	}
 	switch effect.Phase {
 	case "confirmed_aura", "confirmed_effect", "confirmed_heal", "confirmed_resurrection_offer_effect":
 		if effect.ServerCastGo && effect.EffectObserved {

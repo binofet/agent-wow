@@ -45,8 +45,14 @@ func idleNewLivingVisit(t *testing.T, s *Service, f *fakeSession, r *actionsv1.I
 
 func TestIdleInteractionPriorVisitUnknownCastDoesNotOwnCurrentLivingBody(t *testing.T) {
 	s, f, r := idleRetainedCast(t)
-	before := proto.Clone(&s.supportOp.view)
+	beforeTransfer := proto.Clone(&s.supportOp.view).(*actionsv1.SpellOperation)
 	idleNewLivingVisit(t, s, f, r)
+	// The received transfer is a new factual scope boundary, not a rewrite
+	// of the original transport. The idle lease itself must change neither.
+	before := proto.Clone(&s.supportOp.view)
+	if beforeTransfer.TransportWritten != s.supportOp.view.TransportWritten || beforeTransfer.TransportOutcomeUnknown != s.supportOp.view.TransportOutcomeUnknown || beforeTransfer.OperationRevision != s.supportOp.view.OperationRevision || beforeTransfer.CastCount != s.supportOp.view.CastCount {
+		t.Fatal("transfer erased original cast facts")
+	}
 	writes := len(f.packets)
 	lease, err := s.AcquireIdleInteraction(context.Background(), r)
 	if err != nil || lease.GetToken() == "" {
@@ -119,11 +125,21 @@ func TestIdleInteractionPriorVisitUnknownCastKeepsCurrentPhysicalGuards(t *testi
 			mutate(s, f, r)
 			before := idleRawSnapshot(t, s)
 			writes := len(f.packets)
-			if _, err := s.AcquireIdleInteraction(context.Background(), r); err == nil {
-				t.Fatal("unverified body admitted")
+			_, err := s.AcquireIdleInteraction(context.Background(), r)
+			switch name {
+			case "same_visit", "unbound_old_visit", "future_old_visit", "unbound_operation", "changed_body", "changed_session":
+				// The original operation was already closed by the actual
+				// NEW_WORLD. Historical annotations cannot own a fresh body.
+				if err != nil {
+					t.Fatal("closed historical cast vetoed current idle body", err)
+				}
+			default:
+				if err == nil {
+					t.Fatal("unverified current physical body admitted")
+				}
 			}
-			if !reflect.DeepEqual(before, idleRawSnapshot(t, s)) || len(f.packets) != writes {
-				t.Fatal("refusal changed custody or wrote a packet")
+			if err != nil && !reflect.DeepEqual(before, idleRawSnapshot(t, s)) || len(f.packets) != writes {
+				t.Fatal("idle admission/refusal changed historical custody or wrote a packet")
 			}
 		})
 	}

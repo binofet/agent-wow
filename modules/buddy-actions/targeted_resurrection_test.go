@@ -153,7 +153,7 @@ func TestCorpseRedemptionSeparatesPatientHitOfferEffectAndLaterLife(t *testing.T
 			goPacket = append(goPacket, packedGUID(corpse)...)
 			s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: goPacket})
 			op := state(t, s).GetLastSpellOperation()
-			phase := "server_cast_go_without_patient_hit"
+			phase := "waiting_resurrection_effect_without_patient_hit"
 			if tc.patientHit {
 				phase = "waiting_resurrection_effect"
 			}

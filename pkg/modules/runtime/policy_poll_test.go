@@ -16,13 +16,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestPolicyObservationConsumesTerminalReceiptWithoutPacketWorker(t *testing.T) {
+func TestPolicyObservationRetainsUnknownUntilActualServerReply(t *testing.T) {
 	const sid = "quiet-world"
 	ctx := context.Background()
 	manager := New(packagedPolicySpellRegistry(t), nil, nil)
 	t.Cleanup(manager.cancel)
-	vm, err := behavior.NewSession(ctx, sid, `local state={settled=0}; return {
-  on_event=function(e) if e.receipt and e.receipt.outcome=="settled_unverified" then state.settled=state.settled+1;state.observed=e.receipt.payload.effect_observed end;return true end,
+	vm, err := behavior.NewSession(ctx, sid, `local state={unknowns=0,failed=0}; return {
+  on_event=function(e)if e.receipt then if e.receipt.outcome=="unknown"then state.unknowns=state.unknowns+1 end;if e.receipt.outcome=="failed"then state.failed=state.failed+1;state.failure=e.receipt.payload.server_failure end end;return true end,
   decide=function() if not state.proposed then state.proposed=true;return {action={capability="heal"}} end;return state end,
   export_state=function() return {version=1,data=state} end,
   import_state=function(s) state=s.data;return true end
@@ -85,11 +85,22 @@ func TestPolicyObservationConsumesTerminalReceiptWithoutPacketWorker(t *testing.
 		}
 	}
 	final, err := vm.Decide(ctx, nil)
-	if err != nil || vm.Status().Pending != 0 || final.Output["settled"] != float64(1) || final.Output["observed"] != false {
-		t.Fatalf("quiet poll did not release exactly once without inventing success: %+v %+v %v", vm.Status(), final.Output, err)
+	if err != nil || vm.Status().Pending != 1 || final.Output["unknowns"] != float64(1) || final.Output["failed"] != float64(0) || len(manager.policySpells.active) != 1 {
+		t.Fatalf("quiet poll discarded unanswered command or repeated UNKNOWN: %+v %+v %v", vm.Status(), final.Output, err)
 	}
-	if len(manager.policySpells.active) != 0 {
-		t.Fatal("settled token retained")
+	native.Phase = "server_rejected_no_replay"
+	native.ServerFailureKnown = true
+	native.ServerFailure = 47
+	effect, err = proto.Marshal(native)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = manager.readPolicyObservation(ctx, sid, encounterObservationMethod); err != nil {
+		t.Fatal(err)
+	}
+	final, err = vm.Decide(ctx, nil)
+	if err != nil || vm.Status().Pending != 0 || final.Output["failed"] != float64(1) || final.Output["failure"] != float64(47) || len(manager.policySpells.active) != 0 {
+		t.Fatal("late exact server reply lost its token", final.Output, vm.Status(), err)
 	}
 	// Keep the shared metadata codec in this assertion: a misspelled test key
 	// must not silently prove a different receipt path than packet delivery.
