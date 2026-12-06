@@ -1109,12 +1109,31 @@ class BuddyLifecycleTests(unittest.TestCase):
             self.launch()
         self.assertEqual(self.spawn_arguments[1]["env"]["BUDDY_HOST_HEALING_OWNED"], "false")
 
+    def test_runtime_release_owner_is_persisted_and_validated(self):
+        self.profile()
+        sidecar = buddy.PID_FILE.parent / "runtime-release.json"
+        sidecar.write_text(json.dumps({"ownerGuid": "91"}))
+        self.profile()
+        self.assertEqual(buddy.RELEASE_ENV["BUDDY_OWNER_GUID"], "91")
+        self.assertEqual(buddy.profile_identity()["owner_guid"], "91")
+        record = self.launch()
+        self.assertEqual(self.spawn_arguments[1]["env"]["BUDDY_OWNER_GUID"], "91")
+        self.assertEqual(record["profile_identity"]["owner_guid"], "91")
+        sidecar.write_text(json.dumps({"ownerGuid": "93"}))
+        self.profile()
+        with self.assertRaises(buddy.BuddyError):
+            buddy.load_record()
+        self.send_signal.assert_not_called()
+
     def test_runtime_release_rejects_malformed_json_and_typed_fields_before_launch(self):
         self.profile()
         sidecar = buddy.PID_FILE.parent / "runtime-release.json"
         for raw in ("{", "[]", '{"binary":3}', '{"moduleDir":{}}', '{"policyFile":null}',
                     '{"hostEncounterOwned":"true"}', '{"policyContext":"bad"}',
-                    '{"policyObservation":5}', '{"binary":"a","binary":"b"}'):
+                    '{"policyObservation":5}', '{"binary":"a","binary":"b"}',
+                    '{"ownerGuid":""}', '{"ownerGuid":91}', '{"ownerGuid":"0"}',
+                    '{"ownerGuid":"091"}', '{"ownerGuid":"+91"}',
+                    '{"ownerGuid":"281474976710656"}', '{"ownerGuid":"4294967296"}'):
             with self.subTest(raw=raw):
                 sidecar.write_text(raw)
                 with self.assertRaises(buddy.BuddyError):

@@ -21,7 +21,7 @@ func swimPoint(p position) buddynav.Point {
 	return buddynav.Point{X: p.x, Y: p.y, Z: p.z}
 }
 
-func (t *swimTrail) observe(w *worldv1.SnapshotResponse, selfGUID uint64) {
+func (t *swimTrail) observe(w *worldv1.SnapshotResponse, selfGUID uint64, configuredOwner ...uint64) {
 	self, owner := w.GetSelf(), w.GetOwner()
 	if self.GetGuid() != selfGUID || !self.GetMapKnown() {
 		return
@@ -29,7 +29,7 @@ func (t *swimTrail) observe(w *worldv1.SnapshotResponse, selfGUID uint64) {
 	if t.visit != w.VisitRevision || t.mapID != self.MapId || owner.GetMapKnown() && owner.GetMapId() != self.MapId {
 		*t = swimTrail{mapID: self.MapId, visit: w.VisitRevision}
 	}
-	if owner.GetGuid() != ownerGUID || !owner.GetPresent() || !owner.GetAlive() ||
+	if expected := configuredOwnerOrDefault(configuredOwner); expected == 0 || owner.GetGuid() != expected || !owner.GetPresent() || !owner.GetAlive() ||
 		!owner.GetMapKnown() || owner.MapId != self.MapId || !owner.GetPositionKnown() ||
 		!owner.GetMovementFlagsKnown() || owner.MovementFlags&swimMovementFlag == 0 ||
 		!swimFollowCompatible(owner.MovementFlags, owner.ExtraMovementFlags) ||
@@ -69,15 +69,15 @@ func disconnectedSwimRoute(err error) bool {
 // the actual submerged poses of the leader. Surface projection cannot model
 // an opening underneath a wall that separates two Detour lakes.
 func (s *Service) swimRouteViaLeaderLocked(ctx context.Context, target buddynav.Point, plan func(context.Context, string, uint32, buddynav.Point, buddynav.Point) ([]buddynav.SwimPoint, error)) []buddynav.SwimPoint {
-	return s.swimTrail.routeFrom(ctx, s.navDataDir, s.posMap, swimPoint(s.pos), target, s.swimming, s.lastWorld.GetOwner(), plan)
+	return s.swimTrail.routeFrom(ctx, s.navDataDir, s.posMap, swimPoint(s.pos), target, s.swimming, s.lastWorld.GetOwner(), plan, s.ownerGUID)
 }
 
-func (t swimTrail) routeFrom(ctx context.Context, dataDir string, mapID uint32, start, target buddynav.Point, swimming bool, goal *worldv1.PlayerState, plan func(context.Context, string, uint32, buddynav.Point, buddynav.Point) ([]buddynav.SwimPoint, error)) []buddynav.SwimPoint {
+func (t swimTrail) routeFrom(ctx context.Context, dataDir string, mapID uint32, start, target buddynav.Point, swimming bool, goal *worldv1.PlayerState, plan func(context.Context, string, uint32, buddynav.Point, buddynav.Point) ([]buddynav.SwimPoint, error), configuredOwner ...uint64) []buddynav.SwimPoint {
 	if len(t.points) < 2 || t.mapID != mapID {
 		return nil
 	}
 	last := t.points[len(t.points)-1]
-	if trailDistance(last, target) > buddynav.MaxSwimTrailStep || goal.GetGuid() != ownerGUID || !goal.GetPresent() {
+	if expected := configuredOwnerOrDefault(configuredOwner); expected == 0 || trailDistance(last, target) > buddynav.MaxSwimTrailStep || goal.GetGuid() != expected || !goal.GetPresent() {
 		return nil
 	}
 	type joinCandidate struct {

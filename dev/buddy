@@ -240,10 +240,14 @@ def command_line():
 
 
 def profile_identity():
-    return {"profile": PROFILE, "character": CHARACTER, "character_guid": CHARACTER_GUID,
+    identity = {"profile": PROFILE, "character": CHARACTER, "character_guid": CHARACTER_GUID,
             "rpc_port": RPC_PORT, "config_dir": str(CONFIG_DIR) if CONFIG_DIR else None,
             "data_dir": str(DATA_DIR) if DATA_DIR else None,
             "module_dir": str(MODULE_DIR) if MODULE_DIR else None}
+    owner = RELEASE_ENV.get("BUDDY_OWNER_GUID", os.environ.get("BUDDY_OWNER_GUID"))
+    if owner is not None:
+        identity["owner_guid"] = owner
+    return identity
 
 
 def requested_independent():
@@ -305,6 +309,12 @@ def runtime_release(directory):
         value = Path(value)
         paths[key] = (value if value.is_absolute() else ROOT / value).absolute()
     environment = {}
+    if "ownerGuid" in release:
+        value = release["ownerGuid"]
+        if (not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,14}", value)
+                or not 0 < int(value) < 2**48 or int(value) & 0xffffffff == 0):
+            raise BuddyError(f"Runtime release ownerGuid must be a positive player GUID string: {path}")
+        environment["BUDDY_OWNER_GUID"] = value
     if "policyFile" in paths:
         environment["AGENT_WOW_POLICY_FILE"] = str(paths["policyFile"])
     if "policyObservation" in release:

@@ -7,6 +7,7 @@ services:
     read_only: true
     environment:
       BUDDY_INDEPENDENT: ${BUDDY_INDEPENDENT:-false}
+      BUDDY_OWNER_GUID:
     volumes:
       - combat-events:/var/lib/buddy-combat-events
     cap_drop:

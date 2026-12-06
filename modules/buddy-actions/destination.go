@@ -133,7 +133,7 @@ func (s *Service) routeProvesPriorFall(w *worldv1.SnapshotResponse, b *idleMotio
 func (s *Service) safeRouteFollowLocked(w *worldv1.SnapshotResponse) string {
 	return safePlayerMovementModes(w, s.selfGUID, func(f, x uint32) bool {
 		return destinationSelfMode(w, f, x) || x == 0 && (f == 0x1000 || f == 0x3000) && (s.swimFollow.owner.gravity.current(w) || s.routeProvesPriorFall(w, s.swimFollow.motion))
-	}, swimFollowCompatible)
+	}, swimFollowCompatible, s.ownerGUID)
 }
 
 func destinationSelfMode(w *worldv1.SnapshotResponse, f, x uint32) bool {

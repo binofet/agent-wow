@@ -35,7 +35,7 @@ func run() error {
 	if sessionSocket == "" {
 		return errors.New("AGENT_WOW_SESSION_SOCKET is required; start through agent-wow char play")
 	}
-	identity, err := buddyidentity.Parse(os.Getenv("AGENT_WOW_CHARACTER_GUID"), os.Getenv("BUDDY_INDEPENDENT"))
+	identity, err := buddyidentity.FromEnvironment()
 	if err != nil {
 		return err
 	}
@@ -51,9 +51,14 @@ func run() error {
 		return err
 	}
 	server := grpc.NewServer(grpc.MaxRecvMsgSize(4 << 20))
-	service := buddyworld.NewService(identity.SelfGUID)
+	var service *buddyworld.Service
 	if identity.Independent() {
 		service = buddyworld.NewIndependentService(identity.SelfGUID)
+	} else {
+		service, err = buddyworld.NewServiceWithOwner(identity.SelfGUID, identity.OwnerGUID)
+		if err != nil {
+			return err
+		}
 	}
 	connection, err := grpc.NewClient("unix://"+sessionSocket, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDisableRetry(), grpc.WithDefaultCallOptions(grpc.MaxRetryRPCBufferSize(0)))
 	if err != nil {

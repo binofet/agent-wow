@@ -110,7 +110,7 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 				}
 				return p.GetUnitFlags()
 			}
-			if safePlayerMovementFlags(fresh, s.selfGUID, swimFollowCompatible, swimFollowCompatible, unitFlags) != "" || distance(followedPosition, playerPosition(owner)) > 1.5 {
+			if safePlayerMovementFlags(fresh, s.selfGUID, swimFollowCompatible, swimFollowCompatible, unitFlags, s.ownerGUID) != "" || distance(followedPosition, playerPosition(owner)) > 1.5 {
 				return false
 			}
 		}

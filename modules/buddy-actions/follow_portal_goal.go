@@ -114,16 +114,16 @@ func (s *Service) portalObservationLocked(w *worldv1.SnapshotResponse) *actionsv
 	seenKnown, seenAge := portalElapsed(now, f.seenAt)
 	lostKnown, lostAge := portalElapsed(now, f.lostAt)
 	return &actionsv1.PortalFollowObservation{WitnessRevision: f.witness, SourceVisitId: f.sourceVisit,
-		FollowRevision: f.followRevision, OwnerGuid: ownerGUID, SourceMapId: f.portal.source,
+		FollowRevision: f.followRevision, OwnerGuid: s.ownerGUID, SourceMapId: f.portal.source,
 		DestinationMapId: f.portal.destination, TriggerId: f.portal.trigger,
 		Ground: &actionsv1.PortalPoint{X: f.ground.x, Y: f.ground.y, Z: f.ground.z},
 		Start:  s.portalStartLocked(w), CatchingUp: f.catchingUp, Notified: f.notified,
-		OwnerAbsent:      w.GetOwner().GetGuid() == ownerGUID && !w.GetOwner().GetPresent(),
+		OwnerAbsent:      w.GetOwner().GetGuid() == s.ownerGUID && !w.GetOwner().GetPresent(),
 		SightingAgeKnown: seenKnown, SightingAgeMs: seenAge, DisappearanceAgeKnown: lostKnown, DisappearanceAgeMs: lostAge}
 }
 
 func (s *Service) SetPortalCatchup(ctx context.Context, r *actionsv1.PortalCatchupRequest) (*emptypb.Empty, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetOwnerGuid() != ownerGUID ||
+	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetOwnerGuid() != s.ownerGUID ||
 		r.GetWitnessRevision() == 0 || r.GetStart().GetRevision() == 0 ||
 		len(r.GetCandidates()) == 0 || len(r.GetCandidates()) > 7 {
 		return nil, status.Error(codes.InvalidArgument, "exact portal body, visit, witness, starting pose and bounded candidates required")

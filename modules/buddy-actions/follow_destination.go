@@ -27,7 +27,7 @@ func (s *Service) rememberFollowDestinationLocked(w *worldv1.SnapshotResponse, o
 	// The Lua goal binds to the exact sighting it received. A concurrent
 	// native read can disprove that sighting's eligibility, but cannot move
 	// the Lua-selected destination to a point the policy never received.
-	if o.GetGuid() != ownerGUID || !o.GetAliveKnown() || !o.GetAlive() || !o.GetMapKnown() || o.MapId != w.Self.MapId || !o.GetPositionKnown() || o.GetPositionInferred() || !finite(playerPosition(o)) || !o.GetMovementFlagsKnown() || !swimFollowCompatible(o.MovementFlags, o.ExtraMovementFlags) {
+	if o.GetGuid() != s.ownerGUID || !o.GetAliveKnown() || !o.GetAlive() || !o.GetMapKnown() || o.MapId != w.Self.MapId || !o.GetPositionKnown() || o.GetPositionInferred() || !finite(playerPosition(o)) || !o.GetMovementFlagsKnown() || !swimFollowCompatible(o.MovementFlags, o.ExtraMovementFlags) {
 		s.lastSeenFollow = followObservation{visit: w.VisitRevision, worldRevision: w.ObservedPackets}
 		return
 	}

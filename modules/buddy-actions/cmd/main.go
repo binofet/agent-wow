@@ -36,7 +36,7 @@ func run() error {
 	if moduleSocket == "" || sessionSocket == "" || sessionID == "" || len(sessionID) > 128 {
 		return errors.New("session-owned module/session sockets and bounded session ID are required")
 	}
-	identity, err := buddyidentity.Parse(os.Getenv("AGENT_WOW_CHARACTER_GUID"), os.Getenv("BUDDY_INDEPENDENT"))
+	identity, err := buddyidentity.FromEnvironment()
 	if err != nil {
 		return err
 	}
@@ -55,9 +55,14 @@ func run() error {
 		return err
 	}
 	defer connection.Close()
-	service := buddyactions.NewService(modv1.NewSessionClient(connection), identity.SelfGUID, sessionID)
+	var service *buddyactions.Service
 	if identity.Independent() {
 		service = buddyactions.NewIndependentService(modv1.NewSessionClient(connection), identity.SelfGUID, sessionID)
+	} else {
+		service, err = buddyactions.NewServiceWithOwner(modv1.NewSessionClient(connection), identity.SelfGUID, identity.OwnerGUID, sessionID)
+		if err != nil {
+			return err
+		}
 	}
 	if value := os.Getenv("BUDDY_HOST_HEALING_OWNED"); value != "" {
 		owned, err := strconv.ParseBool(value)

@@ -126,6 +126,14 @@ func NewService(selfGUID uint64) *Service {
 	return newService(selfGUID, OwnerGUID)
 }
 
+// NewServiceWithOwner binds one immutable followed-player observation slot.
+func NewServiceWithOwner(selfGUID, ownerGUID uint64) (*Service, error) {
+	if err := buddyidentity.ValidateFollowOwner(selfGUID, ownerGUID); err != nil {
+		return nil, err
+	}
+	return newService(selfGUID, ownerGUID), nil
+}
+
 // NewIndependentService observes only the session character, with no owner.
 func NewIndependentService(selfGUID uint64) *Service {
 	return newService(selfGUID, 0)

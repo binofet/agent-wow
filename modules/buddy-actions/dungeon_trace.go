@@ -22,7 +22,7 @@ import (
 func (s *Service) EnableDungeonTrace(directory string, mapID uint32) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.independent || s.selfGUID != 1 || s.closed || s.dungeonTraceEnabled() {
+	if s.independent || s.ownerGUID != ownerGUID || s.selfGUID != 1 || s.closed || s.dungeonTraceEnabled() {
 		return errors.New("dungeon trace requires Arlen's single current companion session")
 	}
 	trace, err := dungeontrace.New(directory, s.sessionID, mapID)
@@ -36,7 +36,7 @@ func (s *Service) EnableDungeonTrace(directory string, mapID uint32) error {
 func (s *Service) EnableAutomaticDungeonTrace(directory string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.independent || s.selfGUID != 1 || s.closed || s.dungeonTraceEnabled() {
+	if s.independent || s.ownerGUID != ownerGUID || s.selfGUID != 1 || s.closed || s.dungeonTraceEnabled() {
 		return errors.New("dungeon trace requires Arlen's single current companion session")
 	}
 	info, err := os.Lstat(directory)
