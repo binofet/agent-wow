@@ -33,6 +33,7 @@ type policyStateResponse struct {
 	Checkpoint         map[string]any                  `json:"checkpoint"`
 	LatestDecision     *behavior.DecisionSnapshot      `json:"latestDecision"`
 	LastDispatch       *policyDispatchSnapshot         `json:"lastDispatch"`
+	ObservationHealth  *policyObservationHealth        `json:"observationHealth"`
 }
 
 func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
@@ -79,7 +80,10 @@ func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (
 		Cursor: strconv.FormatUint(view.Status.Cursor, 10), BufferedEvents: view.Status.Buffered,
 		PendingActionIDs: make([]string, 0, len(view.Pending)), Swapping: view.Status.Swapping,
 		Fault: view.Status.Fault, LastExecutionFault: view.Status.LastExecutionFault, Clock: view.Clock, Checkpoint: view.Checkpoint, LatestDecision: view.LatestDecision,
-		LastDispatch: host.dispatchSnapshot(view.Status)}
+		LastDispatch: host.dispatchSnapshot(view.Status), ObservationHealth: host.observationHealth.Load()}
+	if out.ObservationHealth == nil {
+		out.ObservationHealth = &policyObservationHealth{SessionID: request.SessionID, CharacterGUID: request.CharacterGUID, Phase: "not_observing", Clock: view.Clock, Feeds: []policyFeedHealth{}}
+	}
 	for _, receipt := range view.Pending {
 		out.PendingActionIDs = append(out.PendingActionIDs, strconv.FormatUint(receipt.ActionID, 10))
 	}

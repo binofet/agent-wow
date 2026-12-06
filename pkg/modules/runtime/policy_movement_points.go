@@ -35,10 +35,10 @@ func (p *SessionPolicy) movementPointsAvailable() bool {
 func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid string) error {
 	// inFlight includes read/decide work, not just external Send. Do not
 	// fetch another large observation or wait behind that ordinary VM work.
-	if !p.dispatchAwaiting.Load() || !p.advance.TryLock() {
+	if p.dispatchAwaiting.Load() == 0 || !p.advance.TryLock() {
 		return nil
 	}
-	waiting := p.dispatchDone != nil && p.dispatchAwaiting.Load()
+	waiting := p.dispatchDone != nil && p.dispatchAwaiting.Load() > 0
 	p.advance.Unlock()
 	if !waiting {
 		return nil
@@ -62,7 +62,7 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 	}
 	// Only an actual in-flight dispatch needs the advisory pass. Normal Step
 	// publishes the same data with its ordinary decision.
-	if p.dispatchDone == nil || !p.dispatchAwaiting.Load() {
+	if p.dispatchDone == nil || p.dispatchAwaiting.Load() == 0 {
 		return nil
 	}
 	sequence, err := p.Enqueue(behavior.Event{Kind: "encounter_observation", Value: observed})

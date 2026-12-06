@@ -46,15 +46,18 @@ func TestSessionWatchdogEligibilityIsChildDecideOnly(t *testing.T) {
 			if s.RecoverableWatchdog() != (phase == "decide") {
 				t.Fatal("incorrect eligibility", phase, err, s.Status())
 			}
+			if s.RecoverableDecision() != (phase != "event") {
+				t.Fatal("decision rollback eligibility", phase, s.Status())
+			}
 			isBudget := phase == "decide" || phase == "event" || phase == "export"
 			if errors.Is(err, ErrExecutionBudget) != isBudget {
 				t.Fatal("lost child/parent classification", phase, err)
 			}
 			view := s.Status()
-			if (view.LastExecutionFault != nil) != isBudget {
+			if view.LastExecutionFault == nil {
 				t.Fatal("wrong health record", phase, view)
 			}
-			if isBudget {
+			{
 				view.LastExecutionFault.Error = "mutated"
 				if s.Status().LastExecutionFault.Error == "mutated" {
 					t.Fatal("health record alias")
@@ -102,7 +105,7 @@ func TestSessionWatchdogRecoveryFailureLatchesWithoutLosingIngress(t *testing.T)
 			if _, err = s.RecoverWatchdog(context.Background(), source, after.Status.Revision, nil); !errors.Is(err, ErrSessionFault) || s.Status().Epoch != epoch {
 				t.Fatal("retried nonrecoverable candidate failure", err, s.Status())
 			}
-			if !strings.Contains(after.Status.Fault, "watchdog recovery:") {
+			if !strings.Contains(after.Status.Fault, "decision recovery:") {
 				t.Fatal("new failure hidden", after.Status)
 			}
 		})

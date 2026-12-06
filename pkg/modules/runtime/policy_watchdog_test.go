@@ -113,7 +113,7 @@ func TestPolicyWatchdogRecoveryRetainsFullQueueAndUnknown(t *testing.T) {
 }
 
 func TestPolicyWatchdogRecoveryDoesNotReopenOtherFaultsOrStop(t *testing.T) {
-	for _, mode := range []string{"lua", "canceled_parent", "parent_deadline", "replaced_policy", "stopped", "preparing", "prepared", "closing", "body_replaced", "session_replaced", "dispatch"} {
+	for _, mode := range []string{"canceled_parent", "replaced_policy", "stopped", "preparing", "prepared", "closing", "body_replaced", "session_replaced"} {
 		t.Run(mode, func(t *testing.T) {
 			m, p := watchdogHost(t)
 			input := map[string]any{"expire": true}

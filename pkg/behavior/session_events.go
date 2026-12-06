@@ -64,6 +64,27 @@ type pendingAction struct {
 	queued   ActionOutcome
 	accepted bool
 	rejected bool
+	// Immutable proposal identity lets Lua distinguish unrelated outstanding
+	// work without dropping its reservation or guessing from an action ID.
+	action map[string]any
+}
+
+// Keep only bounded scalar identity, not an observation/trajectory embedded in
+// an arbitrary proposal. The existing 256-entry ledger therefore remains a
+// bounded decision input. Unknown identities stay unknown to the policy.
+func pendingActionIdentity(action map[string]any) map[string]any {
+	identity := make(map[string]any)
+	for _, key := range []string{"capability", "sessionId", "selfGuid", "visitId", "requestId", "targetGuid", "spellId"} {
+		switch value := action[key].(type) {
+		case string:
+			if len(value) > 0 && len(value) <= 128 {
+				identity[key] = value
+			}
+		case float64:
+			identity[key] = value
+		}
+	}
+	return identity
 }
 
 func (p pendingAction) accepts(next ActionOutcome) bool {

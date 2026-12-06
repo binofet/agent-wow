@@ -29,8 +29,18 @@ func (s *Session) Reload(ctx context.Context, source, expectedRevision string) (
 // current, when nonnil, acquires the host's lifecycle lock and returns its
 // release; that lock covers only publication, never candidate Lua execution.
 func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
+	if !s.RecoverableWatchdog() {
+		return s.Status().Revision, ErrSessionFault
+	}
+	return s.RecoverDecision(ctx, source, expectedRevision, current)
+}
+
+// RecoverDecision rolls back any uncommitted decide transaction using exactly
+// its accepted source. It does not replay the failed input, drop an ingress
+// event, retire an UNKNOWN action or reopen an explicitly closed session.
+func (s *Session) RecoverDecision(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
 	s.mu.Lock()
-	eligible := !s.closed && s.fault != nil && s.watchdogFault
+	eligible := !s.closed && s.fault != nil && s.decisionFault
 	old := s.vm
 	rev := s.rev
 	s.mu.Unlock()
@@ -45,9 +55,10 @@ func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision 
 		s.mu.Lock()
 		// A concurrent explicit replacement may have already recovered it.
 		// Never fault that successor because this candidate failed.
-		if !s.closed && s.vm == old && s.watchdogFault {
-			s.fault = fmt.Errorf("watchdog recovery: %w", err)
-			s.watchdogFault = false
+		if !s.closed && s.vm == old && s.decisionFault {
+			s.fault = fmt.Errorf("decision recovery: %w", err)
+			s.decisionFault = false
+			s.decideWatchdog = false
 			s.admissible = 0
 		}
 		s.mu.Unlock()
@@ -183,7 +194,8 @@ func (s *Session) reloadGuarded(ctx context.Context, source, expectedRevision st
 		if consumed == len(s.queue) || recovering && consumed > 0 && window.Err() != nil {
 			old := s.vm
 			s.vm, s.state, s.rev, s.fault = candidate, state, version, nil
-			s.watchdogFault = false
+			s.decisionFault = false
+			s.decideWatchdog = false
 			lastSessionChunk.Store(candidate.compiled)
 			s.latest = nil // the replacement has not made a decision yet
 			s.commitEvents(consumed)
