@@ -1313,33 +1313,34 @@ func (x *GearDamage) GetSchool() uint32 {
 }
 
 type GearTemplate struct {
-	state                 protoimpl.MessageState `protogen:"open.v1"`
-	ItemId                uint32                 `protobuf:"varint,1,opt,name=item_id,json=itemId,proto3" json:"item_id,omitempty"`
-	Available             bool                   `protobuf:"varint,2,opt,name=available,proto3" json:"available,omitempty"`
-	Name                  string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
-	ItemClass             uint32                 `protobuf:"varint,4,opt,name=item_class,json=itemClass,proto3" json:"item_class,omitempty"`
-	Subclass              uint32                 `protobuf:"varint,5,opt,name=subclass,proto3" json:"subclass,omitempty"`
-	InventoryType         uint32                 `protobuf:"varint,6,opt,name=inventory_type,json=inventoryType,proto3" json:"inventory_type,omitempty"`
-	Quality               uint32                 `protobuf:"varint,7,opt,name=quality,proto3" json:"quality,omitempty"`
-	Armor                 uint32                 `protobuf:"varint,8,opt,name=armor,proto3" json:"armor,omitempty"`
-	Stats                 []*GearStat            `protobuf:"bytes,9,rep,name=stats,proto3" json:"stats,omitempty"`
-	Damages               []*GearDamage          `protobuf:"bytes,10,rep,name=damages,proto3" json:"damages,omitempty"`
-	DelayMs               uint32                 `protobuf:"varint,11,opt,name=delay_ms,json=delayMs,proto3" json:"delay_ms,omitempty"`
-	Resistances           []uint32               `protobuf:"varint,12,rep,packed,name=resistances,proto3" json:"resistances,omitempty"`
-	ArmorComparisonKnown  bool                   `protobuf:"varint,13,opt,name=armor_comparison_known,json=armorComparisonKnown,proto3" json:"armor_comparison_known,omitempty"`
-	Flags                 uint32                 `protobuf:"varint,14,opt,name=flags,proto3" json:"flags,omitempty"`
-	Flags2                uint32                 `protobuf:"varint,15,opt,name=flags2,proto3" json:"flags2,omitempty"`
-	HasSpell              bool                   `protobuf:"varint,16,opt,name=has_spell,json=hasSpell,proto3" json:"has_spell,omitempty"`
-	ScalingDistribution   uint32                 `protobuf:"varint,17,opt,name=scaling_distribution,json=scalingDistribution,proto3" json:"scaling_distribution,omitempty"`
-	ScalingValue          uint32                 `protobuf:"varint,18,opt,name=scaling_value,json=scalingValue,proto3" json:"scaling_value,omitempty"`
-	RequiredLevel         uint32                 `protobuf:"varint,19,opt,name=required_level,json=requiredLevel,proto3" json:"required_level,omitempty"`
-	ItemSpells            []*GearItemSpell       `protobuf:"bytes,20,rep,name=item_spells,json=itemSpells,proto3" json:"item_spells,omitempty"`
-	ItemSpellsKnown       bool                   `protobuf:"varint,21,opt,name=item_spells_known,json=itemSpellsKnown,proto3" json:"item_spells_known,omitempty"`
-	RangeModifier         float32                `protobuf:"fixed32,22,opt,name=range_modifier,json=rangeModifier,proto3" json:"range_modifier,omitempty"`
-	AmmoType              uint32                 `protobuf:"varint,23,opt,name=ammo_type,json=ammoType,proto3" json:"ammo_type,omitempty"`
-	WeaponComparisonKnown bool                   `protobuf:"varint,24,opt,name=weapon_comparison_known,json=weaponComparisonKnown,proto3" json:"weapon_comparison_known,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	ItemId                    uint32                 `protobuf:"varint,1,opt,name=item_id,json=itemId,proto3" json:"item_id,omitempty"`
+	Available                 bool                   `protobuf:"varint,2,opt,name=available,proto3" json:"available,omitempty"`
+	Name                      string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	ItemClass                 uint32                 `protobuf:"varint,4,opt,name=item_class,json=itemClass,proto3" json:"item_class,omitempty"`
+	Subclass                  uint32                 `protobuf:"varint,5,opt,name=subclass,proto3" json:"subclass,omitempty"`
+	InventoryType             uint32                 `protobuf:"varint,6,opt,name=inventory_type,json=inventoryType,proto3" json:"inventory_type,omitempty"`
+	Quality                   uint32                 `protobuf:"varint,7,opt,name=quality,proto3" json:"quality,omitempty"`
+	Armor                     uint32                 `protobuf:"varint,8,opt,name=armor,proto3" json:"armor,omitempty"`
+	Stats                     []*GearStat            `protobuf:"bytes,9,rep,name=stats,proto3" json:"stats,omitempty"`
+	Damages                   []*GearDamage          `protobuf:"bytes,10,rep,name=damages,proto3" json:"damages,omitempty"`
+	DelayMs                   uint32                 `protobuf:"varint,11,opt,name=delay_ms,json=delayMs,proto3" json:"delay_ms,omitempty"`
+	Resistances               []uint32               `protobuf:"varint,12,rep,packed,name=resistances,proto3" json:"resistances,omitempty"`
+	ArmorComparisonKnown      bool                   `protobuf:"varint,13,opt,name=armor_comparison_known,json=armorComparisonKnown,proto3" json:"armor_comparison_known,omitempty"`
+	Flags                     uint32                 `protobuf:"varint,14,opt,name=flags,proto3" json:"flags,omitempty"`
+	Flags2                    uint32                 `protobuf:"varint,15,opt,name=flags2,proto3" json:"flags2,omitempty"`
+	HasSpell                  bool                   `protobuf:"varint,16,opt,name=has_spell,json=hasSpell,proto3" json:"has_spell,omitempty"`
+	ScalingDistribution       uint32                 `protobuf:"varint,17,opt,name=scaling_distribution,json=scalingDistribution,proto3" json:"scaling_distribution,omitempty"`
+	ScalingValue              uint32                 `protobuf:"varint,18,opt,name=scaling_value,json=scalingValue,proto3" json:"scaling_value,omitempty"`
+	RequiredLevel             uint32                 `protobuf:"varint,19,opt,name=required_level,json=requiredLevel,proto3" json:"required_level,omitempty"`
+	ItemSpells                []*GearItemSpell       `protobuf:"bytes,20,rep,name=item_spells,json=itemSpells,proto3" json:"item_spells,omitempty"`
+	ItemSpellsKnown           bool                   `protobuf:"varint,21,opt,name=item_spells_known,json=itemSpellsKnown,proto3" json:"item_spells_known,omitempty"`
+	RangeModifier             float32                `protobuf:"fixed32,22,opt,name=range_modifier,json=rangeModifier,proto3" json:"range_modifier,omitempty"`
+	AmmoType                  uint32                 `protobuf:"varint,23,opt,name=ammo_type,json=ammoType,proto3" json:"ammo_type,omitempty"`
+	WeaponComparisonKnown     bool                   `protobuf:"varint,24,opt,name=weapon_comparison_known,json=weaponComparisonKnown,proto3" json:"weapon_comparison_known,omitempty"`
+	ComparisonPropertiesKnown bool                   `protobuf:"varint,25,opt,name=comparison_properties_known,json=comparisonPropertiesKnown,proto3" json:"comparison_properties_known,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *GearTemplate) Reset() {
@@ -1536,6 +1537,13 @@ func (x *GearTemplate) GetAmmoType() uint32 {
 func (x *GearTemplate) GetWeaponComparisonKnown() bool {
 	if x != nil {
 		return x.WeaponComparisonKnown
+	}
+	return false
+}
+
+func (x *GearTemplate) GetComparisonPropertiesKnown() bool {
+	if x != nil {
+		return x.ComparisonPropertiesKnown
 	}
 	return false
 }
@@ -4979,7 +4987,7 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"GearDamage\x12\x18\n" +
 	"\aminimum\x18\x01 \x01(\x02R\aminimum\x12\x18\n" +
 	"\amaximum\x18\x02 \x01(\x02R\amaximum\x12\x16\n" +
-	"\x06school\x18\x03 \x01(\rR\x06school\"\x9a\a\n" +
+	"\x06school\x18\x03 \x01(\rR\x06school\"\xda\a\n" +
 	"\fGearTemplate\x12\x17\n" +
 	"\aitem_id\x18\x01 \x01(\rR\x06itemId\x12\x1c\n" +
 	"\tavailable\x18\x02 \x01(\bR\tavailable\x12\x12\n" +
@@ -5007,7 +5015,8 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\x11item_spells_known\x18\x15 \x01(\bR\x0fitemSpellsKnown\x12%\n" +
 	"\x0erange_modifier\x18\x16 \x01(\x02R\rrangeModifier\x12\x1b\n" +
 	"\tammo_type\x18\x17 \x01(\rR\bammoType\x126\n" +
-	"\x17weapon_comparison_known\x18\x18 \x01(\bR\x15weaponComparisonKnown\"\xba\x01\n" +
+	"\x17weapon_comparison_known\x18\x18 \x01(\bR\x15weaponComparisonKnown\x12>\n" +
+	"\x1bcomparison_properties_known\x18\x19 \x01(\bR\x19comparisonPropertiesKnown\"\xba\x01\n" +
 	"\x0fGearDestination\x12%\n" +
 	"\x0eequipment_slot\x18\x01 \x01(\rR\requipmentSlot\x12=\n" +
 	"\x1bexpected_equipped_item_guid\x18\x02 \x01(\x04R\x18expectedEquippedItemGuid\x12\x1a\n" +

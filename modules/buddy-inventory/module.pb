@@ -3025,7 +3025,7 @@ BuddyTradeA
 LookupItems*.warcraftbuddy.trade.v1.LookupItemsRequest+.warcraftbuddy.trade.v1.LookupItemsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-trade/api;tradev1bproto3
-Ò›
+’œ
 'modules/buddy-inventory/inventory.protowarcraftbuddy.inventory.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.protomodules/buddy-trade/trade.proto"ƒ
 ItemRef
 bag (Rbag
@@ -3178,7 +3178,7 @@ request_id (	R	requestId
 GearDamage
 minimum (Rminimum
 maximum (Rmaximum
-school (Rschool"š
+school (Rschool"Ú
 GearTemplate
 item_id (RitemId
 	available (R	available
@@ -3206,7 +3206,8 @@ itemSpells*
 item_spells_known (RitemSpellsKnown%
 range_modifier (RrangeModifier
 	ammo_type (RammoType6
-weapon_comparison_known (RweaponComparisonKnown"º
+weapon_comparison_known (RweaponComparisonKnown>
+comparison_properties_known (RcomparisonPropertiesKnown"º
 GearDestination%
 equipment_slot (RequipmentSlot=
 expected_equipped_item_guid (RexpectedEquippedItemGuid

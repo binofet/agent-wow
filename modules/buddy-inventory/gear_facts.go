@@ -43,6 +43,7 @@ func gearTemplate(m itemMetadata) *inventoryv1.GearTemplate {
 		Resistances: append([]uint32(nil), m.resistances[:]...), ArmorComparisonKnown: !m.specialArmor,
 		Flags: m.flags, Flags2: m.flags2, HasSpell: m.hasSpell, ScalingDistribution: m.scalingDistribution, ScalingValue: m.scalingValue, RequiredLevel: m.requiredLevel}
 	row.RangeModifier, row.AmmoType = m.rangeModifier, m.ammoType
+	row.ComparisonPropertiesKnown = m.known && m.comparisonKnown
 	row.WeaponComparisonKnown = m.known && m.class == 2 && m.comparisonKnown
 	row.ItemSpellsKnown = m.known
 	if m.known {

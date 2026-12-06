@@ -163,3 +163,25 @@ func TestGearWeaponCoverageAllowsRepresentedRangeButRefusesHiddenProperties(t *t
 		})
 	}
 }
+
+func TestArmorComparisonCoverageRetainsHiddenPropertyBarriers(t *testing.T) {
+	raw := metadataFixture(50101, 4, 3, 5, 0)
+	at := 16 + len("Fixture") + 4
+	binary.LittleEndian.PutUint32(raw[at+19*4:], 1)
+	m, err := parseItemMetadata(raw)
+	if err != nil || !gearTemplate(m).ComparisonPropertiesKnown || gearTemplate(m).WeaponComparisonKnown {
+		t.Fatal("plain armor coverage missing or mislabeled weapon", m, err)
+	}
+	for _, index := range []int{10, 12, 13, 27} {
+		p := append([]byte(nil), raw...)
+		binary.LittleEndian.PutUint32(p[len(p)-29*4+index*4:], 1)
+		hidden, e := parseItemMetadata(p)
+		if e != nil || gearTemplate(hidden).ComparisonPropertiesKnown {
+			t.Fatal("hidden armor property claimed covered", index, hidden, e)
+		}
+	}
+	partial, _ := parseItemMetadata(raw[:len(raw)-1])
+	if gearTemplate(partial).ComparisonPropertiesKnown {
+		t.Fatal("partial armor query claimed coverage")
+	}
+}

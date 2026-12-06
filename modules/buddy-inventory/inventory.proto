@@ -134,6 +134,7 @@ message GearTemplate {
   bool item_spells_known = 21;
   float range_modifier = 22; uint32 ammo_type = 23;
   bool weapon_comparison_known = 24;
+  bool comparison_properties_known = 25;
 }
 message GearDestination {
   uint32 equipment_slot = 1; uint64 expected_equipped_item_guid = 2;
