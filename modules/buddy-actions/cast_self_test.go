@@ -74,7 +74,7 @@ func TestCastSelfLearnedEvocationChannel(t *testing.T) {
 	}
 }
 
-func TestCastSelfRejectsUnlearnedAndForeignTargets(t *testing.T) {
+func TestCastSelfSendsSelectedSpellAndRejectsForeignBody(t *testing.T) {
 	s, f, _ := rig(t)
 	s.sessionID = "mage-body"
 	s.applySpellbookLocked(map[uint32]bool{116: true})
@@ -84,9 +84,14 @@ func TestCastSelfRejectsUnlearnedAndForeignTargets(t *testing.T) {
 		{SessionId: s.sessionID, SelfGuid: 3, SpellId: 116},
 		{SessionId: "previous", SelfGuid: s.selfGUID, SpellId: 116},
 	} {
-		if _, err := s.CastSelf(context.Background(), req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-			t.Fatal("inadmissible cast was not fenced", req, err, f.packets)
+		if req.SessionId != s.sessionID || req.SelfGuid != s.selfGUID {
+			before := len(f.packets)
+			if _, err := s.CastSelf(context.Background(), req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != before {
+				t.Fatal("foreign caster accepted a press", req, err, f.packets)
+			}
+			continue
 		}
+		assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.CastSelf(context.Background(), req) })
 	}
 }
 

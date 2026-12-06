@@ -43,30 +43,31 @@ func smiteEvent(goEvent bool, count byte, target uint64) []byte {
 	p = append(p, 2, 0, 0, 0)
 	return append(p, packedGUID(target)...)
 }
-func TestHealingTakesPriorityAndSmiteSharesCooldown(t *testing.T) {
-	s, f, advance := assistRig(t)
+func TestLuaHealingChoiceDoesNotVetoDistinctOffensePressDuringGCD(t *testing.T) {
+	s, f, _ := assistRig(t)
 	f.world.Owner.Health = 50
 	runLuaHealing(t, s, false)
-	if state(t, s).HealAttempts != 1 || state(t, s).AssistAttempts != 0 {
-		t.Fatal(state(t, s))
+	if s.state.HealAttempts != 1 || s.state.AssistAttempts != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("Lua's first heal choice was not transmitted", s.stateLocked(), f.packets)
 	}
+	first := s.stateLocked().GetLastSpellOperation()
+	// The realm accepts that heal. A new intentional offensive button press
+	// during the same observed GCD is still transmitted and may be rejected.
 	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: serverSpellPacket(true, 1)})
-	f.world.Owner.Health = 100
-	gcd := time.Duration(s.learnedContractsLocked()[lesserHeal].GcdMs) * time.Millisecond
-	if gcd <= 0 || s.nextHeal != s.now().Add(gcd) || s.nextAssist != s.nextHeal {
-		t.Fatal("healing and offense did not share the learned heal's real GCD", s.stateLocked())
+	s.nextHeal, s.nextAssist = s.now().Add(time.Second), s.now().Add(time.Second)
+	if _, err := castSelectedForTest(s, smite, enemyGUID); err != nil || countPackets(f, opcode.CMSGCastSpell) != 2 {
+		t.Fatal("Go withheld a distinct Lua press during GCD", err, s.stateLocked(), f.packets)
 	}
-	advance(gcd - time.Millisecond)
-	s.Tick(context.Background())
-	if state(t, s).AssistAttempts != 0 {
-		t.Fatal("ignored shared cooldown")
+	second := s.stateLocked().GetLastSpellOperation()
+	if first.GetOperationRevision() == second.GetOperationRevision() || second.GetSpellId() != smite {
+		t.Fatal("distinct press identity was coalesced", first, second)
 	}
-	advance(time.Millisecond)
-	if _, err := castSelectedForTest(s, smite, enemyGUID); err != nil {
-		t.Fatal(err)
-	}
-	if state(t, s).AssistAttempts != 1 {
-		t.Fatal(state(t, s))
+	failure := []byte{s.castCount}
+	failure = binary.LittleEndian.AppendUint32(failure, smite)
+	failure = append(failure, 9)
+	_, err := s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failure})
+	if err != nil || s.stateLocked().GetLastSpellOperation().GetPhase() != "server_rejected_no_replay" || countPackets(f, opcode.CMSGCastSpell) != 2 {
+		t.Fatal("actual server rejection was lost or retried", err, s.stateLocked())
 	}
 }
 func TestRejectedSelectedOffenseDoesNotReplayAndHealingStillRuns(t *testing.T) {

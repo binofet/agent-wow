@@ -236,7 +236,7 @@ func (s *Session) Outstanding() []ActionReceipt {
 func (s *Session) outstandingLocked() []ActionReceipt {
 	out := make([]ActionReceipt, 0, len(s.pending))
 	for id, operation := range s.pending {
-		out = append(out, ActionReceipt{SessionID: s.id, ActionID: id, Outcome: operation.applied, NeverDispatched: operation.rejected})
+		out = append(out, ActionReceipt{SessionID: s.id, ActionID: id, Outcome: operation.applied, NeverDispatched: operation.rejected, Action: cloneSessionObject(operation.action)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ActionID < out[j].ActionID })
 	return out
@@ -244,8 +244,13 @@ func (s *Session) outstandingLocked() []ActionReceipt {
 
 // pendingFrameLocked uses decimal strings so Lua never rounds uint64 IDs.
 func (s *Session) pendingFrameLocked() []any {
-	state := make([]any, 0, len(s.pending))
-	for _, r := range s.outstandingLocked() {
+	rows := s.outstandingLocked()
+	// The executable frame keeps the existing bounded projection. The full
+	// ledger remains available through Outstanding/State, including older
+	// UNKNOWNs; reaching this display bound never refuses another press.
+	rows = rows[max(0, len(rows)-maxPendingActions):]
+	state := make([]any, 0, len(rows))
+	for _, r := range rows {
 		row := map[string]any{
 			"action_id": strconv.FormatUint(r.ActionID, 10), "outcome": string(r.Outcome),
 		}
@@ -282,6 +287,8 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	s.mu.Lock()
 	frame["cursor"] = strconv.FormatUint(s.cursor, 10)
 	frame["pending"] = s.pendingFrameLocked()
+	frame["pending_total"] = strconv.Itoa(len(s.pending))
+	frame["pending_truncated"] = len(s.pending) > len(frame["pending"].([]any))
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return Decision{}, err
@@ -291,6 +298,7 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 		return Decision{}, err
 	}
 	frame["clock"] = clock.frame()
+	fitPendingFrame(frame, s.options.ValueBytes)
 	output, err := s.vm.decide(ctx, frame)
 	if err != nil {
 		return Decision{}, s.fail(err, true, errors.Is(err, ErrExecutionBudget))
@@ -323,6 +331,23 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 		out.owner, out.epoch, out.serial = s, s.epoch, s.serial
 	}
 	return out, nil
+}
+
+// Proposal identity can be larger than the old two-field pending row. Fit the
+// observation projection to the existing VM frame budget, retaining the most
+// recent rows and an explicit total/truncation marker. This never changes the
+// Go custody ledger or dispatches a packet.
+func fitPendingFrame(frame map[string]any, valueBytes int) {
+	rows := frame["pending"].([]any)
+	for len(rows) > 0 {
+		_, err := toLua(nil, frame, &budget{nodeLimit: sessionValueNodes(valueBytes) + maxPendingActions*8, byteLimit: valueBytes + maxPendingActions*512})
+		if err == nil && boundedJSONSize(frame, valueBytes+maxPendingActions*512) == nil {
+			return
+		}
+		rows = rows[(len(rows)+1)/2:]
+		frame["pending"] = rows
+		frame["pending_truncated"] = true
+	}
 }
 
 // ReserveAction consumes the current ticket exactly once and allocates the ID

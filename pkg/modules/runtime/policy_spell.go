@@ -699,7 +699,14 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 		// evidence. Neither identifies which healer produced the offer.
 		native.Phase, native.EffectObserved = "observed_alive_without_cast_confirmation", false
 	}
-	return spellEffectOutcome(&native), op.payload(native.Phase, native.TransportWritten, native.ServerCastGo, native.EffectObserved), nil
+	payload := op.payload(native.Phase, native.TransportWritten, native.ServerCastGo, native.EffectObserved)
+	payload["operation_revision"] = strconv.FormatUint(native.OperationRevision, 10)
+	payload["cast_count_known"], payload["cast_count"] = native.CastCountKnown, native.CastCount
+	payload["correlation_ambiguous"] = native.CorrelationAmbiguous
+	payload["transport_outcome_unknown"] = native.TransportOutcomeUnknown
+	payload["server_failure_known"], payload["server_failure"] = native.ServerFailureKnown, native.ServerFailure
+	payload["server_cast_start"] = native.ServerCastStart
+	return spellEffectOutcome(&native), payload, nil
 }
 
 func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome {

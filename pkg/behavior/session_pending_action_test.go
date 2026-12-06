@@ -3,6 +3,7 @@ package behavior
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -48,6 +49,48 @@ func TestPendingActionKeepsDetachedProposalThroughRecovery(t *testing.T) {
 	}
 	check()
 	check()
+}
+
+func TestPendingPressProjectionFitsWhileFullCustodySurvivesReload(t *testing.T) {
+	ctx := context.Background()
+	source := `return {on_event=function()return true end,
+ decide=function(f)return {count=#f.pending,total=f.pending_total,truncated=f.pending_truncated,
+ action={capability="cast_spell",sessionId=f.session_id,selfGuid="4",targetGuid="3",spellId=7386,requestId="REQUEST_ID"}}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`
+	source = strings.ReplaceAll(source, "REQUEST_ID", strings.Repeat("r", 128))
+	s, err := NewSessionWithOptions(ctx, "small-presses", source, SessionOptions{ValueBytes: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := 0; i < 1000; i++ {
+		d, err := s.Decide(ctx, nil)
+		if err != nil {
+			t.Fatal("pending observation stopped new decisions", i, err)
+		}
+		id, err := s.ReserveButtonPress(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = s.Enqueue(Event{Kind: "action_result", Receipt: &ActionReceipt{SessionID: "small-presses", ActionID: id, Outcome: ActionUnknown}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = s.Reload(ctx, source+"\n-- same body", s.Status().Revision); err != nil {
+		t.Fatal("large custody blocked reload", err)
+	}
+	d, err := s.Decide(ctx, nil)
+	if err != nil || d.Output["total"] != "1000" || d.Output["truncated"] != true || d.Output["count"].(float64) > maxPendingActions {
+		t.Fatal(d.Output, err)
+	}
+	full := s.Outstanding()
+	if len(full) != 1000 || full[0].ActionID != 1 || full[999].ActionID != 1000 || full[0].Action["requestId"] != strings.Repeat("r", 128) {
+		t.Fatal("bounded projection erased full custody", len(full))
+	}
+	full[0].Action["requestId"] = "mutated reader"
+	if s.Outstanding()[0].Action["requestId"] != strings.Repeat("r", 128) {
+		t.Fatal("reader mutated custody")
+	}
 }
 
 func TestDistinctButtonPressesKeepUnknownsPastOrdinaryLedgerCapacity(t *testing.T) {

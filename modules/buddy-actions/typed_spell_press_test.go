@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -195,5 +196,99 @@ func TestTypedSpellPressKeepsExplicitStopAndBodyBinding(t *testing.T) {
 	cancel()
 	if _, err := s.CastHeal(ctx, &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: 2050, TargetGuid: 1}); err == nil || len(f.packets) != 0 {
 		t.Fatal("canceled press was sent", err)
+	}
+}
+
+func TestTypedPressCounterWrapTransmitsAndRetainsUnknownCustody(t *testing.T) {
+	s, f := blockedPressRig(t)
+	request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: 2050, TargetGuid: 1}
+	// The first write has an uncertain transport result. A subsequent intentional
+	// press must remain possible even after the native byte counter wraps.
+	f.failSend = true
+	first, err := s.CastHeal(context.Background(), request)
+	if err != nil || first.GetLastSpellOperation().GetPhase() != "transport_unconfirmed_no_retry" {
+		t.Fatal("missing original uncertain write", first, err)
+	}
+	original := s.castPresses[0]
+	originalRevision := original.view.OperationRevision
+	f.failSend = false
+	for i := 1; i < 300; i++ {
+		out, err := s.CastHeal(context.Background(), request)
+		if err != nil || out == nil || len(f.packets) != i+1 || len(s.castPresses) != i+1 {
+			t.Fatal("distinct press suppressed", i, out, err, len(f.packets), len(s.castPresses))
+		}
+		packet := f.packets[i]
+		if packet.Opcode != opcode.CMSGCastSpell || packet.Payload[0] != byte(i+1) || binary.LittleEndian.Uint32(packet.Payload[1:]) != request.SpellId {
+			t.Fatal("counter wrap changed chosen button or packet", i, packet)
+		}
+	}
+	wrapped := s.castPresses[256]
+	if len(f.packets) != 300 || original.view.OperationRevision != originalRevision || original.view.Phase != "transport_unconfirmed_no_retry" || original.view.TransportWritten || !original.view.CorrelationAmbiguous || !wrapped.view.CorrelationAmbiguous {
+		t.Fatal("wrapped count overwrote original custody or concealed ambiguity", original.view.String(), wrapped.view.String(), len(f.packets))
+	}
+	// Count1 can refer to either generation. A real parser must report the
+	// ambiguity instead of assigning a rejection to one of those presses.
+	failure := binary.LittleEndian.AppendUint32([]byte{1}, request.SpellId)
+	failure = append(failure, 9)
+	if _, err := s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failure}); err != nil {
+		t.Fatal(err)
+	}
+	out := s.stateLocked()
+	if out.GetSpellPressAmbiguousResults() != 1 || !out.GetSpellPressesTruncated() || len(out.GetSpellPresses()) != 64 || len(s.castPresses) != 300 || original.view.Phase != "transport_unconfirmed_no_retry" || original.view.ServerFailureKnown || wrapped.view.ServerFailureKnown || len(f.packets) != 300 {
+		t.Fatal("ambiguous result falsely settled or replayed a press", out, original.view.String(), wrapped.view.String())
+	}
+}
+
+func TestResurrectionPressUsesExplicitCorpseTargetAndKeepsPatient(t *testing.T) {
+	for _, corpse := range []uint64{0, 0xf101000000000007} {
+		t.Run(fmt.Sprintf("target-%x", corpse), func(t *testing.T) {
+			s, f := blockedPressRig(t)
+			request := &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: 2006, TargetGuid: 3, CastTargetGuid: corpse}
+			out, err := s.ResurrectOnce(context.Background(), request)
+			if err != nil || out == nil || len(f.packets) != 1 {
+				t.Fatal("resurrection press was suppressed", out, err, f.packets)
+			}
+			wantTarget, wantMask := corpse, uint32(0x8000)
+			if corpse == 0 {
+				wantTarget, wantMask = request.TargetGuid, 2
+			}
+			payload := f.packets[0].Payload
+			actualTarget, _, parseError := readGUID(payload[10:])
+			if parseError != nil || binary.LittleEndian.Uint32(payload[6:]) != wantMask || actualTarget != wantTarget || s.castPresses[0].owner != request.TargetGuid || out.GetLastSpellOperation().GetTargetGuid() != wantTarget {
+				t.Fatal("patient receipt and Lua's exact wire target conflated", out, f.packets, parseError)
+			}
+		})
+	}
+}
+
+// Exercise the actual native writer and server parser rather than replacing
+// obsolete gameplay permission tests with a successful no-op expectation.
+func assertTypedPressAndServerRejection(t *testing.T, s *Service, f *fakeSession, spell uint32, press func() (*actionsv1.State, error)) {
+	t.Helper()
+	before := len(f.packets)
+	out, err := press()
+	if err != nil || out == nil || len(f.packets) != before+1 {
+		t.Fatal("Lua-selected press was not physically transmitted", out, err, f.packets)
+	}
+	packet := f.packets[before]
+	offset := 1
+	if packet.Opcode == opcode.CMSGUseItem {
+		offset = 3
+	} else if packet.Opcode != opcode.CMSGCastSpell {
+		t.Fatal("unexpected press opcode", packet)
+	}
+	if binary.LittleEndian.Uint32(packet.Payload[offset:]) != spell {
+		t.Fatal("wrong selected spell", packet)
+	}
+	revision := out.GetLastSpellOperation().GetOperationRevision()
+	failure := binary.LittleEndian.AppendUint32([]byte{s.castCount}, spell)
+	failure = append(failure, 9)
+	if _, err := s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failure}); err != nil {
+		t.Fatal(err)
+	}
+	out = s.stateLocked()
+	op := out.GetLastSpellOperation()
+	if op.GetOperationRevision() != revision || !op.GetServerFailureKnown() || op.GetServerFailure() != 9 || op.GetPhase() != "server_rejected_no_replay" || op.GetEffectObserved() || len(f.packets) != before+1 {
+		t.Fatal("actual rejection was lost or automatically replayed", out, f.packets)
 	}
 }

@@ -130,12 +130,15 @@ func (s *Session) reloadGuarded(ctx context.Context, source, expectedRevision st
 	// The exported object is detached and belongs to the committed old VM.
 	// Calling the old export hook here could mutate the policy before rollback.
 	input := map[string]any{
-		"session_id": s.id,
-		"cursor":     strconv.FormatUint(s.cursor, 10),
-		"version":    s.state["version"],
-		"data":       s.state["data"],
-		"pending":    s.pendingFrameLocked(),
+		"session_id":    s.id,
+		"cursor":        strconv.FormatUint(s.cursor, 10),
+		"version":       s.state["version"],
+		"data":          s.state["data"],
+		"pending":       s.pendingFrameLocked(),
+		"pending_total": strconv.Itoa(len(s.pending)),
 	}
+	input["pending_truncated"] = len(s.pending) > len(input["pending"].([]any))
+	fitPendingFrame(input, s.options.ValueBytes)
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()

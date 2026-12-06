@@ -48,6 +48,8 @@ type ActionReceipt struct {
 	Payload   map[string]any
 	// NeverDispatched marks a host-rejected proposal, never a native write reservation.
 	NeverDispatched bool `json:"neverDispatched,omitempty"`
+	// Action is detached proposal identity for read-only custody inspection.
+	Action map[string]any `json:"action,omitempty"`
 }
 
 // Event is an observation or a correlated action receipt from this Session's

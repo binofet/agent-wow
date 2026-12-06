@@ -276,3 +276,50 @@ func TestCloseConsumesRetainedCompletionWithoutAnotherDecision(t *testing.T) {
 		t.Fatal("close lost the known completion", pending, p.completedReceipts)
 	}
 }
+
+func TestFaultedCloseRetainsEveryUnconsumedCompletion(t *testing.T) {
+	m := catalogManager(t, 4, "aw-4")
+	p, err := m.StartPolicy(context.Background(), `return {
+ on_event=function(e)if e.kind=="poison"then error("event fault")end;return true end,
+ decide=function()return {action={capability="cast_spell"}}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, entered := make(chan struct{}), make(chan struct{}, 2)
+	for i := 0; i < 2; i++ {
+		if _, _, err = p.step(context.Background(), nil, func(map[string]any) (PolicyDispatch, error) {
+			return PolicyDispatch{Module: "fixture", Send: func(context.Context) (behavior.ActionOutcome, map[string]any) {
+				entered <- struct{}{}
+				<-release
+				return behavior.ActionConfirmed, map[string]any{"factual": "result"}
+			}}, nil
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	<-entered
+	<-entered
+	if _, err = p.Enqueue(behavior.Event{Kind: "poison"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < 256; i++ {
+		if _, err = p.Enqueue(behavior.Event{Kind: "buffered"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.advance.Lock()
+	done := p.dispatchDone
+	p.advance.Unlock()
+	close(release)
+	<-done
+	p.close()
+	rows := p.retainedCompletionSnapshot()
+	if len(rows) != 2 || rows[0].ActionID == rows[1].ActionID || rows[0].Outcome != behavior.ActionConfirmed || rows[1].Outcome != behavior.ActionConfirmed {
+		t.Fatal("faulted close discarded a known result", rows)
+	}
+	rows[0].Payload["factual"] = "mutated reader"
+	if p.retainedCompletionSnapshot()[0].Payload["factual"] != "result" {
+		t.Fatal("mutable result publication")
+	}
+}

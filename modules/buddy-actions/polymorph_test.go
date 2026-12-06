@@ -217,7 +217,7 @@ func TestPolymorphDoesNotConfirmForeignRemovedMissedOrLateEffects(t *testing.T) 
 	}
 }
 
-func TestPolymorphBlocksUnlearnedForeignOrUnobservedRequests(t *testing.T) {
+func TestPolymorphSendsSelectedPressDespiteGameplayObservations(t *testing.T) {
 	for _, scenario := range []string{"rank", "sap", "session", "no-exact-observation", "unknown-position",
 		"invalid-position", "transport-local-position", "wrong-map", "dead", "unattackable", "moving", "mana", "busy"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -254,9 +254,13 @@ func TestPolymorphBlocksUnlearnedForeignOrUnobservedRequests(t *testing.T) {
 			case "busy":
 				s.state.InteractionOwner = "loot"
 			}
-			if _, err := s.Polymorph(context.Background(), req); err == nil || len(f.packets) != 0 {
-				t.Fatal("unsafe dispatch", err, f.packets)
+			if scenario == "session" {
+				if _, err := s.Polymorph(context.Background(), req); err == nil || len(f.packets) != 0 {
+					t.Fatal("foreign session accepted", err)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Polymorph(context.Background(), req) })
 		})
 	}
 }

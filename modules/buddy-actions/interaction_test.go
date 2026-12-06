@@ -104,9 +104,11 @@ func TestInteractionLeasePausesAndResumesIntentExclusively(t *testing.T) {
 	}
 	f.world.Owner.Health = 50
 	learn(s)
-	blocked, _ := testExactHeal(s, 2050, ownerGUID)
-	if blocked.CastPending || len(f.packets) != 2 {
-		t.Fatal("heal_once bypassed lease")
+	s.sessionID = f.party.SessionId
+	request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 2050}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), request) })
+	if s.state.InteractionOwner != "loot" || s.interactionToken != lease.Token {
+		t.Fatal("press stole unrelated lease", s.stateLocked())
 	}
 	if _, err := s.AcquireInteraction(context.Background(), &actionsv1.InteractionRequest{Owner: "trade"}); err == nil {
 		t.Fatal("other owner stole lease")

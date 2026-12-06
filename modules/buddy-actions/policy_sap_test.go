@@ -32,7 +32,7 @@ func policySapFixture(t *testing.T) (*Service, *fakeSession, *actionsv1.SapReque
 	return s, f, req
 }
 
-func TestPolicySapRefusesWithoutPreparatoryWrites(t *testing.T) {
+func TestPolicySapSendsChosenPressWithoutPreparatoryWrites(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		code   codes.Code
@@ -67,10 +67,14 @@ func TestPolicySapRefusesWithoutPreparatoryWrites(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, req := policySapFixture(t)
 			tc.change(s, f, req)
-			_, err := s.Sap(policySapContext(strings.Repeat("a", 64)), req)
-			if status.Code(err) != tc.code || len(f.packets) != 0 || s.supportOp != nil {
-				t.Fatalf("unexpected admission: error=%v packets=%v op=%v", err, f.packets, s.supportOp)
+			ctx := policySapContext(strings.Repeat("a", 64))
+			if tc.name == "approach" || tc.name == "cancel" || tc.name == "other session" {
+				if _, err := s.Sap(ctx, req); status.Code(err) != tc.code || len(f.packets) != 0 {
+					t.Fatal("malformed mode or foreign binding accepted", err, f.packets)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Sap(ctx, req) })
 		})
 	}
 
@@ -84,19 +88,12 @@ func TestPolicySapRefusesWithoutPreparatoryWrites(t *testing.T) {
 	})
 }
 
-func TestPolicySapAcquiresExactCreatureTypeBeforeCasting(t *testing.T) {
+func TestPolicySapTransmitsWithoutCreatureTypePermission(t *testing.T) {
 	s, f, req := policySapFixture(t)
 	delete(s.controlTemplates, 555)
-	ctx := policySapContext(strings.Repeat("c", 64))
-	out, err := s.Sap(ctx, req)
-	if status.Code(err) != codes.FailedPrecondition || state(t, s).GetReason() != "sap_target_type_pending" || out.GetCastPending() ||
-		len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGCreatureQuery || s.supportOp != nil {
-		t.Fatal("missing type must acquire only a read observation", out, err, f.packets)
-	}
-	emitPolymorph(s, opcode.SMSGCreatureQueryResponse, sapTemplateReply(555, 7))
-	out, err = s.Sap(ctx, req)
-	if err != nil || !out.GetCastPending() || len(f.packets) != 2 || f.packets[1].Opcode != opcode.CMSGCastSpell {
-		t.Fatal("observed eligible type did not permit the selected exact cast", out, err, f.packets)
+	assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Sap(policySapContext(strings.Repeat("c", 64)), req) })
+	if countPackets(f, opcode.CMSGCreatureQuery) != 0 {
+		t.Fatal("cast transmission performed a gameplay admission query", f.packets)
 	}
 }
 

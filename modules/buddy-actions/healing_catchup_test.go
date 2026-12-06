@@ -6,9 +6,6 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -29,9 +26,7 @@ func TestHealingOptionsKeepDistantPatientWithDeadOwnerAndExactHealAfterCatchup(t
 		}
 		req := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ally.Guid, SpellId: 2050}
 		if distance > 40 {
-			if _, err := s.CastHeal(context.Background(), req); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal("distant observation bypassed mechanical cast range", err)
-			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), req) })
 			// The movement harness later reports this new authoritative position.
 			f.world.Self.X, f.world.Self.PositionRevision = distance-30, f.world.Self.PositionRevision+1
 		}

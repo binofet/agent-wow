@@ -10,8 +10,6 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -66,7 +64,7 @@ func TestHostStandingHealingOwnsExactTargetAndRank(t *testing.T) {
 	}
 }
 
-func TestExactHealRejectsObservationChangesWithoutSubstitution(t *testing.T) {
+func TestExactHealSendsSelectedPressDespiteObservationChanges(t *testing.T) {
 	for _, name := range []string{"membership lost", "out of range", "unknown rank", "new channel", "rank unlearned", "visit changed", "party session changed", "patient recovered", "patient died"} {
 		t.Run(name, func(t *testing.T) {
 			s, f, _ := rig(t)
@@ -98,8 +96,13 @@ func TestExactHealRejectsObservationChangesWithoutSubstitution(t *testing.T) {
 			case "patient died":
 				f.onClock = func() { f.world.Owner.Alive, f.world.Owner.Health = false, 0 }
 			}
-			if _, err := s.CastHeal(ctx, req); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal("changed or unknown facts allowed a cast", err, f.packets)
+			if f.onClock != nil {
+				f.onClock()
+				f.onClock = nil
+			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(ctx, req) })
+			if countPackets(f, opcode.MSGMoveStop) != 0 || !s.state.Moving {
+				t.Fatal("press changed movement custody", f.packets)
 			}
 		})
 	}
@@ -172,10 +175,11 @@ func TestMissingCasterPoseDoesNotOverrideHealCustody(t *testing.T) {
 				f.world.Owner.RaceKnown, f.world.Owner.RaceId = true, 2
 			}
 			action := luaHealingAction(t, s, healingVM(t, s, ""), false)
-			_, err := s.CastHeal(context.Background(), &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 2050})
-			if action != nil || status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-				t.Fatal("invalid targeted cast or competing movement", action, err, f.packets)
+			if action != nil {
+				t.Fatal("Lua choice unexpectedly changed", action)
 			}
+			request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 2050}
+			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), request) })
 		})
 	}
 }

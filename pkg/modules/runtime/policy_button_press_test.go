@@ -127,3 +127,12 @@ func TestPolicySpellBatchKeepsEachPressToken(t *testing.T) {
 		t.Fatal("batch lost an operation result", p.vm.Status())
 	}
 }
+
+func TestPolicySpellEffectRetainsExactFailureFacts(t *testing.T) {
+	op := &policySpell{capability: "cast_spell", spell: 7386, target: 3}
+	body, _ := proto.Marshal(&actionsv1.SpellOperation{Capability: "cast_spell", SpellId: 7386, TargetGuid: 3, Phase: "server_rejected_no_replay", ServerFailureKnown: true, ServerFailure: 47, CastCountKnown: true, CastCount: 2, OperationRevision: 1234, TransportOutcomeUnknown: true})
+	outcome, payload, err := op.decodeEffect(body)
+	if err != nil || outcome != behavior.ActionFailed || payload["server_failure_known"] != true || payload["server_failure"] != uint32(47) || payload["cast_count"] != uint32(2) || payload["operation_revision"] != "1234" || payload["transport_outcome_unknown"] != true {
+		t.Fatal("native failure detail lost", outcome, payload, err)
+	}
+}

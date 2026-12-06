@@ -2,7 +2,9 @@ package buddyactions
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,8 +12,9 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -41,7 +44,7 @@ func TestControlBreakNativeTickNeverSelectsLearnedRankOrTrinket(t *testing.T) {
 	}
 }
 
-func TestControlBreakExactAuraBodyChannelAndCustodyGuards(t *testing.T) {
+func TestControlBreakTransmitsSelectedPressDespiteGameplayObservations(t *testing.T) {
 	for _, mode := range []string{"body", "session", "aura_revision", "aura_spell", "aura_slot", "unlearned", "not_fleeing", "not_alive", "channel", "partial_channel", "cast_pending", "body_motion", "expired_aura"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, advance := buffRig(t, 1, humanBreakSpell)
@@ -76,95 +79,54 @@ func TestControlBreakExactAuraBodyChannelAndCustodyGuards(t *testing.T) {
 			case "expired_aura":
 				advance(8 * time.Second)
 			}
-			if _, err := s.BreakControl(context.Background(), r); err == nil || len(f.packets) != 0 {
-				t.Fatal("unsafe exact control break", mode, err, f.packets)
+			if mode == "body" || mode == "session" {
+				if _, err := s.BreakControl(context.Background(), r); err == nil || len(f.packets) != 0 {
+					t.Fatal("foreign caster accepted", mode, err)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.BreakControl(context.Background(), r) })
 		})
 	}
 }
 
-func TestControlBreakTypedNoWriteRearmsButUnknownWaitsForObservedApplication(t *testing.T) {
-	s, f, advance := buffRig(t, 1, humanBreakSpell)
+func TestControlBreakNoWriteAndUnknownRetainSeparatePressCustody(t *testing.T) {
+	s, f, _ := buffRig(t, 1, humanBreakSpell)
 	applyTestFear(s, 7399)
-	f.world.Self.UnitFlags |= fleeingUnitFlag
 	r := exactFearRequest(s, humanBreakSpell)
 	s.session = refusedControlSession{f}
-	if _, err := s.BreakControl(context.Background(), r); !modcb.PacketWasNotDispatched(err) || len(f.packets) != 0 || s.state.CastPending || len(s.controlBreakBindings) != 0 {
-		t.Fatal("known no-write consumed source", err, s.stateLocked())
+	if _, err := s.BreakControl(context.Background(), r); !modcb.PacketWasNotDispatched(err) || len(f.packets) != 0 {
+		t.Fatal("known no-write was misreported", err)
 	}
 	s.session = f
 	f.failSend = true
-	if _, err := s.BreakControl(context.Background(), r); err == nil || len(f.packets) != 1 || !s.state.CastPending {
-		t.Fatal("unknown write not reserved", err, s.stateLocked())
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat("a", 64)))
+	first, err := s.BreakControl(ctx, r)
+	if err != nil || len(f.packets) != 1 || first.GetLastSpellOperation().GetPhase() != "transport_unconfirmed_no_retry" {
+		t.Fatal(first, err)
 	}
-	advance(4 * time.Second)
-	s.supportSnapshotLocked(f.world)
-	if s.state.CastPending || s.supportOp.view.Phase != "outcome_unconfirmed_no_retry" || s.controlBreakBindings[r.AuraSlot].spell != r.AuraSpellId {
-		t.Fatal("unknown cast either global-pending forever or replayable", s.stateLocked(), s.supportOp)
+	original := s.castPresses[len(s.castPresses)-1]
+	if again, err := s.BreakControl(ctx, r); err != nil || len(f.packets) != 1 || again.GetLastSpellOperation().GetOperationRevision() != original.view.OperationRevision {
+		t.Fatal("same uncertain operation replayed", again, err)
 	}
-	if _, err := s.BreakControl(context.Background(), r); err == nil || len(f.packets) != 1 {
-		t.Fatal("replayed same unknown application", err, f.packets)
-	}
-	// Losing an aura cache is not positive removal evidence. Retain native
-	// no-replay even though there is currently no eligible aura to propose.
-	saved := s.buffAuras
 	s.buffAuras = nil
-	s.controlBreakObservationLocked(f.world)
-	if len(s.controlBreakBindings) != 1 || s.supportOp.view.Phase != "outcome_unconfirmed_no_retry" {
-		t.Fatal("unavailable aura cache fabricated clearance", s.supportOp)
-	}
-	s.buffAuras = saved
-	// A same-slot/caster refresh has a new raw revision but is not proof that
-	// the uncertain prior application ended.
-	applyTestFear(s, 7399)
-	refreshed := exactFearRequest(s, humanBreakSpell)
-	projected := s.controlBreakObservationLocked(f.world)
-	if refreshed.AuraRevision == r.AuraRevision || len(projected.AttemptedAuraRevisions) != 1 || projected.AttemptedAuraRevisions[0] != refreshed.AuraRevision {
-		t.Fatal("refreshed active aura lost consumed proof", projected)
-	}
-	if _, err := s.BreakControl(context.Background(), refreshed); err == nil || len(f.packets) != 1 {
-		t.Fatal("refresh reopened unknown fear break", err, f.packets)
-	}
-	applyTestFear(s, 0)
-	if len(s.controlBreakBindings) != 0 {
-		t.Fatal("actual removal packet was not retained between policy samples")
-	}
-	s.controlBreakObservationLocked(f.world)
-	if s.supportOp.view.EffectObserved || s.supportOp.view.ServerCastGo || s.supportOp.view.Phase != "observed_control_clear_effect_unverified" || len(s.controlBreakBindings) != 0 {
-		t.Fatal("observed clearance claimed own success", s.supportOp)
-	}
-	advance(2 * time.Minute)
-	applyTestFear(s, 7399)
-	r = exactFearRequest(s, humanBreakSpell)
 	f.failSend = false
-	if _, err := s.BreakControl(context.Background(), r); err != nil || len(f.packets) != 2 {
-		t.Fatal("new application not usable", err, f.packets)
+	assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.BreakControl(context.Background(), r) })
+	if original.view.Phase != "transport_unconfirmed_no_retry" || original.view.EffectObserved || original.view.ServerFailureKnown {
+		t.Fatal("lost aura cache or new press erased old UNKNOWN", original.view.String())
 	}
 }
 
-func TestControlBreakExactTrinketIdentityAndSharedCooldown(t *testing.T) {
-	for _, slot := range []uint32{12, 13} {
+func TestControlBreakUsesCallerItemAndSlotWithoutNativeEquipmentVeto(t *testing.T) {
+	for _, slot := range []uint32{12, 13, 14} {
 		t.Run(fmt.Sprint(slot), func(t *testing.T) {
-			s, f, _ := buffRig(t, 9)
-			applyTestFear(s, 7399)
-			f.world.Self.UnitFlags |= fleeingUnitFlag
-			f.world.SelfEquipmentKnown = true
-			f.world.SelfEquipment = []*worldv1.EquipmentSlotState{{Slot: slot, SlotKnown: true, MetadataKnown: true, ItemGuid: 0x4000000000012345, Entry: 18854, StackCount: 1}}
-			r := exactFearRequest(s, pvpBreakSpell)
-			r.ItemGuid = f.world.SelfEquipment[0].ItemGuid
+			s, f, r, _ := rejectedControlFixture(t, true)
 			r.ItemSlot = slot
-			for _, mutate := range []func(*actionsv1.BreakControlRequest){func(r *actionsv1.BreakControlRequest) { r.ItemGuid++ }, func(r *actionsv1.BreakControlRequest) { r.ItemSlot = 14 }, func(r *actionsv1.BreakControlRequest) { r.SpellId = humanBreakSpell }} {
-				bad := proto.Clone(r).(*actionsv1.BreakControlRequest)
-				mutate(bad)
-				if _, err := s.BreakControl(context.Background(), bad); err == nil || len(f.packets) != 0 {
-					t.Fatal("foreign item admitted", bad, err)
-				}
-			}
-			if _, err := s.BreakControl(context.Background(), r); err != nil || len(f.packets) != 1 {
-				t.Fatal(err, f.packets)
-			}
-			if !s.categoryReady[1182].Equal(s.now().Add(5*time.Minute)) || !s.spellReady[pvpBreakSpell].Equal(s.now().Add(5*time.Minute)) {
-				t.Fatal("server shared trinket cooldown lost")
+			r.ItemGuid++
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.BreakControl(context.Background(), r) })
+			p := f.packets[0]
+			if p.Opcode != opcode.CMSGUseItem || len(p.Payload) != 24 || p.Payload[0] != 255 || p.Payload[1] != byte(slot) || binary.LittleEndian.Uint64(p.Payload[7:]) != r.ItemGuid {
+				t.Fatal("actuator substituted item/slot", p)
 			}
 		})
 	}
@@ -187,7 +149,7 @@ func TestControlBreakKeepsInteractionAndServerControlWhileCastingInstantSelf(t *
 		t.Fatal("self break changed physical custody or old intent", s.stateLocked())
 	}
 }
-func TestControlBreakUsesExactItemAndLinkedCategoryCooldowns(t *testing.T) {
+func TestControlBreakReflectsExactItemCooldownWithoutReservingItOnPress(t *testing.T) {
 	for _, row := range []struct {
 		item   uint32
 		millis uint32
@@ -217,8 +179,8 @@ func TestControlBreakUsesExactItemAndLinkedCategoryCooldowns(t *testing.T) {
 			if _, err := s.BreakControl(context.Background(), r); err != nil {
 				t.Fatal(err)
 			}
-			if s.categoryReady[1182] != s.now().Add(time.Duration(row.millis)*time.Millisecond) || s.categoryReady[1166] != s.now().Add(45*time.Second) {
-				t.Fatal("item/racial linked category facts lost", s.categoryReady)
+			if len(s.categoryReady) != 0 || len(f.packets) != 1 {
+				t.Fatal("press invented native cooldown reservation", s.categoryReady, f.packets)
 			}
 		})
 	}

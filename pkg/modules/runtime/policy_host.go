@@ -33,14 +33,15 @@ type SessionPolicy struct {
 	movementPointsScope map[string]any            // guarded by advance; declarative clear on reload
 	encounterLeaseHeld  bool                      // guarded by advance
 
-	followFallback     atomic.Pointer[policyFollowFallback]
-	gearEvaluation     atomic.Pointer[policyFollowFallback]
-	disposalEvaluation atomic.Pointer[policyFollowFallback]
-	starterSpell       atomic.Pointer[policyFollowFallback]
-	tradeConsent       atomic.Pointer[policyFollowFallback]
-	lastDispatch       atomic.Pointer[policyDispatchRecord]
-	observationCycle   atomic.Uint64
-	observationHealth  atomic.Pointer[policyObservationHealth]
+	followFallback      atomic.Pointer[policyFollowFallback]
+	gearEvaluation      atomic.Pointer[policyFollowFallback]
+	disposalEvaluation  atomic.Pointer[policyFollowFallback]
+	starterSpell        atomic.Pointer[policyFollowFallback]
+	tradeConsent        atomic.Pointer[policyFollowFallback]
+	lastDispatch        atomic.Pointer[policyDispatchRecord]
+	observationCycle    atomic.Uint64
+	observationHealth   atomic.Pointer[policyObservationHealth]
+	retainedCompletions atomic.Pointer[policyRetainedCompletions]
 }
 
 // StartPolicy binds a runtime owned by the local host. The reflected attach
@@ -104,7 +105,7 @@ func (p *SessionPolicy) close() {
 	// retained result before closing the consumer; never resend the action.
 	p.advance.Lock()
 	if err := errors.Join(p.flushCompletedReceipts(ctx), p.flushSpellReceipts(ctx)); err != nil {
-		p.manager.logger.Warn("policy closed with retained action results", "error", err)
+		p.manager.logger.Warn("policy closed with retained action results", "error", err, "results", p.retainedCompletionSnapshot())
 	}
 	_ = p.vm.Drain(ctx)
 	p.vm.Close()
@@ -290,6 +291,7 @@ func (p *SessionPolicy) send(ctx context.Context, decision behavior.Decision, s 
 		if retainCompletion && errors.Is(err, behavior.ErrEventBackpressure) {
 			p.advance.Lock()
 			p.completedReceipts = append(p.completedReceipts, receipt)
+			p.publishRetainedCompletionsLocked()
 			p.advance.Unlock()
 		}
 	}
@@ -323,6 +325,7 @@ func (p *SessionPolicy) flushCompletedReceipts(ctx context.Context) error {
 		}
 		p.completedReceipts[0] = nil
 		p.completedReceipts = p.completedReceipts[1:]
+		p.publishRetainedCompletionsLocked()
 	}
 	return nil
 }

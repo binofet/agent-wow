@@ -14,47 +14,24 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-func TestExactHealLOSRejectionAllowsFreshSelfHealAfterActualGCD(t *testing.T) {
-	s, f, advance := startHealReceipt(t, false)
-	s.UseHostStandingHealing()
-	failedCount := s.castCount
-	gcd := time.Duration(s.learnedContractsLocked()[healReceiptSpell].GcdMs) * time.Millisecond
-	if gcd <= 0 || gcd >= 3*time.Second || s.nextHeal != s.now().Add(gcd) {
-		t.Fatal("heal dispatch did not retain its learned spell's real GCD", gcd, s.nextHeal)
+func TestExactHealRejectionAllowsDistinctSelfPressAndReconcilesOriginalToken(t *testing.T) {
+	s, f, _ := startHealReceipt(t, false)
+	originalRevision := s.castPresses[0].view.OperationRevision
+	deliverHealReceiptPacket(t, s, opcode.SMSGCastFailed, healingRejectionPacket(opcode.SMSGCastFailed, s.selfGUID, s.castCount, healReceiptSpell).Payload)
+	originalCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat("a", 64)))
+	prior := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: healReceiptSpell}
+	if out, err := s.CastHeal(originalCtx, prior); err != nil || len(f.packets) != 1 || out.GetLastSpellOperation().GetOperationRevision() != originalRevision || out.GetLastSpellOperation().GetPhase() != "server_rejected_no_replay" {
+		t.Fatal("same operation was replayed", out, err)
 	}
-	deliverHealReceiptPacket(t, s, opcode.SMSGCastFailed,
-		healingRejectionPacket(opcode.SMSGCastFailed, s.selfGUID, failedCount, healReceiptSpell).Payload)
-	if s.state.CastPending || s.supportOp.view.Phase != "server_rejected_no_replay" || s.nextHeal != s.now().Add(gcd) {
-		t.Fatal("definite rejected cast was not released or extended a global retry policy", s.stateLocked())
+	changed := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: s.selfGUID, SpellId: healReceiptSpell}
+	if _, err := s.CastHeal(originalCtx, changed); status.Code(err) != codes.InvalidArgument || len(f.packets) != 1 {
+		t.Fatal("same operation changed its packet", err)
 	}
 	f.world.Self.Health = 20
-	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat("a", 64)))
-	request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: s.selfGUID, SpellId: healReceiptSpell}
-	advance(gcd - time.Millisecond)
-	if _, err := s.CastHeal(ctx, request); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 1 {
-		t.Fatal("self heal bypassed the actual GCD", err, f.packets)
-	}
-	advance(time.Millisecond)
-	if _, err := s.CastHeal(ctx, &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: healReceiptSpell}); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 1 {
-		t.Fatal("reused attribution replayed the rejected exact cast", err, f.packets)
-	}
-	options, err := s.HealingOptions(ctx, &emptypb.Empty{})
-	if err != nil || !options.Caster.Ready || len(options.Spells) == 0 {
-		t.Fatal("Joel's rejected heal hid all ready self-healing options beyond the GCD", options, err)
-	}
-	selfObserved := false
-	for _, patient := range options.Patients {
-		selfObserved = selfObserved || patient.Guid == s.selfGUID && patient.Health == 20
-	}
-	if !selfObserved {
-		t.Fatal("injured self omitted from fresh healing observations", options)
-	}
-	result, err := s.CastHeal(ctx, request)
-	if err != nil || !result.CastPending || result.HealAttempts != 2 || result.LastCastTargetGuid != s.selfGUID || s.castCount != failedCount+1 || countPackets(f, opcode.CMSGCastSpell) != 2 {
-		t.Fatal("fresh exact self heal waited for the old target's five-second retry policy", result, err, f.packets)
-	}
-	if f.world.Self.Health != 20 || result.LastSpellOperation.EffectObserved {
-		t.Fatal("new self cast invented a healing effect", result)
+	freshCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat("b", 64)))
+	assertTypedPressAndServerRejection(t, s, f, changed.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(freshCtx, changed) })
+	if f.world.Self.Health != 20 || s.castPresses[0].view.OperationRevision != originalRevision || len(s.castPresses) != 2 {
+		t.Fatal("new button invented health or erased original result", s.stateLocked())
 	}
 }
 

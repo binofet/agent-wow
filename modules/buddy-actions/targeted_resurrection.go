@@ -92,7 +92,11 @@ func observedPlayerTeam(p *worldv1.PlayerState) uint8 {
 func (s *Service) ResurrectOnce(ctx context.Context, r *actionsv1.ResurrectOnceRequest) (*actionsv1.State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetTargetGuid(), "resurrect", func(op *supportAttempt) {
+	target := r.GetCastTargetGuid()
+	if target == 0 {
+		target = r.GetTargetGuid()
+	}
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), target, "resurrect", func(op *supportAttempt) {
 		op.owner = r.GetTargetGuid()
 		spell, known := s.learnedContractsLocked()[r.GetSpellId()]
 		if known && len(spell.Effects) == 1 {
