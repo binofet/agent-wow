@@ -81,6 +81,7 @@ type knockbackMotion struct {
 	root           *knockbackRootControl
 	rooted         bool
 	lastAge        time.Duration
+	landed         *modv1.WorldPacket
 }
 
 // All fields are protected by the Session mutex. A new received order
@@ -214,6 +215,16 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string)
 	}
 	if e.rates.overflow {
 		return movementinfo.Info{}, "rate_queue_overflow"
+	}
+	if k := e.impulse; k != nil && k.root == nil && e.knockbackLandingCurrent(k) && e.s.protocolKnockbackPoseCurrent(ctx, k.lastScope, current) {
+		// A known mode ACK can preserve this original physical endpoint for
+		// another server impulse. Its old timestamp and gameplay proof remain.
+		i, _ := movementinfo.OwnFrame(k.landed.Payload, current.SelfGuid)
+		i.Flags &^= 0x800
+		if k.rooted {
+			i.Flags |= 0x800
+		}
+		return i, ""
 	}
 	if k := e.impulse; k != nil && !k.finished && !k.firstFallFrame && e.s.protocolPoseRefusal(ctx, k.lastScope, current) == "" {
 		if k.contact == nil {
@@ -475,6 +486,7 @@ func (e *engine) advanceKnockback() error {
 		e.s.mu.Lock()
 		if r := e.s.motionReports(k.source); r.order == k.source {
 			r.land = &modv1.WorldPacket{Opcode: op, Payload: wire, TransportScope: k.lastScope}
+			k.landed = r.land
 		}
 		e.s.mu.Unlock()
 	} else {

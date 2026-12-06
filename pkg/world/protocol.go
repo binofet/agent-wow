@@ -82,6 +82,9 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 		incomingControl := e.noteRootControl(op, body)
 		if rootImpulse != nil && incomingControl != nil {
 			rootImpulse.root = &knockbackRootControl{op: op, body: append([]byte(nil), body...), scope: incomingControl, at: p.receivedAt}
+			if rootImpulse.finished {
+				rootImpulse.root.landing = rootImpulse.landed
+			}
 			return false, e.writeKnockbackRoot(rootImpulse)
 		}
 		if replyOp, reply, info, valid := e.movement.acknowledgement(op, body, e.s.state.Character.GUID, e.timestamp()); valid {
