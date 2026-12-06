@@ -55,6 +55,14 @@ func TestReceivedLinearPathKeepsStartSignedNodesAndDestination(t *testing.T) {
 	}
 }
 
+// A rejected newer order does not commit raw fields, but its unread body
+// withdraws the old path's active qualification. History is still exact.
+func retainedPathAfterUnread(before *worldv1.CreatureState) *worldv1.CreatureState {
+	want := proto.Clone(before).(*worldv1.CreatureState)
+	want.Trajectory.LinearPathKnown = false
+	return want
+}
+
 func TestReceivedLinearPathBoundsRetainNoTruncatedPath(t *testing.T) {
 	for _, nodes := range []int{1, 127, 128, 129, maxBlocks} {
 		t.Run(strconv.Itoa(nodes), func(t *testing.T) {
@@ -72,7 +80,7 @@ func TestReceivedLinearPathBoundsRetainNoTruncatedPath(t *testing.T) {
 	s := splineRig(t)
 	before := packet(t, s, opcode.SMSGMonsterMove, linearWords(t, nil)).QuestGivers[0]
 	after := packet(t, s, opcode.SMSGMonsterMove, linearWords(t, make([]uint32, maxBlocks)))
-	if after.MalformedPackets != 1 || !proto.Equal(before, after.QuestGivers[0]) {
+	if after.MalformedPackets != 1 || !proto.Equal(retainedPathAfterUnread(before), after.QuestGivers[0]) {
 		t.Fatal("accepted4097 wire nodes beyond the existing parser bound", after)
 	}
 }
@@ -85,7 +93,7 @@ func TestReceivedLinearPathFullyValidatesAcceptedTail(t *testing.T) {
 			s := splineRig(t)
 			before := packet(t, s, opcode.SMSGMonsterMove, base).QuestGivers[0]
 			after := packet(t, s, opcode.SMSGMonsterMove, bad)
-			if after.MalformedPackets != 1 || !proto.Equal(before, after.QuestGivers[0]) {
+			if after.MalformedPackets != 1 || !proto.Equal(retainedPathAfterUnread(before), after.QuestGivers[0]) {
 				t.Fatal("malformed tail partially replaced prior path", nodes, after)
 			}
 		}
@@ -99,9 +107,87 @@ func TestReceivedLinearPathFullyValidatesAcceptedTail(t *testing.T) {
 		s := splineRig(t)
 		before := packet(t, s, opcode.SMSGMonsterMove, base).QuestGivers[0]
 		after := packet(t, s, opcode.SMSGMonsterMove, bad)
-		if after.MalformedPackets != 1 || !proto.Equal(before, after.QuestGivers[0]) {
+		if after.MalformedPackets != 1 || !proto.Equal(retainedPathAfterUnread(before), after.QuestGivers[0]) {
 			t.Fatal("invalid packed geometry escaped bounded validation", nodes, after)
 		}
+	}
+}
+
+func TestReceivedLinearPathUnreadSupersessionPreservesHistory(t *testing.T) {
+	base := linearWords(t, []uint32{0x00801002})
+	next := linearWords(t, []uint32{0x801ffc00, 0x7fe003ff})
+	for _, tc := range []struct {
+		name     string
+		op       uint32
+		payload  []byte
+		withdraw bool
+	}{
+		{"truncated_keyed_monster", opcode.SMSGMonsterMove, next[:len(next)-1], true},
+		{"truncated_keyed_transport", opcode.SMSGMonsterMoveTransport, append(packedFixture(npcGUID), 0), true},
+		{"truncated_keyed_movement", opcode.MSGMoveHeartbeat, append(packedFixture(npcGUID), 0), true},
+		{"malformed_keyed_lifecycle", opcode.SMSGDestroyObject, append(binary.LittleEndian.AppendUint64(nil, npcGUID), 0, 0), true},
+		{"foreign_keyed_mover", opcode.SMSGMonsterMove, append(packedFixture(npcGUID+1), 0), false},
+		{"undecodable_mover", opcode.SMSGMonsterMove, []byte{0xff}, true},
+		{"undecodable_object_batch", opcode.SMSGUpdateObject, []byte{1, 0}, true},
+		{"undecodable_compressed_batch", opcode.SMSGCompressedUpdateObject, []byte{1, 0}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := splineRig(t)
+			before := packet(t, s, opcode.SMSGMonsterMove, base).QuestGivers[0]
+			if !before.Trajectory.LinearPathKnown {
+				t.Fatal("fixture lacks qualified received path")
+			}
+			after := packet(t, s, tc.op, tc.payload)
+			want := before
+			if tc.withdraw {
+				want = retainedPathAfterUnread(before)
+			}
+			if after.MalformedPackets != 1 || !proto.Equal(want, after.QuestGivers[0]) {
+				t.Fatal("unread supersession changed history or retained active path", after)
+			}
+			// A harmless later value cannot restore a superseded movement proof.
+			after = packet(t, s, opcode.SMSGUpdateObject, deltaFixture(npcGUID, map[int]uint32{unitHealth: 99}))
+			if after.QuestGivers[0].Trajectory.LinearPathKnown == tc.withdraw {
+				t.Fatal("unrelated vitals changed path qualification", after.QuestGivers[0])
+			}
+			if fresh := packet(t, s, opcode.SMSGMonsterMove, next).QuestGivers[0]; !fresh.Trajectory.LinearPathKnown || fresh.Trajectory.NodeCount != 3 {
+				t.Fatal("new complete received order failed to establish its own path", fresh)
+			}
+		})
+	}
+}
+
+func TestReceivedLinearPathUnreadScopeMatchesExistingMovementInvalidation(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(strconv.FormatBool(batch), func(t *testing.T) {
+			s := splineRig(t)
+			other := npcGUID + 1
+			packet(t, s, opcode.SMSGUpdateObject, objectFixture(other, 3, npcFields(2)))
+			path := linearWords(t, []uint32{0x00801002})
+			packet(t, s, opcode.SMSGMonsterMove, path)
+			otherPath := append(packedFixture(other), path[len(packedFixture(npcGUID)):]...)
+			packet(t, s, opcode.SMSGMonsterMove, otherPath)
+			before := creatureLookup(t, s, npcGUID).RequestedCreature
+			otherBefore := creatureLookup(t, s, other).RequestedCreature
+			if !before.Trajectory.LinearPathKnown || !otherBefore.Trajectory.LinearPathKnown {
+				t.Fatal("fixture lacks two qualified paths")
+			}
+			op, payload := uint32(opcode.SMSGMonsterMove), append(packedFixture(npcGUID), 0)
+			if batch {
+				op, payload = opcode.SMSGUpdateObject, []byte{1, 0}
+			}
+			packet(t, s, op, payload)
+			if after := creatureLookup(t, s, npcGUID).RequestedCreature; !proto.Equal(retainedPathAfterUnread(before), after) {
+				t.Fatal("keyed mover history changed or path stayed qualified", after)
+			}
+			wantOther := otherBefore
+			if batch {
+				wantOther = retainedPathAfterUnread(otherBefore)
+			}
+			if after := creatureLookup(t, s, other).RequestedCreature; !proto.Equal(wantOther, after) {
+				t.Fatal("unread failure invalidated the wrong creature scope", after)
+			}
+		})
 	}
 }
 
