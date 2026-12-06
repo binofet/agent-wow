@@ -645,8 +645,17 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local players=obs.players or {}
     local self=players[obs.selfGuid]
     local bound=task.sessionId and task or task.requested
-    if task.kind=="ranged_pull" and (not id(obs.sessionId) or not guid(obs.selfGuid) or not guid(obs.visitId) or not number(obs.mapId)) then
-        return {status=status(task,"waiting_for_ranged_pull_context"),task=task,hold=true}
+    if task.kind=="ranged_pull" then
+        -- Missing context cannot hide a positively observed replacement.
+        if id(obs.sessionId) and obs.sessionId~=bound.sessionId or guid(obs.selfGuid) and obs.selfGuid~=bound.selfGuid then
+            finish(task,"body_changed");pop(task)
+            if state.next then state.retired[state.next.id]="body_changed";state.next=nil end
+            return {status=state.last}
+        end
+        if guid(obs.visitId) and obs.visitId~=bound.visitId or number(obs.mapId) and obs.mapId~=bound.mapId then finish(task,"visit_changed") end
+        if not id(obs.sessionId) or not guid(obs.selfGuid) or not guid(obs.visitId) or not number(obs.mapId) then
+            return {status=status(task,"waiting_for_ranged_pull_context"),task=task,hold=true}
+        end
     end
     if task.parentId and (task.uncertain or task.operation) then
         local phase=task.uncertain and "reconciling_movement_ownership" or "waiting_for_movement_ownership"

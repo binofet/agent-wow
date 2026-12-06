@@ -2,12 +2,86 @@ package world
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
+
+func TestRangedPullKnownReplacementCannotHideBehindMissingContext(t *testing.T) {
+	module, err := os.ReadFile("../../behaviors/encounter-tasks.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise this module boundary itself: the full encounter scheduler can
+	// suppress malformed samples before their task status becomes visible.
+	source := `local encounter_spell_invocation={pending=function()return true end}
+local tasks=(function()
+` + string(module) + `
+end)()
+local current
+return {on_event=function(e)if e.kind=='encounter_observation' then current=e.value end;return tasks.on_event(e)end,
+decide=function(f)local v=tasks.step(current,f,'99',{},false,false);return {task=v.status}end,
+export_state=tasks.export_state,import_state=tasks.import_state}`
+	for _, mode := range []string{"body_visit_missing", "session_self_missing", "visit_self_missing", "map_visit_missing", "only_missing"} {
+		t.Run(mode, func(t *testing.T) {
+			h, err := behavior.NewSession(context.Background(), fallbackSession, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(h.Close)
+			p := &fallbackPolicyTest{t: t, host: h}
+			o := pullBackObservation()
+			o.Players["4"].PositionRevision = 11
+			o.Navigation.BodyMovementSupported = true
+			o.Spells["3018"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true}
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "ranged_pull", "id": "bow", "spellId": 3018, "targetGuid": fallbackGUID(fallbackNPC),
+				"anchor": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10}})
+			switch mode {
+			case "body_visit_missing":
+				o.SelfGuid = 5
+				o.VisitId = 0
+			case "session_self_missing":
+				o.SessionId = "replacement"
+				o.SelfGuid = 0
+			case "visit_self_missing":
+				o.VisitId = 2
+				o.SelfGuid = 0
+			case "map_visit_missing":
+				o.MapId = proto.Uint32(1)
+				o.VisitId = 0
+			case "only_missing":
+				o.SelfGuid = 0
+			}
+			out := p.decide(observeSparseEncounter(t, p, o)).Output
+			task := out["task"].(map[string]any)
+			want := "body_changed"
+			if mode == "visit_self_missing" || mode == "map_visit_missing" {
+				want = "visit_changed"
+			}
+			if mode == "only_missing" {
+				if task["reason"] != nil || task["phase"] != "waiting_for_ranged_pull_context" {
+					t.Fatal(out)
+				}
+			} else if task["reason"] != want {
+				t.Fatal("known replacement was masked", out)
+			}
+			o.SelfGuid, o.SessionId, o.VisitId, o.MapId = 4, fallbackSession, 1, proto.Uint32(0)
+			out = p.decide(observeSparseEncounter(t, p, o)).Output
+			task = out["task"].(map[string]any)
+			if mode == "only_missing" {
+				if task["phase"] != "waiting_for_spell_custody" {
+					t.Fatal("same context failed to resume", out)
+				}
+			} else if task["reason"] != want {
+				t.Fatal("replacement resumed retired task", out)
+			}
+		})
+	}
+}
 
 // The generic Shoot row deliberately has no offense/direct-damage classifier.
 // Ground geometry is a synthetic local lane, not a recorded dungeon route.
