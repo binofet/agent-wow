@@ -309,6 +309,9 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 	placementWorldCurrent := checkedErr == nil && sameGearPlacementWorld(w, checkedWorld)
 	s.mu.Lock()
 	fresh := s.rollSnapshotLocked()
+	if fresh.Reason == "" && (!placementWorldCurrent || fresh.Revision != out.Revision || fresh.VisitId != out.VisitId) {
+		fresh.Reason = "gear_placement_observation_changed"
+	}
 	// Do not attach a query batch to an offer view changed while it was read.
 	if placementWorldCurrent && fresh.Revision == out.Revision && fresh.VisitId == out.VisitId && fresh.Reason == "" {
 		fresh.GearTemplates = map[string]*inventoryv1.GearTemplate{}

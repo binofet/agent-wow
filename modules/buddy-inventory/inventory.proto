@@ -64,6 +64,8 @@ message Operation {
   bool ammo_confirmed = 33;
   ItemEnhancementApplication enhancement = 34;
   GemSocketApplication socketing = 35;
+  uint64 displaced_offhand_item_guid = 36;
+  ItemRef stowed_offhand = 37;
 }
 message State {
   string session_id = 1;
@@ -203,6 +205,7 @@ message EquipGearRequest {
   string session_id = 1; string request_id = 2; uint64 expected_revision = 3; uint64 expected_inventory_revision = 4;
   ItemRef source = 5; uint32 equipment_slot = 6; uint64 expected_equipment_revision = 7;
   uint64 expected_equipped_item_guid = 8; bool require_conservative_upgrade = 9;
+  uint64 expected_offhand_item_guid = 10;
 }
 message SelectAmmoRequest {
   string session_id = 1; string request_id = 2; uint64 expected_revision = 3; uint64 expected_inventory_revision = 4;
