@@ -116,6 +116,8 @@ type KnockbackContact struct {
 }
 
 type knockbackHorizontalStop struct {
+	leaving      []knockbackSupportFace
+	clearExcept  func(Point, Point, []knockbackSupportFace) (bool, error)
 	sweep        func(Point, Point) (knockbackBodyContact, bool, error)
 	impact       *movementinfo.KnockbackImpact
 	continuation bool
@@ -244,7 +246,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		}
 		return h, known, nil
 	}
-	clear := func(a, b Point) (bool, error) {
+	clearExcept := func(a, b Point, leaving []knockbackSupportFace) (bool, error) {
 		if allowDrop {
 			// MAP terrain is single-valued and is separate from VMAP rays.
 			// Crossing it from above blocks the chord even under an unrelated
@@ -266,7 +268,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		if gravity != nil && gravity.impulse {
 			// Collision localization must not turn a sub-centimetre wall chord
 			// into the ordinary spell-LOS short-distance shortcut.
-			clear, err = p.floors.lineOfSightAtMinimum(ctx, a, b, 0)
+			clear, err = p.floors.lineOfSightExcept(ctx, a, b, 0, leaving)
 		} else {
 			clear, err = p.floors.lineOfSight(ctx, a, b)
 		}
@@ -275,6 +277,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		}
 		return surface.Model.Clear(ctx, surface.Transform.Local(a), surface.Transform.Local(b))
 	}
+	clear := func(a, b Point) (bool, error) { return clearExcept(a, b, nil) }
 	if allowDrop {
 		water := func(q Point, top, bottom float32) (float32, bool, error) {
 			return p.deepWaterBetween(ctx, q, top, bottom)
@@ -282,6 +285,7 @@ func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint3
 		if gravity != nil {
 			feet := bodyFootprintFloor(floor)
 			if gravity.impulse {
+				gravity.horizontalStop.clearExcept = clearExcept
 				gravity.horizontalStop.sweep = func(a, b Point) (knockbackBodyContact, bool, error) { return p.floors.knockbackBodyContact(ctx, a, b) }
 				path, err := traceBodyFallWithHorizontalStop(ctx, []BodyMotionSample{{Point: start}}, bearing, speed, gravity.initial, 0, true, floor, clear, water, gravity.horizontalStop)
 				if err != nil {

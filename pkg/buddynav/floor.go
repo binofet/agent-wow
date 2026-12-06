@@ -63,6 +63,10 @@ func (g *floorGeometry) indexBounds(available int) int {
 }
 
 func (g *floorGeometry) ray(ctx context.Context, origin, direction Point, reach float32, anyHit bool) (float32, bool, error) {
+	return g.rayExcept(ctx, origin, direction, reach, anyHit, nil)
+}
+
+func (g *floorGeometry) rayExcept(ctx context.Context, origin, direction Point, reach float32, anyHit bool, excluded func([3]uint32) bool) (float32, bool, error) {
 	end := Point{origin.X + direction.X*reach, origin.Y + direction.Y*reach, origin.Z + direction.Z*reach}
 	lo := Point{min(origin.X, end.X) - .01, min(origin.Y, end.Y) - .01, min(origin.Z, end.Z) - .01}
 	hi := Point{max(origin.X, end.X) + .01, max(origin.Y, end.Y) + .01, max(origin.Z, end.Z) + .01}
@@ -81,7 +85,7 @@ func (g *floorGeometry) ray(ctx context.Context, origin, direction Point, reach 
 		}
 		for _, tri := range g.triangles[i:min(i+floorBlockSize, len(g.triangles))] {
 			t, ok := floorTriangle(origin, direction, g.vertices[tri[0]], g.vertices[tri[1]], g.vertices[tri[2]], best)
-			if ok {
+			if ok && (excluded == nil || !excluded(tri)) {
 				if anyHit {
 					return t, true, nil
 				}
