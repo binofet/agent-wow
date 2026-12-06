@@ -254,10 +254,11 @@ func (f *followCapture) send(ctx context.Context, world *worldWire) (retErr erro
 	defer f.file.Close()
 	defer func() {
 		if errors.Is(retErr, context.Canceled) {
-			if cause := context.Cause(ctx); cause != nil {
+			if cause := followCancellationCause(ctx); cause != nil {
 				retErr = cause
 			}
 		}
+		retErr = followSocketWriteError(ctx, retErr)
 		if f.onEnd != nil {
 			f.onEnd(retErr)
 		}
@@ -317,9 +318,29 @@ func serveFollowCapture(ctx context.Context, feed *followCapture, realmName, lis
 // Cancellation closes the viewer socket to interrupt a blocked write. Only
 // that closure class may yield to the already-signaled stream cause; source
 // terminals and independent write errors keep their original disposition.
+type followParentContextKey struct{}
+
+func followCancellationCause(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	// Keep a separately established malformed-viewer/party failure. Only
+	// cancellation or socket closure can defer to the original parent.
+	if cause != nil && !errors.Is(cause, context.Canceled) && !errors.Is(cause, io.ErrClosedPipe) && !errors.Is(cause, net.ErrClosed) {
+		return cause
+	}
+	// Closing the socket can run before WithCancelCause propagates a parent's
+	// cancellation to its child. Consult the original already-canceled context
+	// instead of letting that closure become the child's terminal cause.
+	if parent, ok := ctx.Value(followParentContextKey{}).(context.Context); ok && parent.Err() != nil {
+		return context.Cause(parent)
+	}
+	return cause
+}
+
 func followSocketWriteError(ctx context.Context, err error) error {
-	if (errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)) && ctx.Err() != nil {
-		return context.Cause(ctx)
+	if errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed) {
+		if cause := followCancellationCause(ctx); cause != nil {
+			return cause
+		}
 	}
 	return err
 }
