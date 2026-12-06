@@ -83,8 +83,12 @@ func TestPatrolObservedCrossingRecommendsExistingQueueWithoutMutatingIt(t *testi
 	// incorrectly gives its age as zero or advances health/sequence.
 	input["nowMs"], input["sequence"] = 2300, "4"
 	patrolNPC(input)["health"] = 900
-	if out = decide(); out["phase"] != "hold" {
-		t.Fatal("duplicate pose refreshed history", out)
+	if out = decide(); out["phase"] != "no_observed_patrol_conflict" {
+		t.Fatal("expired duplicate pose retained a spatial veto", out)
+	}
+	row := input["memory"].(map[string]any)["tracks"].(map[string]any)["100"].(map[string]any)
+	if row["revision"] != "3" || row["atMs"] != float64(1200) || row["continuous"] != false {
+		t.Fatal("duplicate pose refreshed or erased history", row)
 	}
 }
 
