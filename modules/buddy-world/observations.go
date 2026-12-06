@@ -75,6 +75,8 @@ type observations struct {
 func (s observations) clone() observations {
 	s.ownMovement.wire = append([]byte(nil), s.ownMovement.wire...)
 	for i := range s.players {
+		s.players[i].trajectory = s.players[i].trajectory.clone()
+		s.players[i].receivedSplineHeader = s.players[i].receivedSplineHeader.clone()
 		s.players[i].receivedMovement = false
 		clear(s.players[i].receivedMovementWire[:])
 		s.players[i].receivedMovementWireLen = 0
@@ -122,6 +124,8 @@ func (s *observations) target(guid uint64) *observed {
 	}
 	if !s.edited[guid] {
 		copy := *p
+		copy.trajectory = copy.trajectory.clone()
+		copy.receivedSplineHeader = copy.receivedSplineHeader.clone()
 		p = &copy
 		objects[guid] = p
 		s.edited[guid] = true
@@ -284,7 +288,12 @@ func creatureSnapshot(p *observed, s *observations, now time.Time) *worldv1.Crea
 		r.VisibleAuras = p.auras.snapshot(now)
 	}
 	if t := p.trajectory; t.known {
-		r.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: t.duration, AgeMs: uint64(t.elapsed) + age(now, t.at), DestinationKnown: t.destinationKnown, DestinationX: t.destination[0], DestinationY: t.destination[1], DestinationZ: t.destination[2], Cyclic: t.cyclic, TransportRelative: t.relative, TransportGuid: t.transport, TransportSeat: int32(t.seat), Stopped: t.stopped, Flags: t.flags}
+		r.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: t.duration, AgeMs: uint64(t.elapsed) + age(now, t.at), DestinationKnown: t.destinationKnown, DestinationX: t.destination[0], DestinationY: t.destination[1], DestinationZ: t.destination[2], Cyclic: t.cyclic, TransportRelative: t.relative, TransportGuid: t.transport, TransportSeat: int32(t.seat), Stopped: t.stopped, Flags: t.flags, LinearPathKnown: t.linearPathKnown, NodeCount: t.nodeCount}
+		if t.linearPath != nil {
+			for _, node := range t.linearPath.points {
+				r.Trajectory.LinearPath = append(r.Trajectory.LinearPath, &worldv1.CreatureTrajectoryPoint{X: node[0], Y: node[1], Z: node[2]})
+			}
+		}
 	}
 	d, k := observedDistance(*p, s.players[0])
 	r.DistanceToSelfObservedKnown = k
