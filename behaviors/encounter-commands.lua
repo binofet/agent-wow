@@ -25,6 +25,10 @@ local function spell_id(value)
     return type(value) == "number" and value > 0 and value <= 4294967295 and value % 1 == 0 and value or nil
 end
 
+local function observed_dead(target)
+    return target and target.present==true and target.aliveKnown==true and target.alive==false
+end
+
 -- Banish does not break on damage, so it is in the creature's received aura
 -- slots, separate from the native break-on-damage protection list.
 local function banish_aura(target)
@@ -42,6 +46,11 @@ end
 
 local function banish_here(row,obs)
     return row and row.sessionId==obs.sessionId and row.selfGuid==obs.selfGuid and row.visitId==obs.visitId
+end
+
+local function banish_custody(obs,row)
+    local cast=state.banishCast
+    return banish_here(cast,obs) and (cast.slot~=nil or not cast.refused or cast.id==row.id)
 end
 
 local function banish_cleared(auras,slot,revision)
@@ -458,7 +467,7 @@ local function on_event(event,current)
             end
         end
         local banish=state.banishCast
-        if banish and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
+        if banish and not banish.observedOnly and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
            (not banish.actionId or banish.actionId==event.receipt.action_id) and
            (payload.policy_request_id==banish.request or not payload.policy_request_id and banish.actionId==event.receipt.action_id) and
            (payload.target_guid==banish.target and payload.spell_id==banish.spell or
@@ -682,7 +691,7 @@ local function on_event(event,current)
         elseif guid(value.targetGuid) then state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true} end
     elseif value.task == "control" then
         if value.cancel == true or value.enabled == false then
-            if value.auto == true then state.autoPolymorph = false end
+            if value.auto == true and value.technique~="banish" then state.autoPolymorph = false end
             cancel(value,true); return true
         end
         local banish=value.technique=="banish"
@@ -691,10 +700,11 @@ local function on_event(event,current)
         local target = selector(value)
         if not target or value.spellId ~= nil and not spell_id(value.spellId) then return true end
         local group=current and (current.party or {}).group
-        if banish and (value.auto==true or not group or not group.known or not group.inGroup or
+        if banish and (not group or not group.known or not group.inGroup or
            not guid(group.groupGuid) or not guid(group.leaderGuid) or not guid(current.visitId) or
+           not guid(current.selfGuid) or type(current.sessionId)~="string" or #current.sessionId==0 or
            value.spellId and not banish_ranks[value.spellId]) then return true end
-        if value.auto == true then state.autoPolymorph = true end
+        if value.auto == true and not banish then state.autoPolymorph = true end
         local row = {technique=value.technique, targetGuid=target.targetGuid, mark=target.mark, auto=target.auto, spellId=value.spellId,
                      behind=value.behind == nil and control_policy.behind==true or value.behind == true,
                      maintain=value.maintain ~= false}
@@ -761,9 +771,9 @@ local function observed_control(obs, request)
     return false
 end
 
-local function banish_secondary(obs,row)
+local function banish_secondary(obs,row,selected)
     local group=(obs.party or {}).group or {}
-    local id=row.boundGuid
+    local id=selected or row.boundGuid
     local target=(obs.targets or {})[id]
     if not alive(target) or not target.engaged or
        id==obs.observedOwnerFocus or id==obs.activeMeleeTargetGuid or row.visitId~=obs.visitId or
@@ -771,12 +781,12 @@ local function banish_secondary(obs,row)
     local players=obs.players or {}
     local member,leader
     for _,m in ipairs(group.members or {}) do
+        local p=players[m.guid]
+        if p and p.selectedTargetGuid==id and (m.guid==group.leaderGuid or m.guid==(obs.navigation or {}).ownerGuid or
+           math.floor((m.roles or 0)/2)%2==1 or math.floor((m.flags or 0)/2)%2==1) then return false end
         if m.online then
-            local p=players[m.guid]
             if m.guid==obs.selfGuid then member=true end
             if m.guid==group.leaderGuid then leader=alive(p) and p.mapKnown and p.mapId==obs.mapId end
-            if p and p.selectedTargetGuid==id and (m.guid==group.leaderGuid or m.guid==(obs.navigation or {}).ownerGuid or
-               math.floor((m.roles or 0)/2)%2==1 or math.floor((m.flags or 0)/2)%2==1) then return false end
         end
     end
     return member and leader
@@ -792,12 +802,27 @@ local function refresh(obs)
     if banish_here(cast,obs) then
         local target=(obs.targets or {})[cast.target]
         local aura=banish_aura(target)
-        if aura and aura.casterGuid==obs.selfGuid and aura.spellId==cast.spell and
-           later_revision(target.visibleAuras.revision,cast.before) then
+        if observed_dead(target) then state.banishCast=nil
+        elseif aura and aura.casterGuid==obs.selfGuid and aura.spellId==cast.spell and
+           later_revision(target.visibleAuras.revision,cast.revision or cast.before) then
             cast.slot,cast.revision=aura.slot or 0,target.visibleAuras.revision
-        elseif target and target.present and target.aliveKnown and not target.alive or
-               not aura and banish_cleared(target and target.visibleAuras,cast.slot,cast.revision) then
+        elseif not aura and banish_cleared(target and target.visibleAuras,cast.slot,cast.revision) then
             state.banishCast=nil
+        end
+    end
+    -- A received owned aura can predate this policy's cast record. Keep that
+    -- observation in the same single-Banish custody until positive retirement;
+    -- missing/stale snapshots cannot authorize a second cast.
+    if (not banish_here(state.banishCast,obs) or state.banishCast.refused and state.banishCast.slot==nil) and
+       type(obs.sessionId)=="string" and #obs.sessionId>0 and
+       guid(obs.selfGuid) and guid(obs.visitId) then
+        for target,npc in pairs(obs.targets or {}) do
+            local aura=banish_aura(npc)
+            if guid(target) and not observed_dead(npc) and aura and aura.casterGuid==obs.selfGuid then
+                state.banishCast={observedOnly=true,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+                    target=target,spell=aura.spellId,slot=aura.slot or 0,revision=npc.visibleAuras.revision}
+                break
+            end
         end
     end
     local requests = {}
@@ -807,9 +832,13 @@ local function refresh(obs)
             if row.boundGuid then row.visitId = obs.visitId end
         end
         local target = row.visitId == obs.visitId and (obs.targets or {})[row.boundGuid]
-        local dead = target and target.present == true and target.aliveKnown == true and target.alive == false
+        local dead = observed_dead(target)
         if row.auto and (dead or row.visitId ~= obs.visitId) then
-            row.boundGuid,row.visitId,row.controlPending,row.stealthPending = nil,nil,nil,nil
+            row.boundGuid,row.controlPending,row.stealthPending = nil,nil,nil
+            row.auraSlot,row.auraRevision=nil,nil
+            -- Banish's visit binds the opt-in even while no add is selected.
+            if row.technique~="banish" then row.visitId=nil end
+            target=nil
             dead = false
         end
         if row.technique=="banish" then
@@ -919,6 +948,7 @@ local function automatic_target(obs, request, focusGuid)
     if not tactics then return end
     local self = (obs.players or {})[obs.selfGuid]
     if not alive(self) then return end
+    if request.technique=="banish" and not (classes.for_player(self) and (classes.for_player(self).controls or {}).banish) then return end
     local spell = highest_spell(obs, request.technique, request.spellId)
     if not spell or spell.ready == 0 then return end
     local focused,observed,targets = {},{},{}
@@ -933,14 +963,18 @@ local function automatic_target(obs, request, focusGuid)
     for key, target in pairs(obs.targets or {}) do
         local attack = (obs.engagement or {})[key] or {}
         local separation = distance(self,target)
+        -- A protected focus still counts as a threat, not a CC candidate.
+        local eligible=request.technique~="banish" or banish_secondary(obs,request,key)==true and banishable(target)
         targets[key] = {present=target.present,aliveKnown=target.aliveKnown,alive=target.alive,
-            attackable=target.attackable and (not target.healthKnown or (tonumber(target.health) or 0) > 0),
+            attackable=target.attackable and (not target.healthKnown or (tonumber(target.health) or 0) > 0),controlEligible=eligible,
             attackVictimKnown=target.engaged == true and guid(attack.victimGuid) ~= nil,
             attackVictimGuid=attack.victimGuid,attackAgeMs=tonumber(attack.ageMs) or 0,
             healthPercent=target.healthKnown == true and (target.maxHealth or 0) > 0 and (tonumber(target.health) or 0)*100/target.maxHealth or nil,
             inRange=target.mapKnown == true and target.mapId == obs.mapId and separation ~= nil and
                     separation >= (spell.row.minRange or 0) and separation <= (spell.row.maxRange or 0)}
         if target.protected == true then observed[key] = observed[key] or {active=true} end
+        local aura=request.technique=="banish" and banish_aura(target)
+        if aura and not observed_dead(target) then observed[key]={active=true,casterGuid=aura.casterGuid,technique="banish"} end
     end
     local control_policy=classes.control(request.technique)
     if control_policy and control_policy.choose_target then
@@ -948,7 +982,7 @@ local function automatic_target(obs, request, focusGuid)
     end
     local result = tactics.decide({kind="automatic_control",casterGuid=obs.selfGuid,inCombat=true,
         party=obs.party,players=obs.players,mapId=obs.mapId,focusGuid=focusGuid,focusTargets=focused,controlObserved=observed,targets=targets,
-        preferredGuid=request.boundGuid,capabilities={{guid=obs.selfGuid,technique="polymorph",ready=true}}})
+        preferredGuid=request.boundGuid,capabilities={{guid=obs.selfGuid,technique=request.technique,ready=true}}})
     return result.control and result.control.targetGuid
 end
 
@@ -981,14 +1015,16 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         end
     end
     for _, request in ipairs(state.requests) do
-        if request.auto and #frame.pending == 0 and not request.controlActive and not request.controlPending and not request.stealthPending then
+        if request.auto and #frame.pending == 0 and not request.controlActive and not request.controlPending and not request.stealthPending and
+           not (request.technique=="banish" and banish_custody(obs,request)) then
             local target = automatic_target(obs,request,focusGuid)
             if target then request.boundGuid,request.visitId = target,obs.visitId
             else
                 -- A prior automatic choice is not a standing explicit order.
                 -- Keep actual effect/cast/reservation custody above, but do not
                 -- approach or cast at an add that is no longer eligible.
-                request.boundGuid,request.visitId = nil,nil
+                request.boundGuid=nil
+                if request.technique~="banish" then request.visitId=nil end
             end
         end
     end
@@ -1014,12 +1050,11 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         elseif request.technique=="banish" and (not banish_secondary(obs,request) or not alive((obs.targets or {})[focusGuid]) or
                not obs.targets[focusGuid].engaged or target.protected or not classes.for_player(self) or not (classes.for_player(self).controls or {}).banish) then
             status.phase="waiting_for_secondary"
-        elseif request.technique=="banish" and (request.auraSlot~=nil or banish_here(state.banishCast,obs) and
-               (not state.banishCast.refused or state.banishCast.id==request.id)) then
+        elseif request.technique=="banish" and (request.auraSlot~=nil or banish_custody(obs,request)) then
             status.phase=state.banishCast and state.banishCast.refused and "control_cast_refused" or "waiting_for_control_aura"
         elseif request.technique=="banish" and not banishable(target) then
             status.phase = target.template and "ineligible_creature_type" or "waiting_for_creature_template"
-            if not target.template and obs.hostCreatureTemplateQuerySupported==true and guid(obs.worldObservationRevision) and spell and target.attackable and
+            if not request.auto and not target.template and obs.hostCreatureTemplateQuerySupported==true and guid(obs.worldObservationRevision) and spell and target.attackable and
                target.mapKnown and target.mapId==obs.mapId and spell_id(target.entry) and
                (not request.templateRequest or request.templateRetry and later_revision(obs.worldObservationRevision,request.templateRevision)) then
                 local query=action(obs,frame,"query_creature_template",request.boundGuid)
@@ -1156,7 +1191,8 @@ local function import_state(saved)
     for _, row in ipairs(saved.data.requests) do
         if type(row) ~= "table" or type(row.id) ~= "string" or #row.id == 0 or #row.id > 80 or
            (row.technique ~= "polymorph" and row.technique ~= "sap" and row.technique ~= "banish") or not selector(row) or
-           row.technique=="banish" and (row.auto or type(row.sessionId)~="string" or not guid(row.selfGuid) or
+           row.technique=="banish" and (row.auto~=nil and type(row.auto)~="boolean" or row.auto and (row.targetGuid~=nil or row.mark~=nil) or
+               type(row.sessionId)~="string" or not guid(row.selfGuid) or
                not guid(row.groupGuid) or not guid(row.leaderGuid) or not guid(row.visitId) or
                row.templateRequest~=nil and (type(row.templateRequest)~="string" or #row.templateRequest>80 or
                row.templateRevision~=nil and not guid(row.templateRevision) or
@@ -1167,7 +1203,11 @@ local function import_state(saved)
            row.controlPending ~= nil and not spell_id(row.controlPending) then return false end
     end
     local banish=saved.data.banishCast
-    if banish and (type(banish)~="table" or type(banish.id)~="string" or type(banish.request)~="string" or
+    if banish and (type(banish)~="table" or
+       banish.observedOnly~=nil and type(banish.observedOnly)~="boolean" or
+       banish.observedOnly and (banish.id~=nil or banish.request~=nil or banish.actionId~=nil or
+           banish.outcome~=nil or banish.refused~=nil or banish.before~=nil or banish.slot==nil) or
+       not banish.observedOnly and (type(banish.id)~="string" or type(banish.request)~="string") or
        type(banish.sessionId)~="string" or not guid(banish.selfGuid) or not guid(banish.visitId) or
        not guid(banish.target) or not spell_id(banish.spell) or banish.actionId and not guid(banish.actionId) or
        banish.slot~=nil and (type(banish.slot)~="number" or banish.slot<0 or banish.slot>255 or banish.slot%1~=0 or

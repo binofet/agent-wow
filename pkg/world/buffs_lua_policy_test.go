@@ -402,6 +402,7 @@ func TestEncounterOptionalBuffYieldsToDefaultTravelAndMount(t *testing.T) {
 		player.PositionRevision = 205
 	}
 	owner.X, owner.Y, owner.Z = self.X+25, self.Y, self.Z
+	owner.Moving = true // Actual travel retains priority over an optional instant buff.
 	obs.Navigation = &actionsv1.NavigationObservation{OwnerGuid: 3, FollowOwner: owner, FollowFormationSupported: true, GroundNavigationConfigured: true}
 	buff := &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, Capability: "buff", FamilyId: 1243, Rank: 4, TargetRule: "ally", MaxRange: 30}
 	obs.Spells = map[string]*actionsv1.EncounterSpell{
@@ -419,6 +420,7 @@ func TestEncounterOptionalBuffYieldsToDefaultTravelAndMount(t *testing.T) {
 	}
 	self.X, self.Y, self.Z = float32(goal["x"].(float64)), float32(goal["y"].(float64)), float32(goal["z"].(float64))
 	self.PositionRevision++
+	owner.Moving = false
 	obs.Navigation.GroundMount = &actionsv1.FollowMountObservation{Ready: true, OwnerMounted: proto.Bool(true), OwnerGroundSpell: 458, SelfMounted: proto.Bool(false), OwnerMountRevision: 1}
 	action, _ := next().Output["action"].(map[string]any)
 	if action["capability"] != "cast_spell" || action["spellId"] != float64(23229) || action["followMount"] == nil {

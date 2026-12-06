@@ -1005,6 +1005,23 @@ local function quiet_for_mana(view, session_id, encounter)
         threat.attackingSelf == false and threat.attackingParty == false
 end
 
+local function stationary_instant_buff(obs,action)
+    if not action or action.capability~="buff" or action.needsApproach~=false then return false end
+    local spell=(obs.spells or {})[tostring(action.spellId)]
+    -- Known catalog mechanics use proto3 zero for an omitted instant cast time.
+    if not spell or spell.metadataKnown~=true or (spell.castTimeMs or 0)~=0 then return false end
+    local group=((obs.party or {}).group or {})
+    if group.known~=true or group.inGroup~=true then return false end
+    local function stationary(p)
+        return alive(p) and same_map(p,obs.mapId) and p.positionKnown==true and p.positionInferred~=true and
+            p.movementKnown==true and p.moving~=true
+    end
+    -- Formation may follow someone other than the actual group leader.
+    -- Neither that owner nor the caster/leader may be moving or unknown.
+    return stationary((obs.players or {})[obs.selfGuid]) and
+        stationary((obs.players or {})[group.leaderGuid]) and stationary((obs.navigation or {}).followOwner)
+end
+
 local function decide_policy(frame,out)
     if out.encounterOwnership and movement and policy_observation and not out.followFormation and
        not out.focusGuid and not (task_view and task_view.hold) and #frame.pending == 0 and
@@ -1015,10 +1032,12 @@ local function decide_policy(frame,out)
         if not out.portalCatchup and movement.follow_formation then
             out.followFormation = movement.follow_formation(frame, policy_observation, state.sequence)
         end
-        -- A settled formation can be refreshed alongside an in-range buff.
+        -- Instant in-range buffs can share a stationary formation refresh.
+        -- Portal catchup and actual/unknown movement retain travel priority.
         local formation=out.followFormation
         if optional_buff_action and (out.portalCatchup or formation and
-           (not formation.hold or formation.phase=="formation_reaction_delay")) then out.action=nil end
+           (not formation.hold or formation.phase=="formation_reaction_delay") and
+           not stationary_instant_buff(policy_observation,optional_buff_action)) then out.action=nil end
     end
     if transient_tasks and (not task_support_action or task_view and task_view.stationary) and
        not transient_tasks.allow(task_view,policy_observation or observation or {},out.action) then out.action=nil end
