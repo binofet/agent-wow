@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-ÁØ
+£Ú
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
 PlayerState
 guid (Rguid
@@ -656,7 +656,7 @@ cast_count (R	castCount!
 remaining_ms (RremainingMs
 target_guid (R
 targetGuid
-revision (Rrevision"Ã
+revision (Rrevision"à
 CreatureTrajectory
 known (Rknown
 duration_ms (R
@@ -672,7 +672,16 @@ durationMs
  (RtransportGuid%
 transport_seat (RtransportSeat
 stopped (Rstopped
-flags (Rflags"Ô
+flags (Rflags*
+linear_path_known (RlinearPathKnownP
+linear_path (2/.warcraftbuddy.world.v1.CreatureTrajectoryPointR
+linearPath
+
+node_count (R	nodeCount"C
+CreatureTrajectoryPoint
+x (Rx
+y (Ry
+z (Rz"Ô
 QuestLogEntry
 slot (Rslot
 quest_id (RquestId
@@ -971,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-«å
+çå
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1991,7 +2000,7 @@ candidates"­
 EncounterParty3
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
-revision (Rrevision"•
+revision (Rrevision"Ñ
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -2045,7 +2054,8 @@ comboKnown*
 ground_run_speed) (HRgroundRunSpeedˆ5
 selected_target_guid* (HRselectedTargetGuidˆ
 swimming+ (RswimmingB
-detected_range_aura_base_yards, (RdetectedRangeAuraBaseYardsB	
+detected_range_aura_base_yards, (RdetectedRangeAuraBaseYards:
+written_position_revision- (RwrittenPositionRevisionB	
 _map_idB
 _aliveB
 _ground_run_speedB

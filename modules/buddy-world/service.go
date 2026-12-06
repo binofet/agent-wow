@@ -120,6 +120,7 @@ type Service struct {
 	completion                   splineCompletionState
 	worldTransfer                worldTransferObservation
 	knockback                    *modv1.WorldPacket
+	knockbackControlRevision     uint64
 }
 
 func NewService(selfGUID uint64) *Service {
@@ -381,6 +382,8 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			if next.rateOnlyMountTransition() {
 				reason = modcb.BodyUpdateMountState
 			} else if state := next.stationaryStateClass(); state != "" {
+				reason = state
+			} else if state := next.livingPositionClass(); state != "" {
 				reason = state
 			}
 			if !scopeMatchesSelf(packet.TransportScope, current, next.visitRevision) || !current.positionKnown && s.knockback == nil {

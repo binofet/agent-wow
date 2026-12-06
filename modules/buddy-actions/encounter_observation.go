@@ -280,6 +280,7 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 			view.MovementKnown, view.Moving, view.Swimming = true, s.state.Moving, s.swimming
 			view.PositionAgeMs = uint64(max(s.now().Sub(s.posAt).Milliseconds(), 0))
 			view.PositionEstimated, view.PositionInferred = true, false
+			view.WrittenPositionRevision = s.posRevision
 		}
 		if p.AliveKnown {
 			view.Alive = proto.Bool(p.Alive)

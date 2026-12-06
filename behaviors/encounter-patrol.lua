@@ -265,9 +265,113 @@ local function stopped(unit)
     return unit.movementKnown==true and unit.moving~=true or
         type(unit.trajectory)=="table" and unit.trajectory.known==true and unit.trajectory.stopped==true
 end
+-- MONSTER_MOVE reports the whole finite linear path, with quarter-yard
+-- compressed intermediate vertices. Advance along its received geometry by
+-- length/duration. This is an estimate (including receipt-time and packing
+-- uncertainty), never a refreshed position observation or an unseen next leg.
+local path_cache_scope,path_cache=nil,{}
+local function same_path(a,b)
+    if type(a)~="table" or type(b)~="table" or a.duration~=b.duration or a.flags~=b.flags or a.nodes~=b.nodes or
+       type(a.points)~="table" or type(b.points)~="table" or #a.points~=#b.points then return false end
+    for i,p in ipairs(a.points) do
+        local q=b.points[i]
+        if type(p)~="table" or type(q)~="table" or axis(p.x)~=axis(q.x) or axis(p.y)~=axis(q.y) or axis(p.z)~=axis(q.z) then return false end
+    end
+    return true
+end
+local function received_path(unit,now,observed_at,horizon,spec,reference_epoch,guid)
+    local t=unit and unit.trajectory
+    if type(t)~="table" or t.known~=true or t.linearPathKnown~=true or t.stopped==true or
+       t.cyclic==true or t.transportRelative==true or t.destinationKnown~=true or
+       type(t.linearPath)~="table" or not uint(t.nodeCount) or t.nodeCount<1 or t.nodeCount>4096 or
+       #t.linearPath~=t.nodeCount+1 or not uint(now) or not uint(observed_at) or now<observed_at or
+       unit.present~=true or unit.aliveKnown~=true or unit.alive~=true or unit.positionKnown~=true or
+       unit.positionInferred==true or unit.positionEstimated==true or not decimal(unit.positionRevision) then return end
+    -- The producer qualifies only ordinary linear geometry. Do not accept a
+    -- contradictory mode word merely because a caller copied its known bit.
+    local flags=t.flags or 0
+    if not uint(flags) then return end
+    for _,bit in ipairs({0x1000,0x4000,0x08000000}) do
+        if math.floor(flags/bit)%2==1 then flags=flags-bit end
+    end
+    if flags~=0 then return end
+    local duration,age,pose_age=tonumber(t.durationMs),tonumber(t.ageMs or 0),tonumber(unit.positionAgeMs)
+    if not uint(duration) or duration<1 or not uint(age) or not uint(pose_age) or
+       math.abs(age-pose_age)>2 or age>observed_at then return end
+    local epoch=observed_at-age
+    if reference_epoch~=nil then
+        if not uint(reference_epoch) or reference_epoch>now then return end
+        epoch=reference_epoch
+    end
+    local elapsed=now-epoch
+    if elapsed>=duration then return end
+    local identity={duration=duration,flags=t.flags or 0,nodes=t.nodeCount,points=t.linearPath}
+    local cached=guid and path_cache[guid]
+    local points,lengths,total
+    if cached and cached.revision==unit.positionRevision and same_path(cached.identity,identity) then
+        points,lengths,total,identity=cached.points,cached.lengths,cached.total,cached.identity
+    else
+        local raw={}
+        points={}
+        for i,p in ipairs(t.linearPath) do
+            local v=type(p)=="table" and copy(p) or nil
+            if not point(v) then return end
+            raw[i]=v
+            local n=#points
+            if n>0 and distance(points[n],v)==0 then
+                -- Duplicate vertices have no length or turn.
+            elseif n>1 then
+                local a,b=subtract(points[n],points[n-1]),subtract(v,points[n])
+                local cross=(a.y*b.z-a.z*b.y)^2+(a.z*b.x-a.x*b.z)^2+(a.x*b.y-a.y*b.x)^2
+                if cross==0 and dot(a,b)>=0 then points[n]=v else points[n+1]=v end
+            else points[n+1]=v end
+        end
+        lengths,total={},0
+        for i=2,#points do lengths[i]=math.sqrt(distance(points[i-1],points[i]));total=total+lengths[i] end
+        identity.points=raw
+        if guid then path_cache[guid]={revision=unit.positionRevision,identity=identity,points=points,lengths=lengths,total=total} end
+    end
+    local dest={x=axis(t.destinationX),y=axis(t.destinationY),z=axis(t.destinationZ)}
+    if not point(copy(unit)) or not point(dest) or distance(points[1],copy(unit))>.00000001 or
+       distance(points[#points],dest)>.00000001 or total<=0 or
+       total/(duration/1000)>setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed) then return end
+    local limit=math.min(horizon,(duration-elapsed)/1000)
+    local segments,current,velocity={},nil,nil
+    local begin=0
+    for i=2,#points do
+        local finish=begin+lengths[i]/total*duration
+        if lengths[i]>0 and finish>elapsed and begin<elapsed+limit*1000 then
+            local a,b=math.max(begin,elapsed),math.min(finish,elapsed+limit*1000)
+            local delta=subtract(points[i],points[i-1])
+            local function at(ms)
+                local u=(ms-begin)/(finish-begin)
+                return {x=points[i-1].x+delta.x*u,y=points[i-1].y+delta.y*u,z=points[i-1].z+delta.z*u}
+            end
+            local speed=total*1000/duration
+            local v={x=delta.x/lengths[i]*speed,y=delta.y/lengths[i]*speed,z=delta.z/lengths[i]*speed}
+            local from,to=at(a),at(b)
+            if not current then current,velocity=copy(from),v end
+            local previous=segments[#segments]
+            if previous and distance(previous.velocity,v)==0 and distance(previous.to,from)==0 then
+                -- Redundant collinear vertices do not create extra forecast
+                -- turns. Preserve every actual change of direction exactly.
+                previous.to,previous.endSeconds=to,(b-elapsed)/1000
+            else
+                segments[#segments+1]={from=from,to=to,velocity=v,startSeconds=(a-elapsed)/1000,endSeconds=(b-elapsed)/1000}
+            end
+        end
+        begin=finish
+    end
+    if not current then return end
+    current.velocity,current.horizon,current.ageMs=velocity,limit,elapsed
+    current.segments,current.basis=segments,"received_linear_path_estimate"
+    current.pathIdentity=identity
+    return current
+end
 function M.observe(input)
     local obs,now,spec=input.observation,input.nowMs,input.specification
     local key=track_scope(obs)
+    if path_cache_scope~=key then path_cache_scope,path_cache=key,{} end
     local previous=input.memory
     if type(previous)=="table" and previous.scope==key and uint(previous.nowMs) and uint(now) and
        previous.nowMs>now and type(previous.entities)=="table" then
@@ -298,19 +402,53 @@ function M.observe(input)
         if not key or not uint(now) then gap("ingress_clock_or_scope_unknown");return end
         local age=tonumber(unit.positionAgeMs)
         local stationary=stopped(unit)
+        local advertised=kind=="creature" and received_path(unit,now,now,
+            setting(spec,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000,spec,nil,guid)
         local own_written=kind=="player" and guid==obs.selfGuid and unit.positionEstimated==true and
             unit.movementKnown==true and (obs.navigation or {}).motionUnconfirmed~=true
+        local write_revision=own_written and decimal(unit.writtenPositionRevision) and unit.writtenPositionRevision or nil
         if unit.present~=true or unit.aliveKnown~=true or unit.alive~=true or unit.mapKnown~=true or
            (unit.mapId or 0)~=(obs.mapId or 0) or unit.positionKnown~=true or unit.positionInferred==true or
            unit.positionEstimated==true and not own_written or not decimal(unit.positionRevision) or
-           not uint(age) or (age>fresh or age>now) and not stationary or kind=="player" and unit.positionAgeKnown~=true or
+           not uint(age) or (age>fresh or age>now) and not stationary and not advertised or kind=="player" and unit.positionAgeKnown~=true or
            not point(copy(unit)) then gap("pose_unavailable_or_stale");return end
         local p=copy(unit)
         local at=now-age
         if type(old)=="table" and old.kind==kind and old.entry==row.entry and decimal(old.revision) and number(old.atMs) then
-            if newer(old.revision or "0",unit.positionRevision) or
-               old.revision==unit.positionRevision and distance(p,old)~=0 then gap("pose_revision_reused_or_regressed");return end
-            if old.revision==unit.positionRevision then
+            if newer(old.revision or "0",unit.positionRevision) then gap("pose_revision_reused_or_regressed");return end
+            if old.provenance=="client_written" and not own_written and not newer(unit.positionRevision,old.revision) then
+                -- Loss of Actions' written-pose enrichment exposes the old
+                -- World baseline. It is not a new received location.
+                gap("received_baseline_not_newer_than_written");return
+            end
+            local same_source=(old.provenance=="client_written")==own_written and
+                not (own_written and write_revision and not decimal(old.writeRevision))
+            local advanced_write=own_written and same_source and write_revision and decimal(old.writeRevision) and
+                newer(write_revision,old.writeRevision) and old.revision==unit.positionRevision
+            if own_written and same_source and decimal(old.writeRevision) and
+               (not write_revision or newer(old.writeRevision,write_revision)) then gap("written_pose_revision_unknown_or_regressed");return end
+            if same_source and old.revision==unit.positionRevision and not advanced_write and distance(p,old)~=0 then
+                gap("pose_revision_reused_or_regressed");return
+            end
+            if not same_source or own_written and old.revision~=unit.positionRevision then
+                -- A received baseline change is a new reference, not another
+                -- point in the same sequence of locally written inputs.
+                old=nil
+            elseif old.revision==unit.positionRevision and not advanced_write then
+                if advertised then
+                    if old.pathReference and not same_path(old.pathIdentity,advertised.pathIdentity) or not received_path(unit,now,now,
+                        setting(spec,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000,spec,old.atMs,guid) then
+                        gap("received_path_changed_or_expired");return
+                    end
+                    -- An active reported path is independent of finite-
+                    -- difference continuity. Preserve the original raw epoch.
+                    for k,v in pairs(old) do row[k]=v end
+                    row.provenance,row.reportedPoseAgeMs="received",age
+                    row.pathReference,row.pathIdentity=true,advertised.pathIdentity
+                    row.fresh=age<=fresh and age<=now
+                    if not row.fresh then row.continuous=false;row.velocity=nil end
+                    memory.entities[guid]=row;return
+                end
                 if stationary then
                     for k,v in pairs(old) do row[k]=v end
                     -- A current stopped witness keeps the reference usable,
@@ -324,14 +462,17 @@ function M.observe(input)
                 for k,v in pairs(old) do row[k]=v end
                 row.fresh=true;row.reason=nil;memory.entities[guid]=row;return
             end
-            if at<=(old.atMs or 0) then gap("pose_sample_time_not_newer");return end
+            if old and at<=(old.atMs or 0) then gap("pose_sample_time_not_newer");return end
         else old=nil end
         row.x,row.y,row.z=p.x,p.y,p.z
-        row.revision,row.atMs,row.fresh,row.continuous=unit.positionRevision,at,true,true
+        row.revision,row.atMs,row.fresh=unit.positionRevision,at,age<=fresh or stationary
+        row.continuous=row.fresh
+        row.writeRevision=write_revision
         row.provenance=own_written and "client_written" or "received"
-        row.reason="first_pose";row.reportedPoseAgeMs=age
+        row.reason=advertised and "received_path_reference" or "first_pose";row.reportedPoseAgeMs=age
+        if advertised then row.pathReference,row.pathIdentity=true,advertised.pathIdentity end
         local oldAt=old and (old.stationaryReference and old.referenceAtMs or old.atMs)
-        if old and old.continuous==true and number(oldAt) and at>oldAt and now-oldAt<=fresh then
+        if row.fresh and old and old.continuous==true and number(oldAt) and at>oldAt and now-oldAt<=fresh then
             local dt=(at-oldAt)/1000
             local delta=subtract(p,old)
             local speed=math.sqrt(dot(delta,delta))/dt
@@ -341,6 +482,7 @@ function M.observe(input)
                 row.reason=nil;row.velocitySource="finite_difference"
             else row.reason="displacement_outside_sample_speed_bound" end
         elseif old then row.reason="observation_gap" end
+        if advertised then row.measuredVelocity=row.velocity end
         if stationary then
             row.measuredVelocity=row.velocity
             row.velocity={x=0,y=0,z=0};row.velocitySource="observed_stopped"
@@ -352,6 +494,7 @@ function M.observe(input)
     for id,p in pairs(type(obs)=="table" and obs.targets or {}) do observe(id,p,"creature") end
     for id,old in pairs(previous.entities) do
         if not seen[id] then
+            path_cache[id]=nil
             local row={}
             for k,v in pairs(old) do row[k]=v end
             row.fresh,row.continuous,row.velocity,row.reason=false,false,nil,"entity_observation_gap"
@@ -373,7 +516,14 @@ end
 -- Each actor advances from its own reference time; neither memory nor the
 -- observation's XYZ, age or revision is changed. Freshness bounds the age
 -- advance, while lookahead separately bounds the future comparison.
-local function predicted_current(row,unit,now,observed_at,fresh,horizon)
+local function predicted_current(row,unit,now,observed_at,fresh,horizon,spec,map_id)
+    if row.pathReference and row.kind=="creature" and unit and unit.mapKnown==true and
+       (unit.mapId or 0)==map_id and
+       row.revision==unit.positionRevision and point(row) and distance(row,copy(unit))==0 then
+        local path=received_path(unit,now,observed_at,horizon,spec,row.atMs,row.guid)
+        if path and same_path(path.pathIdentity,row.pathIdentity) then path.guid=row.guid;return path end
+        return nil,"received_path_unavailable_or_expired"
+    end
     if not current_reference(row,now,fresh) or not point(row.velocity) then return nil,"velocity_unavailable" end
     local at=row.stationaryReference and row.referenceAtMs or row.atMs
     local age=now-at
@@ -405,7 +555,7 @@ local function predicted_current(row,unit,now,observed_at,fresh,horizon)
         velocity=row.velocity,ageMs=age,horizon=limit,
         basis=row.stationaryReference and "observed_stopped_reference" or "constant_measured_velocity"}
 end
-local function relative_motion(entity,party,radius,horizon)
+local function relative_linear_motion(entity,party,radius,horizon)
     if not entity.velocity or not party.velocity then return end
     local r,v=subtract(entity,party),subtract(entity.velocity,party.velocity)
     local d2,a,b=dot(r,r),dot(v,v),dot(r,v)
@@ -428,10 +578,45 @@ local function relative_motion(entity,party,radius,horizon)
     end
     return out
 end
+local function prediction_segments(p)
+    return p.segments or {{from=copy(p),to={x=p.x+p.velocity.x*p.horizon,y=p.y+p.velocity.y*p.horizon,z=p.z+p.velocity.z*p.horizon},
+        velocity=p.velocity,startSeconds=0,endSeconds=p.horizon}}
+end
+local function relative_motion(entity,party,radius,horizon)
+    local best,initial,danger
+    for _,a in ipairs(prediction_segments(entity)) do
+        for _,b in ipairs(prediction_segments(party)) do
+            local start,finish=math.max(a.startSeconds,b.startSeconds),math.min(a.endSeconds,b.endSeconds,horizon)
+            if finish>start then
+                local function advance(s)
+                    local dt=start-s.startSeconds
+                    return {guid=s.guid,x=s.from.x+s.velocity.x*dt,y=s.from.y+s.velocity.y*dt,z=s.from.z+s.velocity.z*dt,velocity=s.velocity}
+                end
+                local pa,pb=advance(a),advance(b);pb.guid=party.guid
+                local relative=relative_linear_motion(pa,pb,radius,finish-start)
+                if relative then
+                    if not initial then initial=relative end
+                    relative.timeToClosestMs=relative.timeToClosestMs+start*1000
+                    if relative.timeToDangerMs~=nil then
+                        local when=relative.timeToDangerMs+start*1000
+                        if not danger or when<danger then danger=when end
+                    end
+                    if not best or relative.closestDistanceYards<best.closestDistanceYards then best=relative end
+                end
+            end
+        end
+    end
+    if best then
+        best.direction,best.distanceYards,best.closingYardsPerSecond=initial.direction,initial.distanceYards,initial.closingYardsPerSecond
+        best.relativeVelocity=initial.relativeVelocity
+        best.timeToDangerMs=danger
+    end
+    return best
+end
 function M.monitor(input)
     local obs,spec,memory=input.observation,input.specification,input.memory
     local out={phase="observing",entities={},threats={},holdNewPull=false,gameEffectClaimed=false,
-        observationSequence=input.sequence,prediction="age-advanced measured velocity at decision time; bounded horizon, not a witnessed path"}
+        observationSequence=input.sequence,prediction="received finite linear path or measured velocity advanced to decision time; estimated motion, bounded horizon"}
     local key=track_scope(obs)
     if not key or type(memory)~="table" or memory.scope~=key or type(memory.entities)~="table" then
         out.phase="unknown";out.reason="motion_scope_unknown";return out
@@ -449,10 +634,11 @@ function M.monitor(input)
     local predictions,reasons={},{}
     for id,row in pairs(memory.entities) do
         local unit=(row.kind=="player" and obs.players or obs.targets or {})[id]
-        predictions[id],reasons[id]=predicted_current(row,unit,now,memory.nowMs,fresh,horizon)
+        predictions[id],reasons[id]=predicted_current(row,unit,now,memory.nowMs,fresh,horizon,spec,obs.mapId or 0)
     end
     for id,row in pairs(memory.entities) do
         local e={guid=id,kind=row.kind,entry=row.entry,positionRevision=row.revision,previousPositionRevision=row.previousRevision,
+            writtenPositionRevision=row.writeRevision,
             sampleAtMonotonicMs=row.atMs,deltaMs=row.deltaMs,velocity=row.velocity,velocitySource=row.velocitySource,
             poseProvenance=row.provenance,direction="unknown",reason=row.reason,
             fresh=number(row.atMs) and uint(now) and now-row.atMs<=fresh or false,
@@ -465,6 +651,9 @@ function M.monitor(input)
         local predicted=predictions[id]
         if current(row) and not predicted then e.reason=reasons[id] or e.reason end
         if predicted then
+            e.referenceUsable=true
+            e.velocity,e.velocitySource=predicted.velocity,predicted.basis=="received_linear_path_estimate" and "received_path_derivative" or row.velocitySource
+            e.predictedSegments=prediction_segments(predicted)
             e.predictedCurrentPosition=copy(predicted)
             e.predictionAtMonotonicMs,e.predictionAgeMs=now,predicted.ageMs
             e.predictionBasis,e.predictionHorizonMs=predicted.basis,predicted.horizon*1000
@@ -482,10 +671,12 @@ function M.monitor(input)
             if row.kind=="creature" and unit and unit.present==true and unit.alive==true and unit.attackable==true and
                unit.factionTemplateHostileToSelf==true and not e.engaged then
                 if e.timeToDangerMs~=nil then out.holdNewPull=true;out.threats[#out.threats+1]=e end
-                if spec and point(spec.laneStart) and point(spec.laneEnd) and row.velocity and number((input.clearances or {})[id]) then
-                    local endp={x=predicted.x+row.velocity.x*predicted.horizon,y=predicted.y+row.velocity.y*predicted.horizon,z=predicted.z+row.velocity.z*predicted.horizon}
+                if spec and point(spec.laneStart) and point(spec.laneEnd) and predicted.velocity and number((input.clearances or {})[id]) then
                     local width=number(spec.laneWidthYards) and spec.laneWidthYards or 0
-                    e.projectedLaneDistanceYards=math.sqrt(separation(predicted,endp,spec.laneStart,spec.laneEnd))
+                    for _,segment in ipairs(e.predictedSegments) do
+                        local d=math.sqrt(separation(segment.from,segment.to,spec.laneStart,spec.laneEnd))
+                        e.projectedLaneDistanceYards=math.min(e.projectedLaneDistanceYards or math.huge,d)
+                    end
                     if e.projectedLaneDistanceYards<=(input.clearances[id]+width) then
                         e.projectedLaneConflict=true;out.holdNewPull=true
                         if e.timeToDangerMs==nil then out.threats[#out.threats+1]=e end
@@ -537,11 +728,10 @@ function M.spatial(input)
                 local tracked=memory.entities[id]
                 local radius=(input.clearances or {})[id]
                 if not number(radius) then return end
-                local from,projected
+                local from,projected,sweeps
                 if point(e.predictedCurrentPosition) and number(e.predictionHorizonMs) then
                     from=e.predictedCurrentPosition
-                    local future=e.predictionHorizonMs/1000
-                    projected={x=from.x+tracked.velocity.x*future,y=from.y+tracked.velocity.y*future,z=from.z+tracked.velocity.z*future}
+                    sweeps=e.predictedSegments
                 elseif tracked.velocity then
                     -- Current trajectory rejected the old trend. Do not turn
                     -- that failure into clearance from its old source point.
@@ -554,15 +744,17 @@ function M.spatial(input)
                     local reach=unknown_reach(tracked,monitor.predictionAtMonotonicMs,radius,spec,horizon)
                     if motion_hint(unit) and (not reach or separation(self,p,from,from)<=reach*reach) then return end
                 else return end
-                if check_path then
-                    -- Outside danger: do not enter it. Already inside the
-                    -- projected region: do not deepen exposure along the path.
-                    -- Getting nearer to a harmless distant point is allowed.
-                    local minimum=math.min(separation(self,self,from,projected),radius*radius)
-                    if separation(self,p,from,projected)+.000001<minimum then return end
+                sweeps=sweeps or {{from=from,to=projected}}
+                for _,segment in ipairs(sweeps) do
+                    if check_path then
+                        -- Keep every reported turn, not its endpoint chord.
+                        -- Do not enter danger or deepen existing exposure.
+                        local minimum=math.min(separation(self,self,segment.from,segment.to),radius*radius)
+                        if separation(self,p,segment.from,segment.to)+.000001<minimum then return end
+                    end
+                    local clearance=math.sqrt(separation(p,p,segment.from,segment.to))-radius
+                    if not least or clearance<least then least=clearance end
                 end
-                local clearance=math.sqrt(separation(p,p,from,projected))-radius
-                if not least or clearance<least then least=clearance end
             end
         end
         return least

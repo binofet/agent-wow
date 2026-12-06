@@ -982,6 +982,9 @@ message EncounterPlayer {
   // Static DBC detection modifier on a received current own aura.
   // Effective server spell amounts may differ from catalog base points.
   int32 detected_range_aura_base_yards = 44;
+  // Actions' monotonic counter for the actual scoped client-written pose.
+  // Does not replace/refresh the separate raw World position_revision.
+  uint64 written_position_revision = 45;
 }
 // Static tooltip facts from SMSG_CREATURE_QUERY_RESPONSE, never a sighting or a level.
 message EncounterCreatureTemplate {

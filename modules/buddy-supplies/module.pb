@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-มุ
+ฃฺ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"ค
 PlayerState
 guid (Rguid
@@ -656,7 +656,7 @@ cast_count (R	castCount!
 remaining_ms (RremainingMs
 target_guid (R
 targetGuid
-revision (Rrevision"ร
+revision (Rrevision"เ
 CreatureTrajectory
 known (Rknown
 duration_ms (R
@@ -672,7 +672,16 @@ durationMs
  (RtransportGuid%
 transport_seat (RtransportSeat
 stopped (Rstopped
-flags (Rflags"ิ
+flags (Rflags*
+linear_path_known (RlinearPathKnownP
+linear_path (2/.warcraftbuddy.world.v1.CreatureTrajectoryPointR
+linearPath
+
+node_count (R	nodeCount"C
+CreatureTrajectoryPoint
+x (Rx
+y (Ry
+z (Rz"ิ
 QuestLogEntry
 slot (Rslot
 quest_id (RquestId

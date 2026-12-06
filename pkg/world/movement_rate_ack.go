@@ -220,7 +220,9 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 			s.writtenSelfReceiptsLocked(source, current) && s.bodyUpdates.receivedCoverage.covers(source.TransportScope, current)
 		mountPosition := (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) &&
 			s.bodyUpdates.mountPositionCovered(source.TransportScope, current, modsession.IsSettledBodySource(proof))
-		if !completeWritten && !mountPosition {
+		livingPosition := (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) && i.Flags&0xff == 0 &&
+			s.bodyUpdates.livingRatePositionCovered(source.TransportScope, current)
+		if !completeWritten && !mountPosition && !livingPosition {
 			return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
 		}
 	}

@@ -272,7 +272,7 @@ func (e *engine) loop(packets <-chan packet) error {
 	}
 	for {
 		var rateReady <-chan struct{}
-		if len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 || len(e.waterWalk.pending) != 0 {
+		if len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 || len(e.waterWalk.pending) != 0 || e.impulse != nil && e.impulse.root != nil {
 			e.s.mu.Lock()
 			if e.s.bodyUpdates.changed == nil {
 				e.s.bodyUpdates.changed = make(chan struct{})
@@ -283,6 +283,9 @@ func (e *engine) loop(packets <-chan packet) error {
 			err := e.flushCanFlyClears()
 			if err == nil {
 				err = e.flushMovementRates()
+			}
+			if err == nil && e.impulse != nil && e.impulse.root != nil {
+				err = e.writeKnockbackRoot(e.impulse)
 			}
 			e.beforeScopedWrite = nil
 			if err != nil {

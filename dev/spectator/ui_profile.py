@@ -144,6 +144,8 @@ def copy_recount_layout(source, target, from_key, to_key):
     layout["MainWindowVis"] = True
     layout["AutoDeleteNewInstance"] = True
     layout["ConfirmDeleteInstance"] = False
+    layout["ConfirmDeleteGroup"] = False
+    layout["ConfirmDeleteRaid"] = False
     layout["DeleteNewInstanceOnly"] = True
     target_data = {"profileKeys": {to_key: "Copied UI"}, "profiles": {"Copied UI": layout}}
     (target / "Recount.lua").write_text("RecountDB = " + lua_literal(target_data) + "\n")

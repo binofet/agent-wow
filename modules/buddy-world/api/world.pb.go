@@ -4969,8 +4969,16 @@ type CreatureTrajectory struct {
 	TransportSeat     int32                  `protobuf:"varint,11,opt,name=transport_seat,json=transportSeat,proto3" json:"transport_seat,omitempty"`
 	Stopped           bool                   `protobuf:"varint,12,opt,name=stopped,proto3" json:"stopped,omitempty"`
 	Flags             uint32                 `protobuf:"varint,13,opt,name=flags,proto3" json:"flags,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Complete received ground-linear geometry, never a refreshed/estimated pose.
+	// False for unsupported modes. All nodes within the existing4096 wire-node
+	// decoder limit are retained, plus the start point; never truncated.
+	LinearPathKnown bool                       `protobuf:"varint,14,opt,name=linear_path_known,json=linearPathKnown,proto3" json:"linear_path_known,omitempty"`
+	LinearPath      []*CreatureTrajectoryPoint `protobuf:"bytes,15,rep,name=linear_path,json=linearPath,proto3" json:"linear_path,omitempty"`
+	// MONSTER_MOVE wire count excludes the separately encoded start point.
+	// CREATE geometry is not retained; its default count is not a path claim.
+	NodeCount     uint32 `protobuf:"varint,16,opt,name=node_count,json=nodeCount,proto3" json:"node_count,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *CreatureTrajectory) Reset() {
@@ -5094,6 +5102,87 @@ func (x *CreatureTrajectory) GetFlags() uint32 {
 	return 0
 }
 
+func (x *CreatureTrajectory) GetLinearPathKnown() bool {
+	if x != nil {
+		return x.LinearPathKnown
+	}
+	return false
+}
+
+func (x *CreatureTrajectory) GetLinearPath() []*CreatureTrajectoryPoint {
+	if x != nil {
+		return x.LinearPath
+	}
+	return nil
+}
+
+func (x *CreatureTrajectory) GetNodeCount() uint32 {
+	if x != nil {
+		return x.NodeCount
+	}
+	return 0
+}
+
+type CreatureTrajectoryPoint struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	X             float32                `protobuf:"fixed32,1,opt,name=x,proto3" json:"x,omitempty"`
+	Y             float32                `protobuf:"fixed32,2,opt,name=y,proto3" json:"y,omitempty"`
+	Z             float32                `protobuf:"fixed32,3,opt,name=z,proto3" json:"z,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CreatureTrajectoryPoint) Reset() {
+	*x = CreatureTrajectoryPoint{}
+	mi := &file_modules_buddy_world_world_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CreatureTrajectoryPoint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CreatureTrajectoryPoint) ProtoMessage() {}
+
+func (x *CreatureTrajectoryPoint) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_world_world_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CreatureTrajectoryPoint.ProtoReflect.Descriptor instead.
+func (*CreatureTrajectoryPoint) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *CreatureTrajectoryPoint) GetX() float32 {
+	if x != nil {
+		return x.X
+	}
+	return 0
+}
+
+func (x *CreatureTrajectoryPoint) GetY() float32 {
+	if x != nil {
+		return x.Y
+	}
+	return 0
+}
+
+func (x *CreatureTrajectoryPoint) GetZ() float32 {
+	if x != nil {
+		return x.Z
+	}
+	return 0
+}
+
 type QuestLogEntry struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Zero-based server quest-log slot; 0 quest_id means empty.
@@ -5111,7 +5200,7 @@ type QuestLogEntry struct {
 
 func (x *QuestLogEntry) Reset() {
 	*x = QuestLogEntry{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[35]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5123,7 +5212,7 @@ func (x *QuestLogEntry) String() string {
 func (*QuestLogEntry) ProtoMessage() {}
 
 func (x *QuestLogEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[35]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5136,7 +5225,7 @@ func (x *QuestLogEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QuestLogEntry.ProtoReflect.Descriptor instead.
 func (*QuestLogEntry) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{35}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *QuestLogEntry) GetSlot() uint32 {
@@ -5210,7 +5299,7 @@ type BackpackSlot struct {
 
 func (x *BackpackSlot) Reset() {
 	*x = BackpackSlot{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[36]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5222,7 +5311,7 @@ func (x *BackpackSlot) String() string {
 func (*BackpackSlot) ProtoMessage() {}
 
 func (x *BackpackSlot) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[36]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5235,7 +5324,7 @@ func (x *BackpackSlot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackpackSlot.ProtoReflect.Descriptor instead.
 func (*BackpackSlot) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{36}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *BackpackSlot) GetBag() uint32 {
@@ -5340,7 +5429,7 @@ type InventoryBag struct {
 
 func (x *InventoryBag) Reset() {
 	*x = InventoryBag{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[37]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5352,7 +5441,7 @@ func (x *InventoryBag) String() string {
 func (*InventoryBag) ProtoMessage() {}
 
 func (x *InventoryBag) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[37]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5365,7 +5454,7 @@ func (x *InventoryBag) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InventoryBag.ProtoReflect.Descriptor instead.
 func (*InventoryBag) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{37}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *InventoryBag) GetBag() uint32 {
@@ -5440,7 +5529,7 @@ type SkillState struct {
 
 func (x *SkillState) Reset() {
 	*x = SkillState{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[38]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5452,7 +5541,7 @@ func (x *SkillState) String() string {
 func (*SkillState) ProtoMessage() {}
 
 func (x *SkillState) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[38]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5465,7 +5554,7 @@ func (x *SkillState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SkillState.ProtoReflect.Descriptor instead.
 func (*SkillState) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{38}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *SkillState) GetSlot() uint32 {
@@ -5647,7 +5736,7 @@ type SnapshotResponse struct {
 
 func (x *SnapshotResponse) Reset() {
 	*x = SnapshotResponse{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[39]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5659,7 +5748,7 @@ func (x *SnapshotResponse) String() string {
 func (*SnapshotResponse) ProtoMessage() {}
 
 func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[39]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5672,7 +5761,7 @@ func (x *SnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SnapshotResponse.ProtoReflect.Descriptor instead.
 func (*SnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{39}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *SnapshotResponse) GetSelf() *PlayerState {
@@ -6165,7 +6254,7 @@ type CombatEventsRequest struct {
 
 func (x *CombatEventsRequest) Reset() {
 	*x = CombatEventsRequest{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[40]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6177,7 +6266,7 @@ func (x *CombatEventsRequest) String() string {
 func (*CombatEventsRequest) ProtoMessage() {}
 
 func (x *CombatEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[40]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6190,7 +6279,7 @@ func (x *CombatEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CombatEventsRequest.ProtoReflect.Descriptor instead.
 func (*CombatEventsRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{40}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *CombatEventsRequest) GetSessionId() string {
@@ -6239,7 +6328,7 @@ type CombatEvent struct {
 
 func (x *CombatEvent) Reset() {
 	*x = CombatEvent{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[41]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6251,7 +6340,7 @@ func (x *CombatEvent) String() string {
 func (*CombatEvent) ProtoMessage() {}
 
 func (x *CombatEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[41]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6264,7 +6353,7 @@ func (x *CombatEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CombatEvent.ProtoReflect.Descriptor instead.
 func (*CombatEvent) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{41}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *CombatEvent) GetSequence() uint64 {
@@ -6377,7 +6466,7 @@ type CombatEventGap struct {
 
 func (x *CombatEventGap) Reset() {
 	*x = CombatEventGap{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[42]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6389,7 +6478,7 @@ func (x *CombatEventGap) String() string {
 func (*CombatEventGap) ProtoMessage() {}
 
 func (x *CombatEventGap) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[42]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6402,7 +6491,7 @@ func (x *CombatEventGap) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CombatEventGap.ProtoReflect.Descriptor instead.
 func (*CombatEventGap) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{42}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *CombatEventGap) GetFromSequence() uint64 {
@@ -6442,7 +6531,7 @@ type CombatEventsResponse struct {
 
 func (x *CombatEventsResponse) Reset() {
 	*x = CombatEventsResponse{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[43]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6454,7 +6543,7 @@ func (x *CombatEventsResponse) String() string {
 func (*CombatEventsResponse) ProtoMessage() {}
 
 func (x *CombatEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[43]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6467,7 +6556,7 @@ func (x *CombatEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CombatEventsResponse.ProtoReflect.Descriptor instead.
 func (*CombatEventsResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{43}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *CombatEventsResponse) GetSessionId() string {
@@ -6541,7 +6630,7 @@ type PlayerVisibleItem struct {
 
 func (x *PlayerVisibleItem) Reset() {
 	*x = PlayerVisibleItem{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[44]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6553,7 +6642,7 @@ func (x *PlayerVisibleItem) String() string {
 func (*PlayerVisibleItem) ProtoMessage() {}
 
 func (x *PlayerVisibleItem) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[44]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6566,7 +6655,7 @@ func (x *PlayerVisibleItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerVisibleItem.ProtoReflect.Descriptor instead.
 func (*PlayerVisibleItem) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{44}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *PlayerVisibleItem) GetSlot() uint32 {
@@ -6614,7 +6703,7 @@ type PlayerAppearance struct {
 
 func (x *PlayerAppearance) Reset() {
 	*x = PlayerAppearance{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[45]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6626,7 +6715,7 @@ func (x *PlayerAppearance) String() string {
 func (*PlayerAppearance) ProtoMessage() {}
 
 func (x *PlayerAppearance) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[45]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6639,7 +6728,7 @@ func (x *PlayerAppearance) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlayerAppearance.ProtoReflect.Descriptor instead.
 func (*PlayerAppearance) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{45}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *PlayerAppearance) GetGenderKnown() bool {
@@ -6756,7 +6845,7 @@ type MovementRateObservation struct {
 
 func (x *MovementRateObservation) Reset() {
 	*x = MovementRateObservation{}
-	mi := &file_modules_buddy_world_world_proto_msgTypes[46]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6768,7 +6857,7 @@ func (x *MovementRateObservation) String() string {
 func (*MovementRateObservation) ProtoMessage() {}
 
 func (x *MovementRateObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_world_world_proto_msgTypes[46]
+	mi := &file_modules_buddy_world_world_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6781,7 +6870,7 @@ func (x *MovementRateObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MovementRateObservation.ProtoReflect.Descriptor instead.
 func (*MovementRateObservation) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{46}
+	return file_modules_buddy_world_world_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *MovementRateObservation) GetMoveType() uint32 {
@@ -7397,7 +7486,7 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\fremaining_ms\x18\x03 \x01(\rR\vremainingMs\x12\x1f\n" +
 	"\vtarget_guid\x18\x04 \x01(\x04R\n" +
 	"targetGuid\x12\x1a\n" +
-	"\brevision\x18\x05 \x01(\x04R\brevision\"\xc3\x03\n" +
+	"\brevision\x18\x05 \x01(\x04R\brevision\"\xe0\x04\n" +
 	"\x12CreatureTrajectory\x12\x14\n" +
 	"\x05known\x18\x01 \x01(\bR\x05known\x12\x1f\n" +
 	"\vduration_ms\x18\x02 \x01(\rR\n" +
@@ -7413,7 +7502,16 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	" \x01(\x04R\rtransportGuid\x12%\n" +
 	"\x0etransport_seat\x18\v \x01(\x05R\rtransportSeat\x12\x18\n" +
 	"\astopped\x18\f \x01(\bR\astopped\x12\x14\n" +
-	"\x05flags\x18\r \x01(\rR\x05flags\"\xd4\x01\n" +
+	"\x05flags\x18\r \x01(\rR\x05flags\x12*\n" +
+	"\x11linear_path_known\x18\x0e \x01(\bR\x0flinearPathKnown\x12P\n" +
+	"\vlinear_path\x18\x0f \x03(\v2/.warcraftbuddy.world.v1.CreatureTrajectoryPointR\n" +
+	"linearPath\x12\x1d\n" +
+	"\n" +
+	"node_count\x18\x10 \x01(\rR\tnodeCount\"C\n" +
+	"\x17CreatureTrajectoryPoint\x12\f\n" +
+	"\x01x\x18\x01 \x01(\x02R\x01x\x12\f\n" +
+	"\x01y\x18\x02 \x01(\x02R\x01y\x12\f\n" +
+	"\x01z\x18\x03 \x01(\x02R\x01z\"\xd4\x01\n" +
 	"\rQuestLogEntry\x12\x12\n" +
 	"\x04slot\x18\x01 \x01(\rR\x04slot\x12\x19\n" +
 	"\bquest_id\x18\x02 \x01(\rR\aquestId\x12\x14\n" +
@@ -7629,7 +7727,7 @@ func file_modules_buddy_world_world_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_world_world_proto_rawDescData
 }
 
-var file_modules_buddy_world_world_proto_msgTypes = make([]protoimpl.MessageInfo, 47)
+var file_modules_buddy_world_world_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
 var file_modules_buddy_world_world_proto_goTypes = []any{
 	(*PlayerState)(nil),                          // 0: warcraftbuddy.world.v1.PlayerState
 	(*MovementTransportFacts)(nil),               // 1: warcraftbuddy.world.v1.MovementTransportFacts
@@ -7666,47 +7764,48 @@ var file_modules_buddy_world_world_proto_goTypes = []any{
 	(*VisibleCreatureAura)(nil),                  // 32: warcraftbuddy.world.v1.VisibleCreatureAura
 	(*CreatureCast)(nil),                         // 33: warcraftbuddy.world.v1.CreatureCast
 	(*CreatureTrajectory)(nil),                   // 34: warcraftbuddy.world.v1.CreatureTrajectory
-	(*QuestLogEntry)(nil),                        // 35: warcraftbuddy.world.v1.QuestLogEntry
-	(*BackpackSlot)(nil),                         // 36: warcraftbuddy.world.v1.BackpackSlot
-	(*InventoryBag)(nil),                         // 37: warcraftbuddy.world.v1.InventoryBag
-	(*SkillState)(nil),                           // 38: warcraftbuddy.world.v1.SkillState
-	(*SnapshotResponse)(nil),                     // 39: warcraftbuddy.world.v1.SnapshotResponse
-	(*CombatEventsRequest)(nil),                  // 40: warcraftbuddy.world.v1.CombatEventsRequest
-	(*CombatEvent)(nil),                          // 41: warcraftbuddy.world.v1.CombatEvent
-	(*CombatEventGap)(nil),                       // 42: warcraftbuddy.world.v1.CombatEventGap
-	(*CombatEventsResponse)(nil),                 // 43: warcraftbuddy.world.v1.CombatEventsResponse
-	(*PlayerVisibleItem)(nil),                    // 44: warcraftbuddy.world.v1.PlayerVisibleItem
-	(*PlayerAppearance)(nil),                     // 45: warcraftbuddy.world.v1.PlayerAppearance
-	(*MovementRateObservation)(nil),              // 46: warcraftbuddy.world.v1.MovementRateObservation
-	(*v1.TransportScope)(nil),                    // 47: agentwow.module.v1.TransportScope
-	(*v1.ObservedWorldTransfer)(nil),             // 48: agentwow.module.v1.ObservedWorldTransfer
-	(*v1.WorldPacket)(nil),                       // 49: agentwow.module.v1.WorldPacket
-	(*emptypb.Empty)(nil),                        // 50: google.protobuf.Empty
+	(*CreatureTrajectoryPoint)(nil),              // 35: warcraftbuddy.world.v1.CreatureTrajectoryPoint
+	(*QuestLogEntry)(nil),                        // 36: warcraftbuddy.world.v1.QuestLogEntry
+	(*BackpackSlot)(nil),                         // 37: warcraftbuddy.world.v1.BackpackSlot
+	(*InventoryBag)(nil),                         // 38: warcraftbuddy.world.v1.InventoryBag
+	(*SkillState)(nil),                           // 39: warcraftbuddy.world.v1.SkillState
+	(*SnapshotResponse)(nil),                     // 40: warcraftbuddy.world.v1.SnapshotResponse
+	(*CombatEventsRequest)(nil),                  // 41: warcraftbuddy.world.v1.CombatEventsRequest
+	(*CombatEvent)(nil),                          // 42: warcraftbuddy.world.v1.CombatEvent
+	(*CombatEventGap)(nil),                       // 43: warcraftbuddy.world.v1.CombatEventGap
+	(*CombatEventsResponse)(nil),                 // 44: warcraftbuddy.world.v1.CombatEventsResponse
+	(*PlayerVisibleItem)(nil),                    // 45: warcraftbuddy.world.v1.PlayerVisibleItem
+	(*PlayerAppearance)(nil),                     // 46: warcraftbuddy.world.v1.PlayerAppearance
+	(*MovementRateObservation)(nil),              // 47: warcraftbuddy.world.v1.MovementRateObservation
+	(*v1.TransportScope)(nil),                    // 48: agentwow.module.v1.TransportScope
+	(*v1.ObservedWorldTransfer)(nil),             // 49: agentwow.module.v1.ObservedWorldTransfer
+	(*v1.WorldPacket)(nil),                       // 50: agentwow.module.v1.WorldPacket
+	(*emptypb.Empty)(nil),                        // 51: google.protobuf.Empty
 }
 var file_modules_buddy_world_world_proto_depIdxs = []int32{
 	20, // 0: warcraftbuddy.world.v1.PlayerState.mainhand:type_name -> warcraftbuddy.world.v1.EquippedWeapon
 	20, // 1: warcraftbuddy.world.v1.PlayerState.offhand:type_name -> warcraftbuddy.world.v1.EquippedWeapon
 	4,  // 2: warcraftbuddy.world.v1.PlayerState.passenger_movement:type_name -> warcraftbuddy.world.v1.PassengerMovementFacts
-	45, // 3: warcraftbuddy.world.v1.PlayerState.appearance:type_name -> warcraftbuddy.world.v1.PlayerAppearance
-	46, // 4: warcraftbuddy.world.v1.PlayerState.movement_rates:type_name -> warcraftbuddy.world.v1.MovementRateObservation
+	46, // 3: warcraftbuddy.world.v1.PlayerState.appearance:type_name -> warcraftbuddy.world.v1.PlayerAppearance
+	47, // 4: warcraftbuddy.world.v1.PlayerState.movement_rates:type_name -> warcraftbuddy.world.v1.MovementRateObservation
 	1,  // 5: warcraftbuddy.world.v1.MovementInfoFacts.transport:type_name -> warcraftbuddy.world.v1.MovementTransportFacts
 	2,  // 6: warcraftbuddy.world.v1.MovementInfoFacts.jump:type_name -> warcraftbuddy.world.v1.MovementJumpFacts
 	3,  // 7: warcraftbuddy.world.v1.PassengerMovementFacts.info:type_name -> warcraftbuddy.world.v1.MovementInfoFacts
 	3,  // 8: warcraftbuddy.world.v1.OwnMovementFacts.info:type_name -> warcraftbuddy.world.v1.MovementInfoFacts
-	47, // 9: warcraftbuddy.world.v1.OwnMovementFacts.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	47, // 10: warcraftbuddy.world.v1.OwnMotionAuthority.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 9: warcraftbuddy.world.v1.OwnMovementFacts.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 10: warcraftbuddy.world.v1.OwnMotionAuthority.transport_scope:type_name -> agentwow.module.v1.TransportScope
 	8,  // 11: warcraftbuddy.world.v1.OwnMotionAuthority.natural_taxi_endpoint:type_name -> warcraftbuddy.world.v1.NaturalTaxiEndpoint
-	47, // 12: warcraftbuddy.world.v1.CompleteSplineRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	47, // 13: warcraftbuddy.world.v1.SplineCompletionOperation.transport_scope:type_name -> agentwow.module.v1.TransportScope
-	47, // 14: warcraftbuddy.world.v1.SplineCompletionOperation.retirement_scope:type_name -> agentwow.module.v1.TransportScope
-	47, // 15: warcraftbuddy.world.v1.RetireSplineCompletionRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 12: warcraftbuddy.world.v1.CompleteSplineRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 13: warcraftbuddy.world.v1.SplineCompletionOperation.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 14: warcraftbuddy.world.v1.SplineCompletionOperation.retirement_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 15: warcraftbuddy.world.v1.RetireSplineCompletionRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
 	10, // 16: warcraftbuddy.world.v1.SplineCompletionObservation.operation:type_name -> warcraftbuddy.world.v1.SplineCompletionOperation
 	15, // 17: warcraftbuddy.world.v1.SplineCompletionObservation.transfer_adoption:type_name -> warcraftbuddy.world.v1.SplineTransferAdoption
-	48, // 18: warcraftbuddy.world.v1.WorldTransferObservation.core:type_name -> agentwow.module.v1.ObservedWorldTransfer
+	49, // 18: warcraftbuddy.world.v1.WorldTransferObservation.core:type_name -> agentwow.module.v1.ObservedWorldTransfer
 	10, // 19: warcraftbuddy.world.v1.WorldTransferObservation.predecessor_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionOperation
 	7,  // 20: warcraftbuddy.world.v1.WorldTransferObservation.predecessor_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
-	47, // 21: warcraftbuddy.world.v1.WorldTransferObservation.current_scope:type_name -> agentwow.module.v1.TransportScope
-	47, // 22: warcraftbuddy.world.v1.AdoptSplineTransferRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 21: warcraftbuddy.world.v1.WorldTransferObservation.current_scope:type_name -> agentwow.module.v1.TransportScope
+	48, // 22: warcraftbuddy.world.v1.AdoptSplineTransferRequest.transport_scope:type_name -> agentwow.module.v1.TransportScope
 	13, // 23: warcraftbuddy.world.v1.SplineTransferAdoption.transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
 	16, // 24: warcraftbuddy.world.v1.ItemEnhancementState.enchantments:type_name -> warcraftbuddy.world.v1.ItemEnchantmentSlot
 	17, // 25: warcraftbuddy.world.v1.EquipmentSlotState.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
@@ -7717,66 +7816,67 @@ var file_modules_buddy_world_world_proto_depIdxs = []int32{
 	33, // 30: warcraftbuddy.world.v1.CreatureState.active_cast:type_name -> warcraftbuddy.world.v1.CreatureCast
 	31, // 31: warcraftbuddy.world.v1.CreatureState.visible_auras:type_name -> warcraftbuddy.world.v1.VisibleCreatureAuras
 	32, // 32: warcraftbuddy.world.v1.VisibleCreatureAuras.slots:type_name -> warcraftbuddy.world.v1.VisibleCreatureAura
-	17, // 33: warcraftbuddy.world.v1.BackpackSlot.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
-	36, // 34: warcraftbuddy.world.v1.InventoryBag.slots:type_name -> warcraftbuddy.world.v1.BackpackSlot
-	0,  // 35: warcraftbuddy.world.v1.SnapshotResponse.self:type_name -> warcraftbuddy.world.v1.PlayerState
-	0,  // 36: warcraftbuddy.world.v1.SnapshotResponse.owner:type_name -> warcraftbuddy.world.v1.PlayerState
-	30, // 37: warcraftbuddy.world.v1.SnapshotResponse.quest_givers:type_name -> warcraftbuddy.world.v1.CreatureState
-	35, // 38: warcraftbuddy.world.v1.SnapshotResponse.self_quest_log:type_name -> warcraftbuddy.world.v1.QuestLogEntry
-	30, // 39: warcraftbuddy.world.v1.SnapshotResponse.lootable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
-	36, // 40: warcraftbuddy.world.v1.SnapshotResponse.backpack:type_name -> warcraftbuddy.world.v1.BackpackSlot
-	30, // 41: warcraftbuddy.world.v1.SnapshotResponse.owner_target:type_name -> warcraftbuddy.world.v1.CreatureState
-	30, // 42: warcraftbuddy.world.v1.SnapshotResponse.nearby_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
-	25, // 43: warcraftbuddy.world.v1.SnapshotResponse.mailboxes:type_name -> warcraftbuddy.world.v1.GameObjectState
-	25, // 44: warcraftbuddy.world.v1.SnapshotResponse.quest_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 45: warcraftbuddy.world.v1.SnapshotResponse.requested_creature:type_name -> warcraftbuddy.world.v1.CreatureState
-	38, // 46: warcraftbuddy.world.v1.SnapshotResponse.self_skills:type_name -> warcraftbuddy.world.v1.SkillState
-	25, // 47: warcraftbuddy.world.v1.SnapshotResponse.spell_focuses:type_name -> warcraftbuddy.world.v1.GameObjectState
-	25, // 48: warcraftbuddy.world.v1.SnapshotResponse.own_fishing_bobbers:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 49: warcraftbuddy.world.v1.SnapshotResponse.requested_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
-	25, // 50: warcraftbuddy.world.v1.SnapshotResponse.requested_game_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	37, // 51: warcraftbuddy.world.v1.SnapshotResponse.inventory_bags:type_name -> warcraftbuddy.world.v1.InventoryBag
-	30, // 52: warcraftbuddy.world.v1.SnapshotResponse.skinnable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
-	0,  // 53: warcraftbuddy.world.v1.SnapshotResponse.nearby_players:type_name -> warcraftbuddy.world.v1.PlayerState
-	25, // 54: warcraftbuddy.world.v1.SnapshotResponse.nearby_gathering_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 55: warcraftbuddy.world.v1.SnapshotResponse.trainer_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
-	18, // 56: warcraftbuddy.world.v1.SnapshotResponse.self_equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
-	19, // 57: warcraftbuddy.world.v1.SnapshotResponse.own_corpse:type_name -> warcraftbuddy.world.v1.CorpseState
-	23, // 58: warcraftbuddy.world.v1.SnapshotResponse.discovery_anchor:type_name -> warcraftbuddy.world.v1.DiscoveryAnchor
-	19, // 59: warcraftbuddy.world.v1.SnapshotResponse.player_corpses:type_name -> warcraftbuddy.world.v1.CorpseState
-	5,  // 60: warcraftbuddy.world.v1.SnapshotResponse.self_movement_facts:type_name -> warcraftbuddy.world.v1.OwnMovementFacts
-	6,  // 61: warcraftbuddy.world.v1.SnapshotResponse.self_spline_facts:type_name -> warcraftbuddy.world.v1.OwnSplineFacts
-	7,  // 62: warcraftbuddy.world.v1.SnapshotResponse.self_motion_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
-	12, // 63: warcraftbuddy.world.v1.SnapshotResponse.spline_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionObservation
-	13, // 64: warcraftbuddy.world.v1.SnapshotResponse.world_transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
-	24, // 65: warcraftbuddy.world.v1.SnapshotResponse.ground_effects:type_name -> warcraftbuddy.world.v1.SpellGroundEffect
-	25, // 66: warcraftbuddy.world.v1.SnapshotResponse.summoning_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
-	30, // 67: warcraftbuddy.world.v1.SnapshotResponse.selected_creature_outside_nearby:type_name -> warcraftbuddy.world.v1.CreatureState
-	25, // 68: warcraftbuddy.world.v1.SnapshotResponse.moving_transports:type_name -> warcraftbuddy.world.v1.GameObjectState
-	41, // 69: warcraftbuddy.world.v1.CombatEventsResponse.events:type_name -> warcraftbuddy.world.v1.CombatEvent
-	42, // 70: warcraftbuddy.world.v1.CombatEventsResponse.gaps:type_name -> warcraftbuddy.world.v1.CombatEventGap
-	44, // 71: warcraftbuddy.world.v1.PlayerAppearance.visible_items:type_name -> warcraftbuddy.world.v1.PlayerVisibleItem
-	28, // 72: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:input_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest
-	11, // 73: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:input_type -> warcraftbuddy.world.v1.RetireSplineCompletionRequest
-	14, // 74: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:input_type -> warcraftbuddy.world.v1.AdoptSplineTransferRequest
-	9,  // 75: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:input_type -> warcraftbuddy.world.v1.CompleteSplineRequest
-	40, // 76: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:input_type -> warcraftbuddy.world.v1.CombatEventsRequest
-	21, // 77: warcraftbuddy.world.v1.BuddyWorld.Snapshot:input_type -> warcraftbuddy.world.v1.SnapshotRequest
-	22, // 78: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:input_type -> warcraftbuddy.world.v1.ClientMovementRequest
-	49, // 79: warcraftbuddy.world.v1.BuddyWorld.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	29, // 80: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:output_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse
-	12, // 81: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
-	12, // 82: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
-	12, // 83: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
-	43, // 84: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:output_type -> warcraftbuddy.world.v1.CombatEventsResponse
-	39, // 85: warcraftbuddy.world.v1.BuddyWorld.Snapshot:output_type -> warcraftbuddy.world.v1.SnapshotResponse
-	50, // 86: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:output_type -> google.protobuf.Empty
-	50, // 87: warcraftbuddy.world.v1.BuddyWorld.OnPacket:output_type -> google.protobuf.Empty
-	80, // [80:88] is the sub-list for method output_type
-	72, // [72:80] is the sub-list for method input_type
-	72, // [72:72] is the sub-list for extension type_name
-	72, // [72:72] is the sub-list for extension extendee
-	0,  // [0:72] is the sub-list for field type_name
+	35, // 33: warcraftbuddy.world.v1.CreatureTrajectory.linear_path:type_name -> warcraftbuddy.world.v1.CreatureTrajectoryPoint
+	17, // 34: warcraftbuddy.world.v1.BackpackSlot.enhancement_details:type_name -> warcraftbuddy.world.v1.ItemEnhancementState
+	37, // 35: warcraftbuddy.world.v1.InventoryBag.slots:type_name -> warcraftbuddy.world.v1.BackpackSlot
+	0,  // 36: warcraftbuddy.world.v1.SnapshotResponse.self:type_name -> warcraftbuddy.world.v1.PlayerState
+	0,  // 37: warcraftbuddy.world.v1.SnapshotResponse.owner:type_name -> warcraftbuddy.world.v1.PlayerState
+	30, // 38: warcraftbuddy.world.v1.SnapshotResponse.quest_givers:type_name -> warcraftbuddy.world.v1.CreatureState
+	36, // 39: warcraftbuddy.world.v1.SnapshotResponse.self_quest_log:type_name -> warcraftbuddy.world.v1.QuestLogEntry
+	30, // 40: warcraftbuddy.world.v1.SnapshotResponse.lootable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
+	37, // 41: warcraftbuddy.world.v1.SnapshotResponse.backpack:type_name -> warcraftbuddy.world.v1.BackpackSlot
+	30, // 42: warcraftbuddy.world.v1.SnapshotResponse.owner_target:type_name -> warcraftbuddy.world.v1.CreatureState
+	30, // 43: warcraftbuddy.world.v1.SnapshotResponse.nearby_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
+	25, // 44: warcraftbuddy.world.v1.SnapshotResponse.mailboxes:type_name -> warcraftbuddy.world.v1.GameObjectState
+	25, // 45: warcraftbuddy.world.v1.SnapshotResponse.quest_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 46: warcraftbuddy.world.v1.SnapshotResponse.requested_creature:type_name -> warcraftbuddy.world.v1.CreatureState
+	39, // 47: warcraftbuddy.world.v1.SnapshotResponse.self_skills:type_name -> warcraftbuddy.world.v1.SkillState
+	25, // 48: warcraftbuddy.world.v1.SnapshotResponse.spell_focuses:type_name -> warcraftbuddy.world.v1.GameObjectState
+	25, // 49: warcraftbuddy.world.v1.SnapshotResponse.own_fishing_bobbers:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 50: warcraftbuddy.world.v1.SnapshotResponse.requested_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
+	25, // 51: warcraftbuddy.world.v1.SnapshotResponse.requested_game_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	38, // 52: warcraftbuddy.world.v1.SnapshotResponse.inventory_bags:type_name -> warcraftbuddy.world.v1.InventoryBag
+	30, // 53: warcraftbuddy.world.v1.SnapshotResponse.skinnable_corpses:type_name -> warcraftbuddy.world.v1.CreatureState
+	0,  // 54: warcraftbuddy.world.v1.SnapshotResponse.nearby_players:type_name -> warcraftbuddy.world.v1.PlayerState
+	25, // 55: warcraftbuddy.world.v1.SnapshotResponse.nearby_gathering_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 56: warcraftbuddy.world.v1.SnapshotResponse.trainer_creatures:type_name -> warcraftbuddy.world.v1.CreatureState
+	18, // 57: warcraftbuddy.world.v1.SnapshotResponse.self_equipment:type_name -> warcraftbuddy.world.v1.EquipmentSlotState
+	19, // 58: warcraftbuddy.world.v1.SnapshotResponse.own_corpse:type_name -> warcraftbuddy.world.v1.CorpseState
+	23, // 59: warcraftbuddy.world.v1.SnapshotResponse.discovery_anchor:type_name -> warcraftbuddy.world.v1.DiscoveryAnchor
+	19, // 60: warcraftbuddy.world.v1.SnapshotResponse.player_corpses:type_name -> warcraftbuddy.world.v1.CorpseState
+	5,  // 61: warcraftbuddy.world.v1.SnapshotResponse.self_movement_facts:type_name -> warcraftbuddy.world.v1.OwnMovementFacts
+	6,  // 62: warcraftbuddy.world.v1.SnapshotResponse.self_spline_facts:type_name -> warcraftbuddy.world.v1.OwnSplineFacts
+	7,  // 63: warcraftbuddy.world.v1.SnapshotResponse.self_motion_authority:type_name -> warcraftbuddy.world.v1.OwnMotionAuthority
+	12, // 64: warcraftbuddy.world.v1.SnapshotResponse.spline_completion:type_name -> warcraftbuddy.world.v1.SplineCompletionObservation
+	13, // 65: warcraftbuddy.world.v1.SnapshotResponse.world_transfer:type_name -> warcraftbuddy.world.v1.WorldTransferObservation
+	24, // 66: warcraftbuddy.world.v1.SnapshotResponse.ground_effects:type_name -> warcraftbuddy.world.v1.SpellGroundEffect
+	25, // 67: warcraftbuddy.world.v1.SnapshotResponse.summoning_objects:type_name -> warcraftbuddy.world.v1.GameObjectState
+	30, // 68: warcraftbuddy.world.v1.SnapshotResponse.selected_creature_outside_nearby:type_name -> warcraftbuddy.world.v1.CreatureState
+	25, // 69: warcraftbuddy.world.v1.SnapshotResponse.moving_transports:type_name -> warcraftbuddy.world.v1.GameObjectState
+	42, // 70: warcraftbuddy.world.v1.CombatEventsResponse.events:type_name -> warcraftbuddy.world.v1.CombatEvent
+	43, // 71: warcraftbuddy.world.v1.CombatEventsResponse.gaps:type_name -> warcraftbuddy.world.v1.CombatEventGap
+	45, // 72: warcraftbuddy.world.v1.PlayerAppearance.visible_items:type_name -> warcraftbuddy.world.v1.PlayerVisibleItem
+	28, // 73: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:input_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateRequest
+	11, // 74: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:input_type -> warcraftbuddy.world.v1.RetireSplineCompletionRequest
+	14, // 75: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:input_type -> warcraftbuddy.world.v1.AdoptSplineTransferRequest
+	9,  // 76: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:input_type -> warcraftbuddy.world.v1.CompleteSplineRequest
+	41, // 77: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:input_type -> warcraftbuddy.world.v1.CombatEventsRequest
+	21, // 78: warcraftbuddy.world.v1.BuddyWorld.Snapshot:input_type -> warcraftbuddy.world.v1.SnapshotRequest
+	22, // 79: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:input_type -> warcraftbuddy.world.v1.ClientMovementRequest
+	50, // 80: warcraftbuddy.world.v1.BuddyWorld.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	29, // 81: warcraftbuddy.world.v1.BuddyWorld.QueryMovingTransportTemplate:output_type -> warcraftbuddy.world.v1.QueryMovingTransportTemplateResponse
+	12, // 82: warcraftbuddy.world.v1.BuddyWorld.RetireSplineCompletion:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
+	12, // 83: warcraftbuddy.world.v1.BuddyWorld.AdoptSplineTransfer:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
+	12, // 84: warcraftbuddy.world.v1.BuddyWorld.CompleteSpline:output_type -> warcraftbuddy.world.v1.SplineCompletionObservation
+	44, // 85: warcraftbuddy.world.v1.BuddyWorld.CombatEvents:output_type -> warcraftbuddy.world.v1.CombatEventsResponse
+	40, // 86: warcraftbuddy.world.v1.BuddyWorld.Snapshot:output_type -> warcraftbuddy.world.v1.SnapshotResponse
+	51, // 87: warcraftbuddy.world.v1.BuddyWorld.ObserveClientMovement:output_type -> google.protobuf.Empty
+	51, // 88: warcraftbuddy.world.v1.BuddyWorld.OnPacket:output_type -> google.protobuf.Empty
+	81, // [81:89] is the sub-list for method output_type
+	73, // [73:81] is the sub-list for method input_type
+	73, // [73:73] is the sub-list for extension type_name
+	73, // [73:73] is the sub-list for extension extendee
+	0,  // [0:73] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_world_world_proto_init() }
@@ -7790,16 +7890,16 @@ func file_modules_buddy_world_world_proto_init() {
 	file_modules_buddy_world_world_proto_msgTypes[30].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[31].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[32].OneofWrappers = []any{}
-	file_modules_buddy_world_world_proto_msgTypes[44].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[45].OneofWrappers = []any{}
 	file_modules_buddy_world_world_proto_msgTypes[46].OneofWrappers = []any{}
+	file_modules_buddy_world_world_proto_msgTypes[47].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_world_world_proto_rawDesc), len(file_modules_buddy_world_world_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   47,
+			NumMessages:   48,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
