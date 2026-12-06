@@ -169,6 +169,10 @@ func (p *SessionPolicy) Step(ctx context.Context, input map[string]any, resolve 
 		p.advance.Unlock()
 		return nil, nil, status.Error(codes.FailedPrecondition, "policy action dispatch is in progress")
 	}
+	if err := p.recoverWatchdogLocked(ctx); err != nil {
+		p.advance.Unlock()
+		return nil, nil, err
+	}
 	if err := p.flushRejectedReceipt(ctx); err != nil {
 		p.advance.Unlock()
 		return nil, nil, err
@@ -294,4 +298,53 @@ func (p *SessionPolicy) Reload(ctx context.Context, source, expectedRevision str
 		p.publishTradeConsent(source, revision)
 	}
 	return revision, err
+}
+
+// A new host step may replace only a decide-watchdog-fenced VM. Never rerun
+// the failed input: Reload imports the last committed checkpoint, preserves the
+// Go reservation ledger and replays retained events before this step decides.
+func (p *SessionPolicy) recoverWatchdogLocked(ctx context.Context) error {
+	if !p.vm.RecoverableWatchdog() {
+		return nil
+	}
+	state := p.vm.Status()
+	current := func() (func(), error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if p.lifetime.Err() != nil {
+			return nil, behavior.ErrSessionClosed
+		}
+		if p.dispatchDone != nil {
+			return nil, status.Error(codes.FailedPrecondition, "policy action dispatch is in progress")
+		}
+		m := p.manager
+		m.mu.Lock()
+		if !m.started || m.closing || m.preparing || m.prepared || m.err != nil || m.ctx.Err() != nil ||
+			m.policy != p || filepath.Base(m.dir) != state.SessionID ||
+			strconv.FormatUint(m.session.Identity.CharacterGUID, 10) != p.body {
+			m.mu.Unlock()
+			return nil, status.Error(codes.FailedPrecondition, "policy session ownership changed during watchdog recovery")
+		}
+		for _, inst := range m.instances {
+			if !m.invocationAllowed(inst, true) {
+				m.mu.Unlock()
+				return nil, status.Error(codes.FailedPrecondition, "policy module unavailable during watchdog recovery")
+			}
+		}
+		return m.mu.Unlock, nil
+	}
+	release, err := current()
+	if err != nil {
+		return err
+	}
+	release()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(p.lifetime, cancel)
+	defer stop()
+	// Same-source VM recovery has no host reload side effects: keep existing
+	// movement-point intent, and never call a game method or clear geometry.
+	_, err = p.vm.RecoverWatchdog(ctx, p.source, state.Revision, current)
+	return err
 }

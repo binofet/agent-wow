@@ -112,8 +112,11 @@ func (v *sessionVM) execute(parent context.Context, fn *lua.LFunction, args ...l
 	v.state.SetContext(ctx)
 	defer v.state.RemoveContext()
 	err := v.state.CallByParam(lua.P{Fn: fn, NRet: 1, Protect: true}, args...)
+	if parent.Err() != nil {
+		return parent.Err()
+	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return fmt.Errorf("%w (%s configured): %w", ErrExecutionBudget, v.executionLimit, ctx.Err())
 	}
 	return err
 }

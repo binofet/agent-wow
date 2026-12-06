@@ -209,7 +209,10 @@ func (p *SessionPolicy) enqueueCapturedObservation(ctx context.Context, event be
 		// Apply buffered events before retrying the unwritten observation.
 		// This does not re-run an action or skip an earlier receipt.
 		p.advance.Lock()
-		drainErr := p.vm.Drain(ctx)
+		drainErr := p.recoverWatchdogLocked(ctx)
+		if drainErr == nil {
+			drainErr = p.vm.Drain(ctx)
+		}
 		p.advance.Unlock()
 		if drainErr != nil {
 			return 0, drainErr
