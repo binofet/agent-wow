@@ -208,3 +208,28 @@ func TestFollowMountRevalidatesTheBodyAndActualOwner(t *testing.T) {
 		})
 	}
 }
+
+func TestGroundMountAdmitsCompleteCrowdAndChecksTheLastObservedAttacker(t *testing.T) {
+	for _, sample := range []string{"complete_town", "incomplete_town", "last_row_attacker"} {
+		t.Run(sample, func(t *testing.T) {
+			s, f, _, ctx, _ := targetMovementFixture(t)
+			toggle(t, s, true)
+			learnSpells(s, 23238)
+			mountForTravel(t, s, f.world.Owner, 23240)
+			w := f.world
+			w.NearbyCreaturesComplete = sample != "incomplete_town"
+			for i := 0; i < 45; i++ {
+				w.NearbyCreatures = append(w.NearbyCreatures, &worldv1.CreatureState{Guid: 0xf130000000000000 + uint64(i+1), Present: true, MapKnown: true, MapId: w.Self.MapId, HealthKnown: true, Health: 300, AliveKnown: true, Alive: true})
+			}
+			if sample == "last_row_attacker" {
+				last := w.NearbyCreatures[len(w.NearbyCreatures)-1]
+				last.AttackVictimKnown = true
+				last.AttackVictimGuid = s.selfGUID
+			}
+			view := s.followMountObservationLocked(ctx, w)
+			if view.Ready != (sample == "complete_town") {
+				t.Fatalf("%s: ready=%v", sample, view.Ready)
+			}
+		})
+	}
+}

@@ -202,7 +202,8 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 	if me.GetPositionInferred() && (!s.hasCurrentClientPoseLocked(w) || s.swimming || s.paidTaxiBodyHeld(w)) {
 		return v
 	}
-	if len(w.NearbyCreatures) > 32 || s.hasObservedSelfAttackerLocked(w) || s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() || s.clientControlLost || s.clientControlRestoring ||
+	// Larger city snapshots still contain every observed potential attacker when World confirms coverage.
+	if len(w.NearbyCreatures) > 32 && !w.NearbyCreaturesComplete || s.hasObservedSelfAttackerLocked(w) || s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() || s.clientControlLost || s.clientControlRestoring ||
 		(me.UnitFlags|owner.UnitFlags)&0x80000 != 0 || (me.UnitFlags_2|owner.UnitFlags_2)&movementflags.ForcedOrFeign != 0 ||
 		safePlayerMovementFlags(w, s.selfGUID, movementflags.GroundCompatible, ownerMode, s.groundTravelUnitFlags, s.ownerGUID) != "" ||
 		v.SelfRunSpeed == nil || v.OwnerRunSpeed == nil || !me.HealthKnown || me.Health == 0 || !channelstate.Idle(me) {
