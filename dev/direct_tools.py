@@ -525,7 +525,7 @@ class DirectTools:
                  allowed=lambda: False, cancelled=lambda: False, request_id=None,
                  helpers=None, runner=None, max_bytes=8 * 1024 * 1024, execution_ms=1000, context=None,
                  gm_allowed=lambda: False, chat_session_id=None, chat_cursor=None,
-                 owner_allowed=lambda: False, receipt_root=None, follow_prepare=None, gm_owner_request=None):
+                 owner_allowed=lambda: False, receipt_root=None, follow_prepare=None, gm_owner_request=None, gm_guid=GM_ACTOR_GUID):
         require(isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", session_id),
                 "explicit_session_required")
         require(str(self_guid).isdigit() and 0 < int(self_guid) < 2**48, "explicit_actor_required")
@@ -534,6 +534,9 @@ class DirectTools:
         require(chat_session_id is None or isinstance(chat_session_id, str)
                 and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", chat_session_id), "invalid_chat_session_binding")
         require(chat_cursor is None or self._valid_chat_cursor(chat_cursor), "invalid_host_chat_cursor")
+        require(isinstance(gm_guid,str) and re.fullmatch(r'[1-9][0-9]{0,14}',gm_guid)
+                and int(gm_guid)<2**48, 'explicit_gm_actor_binding_required')
+        self.gm_guid=gm_guid
         self.rpc, self.session_id, self.self_guid = rpc, session_id, str(self_guid)
         require(gm_owner_request is None or isinstance(gm_owner_request, dict)
                 and isinstance(gm_owner_request.get('request'), dict)
@@ -573,7 +576,7 @@ class DirectTools:
 
     def _authorise_gm(self):
         self._authorise()
-        require(self.self_guid == GM_ACTOR_GUID and self.gm_allowed() is True,
+        require(self.self_guid == self.gm_guid and self.gm_allowed() is True,
                 "current_owner_gm_authority_required")
 
     def _authorise_owner(self):
@@ -845,7 +848,7 @@ class DirectTools:
                     "tuning_discovery_is_read_only_use_tuning_and_optional_offset_limit_only")
             require(result.get("sourceKnown") is True and isinstance(result.get("source"), str),
                     "attached_source_unavailable")
-            require(self.self_guid != "87", "ordinary_attached_numeric_tuning_only")
+            require(self.self_guid != self.gm_guid, "ordinary_attached_numeric_tuning_only")
             source = result["source"]
             rows, count, rejected = _lua_numeric_tuning(source, args["tuning"])
             if "tuning_field" in args:
@@ -924,7 +927,7 @@ class DirectTools:
             return dict(sessionId=self.session_id, characterGuid=self.self_guid,
                         revision=sha(result["source"].encode()), saved=saved,
                         sourceKnown=True, gameplayDispatched=False)
-        if self.self_guid != "87":
+        if self.self_guid != self.gm_guid:
             result["pureTestContract"] = self._policy_test_contract()
         return self._project(result, args, force=True, force_keys=("source",))
 
@@ -949,7 +952,7 @@ class DirectTools:
     def _policy_patch(self, args):
         """Patch the exact accepted bundle internally; no workspace copy or replacement file."""
         self._authorise()
-        require(self.self_guid != "87", "ordinary_attached_policy_patch_only")
+        require(self.self_guid != self.gm_guid, "ordinary_attached_policy_patch_only")
         expected = args.get("expected_revision")
         require(isinstance(expected, str) and re.fullmatch(r"[a-f0-9]{64}", expected),
                 "current_attached_revision_required: read policy_show metadata first")
@@ -1685,24 +1688,31 @@ end}
         return dict(valid=True, decision=json.loads(reply.stdout), sourceSHA256=sha(source),
                     executionMs=self.execution_ms, gameplayDispatched=False)
 
+    def _gm_profile(self):
+        return self.root / 'data/converse' / ('lotharen' if self.gm_guid==GM_ACTOR_GUID else 'gm-'+self.gm_guid)
+
     def _gm_folder(self, task_id):
-        require(self.self_guid == "87" and isinstance(task_id, str) and
+        require(self.self_guid == self.gm_guid and isinstance(task_id, str) and
                 re.fullmatch(r"direct-[a-f0-9]{24}", task_id), "bound_gm_task_id_required")
-        return self.root / "data/converse/lotharen/gm-tasks" / task_id
+        return self._gm_profile() / "gm-tasks" / task_id
 
     def _gm_config(self):
-        return json.loads((self.root / "data/converse/lotharen/gm-transport.json").read_text())
+        config=json.loads((self._gm_profile() / 'gm-transport.json').read_text())
+        if self.gm_guid!=GM_ACTOR_GUID:
+            require(config.get('gmGuid',self.gm_guid)==self.gm_guid,'configured_gm_actor_binding_conflicts')
+            config['gmGuid']=self.gm_guid
+        return config
 
     def _gm_identity(self, data):
         require(isinstance(data, dict) and data.get("identity") ==
-                dict(sessionId=self.session_id, guid="87", rpcUrl=self.rpc.url),
+                dict(sessionId=self.session_id, guid=self.gm_guid, rpcUrl=self.rpc.url),
                 "gm_task_body_binding_changed")
 
     def _current_gm_task(self, gm):
         # The maintained writer, never a model-supplied path, identifies the
         # one existing task. Its folder can be nested and its goal ID differs
         # from the folder basename (for example .../<goal-id>/task).
-        config_path = self.root / "data/converse/lotharen/gm-transport.json"
+        config_path = self._gm_profile() / "gm-transport.json"
         config = self._gm_config() if config_path.exists() else {}
         writer = gm.task_store(gm.writer_folder(self.root, self.session_id, config)).load()
         if not writer or writer.get("active") is not True:
@@ -1747,7 +1757,7 @@ end}
             return None
         world=self.rpc.call('buddy-world.snapshot',{})
         party=self.rpc.call('buddy-party.state',{})
-        require(str(world.get('self',{}).get('guid'))=='87' and world.get('self',{}).get('present') is True
+        require(str(world.get('self',{}).get('guid'))==self.gm_guid and world.get('self',{}).get('present') is True
                 and party.get('sessionId')==self.session_id,
                 'current_gm_command_context_required')
         if selected is not None and phase=='before_command':
@@ -1784,9 +1794,9 @@ end}
                 player_name=bool(name) and name.isalpha()
                 subject=dict(guid=name if name.isdigit() else next(iter(names[name]))
                     if len(names.get(name,()))==1 else None,name=name if player_name else None)
-            elif subject['guid']=='0':subject['guid']='87'  # PlayerIdentifier::FromTargetOrSelf.
+            elif subject['guid']=='0':subject['guid']=self.gm_guid  # PlayerIdentifier::FromTargetOrSelf.
         else:normalized=verb+(' '+' '.join(words[1:]) if len(words)>1 else '')
-        if family=='transport' and verb=='.go':subject=dict(guid='87',name=None)
+        if family=='transport' and verb=='.go':subject=dict(guid=self.gm_guid,name=None)
         if subject['guid'] is not None:
             matched=[name for name,guids in names.items() if guids=={subject['guid']}]
             if len(matched)==1:subject['name']=matched[0]
@@ -1827,7 +1837,7 @@ end}
         for candidate in sorted(root.iterdir()):
             if candidate==folder or not re.fullmatch('[a-f0-9]{64}',candidate.name):continue
             row=gm.task_store(candidate).load()
-            if not row or row.get('identity')!=dict(sessionId=self.session_id,guid='87',rpcUrl=self.rpc.url) \
+            if not row or row.get('identity')!=dict(sessionId=self.session_id,guid=self.gm_guid,rpcUrl=self.rpc.url) \
                     or row.get('requestId')!=self.request_id or row.get('knownNotDispatched') is True:continue
             sequence=row.get('commandOrdinal') or 0
             require(type(sequence) is int and sequence>=0,'valid_retained_command_ordinal_required')
@@ -1852,14 +1862,14 @@ end}
 
     def _gm_task_intent_admission(self, gm):
         """A new autonomous task cannot bypass this request's direct receipts."""
-        root=self.root/'data/converse/lotharen/gm-commands'
+        root=self._gm_profile()/'gm-commands'
         if not root.exists():return None
         with gm.task_store(gm.writer_folder(self.root,self.session_id,self._gm_config())) as writer:
             gm.claim_writer(writer)
             for candidate in sorted(root.iterdir()):
                 if not re.fullmatch('[a-f0-9]{64}',candidate.name):continue
                 row=gm.task_store(candidate).load()
-                if not row or row.get('identity')!=dict(sessionId=self.session_id,guid='87',rpcUrl=self.rpc.url) \
+                if not row or row.get('identity')!=dict(sessionId=self.session_id,guid=self.gm_guid,rpcUrl=self.rpc.url) \
                         or row.get('requestId')!=self.request_id or row.get('knownNotDispatched') is True:continue
                 previous=row.get('commandIntent')
                 if not previous or (row.get('result') or {}).get('commandTransportWritten') is False:continue
@@ -1872,7 +1882,7 @@ end}
                     continue
                 world=self.rpc.call('buddy-world.snapshot',{})
                 party=self.rpc.call('buddy-party.state',{})
-                require(str(world.get('self',{}).get('guid'))=='87' and world.get('self',{}).get('present') is True
+                require(str(world.get('self',{}).get('guid'))==self.gm_guid and world.get('self',{}).get('present') is True
                         and party.get('sessionId')==self.session_id,'current_gm_command_context_required')
                 self._catalog();self._authorise_gm()
                 current=dict(previous,context=self._gm_intent_context(previous['family'],previous['subject'],world,party.get('group') or {}))
@@ -1910,7 +1920,7 @@ end}
         require(operation_id is None or isinstance(operation_id,str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,512}",operation_id),
                 "host_operation_identity_required")
         key = sha(packed([self.session_id, operation_id])) if operation_id is not None else sha(packed([self.session_id, self.request_id, digest]))
-        folder = self.root / "data/converse/lotharen/gm-commands" / key
+        folder = self._gm_profile() / "gm-commands" / key
         with gm.task_store(folder) as store:
             prior = store.load()
             if prior is not None:
@@ -1929,7 +1939,7 @@ end}
                 for candidate in sorted(folder.parent.iterdir()):
                     if candidate==folder or not re.fullmatch('[a-f0-9]{64}',candidate.name):continue
                     row=gm.task_store(candidate).load()
-                    if not row or row.get('identity')!=dict(sessionId=self.session_id,guid='87',rpcUrl=self.rpc.url) or row.get('requestId')!=self.request_id:continue
+                    if not row or row.get('identity')!=dict(sessionId=self.session_id,guid=self.gm_guid,rpcUrl=self.rpc.url) or row.get('requestId')!=self.request_id:continue
                     previous=row.get('result') or {}
                     intended=row.get('selectedGuid',previous.get('selectedGuid'))
                     prior_command=(row.get('commandIntent') or {}).get('command','').split(' ',1)[0].casefold()
@@ -1945,7 +1955,7 @@ end}
             command_intent=None
             command_ordinal=None
             def record(**values):
-                return dict(identity=dict(sessionId=self.session_id,guid='87',rpcUrl=self.rpc.url),
+                return dict(identity=dict(sessionId=self.session_id,guid=self.gm_guid,rpcUrl=self.rpc.url),
                     requestId=self.request_id,operationId=operation_id,commandIntent=command_intent,
                     commandOrdinal=command_ordinal,**values)
             def command_guard(out,phase):
@@ -1987,18 +1997,18 @@ end}
                     self._unknown("gm_execute", dict(stateDir=str(folder), commandSHA256=digest,
                         selectedGuid=selected,operationId=operation_id,**details), error)
                 if store.load() is not None:
-                    store.save(dict(identity=dict(sessionId=self.session_id, guid="87", rpcUrl=self.rpc.url),
+                    store.save(dict(identity=dict(sessionId=self.session_id, guid=self.gm_guid, rpcUrl=self.rpc.url),
                         commandSHA256=digest, selectedGuid=selected, knownNotDispatched=True))
                 raise
             return result
 
     def _gm(self, name, args, operation_id=None):
-        require(self.self_guid == "87", "authenticated_gm_actor_required")
+        require(self.self_guid == self.gm_guid, "authenticated_gm_actor_required")
         if name not in ("gm_task_status", "gm_current_task", "gm_inspect"):
             self._authorise_gm()
         gm = self._helper("gm_tasks")
         if name == "gm_inspect":
-            observed = gm.inspect_clients(self.rpc.url, self.root)
+            observed = gm.inspect_clients(self.rpc.url, self.root,**gm.actor_options(self.gm_guid))
             rows = []
             for row in [observed["gm"], *observed["bindings"]]:
                 facts = row.get("observations", {})
@@ -2046,9 +2056,12 @@ end}
                             "current_observed_member_binding_required")
             goal["id"] = task_id
             require(len(packed(goal)) <= self.max_bytes, "gm_goal_size_bound")
+            gm_name=self._gm_config().get('gmName') if (self._gm_profile()/'gm-transport.json').exists() else None
+            gm_name_options=dict(gm_name=gm_name) if gm_name is not None else {}
             admission=gm.admit_goal(self.rpc,goal,gm.task_bridge(self._policy_binary(),self.root/"modules"),
                 self.root/"behaviors/gm-recovery.lua",self.root/"behaviors/gm-recovery-hold.lua",
-                expected_session=self.session_id)
+                expected_session=self.session_id,**gm.actor_options(self.gm_guid),
+                **gm_name_options)
             require(admission is not None and admission.get("accepted") is True,
                 "gm_goal_not_admitted: "+str((admission or {}).get("error","admission_unavailable"))
                 +("; "+str(admission["detail"]) if admission and admission.get("detail") else ""))
@@ -2069,14 +2082,16 @@ end}
             # rejects a replaced body before claiming the shared GM writer.
             with gm.task_store(folder) as store:
                 host = gm.Host(store, self.rpc, None, None, goal, self.root / "behaviors/gm-recovery.lua",
-                               self.root / "behaviors/gm-recovery-hold.lua")
-                host.data["identity"] = dict(sessionId=self.session_id, guid="87", rpcUrl=self.rpc.url)
+                               self.root / "behaviors/gm-recovery-hold.lua",**gm.actor_options(self.gm_guid),
+                               **gm_name_options)
+                host.data["identity"] = dict(sessionId=self.session_id, guid=self.gm_guid, rpcUrl=self.rpc.url)
                 host.persist()
             command = [sys.executable, "-B", str(self.root / "dev/gm-task"), "start",
                        "--rpc-url", self.rpc.url, "--session-id", self.session_id,
                        "--goal", str(goal_path), "--state-dir", str(folder),
-                       "--transport", str(self.root / "data/converse/lotharen/gm-transport.json"),
+                       "--transport", str(self._gm_profile() / "gm-transport.json"),
                        "--policy-binary", str(self._policy_binary())]
+            if self.gm_guid!=GM_ACTOR_GUID:command += ["--gm-guid",self.gm_guid]
         else:
             task_id = args["task_id"]
             folder, data = self._bound_gm_task(gm, task_id, current_only=name == "gm_task_resume")
@@ -2128,7 +2143,7 @@ end}
              "Read level when levelKnown is true. A missing row means this observer has no cached sighting for that GUID. "
              "Use path/offset/limit to page large results.",
              {"method": string, "params": obj, **paging}, ["method", "params"]),
-            ("policy_show", ("Named numeric rule: tuning='exact id or table variable', optional tuning_field; returns literal offsets and a minimal numeric_tuning policy_patch example. " if self.self_guid!="87" else "") + "Default: accepted-source metadata, not the full bundle. save_as snapshots into owned workspace; use workspace_read to inspect it. Or path=['source'] with character offset/limit reads exact source pages. Empty expected_sha256 requires a new file. find searches an exact case-sensitive literal starting at offset (default 0); path may be omitted, [] or ['source']. Example: {path:['source'],find:'function',offset:0,limit:4096}. Returns bounded excerpt, whole-source and remaining match counts, nextSearchOffset, exact revision and valid follow-up examples. Misses include discovered textual module/function names; generic spell logic may use IDs rather than spell names. limit bounds excerpt characters. Search is read-only and cannot combine with save_as. find returns matchLine. Call policy_show with first_line alone to read numbered lines for editing.", {"save_as": string, "expected_sha256": string, "find":string, "first_line":{"type":"integer","minimum":1}, **({"tuning":string,"tuning_field":string} if self.self_guid!="87" else {}), **paging}, []),
+            ("policy_show", ("Named numeric rule: tuning='exact id or table variable', optional tuning_field; returns literal offsets and a minimal numeric_tuning policy_patch example. " if self.self_guid!=self.gm_guid else "") + "Default: accepted-source metadata, not the full bundle. save_as snapshots into owned workspace; use workspace_read to inspect it. Or path=['source'] with character offset/limit reads exact source pages. Empty expected_sha256 requires a new file. find searches an exact case-sensitive literal starting at offset (default 0); path may be omitted, [] or ['source']. Example: {path:['source'],find:'function',offset:0,limit:4096}. Returns bounded excerpt, whole-source and remaining match counts, nextSearchOffset, exact revision and valid follow-up examples. Misses include discovered textual module/function names; generic spell logic may use IDs rather than spell names. limit bounds excerpt characters. Search is read-only and cannot combine with save_as. find returns matchLine. Call policy_show with first_line alone to read numbered lines for editing.", {"save_as": string, "expected_sha256": string, "find":string, "first_line":{"type":"integer","minimum":1}, **({"tuning":string,"tuning_field":string} if self.self_guid!=self.gm_guid else {}), **paging}, []),
             ("spell_inspect", "Exact spell_id returns complete raw learned mechanics. spell_id=0 lists the book with bounded JSON path/offset/limit paging; classification is not cast availability.", {"spell_id": {"type": "integer", "minimum": 0}, **paging}, []),
             ("workspace_read", "Read owned Lua/JSON text and full SHA256; literal find/start_line locates a section. Large windows page content by character offset/limit; nextOffset continues without losing a long source line.", {"path": string, "start_line": {"type": "integer", "minimum": 1}, "max_lines": {"type": "integer", "minimum": 1, "maximum": 1000}, "find": string, "offset": paging["offset"], "limit": paging["limit"]}, ["path"]),
         ]
@@ -2221,7 +2236,7 @@ end}
                 ("policy_apply", "CAS-apply owned Lua through maintained self-edit on this exact body, preserving pending state. Unknown reply halts, never retries.", {"path": string, "expected_revision": string}, ["path", "expected_revision"]),
                 ("policy_input", "Deliver one structured command to an already-present Lua handler. Delivery is not game success; no arbitrary receipt/event injection.", {"value": obj}, ["value"]),
             ]
-            if self.self_guid != "87":
+            if self.self_guid != self.gm_guid:
                 specs.append(("policy_patch",
                     "Use policy_show(find=...) then policy_show(first_line=...) to read numbered Lua. Replace inclusive original lines in ascending order. Pass expected_revision from that read. "
                     "Alternatively use numeric_tuning={table,field,old_literal,new_value,table_offset?} from policy_show(tuning=...). Supply edits OR numeric_tuning, never both. Only the exact finite numeric literal changes. "
@@ -2236,16 +2251,16 @@ end}
                      "steps":{"type":"array","maxItems":32,"items":{"type":"object","properties":{
                         "events":{"type":"array","maxItems":64,"items":obj},"frame":obj},"additionalProperties":False}},
                      "apply":{"type":"boolean"}}, ["expected_revision","steps"]))
-            if self.self_guid == "87" and self.request_id and self.gm_allowed() is True:
+            if self.self_guid == self.gm_guid and self.request_id and self.gm_allowed() is True:
                 specs += [("gm_task_start", "Optional ordered Lua recovery/regroup task, not a prerequisite for gm_execute. If the realm refuses an individual summon into an instance (even after party leadership is established), the existing recovery Lua can temporarily join/lead the observed original group, use group transport, and restore the original leader/full roster, verifying each stage. Do not repeat a rejected individual command as proof of arrival. Goal uses current observed original roster/bindings; one task per owner request, never overwrite/replay. Inspect status for actual arrivals/health/cleanup.", {"goal": {"type":"object", "description":"Recovery goal: members=[{guid,name,rpcUrl?}] for the currently observed original party, plus destination={mapId,x,y,z,tolerance?} OR player={guid,name,tolerance?}. Companion rpcUrl must match current bindings. The shared Lua initializer validates admission before any hold or child starts."}}, ["goal"]),
                           ("gm_task_cancel", "Request existing task's observed cleanup. Accepts a direct task ID or the exact gm_current_task ID; never a path. This is not a completion receipt.", {"task_id": string}, ["task_id"]),
                           ("gm_task_resume", "Resume only gm_current_task's same stored goal/invocation and receipts. Runner started is not a GM effect; no new task or replay of uncertain actions.", {"task_id": string}, ["task_id"]),
                           ("gm_execute", "Send one native dot command through this exact GM session. Optional select_guid binds an intentional UI-selection change; zero clears selection. ONLY when select_guid is supplied, the command waits for that GUID to be observed at the final packet boundary. Explicit named commands need no select_guid; each realm handler resolves its own arguments. Local visibility/resolution is reported separately because command families resolve selected units differently; GPS retains its selected-unit/self caveat below. If selection was written but not observed, no command is queued: inspect facts before a fresh tool invocation. Each actual tool call has its own host operation identity; exact-operation receipt/unknown is never replayed. Equivalent same-request effects also retain their original receipt until substantive observed context changes; a new tool call alone is not retry authority. Returns a fresh Chat baseline/window within the same writer, with explicit no-reply/cursor loss/read failure; SYSTEM text is temporal evidence, never target/effect proof. Active task writers still block competing commands; realm permissions apply. " + GM_COMMAND_REFERENCE, {"command": string, "select_guid": string}, ["command"])]
-        if self.workspace is not None and self.self_guid == "87":
+        if self.workspace is not None and self.self_guid == self.gm_guid:
             specs += [("gm_inspect", "Default: readable compact facts for EVERY configured client: own life/pose, exact Actions position provenance, group, fixed owner and visible configured/observed-party player witnesses. Unknown and false remain distinct; witnesses are scoped to their observer, not proof of a cleared area. Bulk NPCs/nested fields have explicit omitted counts/rawPath. Nonempty JSON path reads the FULL original raw tree; rawPath on each witness gives its original index. Raw pages use offset/limit; default compact output is bounded separately. No caller URL, game write or task.", paging, []),
                       ("gm_current_task", "Discover only this GM session's maintained active writer-owned task and actual retained status. No caller path, new task or execution. Page large observations/memory with JSON path/offset/limit.", paging, []),
                       ("gm_task_status", "Read this body's retained direct task or exact gm_current_task ID; no arbitrary task path or execution. JSON path/offset/limit expand and page large observations or memory.", {"task_id": string, **paging}, ["task_id"])]
-        if self.gm_owner_request is not None and self.workspace is not None and self.allowed() is True and self.gm_allowed() is True and self.self_guid=='87':
+        if self.gm_owner_request is not None and self.workspace is not None and self.allowed() is True and self.gm_allowed() is True and self.self_guid==self.gm_guid:
             specs.append(('gm_lua_step', 'Evaluate your owned gm-decision.lua pure decide(frame) module on this authenticated current owner request and fresh bound world data. Default invoke=false is a read-only dry-run. Frame fields: identity, ownerRequest (original request and provenance-labelled continuation), observation.world/actions, targetRefs.owner_target/actor_selection with explicit knownness. References identify observed spawns, not authority/hostility/effect. Output is {output:{kind:hold,reason?}} or {output:{kind:gm_command,args:<gm_execute arguments>,target_ref?:owner_target|actor_selection,reason?}}. owner_target is the human owner target, distinct from GM selection and creature entry. invoke=true rechecks source/body/target then uses the SAME guarded gm_execute, operation identity, receipts and UNKNOWN rules. A source edit grants no new authority/retry; returned execution fields describe actual transport/feedback.', {'expected_source_sha256':string,'invoke':{'type':'boolean'}}, ['expected_source_sha256']))
         return [context_tool_schema(), *[{"type": "function", "function": {"name": name, "description": description,
                  "parameters": {"type": "object", "properties": properties,

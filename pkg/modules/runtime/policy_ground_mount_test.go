@@ -120,7 +120,7 @@ func mountedDefense(t *testing.T, unknown bool) {
 }
 
 func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
-	for _, ambiguous := range []string{"", "mount", "dismount", "default_formation", "swimming_owner"} {
+	for _, ambiguous := range []string{"", "mount", "dismount", "default_formation", "swimming_owner", "realm_reject"} {
 		m, native, cb := friendlyEncounterManager(t)
 		me := cb.world.Self
 		me.RunSpeed = 7
@@ -148,7 +148,14 @@ func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
 			t.Fatal("owner on foot", cb.writes)
 		}
 		owner.UnitFlags = movementflags.Mounted
-		groundMountAura(native, 3, 23240)
+		if ambiguous == "realm_reject" {
+			// The remote mount spell, movement geometry and lower-priority combat
+			// flags do not determine whether the realm accepts our own cast.
+			owner.UnitFlags |= 0x80000
+			owner.PositionKnown = false
+		} else {
+			groundMountAura(native, 3, 23240)
+		}
 		if ambiguous == "mount" || ambiguous == "dismount" {
 			send := m.session.SendPacket
 			m.session.SendPacket = func(ctx context.Context, code uint32, b []byte) error {
@@ -180,6 +187,21 @@ func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
 		if ambiguous == "mount" {
 			if receipt == nil || receipt.Outcome != behavior.ActionUnknown {
 				t.Fatal(receipt)
+			}
+			continue
+		}
+		if ambiguous == "realm_reject" {
+			failure := binary.LittleEndian.AppendUint32([]byte{cb.writes[0].Payload[0]}, 23238)
+			_, err = native.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: append(failure, 47)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mountEncounterStep(t, m, p)
+			view, err := native.EncounterObservation(context.Background(), nil)
+			fact := view.GetNavigation().GetGroundMount()
+			if err != nil || fact.GetLastPhase() != "server_rejected_no_replay" || !fact.GetAttemptedForOwnerState() ||
+				!fact.GetTransportWritten() || fact.GetEffectObserved() || len(cb.writes) != 1 {
+				t.Fatal("ordinary cast rejection lost or retried", fact, cb.writes, err)
 			}
 			continue
 		}

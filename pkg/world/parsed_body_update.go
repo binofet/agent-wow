@@ -20,6 +20,8 @@ import (
 type parsedBodyUpdates struct {
 	receivedCoverage      receivedBodyCoverage
 	impulseCoverage       receivedBodyCoverage
+	rateCoverage          receivedBodyCoverage
+	rateMountRevision     uint64
 	ratePending           bool
 	canFlyPending         bool
 	waterWalkPending      bool
@@ -141,6 +143,19 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 		if result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) {
 			u.ownHarmless++
 		}
+	}
+	// Only the forced-rate protocol may reuse the recorded point across a paired
+	// mount flag/display transition. Other physical consumers retain the barrier.
+	mount := objectUpdate && result == modcb.BodyUpdateMountState
+	if !sameBodyScope(u.rateCoverage.scope, scope) {
+		u.rateMountRevision = 0
+	}
+	rateHarmless := mount || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result)
+	if u.rateCoverage.observe(scope, objectUpdate, rateHarmless) && mount {
+		u.rateMountRevision = scope.MotionRevision
+	}
+	if result == modcb.BodyUpdateMountState {
+		result = modcb.BodyUpdateSelfField
 	}
 	stun := result == modcb.BodyUpdateStunState
 	if stun && stunState != "active" && stunState != "idle" {

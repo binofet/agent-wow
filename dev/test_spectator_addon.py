@@ -1,0 +1,167 @@
+"""Run the maintained addon against CPU-only Lua 5.1 frame/event mocks."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+
+MOCK_CLIENT = r'''
+local frames, titles, buttons = {}, {}, {}
+local zooms, starts, stops, screenshots, bindings = {}, {}, {}, 0, {}
+local function frame(parent)
+    local f = { parent = parent, visible = true, scripts = {}, events = {}, points = {} }
+    function f:SetSize(width, height) self.width, self.height = width, height end
+    function f:SetPoint(...) self.point = {...}; self.points[#self.points + 1] = self.point end
+    function f:ClearAllPoints() self.points = {}; self.point = nil end
+    function f:SetFrameStrata(value) self.strata = value end
+    function f:SetText(value) self.text = value end
+    function f:SetScale(value) self.scale = value end
+    function f:SetClampedToScreen(value) self.clamped = value end
+    function f:Show() self.visible = true end
+    function f:Hide()
+        self.visible = false
+        if self.scripts.OnHide then self.scripts.OnHide(self) end
+    end
+    function f:RegisterEvent(event) self.events[event] = true end
+    function f:UnregisterEvent(event) self.events[event] = nil end
+    function f:SetScript(event, fn) self.scripts[event] = fn end
+    function f:CreateFontString()
+        local title = frame(self)
+        titles[#titles + 1] = title
+        return title
+    end
+    return f
+end
+UIParent = frame(nil)
+function CreateFrame(kind, _, parent)
+    local f = frame(parent)
+    frames[#frames + 1] = f
+    if kind == "Button" then buttons[#buttons + 1] = f end
+    return f
+end
+function GetRealmName() return realm end
+function UnitName() return "Observed" end
+function InCombatLockdown() return false end
+function GetBindingAction(key) return bindings[key] or "" end
+function SetBinding(key, value) bindings[key] = value end
+function CameraZoomOut(amount) zooms[#zooms + 1] = amount end
+function CameraZoomIn() error("unexpected zoom-in input") end
+function MoveViewLeftStart() starts[#starts + 1] = "left" end
+function MoveViewLeftStop() stops[#stops + 1] = "left" end
+function MoveViewRightStart() starts[#starts + 1] = "right" end
+function MoveViewRightStop() stops[#stops + 1] = "right" end
+function Screenshot() screenshots = screenshots + 1 end
+
+local saved, window = 0, frame(UIParent)
+window:SetSize(310, 220)
+window:SetScale(0.8)
+window:SetPoint("CENTER", UIParent, "CENTER", 30, 40)
+function window:SavePosition() saved = saved + 1; self.savedPoint = self.point end
+Recount = { MainWindow = window, untouchedHistory = { damage = 123 } }
+
+local function event(name)
+    local startup = frames[1]
+    startup.scripts.OnEvent(startup, name)
+end
+local function shown(f)
+    return f.visible and (not f.parent or shown(f.parent))
+end
+local function tick(elapsed)
+    for _, f in ipairs(frames) do
+        if shown(f) and f.scripts.OnUpdate then f.scripts.OnUpdate(f, elapsed) end
+    end
+end
+local function enter()
+    event("PLAYER_LOGIN")
+    event("PLAYER_ENTERING_WORLD")
+    tick(0.01)
+end
+local function settle()
+    tick(4.1)
+    tick(4.1)
+end
+'''
+
+
+class SpectatorAddonTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lua = shutil.which("lua5.1")
+        if cls.lua is None:
+            raise RuntimeError("the maintained addon test requires Lua 5.1")
+        cls.addon = Path(__file__).resolve().parents[1] / "addons/WarcraftBuddySpectator/WarcraftBuddySpectator.lua"
+
+    def run_addon(self, setup, assertions):
+        program = MOCK_CLIENT + "\n" + setup + "\nassert(loadfile(arg[1]))()\n" + assertions
+        result = subprocess.run([self.lua, "-", str(self.addon)], input=program, text=True,
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_hidden_controls_preserve_orbit_settle_and_saved_recount_position(self):
+        self.run_addon('''
+realm = "Buddy Live"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 10, orbit = "right",
+    captureScreenshot = false, openRecount = true, recountPlacement = "bottom-right" }
+''', '''
+enter()
+assert(frames[2].visible, "hidden controls must not hide the orbit frame")
+assert(not titles[1].visible and #buttons == 4)
+for _, b in ipairs(buttons) do assert(not b.visible, "invisible controls must not stay clickable") end
+assert(#zooms == 1 and zooms[1] == 10)
+assert(#starts == 1 and starts[1] == "right" and #stops == 0)
+tick(0.3); tick(0.3)
+assert(#stops == 1 and stops[1] == "right")
+assert(saved == 0, "placement must wait for world/camera settling")
+tick(4.1)
+assert(saved == 1 and window.clamped and window.visible)
+assert(window.point[1] == "BOTTOMRIGHT" and window.point[2] == UIParent)
+assert(window.point[3] == "BOTTOMRIGHT" and window.point[4] == -16 and window.point[5] == 150)
+assert(window.savedPoint == window.point)
+assert(window.width == 310 and window.height == 220 and window.scale == 0.8)
+assert(Recount.untouchedHistory.damage == 123 and screenshots == 0)
+tick(20); event("PLAYER_ENTERING_WORLD"); tick(20)
+assert(saved == 1 and #starts == 1 and #stops == 1, "startup is one-shot")
+''')
+
+    def test_visible_controls_default_and_unrequested_position_are_preserved(self):
+        self.run_addon('''
+realm = "Buddy Playback"
+WarcraftBuddyRecorderCamera = { zoomOut = 0, orbit = "none", captureScreenshot = false, openRecount = true }
+''', '''
+enter(); settle()
+assert(titles[1].visible and #buttons == 4)
+for _, b in ipairs(buttons) do assert(b.visible) end
+assert(window.point[1] == "CENTER" and saved == 0)
+assert(window.width == 310 and window.height == 220 and window.scale == 0.8)
+assert(#starts == 0 and screenshots == 0)
+''')
+
+    def test_real_realm_does_not_create_controls_move_camera_or_recount(self):
+        self.run_addon('''
+realm = "A Regular Realm"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 10, orbit = "left",
+    captureScreenshot = false, openRecount = true, recountPlacement = "bottom-right" }
+''', '''
+enter(); settle()
+assert(#frames == 1 and #titles == 0 and #buttons == 0)
+assert(#starts == 0 and #stops == 0 and #zooms == 0 and screenshots == 0)
+assert(saved == 0 and window.point[1] == "CENTER")
+assert(next(bindings) == nil and Recount.untouchedHistory.damage == 123)
+''')
+
+    def test_missing_recount_and_optional_save_method_are_safe(self):
+        for absent in ("Recount = nil", "Recount.MainWindow = nil", "window.SavePosition = nil"):
+            with self.subTest(absent=absent):
+                self.run_addon('''
+realm = "Buddy Live (Party Chat)"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none",
+    captureScreenshot = false, openRecount = true, recountPlacement = "bottom-right" }
+''' + absent, '''
+enter(); settle()
+assert(saved == 0 and screenshots == 0 and #starts == 0)
+''')
+
+
+if __name__ == "__main__":
+    unittest.main()

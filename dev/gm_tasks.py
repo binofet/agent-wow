@@ -31,6 +31,49 @@ VALUE_BYTES=8*1024*1024
 EXECUTION_MS=1000
 STATE_BYTES=64*1024*1024
 RPC_BYTES=6*SOURCE_BYTES+64*1024
+DEFAULT_GM_GUID='87'
+
+
+def actor_guid(value):
+    text=str(value)
+    if isinstance(value,bool) or not re.fullmatch(r'[1-9][0-9]{0,14}',text) or int(text)>=2**48:
+        raise ValueError('explicit authenticated GM player GUID required')
+    return text
+
+
+def actor_options(guid):
+    return {} if guid==DEFAULT_GM_GUID else dict(gm_guid=guid)
+
+
+def actor_name(value):
+    if not isinstance(value,str) or not re.fullmatch(r'[A-Za-z]{2,12}',value):
+        raise ValueError('confirmed native GM character name required')
+    return value
+
+
+def actor_config(config,guid=None):
+    out=dict(config)
+    configured=actor_guid(out.get('gmGuid',DEFAULT_GM_GUID))
+    if guid is not None:
+        guid=actor_guid(guid)
+        if 'gmGuid' in out and configured!=guid:raise ValueError('configured GM actor binding conflicts')
+        out['gmGuid']=guid
+    if 'gmName' in out:out['gmName']=actor_name(out['gmName'])
+    return out
+
+
+def actor_folder(root,guid):
+    guid=actor_guid(guid)
+    return Path(root)/'data/converse'/('lotharen' if guid==DEFAULT_GM_GUID else 'gm-'+guid)
+
+
+def reflected_actor(rpc,guid,sid):
+    catalog=rpc.call('session.describe',{})
+    if catalog.get('sessionId')!=sid or str(catalog.get('characterGuid'))!=guid:
+        raise ValueError('authenticated GM reflected body changed')
+    return catalog
+
+
 COMMAND_FEEDBACK_SECONDS=.75
 COMMAND_FEEDBACK_POLL_SECONDS=.05
 
@@ -71,30 +114,33 @@ remove your broad rank-2 one-command access for unrelated requests. Use authenti
 client packets only, never the realm console or server internals.'''
 
 
-def tools(root, guid, rpc_url):
-    if str(guid) != '87':
+def tools(root, guid, rpc_url, *, gm_guid=DEFAULT_GM_GUID):
+    gm_guid=actor_guid(gm_guid)
+    if str(guid) != gm_guid:
         return None
     root = Path(root)
+    profile=actor_folder(root,gm_guid)
     command = ['python3', '-B', str(root/'dev/gm-task')]
+    if gm_guid!=DEFAULT_GM_GUID:command+=['--gm-guid',gm_guid]
     return dict(instructions=INSTRUCTIONS, policy=str(root/'behaviors/gm-recovery.lua'),
         holdPolicy=str(root/'behaviors/gm-recovery-hold.lua'),
-        transportConfig=str(root/'data/converse/lotharen/gm-transport.json'),
-        stateRoot=str(root/'data/converse/lotharen/gm-tasks'),
+        transportConfig=str(profile/'gm-transport.json'),
+        stateRoot=str(profile/'gm-tasks'),
         goalSchema=dict(id='unique task id', player=dict(guid='3', name='Joel', tolerance=7),
             destination='Alternatively an explicit {mapId,x,y,z,tolerance,label,provenance}; never both.',
             members=[dict(guid='<actual player GUID>',name='<actual name>',rpcUrl='<own public RPC, omit for human>')],
             provenance='Use a current observed player ground pose or explicitly justified cleared destination.'),
         start=command+['start','--rpc-url',rpc_url,'--goal','<GOAL.json>','--state-dir','<STATE_DIR>',
-            '--transport',str(root/'data/converse/lotharen/gm-transport.json')],
+            '--transport',str(profile/'gm-transport.json')],
         run=command+['run','--rpc-url',rpc_url,'--goal','<GOAL.json>','--state-dir','<STATE_DIR>',
-            '--transport',str(root/'data/converse/lotharen/gm-transport.json')],
+            '--transport',str(profile/'gm-transport.json')],
         bindings=command+['bindings'],source=command+['source'],
         execute=command+['execute','--rpc-url',rpc_url,
-            '--transport',str(root/'data/converse/lotharen/gm-transport.json'),
+            '--transport',str(profile/'gm-transport.json'),
             '--session-id','<current sessionId>','--gm-command','<native dot command>',
             '--select-guid','<exact observed target GUID; omit for name-based commands>'],
         select=command+['select','--rpc-url',rpc_url,
-            '--transport',str(root/'data/converse/lotharen/gm-transport.json'),
+            '--transport',str(profile/'gm-transport.json'),
             '--session-id','<current sessionId>','--select-guid','<exact observed target GUID>'],
         inspect=command+['inspect','--rpc-url',rpc_url],
         status=command+['status','--state-dir','<STATE_DIR>'],
@@ -136,14 +182,14 @@ def _target_guid(value):
     return text if re.fullmatch(r'0|[1-9][0-9]{0,19}',text) and int(text)<2**64 else None
 
 
-def _target_snapshot(rpc,sid,guid=None):
+def _target_snapshot(rpc,sid,guid=None,*,gm_guid=DEFAULT_GM_GUID):
     before=rpc.call('buddy-actions.status',{})
     world=rpc.call('buddy-world.snapshot',dict(creatureGuid=guid) if guid else {})
     after=rpc.call('buddy-actions.status',{})
     own=world.get('self',{})
     if (before.get('sessionId')!=sid or after.get('sessionId')!=sid
-            or str(before.get('selfGuid'))!='87' or str(after.get('selfGuid'))!='87'
-            or str(own.get('guid'))!='87' or own.get('present') is not True
+            or str(before.get('selfGuid'))!=gm_guid or str(after.get('selfGuid'))!=gm_guid
+            or str(own.get('guid'))!=gm_guid or own.get('present') is not True
             or world.get('sessionId',sid)!=sid):
         raise ValueError('gm_target_current_body_required')
     return world,own
@@ -156,14 +202,14 @@ def _target_creatures(world,guid):
     return [row for row in rows if isinstance(row,dict) and _target_guid(row.get('guid'))==guid]
 
 
-def selected_target_admission(rpc,sid,*,requested=None,expected=None,owner_guid=None,require_selection=True):
+def selected_target_admission(rpc,sid,*,requested=None,expected=None,owner_guid=None,require_selection=True,gm_guid=DEFAULT_GM_GUID):
     """Read-only, exact-spawn guard; no faction/realm-atomicity inference."""
     out=dict(allowed=False,knownNotDispatched=True,knownNoCommand=True,realmTargetKnown=False,hostilityKnown=False,
         scope='explicit_live_nonplayer_creature',requestedTargetGuid=_target_guid(requested),
         observedSelectionKnown=False,observedSelectionGuid=None,ownerGuid=None,ownerTargetGuid=None)
     def deny(reason):out['reason']=reason;return out
     try:
-        world,own=_target_snapshot(rpc,sid,(expected or {}).get('guid') or _target_guid(requested))
+        world,own=_target_snapshot(rpc,sid,(expected or {}).get('guid') or _target_guid(requested),gm_guid=gm_guid)
         out.update(observedSelectionKnown=own.get('targetKnown') is True,
             observedSelectionGuid=_target_guid(own.get('targetGuid',0)) if own.get('targetKnown') is True else None)
         own_map=own.get('mapId',0)
@@ -190,7 +236,7 @@ def selected_target_admission(rpc,sid,*,requested=None,expected=None,owner_guid=
         if wanted is None:wanted=out['observedSelectionGuid']
         out['requiredTargetGuid']=wanted
         if wanted in (None,'0'):return deny('gm_target_exact_creature_target_required')
-        if wanted=='87':return deny('gm_target_self_target_forbidden')
+        if wanted==gm_guid:return deny('gm_target_self_target_forbidden')
         if require_selection and (not out['observedSelectionKnown'] or out['observedSelectionGuid']!=wanted):
             return deny('gm_target_intended_selection_not_observed')
         players=[own,owner,*world.get('nearbyPlayers',[])]
@@ -221,10 +267,10 @@ def selected_target_admission(rpc,sid,*,requested=None,expected=None,owner_guid=
         return deny('gm_target_target_observation_unavailable')
 
 
-def selected_target_effect(rpc,sid,expected):
+def selected_target_effect(rpc,sid,expected,*,gm_guid=DEFAULT_GM_GUID):
     out=dict(known=False,observedDead=None,target=expected,commandCausalityKnown=False)
     try:
-        world,own=_target_snapshot(rpc,sid,expected['guid'])
+        world,own=_target_snapshot(rpc,sid,expected['guid'],gm_guid=gm_guid)
         out.update(gmAliveKnown=own.get('aliveKnown') is True,
             gmAlive=own.get('alive',False) if own.get('aliveKnown') is True else None)
         if (_target_guid(world.get('visitRevision',0))!=expected['visitRevision']
@@ -247,20 +293,28 @@ class SessionTransport:
     """An exact packet write through the existing authenticated module callback."""
     def __init__(self, rpc, config, before_send=None):
         self.rpc,self.config=rpc,config
+        self.gm_guid=actor_guid(config.get('gmGuid',DEFAULT_GM_GUID))
+        self.chat_language=config.get('chatLanguage',7)
+        if type(self.chat_language) is not int or not 0<self.chat_language<2**32-1:
+            raise ValueError('explicit native spoken chat language required')
         self.before_send=before_send
         prefix=config.get('prefix',[])
         if not isinstance(prefix,list) or not all(isinstance(x,str) and '\0' not in x for x in prefix):
             raise ValueError('transport prefix must be an argv list')
         self.prefix=prefix
+    def current_body(self,expected_session):
+        live=self.rpc.call('buddy-actions.status',{})
+        party=self.rpc.call('buddy-party.state',{})
+        sid=live.get('sessionId')
+        if (str(live.get('selfGuid'))!=self.gm_guid or sid!=expected_session or party.get('sessionId')!=sid
+                or not isinstance(sid,str) or not re.fullmatch(r'aw-[0-9]+',sid)):
+            raise ValueError('authenticated GM body changed before packet write')
+        if 'gmGuid' in self.config:reflected_actor(self.rpc,self.gm_guid,sid)
+        return sid
     def send(self, opcode, payload, expected_session, *, final_check=None, selection_scope=None):
         attempted=False
         try:
-            live=self.rpc.call('buddy-actions.status',{})
-            party=self.rpc.call('buddy-party.state',{})
-            sid=live.get('sessionId')
-            if (str(live.get('selfGuid'))!='87' or sid!=expected_session or party.get('sessionId')!=sid
-                    or not isinstance(sid,str) or not re.fullmatch(r'aw-[0-9]+',sid)):
-                raise ValueError('authenticated Lotharen body changed before packet write')
+            sid=self.current_body(expected_session)
             message=b'\x08'+_varint(opcode)+b'\x12'+_varint(len(payload))+payload
             if selection_scope is not None:
                 encoded=_selection_scope_wire(selection_scope)
@@ -278,6 +332,7 @@ class SessionTransport:
             final_authorise=getattr(self,'final_authorise',None)
             if final_authorise is not None:final_authorise()
             if final_check is not None:final_check()
+            if 'gmGuid' in self.config:self.current_body(expected_session)
             attempted=True
             reply=subprocess.run(argv,input=wire,capture_output=True,timeout=10)
             if reply.returncode or not re.search(rb'^grpc-status: 0\r?$',reply.stdout,re.M|re.I):
@@ -291,26 +346,26 @@ class SessionTransport:
         if not isinstance(command,str) or re.fullmatch(r"\.[A-Za-z][ -~]{0,253}",command) is None or command!=command.rstrip():
             raise ValueError('one ASCII native GM command required')
         mode=_selected_target_command_mode(command)
-        payload=struct.pack('<II',1,7)+command.encode('ascii')+b'\0'
+        payload=struct.pack('<II',1,self.chat_language)+command.encode('ascii')+b'\0'
         if mode is None:return self.send(0x95,payload,sid)
         if mode!='exact':raise TargetNotDispatched(dict(allowed=False,knownNotDispatched=True,
             reason='gm_target_requires_exact_supported_command_syntax',realmTargetKnown=False))
-        admission=selected_target_admission(self.rpc,sid,expected=expected_target,owner_guid=owner_guid)
+        admission=selected_target_admission(self.rpc,sid,expected=expected_target,owner_guid=owner_guid,**actor_options(self.gm_guid))
         if not admission['allowed']:raise TargetNotDispatched(admission)
         expected=admission['target'];last=[admission]
         def final_check():
-            last[0]=selected_target_admission(self.rpc,sid,expected=expected,owner_guid=owner_guid)
+            last[0]=selected_target_admission(self.rpc,sid,expected=expected,owner_guid=owner_guid,**actor_options(self.gm_guid))
             if not last[0]['allowed']:raise TargetNotDispatched(last[0])
         result=self.send(0x95,payload,sid,final_check=final_check)
         result['targetAdmission']=last[0]
-        result['targetEffect']=selected_target_effect(self.rpc,sid,expected)
+        result['targetEffect']=selected_target_effect(self.rpc,sid,expected,**actor_options(self.gm_guid))
         return result
     def select(self,guid,sid,*,selection_scope=None):
         return self.send(0x13d,struct.pack('<Q',int(guid)),sid,selection_scope=selection_scope)
 
     def gm_selected_player(self,command,sid,scope):
         if not _selected_player_skill_command(command):raise ValueError('exact supported player skill command required')
-        payload=struct.pack('<II',1,7)+command.encode('ascii')+b'\0'
+        payload=struct.pack('<II',1,self.chat_language)+command.encode('ascii')+b'\0'
         return self.send(0x95,payload,sid,selection_scope=scope)
 
 
@@ -330,10 +385,10 @@ def claim_writer(store,state_dir=None):
     return data
 
 
-def selection_evidence(rpc,sid,requested=None,*,player_input=False):
+def selection_evidence(rpc,sid,requested=None,*,player_input=False,gm_guid=DEFAULT_GM_GUID):
     actions=rpc.call('buddy-actions.status',{});world=rpc.call('buddy-world.snapshot',{})
     own=world.get('self',{})
-    if actions.get('sessionId')!=sid or str(actions.get('selfGuid'))!='87' or str(own.get('guid'))!='87' or own.get('present') is not True:
+    if actions.get('sessionId')!=sid or str(actions.get('selfGuid'))!=gm_guid or str(own.get('guid'))!=gm_guid or own.get('present') is not True:
         raise ValueError('current authenticated GM world/body required for selection evidence')
     units=[own,world.get('owner',{}),*world.get('nearbyPlayers',[]),*world.get('nearbyCreatures',[]),
         world.get('requestedCreature',{}),world.get('ownerTarget',{}),*world.get('requestedCreatures',[]),
@@ -346,7 +401,7 @@ def selection_evidence(rpc,sid,requested=None,*,player_input=False):
     selected=str(own.get('targetGuid',0)) if known else None
     target=None if requested is None else str(requested)
     local_units={str(row.get('guid')) for row in units if str(row.get('guid')) in local}
-    evidence=dict(sessionId=sid,selfGuid='87',worldVisitRevision=world.get('visitRevision'),
+    evidence=dict(sessionId=sid,selfGuid=gm_guid,worldVisitRevision=world.get('visitRevision'),
         observedTargetKnown=known,observedTargetGuid=selected,requestedGuid=target,
         requestedLocallyPresent=target=='0' or target in local if target is not None else None,
         selectionMatches=known and selected==target if target is not None else None,
@@ -371,17 +426,18 @@ def _selected_player_skill_command(command):
 
 
 def _selection_input_scope(evidence,guid):
+    gm_guid=actor_guid(evidence.get('selfGuid'))
     if not evidence.get('requestedPlayerPresent') or not re.fullmatch(r'[1-9][0-9]{0,14}',guid) or int(guid)>=2**48:
         raise ValueError('exact currently visible same-map player required')
     physical=evidence.get('physicalVisit') or {};scope=physical.get('transportScope') or {}
     def positive(value):
         return isinstance(value,(str,int)) and not isinstance(value,bool) and re.fullmatch(r'[1-9][0-9]{0,19}',str(value)) and int(value)<2**64
-    if str(physical.get('selfGuid'))!='87' or not positive(evidence.get('worldVisitRevision')) or str(physical.get('visitRevision'))!=str(evidence['worldVisitRevision']) or \
-       str(scope.get('selfGuid'))!='87' or scope.get('visitBound') is not True or not positive(scope.get('visitRevision')) or \
+    if str(physical.get('selfGuid'))!=gm_guid or not positive(evidence.get('worldVisitRevision')) or str(physical.get('visitRevision'))!=str(evidence['worldVisitRevision']) or \
+       str(scope.get('selfGuid'))!=gm_guid or scope.get('visitBound') is not True or not positive(scope.get('visitRevision')) or \
        not isinstance(scope.get('connectionId'),str) or not 0<len(scope['connectionId'])<=256 or \
        (scope.get('mapId',0)!=(evidence.get('rawSelf') or {}).get('mapId',0)):
         raise ValueError('current physical player-command visit required')
-    return dict(connectionId=scope['connectionId'],selfGuid='87',visitBound=True,visitRevision=str(scope['visitRevision']),mapId=scope.get('mapId',0))
+    return dict(connectionId=scope['connectionId'],selfGuid=gm_guid,visitBound=True,visitRevision=str(scope['visitRevision']),mapId=scope.get('mapId',0))
 
 
 def _selection_scope_wire(scope):
@@ -401,7 +457,7 @@ def _feedback_cursor(value):
     return cursor
 
 
-def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expected_session=None,before_send=None,feedback_reader=None,final_authorise=None,command_guard=None,target_owner_guid=None):
+def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expected_session=None,before_send=None,feedback_reader=None,final_authorise=None,command_guard=None,target_owner_guid=None,gm_guid=None):
     if command is not None and (not isinstance(command,str) or
             re.fullmatch(r'\.[A-Za-z][ -~]{0,253}',command) is None or command!=command.rstrip()):
         raise ValueError('one native GM command required')
@@ -411,7 +467,13 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
             raise ValueError('exact target GUID or zero clear-selection required')
         select_guid=text
     if command is None and select_guid is None:raise ValueError('selection or command required')
+    config=actor_config(config,gm_guid)
+    gm_guid=actor_guid(config.get('gmGuid',DEFAULT_GM_GUID))
     live=rpc.call('buddy-actions.status',{});sid=live.get('sessionId')
+    if str(live.get('selfGuid'))!=gm_guid:raise ValueError('GM body changed; inspect the current actor before acting')
+    if 'gmGuid' in config:
+        if expected_session is None:raise ValueError('explicit authenticated GM session required')
+        reflected_actor(rpc,gm_guid,sid)
     if expected_session is not None and expected_session!=sid:
         raise ValueError('GM body changed; inspect the current session before acting')
     with task_store(writer_folder(root,sid,config).absolute()) as owner:
@@ -424,10 +486,10 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
         player_scope=None
         player_input=select_guid is not None and _selected_player_skill_command(command)
         def read_selection():
-            return selection_evidence(rpc,sid,select_guid,player_input=True) if player_input else selection_evidence(rpc,sid,select_guid)
+            return selection_evidence(rpc,sid,select_guid,player_input=True,**actor_options(gm_guid)) if player_input else selection_evidence(rpc,sid,select_guid,**actor_options(gm_guid))
         if player_input:
             catalog=rpc.call('session.describe',{})
-            if catalog.get('sessionId')!=sid or str(catalog.get('characterGuid'))!='87' or catalog.get('selectedCommandScopeSupported') is not True:
+            if catalog.get('sessionId')!=sid or str(catalog.get('characterGuid'))!=gm_guid or catalog.get('selectedCommandScopeSupported') is not True:
                 out['completion']='selected_player_scope_unsupported; no packet sent or queued';return out
         if _selected_target_command_mode(command) is not None:
             if _selected_target_command_mode(command)!='exact':
@@ -435,7 +497,7 @@ def execute_command(rpc,config,command=None,root=ROOT,*,select_guid=None,expecte
                     knownNotDispatched=True,reason='gm_target_requires_exact_supported_command_syntax'))
                 return out
             admitted=selected_target_admission(rpc,sid,requested=select_guid,owner_guid=target_owner_guid,
-                require_selection=select_guid is None)
+                require_selection=select_guid is None,**actor_options(gm_guid))
             out['targetAdmission']=admitted
             if not admitted['allowed']:
                 out['completion']='die_target_not_dispatched';return out
@@ -647,7 +709,7 @@ def goal_containers(goal):
             raise ValueError('goal_'+key+'_object_required')
 
 
-def admit_goal(rpc,goal,bridge,policy,hold,*,expected_session=None):
+def admit_goal(rpc,goal,bridge,policy,hold,*,expected_session=None,gm_guid=DEFAULT_GM_GUID,gm_name=None):
     """Read-only preview: no durable task state, writer, hold or transport."""
     goal_containers(goal)
     with tempfile.TemporaryDirectory(prefix='gm-goal-admission-') as folder:
@@ -655,13 +717,15 @@ def admit_goal(rpc,goal,bridge,policy,hold,*,expected_session=None):
             def __init__(self):self.folder=Path(folder)
             def load(self):return None
             def save(self,value):raise RuntimeError('admission_must_not_persist_task_state')
-        host=Host(Preview(),rpc,None,bridge,goal,policy,hold)
+        host=Host(Preview(),rpc,None,bridge,goal,policy,hold,**actor_options(gm_guid),**(dict(gm_name=gm_name) if gm_name is not None else {}))
         return host.admission(expected_session=expected_session)
 
 
 class Host:
-    def __init__(self,store,rpc,transport,bridge,goal,policy,hold,*,sleep=time.sleep,clock=time.time):
+    def __init__(self,store,rpc,transport,bridge,goal,policy,hold,*,sleep=time.sleep,clock=time.time,gm_guid=DEFAULT_GM_GUID,gm_name=None):
         self.store,self.rpc,self.transport,self.bridge=store,rpc,transport,bridge
+        self.gm_guid=actor_guid(gm_guid)
+        self.gm_name=actor_name(gm_name) if gm_name is not None else None
         self.goal,self.policy,self.hold=goal,Path(policy),Path(hold)
         self.sleep,self.clock=sleep,clock
         self.member_rpcs={str(m['guid']):task_rpc(m['rpcUrl']) for m in goal.get('members',[]) if m.get('rpcUrl')}
@@ -669,6 +733,32 @@ class Host:
         if self.data.get('goal')!=goal:raise ValueError('state directory belongs to another explicit task goal')
         self.stopping=False
         self.route_cache={}
+    def observe_gm_name(self,gm,parties):
+        # World.PlayerState has no name. Use an explicit confirmed-character-list
+        # binding or names already retained by the public party projections.
+        identity=dict(guid=self.gm_guid,sessionId=gm['sessionId'])
+        prior=self.data.get('gmNameBinding')
+        if prior and any(prior.get(k)!=v for k,v in identity.items()):
+            raise ValueError('GM name binding belongs to another body')
+        witnesses=[]
+        for observer_guid,observer_sid,party in parties:
+            group=party.get('group') or {}
+            if group.get('known') is not True or group.get('inGroup') is not True:continue
+            for member in group.get('members',[]):
+                if str(member.get('guid'))==self.gm_guid and member.get('name'):
+                    witnesses.append(dict(name=actor_name(member['name']),observerGuid=observer_guid,
+                        observerSessionId=observer_sid,groupGuid=group.get('groupGuid'),partyRevision=party.get('revision')))
+        names={w['name'] for w in witnesses}
+        if self.gm_name is not None:names.add(self.gm_name)
+        if prior:names.add(prior['name'])
+        if len(names)>1:raise ValueError('GM character name observations conflict')
+        if not names:return
+        name=next(iter(names))
+        if prior is None:
+            prior=dict(identity,name=name,source='party_member' if witnesses else 'configured_character_identity',
+                observedInWorld=False,witnesses=witnesses,atUnixMs=int(self.clock()*1000))
+            self.data['gmNameBinding']=prior
+        gm.update(name=name,nameBinding=dict(prior))
     def persist(self):self.store.save(self.data)
     def route(self,rpc,view,target):
         if not target or not view.get('positionKnown') or view.get('mapId')!=target.get('mapId',0):return None
@@ -683,9 +773,10 @@ class Host:
         return self.route_cache[key]
     def observe(self):
         actions=self.rpc.call('buddy-actions.status',{});world=self.rpc.call('buddy-world.snapshot',{});party=self.rpc.call('buddy-party.state',{})
-        if str(actions.get('selfGuid'))!='87' or str(world.get('self',{}).get('guid'))!='87' or party.get('sessionId')!=actions.get('sessionId'):
+        if str(actions.get('selfGuid'))!=self.gm_guid or str(world.get('self',{}).get('guid'))!=self.gm_guid or party.get('sessionId')!=actions.get('sessionId'):
             raise ValueError('current authenticated GM observations disagree')
-        gm=normalized(world['self'],actions);gm['guid']='87'
+        if self.gm_guid!=DEFAULT_GM_GUID:reflected_actor(self.rpc,self.gm_guid,actions.get('sessionId'))
+        gm=normalized(world['self'],actions);gm['guid']=self.gm_guid
         visible={str(p.get('guid')):p for p in [world.get('owner',{}),*world.get('nearbyPlayers',[])] if p.get('present')}
         members=[];group=None
         def own(item):
@@ -693,6 +784,8 @@ class Host:
             if str(a.get('selfGuid'))!=guid or str(w.get('self',{}).get('guid'))!=guid or p.get('sessionId')!=a.get('sessionId'):raise ValueError('member current-body identity mismatch:'+guid)
             return guid,normalized(w['self'],a),p
         own_rows=dict((g,(v,p)) for g,v,p in concurrent.futures.ThreadPoolExecutor(max_workers=max(1,len(self.member_rpcs))).map(own,self.member_rpcs.items()))
+        self.observe_gm_name(gm,[(self.gm_guid,gm['sessionId'],party),
+            *((guid,view['sessionId'],p) for guid,(view,p) in own_rows.items())])
         for member in self.goal.get('members',[]):
             guid=str(member['guid']);row=own_rows.get(guid)
             if row:
@@ -726,7 +819,7 @@ class Host:
             selection=selection,provenance=dict(observedAtUnixMs=int(self.clock()*1000),gmSessionId=actions['sessionId'],partyRevision=party.get('revision'),destination=self.goal.get('provenance')))
     def hold_rpcs(self):
         # The GM is a writer too, but is not part of the requested roster.
-        return dict({'87':self.rpc},**{g:r for g,r in self.member_rpcs.items() if g!='87'})
+        return dict({self.gm_guid:self.rpc},**{g:r for g,r in self.member_rpcs.items() if g!=self.gm_guid})
     def admission(self,*,expected_session=None):
         # A resumed/uncertain task and its cancellation are never reinitialized.
         if (self.stopping or (self.store.folder/'cancel.json').exists() or self.data.get('memory')
@@ -743,7 +836,7 @@ class Host:
             if not isinstance(result,dict) or type(result.get('accepted')) is not bool:
                 return dict(accepted=False,error='invalid_goal_admission_result')
             current=self.rpc.call('buddy-actions.status',{})
-            if str(current.get('selfGuid'))!='87' or current.get('sessionId')!=observations['gm']['sessionId']:
+            if str(current.get('selfGuid'))!=self.gm_guid or current.get('sessionId')!=observations['gm']['sessionId']:
                 return dict(accepted=False,error='gm_session_changed_before_admission')
             if not result['accepted']:
                 return dict(accepted=False,error=str(result.get('error') or 'goal_not_admitted')[:256],
@@ -763,7 +856,7 @@ class Host:
             state=rpc.call('buddy-actions.status',{})
             identity=dict(characterGuid=guid,sessionId=state['sessionId'])
             bound=(self.data.get('identity') or {}).get('sessionId')
-            if guid=='87' and bound is not None and (str(state.get('selfGuid'))!='87' or state['sessionId']!=bound):
+            if guid==self.gm_guid and bound is not None and (str(state.get('selfGuid'))!=self.gm_guid or state['sessionId']!=bound):
                 raise HoldAdmissionError('gm_session_changed_before_holds')
             if str(state.get('selfGuid'))!=guid:raise ValueError('hold member identity changed')
             current=rpc.call('session.policy_source',identity)
@@ -786,7 +879,7 @@ class Host:
             self.persist()
             stop=record.get('movementStop')
             if stop and stop.get('outcome')!='written':raise ValueError('hold movement stop outcome is unconfirmed:'+guid)
-            if stop is None and (guid=='87' or state.get('following') is True):
+            if stop is None and (guid==self.gm_guid or state.get('following') is True):
                 # Follow(false) explicitly retires physical motion even when
                 # Following was already false. Reserve before the identity-less
                 # legacy RPC; an unknown return must never replay that write.
@@ -859,7 +952,7 @@ class Host:
         if self.data.get('reservations') or self.data.get('last') is not None or self.data.get('memory'):return None
         identity=self.data.get('identity') or {}
         live=self.rpc.call('buddy-actions.status',{});party=self.rpc.call('buddy-party.state',{})
-        if (str(live.get('selfGuid'))!='87' or identity.get('guid')!='87'
+        if (str(live.get('selfGuid'))!=self.gm_guid or identity.get('guid')!=self.gm_guid
                 or live.get('sessionId')!=identity.get('sessionId') or party.get('sessionId')!=identity.get('sessionId')):
             raise ValueError('current GM task body required before pre-dispatch cleanup')
         errors=self.restore_holds()
@@ -918,11 +1011,12 @@ def bindings(root=ROOT):
 
 
 
-def inspect_clients(rpc_url,root=ROOT,*,rpc_factory=None,timeout=2):
+def inspect_clients(rpc_url,root=ROOT,*,rpc_factory=None,timeout=2,gm_guid=DEFAULT_GM_GUID):
     """Read configured public clients in parallel; never choose a party/task."""
     factory=rpc_factory or task_rpc
     configured=bindings(root)
-    rows=[dict(guid='87',name='Lotharen',rpc_url=rpc_url)]
+    gm_guid=actor_guid(gm_guid)
+    rows=[dict(guid=gm_guid,name='Lotharen' if gm_guid==DEFAULT_GM_GUID else 'GM '+gm_guid,rpc_url=rpc_url)]
     rows.extend(row for row in configured if row['rpc_url']!=rpc_url)
     def read(binding):
         row=dict(guid=str(binding['guid']),name=binding['name'],rpcUrl=binding['rpc_url'],errors=[],observations={})
@@ -949,15 +1043,15 @@ def inspect_clients(rpc_url,root=ROOT,*,rpc_factory=None,timeout=2):
 
 def task_faults(root,guid,sid,url):
     """Observe only this GM body's stopped, resumable task; never run cleanup."""
-    if str(guid)!='87' or not isinstance(sid,str) or not re.fullmatch(r'aw-[0-9]+',sid):return []
+    if _target_guid(guid) in (None,'0') or not isinstance(sid,str) or not re.fullmatch(r'aw-[0-9]+',sid):return []
     try:
         writer=task_store(Path(root)/'data/gm-task-writers'/sid).load()
         if not writer or writer.get('active') is not True or not writer.get('stateDir'):return []
         store=task_store(Path(writer['stateDir']))
         data=store.load()
         if not data or store.held() or data.get('done') or not data.get('resumable') or not data.get('error'):return []
-        identity=data.get('identity') or dict(sessionId=data.get('lastObservations',{}).get('gm',{}).get('sessionId'),guid='87',rpcUrl=url)
-        if identity!=dict(sessionId=sid,guid='87',rpcUrl=url):return []
+        identity=data.get('identity') or dict(sessionId=data.get('lastObservations',{}).get('gm',{}).get('sessionId'),guid=DEFAULT_GM_GUID,rpcUrl=url)
+        if identity!=dict(sessionId=sid,guid=str(guid),rpcUrl=url):return []
         invocation=load_invocation(store)
         source=Path(invocation['policy'])
         source_error=None
@@ -977,14 +1071,14 @@ def task_identity_matches(guid,sid,url,fault):
     """The same repair turn may edit/resume and then observe its bound task."""
     try:
         data=task_store(Path(fault['taskStateDir'])).load()
-        identity=data.get('identity') or dict(sessionId=data.get('lastObservations',{}).get('gm',{}).get('sessionId'),guid='87',rpcUrl=url)
-        return str(guid)=='87' and identity==dict(sessionId=sid,guid='87',rpcUrl=url) and data.get('goal',{}).get('id')==fault.get('goalId')
+        identity=data.get('identity') or dict(sessionId=data.get('lastObservations',{}).get('gm',{}).get('sessionId'),guid=DEFAULT_GM_GUID,rpcUrl=url)
+        return identity==dict(sessionId=sid,guid=str(guid),rpcUrl=url) and data.get('goal',{}).get('id')==fault.get('goalId')
     except (OSError,ValueError,TypeError,KeyError,runtime.Error):return False
 
 
 def invocation_from_args(args):
     return dict(rpcUrl=args.rpc_url,goal=str(args.goal.absolute()),transport=str(args.transport.absolute()),
-        policy=str(args.policy.absolute()),policyBinary=str(args.policy_binary.absolute()))
+        policy=str(args.policy.absolute()),policyBinary=str(args.policy_binary.absolute()),**(dict(gmGuid=args.gm_guid) if getattr(args,'gm_guid',None) is not None else {}),**(dict(sessionId=args.session_id) if getattr(args,'session_id',None) else {}))
 
 
 def load_invocation(store):
@@ -998,7 +1092,7 @@ def load_invocation(store):
             raise ValueError('maintained task invocation unavailable')
         options=dict(zip(argv[4::2],argv[5::2]))
         if len(argv[4:])%2 or options.get('--state-dir')!=str(store.folder):raise ValueError('task invocation does not match state')
-        return dict(rpcUrl=options['--rpc-url'],goal=options['--goal'],transport=options['--transport'],policy=options['--policy'],policyBinary=options['--policy-binary'])
+        return dict(rpcUrl=options['--rpc-url'],goal=options['--goal'],transport=options['--transport'],policy=options['--policy'],policyBinary=options['--policy-binary'],**(dict(gmGuid=options['--gm-guid']) if '--gm-guid' in options else {}),**(dict(sessionId=options['--session-id']) if '--session-id' in options else {}))
 
 
 def launch_task(store,invocation):
@@ -1008,6 +1102,10 @@ def launch_task(store,invocation):
     child=[sys.executable,'-B',str(ROOT/'dev/gm-task'),'run','--state-dir',str(store.folder),
         '--goal',invocation['goal'],'--transport',invocation['transport'],'--rpc-url',invocation['rpcUrl'],
         '--policy',invocation['policy'],'--policy-binary',invocation['policyBinary']]
+    if 'gmGuid' in invocation:child+=['--gm-guid',actor_guid(invocation['gmGuid'])]
+    if 'sessionId' in invocation:
+        if not isinstance(invocation['sessionId'],str) or not re.fullmatch(r'aw-[0-9]+',invocation['sessionId']):raise ValueError('explicit authenticated GM session required')
+        child+=['--session-id',invocation['sessionId']]
     store.write('invocation.json',json.dumps(invocation).encode(),runtime.MAX_INPUT)
     with (store.folder/'task.log').open('ab',buffering=0) as log:
         process=subprocess.Popen(child,cwd=ROOT,stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
@@ -1048,6 +1146,7 @@ def main(argv=None):
     parser.add_argument('--rpc-url');parser.add_argument('--policy',type=Path,default=ROOT/'behaviors/gm-recovery.lua')
     parser.add_argument('--policy-binary',type=Path,default=ROOT/'data/bin/luapolicy')
     parser.add_argument('--gm-command');parser.add_argument('--select-guid');parser.add_argument('--session-id')
+    parser.add_argument('--gm-guid',type=actor_guid,help='explicit authenticated issuing GM player GUID (default: 87)')
     args=parser.parse_args(argv)
     if args.command in ('execute','select'):
         if not args.rpc_url or not args.transport or not args.session_id:
@@ -1055,13 +1154,13 @@ def main(argv=None):
         if args.command=='execute' and not args.gm_command:parser.error('execute requires --gm-command')
         if args.command=='select' and (not args.select_guid or args.gm_command):
             parser.error('select requires --select-guid and no command')
-        config=json.loads(args.transport.read_text())
+        config=actor_config(json.loads(args.transport.read_text()),args.gm_guid)
         result=execute_command(task_rpc(args.rpc_url),config,args.gm_command,
             select_guid=args.select_guid,expected_session=args.session_id)
         print(json.dumps(result));return 0
     if args.command=='inspect':
         if not args.rpc_url:parser.error('inspect requires --rpc-url')
-        print(json.dumps(inspect_clients(args.rpc_url)));return 0
+        print(json.dumps(inspect_clients(args.rpc_url,**actor_options(args.gm_guid or DEFAULT_GM_GUID))));return 0
     if args.command=='bindings':print(json.dumps(dict(bindings=bindings())));return 0
     if args.command=='source':print(json.dumps(dict(source=str(args.policy),sha256=hashlib.sha256(args.policy.read_bytes()).hexdigest())));return 0
     if args.state_dir is None:parser.error('this command requires --state-dir')
@@ -1081,14 +1180,16 @@ def main(argv=None):
             process=json.loads((args.state_dir/'process.json').read_text());print(json.dumps(dict(phase='starting',done=False,process=process)));return 0
         print(json.dumps(public_status(data)));return 0
     if not args.goal or not args.transport or not args.rpc_url:parser.error('run requires --goal, --transport and --rpc-url')
-    goal=json.loads(args.goal.read_text());config=json.loads(args.transport.read_text())
+    goal=json.loads(args.goal.read_text());config=actor_config(json.loads(args.transport.read_text()),args.gm_guid)
     with task_store(args.state_dir.absolute()) as store:
         # Older tasks may own holds despite a malformed goal. Their exact
         # stored goal must still reach the maintained cancellation path.
         if store.load() is None:goal_containers(goal)
         rpc=task_rpc(args.rpc_url);sid=rpc.call('buddy-actions.status',{}).get('sessionId')
-        host=Host(store,rpc,SessionTransport(rpc,config),task_bridge(args.policy_binary,ROOT/'modules'),goal,args.policy,ROOT/'behaviors/gm-recovery-hold.lua')
-        identity=dict(sessionId=sid,guid='87',rpcUrl=args.rpc_url)
+        gm_guid=actor_guid(config.get('gmGuid',DEFAULT_GM_GUID))
+        if args.session_id is not None and args.session_id!=sid:raise ValueError('task belongs to another GM body; inspect current session before task execution')
+        host=Host(store,rpc,SessionTransport(rpc,config),task_bridge(args.policy_binary,ROOT/'modules'),goal,args.policy,ROOT/'behaviors/gm-recovery-hold.lua',**actor_options(gm_guid),**(dict(gm_name=config['gmName']) if 'gmName' in config else {}))
+        identity=dict(sessionId=sid,guid=gm_guid,rpcUrl=args.rpc_url)
         prior=host.data.get('identity')
         if prior is not None and prior!=identity:raise ValueError('task belongs to another GM body; inspect before recovery')
         admission=host.admission(expected_session=sid)
