@@ -327,16 +327,17 @@ end
 local function objective_opening(frame,obs,directive,out)
     proposed_objective=nil
     local o=state.leadObjective
-    if not o or not o.pullSpellId or not guid(o.selected) or o.issued or not directive or directive.objectivePull~=o.selected or
+    if not o or not guid(o.selected) or o.issued or not directive or directive.objectivePull~=o.selected or
        objective_wait(o,frame,obs,directive.objectiveCombat) then return end
-    if not objective_queue_eligible(out,o.selected) then
-        proposed_objective={objective=o,sequence=state.sequence,phase="waiting_for_unprotected_ranged_target"}
-        return proposed_objective
-    end
     local patrol=out.patrolPlan
     if patrol and patrol.priorityApplied and patrol.targetGuid==o.selected and
        (patrol.evidence or {}).requiresCurrentObservation==true then
         proposed_objective={objective=o,sequence=state.sequence,phase="waiting_for_patrol_observation"}
+        return proposed_objective
+    end
+    if not o.pullSpellId then return end
+    if not objective_queue_eligible(out,o.selected) then
+        proposed_objective={objective=o,sequence=state.sequence,phase="waiting_for_unprotected_ranged_target"}
         return proposed_objective
     end
     local action,phase,from,to=ranged_objective_action(o,obs)

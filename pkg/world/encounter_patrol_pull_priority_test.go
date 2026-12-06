@@ -451,3 +451,27 @@ func TestPatrolFirstKnownRoamerRetentionKeepsItsIdentityAndLocalScope(t *testing
 		})
 	}
 }
+
+func TestPatrolFirstHistoricalRoamerCannotStartMeleeObjective(t *testing.T) {
+	p, o := patrolPullFixture(t, "1")
+	waitTaskCommand(t, p, map[string]any{"task": "lead_objective", "id": "melee-local-work", "sessionId": fallbackSession, "selfGuid": "4", "groupGuid": "7", "visitId": "1", "mapId": 0, "anchor": map[string]any{"x": 0, "y": 0, "z": 0}, "radiusYards": 50, "entries": []any{800}, "minHealthPercent": 80, "minManaPercent": 65})
+	patrol := fallbackGUID(fallbackNPC + 1)
+	n := o.Targets[patrol]
+	ordinaryPatrol(n)
+	n.Trajectory.DurationMs = 50
+	n.Trajectory.LinearPath[1].X, n.Trajectory.DestinationX = n.X-.02, n.X-.02
+	first := p.decide(observeRanged(t, p, o, true))
+	if first.Output["nextPullGuid"] != patrol {
+		t.Fatal("fixture lacks observed roamer priority", first.Output)
+	}
+	time.Sleep(100 * time.Millisecond)
+	n.PositionAgeMs, n.Trajectory.AgeMs = proto.Uint64(100), 100
+	d := p.decide(observeRanged(t, p, o, true))
+	plan := d.Output["patrolPlan"].(map[string]any)
+	if plan["evidence"].(map[string]any)["requiresCurrentObservation"] != true || d.Output["nextPullGuid"] != patrol {
+		t.Fatal("expired leg lost historical local patrol priority", d.Output)
+	}
+	if d.Output["action"] != nil || d.Output["actionRequestId"] != nil || d.Output["leadObjective"].(map[string]any)["phase"] != "waiting_for_patrol_observation" {
+		t.Fatal("historical roaming authorized an ordinary melee approach or attack", d.Output)
+	}
+}
