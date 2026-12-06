@@ -99,6 +99,11 @@ func (m *Manager) invokeJSON(ctx context.Context, full string, params json.RawMe
 	}
 	result := dynamicpb.NewMessage(md.Descriptor().Output())
 	var trailers metadata.MD
+	if observationRead, _ := ctx.Value(policyObservationReadKey{}).(bool); observationRead {
+		// Bind the exception to this exact outer read. A nested metadata query
+		// or any other method does not inherit a blanket transport exemption.
+		ctx = context.WithValue(ctx, policyObservationReadKey{}, md.Path())
+	}
 	invokeErr := m.invoke(ctx, publicCall, "jsonrpc", name, inst, md, req, result, grpc.Trailer(&trailers))
 	// Native action expiry can occur without any inbound world packet. Read
 	// feeds carry the same correlated terminal receipt trailers as OnPacket.
@@ -224,7 +229,11 @@ func (m *Manager) invoke(ctx context.Context, kind callKind, caller, name string
 	if err == nil && name == "buddy-inventory" && md.Path() == "/warcraftbuddy.inventory.v1.BuddyInventory/GetState" {
 		m.decorateGearState(ctx, inst, result)
 	}
-	if status.Code(err) == codes.Unavailable {
+	// Observation transport failure invalidates that domain at the pump; it
+	// is not evidence that every module/body has died. Actual module health
+	// and process lifecycle still own fatal-session decisions.
+	observationRead, _ := ctx.Value(policyObservationReadKey{}).(string)
+	if status.Code(err) == codes.Unavailable && observationRead != md.Path() {
 		m.fail(name, err)
 	}
 	return err

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/gamecatalog"
@@ -19,46 +18,9 @@ const (
 )
 
 func (s *Service) PickLock(ctx context.Context, r *actionsv1.PickLockRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSessionId() != s.sessionID || r.GetTargetGuid()>>48 != 0xf110 {
-		return nil, status.Error(codes.InvalidArgument, "current session and exact chest GUID required")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.state.CastPending || s.state.InteractionOwner != "" || s.state.Traveling || s.state.MotionUnconfirmed {
-		return nil, status.Error(codes.FailedPrecondition, "character is busy")
-	}
-	spell, known := s.learnedContractsLocked()[pickLockSpell]
-	if !known || !s.knownSpells[pickLockSpell] {
-		return nil, status.Error(codes.FailedPrecondition, "Pick Lock is not learned")
-	}
-	w, err := s.snapshot(ctx)
-	if err != nil || safeSelfCombat(w, s.selfGUID) != "" || w.Self.GetClassId() != 4 || w.Self.UnitFlags&(0x80000|0x2000) != 0 || !s.refreshPositionLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "observed rogue must be alive and out of combat")
-	}
-	visit := w.GetVisitRevision()
-	target, err := s.pickableChestLocked(w, r.TargetGuid, spell.MaxHostile)
-	if err != nil {
-		return nil, err
-	}
-	if !s.stopAutoAttackLocked(ctx) || !s.stopLocked(ctx) || !s.faceEnemyLocked(ctx, target) {
-		return nil, status.Error(codes.FailedPrecondition, "could not stop and face chest")
-	}
-	w, err = s.snapshot(ctx)
-	if err != nil || w.GetVisitRevision() != visit || safeSelfCombat(w, s.selfGUID) != "" || w.Self.UnitFlags&(0x80000|0x2000) != 0 || !s.refreshPositionLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "character state changed before cast")
-	}
-	if _, err := s.pickableChestLocked(w, r.TargetGuid, spell.MaxHostile); err != nil {
-		return nil, err
-	}
-	lifecycle := &supportAttempt{}
-	if err := s.initializeSpellLifecycleLocked(lifecycle, false, visit); err != nil {
-		return nil, err
-	}
-	s.state.LastCastFailure = 0
-	s.castTargetedSupportLocked(ctx, spell, r.TargetGuid, 0, pickLockCapability)
-	s.supportOp.view.OperationRevision = lifecycle.view.OperationRevision
-	s.supportOp.view.VisitId = lifecycle.view.VisitId
-	return s.stateLocked(), nil
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), s.selfGUID, pickLockSpell, r.GetTargetGuid(), pickLockCapability, nil)
 }
 
 func (s *Service) pickableChestLocked(w *worldv1.SnapshotResponse, guid uint64, maxRange float64) (position, error) {

@@ -14,6 +14,20 @@ import (
 )
 
 type supportAttempt struct {
+	buffProjection       *buffAttempt
+	effectAmbiguous      bool
+	effectLogConsumed    bool
+	receiptScopeClosed   bool
+	effectDeadlineClosed bool
+	counterRetired       bool
+	effectTargetHit      bool
+	auraUntil            time.Time
+	selfAura             observedBuffAura
+
+	pressManaged bool
+	pressPacket  []byte
+	pressRequest *actionsv1.CastSpellRequest
+
 	view                  actionsv1.SpellOperation
 	owner                 uint64
 	count                 byte
@@ -39,6 +53,7 @@ type supportAttempt struct {
 	starterBinding        *practiceLifecycleBinding
 	lifecycleSession      string
 	lifecycleSelf         uint64
+	lifecycleEncounter    encounterVisit
 
 	resurrectionEffect uint32
 }
@@ -192,59 +207,31 @@ func (s *Service) castTargetedSupportLocked(ctx context.Context, r spellcatalog.
 }
 
 func (s *Service) castSupportPacketLocked(ctx context.Context, r spellcatalog.Spell, target, owner uint64, capability string, item *worldv1.EquipmentSlotState) bool {
-	s.castCount++
-	s.reserveSpellCooldownLocked(r)
-	until := s.now().Add(time.Duration(r.CastMs)*time.Millisecond + 3*time.Second)
-	s.supportOp = &supportAttempt{view: actionsv1.SpellOperation{SpellId: r.ID, TargetGuid: target, Capability: capability, Phase: "waiting_server"}, owner: owner, count: s.castCount, until: until}
-	if capability == string(spellcatalog.Resurrect) && len(r.Effects) == 1 {
-		s.supportOp.resurrectionEffect = r.Effects[0].Kind
-	}
-	if item == nil {
-		s.supportOp.policySpellToken = modcb.PolicySpellToken(ctx)
-	}
-	s.state.CastPending = true
-	s.pendingSpell = r.ID
-	s.pendingTarget = target
-	s.castUntil = until
-	if capability == fearBreakCapability || capability == string(spellcatalog.Cleanse) {
-		s.state.LastCastFailure = 0
-		ready := s.now().Add(time.Duration(r.GcdMs) * time.Millisecond)
-		if s.nextHeal.Before(ready) {
-			s.nextHeal = ready
+	req := &actionsv1.CastSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: r.ID}
+	if target != 0 {
+		mask := uint32(2)
+		if target>>48 == 0xf101 {
+			mask = 0x8000
+		} else if target>>48 == 0xf110 {
+			mask = 0x800
 		}
-		if s.nextAssist.Before(ready) {
-			s.nextAssist = ready
+		req.Targets = &actionsv1.SpellCastTargets{Mask: mask, ObjectGuid: target}
+	}
+	decorate := func(op *supportAttempt) {
+		op.owner = owner
+		if capability == string(spellcatalog.Resurrect) && len(r.Effects) == 1 {
+			op.resurrectionEffect = r.Effects[0].Kind
 		}
-	} else {
-		s.nextHeal = s.now().Add(1500 * time.Millisecond)
-		s.nextAssist = s.nextHeal
 	}
-	s.state.LastCastSpellId = r.ID
-	s.state.LastCastTargetGuid = target
-	payload := spellPacket(s.castCount, r.ID, target)
-	if target>>48 == 0xf101 {
-		binary.LittleEndian.PutUint32(payload[6:], 0x8000)
-	} else if target>>48 == 0xf110 {
-		binary.LittleEndian.PutUint32(payload[6:], 0x800)
-	}
-	wire := uint32(opcode.CMSGCastSpell)
+	var err error
 	if item != nil {
-		wire, payload = opcode.CMSGUseItem, fearBreakItemPacket(item, s.castCount, r.ID)
+		_, err = s.castItemPressLocked(ctx, req, capability, item.ItemGuid, item.Slot, decorate)
+	} else {
+		_, err = s.castPressLocked(ctx, req, capability, decorate)
 	}
-	if !s.sendLocked(ctx, wire, payload) {
-		s.supportOp.view.Phase = "transport_unconfirmed_no_retry"
-		return true
-	}
-	s.supportOp.view.TransportWritten = true
-	s.state.Reason = "support_spell_waiting_for_server"
-	if capability == fearBreakCapability {
-		s.state.Reason = "fear_break_waiting_for_server"
-	}
-	return true
+	return err == nil
 }
 
-// A callback reports only outcomes established by the native parser. Spell GO
-// during a pending operation does not by itself settle its effect.
 func (op *supportAttempt) reportPolicySpellEffect(ctx context.Context, castPending bool) {
 	switch op.view.Phase {
 	case "confirmed_aura", "confirmed_heal", "confirmed_effect", "confirmed_resurrection_offer_effect", "confirmed_loot_window", "confirmed_item":

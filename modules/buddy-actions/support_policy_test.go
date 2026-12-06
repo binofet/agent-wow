@@ -13,9 +13,7 @@ import (
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -64,9 +62,12 @@ func TestPolicyInterruptExactCastDoesNotDependOnLivingOwnerOrToggle(t *testing.T
 	}
 	advance(3 * time.Second)
 	s.expireExplicitCastLocked()
-	if _, err := s.InterruptCast(supportPolicyContext(), req); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 1 {
-		t.Fatal("same cast revision replayed", err)
+	if _, err := s.InterruptCast(supportPolicyContext(), req); err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("same operation was replayed instead of reconciled", err, f.packets)
 	}
+	assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) {
+		return s.InterruptCast(policySapContext(strings.Repeat("b", 64)), req)
+	})
 }
 
 func TestPolicySupportRecoversAfterFearAndChannelWithoutRearmingModes(t *testing.T) {
@@ -98,10 +99,8 @@ func TestPolicySupportRecoversAfterFearAndChannelWithoutRearmingModes(t *testing
 
 func TestPolicyInterruptRejectsChangedCastWithoutSubstitution(t *testing.T) {
 	s, f, enemy, _ := supportPolicyInterruptRig(t)
-	_, err := s.InterruptCast(supportPolicyContext(), &actionsv1.InterruptCastRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: enemy.Guid, SpellId: 1766, CastRevision: 6})
-	if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-		t.Fatal("stale cast was substituted", err, f.packets)
-	}
+	request := &actionsv1.InterruptCastRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: enemy.Guid, SpellId: 1766, CastRevision: 6}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.InterruptCast(supportPolicyContext(), request) })
 }
 
 func TestHostResurrectionKeepsNativeTickPassiveAfterLuaLeaseExpiry(t *testing.T) {
@@ -156,7 +155,7 @@ func TestLuaResurrectionCarriesExactCorpseAndNativeEffectReceipt(t *testing.T) {
 	if len(view.Resurrections) != 1 || view.Resurrections[0].CastTargetGuid != corpse {
 		t.Fatal("owned corpse unavailable", view)
 	}
-	st, err := s.ResurrectOnce(supportPolicyContext(), &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: 3, SpellId: 2006})
+	st, err := s.ResurrectOnce(supportPolicyContext(), &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: 3, SpellId: 2006, CastTargetGuid: view.Resurrections[0].CastTargetGuid})
 	if err != nil || st.LastSpellOperation.TargetGuid != corpse || s.supportOp.policySpellToken == "" || binary.LittleEndian.Uint32(f.packets[0].Payload[6:]) != 0x8000 {
 		t.Fatal("corpse cast lost binding", st, err)
 	}
@@ -211,10 +210,8 @@ func TestRetiredPartyCorpseNoLongerOffersResurrectionOrAnApproach(t *testing.T) 
 		t.Fatal("stale selected corpse still accepted for walking")
 	}
 	c.X = f.world.Self.X + 2
-	_, err := s.ResurrectOnce(supportPolicyContext(), &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: 5, SpellId: 2006})
-	if status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-		t.Fatal("cast on old corpse", err)
-	}
+	request := &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: 5, SpellId: 2006, CastTargetGuid: c.Guid}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.ResurrectOnce(supportPolicyContext(), request) })
 }
 
 func TestSelectedRemoteCorpseRequestsItsPartyOwnerOnce(t *testing.T) {

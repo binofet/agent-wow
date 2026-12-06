@@ -127,7 +127,7 @@ func TestFollowMountPreparationRechecksSelectionAndStopsOnce(t *testing.T) {
 	}
 }
 
-func TestOwnerDismountDoesNotCancelNewOwnMount(t *testing.T) {
+func TestSelectedDismountPressTransmitsDespiteOwnerAndMountObservationChanges(t *testing.T) {
 	for _, prior := range []bool{false, true} {
 		s, f, _, ctx, _ := targetMovementFixture(t)
 		toggle(t, s, true)
@@ -151,13 +151,16 @@ func TestOwnerDismountDoesNotCancelNewOwnMount(t *testing.T) {
 		mountForTravel(t, s, f.world.Self, 23238)
 		guard := &actionsv1.FollowMountGuard{OwnerGuid: f.world.Owner.Guid, FollowRevision: s.followRevision, OwnerMountRevision: edge.OwnerMountRevision}
 		_, err := s.DismountGround(ctx, &actionsv1.DismountGroundRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, VisitId: 1, SpellId: 23238, FollowMount: guard})
-		if err == nil || countPackets(f, opcode.CMSGCancelMountAura) != 0 {
-			t.Fatal(prior, err, f.packets)
+		if err != nil || countPackets(f, opcode.CMSGCancelMountAura) != 1 || len(f.packets[0].Payload) != 0 {
+			t.Fatal("native observation vetoed or changed explicit dismount press", prior, err, f.packets)
+		}
+		if !s.followMountObservationLocked(ctx, f.world).GetSelfMounted() {
+			t.Fatal("a press invented removal of the current mount")
 		}
 	}
 }
 
-func TestFollowMountRevalidatesTheBodyAndActualOwner(t *testing.T) {
+func TestFollowMountObservationsDoNotVetoSelectedSpellPress(t *testing.T) {
 	for _, reason := range []string{"speed_only", "bare_flag", "foreign_aura", "owner_taxi", "self_swim", "owner_flight", "passenger_mount", "self_control", "intervening_stop", "cast_unknown", "stale_owner", "new_inferred_pose", "foreign_visit", "unlearned", "flight_spell"} {
 		t.Run(reason, func(t *testing.T) {
 			s, f, _, ctx, _ := targetMovementFixture(t)
@@ -203,17 +206,7 @@ func TestFollowMountRevalidatesTheBodyAndActualOwner(t *testing.T) {
 			case "flight_spell":
 				r.SpellId = 32235
 			}
-			_, err := s.CastSpell(ctx, r)
-			switch reason {
-			case "speed_only", "intervening_stop", "cast_unknown", "foreign_visit", "unlearned", "flight_spell":
-				if err == nil || countPackets(f, opcode.CMSGCastSpell) != 0 {
-					t.Fatal(reason, err, f.packets)
-				}
-			default:
-				if err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 {
-					t.Fatal(reason, err, f.packets)
-				}
-			}
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastSpell(ctx, r) })
 		})
 	}
 }

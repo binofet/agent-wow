@@ -12,9 +12,7 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/dynamicpb"
@@ -56,8 +54,18 @@ func TestCastBuffPublishedContractRoutesToCompiledPrimitive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err = conn.Invoke(ctx, method.Path(), input, output)
-	if status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-		t.Fatal("matched descriptor did not reach normal unlearned-rank primitive precondition", err)
+	if err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != 1244 {
+		t.Fatal("matched descriptor did not transmit the selected button", err, f.packets)
+	}
+	// Learned/readiness facts belong to Lua. The native descriptor reaches the
+	// actuator, then the realm's actual rejection is reported for this press.
+	packet := healingRejectionPacket(opcode.SMSGCastFailed, s.selfGUID, s.castCount, 1244)
+	if _, err = s.OnPacket(context.Background(), packet); err != nil {
+		t.Fatal(err)
+	}
+	result := state(t, s).GetLastSpellOperation()
+	if result == nil || result.GetPhase() != "server_rejected_no_replay" || result.GetSpellId() != 1244 || result.GetEffectObserved() || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("server outcome missing or press replayed", result, f.packets)
 	}
 }
 

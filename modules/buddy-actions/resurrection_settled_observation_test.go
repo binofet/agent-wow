@@ -29,8 +29,8 @@ func TestResurrectionObservationUsesSameSettledPositionAsDispatch(t *testing.T) 
 				t.Fatal("observation wrote packets", f.packets)
 			}
 			_, err := requestResurrection(s)
-			if (err == nil) != tc.ready {
-				t.Fatal("observation disagrees with dispatch", options, err)
+			if err != nil || len(f.packets) != 1 {
+				t.Fatal("range readiness observation vetoed Lua's selected press", options, err, f.packets)
 			}
 		})
 	}

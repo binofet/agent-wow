@@ -101,7 +101,7 @@ func (s *Service) applyBuffAurasLocked(guid uint64, updates []auraDelta, all boo
 		a.revision = s.buffAuraRevision
 		set.slots[v.slot] = a
 		for i, op := range [2]*supportAttempt{s.supportOp, s.starterSpells.uncertainStrike} {
-			if op == nil || i == 1 && op == s.supportOp || op.view.Capability != "stealth" || op.view.TargetGuid != guid ||
+			if op == nil || op.pressManaged || i == 1 && op == s.supportOp || op.view.Capability != "stealth" || op.view.TargetGuid != guid ||
 				op.view.SpellId != a.spell || a.caster != s.selfGUID || !a.positive {
 				continue
 			}
@@ -114,7 +114,9 @@ func (s *Service) applyBuffAurasLocked(guid uint64, updates []auraDelta, all boo
 				}
 			}
 		}
-		if op := s.buffOp; op != nil && op.view.Phase == "waiting_server" && op.view.TargetGuid == guid && op.view.SpellId == a.spell && a.positive && a.caster == s.selfGUID && a.revision > op.baseline && (!a.durationKnown || a.duration > 0) {
+		s.observeCastPressSelfAuraLocked(guid, a)
+		s.observeCastPressAuraLocked(guid, a)
+		if op := s.buffOp; op != nil && op.press == nil && op.view.Phase == "waiting_server" && op.view.TargetGuid == guid && op.view.SpellId == a.spell && a.positive && a.caster == s.selfGUID && a.revision > op.baseline && (!a.durationKnown || a.duration > 0) {
 			op.view.AuraConfirmed = true
 			op.view.AuraRevision = a.revision
 		}
@@ -127,6 +129,7 @@ func (s *Service) applyBuffAurasLocked(guid uint64, updates []auraDelta, all boo
 				s.followMount.releaseSpell = 0
 			}
 		}
+		s.retireCastPressControlLocked()
 		s.retireControlBreaksLocked()
 	}
 }
@@ -172,7 +175,10 @@ func (s *Service) auraPacketLocked(op uint32, p []byte) (bool, error) {
 		}
 		if err == nil && guid>>48 == 0xf130 {
 			s.observeTargetProtectionLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
-			s.crowdControlAuraLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
+			s.observeCastPressControlAuraLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
+			if s.supportOp == nil || !s.supportOp.pressManaged {
+				s.crowdControlAuraLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
+			}
 		}
 		if err == nil && (guid>>48 == 0xf130 || guid>>48 == 0xf150) {
 			s.observeOwnDamageAurasLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)

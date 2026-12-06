@@ -30,6 +30,25 @@ type policyDispatchRecord struct {
 	payload  json.RawMessage
 }
 
+type policyRetainedCompletions struct{ encoded json.RawMessage }
+
+func (p *SessionPolicy) publishRetainedCompletionsLocked() {
+	encoded, err := json.Marshal(p.completedReceipts)
+	if err != nil {
+		p.manager.logger.Warn("could not publish retained action results", "error", err)
+		return
+	}
+	p.retainedCompletions.Store(&policyRetainedCompletions{encoded: encoded})
+}
+
+func (p *SessionPolicy) retainedCompletionSnapshot() []behavior.ActionReceipt {
+	rows := []behavior.ActionReceipt{}
+	if r := p.retainedCompletions.Load(); r != nil {
+		_ = json.Unmarshal(r.encoded, &rows)
+	}
+	return rows
+}
+
 func (p *SessionPolicy) publishDispatch(admitted behavior.SessionStatus, id uint64, module string, outcome behavior.ActionOutcome, payload map[string]any) {
 	record := &policyDispatchRecord{snapshot: policyDispatchSnapshot{
 		SessionID: admitted.SessionID, CharacterGUID: p.body, Revision: admitted.Revision,

@@ -1,90 +1,108 @@
 package buddyactions
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-// CancelSpell writes one normal cancellation for the explicitly selected
-// current operation. Acknowledged transport is not an observed channel end.
+// CancelSpell is a new explicit /stopcasting button press. Observed channel
+// state and the optional old operation revision are correlation facts, never
+// permission to transmit it. Transport alone does not end an older cast.
 func (s *Service) CancelSpell(ctx context.Context, r *actionsv1.CancelSpellRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetSpellId() == 0 || r.GetExpectedOperationRevision() == 0 || r.GetVisitId() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "current body, exact spell operation revision and visit required")
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r != nil {
+		r = proto.Clone(r).(*actionsv1.CancelSpellRequest)
+	}
+	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 {
+		return nil, status.Error(codes.InvalidArgument, "connected caster identity required")
+	}
+	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
+		return nil, status.Error(codes.FailedPrecondition, "current connected caster required")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
 	token, supplied := modcb.IncomingPolicySpell(ctx)
 	if supplied && token == "" {
-		return nil, status.Error(codes.InvalidArgument, "invalid cancellation token")
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
-		return nil, status.Error(codes.FailedPrecondition, "current connected body required")
-	}
-	op := s.supportOp
-	if op == nil || !s.state.CastPending || s.pendingSpell != op.view.SpellId || s.pendingTarget != op.view.TargetGuid || s.castCount != op.count ||
-		op.view.SpellId != r.SpellId || op.view.OperationRevision != r.ExpectedOperationRevision || op.view.VisitId != r.VisitId {
-		return nil, status.Error(codes.FailedPrecondition, "exact current pending operation required")
-	}
-	w, err := s.snapshot(ctx)
-	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.VisitRevision != r.VisitId || supplied && !s.admitsPolicyEncounterLocked(ctx, w) {
-		return nil, status.Error(codes.FailedPrecondition, "current operation visit and policy authority required")
-	}
-	if raw := w.GetSelf(); raw.GetChannelSpellKnown() && raw.GetChannelSpellId() != 0 && raw.GetChannelSpellId() != r.SpellId {
-		return nil, status.Error(codes.FailedPrecondition, "a different current channel is observed")
-	}
-	if r.Channel {
-		raw := w.GetSelf()
-		active := op.view.ChannelStarted && !op.view.ChannelEnded || raw.GetChannelSpellKnown() && raw.GetChannelSpellId() == r.SpellId
-		if !op.selfChannel || !active {
-			return nil, status.Error(codes.FailedPrecondition, "observed current channel required")
-		}
-		catalog := s.spellData
-		if catalog == nil {
-			catalog = spellcatalog.Default()
-		}
-		if spell, known := catalog.Lookup(r.SpellId); known && spell.Attrs[0]&0x80000000 != 0 {
-			return nil, status.Error(codes.FailedPrecondition, "current channel is marked uncancellable by client metadata")
-		}
-	} else if op.selfChannel && op.view.ChannelStarted && !op.view.ChannelEnded {
-		return nil, status.Error(codes.FailedPrecondition, "active channel requires channel cancellation")
-	}
-	if op.view.CancelAttempted {
-		return s.stateLocked(), nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
+		return nil, status.Error(codes.InvalidArgument, "malformed cancellation operation token")
 	}
 	wire := uint32(opcode.CMSGCancelCast)
-	payload := []byte{s.cancelCastCount + 1}
+	canonical := []byte{0}
 	if r.Channel {
 		wire = opcode.CMSGCancelChannelling
-		payload = nil
-	} else {
-		s.cancelCastCount++
+		canonical = nil
 	}
-	payload = binary.LittleEndian.AppendUint32(payload, r.SpellId)
-	op.view.CancelAttempted = true
-	// Use this cancellation invocation's token, never replace the original
-	// cast's effect token or pending ledger binding.
-	err = s.sendPacketLocked(modcb.ForwardPolicySpell(ctx), wire, payload)
-	if modcb.PacketWasNotDispatched(err) {
-		op.view.CancelAttempted = false
+	canonical = binary.LittleEndian.AppendUint32(canonical, r.SpellId)
+	if held := s.castPressTokens[token]; token != "" && held != nil {
+		if held.view.Opcode != wire || !bytes.Equal(held.pressPacket, canonical) {
+			return nil, status.Error(codes.InvalidArgument, "same cancellation operation cannot change its packet")
+		}
+		return s.castPressResultLocked(held), nil
+	}
+	visit := uint64(0)
+	if s.encounterVisit.bound {
+		visit = s.encounterVisit.revision
+	}
+	op := &supportAttempt{view: actionsv1.SpellOperation{SpellId: r.SpellId, Capability: "cancel_spell", Phase: "waiting_transport", Opcode: wire, RequestedVisitId: r.VisitId, CancelAttempted: true}, pressManaged: true, pressPacket: append([]byte(nil), canonical...), policySpellToken: token}
+	if err := s.initializeSpellLifecycleLocked(op, false, visit); err != nil {
 		return nil, err
 	}
-	if err != nil {
-		op.view.CancelOutcomeUnknown = true
-		return s.stateLocked(), err
+	if !r.Channel {
+		s.cancelCastCount++
+		op.count = s.cancelCastCount
+		op.view.CastCountKnown = true
+		op.view.CastCount = uint32(op.count)
 	}
-	op.view.CancelTransportWritten = true
-	return s.stateLocked(), nil
+	var matches []*supportAttempt
+	for _, old := range s.castPresses {
+		if old.pressManaged && old.genericSpell && (r.SpellId == 0 || old.view.SpellId == r.SpellId) {
+			if r.ExpectedOperationRevision != 0 {
+				if old.view.OperationRevision == r.ExpectedOperationRevision {
+					matches = append(matches, old)
+				}
+			} else if r.Channel && old.view.ChannelStarted && !old.view.ChannelEnded || !r.Channel && old == s.supportOp {
+				matches = append(matches, old)
+			}
+		}
+	}
+	if len(matches) == 1 {
+		op.view.RelatedOperationRevision = matches[0].view.OperationRevision
+	} else if len(matches) > 1 {
+		op.view.CorrelationAmbiguous = true
+	}
+	s.registerCastPressLocked(op)
+	payload := append([]byte(nil), canonical...)
+	if !r.Channel {
+		payload[0] = op.count
+	}
+	err := s.sendCastPressPacketLocked(ctx, wire, payload)
+	if modcb.PacketWasNotDispatched(err) {
+		op.view.Phase = "not_dispatched"
+		return s.castPressResultLocked(op), err
+	}
+	if err != nil {
+		op.view.Phase = "cancel_transport_unconfirmed_no_retry"
+		op.view.TransportOutcomeUnknown = true
+		op.view.CancelOutcomeUnknown = true
+	} else {
+		op.view.Phase = "cancel_transport_written_effect_unverified"
+		op.view.TransportWritten = true
+		op.view.CancelTransportWritten = true
+	}
+	if len(matches) == 1 {
+		old := matches[0]
+		old.view.CancelAttempted = true
+		old.view.CancelOutcomeUnknown = old.view.CancelOutcomeUnknown || err != nil
+		old.view.CancelTransportWritten = old.view.CancelTransportWritten || err == nil
+	}
+	return s.castPressResultLocked(op), nil
 }

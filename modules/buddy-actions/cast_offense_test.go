@@ -83,7 +83,7 @@ func TestExactOffenseUsesSelectedAttackerAndVerifiesCountBoundDamage(t *testing.
 	}
 }
 
-func TestExactOffenseRejectsUnqualifiedRequestWithoutWriting(t *testing.T) {
+func TestExactOffenseSendsLuaChoiceAndKeepsConnectedBodyBinding(t *testing.T) {
 	for _, name := range []string{"session", "body", "unlearned", "different target", "out of range", "behind caster", "unknown channel", "insufficient mana", "protected target"} {
 		t.Run(name, func(t *testing.T) {
 			s, f, r, _ := exactOffenseFixture(t)
@@ -112,9 +112,13 @@ func TestExactOffenseRejectsUnqualifiedRequestWithoutWriting(t *testing.T) {
 			case "protected target":
 				emitPolymorph(s, opcode.SMSGAuraUpdate, sheepAura(enemyGUID, 9, 118, 20000))
 			}
-			if _, err := s.CastOffense(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-				t.Fatalf("unqualified cast was admitted: %v, %v", err, f.packets)
+			if name == "session" || name == "body" {
+				if _, err := s.CastOffense(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
+					t.Fatalf("foreign body accepted a press: %v, %v", err, f.packets)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
 		})
 	}
 }

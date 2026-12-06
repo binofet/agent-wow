@@ -48,6 +48,8 @@ type ActionReceipt struct {
 	Payload   map[string]any
 	// NeverDispatched marks a host-rejected proposal, never a native write reservation.
 	NeverDispatched bool `json:"neverDispatched,omitempty"`
+	// Action is detached proposal identity for read-only custody inspection.
+	Action map[string]any `json:"action,omitempty"`
 }
 
 // Event is an observation or a correlated action receipt from this Session's
@@ -64,6 +66,27 @@ type pendingAction struct {
 	queued   ActionOutcome
 	accepted bool
 	rejected bool
+	// Immutable proposal identity lets Lua distinguish unrelated outstanding
+	// work without dropping its reservation or guessing from an action ID.
+	action map[string]any
+}
+
+// Keep only bounded scalar identity, not an observation/trajectory embedded in
+// an arbitrary proposal. Spell presses do not evict an earlier UNKNOWN when
+// the ordinary action ledger reaches its capacity.
+func pendingActionIdentity(action map[string]any) map[string]any {
+	identity := make(map[string]any)
+	for _, key := range []string{"capability", "sessionId", "selfGuid", "visitId", "requestId", "targetGuid", "spellId"} {
+		switch value := action[key].(type) {
+		case string:
+			if len(value) > 0 && len(value) <= 128 {
+				identity[key] = value
+			}
+		case float64:
+			identity[key] = value
+		}
+	}
+	return identity
 }
 
 func (p pendingAction) accepts(next ActionOutcome) bool {

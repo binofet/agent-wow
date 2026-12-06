@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"testing"
 
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -10,12 +11,10 @@ import (
 func TestExactOffenseAfterProtectionRemovalNeedsAnExplicitLuaSelectedAction(t *testing.T) {
 	s, f, r, _ := exactOffenseFixture(t)
 	emitPolymorph(s, opcode.SMSGAuraUpdate, sheepAura(r.TargetGuid, 3, 118, 20000))
-	if _, err := s.CastOffense(context.Background(), r); err == nil {
-		t.Fatal("exact cast bypassed observed protection")
-	}
+	assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
 	emitPolymorph(s, opcode.SMSGAuraUpdate, buffAura(r.TargetGuid, 3, 2, 0, 0))
 	s.Tick(context.Background())
-	if countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 {
+	if countPackets(f, opcode.CMSGCastSpell) != 1 || countPackets(f, opcode.CMSGAttackswing) != 0 {
 		t.Fatal("removing protection restarted a native controller")
 	}
 	if _, err := s.CastOffense(context.Background(), r); err != nil {

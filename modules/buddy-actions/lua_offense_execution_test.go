@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -112,6 +113,12 @@ func (x *combatExecutionFixture) cast() behavior.Decision {
 		if err != nil {
 			x.t.Fatal(err)
 		}
+		// Each selected button has its own callback identity. A fixture-wide
+		// token would be an RPC replay, not a new Lua press.
+		outgoing := modcb.WithPolicySpell(context.Background(), fmt.Sprintf("%064x", id))
+		outgoing = modcb.WithPolicyEncounterAccess(outgoing, testEncounterKey, 1)
+		md, _ := metadata.FromOutgoingContext(outgoing)
+		x.ctx = metadata.NewIncomingContext(context.Background(), md)
 		switch a["capability"] {
 		case "approach_target":
 			r := &actionsv1.ApproachTargetRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, TargetGuid: target, VisitId: 1, RangeYards: float32(a["rangeYards"].(float64))}
@@ -301,15 +308,18 @@ func TestSharedLuaQueueResumesAfterActualClientControlReturnWithoutAssistCommand
 	}
 	sendClientControl(x.s, x.s.selfGUID, 0)
 	x.f.world.Self.UnitFlags |= unitFlagsForcedMovement
-	if _, err := x.s.CastOffense(x.ctx, &actionsv1.CastOffenseRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, TargetGuid: enemyGUID, SpellId: 585}); err == nil || len(x.f.packets) != 0 {
-		t.Fatal("server-owned body wrote a cast", err, x.f.packets)
+	if _, err := x.s.CastOffense(x.ctx, &actionsv1.CastOffenseRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, TargetGuid: enemyGUID, SpellId: 585}); err != nil || countPackets(x.f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("native control observation vetoed an explicit button", err, x.f.packets)
 	}
+	failure := binary.LittleEndian.AppendUint32([]byte{x.s.castCount}, 585)
+	failure = append(failure, 47)
+	emitPolymorph(x.s, opcode.SMSGCastFailed, failure)
 	if action, _ := x.decide().Output["action"].(map[string]any); action["capability"] == "offense" {
 		t.Fatal("control loss advertised ready offense", action)
 	}
 	sendClientControl(x.s, 99, 1)
 	x.s.Tick(context.Background())
-	if !x.s.clientControlLost || len(x.f.packets) != 0 {
+	if !x.s.clientControlLost || countPackets(x.f, opcode.CMSGCastSpell) != 1 {
 		t.Fatal("foreign control packet released this body", x.s.stateLocked())
 	}
 	x.f.world.Self.UnitFlags &^= unitFlagsForcedMovement
@@ -320,7 +330,7 @@ func TestSharedLuaQueueResumesAfterActualClientControlReturnWithoutAssistCommand
 		t.Fatal("actual safe pose did not settle control recovery", x.s.stateLocked())
 	}
 	x.cast()
-	if x.s.state.Assisting || countPackets(x.f, opcode.CMSGCastSpell) != 1 {
+	if x.s.state.Assisting || countPackets(x.f, opcode.CMSGCastSpell) != 2 {
 		t.Fatal("queue required an assist toggle after control return", x.s.stateLocked())
 	}
 	x.confirmDamage()

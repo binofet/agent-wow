@@ -202,7 +202,7 @@ func TestPolicyGenericCancelWireForms(t *testing.T) {
 	}
 }
 
-func TestPolicyGenericCancelIsTerminalWhileOriginalChannelRemainsPending(t *testing.T) {
+func TestPolicyGenericCancelKeepsUnknownsWhileOriginalChannelHasOwnOutcome(t *testing.T) {
 	m, native, cb := friendlyEncounterManager(t)
 	runtimeControlBook(t, native, 10)
 	source := `local obs;local issued=false
@@ -238,21 +238,21 @@ func TestPolicyGenericCancelIsTerminalWhileOriginalChannelRemainsPending(t *test
 	for i := 0; i < 2; i++ {
 		ctx, seq := observeFriendlyEncounter(t, m, p)
 		out, receipt, e := p.Step(ctx, map[string]any{"observationSequence": seq, "cancel": true, "operation": operation}, nil)
-		if e != nil || receipt == nil || receipt.Outcome != behavior.ActionSettledUnverified {
-			t.Fatal("cancel stranded a second pending reservation", out, receipt, e)
+		if e != nil || receipt == nil || receipt.Outcome != behavior.ActionUnknown {
+			t.Fatal("unknown cancel transport was falsely settled", out, receipt, e)
 		}
-		if len(cb.writes) != 2 {
-			t.Fatal("cancel replayed", cb.writes)
+		if len(cb.writes) != 2+i {
+			t.Fatal("a distinct cancel press was suppressed", cb.writes)
 		}
 	}
 	_, _ = controlBreakStep(t, m, p)
-	if p.vm.Status().Pending != 1 {
-		t.Fatal("cancel retired original channel or stranded another action", p.vm.Status())
+	if p.vm.Status().Pending != 3 {
+		t.Fatal("cancel erased its own or original uncertainty", p.vm.Status())
 	}
 	end := append(spellFixturePackedGUID(friendlyEncounterSelf), 0, 0, 0, 0)
 	_, _ = native.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.MSGChannelUpdate, Payload: end})
 	_, _ = controlBreakStep(t, m, p)
-	if p.vm.Status().Pending != 0 {
+	if p.vm.Status().Pending != 2 {
 		t.Fatal("actual channel end did not retire original reservation", p.vm.Status())
 	}
 }

@@ -94,11 +94,11 @@ func TestPolicyControlBreakRealOwnedNativeSelectedRankAndUnknownReload(t *testin
 	if r, out := controlBreakStep(t, m, p); r != nil || len(cb.writes) != 1 || p.vm.Status().Pending != 1 {
 		t.Fatal("unknown write replayed", r, out, p.vm.Status())
 	}
-	// Actual aura removal retires the action without claiming our cast succeeded.
+	// Aura removal changes the goal state without resolving our UNKNOWN press.
 	runtimeControlFear(t, native, 0)
 	cb.world.Self.UnitFlags &^= 0x800000
-	if r, out := controlBreakStep(t, m, p); r != nil || len(cb.writes) != 1 || p.vm.Status().Pending != 0 {
-		t.Fatal("actual control clear left global action pending", r, out, p.vm.Status())
+	if r, out := controlBreakStep(t, m, p); r != nil || len(cb.writes) != 1 || p.vm.Status().Pending != 1 {
+		t.Fatal("control clear lost UNKNOWN custody or replayed cast", r, out, p.vm.Status())
 	}
 }
 func TestPolicyControlBreakKnownNoWriteCanRetrySameApplication(t *testing.T) {
@@ -120,7 +120,7 @@ func TestPolicyControlBreakKnownNoWriteCanRetrySameApplication(t *testing.T) {
 		t.Fatal("typed core refusal consumed exact fear source", r, out, cb.writes)
 	}
 }
-func TestPolicyControlBreakOwnedTrinketExactPacketAndForeignVisit(t *testing.T) {
+func TestPolicyControlBreakExactPacketIgnoresGameplayObservationVetoes(t *testing.T) {
 	for _, mode := range []string{"valid_first", "valid_second", "foreign_key", "stale_visit", "stale_aura"} {
 		t.Run(mode, func(t *testing.T) {
 			m, native, cb := friendlyEncounterManager(t)
@@ -147,12 +147,6 @@ func TestPolicyControlBreakOwnedTrinketExactPacketAndForeignVisit(t *testing.T) 
 				runtimeControlFear(t, native, 7399)
 			}
 			_, r, err := p.Step(ctx, map[string]any{"observationSequence": seq}, nil)
-			if mode != "valid_first" && mode != "valid_second" {
-				if len(cb.writes) != 0 || err == nil && (r == nil || r.Outcome != behavior.ActionNotDispatched) {
-					t.Fatal("foreign/stale control authority wrote", mode, r, err, cb.writes)
-				}
-				return
-			}
 			if err != nil || r == nil || r.Outcome != behavior.ActionTransportAccepted || len(cb.writes) != 1 {
 				t.Fatal(r, err, cb.writes)
 			}

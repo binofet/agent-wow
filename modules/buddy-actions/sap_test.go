@@ -1,17 +1,13 @@
 package buddyactions
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/creaturequery"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func sapFixture(t *testing.T) (*Service, *fakeSession, *actionsv1.SapRequest) {
@@ -35,28 +31,19 @@ func sapTemplateReply(entry, creatureType uint32) []byte {
 	return append(p, tail...)
 }
 
-func TestSapRequiresCreatureTypeAndCorrelatedCrowdControlEffect(t *testing.T) {
+func TestSapSendsWithoutCreatureTypeGateAndRequiresCorrelatedEffect(t *testing.T) {
 	s, f, req := sapFixture(t)
 	ctx := context.Background()
 	st, err := s.Sap(ctx, req)
-	if err != nil || st.Reason != "sap_target_type_pending" || st.CastPending || len(f.packets) != 1 ||
-		f.packets[0].Opcode != opcode.CMSGCreatureQuery || !bytes.Equal(f.packets[0].Payload, creaturequery.Request(555, sheepTarget)) {
-		t.Fatalf("creature query: %v %v %v", st, err, f.packets)
+	if err != nil || !st.CastPending || !st.LastSpellOperation.TransportWritten || st.LastSpellOperation.Capability != "sap" || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGCastSpell {
+		t.Fatal("chosen Sap was gated on target metadata", st, err, f.packets)
 	}
-	// A reply for a different entry cannot enable this cast, and we only
-	// send one query per wait window.
 	emitPolymorph(s, opcode.SMSGCreatureQueryResponse, sapTemplateReply(556, 7))
-	st, err = s.Sap(ctx, req)
-	if err != nil || st.Reason != "sap_target_type_pending" || len(f.packets) != 1 {
-		t.Fatalf("unrelated query: %v %v %v", st, err, f.packets)
-	}
 	emitPolymorph(s, opcode.SMSGCreatureQueryResponse, sapTemplateReply(555, 7))
-	st, err = s.Sap(ctx, req)
-	if err != nil || !st.CastPending || !st.LastSpellOperation.TransportWritten ||
-		st.LastSpellOperation.Capability != "sap" || st.LastSpellOperation.EffectObserved || len(f.packets) != 2 {
-		t.Fatalf("cast: %v %v %v", st, err, f.packets)
+	if len(f.packets) != 1 {
+		t.Fatal("metadata arrival automatically repeated the press", f.packets)
 	}
-	write := f.packets[1]
+	write := f.packets[0]
 	target, _, _ := readGUID(write.Payload[10:])
 	if write.Opcode != opcode.CMSGCastSpell || binary.LittleEndian.Uint32(write.Payload[1:]) != 6770 || target != sheepTarget {
 		t.Fatal(write)
@@ -80,7 +67,7 @@ func TestSapRequiresCreatureTypeAndCorrelatedCrowdControlEffect(t *testing.T) {
 	}
 }
 
-func TestSapRejectsUnobservedStealthCombatAndIneligibleType(t *testing.T) {
+func TestSapSendsLuaChoiceDespiteStealthCombatAndTypeObservations(t *testing.T) {
 	for _, scenario := range []string{"stealth", "caster-combat", "target-combat", "energy", "undead"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, req := sapFixture(t)
@@ -96,9 +83,7 @@ func TestSapRejectsUnobservedStealthCombatAndIneligibleType(t *testing.T) {
 			case "undead":
 				s.controlTemplates = map[uint32]controlTemplate{555: {creatureType: 6}}
 			}
-			if _, err := s.Sap(context.Background(), req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-				t.Fatalf("unsafe dispatch: %v %v", err, f.packets)
-			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Sap(context.Background(), req) })
 		})
 	}
 }
@@ -110,14 +95,7 @@ func TestSapUsesCompletedMovementWhenBothObservedPositionsAreInRange(t *testing.
 		f.lookupCreatures[sheepTarget].Trajectory = &worldv1.CreatureTrajectory{
 			Known: true, DurationMs: 150, AgeMs: 400, DestinationKnown: true, DestinationX: endpoint,
 		}
-		st, err := s.Sap(context.Background(), req)
-		if endpoint < 5 {
-			if err != nil || st.GetLastSpellOperation().GetCapability() != "sap" || countPackets(f, opcode.CMSGCastSpell) != 1 {
-				t.Fatalf("in-range observed trajectory did not allow Sap: %v %v", st, err)
-			}
-		} else if status.Convert(err).Message() != "selected NPC is outside crowd-control spell range" || len(f.packets) != 0 {
-			t.Fatalf("out-of-range endpoint should return its exact refusal without casting: %v %v", st, err)
-		}
+		assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Sap(context.Background(), req) })
 	}
 }
 
@@ -127,11 +105,9 @@ func TestExactSapNeverChoosesOrPreparesLearnedStealth(t *testing.T) {
 	f.world.Self.ShapeshiftForm = 0
 	learnSpells(s, 6770, 1784, 1785)
 	s.controlTemplates = map[uint32]controlTemplate{555: {creatureType: 7}}
-	if _, err := s.Sap(context.Background(), req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-		t.Fatal("exact Sap chose a Stealth rank or moved", err, f.packets)
-	}
+	assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Sap(context.Background(), req) })
 	s.Tick(context.Background())
-	if countPackets(f, opcode.CMSGCastSpell) != 0 {
-		t.Fatal("native tick prepared Stealth")
+	if countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("native Tick prepared Stealth or repeated Sap", f.packets)
 	}
 }

@@ -43,6 +43,8 @@ local task_support_action
 local optional_buff_action, idle_recovery_action
 local unmounted_combat_actions={approach_target=true,melee_start=true,offense=true,cast_spell=true,
     heal=true,cleanse=true,interrupt=true,resurrect=true,sap=true,polymorph=true}
+local spell_presses={cast_spell=true,cancel_spell=true,heal=true,offense=true,buff=true,cleanse=true,
+    interrupt=true,polymorph=true,sap=true,cast_self=true,fear_break=true,resurrect=true,create_item=true}
 -- Existing interactions yield to observed needs chosen here, never a native
 -- emergency controller. Loot closes its actual window through corpse-loot.
 local interaction_tuning = {yield_for_healing=true, yield_for_engagement=true}
@@ -1237,7 +1239,33 @@ local function patrol_response(frame,current,out)
     end
 end
 
+local function pending_for_current_goals(frame)
+    local obs=observation
+    local mount=obs and (obs.navigation or {}).groundMount
+    if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
+       frame.input.observationSequence~=state.sequence then return frame end
+    local pending={}
+    for _,row in ipairs(frame.pending or {}) do
+        local action=row.action or {}
+        -- An unanswered spell result is not a global defense lock. One-shot
+        -- task state still owns its original command; a fresh decision may
+        -- choose another press without resolving that command's Go receipt.
+        local own=row.outcome=="unknown" and action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid
+        local independent=own and spell_presses[action.capability]
+        local reached=own and action.capability=="dismount_ground" and action.visitId==obs.visitId and
+            type(mount)=="table" and mount.selfMounted==false and (mount.selfGroundSpell or 0)==0 and
+            mount.lastPhase=="observed_ground_mount_state"
+        if not independent and not reached then pending[#pending+1]=row end
+    end
+    if #pending==#frame.pending then return frame end
+    local current={}
+    for key,value in pairs(frame) do current[key]=value end
+    current.pending=pending
+    return current
+end
+
 local function decide(frame)
+    frame=pending_for_current_goals(frame)
     if observation and (observation.interaction or {}).owner=="recovery" then
         return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
     end

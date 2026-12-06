@@ -240,7 +240,7 @@ func TestPracticeLevelTwoFromPartyXPFinishesOnlyExistingProvenOwnFight(t *testin
 	}
 }
 
-func TestPracticeServerCastFailureAndUnexpectedHostileStopWithoutNewPull(t *testing.T) {
+func TestPracticeLuaMayChooseNewPressAfterRejectionAndStopsForUnexpectedHostile(t *testing.T) {
 	for _, mode := range []string{"failure", "hostile"} {
 		s, f, _ := practiceRig(t, 8)
 		s.Tick(context.Background())
@@ -253,8 +253,12 @@ func TestPracticeServerCastFailureAndUnexpectedHostileStopWithoutNewPull(t *test
 			f.world.NearbyCreatures = append(f.world.NearbyCreatures, &worldv1.CreatureState{Guid: enemyGUID + 2, Entry: 69, Present: true, AliveKnown: true, Alive: true, AttackVictimKnown: true, AttackVictimGuid: 1})
 		}
 		s.Tick(context.Background())
-		if state(t, s).Practicing || state(t, s).PracticePulls != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 {
-			t.Fatal(state(t, s), f.packets)
+		if mode == "failure" {
+			if !s.state.Practicing || countPackets(f, opcode.CMSGCastSpell) != 2 || s.state.PracticePulls != 1 {
+				t.Fatal("fresh Lua decision was suppressed after rejection", s.stateLocked(), f.packets)
+			}
+		} else if s.state.Practicing || s.state.PracticePulls != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+			t.Fatal("unexpected hostile did not retain observed mission stop", s.stateLocked(), f.packets)
 		}
 	}
 }

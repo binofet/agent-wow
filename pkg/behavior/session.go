@@ -50,7 +50,7 @@ type SessionStatus struct {
 	LastExecutionFault *SessionExecutionFault
 }
 
-// SessionExecutionFault retains the latest watchdog health error after recovery.
+// SessionExecutionFault retains the latest callback/validation error after recovery.
 // Its cursor is the last committed event, not a claim about the failed input.
 type SessionExecutionFault struct {
 	Revision   string       `json:"revision"`
@@ -88,7 +88,8 @@ type Session struct {
 	staging            bool
 	closed             bool
 	fault              error
-	watchdogFault      bool // only an active decide child-watchdog fault is recoverable
+	decisionFault      bool // failed decision transaction; never replay its input
+	decideWatchdog     bool // retained classification for the original narrow watchdog API
 	lastExecutionFault *SessionExecutionFault
 
 	queue          []queuedEvent
@@ -206,12 +207,22 @@ func (s *Session) statusLocked() SessionStatus {
 }
 
 // RecoverableWatchdog reports only a failed decide callback's own watchdog.
-// Parent cancellation and every other callback/validation fault remain closed.
-// Recovery still requires the host's accepted source and the ordinary Reload.
+// This keeps the original narrow classification; RecoverableDecision describes
+// the larger decision-transaction rollback contract. Event faults stay fenced.
 func (s *Session) RecoverableWatchdog() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.closed && s.fault != nil && s.watchdogFault
+	return !s.closed && s.fault != nil && s.decideWatchdog
+}
+
+// RecoverableDecision includes ordinary decision errors and failed decision
+// exports. No game action has been admitted; the committed checkpoint and
+// event/receipt prefix can be restored before deciding on a new observation.
+// Event callbacks remain distinct: their retained input must not be skipped.
+func (s *Session) RecoverableDecision() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.fault != nil && s.decisionFault
 }
 
 // Outstanding provides the committed lifecycle status of each unretired
@@ -225,7 +236,7 @@ func (s *Session) Outstanding() []ActionReceipt {
 func (s *Session) outstandingLocked() []ActionReceipt {
 	out := make([]ActionReceipt, 0, len(s.pending))
 	for id, operation := range s.pending {
-		out = append(out, ActionReceipt{SessionID: s.id, ActionID: id, Outcome: operation.applied, NeverDispatched: operation.rejected})
+		out = append(out, ActionReceipt{SessionID: s.id, ActionID: id, Outcome: operation.applied, NeverDispatched: operation.rejected, Action: cloneSessionObject(operation.action)})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ActionID < out[j].ActionID })
 	return out
@@ -233,11 +244,20 @@ func (s *Session) outstandingLocked() []ActionReceipt {
 
 // pendingFrameLocked uses decimal strings so Lua never rounds uint64 IDs.
 func (s *Session) pendingFrameLocked() []any {
-	state := make([]any, 0, len(s.pending))
-	for _, r := range s.outstandingLocked() {
-		state = append(state, map[string]any{
+	rows := s.outstandingLocked()
+	// The executable frame keeps the existing bounded projection. The full
+	// ledger remains available through Outstanding/State, including older
+	// UNKNOWNs; reaching this display bound never refuses another press.
+	rows = rows[max(0, len(rows)-maxPendingActions):]
+	state := make([]any, 0, len(rows))
+	for _, r := range rows {
+		row := map[string]any{
 			"action_id": strconv.FormatUint(r.ActionID, 10), "outcome": string(r.Outcome),
-		})
+		}
+		if action := s.pending[r.ActionID].action; len(action) > 0 {
+			row["action"] = cloneSessionObject(action)
+		}
+		state = append(state, row)
 	}
 	return state
 }
@@ -267,6 +287,8 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	s.mu.Lock()
 	frame["cursor"] = strconv.FormatUint(s.cursor, 10)
 	frame["pending"] = s.pendingFrameLocked()
+	frame["pending_total"] = strconv.Itoa(len(s.pending))
+	frame["pending_truncated"] = len(s.pending) > len(frame["pending"].([]any))
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return Decision{}, err
@@ -276,21 +298,22 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 		return Decision{}, err
 	}
 	frame["clock"] = clock.frame()
+	fitPendingFrame(frame, s.options.ValueBytes)
 	output, err := s.vm.decide(ctx, frame)
 	if err != nil {
-		return Decision{}, s.fail(err, errors.Is(err, ErrExecutionBudget))
+		return Decision{}, s.fail(err, true, errors.Is(err, ErrExecutionBudget))
 	}
 	var hasAction bool
 	if raw, exists := output["action"]; exists {
 		action, valid := raw.(map[string]any)
 		if !valid || len(action) == 0 {
-			return Decision{}, s.fail(errors.New("policy action must be a nonempty object"), false)
+			return Decision{}, s.fail(errors.New("policy action must be a nonempty object"), true, false)
 		}
 		hasAction = true
 	}
 	state, err := s.vm.exportState(ctx)
 	if err != nil {
-		return Decision{}, s.fail(err, false)
+		return Decision{}, s.fail(err, true, false)
 	}
 	latestOutput := cloneSessionObject(output)
 	s.mu.Lock()
@@ -310,22 +333,50 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	return out, nil
 }
 
+// Proposal identity can be larger than the old two-field pending row. Fit the
+// observation projection to the existing VM frame budget, retaining the most
+// recent rows and an explicit total/truncation marker. This never changes the
+// Go custody ledger or dispatches a packet.
+func fitPendingFrame(frame map[string]any, valueBytes int) {
+	rows := frame["pending"].([]any)
+	for len(rows) > 0 {
+		_, err := toLua(nil, frame, &budget{nodeLimit: sessionValueNodes(valueBytes) + maxPendingActions*8, byteLimit: valueBytes + maxPendingActions*512})
+		if err == nil && boundedJSONSize(frame, valueBytes+maxPendingActions*512) == nil {
+			return
+		}
+		rows = rows[(len(rows)+1)/2:]
+		frame["pending"] = rows
+		frame["pending_truncated"] = true
+	}
+}
+
 // ReserveAction consumes the current ticket exactly once and allocates the ID
 // accepted by the receipt adapter. This is the dispatch linearization point.
 // A reservation made before a reload remains outstanding even if the send or
 // result arrives after handoff. The host must dispatch only once per ID and
 // report a definitive unsent reservation as ActionNotDispatched.
 func (s *Session) ReserveAction(decision Decision) (uint64, error) {
+	return s.reserveAction(decision, false)
+}
+
+// ReserveButtonPress records a distinct current Lua press. Incoming facts or
+// earlier pending presses cannot veto it. The same decision ticket remains
+// one-use; this never replays an older UNKNOWN write.
+func (s *Session) ReserveButtonPress(decision Decision) (uint64, error) {
+	return s.reserveAction(decision, true)
+}
+
+func (s *Session) reserveAction(decision Decision, press bool) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return 0, ErrSessionClosed
 	}
-	if s.swapping || s.fault != nil || s.tail != s.cursor || decision.owner != s || decision.epoch != s.epoch ||
+	if s.swapping || s.fault != nil || !press && s.tail != s.cursor || decision.owner != s || decision.epoch != s.epoch ||
 		decision.serial == 0 || decision.serial != s.admissible {
 		return 0, ErrFenced
 	}
-	if len(s.pending) == maxPendingActions {
+	if !press && len(s.pending) >= maxPendingActions {
 		return 0, ErrActionCapacity
 	}
 	if s.nextAction == ^uint64(0) {
@@ -334,7 +385,8 @@ func (s *Session) ReserveAction(decision Decision) (uint64, error) {
 	s.nextAction++
 	s.admissible = 0
 	s.consumedSerial = decision.serial
-	s.pending[s.nextAction] = pendingAction{applied: ActionReserved, queued: ActionReserved}
+	action, _ := decision.Output["action"].(map[string]any)
+	s.pending[s.nextAction] = pendingAction{applied: ActionReserved, queued: ActionReserved, action: pendingActionIdentity(action)}
 	return s.nextAction, nil
 }
 
@@ -407,7 +459,7 @@ func (s *Session) drainWindow(ctx, window context.Context, through uint64, bound
 		s.mu.Unlock()
 		state, err := applyEvent(ctx, s.vm, row)
 		if err != nil {
-			return s.fail(err, false)
+			return s.fail(err, false, false)
 		}
 		s.mu.Lock()
 		s.state = state
@@ -424,16 +476,15 @@ func applyEvent(ctx context.Context, vm *sessionVM, row queuedEvent) (map[string
 	return vm.exportState(ctx)
 }
 
-func (s *Session) fail(err error, recoverable bool) error {
+func (s *Session) fail(err error, recoverable, watchdog bool) error {
 	s.mu.Lock()
 	s.fault = err
-	s.watchdogFault = recoverable
-	if errors.Is(err, ErrExecutionBudget) {
-		now := s.clockNow()
-		s.lastExecutionFault = &SessionExecutionFault{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
-			Cursor: strconv.FormatUint(s.cursor, 10), Error: err.Error(),
-			Clock: ClockReading{MonotonicMs: max(0, now.Sub(s.clockStart).Milliseconds()), UnixMs: now.UnixMilli()}}
-	}
+	s.decisionFault = recoverable
+	s.decideWatchdog = watchdog
+	now := s.clockNow()
+	s.lastExecutionFault = &SessionExecutionFault{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
+		Cursor: strconv.FormatUint(s.cursor, 10), Error: err.Error(),
+		Clock: ClockReading{MonotonicMs: max(0, now.Sub(s.clockStart).Milliseconds()), UnixMs: now.UnixMilli()}}
 	s.admissible = 0
 	s.mu.Unlock()
 	s.vm.close()

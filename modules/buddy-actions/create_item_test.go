@@ -30,6 +30,11 @@ func itemCreationFixture(t *testing.T) (*Service, *fakeSession, func(time.Durati
 		backpack.Slots = append(backpack.Slots, &worldv1.BackpackSlot{Slot: uint32(i)})
 	}
 	backpack.Slots[2] = &worldv1.BackpackSlot{Slot: 2, ItemGuid: 0x4000000000000211, Entry: 2288, StackCount: 3, MetadataKnown: true}
+	// Prime an ordinary prior observation for factual creation receipts. Cast
+	// transmission itself must not depend on obtaining this observation.
+	if _, err := s.snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	return s, f, advance, &actionsv1.CreateItemRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: 5505}
 }
 
@@ -134,7 +139,7 @@ func TestCreateItemNeedsRankExactGoCreatedPushAndNewOwnBag(t *testing.T) {
 	}
 }
 
-func TestCreateItemRefusesWrongRankBodyAndUnsafeOrUnobservedInventory(t *testing.T) {
+func TestCreateItemSendsSelectedSpellDespiteGameplayObservations(t *testing.T) {
 	for _, tc := range []string{"unlearned", "not creation", "wrong body", "combat", "moving", "mana", "unknown inventory"} {
 		t.Run(tc, func(t *testing.T) {
 			s, f, _, req := itemCreationFixture(t)
@@ -154,9 +159,13 @@ func TestCreateItemRefusesWrongRankBodyAndUnsafeOrUnobservedInventory(t *testing
 			case "unknown inventory":
 				f.world.InventoryKnown = false
 			}
-			if _, err := s.CreateItem(context.Background(), req); err == nil || len(f.packets) != 0 {
-				t.Fatal("unsafe create dispatch", err, f.packets)
+			if tc == "wrong body" {
+				if _, err := s.CreateItem(context.Background(), req); err == nil || len(f.packets) != 0 {
+					t.Fatal("foreign body accepted a press", err, f.packets)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.CreateItem(context.Background(), req) })
 		})
 	}
 }

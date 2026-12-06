@@ -4,12 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 type itemCreation struct {
@@ -21,51 +17,22 @@ type itemCreation struct {
 // matching spell event, own created-item receipt and newer carried inventory
 // can confirm output; the server determines quantity and bag placement.
 func (s *Service) CreateItem(ctx context.Context, r *actionsv1.CreateItemRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() != s.selfGUID || r.GetSpellId() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "current body and exact learned creation rank required")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.expireInteractionLocked()
-	s.observeItemCreationLocked(nil)
-	if s.closed || r.GetSessionId() != s.sessionID || s.itemCreationPendingLocked() != nil ||
-		s.state.CastPending || s.state.Moving || s.state.Traveling || s.state.MotionUnconfirmed ||
-		s.state.AutoAttacking || s.state.AutoAttackRequested || s.state.AutoAttackUnconfirmed ||
-		s.autoTarget != 0 || s.autoStopping || s.state.InteractionOwner != "" || s.state.Practicing ||
-		s.fargodeep.active || s.recovery.state.Active ||
-		s.now().Before(s.nextHeal) || s.now().Before(s.nextAssist) {
-		return nil, status.Error(codes.FailedPrecondition, "current session and idle item-creation custody required")
-	}
-	spell, learned := s.learnedContractsLocked()[r.GetSpellId()]
-	if !s.spellbookKnown || !learned || spell.Capability().Kind != spellcatalog.CreateItem || s.now().Before(s.spellReady[spell.ID]) {
-		return nil, status.Error(codes.FailedPrecondition, "exact learned item-creation rank required")
-	}
-	w, err := s.snapshot(ctx)
-	if err != nil || safeQuestCharacter(w, s.selfGUID) != "" {
-		return nil, status.Error(codes.FailedPrecondition, "current living out-of-combat caster observation required")
-	}
-	self := w.Self
-	if self.MovementFlags&0xff != 0 || self.ChannelSpellId != 0 || !self.PowerKnown || int32(self.PowerType) != spell.Power ||
-		uint64(self.Power) < spellCost(spell, self) || !s.casterRequirementsLocked(spell) {
-		return nil, status.Error(codes.FailedPrecondition, "stationary caster with observed power and spell requirements required")
-	}
-	entry := spell.CreatedItem()
-	before, ok := carriedCreationCount(w, entry)
-	if !ok {
-		return nil, status.Error(codes.FailedPrecondition, "complete own carried inventory required")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	s.castSupportLocked(ctx, spell, s.selfGUID, 0)
-	op := s.supportOp
-	op.creation = &itemCreation{before: before, mapID: self.MapId}
-	op.view.CreatedItemEntry = entry
-	op.view.BaselineInventoryRevision = w.InventoryRevision
-	return s.stateLocked(), nil
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetSelfGuid(), "create_item", func(op *supportAttempt) {
+		spell, known := s.learnedContractsLocked()[r.GetSpellId()]
+		if !known {
+			return
+		}
+		entry := spell.CreatedItem()
+		w := s.lastWorld
+		before, complete := carriedCreationCount(w, entry)
+		if entry == 0 || !complete {
+			return
+		}
+		op.creation = &itemCreation{before: before, mapID: w.GetSelf().GetMapId()}
+		op.view.CreatedItemEntry, op.view.BaselineInventoryRevision = entry, w.InventoryRevision
+	})
 }
 
 // World marks InventoryKnown only after observing the complete carried layout.

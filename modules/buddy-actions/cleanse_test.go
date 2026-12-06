@@ -92,7 +92,7 @@ func TestExactCleanseExecutesChosenRankAndRequiresObservedRemoval(t *testing.T) 
 	}
 }
 
-func TestExactCleanseRejectsStaleAuraAndInvalidRequestWithoutWrite(t *testing.T) {
+func TestExactCleanseSendsLuaChoiceDespiteGameplayObservations(t *testing.T) {
 	for _, mode := range []string{"foreign session", "foreign body", "changed slot", "changed revision", "unlearned", "positive", "wrong type", "expired", "out of range", "unknown friendly", "silenced", "channel", "resources"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, advance := cleanseRig(t, 5, 528)
@@ -130,9 +130,13 @@ func TestExactCleanseRejectsStaleAuraAndInvalidRequestWithoutWrite(t *testing.T)
 			case "resources":
 				f.world.Self.Power = 0
 			}
-			if _, err := s.CastCleanse(context.Background(), request); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal("invalid exact cleanse wrote a game packet", mode, err, f.packets)
+			if mode == "foreign session" || mode == "foreign body" {
+				if _, err := s.CastCleanse(context.Background(), request); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
+					t.Fatal("foreign body accepted a cleanse press", mode, err, f.packets)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastCleanse(context.Background(), request) })
 		})
 	}
 }

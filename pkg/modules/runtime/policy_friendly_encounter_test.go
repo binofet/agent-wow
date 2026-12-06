@@ -152,7 +152,7 @@ func observeFriendlyEncounter(t *testing.T, m *Manager, p *SessionPolicy) (conte
 	seq := strconv.FormatUint(sequence, 10)
 	return context.WithValue(context.Background(), policyEncounterVisitKey{}, policyEncounterObservation{visit: 1, sequence: seq}), seq
 }
-func TestPolicyFriendlyEncounterBuffUsesRealOwnedNativeVisit(t *testing.T) {
+func TestPolicyFriendlyEncounterBuffCarriesVisitWithoutRequiringGameplayLease(t *testing.T) {
 	m, native, cb := friendlyEncounterManager(t)
 	policy, err := m.StartPolicy(context.Background(), friendlyEncounterPolicy("obs.visitId"))
 	if err != nil {
@@ -175,14 +175,14 @@ func TestPolicyFriendlyEncounterBuffUsesRealOwnedNativeVisit(t *testing.T) {
 		t.Fatal("different native spell/target packet", cb.writes)
 	}
 	observed, err := native.EncounterObservation(context.Background(), &emptypb.Empty{})
-	if err != nil || !observed.GetHostOwned() || observed.GetVisitId() != 1 {
-		t.Fatal("test did not exercise actual owned encounter", observed, err)
+	if err != nil || observed.GetHostOwned() || observed.GetVisitId() != 1 {
+		t.Fatal("spell press acquired a gameplay lease or changed actual visit", observed, err)
 	}
 	if receipt.Payload["effect_observed"] != false {
 		t.Fatal("cast transport claimed aura success", receipt)
 	}
 }
-func TestPolicyFriendlyEncounterRejectsStaleOrForeignAuthority(t *testing.T) {
+func TestPolicyFriendlyEncounterObservationClaimsDoNotVetoSpellPress(t *testing.T) {
 	for _, mode := range []string{"foreign_claim", "foreign_key", "stale_world_visit"} {
 		t.Run(mode, func(t *testing.T) {
 			m, native, cb := friendlyEncounterManager(t)
@@ -203,11 +203,8 @@ func TestPolicyFriendlyEncounterRejectsStaleOrForeignAuthority(t *testing.T) {
 				cb.world.VisitRevision = 2
 			}
 			_, receipt, err := policy.Step(ctx, map[string]any{"observationSequence": seq}, nil)
-			if err == nil && (receipt == nil || receipt.Outcome != behavior.ActionNotDispatched) {
-				t.Fatal("invalid authority admitted friendly cast", receipt, err)
-			}
-			if len(cb.writes) != 0 {
-				t.Fatal("stale/foreign visit wrote packet", cb.writes)
+			if err != nil || receipt == nil || receipt.Outcome != behavior.ActionTransportAccepted || len(cb.writes) != 1 {
+				t.Fatal("observation claim vetoed a selected button", receipt, err, cb.writes)
 			}
 			observed, _ := native.EncounterObservation(context.Background(), &emptypb.Empty{})
 			if observed.GetHostOwned() {

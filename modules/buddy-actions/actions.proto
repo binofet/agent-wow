@@ -480,6 +480,16 @@ message SpellOperation {
   bool cancel_attempted = 19;
   bool cancel_transport_written = 20;
   bool cancel_outcome_unknown = 21;
+  uint32 cast_count = 22;
+  bool cast_count_known = 23;
+  bool correlation_ambiguous = 24;
+  bool transport_outcome_unknown = 25;
+  bool server_failure_known = 26;
+  uint32 server_failure = 27;
+  bool server_cast_start = 28;
+  uint64 requested_visit_id = 29;
+  uint32 opcode = 30;
+  uint64 related_operation_revision = 31;
 }
 message ObservedAura {
   uint32 slot = 1;
@@ -630,6 +640,11 @@ message State {
   PolicyDecisionFailure last_follow_policy_failure = 121;
   MovementPointsState movement_points = 122;
   MeleeWithdrawal last_melee_withdrawal = 123;
+  // Bounded public tail; all unresolved attempts retain native custody.
+  repeated SpellOperation spell_presses = 125;
+  bool spell_presses_truncated = 126;
+  uint64 spell_press_revision = 127;
+  uint64 spell_press_ambiguous_results = 128;
 }
 // A failed attempted packet write is uncertainty, not a behavior cancellation.
 // Sequence identifies the attempted write; it does not confirm server receipt.
@@ -1256,7 +1271,7 @@ message EncounterControlCapability {
   string technique = 2;
   bool ready = 3;
 }
-message ResurrectOnceRequest { string session_id = 1; uint64 self_guid = 2; uint64 target_guid = 3; uint32 spell_id = 4; }
+message ResurrectOnceRequest { string session_id = 1; uint64 self_guid = 2; uint64 target_guid = 3; uint32 spell_id = 4; uint64 cast_target_guid = 5; }
 message AcceptResurrectionRequest {
   string session_id = 1;
   uint64 self_guid = 2;

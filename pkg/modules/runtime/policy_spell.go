@@ -37,37 +37,38 @@ type policySpellRegistry struct {
 }
 
 type policySpell struct {
-	vm             *behavior.Session
-	capability     string
-	spell          uint32
-	target         uint64
-	castTarget     uint64 // Resurrection may target the observed corpse owned by target.
-	encounterVisit uint64
-	auraSlot       uint32
-	auraSpell      uint32
-	auraRevision   uint64
-	controlItem    uint64
-	controlSlot    uint32
-	melee          *policyMelee
-	movement       *policyMovement
-	recovery       *policyRecovery
-	consumable     *policyConsumable
-	corpse         *policyCorpse
-	gather         *policyGather
-	instanceEntry  *policyInstanceEntry
-	summoning      *policySummoning
-	flightpath     *actionsv1.FlightpathQueryRequest
-	genericRequest *actionsv1.CastSpellRequest
-	cancelRequest  *actionsv1.CancelSpellRequest
-	dismount       *actionsv1.DismountGroundRequest
-	roll           *policyRoll
-	token          string
-	origin         modsession.WriteOrigin
-	admitted       bool
-	attempted      bool
-	written        bool
-	transport      *behavior.ActionReceipt
-	effect         *behavior.ActionReceipt
+	vm              *behavior.Session
+	capability      string
+	spell           uint32
+	target          uint64
+	castTarget      uint64 // Resurrection may target the observed corpse owned by target.
+	encounterVisit  uint64
+	auraSlot        uint32
+	auraSpell       uint32
+	auraRevision    uint64
+	controlItem     uint64
+	controlSlot     uint32
+	melee           *policyMelee
+	movement        *policyMovement
+	recovery        *policyRecovery
+	consumable      *policyConsumable
+	corpse          *policyCorpse
+	gather          *policyGather
+	instanceEntry   *policyInstanceEntry
+	summoning       *policySummoning
+	flightpath      *actionsv1.FlightpathQueryRequest
+	genericRequest  *actionsv1.CastSpellRequest
+	cancelRequest   *actionsv1.CancelSpellRequest
+	dismount        *actionsv1.DismountGroundRequest
+	roll            *policyRoll
+	token           string
+	origin          modsession.WriteOrigin
+	admitted        bool
+	attempted       bool
+	written         bool
+	transport       *behavior.ActionReceipt
+	effect          *behavior.ActionReceipt
+	unknownReported bool // a nonterminal uncertainty receipt was already queued
 }
 
 func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch, error) {
@@ -136,6 +137,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 	sessionID, _ := action["sessionId"].(string)
 	self, _ := action["selfGuid"].(string)
 	target, _ := action["targetGuid"].(string)
+	if target == "" && (capability == "cast_self" || capability == "fear_break" || capability == "create_item") {
+		target = self // The typed RPC itself specifies a self button.
+	}
 	spell, _ := action["spellId"].(float64)
 	targetGUID, err := strconv.ParseUint(target, 10, 64)
 	if sessionID != p.vm.Status().SessionID || self != p.body || targetGUID == 0 || err != nil ||
@@ -163,7 +167,7 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		if target != self {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "control break target must be current body")
 		}
-	case "cast_self":
+	case "cast_self", "create_item":
 		if target != self {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "self cast target must be the current body")
 		}
@@ -174,7 +178,7 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		"session_id": protoreflect.ValueOfString(sessionID),
 		"spell_id":   protoreflect.ValueOfUint32(uint32(spell)),
 	}
-	if capability != "cast_self" && capability != "fear_break" {
+	if capability != "cast_self" && capability != "fear_break" && capability != "create_item" {
 		values["target_guid"] = protoreflect.ValueOfUint64(targetGUID)
 	}
 	if capability != "polymorph" && capability != "sap" {
@@ -182,6 +186,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		values["self_guid"] = protoreflect.ValueOfUint64(selfGUID)
 	}
 	op := &policySpell{vm: p.vm, capability: capability, spell: uint32(spell), target: targetGUID}
+	if text, ok := action["visitId"].(string); ok {
+		op.encounterVisit, _ = strconv.ParseUint(text, 10, 64)
+	}
 	if capability == "resurrect" {
 		op.castTarget = targetGUID
 		if raw, supplied := action["castTargetGuid"]; supplied {
@@ -191,15 +198,15 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "observed patient or owned corpse cast target required")
 			}
 			op.castTarget = value
+			values["cast_target_guid"] = protoreflect.ValueOfUint64(value)
 		}
 	}
 	if capability == "interrupt" {
 		text, _ := action["castRevision"].(string)
 		value, err := strconv.ParseUint(text, 10, 64)
-		if err != nil || value == 0 || text != strconv.FormatUint(value, 10) {
-			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact enemy cast revision required")
+		if err == nil && value != 0 && text == strconv.FormatUint(value, 10) {
+			values["cast_revision"] = protoreflect.ValueOfUint64(value)
 		}
-		values["cast_revision"] = protoreflect.ValueOfUint64(value)
 	}
 	if capability == "cleanse" || capability == "fear_break" {
 		slot, slotOK := action["auraSlot"].(float64)
@@ -209,7 +216,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		if !slotOK || math.IsNaN(slot) || slot < 0 || slot >= 255 || slot != math.Trunc(slot) ||
 			!auraOK || math.IsNaN(aura) || aura < 1 || aura > math.MaxUint32 || aura != math.Trunc(aura) ||
 			err != nil || revision == 0 || text != strconv.FormatUint(revision, 10) {
-			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact observed aura slot, spell and revision required")
+			// No complete aura observation: still press the button, without
+			// claiming an exact aura baseline for its later effect receipt.
+			slot, aura, revision = 0, 0, 0
 		}
 		op.auraSlot, op.auraSpell, op.auraRevision = uint32(slot), uint32(aura), revision
 		values["aura_slot"] = protoreflect.ValueOfUint32(op.auraSlot)
@@ -221,8 +230,8 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 			text, isString := raw.(string)
 			value, err := strconv.ParseUint(text, 10, 64)
 			slot, slotOK := action["itemSlot"].(float64)
-			if !isString || err != nil || value>>48 != 0x4000 || text != strconv.FormatUint(value, 10) || !slotOK || slot != 12 && slot != 13 {
-				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact equipped control-break item and slot required")
+			if !isString || err != nil || value == 0 || text != strconv.FormatUint(value, 10) || !slotOK || !(slot >= 0 && slot <= math.MaxUint8 && slot == math.Trunc(slot)) {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact item GUID and byte-sized slot required")
 			}
 			op.controlItem, op.controlSlot = value, uint32(slot)
 			values["item_guid"] = protoreflect.ValueOfUint64(value)
@@ -397,7 +406,9 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 		}
 		if op.cancelRequest != nil && op.attempted {
 			// Cancellation transport never completes the original cast/channel.
-			// Its own finite action has no separate future effect reservation.
+			if !op.written {
+				return behavior.ActionUnknown, policyDispatchError(op.payload("cancel_transport_unconfirmed_no_retry", false, false, false), err)
+			}
 			return behavior.ActionSettledUnverified, policyDispatchError(op.payload("cancel_transport_unverified", op.written, false, false), err)
 		}
 		if err == nil {
@@ -534,6 +545,9 @@ func (op *policySpell) matchesPacket(body []byte) bool {
 		return false
 	}
 	mask := binary.LittleEndian.Uint32(body[6:])
+	if (op.capability == "cast_self" || op.capability == "fear_break") && mask == 0 && len(body) == 10 {
+		return true
+	}
 	target := op.target
 	if op.castTarget != 0 {
 		target = op.castTarget
@@ -596,11 +610,18 @@ func (p *SessionPolicy) recordSpellTransport(op *policySpell, receipt *behavior.
 	owned := *receipt
 	owned.Payload = maps.Clone(receipt.Payload)
 	op.transport = &owned
+	if receipt.Outcome == behavior.ActionUnknown {
+		op.unknownReported = true
+	}
 	spells.pending = append(spells.pending, &owned)
 	if op.effect != nil && !(receipt.Outcome == behavior.ActionUnknown && op.effect.Outcome == behavior.ActionUnknown) {
 		spells.pending = append(spells.pending, op.effect)
 	}
-	if op.effect != nil || !op.attempted || op.cancelRequest != nil || op.withdrawingMelee() || op.dismount != nil && op.written {
+	if op.effect != nil && op.effect.Outcome == behavior.ActionUnknown {
+		op.unknownReported = true
+		op.effect = nil // A later exact server fact still owns this same token.
+	}
+	if op.effect != nil || !op.attempted || op.cancelRequest != nil && receipt.Outcome != behavior.ActionUnknown || op.withdrawingMelee() || op.dismount != nil && op.written {
 		delete(spells.active, op.token)
 	}
 	return spells.flush(p.vm)
@@ -616,8 +637,8 @@ func (m *Manager) recordSpellEffect(module string, trailer metadata.MD) {
 	if module != actionsModule {
 		return
 	}
-	if token, body, ok := modcb.PolicySpellEffect(trailer); ok {
-		m.recordPolicyEffect(module, token, body, false)
+	for _, effect := range modcb.PolicySpellEffects(trailer) {
+		m.recordPolicyEffect(module, effect.Token, effect.Operation, false)
 	}
 	if token, body, ok := modcb.PolicyMeleeEffect(trailer); ok {
 		m.recordPolicyEffect(module, token, body, true)
@@ -629,7 +650,7 @@ func (m *Manager) recordPolicyEffect(module, token string, body []byte, melee bo
 	spells.mu.Lock()
 	defer spells.mu.Unlock()
 	op := spells.active[token]
-	if op == nil || op.moduleName() != module || !op.attempted || op.effect != nil || (op.melee != nil) != melee {
+	if op == nil || op.moduleName() != module || !op.attempted || op.effect != nil && op.effect.Outcome != behavior.ActionUnknown || (op.melee != nil) != melee {
 		return
 	}
 	outcome, payload, err := op.decodeEffect(body)
@@ -640,8 +661,7 @@ func (m *Manager) recordPolicyEffect(module, token string, body []byte, melee bo
 	if outcome == "" {
 		return
 	}
-	if op.transport != nil && op.transport.Outcome == behavior.ActionUnknown && outcome == behavior.ActionUnknown {
-		delete(spells.active, token)
+	if outcome == behavior.ActionUnknown && op.unknownReported {
 		return
 	}
 	id, _ := strconv.ParseUint(op.origin.ActionID, 10, 64)
@@ -650,8 +670,14 @@ func (m *Manager) recordPolicyEffect(module, token string, body []byte, melee bo
 		Payload: payload,
 	}
 	if op.transport != nil {
-		delete(spells.active, token)
+		if outcome != behavior.ActionUnknown {
+			delete(spells.active, token)
+		}
 		spells.pending = append(spells.pending, op.effect)
+		if outcome == behavior.ActionUnknown {
+			op.unknownReported = true
+			op.effect = nil
+		}
 		// Enqueue does not call Lua. Leave a blocked receipt for the next
 		// policy boundary rather than replaying the packet or the cast.
 		if err := spells.flush(op.vm); err != nil && !errors.Is(err, behavior.ErrEventBackpressure) {
@@ -675,12 +701,15 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 	if op.castTarget != 0 {
 		target = op.castTarget
 	}
-	if native.SpellId != op.spell || native.TargetGuid != target || native.Capability != op.capability {
+	implicitSelf := (op.capability == "cast_self" || op.capability == "fear_break") && native.TargetGuid == 0
+	if native.SpellId != op.spell || native.TargetGuid != target && !implicitSelf || native.Capability != op.capability {
 		return "", nil, nil
 	}
-	if op.dismount != nil && native.VisitId == op.encounterVisit && native.Phase == "observed_ground_mount_state" {
+	if op.dismount != nil && (op.encounterVisit == 0 || native.VisitId == op.encounterVisit) && native.Phase == "observed_ground_mount_state" {
 		outcome := behavior.ActionSettledUnverified
-		if native.TransportWritten && native.EffectObserved {
+		if native.TransportOutcomeUnknown && !native.EffectObserved {
+			outcome = behavior.ActionUnknown
+		} else if native.TransportWritten && native.EffectObserved {
 			outcome = behavior.ActionConfirmed
 		}
 		return outcome, op.payload(native.Phase, native.TransportWritten, false, native.EffectObserved), nil
@@ -690,7 +719,14 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 		// evidence. Neither identifies which healer produced the offer.
 		native.Phase, native.EffectObserved = "observed_alive_without_cast_confirmation", false
 	}
-	return spellEffectOutcome(&native), op.payload(native.Phase, native.TransportWritten, native.ServerCastGo, native.EffectObserved), nil
+	payload := op.payload(native.Phase, native.TransportWritten, native.ServerCastGo, native.EffectObserved)
+	payload["operation_revision"] = strconv.FormatUint(native.OperationRevision, 10)
+	payload["cast_count_known"], payload["cast_count"] = native.CastCountKnown, native.CastCount
+	payload["correlation_ambiguous"] = native.CorrelationAmbiguous
+	payload["transport_outcome_unknown"] = native.TransportOutcomeUnknown
+	payload["server_failure_known"], payload["server_failure"] = native.ServerFailureKnown, native.ServerFailure
+	payload["server_cast_start"] = native.ServerCastStart
+	return spellEffectOutcome(&native), payload, nil
 }
 
 func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome {
@@ -707,7 +743,15 @@ func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome
 		}
 	case "outcome_unconfirmed_no_retry", "server_cast_go_effect_unverified", "server_cast_go_without_patient_hit",
 		"target_lost_outcome_unconfirmed", "map_changed_outcome_unconfirmed", "world_transfer_outcome_unconfirmed", "observed_alive_without_cast_confirmation", "observed_control_clear_effect_unverified":
-		// Actions only publishes these phases after retiring native cast custody.
+		// Expiry, transfer, natural aura removal and another actor's revival
+		// can end a local observation without resolving this spell. Only
+		// actual server execution/failure or an attributed effect settles it.
+		if !effect.ServerCastGo && !effect.EffectObserved {
+			if effect.ServerFailureKnown {
+				return behavior.ActionFailed
+			}
+			return behavior.ActionUnknown
+		}
 		return behavior.ActionSettledUnverified
 	case "transport_unconfirmed_no_retry":
 		return behavior.ActionUnknown

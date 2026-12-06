@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -11,9 +12,7 @@ import (
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -90,7 +89,15 @@ func TestCastCleansePublishedContractRoutesToCompiledPrimitive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err = conn.Invoke(ctx, method.Path(), input, output)
-	if status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-		t.Fatal("matched descriptor did not reach normal no-aura primitive precondition", err)
+	if err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != 528 {
+		t.Fatal("matched descriptor did not transmit Lua's selected press", err, f.packets)
+	}
+	failure := binary.LittleEndian.AppendUint32([]byte{s.castCount}, 528)
+	failure = append(failure, 9)
+	if _, err := s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failure}); err != nil {
+		t.Fatal(err)
+	}
+	if op := s.stateLocked().GetLastSpellOperation(); !op.GetServerFailureKnown() || op.GetServerFailure() != 9 || op.GetEffectObserved() || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("actual rejection not retained", op)
 	}
 }

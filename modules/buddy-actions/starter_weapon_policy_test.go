@@ -84,7 +84,7 @@ func TestStarterWeaponNativeUsesActualWeaponModelInBothNamedMissions(t *testing.
 				return true, runtime.Status().Revision, out, err
 			}
 			s.Tick(context.Background())
-			if reads < 2 || lastCast(f) != 53 || countPackets(f, opcode.CMSGCastSpell) != 1 ||
+			if reads != 1 || lastCast(f) != 53 || countPackets(f, opcode.CMSGCastSpell) != 1 ||
 				s.state.LastCastTargetGuid != target.Guid || s.state.AssistDamageEvents != 0 || s.state.ServerAssistGo != 0 {
 				t.Fatal("named task did not use Lua's exact mechanically reflected strike", reads, s.stateLocked(), f.packets)
 			}
@@ -123,6 +123,12 @@ func TestStarterWeaponNativeCurrentPolicyFailureCannotStartNewAttack(t *testing.
 					return true, runtime.Status().Revision, out, nil
 				}
 				s.Tick(context.Background())
+				if mode == "unknown rank" {
+					if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != 4294967295 {
+						t.Fatal("native unlearned-rank veto replaced selected button", reads, s.stateLocked(), f.packets)
+					}
+					return
+				}
 				if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 {
 					t.Fatal("failed active weapon policy fell back to a new hostile write", reads, s.stateLocked(), f.packets)
 				}
@@ -164,76 +170,27 @@ func TestStarterWeaponNativeExplicitMeleeStartsOnlyOrdinaryAttack(t *testing.T) 
 	}
 }
 
-func TestStarterWeaponNativeFinalReadRevalidatesActualMechanicsAndMission(t *testing.T) {
+func TestNamedWeaponCastUsesOneLuaDecisionWithoutPermissionReread(t *testing.T) {
 	for _, mission := range []string{"practice", "fargodeep"} {
-		for _, mode := range []string{"energy", "weapon", "durability", "behind", "stealth", "combo", "quest", "expiry", "party", "policy"} {
-			if mission == "practice" && mode == "party" {
-				continue // Practice deliberately requires no party authority.
-			}
-			t.Run(mission+"/"+mode, func(t *testing.T) {
-				s, f, target, advance := starterWeaponNativeRig(t, mission)
-				selected := uint32(53)
-				if mode == "stealth" {
-					selected = 8676
-					starterWeaponObservedStealth(t, s, f)
-				}
-				if mode == "combo" {
-					selected = 6762
-					learnSpells(s, autoAttack, sinisterStrike, 53, 6762)
-					emitPolymorph(s, opcode.SMSGUpdateComboPoints, comboPacket(target.Guid, 5))
-				}
-				runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-				reads := 0
-				s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
-					if input["selection"] != "weapon_strike" {
-						out, err := runtime.EvaluateContext(ctx, input)
-						return true, runtime.Status().Revision, out, err
-					}
+		t.Run(mission, func(t *testing.T) {
+			s, f, target, _ := starterWeaponNativeRig(t, mission)
+			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
+			reads := 0
+			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+				out, err := runtime.EvaluateContext(ctx, input)
+				if input["selection"] == "weapon_strike" {
 					reads++
-					out := map[string]any{"kind": "cast", "spellId": selected}
-					if reads == 2 {
-						switch mode {
-						case "energy":
-							f.world.Self.Power = 0
-						case "weapon":
-							proof := s.weapons[2092]
-							proof.subclass = 7
-							proof.damageMin++
-							s.weapons[2092] = proof
-						case "durability":
-							f.world.Self.Mainhand.Durability = 0
-						case "behind":
-							target.Orientation = float32(math.Pi)
-						case "stealth":
-							delete(s.buffAuras, s.selfGUID)
-							f.world.Self.ShapeshiftForm = 0
-						case "combo":
-							s.weaponCombo.target = target.Guid + 1
-						case "quest":
-							if mission == "fargodeep" {
-								f.world.SelfQuestLog[0].QuestId = 0
-								f.world.SelfQuestLog[1].QuestId = 0
-							} else {
-								// An XP-only mission cannot issue a new strike after
-								// level2 without a proven current own fight.
-								f.world.Self.Level = 2
-							}
-						case "expiry":
-							advance(11 * time.Minute)
-						case "party":
-							f.party.Group.InGroup = false
-						case "policy":
-							out = map[string]any{"kind": "wait", "spellId": 0}
-						}
-					}
-					return true, runtime.Status().Revision, out, nil
+					out = map[string]any{"kind": "cast", "spellId": 53}
+					f.world.Self.Power = 0
+					target.Orientation = float32(math.Pi)
 				}
-				s.Tick(context.Background())
-				if reads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 {
-					t.Fatal("cast escaped a changed final exact-mechanical/mission observation", reads, s.stateLocked(), f.packets)
-				}
-			})
-		}
+				return true, runtime.Status().Revision, out, err
+			}
+			s.Tick(context.Background())
+			if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != 53 || s.state.AssistAttempts != 1 {
+				t.Fatal("native prewrite reselected or vetoed Lua's button", reads, s.stateLocked(), f.packets)
+			}
+		})
 	}
 }
 
@@ -257,36 +214,26 @@ func (f *starterWeaponFinalWorldSession) InvokeModule(ctx context.Context, reque
 	return response, err
 }
 
-func TestStarterWeaponNativeFinalWorldReturnCannotOutliveMissionOrContext(t *testing.T) {
+func TestNamedWeaponCastDoesNotMakeSecondWorldPermissionRead(t *testing.T) {
 	for _, mission := range []string{"practice", "fargodeep"} {
-		for _, mode := range []string{"lease", "context"} {
-			t.Run(mission+"/"+mode, func(t *testing.T) {
-				s, f, _, advance := starterWeaponNativeRig(t, mission)
-				ctx, cancel := context.WithCancel(context.Background())
-				t.Cleanup(cancel)
-				runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-				reads := 0
-				s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
-					if input["selection"] == "weapon_strike" {
-						reads++
-					}
-					out, err := runtime.EvaluateContext(ctx, input)
-					return true, runtime.Status().Revision, out, err
+		t.Run(mission, func(t *testing.T) {
+			s, f, _, _ := starterWeaponNativeRig(t, mission)
+			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
+			reads := 0
+			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+				if input["selection"] == "weapon_strike" {
+					reads++
 				}
-				late := &starterWeaponFinalWorldSession{fakeSession: f, weaponReads: &reads, afterFinalWorld: func() {
-					if mode == "lease" {
-						advance(11 * time.Minute)
-					} else {
-						cancel()
-					}
-				}}
-				s.session = late
-				s.Tick(ctx)
-				if reads != 2 || late.finalWorldReads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 {
-					t.Fatal("final World callback extended expired mission/context authority", reads, late.finalWorldReads, s.stateLocked(), f.packets)
-				}
-			})
-		}
+				out, err := runtime.EvaluateContext(ctx, input)
+				return true, runtime.Status().Revision, out, err
+			}
+			late := &starterWeaponFinalWorldSession{fakeSession: f, weaponReads: &reads, afterFinalWorld: func() { t.Fatal("a second native permission read ran") }}
+			s.session = late
+			s.Tick(context.Background())
+			if reads != 1 || late.finalWorldReads != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+				t.Fatal("native code reread permission instead of transmitting the chosen button", reads, late.finalWorldReads, s.stateLocked(), f.packets)
+			}
+		})
 	}
 }
 
@@ -376,7 +323,7 @@ func TestStarterWeaponNativeAmbiguousStrikeRetainsReceiptAcrossTimeAndLuaEdit(t 
 			s.Tick(context.Background())
 			operation := s.stateLocked().GetLastSpellOperation()
 			if countPackets(f, opcode.CMSGCastSpell) != 1 || operation == nil || operation.GetTransportWritten() ||
-				operation.GetServerCastGo() || operation.GetEffectObserved() || s.failedAssistTarget != target.Guid ||
+				operation.GetServerCastGo() || operation.GetEffectObserved() || operation.GetTargetGuid() != target.Guid ||
 				operation.GetPhase() != "transport_unconfirmed_no_retry" {
 				t.Fatal("ambiguous strike lost native uncertainty or invented effect", operation, s.stateLocked(), f.packets)
 			}
@@ -451,61 +398,45 @@ func starterWeaponObservedGo(s *Service, target uint64, count byte) []byte {
 	return append(p, packedGUID(target)...)
 }
 
-func TestStarterWeaponNativeMatchingReceiptResolvesOnlyItsUnexpiredUncertaintyFence(t *testing.T) {
+func TestNamedWeaponReceiptKeepsExactCounterAndActualEffect(t *testing.T) {
 	for _, mission := range []string{"practice", "fargodeep"} {
 		for _, receipt := range []string{"go", "reject", "control rejection"} {
 			t.Run(mission+"/"+receipt, func(t *testing.T) {
-				s, f, target, advance := starterWeaponNativeRig(t, mission)
+				s, f, target, _ := starterWeaponNativeRig(t, mission)
 				s.session = starterWeaponAmbiguousSession{f}
 				s.Tick(context.Background())
-				if countPackets(f, opcode.CMSGCastSpell) != 1 || s.failedAssistTarget != target.Guid ||
-					s.failedAssistCastTarget != target.Guid || !s.state.CastPending || s.starterSpells.uncertainStrike != s.supportOp {
-					t.Fatal("fixture did not retain owned ambiguous cast", s.stateLocked(), f.packets)
+				op := s.starterSpells.uncertainStrike
+				if op == nil || countPackets(f, opcode.CMSGCastSpell) != 1 || op.view.TransportWritten || !op.view.TransportOutcomeUnknown {
+					t.Fatal("original ambiguous write missing", s.stateLocked(), f.packets)
 				}
-				reservedAssist, reservedHeal := s.nextAssist, s.nextHeal
-				advance(250 * time.Millisecond)
 				deliverHealReceiptPacket(t, s, opcode.SMSGSpellGo, starterWeaponObservedGo(s, target.Guid, s.castCount+1))
-				if s.failedAssistTarget != target.Guid || s.failedAssistCastTarget != target.Guid ||
-					s.supportOp.view.ServerCastGo || !s.state.CastPending || s.starterSpells.uncertainStrike != s.supportOp {
-					t.Fatal("unrelated cast count released the owned uncertainty fence", s.stateLocked())
+				if op.view.ServerCastGo || op.view.ServerFailureKnown || op.view.EffectObserved {
+					t.Fatal("wrong wire counter settled original receipt", op.view.String())
 				}
 				if receipt != "go" {
 					failure := byte(47)
 					if receipt == "control rejection" {
 						failure = 26
 					}
-					packet := binary.LittleEndian.AppendUint32([]byte{s.castCount}, s.supportOp.view.SpellId)
+					packet := binary.LittleEndian.AppendUint32([]byte{op.count}, op.view.SpellId)
 					packet = append(packet, failure)
 					deliverHealReceiptPacket(t, s, opcode.SMSGCastFailed, packet)
-					op := s.stateLocked().GetLastSpellOperation()
-					if s.starterSpells.uncertainStrike != nil || s.state.CastPending || op == nil || op.ServerCastGo ||
-						op.EffectObserved || op.Phase != "server_rejected_no_replay" || s.state.LastCastFailure != uint32(failure) {
-						t.Fatal("definite rejection lost existing failed-target semantics", op, s.stateLocked())
+					if !op.view.ServerFailureKnown || op.view.ServerFailure != uint32(failure) || op.view.EffectObserved || op.view.ServerCastGo || s.state.CastPending {
+						t.Fatal("exact rejection was not retained", op.view.String(), s.stateLocked())
 					}
-					if receipt == "control rejection" {
-						if s.failedAssistTarget != 0 || s.failedAssistCastTarget != 0 || s.nextAssist != reservedAssist ||
-							s.nextHeal != reservedHeal || s.state.ServerAssistGo != 0 || s.state.AssistDamageEvents != 0 ||
-							countPackets(f, opcode.CMSGCastSpell) != 1 {
-							t.Fatal("definite temporary control rejection retained ambiguity or changed the real GCD", op, s.stateLocked())
-						}
-						return
-					}
-					if s.failedAssistTarget != target.Guid || s.failedAssistCastTarget != target.Guid {
-						t.Fatal("ordinary definite rejection lost the existing named-target pause", s.stateLocked())
-					}
-					advance(6 * time.Second)
-					s.Tick(context.Background())
-					if countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.AssistDamageEvents != 0 || s.state.ServerAssistGo != 0 {
-						t.Fatal("definite rejected strike replayed or invented success", s.stateLocked(), f.packets)
+					s.session = f
+					if !s.writeStarterNamedOffenseLocked(context.Background(), s.learnedContractsLocked()[op.view.SpellId], target.Guid) || countPackets(f, opcode.CMSGCastSpell) != 2 || !op.view.ServerFailureKnown {
+						t.Fatal("distinct chosen press was blocked or erased prior result", op.view.String(), f.packets)
 					}
 					return
 				}
-				deliverHealReceiptPacket(t, s, opcode.SMSGSpellGo, starterWeaponObservedGo(s, target.Guid, s.castCount))
-				op := s.stateLocked().GetLastSpellOperation()
-				if s.failedAssistTarget != 0 || s.failedAssistCastTarget != 0 || s.state.CastPending || op == nil || s.starterSpells.uncertainStrike != nil ||
-					!op.ServerCastGo || op.TransportWritten || op.EffectObserved || op.Phase != "server_cast_go_effect_unverified" ||
-					s.state.ServerAssistGo != 1 || s.state.AssistDamageEvents != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 {
-					t.Fatal("matching unexpired GO did not resolve only its own cast uncertainty", op, s.stateLocked(), f.packets)
+				deliverHealReceiptPacket(t, s, opcode.SMSGSpellGo, starterWeaponObservedGo(s, target.Guid, op.count))
+				if !op.view.ServerCastGo || op.view.EffectObserved || op.view.TransportWritten || op.view.Phase != "server_cast_go_effect_unverified" {
+					t.Fatal("GO invented an effect or lost original UNKNOWN transport", op.view.String())
+				}
+				deliverHealReceiptPacket(t, s, opcode.SMSGSpellnonmeleedamagelog, exactOffenseDamageLog(s.selfGUID, target.Guid, op.view.SpellId, 10))
+				if op.view.EffectObserved || !op.view.ServerCastGo || s.state.CastPending || s.state.AssistDamageEvents != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+					t.Fatal("damage observation invented unsupported per-press attribution or replayed", op.view.String(), s.stateLocked(), f.packets)
 				}
 			})
 		}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -161,13 +162,11 @@ func verifyWeapon(t *testing.T, s *Service, f *fakeSession) {
 	}
 	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGItemQuerySingleResponse, Payload: weaponQueryFixture(2092, 15, 13)})
 }
-func TestRogueRequiresOwnedUsableServerVerifiedWeaponAndActualEnergyCost(t *testing.T) {
+func TestRogueSelectedStrikeTransmitsDespiteInsufficientEnergy(t *testing.T) {
 	s, f, r := instantStrikeFixture(t, 1752)
 	learnSpells(s, 1752)
 	f.world.Self.Power = 44
-	if _, err := s.CastOffense(context.Background(), r); err == nil || len(f.packets) != 0 {
-		t.Fatal("insufficient energy admitted", err, f.packets)
-	}
+	assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
 	f.world.Self.Power = 45
 	out, err := s.CastOffense(context.Background(), r)
 	if err != nil || lastCast(f) != 1752 || !out.GetAutoAttacking() || out.GetSinisterStrikeEnergyCost() != 45 || out.GetSinisterStrikeDamageEvents() != 0 {
@@ -179,9 +178,7 @@ func TestKnownImprovedSinisterStrikeReducesOnlyVerifiedTalentCost(t *testing.T) 
 		s, f, r := instantStrikeFixture(t, 1752)
 		learnSpells(s, 1752, tc.talent)
 		f.world.Self.Power = tc.cost - 1
-		if _, err := s.CastOffense(context.Background(), r); err == nil {
-			t.Fatal("talent admitted insufficient energy")
-		}
+		assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
 		f.world.Self.Power = tc.cost
 		out, err := s.CastOffense(context.Background(), r)
 		if err != nil || out.GetSinisterStrikeEnergyCost() != tc.cost || lastCast(f) != 1752 {

@@ -213,7 +213,7 @@ func TestLuaHealingRetunesLearnedRanksInSameSession(t *testing.T) {
 	}
 }
 
-func TestExactHealRechecksWithoutRetargetingAndAllowsLivingRecovery(t *testing.T) {
+func TestExactHealSendsLuaTargetWithoutNativeRetargetingDuringRecovery(t *testing.T) {
 	for _, mode := range []string{"range", "offline", "self_injured", "recovery"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, _ := rig(t)
@@ -238,13 +238,14 @@ func TestExactHealRechecksWithoutRetargetingAndAllowsLivingRecovery(t *testing.T
 					}
 				}
 			}
-			_, err := s.CastHeal(context.Background(), &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: 1, TargetGuid: 3, SpellId: 2050})
-			if mode == "range" || mode == "offline" {
-				if err == nil || countPackets(f, opcode.CMSGCastSpell) != 0 {
-					t.Fatal("stale intent was cast", err, s.stateLocked())
-				}
-			} else if err != nil || healingCastTarget(f) != 3 {
-				t.Fatal("exact intent was substituted or living recovery blocked", err, s.stateLocked())
+			if f.onClock != nil {
+				f.onClock()
+				f.onClock = nil
+			}
+			request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: 1, TargetGuid: 3, SpellId: 2050}
+			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), request) })
+			if healingCastTarget(f) != 3 {
+				t.Fatal("native actuator substituted target", f.packets)
 			}
 		})
 	}

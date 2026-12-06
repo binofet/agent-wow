@@ -9,7 +9,6 @@ import (
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
-	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
@@ -52,9 +51,16 @@ func TestCastSpellLearnsNewGroundImplicitAndUncataloguedSpellsInRunningActor(t *
 	s, f, _ := genericCastRig(t)
 	ctx := context.Background()
 	for _, id := range []uint32{2120, 10, 1449, 4000000000} {
-		if _, err := s.CastSpell(ctx, genericRequest(s, id)); status.Code(err) != codes.FailedPrecondition {
-			t.Fatal("unlearned cast admitted", err)
+		beforePress := len(f.packets)
+		if _, err := s.CastSpell(ctx, genericRequest(s, id)); err != nil || len(f.packets) != beforePress+1 {
+			t.Fatal("unlearned Lua press was vetoed", err)
 		}
+		reject := healingRejectionPacket(opcode.SMSGCastFailed, s.selfGUID, s.castCount, id)
+		s.OnPacket(ctx, reject)
+		if !s.supportOp.view.ServerFailureKnown {
+			t.Fatal("realm rejection not retained")
+		}
+
 		payload := binary.LittleEndian.AppendUint32(nil, id)
 		payload = append(payload, 0, 0)
 		if _, err := s.OnPacket(ctx, &modv1.WorldPacket{Opcode: opcode.SMSGLearnedSpell, Payload: payload}); err != nil {
@@ -114,45 +120,58 @@ func TestCastSpellDoesNotApplySpecializedGameplayAdmission(t *testing.T) {
 	if _, err := s.CastSpell(context.Background(), r); err != nil || len(f.packets) != 1 {
 		t.Fatal("native gameplay pre-judgment", err, f.packets)
 	}
-	if _, err := s.CastSpell(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-		t.Fatal("pending write replayed", err)
+	if _, err := s.CastSpell(context.Background(), r); err != nil || len(f.packets) != 2 || s.castPresses[0].count == s.castPresses[1].count {
+		t.Fatal("new distinct press was vetoed", err)
 	}
 }
 
-func TestCastSpellBindsSessionVisitObservedTargetsAndUnknownWrite(t *testing.T) {
+func TestCastSpellBindsTransportBodyButDoesNotGateVisitTargetsOrEarlierUnknown(t *testing.T) {
+	for _, kind := range []string{"old session", "foreign self", "stale visit", "unseen unit", "unseen item"} {
+		t.Run(kind, func(t *testing.T) {
+			s, f, _ := genericCastRig(t)
+			r := genericRequest(s, 133)
+			switch kind {
+			case "old session":
+				r.SessionId = "old"
+			case "foreign self":
+				r.SelfGuid = 3
+			case "stale visit":
+				r.VisitId = 2
+			case "unseen unit":
+				r.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: 999}
+			case "unseen item":
+				r.Targets = &actionsv1.SpellCastTargets{Mask: 16, ItemGuid: 0x4000000000000099}
+			}
+			out, err := s.CastSpell(context.Background(), r)
+			if kind == "old session" || kind == "foreign self" {
+				if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
+					t.Fatal("transport identity not bound", out, err)
+				}
+				return
+			}
+			if err != nil || len(f.packets) != 1 || !out.LastSpellOperation.TransportWritten {
+				t.Fatal("non-wire observation vetoed press", out, err)
+			}
+		})
+	}
 	s, f, _ := genericCastRig(t)
-	base := genericRequest(s, 133)
-	for _, mutate := range []func(*actionsv1.CastSpellRequest){
-		func(r *actionsv1.CastSpellRequest) { r.SessionId = "old" }, func(r *actionsv1.CastSpellRequest) { r.SelfGuid = 3 }, func(r *actionsv1.CastSpellRequest) { r.VisitId = 2 },
-		func(r *actionsv1.CastSpellRequest) { r.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: 999} },
-		func(r *actionsv1.CastSpellRequest) {
-			r.Targets = &actionsv1.SpellCastTargets{Mask: 16, ItemGuid: 0x4000000000000099}
-		},
-	} {
-		r := proto.Clone(base).(*actionsv1.CastSpellRequest)
-		mutate(r)
-		if _, err := s.CastSpell(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-			t.Fatal(r, err, f.packets)
-		}
-	}
-	// Dead units are still valid explicit targets; server decides the spell's requirements.
-	f.world.NearbyPlayers = []*worldv1.PlayerState{{Guid: 4, Present: true, MapKnown: true, MapId: f.world.Self.MapId}}
-	base.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: 4}
+	r := genericRequest(s, 133)
+	r.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: 4}
 	f.failSend = true
-	st, err := s.CastSpell(context.Background(), base)
-	if err != nil || !st.CastPending || st.LastSpellOperation.Phase != "transport_unconfirmed_no_retry" {
-		t.Fatal(st, err)
+	first, err := s.CastSpell(context.Background(), r)
+	if err != nil || !first.LastSpellOperation.TransportOutcomeUnknown {
+		t.Fatal(first, err)
 	}
-	if _, err = s.CastSpell(context.Background(), base); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-		t.Fatal("ambiguous write replayed", err)
+	old := s.supportOp
+	before := proto.Clone(&old.view)
+	f.failSend = false
+	if _, err := s.CastSpell(context.Background(), r); err != nil || len(f.packets) != 2 || old.count == s.supportOp.count {
+		t.Fatal("earlier UNKNOWN vetoed new press", err)
 	}
-	// Correlated definitive rejection ends this operation, without attributing an effect.
-	failed := []byte{s.castCount}
-	failed = binary.LittleEndian.AppendUint32(failed, 133)
-	failed = append(failed, 47)
-	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failed})
-	if st = state(t, s); st.CastPending || st.LastSpellOperation.Phase != "server_rejected_no_replay" {
-		t.Fatal(st)
+	rejected := healingRejectionPacket(opcode.SMSGCastFailed, s.selfGUID, s.castCount, 133)
+	s.OnPacket(context.Background(), rejected)
+	if !proto.Equal(before, &old.view) || !s.supportOp.view.ServerFailureKnown || s.supportOp.view.EffectObserved {
+		t.Fatal("new rejection settled older UNKNOWN", &old.view, &s.supportOp.view)
 	}
 }
 

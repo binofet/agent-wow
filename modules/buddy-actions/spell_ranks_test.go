@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"testing"
@@ -163,24 +164,27 @@ func TestHighestKnownHealUsesActualCostAndExactPendingRank(t *testing.T) {
 	f.world.Self.BaseManaKnown = true
 	f.world.Self.BaseMana = 100
 	f.world.Self.Power = 15
-	out, _ := testExactHeal(s, 2052, ownerGUID)
-	if lastCast(f) != 0 || out.CastPending {
-		t.Fatal("rank1 cost used for rank2", out)
-	}
+	s.sessionID = f.party.SessionId
+	request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 2052}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), request) })
 	f.world.Self.Power = 21
-	out, _ = testExactHeal(s, 2052, ownerGUID)
+	out, _ := testExactHeal(s, 2052, ownerGUID)
 	if lastCast(f) != 2052 || out.LastCastSpellId != 2052 || !out.CastPending {
 		t.Fatal(out)
 	}
 	// Training another rank during an outstanding cast cannot change receipt correlation.
 	rankLearn(s, 2053)
-	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankEvent(2053, true)})
+	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankCastEventForCurrentPress(s, 2053, true)})
 	if !s.state.CastPending {
 		t.Fatal("different rank consumed pending cast")
 	}
-	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankEvent(2052, true)})
-	if s.state.CastPending || s.state.ServerCastGo != 1 || s.state.ServerAssistGo != 0 {
-		t.Fatal(s.stateLocked())
+	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankCastEventForCurrentPress(s, 2052, true)})
+	if !s.state.CastPending || s.state.ServerCastGo != 1 || s.state.ServerAssistGo != 0 || s.stateLocked().GetLastSpellOperation().GetEffectObserved() {
+		t.Fatal("GO was misclassified or invented a heal effect", s.stateLocked())
+	}
+	deliverHealReceiptPacket(t, s, opcode.SMSGSpellheallog, healReceiptLog(ownerGUID, s.selfGUID, 2052, 20, 0, 0))
+	if s.state.CastPending || !s.stateLocked().GetLastSpellOperation().GetEffectObserved() {
+		t.Fatal("matching selected-rank heal effect not retained", s.stateLocked())
 	}
 }
 func TestExactOffensiveRankUsesSelectedCostWithoutHiddenHealReserve(t *testing.T) {
@@ -195,14 +199,12 @@ func TestExactOffensiveRankUsesSelectedCostWithoutHiddenHealReserve(t *testing.T
 		learnSpells(s, spell)
 		need := uint32(spellCost(s.learnedContractsLocked()[spell], f.world.Self))
 		f.world.Self.Power = need - 1
-		if _, err := castSelectedForTest(s, spell, enemyGUID); err == nil || len(f.packets) != 0 {
-			t.Fatal("selected cost bypassed", err)
-		}
+		assertTypedPressAndServerRejection(t, s, f, spell, func() (*actionsv1.State, error) { return castSelectedForTest(s, spell, enemyGUID) })
 		f.world.Self.Power = need
 		if _, err := castSelectedForTest(s, spell, enemyGUID); err != nil || lastCast(f) != spell {
 			t.Fatal("native reserve or rank choice overrode Lua", err, s.stateLocked())
 		}
-		s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankEvent(spell, false)})
+		s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankCastEventForCurrentPress(s, spell, false)})
 		if s.state.ServerAssistGo != 1 || s.state.ServerCastGo != 0 {
 			t.Fatal("damage rank receipt classified as heal", s.stateLocked())
 		}
@@ -212,9 +214,7 @@ func TestSelectedRogueRankRetainsVerifiedEnergyCost(t *testing.T) {
 	s, f, r := instantStrikeFixture(t, 1757)
 	learnSpells(s, 1752, 1757)
 	f.world.Self.Power = 44
-	if _, err := s.CastOffense(context.Background(), r); err == nil {
-		t.Fatal("rank bypassed energy")
-	}
+	assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
 	f.world.Self.Power = 45
 	out, err := s.CastOffense(context.Background(), r)
 	if err != nil || out.GetSinisterStrikeEnergyCost() != 45 || lastCast(f) != 1757 {
@@ -243,4 +243,11 @@ func TestPracticeUsesKnownTrainedRankWithExistingToggle(t *testing.T) {
 	if s.state.PracticePulls != 1 {
 		t.Fatal("rank changed pull behavior", s.stateLocked())
 	}
+}
+
+// Rank-learning events cannot change the wire counter of the current press.
+func rankCastEventForCurrentPress(s *Service, spell uint32, heal bool) []byte {
+	p := rankEvent(spell, heal)
+	p[2*len(packedGUID(s.selfGUID))] = s.castCount
+	return p
 }

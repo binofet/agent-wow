@@ -203,8 +203,8 @@ func TestPolicyStartupFollowUsesCurrentDefaultAndTemporaryWait(t *testing.T) {
 	reload(source)
 	checkGoal(true)
 
-	// A real uncertain action suppresses independent follow goals and survives
-	// the same complete-source edits used to tune the startup default.
+	// A chosen heal supersedes following on its turn. Its uncertain result
+	// survives edits without becoming a permanent lock on later follow goals.
 	self.Health = 20
 	obs.Spells["2050"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Capability: "heal"}
 	obs.Healing = &actionsv1.HealingOptionsResponse{SessionId: sid, HostOwned: true,
@@ -242,7 +242,7 @@ func TestPolicyStartupFollowUsesCurrentDefaultAndTemporaryWait(t *testing.T) {
 	obs.Healing, self.Health = nil, 100
 	checkGoal(false)
 	reload(source)
-	checkGoal(false)
+	checkGoal(true)
 	if pending := host.vm.Outstanding(); len(pending) != 1 || pending[0].ActionID != actionID || pending[0].Outcome != behavior.ActionUnknown {
 		t.Fatal("startup re-enable replaced the uncertain reservation", pending)
 	}

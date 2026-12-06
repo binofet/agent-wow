@@ -85,6 +85,7 @@ type movementPointsTestRig struct {
 	onRead       func()
 	blockCast    chan struct{}
 	castEntered  chan struct{}
+	castNotify   sync.Once
 	castCalls    int
 	stepRequests []map[string]any
 	setterError  error
@@ -125,7 +126,7 @@ func newMovementPointsActorRig(t *testing.T, source, body string, options ...beh
 			block, entered := r.blockCast, r.castEntered
 			r.mu.Unlock()
 			if entered != nil {
-				close(entered)
+				r.castNotify.Do(func() { close(entered) })
 			}
 			if block != nil {
 				select {
@@ -262,11 +263,11 @@ func TestMovementPointsPersistentAdvisoryDuringActualBlockedSend(t *testing.T) {
 func TestMovementPointsReloadFencesOldObservationAndClearsInput(t *testing.T) {
 	r := newMovementPointsRig(t, movementPointsTestSource)
 	r.host.dispatchDone = make(chan struct{})
-	r.host.dispatchAwaiting.Store(true)
+	r.host.dispatchAwaiting.Store(1)
 	if err := r.host.stepMovementPointsObservation(context.Background(), "points"); err != nil {
 		t.Fatal(err)
 	}
-	r.host.dispatchAwaiting.Store(false)
+	r.host.dispatchAwaiting.Store(0)
 	r.host.dispatchDone = nil // no actual Send in this source-fence fixture
 	revision := r.host.vm.Status().Revision
 	source := strings.Replace(movementPointsTestSource, "movement_points=function()return {}end,", "", 1)
@@ -292,8 +293,8 @@ func TestMovementPointsAdvisoryCannotDispatchGameplay(t *testing.T) {
 	source := strings.Replace(movementPointsTestSource, `return {encounterOwnership=`, `return {action={kind="forbidden"},encounterOwnership=`, 1)
 	r := newMovementPointsRig(t, source)
 	r.host.dispatchDone = make(chan struct{})
-	r.host.dispatchAwaiting.Store(true)
-	defer func() { r.host.dispatchAwaiting.Store(false); r.host.dispatchDone = nil }()
+	r.host.dispatchAwaiting.Store(1)
+	defer func() { r.host.dispatchAwaiting.Store(0); r.host.dispatchDone = nil }()
 	if err := r.host.stepMovementPointsObservation(context.Background(), "points"); err == nil {
 		t.Fatal("advisory accepted a gameplay action")
 	}
@@ -305,8 +306,8 @@ func TestMovementPointsAdvisoryCannotDispatchGameplay(t *testing.T) {
 func TestMovementPointsLateSourceReadCannotCrossReload(t *testing.T) {
 	r := newMovementPointsRig(t, movementPointsTestSource)
 	r.host.dispatchDone = make(chan struct{})
-	r.host.dispatchAwaiting.Store(true)
-	defer func() { r.host.dispatchAwaiting.Store(false); r.host.dispatchDone = nil }()
+	r.host.dispatchAwaiting.Store(1)
+	defer func() { r.host.dispatchAwaiting.Store(0); r.host.dispatchDone = nil }()
 	r.onRead = func() {
 		r.onRead = nil
 		_, err := r.host.Reload(context.Background(), strings.Replace(movementPointsTestSource, "events=0", "events=10", 1), r.host.vm.Status().Revision)
@@ -407,7 +408,7 @@ func TestMovementPointsMissingScopeCannotBecomeMapZeroOrEmptyClear(t *testing.T)
 	}
 }
 
-func TestMovementPointsOldSourceKeepsSynchronousCadenceDuringBlockedSend(t *testing.T) {
+func TestDistinctLuaSpellPressesContinueWithoutMovementAdvisory(t *testing.T) {
 	source := strings.Replace(movementPointsTestSource, "movement_points=function()return {}end,", "", 1)
 	source = strings.Replace(source, `return {action={kind="test_selected_action"}}`, `return {action={capability="heal",sessionId=f.session_id,selfGuid="4",targetGuid="3",spellId=2050}}`, 1)
 	r := newMovementPointsRig(t, source)
@@ -425,12 +426,25 @@ func TestMovementPointsOldSourceKeepsSynchronousCadenceDuringBlockedSend(t *test
 	case <-time.After(2 * time.Second):
 		t.Fatal("legacy cast did not enter")
 	}
-	time.Sleep(300 * time.Millisecond)
-	r.mu.Lock()
-	reads, updates, calls := r.reads, len(r.updates), r.castCalls
-	r.mu.Unlock()
-	if reads != 1 || updates != 0 || calls != 1 {
-		t.Fatal("unregistered source was advanced by advisory work", reads, updates, calls)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.mu.Lock()
+		reads, updates, calls := r.reads, len(r.updates), r.castCalls
+		r.mu.Unlock()
+		if calls >= 2 {
+			if reads < 2 || updates != 0 {
+				t.Fatal("presses depended on movement advisory", reads, updates, calls)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("earlier RPC suppressed a new Lua press", reads, calls)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	_, pending := r.host.vm.Inspect()
+	if len(pending) < 2 || pending[0].ActionID == pending[1].ActionID {
+		t.Fatal("distinct presses lost identity", pending)
 	}
 }
 

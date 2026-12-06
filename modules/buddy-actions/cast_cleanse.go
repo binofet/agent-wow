@@ -6,8 +6,6 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func (s *Service) cleanseCasterAvailableLocked(w *worldv1.SnapshotResponse, r spellcatalog.Spell) bool {
@@ -43,54 +41,32 @@ func (s *Service) cleanseTargetObservedLocked(w *worldv1.SnapshotResponse, targe
 // receipt requires its log and an actual compatible aura's observed removal;
 // the requested slot is an eligibility guard, not a server-side aura selector.
 func (s *Service) CastCleanse(ctx context.Context, r *actionsv1.CastCleanseRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetTargetGuid() == 0 || r.GetSpellId() == 0 ||
-		r.GetAuraSlot() >= 255 || r.GetAuraRevision() == 0 || r.GetAuraSpellId() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "current body, exact learned spell, target and aura slot/revision/spell required")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
-		return nil, status.Error(codes.FailedPrecondition, "current connected body required")
-	}
-	s.expireInteractionLocked()
-	online := s.healingPartyLocked(ctx)
-	w, err := s.snapshot(ctx)
-	spell, learned := s.learnedContractsLocked()[r.SpellId]
-	if err != nil || !s.spellbookKnown || !learned || !s.cleanseCasterAvailableLocked(w, spell) ||
-		!s.cleanseRankAvailableLocked(w.GetSelf(), spell) || !s.refreshPositionLocked(w) ||
-		!s.cleanseTargetObservedLocked(w, r.TargetGuid, online) {
-		return nil, status.Error(codes.FailedPrecondition, "ready learned cleanse and current living friendly caster/target required")
-	}
-	set := s.buffAuras[r.TargetGuid]
-	if set == nil {
-		return nil, status.Error(codes.FailedPrecondition, "observed harmful aura required")
-	}
-	aura := set.slots[r.AuraSlot]
-	if aura.revision != r.AuraRevision || aura.spell != r.AuraSpellId ||
-		s.observedDispelMask(aura)&spell.FriendlyDispelMask() == 0 {
-		return nil, status.Error(codes.FailedPrecondition, "requested aura changed or learned spell cannot dispel it")
-	}
-	target := observedHealingPlayer(w, r.TargetGuid)
-	d := distance(s.pos, playerPosition(target))
-	if r.TargetGuid != s.selfGUID && (d < spell.MinFriendly || d > spell.MaxFriendly) {
-		return nil, status.Error(codes.FailedPrecondition, "requested cleanse target is outside spell range")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	baseline := map[uint8]observedBuffAura{}
-	eligible := map[uint32]bool{}
-	for slot, observed := range set.slots {
-		if s.observedDispelMask(observed)&spell.FriendlyDispelMask() != 0 {
-			baseline[uint8(slot)], eligible[observed.spell] = observed, true
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetTargetGuid(), "cleanse", func(op *supportAttempt) {
+		// Aura fields are receipt annotations. They do not select the realm's
+		// dispelled aura or grant permission to press the chosen spell.
+		if r.GetAuraSlot() >= 255 {
+			return
 		}
-	}
-	s.castTargetedSupportLocked(ctx, spell, r.TargetGuid, r.TargetGuid, string(spellcatalog.Cleanse))
-	s.supportOp.cleanseAura = aura.spell
-	s.supportOp.cleanseBaseline, s.supportOp.cleanseEligible = baseline, eligible
-	s.supportOp.cleanseLogs = map[uint32]bool{}
-	return s.stateLocked(), nil
+		set := s.buffAuras[r.GetTargetGuid()]
+		if set == nil {
+			return
+		}
+		aura := set.slots[r.GetAuraSlot()]
+		if aura.revision != r.GetAuraRevision() || aura.spell != r.GetAuraSpellId() {
+			return
+		}
+		spell, known := s.learnedContractsLocked()[r.GetSpellId()]
+		if !known {
+			return
+		}
+		baseline, eligible := map[uint8]observedBuffAura{}, map[uint32]bool{}
+		for slot, observed := range set.slots {
+			if s.observedDispelMask(observed)&spell.FriendlyDispelMask() != 0 {
+				baseline[uint8(slot)], eligible[observed.spell] = observed, true
+			}
+		}
+		op.cleanseAura, op.cleanseBaseline, op.cleanseEligible, op.cleanseLogs = aura.spell, baseline, eligible, map[uint32]bool{}
+	})
 }

@@ -13,8 +13,6 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // A CREATE carries nonzero fields only; VALUES carries its explicit delta.
@@ -99,7 +97,7 @@ func TestChannelSparseCreateAllowsExactSapWithoutExplicitZeroWords(t *testing.T)
 	}
 }
 
-func TestChannelPartialOrActiveObservationsCannotAdmitExactSap(t *testing.T) {
+func TestChannelPartialOrActiveObservationsDoNotVetoSelectedSap(t *testing.T) {
 	for _, scenario := range []string{"login_only", "partial_values", "partial_object", "spell", "object", "pending", "control_lost", "motion_unconfirmed"} {
 		t.Run(scenario, func(t *testing.T) {
 			world := buddyworld.NewService(1)
@@ -148,10 +146,7 @@ func TestChannelPartialOrActiveObservationsCannotAdmitExactSap(t *testing.T) {
 			if obs.Spells["6770"].GetReady() {
 				t.Fatal("reflected Sap readiness differs from channel/cast admission", obs.Spells["6770"])
 			}
-			_, err := s.Sap(policySapContext(strings.Repeat("b", 64)), req)
-			if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-				t.Fatal("unavailable, partial, active or unresolved caster wrote Sap", err, f.packets)
-			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Sap(policySapContext(strings.Repeat("b", 64)), req) })
 		})
 	}
 }

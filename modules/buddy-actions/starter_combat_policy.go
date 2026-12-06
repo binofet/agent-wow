@@ -13,139 +13,37 @@ import (
 )
 
 func (s *Service) starterAssistObservedTargetLocked(ctx context.Context, w *worldv1.SnapshotResponse, target *worldv1.CreatureState) bool {
-	fail := func(reason string) bool {
-		if !s.fargodeepAttemptCurrentLocked(ctx) {
-			return false
-		}
-		s.state.Reason = reason
-		s.stopAutoAttackLocked(ctx)
+	if target == nil {
+		s.state.Reason = "Lua target identity unavailable"
 		return false
 	}
-	if s.blockProtectedOffenseLocked(ctx, target.Guid) {
+	point, _, _ := creaturePosition(target)
+	selected := s.starterSpellDecisionLocked(ctx, w, target, point)
+	if !s.starterFargodeepCommandCurrentLocked(ctx) {
 		return false
 	}
-	self := w.Self
-	s.updateClassLocked()
-	if !self.ClassKnown || self.ClassId == 0 {
-		return fail("assist_class_unknown_or_unsupported")
-	}
-	if kind := target.Guid >> 48; kind != 0xf130 && kind != 0xf150 {
-		return fail("assist_requires_creature_target")
-	}
-	if target.UnitFlags&(0x2|0x80|0x100|0x10000|0x2000000|0x80000000) != 0 || target.UnitFlags_2&1 != 0 || target.DynamicFlags&0x20 != 0 {
-		return fail("assist_target_not_attackable")
-	}
-	if s.failedAssistTarget == target.Guid {
-		return fail("starter_target_failed_no_retry")
-	}
-	targetPosition, known, _ := creaturePosition(target)
-	if s.fargodeep.active && s.fargodeep.target == target.Guid {
-		targetPosition, known = fargodeepCreaturePosition(target)
-	}
-	if !known {
-		return fail("assist_target_outside_conservative_range")
-	}
-	decision := s.starterSpellDecisionLocked(ctx, w, target, targetPosition)
-	if !s.fargodeepAttemptCurrentLocked(ctx) {
+	if !selected.valid {
+		s.state.Reason = s.starterSpells.failure()
 		return false
 	}
-	if !decision.valid {
-		return fail(s.starterSpells.failure())
-	}
-	if decision.kind == "wait" {
-		return fail("no_affordable_learned_damage_spell_in_range")
-	}
-	if decision.kind == "melee" {
-		if self.CombatReachKnown && target.CombatReachKnown && distance(s.pos, targetPosition) > math.Max(5, float64(self.CombatReach+target.CombatReach)+4.0/3.0)-0.5 {
-			return fail("self_defense_melee_target_outside_range")
-		}
-		return s.starterRogueAssistLocked(ctx, w, target, targetPosition)
-	}
-	r := decision.spell
-	if !s.stopAutoAttackLocked(ctx) {
-		s.state.Reason = "auto_attack_stop_waiting_for_server"
+	switch selected.kind {
+	case "cast":
+		return s.castStarterOffenseLocked(ctx, selected.spell.ID, target.Guid, 0)
+	case "cast_self":
+		return s.castStarterSelfLocked(ctx, w, target.Guid, selected)
+	case "melee":
+		return s.starterRogueAssistLocked(ctx, w, target, point)
+	default:
+		s.state.Reason = "Lua selected waiting"
 		return false
 	}
-	if self.UnitFlags&0x2000 != 0 {
-		return fail("caster_silenced")
-	}
-	if s.state.CastPending || s.now().Before(s.nextAssist) || s.now().Before(s.nextHeal) {
-		s.state.Reason = "assist_throttled_or_pending"
-		return false
-	}
-	if distance(s.pos, targetPosition) < r.MinHostile || distance(s.pos, targetPosition) > r.MaxHostile {
-		return fail("assist_target_outside_conservative_range")
-	}
-	cost := spellCost(r, self)
-	if !self.PowerKnown || int32(self.PowerType) != r.Power || cost == 0 || uint64(self.Power) < cost {
-		return fail("assist_exact_spell_resources_unavailable")
-	}
-	if !s.stopLocked(ctx) {
-		s.state.Reason = "movement_stop_unconfirmed_assist_aborted"
-		return false
-	}
-	if !s.faceEnemyLocked(ctx, targetPosition) {
-		return false
-	}
-	return s.castStarterOffenseLocked(ctx, r.ID, target.Guid, max(1500*time.Millisecond, time.Duration(r.GcdMs)*time.Millisecond))
 }
 
 func (s *Service) castStarterOffenseLocked(ctx context.Context, spell uint32, target uint64, throttle time.Duration) bool {
-	if s.starterSpells.uncertainStrike != nil {
-		s.state.Reason = "named_offense_receipt_unconfirmed_no_retry"
-		return false
-	}
-	if s.blockProtectedOffenseLocked(ctx, target) {
-		return false
-	}
-	if r := s.learnedContractsLocked()[spell]; instantWeaponStrike(r) {
-		return s.castStarterWeaponLocked(ctx, r, target)
-	}
-	rank := spellRankFor(spell)
-	if rank.id == 0 || !s.knownSpells[spell] {
-		s.state.Reason = "offensive_rank_not_in_known_spells"
-		return false
-	}
-	if s.fargodeep.active && !s.fargodeepWriteAllowedLocked(ctx, target, spell) {
-		return false
-	}
-	now := s.now()
-	if r, ok := s.learnedContractsLocked()[spell]; ok {
-		s.reserveSpellCooldownLocked(r)
-	}
-	s.castCount++
-	s.nextAssist = now.Add(throttle)
-	s.nextHeal = now.Add(1500 * time.Millisecond)
-	if spellFamily(spell, sinisterStrike) {
-		s.nextHeal = now.Add(time.Second)
-	}
-	s.castUntil = now.Add(max(5*time.Second, rank.castTime+1500*time.Millisecond))
-	s.pendingSpell = spell
-	s.pendingTarget = target
-	s.protectedCastCancelAttempted = false
-	s.state.CastPending = true
-	s.state.AssistAttempts++
-	s.state.LastCastFailure = 0
-	s.state.LastCastSpellId = spell
-	s.state.LastCastTargetGuid = target
-	if !s.sendLocked(ctx, opcode.CMSGCastSpell, spellPacket(s.castCount, spell, target)) {
-		s.state.CastPending = false
-		s.pendingSpell = 0
-		s.pendingTarget = 0
-		s.nextAssist = s.now().Add(5 * time.Second)
-		return false
-	}
-	switch spellRankFor(spell).family {
-	case smite:
-		s.state.Reason = "smite_transport_written_waiting_for_server"
-	case fireball:
-		s.state.Reason = "fireball_transport_written_waiting_for_server"
-	case shadowBolt:
-		s.state.Reason = "shadow_bolt_transport_written_waiting_for_server"
-	case sinisterStrike:
-		s.state.Reason = "sinister_strike_transport_written_waiting_for_server"
-	}
-	return true
+	var entered *supportAttempt
+	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, spell, target, offenseCapability, func(op *supportAttempt) { entered = op; op.owner = target; s.state.AssistAttempts++ })
+	s.rememberStarterPressLocked(entered)
+	return err == nil && out != nil
 }
 
 func (s *Service) starterRogueAssistLocked(ctx context.Context, w *worldv1.SnapshotResponse, target *worldv1.CreatureState, targetPosition position) bool {
@@ -215,7 +113,7 @@ func (s *Service) starterRogueAssistLocked(ctx context.Context, w *worldv1.Snaps
 		return true
 	}
 	decision := s.starterWeaponDecisionLocked(ctx, w, target, targetPosition)
-	if !s.fargodeepAttemptCurrentLocked(ctx) {
+	if !s.starterFargodeepCommandCurrentLocked(ctx) {
 		return false
 	}
 	if !decision.valid || decision.kind == "wait" {
@@ -307,42 +205,18 @@ func (s *Service) confirmStarterSelfCastLocked(op *supportAttempt) {
 // Execute the exact self-targeted rank selected by the same accepted weapon
 // policy. STOP and subsequent callbacks cannot retain an old task or choice.
 func (s *Service) castStarterSelfLocked(ctx context.Context, w *worldv1.SnapshotResponse, target uint64, chosen starterSpellDecision) bool {
-	binding, source := s.practiceLifecycleBindingLocked(w), s.starterSpells.revision
-	before, err := s.snapshot(ctx, target)
-	creature := practiceTargetObservation(before, target)
-	point, known, _ := creaturePosition(creature)
-	if err != nil || !known || !binding.current(s, ctx, before) || !s.practiceLifecycleSourceCurrentLocked(source) ||
-		!s.starterSpellFactsMatchLocked(chosen, before, creature, point) {
-		return false
+	capability := selfCastCapability
+	if chosen.spell.Capability().Kind == spellcatalog.Stealth {
+		capability = string(spellcatalog.Stealth)
 	}
-	revision := binding.clientRevision
-	if s.state.Moving {
-		revision++
-	}
-	if !s.stopLocked(ctx) || !binding.sameTask(s, ctx) || s.pos != binding.position ||
-		s.positionRevision != binding.positionRevision || s.posRevision != revision {
-		return false
-	}
-	binding.clientRevision = revision
-	fresh, creature, point, valid := s.practiceWeaponAuthorityLocked(ctx, target)
-	if !valid || !binding.current(s, ctx, fresh) {
-		return false
-	}
-	selected := s.starterWeaponDecisionLocked(ctx, fresh, creature, point)
-	if !selected.valid || selected.kind != "cast_self" || selected.spell.ID != chosen.spell.ID || s.starterSpells.revision != source {
-		return false
-	}
-	fresh, creature, point, valid = s.practiceWeaponAuthorityLocked(ctx, target)
-	if !valid || !binding.current(s, ctx, fresh) || !s.practiceLifecycleSourceCurrentLocked(source) ||
-		!s.starterSpellFactsMatchLocked(selected, fresh, creature, point) || !s.starterSelfSpellAvailableLocked(fresh) ||
-		!s.encounterRankResourcesAvailable(selected.spell, fresh.Self) || fresh.Self.MovementFlags&0xff != 0 {
-		return false
-	}
-	s.castSupportLocked(ctx, selected.spell, s.selfGUID, target)
-	s.supportOp.starterBinding = &binding
-	s.supportOp.view.VisitId = binding.visit
-	if !s.supportOp.view.TransportWritten {
-		s.starterSpells.uncertainStrike = s.supportOp
-	}
-	return true
+	var entered *supportAttempt
+	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, chosen.spell.ID, s.selfGUID, capability, func(op *supportAttempt) {
+		entered = op
+		op.owner = target
+		binding := s.practiceLifecycleBindingLocked(w)
+		op.starterBinding = &binding
+		op.view.VisitId = binding.visit
+	})
+	s.rememberStarterPressLocked(entered)
+	return err == nil && out != nil
 }

@@ -33,35 +33,22 @@ func exactFearBreak(s *Service, w *worldv1.SnapshotResponse, spell uint32) bool 
 	_, err := s.BreakControl(context.Background(), r)
 	return err == nil
 }
-func TestObservedFearUsesExactLearnedBreakWithoutMovement(t *testing.T) {
-	for _, test := range []struct {
-		spell uint32
-		legal bool
-	}{
-		{humanBreakSpell, true}, {7744, true}, {18499, true},
-		{20589, false}, {20594, false}, {6346, false},
-	} {
-		s, f, _ := buffRig(t, 1, test.spell)
-		f.world.Self.UnitFlags |= fleeingUnitFlag
+func TestSelectedControlBreakAlwaysWritesWithoutMovement(t *testing.T) {
+	for _, spell := range []uint32{humanBreakSpell, 7744, 18499, 20589, 20594, 6346} {
+		s, f, _ := buffRig(t, 1, spell)
 		s.state.MotionUnconfirmed = true
 		applyTestFear(s, 7399)
-		if used := exactFearBreak(s, f.world, test.spell); used != test.legal {
-			t.Fatalf("spell %d used=%v, want %v", test.spell, used, test.legal)
+		request := exactFearRequest(s, spell)
+		for press := 0; press < 2; press++ {
+			assertTypedPressAndServerRejection(t, s, f, spell, func() (*actionsv1.State, error) { return s.BreakControl(context.Background(), request) })
 		}
-		count := 0
-		if test.legal {
-			count = 1
-			if lastCast(f) != test.spell {
-				t.Fatalf("spell %d wasn't sent", test.spell)
-			}
-		}
-		if len(f.packets) != count || exactFearBreak(s, f.world, test.spell) {
-			t.Fatalf("spell %d repeated or emitted unrelated packets", test.spell)
+		if countPackets(f, opcode.MSGMoveStop) != 0 || !s.state.MotionUnconfirmed {
+			t.Fatal("spell press changed motion custody", f.packets)
 		}
 	}
 }
 
-func TestFearBreakUsesOnlyEquippedVerifiedTrinket(t *testing.T) {
+func TestControlBreakItemPressKeepsExactWireSourceAndServerReceipt(t *testing.T) {
 	s, f, advance := buffRig(t, 9)
 	const item = 0x4000000000012345
 	f.world.SelfEquipmentKnown = true
@@ -70,19 +57,19 @@ func TestFearBreakUsesOnlyEquippedVerifiedTrinket(t *testing.T) {
 	}}
 	ctx := context.Background()
 	applyTestFear(s, 7399)
-	if exactFearBreak(s, f.world, pvpBreakSpell) {
-		t.Fatal("cast before feared unit flag")
+	if !exactFearBreak(s, f.world, pvpBreakSpell) {
+		t.Fatal("Lua-selected item press vetoed before feared flag")
 	}
 	f.world.Self.UnitFlags |= fleeingUnitFlag
 	f.world.SelfEquipment[0].Slot = 6
-	if exactFearBreak(s, f.world, pvpBreakSpell) {
-		t.Fatal("used an item outside a trinket slot")
+	if !exactFearBreak(s, f.world, pvpBreakSpell) {
+		t.Fatal("Lua-selected item slot was vetoed")
 	}
 	f.world.SelfEquipment[0].Slot = 13
-	if !exactFearBreak(s, f.world, pvpBreakSpell) || len(f.packets) != 1 {
+	if !exactFearBreak(s, f.world, pvpBreakSpell) || len(f.packets) != 3 {
 		t.Fatal("valid trinket was not used")
 	}
-	p := f.packets[0]
+	p := f.packets[2]
 	if p.Opcode != opcode.CMSGUseItem || len(p.Payload) != 24 || p.Payload[0] != 255 || p.Payload[1] != 13 ||
 		binary.LittleEndian.Uint32(p.Payload[3:]) != pvpBreakSpell || binary.LittleEndian.Uint64(p.Payload[7:]) != item {
 		t.Fatal("wrong equipped item packet", p)
@@ -112,21 +99,20 @@ func TestFearBreakUsesOnlyEquippedVerifiedTrinket(t *testing.T) {
 		t.Fatal("removed fear still seen")
 	}
 	applyTestFear(s, 7399)
-	if exactFearBreak(s, f.world, pvpBreakSpell) || len(f.packets) != 1 {
-		t.Fatal("retried during shared cooldown")
+	if len(f.packets) != 3 {
+		t.Fatal("aura observations automatically replayed an item press", f.packets)
+	}
+	if !exactFearBreak(s, f.world, pvpBreakSpell) || len(f.packets) != 4 {
+		t.Fatal("new intentional item press suppressed", f.packets)
 	}
 }
 
-func TestFearBreakRequiresTheActiveFearAura(t *testing.T) {
+func TestSelectedControlBreakDoesNotRequireNativeAuraPermission(t *testing.T) {
 	s, f, advance := buffRig(t, 1, humanBreakSpell)
-	f.world.Self.UnitFlags |= fleeingUnitFlag
 	applyTestFear(s, 676)
-	if exactFearBreak(s, f.world, humanBreakSpell) {
-		t.Fatal("unrelated negative aura selected a fear break")
-	}
+	request := exactFearRequest(s, humanBreakSpell)
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.BreakControl(context.Background(), request) })
 	applyTestFear(s, 7399)
 	advance(8 * time.Second)
-	if exactFearBreak(s, f.world, humanBreakSpell) {
-		t.Fatal("stale aura spent the fear break")
-	}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.BreakControl(context.Background(), request) })
 }

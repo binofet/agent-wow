@@ -9,8 +9,6 @@ import (
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -185,46 +183,7 @@ func (s *Service) healingOptionsLocked(w *worldv1.SnapshotResponse, onlineMember
 // CastHeal does not reread the policy or choose a substitute when a fact has
 // changed. The next fresh observation belongs to the caller's scheduler.
 func (s *Service) CastHeal(ctx context.Context, r *actionsv1.CastHealRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetTargetGuid() == 0 || r.GetSpellId() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "session, exact caster, patient and learned rank required")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	token, supplied := modcb.IncomingPolicySpell(ctx)
-	if supplied && token == "" {
-		return nil, status.Error(codes.InvalidArgument, "invalid policy spell token")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
-		return nil, status.Error(codes.FailedPrecondition, "current owned body required")
-	}
-	if prior := s.supportOp; supplied && prior != nil && prior.policySpellToken == token &&
-		prior.view.Capability == string(spellcatalog.Heal) && prior.view.SpellId == r.SpellId && prior.view.TargetGuid == r.TargetGuid {
-		return nil, status.Error(codes.FailedPrecondition, "this exact heal attempt already entered transport")
-	}
-	s.expireInteractionLocked()
-	w, err := s.snapshot(ctx)
-	if err != nil || !s.healingVisitCurrentLocked(ctx, w) {
-		return nil, status.Error(codes.FailedPrecondition, "current caster observation required")
-	}
-	if reason := s.healCasterReadyLocked(w); reason != "" {
-		return nil, status.Error(codes.FailedPrecondition, reason)
-	}
-	if observedHealPosition(w.Self) && !s.refreshPositionLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "caster position changed before heal")
-	}
-	self, target := w.Self, observedHealingPlayer(w, r.TargetGuid)
-	heal, learned := s.learnedContractsLocked()[r.SpellId]
-	if !livingHealingPlayer(target, self.MapId) || !injuredForHealing(target) ||
-		!s.healingAllyLocked(w, target, s.currentHealPartyLocked(ctx)) ||
-		!learned || !s.healRankEligibleLocked(self, target, heal) {
-		return nil, status.Error(codes.FailedPrecondition, "exact learned heal and eligible injured patient required")
-	}
-	attempts := s.state.HealAttempts
-	if !s.castHealLocked(ctx, w, target.Guid, heal.ID) && s.state.HealAttempts == attempts {
-		return nil, status.Error(codes.FailedPrecondition, s.state.Reason)
-	}
-	return s.stateLocked(), nil
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetTargetGuid(), "heal", func(op *supportAttempt) { s.state.HealAttempts++ })
 }

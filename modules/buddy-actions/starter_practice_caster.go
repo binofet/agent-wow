@@ -2,7 +2,6 @@ package buddyactions
 
 import (
 	"context"
-
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 )
@@ -23,41 +22,27 @@ func (s *Service) practiceCasterMechanicsLocked(w *worldv1.SnapshotResponse, tar
 		s.offenseRankReadyLocked(self, rank) && offenseLineInRange(s.pos, point, rank)
 }
 
-func (s *Service) practiceCasterWriteAllowedLocked(ctx context.Context, targetGUID uint64, spell uint32) bool {
-	w, target, point, valid := s.practiceOffenseAuthorityLocked(ctx, targetGUID, "caster")
-	if !valid {
-		return false
-	}
-	selected := s.starterSpellDecisionLocked(ctx, w, target, point)
-	if !selected.valid || selected.kind != "cast" || selected.spell.ID != spell {
-		return false
-	}
-	w, target, point, valid = s.practiceOffenseAuthorityLocked(ctx, targetGUID, "caster")
-	return valid && s.starterSpellFactsMatchLocked(selected, w, target, point) &&
-		s.practiceCasterMechanicsLocked(w, target, point, selected.spell)
-}
-
 // Northshire's already selected wolf and verified approach remain mission
 // authority. The existing shared Lua policy supplies the only spell choice.
 func (s *Service) starterPracticeCasterLocked(ctx context.Context, w *worldv1.SnapshotResponse, target *worldv1.CreatureState, point position) bool {
-	if s.blockProtectedOffenseLocked(ctx, target.Guid) {
+	// This binding identifies the still-owned task, not gameplay readiness.
+	// A real owner stop or expiry during Lua evaluation cancels that task's
+	// command; changes in mana, cooldown, pose, or cast state do not.
+	binding := s.practiceLifecycleBindingLocked(w)
+	selected := s.starterSpellDecisionLocked(ctx, w, target, point)
+	if !s.starterTaskCommandCurrentLocked(ctx, binding) {
 		return false
 	}
-	selected := s.starterSpellDecisionLocked(ctx, w, target, point)
 	if !selected.valid {
 		s.state.Reason = s.starterSpells.failure()
 		return false
 	}
+	if selected.kind == "cast_self" {
+		return s.castStarterSelfLocked(ctx, w, target.GetGuid(), selected)
+	}
 	if selected.kind != "cast" {
-		s.state.Reason = "practice_lua_did_not_select_damage_spell"
+		s.state.Reason = "Lua selected waiting"
 		return false
 	}
-	if !s.stopAutoAttackLocked(ctx) || !s.stopLocked(ctx) || !s.faceEnemyLocked(ctx, point) {
-		return false
-	}
-	if !s.practiceCasterWriteAllowedLocked(ctx, target.Guid, selected.spell.ID) {
-		s.state.Reason = "practice_caster_prewrite_observations_changed"
-		return false
-	}
-	return s.writeStarterNamedOffenseLocked(ctx, selected.spell, target.Guid)
+	return s.writeStarterNamedOffenseLocked(ctx, selected.spell, target.GetGuid())
 }

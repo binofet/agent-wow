@@ -4,8 +4,6 @@ import (
 	"context"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"testing"
 	"time"
 )
@@ -43,7 +41,7 @@ func TestSelectedOffenseDoesNotApplyNativeOwnerHealthReserveOrLevelPolicy(t *tes
 	}
 }
 
-func TestSelectedOffenseDefiniteRejectionLeavesOnlyRealGCDAndNeverAutoreplays(t *testing.T) {
+func TestSelectedOffenseRejectionAllowsDistinctPressWithoutAutomaticReplay(t *testing.T) {
 	for _, op := range []uint32{opcode.SMSGCastFailed, opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther} {
 		t.Run(encounterGUID(uint64(op)), func(t *testing.T) {
 			s, f, r, advance := exactOffenseFixture(t)
@@ -55,15 +53,13 @@ func TestSelectedOffenseDefiniteRejectionLeavesOnlyRealGCDAndNeverAutoreplays(t 
 			if s.state.CastPending || s.nextAssist != ready || s.failedAssistTarget != 0 {
 				t.Fatal("definite rejection installed native retry policy", s.stateLocked())
 			}
-			if _, err := s.CastOffense(context.Background(), r); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("real GCD was bypassed", err)
-			}
-			advance(ready.Sub(s.now()))
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
+			advance(time.Second)
 			s.Tick(context.Background())
-			if countPackets(f, opcode.CMSGCastSpell) != 1 {
+			if countPackets(f, opcode.CMSGCastSpell) != 2 {
 				t.Fatal("native Tick replayed a selected action", f.packets)
 			}
-			if _, err := s.CastOffense(context.Background(), r); err != nil || s.castCount != first+1 || countPackets(f, opcode.CMSGCastSpell) != 2 {
+			if _, err := s.CastOffense(context.Background(), r); err != nil || s.castCount != first+2 || countPackets(f, opcode.CMSGCastSpell) != 3 {
 				t.Fatal("fresh selected action rejected after real GCD", err, s.stateLocked())
 			}
 		})

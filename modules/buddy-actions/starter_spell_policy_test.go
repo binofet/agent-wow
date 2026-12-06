@@ -110,6 +110,12 @@ func TestStarterSpellNativeCurrentSourceFailureNeverFallsBackToCastOrMelee(t *te
 				}
 				return true, strings.Repeat("a", 64), out, nil
 			}
+			if mode == "unknown rank" {
+				if !s.starterAssistObservedTargetLocked(context.Background(), f.world, target) || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != 4294967295 || countPackets(f, opcode.CMSGAttackswing) != 0 {
+					t.Fatal("native learned-rank veto replaced a valid Lua press", s.stateLocked(), f.packets)
+				}
+				return
+			}
 			if s.starterAssistObservedTargetLocked(context.Background(), f.world, target) ||
 				countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 || s.starterSpells.lastError == "" {
 				t.Fatal("unavailable current source invoked a fallback", s.stateLocked(), f.packets)
@@ -156,7 +162,7 @@ func TestStarterSpellNativeQuarantinedAuthoredSourceCannotRestoreOlderCast(t *te
 	}
 }
 
-func TestStarterSpellNativeRefusesFactsChangedDuringPureRead(t *testing.T) {
+func TestStarterSpellNativeTransmitsLuaChoiceDespiteChangedGameplayObservations(t *testing.T) {
 	for _, mode := range []string{"mana", "target health", "target level", "target pose", "body revision", "visit", "spellbook", "own aura"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, target := starterNativeRig(t)
@@ -184,14 +190,14 @@ func TestStarterSpellNativeRefusesFactsChangedDuringPureRead(t *testing.T) {
 				}
 				return true, runtime.Status().Revision, out, err
 			}
-			if s.starterAssistObservedTargetLocked(context.Background(), f.world, target) || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal("cast used observations from before a callback", s.stateLocked(), f.packets)
+			if !s.starterAssistObservedTargetLocked(context.Background(), f.world, target) || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != fireball || healingCastTarget(f) != target.Guid {
+				t.Fatal("native gameplay reread vetoed the selected press", s.stateLocked(), f.packets)
 			}
 		})
 	}
 }
 
-func TestStarterSpellNativePrewriteReusesLuaAndRechecksPartyAfterRead(t *testing.T) {
+func TestStarterSpellNativeUsesOneLuaDecisionWithoutSecondPermissionRead(t *testing.T) {
 	for _, mode := range []string{"changed policy", "party changed"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, target, req, _ := fargodeepRig(t, 4)
@@ -215,8 +221,39 @@ func TestStarterSpellNativePrewriteReusesLuaAndRechecksPartyAfterRead(t *testing
 				return true, runtime.Status().Revision, out, err
 			}
 			s.Tick(context.Background())
-			if reads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 || s.state.LastCastTargetGuid == target.Guid {
-				t.Fatal("prewrite did not re-read policy and final native party facts", reads, s.stateLocked(), f.packets)
+			if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.AssistAttempts != 1 || s.state.LastCastTargetGuid != target.Guid {
+				t.Fatal("native code reselected or vetoed an already chosen button", reads, s.stateLocked(), f.packets)
+			}
+		})
+	}
+}
+
+func TestNamedLuaCastIsNotVetoedByLaterGameplayObservations(t *testing.T) {
+	for _, mode := range []string{"control", "motion", "interaction"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, target, request, _ := fargodeepRig(t, 4)
+			request.EngagerGuid = 4
+			armFargodeep(t, s, request)
+			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
+			selected := false
+			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+				out, err := runtime.EvaluateContext(ctx, input)
+				if practiceCasterSpellSelectionFrame(input) {
+					selected = true
+					switch mode {
+					case "control":
+						s.clientControlLost = true
+					case "motion":
+						s.state.MotionUnconfirmed = true
+					case "interaction":
+						s.state.InteractionOwner = "loot"
+					}
+				}
+				return true, runtime.Status().Revision, out, err
+			}
+			s.Tick(context.Background())
+			if !selected || countPackets(f, opcode.CMSGCastSpell) != 1 || healingCastTarget(f) != target.Guid {
+				t.Fatal("a gameplay observation suppressed the Lua-selected press", selected, s.stateLocked(), f.packets)
 			}
 		})
 	}

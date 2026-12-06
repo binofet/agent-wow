@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,8 +11,6 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -78,12 +77,10 @@ func TestInterruptOptionAfterSettledApproach(t *testing.T) {
 			if getOption().Ready {
 				t.Fatal("the enemy spline endpoint is out of range from the current body")
 			}
-			if _, err := s.InterruptCast(ctx, cast); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatalf("out-of-range enemy accepted: %v", err)
-			}
+			assertTypedPressAndServerRejection(t, s, f, cast.SpellId, func() (*actionsv1.State, error) { return s.InterruptCast(ctx, cast) })
 			enemy.Trajectory = nil
 			ready := getOption().Ready
-			if _, err := s.InterruptCast(ctx, cast); err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != tc.spell {
+			if _, err := s.InterruptCast(policySapContext(strings.Repeat("c", 64)), cast); err != nil || countPackets(f, opcode.CMSGCastSpell) != 2 || lastCast(f) != tc.spell {
 				t.Fatalf("exact native interrupt did not enter: %v", err)
 			}
 			if !ready {
@@ -110,7 +107,7 @@ func TestInterruptOptionDiscardsSupersededCasterPosition(t *testing.T) {
 	}
 }
 
-func TestExactKickIgnoresDamageGCDAndDoesNotReplayRejectedCast(t *testing.T) {
+func TestExactKickTransmitsDistinctPressAfterServerRejection(t *testing.T) {
 	s, f, enemy, _ := supportPolicyInterruptRig(t)
 	s.nextAssist = s.now().Add(time.Second) // Kick is mechanically off the damage GCD.
 	req := &actionsv1.InterruptCastRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: enemy.Guid, SpellId: 1766, CastRevision: 7}
@@ -125,12 +122,11 @@ func TestExactKickIgnoresDamageGCDAndDoesNotReplayRejectedCast(t *testing.T) {
 	if s.failedAssistTarget != 0 || s.failedAssistCastTarget != 0 {
 		t.Fatal("failed interrupt blocked ordinary damage")
 	}
-	if _, err = s.InterruptCast(context.Background(), req); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 1 {
-		t.Fatal("replayed exact enemy cast", err, f.packets)
-	}
+	// The previous rejection does not veto a distinct intentional press.
+	assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.InterruptCast(context.Background(), req) })
 }
 
-func TestExactInterruptRejectsDistantEndedStaleOrUnlearnedWithoutSubstitution(t *testing.T) {
+func TestExactInterruptSendsSelectedPressDespiteGameplayObservations(t *testing.T) {
 	for name, change := range map[string]func(*worldv1.CreatureState, *actionsv1.InterruptCastRequest){
 		"distant":        func(c *worldv1.CreatureState, r *actionsv1.InterruptCastRequest) { c.X = 30 },
 		"ended":          func(c *worldv1.CreatureState, r *actionsv1.InterruptCastRequest) { c.ActiveCast.RemainingMs = 0 },
@@ -141,9 +137,7 @@ func TestExactInterruptRejectsDistantEndedStaleOrUnlearnedWithoutSubstitution(t 
 			s, f, enemy, _ := supportPolicyInterruptRig(t)
 			req := &actionsv1.InterruptCastRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: enemy.Guid, SpellId: 1766, CastRevision: 7}
 			change(enemy, req)
-			if _, err := s.InterruptCast(context.Background(), req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-				t.Fatal("exact interrupt substituted an invalid choice", err, f.packets)
-			}
+			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.InterruptCast(context.Background(), req) })
 		})
 	}
 }

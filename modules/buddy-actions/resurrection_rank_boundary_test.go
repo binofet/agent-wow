@@ -18,11 +18,9 @@ func TestExactResurrectionNeverChoosesAnOmittedOrDifferentLearnedRank(t *testing
 		t.Fatal("native chose a rank for omitted input", err, f.packets)
 	}
 	request.SpellId = 10880
-	if _, err := s.ResurrectOnce(context.Background(), request); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-		t.Fatal("native substituted a different learned rank", err, f.packets)
-	}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.ResurrectOnce(context.Background(), request) })
 	request.SpellId = 2006
-	if _, err := s.ResurrectOnce(context.Background(), request); err != nil || lastCast(f) != 2006 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+	if _, err := s.ResurrectOnce(context.Background(), request); err != nil || lastCast(f) != 2006 || countPackets(f, opcode.CMSGCastSpell) != 2 {
 		t.Fatal("lower exact caller rank was replaced", err, f.packets)
 	}
 }

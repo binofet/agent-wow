@@ -517,12 +517,13 @@ func (s *Service) encounterSpells(w *worldv1.SnapshotResponse, online map[uint64
 // No game packets are sent here. Tokens and native phase parsers correlate the
 // same terminal receipts consumed by the packet callback path exactly once.
 func (s *Service) reportPolledPolicyEffectsLocked(ctx context.Context) {
+	s.reportPolledCastPressesLocked(ctx)
 	if op := s.buffOp; op != nil && op.policySpellToken != "" {
 		token := op.policySpellToken
 		op.reportPolicySpellEffect(ctx)
 		op.policySpellToken = token
 	}
-	if op := s.supportOp; op != nil && op.policySpellToken != "" {
+	if op := s.supportOp; op != nil && op.policySpellToken != "" && !op.pressManaged {
 		// Keep the native token until a packet callback/new operation retires
 		// it. A canceled observation read may lose its trailers; repeating a
 		// token is harmless because the host consumes each action once.

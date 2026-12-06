@@ -3,18 +3,12 @@ package buddyactions
 import (
 	"context"
 	"encoding/binary"
-	"sort"
-	"time"
-
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/channelstate"
 	"github.com/agent-wow/agent-wow/pkg/gamecatalog"
-	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
-	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"sort"
 )
 
 const (
@@ -187,104 +181,24 @@ func controlBreakCooldownTrigger(id uint32) uint32 {
 // BreakControl writes only the caller-selected rank/equipped source against an
 // exact observed fear application. Lua owns usefulness, ordering and retries.
 func (s *Service) BreakControl(ctx context.Context, r *actionsv1.BreakControlRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetSpellId() == 0 || r.GetAuraSlot() >= 255 || r.GetAuraRevision() == 0 || r.GetAuraSpellId() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "current body, exact spell/source and observed fear slot/revision/spell required")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	token, supplied := modcb.IncomingPolicySpell(ctx)
-	if supplied && token == "" {
-		return nil, status.Error(codes.InvalidArgument, "invalid policy spell token")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.session == nil || s.sessionID != r.SessionId || s.selfGUID != r.SelfGuid {
-		return nil, status.Error(codes.FailedPrecondition, "current connected body required")
-	}
-	w, err := s.snapshot(ctx)
-	if err != nil || !s.controlBreakCasterLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "current living feared caster with idle cast/channel custody required")
-	}
-	if supplied && !s.admitsPolicyEncounterLocked(ctx, w) {
-		return nil, status.Error(codes.FailedPrecondition, "active policy lease for current visit required")
-	}
-	set := s.buffAuras[s.selfGUID]
-	if set == nil {
-		return nil, status.Error(codes.FailedPrecondition, "current observed fear required")
-	}
-	aura := set.slots[r.AuraSlot]
-	if aura.revision != r.AuraRevision || aura.spell != r.AuraSpellId || !s.isObservedFearLocked(aura) {
-		return nil, status.Error(codes.FailedPrecondition, "current unconsumed fear application required")
-	}
-	if prior, ok := s.controlBreakBindings[r.AuraSlot]; ok && prior.spell == aura.spell && prior.caster == aura.caster {
-		return nil, status.Error(codes.FailedPrecondition, "current unconsumed fear application required")
-	}
-	spell, learned := s.learnedContractsLocked()[r.SpellId]
-	var item *worldv1.EquipmentSlotState
-	if r.ItemGuid != 0 {
-		if r.SpellId != pvpBreakSpell || !w.SelfEquipmentKnown {
-			return nil, status.Error(codes.FailedPrecondition, "exact observed equipped fear-break source required")
-		}
-		for _, source := range w.SelfEquipment {
-			if source.GetItemGuid() == r.ItemGuid && source.GetSlot() == r.ItemSlot && observedFearBreakItem(source) {
-				item = source
+	decorate := func(op *supportAttempt) {
+		op.owner = s.selfGUID
+		if r.GetAuraSlot() < 255 {
+			if set := s.buffAuras[s.selfGUID]; set != nil {
+				aura := set.slots[r.GetAuraSlot()]
+				if aura.revision == r.GetAuraRevision() && aura.spell == r.GetAuraSpellId() {
+					op.breakAuraRevision, op.breakAuraSlot, op.breakAura = aura.revision, r.GetAuraSlot(), aura
+				}
 			}
 		}
-		if item == nil {
-			return nil, status.Error(codes.FailedPrecondition, "exact observed equipped fear-break source required")
-		}
-		spell, learned = s.controlBreakItemSpellLocked(item)
-	} else if r.ItemSlot != 0 || r.SpellId == pvpBreakSpell {
-		learned = false
 	}
-	if !learned || !s.spellbookKnown || !fearBreakSpell(spell) || s.spellOnCooldownLocked(spell) ||
-		spell.GcdMs != 0 && (s.now().Before(s.nextHeal) || s.now().Before(s.nextAssist)) {
-		return nil, status.Error(codes.FailedPrecondition, "exact ready learned or equipped control break required")
+	if r.GetItemGuid() != 0 {
+		request := &actionsv1.CastSpellRequest{SessionId: r.GetSessionId(), SelfGuid: r.GetSelfGuid(), SpellId: r.GetSpellId(), Targets: &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: r.GetSelfGuid()}}
+		return s.castItemPressLocked(ctx, request, fearBreakCapability, r.GetItemGuid(), r.GetItemSlot(), decorate)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	if s.controlBreakBindings == nil {
-		s.controlBreakBindings = map[uint32]observedBuffAura{}
-	}
-	s.controlBreakBindings[r.AuraSlot] = aura
-	cooldown := s.reserveControlBreakCooldownLocked(spell, w.VisitRevision)
-	s.castCount++
-	until := s.now().Add(3 * time.Second)
-	s.supportOp = &supportAttempt{view: actionsv1.SpellOperation{SpellId: spell.ID, TargetGuid: s.selfGUID, Capability: fearBreakCapability, Phase: "waiting_server"},
-		owner: s.selfGUID, count: s.castCount, until: until, policySpellToken: modcb.PolicySpellToken(ctx), breakAuraRevision: aura.revision, breakAuraSlot: r.AuraSlot, breakAura: aura, breakItem: r.ItemGuid, cooldown: cooldown}
-	s.state.CastPending = true
-	s.pendingSpell, s.pendingTarget = spell.ID, s.selfGUID
-	s.castUntil = until
-	s.state.LastCastSpellId, s.state.LastCastTargetGuid, s.state.LastCastFailure = spell.ID, s.selfGUID, 0
-	wire, payload := uint32(opcode.CMSGCastSpell), spellPacket(s.castCount, spell.ID, s.selfGUID)
-	if item != nil {
-		wire, payload = opcode.CMSGUseItem, fearBreakItemPacket(item, s.castCount, spell.ID)
-	}
-	err = s.sendPacketLocked(modcb.ForwardPolicySpell(ctx), wire, payload)
-	if modcb.PacketWasNotDispatched(err) {
-		delete(s.controlBreakBindings, r.AuraSlot)
-		s.releaseControlBreakCooldownLocked(cooldown)
-		s.state.CastPending = false
-		s.pendingSpell, s.pendingTarget = 0, 0
-		s.supportOp.view.Phase = "not_dispatched"
-		return nil, err
-	}
-	ready := s.now().Add(time.Duration(spell.GcdMs) * time.Millisecond)
-	if s.nextHeal.Before(ready) {
-		s.nextHeal = ready
-	}
-	if s.nextAssist.Before(ready) {
-		s.nextAssist = ready
-	}
-	if err != nil {
-		s.supportOp.view.Phase = "transport_unconfirmed_no_retry"
-		return s.stateLocked(), err
-	}
-	s.supportOp.view.TransportWritten = true
-	s.state.Reason = "fear_break_waiting_for_server"
-	return s.stateLocked(), nil
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetSelfGuid(), fearBreakCapability, decorate)
 }
 
 func fearBreakItemPacket(item *worldv1.EquipmentSlotState, count byte, spell uint32) []byte {

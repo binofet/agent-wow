@@ -204,8 +204,8 @@ func TestPolicyPortalIntentUsesCurrentLuaDefaultWithoutNativeFollowing(t *testin
 	reload(tuned)
 	check(true) // The current full source also owns the portal wait delay.
 
-	// The shared scheduler suppresses this newly admitted portal path while a
-	// genuine action has an uncertain result.
+	// A selected heal wins its turn. A later portal goal can progress without
+	// deleting the uncertain result or replaying that heal.
 	self.Health = 20
 	obs.Spells["2050"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Capability: "heal"}
 	obs.Healing = &actionsv1.HealingOptionsResponse{SessionId: sid, HostOwned: true,
@@ -228,9 +228,9 @@ func TestPolicyPortalIntentUsesCurrentLuaDefaultWithoutNativeFollowing(t *testin
 	}
 	actionID := receipt.ActionID
 	obs.Healing, self.Health = nil, 100
-	check(false)
+	check(true)
 	if pending := host.vm.Outstanding(); len(pending) != 1 || pending[0].ActionID != actionID || pending[0].Outcome != behavior.ActionUnknown {
-		t.Fatal("portal suppression lost the uncertain action reservation", pending)
+		t.Fatal("portal progress lost the uncertain action reservation", pending)
 	}
 	if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
 		SessionID: sid, ActionID: actionID, Outcome: behavior.ActionConfirmed,

@@ -50,34 +50,27 @@ func (m *Manager) StartObservedPolicyWithOptions(ctx context.Context, source, bi
 		if feed.Methods[0].Effect != moddisc.EffectRead {
 			return fmt.Errorf("policy observation %q must be a reflected read", method)
 		}
-		if _, err := m.readPolicyObservation(ctx, catalog.SessionID, method); err != nil {
-			return err
-		}
 		feeds = append(feeds, policyFeed{phase: phase, method: method})
+	}
+	// Only the decision feed must be available to attach. Optional factual
+	// contexts are invalidated explicitly by the running pump if unavailable.
+	if _, err := m.readPolicyObservation(ctx, catalog.SessionID, feeds[len(feeds)-1].method); err != nil {
+		return err
 	}
 	// Inventory is an optional factual context for the shared encounter policy.
 	// Older/absent modules remain usable; new manifests advertise this read.
 	if feeds[len(feeds)-1].method == encounterObservationMethod && !phases["inventory"] {
 		if facts, err := catalog.Catalog.ForMethod("buddy-inventory.state"); err == nil && facts.Methods[0].Effect == moddisc.EffectRead {
-			if _, err = m.readPolicyObservation(ctx, catalog.SessionID, "buddy-inventory.state"); err != nil {
-				return err
-			}
 			feeds = append([]policyFeed{{phase: "inventory", method: "buddy-inventory.state"}}, feeds...)
 		}
 	}
 	if feeds[len(feeds)-1].method == encounterObservationMethod && !phases["corpse_loot"] {
 		if facts, err := catalog.Catalog.ForMethod("buddy-loot.observe_corpses"); err == nil && facts.Methods[0].Effect == moddisc.EffectRead {
-			if _, err = m.readPolicyObservation(ctx, catalog.SessionID, "buddy-loot.observe_corpses"); err != nil {
-				return err
-			}
 			feeds = append([]policyFeed{{phase: "corpse_loot", method: "buddy-loot.observe_corpses"}}, feeds...)
 		}
 	}
 	if feeds[len(feeds)-1].method == encounterObservationMethod && !phases["loot_roll"] {
 		if facts, err := catalog.Catalog.ForMethod("buddy-inventory.rolls"); err == nil && facts.Methods[0].Effect == moddisc.EffectRead {
-			if _, err = m.readPolicyObservation(ctx, catalog.SessionID, "buddy-inventory.rolls"); err != nil {
-				return err
-			}
 			feeds = append([]policyFeed{{phase: "loot_roll", method: "buddy-inventory.rolls"}}, feeds...)
 		}
 	}
@@ -115,35 +108,36 @@ func (p *SessionPolicy) runObservation(parent context.Context, sid string, feeds
 	phase := feeds[len(feeds)-1].phase
 	for ctx.Err() == nil {
 		var err error
+		completed := false
 		if inFlight != nil {
 			select {
 			case err = <-inFlight:
 				inFlight = nil
+				completed = true
 			default:
-				if feeds[len(feeds)-1].method == encounterObservationMethod && p.movementPointsAvailable() {
-					bounded, done := context.WithTimeout(ctx, policyObservationInterval)
-					err = p.stepMovementPointsObservation(bounded, sid)
-					done()
-				}
+				// The current read/decision prefix owns this tick. Entered sends
+				// are separate and do not hold this slot after admission.
 			}
 		}
 		if inFlight == nil {
-			if feeds[len(feeds)-1].method == encounterObservationMethod && p.movementPointsAvailable() {
-				// One ordinary dispatch remains entered. Advisory observations
-				// can progress while that same call waits, never another action.
-				inFlight = make(chan error, 1)
-				result := inFlight
-				go func() { result <- p.stepObservation(ctx, sid, feeds) }()
-			} else {
-				err = p.stepObservation(ctx, sid, feeds)
-			}
+			inFlight = make(chan error, 1)
+			result := inFlight
+			go func() {
+				var advisory error
+				if feeds[len(feeds)-1].method == encounterObservationMethod && p.dispatchAwaiting.Load() > 0 && p.movementPointsAvailable() {
+					bounded, cancel := context.WithTimeout(ctx, policyObservationInterval)
+					advisory = p.stepMovementPointsObservation(bounded, sid)
+					cancel()
+				}
+				result <- errors.Join(advisory, p.observeAndStep(ctx, sid, feeds, true))
+			}()
 		}
-		if err != nil && ctx.Err() == nil {
+		if completed && err != nil && ctx.Err() == nil {
 			if message := err.Error(); message != lastProblem {
 				p.manager.logger.Warn("Lua observation step failed", "phase", phase, "error", message)
 				lastProblem = message
 			}
-		} else if lastProblem != "" {
+		} else if completed && lastProblem != "" {
 			p.manager.logger.Info("Lua observation resumed", "phase", phase)
 			lastProblem = ""
 		}
@@ -156,17 +150,105 @@ func (p *SessionPolicy) runObservation(parent context.Context, sid string, feeds
 }
 
 func (p *SessionPolicy) stepObservation(ctx context.Context, sid string, feeds []policyFeed) error {
+	return p.observeAndStep(ctx, sid, feeds, false)
+}
+
+type policyObservationReadKey struct{}
+
+type policyFeedHealth struct {
+	Phase     string `json:"phase"`
+	Method    string `json:"method"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// Progress of the actual observation pump, distinct from the last successful
+// Lua decision. A required-feed failure must not masquerade as healthy idle.
+type policyObservationHealth struct {
+	SessionID     string                `json:"sessionId"`
+	CharacterGUID string                `json:"characterGuid"`
+	Cycle         string                `json:"cycle"`
+	Phase         string                `json:"phase"`
+	Clock         behavior.ClockReading `json:"clock"`
+	Feeds         []policyFeedHealth    `json:"feeds"`
+	Error         string                `json:"error,omitempty"`
+}
+
+func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []policyFeed, asynchronous bool) (stepError error) {
+	health := policyObservationHealth{SessionID: sid, CharacterGUID: p.body, Cycle: strconv.FormatUint(p.observationCycle.Add(1), 10), Phase: "observing", Feeds: []policyFeedHealth{}}
+	health.Clock, _ = p.vm.Clock()
+	p.observationHealth.Store(&health)
+	// Every publication is detached; state reads never wait for an RPC or see
+	// a partly updated array. Error remains an owned failed cycle, not success.
+	finished := health
+	defer func() {
+		finished.Clock, _ = p.vm.Clock()
+		finished.Phase = "decision_committed"
+		if stepError != nil {
+			finished.Phase = "awaiting_observation_or_recovery"
+			finished.Error = stepError.Error()
+		}
+		p.observationHealth.Store(&finished)
+	}()
 	observations := make([]map[string]any, len(feeds))
 	events := make([]behavior.Event, len(feeds))
+	type readResult struct {
+		index    int
+		observed map[string]any
+		event    behavior.Event
+		err      error
+	}
+	results := make(chan readResult, len(feeds))
 	for i, feed := range feeds {
-		observed, err := p.manager.readPolicyObservation(ctx, sid, feed.method)
-		if err != nil {
-			return err
+		go func(i int, feed policyFeed) {
+			// A context read gets one observation interval, not a chain of
+			// thirty-second waits ahead of current combat. Capture on return,
+			// before batching/backpressure, and never re-date cached facts.
+			read, cancel := context.WithTimeout(context.WithValue(ctx, policyObservationReadKey{}, true), policyObservationInterval)
+			defer cancel()
+			observed, err := p.manager.readPolicyObservation(read, sid, feed.method)
+			if err != nil && i < len(feeds)-1 && ctx.Err() == nil {
+				observed = map[string]any{"sessionId": sid, "selfGuid": p.body, "available": false,
+					"unavailableReason": err.Error(), "observationMethod": feed.method}
+				err = nil
+			}
+			var event behavior.Event
+			if err == nil {
+				event, err = p.vm.CaptureEvent(behavior.Event{Kind: feed.phase + "_observation", Value: observed})
+			}
+			results <- readResult{index: i, observed: observed, event: event, err: err}
+		}(i, feed)
+	}
+	var readError error
+	for range feeds {
+		r := <-results
+		observations[r.index], events[r.index] = r.observed, r.event
+		readError = errors.Join(readError, r.err)
+	}
+	for i, feed := range feeds {
+		available := observations[i] != nil && observations[i]["available"] != false
+		reason, _ := observations[i]["unavailableReason"].(string)
+		finished.Feeds = append(finished.Feeds, policyFeedHealth{Phase: feed.phase, Method: feed.method, Available: available, Reason: reason})
+	}
+	if readError != nil {
+		return readError
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	primary := feeds[len(feeds)-1]
+	phase := primary.phase
+	var visit uint64
+	if primary.method == encounterObservationMethod {
+		observed := observations[len(observations)-1]
+		if observed["selfGuid"] != p.body {
+			return errors.New("encounter observation did not identify the current body")
 		}
-		observations[i] = observed
-		events[i], err = p.vm.CaptureEvent(behavior.Event{Kind: feed.phase + "_observation", Value: observed})
-		if err != nil {
-			return err
+		encoded, _ := observed["visitId"].(string)
+		var err error
+		visit, err = strconv.ParseUint(encoded, 10, 64)
+		if err != nil || visit == 0 || strconv.FormatUint(visit, 10) != encoded {
+			return errors.New("encounter observation did not identify the current visit")
 		}
 	}
 	sequences := make(map[string]any, len(feeds))
@@ -177,20 +259,12 @@ func (p *SessionPolicy) stepObservation(ctx context.Context, sid string, feeds [
 		}
 		sequences[feed.phase] = strconv.FormatUint(sequence, 10)
 	}
-	primary := feeds[len(feeds)-1]
-	phase := primary.phase
 	if primary.method == encounterObservationMethod {
-		observed := observations[len(observations)-1]
-		if observed["selfGuid"] != p.body {
-			return errors.New("encounter observation did not identify the current body")
-		}
-		encoded, _ := observed["visitId"].(string)
-		visit, _ := strconv.ParseUint(encoded, 10, 64)
 		ctx = context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: sequences[phase].(string)})
 	}
-	_, _, err := p.Step(ctx, map[string]any{
+	_, _, err := p.step(ctx, map[string]any{
 		"kind": phase, "observationSequence": sequences[phase], "observationSequences": sequences,
-	}, nil)
+	}, nil, asynchronous)
 	return err
 }
 
@@ -209,7 +283,7 @@ func (p *SessionPolicy) enqueueCapturedObservation(ctx context.Context, event be
 		// Apply buffered events before retrying the unwritten observation.
 		// This does not re-run an action or skip an earlier receipt.
 		p.advance.Lock()
-		drainErr := p.recoverWatchdogLocked(ctx)
+		drainErr := p.recoverDecisionLocked(ctx)
 		if drainErr == nil {
 			drainErr = p.vm.Drain(ctx)
 		}

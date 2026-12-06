@@ -289,65 +289,42 @@ func TestFollowStopCorrectionAndLease(t *testing.T) {
 	}
 }
 
-func TestHealKnownSpellHealthManaAndRangeGates(t *testing.T) {
+func TestHealGameplayObservationsCannotVetoSelectedPress(t *testing.T) {
 	for _, change := range []func(*Service, *fakeSession){
 		func(s *Service, f *fakeSession) { s.setKnownSpell(2050, false) },
-		func(s *Service, f *fakeSession) { f.world.Owner.Health = 100 }, func(s *Service, f *fakeSession) { f.world.Owner.HealthKnown = false },
-		func(s *Service, f *fakeSession) { f.world.Self.Power = 20 }, func(s *Service, f *fakeSession) { f.world.Self.PowerType = 1 },
+		func(s *Service, f *fakeSession) { f.world.Owner.Health = 100 },
+		func(s *Service, f *fakeSession) { f.world.Owner.HealthKnown = false },
+		func(s *Service, f *fakeSession) { f.world.Self.Power = 20 },
+		func(s *Service, f *fakeSession) { f.world.Self.PowerType = 1 },
 		func(s *Service, f *fakeSession) { f.world.Owner.X = 41 },
 	} {
 		s, f, _ := rig(t)
 		learn(s)
 		change(s, f)
 		result, err := testExactHeal(s, 2050, ownerGUID)
-		if err != nil || result.CastPending || len(f.packets) > 0 {
-			t.Fatalf("unsafe heal %+v err=%v", result, err)
+		if err != nil || !result.LastSpellOperation.TransportWritten || countPackets(f, opcode.CMSGCastSpell) != 1 {
+			t.Fatal("observation vetoed heal press", result, err, f.packets)
 		}
 	}
 }
 
-func TestHealStopsMovementThenWaitsForServerAndThrottles(t *testing.T) {
-	s, f, advance := rig(t)
-	// This fixture verifies heal STOP/CAST ordering after healthy follow, not
-	// the separate production watchdog. Use the established adjacent profile.
-	runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: 100 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
-		t.Fatal(err)
-	}
-	s.formation.runtime = runtime
+func TestHealPressDoesNotStopMovementOrSuppressLaterPresses(t *testing.T) {
+	s, f, _ := rig(t)
 	learn(s)
-	toggle(t, s, true)
-	f.world.Owner.Health = 100
-	s.Tick(context.Background())
-	if !s.state.Moving || len(f.packets) != 1 || f.packets[0].Opcode != opcode.MSGMoveStartForward {
-		t.Fatal("healthy follow did not establish the movement under test", s.stateLocked(), s.formation.lastFailure, f.packets)
+	s.state.Moving = true
+	s.state.Following = true
+	for i := 0; i < 2; i++ {
+		result, err := testExactHeal(s, 2050, ownerGUID)
+		if err != nil || !result.Moving || !result.Following || result.ServerCastGo != 0 || countPackets(f, opcode.CMSGCastSpell) != i+1 || countPackets(f, opcode.MSGMoveStop) != 0 {
+			t.Fatal("heal seized movement or suppressed new press", result, err, f.packets)
+		}
 	}
-	f.world.Owner.Health = 50
-	advance(200 * time.Millisecond)
-	result, err := testExactHeal(s, 2050, ownerGUID)
-	if err != nil {
-		t.Fatal(err)
+	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: []byte{2, 2, 8, 0, 0, 49}})
+	if s.castPresses[0].view.ServerFailureKnown || !s.castPresses[1].view.ServerFailureKnown || s.castPresses[1].view.ServerFailure != 49 {
+		t.Fatal("wrong press rejected", s.stateLocked())
 	}
-	if result.Moving || !result.CastPending || result.HealAttempts != 1 || result.ServerCastGo != 0 {
-		t.Fatalf("transport falsely accepted %+v", result)
-	}
-	if len(f.packets) != 3 || f.packets[1].Opcode != opcode.MSGMoveStop || f.packets[2].Opcode != opcode.CMSGCastSpell {
-		t.Fatalf("order %+v", f.packets)
-	}
-	_, _ = testExactHeal(s, 2050, ownerGUID)
-	if len(f.packets) != 3 {
-		t.Fatal("cast retried while pending")
-	}
-	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: []byte{1, 2, 8, 0, 0, 49}})
-	if got := state(t, s); got.CastPending || got.LastCastFailure != 49 || got.ServerCastGo != 0 {
-		t.Fatalf("failure %+v", got)
-	}
-	_, _ = testExactHeal(s, 2050, ownerGUID)
-	if len(f.packets) != 3 {
-		t.Fatal("server failure retried immediately")
+	if _, err := testExactHeal(s, 2050, ownerGUID); err != nil || countPackets(f, opcode.CMSGCastSpell) != 3 {
+		t.Fatal("rejection blocked a new button", err, f.packets)
 	}
 }
 
@@ -367,7 +344,7 @@ func TestHealTimeoutAndTransportErrorAreNotSuccessOrRetried(t *testing.T) {
 	learn(s)
 	f.failSend = true
 	result, _ := testExactHeal(s, 2050, ownerGUID)
-	if result.CastPending || result.TransportWrites != 0 || result.HealAttempts != 1 {
+	if !result.GetLastSpellOperation().GetTransportOutcomeUnknown() || result.TransportWrites != 0 || result.HealAttempts != 1 {
 		t.Fatalf("transport failure %+v", result)
 	}
 	s.Tick(context.Background())
@@ -376,69 +353,36 @@ func TestHealTimeoutAndTransportErrorAreNotSuccessOrRetried(t *testing.T) {
 	}
 }
 
-func TestHealAbortsOnUndispatchedStopThenRecoversWithoutReset(t *testing.T) {
+func TestHealPressDoesNotDependOnMovementClockOrStop(t *testing.T) {
 	s, f, _ := rig(t)
-	// Establish healthy movement for the STOP/clock/refusal assertions below.
-	// The separate production watchdog keeps its actual default5ms runtime.
-	runtime, err := behavior.NewWithOptions(behavior.SessionOptions{ExecutionLimit: 100 * time.Millisecond})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = runtime.Reload(withClassModules(behaviors.FollowFormationSource), ""); err != nil {
-		t.Fatal(err)
-	}
-	s.formation.runtime = runtime
 	learn(s)
-	toggle(t, s, true)
-	f.world.Owner.Health = 100
-	s.Tick(context.Background())
-	if !s.state.Moving || len(f.packets) != 1 || f.packets[0].Opcode != opcode.MSGMoveStartForward {
-		t.Fatal("healthy follow did not establish the movement under test", s.stateLocked(), f.packets)
-	}
-	f.world.Owner.Health = 50
+	s.state.Moving = true
+	s.state.Following = true
 	f.failClock = true
-	result, _ := testExactHeal(s, 2050, ownerGUID)
-	if result.CastPending || result.HealAttempts != 0 || len(f.packets) != 1 || result.MotionUnconfirmed || !result.Moving || !result.Following {
-		t.Fatalf("clock refusal dispatched a heal or lost known motion %+v", result)
-	}
-	f.failClock = false
-	result, _ = testExactHeal(s, 2050, ownerGUID)
-	if !result.CastPending || result.MotionUnconfirmed || result.Moving || !result.Following || len(f.packets) != 3 || f.packets[1].Opcode != opcode.MSGMoveStop || f.packets[2].Opcode != opcode.CMSGCastSpell {
-		t.Fatalf("heal did not recover after an undispatched stop %+v packets=%v", result, f.packets)
+	result, err := testExactHeal(s, 2050, ownerGUID)
+	if err != nil || !result.LastSpellOperation.TransportWritten || !result.Moving || !result.Following || countPackets(f, opcode.CMSGCastSpell) != 1 || countPackets(f, opcode.MSGMoveStop) != 0 {
+		t.Fatal("movement clock vetoed heal press", result, err, f.packets)
 	}
 }
 
-func TestHealAbortsIfMovementStopWriteIsAmbiguous(t *testing.T) {
+func TestHealUnknownWriteKeepsMotionIntentAndAllowsDistinctPress(t *testing.T) {
 	s, f, _ := rig(t)
 	learn(s)
-	toggle(t, s, true)
-	f.world.Owner.Health = 100
-	s.Tick(context.Background())
-	f.world.Owner.Health = 50
+	s.state.Moving = true
+	s.state.Following = true
+	s.state.MotionUnconfirmed = true
 	f.failSend = true
-	result, _ := testExactHeal(s, 2050, ownerGUID)
-	if result.CastPending || len(f.packets) != 2 || result.Reason != "movement_stop_unconfirmed_heal_aborted" {
-		t.Fatalf("heal despite stop failure %+v", result)
-	}
-	if !result.MotionUnconfirmed || !result.Following {
-		t.Fatalf("unconfirmed stop not latched %+v", result)
+	first, err := testExactHeal(s, 2050, ownerGUID)
+	if err != nil || !first.LastSpellOperation.TransportOutcomeUnknown || !first.MotionUnconfirmed || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal(first, err, f.packets)
 	}
 	f.failSend = false
-	result, _ = testExactHeal(s, 2050, ownerGUID)
-	if result.CastPending || len(f.packets) != 2 || !result.MotionUnconfirmed {
-		t.Fatalf("second heal bypassed unconfirmed stop %+v", result)
+	second, err := testExactHeal(s, 2050, ownerGUID)
+	if err != nil || !second.LastSpellOperation.TransportWritten || !second.MotionUnconfirmed || !second.Following || !second.Moving || countPackets(f, opcode.CMSGCastSpell) != 2 || countPackets(f, opcode.MSGMoveStop) != 0 {
+		t.Fatal("prior UNKNOWN/motion blocked press", second, err, f.packets)
 	}
-	toggle(t, s, true)
-	if got := state(t, s); !got.Following || !got.MotionUnconfirmed || len(f.packets) != 2 {
-		t.Fatal("renewal canceled intent or bypassed unknown physical state", got)
-	}
-	toggle(t, s, false)
-	if state(t, s).MotionUnconfirmed || len(f.packets) != 3 || f.packets[2].Opcode != opcode.MSGMoveStop {
-		t.Fatal("explicit stop failed to recover")
-	}
-	result, _ = testExactHeal(s, 2050, ownerGUID)
-	if !result.CastPending || len(f.packets) != 4 {
-		t.Fatalf("heal did not recover after explicit stop %+v", result)
+	if !s.castPresses[0].view.TransportOutcomeUnknown || s.castPresses[0].view.ServerCastGo {
+		t.Fatal("old UNKNOWN was rewritten", &s.castPresses[0].view)
 	}
 }
 
@@ -550,7 +494,7 @@ func TestServerSpellEventsRequireCompleteExpectedTargetBody(t *testing.T) {
 		t.Fatal("wrong target consumed pending cast")
 	}
 	_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: serverSpellPacket(true, 1)})
-	if got := state(t, s); got.CastPending || got.ServerCastGo != 1 || got.Reason != "server_spell_go_health_effect_unverified" {
+	if got := state(t, s); got.ServerCastGo != 1 || !got.GetLastSpellOperation().GetServerCastGo() || got.GetLastSpellOperation().GetEffectObserved() {
 		t.Fatalf("go %+v", got)
 	}
 }
@@ -614,24 +558,19 @@ func TestCastPowerTailAndUnsupportedFlagsAreValidated(t *testing.T) {
 	}
 }
 
-func TestFreshAuthoritativeStoppedPositionClearsUnconfirmedMotion(t *testing.T) {
+func TestHealPressDoesNotRequirePositionReconciliation(t *testing.T) {
 	s, f, _ := rig(t)
 	learn(s)
-	toggle(t, s, true)
-	s.Tick(context.Background())
-	f.failClock = true
-	_, _ = testExactHeal(s, 2050, ownerGUID)
-	f.failClock = false
-	f.world.Self.PositionRevision++
-	f.world.Self.MovementFlags = 0
-	// Exact admission exposes the fresh correction instead of silently
-	// resubmitting the previous decision. The next caller observation may retry.
-	_, err := s.CastHeal(context.Background(), &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 2050})
-	if status.Code(err) != codes.FailedPrecondition || state(t, s).MotionUnconfirmed {
-		t.Fatal("fresh correction was not an explicit undispatched refusal", err)
+	s.state.MotionUnconfirmed = true
+	f.world.Self.PositionKnown = false
+	first, err := testExactHeal(s, 2050, ownerGUID)
+	if err != nil || !first.LastSpellOperation.TransportWritten || !first.MotionUnconfirmed {
+		t.Fatal("unknown position vetoed press or falsely reconciled motion", first, err)
 	}
-	result, _ := testExactHeal(s, 2050, ownerGUID)
-	if result.MotionUnconfirmed || !result.CastPending {
-		t.Fatalf("authoritative stopped position failed to recover %+v", result)
+	f.world.Self.PositionRevision++
+	f.world.Self.PositionKnown = true
+	f.world.Self.MovementFlags = 0
+	if _, err = testExactHeal(s, 2050, ownerGUID); err != nil || countPackets(f, opcode.CMSGCastSpell) != 2 {
+		t.Fatal("position update suppressed distinct press", err, f.packets)
 	}
 }

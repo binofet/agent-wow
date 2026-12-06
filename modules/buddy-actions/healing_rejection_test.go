@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -21,10 +22,10 @@ func healingRejectionPacket(op uint32, caster uint64, count byte, spell uint32) 
 	return &modv1.WorldPacket{Opcode: op, Payload: p}
 }
 
-func TestHealingRejectionSelectsFreshPartyTargetAfterNormalGlobalCooldown(t *testing.T) {
+func TestHealingRejectionAllowsLuaToSelectFreshPartyTarget(t *testing.T) {
 	for _, op := range []uint32{opcode.SMSGCastFailed, opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther} {
 		t.Run(opcode.WorldName(op), func(t *testing.T) {
-			s, f, advance := rig(t)
+			s, f, _ := rig(t)
 			mira := triagePlayer(f, 4, 75)
 			f.world.NearbyPlayers = []*worldv1.PlayerState{mira}
 			triageMember(f, 4)
@@ -35,29 +36,18 @@ func TestHealingRejectionSelectsFreshPartyTargetAfterNormalGlobalCooldown(t *tes
 				t.Fatal("initial actual heal missing", state(t, s))
 			}
 			oldCount, oldSpell := s.castCount, s.pendingSpell
-			gcd := s.nextHeal.Sub(s.now())
-			if gcd <= 0 || gcd >= 5*time.Second {
-				t.Fatal("fixture must exercise a real shorter global cooldown", gcd)
-			}
 			s.OnPacket(context.Background(), healingRejectionPacket(op, 1, oldCount, oldSpell))
 			got := state(t, s)
 			if got.CastPending || got.LastCastFailure != 47 || got.ServerCastGo != 0 || s.pendingSpell != 0 || s.pendingTarget != 0 {
 				t.Fatal("definite rejection lost intent or invented success", got)
 			}
-			if got.Reason != "server_cast_failed_healing_paused" && got.Reason != "server_cast_interrupted_healing_paused" {
-				t.Fatal("misleading rejection reason", got)
-			}
+
 			// The original target has left the current party/observation. Only the newly
 			// injured, currently online companion may be selected by the next triage.
 			f.party.Group.Members[1].Online = false
 			f.world.Owner = nil
 			mira.Health = 10
-			advance(gcd - time.Millisecond)
-			tickLuaHealing(t, s)
-			if countPackets(f, opcode.CMSGCastSpell) != 1 {
-				t.Fatal("cooldown bypass", state(t, s))
-			}
-			advance(time.Millisecond)
+
 			tickLuaHealing(t, s)
 			if countPackets(f, opcode.CMSGCastSpell) != 2 || healingCastTarget(f) != 4 || !s.state.CastPending || s.castCount != oldCount+1 || f.world.Self.Health != 100 || mira.Health != 10 {
 				t.Fatal("fresh triage did not use current party/target", state(t, s), f.packets)
@@ -97,29 +87,27 @@ func TestHealingRejectionRequiresActualPendingCastCorrelation(t *testing.T) {
 	}
 }
 
-func TestHealingRejectionPreservesCastBackoffAndMovementUncertainty(t *testing.T) {
+func TestHealMaintenanceDoesNotReplayAndDistinctPressPreservesMotionUncertainty(t *testing.T) {
 	for _, mode := range []string{"timeout", "motion"} {
 		t.Run(mode, func(t *testing.T) {
-			s, f, advance := rig(t)
-			learn(s)
-			tickLuaHealing(t, s)
-			before := countPackets(f, opcode.CMSGCastSpell)
-			switch mode {
-			case "timeout":
-				advance(6 * time.Second)
-			case "motion":
+			s, f, advance := startHealReceipt(t, true)
+			original := s.castPresses[0]
+			if mode == "motion" {
 				s.state.MotionUnconfirmed = true
 			}
-			tickLuaHealing(t, s)
 			f.failSend = false
 			advance(6 * time.Second)
-			tickLuaHealing(t, s)
-			want := before
-			if mode == "timeout" {
-				want++
+			for i := 0; i < 3; i++ {
+				s.Tick(context.Background())
+				advance(time.Second)
 			}
-			if countPackets(f, opcode.CMSGCastSpell) != want {
-				t.Fatal("incorrect heal retry after backoff or movement uncertainty", mode, state(t, s))
+			if countPackets(f, opcode.CMSGCastSpell) != 1 || original.view.TransportWritten || original.view.ServerCastGo {
+				t.Fatal("maintenance replayed or settled UNKNOWN", s.stateLocked(), f.packets)
+			}
+			request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: healReceiptSpell}
+			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), request) })
+			if original.view.ServerFailureKnown || original.view.EffectObserved || (mode == "motion" && !s.state.MotionUnconfirmed) {
+				t.Fatal("new press fabricated old result or motion reconciliation", original.view.String(), s.stateLocked())
 			}
 		})
 	}

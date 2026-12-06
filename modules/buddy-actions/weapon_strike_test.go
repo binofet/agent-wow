@@ -6,15 +6,12 @@ import (
 	"encoding/json"
 	"math"
 	"testing"
-	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -36,7 +33,7 @@ func instantStrikeFixture(t *testing.T, id uint32) (*Service, *fakeSession, *act
 
 func comboPacket(target uint64, points byte) []byte { return append(packedGUID(target), points) }
 
-func TestExactWeaponStrikesCoexistWithMovingAutoswingAndUseCatalogGCD(t *testing.T) {
+func TestExactWeaponStrikesKeepMovingAutoswingWithoutNativeCooldownReservation(t *testing.T) {
 	for _, id := range []uint32{1760, 53, 6762} {
 		t.Run(encounterGUID(uint64(id)), func(t *testing.T) {
 			s, f, r := instantStrikeFixture(t, id)
@@ -46,8 +43,8 @@ func TestExactWeaponStrikesCoexistWithMovingAutoswingAndUseCatalogGCD(t *testing
 			out, err := s.CastOffense(context.Background(), r)
 			if err != nil || !out.GetLastSpellOperation().GetTransportWritten() || !out.GetCastPending() ||
 				!out.GetAutoAttacking() || !out.GetMoving() || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGCastSpell ||
-				binary.LittleEndian.Uint32(f.packets[0].Payload[1:]) != id || s.nextAssist.Sub(s.now()) != time.Second {
-				t.Fatal("exact instant strike interrupted movement/swing or used a mage GCD", out, err, f.packets)
+				binary.LittleEndian.Uint32(f.packets[0].Payload[1:]) != id || !s.nextAssist.IsZero() {
+				t.Fatal("exact instant strike changed movement/swing or invented a native GCD", out, err, f.packets)
 			}
 			if id == 6762 && (!s.weaponCombo.known || s.weaponCombo.points != 5) {
 				t.Fatal("cast inferred combo consumption")
@@ -93,22 +90,17 @@ func TestWeaponStrikeAfterRealAttackStartAcknowledgement(t *testing.T) {
 			if row == nil || row.Ready != wantReady {
 				t.Fatal("reflection disagrees with actual start receipt", mode, row)
 			}
-			out, err := s.CastOffense(context.Background(), &actionsv1.CastOffenseRequest{SessionId: start.SessionId, SelfGuid: start.SelfGuid, TargetGuid: start.TargetGuid, SpellId: 1760})
-			if !wantReady {
-				if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-					t.Fatal("pending or unconfirmed start allowed a strike", mode, out, err, f.packets)
-				}
-				return
-			}
-			if err != nil || len(f.packets) != 2 || f.packets[0].Opcode != opcode.CMSGAttackswing || f.packets[1].Opcode != opcode.CMSGCastSpell ||
-				!out.GetAutoAttacking() || !out.GetAutoAttackRequested() || !out.GetMoving() || !out.GetLastSpellOperation().GetTransportWritten() {
-				t.Fatal("acknowledged moving autoswing blocked strike or was interrupted", out, err, f.packets)
+			wasAttacking, wasRequested, wasMoving := s.state.AutoAttacking, s.state.AutoAttackRequested, s.state.Moving
+			request := &actionsv1.CastOffenseRequest{SessionId: start.SessionId, SelfGuid: start.SelfGuid, TargetGuid: start.TargetGuid, SpellId: 1760}
+			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), request) })
+			if len(f.packets) != 2 || f.packets[0].Opcode != opcode.CMSGAttackswing || s.state.AutoAttacking != wasAttacking || s.state.AutoAttackRequested != wasRequested || s.state.Moving != wasMoving {
+				t.Fatal("strike changed unrelated autoswing/motion custody", s.stateLocked(), f.packets)
 			}
 		})
 	}
 }
 
-func TestExactWeaponStrikeRequiresMechanicalWeaponPositionAndComboProof(t *testing.T) {
+func TestExactWeaponStrikeSendsSelectedPressDespiteWeaponPositionAndComboObservations(t *testing.T) {
 	for _, mode := range []string{"front_backstab", "wrong_weapon", "broken_weapon", "range", "energy", "combo_unknown", "combo_foreign", "combo_zero", "pacified", "disarmed"} {
 		t.Run(mode, func(t *testing.T) {
 			id := uint32(53)
@@ -138,9 +130,7 @@ func TestExactWeaponStrikeRequiresMechanicalWeaponPositionAndComboProof(t *testi
 			case "disarmed":
 				f.world.Self.UnitFlags |= 0x200000
 			}
-			if _, err := s.CastOffense(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-				t.Fatal("unqualified strike was written", mode, err, f.packets)
-			}
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(context.Background(), r) })
 		})
 	}
 	t.Run("physical strike is not silenced", func(t *testing.T) {

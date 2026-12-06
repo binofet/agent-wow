@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"testing"
 
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
-func TestProtectedTargetInterruptsOwnPendingDamageCastOnce(t *testing.T) {
+func TestProtectedAuraDoesNotUndoLuaPressButExplicitCancelStillWrites(t *testing.T) {
 	for _, scenario := range []string{"written", "transport unconfirmed"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, request, _ := exactOffenseFixture(t)
@@ -34,8 +35,22 @@ func TestProtectedTargetInterruptsOwnPendingDamageCastOnce(t *testing.T) {
 			f.failSend = false
 			s.Tick(ctx)
 			s.Tick(ctx)
-			if countPackets(f, opcode.CMSGCancelCast) != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 {
-				t.Fatal("cancel must be attempted once without another cast", f.packets)
+			if countPackets(f, opcode.CMSGCancelCast) != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+				t.Fatal("Go silently undid a Lua-selected press after observing CC", f.packets)
+			}
+			if len(state(t, s).ProtectedTargets) != 2 {
+				t.Fatal("removing native veto hid factual CC observations", state(t, s))
+			}
+			original := s.supportOp
+			f.failSend = scenario == "transport unconfirmed"
+			canceled, err := s.CancelSpell(ctx, &actionsv1.CancelSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: smite, ExpectedOperationRevision: original.view.OperationRevision})
+			f.failSend = false
+			if err != nil || countPackets(f, opcode.CMSGCancelCast) != 1 || canceled.GetLastSpellOperation().GetCapability() != "cancel_spell" || canceled.GetLastSpellOperation().GetTransportWritten() == (scenario == "transport unconfirmed") {
+				t.Fatal("explicit Lua cancellation was suppressed or misreported", canceled, err, f.packets)
+			}
+			s.Tick(ctx)
+			if countPackets(f, opcode.CMSGCancelCast) != 1 {
+				t.Fatal("explicit cancellation was automatically replayed", f.packets)
 			}
 			last := f.packets[len(f.packets)-1]
 			if last.Opcode != opcode.CMSGCancelCast || !bytes.Equal(last.Payload, []byte{1, 0x49, 0x02, 0x00, 0x00}) {

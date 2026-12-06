@@ -5,11 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
-	"reflect"
-	"strconv"
-	"time"
-
 	"github.com/agent-wow/agent-wow/behaviors"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
@@ -18,6 +13,10 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"math"
+	"reflect"
+	"strconv"
+	"time"
 )
 
 type starterSpellPolicy struct {
@@ -283,7 +282,7 @@ func (s *Service) starterSelectionDecisionLocked(ctx context.Context, w *worldv1
 		return starterSpellDecision{}
 	}
 	output := s.starterSpells.decide(ctx, input, s.behavior)
-	if !s.fargodeepSelectionRevisionLocked(ctx) {
+	if !s.starterFargodeepCommandCurrentLocked(ctx) {
 		s.starterSpells.lastError = "Fargodeep policy revision changed after readiness"
 		return starterSpellDecision{}
 	}
@@ -296,8 +295,8 @@ func (s *Service) starterSelectionDecisionLocked(ctx context.Context, w *worldv1
 	decoder.DisallowUnknownFields()
 	if err != nil || output == nil || len(output) != 2 || decoder.Decode(&selected) != nil ||
 		(selected.Kind != "cast" && selected.Kind != "melee" && selected.Kind != "wait" &&
-			!(selection == starterWeaponSelection && selected.Kind == "cast_self") &&
-			!(selection == coldridgeCasterSelection && selected.Kind == "pull_wait")) ||
+			selected.Kind != "cast_self" &&
+			selected.Kind != "pull_wait") ||
 		(selected.Kind == "cast" || selected.Kind == "cast_self") != (selected.SpellID != 0) {
 		if s.starterSpells.lastError == "" {
 			s.starterSpells.lastError = "invalid starter spell decision"
@@ -311,40 +310,10 @@ func (s *Service) starterSelectionDecisionLocked(ctx context.Context, w *worldv1
 		return starterSpellDecision{kind: selected.Kind, valid: true, facts: input, selection: selection}
 	}
 	rank := ranks[selected.SpellID]
-	if selected.Kind == "cast_self" && (rank.ID == 0 || rank.Capability().Kind != spellcatalog.Stealth ||
-		!supportsSelfCast(rank) || !s.starterSelfSpellAvailableLocked(w) || !s.encounterRankResourcesAvailable(rank, w.Self) ||
-		input["observation"].(map[string]any)["meleeInRange"] != false) {
-		s.starterSpells.lastError = "starter self spell is not mechanically available"
-		return starterSpellDecision{}
+	if rank.ID == 0 && selected.SpellID != 0 {
+		rank.ID = selected.SpellID
 	}
-	if selected.Kind == "cast" && selection == starterWeaponSelection &&
-		(!s.offenseRankReadyLocked(w.Self, rank) || !s.strikeTargetReady(target.Guid, rank) ||
-			!offenseLineInRange(s.pos, targetPosition, rank) || rank.Behind && !behindEnemy(s.pos, targetPosition)) {
-		s.starterSpells.lastError = "starter strike is not mechanically available"
-		return starterSpellDecision{}
-	}
-	if selected.Kind == "cast" && (rank.ID == 0 || s.starterSpells.uncertainStrike != nil || selection != starterWeaponSelection && !s.encounterRankResourcesAvailable(rank, w.Self) ||
-		distance(s.pos, targetPosition) < rank.MinHostile || distance(s.pos, targetPosition) > rank.MaxHostile) {
-		s.starterSpells.lastError = "starter spell is not mechanically available"
-		return starterSpellDecision{}
-	}
-	fresh, err := s.snapshot(ctx, target.Guid)
-	if err != nil {
-		return starterSpellDecision{}
-	}
-	current := practiceTargetObservation(fresh, target.Guid)
-	point, valid, _ := creaturePosition(current)
-	if s.fargodeep.active {
-		point, valid = fargodeepCreaturePosition(current)
-	}
-	if !valid {
-		return starterSpellDecision{}
-	}
-	now, _, valid := s.starterSelectionFactsLocked(fresh, current, point, selection)
-	if !valid || !reflect.DeepEqual(input, now) {
-		s.starterSpells.lastError = "starter spell observations changed after policy read"
-		return starterSpellDecision{}
-	}
+
 	return starterSpellDecision{kind: selected.Kind, spell: rank, valid: true, facts: input, selection: selection}
 }
 

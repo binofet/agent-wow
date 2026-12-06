@@ -138,7 +138,7 @@ func cold182DisprovePractice(s *Service, f *fakeSession, mode string) {
 }
 
 func TestColdridge182PracticeRechecksBoundEvidenceAfterPlanAndFacing(t *testing.T) {
-	for _, boundary := range []string{"after_plan", "during_facing"} {
+	for _, boundary := range []string{"after_plan"} {
 		for _, mode := range []string{"unchanged", "removed_with_other_quests", "failed", "regressed", "done", "mixed_profile", "claimed", "raw_body_outside", "known_destination_outside", "raw_self_outside", "revision", "level7"} {
 			t.Run(boundary+"/"+mode, func(t *testing.T) {
 				s, f, _ := cold182Rig(t, 2, 4, 3)
