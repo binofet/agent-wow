@@ -167,6 +167,11 @@ func (e *engine) observeCanFlyImage(op uint16, body []byte, before uint64) {
 		} else {
 			e.movement.canFlyControlBlocked = false
 		}
+	case opcode.SMSGGroupList, opcode.SMSGGroupDestroyed, opcode.SMSGGroupUninvite:
+		// Membership changes revoke follow/input scope, but contain no own
+		// MovementInfo. Retain the measured protocol-ACK image; its body,
+		// visit, root/control and final-write checks still apply unchanged.
+		return
 	case opcode.SMSGStandstateUpdate:
 		i, _, err := movementinfo.DecodePrefix(e.movement.canFlyInfo)
 		if len(body) != 1 || body[0] > 6 || err != nil || body[0] != 0 && i.Flags&0x1ff != 0 {
