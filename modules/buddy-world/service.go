@@ -120,6 +120,7 @@ type Service struct {
 	completion                   splineCompletionState
 	worldTransfer                worldTransferObservation
 	knockback                    *modv1.WorldPacket
+	knockbackControlRevision     uint64
 }
 
 func NewService(selfGUID uint64) *Service {

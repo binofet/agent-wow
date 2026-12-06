@@ -12,6 +12,7 @@ import (
 // Gameplay payloads are still routed unchanged to registered modules.
 func (e *engine) handlePacket(p packet) (bool, error) {
 	op, body := p.opcode, p.body
+	rootImpulse := e.knockbackRootSource(op, body, p.receivedAt)
 	beforeBody := e.transport.scope.GetMotionRevision()
 	if err := e.receiveWaterWalk(op, body); err != nil {
 		return false, err
@@ -79,6 +80,10 @@ func (e *engine) handlePacket(p packet) (bool, error) {
 		}
 	case opcode.SMSGForceMoveRoot, opcode.SMSGForceMoveUnroot:
 		incomingControl := e.noteRootControl(op, body)
+		if rootImpulse != nil && incomingControl != nil {
+			rootImpulse.root = &knockbackRootControl{op: op, body: append([]byte(nil), body...), scope: incomingControl, at: p.receivedAt}
+			return false, e.writeKnockbackRoot(rootImpulse)
+		}
 		if replyOp, reply, info, valid := e.movement.acknowledgement(op, body, e.s.state.Character.GUID, e.timestamp()); valid {
 			if err := e.write(replyOp, reply); err != nil {
 				return false, err
