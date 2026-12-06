@@ -82,7 +82,7 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 	if op == opcode.CMSGMoveSetCanFlyAck {
 		return e.reserveCanFlyAck(ctx, body, requested)
 	}
-	if r, ok := movementinfo.RateFamilyFor(op); ok && uint32(r.Ack) == op {
+	if ownsMovementMeasurementAck(op) {
 		return e.reserveRateAck(ctx, op, body, requested)
 	}
 	if requested != nil && modcb.GuildSetupMutation(op) {

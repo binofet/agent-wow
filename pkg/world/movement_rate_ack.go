@@ -16,15 +16,20 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// A speed order changes movement capabilities, but supplies no coordinates.
+// Speed and collision-height orders share the realm's movement counter and ACK
+// layout. Neither supplies coordinates. Only speeds change locomotion rates.
 // The connection owner keeps each distinct server order until it can answer
 // from a real current body. Module callers cannot write these ACKs.
 type movementRateOrders struct {
 	visit             uint64
 	last              movementinfo.RatePacket
+	lastHeight        movementinfo.RatePacket
 	pending           []movementinfo.RatePacket
 	entered, overflow bool
 	current           map[uint16]rateChange
+	// An actual measured can-fly or water-walk ACK is a source for the next
+	// protocol acknowledgement only. It never becomes a gameplay STOP.
+	modePose *modv1.WorldPacket
 }
 
 type rateChange struct {
@@ -36,13 +41,14 @@ type rateChange struct {
 func (r *movementRateOrders) enterVisit(scope *modv1.TransportScope) {
 	if !scope.GetVisitBound() || r.visit != scope.GetVisitRevision() {
 		r.pending, r.entered, r.overflow, r.current = nil, false, false, nil
+		r.lastHeight, r.modePose = movementinfo.RatePacket{}, nil
 		r.visit = scope.GetVisitRevision()
 	}
 }
 
 func (r *movementRateOrders) receive(order movementinfo.RatePacket, revision uint64) bool {
 	if r.last.GUID != 0 && int32(order.Counter-r.last.Counter) <= 0 {
-		if r.current[order.Family.Order].order == order {
+		if r.current[order.Family.Order].order == order || r.lastHeight == order {
 			return true
 		}
 		for _, held := range r.pending {
@@ -59,10 +65,14 @@ func (r *movementRateOrders) receive(order movementinfo.RatePacket, revision uin
 		return false
 	}
 	r.last = order
-	if r.current == nil {
-		r.current = make(map[uint16]rateChange)
+	if order.Family.Order == opcode.SMSGMoveSetCollisionHgt {
+		r.lastHeight = order
+	} else {
+		if r.current == nil {
+			r.current = make(map[uint16]rateChange)
+		}
+		r.current[order.Family.Order] = rateChange{revision: revision, order: order, rate: math.Float32frombits(order.ValueBits)}
 	}
-	r.current[order.Family.Order] = rateChange{revision: revision, order: order, rate: math.Float32frombits(order.ValueBits)}
 	r.pending = append(r.pending, order)
 	return true
 }
@@ -160,7 +170,7 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		(source == nil || p.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
 		source = p
 	}
-	if p := e.waterWalk.pose; sameBodyScope(p.GetTransportScope(), current) && (source == nil || p.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
+	if p := e.rates.modePose; sameBodyScope(p.GetTransportScope(), current) && (source == nil || p.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
 		source = p
 	}
 	if source == nil {
@@ -172,7 +182,9 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 	// FallTime is elapsed movement history even on a received grounded landing.
 	// Actual airborne modes remain excluded by JumpPresent and the flags below.
 	i, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
-	if source == e.waterWalk.pose {
+	if source == e.rates.modePose {
+		// Both HandleMoveFlagChangeOpcode ACKs carry the complete movement
+		// frame after the mover/counter, followed by a zero uint32.
 		i, ok = movementinfo.ReadWaterWalkAcknowledgement(source.Payload, current.SelfGuid)
 	}
 	if !ok {

@@ -31,6 +31,11 @@ func controlBroadcast(op uint16, body []byte) (class string, mover uint64, compl
 	default:
 		return "", 0, false
 	}
+	mover, complete = canonicalBroadcastMover(body)
+	return class, mover, complete
+}
+
+func canonicalBroadcastMover(body []byte) (uint64, bool) {
 	mover, n := movementinfo.CanonicalMover(body)
 	info, complete := movementinfo.OwnFrame(body, mover)
 	if complete && info.TransportPresent {
@@ -39,7 +44,7 @@ func controlBroadcast(op uint16, body []byte) (class string, mover uint64, compl
 		wire, err := movementinfo.Encode(info)
 		complete = err == nil && bytes.Equal(wire, body[n:])
 	}
-	return class, mover, complete
+	return mover, complete
 }
 
 func socketBodyUpdateProducer(op uint16, body []byte, self uint64) bodyUpdateProducer {
@@ -53,6 +58,10 @@ func socketBodyUpdateProducer(op uint16, body []byte, self uint64) bodyUpdatePro
 	}
 	guid, n := movementinfo.CanonicalMover(body)
 	switch op {
+	case opcode.MSGMoveTimeSkipped, opcode.SMSGMoveSetCollisionHgt, opcode.MSGMoveSetCollisionHgt:
+		if mover, valid := measuredMover(op, body); valid && self != 0 {
+			p.subjectKnown, p.sameSelf = true, mover == self
+		}
 	case opcode.SMSGMoveWaterWalk, opcode.SMSGMoveLandWalk:
 		p.class = "capability"
 		if o, ok := movementinfo.ReadWaterWalkOrder(uint32(op), body); ok {

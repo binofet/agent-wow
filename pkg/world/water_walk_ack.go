@@ -27,9 +27,6 @@ type waterWalkOrders struct {
 	last           movementinfo.WaterWalkOrder
 	known, entered bool
 	receiving      bool
-	// An actual protocol ACK is a pose source for later protocol ACKs only.
-	// It never replaces the ordinary movement attempt or settles its outcome.
-	pose *modv1.WorldPacket
 }
 
 func (c *waterWalkOrders) enterVisit(s *modv1.TransportScope) {
@@ -37,7 +34,6 @@ func (c *waterWalkOrders) enterVisit(s *modv1.TransportScope) {
 		c.visit = s.GetVisitRevision()
 		c.pending = nil
 		c.entered = false
-		c.pose = nil
 	}
 }
 func (e *engine) receiveWaterWalk(op uint16, b []byte) error {
@@ -156,7 +152,7 @@ func (e *engine) flushWaterWalk() error {
 		}
 		// Retain only what actually entered and completed transport, after its final
 		// drain. No packet relabeling or invented ordinary STOP is involved.
-		c.pose = &modv1.WorldPacket{Opcode: opcode.CMSGMoveWaterWalkAck, Payload: append([]byte(nil), b...), TransportScope: e.transport.snapshot()}
+		e.rates.modePose = &modv1.WorldPacket{Opcode: opcode.CMSGMoveWaterWalkAck, Payload: bytes.Clone(b), TransportScope: e.transport.snapshot()}
 		info, err := movementinfo.Encode(actual)
 		if err != nil {
 			return err

@@ -887,6 +887,8 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 					c.observe(opcode.SMSGStandstateUpdate, []byte{1})
 					c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x4a, 1)))
 					c.observe(opcode.SMSGStandstateUpdate, []byte{0})
+					// Unit::Mount orders the new height before updating the run speed.
+					c.e.observeTransportScope(opcode.SMSGMoveSetCollisionHgt, rateTestOrder(99, opcode.SMSGMoveSetCollisionHgt, 15, 2.375))
 					speed = 14
 				}
 				method, ok := worldRateRoutes(t).Packet(op)
@@ -911,6 +913,9 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 				family, _ := movementinfo.RateFamilyFor(uint32(op))
 				if err := c.e.flushMovementRates(); err != nil || conn.opcodes[len(conn.opcodes)-1] != uint32(family.Ack) {
 					t.Fatal("missing physical speed ACK", err, conn.opcodes)
+				}
+				if timing == "settled_mounted_run_rate" && conn.opcodes[len(conn.opcodes)-2] != opcode.CMSGMoveSetCollisionHgtAck {
+					t.Fatal("missing preceding collision-height ACK", conn.opcodes)
 				}
 				before := len(conn.opcodes)
 				state, err = a.TravelTo(ctx, &actionsv1.TravelToRequest{Token: lease.Token, MapId: 0, X: x, Y: y, Z: z, ArrivalDistance: 3})

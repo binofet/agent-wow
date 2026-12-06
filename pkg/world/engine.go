@@ -130,6 +130,7 @@ func (e *engine) writeContext(ctx context.Context, op uint32, body []byte, scope
 		// may be unknown and the previous frame must cease to be available.
 		e.ownMovementReport, e.ownMovementAttempt = nil, ""
 		e.movement.canFlyInfo = nil
+		e.rates.modePose = nil
 		e.movement.canFlyWrote = true
 		e.publishTransportScope()
 	}

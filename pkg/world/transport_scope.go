@@ -132,6 +132,9 @@ func transportClearlyForeign(op uint16, body []byte, self uint64) bool {
 		return order.GUID != self
 	}
 	switch op {
+	case opcode.MSGMoveTimeSkipped, opcode.SMSGMoveSetCollisionHgt, opcode.MSGMoveSetCollisionHgt:
+		mover, known := measuredMover(op, body)
+		return known && self != 0 && mover != self
 	case opcode.SMSGSplineMoveRoot, opcode.SMSGSplineMoveUnroot,
 		opcode.SMSGSplineMoveFeatherFall, opcode.SMSGSplineMoveNormalFall,
 		opcode.SMSGSplineMoveSetHover, opcode.SMSGSplineMoveUnsetHover,
@@ -489,10 +492,8 @@ func (e *engine) observeTransportScope(op uint16, body []byte) {
 	e.waterWalk.enterVisit(e.transport.scope)
 	e.rates.enterVisit(e.transport.scope)
 	rateOrderKnown := false
-	if rate, ok := movementinfo.RateFamilyFor(uint32(op)); ok && op == rate.Order && e.transport.scope.GetVisitBound() {
-		if order, valid := movementinfo.ReadMovementRate(uint32(op), body); valid && order.GUID == self {
-			rateOrderKnown = e.rates.receive(order, e.transport.scope.MotionRevision)
-		}
+	if order, valid := readMovementOrder(op, body); valid && order.GUID == self && e.transport.scope.GetVisitBound() {
+		rateOrderKnown = e.rates.receive(order, e.transport.scope.MotionRevision)
 	}
 	e.taxiBody.observe(op, body)
 	if ownerChange {
