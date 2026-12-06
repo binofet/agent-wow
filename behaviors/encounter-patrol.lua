@@ -84,12 +84,16 @@ local function setting(spec,key,fallback)
     local v=type(spec)=="table" and spec[key]
     return number(v) and v>0 and v or fallback
 end
-local function ordinary_out_of_combat(unit,input,id,old)
+local function out_of_combat(unit)
     local flags=unit.unitFlags or 0
     if unit.unitFlagsKnown~=true or not uint(flags) or flags>4294967295 or math.floor(flags/524288)%2~=0 then return false end
     local attack=unit.attackObservation
     if type(attack)=="table" and (attack.victimKnown==true and decimal(attack.victimGuid) or
         attack.targetKnown==true and decimal(attack.targetGuid)) then return false end
+    return true
+end
+local function ordinary_out_of_combat(unit,input,id,old)
+    if not out_of_combat(unit) then return end
     -- A flag or displacement alone can be combat chase/forced movement. The
     -- existing path decoder accepts only received ordinary ground geometry.
     local epoch,identity,observedAt=nil,nil,input.nowMs
@@ -196,7 +200,31 @@ function M.decide(input)
         if (input.engaged or {})[guid]==true then
             -- Combat chase and evade motion are not patrol observations.
         elseif input.requireOrdinaryOutOfCombatMotion==true and type(unit)=="table" and not ordinary then
-            if old and not (unit.aliveKnown==true and unit.alive==false) then memory.tracks[guid]=interrupted(old) end
+            -- A leg's expiry removes its executable geometry, not the fact
+            -- that this same local actor was observed roaming. Keep that
+            -- identity ahead of stationary work while awaiting a new pose.
+            local radius=(input.clearances or {})[guid]
+            local sample=copy(unit)
+            local retained=old and area and old.entry==unit.entry and old.exposed and
+                (old.observedRoamer==true or type(old.pathIdentity)=="table") and
+                unit.present==true and unit.mapKnown==true and (unit.mapId or 0)==(obs.mapId or 0) and
+                unit.aliveKnown==true and unit.alive==true and unit.attackable==true and
+                unit.factionTemplateHostileToSelf==true and out_of_combat(unit) and
+                unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and
+                point(sample) and decimal(unit.positionRevision) and not newer(old.revision,unit.positionRevision) and
+                (unit.positionRevision~=old.revision or distance(sample,old)==0) and
+                number(radius) and radius>0 and distance(sample,area.anchor)<=(area.radiusYards+radius)^2
+            if retained then
+                local saved=interrupted(old)
+                saved.observedRoamer=true
+                memory.tracks[guid]=saved
+                risks[guid]={positionRevision=unit.positionRevision,motionSource="previously_observed_ooc_roamer",
+                    lastObservedRoamingAtMs=old.atMs,currentMotionKnown=false,requiresCurrentObservation=true}
+            elseif old and not (unit.aliveKnown==true and unit.alive==false) then
+                local saved=interrupted(old)
+                saved.observedRoamer,saved.pathIdentity=nil,nil
+                memory.tracks[guid]=saved
+            end
         elseif decimal(guid) and type(unit)=="table" and unit.present==true and
            unit.mapKnown==true and (unit.mapId or 0)==(obs.mapId or 0) and
            unit.aliveKnown==true and unit.alive==true and unit.attackable==true and
@@ -248,6 +276,7 @@ function M.decide(input)
                     elseif nearby_uncertainty(current,radius) then unknown=true end
                 end
                 current.observedMotion=ordinary and true or moved or (sameSample or stop) and old.continuous and old.observedMotion==true or false
+                current.observedRoamer=area and ordinary and current.exposed or same and old.observedRoamer or nil
                 if current.moving and not current.observedMotion and nearby_uncertainty(current,radius) then unknown=true end
                 current.previousRevision=moved and old.revision or same and old.previousRevision or nil
                 memory.tracks[guid]=current

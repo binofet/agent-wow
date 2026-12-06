@@ -354,3 +354,100 @@ func TestPatrolFirstKeepsOriginalReceivedPathEpochAndIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestPatrolFirstRetainsKnownLocalRoamerAcrossWaypointPause(t *testing.T) {
+	p, o := patrolPullFixture(t)
+	patrol := fallbackGUID(fallbackNPC + 1)
+	n := o.Targets[patrol]
+	ordinaryPatrol(n)
+	n.Trajectory.DurationMs = 50
+	n.Trajectory.LinearPath[1].X = n.X - .02
+	n.Trajectory.DestinationX = n.X - .02
+	first := p.decide(observeRanged(t, p, o, true))
+	if first.Output["nextPullGuid"] != patrol {
+		t.Fatal("fixture lacks observed local patrol priority", first.Output)
+	}
+	// A received 2.958s leg in the live run expired before the next 7–20s
+	// waypoint update. Scale time only: identity stays known, prediction expires.
+	time.Sleep(100 * time.Millisecond)
+	n.PositionAgeMs = proto.Uint64(100)
+	n.Trajectory.AgeMs = 100
+	d := p.decide(observeRanged(t, p, o, true))
+	plan, _ := d.Output["patrolPlan"].(map[string]any)
+	evidence, _ := plan["evidence"].(map[string]any)
+	if d.Output["nextPullGuid"] != patrol || plan["priorityApplied"] != true || evidence["motionSource"] != "previously_observed_ooc_roamer" || evidence["requiresCurrentObservation"] != true {
+		t.Fatal("expired leg erased known local patrol priority", d.Output)
+	}
+	if d.Output["action"] != nil || d.Output["actionRequestId"] != nil {
+		t.Fatal("historical roaming was treated as a current executable pose", d.Output)
+	}
+	if n.GetPositionAgeMs() != 100 || n.Trajectory.GetAgeMs() != 100 {
+		t.Fatal("retaining patrol identity refreshed received facts")
+	}
+	// A newly received leg reacquires geometry without replaying a prior shot.
+	movePatrolSample(n)
+	n.PositionAgeMs = proto.Uint64(0)
+	d = p.decide(observeRanged(t, p, o, true))
+	plan = d.Output["patrolPlan"].(map[string]any)
+	evidence = plan["evidence"].(map[string]any)
+	if d.Output["nextPullGuid"] != patrol || evidence["motionSource"] != "received_ordinary_path" || evidence["requiresCurrentObservation"] == true {
+		t.Fatal("actual new leg did not reacquire patrol geometry", d.Output)
+	}
+}
+
+func TestPatrolFirstKnownRoamerRetentionKeepsItsIdentityAndLocalScope(t *testing.T) {
+	for _, kind := range []string{"same_actor", "death", "entry", "visit", "area", "outside_area", "absent", "combat", "foreign_target"} {
+		t.Run(kind, func(t *testing.T) {
+			host := urgencyModule(t, "encounter-patrol.lua", "return module.decide(frame.input)")
+			input := patrolFacts()
+			input["requireOrdinaryOutOfCombatMotion"] = true
+			input["workingArea"] = map[string]any{"id": "local-work", "anchor": map[string]any{"x": 0, "y": 0, "z": 0}, "radiusYards": 50}
+			n := patrolNPC(input)
+			n["x"], n["unitFlagsKnown"] = 5, true
+			n["trajectory"] = map[string]any{"known": true, "linearPathKnown": true, "nodeCount": 1, "linearPath": []any{map[string]any{"x": 5}, map[string]any{"x": 10}}, "durationMs": 1000, "ageMs": "0", "destinationKnown": true, "destinationX": 10}
+			first, err := host.Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.Output["plan"].(map[string]any)["phase"] != "isolate_patrol" {
+				t.Fatal("fixture lacks witnessed local roamer", first.Output)
+			}
+			input["memory"] = first.Output["memory"]
+			input["nowMs"], input["sequence"] = 3000, "2"
+			n["positionAgeMs"] = "2000"
+			n["trajectory"].(map[string]any)["ageMs"] = "2000"
+			switch kind {
+			case "death":
+				n["alive"] = false
+			case "entry":
+				n["entry"] = 801
+			case "visit":
+				input["observation"].(map[string]any)["visitId"] = "2"
+			case "area":
+				input["workingArea"].(map[string]any)["id"] = "new-work"
+			case "outside_area":
+				n["positionRevision"], n["x"] = "2", 200
+			case "absent":
+				n["present"] = false
+			case "combat":
+				n["unitFlags"] = 0x80000
+			case "foreign_target":
+				n["attackObservation"] = map[string]any{"targetKnown": true, "targetGuid": "99"}
+			}
+			d, err := host.Decide(context.Background(), input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := d.Output["plan"].(map[string]any)
+			if (plan["phase"] == "isolate_patrol") != (kind == "same_actor") {
+				t.Fatal("historical patrol classification crossed its actual identity/local scope", kind, d.Output)
+			}
+			if kind == "same_actor" {
+				evidence := plan["evidence"].(map[string]any)
+				if evidence["currentMotionKnown"] != false || evidence["requiresCurrentObservation"] != true || evidence["lastObservedRoamingAtMs"] != float64(1000) {
+					t.Fatal("retained roaming was promoted into new current movement evidence", d.Output)
+				}
+			}
+		})
+	}
+}

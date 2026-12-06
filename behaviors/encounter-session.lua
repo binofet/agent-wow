@@ -604,7 +604,7 @@ local function decide_encounter(frame)
         out.patrolPlan={phase="hold",reason="current_encounter_sequence_required",gameEffectClaimed=false}
     end
     local patrol=out.patrolPlan
-    local explicit=directive.explicitPullGuid or directive.focusGuid or #directive.killOrder>0 or
+    local explicit=directive.explicitPullGuid or directive.focusGuid or #(directive.killOrder or {})>0 or
         directive.pullGuid and directive.pullGuid~=directive.objectivePull
     if patrol and patrol.phase=="isolate_patrol" and not explicit and not in_combat and #frame.pending==0 and
        commands and commands.patrol_first and commands.patrol_first(frame,obs,patrol.targetGuid) then
