@@ -385,6 +385,34 @@ class SpectatorPackageTest(unittest.TestCase):
                 self.assertIn('SET cameraDistanceMaxFactor "2"', prepared)
                 self.assertIn('SET gxApi "OpenGL"', config.read_text())
 
+    def test_offscreen_presentation_settings_keep_visible_controls_available(self):
+        template = self.root / "prepared-viewer"
+        (template / "Data/enUS").mkdir(parents=True)
+        (template / "Data/enUS/fixture.MPQ").write_bytes(b"synthetic local asset")
+        (template / "Data/enUS/realmlist.wtf").write_text('SET realmlist "fixture"\n')
+        (template / "Interface/AddOns").mkdir(parents=True)
+        (template / "WTF").mkdir()
+        (template / "WTF/Config.wtf").write_text('SET gxResolution "1280x720"\n')
+        video = Mock(config=Mock(return_value=""))
+        for display, hidden, placement in (("offscreen", "true", '"bottom-right"'),
+                                            ("desktop", "false", "nil"),
+                                            ("231", "false", "nil")):
+            with self.subTest(display=display):
+                recorder = self.run_launcher("Mira", "127.0.0.42", "--observed-packets",
+                                             str(self.root / "fixture.ndjson"), "--output-root",
+                                             str(self.root / display), display=display, session="fixture")
+                work = recorder["WORK"]
+                work.mkdir(parents=True)
+                with patch.object(recorder["subprocess"], "run"), \
+                        patch.object(sys, "path", [str(self.instance), *sys.path]), patch.dict(sys.modules):
+                    recorder["prepare"]({"XAUTHORITY": str(work / "fixture-auth")}, video)
+                config = (work / "Interface/AddOns/WarcraftBuddySpectator/RecorderCamera.lua").read_text()
+                self.assertIn(f"hideControls = {hidden}", config)
+                self.assertIn(f"recountPlacement = {placement}", config)
+                self.assertIn("captureScreenshot = false" if display != "231" else
+                              "captureScreenshot = true", config)
+        self.assertEqual((template / "WTF/Config.wtf").read_text(), 'SET gxResolution "1280x720"\n')
+
     def test_desktop_recording_preserves_caller_x_and_pins_window_helper(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game",
                                      "--record-fps", "12", display="desktop")
