@@ -307,7 +307,7 @@ local function automatic_control(input)
     end
     local technique
     for _, capability in ipairs(input.capabilities or {}) do
-        if capability.guid == caster and capability.technique == "polymorph" and capability.ready then
+        if capability.guid == caster and (capability.technique == "polymorph" or capability.technique == "banish") and capability.ready then
             technique = capability.technique
             break
         end
@@ -354,7 +354,7 @@ local function automatic_control(input)
     for target, npc in pairs(input.targets or {}) do
         local age = tonumber(npc.attackAgeMs)
         local aura = observed[target]
-        if guid(target) and alive(npc) and npc.attackable and not (aura and aura.active) then
+        if guid(target) and alive(npc) and npc.attackable and npc.controlEligible~=false and not (aura and aura.active) then
             local victim=currentVictim[target]
             local health = tonumber(npc.healthPercent)
             if target ~= focus and not focused[target] and not attempted[target] and npc.inRange and health and health > 25 then
