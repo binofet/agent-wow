@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"sort"
+	"strconv"
 	"time"
 
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
@@ -298,20 +299,64 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 			entries[row.Entry] = true
 		}
 	}
+	for _, bag := range w.InventoryBags {
+		if bag != nil && bag.ContainerGuid != 0 && bag.MetadataKnown {
+			entries[bag.Entry] = true
+		}
+		for _, item := range bag.GetSlots() {
+			if item != nil && item.ItemGuid != 0 && item.MetadataKnown {
+				entries[item.Entry] = true
+			}
+		}
+	}
 	ids := make([]uint32, 0, len(entries))
 	for id := range entries {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out.Metadata = s.rollItemMetadata(call, ids)
+	grip := gripUnknown
+	if needsTitanGrip(w) {
+		grip = s.readTitanGrip(call)
+	}
+	checkedWorld, checkedErr := s.rollWorld(call)
+	placementWorldCurrent := checkedErr == nil && sameGearPlacementWorld(w, checkedWorld)
 	s.mu.Lock()
 	fresh := s.rollSnapshotLocked()
+	if fresh.Reason == "" && (!placementWorldCurrent || fresh.Revision != out.Revision || fresh.VisitId != out.VisitId) {
+		fresh.Reason = "gear_placement_observation_changed"
+	}
+	// Do not attach a query batch to an offer view changed while it was read.
+	if placementWorldCurrent && fresh.Revision == out.Revision && fresh.VisitId == out.VisitId && fresh.Reason == "" {
+		fresh.GearTemplates = map[string]*inventoryv1.GearTemplate{}
+		fresh.GearPlacements = map[string]*inventoryv1.GearPlacements{}
+		// Equipment facts must be complete before describing any worn placement.
+		currentEquipment, equipmentKnown := equipmentView(view{w: w})
+		if owned, err := validateWorld(w, s.selfGUID); err == nil {
+			fresh.InventoryKnown, fresh.InventoryRevision = true, w.InventoryRevision
+			fresh.InventoryBags = proto.Clone(&worldv1.SnapshotResponse{InventoryBags: owned.w.InventoryBags}).(*worldv1.SnapshotResponse).InventoryBags
+		}
+		for _, id := range ids {
+			if template, present := s.metadata[id]; present && template.known && s.queried[id] {
+				key := strconv.FormatUint(uint64(id), 10)
+				fresh.GearTemplates[key] = gearTemplate(template)
+				if equipmentKnown {
+					fresh.GearPlacements[key] = &inventoryv1.GearPlacements{Placements: gearPlacements(w, template, currentEquipment, s.metadata, grip, nil)}
+				}
+			}
+		}
+		fresh.References = gearReferences(w, fresh.GearTemplates, fresh.Offers)
+	}
 	s.mu.Unlock()
 	fresh.Player, fresh.EquipmentKnown, fresh.EquipmentRevision, fresh.Equipment = out.Player, out.EquipmentKnown, out.EquipmentRevision, out.Equipment
 	fresh.SkillsKnown, fresh.SkillsRevision, fresh.SkillsComplete, fresh.Skills = out.SkillsKnown, out.SkillsRevision, out.SkillsComplete, out.Skills
 	fresh.Metadata = out.Metadata
 	if fresh.VisitId != w.VisitRevision || fresh.Reason != "" {
 		fresh.Player, fresh.Equipment, fresh.Skills, fresh.Metadata = nil, nil, nil, nil
+		fresh.GearTemplates = nil
+		fresh.References = nil
+		fresh.GearPlacements, fresh.InventoryBags = nil, nil
+		fresh.InventoryKnown, fresh.InventoryRevision = false, 0
 		fresh.EquipmentKnown, fresh.SkillsKnown, fresh.SkillsComplete = false, false, false
 	} else {
 		fresh.Reason = out.Reason

@@ -100,11 +100,35 @@ local function plan(input)
     local item = metadata[tostring(source.entry)]
     if not item then return {comparisons = {}, reason = "party_item_metadata_pending"} end
     local quality = item.quality or 0
-    if item.itemClass == 4 and uint(quality, UINT32) and quality >= 2 and quality <= 4 then
-      result[#result + 1] = {source = source, slot = SLOTS[item.inventoryType or 0] or false}
+    local raw = type(input.placements) == "table" and input.placements[source.itemGuid]
+    local current = array(raw,23) and #raw > 0
+    local ordinary = item.itemClass == 4 and uint(quality, UINT32) and quality >= 2 and quality <= 4
+    if current or ordinary then
+      result[#result + 1] = {source = source, slot = ordinary and SLOTS[item.inventoryType or 0] or false,
+                              appraiseLoadout = current or nil}
     end
   end
   return {comparisons = result, reason = #result == 0 and "no_ordinary_quality_gear_candidate" or ""}
+end
+
+-- The same current placement appraisal used by Need and equip can always
+-- retain an item. Only the existing party/quest/instance proof can dispose of it.
+local function retain_loadout(frame, gear)
+  if type(gear)~="table" or type(gear.appraise)~="function" or type(frame)~="table" then
+    return "current_party_loadout_placement_required"
+  end
+  frame.includeAlternatives=true
+  local decision=gear.appraise(frame)
+  if decision.upgrade then return "party_loadout_upgrade_retained" end
+  local choices=decision.alternatives
+  if not array(choices,23) or #choices==0 then return "current_party_loadout_placement_required" end
+  for _,choice in ipairs(choices) do
+    if choice.unknown then return choice.reason end
+    if choice.eligible and not (choice.comparison and choice.comparison.dominatedByWorn==true) then
+      return "party_loadout_tradeoff_retained"
+    end
+  end
+  return ""
 end
 
 local function has_bit(mask, index)
@@ -140,7 +164,7 @@ local function dominated(source, item, equipped, current, player, gear)
   -- mistakes this comparison for an empty equipment slot.
   local proof = gear.preview({candidate = current, candidateFacts = equipped,
     current = item, currentFacts = source, context = {classId = player.classId},
-    options = {minimum_score_gain = -1}})
+    options = {minimum_score_gain = -1, require_dominance = true}})
   if type(proof) ~= "table" or type(proof.upgrade) ~= "boolean" or type(proof.scoreGain) ~= "number" or
       proof.scoreGain ~= proof.scoreGain or proof.scoreGain - proof.scoreGain ~= 0 or
       type(proof.reason) ~= "string" or #proof.reason > 128 then
@@ -252,6 +276,7 @@ return {
   decide = function(input, gear)
     if input.phase == "candidates" then return candidates(input) end
     if input.phase == "plan" then return plan(input) end
+    if input.phase == "retention" then return {reason=retain_loadout(input.loadout,gear)} end
     if input.phase == "compare" then return {reason = compare(input, gear)} end
     if input.phase == "select" then return select_source(input) end
     return {reason = "party_upgrade_or_unknown_comparison_retained"}

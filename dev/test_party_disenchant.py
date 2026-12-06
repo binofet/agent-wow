@@ -321,6 +321,22 @@ class DisenchantTests(unittest.TestCase):
                     self.fixture.journals[8]['entries'] = [dict(questId=47, templateKnown=True, itemProtectionKnown=True,logStateKnown=True, targets=[dict(kind='ITEM', targetId=5000)])]
                     self.fixture.worlds[8]['selfQuestLog'][0]['questId']=47
                 self.assertIsNone(self.scan()[0]); self.assertFalse(self.attempts())
+
+    def test_complete_loadout_retains_trinket_and_unvalued_effect(self):
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                self.fixture=Fixture()
+                inv=self.fixture.inventories[4]
+                item=template(5000,inventoryType=12,subclass=0,quality=5,armor=0,stats=[dict(type=5,value=4)],hasSpell=unknown)
+                self.fixture.metadata[5000]=item
+                source=inv['inventoryBags'][0]['slots'][2]
+                placements=[dict(equipmentSlot=i,mechanicalExecutable=True) for i in (12,13)]
+                inv['items']=[dict(item=m.town.ref(source),metadataKnown=True,gearFacts=dict(placements=placements))]
+                inv['gearContext']=dict(classId=8,templates={'5000':item})
+                chosen,reason,_=self.scan()
+                self.assertIsNone(chosen)
+                self.assertEqual(reason,'item_spell_slots_unknown' if unknown else 'party_loadout_upgrade_retained')
+                self.assertFalse(self.attempts())
     def test_unknown_metadata_party_body_or_equipment_never_dispatches(self):
         for change in ('metadata', 'group', 'sid', 'equipment', 'identity', 'owner_quests'):
             with self.subTest(change=change):

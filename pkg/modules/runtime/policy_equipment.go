@@ -26,11 +26,19 @@ func (p *SessionPolicy) resolveOwnedEquipment(action map[string]any, capability 
 		return PolicyDispatch{}, status.Error(codes.InvalidArgument, "current equipment body required")
 	}
 	params := map[string]any{}
-	keys := []string{"sessionId", "requestId", "expectedRevision", "expectedInventoryRevision", "source", "expectedEquipmentRevision"}
-	if capability == "select_ammo" {
-		keys = append(keys, "expectedAmmoRevision", "expectedAmmoEntry", "expectedRangedItemGuid")
-	} else {
-		keys = append(keys, "equipmentSlot", "expectedEquippedItemGuid")
+	methodName := capability
+	keys := []string{"sessionId", "requestId", "expectedRevision", "expectedInventoryRevision", "source"}
+	switch capability {
+	case "select_ammo":
+		keys = append(keys, "expectedEquipmentRevision", "expectedAmmoRevision", "expectedAmmoEntry", "expectedRangedItemGuid")
+	case "equip_bag":
+		methodName = "equip"
+		keys = append(keys, "equipmentSlot", "expectedContainerGuid")
+	case "equip_gear":
+		keys = append(keys, "expectedEquipmentRevision", "equipmentSlot", "expectedEquippedItemGuid")
+		if _, ok := action["expectedOffhandItemGuid"]; ok {
+			keys = append(keys, "expectedOffhandItemGuid")
+		}
 	}
 	for _, key := range keys {
 		params[key] = action[key]
@@ -40,20 +48,27 @@ func (p *SessionPolicy) resolveOwnedEquipment(action map[string]any, capability 
 		return PolicyDispatch{}, err
 	}
 	var requestID string
-	if capability == "select_ammo" {
+	switch capability {
+	case "select_ammo":
 		value := &inventoryv1.SelectAmmoRequest{}
 		if err = protojson.Unmarshal(raw, value); err != nil || value.Source == nil || value.Source.ItemGuid == 0 || value.Source.StackCount == 0 || value.RequestId == "" || value.ExpectedRevision == 0 || value.ExpectedInventoryRevision == 0 || value.ExpectedEquipmentRevision == 0 || value.ExpectedRangedItemGuid == 0 || value.ExpectedAmmoRevision == 0 {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact ammo selection request required")
 		}
 		requestID = value.RequestId
-	} else {
+	case "equip_bag":
+		value := &inventoryv1.EquipRequest{}
+		if err = protojson.Unmarshal(raw, value); err != nil || value.Source == nil || value.Source.ItemGuid == 0 || value.Source.StackCount != 1 || value.RequestId == "" || value.ExpectedRevision == 0 || value.ExpectedInventoryRevision == 0 || value.EquipmentSlot < 19 || value.EquipmentSlot > 22 {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact bag equipment request required")
+		}
+		requestID = value.RequestId
+	case "equip_gear":
 		value := &inventoryv1.EquipGearRequest{}
 		if err = protojson.Unmarshal(raw, value); err != nil || value.Source == nil || value.Source.ItemGuid == 0 || value.Source.StackCount != 1 || value.RequestId == "" || value.ExpectedRevision == 0 || value.ExpectedInventoryRevision == 0 || value.ExpectedEquipmentRevision == 0 {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact equipment request required")
 		}
 		requestID = value.RequestId
 	}
-	inst, method, err := p.manager.lookup("buddy-inventory", capability, true)
+	inst, method, err := p.manager.lookup("buddy-inventory", methodName, true)
 	if err != nil {
 		return PolicyDispatch{}, err
 	}
