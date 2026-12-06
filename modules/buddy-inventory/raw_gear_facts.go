@@ -36,6 +36,7 @@ func (s *Service) RawGearFacts(_ context.Context, _ *emptypb.Empty) (*inventoryv
 			ClassKnown: facts.ClassKnown, ClassId: facts.ClassId,
 			RaceKnown: facts.RaceKnown, RaceId: facts.RaceId,
 			LevelKnown: facts.LevelKnown, Level: facts.Level, Templates: facts.Templates,
+			References: facts.References, SkillsKnown: facts.SkillsKnown, SkillsRevision: facts.SkillsRevision, SkillsComplete: facts.SkillsComplete, Skills: facts.Skills,
 		}
 	}
 	// Clone while holding mu: no returned nested message, map, or slice aliases

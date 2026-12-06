@@ -3,6 +3,7 @@ package warcraftbuddy.inventory.v1;
 option go_package = "github.com/agent-wow/agent-wow/modules/buddy-inventory/api;inventoryv1";
 import "api/module/v1/session.proto";
 import "google/protobuf/empty.proto";
+import "google/protobuf/struct.proto";
 import "modules/buddy-world/world.proto";
 import "modules/buddy-actions/actions.proto";
 import "modules/buddy-trade/trade.proto";
@@ -156,6 +157,9 @@ message GearContext {
   map<string,GearTemplate> templates = 7;
   string policy_revision = 8;
   string policy_error = 9;
+  GearReferences references = 10;
+  bool skills_known = 11; uint64 skills_revision = 12; bool skills_complete = 13;
+  repeated warcraftbuddy.world.v1.SkillState skills = 14;
 }
 
 // Deployed State22 contract. New roll controls use their separate Roll* types.
@@ -280,6 +284,7 @@ message RollState {
   map<string,GearPlacements> gear_placements = 18;
   repeated warcraftbuddy.world.v1.InventoryBag inventory_bags = 19;
   bool inventory_known = 20; uint64 inventory_revision = 21;
+  GearReferences references = 22;
 }
 message RollRequest {
   string session_id = 1;
@@ -391,3 +396,15 @@ message GearPlacement {
  bool proficiency_known = 7; uint32 required_proficiency = 8; uint32 observed_proficiency = 9;
 }
 message GearPlacements { repeated GearPlacement placements = 1; }
+
+// Only relevant raw rows from the hash-pinned client reference. Map omission is
+// a missing definition, never proof of a zero effect. No instance is inferred.
+message GearReferences {
+ bool available = 1; uint32 build = 2; string index_sha256 = 3; string scope = 4;
+ map<string,google.protobuf.Struct> enchantments = 5;
+ map<string,google.protobuf.Struct> random_properties = 6;
+ map<string,google.protobuf.Struct> random_suffixes = 7;
+ map<string,google.protobuf.Struct> gems = 8;
+ map<string,google.protobuf.Struct> conditions = 9;
+ bool truncated = 10;
+}

@@ -114,7 +114,7 @@ func TestCompleteGearQueryPropertiesRetainHiddenNonzeroTerms(t *testing.T) {
 		binary.LittleEndian.PutUint32(raw[at+i*4:], uint32(i+1))
 	}
 	tail := len(raw) - 29*4
-	for _, i := range []int{7, 10, 12, 13, 14, 16, 18, 20, 22, 23, 26, 27} {
+	for _, i := range []int{7, 8, 9, 10, 12, 13, 14, 16, 18, 20, 22, 23, 26, 27} {
 		binary.LittleEndian.PutUint32(raw[tail+i*4:], uint32(i+1))
 	}
 	m, e := parseItemMetadata(raw)
@@ -122,7 +122,7 @@ func TestCompleteGearQueryPropertiesRetainHiddenNonzeroTerms(t *testing.T) {
 		t.Fatal(e)
 	}
 	p := gearTemplate(m).QueryProperties
-	if !p.Known || p.RequiredSpell != 14 || p.MaxCount != 19 || p.BlockValue != 8 || p.ItemSet != 11 || p.Area != 13 || p.Map != 14 || p.BagFamily != 15 || p.ItemLimitCategory != 28 || len(p.SocketColors) != 3 || p.SocketColors[0] != 17 || p.SocketBonus != 23 || p.GemProperties != 24 || len(p.PrefixWords) != 22 || len(p.TrailingWords) != 29 {
+	if !p.Known || p.RequiredSpell != 14 || p.MaxCount != 19 || p.BlockValue != 10 || p.ItemSet != 11 || p.Area != 13 || p.Map != 14 || p.BagFamily != 15 || p.ItemLimitCategory != 28 || len(p.SocketColors) != 3 || p.SocketColors[0] != 17 || p.SocketBonus != 23 || p.GemProperties != 24 || len(p.PrefixWords) != 22 || len(p.TrailingWords) != 29 {
 		t.Fatal("full query property projection lost facts", p)
 	}
 	if gearTemplate(m).ComparisonPropertiesKnown {
