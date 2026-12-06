@@ -162,7 +162,7 @@ func (s *Service) observe(ctx context.Context, query *inventoryv1.DiscoverReques
 		}
 	}
 	s.mu.Unlock()
-	if e == nil && (needAuras || hasOffhand(w)) {
+	if e == nil && (needAuras || needsTitanGrip(w)) {
 		toolkit := &actionsv1.SpellToolkitState{}
 		if s.invoke(ctx, "buddy-actions", "spell_toolkit", &emptypb.Empty{}, toolkit) == nil && toolkit.SessionId == s.state.SessionId && toolkit.SelfGuid == s.selfGUID {
 			grip = observedTitanGrip(toolkit, s.state.SessionId, s.selfGUID)
@@ -704,7 +704,7 @@ func (s *Service) run(op *operation) {
 	}
 	s.mu.Lock()
 	preRenewSelf := s.view.w.Self
-	checkGrip := op.receipt.Kind == "equip_gear" && op.receipt.EquipmentSlot == mainhandSlot && hasOffhand(s.view.w)
+	checkGrip := op.receipt.Kind == "equip_gear" && (op.receipt.EquipmentSlot == offhandSlot || op.receipt.EquipmentSlot == mainhandSlot && hasOffhand(s.view.w))
 	s.mu.Unlock()
 	// Owner labels alone cannot prove that our exact token still owns the
 	// controller. A replacement trade lease must not authorize this old write.

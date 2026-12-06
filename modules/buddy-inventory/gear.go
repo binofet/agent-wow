@@ -172,7 +172,7 @@ func (s *Service) gearFactsLocked(i *worldv1.BackpackSlot) *inventoryv1.GearItem
 	}
 	m := s.metadata[i.Entry]
 	out.Placements = gearPlacements(s.view.w, m, equipment, s.metadata, s.titanGrip, i)
-	for _, slot := range gearDestinationSlots(s.view.w, m, equipment, s.metadata) {
+	for _, slot := range gearDestinationSlotsWithGrip(s.view.w, m, equipment, s.metadata, s.titanGrip) {
 		row := &inventoryv1.GearDestination{EquipmentSlot: slot, ExpectedEquippedItemGuid: equipment[slot].ItemGuid}
 		row.BlockedReason = s.exactGearDestinationLocked(i, slot, equipment, 0)
 		row.Eligible = row.BlockedReason == ""
@@ -187,7 +187,7 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 		return "complete_owned_item_metadata_pending"
 	}
 	allowed := false
-	for _, candidate := range gearDestinationSlots(s.view.w, m, equipment, s.metadata) {
+	for _, candidate := range gearDestinationSlotsWithGrip(s.view.w, m, equipment, s.metadata, s.titanGrip) {
 		allowed = allowed || candidate == slot
 	}
 	if !allowed {
@@ -196,13 +196,13 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 	proficiency := m.weaponProficiency()
 	if m.shield() {
 		proficiency = shieldSkill
-		if !knownOneHandedOrEmpty(equipment[mainhandSlot], s.metadata) {
+		if !knownOffhandCompatibleMain(equipment[mainhandSlot], s.metadata, s.titanGrip) {
 			return "shield_requires_known_empty_or_one_handed_mainhand"
 		}
 	} else if m.class == 4 && m.subclass >= 1 && m.subclass <= 4 {
 		proficiency = [5]uint32{0, 415, 414, 413, 293}[m.subclass]
 	}
-	if m.inventoryType == 23 && !knownOneHandedOrEmpty(equipment[mainhandSlot], s.metadata) {
+	if m.inventoryType == 23 && !knownOffhandCompatibleMain(equipment[mainhandSlot], s.metadata, s.titanGrip) {
 		return "held_item_requires_known_empty_or_one_handed_mainhand"
 	}
 	if reason := gearUsability(s.view.w, m, proficiency); reason != "" {
