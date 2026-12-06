@@ -98,9 +98,10 @@ func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *te
 		SessionID: fallbackSession, ActionID: healID, Outcome: behavior.ActionNotDispatched}}); err != nil {
 		t.Fatal(err)
 	}
-	// Native positive clearance settles unverified, never as own spell success.
+	// A later execution receipt can settle the press without attributing the
+	// aura removal to it. Natural clearance alone would retain its UNKNOWN.
 	if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
-		Payload: map[string]any{"capability": "fear_break", "target_guid": obs.SelfGuid, "spell_id": 59752, "aura_revision": "1", "effect_observed": false}}}); err != nil {
+		Payload: map[string]any{"capability": "fear_break", "target_guid": obs.SelfGuid, "spell_id": 59752, "aura_revision": "1", "server_cast_go": true, "effect_observed": false}}}); err != nil {
 		t.Fatal(err)
 	}
 	obs.Support.ControlRecovery.Fleeing = false
