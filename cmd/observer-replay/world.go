@@ -172,7 +172,9 @@ func (s *playbackServer) serveWorld(ctx context.Context, conn net.Conn) (retErr 
 }
 
 func (s *playbackServer) playWorld(ctx context.Context, world *worldWire) error {
+	parent := ctx
 	ctx, cancel := context.WithCancelCause(ctx)
+	ctx = context.WithValue(ctx, followParentContextKey{}, parent)
 	defer cancel(nil)
 	world.navContext = ctx
 	playback := make(chan error, 1)
@@ -183,7 +185,7 @@ func (s *playbackServer) playWorld(ctx context.Context, world *worldWire) error 
 			_ = world.Close()
 		}
 	}()
-	err := receiveViewer(world)
+	err := followSocketWriteError(ctx, receiveViewer(world))
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 		cancel(errObservedViewerDisconnected)
 	} else {
