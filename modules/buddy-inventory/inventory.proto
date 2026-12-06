@@ -3,6 +3,7 @@ package warcraftbuddy.inventory.v1;
 option go_package = "github.com/agent-wow/agent-wow/modules/buddy-inventory/api;inventoryv1";
 import "api/module/v1/session.proto";
 import "google/protobuf/empty.proto";
+import "google/protobuf/struct.proto";
 import "modules/buddy-world/world.proto";
 import "modules/buddy-actions/actions.proto";
 import "modules/buddy-trade/trade.proto";
@@ -64,6 +65,8 @@ message Operation {
   bool ammo_confirmed = 33;
   ItemEnhancementApplication enhancement = 34;
   GemSocketApplication socketing = 35;
+  uint64 displaced_offhand_item_guid = 36;
+  ItemRef stowed_offhand = 37;
 }
 message State {
   string session_id = 1;
@@ -130,6 +133,12 @@ message GearTemplate {
   uint32 flags = 14; uint32 flags2 = 15; bool has_spell = 16;
   uint32 scaling_distribution = 17; uint32 scaling_value = 18;
   uint32 required_level = 19;
+  repeated GearItemSpell item_spells = 20;
+  bool item_spells_known = 21;
+  float range_modifier = 22; uint32 ammo_type = 23;
+  bool weapon_comparison_known = 24;
+  bool comparison_properties_known = 25;
+  GearQueryProperties query_properties = 26;
 }
 message GearDestination {
   uint32 equipment_slot = 1; uint64 expected_equipped_item_guid = 2;
@@ -140,6 +149,7 @@ message GearItemFacts {
   bool durability_known = 3; uint32 durability = 4; uint32 max_durability = 5;
   repeated GearDestination destinations = 6;
   warcraftbuddy.world.v1.ItemEnhancementState enhancement_details = 7;
+  repeated GearPlacement placements = 8;
 }
 message GearContext {
   bool class_known = 1; uint32 class_id = 2;
@@ -147,6 +157,9 @@ message GearContext {
   map<string,GearTemplate> templates = 7;
   string policy_revision = 8;
   string policy_error = 9;
+  GearReferences references = 10;
+  bool skills_known = 11; uint64 skills_revision = 12; bool skills_complete = 13;
+  repeated warcraftbuddy.world.v1.SkillState skills = 14;
 }
 
 // Deployed State22 contract. New roll controls use their separate Roll* types.
@@ -196,6 +209,7 @@ message EquipGearRequest {
   string session_id = 1; string request_id = 2; uint64 expected_revision = 3; uint64 expected_inventory_revision = 4;
   ItemRef source = 5; uint32 equipment_slot = 6; uint64 expected_equipment_revision = 7;
   uint64 expected_equipped_item_guid = 8; bool require_conservative_upgrade = 9;
+  uint64 expected_offhand_item_guid = 10;
 }
 message SelectAmmoRequest {
   string session_id = 1; string request_id = 2; uint64 expected_revision = 3; uint64 expected_inventory_revision = 4;
@@ -265,6 +279,12 @@ message RollState {
   repeated warcraftbuddy.world.v1.SkillState skills = 14;
   repeated warcraftbuddy.trade.v1.ItemDetails metadata = 15;
   string reason = 16;
+  // Complete solicited templates for this same offer/equipment view only.
+  map<string,GearTemplate> gear_templates = 17;
+  map<string,GearPlacements> gear_placements = 18;
+  repeated warcraftbuddy.world.v1.InventoryBag inventory_bags = 19;
+  bool inventory_known = 20; uint64 inventory_revision = 21;
+  GearReferences references = 22;
 }
 message RollRequest {
   string session_id = 1;
@@ -329,4 +349,63 @@ message GroupRollResults {
   string session_id = 1;
   uint64 self_guid = 2;
   repeated ObservedRollResult results = 3;
+}
+
+// Item-query fields are observed realm template data. Definition fields below
+// come from the pinned client catalog, not an observed aura or an equip result.
+message GearItemSpell {
+  uint32 slot = 1; uint32 spell_id = 2; uint32 trigger = 3;
+  int32 charges = 4; int32 cooldown_ms = 5; uint32 category = 6;
+  int32 category_cooldown_ms = 7;
+  bool client_definition_known = 8; uint32 client_build = 9;
+  repeated uint32 attributes = 10;
+  repeated GearSpellEffect effects = 11;
+  uint32 duration_index = 12; repeated uint32 conditions = 13;
+  uint32 stances = 14; uint32 stances_not = 15; uint32 target_mask = 16;
+  uint32 focus = 17;
+}
+message GearSpellEffect {
+  uint32 kind = 1; uint32 aura = 2; int32 points = 3; int32 dice = 4;
+  int32 misc_value = 5; double per_level = 6;
+  uint32 target_a = 7; uint32 target_b = 8; uint32 trigger_spell = 9;
+  uint32 period_ms = 10; uint32 chain = 11; uint32 radius_index = 12;
+  uint32 item_type = 13;
+}
+
+// Exact complete query properties. Raw words preserve fields not yet interpreted
+// by policy; they never assert that a set, socket, proc or scale was valued.
+message GearQueryProperties {
+ bool known = 1; uint32 allowable_class = 2; uint32 allowable_race = 3;
+ uint32 item_level = 4; uint32 required_skill = 5; uint32 required_skill_rank = 6;
+ uint32 required_spell = 7; uint32 required_honor_rank = 8; uint32 required_city_rank = 9;
+ uint32 required_reputation_faction = 10; uint32 required_reputation_rank = 11;
+ uint32 max_count = 12; uint32 stackable = 13; uint32 container_slots = 14;
+ uint32 bonding = 15; uint32 item_set = 16; uint32 item_limit_category = 17;
+ repeated uint32 socket_colors = 18; uint32 socket_bonus = 19; uint32 gem_properties = 20;
+ uint32 block_value = 21; uint32 area = 22; uint32 map = 23; uint32 bag_family = 24;
+ uint32 duration = 25; uint32 start_quest = 26; uint32 lock_id = 27;
+ repeated uint32 prefix_words = 28; repeated uint32 trailing_words = 29;
+}
+message GearDisplacedItem { uint32 equipment_slot = 1; uint64 item_guid = 2; uint32 entry = 3; }
+// Describes a hypothetical placement, never ownership of an offered item or
+// authorization to dispatch. The normal exact source/lease checks still apply.
+message GearPlacement {
+ uint32 equipment_slot = 1; uint64 incumbent_item_guid = 2; uint32 incumbent_entry = 3;
+ repeated GearDisplacedItem displaced = 4;
+ bool mechanical_executable = 5; string blocked_reason = 6;
+ bool proficiency_known = 7; uint32 required_proficiency = 8; uint32 observed_proficiency = 9;
+  bool level_only_blocker = 10;
+}
+message GearPlacements { repeated GearPlacement placements = 1; }
+
+// Only relevant raw rows from the hash-pinned client reference. Map omission is
+// a missing definition, never proof of a zero effect. No instance is inferred.
+message GearReferences {
+ bool available = 1; uint32 build = 2; string index_sha256 = 3; string scope = 4;
+ map<string,google.protobuf.Struct> enchantments = 5;
+ map<string,google.protobuf.Struct> random_properties = 6;
+ map<string,google.protobuf.Struct> random_suffixes = 7;
+ map<string,google.protobuf.Struct> gems = 8;
+ map<string,google.protobuf.Struct> conditions = 9;
+ bool truncated = 10;
 }

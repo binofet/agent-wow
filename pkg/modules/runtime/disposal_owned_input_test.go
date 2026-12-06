@@ -247,7 +247,7 @@ func TestOwnedDisposalActualArmorHasRequiredDefaultBudgetDecision(t *testing.T) 
 		assertFollowFallbackState(t, host, before)
 	}
 	check("eligible", "known_worn_armor_dominates")
-	const score = "local gain=(candidate.armor or 0)-(current.armor or 0)"
+	const score = "local score=armor*armorWeight+block*blockWeight+dpsScore+capacity*capacityWeight"
 	if strings.Count(source, score) != 1 {
 		t.Fatal("expected the actual bundled armor scorer")
 	}

@@ -256,7 +256,7 @@ local function gray_armor(item,context,gear)
     end
     local discardFacts={itemGuid=source.itemGuid,enhancementsKnown=facts.enhancementsKnown,hasEnhancements=facts.hasEnhancements,
         durabilityKnown=facts.durabilityKnown,durability=zero(facts.durability),maxDurability=zero(facts.maxDurability)}
-    local upgrade,gain,reason=gear.compare(replacement,worn,item,discardFacts,{minimum_score_gain=-1,
+    local upgrade,gain,reason=gear.compare(replacement,worn,item,discardFacts,{minimum_score_gain=-1,require_dominance=true,
         allow_enhanced_comparison=false,allow_unknown_enhancements=false,allow_special_templates=false,require_usable_durability=true})
     if type(upgrade)~="boolean" or type(gain)~="number" or gain~=gain or gain-gain~=0 or type(reason)~="string" or #reason>128 then
         return result("unknown","shared_armor_comparison_invalid")

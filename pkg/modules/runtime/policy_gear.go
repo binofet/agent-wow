@@ -83,7 +83,7 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 			if !ok || !sameJSONItemRef(expected, source) {
 				continue
 			}
-			slot, slotOK := jsonUint(row["gearEquipmentSlot"], 18)
+			slot, slotOK := jsonUint(row["gearEquipmentSlot"], 22)
 			old, oldOK := jsonGUID(row["expectedEquippedItemGuid"])
 			if !slotOK || !oldOK {
 				continue
