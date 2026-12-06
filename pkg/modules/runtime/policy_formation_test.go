@@ -192,7 +192,7 @@ func TestPolicyFollowFormationReloadsInTheSameSession(t *testing.T) {
 	}
 
 	// A genuine action from this same bundle holds a pending reservation.
-	// Its uncertain result must suppress the independent formation refresh.
+	// The selected heal owns its turn; uncertainty does not own every later turn.
 	self.HealthKnown, self.Health, self.MaxHealth = true, 20, 100
 	obs.Spells["2050"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Capability: "heal"}
 	obs.Healing = &actionsv1.HealingOptionsResponse{SessionId: sid, HostOwned: true,
@@ -212,12 +212,16 @@ func TestPolicyFollowFormationReloadsInTheSameSession(t *testing.T) {
 	if receipt == nil || receipt.Outcome != behavior.ActionUnknown || vm.Status().Pending != 1 {
 		t.Fatal("the uncertain heal did not remain reserved", receipt, vm.Status())
 	}
+	healID := receipt.ActionID
 	obs.Healing = nil
 	self.Health = 100
 	sequence = observe()
 	pending, receipt := step(sequence, nil)
-	if receipt != nil || pending["followFormation"] != nil || len(goals) != 2 || vm.Status().Pending != 1 {
-		t.Fatal("a pending action leaked a formation refresh", pending, receipt, goals, vm.Status())
+	if receipt != nil || pending["followFormation"] == nil || len(goals) != 3 || vm.Status().Pending != 1 {
+		t.Fatal("old UNKNOWN prevented an independent formation goal", pending, receipt, goals, vm.Status())
+	}
+	if held := vm.Outstanding(); len(held) != 1 || held[0].ActionID != healID || held[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("following replaced the unanswered heal", held)
 	}
 }
 

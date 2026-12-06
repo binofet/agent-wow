@@ -121,8 +121,18 @@ func TestLyceumPackagedPolicyCastsAtObservedPack(t *testing.T) {
 				if _, err = p.Reload(ctx, source+"\n-- same actor", p.vm.Status().Revision); err != nil {
 					t.Fatal(err)
 				}
-				if _, r := step(); r != nil || len(cb.writes) != 1 || p.vm.Status().Pending != 1 {
-					t.Fatal("uncertain cast repeated", r, cb.writes)
+				if _, r := step(); r != nil && r.ActionID == receipt.ActionID {
+					t.Fatal("new role decision reused the uncertain operation", r, cb.writes)
+				}
+				_, pending := p.vm.Inspect()
+				found := false
+				for _, row := range pending {
+					if row.ActionID == receipt.ActionID && row.Outcome == behavior.ActionUnknown {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("new role decision erased the uncertain cast", pending)
 				}
 			} else if receipt.Outcome != behavior.ActionTransportAccepted {
 				t.Fatal(receipt)

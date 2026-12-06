@@ -227,8 +227,8 @@ func TestPolicyPortalCatchupReloadsInTheSameSession(t *testing.T) {
 		t.Fatal("a stale observation refreshed portal geometry", stale, receipt, err)
 	}
 
-	// A real self-heal proposal supersedes portal travel, and its uncertain
-	// receipt keeps the goal suppressed while the same reservation is pending.
+	// A self-heal wins its turn, while its unanswered result remains separate
+	// from a later independent portal goal.
 	self.Health = 20
 	obs.Spells["2050"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Capability: "heal"}
 	obs.Healing = &actionsv1.HealingOptionsResponse{SessionId: sid, HostOwned: true,
@@ -252,8 +252,11 @@ func TestPolicyPortalCatchupReloadsInTheSameSession(t *testing.T) {
 	obs.Healing, self.Health = nil, 100
 	sequence = observe()
 	pending, receipt, err := step(sequence, nil)
-	if err != nil || receipt != nil || pending["portalCatchup"] != nil || len(goals) != 2 || vm.Status().Pending != 1 {
-		t.Fatal("pending combat action refreshed portal travel", pending, receipt, err, vm.Status())
+	if err != nil || receipt != nil || pending["portalCatchup"] == nil || len(goals) != 3 || vm.Status().Pending != 1 {
+		t.Fatal("old UNKNOWN blocked independent portal travel", pending, receipt, err, vm.Status())
+	}
+	if held := vm.Outstanding(); len(held) != 1 || held[0].ActionID != healID || held[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("portal progress replaced the unanswered heal", held)
 	}
 	if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
 		SessionID: sid, ActionID: healID, Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "heal"},
@@ -282,7 +285,7 @@ func TestPolicyPortalCatchupReloadsInTheSameSession(t *testing.T) {
 	sequence = observe()
 	held, receipt, err := step(sequence, nil)
 	task, _ := held["task"].(map[string]any)
-	if err != nil || receipt != nil || held["portalCatchup"] != nil || len(goals) != 2 || task["phase"] != "waiting_for_owner_pull" {
+	if err != nil || receipt != nil || held["portalCatchup"] != nil || len(goals) != 3 || task["phase"] != "waiting_for_owner_pull" {
 		t.Fatal("active wait task leaked a portal goal", held, receipt, err)
 	}
 }

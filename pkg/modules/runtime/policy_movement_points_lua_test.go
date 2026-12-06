@@ -108,8 +108,12 @@ func TestMovementPointsFullAcceptedBundleCastThenEscapeThenResume(t *testing.T) 
 		t.Fatal(err)
 	}
 	unknown := pointObserve(t, vm, obs, "encounter")
-	if unknown.Output["action"] != nil || vm.Status().Pending != 1 {
-		t.Fatal("unknown cast was cleared or retried", unknown.Output, vm.Status())
+	newDefense, _ := unknown.Output["action"].(map[string]any)
+	if newDefense["capability"] != "offense" || newDefense["targetGuid"] != "100" || vm.Status().Pending != 1 {
+		t.Fatal("old UNKNOWN blocked independent defense or allowed new movement", unknown.Output, vm.Status())
+	}
+	if pending := vm.Outstanding(); len(pending) != 1 || pending[0].ActionID != id || pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("new defense erased the original UNKNOWN", pending)
 	}
 	if _, err := vm.Reload(context.Background(), source+"\n-- source handoff\n", vm.Status().Revision); err != nil {
 		t.Fatal(err)
