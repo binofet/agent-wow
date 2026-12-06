@@ -21,6 +21,7 @@ type parsedBodyUpdates struct {
 	receivedCoverage      receivedBodyCoverage
 	impulseCoverage       receivedBodyCoverage
 	rateCoverage          receivedBodyCoverage
+	settledRateCoverage   receivedBodyCoverage
 	rateMountRevision     uint64
 	ratePending           bool
 	canFlyPending         bool
@@ -144,8 +145,8 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 			u.ownHarmless++
 		}
 	}
-	// Only the forced-rate protocol may reuse the recorded point across a paired
-	// mount flag/display transition. Other physical consumers retain the barrier.
+	// A paired mount update changes pace, but does not change the measured
+	// point. Previous movement attempts and impulse tracking retain the barrier.
 	mount := objectUpdate && result == modcb.BodyUpdateMountState
 	if !sameBodyScope(u.rateCoverage.scope, scope) {
 		u.rateMountRevision = 0
@@ -171,6 +172,7 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	// Preserve separately committed positive receipts even when the other
 	// producer has already advanced the latest contiguous range past this one.
 	settledHarmless := result == waterWalkUnchanged || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
+	u.settledRateCoverage.observe(scope, objectUpdate, mount || settledHarmless)
 	coverageChanged := u.receivedCoverage.observe(scope, objectUpdate, settledHarmless)
 	// A confirmed forced trajectory can continue through nonspatial posture,
 	// but never borrow settled-only stun/channel/control recovery credit.
@@ -350,6 +352,16 @@ func (s *Session) writtenSelfReceiptsLocked(report *modv1.WorldPacket, current *
 		s.bodyUpdates.ownHarmless == current.MotionRevision-report.TransportScope.MotionRevision
 }
 
+func (u *parsedBodyUpdates) mountPositionCovered(before, current *modv1.TransportScope, stationary bool) bool {
+	if before.GetMotionRevision() >= u.rateMountRevision {
+		return false
+	}
+	if stationary {
+		return u.settledRateCoverage.covers(before, current)
+	}
+	return u.rateCoverage.covers(before, current)
+}
+
 // A pending non-displacing rate cannot cancel a previously verified server
 // impulse. Gameplay still requires bodyProof and the completed rate ACK.
 func (s *Session) protocolPoseRefusal(ctx context.Context, before, current *modv1.TransportScope) string {
@@ -417,6 +429,13 @@ func (s *Session) bodyInputReport(ctx context.Context, id string) (*modv1.WorldP
 			}
 		}
 		reason, pending := s.bodyProofLocked(ctx, report.TransportScope, scope)
+		// Only the fresh settled-source read above accepts this exact STOP
+		// as a starting position. Recheck outstanding orders, control and
+		// channel at the current scope before handing its original bytes back.
+		if modsession.IsSettledBodySource(ctx) && (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) &&
+			s.bodyUpdates.mountPositionCovered(report.TransportScope, scope, true) {
+			reason, pending = s.bodyProofLocked(ctx, scope, scope)
+		}
 		// Factual reads by the original writer can recover after the socket
 		// classified an owner's heartbeat ahead of an earlier World callback.
 		// Every intervening revision must have independently cleared self.
