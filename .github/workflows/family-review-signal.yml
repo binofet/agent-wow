@@ -1,0 +1,14 @@
+# Read-only notification; the trusted default-branch gate authenticates reviews.
+name: Family review signal
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+permissions: {}
+jobs:
+  signal:
+    if: github.repository == 'binofet/agent-wow'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Signal native review history changed
+        run: echo 'Review history changed; trusted default-branch gate must authenticate it.'
