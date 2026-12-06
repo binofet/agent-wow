@@ -224,7 +224,7 @@ func TestRangedPullCleanupDoesNotClearQueueOrChangeStandingFollow(t *testing.T) 
 }
 
 func TestRangedPullKeepsHealingAndRejectsForeignMovementOrUnknownPose(t *testing.T) {
-	for _, mode := range []string{"heal", "foreign", "unknown_pose"} {
+	for _, mode := range []string{"heal", "foreign", "unknown_pose", "missing_navigation", "missing_identity"} {
 		t.Run(mode, func(t *testing.T) {
 			p, o := armedRangedReturn(t)
 			switch mode {
@@ -242,6 +242,10 @@ func TestRangedPullKeepsHealingAndRejectsForeignMovementOrUnknownPose(t *testing
 				o.Navigation.MovementOwner.Owner = "other-task"
 			case "unknown_pose":
 				o.Players["4"].PositionKnown = false
+			case "missing_navigation":
+				o.Navigation = nil
+			case "missing_identity":
+				o.SelfGuid = 0
 			}
 			if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
 				t.Fatal("moved without owned known body", out)

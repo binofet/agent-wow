@@ -645,6 +645,9 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local players=obs.players or {}
     local self=players[obs.selfGuid]
     local bound=task.sessionId and task or task.requested
+    if task.kind=="ranged_pull" and (not id(obs.sessionId) or not guid(obs.selfGuid) or not guid(obs.visitId) or not number(obs.mapId)) then
+        return {status=status(task,"waiting_for_ranged_pull_context"),task=task,hold=true}
+    end
     if task.parentId and (task.uncertain or task.operation) then
         local phase=task.uncertain and "reconciling_movement_ownership" or "waiting_for_movement_ownership"
         return {status=status(task,phase),hold=true,task=task}
@@ -937,6 +940,7 @@ function M.step(...)
     if state.current and state.current.kind=="wait_here" then
         view.stationary,view.hold,view.task=true,true,state.current
     end
+    if state.current and state.current.kind=="ranged_pull" then view.hold,view.task=true,state.current end
     return view
 end
 
