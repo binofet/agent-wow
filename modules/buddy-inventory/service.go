@@ -495,7 +495,7 @@ func (s *Service) gateLocked(op *operation, leased bool) string {
 		return "inventory_revision_changed"
 	}
 	source, ok := s.view.source(r.Source)
-	if !ok || r.Kind != "equip" && r.Kind != "select_ammo" && r.Kind != "apply_item_enhancement" && !s.ordinaryBagLocked(source.Bag) {
+	if !ok || r.Kind != "equip" && r.Kind != "equip_gear" && r.Kind != "select_ammo" && r.Kind != "apply_item_enhancement" && !s.ordinaryBagLocked(source.Bag) {
 		return "exact_owned_source_changed_or_unsupported_bag"
 	}
 	m := s.metadata[source.Entry]

@@ -50,6 +50,82 @@ func carriedSlot(bag, slot uint32, guid uint64, entry, count uint32) *worldv1.Ba
 	return &worldv1.BackpackSlot{Bag: bag, Slot: slot, ItemGuid: guid, Entry: entry, StackCount: count, MetadataKnown: guid != 0}
 }
 
+func TestGearFromSpecializedBagProjectsAndExecutesTheSameSwap(t *testing.T) {
+	const family = uint32(128) // engineering supplies
+	for _, tc := range []struct {
+		name                       string
+		candidate, displaced       uint32
+		bagKnown, destinationEmpty bool
+		wantReason                 string
+	}{
+		{"both items fit", family, family, true, false, ""},
+		{"empty equipment", family, 0, true, true, ""},
+		{"displaced item cannot return", family, 0, true, false, "displaced_item_cannot_return_to_source_bag"},
+		{"candidate family conflicts", 32, family, true, false, "owned_item_source_bag_family_incompatible"},
+		{"source container metadata missing", family, family, false, false, "owned_item_source_bag_family_unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := fixtureGear(t, !tc.destinationEmpty)
+			bag := f.w.InventoryBags[1]
+			bag.ContainerGuid, bag.Entry, bag.MetadataKnown, bag.SlotCount = wornBagGUID, 50200, true, 1
+			source := f.w.InventoryBags[0].Slots[2]
+			f.w.InventoryBags[0].Slots[2] = carriedSlot(0, 2, 0, 0, 0)
+			source.Bag, source.Slot = 1, 0
+			bag.Slots = []*worldv1.BackpackSlot{source}
+			s.metadata[bag.Entry] = itemMetadata{known: tc.bagKnown, entry: bag.Entry, class: 1, subclass: 4, inventoryType: 18, containerSlots: 1}
+			s.queried[bag.Entry] = true
+			in, old := s.metadata[source.Entry], s.metadata[47]
+			in.bagFamily, old.bagFamily = tc.candidate, tc.displaced
+			s.metadata[source.Entry], s.metadata[47] = in, old
+			st := stateInventory(t, s)
+			var facts *inventoryv1.GearItemFacts
+			for _, row := range st.Items {
+				if row.Item.ItemGuid == source.ItemGuid {
+					facts = row.GearFacts
+				}
+			}
+			if len(facts.GetPlacements()) != 1 || len(facts.GetDestinations()) != 1 {
+				t.Fatal("expected one placement and its legacy destination", facts)
+			}
+			p, dest := facts.Placements[0], facts.Destinations[0]
+			if p.MechanicalExecutable != (tc.wantReason == "") || dest.Eligible != p.MechanicalExecutable || p.BlockedReason != tc.wantReason || dest.BlockedReason != tc.wantReason {
+				t.Fatal("owned placement disagrees with physical destination", p, dest)
+			}
+			// An incoming loot offer has no owned source bag yet.
+			eq, _ := equipmentView(s.view)
+			if hypothetical := gearPlacements(f.w, in, eq, s.metadata, gripUnknown, nil)[0]; !hypothetical.MechanicalExecutable {
+				t.Fatal("unowned offer inherited a carried item's family constraint", hypothetical)
+			}
+			r := &inventoryv1.EquipGearRequest{SessionId: "body", RequestId: "equip-special-source", Source: ref(source), EquipmentSlot: 6,
+				ExpectedRevision: st.Revision, ExpectedInventoryRevision: st.InventoryRevision, ExpectedEquipmentRevision: st.EquipmentRevision, ExpectedEquippedItemGuid: st.Equipment[6].ItemGuid}
+			f.afterSend = func(*modv1.SendPacketRequest) {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				previous := f.w.SelfEquipment[6]
+				bag.Slots[0] = carriedSlot(1, 0, previous.ItemGuid, previous.Entry, previous.StackCount)
+				f.w.SelfEquipment[6] = &worldv1.EquipmentSlotState{Slot: 6, SlotKnown: true, ItemGuid: source.ItemGuid, Entry: source.Entry, StackCount: 1, MetadataKnown: true}
+				f.w.InventoryRevision++
+				f.w.SelfEquipmentRevision++
+			}
+			if _, err := s.EquipGear(context.Background(), r); err != nil {
+				t.Fatal(err)
+			}
+			after := waitInventory(t, s)
+			op := after.Operation
+			if tc.wantReason != "" {
+				if op.Status != "BLOCKED" || op.Reason != tc.wantReason || op.TransportAttempted || len(f.packets) != 0 {
+					t.Fatal("unavailable placement dispatched", op, f.packets)
+				}
+				return
+			}
+			if op.Status != "CONFIRMED" || !op.InventoryConfirmed || !op.EquipmentConfirmed || !op.LeaseReleased || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGAutoequipItemSlot ||
+				after.Equipment[6].ItemGuid != source.ItemGuid || after.InventoryBags[1].Slots[0].ItemGuid != r.ExpectedEquippedItemGuid {
+				t.Fatal("swap did not conserve the worn and carried items", op, after.InventoryBags[1])
+			}
+		})
+	}
+}
+
 func filledBagFixture(t *testing.T) (*Service, *fakeInventory, *inventoryv1.EquipRequest) {
 	t.Helper()
 	s, f := fixtureInventory()

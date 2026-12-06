@@ -183,9 +183,6 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 	if !i.MetadataKnown || !m.known {
 		return "complete_owned_item_metadata_pending"
 	}
-	if i.StackCount != 1 || !s.ordinaryBagLocked(i.Bag) {
-		return "exact_single_owned_item_in_supported_bag_required"
-	}
 	allowed := false
 	for _, candidate := range gearDestinationSlots(s.view.w, m, equipment, s.metadata) {
 		allowed = allowed || candidate == slot
@@ -222,10 +219,10 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 	if !stow && expectedOffhand != 0 {
 		return "offhand_stow_not_applicable_to_current_equipment"
 	}
-	return gearSlotBlockReason(m, equipment, slot, s.metadata[equipment[slot].Entry])
+	return gearSlotBlockReason(s.view.w, m, equipment, slot, s.metadata, i)
 }
 
-func gearSlotBlockReason(m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, slot uint32, currentTemplate itemMetadata) string {
+func gearSlotBlockReason(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, slot uint32, templates map[uint32]itemMetadata, source *worldv1.BackpackSlot) string {
 	current := equipment[slot]
 	if otherSlot := otherPairedSlot[slot]; otherSlot != 0 && (m.flags&uniqueEquippedFlag != 0 || m.maxCount == 1) {
 		// SwapItem replaces the destination. Only the other slot stays equipped.
@@ -240,10 +237,10 @@ func gearSlotBlockReason(m itemMetadata, equipment [19]*worldv1.EquipmentSlotSta
 	if current.ItemGuid != 0 && (!current.MetadataKnown || current.StackCount != 1) {
 		return "displaced_owned_item_metadata_required"
 	}
-	if current.ItemGuid != 0 && !currentTemplate.known {
+	if current.ItemGuid != 0 && !templates[current.Entry].known {
 		return "displaced_item_template_pending"
 	}
-	return ""
+	return gearSourceBagReason(w, m, source, current, templates)
 }
 
 // ItemPackets::AutoEquipItemSlot carries a raw item GUID followed by one slot.
