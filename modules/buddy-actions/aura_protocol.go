@@ -174,6 +174,7 @@ func (s *Service) auraPacketLocked(op uint32, p []byte) (bool, error) {
 		}
 		if err == nil && guid>>48 == 0xf130 {
 			s.observeTargetProtectionLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
+			s.observeCastPressControlAuraLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
 			s.crowdControlAuraLocked(guid, updates, op == opcode.SMSGAuraUpdateAll)
 		}
 		if err == nil && (guid>>48 == 0xf130 || guid>>48 == 0xf150) {

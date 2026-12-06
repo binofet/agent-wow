@@ -84,6 +84,9 @@ func TestPolicySpellAnnotationsDoNotAuthorizePresses(t *testing.T) {
 	if _, err = p.resolveKnownSpell(map[string]any{"capability": "cancel_spell", "sessionId": p.vm.Status().SessionID, "selfGuid": "22", "spellId": float64(7386)}); err != nil {
 		t.Fatal("cancel required an old operation", err)
 	}
+	if _, err = p.resolveKnownSpell(map[string]any{"capability": "cast_spell", "sessionId": p.vm.Status().SessionID, "selfGuid": "22", "spellId": float64(7386), "followMount": "unavailable"}); err != nil {
+		t.Fatal("non-wire follow annotation vetoed cast", err)
+	}
 }
 
 func TestPolicySpellBatchKeepsEachPressToken(t *testing.T) {
@@ -134,5 +137,57 @@ func TestPolicySpellEffectRetainsExactFailureFacts(t *testing.T) {
 	outcome, payload, err := op.decodeEffect(body)
 	if err != nil || outcome != behavior.ActionFailed || payload["server_failure_known"] != true || payload["server_failure"] != uint32(47) || payload["cast_count"] != uint32(2) || payload["operation_revision"] != "1234" || payload["transport_outcome_unknown"] != true {
 		t.Fatal("native failure detail lost", outcome, payload, err)
+	}
+}
+
+func TestTypedBuffTokenWaitsForActualAuraThroughNormalTrailers(t *testing.T) {
+	m, native, cb := friendlyEncounterManager(t)
+	p, err := m.StartPolicy(context.Background(), `local issued=false;return {
+ on_event=function()return true end,
+ decide=function(f)if issued then return {}end;issued=true;return {action={capability="buff",sessionId=f.session_id,selfGuid="22",targetGuid="22",spellId=1243}}end,
+ export_state=function()return {version=1,data={issued=issued}}end,import_state=function(c)issued=c.data.issued;return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	_, r, err := p.Step(context.Background(), nil, nil)
+	if err != nil || r == nil || r.Outcome != behavior.ActionTransportAccepted || len(cb.writes) != 1 {
+		t.Fatal(r, err, cb.writes)
+	}
+	goPacket := append(spellFixturePackedGUID(22), spellFixturePackedGUID(22)...)
+	goPacket = append(goPacket, cb.writes[0].Payload[0])
+	goPacket = binary.LittleEndian.AppendUint32(goPacket, 1243)
+	goPacket = binary.LittleEndian.AppendUint32(goPacket, 0)
+	goPacket = binary.LittleEndian.AppendUint32(goPacket, 0)
+	goPacket = append(goPacket, 1)
+	goPacket = binary.LittleEndian.AppendUint64(goPacket, 22)
+	goPacket = append(goPacket, 0)
+	goPacket = binary.LittleEndian.AppendUint32(goPacket, 2)
+	goPacket = append(goPacket, spellFixturePackedGUID(22)...)
+	if _, err = native.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: goPacket}); err != nil {
+		t.Fatal(err)
+	}
+	poll := func() {
+		t.Helper()
+		if _, err := m.InvokeJSON(context.Background(), "buddy-actions.encounter_observation", nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.vm.Drain(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll()
+	if p.vm.Status().Pending != 1 {
+		t.Fatal("GO discarded the token before aura proof", p.vm.Status())
+	}
+	aura := append(spellFixturePackedGUID(22), 8)
+	aura = binary.LittleEndian.AppendUint32(aura, 1243)
+	aura = append(aura, 0x19, 30, 1)
+	if _, err = native.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGAuraUpdate, Payload: aura}); err != nil {
+		t.Fatal(err)
+	}
+	poll()
+	if p.vm.Status().Pending != 0 || len(cb.writes) != 1 {
+		t.Fatal("actual aura result lost or cast replayed", p.vm.Status(), cb.writes)
 	}
 }

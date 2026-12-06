@@ -14,9 +14,10 @@ import (
 )
 
 type supportAttempt struct {
-	buffProjection    *buffAttempt
-	effectAmbiguous   bool
-	effectLogConsumed bool
+	buffProjection     *buffAttempt
+	effectAmbiguous    bool
+	effectLogConsumed  bool
+	receiptScopeClosed bool
 
 	pressManaged bool
 	pressPacket  []byte

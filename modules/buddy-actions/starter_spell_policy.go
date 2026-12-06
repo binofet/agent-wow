@@ -282,7 +282,7 @@ func (s *Service) starterSelectionDecisionLocked(ctx context.Context, w *worldv1
 		return starterSpellDecision{}
 	}
 	output := s.starterSpells.decide(ctx, input, s.behavior)
-	if !s.fargodeepSelectionRevisionLocked(ctx) {
+	if !s.starterFargodeepCommandCurrentLocked(ctx) {
 		s.starterSpells.lastError = "Fargodeep policy revision changed after readiness"
 		return starterSpellDecision{}
 	}

@@ -13,8 +13,10 @@ func (s *Service) starterColdridgeCasterLocked(ctx context.Context, original *wo
 	if !current() {
 		return false
 	}
+	binding := s.practiceLifecycleBindingLocked(original)
+	quest := s.coldridgeGoal.questID
 	selected := s.starterColdridgeSpellDecisionLocked(ctx, original, target, aimed)
-	if !current() {
+	if !s.starterTaskCommandCurrentLocked(ctx, binding) || s.coldridgeGoal.questID != quest {
 		return false
 	}
 	if !selected.valid {

@@ -45,7 +45,7 @@ func TestColdridgeCasterLuaChoosesActualLearnedRankBeyondFixed686(t *testing.T) 
 	if lastCast(f) != coldridgeLearnedShadowBolt || countPackets(f, opcode.CMSGCastSpell) != 1 ||
 		countPackets(f, opcode.CMSGAttackswing) != 0 || !s.practicePullStarted || s.state.PracticePulls != 1 ||
 		op == nil || op.SpellId != coldridgeLearnedShadowBolt || op.TargetGuid != target.Guid || !op.TransportWritten ||
-		op.ServerCastGo || op.EffectObserved || s.nextAssist != s.now().Add(1500*time.Millisecond) || s.nextHeal != s.nextAssist ||
+		op.ServerCastGo || op.EffectObserved || !s.nextAssist.IsZero() || !s.nextHeal.IsZero() ||
 		s.state.ServerAssistGo != 0 || s.state.ShadowBoltDamageEvents != 0 || s.state.PracticeKills != 0 ||
 		cold182GoalQuest(f.world).ObjectiveCounts[0] != 2 {
 		t.Fatal("real shared rank choice was replaced by fixed686 or invented progress", s.stateLocked(), f.packets)
@@ -80,7 +80,7 @@ func TestColdridgeCasterLuaActualSharedRankEditChangesSameBodyCast(t *testing.T)
 		t.Fatal("initial real shared choice did not produce rank686 in this body", s.stateLocked(), f.packets)
 	}
 	practiceCasterConfirmObservedCast(t, s, target.Guid)
-	advance(s.nextAssist.Sub(s.now()))
+	advance(1500 * time.Millisecond)
 	if strings.Count(behaviors.StarterSpellSource, "all_ranks=true") != 1 {
 		t.Fatal("shared starter rank profile is no longer uniquely editable")
 	}
@@ -276,7 +276,7 @@ func TestColdridgeCasterLuaCallbacksCannotReplaceCurrentBinding(t *testing.T) {
 		s.Tick(context.Background())
 		s.Tick(context.Background())
 		practiceCasterConfirmObservedCast(t, s, target.Guid)
-		advance(s.nextAssist.Sub(s.now()))
+		advance(1500 * time.Millisecond)
 		cold182GoalQuest(f.world).ObjectiveCounts[0] = 10
 		f.world.Self.UnitFlags |= 0x80000
 		target.AttackVictimKnown, target.AttackVictimGuid, target.AttackAgeMs = true, s.selfGUID, 100
@@ -319,7 +319,7 @@ func TestColdridgeCasterLuaCompletedObjectiveFinishesOnlyProvenOwnFight(t *testi
 					target.AttackVictimGuid = 3
 				}
 			}
-			advance(s.nextAssist.Sub(s.now()))
+			advance(1500 * time.Millisecond)
 			s.Tick(context.Background())
 			want := 1
 			if proof == "own" {

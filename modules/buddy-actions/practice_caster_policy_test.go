@@ -63,8 +63,8 @@ func TestPracticeCasterLuaChoosesLearnedDamageBeyondFixedBaseline(t *testing.T) 
 			op := s.stateLocked().GetLastSpellOperation()
 			if lastCast(f) != best || countPackets(f, opcode.CMSGCastSpell) != 1 || countPackets(f, opcode.CMSGAttackswing) != 0 ||
 				op == nil || op.SpellId != best || op.TargetGuid != target.Guid || !op.TransportWritten || op.ServerCastGo || op.EffectObserved ||
-				s.nextAssist != s.now().Add(1500*time.Millisecond) || s.nextHeal != s.nextAssist ||
-				s.categoryReady[19] != s.now().Add(8*time.Second) || s.state.AssistDamageEvents != 0 {
+				!s.nextAssist.IsZero() || !s.nextHeal.IsZero() ||
+				!s.categoryReady[19].IsZero() || s.state.AssistDamageEvents != 0 {
 				t.Fatal("Practice bypassed shared Lua choice or exact catalog transport/cooldowns", s.stateLocked(), f.packets)
 			}
 		})
@@ -79,7 +79,7 @@ func TestPracticeCasterLuaReservesUnavailableLearnedHealAfterAuthorizedPull(t *t
 		t.Fatal("fixture did not complete the sufficiently funded initial quest pull", s.stateLocked(), f.packets)
 	}
 	practiceCasterConfirmObservedCast(t, s, target.Guid)
-	advance(s.nextAssist.Sub(s.now()))
+	advance(1500 * time.Millisecond)
 	ranks := s.learnedContractsLocked()
 	damageCost := spellCost(ranks[smite], f.world.Self)
 	healReserve := spellCost(ranks[lesserHeal], f.world.Self)
@@ -222,7 +222,7 @@ func practiceCasterSpellSelectionFrame(input map[string]any) bool {
 	return target && observed && spells
 }
 
-func TestPracticeCasterLuaFinalPolicyReadRevalidatesCurrentFacts(t *testing.T) {
+func TestPracticeCasterUsesOneLuaDecisionWithoutNativePermissionReread(t *testing.T) {
 	for _, class := range []uint32{8, 5} {
 		for _, mode := range []string{"mana", "body", "target", "quest", "cooldown", "policy"} {
 			t.Run(fmt.Sprintf("%d/%s", class, mode), func(t *testing.T) {
@@ -261,46 +261,42 @@ func TestPracticeCasterLuaFinalPolicyReadRevalidatesCurrentFacts(t *testing.T) {
 					return true, runtime.Status().Revision, out, err
 				}
 				s.Tick(context.Background())
-				if reads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 {
-					t.Fatal("Practice cast used a choice from before its final policy/native recheck", reads, s.stateLocked(), f.packets)
+				if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.AssistAttempts != 1 || lastCast(f) != best {
+					t.Fatal("native reread replaced Lua's selected rank", reads, s.stateLocked(), f.packets)
 				}
 			})
 		}
 	}
 }
 
-func TestPracticeCasterLuaFinalWorldReturnCannotExtendAuthority(t *testing.T) {
-	for _, class := range []uint32{8, 5} {
-		for _, mode := range []string{"lease", "context"} {
-			t.Run(fmt.Sprintf("%d/%s", class, mode), func(t *testing.T) {
-				s, f, _, _, advance := practiceCasterRig(t, class)
-				ctx, cancel := context.WithCancel(context.Background())
-				t.Cleanup(cancel)
-				runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-				reads := 0
-				s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
-					if practiceCasterSpellSelectionFrame(input) {
-						reads++
-					}
-					out, err := runtime.EvaluateContext(ctx, input)
-					return true, runtime.Status().Revision, out, err
-				}
-				// Reuse the native callback seam: binding World read first,
-				// final authority World read second, after the second Lua choice.
-				late := &starterWeaponFinalWorldSession{fakeSession: f, weaponReads: &reads, afterFinalWorld: func() {
-					if mode == "lease" {
+func TestPracticeCasterExplicitStopOrExpiryDuringLuaChoiceDoesNotDispatch(t *testing.T) {
+	for _, mode := range []string{"stop", "lease", "context"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _, _, advance := practiceCasterRig(t, 8)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
+			selected := false
+			s.starterSpells.remote = func(call context.Context, input map[string]any) (bool, string, map[string]any, error) {
+				out, err := runtime.EvaluateContext(call, input)
+				if practiceCasterSpellSelectionFrame(input) {
+					selected = true
+					switch mode {
+					case "stop":
+						s.stopPracticeLocked(context.Background(), "explicit_owner_stop")
+					case "lease":
 						advance(11 * time.Minute)
-					} else {
+					case "context":
 						cancel()
 					}
-				}}
-				s.session = late
-				s.Tick(ctx)
-				if reads != 2 || late.finalWorldReads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 {
-					t.Fatal("last World response extended revoked Practice authority", reads, late.finalWorldReads, s.stateLocked(), f.packets)
 				}
-			})
-		}
+				return true, runtime.Status().Revision, out, err
+			}
+			s.Tick(ctx)
+			if !selected || countPackets(f, opcode.CMSGCastSpell) != 0 {
+				t.Fatal("a real owner stop/expiry was ignored after Lua selection", selected, s.stateLocked(), f.packets)
+			}
+		})
 	}
 }
 

@@ -9,7 +9,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"strings"
 	"testing"
@@ -77,51 +76,40 @@ func TestHostEncounterWriterRequiresUsableVisitWithoutNativeTargetFallbackOnExpi
 	assertNoAutonomousOffense(t, s, f)
 }
 
-func TestExactEncounterDispatchRequiresCurrentLeaseAndWorldVisit(t *testing.T) {
+func TestEncounterLeaseAndVisitDoNotVetoSelectedSpellPress(t *testing.T) {
 	for _, scenario := range []string{"matching active visit", "explicit release", "expired lease", "proposal from old visit", "Actions transferred", "World transferred"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, request, advance := exactOffenseFixture(t)
 			activateEncounterWriter(t, s, f)
-			proposalVisit := uint64(1)
 			switch scenario {
 			case "explicit release":
-				if _, err := s.RenewPolicyEncounterLease(encounterHostContext(testEncounterKey, 1), wrapperspb.UInt64(0)); err != nil {
-					t.Fatal(err)
-				}
+				_, _ = s.RenewPolicyEncounterLease(encounterHostContext(testEncounterKey, 1), wrapperspb.UInt64(0))
 			case "expired lease":
 				advance(encounterLeaseDuration)
 			case "proposal from old visit":
-				s.encounterVisit.revision, f.world.VisitRevision = 2, 2
-				if _, err := s.RenewPolicyEncounterLease(encounterHostContext(testEncounterKey, 2), wrapperspb.UInt64(2)); err != nil {
-					t.Fatal(err)
-				}
+				s.encounterVisit.revision = 2
+				f.world.VisitRevision = 2
 			case "Actions transferred":
 				encounterTestPacket(t, s, opcode.SMSGTransferPending, make([]byte, 4))
 			case "World transferred":
 				f.world.VisitRevision++
 			}
+			// These are two distinct intentional calls, regardless of gameplay lease.
+			if _, err := s.CastOffense(context.Background(), request); err != nil {
+				t.Fatal(err)
+			}
 			ctx := modcb.WithPolicySpell(context.Background(), strings.Repeat("c", 64))
-			ctx = modcb.WithPolicyEncounterAccess(ctx, testEncounterKey, proposalVisit)
+			ctx = modcb.WithPolicyEncounterAccess(ctx, testEncounterKey, 1)
 			md, _ := metadata.FromOutgoingContext(ctx)
 			ctx = metadata.NewIncomingContext(context.Background(), md)
-			if scenario == "matching active visit" {
-				if _, err := s.CastOffense(context.Background(), request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-					t.Fatal("unattributed offense competed with the active writer", err, f.packets)
-				}
-			}
 			got, err := s.CastOffense(ctx, request)
-			if scenario == "matching active visit" {
-				if err != nil || !got.GetCastPending() || countPackets(f, opcode.CMSGCastSpell) != 1 {
-					t.Fatal("active host could not cast", got, err, f.packets)
-				}
-				advance(encounterLeaseDuration)
-				s.Tick(context.Background())
-				got, err = s.Status(context.Background(), &emptypb.Empty{})
-				if err != nil || !got.GetCastPending() || countPackets(f, opcode.CMSGCastSpell) != 1 {
-					t.Fatal("fallback interrupted the outstanding Lua cast", got, err, f.packets)
-				}
-			} else if status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal("obsolete hostile proposal reached the game transport", got, err, f.packets)
+			if err != nil || !got.GetLastSpellOperation().GetTransportWritten() || countPackets(f, opcode.CMSGCastSpell) != 2 {
+				t.Fatal("observation/lease vetoed selected press", got, err, f.packets)
+			}
+			advance(encounterLeaseDuration)
+			s.Tick(context.Background())
+			if countPackets(f, opcode.CMSGCastSpell) != 2 {
+				t.Fatal("lease expiry replayed a press", f.packets)
 			}
 		})
 	}
@@ -143,18 +131,18 @@ func TestEncounterLeaseNeverReinstallsNativeCrowdControlPreparation(t *testing.T
 		t.Fatal("retired CC controller blocked the valid writer", err)
 	}
 	request.Approach = false
-	if _, err := s.Polymorph(ctx, request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-		t.Fatal("untagged exact cast competed with active writer", err, f.packets)
+	if _, err := s.Polymorph(ctx, request); err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("lease vetoed an explicit cast", err, f.packets)
 	}
 	for _, cancel := range []bool{false, true} {
 		request.Approach, request.Cancel = !cancel, cancel
-		if _, err := s.Polymorph(ctx, request); status.Code(err) != codes.InvalidArgument || len(f.packets) != 0 {
+		if _, err := s.Polymorph(ctx, request); status.Code(err) != codes.InvalidArgument || len(f.packets) != 1 {
 			t.Fatal("legacy preparation/cancel reached native task state", err, f.packets)
 		}
 	}
 	advance(encounterLeaseDuration)
 	s.Tick(ctx)
-	if len(f.packets) != 0 {
+	if len(f.packets) != 1 {
 		t.Fatal("lease expiry authored CC preparation or cast", f.packets)
 	}
 	// Expiry does not remove the reusable exact primitive from an otherwise idle

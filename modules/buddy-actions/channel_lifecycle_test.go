@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"google.golang.org/grpc/metadata"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +105,24 @@ func TestChannelLifecycleForeignMalformedDuplicateAndExpiryStayMechanical(t *tes
 		t.Fatal("expiry replayed a spell or moved", f.packets)
 	}
 }
+func pendingButtonChannelFixture(t *testing.T, spell uint32, target uint64, channel bool) (*Service, *fakeSession, func(time.Duration)) {
+	t.Helper()
+	s, f, advance := genericCastRig(t)
+	s.applySpellbookLocked(map[uint32]bool{spell: true})
+	r := genericRequest(s, spell)
+	if target != 0 {
+		r.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: target}
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat("c", 64)))
+	if _, err := s.CastSpell(ctx, r); err != nil || len(f.packets) != 1 {
+		t.Fatal("actual original button fixture", err)
+	}
+	f.packets = nil // The original cast wire is qualified above; focus the following assertions on cancel wire.
+	return s, f, advance
+}
+func cancellationContext(token string) context.Context {
+	return metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat(token, 64)))
+}
 func cancelOperation(s *Service, channel bool) *actionsv1.CancelSpellRequest {
 	op := s.supportOp
 	return &actionsv1.CancelSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: op.view.SpellId, ExpectedOperationRevision: op.view.OperationRevision, VisitId: op.view.VisitId, Channel: channel}
@@ -114,12 +134,12 @@ func TestCancelSpellNormalGroundCastAndChannelPacketsRetainOriginalCustody(t *te
 			if channel {
 				spell = 10
 			}
-			s, f, _ := pendingChannelFixture(t, spell, 0, channel)
+			s, f, _ := pendingButtonChannelFixture(t, spell, 0, channel)
 			if channel {
 				emitChannel(t, s, true, s.selfGUID, spell, 8000)
 			}
 			r := cancelOperation(s, channel)
-			if _, err := s.CancelSpell(context.Background(), r); err != nil {
+			if _, err := s.CancelSpell(cancellationContext("a"), r); err != nil {
 				t.Fatal(err)
 			}
 			want := uint32(opcode.CMSGCancelCast)
@@ -133,10 +153,10 @@ func TestCancelSpellNormalGroundCastAndChannelPacketsRetainOriginalCustody(t *te
 			if len(f.packets) != 1 || f.packets[0].Opcode != want || len(f.packets[0].Payload) != size || binary.LittleEndian.Uint32(f.packets[0].Payload[offset:]) != spell {
 				t.Fatal("wrong ordinary cancellation wire", f.packets)
 			}
-			if !s.state.CastPending || s.supportOp.view.ChannelEnded || !s.supportOp.view.CancelAttempted || !s.supportOp.view.CancelTransportWritten || s.supportOp.view.EffectObserved || s.supportOp.policySpellToken != "original-cast-token" {
+			if !s.state.CastPending || s.supportOp.view.ChannelEnded || !s.supportOp.view.CancelAttempted || !s.supportOp.view.CancelTransportWritten || s.supportOp.view.EffectObserved || s.supportOp.policySpellToken != strings.Repeat("c", 64) {
 				t.Fatal("cancel ACK erased original cast/effect ownership", s.stateLocked())
 			}
-			if _, err := s.CancelSpell(context.Background(), r); err != nil || len(f.packets) != 1 {
+			if _, err := s.CancelSpell(cancellationContext("a"), r); err != nil || len(f.packets) != 1 {
 				t.Fatal("same operation cancellation replayed", err, f.packets)
 			}
 			if channel {
@@ -154,32 +174,42 @@ type refusedCancelSession struct{ *fakeSession }
 func (f refusedCancelSession) SendPacket(context.Context, *modv1.SendPacketRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
 	return nil, modcb.PacketNotDispatchedError("core refused before cancellation transport")
 }
-func TestCancelSpellTypedNoWriteUnknownAndStaleIdentityNoReplay(t *testing.T) {
-	s, f, _ := pendingChannelFixture(t, 10, 0, true)
+func TestCancelSpellTypedNoWriteUnknownAndIdentityOrAnnotationCustody(t *testing.T) {
+	s, f, _ := pendingButtonChannelFixture(t, 10, 0, true)
 	emitChannel(t, s, true, s.selfGUID, 10, 8000)
 	r := cancelOperation(s, true)
 	s.session = refusedCancelSession{f}
-	if _, err := s.CancelSpell(context.Background(), r); !modcb.PacketWasNotDispatched(err) || s.supportOp.view.CancelAttempted || len(f.packets) != 0 {
-		t.Fatal("known no-write became unknown or consumed cancel", err, s.stateLocked())
+	if _, err := s.CancelSpell(cancellationContext("a"), r); !modcb.PacketWasNotDispatched(err) || s.supportOp.view.CancelAttempted || len(f.packets) != 0 {
+		t.Fatal("definite no-write became unknown", err)
 	}
 	s.session = f
 	f.failSend = true
-	if _, err := s.CancelSpell(context.Background(), r); err == nil || !s.supportOp.view.CancelOutcomeUnknown || !s.state.CastPending || len(f.packets) != 1 {
-		t.Fatal("actual unknown cancellation not retained", err, s.stateLocked())
+	out, err := s.CancelSpell(cancellationContext("b"), r)
+	if err != nil || !out.LastSpellOperation.CancelOutcomeUnknown || !s.supportOp.view.CancelOutcomeUnknown || !s.state.CastPending || len(f.packets) != 1 {
+		t.Fatal("unknown cancel lost original custody", out, err)
 	}
-	if _, err := s.CancelSpell(context.Background(), r); err != nil || len(f.packets) != 1 {
-		t.Fatal("unknown cancel replayed", err, f.packets)
+	if _, err := s.CancelSpell(cancellationContext("b"), r); err != nil || len(f.packets) != 1 {
+		t.Fatal("same operation replayed UNKNOWN", err)
 	}
-	for _, mutate := range []func(*actionsv1.CancelSpellRequest){func(r *actionsv1.CancelSpellRequest) { r.SessionId = "old" }, func(r *actionsv1.CancelSpellRequest) { r.SelfGuid++ }, func(r *actionsv1.CancelSpellRequest) { r.SpellId++ }, func(r *actionsv1.CancelSpellRequest) { r.ExpectedOperationRevision++ }, func(r *actionsv1.CancelSpellRequest) { r.VisitId++ }} {
+	for _, mutate := range []func(*actionsv1.CancelSpellRequest){func(r *actionsv1.CancelSpellRequest) { r.SessionId = "old" }, func(r *actionsv1.CancelSpellRequest) { r.SelfGuid++ }} {
 		bad := proto.Clone(r).(*actionsv1.CancelSpellRequest)
 		mutate(bad)
 		if _, err := s.CancelSpell(context.Background(), bad); err == nil || len(f.packets) != 1 {
-			t.Fatal("foreign/stale cancellation admitted", bad, err)
+			t.Fatal("foreign routing identity wrote", err)
+		}
+	}
+	f.failSend = false
+	for _, mutate := range []func(*actionsv1.CancelSpellRequest){func(r *actionsv1.CancelSpellRequest) { r.SpellId++ }, func(r *actionsv1.CancelSpellRequest) { r.ExpectedOperationRevision++ }, func(r *actionsv1.CancelSpellRequest) { r.VisitId++ }} {
+		press := proto.Clone(r).(*actionsv1.CancelSpellRequest)
+		mutate(press)
+		before := len(f.packets)
+		if _, err := s.CancelSpell(context.Background(), press); err != nil || len(f.packets) != before+1 {
+			t.Fatal("optional annotation vetoed distinct cancel", err)
 		}
 	}
 	emitChannel(t, s, false, s.selfGUID, 0, 0)
 	if s.state.CastPending || !s.supportOp.view.ChannelEnded || s.supportOp.view.EffectObserved {
-		t.Fatal("real end failed to settle unknown cast honestly", s.stateLocked())
+		t.Fatal("actual end did not settle honestly", s.stateLocked())
 	}
 }
 
@@ -249,10 +279,11 @@ func TestCancelSpellSameSIDModuleRecreationCannotReuseOperationRevision(t *testi
 	if next.supportOp.view.OperationRevision == stale.ExpectedOperationRevision {
 		t.Fatal("module recreation reused cancellation identity")
 	}
-	if _, err := next.CancelSpell(context.Background(), stale); err == nil || len(f.packets) != 1 {
-		t.Fatal("old module cancellation touched new cast", err, f.packets)
+	out, err := next.CancelSpell(context.Background(), stale)
+	if err != nil || len(f.packets) != 2 || out.LastSpellOperation.RelatedOperationRevision != 0 || next.supportOp.view.CancelAttempted {
+		t.Fatal("new cancel was vetoed or stale identity falsely correlated", out, err)
 	}
-	if _, err := next.CancelSpell(context.Background(), cancelOperation(next, false)); err != nil || len(f.packets) != 2 {
+	if _, err := next.CancelSpell(context.Background(), cancelOperation(next, false)); err != nil || len(f.packets) != 3 {
 		t.Fatal("current exact cancellation unavailable", err, f.packets)
 	}
 }
@@ -318,8 +349,9 @@ func TestChannelLifecycleValidVisitBoundaryRetiresOldCastWithoutInventingEnd(t *
 			if _, err := s.CastSpell(context.Background(), r); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.CancelSpell(context.Background(), stale); err == nil || len(f.packets) != 2 || !s.state.CastPending {
-				t.Fatal("prior visit cancel touched new cast", err, f.packets, s.stateLocked())
+			current := s.supportOp
+			if _, err := s.CancelSpell(context.Background(), stale); err != nil || len(f.packets) != 3 || !s.state.CastPending || current.view.CancelAttempted {
+				t.Fatal("stale annotation vetoed press or falsely annotated new operation", err, s.stateLocked())
 			}
 		})
 	}

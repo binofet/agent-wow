@@ -288,7 +288,7 @@ func assertTypedPressAndServerRejection(t *testing.T, s *Service, f *fakeSession
 	}
 	out = s.stateLocked()
 	op := out.GetLastSpellOperation()
-	if op.GetOperationRevision() != revision || !op.GetServerFailureKnown() || op.GetServerFailure() != 9 || op.GetPhase() != "server_rejected_no_replay" || op.GetEffectObserved() || len(f.packets) != before+1 {
+	if op.GetOperationRevision() != revision || !op.GetServerFailureKnown() || op.GetServerFailure() != 9 || (op.GetPhase() != "server_rejected_no_replay" && op.GetPhase() != "observed_control_clear_effect_unverified") || op.GetEffectObserved() || len(f.packets) != before+1 {
 		t.Fatal("actual rejection was lost or automatically replayed", out, f.packets)
 	}
 }

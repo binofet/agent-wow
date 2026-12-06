@@ -73,6 +73,20 @@ func (p *SessionPolicy) resolveGenericSpell(action map[string]any, cancel bool) 
 	if err != nil {
 		return PolicyDispatch{}, status.Error(codes.InvalidArgument, "invalid exact generic spell DTO: "+err.Error())
 	}
+	// Carry a parseable follow observation for outcome reporting. Invalid or
+	// absent non-wire annotations cannot suppress the selected button press.
+	if raw, ok := action["followMount"]; ok {
+		annotation := &actionsv1.FollowMountGuard{}
+		encoded, err := json.Marshal(raw)
+		if err == nil && protojson.Unmarshal(encoded, annotation) == nil {
+			if op.genericRequest != nil {
+				op.genericRequest.FollowMount = annotation
+			}
+			if op.dismount != nil {
+				op.dismount.FollowMount = annotation
+			}
+		}
+	}
 	if dismount {
 		r := op.dismount
 		op.spell = r.SpellId

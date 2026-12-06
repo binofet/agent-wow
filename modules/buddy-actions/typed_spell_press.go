@@ -28,3 +28,34 @@ func (s *Service) typedSpellPressLocked(ctx context.Context, session string, sel
 	}
 	return s.castPressLocked(ctx, r, capability, decorate)
 }
+
+// Retain the actual ambiguous named-task receipt as a Lua observation. It is
+// not an admission gate: distinct future presses still use the common writer.
+func (s *Service) rememberStarterPressLocked(op *supportAttempt) {
+	if op != nil && op.view.TransportOutcomeUnknown && s.starterSpells.uncertainStrike == nil {
+		s.starterSpells.uncertainStrike = op
+	}
+}
+
+// Check only whether the Lua command still belongs to its original live task.
+// Gameplay observations never become another permission check after selection.
+func (s *Service) starterTaskCommandCurrentLocked(ctx context.Context, b practiceLifecycleBinding) bool {
+	return ctx.Err() == nil && !s.closed && s.sessionID == b.session && s.selfGUID == b.self &&
+		s.state.Practicing == b.enabled && s.practiceTarget == b.target && s.practiceUntil == b.until &&
+		(!b.enabled || s.now().Before(b.until))
+}
+
+func (s *Service) starterFargodeepCommandCurrentLocked(ctx context.Context) bool {
+	if ctx.Err() != nil || s.closed {
+		return false
+	}
+	scope, _ := ctx.Value(fargodeepReadinessKey{}).(*fargodeepReadinessScope)
+	if scope == nil {
+		return true
+	}
+	f := s.fargodeep
+	return s.sessionID == scope.session && s.selfGUID == scope.self && f.active && f.session == scope.partySession &&
+		f.target == scope.target && f.engager == scope.engager && f.until == scope.until && s.assistUntil == scope.assistUntil &&
+		s.state.Assisting && s.now().Before(f.until) && s.now().Before(s.assistUntil) &&
+		(scope.revision == "" || s.starterSpells.revision == scope.revision)
+}

@@ -1,8 +1,10 @@
 package buddyactions
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"github.com/agent-wow/agent-wow/pkg/spellcast"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -11,8 +13,6 @@ import (
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -55,7 +55,7 @@ func TestGenericLearnedPlayerBuffUsesActualWorldRequestContract(t *testing.T) {
 			if err != nil || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGCastSpell || !result.CastPending || !result.LastSpellOperation.TransportWritten || result.LastSpellOperation.EffectObserved {
 				t.Fatal("observed learned player cast refused or effect invented", result, err, f.packets)
 			}
-			if len(w.queries) != 1 || w.queries[0].CreatureGuid != 0 || !w.queries[0].IncludeGatheringObjects {
+			if len(w.queries) != 0 {
 				t.Fatal("player was used as NPC lookup or object coverage lost", w.queries)
 			}
 		})
@@ -70,10 +70,8 @@ func TestGenericTargetSnapshotPreservesNPCObjectCorpseAndOwnedItem(t *testing.T)
 		t.Run(kind, func(t *testing.T) {
 			s, f, w := strictGenericRig(t)
 			r := genericRequest(s, 133)
-			want := uint64(0)
 			switch kind {
 			case "npc":
-				want = npc
 				r.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: npc}
 				f.lookupCreatures = map[uint64]*worldv1.CreatureState{npc: {Guid: npc, Present: true, MapKnown: true, MapId: f.world.Self.MapId}}
 			case "gameobject":
@@ -90,16 +88,17 @@ func TestGenericTargetSnapshotPreservesNPCObjectCorpseAndOwnedItem(t *testing.T)
 			if _, err := s.CastSpell(context.Background(), r); err != nil || len(f.packets) != 1 {
 				t.Fatal(kind, err, f.packets)
 			}
-			if len(w.queries) != 1 || w.queries[0].CreatureGuid != want || !w.queries[0].IncludeGatheringObjects {
-				t.Fatal("lost exact NPC/object coverage", w.queries, want)
+			want, err := spellcast.Encode(f.packets[0].Payload[0], r)
+			if err != nil || !bytes.Equal(want, f.packets[0].Payload) || len(w.queries) != 0 {
+				t.Fatal("exact selected target changed or observation became permission", w.queries, err)
 			}
 		})
 	}
 }
-func TestGenericPlayerSnapshotStillFencesMissingVisitBodyAndUnknown(t *testing.T) {
+func TestGenericPressDoesNotRequireWorldSnapshotAndKeepsEarlierUnknown(t *testing.T) {
 	for _, kind := range []string{"absent", "visit", "body", "world_error", "unknown_write"} {
 		t.Run(kind, func(t *testing.T) {
-			s, f, _ := strictGenericRig(t)
+			s, f, w := strictGenericRig(t)
 			r := genericRequest(s, 133)
 			r.Targets = &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: 3}
 			switch kind {
@@ -114,18 +113,15 @@ func TestGenericPlayerSnapshotStillFencesMissingVisitBodyAndUnknown(t *testing.T
 			case "unknown_write":
 				f.failSend = true
 			}
-			result, err := s.CastSpell(context.Background(), r)
-			if kind != "unknown_write" {
-				if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 || s.state.CastPending {
-					t.Fatal("invalid observation wrote cast", result, err, f.packets)
-				}
-				return
+			out, err := s.CastSpell(context.Background(), r)
+			if err != nil || len(f.packets) != 1 || len(w.queries) != 0 {
+				t.Fatal("World read gated a well-formed press", out, err, w.queries)
 			}
-			if err != nil || len(f.packets) != 1 || !result.CastPending || result.LastSpellOperation.Phase != "transport_unconfirmed_no_retry" {
-				t.Fatal(result, err, f.packets)
-			}
-			if _, err = s.CastSpell(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-				t.Fatal("unknown write replayed", err, f.packets)
+			old := s.supportOp
+			before := proto.Clone(&old.view)
+			f.failSend = false
+			if _, err := s.CastSpell(context.Background(), r); err != nil || len(f.packets) != 2 || !proto.Equal(before, &old.view) {
+				t.Fatal("distinct new press modified/vetoed older outcome", err)
 			}
 		})
 	}

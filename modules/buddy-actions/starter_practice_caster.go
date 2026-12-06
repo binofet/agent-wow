@@ -25,7 +25,14 @@ func (s *Service) practiceCasterMechanicsLocked(w *worldv1.SnapshotResponse, tar
 // Northshire's already selected wolf and verified approach remain mission
 // authority. The existing shared Lua policy supplies the only spell choice.
 func (s *Service) starterPracticeCasterLocked(ctx context.Context, w *worldv1.SnapshotResponse, target *worldv1.CreatureState, point position) bool {
+	// This binding identifies the still-owned task, not gameplay readiness.
+	// A real owner stop or expiry during Lua evaluation cancels that task's
+	// command; changes in mana, cooldown, pose, or cast state do not.
+	binding := s.practiceLifecycleBindingLocked(w)
 	selected := s.starterSpellDecisionLocked(ctx, w, target, point)
+	if !s.starterTaskCommandCurrentLocked(ctx, binding) {
+		return false
+	}
 	if !selected.valid {
 		s.state.Reason = s.starterSpells.failure()
 		return false

@@ -90,6 +90,8 @@ func (s *Service) castStarterWeaponLocked(ctx context.Context, rank spellcatalog
 // Execute one exact rank after the caller's final policy and native admission.
 // Both named attack paths borrow this same bounded receipt and uncertainty hold.
 func (s *Service) writeStarterNamedOffenseLocked(ctx context.Context, rank spellcatalog.Spell, target uint64) bool {
-	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, rank.ID, target, offenseCapability, func(op *supportAttempt) { op.owner = target; s.state.AssistAttempts++ })
+	var entered *supportAttempt
+	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, rank.ID, target, offenseCapability, func(op *supportAttempt) { entered = op; op.owner = target; s.state.AssistAttempts++ })
+	s.rememberStarterPressLocked(entered)
 	return err == nil && out != nil
 }

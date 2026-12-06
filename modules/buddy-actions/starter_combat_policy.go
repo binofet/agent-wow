@@ -19,7 +19,7 @@ func (s *Service) starterAssistObservedTargetLocked(ctx context.Context, w *worl
 	}
 	point, _, _ := creaturePosition(target)
 	selected := s.starterSpellDecisionLocked(ctx, w, target, point)
-	if !s.fargodeepAttemptCurrentLocked(ctx) {
+	if !s.starterFargodeepCommandCurrentLocked(ctx) {
 		return false
 	}
 	if !selected.valid {
@@ -40,7 +40,9 @@ func (s *Service) starterAssistObservedTargetLocked(ctx context.Context, w *worl
 }
 
 func (s *Service) castStarterOffenseLocked(ctx context.Context, spell uint32, target uint64, throttle time.Duration) bool {
-	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, spell, target, offenseCapability, func(op *supportAttempt) { op.owner = target; s.state.AssistAttempts++ })
+	var entered *supportAttempt
+	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, spell, target, offenseCapability, func(op *supportAttempt) { entered = op; op.owner = target; s.state.AssistAttempts++ })
+	s.rememberStarterPressLocked(entered)
 	return err == nil && out != nil
 }
 
@@ -111,7 +113,7 @@ func (s *Service) starterRogueAssistLocked(ctx context.Context, w *worldv1.Snaps
 		return true
 	}
 	decision := s.starterWeaponDecisionLocked(ctx, w, target, targetPosition)
-	if !s.fargodeepAttemptCurrentLocked(ctx) {
+	if !s.starterFargodeepCommandCurrentLocked(ctx) {
 		return false
 	}
 	if !decision.valid || decision.kind == "wait" {
@@ -203,10 +205,18 @@ func (s *Service) confirmStarterSelfCastLocked(op *supportAttempt) {
 // Execute the exact self-targeted rank selected by the same accepted weapon
 // policy. STOP and subsequent callbacks cannot retain an old task or choice.
 func (s *Service) castStarterSelfLocked(ctx context.Context, w *worldv1.SnapshotResponse, target uint64, chosen starterSpellDecision) bool {
-	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, chosen.spell.ID, s.selfGUID, selfCastCapability, func(op *supportAttempt) {
+	capability := selfCastCapability
+	if chosen.spell.Capability().Kind == spellcatalog.Stealth {
+		capability = string(spellcatalog.Stealth)
+	}
+	var entered *supportAttempt
+	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, chosen.spell.ID, s.selfGUID, capability, func(op *supportAttempt) {
+		entered = op
 		op.owner = target
 		binding := s.practiceLifecycleBindingLocked(w)
 		op.starterBinding = &binding
+		op.view.VisitId = binding.visit
 	})
+	s.rememberStarterPressLocked(entered)
 	return err == nil && out != nil
 }

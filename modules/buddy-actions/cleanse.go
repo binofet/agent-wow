@@ -80,7 +80,7 @@ func (s *Service) confirmCleanseLocked() {
 	}
 }
 func (s *Service) confirmCleanseAttemptLocked(op *supportAttempt) {
-	if op == nil || op.effectAmbiguous || op.cleanseAura == 0 || !op.cleanseLogObserved || !s.now().Before(op.until) {
+	if op == nil || op.receiptScopeClosed || op.effectAmbiguous || op.cleanseAura == 0 || !op.cleanseLogObserved || !s.now().Before(op.until) {
 		return
 	}
 	set := s.buffAuras[op.view.TargetGuid]
@@ -94,6 +94,9 @@ func (s *Service) confirmCleanseAttemptLocked(op *supportAttempt) {
 			op.view.EffectObserved = true
 			if op.view.ServerCastGo {
 				op.view.Phase = "confirmed_effect"
+				if op.pressManaged {
+					s.finishCastPressEffectLocked(op, "confirmed_effect")
+				}
 			}
 			return
 		}

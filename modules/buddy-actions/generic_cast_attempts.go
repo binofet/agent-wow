@@ -175,6 +175,7 @@ func (s *Service) castPressResultLocked(op *supportAttempt) *actionsv1.State {
 	return out
 }
 func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
+	s.closeCastPressObservationsLocked(code, p)
 	if handled, err := s.castPressEffectPacketLocked(code, p); handled {
 		return true, err
 	}
@@ -225,15 +226,29 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 		return true, nil
 	}
 	op := matches[0]
+	if op.receiptScopeClosed {
+		return true, nil
+	}
 	hadStart, hadGo := op.view.ServerCastStart, op.view.ServerCastGo
+	if code == opcode.SMSGSpellGo && hadGo || code == opcode.SMSGSpellStart && (hadStart || hadGo) {
+		return true, nil
+	}
 	if code == opcode.SMSGSpellStart || code == opcode.SMSGSpellGo {
 		if err := s.genericCastEventLocked(op, code, p, off); err != nil {
 			return true, err
 		}
 	} else {
+		previousPhase := op.view.Phase
 		op.view.ServerFailureKnown = true
 		op.view.ServerFailure = failure
 		op.view.Phase = "server_rejected_no_replay"
+		if hadGo {
+			op.view.Phase = "server_cast_go_effect_unverified"
+			if op.view.EffectObserved {
+				op.view.Phase = previousPhase
+			}
+		}
+		op.receiptScopeClosed = true
 		if s.supportOp == op {
 			s.state.LastCastFailure = failure
 			s.state.CastPending = false
@@ -259,7 +274,7 @@ func (s *Service) castPressChannelLocked(code uint32, p []byte) (bool, error) {
 		spell := binary.LittleEndian.Uint32(p[n:])
 		n += 4
 		for _, op := range s.castPresses {
-			if op.view.SpellId == spell && !op.view.ServerFailureKnown && !op.view.ChannelEnded && op.view.Opcode == opcode.CMSGCastSpell {
+			if op.view.SpellId == spell && !op.receiptScopeClosed && !op.view.ServerFailureKnown && !op.view.ChannelEnded && op.view.Opcode == opcode.CMSGCastSpell {
 				matches = append(matches, op)
 			}
 		}
@@ -268,7 +283,7 @@ func (s *Service) castPressChannelLocked(code uint32, p []byte) (bool, error) {
 			return false, nil
 		}
 		for _, op := range s.castPresses {
-			if op.view.ChannelStarted && !op.view.ChannelEnded {
+			if !op.receiptScopeClosed && op.view.ChannelStarted && !op.view.ChannelEnded {
 				matches = append(matches, op)
 			}
 		}
@@ -282,6 +297,9 @@ func (s *Service) castPressChannelLocked(code uint32, p []byte) (bool, error) {
 		return true, nil
 	}
 	op := matches[0]
+	if code == opcode.MSGChannelStart && op.view.ChannelStarted {
+		return true, nil
+	}
 	op.selfChannel = true
 	op.view.ChannelStarted = true
 	op.view.ChannelRemainingMs = binary.LittleEndian.Uint32(p[n:])
