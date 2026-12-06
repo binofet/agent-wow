@@ -236,8 +236,66 @@ def _destinations(candidate, player, world, equipment, templates):
             return [],'item_required_skill_not_met',True
     return slots,'',True
 
+def placement_frame(inventory, entry, instance, placements, templates, context):
+    """Retain the full slot layout and only template rows the placement names."""
+    if not isinstance(placements, list) or len(placements) > 23 or not isinstance(templates, dict):
+        return None
+    entries = {str(entry)}
+    for placement in placements:
+        if not isinstance(placement, dict):
+            return None
+        for displaced in placement.get('displaced', []):
+            if not isinstance(displaced, dict):
+                return None
+            entries.add(str(displaced.get('entry', 0)))
+    fields = ('bag', 'slotKnown', 'contentsKnown', 'entry', 'containerGuid', 'metadataKnown')
+    bags = [{key: bag[key] for key in fields if key in bag} for bag in inventory.get('inventoryBags', [])]
+    return dict(mode='placement', candidate=templates.get(str(entry)), candidateFacts=instance,
+        placements=placements, view=dict(equipment=inventory.get('equipment', []), inventoryBags=bags),
+        templates={key: templates[key] for key in entries if key in templates},
+        context={key: value for key, value in context.items() if key != 'templates'}, includeAlternatives=True)
+
+
+def offered_frame(inventory, roll, entry):
+    """Read an actual offered instance only on matching body and inventory revisions."""
+    if not isinstance(roll, dict) or roll.get('reason') == 'gear_placement_observation_changed':
+        return None
+    if any(roll.get(key) != inventory.get(key) for key in ('sessionId', 'selfGuid', 'inventoryRevision', 'equipmentRevision')):
+        return None
+    if (not _uint(roll.get('visitId', 0)) or not _uint(roll.get('revision', 0)) or
+            roll.get('inventoryKnown') is not True or roll.get('equipmentKnown') is not True or
+            roll.get('player', {}).get('guid') != inventory.get('selfGuid')):
+        return None
+    offers = [o for o in roll.get('offers', []) if o.get('itemEntry') == entry and o.get('available') is True and
+              o.get('visitId') == roll['visitId'] and o.get('itemCount') == 1 and _uint(o.get('remainingMs', 0)) > 0]
+    group = roll.get('gearPlacements', {}).get(str(entry))
+    if len(offers) != 1 or not isinstance(group, dict):
+        return None
+    offer = offers[0]
+    if not _uint(offer.get('rollGuid', 0)) or not _uint(offer.get('revision', 0)):
+        return None
+    context = dict(inventory.get('gearContext') or {}, references=roll.get('references'),
+        skills=roll.get('skills', []), skillsKnown=roll.get('skillsKnown'),
+        skillsComplete=roll.get('skillsComplete'), skillsRevision=roll.get('skillsRevision'))
+    facts = dict(offered=True, randomProperty=offer.get('randomProperty', 0), randomSuffix=offer.get('randomSuffix', 0))
+    return placement_frame(roll, entry, facts, group.get('placements', []), roll.get('gearTemplates', {}), context)
+
+
+def append_choices(result, choices, candidate):
+    if not isinstance(choices, list) or not choices:
+        return _unknown(result, 'accepted_loadout_appraisal_unavailable')
+    for choice in choices:
+        if not isinstance(choice, dict) or type(choice.get('upgrade')) is not bool or type(choice.get('unknown')) is not bool:
+            return _unknown(result, 'accepted_loadout_appraisal_invalid')
+        result['comparisons'].append(dict(status='unknown' if choice['unknown'] else 'upgrade' if choice['upgrade'] else 'not_upgrade',
+            eligibility='eligible' if choice.get('eligible') is True else 'unknown' if choice['unknown'] else 'ineligible',
+            reason=choice.get('reason') or 'accepted_lua_upgrade', candidate=candidate, equipmentSlot=_uint(choice.get('slot', 0), 22),
+            expectedDisplacedGuid=choice.get('old'), expectedOffhandItemGuid=choice.get('expectedOffhandItemGuid'),
+            scoreGain=choice.get('gain'), comparison=choice.get('comparison')))
+
+
 def check_inventory(inventory, *, session_id, character_guid, item_entry, item_guid=None,
-                    world=None, lookup=None, evaluate=None, policy_revision=None):
+                    world=None, lookup=None, evaluate=None, policy_revision=None, rolls=None, observed_only=False):
     """Pure query over captured facts; evaluate invokes only accepted Lua preview."""
     entry=_uint(item_entry,2**32-1)
     guid=str(_uint(character_guid))
@@ -276,6 +334,15 @@ def check_inventory(inventory, *, session_id, character_guid, item_entry, item_g
             if not source_matches or row.get('metadataKnown') is not True:
                 result['comparisons'].append(dict(status='unknown',candidate=source,reason='owned_source_observation_changed',eligibility='unknown'))
                 continue
+            if 'placements' in (row.get('gearFacts') or {}) and evaluate is not None:
+                # Ask the accepted actor to price the same full placements as its
+                # automatic gear path, including offhand and container displacement.
+                evaluated=_preview(evaluate,dict(inventory=dict(inventory,items=[row]),includeAlternatives=True))
+                rows=evaluated.get('items',[]) if isinstance(evaluated,dict) else []
+                choices=rows[0].get('gearAlternatives') if len(rows)==1 and rows[0].get('item')==source else None
+                error=append_choices(result,choices,source)
+                if error: return error
+                continue
             if not legal:
                 result['comparisons'].append(dict(status='unknown',candidate=source,reason=row.get('gearBlockedReason') or 'observed_legal_destinations_required',eligibility='unknown'))
                 continue
@@ -307,6 +374,13 @@ def check_inventory(inventory, *, session_id, character_guid, item_entry, item_g
         player=(world or {}).get('self',{})
         if str(player.get('guid'))!=guid or player.get('present') is not True:
             return _unknown(result,'observed_recipient_body_required')
+        if rolls is not None or observed_only:
+            result['comparisonScope']='current_unowned_offer'
+            frame=offered_frame(inventory,rolls,entry)
+            if not frame: return _unknown(result,'current_native_offer_placement_required')
+            evaluated=_preview(evaluate,frame) if evaluate else None
+            error=append_choices(result,evaluated.get('alternatives') if isinstance(evaluated,dict) else None,dict(entry=entry))
+            return error or _finish(result)
         return _prospective(result,context,equipment,player,world,entry,lookup,evaluate)
     return _finish(result)
 
@@ -443,7 +517,12 @@ def inspect(rpc, *, session_id, character_guid, item_entry, item_guid=None, look
     if (world.get('selfEquipmentKnown') is True and inventory.get('equipmentKnown') is True
             and str(world.get('selfEquipmentRevision'))!=str(inventory.get('equipmentRevision'))):
         return _unknown(dict(status='unknown',sessionId=session_id,characterGuid=guid,itemEntry=item_entry,comparisons=[],gameEffectClaimed=False),'world_inventory_equipment_revision_changed')
-    result=check_inventory(inventory,session_id=session_id,character_guid=guid,item_entry=item_entry,item_guid=item_guid,world=world,lookup=lookup,evaluate=evaluate,policy_revision=revision)
+    rolls=None
+    owned=any(isinstance(row,dict) and (row.get('item') or {}).get('entry')==item_entry for row in inventory.get('items',[]))
+    if item_guid is None and not owned and any(m.get('name')=='buddy-inventory.rolls' for m in catalog.get('methods',[]) if isinstance(m,dict)):
+        rolls=rpc.call('buddy-inventory.rolls',{})
+    result=check_inventory(inventory,session_id=session_id,character_guid=guid,item_entry=item_entry,item_guid=item_guid,
+        world=world,lookup=lookup,evaluate=evaluate,policy_revision=revision,rolls=rolls,observed_only=True)
     after=rpc.call('session.policy_source',identity)
     after_code=after.get('source')
     if (after.get('sessionId')!=session_id or str(after.get('characterGuid'))!=guid or after.get('revision')!=revision

@@ -81,7 +81,7 @@ func TestOwnedDisposalArmorDelegatesToActualSharedGearAndReloads(t *testing.T) {
 	if actual := disposalArmorProductionResult(t, source, frame, "eligible"); !reflect.DeepEqual(actual, owned) {
 		t.Fatal("production owned mode differs from the semantic shared comparison", actual, owned)
 	}
-	const score = "local gain=(candidate.armor or 0)-(current.armor or 0)"
+	const score = "local score=armor*armorWeight+block*blockWeight+dpsScore+capacity*capacityWeight"
 	if strings.Count(source, score) != 1 {
 		t.Fatal("actual shared armor scorer not found exactly once")
 	}

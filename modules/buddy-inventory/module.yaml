@@ -31,6 +31,7 @@ script_api:
   roll: {effect: mutation, description: Submit one explicitly chosen vote for the exact current roll offer}
   state: {effect: read, description: 'Current owned inventory, raw gear destinations and template facts, current Lua gear comparisons, item-use metadata and observed consumable effects'}
   raw_gear_facts: {effect: read, description: 'Cached owned inventory, equipment, physical gear destinations and template facts only; no dependency reads, refresh or Lua comparison; consumers must verify body and revisions against current observations'}
+  equip: {effect: mutation, description: 'Equip a selected carried bag into the exact observed container slot and verify all displaced contents and the returned bag'}
   equip_gear: {effect: mutation, description: 'Equip the exact selected owned item and destination; legacy requireConservativeUpgrade uses the current Lua gear evaluator'}
   apply_item_enhancement: {effect: mutation, description: 'Use an exact carried oil, poison, or enchant scroll on an exact equipped item in the current visit. Requires the observed prior enchant and verifies its replacement from the equipped item.'}
   drink: {effect: mutation, description: 'Use an exact selected carried mana drink, or queue a no-item request to the current Lua policy'}

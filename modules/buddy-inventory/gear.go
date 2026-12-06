@@ -126,6 +126,9 @@ func armorUsability(w *worldv1.SnapshotResponse, m itemMetadata) string {
 }
 
 func gearUsability(w *worldv1.SnapshotResponse, m itemMetadata, proficiency uint32) string {
+	return gearUsabilityWithLevel(w, m, proficiency, true)
+}
+func gearUsabilityWithLevel(w *worldv1.SnapshotResponse, m itemMetadata, proficiency uint32, checkLevel bool) string {
 	p := w.GetSelf()
 	if p == nil || !p.ClassKnown || p.ClassId == 0 || p.ClassId > 11 || !p.RaceKnown || p.RaceId == 0 || p.RaceId > 11 || !p.LevelKnown || p.Level == 0 {
 		return "actual_class_race_level_required"
@@ -133,7 +136,7 @@ func gearUsability(w *worldv1.SnapshotResponse, m itemMetadata, proficiency uint
 	if m.allowableClass&(uint32(1)<<(p.ClassId-1)) == 0 || m.allowableRace&(uint32(1)<<(p.RaceId-1)) == 0 {
 		return "item_class_or_race_restricted"
 	}
-	if p.Level < m.requiredLevel {
+	if checkLevel && p.Level < m.requiredLevel {
 		return "item_required_level_not_met"
 	}
 	if m.requiredSpell != 0 || m.requiredHonorRank != 0 || m.requiredCityRank != 0 || m.requiredReputationFaction != 0 || m.requiredReputationRank != 0 {
@@ -168,25 +171,23 @@ func (s *Service) gearFactsLocked(i *worldv1.BackpackSlot) *inventoryv1.GearItem
 		return out
 	}
 	m := s.metadata[i.Entry]
-	for _, slot := range gearDestinationSlots(s.view.w, m, equipment, s.metadata) {
+	out.Placements = gearPlacements(s.view.w, m, equipment, s.metadata, s.titanGrip, i)
+	for _, slot := range gearDestinationSlotsWithGrip(s.view.w, m, equipment, s.metadata, s.titanGrip) {
 		row := &inventoryv1.GearDestination{EquipmentSlot: slot, ExpectedEquippedItemGuid: equipment[slot].ItemGuid}
-		row.BlockedReason = s.exactGearDestinationLocked(i, slot, equipment)
+		row.BlockedReason = s.exactGearDestinationLocked(i, slot, equipment, 0)
 		row.Eligible = row.BlockedReason == ""
 		out.Destinations = append(out.Destinations, row)
 	}
 	return out
 }
 
-func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint32, equipment [19]*worldv1.EquipmentSlotState) string {
+func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint32, equipment [19]*worldv1.EquipmentSlotState, expectedOffhand uint64) string {
 	m := s.metadata[i.Entry]
 	if !i.MetadataKnown || !m.known {
 		return "complete_owned_item_metadata_pending"
 	}
-	if i.StackCount != 1 || !s.ordinaryBagLocked(i.Bag) {
-		return "exact_single_owned_item_in_supported_bag_required"
-	}
 	allowed := false
-	for _, candidate := range gearDestinationSlots(s.view.w, m, equipment, s.metadata) {
+	for _, candidate := range gearDestinationSlotsWithGrip(s.view.w, m, equipment, s.metadata, s.titanGrip) {
 		allowed = allowed || candidate == slot
 	}
 	if !allowed {
@@ -195,22 +196,36 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 	proficiency := m.weaponProficiency()
 	if m.shield() {
 		proficiency = shieldSkill
-		if !knownOneHandedOrEmpty(equipment[mainhandSlot], s.metadata) {
+		if !knownOffhandCompatibleMain(equipment[mainhandSlot], s.metadata, s.titanGrip) {
 			return "shield_requires_known_empty_or_one_handed_mainhand"
 		}
 	} else if m.class == 4 && m.subclass >= 1 && m.subclass <= 4 {
 		proficiency = [5]uint32{0, 415, 414, 413, 293}[m.subclass]
 	}
-	if m.inventoryType == 23 && !knownOneHandedOrEmpty(equipment[mainhandSlot], s.metadata) {
+	if m.inventoryType == 23 && !knownOffhandCompatibleMain(equipment[mainhandSlot], s.metadata, s.titanGrip) {
 		return "held_item_requires_known_empty_or_one_handed_mainhand"
 	}
 	if reason := gearUsability(s.view.w, m, proficiency); reason != "" {
 		return reason
 	}
-	return gearSlotBlockReason(m, i, equipment, slot, s.metadata[equipment[slot].Entry])
+	stow := false
+	if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && changesHandConfiguration(m, s.metadata[equipment[slot].Entry]) {
+		var reason string
+		stow, reason = offhandPlan(s.view.w, m, equipment[offhandSlot], s.titanGrip, s.metadata)
+		if reason != "" {
+			return reason
+		}
+		if stow && expectedOffhand != equipment[offhandSlot].ItemGuid {
+			return "two_hand_weapon_requires_exact_offhand_binding"
+		}
+	}
+	if !stow && expectedOffhand != 0 {
+		return "offhand_stow_not_applicable_to_current_equipment"
+	}
+	return gearSlotBlockReason(s.view.w, m, equipment, slot, s.metadata, i)
 }
 
-func gearSlotBlockReason(m itemMetadata, i *worldv1.BackpackSlot, equipment [19]*worldv1.EquipmentSlotState, slot uint32, currentTemplate itemMetadata) string {
+func gearSlotBlockReason(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, slot uint32, templates map[uint32]itemMetadata, source *worldv1.BackpackSlot) string {
 	current := equipment[slot]
 	if otherSlot := otherPairedSlot[slot]; otherSlot != 0 && (m.flags&uniqueEquippedFlag != 0 || m.maxCount == 1) {
 		// SwapItem replaces the destination. Only the other slot stays equipped.
@@ -222,22 +237,19 @@ func gearSlotBlockReason(m itemMetadata, i *worldv1.BackpackSlot, equipment [19]
 			return "multiple_copies_of_unique_owned_item"
 		}
 	}
-	if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && (m.inventoryType == 17 || currentTemplate.inventoryType == 17) {
-		return "two_hand_weapon_requires_known_empty_offhand"
-	}
 	if current.ItemGuid != 0 && (!current.MetadataKnown || current.StackCount != 1) {
 		return "displaced_owned_item_metadata_required"
 	}
-	if current.ItemGuid != 0 && !currentTemplate.known {
+	if current.ItemGuid != 0 && !templates[current.Entry].known {
 		return "displaced_item_template_pending"
 	}
-	return ""
+	return gearSourceBagReason(w, m, source, current, templates)
 }
 
 // ItemPackets::AutoEquipItemSlot carries a raw item GUID followed by one slot.
 // ItemHandler routes it through Player::SwapItem, returning displaced armor to
-// the exact vacated source slot. Two-handed weapons require an empty offhand,
-// so this packet never relies on automatic stowage of a second displaced item.
+// the exact vacated source slot. A bound second displacement is reconciled
+// against the actual offhand location returned by the server.
 func equipGearPacket(g uint64, slot uint32) []byte {
 	if !itemGUID(g) || slot >= 19 { // EQUIPMENT_SLOT_END. Equipped bags have a separate operation.
 		return nil
@@ -248,7 +260,7 @@ func (s *Service) EquipGear(ctx context.Context, r *inventoryv1.EquipGearRequest
 	if r == nil || r.Source == nil || r.ExpectedEquipmentRevision == 0 || len(equipGearPacket(r.Source.ItemGuid, r.EquipmentSlot)) != 9 {
 		return nil, status.Error(codes.InvalidArgument, "exact_owned_gear_and_equipment_binding_required")
 	}
-	return s.submit(ctx, "equip_gear", r.RequestId, r.SessionId, r.ExpectedRevision, r.ExpectedInventoryRevision, r, &inventoryv1.Operation{Source: proto.Clone(r.Source).(*inventoryv1.ItemRef), EquipmentSlot: r.EquipmentSlot, BaselineEquipmentRevision: r.ExpectedEquipmentRevision, DisplacedItemGuid: r.ExpectedEquippedItemGuid})
+	return s.submit(ctx, "equip_gear", r.RequestId, r.SessionId, r.ExpectedRevision, r.ExpectedInventoryRevision, r, &inventoryv1.Operation{Source: proto.Clone(r.Source).(*inventoryv1.ItemRef), EquipmentSlot: r.EquipmentSlot, BaselineEquipmentRevision: r.ExpectedEquipmentRevision, DisplacedItemGuid: r.ExpectedEquippedItemGuid, DisplacedOffhandItemGuid: r.ExpectedOffhandItemGuid})
 }
 
 func exactEquipmentVector(expected, actual view) bool {
@@ -296,6 +308,14 @@ func expectedGearAfter(before view, r *inventoryv1.Operation) (view, error) {
 	destination.DurabilityKnown, destination.Durability, destination.MaxDurability = saved.DurabilityKnown, saved.Durability, saved.MaxDurability
 	destination.EnhancementsKnown, destination.HasEnhancements = saved.EnhancementsKnown, saved.HasEnhancements
 	destination.EnhancementDetails = cloneEnhancementDetails(saved.EnhancementDetails)
+	if r.DisplacedOffhandItemGuid != 0 {
+		off := equipment[offhandSlot]
+		if off.ItemGuid != r.DisplacedOffhandItemGuid || !off.MetadataKnown {
+			return v, fail("baseline_offhand_changed")
+		}
+		off.Reset()
+		off.Slot, off.SlotKnown = offhandSlot, true
+	}
 	out, err := validateWorld(w, w.Self.Guid)
 	if err != nil {
 		return out, err

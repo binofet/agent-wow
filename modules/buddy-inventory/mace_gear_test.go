@@ -88,11 +88,11 @@ func TestMainhandMaceKeepsKnownProficiencyUsabilityAndComparisonGates(t *testing
 				f.w.InventoryBags[0].Slots[2].Durability = 0
 			case "lost stat":
 				old := s.metadata[35]
-				old.statCount, old.stats[0] = 1, itemStat{6, 1}
+				old.statCount, old.stats[0] = 1, itemStat{6, 8}
 				s.metadata[35] = old
 			case "lost resistance":
 				old := s.metadata[35]
-				old.resistances[0] = 1
+				old.resistances[0] = 8
 				s.metadata[35] = old
 			case "lower DPS":
 				m.damages, m.delay = s.metadata[35].damages, s.metadata[35].delay

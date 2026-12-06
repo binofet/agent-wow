@@ -269,8 +269,9 @@ func TestWeaponGearUpgradeCannotTradeStatsOrBypassUnknownsIntoEmptySlot(t *testi
 			case "old elemental damage":
 				o.damages[0].school = 1
 			}
-			if compareGearPolicy(t, c, carried, o, e) {
-				t.Fatal("unsupported comparison authorized", mode)
+			want := mode == "equal dps plus stats" || mode == "old elemental damage"
+			if got := compareGearPolicy(t, c, carried, o, e); got != want {
+				t.Fatalf("comparison %s got upgrade=%v, want %v", mode, got, want)
 			}
 		})
 	}

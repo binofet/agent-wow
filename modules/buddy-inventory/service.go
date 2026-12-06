@@ -28,7 +28,7 @@ import (
 	"time"
 )
 
-const limitation = "Exact owned gear destinations and proficiency facts, with current Lua upgrade comparisons and slot preferences. Supported gear moves retain the displaced item in the source slot; equipment success needs newer exact equipment and inventory receipts. Two-handed swaps require an observed empty offhand. Bag moves and vendor sales retain their own exact ownership and receipt checks; uncertain transport is never success."
+const limitation = "Lua selects gear and bags from observed slot and proficiency facts. A gear swap verifies the full worn and carried vectors, including the actual stow position of a displaced offhand. A bag swap verifies both containers and every carried stack."
 
 var requestPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
@@ -50,7 +50,14 @@ type operation struct {
 	enhancementVisitRetired                                     bool
 	socketVisitRetired, socketSendReturned, socketNotDispatched bool
 	socketScope                                                 *modv1.TransportScope
+	displacementVisit                                           uint64
+	displacementRetired                                         bool
 }
+
+func (o *operation) displacesContentsOrOffhand() bool {
+	return o != nil && (o.receipt.DisplacedOffhandItemGuid != 0 || o.receipt.Kind == "equip" && o.receipt.DisplacedItemGuid != 0)
+}
+
 type Service struct {
 	inventoryv1.UnimplementedBuddyInventoryServer
 	mu                            sync.Mutex
@@ -76,6 +83,7 @@ type Service struct {
 	consumableUses                map[string]*consumableAttempt
 	lastConsumable                *consumableAttempt
 	consumableAurasAvailable      bool
+	titanGrip                     titanGrip
 	closed                        bool
 	addon                         *addonBridge
 	groupRolls                    map[uint64]*groupRoll
@@ -145,6 +153,7 @@ func (s *Service) observe(ctx context.Context, query *inventoryv1.DiscoverReques
 	}
 	var selfAuras *actionsv1.PlayerAuras
 	aurasAvailable := false
+	grip := gripUnknown
 	s.mu.Lock()
 	needAuras := s.lastConsumable != nil
 	for _, m := range s.metadata {
@@ -153,9 +162,10 @@ func (s *Service) observe(ctx context.Context, query *inventoryv1.DiscoverReques
 		}
 	}
 	s.mu.Unlock()
-	if e == nil && needAuras {
+	if e == nil && (needAuras || needsTitanGrip(w)) {
 		toolkit := &actionsv1.SpellToolkitState{}
 		if s.invoke(ctx, "buddy-actions", "spell_toolkit", &emptypb.Empty{}, toolkit) == nil && toolkit.SessionId == s.state.SessionId && toolkit.SelfGuid == s.selfGUID {
+			grip = observedTitanGrip(toolkit, s.state.SessionId, s.selfGUID)
 			aurasAvailable = true
 			for _, set := range toolkit.PlayerAuras {
 				if set.TargetGuid == s.selfGUID {
@@ -166,6 +176,7 @@ func (s *Service) observe(ctx context.Context, query *inventoryv1.DiscoverReques
 		}
 	}
 	s.mu.Lock()
+	s.titanGrip = grip
 	s.consumableAurasAvailable = aurasAvailable
 	before := proto.Clone(s.state).(*inventoryv1.State)
 	if e == nil && (t.SessionId != s.state.SessionId || l.SessionId != s.state.SessionId || p.SessionId != s.state.SessionId || p.SelfGuid != s.selfGUID) {
@@ -477,11 +488,14 @@ func (s *Service) gateLocked(op *operation, leased bool) string {
 		return reason
 	}
 	r := op.receipt
+	if op.displacesContentsOrOffhand() && (op.displacementRetired || s.view.w.GetVisitRevision() != op.displacementVisit) {
+		return "equipment_displacement_visit_changed"
+	}
 	if s.view.w.InventoryRevision != r.BaselineInventoryRevision {
 		return "inventory_revision_changed"
 	}
 	source, ok := s.view.source(r.Source)
-	if !ok || r.Kind != "select_ammo" && r.Kind != "apply_item_enhancement" && !s.ordinaryBagLocked(source.Bag) {
+	if !ok || r.Kind != "equip" && r.Kind != "equip_gear" && r.Kind != "select_ammo" && r.Kind != "apply_item_enhancement" && !s.ordinaryBagLocked(source.Bag) {
 		return "exact_owned_source_changed_or_unsupported_bag"
 	}
 	m := s.metadata[source.Entry]
@@ -498,12 +512,10 @@ func (s *Service) gateLocked(op *operation, leased bool) string {
 			return "explicit_empty_normal_destination_required"
 		}
 	case "equip":
-		if r.EquipmentSlot < 19 || r.EquipmentSlot > 22 || source.StackCount != 1 || s.view.bags[r.EquipmentSlot-18].ContainerGuid != 0 {
-			return "single_ordinary_bag_to_known_empty_equipment_slot_required"
+		if r.EquipmentSlot < 19 || r.EquipmentSlot > 22 || s.view.bags[r.EquipmentSlot-18].ContainerGuid != r.DisplacedItemGuid {
+			return "exact_bag_equipment_destination_changed"
 		}
-		if reason := bagUsability(s.view.w, m); reason != "" {
-			return reason
-		}
+		return bagPlacementReason(s.view, m, r.EquipmentSlot-18, source, s.metadata)
 	case "equip_gear":
 		if s.view.w.SelfEquipmentRevision != r.BaselineEquipmentRevision {
 			return "equipment_revision_changed"
@@ -515,7 +527,7 @@ func (s *Service) gateLocked(op *operation, leased bool) string {
 		if r.EquipmentSlot >= uint32(len(equipment)) || equipment[r.EquipmentSlot].ItemGuid != r.DisplacedItemGuid {
 			return "exact_equipment_destination_changed"
 		}
-		if reason := s.exactGearDestinationLocked(source, r.EquipmentSlot, equipment); reason != "" {
+		if reason := s.exactGearDestinationLocked(source, r.EquipmentSlot, equipment, r.DisplacedOffhandItemGuid); reason != "" {
 			return reason
 		}
 		request, ok := op.request.(*inventoryv1.EquipGearRequest)
@@ -600,7 +612,7 @@ func (s *Service) submit(ctx context.Context, kind, id, session string, revision
 	r.Reason = "reserved_before_packet"
 	r.BaselineInventoryRevision = inventoryRevision
 	opCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	op := &operation{request: proto.Clone(request), receipt: r, ctx: opCtx, cancel: cancel}
+	op := &operation{request: proto.Clone(request), receipt: r, ctx: opCtx, cancel: cancel, displacementVisit: s.view.w.GetVisitRevision()}
 	s.requests[id] = op
 	s.active = op
 	s.last = op
@@ -626,10 +638,10 @@ func (s *Service) Move(ctx context.Context, r *inventoryv1.MoveRequest) (*invent
 	return s.submit(ctx, "move", r.RequestId, r.SessionId, r.ExpectedRevision, r.ExpectedInventoryRevision, r, &inventoryv1.Operation{Source: proto.Clone(r.Source).(*inventoryv1.ItemRef), DestinationBag: r.DestinationBag, DestinationSlot: r.DestinationSlot})
 }
 func (s *Service) Equip(ctx context.Context, r *inventoryv1.EquipRequest) (*inventoryv1.State, error) {
-	if r == nil || r.Source == nil || r.ExpectedContainerGuid != 0 {
-		return nil, status.Error(codes.InvalidArgument, "exact_source_and_empty_bag_equipment_required")
+	if r == nil || r.Source == nil || (r.ExpectedContainerGuid != 0 && !itemGUID(r.ExpectedContainerGuid)) {
+		return nil, status.Error(codes.InvalidArgument, "exact_bag_source_and_destination_required")
 	}
-	return s.submit(ctx, "equip", r.RequestId, r.SessionId, r.ExpectedRevision, r.ExpectedInventoryRevision, r, &inventoryv1.Operation{Source: proto.Clone(r.Source).(*inventoryv1.ItemRef), EquipmentSlot: r.EquipmentSlot})
+	return s.submit(ctx, "equip", r.RequestId, r.SessionId, r.ExpectedRevision, r.ExpectedInventoryRevision, r, &inventoryv1.Operation{Source: proto.Clone(r.Source).(*inventoryv1.ItemRef), EquipmentSlot: r.EquipmentSlot, DisplacedItemGuid: r.ExpectedContainerGuid})
 }
 func (s *Service) Sell(ctx context.Context, r *inventoryv1.SellRequest) (*inventoryv1.State, error) {
 	if r == nil || r.Source == nil {
@@ -692,6 +704,7 @@ func (s *Service) run(op *operation) {
 	}
 	s.mu.Lock()
 	preRenewSelf := s.view.w.Self
+	checkGrip := op.receipt.Kind == "equip_gear" && (op.receipt.EquipmentSlot == offhandSlot || op.receipt.EquipmentSlot == mainhandSlot && hasOffhand(s.view.w))
 	s.mu.Unlock()
 	// Owner labels alone cannot prove that our exact token still owns the
 	// controller. A replacement trade lease must not authorize this old write.
@@ -700,6 +713,10 @@ func (s *Service) run(op *operation) {
 		unlockWrite()
 		s.finish(op, "BLOCKED", "exact_trade_lease_renewal_unconfirmed")
 		return
+	}
+	grip := gripUnknown
+	if checkGrip {
+		grip = s.readTitanGrip(op.ctx)
 	}
 	w := &worldv1.SnapshotResponse{}
 	e := s.invoke(op.ctx, "buddy-world", "snapshot", &worldv1.SnapshotRequest{CreatureGuid: op.receipt.VendorGuid}, w)
@@ -721,6 +738,9 @@ func (s *Service) run(op *operation) {
 		return
 	}
 	s.view, s.known = v, true
+	if checkGrip {
+		s.titanGrip = grip
+	}
 	s.state.WorldVisitRevision = w.VisitRevision
 	s.state.InventoryKnown = true
 	s.state.InventoryRevision = w.InventoryRevision
@@ -799,6 +819,11 @@ func (s *Service) run(op *operation) {
 	_, sendErr := s.session.SendPacket(op.ctx, packet)
 	s.mu.Lock()
 	r.TransportWritten = sendErr == nil
+	equipmentNotDispatched := (r.Kind == "equip" || r.Kind == "equip_gear") && modcb.PacketWasNotDispatched(sendErr)
+	if equipmentNotDispatched {
+		// Publish the definitive disposition before another snapshot can run.
+		r.Status, r.Reason = "BLOCKED", "equipment_packet_known_not_dispatched"
+	}
 	if r.Kind == "socket_gems" {
 		op.socketSendReturned = true
 		op.socketNotDispatched = modcb.PacketWasNotDispatched(sendErr)
@@ -808,6 +833,10 @@ func (s *Service) run(op *operation) {
 	}
 	s.mu.Unlock()
 	unlockWrite()
+	if equipmentNotDispatched {
+		s.finish(op, "BLOCKED", "equipment_packet_known_not_dispatched")
+		return
+	}
 	if op.socketNotDispatched {
 		s.finish(op, "BLOCKED", "socket_packet_known_not_dispatched")
 		return
@@ -841,10 +870,13 @@ func safeOperationLeaseState(a *actionsv1.State, allowPassive bool) bool {
 }
 func (s *Service) evidenceLocked(v view) {
 	op := s.last
-	if op == nil || !op.attempted || op.receipt.Status == "CONFIRMED" || op.receipt.Status == "SERVER_REJECTED" {
+	if op == nil || !op.attempted || (op.receipt.Status != "REQUESTED" && op.receipt.Status != "OUTCOME_UNCONFIRMED") {
 		return
 	}
 	r := op.receipt
+	if op.displacesContentsOrOffhand() && (op.displacementRetired || v.w.GetVisitRevision() != op.displacementVisit) {
+		return
+	}
 	r.ObservedInventoryRevision = v.w.InventoryRevision
 	r.ObservedEquipmentRevision = v.w.SelfEquipmentRevision
 	r.ObservedCopperRevision = v.w.SelfCopperRevision
@@ -872,6 +904,10 @@ func (s *Service) evidenceLocked(v view) {
 		return
 	}
 	r.InventoryConfirmed = exactVector(op.expected, v)
+	var offhand *inventoryv1.ItemRef
+	if r.DisplacedOffhandItemGuid != 0 {
+		offhand, r.InventoryConfirmed = stowedOffhand(op, v, s.metadata)
+	}
 	if r.Kind == "equip" {
 		r.EquipmentConfirmed = r.InventoryConfirmed
 	}
@@ -889,6 +925,7 @@ func (s *Service) evidenceLocked(v view) {
 		}
 		if r.Kind == "equip_gear" {
 			r.Reason = "newer_exact_equipment_and_displaced_item_inventory_confirmed"
+			r.StowedOffhand = offhand
 		}
 	}
 }
@@ -906,6 +943,13 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 	defer s.mu.Unlock()
 	s.observeEnhancementBoundaryLocked(p.Opcode)
 	s.observeSocketBoundaryLocked(p.Opcode)
+	if op := s.last; op.displacesContentsOrOffhand() && (op.receipt.Status == "REQUESTED" || op.receipt.Status == "OUTCOME_UNCONFIRMED") {
+		switch p.Opcode {
+		case opcode.SMSGTransferPending, opcode.SMSGNewWorld, opcode.SMSGLoginVerifyWorld:
+			op.displacementRetired = true
+			op.cancel()
+		}
+	}
 	s.observeConsumableErrorLocked(p)
 	defer s.reportRollEffectsLocked(ctx)
 	if s.observeRollPacketLocked(p) {
@@ -931,6 +975,9 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 		return &emptypb.Empty{}, nil
 	}
 	r := op.receipt
+	if (r.Kind == "equip" || r.Kind == "equip_gear") && r.Status != "REQUESTED" && r.Status != "OUTCOME_UNCONFIRMED" {
+		return &emptypb.Empty{}, nil
+	}
 	if r.Kind == "socket_gems" {
 		s.observeSocketErrorLocked(op, p)
 		return &emptypb.Empty{}, nil
@@ -951,6 +998,14 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 		if e != nil {
 			s.state.MalformedPackets++
 		} else if f.code != 0 && (f.itemGUID1 == r.Source.ItemGuid || f.itemGUID2 == r.Source.ItemGuid) {
+			if op.displacesContentsOrOffhand() {
+				// No operation identifier exists on this error. A delayed failure
+				// cannot release or replay a possibly entered compound swap.
+				if r.Status == "REQUESTED" && !op.displacementRetired && s.view.w.GetVisitRevision() == op.displacementVisit {
+					r.ServerErrorObserved, r.ServerError = true, uint32(f.code)
+				}
+				return &emptypb.Empty{}, nil
+			}
 			r.ServerErrorObserved = true
 			r.ServerError = uint32(f.code)
 			r.Status = "SERVER_REJECTED"
