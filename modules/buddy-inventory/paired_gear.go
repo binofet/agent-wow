@@ -38,11 +38,6 @@ func (m itemMetadata) shield() bool {
 	return m.class == 4 && m.subclass == 6 && m.inventoryType == 14
 }
 
-func knownOneHandedOrEmpty(main *worldv1.EquipmentSlotState, templates map[uint32]itemMetadata) bool {
-	weapon := templates[main.Entry]
-	return main.ItemGuid == 0 || main.MetadataKnown && weapon.known && weapon.class == 2 && (weapon.inventoryType == 13 || weapon.inventoryType == 21)
-}
-
 // A positively observed Titan's Grip permits compatible two-hand mainhands
 // beside an offhand. Polearms, staves and fishing poles always exclude it.
 func knownOffhandCompatibleMain(main *worldv1.EquipmentSlotState, templates map[uint32]itemMetadata, grip titanGrip) bool {
@@ -57,9 +52,6 @@ func knownOffhandCompatibleMain(main *worldv1.EquipmentSlotState, templates map[
 }
 
 // No ordering preference: enumerate legal physical destinations in slot order.
-func gearDestinationSlots(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, templates map[uint32]itemMetadata) []uint32 {
-	return gearDestinationSlotsWithGrip(w, m, equipment, templates, gripUnknown)
-}
 func gearDestinationSlotsWithGrip(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, templates map[uint32]itemMetadata, grip titanGrip) []uint32 {
 	if !m.known || m.class == 2 && m.subclass >= uint32(len(weaponSkills)) || m.class == 4 && m.subclass > 10 {
 		return nil
