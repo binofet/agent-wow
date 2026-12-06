@@ -1,6 +1,31 @@
 package behavior
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+type eventCapture struct {
+	owner *Session
+	clock ClockReading
+}
+
+// CaptureEvent dates a host observation once, before batching or backpressure.
+// The opaque stamp belongs to this Session and survives an unwritten retry.
+func (s *Session) CaptureEvent(event Event) (Event, error) {
+	if event.capture != nil {
+		if event.capture.owner != s {
+			return Event{}, errors.New("event clock belongs to another behavior session")
+		}
+		return event, nil
+	}
+	clock, err := s.Clock()
+	if err != nil {
+		return Event{}, err
+	}
+	event.capture = &eventCapture{owner: s, clock: clock}
+	return event, nil
+}
 
 // ClockReading is an observation, not a scheduler. MonotonicMs measures elapsed
 // time in this Session, including time between callbacks and during reloads.

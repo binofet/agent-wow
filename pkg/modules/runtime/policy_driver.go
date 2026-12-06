@@ -157,16 +157,21 @@ func (p *SessionPolicy) runObservation(parent context.Context, sid string, feeds
 
 func (p *SessionPolicy) stepObservation(ctx context.Context, sid string, feeds []policyFeed) error {
 	observations := make([]map[string]any, len(feeds))
+	events := make([]behavior.Event, len(feeds))
 	for i, feed := range feeds {
 		observed, err := p.manager.readPolicyObservation(ctx, sid, feed.method)
 		if err != nil {
 			return err
 		}
 		observations[i] = observed
+		events[i], err = p.vm.CaptureEvent(behavior.Event{Kind: feed.phase + "_observation", Value: observed})
+		if err != nil {
+			return err
+		}
 	}
 	sequences := make(map[string]any, len(feeds))
 	for i, feed := range feeds {
-		sequence, err := p.enqueueObservation(ctx, feed.phase, observations[i])
+		sequence, err := p.enqueueCapturedObservation(ctx, events[i])
 		if err != nil {
 			return err
 		}
@@ -191,6 +196,14 @@ func (p *SessionPolicy) stepObservation(ctx context.Context, sid string, feeds [
 
 func (p *SessionPolicy) enqueueObservation(ctx context.Context, phase string, observed map[string]any) (uint64, error) {
 	event := behavior.Event{Kind: phase + "_observation", Value: observed}
+	return p.enqueueCapturedObservation(ctx, event)
+}
+
+func (p *SessionPolicy) enqueueCapturedObservation(ctx context.Context, event behavior.Event) (uint64, error) {
+	event, err := p.vm.CaptureEvent(event)
+	if err != nil {
+		return 0, err
+	}
 	sequence, err := p.Enqueue(event)
 	if errors.Is(err, behavior.ErrEventBackpressure) {
 		// Apply buffered events before retrying the unwritten observation.

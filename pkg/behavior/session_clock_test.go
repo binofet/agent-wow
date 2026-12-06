@@ -61,3 +61,70 @@ func TestSessionClockIsHostOwnedAndStopsWithSession(t *testing.T) {
 		t.Fatal("closed session still supplied clock readings", err)
 	}
 }
+
+func TestSessionEventClockRetainsIngressTimeAcrossBatchedDecisions(t *testing.T) {
+	s := newTestSessionWithPolicy(t, `local clocks={}
+return {on_event=function(e)clocks[#clocks+1]=e.clock or {};return true end,
+decide=function(f)return {clocks=clocks,clock=f.clock}end,
+export_state=function()return {version=1,data={clocks=clocks}}end,
+import_state=function(c)clocks=c.data.clocks;return true end}`)
+	start, elapsed := time.Now(), 100*time.Millisecond
+	s.clockStart = start
+	s.clockNow = func() time.Time { return start.Add(elapsed) }
+	for _, at := range []time.Duration{100 * time.Millisecond, 250 * time.Millisecond} {
+		elapsed = at
+		if _, err := s.Enqueue(Event{Kind: "observation", Value: map[string]any{"clock": map[string]any{"monotonicMs": -1}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	elapsed = time.Second
+	out := sessionDecide(t, s).Output
+	clocks := out["clocks"].([]any)
+	for i, want := range []float64{100, 250} {
+		if clocks[i].(map[string]any)["monotonicMs"] != want {
+			t.Fatal("queued observations lost their own ingress time", out)
+		}
+	}
+	if out["clock"].(map[string]any)["monotonicMs"] != float64(1000) {
+		t.Fatal("event time replaced the current decision clock", out)
+	}
+}
+
+func TestCapturedEventRetainsOriginalClockThroughBackpressure(t *testing.T) {
+	s := newTestSessionWithPolicy(t, `local captured={}
+return {on_event=function(e)if e.value.marker then captured=e.clock end;return true end,
+decide=function(f)return {captured=captured}end,
+export_state=function()return {version=1,data={captured=captured}}end,
+import_state=function(c)captured=c.data.captured;return true end}`)
+	start, elapsed := time.Now(), 100*time.Millisecond
+	s.clockStart = start
+	s.clockNow = func() time.Time { return start.Add(elapsed) }
+	for range maxSessionEvents {
+		if _, err := s.Enqueue(Event{Kind: "filler"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	elapsed = 250 * time.Millisecond
+	event, err := s.CaptureEvent(Event{Kind: "observation", Value: map[string]any{"marker": true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue(event); !errors.Is(err, ErrEventBackpressure) {
+		t.Fatal(err)
+	}
+	elapsed = time.Second
+	if err := s.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue(event); err != nil {
+		t.Fatal(err)
+	}
+	elapsed = 2 * time.Second
+	if got := sessionDecide(t, s).Output["captured"].(map[string]any)["monotonicMs"]; got != float64(250) {
+		t.Fatal("retry redated the original observation", got)
+	}
+	other := newTestSession(t)
+	if _, err := other.Enqueue(event); err == nil {
+		t.Fatal("another session accepted the captured clock")
+	}
+}

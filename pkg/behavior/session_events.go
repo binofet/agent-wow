@@ -56,6 +56,7 @@ type Event struct {
 	Kind    string
 	Value   map[string]any
 	Receipt *ActionReceipt
+	capture *eventCapture
 }
 
 type pendingAction struct {
@@ -96,10 +97,17 @@ func prepareEvent(event Event) (queuedEvent, error) {
 }
 
 func prepareEventWithValues(event Event, valueBytes int) (queuedEvent, error) {
+	return prepareTimedEvent(event, valueBytes, nil)
+}
+
+func prepareTimedEvent(event Event, valueBytes int, clock *ClockReading) (queuedEvent, error) {
 	if event.Kind == "" || len(event.Kind) > 128 {
 		return queuedEvent{}, errors.New("behavior event needs a bounded kind")
 	}
 	body := map[string]any{"kind": event.Kind, "value": objectOrEmpty(event.Value)}
+	if clock != nil {
+		body["clock"] = clock.frame()
+	}
 	out := queuedEvent{}
 	if r := event.Receipt; r != nil {
 		out.actionID, out.outcome = r.ActionID, r.Outcome
@@ -140,7 +148,13 @@ func objectOrEmpty(object map[string]any) map[string]any {
 // event and receipt ledger untouched. The adapter should retain and retry the
 // same event before admitting later traffic when ordering matters.
 func (s *Session) Enqueue(event Event) (uint64, error) {
-	row, err := prepareEventWithValues(event, s.options.ValueBytes)
+	// Preserve ingress time through buffering/reload. A later decision clock
+	// cannot date multiple received observations drained by one Lua callback.
+	event, err := s.CaptureEvent(event)
+	if err != nil {
+		return 0, err
+	}
+	row, err := prepareTimedEvent(event, s.options.ValueBytes, &event.capture.clock)
 	if err != nil {
 		return 0, err
 	}

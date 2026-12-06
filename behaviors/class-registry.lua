@@ -31,6 +31,10 @@ function M.choose(frame,obs,...)
  local p=M.for_player((obs.players or {})[obs.selfGuid])
  if p and p.choose then return p.choose(frame,obs,...) end
 end
+function M.yields_to_reposition(action,obs)
+ local p=M.for_player((obs.players or {})[obs.selfGuid])
+ return p and p.yields_to_reposition and p.yields_to_reposition(action) or false
+end
 function M.commit(action)
  local request
  for _,name in ipairs(names) do local p=class_modules[name];if p.commit then request=p.commit(action) or request end end

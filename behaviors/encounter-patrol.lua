@@ -230,4 +230,290 @@ function M.decide(input)
     if next(risks) then return result("hold","patrol_has_no_unprotected_queue_candidate",memory) end
     return result("no_observed_patrol_conflict","current_working_area_observation",memory)
 end
+-- The same patrol module also keeps continuous received-pose evidence. This
+-- runs at observation ingress, including while decisions are busy or fighting.
+-- Linear projections below are predictions, never an observed route/pack.
+M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30}
+local function setting(spec,key,fallback)
+    local v=type(spec)=="table" and spec[key]
+    return number(v) and v>0 and v or fallback
+end
+local function track_scope(obs)
+    if type(obs)~="table" or type(obs.sessionId)~="string" or obs.sessionId=="" or
+       not decimal(obs.selfGuid) or not decimal(obs.visitId) or not uint(obs.mapId or 0) then return end
+    local g=(obs.party or {}).group or {}
+    return obs.sessionId..":"..obs.selfGuid..":"..obs.visitId..":"..tostring(obs.mapId or 0)..":"..
+        (g.known==true and tostring(g.groupGuid) or "group_unknown")
+end
+local function stopped(unit)
+    return unit.movementKnown==true and unit.moving~=true or
+        type(unit.trajectory)=="table" and unit.trajectory.known==true and unit.trajectory.stopped==true
+end
+function M.observe(input)
+    local obs,now,spec=input.observation,input.nowMs,input.specification
+    local key=track_scope(obs)
+    local previous=input.memory
+    if type(previous)=="table" and previous.scope==key and uint(previous.nowMs) and uint(now) and
+       previous.nowMs>now and type(previous.entities)=="table" then
+        local interrupted={scope=key,nowMs=previous.nowMs,sequence=input.sequence,entities={}}
+        for id,old in pairs(previous.entities) do
+            local row={};for k,v in pairs(old) do row[k]=v end
+            row.fresh,row.continuous,row.velocity,row.reason=false,false,nil,"ingress_clock_regressed"
+            interrupted.entities[id]=row
+        end
+        return interrupted
+    end
+    if type(previous)~="table" or previous.scope~=key or not uint(previous.nowMs) or
+       not uint(now) or previous.nowMs>now or type(previous.entities)~="table" then previous={entities={}} end
+    local memory={scope=key,nowMs=uint(now) and now or nil,sequence=input.sequence,entities={}}
+    local fresh=setting(spec,"freshnessMs",M.motion_tuning.freshness_ms)
+    local speed_limit=setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)
+    local seen={}
+    local function observe(guid,unit,kind)
+        if not decimal(guid) or type(unit)~="table" then return end
+        seen[guid]=true
+        local old=previous.entities[guid]
+        local row={guid=guid,kind=kind,entry=unit.entry or 0,fresh=false,direction="unknown"}
+        local function gap(reason)
+            if type(old)=="table" then for k,v in pairs(old) do row[k]=v end end
+            row.fresh,row.continuous,row.velocity,row.reason=false,false,nil,reason
+            memory.entities[guid]=row
+        end
+        if not key or not uint(now) then gap("ingress_clock_or_scope_unknown");return end
+        local age=tonumber(unit.positionAgeMs)
+        local stationary=stopped(unit)
+        local own_written=kind=="player" and guid==obs.selfGuid and unit.positionEstimated==true and
+            unit.movementKnown==true and (obs.navigation or {}).motionUnconfirmed~=true
+        if unit.present~=true or unit.aliveKnown~=true or unit.alive~=true or unit.mapKnown~=true or
+           (unit.mapId or 0)~=(obs.mapId or 0) or unit.positionKnown~=true or unit.positionInferred==true or
+           unit.positionEstimated==true and not own_written or not decimal(unit.positionRevision) or
+           not uint(age) or (age>fresh or age>now) and not stationary or kind=="player" and unit.positionAgeKnown~=true or
+           not point(copy(unit)) then gap("pose_unavailable_or_stale");return end
+        local p=copy(unit)
+        local at=now-age
+        if type(old)=="table" and old.kind==kind and old.entry==row.entry and decimal(old.revision) and number(old.atMs) then
+            if newer(old.revision or "0",unit.positionRevision) or
+               old.revision==unit.positionRevision and distance(p,old)~=0 then gap("pose_revision_reused_or_regressed");return end
+            if old.revision==unit.positionRevision then
+                if stationary then
+                    for k,v in pairs(old) do row[k]=v end
+                    -- A current stopped witness keeps the reference usable,
+                    -- without changing the original received-pose timestamp.
+                    row.velocity={x=0,y=0,z=0};row.velocitySource="observed_stopped"
+                    row.stationaryReference,row.referenceAtMs,row.reportedPoseAgeMs=true,now,age
+                    row.fresh,row.continuous,row.reason=true,true,nil
+                    memory.entities[guid]=row;return
+                end
+                if now-(old.atMs or 0)>fresh or old.continuous~=true or old.stationaryReference then gap("reused_pose_cannot_restore_continuity");return end
+                for k,v in pairs(old) do row[k]=v end
+                row.fresh=true;row.reason=nil;memory.entities[guid]=row;return
+            end
+            if at<=(old.atMs or 0) then gap("pose_sample_time_not_newer");return end
+        else old=nil end
+        row.x,row.y,row.z=p.x,p.y,p.z
+        row.revision,row.atMs,row.fresh,row.continuous=unit.positionRevision,at,true,true
+        row.provenance=own_written and "client_written" or "received"
+        row.reason="first_pose";row.reportedPoseAgeMs=age
+        local oldAt=old and (old.stationaryReference and old.referenceAtMs or old.atMs)
+        if old and old.continuous==true and number(oldAt) and at>oldAt and now-oldAt<=fresh then
+            local dt=(at-oldAt)/1000
+            local delta=subtract(p,old)
+            local speed=math.sqrt(dot(delta,delta))/dt
+            if speed<=speed_limit then
+                row.velocity={x=delta.x/dt,y=delta.y/dt,z=delta.z/dt}
+                row.previousRevision,row.deltaMs=old.revision,at-oldAt
+                row.reason=nil;row.velocitySource="finite_difference"
+            else row.reason="displacement_outside_sample_speed_bound" end
+        elseif old then row.reason="observation_gap" end
+        if stationary then
+            row.measuredVelocity=row.velocity
+            row.velocity={x=0,y=0,z=0};row.velocitySource="observed_stopped"
+            row.stationaryReference,row.referenceAtMs=true,now
+        end
+        memory.entities[guid]=row
+    end
+    for id,p in pairs(type(obs)=="table" and obs.players or {}) do observe(id,p,"player") end
+    for id,p in pairs(type(obs)=="table" and obs.targets or {}) do observe(id,p,"creature") end
+    for id,old in pairs(previous.entities) do
+        if not seen[id] then
+            local row={}
+            for k,v in pairs(old) do row[k]=v end
+            row.fresh,row.continuous,row.velocity,row.reason=false,false,nil,"entity_observation_gap"
+            memory.entities[id]=row
+        end
+    end
+    return memory
+end
+local function relative_motion(entity,party,radius,horizon)
+    if not entity.velocity or not party.velocity then return end
+    local r,v=subtract(entity,party),subtract(entity.velocity,party.velocity)
+    local d2,a,b=dot(r,r),dot(v,v),dot(r,v)
+    local d=math.sqrt(d2)
+    local t=a>0 and math.max(0,math.min(horizon,-b/a)) or 0
+    local closest={x=r.x+v.x*t,y=r.y+v.y*t,z=r.z+v.z*t}
+    local direction=a<.000001 and "stationary" or b<-.000001 and "approaching" or b>.000001 and "receding" or "crossing"
+    local out={direction=direction,relativeVelocity=v,distanceYards=d,closingYardsPerSecond=d>0 and -b/d or 0,
+        timeToClosestMs=t*1000,closestDistanceYards=math.sqrt(dot(closest,closest)),relativeToGuid=party.guid}
+    if number(radius) and radius>0 then
+        out.dangerRadiusYards=radius
+        if d2<=radius*radius then out.timeToDangerMs=0
+        elseif a>0 and b<0 then
+            local disc=b*b-a*(d2-radius*radius)
+            if disc>=0 then
+                local entry=(-b-math.sqrt(disc))/a
+                if entry>=0 and entry<=horizon then out.timeToDangerMs=entry*1000 end
+            end
+        end
+    end
+    return out
+end
+function M.monitor(input)
+    local obs,spec,memory=input.observation,input.specification,input.memory
+    local out={phase="observing",entities={},threats={},holdNewPull=false,gameEffectClaimed=false,
+        observationSequence=input.sequence,prediction="constant measured relative velocity; bounded horizon, not a witnessed path"}
+    local key=track_scope(obs)
+    if not key or type(memory)~="table" or memory.scope~=key or type(memory.entities)~="table" then
+        out.phase="unknown";out.reason="motion_scope_unknown";return out
+    end
+    local now=input.nowMs
+    local fresh=setting(spec,"freshnessMs",M.motion_tuning.freshness_ms)
+    local horizon=setting(spec,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000
+    out.lookaheadMs=horizon*1000
+    local group=(obs.party or {}).group or {}
+    local members={}
+    for _,m in ipairs(group.members or {}) do if m.online==true and decimal(m.guid) then members[m.guid]=true end end
+    if group.known~=true or group.inGroup~=true or not members[obs.selfGuid] then out.phase="unknown";out.reason="party_context_unknown" end
+    local function current(row)
+        local at=row and (row.stationaryReference and row.referenceAtMs or row.atMs)
+        return row and row.fresh==true and uint(now) and number(at) and now>=at and now-at<=fresh
+    end
+    for id,row in pairs(memory.entities) do
+        local e={guid=id,kind=row.kind,entry=row.entry,positionRevision=row.revision,previousPositionRevision=row.previousRevision,
+            sampleAtMonotonicMs=row.atMs,deltaMs=row.deltaMs,velocity=row.velocity,velocitySource=row.velocitySource,
+            poseProvenance=row.provenance,direction="unknown",reason=row.reason,
+            fresh=number(row.atMs) and uint(now) and now-row.atMs<=fresh or false,
+            referenceUsable=current(row),stationaryReference=row.stationaryReference,
+            poseAgeMs=number(row.atMs) and uint(now) and now-row.atMs or nil,
+            reportedPoseAgeMs=row.reportedPoseAgeMs,referenceObservedAtMs=row.referenceAtMs,
+            measuredVelocity=row.measuredVelocity,engaged=(input.engaged or {})[id]==true}
+        local unit=(row.kind=="player" and obs.players or obs.targets or {})[id]
+        if current(row) then
+            local best
+            for member in pairs(members) do
+                local p=memory.entities[member]
+                if member~=id and current(p) then
+                    local relative=relative_motion(row,p,(input.clearances or {})[id],horizon)
+                    if relative and (not best or relative.timeToDangerMs and not best.timeToDangerMs or
+                       relative.timeToDangerMs and best.timeToDangerMs and relative.timeToDangerMs<best.timeToDangerMs or
+                       relative.timeToDangerMs==best.timeToDangerMs and relative.closestDistanceYards<best.closestDistanceYards) then best=relative end
+                end
+            end
+            if best then for k,v in pairs(best) do e[k]=v end;e.reason=nil end
+            if row.kind=="creature" and unit and unit.present==true and unit.alive==true and unit.attackable==true and
+               unit.factionTemplateHostileToSelf==true and not e.engaged then
+                if e.timeToDangerMs~=nil then out.holdNewPull=true;out.threats[#out.threats+1]=e end
+                if spec and point(spec.laneStart) and point(spec.laneEnd) and row.velocity and number((input.clearances or {})[id]) then
+                    local endp={x=row.x+row.velocity.x*horizon,y=row.y+row.velocity.y*horizon,z=row.z+row.velocity.z*horizon}
+                    local width=number(spec.laneWidthYards) and spec.laneWidthYards or 0
+                    e.projectedLaneDistanceYards=math.sqrt(separation(row,endp,spec.laneStart,spec.laneEnd))
+                    if e.projectedLaneDistanceYards<=(input.clearances[id]+width) then
+                        e.projectedLaneConflict=true;out.holdNewPull=true
+                        if e.timeToDangerMs==nil then out.threats[#out.threats+1]=e end
+                    end
+                end
+            end
+        end
+        if row.kind=="creature" and unit and unit.present==true and unit.alive==true and unit.attackable==true and
+           unit.factionTemplateHostileToSelf==true and not e.engaged and e.direction=="unknown" and motion_hint(unit) and
+           unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
+            local radius=(input.clearances or {})[id]
+            if number(radius) then
+                for member in pairs(members) do
+                    local p=memory.entities[member]
+                    if current(p) and distance(copy(unit),p)<=(radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*horizon)^2 then
+                        e.predictionUnknown=true;out.holdNewPull=true
+                    end
+                end
+            end
+        end
+        out.entities[id]=e
+    end
+    return out
+end
+-- Select only among explicitly authored cleared local tank anchors. A straight
+-- short step must remain inside the same convex cleared circle; this is not a
+-- discovered route, a safe-room inference, or a permission to attack a patrol.
+function M.spatial(input)
+    local obs,spec,monitor,memory=input.observation,input.specification,input.monitor,input.memory
+    local out={phase="not_requested",gameEffectClaimed=false}
+    if type(spec)~="table" or type(spec.tankAnchors)~="table" then return out end
+    local key=scope(obs,spec)
+    if not key or obs.selfGuid~=spec.leaderGuid then out.phase="hold";out.reason="authored_tank_scope_required";return out end
+    if type(monitor)~="table" or #monitor.threats==0 then out.reason="no_projected_patrol_conflict";return out end
+    if obs.nearbyCreaturesComplete~=true then out.phase="hold";out.reason="creature_coverage_unknown";return out end
+    local self=memory and memory.entities and memory.entities[obs.selfGuid]
+    if not self or not monitor.entities[obs.selfGuid] or not monitor.entities[obs.selfGuid].referenceUsable then out.phase="hold";out.reason="tank_pose_unknown";return out end
+    local horizon=monitor.lookaheadMs/1000
+    local function score(p,check_path)
+        local least
+        for id,e in pairs(monitor.entities) do
+            local unit=(obs.targets or {})[id]
+            if unit and unit.present==true and unit.alive==true and unit.attackable==true and
+               unit.factionTemplateHostileToSelf==true and not e.engaged then
+                local tracked=memory.entities[id]
+                local radius=(input.clearances or {})[id]
+                if not number(radius) then return end
+                local from,projected
+                if e.referenceUsable and tracked.velocity then
+                    from=tracked
+                    projected={x=tracked.x+tracked.velocity.x*horizon,y=tracked.y+tracked.velocity.y*horizon,z=tracked.z+tracked.velocity.z*horizon}
+                elseif unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
+                    from=copy(unit);projected=from
+                    -- Cached stationary/CREATE geometry is not a measured
+                    -- velocity. Only a locally relevant unknown mover vetoes
+                    -- the anchor, rather than every distant visible creature.
+                    if motion_hint(unit) and separation(self,p,from,from)<=(radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*horizon)^2 then return end
+                else return end
+                if check_path then
+                    -- Outside danger: do not enter it. Already inside the
+                    -- projected region: do not deepen exposure along the path.
+                    -- Getting nearer to a harmless distant point is allowed.
+                    local minimum=math.min(separation(self,self,from,projected),radius*radius)
+                    if separation(self,p,from,projected)+.000001<minimum then return end
+                end
+                local clearance=math.sqrt(separation(p,p,from,projected))-radius
+                if not least or clearance<least then least=clearance end
+            end
+        end
+        return least
+    end
+    local baseline=score(self)
+    if not baseline then out.phase="hold";out.reason="patrol_geometry_unknown";return out end
+    local tether=setting(spec,"partyTetherYards",M.motion_tuning.party_tether_yards)
+    local best,best_score
+    for _,anchor in ipairs(spec.tankAnchors) do
+        local cleared=false
+        if point(anchor) and math.abs(anchor.z-self.z)<=1 then
+            for _,area in ipairs(spec.clearedAreas or {}) do
+                if point(area.center) and number(area.radiusYards) and area.radiusYards>0 and
+                   distance(self,area.center)<=area.radiusYards^2 and distance(anchor,area.center)<=area.radiusYards^2 then cleared=true end
+            end
+        end
+        if cleared then
+            local together=true
+            for _,member in ipairs(((obs.party or {}).group or {}).members or {}) do
+                local p=memory.entities[member.guid]
+                local evidence=monitor.entities[member.guid]
+                if member.online~=true or not p or not evidence or not evidence.referenceUsable or distance(anchor,p)>tether*tether then together=false end
+            end
+            local value=together and score(anchor,true)
+            if value and value>baseline and (not best_score or value>best_score) then best,best_score=anchor,value end
+        end
+    end
+    if not best then out.phase="hold";out.reason="no_better_authored_cleared_anchor";return out end
+    out.phase,out.reason,out.anchor="reposition","greater_projected_patrol_clearance",copy(best)
+    out.currentClearanceYards,out.anchorClearanceYards=baseline,best_score
+    out.partyTetherYards=tether
+    return out
+end
 return M
