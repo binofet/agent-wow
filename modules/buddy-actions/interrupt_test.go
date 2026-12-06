@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"encoding/binary"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,7 +80,7 @@ func TestInterruptOptionAfterSettledApproach(t *testing.T) {
 			assertTypedPressAndServerRejection(t, s, f, cast.SpellId, func() (*actionsv1.State, error) { return s.InterruptCast(ctx, cast) })
 			enemy.Trajectory = nil
 			ready := getOption().Ready
-			if _, err := s.InterruptCast(ctx, cast); err != nil || countPackets(f, opcode.CMSGCastSpell) != 2 || lastCast(f) != tc.spell {
+			if _, err := s.InterruptCast(policySapContext(strings.Repeat("c", 64)), cast); err != nil || countPackets(f, opcode.CMSGCastSpell) != 2 || lastCast(f) != tc.spell {
 				t.Fatalf("exact native interrupt did not enter: %v", err)
 			}
 			if !ready {

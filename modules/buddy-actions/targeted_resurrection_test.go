@@ -65,13 +65,20 @@ func TestTargetedResurrectionCastsLearnedRedemptionOnExactAllianceNonpartyTarget
 			if err != nil || !toolkit.GetTargetedResurrectionSupported() {
 				t.Fatal("installed capability was not advertised", toolkit, err)
 			}
-			st, err := s.ResurrectOnce(ctx, req)
-			if tc.target == 0 {
-				if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
-					t.Fatal("unsafe resurrection was dispatched", st, err, f.packets)
+			if tc.target != 0 && tc.target != p.Guid {
+				req.CastTargetGuid = tc.target
+			}
+			if tc.name == "wrong session body" {
+				if _, err := s.ResurrectOnce(ctx, req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
+					t.Fatal("foreign body accepted a press", err)
 				}
 				return
 			}
+			if tc.target == 0 {
+				assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.ResurrectOnce(ctx, req) })
+				return
+			}
+			st, err := s.ResurrectOnce(ctx, req)
 			op := st.GetLastSpellOperation()
 			if err != nil || len(f.packets) != 1 || lastCast(f) != 7328 || op.GetTargetGuid() != tc.target || !op.GetTransportWritten() || op.GetEffectObserved() {
 				t.Fatal("expected exactly one Redemption write", st, err, f.packets)
@@ -83,8 +90,8 @@ func TestTargetedResurrectionCastsLearnedRedemptionOnExactAllianceNonpartyTarget
 				t.Fatal("incorrect wire target", write)
 			}
 			advance(20 * time.Second)
-			if _, err := s.ResurrectOnce(ctx, req); status.Code(err) != codes.FailedPrecondition || countPackets(f, opcode.CMSGCastSpell) != 1 {
-				t.Fatal("same death was replayed", err, f.packets)
+			if next, err := s.ResurrectOnce(ctx, req); err != nil || countPackets(f, opcode.CMSGCastSpell) != 2 || next.GetLastSpellOperation().GetOperationRevision() == op.OperationRevision || op.GetEffectObserved() {
+				t.Fatal("distinct press suppressed or old custody overwritten", next, err, f.packets)
 			}
 		})
 	}
@@ -123,7 +130,7 @@ func TestCorpseRedemptionSeparatesPatientHitOfferEffectAndLaterLife(t *testing.T
 				MapId: 349, PositionKnown: true, X: f.world.Self.X + 2, Y: f.world.Self.Y, Z: f.world.Self.Z,
 				FlagsKnown: true, RaceKnown: true, RaceId: 1}}
 			learnSpells(s, 10324)
-			req := &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: patient, SpellId: 10324}
+			req := &actionsv1.ResurrectOnceRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: patient, SpellId: 10324, CastTargetGuid: corpse}
 			if _, err := s.ResurrectOnce(context.Background(), req); err != nil {
 				t.Fatal(err)
 			}
@@ -148,9 +155,9 @@ func TestCorpseRedemptionSeparatesPatientHitOfferEffectAndLaterLife(t *testing.T
 			op := state(t, s).GetLastSpellOperation()
 			phase := "server_cast_go_without_patient_hit"
 			if tc.patientHit {
-				phase = "server_cast_go_effect_unverified"
+				phase = "waiting_resurrection_effect"
 			}
-			if !op.GetServerCastGo() || op.GetEffectObserved() || op.GetPhase() != phase || !s.resurrectionBindings[patient] {
+			if !op.GetServerCastGo() || op.GetEffectObserved() || op.GetPhase() != phase || s.supportOp.owner != patient {
 				t.Fatal("GO lost target facts or retired this death", op)
 			}
 
@@ -158,7 +165,7 @@ func TestCorpseRedemptionSeparatesPatientHitOfferEffectAndLaterLife(t *testing.T
 				log := resurrectionExecute(s.selfGUID, req.SpellId, 113, patient)
 				s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpelllogexecute, Payload: log})
 				op = state(t, s).GetLastSpellOperation()
-				if !op.GetEffectObserved() || op.GetPhase() != "confirmed_resurrection_offer_effect" || !s.resurrectionBindings[patient] {
+				if !op.GetEffectObserved() || op.GetPhase() != "confirmed_resurrection_offer_effect" || s.supportOp.owner != patient {
 					t.Fatal("offer execution lost or represented as revival", op)
 				}
 			}

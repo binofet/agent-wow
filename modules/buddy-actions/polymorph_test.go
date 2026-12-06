@@ -85,7 +85,7 @@ func TestPolymorphSelectedCastRequiresCorrelatedGoAndFreshTargetAura(t *testing.
 		emitPolymorph(s, opcode.SMSGAuraUpdate, sheepAura(sheepTarget, 1, 118, 20000))
 		st, err := s.Polymorph(ctx, req)
 		if err != nil || !st.CastPending || !st.LastSpellOperation.TransportWritten ||
-			st.LastSpellOperation.EffectObserved || len(f.packets) != 1 || len(f.lookups) != 1 || f.lookups[0] != sheepTarget {
+			st.LastSpellOperation.EffectObserved || len(f.packets) != 1 || len(f.lookups) != 0 {
 			t.Fatalf("dispatch: %v %v %v", st, err, f.packets)
 		}
 		write := f.packets[0]
@@ -167,7 +167,7 @@ func TestPolymorphLetsServerAdjudicateTargetMovementAndRange(t *testing.T) {
 }
 
 func TestPolymorphDoesNotConfirmForeignRemovedMissedOrLateEffects(t *testing.T) {
-	for _, scenario := range []string{"wrong-caster", "wrong-target", "wrong-spell", "wrong-count", "foreign-go", "wrong-go-target", "friendly-aura", "full-snapshot", "removed", "malformed", "miss", "expired", "transfer"} {
+	for _, scenario := range []string{"wrong-caster", "wrong-target", "wrong-spell", "wrong-count", "foreign-go", "wrong-go-target", "friendly-aura", "removed", "malformed", "miss", "expired", "transfer"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, advance, req := polymorphFixture(t)
 			ctx := context.Background()
@@ -192,8 +192,6 @@ func TestPolymorphDoesNotConfirmForeignRemovedMissedOrLateEffects(t *testing.T) 
 				goPacket = polymorphGo(s.castCount, 1, sheepTarget+1, true)
 			case "friendly-aura":
 				aura = buffAura(sheepTarget, 1, 2, 118, 20000)
-			case "full-snapshot":
-				auraOpcode = opcode.SMSGAuraUpdateAll
 			case "malformed":
 				aura = aura[:len(aura)-1]
 			case "miss":
@@ -262,5 +260,32 @@ func TestPolymorphSendsSelectedPressDespiteGameplayObservations(t *testing.T) {
 			}
 			assertTypedPressAndServerRejection(t, s, f, req.SpellId, func() (*actionsv1.State, error) { return s.Polymorph(context.Background(), req) })
 		})
+	}
+}
+
+func TestPolymorphUniqueCurrentOwnAuraInFullSnapshotRequiresGo(t *testing.T) {
+	for _, auraFirst := range []bool{false, true} {
+		s, f, _, request := polymorphFixture(t)
+		if _, err := s.Polymorph(context.Background(), request); err != nil {
+			t.Fatal(err)
+		}
+		full := sheepAura(sheepTarget, s.selfGUID, 118, 20000)
+		other := buffAura(sheepTarget, 9, 3, 12824, 20000)
+		full = append(full, other[len(packedGUID(sheepTarget)):]...)
+		goEvent := func() { emitPolymorph(s, opcode.SMSGSpellGo, polymorphGo(s.castCount, s.selfGUID, sheepTarget, true)) }
+		auraEvent := func() { emitPolymorph(s, opcode.SMSGAuraUpdateAll, full) }
+		first, second := goEvent, auraEvent
+		if auraFirst {
+			first, second = second, first
+		}
+		first()
+		if s.stateLocked().GetLastSpellOperation().GetEffectObserved() {
+			t.Fatal("one observation invented both GO and aura proof", s.stateLocked())
+		}
+		second()
+		op := s.stateLocked().GetLastSpellOperation()
+		if !op.GetServerCastGo() || !op.GetEffectObserved() || op.GetPhase() != "confirmed_aura" || len(f.packets) != 1 {
+			t.Fatal("unique current own aura was lost behind another full-snapshot row", op, f.packets)
+		}
 	}
 }

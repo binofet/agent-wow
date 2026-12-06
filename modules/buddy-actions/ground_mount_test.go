@@ -127,7 +127,7 @@ func TestFollowMountPreparationRechecksSelectionAndStopsOnce(t *testing.T) {
 	}
 }
 
-func TestOwnerDismountDoesNotCancelNewOwnMount(t *testing.T) {
+func TestSelectedDismountPressTransmitsDespiteOwnerAndMountObservationChanges(t *testing.T) {
 	for _, prior := range []bool{false, true} {
 		s, f, _, ctx, _ := targetMovementFixture(t)
 		toggle(t, s, true)
@@ -151,8 +151,11 @@ func TestOwnerDismountDoesNotCancelNewOwnMount(t *testing.T) {
 		mountForTravel(t, s, f.world.Self, 23238)
 		guard := &actionsv1.FollowMountGuard{OwnerGuid: f.world.Owner.Guid, FollowRevision: s.followRevision, OwnerMountRevision: edge.OwnerMountRevision}
 		_, err := s.DismountGround(ctx, &actionsv1.DismountGroundRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, VisitId: 1, SpellId: 23238, FollowMount: guard})
-		if err == nil || countPackets(f, opcode.CMSGCancelMountAura) != 0 {
-			t.Fatal(prior, err, f.packets)
+		if err != nil || countPackets(f, opcode.CMSGCancelMountAura) != 1 || len(f.packets[0].Payload) != 0 {
+			t.Fatal("native observation vetoed or changed explicit dismount press", prior, err, f.packets)
+		}
+		if !s.followMountObservationLocked(ctx, f.world).GetSelfMounted() {
+			t.Fatal("a press invented removal of the current mount")
 		}
 	}
 }

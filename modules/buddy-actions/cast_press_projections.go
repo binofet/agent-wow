@@ -66,6 +66,9 @@ func (s *Service) projectCastPressResultLocked(op *supportAttempt, code uint32, 
 	if code != opcode.SMSGSpellGo {
 		return
 	}
+	if s.starterSpells.uncertainStrike == op && (op.view.Capability == "offense" || op.view.Capability == "interrupt") {
+		s.starterSpells.uncertainStrike = nil
+	}
 	if !hadGo {
 		if op.view.Capability == "heal" {
 			s.state.ServerCastGo++
@@ -90,9 +93,10 @@ func (s *Service) projectCastPressResultLocked(op *supportAttempt, code uint32, 
 			s.finishCastPressEffectLocked(op, "server_cast_go_no_target_hit")
 		}
 	}
-	if op.view.Capability == "stealth" && op.view.EffectObserved {
-		op.view.Phase = "confirmed_aura"
-		s.confirmStarterSelfCastLocked(op)
+	if op.view.Capability == "stealth" {
+		op.view.Phase = "waiting_self_aura"
+		s.holdCastPressEffectLocked(op)
+		s.confirmCastPressSelfAuraLocked(op)
 	}
 	if op.cleanseAura != 0 {
 		op.view.Phase = "waiting_cleanse_effect"
@@ -105,16 +109,16 @@ func (s *Service) projectCastPressResultLocked(op *supportAttempt, code uint32, 
 	}
 	if op.view.Capability == "resurrect" && op.resurrectionEffect != 0 {
 		op.view.Phase = "waiting_resurrection_effect"
+		op.effectTargetHit = castGoListsHit(p[off+8:], op.owner)
 		if !castGoListsHit(p[off+8:], op.owner) {
-			op.view.Phase = "server_cast_go_without_patient_hit"
+			op.view.Phase = "waiting_resurrection_effect_without_patient_hit"
 		}
-		if op.view.Phase == "waiting_resurrection_effect" {
-			s.holdCastPressEffectLocked(op)
-		}
+		s.holdCastPressEffectLocked(op)
 	}
-	if (op.view.Capability == "heal" || op.view.Capability == "offense") && op.effectLogEligible {
+	if (op.view.Capability == "heal" || op.view.Capability == "offense") && op.effectLogEligible && !op.effectDeadlineClosed {
 		hits := off + 8
 		if len(p) >= hits+10 && p[hits] == 1 && binary.LittleEndian.Uint64(p[hits+1:]) == op.view.TargetGuid && p[hits+9] == 0 {
+			op.effectTargetHit = true
 			op.view.Phase = "waiting_" + op.view.Capability + "_effect"
 			s.holdCastPressEffectLocked(op)
 		}
@@ -139,7 +143,7 @@ func (s *Service) finishCastPressEffectLocked(op *supportAttempt, phase string) 
 }
 func (s *Service) confirmCastPressBuffLocked(op *supportAttempt) {
 	b := op.buffProjection
-	if b == nil || op.receiptScopeClosed || op.effectAmbiguous || op.view.ServerFailureKnown || !b.view.ServerCastGo || !b.view.AuraConfirmed || b.view.Phase == "confirmed" {
+	if b == nil || !s.castPressAuraOpenLocked(op) || op.effectAmbiguous || op.view.ServerFailureKnown || !b.view.ServerCastGo || !b.view.AuraConfirmed || b.view.Phase == "confirmed" {
 		return
 	}
 	b.view.Phase = "confirmed"
@@ -157,7 +161,7 @@ func (s *Service) observeCastPressAuraLocked(guid uint64, a observedBuffAura) {
 	var matches []*supportAttempt
 	for _, op := range s.castPresses {
 		b := op.buffProjection
-		if b != nil && !op.receiptScopeClosed && b.view.TargetGuid == guid && op.view.SpellId == a.spell && !op.view.ServerFailureKnown && !op.view.EffectObserved && op.view.Phase != "not_dispatched" && a.revision > b.baseline {
+		if b != nil && s.castPressAuraOpenLocked(op) && b.view.TargetGuid == guid && op.view.SpellId == a.spell && !op.view.ServerFailureKnown && !op.view.EffectObserved && op.view.Phase != "not_dispatched" && a.revision > b.baseline {
 			matches = append(matches, op)
 		}
 	}
@@ -187,7 +191,7 @@ func (s *Service) castPressEffectCandidatesLocked(capability string, spell uint3
 		if capability == "resurrect" {
 			effectTarget = op.owner
 		}
-		if op.view.Capability == capability && op.view.SpellId == spell && effectTarget == target && !op.view.ServerFailureKnown && !op.effectLogConsumed && !op.receiptScopeClosed && !op.view.EffectObserved && op.view.Phase != "not_dispatched" {
+		if op.view.Capability == capability && op.view.SpellId == spell && effectTarget == target && !op.view.ServerFailureKnown && !op.effectLogConsumed && !op.effectDeadlineClosed && s.castPressBodyCurrentLocked(op) && !op.view.EffectObserved && op.view.Phase != "not_dispatched" {
 			matches = append(matches, op)
 		}
 	}
@@ -210,7 +214,7 @@ func (s *Service) castPressEffectPacketLocked(code uint32, p []byte) (bool, erro
 			return true, nil
 		}
 		op := matches[0]
-		if !op.view.ServerCastGo || !op.effectLogEligible || op.view.CorrelationAmbiguous || !s.now().Before(op.until) {
+		if !op.view.ServerCastGo || !op.effectTargetHit || !op.effectLogEligible || op.view.CorrelationAmbiguous || !s.now().Before(op.until) {
 			return true, nil
 		}
 		op.effectLogConsumed = true
@@ -233,7 +237,7 @@ func (s *Service) castPressEffectPacketLocked(code uint32, p []byte) (bool, erro
 		matches := s.castPressEffectCandidatesLocked("offense", spell, target)
 		if len(matches) == 1 {
 			op := matches[0]
-			if op.view.ServerCastGo && op.effectLogEligible && !op.view.CorrelationAmbiguous && s.now().Before(op.until) {
+			if op.view.ServerCastGo && op.effectTargetHit && op.effectLogEligible && !op.view.CorrelationAmbiguous && s.now().Before(op.until) {
 				op.effectLogConsumed = true
 				if damage > 0 {
 					op.view.EffectObserved = true
@@ -312,7 +316,7 @@ func (s *Service) castPressEffectPacketLocked(code uint32, p []byte) (bool, erro
 // press's transport outcome or a claim that this press removed the aura.
 func (s *Service) retireCastPressControlLocked() {
 	for _, op := range s.castPresses {
-		if op.view.Capability == fearBreakCapability && !op.view.ServerFailureKnown && op.breakAuraRevision != 0 && !op.view.EffectObserved && op.view.Phase != "observed_control_clear_effect_unverified" && s.controlBreakRetiredLocked(op.breakAuraSlot, op.breakAura) {
+		if op.view.Capability == fearBreakCapability && s.castPressBodyCurrentLocked(op) && !op.view.ServerFailureKnown && op.breakAuraRevision != 0 && !op.view.EffectObserved && op.view.Phase != "observed_control_clear_effect_unverified" && s.controlBreakRetiredLocked(op.breakAuraSlot, op.breakAura) {
 			s.finishCastPressEffectLocked(op, "observed_control_clear_effect_unverified")
 		}
 	}
@@ -373,47 +377,77 @@ func (s *Service) cancelMountPressLocked(ctx context.Context, r *actionsv1.Dismo
 
 // Closing an observation scope cannot establish a server effect or a failed
 // write. Retain every press, original counter and transport uncertainty.
+func (s *Service) castPressBodyCurrentLocked(op *supportAttempt) bool {
+	return op != nil && !op.receiptScopeClosed && !s.closed && op.lifecycleSession == s.sessionID && op.lifecycleSelf == s.selfGUID && (op.view.VisitId == 0 || s.encounterVisit.bound && op.view.VisitId == s.encounterVisit.revision && op.lifecycleEncounter == s.encounterVisit)
+}
+func (s *Service) castPressAuraOpenLocked(op *supportAttempt) bool {
+	return s.castPressBodyCurrentLocked(op) && (!op.effectDeadlineClosed && s.now().Before(op.until) || op.view.ServerCastGo && s.now().Before(op.auraUntil))
+}
 func (s *Service) closeCastPressObservationsLocked(code uint32, p []byte) {
 	boundary := code == opcode.SMSGTransferPending && (len(p) == 4 || len(p) == 12) || (code == opcode.SMSGNewWorld || code == opcode.SMSGLoginVerifyWorld) && validEncounterWorldEntry(p)
 	for _, op := range s.castPresses {
-		switch op.view.Phase {
-		case "outcome_unconfirmed_no_retry", "world_transfer_outcome_unconfirmed", "map_changed_outcome_unconfirmed", "logout_outcome_unconfirmed", "target_lost_outcome_unconfirmed":
-			op.receiptScopeClosed = true
-		}
-		if op.receiptScopeClosed || op.view.EffectObserved || op.view.ServerFailureKnown || op.view.ChannelEnded || op.until.IsZero() {
+		if boundary {
+			if !op.receiptScopeClosed {
+				op.receiptScopeClosed = true
+				op.effectDeadlineClosed = true
+				if !op.view.EffectObserved && !op.view.ServerFailureKnown && !op.view.ChannelEnded {
+					s.finishCastPressEffectLocked(op, "world_transfer_outcome_unconfirmed")
+				}
+			}
 			continue
 		}
-		phase := ""
-		if boundary {
-			phase = "world_transfer_outcome_unconfirmed"
-		} else if !s.now().Before(op.until) {
-			phase = "outcome_unconfirmed_no_retry"
-		}
-		if phase != "" {
+		if !s.castPressBodyCurrentLocked(op) {
 			op.receiptScopeClosed = true
-			s.finishCastPressEffectLocked(op, phase)
+			continue
+		}
+		// A late counted GO opens a separate aura window after the original
+		// uncounted-effect deadline. Its pending lifecycle must end independently.
+		if !op.auraUntil.IsZero() && !s.now().Before(op.auraUntil) && !op.view.EffectObserved && !op.view.ServerFailureKnown {
+			switch op.view.Phase {
+			case "waiting_buff_aura", "waiting_control_aura", "waiting_self_aura":
+				s.finishCastPressEffectLocked(op, "outcome_unconfirmed_no_retry")
+			}
+		}
+		switch op.view.Phase {
+		case "outcome_unconfirmed_no_retry":
+			op.effectDeadlineClosed = true
+		}
+		if !op.effectDeadlineClosed && !op.until.IsZero() && !s.now().Before(op.until) && !op.view.EffectObserved && !op.view.ServerFailureKnown && !op.view.ChannelEnded {
+			op.effectDeadlineClosed = true
+			// GO already proves execution; expiry of unrelated effect evidence does
+			// not erase that positive fact or reopen a completed generic action.
+			if !op.view.ServerCastGo || s.supportOp == op && s.state.CastPending {
+				s.finishCastPressEffectLocked(op, "outcome_unconfirmed_no_retry")
+			}
 		}
 	}
 }
 
 func (s *Service) confirmCastPressControlAuraLocked(op *supportAttempt) {
-	if !op.receiptScopeClosed && !op.effectAmbiguous && !op.view.CorrelationAmbiguous && op.view.ServerCastGo && op.controlAura.spell != 0 && (!op.controlAura.durationKnown || op.controlAura.remaining(s.now()) > 0) {
+	if s.castPressAuraOpenLocked(op) && !op.effectAmbiguous && !op.view.CorrelationAmbiguous && op.view.ServerCastGo && op.controlAura.spell != 0 && (!op.controlAura.durationKnown || op.controlAura.remaining(s.now()) > 0) {
 		op.view.EffectObserved = true
 		s.finishCastPressEffectLocked(op, "confirmed_aura")
 	}
 }
 func (s *Service) observeCastPressControlAuraLocked(guid uint64, updates []auraDelta, all bool) {
+	if all {
+		for _, op := range s.castPresses {
+			if op.view.TargetGuid == guid && spellcatalog.Kind(op.view.Capability).BreaksOnDamage() {
+				op.controlAura = observedBuffAura{}
+			}
+		}
+	}
 	for _, update := range updates {
 		a := update.aura
 		var matches []*supportAttempt
 		for _, op := range s.castPresses {
-			if !spellcatalog.Kind(op.view.Capability).BreaksOnDamage() || op.receiptScopeClosed || op.view.ServerFailureKnown || op.view.EffectObserved || op.view.TargetGuid != guid {
+			if !spellcatalog.Kind(op.view.Capability).BreaksOnDamage() || !s.castPressAuraOpenLocked(op) || op.view.ServerFailureKnown || op.view.EffectObserved || op.view.TargetGuid != guid {
 				continue
 			}
-			if all || update.slot == op.controlSlot {
+			if !all && update.slot == op.controlSlot {
 				op.controlAura = observedBuffAura{}
 			}
-			if !all && a.spell == op.view.SpellId && a.caster == s.selfGUID && a.negative && (!a.durationKnown || a.duration > 0) {
+			if a.spell == op.view.SpellId && a.caster == s.selfGUID && a.negative && (!a.durationKnown || a.duration > 0) {
 				matches = append(matches, op)
 			}
 		}
@@ -429,4 +463,44 @@ func (s *Service) observeCastPressControlAuraLocked(guid uint64, updates []auraD
 			s.confirmCastPressControlAuraLocked(op)
 		}
 	}
+}
+func (s *Service) confirmCastPressSelfAuraLocked(op *supportAttempt) {
+	if s.castPressAuraOpenLocked(op) && !op.effectAmbiguous && !op.view.CorrelationAmbiguous && !op.view.ServerFailureKnown && op.view.ServerCastGo && op.selfAura.spell == op.view.SpellId && (!op.selfAura.durationKnown || op.selfAura.remaining(s.now()) > 0) {
+		op.view.EffectObserved = true
+		s.finishCastPressEffectLocked(op, "confirmed_aura")
+		s.confirmStarterSelfCastLocked(op)
+	}
+}
+func (s *Service) observeCastPressSelfAuraLocked(guid uint64, a observedBuffAura) {
+	if !a.positive || a.caster != s.selfGUID || a.durationKnown && a.duration == 0 {
+		return
+	}
+	var matches []*supportAttempt
+	for _, op := range s.castPresses {
+		if op.view.Capability == "stealth" && s.castPressAuraOpenLocked(op) && !op.view.ServerFailureKnown && !op.view.EffectObserved && op.view.TargetGuid == guid && op.view.SpellId == a.spell {
+			matches = append(matches, op)
+		}
+	}
+	if len(matches) > 1 {
+		for _, op := range matches {
+			op.effectAmbiguous = true
+		}
+		s.castPressAmbiguousResults++
+	} else if len(matches) == 1 {
+		op := matches[0]
+		op.selfAura = a
+		s.confirmCastPressSelfAuraLocked(op)
+	}
+}
+
+func (s *Service) retireRejectedResurrectionBindingLocked(rejected *supportAttempt) {
+	if rejected.view.Capability != "resurrect" || rejected.owner == 0 {
+		return
+	}
+	for _, other := range s.castPresses {
+		if other != rejected && other.view.Capability == "resurrect" && other.owner == rejected.owner && !other.view.ServerFailureKnown && !other.view.EffectObserved && other.view.Phase != "not_dispatched" {
+			return
+		}
+	}
+	delete(s.resurrectionBindings, rejected.owner)
 }

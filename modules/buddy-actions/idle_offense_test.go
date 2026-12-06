@@ -30,6 +30,9 @@ func idleAfterOffenseFixture(t *testing.T, spell uint32, observeGo, ambiguous bo
 	f.world.RequestedCreature = &worldv1.CreatureState{Guid: enemyGUID, Present: true, MapKnown: true, MapId: self.MapId,
 		PositionKnown: true, X: self.X + 12, Y: self.Y, Z: self.Z, AliveKnown: true, Alive: true, HealthKnown: true,
 		Health: 100, MaxHealth: 100, UnitFlagsKnown: true}
+	// Travel's separate position proof comes from the observed world body,
+	// never from an incidental STOP hidden inside a spell press.
+	s.refreshPositionLocked(f.world)
 	s.applySpellbookLocked(map[uint32]bool{spell: true})
 	f.failSend, f.failSendOpcode = ambiguous, opcode.CMSGCastSpell
 	cast, err := s.CastOffense(context.Background(), &actionsv1.CastOffenseRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: spell, TargetGuid: enemyGUID})

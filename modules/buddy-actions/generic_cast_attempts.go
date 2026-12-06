@@ -77,6 +77,7 @@ func (s *Service) sendCastPressLocked(ctx context.Context, r *actionsv1.CastSpel
 	if catalog == nil {
 		catalog = spellcatalog.Default()
 	}
+	s.spellData = catalog // Retain the same catalog for later aura/effect observations.
 	spell, known := catalog.Lookup(r.SpellId)
 	until := s.now().Add(3*time.Second + time.Duration(spell.CastMs)*time.Millisecond)
 	actualVisit := uint64(0)
@@ -136,18 +137,24 @@ func (s *Service) sendCastPressLocked(ctx context.Context, r *actionsv1.CastSpel
 	return s.castPressResultLocked(op), nil
 }
 func (s *Service) registerCastPressLocked(op *supportAttempt) {
-	// A byte counter is not a globally unique operation identity. Do not guess
-	// which generation a later identical count/spell event belongs to.
+	op.lifecycleEncounter = s.encounterVisit
+	// A terminal result retires its counter candidate when that byte is reused.
+	// Its receipt/history remains intact. An unresolved older press still makes
+	// the repeated wire tuple ambiguous; a new press never suppresses that fact.
 	if op.view.CastCountKnown && (op.view.Opcode == opcode.CMSGCastSpell || op.view.Opcode == opcode.CMSGUseItem) {
 		for _, old := range s.castPresses {
-			if old.view.CastCountKnown && old.count == op.count && old.view.SpellId == op.view.SpellId && (old.view.Opcode == opcode.CMSGCastSpell || old.view.Opcode == opcode.CMSGUseItem) {
-				op.view.CorrelationAmbiguous = true
-				if !old.view.ServerCastGo && !old.view.ServerFailureKnown {
-					old.view.CorrelationAmbiguous = true
+			if !old.counterRetired && old.view.CastCountKnown && old.count == op.count && old.view.SpellId == op.view.SpellId && (old.view.Opcode == opcode.CMSGCastSpell || old.view.Opcode == opcode.CMSGUseItem) {
+				terminal := old.view.ServerFailureKnown || old.view.ChannelEnded || old.view.ServerCastGo && !old.selfChannel && !old.genericChannelUnknown || old.view.Phase == "not_dispatched"
+				if terminal {
+					old.counterRetired = true
+					continue
 				}
+				op.view.CorrelationAmbiguous = true
+				old.view.CorrelationAmbiguous = true
 			}
 		}
 	}
+
 	s.castPresses = append(s.castPresses, op)
 	s.castPressRevision++
 	if op.policySpellToken != "" {
@@ -213,7 +220,7 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 	}
 	var matches []*supportAttempt
 	for _, op := range s.castPresses {
-		if op.view.CastCountKnown && op.count == count && op.view.SpellId == spell && (op.view.Opcode == opcode.CMSGCastSpell || op.view.Opcode == opcode.CMSGUseItem) {
+		if !op.counterRetired && op.view.CastCountKnown && op.count == count && op.view.SpellId == spell && (op.view.Opcode == opcode.CMSGCastSpell || op.view.Opcode == opcode.CMSGUseItem) {
 			matches = append(matches, op)
 		}
 	}
@@ -226,7 +233,7 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 		return true, nil
 	}
 	op := matches[0]
-	if op.receiptScopeClosed {
+	if !s.castPressBodyCurrentLocked(op) {
 		return true, nil
 	}
 	hadStart, hadGo := op.view.ServerCastStart, op.view.ServerCastGo
@@ -244,12 +251,18 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 		op.view.Phase = "server_rejected_no_replay"
 		if hadGo {
 			op.view.Phase = "server_cast_go_effect_unverified"
-			if op.view.EffectObserved {
-				op.view.Phase = previousPhase
-			}
 		}
-		op.receiptScopeClosed = true
-		if s.supportOp == op {
+		if op.view.EffectObserved {
+			op.view.Phase = previousPhase
+		}
+		op.effectDeadlineClosed = true
+		if !hadGo {
+			s.retireRejectedResurrectionBindingLocked(op)
+		}
+		if s.starterSpells.uncertainStrike == op {
+			s.starterSpells.uncertainStrike = nil
+		}
+		if s.supportOp == op && (s.pendingSpell == 0 || s.castCount == op.count && s.pendingSpell == op.view.SpellId && s.pendingTarget == op.view.TargetGuid) {
 			s.state.LastCastFailure = failure
 			s.state.CastPending = false
 			s.pendingSpell = 0
@@ -274,7 +287,7 @@ func (s *Service) castPressChannelLocked(code uint32, p []byte) (bool, error) {
 		spell := binary.LittleEndian.Uint32(p[n:])
 		n += 4
 		for _, op := range s.castPresses {
-			if op.view.SpellId == spell && !op.receiptScopeClosed && !op.view.ServerFailureKnown && !op.view.ChannelEnded && op.view.Opcode == opcode.CMSGCastSpell {
+			if op.view.SpellId == spell && s.castPressBodyCurrentLocked(op) && !op.view.ServerFailureKnown && !op.view.ChannelEnded && op.view.Opcode == opcode.CMSGCastSpell {
 				matches = append(matches, op)
 			}
 		}
@@ -283,7 +296,7 @@ func (s *Service) castPressChannelLocked(code uint32, p []byte) (bool, error) {
 			return false, nil
 		}
 		for _, op := range s.castPresses {
-			if !op.receiptScopeClosed && op.view.ChannelStarted && !op.view.ChannelEnded {
+			if s.castPressBodyCurrentLocked(op) && op.view.ChannelStarted && !op.view.ChannelEnded {
 				matches = append(matches, op)
 			}
 		}
@@ -329,7 +342,8 @@ func (s *Service) reportChangedCastPressesLocked(ctx context.Context) {
 	s.castPressChanged = nil
 }
 func (s *Service) reportCastPressLocked(ctx context.Context, op *supportAttempt) {
-	if op.policySpellToken != "" && (op.view.ServerCastGo || op.view.ServerFailureKnown || op.view.ChannelStarted || op.view.ChannelEnded || op.view.Phase == "observed_control_clear_effect_unverified" || op.view.Phase == "observed_ground_mount_state") {
+	unknownPhase := op.view.Phase == "outcome_unconfirmed_no_retry" || op.view.Phase == "world_transfer_outcome_unconfirmed" || op.view.Phase == "map_changed_outcome_unconfirmed" || op.view.Phase == "target_lost_outcome_unconfirmed" || op.view.Phase == "logout_outcome_unconfirmed"
+	if op.policySpellToken != "" && (unknownPhase || op.view.ServerCastStart || op.view.ServerCastGo || op.view.ServerFailureKnown || op.view.ChannelStarted || op.view.ChannelEnded || op.view.Phase == "observed_control_clear_effect_unverified" || op.view.Phase == "observed_ground_mount_state") {
 		_ = modcb.ReportPolicySpellEffect(ctx, op.policySpellToken, &op.view)
 	}
 }

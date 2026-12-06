@@ -7,8 +7,6 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const testUnendingBreath = 5697
@@ -31,13 +29,11 @@ func TestExactWaterBreathingWorksSwimmingMovingAndWithoutBuffToggle(t *testing.T
 		t.Fatal("swimming aura not confirmed")
 	}
 }
-func TestExactWaterBreathingDoesNotBypassUnsupportedMovement(t *testing.T) {
+func TestSelectedWaterBreathingTransmitsDespiteMovementObservations(t *testing.T) {
 	for _, flags := range []uint32{0x800, 0x1000000, 0x8000000} {
 		s, f, _ := buffRig(t, 9, testUnendingBreath)
 		f.world.Self.MovementFlags = swimMovementFlag | flags
-		_, err := s.CastBuff(context.Background(), &actionsv1.CastBuffRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: testUnendingBreath})
-		if status.Code(err) != codes.FailedPrecondition || len(buffCasts(f)) != 0 {
-			t.Fatal("unsupported swimming state wrote buff", flags, err)
-		}
+		request := &actionsv1.CastBuffRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: testUnendingBreath}
+		assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastBuff(context.Background(), request) })
 	}
 }

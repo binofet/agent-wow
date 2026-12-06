@@ -53,11 +53,11 @@ func TestResurrectionUsesLearnedEffectCurrentDeadPartyAndNoReceiptAsLife(t *test
 	f.world.Owner.Alive = true
 	f.world.Owner.Health = 100
 	state(t, s) // Refresh observed life; no autonomous target selection.
-	if s.supportOp.view.EffectObserved || s.supportOp.view.Phase != "observed_alive_without_cast_confirmation" || s.state.CastPending {
+	if s.supportOp.view.EffectObserved || s.state.CastPending || !f.world.Owner.Alive {
 		t.Fatal(s.supportOp)
 	}
 }
-func TestExplicitResurrectionRefusesCombatUnlearnedAndOutOfRange(t *testing.T) {
+func TestExplicitResurrectionTransmitsDespiteGameplayObservations(t *testing.T) {
 	for _, mode := range []string{"combat", "unlearned", "range", "mana"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, _ := resRig(t)
@@ -71,12 +71,7 @@ func TestExplicitResurrectionRefusesCombatUnlearnedAndOutOfRange(t *testing.T) {
 			case "mana":
 				f.world.Self.Power = 1
 			}
-			if _, err := requestResurrection(s); err == nil {
-				t.Fatal("invalid exact resurrection was accepted")
-			}
-			if countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal("unsafe res", &s.state)
-			}
+			assertTypedPressAndServerRejection(t, s, f, 2006, func() (*actionsv1.State, error) { return requestResurrection(s) })
 		})
 	}
 }

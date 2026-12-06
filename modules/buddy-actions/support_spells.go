@@ -14,10 +14,15 @@ import (
 )
 
 type supportAttempt struct {
-	buffProjection     *buffAttempt
-	effectAmbiguous    bool
-	effectLogConsumed  bool
-	receiptScopeClosed bool
+	buffProjection       *buffAttempt
+	effectAmbiguous      bool
+	effectLogConsumed    bool
+	receiptScopeClosed   bool
+	effectDeadlineClosed bool
+	counterRetired       bool
+	effectTargetHit      bool
+	auraUntil            time.Time
+	selfAura             observedBuffAura
 
 	pressManaged bool
 	pressPacket  []byte
@@ -48,6 +53,7 @@ type supportAttempt struct {
 	starterBinding        *practiceLifecycleBinding
 	lifecycleSession      string
 	lifecycleSelf         uint64
+	lifecycleEncounter    encounterVisit
 
 	resurrectionEffect uint32
 }

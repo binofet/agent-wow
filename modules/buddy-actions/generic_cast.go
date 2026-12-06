@@ -12,7 +12,7 @@ import (
 
 const genericCastCapability = "cast_spell"
 
-// CastSpell is the normal learned-spell transport. It does not interpret spell
+// CastSpell is the normal spell-button transport. It does not interpret spell
 // effects, select targets or pre-judge the server's gameplay requirements.
 func (s *Service) CastSpell(ctx context.Context, r *actionsv1.CastSpellRequest) (*actionsv1.State, error) {
 	s.mu.Lock()
@@ -72,12 +72,25 @@ func (s *Service) genericCastEventLocked(op *supportAttempt, code uint32, p []by
 	}
 	if code == opcode.SMSGSpellStart {
 		duration := binary.LittleEndian.Uint32(p[off+4:])
-		op.until = s.now().Add(time.Duration(duration)*time.Millisecond + 3*time.Second)
+		if !op.effectDeadlineClosed {
+			op.until = s.now().Add(time.Duration(duration)*time.Millisecond + 3*time.Second)
+		}
 		op.view.ServerCastStart = true
 		if s.supportOp == op {
 			s.castUntil = op.until
 		}
 		return nil
+	}
+	if op.effectDeadlineClosed {
+		// A newly counted GO can open a fresh AURA window. Never carry cached
+		// pre-GO aura candidates into this new window or reopen uncounted logs.
+		op.auraUntil = s.now().Add(3 * time.Second)
+		op.controlAura = observedBuffAura{}
+		op.selfAura = observedBuffAura{}
+		if op.buffProjection != nil {
+			op.buffProjection.view.AuraConfirmed = false
+			op.buffProjection.baseline = s.buffAuraRevision
+		}
 	}
 	op.view.ServerCastGo = true
 	if op.selfChannel || op.genericChannelUnknown {

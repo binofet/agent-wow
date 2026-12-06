@@ -190,7 +190,7 @@ func TestBuffAcceptsObservedPassengerAndMountedAlly(t *testing.T) {
 	}
 }
 
-func TestBuffExactAdmissionRejectsChangedBodyTargetAndResources(t *testing.T) {
+func TestBuffSendsSelectedPressDespiteGameplayObservations(t *testing.T) {
 	for _, name := range []string{"session", "body", "unlearned", "dead", "absent", "inferred", "other_map", "range", "enemy", "self_only", "mana", "silenced", "fear", "channel", "channel_object", "channel_spell_unknown", "channel_object_unknown", "interaction", "gcd"} {
 		t.Run(name, func(t *testing.T) {
 			s, f, _ := buffRig(t, 5, 1243, 588)
@@ -240,10 +240,13 @@ func TestBuffExactAdmissionRejectsChangedBodyTargetAndResources(t *testing.T) {
 			case "gcd":
 				s.nextAssist = s.now().Add(time.Second)
 			}
-			_, err := s.CastBuff(context.Background(), r)
-			if status.Code(err) != codes.FailedPrecondition || len(buffCasts(f)) != 0 {
-				t.Fatal("invalid exact buff wrote packet", name, err)
+			if name == "session" || name == "body" {
+				if _, err := s.CastBuff(context.Background(), r); status.Code(err) != codes.FailedPrecondition || len(buffCasts(f)) != 0 {
+					t.Fatal("foreign body accepted a buff press", err)
+				}
+				return
 			}
+			assertTypedPressAndServerRejection(t, s, f, r.SpellId, func() (*actionsv1.State, error) { return s.CastBuff(context.Background(), r) })
 		})
 	}
 }
@@ -269,19 +272,17 @@ func TestBuffUnknownTransportAndRejectedCastNeverReplayed(t *testing.T) {
 		}
 	}
 }
-func TestBuffSharedCatalogGlobalCooldown(t *testing.T) {
+func TestBuffDistinctPressTransmitsDuringObservedGlobalCooldown(t *testing.T) {
 	s, f, advance := buffRig(t, 5, 1243, 1244)
 	castBuff(t, s, s.selfGUID, 1243)
 	confirmBuff(t, s, false)
 	advance(1499 * time.Millisecond)
-	_, err := s.CastBuff(context.Background(), &actionsv1.CastBuffRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 1244})
-	if status.Code(err) != codes.FailedPrecondition || len(buffCasts(f)) != 1 {
-		t.Fatal("buff ignored real GCD", err)
-	}
+	request := &actionsv1.CastBuffRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 1244}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastBuff(context.Background(), request) })
 	advance(time.Millisecond)
 	castBuff(t, s, ownerGUID, 1244)
-	if len(buffCasts(f)) != 2 {
-		t.Fatal("exact later cast blocked by policy timer")
+	if len(buffCasts(f)) != 3 {
+		t.Fatal("new distinct cast blocked by policy timer")
 	}
 }
 func TestBuffExactCastCorrelationAndExplicitDisable(t *testing.T) {

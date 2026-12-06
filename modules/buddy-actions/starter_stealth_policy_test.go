@@ -85,8 +85,8 @@ func TestStarterStealthExactRejectionSettlesOnlyPreGONoEffectCustody(t *testing.
 				if !selected.valid || selected.kind != "cast" || selected.spell.ID != sinisterStrike {
 					t.Fatal("known refusal permanently blocked ordinary offense", selected, s.starterSpells.failure())
 				}
-			} else if s.starterSpells.uncertainStrike != op {
-				t.Fatal("failure after possible effect cleared ambiguous custody", &op.view)
+			} else if s.starterSpells.uncertainStrike != nil || !op.view.ServerFailureKnown || op.view.ServerFailure != 12 || op.view.EffectObserved || op.view.ServerCastGo != (mode == "GO already known") {
+				t.Fatal("exact rejection erased GO or fabricated an effect", op.view.String())
 			}
 			if countPackets(f, opcode.CMSGCastSpell) != 1 {
 				t.Fatal("native rejection reconciliation replayed Stealth", f.packets)
@@ -156,7 +156,9 @@ func TestStarterStealthLostReplyReconcilesOnlyAnExactCurrentNativeGO(t *testing.
 				// its error must not become a positive cast receipt.
 				_, _ = s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: goFrame})
 			}
-			if !auraFirst {
+			if !auraFirst || newer != nil {
+				// An expired operation's late GO opens a new observation
+				// window; an aura cached before that GO is not its effect.
 				emitPolymorph(s, opcode.SMSGAuraUpdate, buffAura(s.selfGUID, s.selfGUID, 2, 1785, 0))
 			}
 			if positive {
@@ -246,7 +248,7 @@ func TestStarterSelectedSelfSpellDoesNotRequireMovementStop(t *testing.T) {
 	}
 }
 
-func TestStarterStealthLateAuraReconcilesOnlyItsExactCurrentGO(t *testing.T) {
+func TestStealthAuraOutsideClosedWindowCannotSettlePriorPress(t *testing.T) {
 	for _, mode := range []string{"confirm", "aura without GO", "wrong spell", "foreign caster", "newer operation", "replaced visit"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, _, _, advance := starterStealthRig(t)
@@ -279,26 +281,11 @@ func TestStarterStealthLateAuraReconcilesOnlyItsExactCurrentGO(t *testing.T) {
 				emitPolymorph(s, opcode.SMSGNewWorld, make([]byte, 20))
 			}
 			emitPolymorph(s, opcode.SMSGAuraUpdate, buffAura(s.selfGUID, caster, 2, spell, 0))
-			if mode == "confirm" || mode == "newer operation" {
-				if s.starterSpells.uncertainStrike != nil || !op.view.ServerCastGo || !op.view.EffectObserved || op.view.Phase != "confirmed_aura" {
-					t.Fatal("matching native confirmation could not settle exact old uncertainty", &op.view)
-				}
-				if newer != nil {
-					if s.supportOp != newer || !proto.Equal(newerView, &newer.view) || countPackets(f, opcode.CMSGCastSpell) != 1 {
-						t.Fatal("late evidence for the old Stealth altered a newer Heal", newerView, &newer.view)
-					}
-					return
-				}
-				s.refreshPositionLocked(f.world)
-				target := f.world.NearbyCreatures[0]
-				target.X = -8930
-				point, _, _ := creaturePosition(target)
-				selected := s.starterWeaponDecisionLocked(context.Background(), f.world, target, point)
-				if !selected.valid || selected.kind != "cast" || selected.spell.ID != sinisterStrike {
-					t.Fatal("proven aura left ordinary named offense permanently blocked", selected, s.starterSpells.failure())
-				}
-			} else if s.starterSpells.uncertainStrike != op {
-				t.Fatal("unmatched/newer aura evidence cleared old uncertainty", &op.view)
+			if op.view.EffectObserved || s.starterSpells.uncertainStrike != op {
+				t.Fatal("an uncounted aura outside the closed effect window was attributed to old press", op.view.String())
+			}
+			if newer != nil && (s.supportOp != newer || !proto.Equal(newerView, &newer.view)) {
+				t.Fatal("old aura changed a newer receipt", newerView, &newer.view)
 			}
 			if countPackets(f, opcode.CMSGCastSpell) != 1 {
 				t.Fatal("reconciliation sent another Stealth", f.packets)
@@ -308,7 +295,7 @@ func TestStarterStealthLateAuraReconcilesOnlyItsExactCurrentGO(t *testing.T) {
 }
 
 func TestStarterStealthPendingAndUnknownCannotReplayAfterEditOrReceiptReplacement(t *testing.T) {
-	for _, mode := range []string{"pending", "pending new target", "lost reply", "timeout", "GO without effect"} {
+	for _, mode := range []string{"pending", "expired new target", "lost reply", "timeout", "GO without effect"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, target, source, advance := starterStealthRig(t)
 			if mode == "lost reply" {
@@ -319,9 +306,10 @@ func TestStarterStealthPendingAndUnknownCannotReplayAfterEditOrReceiptReplacemen
 			if countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != 1785 || op == nil || op.owner != target.Guid {
 				t.Fatal("fixture did not enter actual selected Stealth", s.stateLocked(), f.packets)
 			}
-			if mode == "pending new target" {
+			if mode == "expired new target" {
 				emitPolymorph(s, opcode.SMSGSpellGo, starterWeaponObservedGo(s, s.selfGUID, s.castCount))
-				advance(2 * time.Second) // Still inside the original written-GO window.
+				advance(4 * time.Second)
+				s.Tick(context.Background()) // Close the old effect window before rearming a native task.
 				for _, enabled := range []bool{false, true} {
 					if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: enabled}); err != nil {
 						t.Fatal(err)
@@ -359,9 +347,30 @@ func TestStarterStealthPendingAndUnknownCannotReplayAfterEditOrReceiptReplacemen
 				advance(200 * time.Millisecond)
 			}
 			if countPackets(f, opcode.CMSGCastSpell) != 1 || op.view.EffectObserved ||
-				mode != "pending" && mode != "pending new target" && (s.starterSpells.uncertainStrike != op || s.supportOp == op) {
+				mode != "pending" && mode != "expired new target" && (s.starterSpells.uncertainStrike != op || s.supportOp == op) {
 				t.Fatal("source/task/target/general receipt replacement replayed a self cast", &op.view, s.stateLocked(), f.packets)
 			}
 		})
+	}
+}
+
+func TestExpiredStealthNeedsFreshAuraAfterLateGo(t *testing.T) {
+	s, f, _, _, advance := starterStealthRig(t)
+	s.session = starterWeaponAmbiguousSession{f}
+	s.Tick(context.Background())
+	op := s.starterSpells.uncertainStrike
+	if op == nil {
+		t.Fatal("missing original uncertain press")
+	}
+	advance(6 * time.Second)
+	s.Tick(context.Background())
+	emitPolymorph(s, opcode.SMSGAuraUpdate, buffAura(s.selfGUID, s.selfGUID, 2, 1785, 0))
+	emitPolymorph(s, opcode.SMSGSpellGo, starterWeaponObservedGo(s, s.selfGUID, op.count))
+	if !op.view.ServerCastGo || op.view.EffectObserved || s.starterSpells.uncertainStrike != op {
+		t.Fatal("cached pre-GO aura was attributed to a later counted GO", op.view.String())
+	}
+	emitPolymorph(s, opcode.SMSGAuraUpdate, buffAura(s.selfGUID, s.selfGUID, 2, 1785, 0))
+	if !op.view.EffectObserved || op.view.Phase != "confirmed_aura" || s.starterSpells.uncertainStrike != nil || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("fresh post-GO aura was lost or action replayed", op.view.String(), f.packets)
 	}
 }

@@ -382,7 +382,7 @@ func TestHealUnknownWriteKeepsMotionIntentAndAllowsDistinctPress(t *testing.T) {
 		t.Fatal("prior UNKNOWN/motion blocked press", second, err, f.packets)
 	}
 	if !s.castPresses[0].view.TransportOutcomeUnknown || s.castPresses[0].view.ServerCastGo {
-		t.Fatal("old UNKNOWN was rewritten", s.castPresses[0].view)
+		t.Fatal("old UNKNOWN was rewritten", &s.castPresses[0].view)
 	}
 }
 

@@ -58,8 +58,13 @@ func TestHostStandingHealingOwnsExactTargetAndRank(t *testing.T) {
 		binary.LittleEndian.PutUint32(goPacket[off-4:], 2050)
 		_, _ = s.OnPacket(ctx, &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: goPacket})
 		st = state(t, s)
-		if st.CastPending || st.ServerCastGo != 1 || mira.Health != 65 {
-			t.Fatal("normal receipt not applied or invented HP change", st)
+		if !st.CastPending || st.ServerCastGo != 1 || st.GetLastSpellOperation().GetEffectObserved() || mira.Health != 65 {
+			t.Fatal("GO invented a health effect or lost effect custody", st)
+		}
+		deliverHealReceiptPacket(t, s, opcode.SMSGSpellheallog, healReceiptLog(mira.Guid, s.selfGUID, 2050, 20, 0, 0))
+		st = state(t, s)
+		if st.CastPending || !st.GetLastSpellOperation().GetEffectObserved() || mira.Health != 65 {
+			t.Fatal("actual matching heal log was not retained separately from World health", st)
 		}
 	}
 }

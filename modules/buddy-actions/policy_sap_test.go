@@ -126,8 +126,7 @@ func TestPolicySapWritesExactCastAndReportsCorrelatedAura(t *testing.T) {
 	ctx := policySapContext(token)
 	st, err := s.Sap(ctx, req)
 	if err != nil || !st.GetCastPending() || !st.GetLastSpellOperation().GetTransportWritten() ||
-		st.GetLastSpellOperation().GetEffectObserved() || len(f.packets) != 1 || len(f.lookups) != 1 ||
-		f.lookups[0] != req.TargetGuid || transport.token != token {
+		st.GetLastSpellOperation().GetEffectObserved() || len(f.packets) != 1 || len(f.lookups) != 0 || transport.token != token {
 		t.Fatalf("dispatch: %v %v packets=%v lookup=%v token=%q", st, err, f.packets, f.lookups, transport.token)
 	}
 	write := f.packets[0]
@@ -135,8 +134,8 @@ func TestPolicySapWritesExactCastAndReportsCorrelatedAura(t *testing.T) {
 	if err != nil || write.Opcode != opcode.CMSGCastSpell || binary.LittleEndian.Uint32(write.Payload[1:]) != req.SpellId || target != req.TargetGuid {
 		t.Fatalf("unexpected spell write: %v", write)
 	}
-	if _, err := s.Sap(ctx, req); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 1 {
-		t.Fatalf("another write while Sap outstanding: %v %v", err, f.packets)
+	if _, err := s.Sap(ctx, req); err != nil || len(f.packets) != 1 {
+		t.Fatal("same operation did not reconcile without replay", err, f.packets)
 	}
 
 	packet := func(op uint32, bytes []byte) metadata.MD {
@@ -155,8 +154,11 @@ func TestPolicySapWritesExactCastAndReportsCorrelatedAura(t *testing.T) {
 	}
 	assertNoReceipt := func(md metadata.MD) {
 		t.Helper()
-		if _, _, ok := modcb.PolicySpellEffect(md); ok {
-			t.Fatalf("uncorrelated or incomplete observation reported an effect: %v", md)
+		for _, record := range modcb.PolicySpellEffects(md) {
+			observed := &actionsv1.SpellOperation{}
+			if record.Token != token || proto.Unmarshal(record.Operation, observed) != nil || observed.EffectObserved || observed.OperationRevision != st.GetLastSpellOperation().OperationRevision {
+				t.Fatal("unrelated observation reported a new operation/effect", md)
+			}
 		}
 	}
 	assertNoReceipt(packet(opcode.SMSGSpellGo, goFor(s.castCount, 2)))
@@ -178,5 +180,14 @@ func TestPolicySapWritesExactCastAndReportsCorrelatedAura(t *testing.T) {
 		!got.ServerCastGo || !got.EffectObserved || got.SpellId != req.SpellId || got.TargetGuid != target || got.Capability != "sap" {
 		t.Fatalf("exact confirmed aura receipt: %v %q %v", ok, gotToken, got)
 	}
-	assertNoReceipt(packet(opcode.SMSGAuraUpdate, aura))
+	duplicate := packet(opcode.SMSGAuraUpdate, aura)
+	for _, record := range modcb.PolicySpellEffects(duplicate) {
+		repeated := &actionsv1.SpellOperation{}
+		if record.Token != token || proto.Unmarshal(record.Operation, repeated) != nil || !proto.Equal(got, repeated) {
+			t.Fatal("repeated observation changed the exact receipt", repeated)
+		}
+	}
+	if len(f.packets) != 1 {
+		t.Fatal("repeated receipt replayed a game press", f.packets)
+	}
 }

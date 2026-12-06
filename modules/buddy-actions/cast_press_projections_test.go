@@ -82,11 +82,11 @@ func TestCastPressHealRetainsExactGOAndEffectiveLogProjection(t *testing.T) {
 	emit(opcode.SMSGSpellStart, healReceiptCast(false, s.castCount, ownerGUID))
 	emit(opcode.SMSGSpellGo, healReceiptCast(true, s.castCount, ownerGUID))
 	if !s.state.CastPending || s.state.ServerCastStarts != 1 || s.state.ServerCastGo != 1 || s.supportOp.view.EffectObserved || s.supportOp.view.Phase != "waiting_heal_effect" {
-		t.Fatal("lost heal counters or invented effect", s.state, s.supportOp)
+		t.Fatal("lost heal counters or invented effect", &s.state, s.supportOp)
 	}
 	emit(opcode.SMSGSpellheallog, healReceiptLog(ownerGUID, s.selfGUID, 2050, 40, 20, 0))
 	if s.state.CastPending || !s.supportOp.view.EffectObserved || s.supportOp.view.Phase != "confirmed_heal" {
-		t.Fatal("lost actual direct heal effect", s.state, s.supportOp)
+		t.Fatal("lost actual direct heal effect", &s.state, s.supportOp)
 	}
 }
 
@@ -178,10 +178,10 @@ func TestCastPressEffectReceiptClosesOnDeadlineTransferAndPostGOFailure(t *testi
 			deliverHealReceiptPacket(t, s, opcode.SMSGSpellheallog, healReceiptLog(ownerGUID, s.selfGUID, 2050, 40, 20, 0))
 			op := s.supportOp
 			if op.view.EffectObserved || s.state.CastPending {
-				t.Fatal("closed effect receipt became confirmed", op.view)
+				t.Fatal("closed effect receipt became confirmed", &op.view)
 			}
 			if boundary == "post_go_failure" && (!op.view.ServerCastGo || !op.view.ServerFailureKnown || op.view.Phase != "server_cast_go_effect_unverified") {
-				t.Fatal("later rejection erased actual GO", op.view)
+				t.Fatal("later rejection erased actual GO", &op.view)
 			}
 		})
 	}
@@ -214,7 +214,7 @@ func TestCastPressItemSourceAndImplicitSelfGOAreFactual(t *testing.T) {
 			}
 			deliverHealReceiptPacket(t, s, opcode.SMSGSpellGo, p)
 			if !s.supportOp.view.ServerCastGo || item && s.state.CastPending {
-				t.Fatal("exact item/implicit self GO lost", s.supportOp.view)
+				t.Fatal("exact item/implicit self GO lost", &s.supportOp.view)
 			}
 		})
 	}
@@ -234,13 +234,13 @@ func TestCastPressCreationPendingUntilActualNewInventory(t *testing.T) {
 	deliverHealReceiptPacket(t, s, opcode.SMSGSpellGo, creationGo(s, r.SpellId))
 	deliverHealReceiptPacket(t, s, opcode.SMSGItemPushResult, creationPush(s.selfGUID, 1, 2288, 6, 9))
 	if !s.state.CastPending || s.supportOp.view.EffectObserved {
-		t.Fatal("GO/push substituted for inventory proof", s.supportOp.view)
+		t.Fatal("GO/push substituted for inventory proof", &s.supportOp.view)
 	}
 	f.world.InventoryRevision = 8
 	f.world.InventoryBags[0].Slots[2].StackCount = 9
 	s.observeItemCreationLocked(f.world)
 	if s.state.CastPending || !s.supportOp.view.InventoryConfirmed || !s.supportOp.view.EffectObserved {
-		t.Fatal("actual newer bag not projected", s.supportOp.view)
+		t.Fatal("actual newer bag not projected", &s.supportOp.view)
 	}
 }
 
@@ -262,12 +262,12 @@ func TestCastPressCrowdControlKeepsGOPendingUntilOwnAura(t *testing.T) {
 			emitPolymorph(s, opcode.SMSGSpellGo, polymorphGo(s.castCount, s.selfGUID, sheepTarget, true))
 			if !auraFirst {
 				if !s.state.CastPending || s.supportOp.view.Phase != "waiting_control_aura" || s.supportOp.view.EffectObserved {
-					t.Fatal("GO substituted for aura", s.supportOp.view)
+					t.Fatal("GO substituted for aura", &s.supportOp.view)
 				}
 				emitPolymorph(s, opcode.SMSGAuraUpdate, aura)
 			}
 			if s.state.CastPending || !s.supportOp.view.EffectObserved || s.supportOp.view.Phase != "confirmed_aura" {
-				t.Fatal("real aura not projected", s.supportOp.view)
+				t.Fatal("real aura not projected", &s.supportOp.view)
 			}
 		})
 	}

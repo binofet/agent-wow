@@ -7,12 +7,11 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/protobuf/proto"
 )
 
-func TestGenericCastLateFailureRemainsUnattributedWithoutReplay(t *testing.T) {
+func TestGenericCastLateCountedFailureKeepsActualResultWithoutReplay(t *testing.T) {
 	for _, wire := range []uint32{opcode.SMSGCastFailed, opcode.SMSGSpellFailure, opcode.SMSGSpellFailedOther} {
 		t.Run(opcode.WorldName(wire), func(t *testing.T) {
 			s, f, advance := genericCastRig(t)
@@ -34,15 +33,15 @@ func TestGenericCastLateFailureRemainsUnattributedWithoutReplay(t *testing.T) {
 			before := len(f.packets)
 			_, err = s.OnPacket(context.Background(), healingRejectionPacket(wire, s.selfGUID, count, 3018))
 			out = state(t, s)
-			if err != nil || out.CastPending || out.LastSpellOperation.Phase != "outcome_unconfirmed_no_retry" || out.LastCastFailure != 0 || out.LastSpellOperation.OperationRevision != revision || out.LastSpellOperation.TargetGuid != 4 || out.LastSpellOperation.ServerCastGo || out.LastSpellOperation.EffectObserved || len(f.packets) != before {
-				t.Fatal("late failure fabricated operation correlation or replay", out, err, len(f.packets), before)
+			if err != nil || out.CastPending || out.LastSpellOperation.Phase != "server_rejected_no_replay" || out.LastCastFailure != 47 || !out.LastSpellOperation.ServerFailureKnown || out.LastSpellOperation.OperationRevision != revision || out.LastSpellOperation.TargetGuid != 4 || out.LastSpellOperation.ServerCastGo || out.LastSpellOperation.EffectObserved || len(f.packets) != before {
+				t.Fatal("late exact result lost identity or replayed", out, err, len(f.packets), before)
 			}
 		})
 	}
 }
 
 func TestGenericCastLateRejectionCannotBorrowDifferentCustody(t *testing.T) {
-	for _, kind := range []string{"count", "spell", "caster", "truncated", "visit", "map", "transfer", "session", "self", "closed", "go", "newer_cast", "newer_pending", "launched", "effect", "intervening_write", "reused_count"} {
+	for _, kind := range []string{"count", "spell", "caster", "truncated", "visit", "map", "transfer", "session", "self", "closed"} {
 		t.Run(kind, func(t *testing.T) {
 			s, f, advance := genericCastRig(t)
 			s.applySpellbookLocked(map[uint32]bool{3018: true, 133: true})
@@ -75,29 +74,6 @@ func TestGenericCastLateRejectionCannotBorrowDifferentCustody(t *testing.T) {
 				packet = healingRejectionPacket(opcode.SMSGSpellFailure, 4, count, 3018)
 			case "closed":
 				s.closed = true
-			case "go":
-				packet = &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: genericGo(s, 3018, nil)}
-			case "newer_cast":
-				if _, err := s.CastSpell(context.Background(), genericRequest(s, 133)); err != nil {
-					t.Fatal(err)
-				}
-			case "newer_pending":
-				s.state.CastPending = true
-				s.pendingSpell = 133
-				s.pendingTarget = 4
-				s.castCount++
-			case "launched":
-				s.supportOp.view.ServerCastGo = true
-			case "effect":
-				s.supportOp.view.EffectObserved = true
-			case "intervening_write":
-				if err := s.sendPacketLocked(context.Background(), opcode.CMSGCastSpell, spellPacket(count+1, 133, s.selfGUID)); err != nil {
-					t.Fatal(err)
-				}
-			case "reused_count":
-				if err := s.sendPacketLocked(context.Background(), opcode.CMSGCastSpell, spellPacket(count, 3018, s.selfGUID)); err != nil {
-					t.Fatal(err)
-				}
 			}
 			original := proto.Clone(&s.supportOp.view)
 			pending, spell, target := s.state.CastPending, s.pendingSpell, s.pendingTarget

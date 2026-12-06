@@ -3,12 +3,11 @@ package buddyactions
 import (
 	"context"
 	"encoding/binary"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"testing"
 	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/opcode"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 func TestTargetProtectionObservesOwnAndForeignPolymorphAndReleasesOnWireEvidence(t *testing.T) {
@@ -38,11 +37,9 @@ func TestTargetProtectionObservesOwnAndForeignPolymorphAndReleasesOnWireEvidence
 			if aura.TargetGuid != enemyGUID || aura.CasterGuid != tc.caster || aura.SpellId != 118 || aura.Slot != 2 || !aura.DurationKnown || aura.RemainingMs != 20000 || aura.Revision == 0 {
 				t.Fatal("wrong protected target evidence", aura)
 			}
-			if _, err := s.CastOffense(ctx, request); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("protected exact cast admitted", err)
-			}
+			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(ctx, request) })
 			s.Tick(ctx)
-			if got := state(t, s); !got.Assisting || got.AssistAttempts != 0 || len(f.packets) != 0 {
+			if got := state(t, s); !got.Assisting || got.AssistAttempts != 1 || len(f.packets) != 1 {
 				t.Fatal("protected exact offense wrote or lost intent", got, f.packets)
 			}
 			emitPolymorph(s, tc.clear, tc.frame)
@@ -50,13 +47,13 @@ func TestTargetProtectionObservesOwnAndForeignPolymorphAndReleasesOnWireEvidence
 				t.Fatal("valid removal evidence did not release the target", clear)
 			}
 			s.Tick(ctx)
-			if countPackets(f, opcode.CMSGCastSpell) != 0 {
+			if countPackets(f, opcode.CMSGCastSpell) != 1 {
 				t.Fatal("native Tick chose offense after aura release", f.packets)
 			}
 			if _, err := s.CastOffense(ctx, request); err != nil {
 				t.Fatal(err)
 			}
-			if got := state(t, s); !got.Assisting || got.AssistAttempts != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != smite {
+			if got := state(t, s); !got.Assisting || got.AssistAttempts != 2 || countPackets(f, opcode.CMSGCastSpell) != 2 || lastCast(f) != smite {
 				t.Fatal("fresh caller-selected cast failed after aura release", got, f.packets)
 			}
 		})
@@ -80,23 +77,21 @@ func TestTargetProtectionRetainsUnknownDurationAndRejectsIncompleteRelease(t *te
 	// partially apply an otherwise invalid full snapshot.
 	bad := append(buffAura(enemyGUID, 9, 2, 17, 30000), 5, 0)
 	emitPolymorph(s, opcode.SMSGAuraUpdateAll, bad)
-	if _, err := s.CastOffense(ctx, request); status.Code(err) != codes.FailedPrecondition {
-		t.Fatal("protected exact cast admitted", err)
-	}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(ctx, request) })
 	s.Tick(ctx)
 	got := state(t, s)
-	if len(got.ProtectedTargets) != 1 || got.ProtectedTargetRevision != before.ProtectedTargetRevision || got.MalformedPackets != before.MalformedPackets+1 || got.AssistAttempts != 0 || len(f.packets) != 0 {
+	if len(got.ProtectedTargets) != 1 || got.ProtectedTargetRevision != before.ProtectedTargetRevision || got.MalformedPackets != before.MalformedPackets+1 || got.AssistAttempts != 1 || len(f.packets) != 1 {
 		t.Fatal("unknown duration, wrong slot, wrong target, or malformed full frame released protection", got, f.packets)
 	}
 	emitPolymorph(s, opcode.SMSGAuraUpdate, buffAura(enemyGUID, 9, 2, 0, 0))
 	s.Tick(ctx)
-	if countPackets(f, opcode.CMSGCastSpell) != 0 {
+	if countPackets(f, opcode.CMSGCastSpell) != 1 {
 		t.Fatal("aura release automatically chose an attack")
 	}
 	if _, err := s.CastOffense(ctx, request); err != nil {
 		t.Fatal(err)
 	}
-	if got := state(t, s); len(got.ProtectedTargets) != 0 || got.AssistAttempts != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+	if got := state(t, s); len(got.ProtectedTargets) != 0 || got.AssistAttempts != 2 || countPackets(f, opcode.CMSGCastSpell) != 2 {
 		t.Fatal("explicit matching removal did not release unknown-duration aura", got, f.packets)
 	}
 }
@@ -109,22 +104,20 @@ func TestTargetProtectionExpiresAtObservedRemainingDuration(t *testing.T) {
 	emitPolymorph(s, opcode.SMSGAuraUpdate, p)
 	before := state(t, s).ProtectedTargetRevision
 	advance(999 * time.Millisecond)
-	if _, err := s.CastOffense(ctx, request); status.Code(err) != codes.FailedPrecondition {
-		t.Fatal("aura expired before observed duration", err)
-	}
+	assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastOffense(ctx, request) })
 	s.Tick(ctx)
-	if got := state(t, s); len(got.ProtectedTargets) != 1 || got.ProtectedTargets[0].RemainingMs != 1 || got.ProtectedTargetRevision != before || len(f.packets) != 0 {
+	if got := state(t, s); len(got.ProtectedTargets) != 1 || got.ProtectedTargets[0].RemainingMs != 1 || got.ProtectedTargetRevision != before || len(f.packets) != 1 {
 		t.Fatal("protection expired early", got, f.packets)
 	}
 	advance(time.Millisecond)
 	s.Tick(ctx)
-	if countPackets(f, opcode.CMSGCastSpell) != 0 {
+	if countPackets(f, opcode.CMSGCastSpell) != 1 {
 		t.Fatal("duration expiry automatically chose an attack")
 	}
 	if _, err := s.CastOffense(ctx, request); err != nil {
 		t.Fatal(err)
 	}
-	if got := state(t, s); len(got.ProtectedTargets) != 0 || got.ProtectedTargetRevision <= before || got.AssistAttempts != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 {
+	if got := state(t, s); len(got.ProtectedTargets) != 0 || got.ProtectedTargetRevision <= before || got.AssistAttempts != 2 || countPackets(f, opcode.CMSGCastSpell) != 2 {
 		t.Fatal("observed duration did not permit a fresh caller-selected cast", got, f.packets)
 	}
 }

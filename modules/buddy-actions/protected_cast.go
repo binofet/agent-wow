@@ -19,6 +19,11 @@ func (s *Service) cancelProtectedCastLocked(ctx context.Context) {
 	// An overflow may inhibit new offense, but only a matching observed aura
 	// authorizes interruption of this already-dispatched cast.
 	s.targetProtection.expire(now)
+	// Lua owns cancellation of its own button commands. Protection remains
+	// observable, but Go must not undo a transmitted press on Lua's behalf.
+	if op := s.supportOp; op != nil && op.pressManaged {
+		return
+	}
 	for key := range s.targetProtection.auras {
 		if key.target != s.pendingTarget {
 			continue

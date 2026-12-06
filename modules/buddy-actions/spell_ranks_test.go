@@ -179,8 +179,12 @@ func TestHighestKnownHealUsesActualCostAndExactPendingRank(t *testing.T) {
 		t.Fatal("different rank consumed pending cast")
 	}
 	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: rankCastEventForCurrentPress(s, 2052, true)})
-	if s.state.CastPending || s.state.ServerCastGo != 1 || s.state.ServerAssistGo != 0 {
-		t.Fatal(s.stateLocked())
+	if !s.state.CastPending || s.state.ServerCastGo != 1 || s.state.ServerAssistGo != 0 || s.stateLocked().GetLastSpellOperation().GetEffectObserved() {
+		t.Fatal("GO was misclassified or invented a heal effect", s.stateLocked())
+	}
+	deliverHealReceiptPacket(t, s, opcode.SMSGSpellheallog, healReceiptLog(ownerGUID, s.selfGUID, 2052, 20, 0, 0))
+	if s.state.CastPending || !s.stateLocked().GetLastSpellOperation().GetEffectObserved() {
+		t.Fatal("matching selected-rank heal effect not retained", s.stateLocked())
 	}
 }
 func TestExactOffensiveRankUsesSelectedCostWithoutHiddenHealReserve(t *testing.T) {

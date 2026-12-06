@@ -171,7 +171,7 @@ func TestCastSpellBindsTransportBodyButDoesNotGateVisitTargetsOrEarlierUnknown(t
 	rejected := healingRejectionPacket(opcode.SMSGCastFailed, s.selfGUID, s.castCount, 133)
 	s.OnPacket(context.Background(), rejected)
 	if !proto.Equal(before, &old.view) || !s.supportOp.view.ServerFailureKnown || s.supportOp.view.EffectObserved {
-		t.Fatal("new rejection settled older UNKNOWN", old.view, s.supportOp.view)
+		t.Fatal("new rejection settled older UNKNOWN", &old.view, &s.supportOp.view)
 	}
 }
 
