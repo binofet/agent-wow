@@ -246,4 +246,9 @@ func TestKnockbackRootModeSurvivesNextForcedOrder(t *testing.T) {
 	if err != nil || !w.GetSelf().GetPositionKnown() {
 		t.Fatal("second rooted forced contact stayed unknown", err)
 	}
+	before = conn.writes
+	knockbackToWorld(t, c, opcode.SMSGMoveKnockBack, impulseOrder(99, 10, .6, .8, 10, -6))
+	if c.e.impulse == nil || c.e.impulse == next || conn.writes != before+1 || c.e.impulse.launch.Flags&0x800 == 0 {
+		t.Fatal("new forced order refused the known rooted physical landing", conn.opcodes)
+	}
 }

@@ -263,7 +263,9 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string)
 	if i.ExtraFlags != 0 {
 		return movementinfo.Info{}, "extra_movement_flags"
 	}
-	const stationary = uint32(0x100) | movementinfo.SwimmingFlag // walk mode or resting in water
+	// ROOT is a nonspatial mode on this proven source. A new server impulse
+	// preserves it; this allowance does not qualify voluntary gameplay input.
+	const stationary = uint32(0x100|0x800) | movementinfo.SwimmingFlag
 	if i.Flags & ^stationary == 0 {
 		return i, ""
 	}
