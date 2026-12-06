@@ -406,7 +406,9 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 		}
 		if op.cancelRequest != nil && op.attempted {
 			// Cancellation transport never completes the original cast/channel.
-			// Its own finite action has no separate future effect reservation.
+			if !op.written {
+				return behavior.ActionUnknown, policyDispatchError(op.payload("cancel_transport_unconfirmed_no_retry", false, false, false), err)
+			}
 			return behavior.ActionSettledUnverified, policyDispatchError(op.payload("cancel_transport_unverified", op.written, false, false), err)
 		}
 		if err == nil {
@@ -619,7 +621,7 @@ func (p *SessionPolicy) recordSpellTransport(op *policySpell, receipt *behavior.
 		op.unknownReported = true
 		op.effect = nil // A later exact server fact still owns this same token.
 	}
-	if op.effect != nil || !op.attempted || op.cancelRequest != nil || op.withdrawingMelee() || op.dismount != nil && op.written {
+	if op.effect != nil || !op.attempted || op.cancelRequest != nil && receipt.Outcome != behavior.ActionUnknown || op.withdrawingMelee() || op.dismount != nil && op.written {
 		delete(spells.active, op.token)
 	}
 	return spells.flush(p.vm)
@@ -705,7 +707,9 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 	}
 	if op.dismount != nil && (op.encounterVisit == 0 || native.VisitId == op.encounterVisit) && native.Phase == "observed_ground_mount_state" {
 		outcome := behavior.ActionSettledUnverified
-		if native.TransportWritten && native.EffectObserved {
+		if native.TransportOutcomeUnknown && !native.EffectObserved {
+			outcome = behavior.ActionUnknown
+		} else if native.TransportWritten && native.EffectObserved {
 			outcome = behavior.ActionConfirmed
 		}
 		return outcome, op.payload(native.Phase, native.TransportWritten, false, native.EffectObserved), nil
@@ -726,14 +730,6 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 }
 
 func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome {
-	// A local observation deadline or transfer says nothing about a still
-	// unanswered spell. Keep custody and its token for later exact replies.
-	if !effect.ServerCastGo && !effect.EffectObserved && !effect.ServerFailureKnown {
-		switch effect.Phase {
-		case "outcome_unconfirmed_no_retry", "target_lost_outcome_unconfirmed", "map_changed_outcome_unconfirmed", "world_transfer_outcome_unconfirmed":
-			return behavior.ActionUnknown
-		}
-	}
 	switch effect.Phase {
 	case "confirmed_aura", "confirmed_effect", "confirmed_heal", "confirmed_resurrection_offer_effect":
 		if effect.ServerCastGo && effect.EffectObserved {
@@ -747,7 +743,15 @@ func spellEffectOutcome(effect *actionsv1.SpellOperation) behavior.ActionOutcome
 		}
 	case "outcome_unconfirmed_no_retry", "server_cast_go_effect_unverified", "server_cast_go_without_patient_hit",
 		"target_lost_outcome_unconfirmed", "map_changed_outcome_unconfirmed", "world_transfer_outcome_unconfirmed", "observed_alive_without_cast_confirmation", "observed_control_clear_effect_unverified":
-		// Actions only publishes these phases after retiring native cast custody.
+		// Expiry, transfer, natural aura removal and another actor's revival
+		// can end a local observation without resolving this spell. Only
+		// actual server execution/failure or an attributed effect settles it.
+		if !effect.ServerCastGo && !effect.EffectObserved {
+			if effect.ServerFailureKnown {
+				return behavior.ActionFailed
+			}
+			return behavior.ActionUnknown
+		}
 		return behavior.ActionSettledUnverified
 	case "transport_unconfirmed_no_retry":
 		return behavior.ActionUnknown

@@ -1237,7 +1237,31 @@ local function patrol_response(frame,current,out)
     end
 end
 
+local function pending_for_current_goals(frame)
+    local obs=observation
+    local mount=obs and (obs.navigation or {}).groundMount
+    if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
+       frame.input.observationSequence~=state.sequence or type(mount)~="table" or
+       mount.selfMounted~=false or (mount.selfGroundSpell or 0)~=0 or
+       mount.lastPhase~="observed_ground_mount_state" then return frame end
+    local pending={}
+    for _,row in ipairs(frame.pending or {}) do
+        local action=row.action or {}
+        -- Reaching the observed unmounted state completes this Lua goal.
+        -- It does not resolve or remove the original Go UNKNOWN outcome.
+        local reached=row.outcome=="unknown" and action.capability=="dismount_ground" and
+            action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid and action.visitId==obs.visitId
+        if not reached then pending[#pending+1]=row end
+    end
+    if #pending==#frame.pending then return frame end
+    local current={}
+    for key,value in pairs(frame) do current[key]=value end
+    current.pending=pending
+    return current
+end
+
 local function decide(frame)
+    frame=pending_for_current_goals(frame)
     if observation and (observation.interaction or {}).owner=="recovery" then
         return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
     end

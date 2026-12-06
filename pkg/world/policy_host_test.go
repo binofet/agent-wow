@@ -118,10 +118,10 @@ return {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// A second Step must wait for the dispatcher, independent of Lua's
-	// pending-action guard. Reload and observation remain available.
-	if _, _, err := host.Step(ctx, map[string]any{"act": true}, nil); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("second Step entered the active dispatcher: %v", err)
+	// The host must keep deciding while Send finishes. Here Lua itself
+	// intentionally waits for its pending action; Go adds no dispatcher veto.
+	if out, receipt, err := host.Step(ctx, map[string]any{"act": true}, nil); err != nil || receipt != nil || out["seen"] != "none" {
+		t.Fatalf("pending dispatch blocked Lua or invented another action: %+v %+v %v", out, receipt, err)
 	}
 	v2 := strings.Replace(policy, `technique = "smite"`, `technique = "shadow_word_pain"`, 1)
 	reload := func(body, expected, source string) (json.RawMessage, error) {

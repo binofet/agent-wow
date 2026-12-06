@@ -117,6 +117,18 @@ func mountedDefense(t *testing.T, unknown bool) {
 	if err != nil || mount.GetLastPhase() != "observed_ground_mount_state" || mount.GetEffectObserved() == unknown || len(cb.writes) != 1 {
 		t.Fatal("own dismount observation lost transport uncertainty or emitted another packet", mount, err, len(cb.writes))
 	}
+	if unknown {
+		_, pending := p.vm.Inspect()
+		found := false
+		for _, row := range pending {
+			if row.ActionID == 1 && row.Outcome == behavior.ActionUnknown && row.Action["capability"] == "dismount_ground" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatal("Lua goal progress erased original UNKNOWN", pending)
+		}
+	}
 }
 
 func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
