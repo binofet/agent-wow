@@ -331,16 +331,27 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 // result arrives after handoff. The host must dispatch only once per ID and
 // report a definitive unsent reservation as ActionNotDispatched.
 func (s *Session) ReserveAction(decision Decision) (uint64, error) {
+	return s.reserveAction(decision, false)
+}
+
+// ReserveButtonPress records a distinct current Lua press. Incoming facts or
+// earlier pending presses cannot veto it. The same decision ticket remains
+// one-use; this never replays an older UNKNOWN write.
+func (s *Session) ReserveButtonPress(decision Decision) (uint64, error) {
+	return s.reserveAction(decision, true)
+}
+
+func (s *Session) reserveAction(decision Decision, press bool) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return 0, ErrSessionClosed
 	}
-	if s.swapping || s.fault != nil || s.tail != s.cursor || decision.owner != s || decision.epoch != s.epoch ||
+	if s.swapping || s.fault != nil || !press && s.tail != s.cursor || decision.owner != s || decision.epoch != s.epoch ||
 		decision.serial == 0 || decision.serial != s.admissible {
 		return 0, ErrFenced
 	}
-	if len(s.pending) == maxPendingActions {
+	if !press && len(s.pending) >= maxPendingActions {
 		return 0, ErrActionCapacity
 	}
 	if s.nextAction == ^uint64(0) {

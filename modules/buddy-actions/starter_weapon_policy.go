@@ -2,12 +2,9 @@ package buddyactions
 
 import (
 	"context"
-	"math"
-	"time"
-
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
+	"math"
 )
 
 const starterWeaponSelection = "weapon_strike"
@@ -86,65 +83,13 @@ func (s *Service) practiceTaskObservationsLocked(ctx context.Context, targetGUID
 	return w, target, point, current()
 }
 
-func (s *Service) starterWeaponWriteAllowedLocked(ctx context.Context, targetGUID uint64, spell uint32) bool {
-	if s.fargodeep.active {
-		return s.fargodeepWriteAllowedLocked(ctx, targetGUID, spell)
-	}
-	w, target, point, valid := s.practiceWeaponAuthorityLocked(ctx, targetGUID)
-	if !valid {
-		return false
-	}
-	selected := s.starterWeaponDecisionLocked(ctx, w, target, point)
-	if !selected.valid || selected.kind != "cast" || selected.spell.ID != spell {
-		return false
-	}
-	w, target, point, valid = s.practiceWeaponAuthorityLocked(ctx, targetGUID)
-	return valid && s.starterSpellFactsMatchLocked(selected, w, target, point) &&
-		s.starterWeaponMechanicsLocked(w, target, point, selected.spell)
-}
-
 func (s *Service) castStarterWeaponLocked(ctx context.Context, rank spellcatalog.Spell, target uint64) bool {
-	if !s.starterWeaponWriteAllowedLocked(ctx, target, rank.ID) {
-		s.state.Reason = "starter_strike_prewrite_observations_changed"
-		return false
-	}
 	return s.writeStarterNamedOffenseLocked(ctx, rank, target)
 }
 
 // Execute one exact rank after the caller's final policy and native admission.
 // Both named attack paths borrow this same bounded receipt and uncertainty hold.
 func (s *Service) writeStarterNamedOffenseLocked(ctx context.Context, rank spellcatalog.Spell, target uint64) bool {
-	if ctx.Err() != nil || s.starterSpells.uncertainStrike != nil || s.targetProtection.blocks(target, s.now()) {
-		return false
-	}
-	now := s.now()
-	s.castCount++
-	s.reserveSpellCooldownLocked(rank)
-	if rank.Category != 0 && rank.CategoryCooldownMs != 0 {
-		if s.categoryReady == nil {
-			s.categoryReady = make(map[uint32]time.Time)
-		}
-		s.categoryReady[rank.Category] = now.Add(time.Duration(rank.CategoryCooldownMs) * time.Millisecond)
-	}
-	s.nextAssist = now.Add(time.Duration(rank.GcdMs) * time.Millisecond)
-	s.nextHeal = s.nextAssist
-	s.castUntil = now.Add(max(5*time.Second, time.Duration(rank.CastMs)*time.Millisecond+1500*time.Millisecond))
-	s.pendingSpell, s.pendingTarget = rank.ID, target
-	s.protectedCastCancelAttempted = false
-	s.state.CastPending = true
-	s.state.AssistAttempts++
-	s.state.LastCastFailure = 0
-	s.state.LastCastSpellId, s.state.LastCastTargetGuid = rank.ID, target
-	op := s.reserveExplicitCastLocked("", rank.ID, target, offenseCapability, directOffenseLog(rank))
-	op.owner = target // Bind terminal uncertainty to this named task's target.
-	if s.sendLocked(ctx, opcode.CMSGCastSpell, spellPacket(s.castCount, rank.ID, target)) {
-		op.view.TransportWritten = true
-		s.state.Reason = "starter_strike_transport_written_waiting_for_server"
-	} else {
-		op.view.Phase = "transport_unconfirmed_no_retry"
-		s.starterSpells.uncertainStrike = op
-		s.failedAssistTarget, s.failedAssistCastTarget = target, target
-		s.state.Reason = "starter_strike_transport_unconfirmed_no_retry"
-	}
-	return true
+	out, err := s.typedSpellPressLocked(ctx, s.sessionID, s.selfGUID, rank.ID, target, offenseCapability, func(op *supportAttempt) { op.owner = target; s.state.AssistAttempts++ })
+	return err == nil && out != nil
 }

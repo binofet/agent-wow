@@ -70,8 +70,8 @@ type pendingAction struct {
 }
 
 // Keep only bounded scalar identity, not an observation/trajectory embedded in
-// an arbitrary proposal. The existing 256-entry ledger therefore remains a
-// bounded decision input. Unknown identities stay unknown to the policy.
+// an arbitrary proposal. Spell presses do not evict an earlier UNKNOWN when
+// the ordinary action ledger reaches its capacity.
 func pendingActionIdentity(action map[string]any) map[string]any {
 	identity := make(map[string]any)
 	for _, key := range []string{"capability", "sessionId", "selfGuid", "visitId", "requestId", "targetGuid", "spellId"} {

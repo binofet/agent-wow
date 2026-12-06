@@ -237,3 +237,42 @@ func mergeLivenessReply(reply any, value proto.Message) {
 		panic(err)
 	}
 }
+
+func TestCloseConsumesRetainedCompletionWithoutAnotherDecision(t *testing.T) {
+	m := catalogManager(t, 4, "aw-4")
+	p, err := m.StartPolicy(context.Background(), `return {
+ on_event=function()return true end,decide=function()return {action={capability="cast_spell"}}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, entered := make(chan struct{}), make(chan struct{})
+	if _, _, err = p.step(context.Background(), nil, func(map[string]any) (PolicyDispatch, error) {
+		return PolicyDispatch{Module: "fixture", Send: func(context.Context) (behavior.ActionOutcome, map[string]any) {
+			close(entered)
+			<-release
+			return behavior.ActionConfirmed, nil
+		}}, nil
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	for i := 0; i < 256; i++ {
+		if _, err = p.Enqueue(behavior.Event{Kind: "buffered"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.advance.Lock()
+	done := p.dispatchDone
+	p.advance.Unlock()
+	close(release)
+	<-done
+	if len(p.completedReceipts) != 1 {
+		t.Fatal("fixture did not retain completion")
+	}
+	p.close()
+	_, pending := p.vm.Inspect()
+	if len(pending) != 0 || len(p.completedReceipts) != 0 || !p.vm.Status().Closed {
+		t.Fatal("close lost the known completion", pending, p.completedReceipts)
+	}
+}

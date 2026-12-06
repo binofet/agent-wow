@@ -136,6 +136,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 	sessionID, _ := action["sessionId"].(string)
 	self, _ := action["selfGuid"].(string)
 	target, _ := action["targetGuid"].(string)
+	if target == "" && (capability == "cast_self" || capability == "fear_break" || capability == "create_item") {
+		target = self // The typed RPC itself specifies a self button.
+	}
 	spell, _ := action["spellId"].(float64)
 	targetGUID, err := strconv.ParseUint(target, 10, 64)
 	if sessionID != p.vm.Status().SessionID || self != p.body || targetGUID == 0 || err != nil ||
@@ -163,7 +166,7 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		if target != self {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "control break target must be current body")
 		}
-	case "cast_self":
+	case "cast_self", "create_item":
 		if target != self {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "self cast target must be the current body")
 		}
@@ -174,7 +177,7 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		"session_id": protoreflect.ValueOfString(sessionID),
 		"spell_id":   protoreflect.ValueOfUint32(uint32(spell)),
 	}
-	if capability != "cast_self" && capability != "fear_break" {
+	if capability != "cast_self" && capability != "fear_break" && capability != "create_item" {
 		values["target_guid"] = protoreflect.ValueOfUint64(targetGUID)
 	}
 	if capability != "polymorph" && capability != "sap" {
@@ -191,15 +194,15 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "observed patient or owned corpse cast target required")
 			}
 			op.castTarget = value
+			values["cast_target_guid"] = protoreflect.ValueOfUint64(value)
 		}
 	}
 	if capability == "interrupt" {
 		text, _ := action["castRevision"].(string)
 		value, err := strconv.ParseUint(text, 10, 64)
-		if err != nil || value == 0 || text != strconv.FormatUint(value, 10) {
-			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact enemy cast revision required")
+		if err == nil && value != 0 && text == strconv.FormatUint(value, 10) {
+			values["cast_revision"] = protoreflect.ValueOfUint64(value)
 		}
-		values["cast_revision"] = protoreflect.ValueOfUint64(value)
 	}
 	if capability == "cleanse" || capability == "fear_break" {
 		slot, slotOK := action["auraSlot"].(float64)
@@ -209,7 +212,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		if !slotOK || math.IsNaN(slot) || slot < 0 || slot >= 255 || slot != math.Trunc(slot) ||
 			!auraOK || math.IsNaN(aura) || aura < 1 || aura > math.MaxUint32 || aura != math.Trunc(aura) ||
 			err != nil || revision == 0 || text != strconv.FormatUint(revision, 10) {
-			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact observed aura slot, spell and revision required")
+			// No complete aura observation: still press the button, without
+			// claiming an exact aura baseline for its later effect receipt.
+			slot, aura, revision = 0, 0, 0
 		}
 		op.auraSlot, op.auraSpell, op.auraRevision = uint32(slot), uint32(aura), revision
 		values["aura_slot"] = protoreflect.ValueOfUint32(op.auraSlot)
@@ -221,8 +226,8 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 			text, isString := raw.(string)
 			value, err := strconv.ParseUint(text, 10, 64)
 			slot, slotOK := action["itemSlot"].(float64)
-			if !isString || err != nil || value>>48 != 0x4000 || text != strconv.FormatUint(value, 10) || !slotOK || slot != 12 && slot != 13 {
-				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact equipped control-break item and slot required")
+			if !isString || err != nil || value == 0 || text != strconv.FormatUint(value, 10) || !slotOK || !(slot >= 0 && slot <= math.MaxUint8 && slot == math.Trunc(slot)) {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact item GUID and byte-sized slot required")
 			}
 			op.controlItem, op.controlSlot = value, uint32(slot)
 			values["item_guid"] = protoreflect.ValueOfUint64(value)
@@ -534,6 +539,9 @@ func (op *policySpell) matchesPacket(body []byte) bool {
 		return false
 	}
 	mask := binary.LittleEndian.Uint32(body[6:])
+	if (op.capability == "cast_self" || op.capability == "fear_break") && mask == 0 && len(body) == 10 {
+		return true
+	}
 	target := op.target
 	if op.castTarget != 0 {
 		target = op.castTarget
@@ -616,8 +624,8 @@ func (m *Manager) recordSpellEffect(module string, trailer metadata.MD) {
 	if module != actionsModule {
 		return
 	}
-	if token, body, ok := modcb.PolicySpellEffect(trailer); ok {
-		m.recordPolicyEffect(module, token, body, false)
+	for _, effect := range modcb.PolicySpellEffects(trailer) {
+		m.recordPolicyEffect(module, effect.Token, effect.Operation, false)
 	}
 	if token, body, ok := modcb.PolicyMeleeEffect(trailer); ok {
 		m.recordPolicyEffect(module, token, body, true)
@@ -675,7 +683,8 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 	if op.castTarget != 0 {
 		target = op.castTarget
 	}
-	if native.SpellId != op.spell || native.TargetGuid != target || native.Capability != op.capability {
+	implicitSelf := (op.capability == "cast_self" || op.capability == "fear_break") && native.TargetGuid == 0
+	if native.SpellId != op.spell || native.TargetGuid != target && !implicitSelf || native.Capability != op.capability {
 		return "", nil, nil
 	}
 	if op.dismount != nil && native.VisitId == op.encounterVisit && native.Phase == "observed_ground_mount_state" {

@@ -74,7 +74,7 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 		return err
 	}
 	for key := range decision.Output {
-		if key != "movementPoints" && key != "movementPointStatus" && key != "encounterOwnership" {
+		if key != "movementPoints" && key != "movementPointStatus" && key != "encounterOwnership" && key != "patrolMonitor" {
 			return errors.New("movement points advisory output contains gameplay or unrelated fields")
 		}
 	}

@@ -48,6 +48,13 @@ type sessionAPI interface {
 }
 
 type Service struct {
+	castPresses               []*supportAttempt
+	castPressTokens           map[string]*supportAttempt
+	castPressRevision         uint64
+	castPressAmbiguousResults uint64
+	castPressReportCursor     int
+	castPressChanged          []*supportAttempt
+
 	taxiBodyReleased *actionsv1.FlightpathActivationOperation
 	summoning        summoningState
 	ordinaryMovement *ordinaryMovementAttempt
@@ -264,6 +271,7 @@ func (s *Service) stateLocked() *actionsv1.State {
 	if s.supportOp != nil {
 		out.LastSpellOperation = proto.Clone(&s.supportOp.view).(*actionsv1.SpellOperation)
 	}
+	s.castPressStateLocked(out)
 	if s.meleeOp != nil {
 		out.LastMeleeOperation = proto.Clone(&s.meleeOp.view).(*actionsv1.MeleeOperation)
 	}
@@ -639,6 +647,7 @@ func (s *Service) Status(ctx context.Context, _ *emptypb.Empty) (*actionsv1.Stat
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	defer s.reportPolledCastPressesLocked(ctx)
 	// Read-only refresh: active movement is not echoed back to its sender, so
 	// report the client's estimate only while its authoritative base is valid.
 	w, err := s.snapshot(ctx)
@@ -1772,7 +1781,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	if packet == nil {
 		return &emptypb.Empty{}, nil
 	}
-	if op := s.supportOp; op != nil && op.policySpellToken != "" {
+	if op := s.supportOp; op != nil && op.policySpellToken != "" && !op.pressManaged {
 		defer func() {
 			op.reportPolicySpellEffect(ctx, s.supportOp == op && s.state.CastPending)
 		}()
@@ -1787,6 +1796,8 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		s.traceOwnerPacket(packet.Opcode, packet.Payload, s.now())
 	}
 	p := packet.Payload
+	s.castPressChanged = nil
+	defer s.reportChangedCastPressesLocked(ctx)
 	if handled, err := s.observeComboPacket(packet.Opcode, p); handled {
 		if err != nil {
 			s.state.MalformedPackets++
@@ -1825,6 +1836,12 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		return &emptypb.Empty{}, nil
 	}
 	malformed := false
+	if handled, err := s.castPressPacketLocked(packet.Opcode, p); handled {
+		if err != nil {
+			s.state.MalformedPackets++
+		}
+		return &emptypb.Empty{}, nil
+	}
 	if handled, err := s.explicitCastPacketLocked(packet.Opcode, p); handled {
 		if err != nil {
 			s.state.MalformedPackets++

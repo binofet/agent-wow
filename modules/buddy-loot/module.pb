@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-çÁ
+˜Ï
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -1437,7 +1437,8 @@ dispelType"=
  (Rpoints
 dice (Rdice
 misc (Rmisc(
-points_per_level (RpointsPerLevel"û
+points_per_level (RpointsPerLevel"·
+
 SpellOperation
 spell_id (RspellId
 target_guid (R
@@ -1463,7 +1464,18 @@ capability
 visit_id (RvisitId)
 cancel_attempted (RcancelAttempted8
 cancel_transport_written (RcancelTransportWritten4
-cancel_outcome_unknown (RcancelOutcomeUnknown"„
+cancel_outcome_unknown (RcancelOutcomeUnknown
+
+cast_count (R	castCount(
+cast_count_known (RcastCountKnown3
+correlation_ambiguous (RcorrelationAmbiguous:
+transport_outcome_unknown (RtransportOutcomeUnknown0
+server_failure_known (RserverFailureKnown%
+server_failure (RserverFailure*
+server_cast_start (RserverCastStart,
+requested_visit_id (RrequestedVisitId
+opcode (Ropcode<
+related_operation_revision (RrelatedOperationRevision"„
 ObservedAura
 slot (Rslot
 spell_id (RspellId
@@ -1505,7 +1517,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"ß&
+targeted_resurrection_supported (RtargetedResurrectionSupported"§(
 State
 	following (R	following
 moving (Rmoving*
@@ -1610,7 +1622,11 @@ engage_npcm (2(.warcraftbuddy.actions.v1.EngageNPCStateR	engageNpcV
 last_transport_failurex (2*.warcraftbuddy.actions.v1.TransportFailureRlastTransportFailurel
 last_follow_policy_failurey (2/.warcraftbuddy.actions.v1.PolicyDecisionFailureRlastFollowPolicyFailureV
 movement_pointsz (2-.warcraftbuddy.actions.v1.MovementPointsStateRmovementPoints]
-last_melee_withdrawal{ (2).warcraftbuddy.actions.v1.MeleeWithdrawalRlastMeleeWithdrawalJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"Ö
+last_melee_withdrawal{ (2).warcraftbuddy.actions.v1.MeleeWithdrawalRlastMeleeWithdrawalM
+spell_presses} (2(.warcraftbuddy.actions.v1.SpellOperationRspellPresses6
+spell_presses_truncated~ (RspellPressesTruncated0
+spell_press_revision (RspellPressRevisionB
+spell_press_ambiguous_resultsÄ (RspellPressAmbiguousResultsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"Ö
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode
@@ -2357,14 +2373,15 @@ targetGuid
 EncounterControlCapability
 guid (Rguid
 	technique (	R	technique
-ready (Rready"é
+ready (Rready"∏
 ResurrectOnceRequest
 
 session_id (	R	sessionId
 	self_guid (RselfGuid
 target_guid (R
 targetGuid
-spell_id (RspellId"—
+spell_id (RspellId(
+cast_target_guid (RcastTargetGuid"—
 AcceptResurrectionRequest
 
 session_id (	R	sessionId

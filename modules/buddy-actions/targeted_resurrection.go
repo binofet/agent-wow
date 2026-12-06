@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -92,47 +90,15 @@ func observedPlayerTeam(p *worldv1.PlayerState) uint8 {
 // ResurrectOnce executes the caller-selected learned spell on one observed
 // friendly death. The exact player can be outside the party; Lua owns selection.
 func (s *Service) ResurrectOnce(ctx context.Context, r *actionsv1.ResurrectOnceRequest) (*actionsv1.State, error) {
-	if r == nil || r.SessionId == "" || r.SelfGuid == 0 || r.TargetGuid == 0 || r.TargetGuid>>48 != 0 || r.TargetGuid == r.SelfGuid || r.SpellId == 0 {
-		return nil, status.Error(codes.InvalidArgument, "current session, caster, distinct player GUID and exact learned rank required")
-	}
-	if token, supplied := modcb.IncomingPolicySpell(ctx); supplied && token == "" {
-		return nil, status.Error(codes.InvalidArgument, "invalid policy spell token")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
-		return nil, status.Error(codes.FailedPrecondition, "current caster session required")
-	}
-	w, err := s.snapshot(ctx)
-	if err != nil || !s.resurrectionCasterAvailableLocked(w) || !s.refreshPositionLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "current living caster observation required")
-	}
-	s.supportSnapshotLocked(w)
-	p := w.Self
-	if s.state.CastPending || s.state.Moving || s.state.MotionUnconfirmed || s.state.AutoAttacking || s.state.AutoAttackRequested ||
-		s.state.AutoAttackUnconfirmed || s.autoTarget != 0 || s.autoStopping || s.state.InteractionOwner != "" ||
-		p.MovementFlags&0xff != 0 || p.ChannelSpellId != 0 || p.UnitFlags&(0x80000|0x2000) != 0 || s.hasObservedSelfAttackerLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "stationary caster out of combat required")
-	}
-	team := observedPlayerTeam(p)
-	if team == 0 || !s.spellbookKnown || !p.PowerKnown || p.PowerType != 0 {
-		return nil, status.Error(codes.FailedPrecondition, "observed caster faction, spellbook and mana required")
-	}
-	if s.resurrectionBindings[r.TargetGuid] {
-		return nil, status.Error(codes.FailedPrecondition, "resurrection already attempted for this death")
-	}
-	spell, learned := s.learnedContractsLocked()[r.SpellId]
-	if learned && s.resurrectionRankAvailableLocked(spell, p) {
-		target := s.resurrectionTargetLocked(w, r.TargetGuid, spell, team)
-		if target != 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, status.FromContextError(err).Err()
-			}
-			s.castResurrectionLocked(ctx, spell, target, r.TargetGuid)
-			return s.stateLocked(), nil
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetTargetGuid(), "resurrect", func(op *supportAttempt) {
+		op.owner = r.GetTargetGuid()
+		spell, known := s.learnedContractsLocked()[r.GetSpellId()]
+		if known && len(spell.Effects) == 1 {
+			op.resurrectionEffect = spell.Effects[0].Kind
 		}
-	}
-	return nil, status.Error(codes.FailedPrecondition, "ready learned resurrection and observed dead same-faction target in range required")
+	})
 }
 
 // AcceptResurrection answers a genuine offer from the exact requested player.

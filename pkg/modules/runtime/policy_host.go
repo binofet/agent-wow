@@ -100,8 +100,15 @@ func (p *SessionPolicy) close() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
+	// Send may have returned while the ingress queue was full. Flush its
+	// retained result before closing the consumer; never resend the action.
+	p.advance.Lock()
+	if err := errors.Join(p.flushCompletedReceipts(ctx), p.flushSpellReceipts(ctx)); err != nil {
+		p.manager.logger.Warn("policy closed with retained action results", "error", err)
+	}
 	_ = p.vm.Drain(ctx)
 	p.vm.Close()
+	p.advance.Unlock()
 }
 
 func (p *SessionPolicy) preserveFailedGatherCustody() bool {
@@ -169,7 +176,7 @@ func (p *SessionPolicy) Step(ctx context.Context, input map[string]any, resolve 
 
 // The observation pump admits in the same serialized VM, then lets transport
 // finish independently. Native adapters and the Lua reservation/custody facts
-// still decide which distinct actions are legal; an unfinished unrelated RPC
+// still retain each distinct action's outcome; an unfinished unrelated RPC
 // must not stop fresh observations, reconciliation or a defense decision.
 func (p *SessionPolicy) step(ctx context.Context, input map[string]any, resolve func(map[string]any) (PolicyDispatch, error), asynchronous bool) (map[string]any, *behavior.ActionReceipt, error) {
 	p.advance.Lock()
@@ -219,12 +226,15 @@ func (p *SessionPolicy) step(ctx context.Context, input map[string]any, resolve 
 		defer p.advance.Unlock()
 		return p.rejectUnenteredAction(ctx, decision, action, "resolve", errors.Join(err, errors.New("policy action cannot be dispatched")))
 	}
-	if err := p.renewEncounterWriter(ctx, decision.Output, action, dispatch, false); err != nil {
-		defer p.advance.Unlock()
-		return p.rejectUnenteredAction(ctx, decision, action, "encounter_admission", err)
+	press := spellButtonPress(action)
+	if !press {
+		if err := p.renewEncounterWriter(ctx, decision.Output, action, dispatch, false); err != nil {
+			defer p.advance.Unlock()
+			return p.rejectUnenteredAction(ctx, decision, action, "encounter_admission", err)
+		}
 	}
 	s := p.vm.Status()
-	id, err := p.reserve(decision)
+	id, err := p.reserve(decision, press)
 	if err != nil {
 		defer p.advance.Unlock()
 		return p.rejectUnenteredAction(ctx, decision, action, "reservation", err)
@@ -286,6 +296,18 @@ func (p *SessionPolicy) send(ctx context.Context, decision behavior.Decision, s 
 	return receipt, err
 }
 
+// This identifies a wire command, not gameplay readiness or permission. The
+// server resolves whether a press succeeds. Advisory lease/geometry delivery
+// cannot become a prerequisite to pressing a spell button.
+func spellButtonPress(action map[string]any) bool {
+	capability, _ := action["capability"].(string)
+	switch capability {
+	case "cast_spell", "cancel_spell", "heal", "offense", "buff", "cleanse", "interrupt", "polymorph", "sap", "cast_self", "fear_break", "resurrect", "create_item":
+		return true
+	}
+	return false
+}
+
 func (p *SessionPolicy) flushCompletedReceipts(ctx context.Context) error {
 	for len(p.completedReceipts) > 0 {
 		receipt := p.completedReceipts[0]
@@ -305,12 +327,15 @@ func (p *SessionPolicy) flushCompletedReceipts(ctx context.Context) error {
 	return nil
 }
 
-func (p *SessionPolicy) reserve(decision behavior.Decision) (uint64, error) {
+func (p *SessionPolicy) reserve(decision behavior.Decision, press bool) (uint64, error) {
 	m := p.manager
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closing || m.preparing || m.prepared || m.err != nil {
 		return 0, status.Error(codes.FailedPrecondition, "session is leaving the world")
+	}
+	if press {
+		return p.vm.ReserveButtonPress(decision)
 	}
 	return p.vm.ReserveAction(decision)
 }

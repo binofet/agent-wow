@@ -20,11 +20,16 @@ func (p *SessionPolicy) resolveGenericSpell(action map[string]any, cancel bool) 
 	sid, _ := action["sessionId"].(string)
 	body, _ := action["selfGuid"].(string)
 	visitText, _ := action["visitId"].(string)
-	visit, e := strconv.ParseUint(visitText, 10, 64)
-	if sid != p.vm.Status().SessionID || body != p.body || e != nil || visit == 0 || visitText != strconv.FormatUint(visit, 10) {
-		return PolicyDispatch{}, status.Error(codes.InvalidArgument, "current session/body and exact observed visit required")
+	visit, _ := strconv.ParseUint(visitText, 10, 64)
+	if sid != p.vm.Status().SessionID || body != p.body {
+		return PolicyDispatch{}, status.Error(codes.InvalidArgument, "current session/body required")
 	}
-	fields := map[string]any{"sessionId": sid, "selfGuid": body, "visitId": visitText, "spellId": action["spellId"]}
+	fields := map[string]any{"sessionId": sid, "selfGuid": body, "spellId": action["spellId"]}
+	// A visit annotates the observation that selected the press. It is not a
+	// field in the spell packet and cannot grant permission to transmit it.
+	if visit != 0 {
+		fields["visitId"] = strconv.FormatUint(visit, 10)
+	}
 	op := &policySpell{vm: p.vm, capability: "cast_spell", encounterVisit: visit}
 	var req proto.Message
 	method := "cast_spell"
@@ -44,15 +49,18 @@ func (p *SessionPolicy) resolveGenericSpell(action map[string]any, cancel bool) 
 	} else if cancel {
 		method = "cancel_spell"
 		op.capability = method
-		fields["expectedOperationRevision"] = action["expectedOperationRevision"]
-		fields["channel"] = action["channel"]
+		if v, ok := action["expectedOperationRevision"].(string); ok {
+			if n, err := strconv.ParseUint(v, 10, 64); err == nil {
+				fields["expectedOperationRevision"] = strconv.FormatUint(n, 10)
+			}
+		}
+		if v, ok := action["channel"]; ok {
+			fields["channel"] = v
+		}
 		r := &actionsv1.CancelSpellRequest{}
 		req = r
 		op.cancelRequest = r
 	} else {
-		if v, ok := action["followMount"]; ok {
-			fields["followMount"] = v
-		}
 		if v, ok := action["targets"]; ok {
 			fields["targets"] = v
 		}
@@ -77,9 +85,6 @@ func (p *SessionPolicy) resolveGenericSpell(action map[string]any, cancel bool) 
 		}
 		op.spell = r.SpellId
 	} else if cancel {
-		if op.cancelRequest.SpellId == 0 || op.cancelRequest.ExpectedOperationRevision == 0 {
-			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "exact active spell and operation revision required")
-		}
 		op.spell = op.cancelRequest.SpellId
 	} else {
 		if _, err := spellcast.Encode(0, op.genericRequest); err != nil {

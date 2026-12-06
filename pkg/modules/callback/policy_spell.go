@@ -75,7 +75,33 @@ func ReportPolicySpellEffect(ctx context.Context, token string, effect proto.Mes
 
 // PolicySpellEffect reads the optional typed observation from packet delivery.
 func PolicySpellEffect(trailer metadata.MD) (token string, body []byte, ok bool) {
-	return readPolicyEffect(trailer, policySpellKey, policyReceiptKey)
+	rows := PolicySpellEffects(trailer)
+	if len(rows) != 1 {
+		return "", nil, false
+	}
+	return rows[0].Token, rows[0].Operation, true
+}
+
+// Each tuple retains its own authenticated operation token. A response may
+// carry outcomes for several old presses; none may be mistaken for the latest.
+type PolicySpellEffectRecord struct {
+	Token     string
+	Operation []byte
+}
+
+func PolicySpellEffects(trailer metadata.MD) []PolicySpellEffectRecord {
+	tokens, bodies := trailer.Get(policySpellKey), trailer.Get(policyReceiptKey)
+	if len(tokens) != len(bodies) || len(tokens) > 64 {
+		return nil
+	}
+	out := make([]PolicySpellEffectRecord, 0, len(tokens))
+	for i, token := range tokens {
+		if len(token) != 64 || len(bodies[i]) > 2048 {
+			return nil
+		}
+		out = append(out, PolicySpellEffectRecord{Token: token, Operation: []byte(bodies[i])})
+	}
+	return out
 }
 
 // ReportPolicyMeleeEffect returns an attack acknowledgement from packet delivery.

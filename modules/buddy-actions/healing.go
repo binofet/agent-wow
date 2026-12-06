@@ -6,10 +6,8 @@ import (
 
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
-	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -152,73 +150,4 @@ func (s *Service) healingAllyLocked(w *worldv1.SnapshotResponse, patient *worldv
 	}
 	team := observedPlayerTeam(w.Self)
 	return team != 0 && observedPlayerTeam(patient) == team
-}
-
-func (s *Service) castHealLocked(ctx context.Context, selected *worldv1.SnapshotResponse, targetGUID uint64, spellID uint32) bool {
-	if !s.stopAutoAttackLocked(ctx) {
-		s.state.Reason = "auto_attack_stop_waiting_for_server"
-		return false
-	}
-	if !s.stopLocked(ctx) {
-		s.state.Reason = "movement_stop_unconfirmed_heal_aborted"
-		return false
-	}
-	// STOP may read a server correction; bind the actual cast to a new own
-	// snapshot and current membership rather than replaying the selection.
-	members := s.currentHealPartyLocked(ctx)
-	fresh, err := s.snapshot(ctx)
-	if err != nil || fresh.GetVisitRevision() != selected.GetVisitRevision() || fresh.GetSelf().GetMapId() != selected.Self.MapId ||
-		!s.healingVisitCurrentLocked(ctx, fresh) {
-		s.state.Reason = "healing_observations_changed_before_cast"
-		return false
-	}
-	if s.healCasterReadyLocked(fresh) != "" || s.state.Moving {
-		s.state.Reason = "healing_caster_changed_before_cast"
-		return false
-	}
-	target := observedHealingPlayer(fresh, targetGUID)
-	if !livingHealingPlayer(target, fresh.Self.MapId) || !injuredForHealing(target) || !s.healingAllyLocked(fresh, target, members) {
-		s.state.Reason = "healing_target_changed_before_cast"
-		return false
-	}
-	heal := s.learnedContractsLocked()[spellID]
-	if !s.healRankEligibleLocked(fresh.Self, target, heal) {
-		s.state.Reason = "healing_spell_or_resources_changed_before_cast"
-		return false
-	}
-	if ctx.Err() != nil {
-		s.state.Reason = "healing_request_cancelled_before_cast"
-		return false
-	}
-	now := s.now()
-	s.castCount++
-	s.reserveSpellCooldownLocked(heal)
-	s.nextHeal = now.Add(time.Duration(heal.GcdMs) * time.Millisecond)
-	s.castUntil = now.Add(max(5*time.Second, (time.Duration(heal.CastMs)*time.Millisecond)+1500*time.Millisecond))
-	s.state.CastPending = true
-	s.state.HealAttempts++
-	s.pendingSpell, s.pendingTarget = heal.ID, target.Guid
-	s.nextAssist = s.nextHeal
-	s.state.LastCastSpellId, s.state.LastCastTargetGuid = heal.ID, target.Guid
-	s.state.LastCastFailure = 0
-	var receipt *supportAttempt
-	if token := modcb.PolicySpellToken(ctx); token != "" {
-		receipt = s.reserveHealReceiptLocked(token, heal, target.Guid)
-	}
-	if !s.sendLocked(ctx, opcode.CMSGCastSpell, spellPacket(s.castCount, heal.ID, target.Guid)) {
-		// The packet may have reached the server. Reassess after the cast window.
-		s.nextHeal = s.castUntil
-		if receipt != nil {
-			receipt.view.Phase = "transport_unconfirmed_no_retry"
-		} else {
-			s.state.CastPending = false
-			s.pendingSpell, s.pendingTarget = 0, 0
-		}
-		return false
-	}
-	if receipt != nil {
-		receipt.view.TransportWritten = true
-	}
-	s.state.Reason = "heal_transport_written_waiting_for_server"
-	return true
 }

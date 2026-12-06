@@ -371,16 +371,8 @@ func (s *Service) coldridgeObservedPracticeTickLocked(ctx context.Context, w *wo
 		}
 		return
 	}
-	if !s.stopLocked(ctx) {
-		s.stopPracticeLocked(ctx, "movement_stop_unconfirmed")
-		return
-	}
-	if !s.practicePullStarted {
-		if !goal.targetNeeded(target.Entry) || self.UnitFlags&0x80000 != 0 {
-			s.stopPracticeLocked(ctx, "pull_prerequisites_changed")
-			return
-		}
-	}
+	// The existing Lua caster selector chooses whether to press. Movement
+	// preparation and changed gameplay prerequisites cannot veto its command.
 	if !s.starterColdridgeCasterLocked(ctx, w, target, p) {
 		return
 	}

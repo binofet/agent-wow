@@ -122,7 +122,15 @@ func (p *SessionPolicy) runObservation(parent context.Context, sid string, feeds
 		if inFlight == nil {
 			inFlight = make(chan error, 1)
 			result := inFlight
-			go func() { result <- p.observeAndStep(ctx, sid, feeds, true) }()
+			go func() {
+				var advisory error
+				if feeds[len(feeds)-1].method == encounterObservationMethod && p.dispatchAwaiting.Load() > 0 && p.movementPointsAvailable() {
+					bounded, cancel := context.WithTimeout(ctx, policyObservationInterval)
+					advisory = p.stepMovementPointsObservation(bounded, sid)
+					cancel()
+				}
+				result <- errors.Join(advisory, p.observeAndStep(ctx, sid, feeds, true))
+			}()
 		}
 		if completed && err != nil && ctx.Err() == nil {
 			if message := err.Error(); message != lastProblem {

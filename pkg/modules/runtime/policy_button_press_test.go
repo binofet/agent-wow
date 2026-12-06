@@ -1,0 +1,129 @@
+package modrt
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
+)
+
+func TestLuaDistinctSpellPressAfterUnknownReachesNativeWithoutVisitOrLease(t *testing.T) {
+	m, native, cb := friendlyEncounterManager(t)
+	p, err := m.StartPolicy(context.Background(), `return {
+ on_event=function()return true end,
+ decide=function(f)if f.input.press then return {action={capability="cast_spell",sessionId=f.session_id,selfGuid="22",spellId=1449}}end;return {} end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	originalSend := m.session.SendPacket
+	m.session.SendPacket = func(ctx context.Context, code uint32, b []byte) error {
+		if err := originalSend(ctx, code, b); err != nil {
+			return err
+		}
+		if len(cb.writes) == 1 {
+			return errors.New("first write has an unknown outcome")
+		}
+		return nil
+	}
+	_, first, err := p.Step(context.Background(), map[string]any{"press": true}, nil)
+	if err != nil || first == nil || first.Outcome != behavior.ActionUnknown {
+		t.Fatal(first, err)
+	}
+	_, second, err := p.Step(context.Background(), map[string]any{"press": true}, nil)
+	if err != nil || second == nil || second.Outcome != behavior.ActionTransportAccepted || second.ActionID == first.ActionID || len(cb.writes) != 2 {
+		t.Fatal("new press suppressed", first, second, err, cb.writes)
+	}
+	failure := []byte{cb.writes[1].Payload[0]}
+	failure = binary.LittleEndian.AppendUint32(failure, 1449)
+	failure = append(failure, 47)
+	if _, err = native.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGCastFailed, Payload: failure}); err != nil {
+		t.Fatal(err)
+	}
+	// The ordinary observation RPC carries the exact native rejection token.
+	if _, err = m.InvokeJSON(context.Background(), "buddy-actions.encounter_observation", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = p.vm.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_, pending := p.vm.Inspect()
+	if len(pending) != 1 || pending[0].ActionID != first.ActionID || pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("new rejection changed earlier UNKNOWN", pending)
+	}
+}
+
+func TestPolicySpellAnnotationsDoNotAuthorizePresses(t *testing.T) {
+	m, _, _ := friendlyEncounterManager(t)
+	p, err := m.StartPolicy(context.Background(), `return {on_event=function()return true end,decide=function()return {}end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	for _, capability := range []string{"cleanse", "interrupt", "fear_break", "cast_self", "create_item"} {
+		action := map[string]any{"capability": capability, "sessionId": p.vm.Status().SessionID, "selfGuid": "22", "spellId": float64(7386)}
+		if capability == "cleanse" || capability == "interrupt" {
+			action["targetGuid"] = "23"
+		}
+		if _, err = p.resolveKnownSpell(action); err != nil {
+			t.Fatal("missing non-wire observation vetoed press", capability, err)
+		}
+	}
+	if _, err = p.resolveKnownSpell(map[string]any{"capability": "cancel_spell", "sessionId": p.vm.Status().SessionID, "selfGuid": "22", "spellId": float64(7386)}); err != nil {
+		t.Fatal("cancel required an old operation", err)
+	}
+}
+
+func TestPolicySpellBatchKeepsEachPressToken(t *testing.T) {
+	m := catalogManager(t, 4, "aw-4")
+	p, err := m.StartPolicy(context.Background(), `return {on_event=function()return true end,decide=function()return {action={capability="cast_spell"}}end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	trailers := metadata.MD{}
+	for i := 0; i < 2; i++ {
+		d, err := p.vm.Decide(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := p.vm.ReserveButtonPress(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := strings.Repeat(string(rune('a'+i)), 64)
+		op := &policySpell{vm: p.vm, token: token, capability: "cast_spell", spell: 7386, target: 3, attempted: true, origin: modsession.WriteOrigin{SessionID: "aw-4", Module: actionsModule, ActionID: strconv.FormatUint(id, 10)}}
+		if m.policySpells.active == nil {
+			m.policySpells.active = map[string]*policySpell{}
+		}
+		m.policySpells.active[token] = op
+		if err = p.recordSpellTransport(op, &behavior.ActionReceipt{SessionID: "aw-4", ActionID: id, Outcome: behavior.ActionTransportAccepted}); err != nil {
+			t.Fatal(err)
+		}
+		body, _ := proto.Marshal(&actionsv1.SpellOperation{Capability: "cast_spell", SpellId: 7386, TargetGuid: 3, Phase: "server_rejected_no_replay", ServerFailureKnown: true, ServerFailure: 47})
+		trailers.Append("agentwow-policy-spell", token)
+		trailers.Append("agentwow-policy-spell-receipt-bin", string(body))
+	}
+	if len(modcb.PolicySpellEffects(trailers)) != 2 {
+		t.Fatal("bad fixture")
+	}
+	m.recordSpellEffect(actionsModule, trailers)
+	if err = p.vm.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p.vm.Status().Pending != 0 {
+		t.Fatal("batch lost an operation result", p.vm.Status())
+	}
+}

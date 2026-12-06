@@ -2,17 +2,11 @@ package buddyactions
 
 import (
 	"context"
-	"math"
-	"time"
-
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/channelstate"
-	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
-	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"math"
 )
 
 const offenseCapability = "offense"
@@ -20,92 +14,9 @@ const offenseCapability = "offense"
 // CastOffense executes one selected damage spell or instant weapon strike.
 // It never selects a target/rank or starts/stops an attack controller.
 func (s *Service) CastOffense(ctx context.Context, r *actionsv1.CastOffenseRequest) (*actionsv1.State, error) {
-	target := r.GetTargetGuid()
-	kind := target >> 48
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetSpellId() == 0 ||
-		target&0xffffff == 0 || kind != 0xf130 && kind != 0xf150 {
-		return nil, status.Error(codes.InvalidArgument, "session, exact caster, creature and learned rank required")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	token, supplied := modcb.IncomingPolicySpell(ctx)
-	if supplied && token == "" {
-		return nil, status.Error(codes.InvalidArgument, "invalid policy spell token")
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !supplied && s.hostEncounterActiveLocked() {
-		return nil, status.Error(codes.FailedPrecondition, "current Lua encounter owns hostile casts")
-	}
-	s.expireInteractionLocked()
-	s.expireExplicitCastLocked()
-	spell := s.learnedContractsLocked()[r.SpellId]
-	if r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || !s.offenseCustodyFor(spell) ||
-		s.targetProtection.blocks(target, s.now()) {
-		return nil, status.Error(codes.FailedPrecondition, "current body and available attack custody required")
-	}
-	if !s.offenseRankSupportedLocked(spell) {
-		return nil, status.Error(codes.FailedPrecondition, "exact learned hostile damage rank ready required")
-	}
-
-	// Read group first so the world observation used for the cast follows that
-	// callback. Exact self-defense remains available without a group.
-	var online map[uint64]bool
-	if !s.independent {
-		party := s.readPartyStateLocked(ctx)
-		if party.GetSessionId() == s.sessionID {
-			online = s.onlineHealingGroup(party.GetGroup())
-		}
-	}
-	w, err := s.snapshot(ctx, target)
-	if err != nil || safeSelfCombat(w, s.selfGUID) != "" || !s.refreshPositionLocked(w) {
-		return nil, status.Error(codes.FailedPrecondition, "fresh living caster observation required")
-	}
-	self, hostile := w.Self, w.RequestedCreature
-	if !s.offenseCasterFor(self, spell) || !s.offenseRankReadyLocked(self, spell) || !s.strikeTargetReady(target, spell) {
-		return nil, status.Error(codes.FailedPrecondition, "eligible caster with ready resources and exact combo target required")
-	}
-	if !exactOffenseTarget(w, hostile, target, online) || s.targetProtection.blocks(target, s.now()) {
-		return nil, status.Error(codes.FailedPrecondition, "selected creature must be observed, alive and attackable on the current map")
-	}
-	to, known, _ := creaturePosition(hostile)
-	if !known || !offenseLineInRange(s.pos, to, spell) || spell.Behind && !behindEnemy(s.pos, to) {
-		return nil, status.Error(codes.FailedPrecondition, "selected creature is outside observed spell range or facing")
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	if supplied && !s.admitsPolicyEncounterLocked(ctx, w) {
-		return nil, status.Error(codes.FailedPrecondition, "active policy lease for the current encounter visit required")
-	}
-
-	now := s.now()
-	s.castCount++
-	s.reserveSpellCooldownLocked(spell)
-	if spell.Category != 0 && spell.CategoryCooldownMs != 0 {
-		if s.categoryReady == nil {
-			s.categoryReady = make(map[uint32]time.Time)
-		}
-		s.categoryReady[spell.Category] = now.Add(time.Duration(spell.CategoryCooldownMs) * time.Millisecond)
-	}
-	s.nextAssist = now.Add(time.Duration(spell.GcdMs) * time.Millisecond)
-	s.nextHeal = s.nextAssist
-	s.castUntil = now.Add(max(5*time.Second, time.Duration(spell.CastMs)*time.Millisecond+1500*time.Millisecond))
-	s.pendingSpell, s.pendingTarget = spell.ID, target
-	s.state.CastPending = true
-	s.protectedCastCancelAttempted = false
-	s.state.AssistAttempts++
-	s.state.LastCastFailure = 0
-	s.state.LastCastSpellId, s.state.LastCastTargetGuid = spell.ID, target
-	op := s.reserveExplicitCastLocked(token, spell.ID, target, offenseCapability, directOffenseLog(spell))
-	if s.sendLocked(ctx, opcode.CMSGCastSpell, spellPacket(s.castCount, spell.ID, target)) {
-		op.view.TransportWritten = true
-		s.state.Reason = "offense_transport_written_waiting_for_server"
-	} else {
-		op.view.Phase = "transport_unconfirmed_no_retry"
-	}
-	return s.stateLocked(), nil
+	return s.typedSpellPressLocked(ctx, r.GetSessionId(), r.GetSelfGuid(), r.GetSpellId(), r.GetTargetGuid(), offenseCapability, func(op *supportAttempt) { s.state.AssistAttempts++ })
 }
 
 func (s *Service) offenseCustodyAvailableLocked() bool {
