@@ -51,6 +51,7 @@ jobs:
         run: |
           go build -o data/bin/luapolicy ./cmd/luapolicy
           export BUDDY_LUAPOLICY_TEST_BINARY="$GITHUB_WORKSPACE/data/bin/luapolicy"
+          python3 -B -m unittest discover -s dev -p 'test_gm_actor_*.py'
           python3 -B dev/test_quest_rewards.py
           python3 -B dev/test_loot_roll_policy.py
           python3 -B dev/test_starter_rewards_policy.py
@@ -127,7 +128,8 @@ jobs:
         run: |
           test -x "$WB_TEST_XVFB"
           python3 -B dev/test_spectator_desktop_capture.py -v
-          python3 -B dev/test_spectator_recorder.py SpectatorUIProfileTest -v
+          python3 -B dev/test_spectator_recorder.py SpectatorUIProfileTest SpectatorPackageTest.test_offscreen_presentation_settings_keep_visible_controls_available -v
+          python3 -B dev/test_spectator_addon.py -v
 
       - name: Build and test offscreen graphics backend
         if: matrix.partition == 'core'

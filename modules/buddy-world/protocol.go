@@ -542,6 +542,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 	players := &state.players
 	count := c.u32()
 	state.bodyInputBarrier, state.bodyInputFields, state.bodyOwnerPositions = "", nil, nil
+	state.rateMountFields = 0
 	if count > maxBlocks {
 		return errBounds
 	}
@@ -887,6 +888,9 @@ func recordCreateSpline(p *observed, m movementinfo.ObjectSpline, now time.Time)
 // Preserve the first physical cause. A later correction of the selected body
 // takes precedence over a change to the optional followed destination.
 func (s *observations) blockBody(reason string) {
+	if reason != modcb.BodyUpdateSelfField && !modcb.BodyUpdateIsOwnerOnly(reason) {
+		s.rateMountFields |= mountMixedUpdate
+	}
 	if s.bodyInputBarrier == "" || s.bodyInputBarrier == modcb.BodyUpdateOwnerTravel || modcb.BodyUpdateIsOwnerOnly(s.bodyInputBarrier) && !modcb.BodyUpdateIsOwnerOnly(reason) ||
 		s.bodyInputBarrier == modcb.BodyUpdatePosture && !modcb.BodyUpdateIsOwnerOnly(reason) && reason != modcb.BodyUpdatePosture {
 		s.bodyInputBarrier = reason
@@ -962,6 +966,7 @@ func bodyInputValueUnchanged(p *observed, field int, value uint32) bool {
 // non-identity scalars may include their values. Other fields reveal only
 // their index, including private fields outside our cached player prefix.
 func (s *observations) recordBodyField(p *observed, field int, value uint32) {
+	s.recordRateMountField(p, field, value)
 	if len(s.bodyInputFields) >= modcb.MaxBodyInputFields {
 		if len(s.bodyInputFields) == modcb.MaxBodyInputFields {
 			s.bodyInputFields = append(s.bodyInputFields, "more")

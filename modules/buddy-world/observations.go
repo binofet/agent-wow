@@ -35,6 +35,7 @@ type observations struct {
 	partyLocation         ownerPartyLocation
 	bodyInputBarrier      string
 	bodyInputFields       []string
+	rateMountFields       uint8
 	bodyOwnerPositions    []movementinfo.FollowPosition
 	players               [2]observed
 	visitRevision         uint64

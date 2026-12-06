@@ -1,0 +1,75 @@
+diff --git a/src/capture/portal.c b/src/capture/portal.c
+index 5ef3f18..383a520 100644
+--- a/src/capture/portal.c
++++ b/src/capture/portal.c
+@@ -202,7 +202,7 @@ static int gsr_capture_portal_setup_dbus(gsr_capture_portal *self, int *pipewire
+     }
+ 
+     gsr_log(GSR_LOG_LEVEL_INFO, "gsr_capture_portal_setup_dbus: SelectSources");
+-    response_status = gsr_dbus_screencast_select_sources(&self->dbus, self->session_handle, GSR_PORTAL_CAPTURE_TYPE_ALL, self->params.record_cursor ? GSR_PORTAL_CURSOR_MODE_METADATA : GSR_PORTAL_CURSOR_MODE_HIDDEN);
++    response_status = gsr_dbus_screencast_select_sources(&self->dbus, self->session_handle, GSR_PORTAL_CAPTURE_TYPE_WINDOW, self->params.record_cursor ? GSR_PORTAL_CURSOR_MODE_METADATA : GSR_PORTAL_CURSOR_MODE_HIDDEN);
+     if(response_status != 0) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_capture_portal_setup_dbus: SelectSources failed");
+         return response_status;
+diff --git a/src/cli/main.c b/src/cli/main.c
+index 41d709f..4a72e7f 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -252,49 +252,6 @@ static void set_environment_variables(void) {
+     unsetenv("vblank_mode");
+ }
+ 
+-static void install_cuda_no_stable_perf_limit(void) {
+-    if(access("/proc/driver/nvidia/version", F_OK) != 0)
+-        return;
+-
+-    const char *home = getenv("HOME");
+-    if(!home) {
+-        gsr_log(GSR_LOG_LEVEL_WARNING, "install_cuda_no_stable_perf_limit: $HOME not set");
+-        return;
+-    }
+-
+-    char nv_profiles_path[4096];
+-    snprintf(nv_profiles_path, sizeof(nv_profiles_path), "%s/.nv/nvidia-application-profiles-rc.d", home);
+-
+-    if(create_directory_recursive(nv_profiles_path) != 0) {
+-        gsr_log(GSR_LOG_LEVEL_WARNING, "install_cuda_no_stable_perf_limit: failed to create directory: %s", nv_profiles_path);
+-        return;
+-    }
+-
+-    snprintf(nv_profiles_path, sizeof(nv_profiles_path), "%s/.nv/nvidia-application-profiles-rc.d/10-gsr-cuda-no-stable-perf-limit", home);
+-
+-    FILE *f = fopen(nv_profiles_path, "wb");
+-    if(!f) {
+-        gsr_log(GSR_LOG_LEVEL_WARNING, "install_cuda_no_stable_perf_limit: failed to create file: %s", nv_profiles_path);
+-        return;
+-    }
+-
+-    const char *profile_data =
+-        "{\n"
+-        "    \"profiles\": [\n"
+-        "        {\n"
+-        "            \"name\": \"CudaNoStablePerfLimit\",\n"
+-        "            \"settings\": [\"0x166c5e\", 0]\n"
+-        "        }\n"
+-        "    ],\n"
+-        "    \"rules\": [\n"
+-        "        { \"pattern\": \"gpu-screen-recorder\", \"profile\": \"CudaNoStablePerfLimit\" }\n"
+-        "    ]\n"
+-        "}\n";
+-
+-    fwrite(profile_data, 1, strlen(profile_data), f);
+-    fclose(f);
+-}
+-
+ static int validate_args_with_capture_sources(args_parser *arg_parser, const gsr_capture_sources *capture_sources) {
+     const Arg *output_resolution_arg = args_parser_get_arg(arg_parser, "-s");
+     assert(output_resolution_arg);
+@@ -674,7 +631,6 @@ int main(int argc, char **argv) {
+ 
+     install_signal_handlers();
+     set_environment_variables();
+-    install_cuda_no_stable_perf_limit();
+ 
+     if(geteuid() == 0) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "don't run gpu-screen-recorder as the root user");

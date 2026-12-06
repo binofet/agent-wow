@@ -8,7 +8,6 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/channelstate"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
-	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -17,21 +16,16 @@ import (
 
 // A speed buff or mounted flag alone does not identify a ground mount.
 func (s *Service) groundMountAuraLocked(guid uint64) (uint32, uint64) {
-	_, aura := s.activeGroundMountLocked(guid)
-	return aura.spell, aura.revision
-}
-
-func (s *Service) activeGroundMountLocked(guid uint64) (uint8, observedBuffAura) {
 	set := s.buffAuras[guid]
 	if set != nil {
-		for slot, a := range set.slots {
+		for _, a := range set.slots {
 			if a.spell != 0 && a.caster == guid && a.positive && !a.negative &&
 				(!a.durationKnown || a.remaining(s.now()) > 0) && s.spellCatalogLocked().GroundMountSpeed(a.spell) > 0 {
-				return uint8(slot), a
+				return a.spell, a.revision
 			}
 		}
 	}
-	return 0, observedBuffAura{}
+	return 0, 0
 }
 
 // A finite physical input uses the observed run speed of the body it was
@@ -70,12 +64,10 @@ func (s *Service) groundTravelUnitFlags(p *worldv1.PlayerState) uint32 {
 // A revision represents an observed change of the owner's actual mount, not an
 // unchanged aura refresh. Each follower retains its last physical attempt.
 type followMountState struct {
-	visit, follow, revision  uint64
-	ownerSpell, releaseSpell uint32
-	ownerAuraSlot            uint8
-	ownerAuraRevision        uint64
-	ownerKnown, dismounted   bool
-	last                     *followMountAttempt
+	visit, follow, revision              uint64
+	releaseSpell                         uint32
+	ownerKnown, ownerMounted, dismounted bool
+	last                                 *followMountAttempt
 }
 type followMountAttempt struct {
 	visit, revision, baseline              uint64
@@ -85,23 +77,22 @@ type followMountAttempt struct {
 	cast                                   *supportAttempt
 }
 
-func (s *Service) observedMountLocked(p *worldv1.PlayerState) (*bool, uint8, observedBuffAura) {
+func (s *Service) observedMountLocked(p *worldv1.PlayerState) (*bool, uint32, uint64) {
 	if !p.GetPresent() || !p.GetUnitFlagsKnown() {
-		return nil, 0, observedBuffAura{}
+		return nil, 0, 0
 	}
-	slot, aura := s.activeGroundMountLocked(p.Guid)
-	return proto.Bool(p.UnitFlags&movementflags.Mounted != 0), slot, aura
+	spell, revision := s.groundMountAuraLocked(p.Guid)
+	return proto.Bool(p.UnitFlags&movementflags.Mounted != 0), spell, revision
 }
 
-func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.SnapshotResponse) *actionsv1.FollowMountObservation {
+func (s *Service) followMountObservationLocked(_ context.Context, w *worldv1.SnapshotResponse) *actionsv1.FollowMountObservation {
 	me, owner := w.GetSelf(), w.GetOwner()
 	v := &actionsv1.FollowMountObservation{}
 	st := &s.followMount
 	if !s.matchesCurrentEncounterVisitLocked(w) || !me.GetPresent() || me.Guid != s.selfGUID {
 		return v
 	}
-	own, _, ownAura := s.observedMountLocked(me)
-	ownSpell := ownAura.spell
+	own, ownSpell, ownAuraRevision := s.observedMountLocked(me)
 	v.SelfMounted, v.SelfGroundSpell = own, ownSpell
 	if speed := observedRunSpeed(me); speed > 0 {
 		v.SelfRunSpeed = proto.Float32(float32(speed))
@@ -116,7 +107,7 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 				op.phase = "server_rejected_no_replay"
 			}
 			set := s.buffAuras[me.Guid]
-			changed := !op.dismount && *own && ownSpell == op.spell && ownAura.revision > op.baseline ||
+			changed := !op.dismount && *own && ownSpell == op.spell && ownAuraRevision > op.baseline ||
 				op.dismount && !*own && ownSpell == 0 && set != nil && set.revision > op.baseline
 			if changed && (op.phase == "waiting_for_aura" && op.written || op.phase == "transport_unknown") {
 				// An ambiguous write followed by a compatible state permits a fresh
@@ -131,56 +122,36 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 		}
 		v.LastPhase, v.TransportWritten, v.EffectObserved = op.phase, op.written, op.effect
 	}
-	if s.independent || (!s.state.Following || !s.now().Before(s.followUntil)) && (s.followRevision != 0 || !s.currentFollowFormationGoalLocked(s.followGoal, w)) ||
+	following := s.state.Following && s.now().Before(s.followUntil)
+	if s.independent || (!following && !s.boundFollowFormationGoalLocked(s.followGoal, w)) ||
 		owner.GetGuid() != s.ownerGUID || !owner.GetPresent() || !owner.GetMapKnown() || !me.GetMapKnown() || owner.MapId != me.MapId {
 		return v
 	}
-	theirs, ownerSlot, ownerAura := s.observedMountLocked(owner)
-	ownerSpell := ownerAura.spell
+	theirs, ownerSpell, _ := s.observedMountLocked(owner)
 	v.OwnerMounted, v.OwnerGroundSpell = theirs, ownerSpell
 	if speed := observedRunSpeed(owner); speed > 0 {
 		v.OwnerRunSpeed = proto.Float32(float32(speed))
 	}
-	// A grounded follower can release its mount when the owner dismounts
-	// into water. Mounting up still requires both bodies on ordinary ground.
-	ownerMode := movementflags.GroundCompatible
-	if ownerSpell == 0 && st.ownerKnown && (st.ownerSpell != 0 || st.dismounted) {
-		ownerMode = swimFollowCompatible
-	}
-	if theirs == nil || *theirs != (ownerSpell != 0) || owner.GetPositionInferred() ||
-		!owner.GetAliveKnown() || !owner.GetAlive() || !owner.GetMovementFlagsKnown() ||
-		!ownerMode(owner.MovementFlags, owner.ExtraMovementFlags) ||
-		owner.UnitFlags_2&movementflags.ForcedOrFeign != 0 || s.groundTravelUnitFlags(owner)&movementflags.UnsafeUnitFlags != 0 {
+	// A mounted owner selects an ordinary learned self cast. When the flag
+	// clears before a known ground aura, wait for the two to agree before
+	// canceling our own mount.
+	if theirs == nil || !*theirs && ownerSpell != 0 {
 		return v
-	}
-	if ownerSpell != 0 {
-		st.ownerAuraSlot, st.ownerAuraRevision = ownerSlot, ownerAura.revision
-	} else if st.ownerKnown && st.ownerSpell != 0 {
-		// Cache loss and elapsed aura duration are not a received removal.
-		set := s.buffAuras[owner.Guid]
-		if set == nil {
-			return v
-		}
-		slot := set.slots[st.ownerAuraSlot]
-		if slot.spell == st.ownerSpell && slot.caster == owner.Guid ||
-			max(slot.revision, set.fullRevision) <= st.ownerAuraRevision {
-			return v
-		}
 	}
 	if own == nil || !*own || ownSpell != st.releaseSpell {
 		st.releaseSpell = 0
 	}
-	if !st.ownerKnown || st.ownerSpell != ownerSpell {
-		st.dismounted = st.ownerKnown && st.ownerSpell != 0 && ownerSpell == 0
+	if !st.ownerKnown || st.ownerMounted != *theirs {
+		st.dismounted = st.ownerKnown && st.ownerMounted && !*theirs
 		st.releaseSpell = 0
 		if st.dismounted && own != nil && *own {
 			st.releaseSpell = ownSpell
 		}
-		st.ownerSpell, st.ownerKnown = ownerSpell, true
+		st.ownerMounted, st.ownerKnown = *theirs, true
 		st.revision++
 	}
 	v.OwnerMountRevision, v.OwnerDismounted = st.revision, st.dismounted
-	if own == nil || *own != (ownSpell != 0) || ownerSpell == 0 && (st.releaseSpell == 0 || st.releaseSpell != ownSpell) {
+	if own == nil || (!*theirs && (st.releaseSpell == 0 || st.releaseSpell != ownSpell)) {
 		return v
 	}
 	if op := st.last; op != nil {
@@ -197,15 +168,10 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 			}
 		}
 	}
-	// After a finite fear spline, World retains the inferred endpoint while
-	// ordinary movement tracks the current body. The mount targets self.
-	if me.GetPositionInferred() && (!s.hasCurrentClientPoseLocked(w) || s.swimming || s.paidTaxiBodyHeld(w)) {
-		return v
-	}
-	if len(w.NearbyCreatures) > 32 || s.hasObservedSelfAttackerLocked(w) || s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() || s.clientControlLost || s.clientControlRestoring ||
-		(me.UnitFlags|owner.UnitFlags)&0x80000 != 0 || (me.UnitFlags_2|owner.UnitFlags_2)&movementflags.ForcedOrFeign != 0 ||
-		safePlayerMovementFlags(w, s.selfGUID, movementflags.GroundCompatible, ownerMode, s.groundTravelUnitFlags, s.ownerGUID) != "" ||
-		v.SelfRunSpeed == nil || v.OwnerRunSpeed == nil || !me.HealthKnown || me.Health == 0 || !channelstate.Idle(me) {
+	// A follow lease may stop an active walk. An unsettled cast, explicit trip
+	// or another task retains custody; terrain and nearby activity are not
+	// admission tests for an ordinary self-targeted spell.
+	if s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() {
 		return v
 	}
 	s.expireMovementOwnerLocked()
@@ -213,19 +179,6 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 		return v
 	}
 	v.FollowMoving = s.state.Moving
-	// Raw movement on a stationary client requires a genuinely accepted STOP,
-	// not merely passage of time or an origin inferred by another player.
-	if me.MovementFlags&0xff != 0 && !s.state.Moving {
-		stop, err := modcb.ReadSettledBodySource(ctx, s.session, s.sessionID, me.Guid)
-		if err != nil || stop.GetOpcode() != opcode.MSGMoveStop || !samePortalCoreVisit(stop.GetTransportScope(), portalObservedWorldScope(w, me.Guid)) {
-			return v
-		}
-		info, ok := movementinfo.OwnFrame(stop.Payload, me.Guid)
-		if !ok || info.Flags != 0 || info.ExtraFlags != 0 || info.FallTime != 0 || !s.posKnown || s.posMap != me.MapId ||
-			s.positionRevision != me.PositionRevision || (position{info.X, info.Y, info.Z, info.Orientation}) != s.pos {
-			return v
-		}
-	}
 	v.Ready = true
 	return v
 }
@@ -237,21 +190,18 @@ func (s *Service) traversalOccupiedForMountLocked() bool {
 		s.flightpathActivation.operation.GetPending() || s.flightpath.operation.GetPending()
 }
 func (s *Service) admitFollowMountLocked(ctx context.Context, w *worldv1.SnapshotResponse, guard *actionsv1.FollowMountGuard, spell uint32, dismount, preparing bool) error {
-	// The physical mount, dismount and preparatory STOP use the same current
-	// own movement evidence as the observation that selected this transition.
-	w = s.surfaceMovementWorldLocked(ctx, w)
 	v := s.followMountObservationLocked(ctx, w)
 	if guard == nil || guard.OwnerGuid != w.GetOwner().GetGuid() || guard.FollowRevision != s.followRevision || guard.OwnerMountRevision == 0 ||
 		guard.OwnerMountRevision != v.OwnerMountRevision || !v.Ready || v.FollowMoving != preparing || v.AttemptedForOwnerState ||
 		s.spellCatalogLocked().GroundMountSpeed(spell) == 0 {
-		return status.Error(codes.FailedPrecondition, "current free stationary ground body and followed mount transition required")
+		return status.Error(codes.FailedPrecondition, "current followed mount transition and available action owner required")
 	}
 	if dismount {
 		if v.GetOwnerMounted() || !v.OwnerDismounted || !v.GetSelfMounted() || v.SelfGroundSpell != spell {
 			return status.Error(codes.FailedPrecondition, "observed owner dismount and exact own ground aura required")
 		}
-	} else if !s.spellbookKnown || !s.knownSpells[spell] || v.GetSelfMounted() || !v.GetOwnerMounted() || v.OwnerGroundSpell == 0 {
-		return status.Error(codes.FailedPrecondition, "observed owner's ground mount and unmounted self required")
+	} else if !s.spellbookKnown || !s.knownSpells[spell] || v.GetSelfMounted() || !v.GetOwnerMounted() {
+		return status.Error(codes.FailedPrecondition, "observed mounted owner and unmounted self required")
 	}
 	return nil
 }
