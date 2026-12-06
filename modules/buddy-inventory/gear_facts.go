@@ -42,6 +42,9 @@ func gearTemplate(m itemMetadata) *inventoryv1.GearTemplate {
 		InventoryType: m.inventoryType, Quality: m.quality, Armor: m.armor, DelayMs: m.delay,
 		Resistances: append([]uint32(nil), m.resistances[:]...), ArmorComparisonKnown: !m.specialArmor,
 		Flags: m.flags, Flags2: m.flags2, HasSpell: m.hasSpell, ScalingDistribution: m.scalingDistribution, ScalingValue: m.scalingValue, RequiredLevel: m.requiredLevel}
+	if m.known {
+		row.QueryProperties = &inventoryv1.GearQueryProperties{Known: true, AllowableClass: m.allowableClass, AllowableRace: m.allowableRace, ItemLevel: m.prefixWords[9], RequiredSkill: m.requiredSkill, RequiredSkillRank: m.requiredSkillRank, RequiredSpell: m.requiredSpell, RequiredHonorRank: m.requiredHonorRank, RequiredCityRank: m.requiredCityRank, RequiredReputationFaction: m.requiredReputationFaction, RequiredReputationRank: m.requiredReputationRank, MaxCount: m.maxCount, Stackable: m.stackable, ContainerSlots: m.containerSlots, Bonding: m.bonding, ItemSet: m.itemSet, ItemLimitCategory: m.itemLimitCategory, SocketColors: append([]uint32(nil), m.socketColors[:]...), SocketBonus: m.socketBonus, GemProperties: m.gemProperties, BlockValue: m.tailWords[7], Area: m.tailWords[12], Map: m.tailWords[13], BagFamily: m.bagFamily, Duration: m.duration, StartQuest: m.startQuest, LockId: m.lockID, PrefixWords: append([]uint32(nil), m.prefixWords[:]...), TrailingWords: append([]uint32(nil), m.tailWords[:]...)}
+	}
 	row.RangeModifier, row.AmmoType = m.rangeModifier, m.ammoType
 	row.ComparisonPropertiesKnown = m.known && m.comparisonKnown
 	row.WeaponComparisonKnown = m.known && m.class == 2 && m.comparisonKnown

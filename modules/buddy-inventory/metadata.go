@@ -7,6 +7,8 @@ import (
 )
 
 type itemMetadata struct {
+	prefixWords                                                                                           [22]uint32
+	tailWords                                                                                             [29]uint32
 	comparisonKnown                                                                                       bool
 	rangeModifier                                                                                         float32
 	socketColors                                                                                          [3]uint32
@@ -119,6 +121,7 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 			return m, malformed
 		}
 	}
+	m.prefixWords = prefix
 	m.quality, m.flags, m.flags2, m.inventoryType, m.containerSlots = prefix[1], prefix[2], prefix[3], prefix[6], prefix[20]
 	m.sellPrice = prefix[5]
 	m.allowableClass, m.allowableRace, m.requiredLevel = prefix[7], prefix[8], prefix[10]
@@ -205,6 +208,7 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 	if at != len(data) {
 		return m, malformed
 	}
+	m.tailWords = tail
 	m.pageText, m.startQuest, m.lockID = tail[0], tail[3], tail[4]
 	m.maxDurability, m.bagFamily, m.duration = tail[11], tail[14], tail[26]
 	m.itemSet, m.itemLimitCategory = tail[10], tail[27]

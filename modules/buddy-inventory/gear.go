@@ -168,6 +168,7 @@ func (s *Service) gearFactsLocked(i *worldv1.BackpackSlot) *inventoryv1.GearItem
 		return out
 	}
 	m := s.metadata[i.Entry]
+	out.Placements = gearPlacements(s.view.w, m, equipment, s.metadata)
 	for _, slot := range gearDestinationSlots(s.view.w, m, equipment, s.metadata) {
 		row := &inventoryv1.GearDestination{EquipmentSlot: slot, ExpectedEquippedItemGuid: equipment[slot].ItemGuid}
 		row.BlockedReason = s.exactGearDestinationLocked(i, slot, equipment)
