@@ -606,8 +606,8 @@ def main(argv=None):
     parser.add_argument("--gm-rpc", help="Registered authenticated GM endpoint for recovery")
     parser.add_argument("--expected-session", help=argparse.SUPPRESS)
     parser.add_argument("--expected-guid", type=int, help=argparse.SUPPRESS)
-    parser.add_argument('--continue-owner-whisper', nargs=4, metavar=('CORE_SESSION','CHAT_SESSION','SEQUENCE','ORIGINAL_REQUEST_ID'),
-                        help='Explicit one-actor chat restart continuing one genuine retained owner whisper')
+    parser.add_argument('--continue-owner-whisper', '--continue-owner-request', dest='continue_owner_whisper', nargs=4, metavar=('CORE_SESSION','CHAT_SESSION','SEQUENCE','ORIGINAL_REQUEST_ID'),
+                        help='Explicit one-actor retained owner continuation; party input requires a proven preflight-only failure')
     args = parser.parse_args(argv)
     try:
         if args.settings_stdin:

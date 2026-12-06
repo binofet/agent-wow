@@ -824,6 +824,42 @@ class DirectBrainIntegrationTests(unittest.TestCase):
         self.assertNotIn("FORCED OLD TASK LIFECYCLE", system)
         self.assertNotIn("first read gm_current_task", system)
 
+    def test_party_plan_dispatch_cannot_fall_through_to_a_legacy_reply_action(self):
+        with self.rig([],developer=False) as (loop,brain,state,http):
+            plan=dict(id='one-plan',groupGuid='77',warlockGuid='4',helperOneGuid='5',helperTwoGuid='8',recipientGuid='1')
+            def generate(system,messages,schema,tools,dispatch,**kwargs):
+                dispatch('party_summon',plan)
+                return dict(REPLY,action='FOLLOW')
+            # Only the transport result is stubbed: actual DirectBrain dispatch,
+            # mutation reservation and legacy-action exclusion run unchanged.
+            with patch.object(brain.client,'generate',side_effect=generate), \
+                 patch.object(direct_tools.DirectTools,'dispatch',return_value=dict(ok=True,result=dict(deliveryOnly=True))) as tool:
+                with self.assertRaises(converse.ConversationError) as refused:
+                    loop.generate_reply([],state)
+                self.assertIn('mutation tool already entered',str(refused.exception.__cause__))
+            self.assertEqual(tool.call_count,1)
+            self.assertTrue(brain.last_failure_receipt['mutationToolEntered'])
+            self.assertFalse(self.rpc.commands)
+            self.assertEqual(http.requests,[])
+
+    def test_completed_party_observation_uses_read_only_archival_not_mutation_custody(self):
+        with self.rig([],developer=False) as (loop,brain,state,http):
+            def generate(system,messages,schema,tools,dispatch,**kwargs):
+                rows=[]
+                for identity,name in (('old-party','party_summon_observe'),('recent-one','context_read'),('recent-two','context_read')):
+                    rows += [chat((identity,name,dict(guids=['4']) if name=='party_summon_observe' else dict(path=[])))['choices'][0]['message'],
+                             dict(role='tool',tool_call_id=identity,content=json.dumps(dict(facts='x'*8000)))]
+                original=copy.deepcopy(rows);brain.client.last_receipt={}
+                payload,audit=brain.client._local_prompt('Current system',rows,[r['function'] for r in tools],
+                    kwargs['read_only_tools'],{},None,canonical=rows,aggressive=True)
+                self.assertEqual(len(audit['archivedReadResults']),1)
+                self.assertTrue(json.loads(payload['messages'][2]['content'])['hostArchivedRead'])
+                self.assertEqual(rows,original)
+                return REPLY
+            with patch.object(brain.client,'generate',side_effect=generate):loop.generate_reply([],state)
+            self.assertEqual(http.requests,[])
+            self.assertFalse(brain.last_development_result.get('mutationToolEntered',False))
+
     def test_new_gm_mutation_tools_cannot_append_a_second_final_command(self):
         for name, arguments in (('gm_task_resume', dict(task_id='joel-to-lotharen-existing')),
                                 ('gm_execute', dict(command='.gps'))):
@@ -1761,7 +1797,7 @@ end}
                 "Current observations and control state JSON:\n", 1)[1])
             self.assertIs(prepared["current_request"]["repair_requests_allowed"], False)
             tools = {tool["function"]["name"]: tool["function"] for tool in request["tools"]}
-            self.assertEqual(set(tools), {"context_read", "chat_read", "session_catalog", "read_observation", "party_invite",
+            self.assertEqual(set(tools), {"context_read", "chat_read", "session_catalog", "read_observation", "party_invite", "party_summon", "party_summon_observe",
                 "gameplay_command", "request_buffs", "spell_inspect", "find_usable_items", "check_gear_upgrade"})
             self.assertNotIn("final_reply", tools)
             self.assertFalse(brain.model_selection()["codexInvoked"])

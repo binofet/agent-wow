@@ -81,15 +81,19 @@ func tradeServiceSkills(w *worldv1.SnapshotResponse) (map[string]any, *worldv1.S
 		"revision": strconv.FormatUint(w.GetSelfSkillsRevision(), 10), "rows": rows}, selected
 }
 
-func tradeServiceWorldFacts(w *worldv1.SnapshotResponse) map[string]any {
-	p, o := w.GetSelf(), w.GetOwner()
+func tradeServiceWorldFacts(w *worldv1.SnapshotResponse, partner uint64) map[string]any {
+	p, o := w.GetSelf(), giftWorldPeer(w, partner)
+	key := "partner"
+	if o != nil && o == w.GetOwner() {
+		key = "owner"
+	}
 	skills, _ := tradeServiceSkills(w)
 	return map[string]any{"visitId": strconv.FormatUint(w.GetVisitRevision(), 10), "mapKnown": p.GetMapKnown(), "mapId": float64(p.GetMapId()),
 		"self": map[string]any{"guid": strconv.FormatUint(p.GetGuid(), 10), "present": p.GetPresent(), "aliveKnown": p.GetAliveKnown(), "alive": p.GetAlive(),
 			"mapKnown": p.GetMapKnown(), "mapId": float64(p.GetMapId()), "positionKnown": p.GetPositionKnown(), "positionRevision": strconv.FormatUint(p.GetPositionRevision(), 10),
 			"classKnown": p.GetClassKnown(), "classId": float64(p.GetClassId()), "unitFlagsKnown": p.GetUnitFlagsKnown(), "unitFlags": float64(p.GetUnitFlags()),
 			"movementFlagsKnown": p.GetMovementFlagsKnown(), "movementFlags": float64(p.GetMovementFlags())},
-		"owner": map[string]any{"guid": strconv.FormatUint(o.GetGuid(), 10), "present": o.GetPresent(), "aliveKnown": o.GetAliveKnown(), "alive": o.GetAlive(),
+		key: map[string]any{"guid": strconv.FormatUint(o.GetGuid(), 10), "present": o.GetPresent(), "aliveKnown": o.GetAliveKnown(), "alive": o.GetAlive(),
 			"mapKnown": o.GetMapKnown(), "mapId": float64(o.GetMapId()), "positionKnown": o.GetPositionKnown(), "positionRevision": strconv.FormatUint(o.GetPositionRevision(), 10),
 			"unitFlagsKnown": o.GetUnitFlagsKnown(), "unitFlags": float64(o.GetUnitFlags()), "x": float64(o.GetX()), "y": float64(o.GetY()), "z": float64(o.GetZ())},
 		"skills": skills}
@@ -144,10 +148,10 @@ func (s *Service) requestTradeService(ctx context.Context, before *worldv1.Snaps
 	frame, view, err := tradeConsentFrame(s.state)
 	lease := &tradeConsentAdmission{frame: frame, token: s.token, deadline: s.deadline, service: s.serviceItem,
 		partnerSpell: s.partnerSpell, pickLock: s.pickLock, mapKnown: before.GetSelf().GetMapKnown(), mapID: before.GetSelf().GetMapId()}
-	admission := &tradeServiceAdmission{lease: lease, allocator: s.pickLockCount, worldFacts: tradeServiceWorldFacts(before),
+	admission := &tradeServiceAdmission{lease: lease, allocator: s.pickLockCount, worldFacts: tradeServiceWorldFacts(before, frame.GetPartnerGuid()),
 		selfXYZ: [3]float32{before.GetSelf().GetX(), before.GetSelf().GetY(), before.GetSelf().GetZ()}}
-	windowCurrent := !s.independent && !s.pendingCancel && !s.pendingBegin && s.state.Phase == "OPEN" &&
-		s.state.PartnerGuid == ownerGUID && !s.state.AcceptTransportWritten && lease.token != "" &&
+	windowCurrent := !s.pendingCancel && !s.pendingBegin && s.state.Phase == "OPEN" &&
+		s.validPeer(s.state.PartnerGuid) && !s.state.AcceptTransportWritten && lease.token != "" &&
 		!lease.deadline.IsZero() && now.Before(lease.deadline)
 	service := tradeServiceItemFacts(lease.service)
 	service["slot"], service["partnerSpell"] = float64(nonTradedSlot), float64(lease.partnerSpell)
@@ -181,7 +185,7 @@ func (s *Service) requestTradeService(ctx context.Context, before *worldv1.Snaps
 	_, spell := tradeServiceSpellFacts(toolkit)
 	if !known || lease.service.entry == 0 || lease.service.count != 1 || lease.service.wrapped || lease.partnerSpell != 0 ||
 		lease.pickLock.castGo || lease.pickLock.queued || lease.pickLock.item == lease.service && !lease.pickLock.retry ||
-		!tradeServiceSlotMatches(frame, lease.service) || !s.tradeServiceWorldSafe(before, required) || !toolkit.GetSpellbookKnown() || toolkit.GetSpellbookRevision() == 0 ||
+		!tradeServiceSlotMatches(frame, lease.service) || !s.tradeServiceWorldSafe(before, frame.GetPartnerGuid(), required) || !toolkit.GetSpellbookKnown() || toolkit.GetSpellbookRevision() == 0 ||
 		toolkit.GetSessionId() != frame.SessionId || toolkit.GetSelfGuid() != s.selfGUID || spell == nil || !spell.MetadataKnown || spell.CastTimeMs == 0 {
 		return nil, "trade_service_capability_unconfirmed"
 	}
@@ -190,16 +194,16 @@ func (s *Service) requestTradeService(ctx context.Context, before *worldv1.Snaps
 	return admission, ""
 }
 
-func (s *Service) tradeServiceWorldSafe(w *worldv1.SnapshotResponse, required uint32) bool {
-	p, o := w.GetSelf(), w.GetOwner()
+func (s *Service) tradeServiceWorldSafe(w *worldv1.SnapshotResponse, partner uint64, required uint32) bool {
+	p, o := w.GetSelf(), giftWorldPeer(w, partner)
 	finite := func(v float32) bool {
 		return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) && math.Abs(float64(v)) < 40000
 	}
 	return w.GetVisitRevision() != 0 && p.GetGuid() == s.selfGUID && p.GetPresent() && p.GetAliveKnown() && p.GetAlive() &&
-		p.GetMapKnown() && p.GetPositionKnown() && p.GetPositionRevision() != 0 && o.GetGuid() == ownerGUID && o.GetPresent() &&
+		p.GetMapKnown() && p.GetPositionKnown() && p.GetPositionRevision() != 0 && s.validPeer(o.GetGuid()) && o.GetPresent() &&
 		o.GetAliveKnown() && o.GetAlive() && o.GetMapKnown() && o.GetMapId() == p.GetMapId() && o.GetPositionKnown() && o.GetPositionRevision() != 0 &&
 		finite(p.GetX()) && finite(p.GetY()) && finite(p.GetZ()) && finite(o.GetX()) && finite(o.GetY()) && finite(o.GetZ()) &&
-		(!p.GetMovementFlagsKnown() || p.GetMovementFlags()&0xff == 0) && canPickTradeLock(w, required)
+		(!p.GetMovementFlagsKnown() || p.GetMovementFlags()&0xff == 0) && canPickTradeLock(w, o, required)
 }
 
 // The last renewal's detached Actions pose supplies the ordinary trade-range
@@ -209,16 +213,16 @@ func (p *tradeServiceAdmission) readyLocked(ctx context.Context, s *Service, wor
 	lease := p.lease
 	frame, _, err := tradeConsentFrame(s.state)
 	item, prior := lease.service, lease.pickLock
-	if err != nil || s.independent || s.pendingCancel || s.pendingBegin || s.state.Phase != "OPEN" || s.state.AcceptTransportWritten ||
+	if err != nil || s.pendingCancel || s.pendingBegin || s.state.Phase != "OPEN" || s.state.AcceptTransportWritten ||
 		!proto.Equal(frame, lease.frame) || s.serviceItem != item || s.partnerSpell != lease.partnerSpell || s.pickLock != prior ||
-		s.pickLockCount != p.allocator || !s.deadline.Equal(lease.deadline) || lease.sourceRevision == "" || s.state.PartnerGuid != ownerGUID ||
+		s.pickLockCount != p.allocator || !s.deadline.Equal(lease.deadline) || lease.sourceRevision == "" || !s.validPeer(s.state.PartnerGuid) ||
 		item.entry == 0 || item.count != 1 || item.wrapped || lease.partnerSpell != 0 || prior.castGo || prior.queued || prior.item == item && !prior.retry ||
 		!tradeServiceSlotMatches(frame, item) ||
-		!reflect.DeepEqual(tradeServiceWorldFacts(world), p.worldFacts) || !s.tradeServiceWorldSafe(world, p.required) ||
+		!reflect.DeepEqual(tradeServiceWorldFacts(world, lease.frame.GetPartnerGuid()), p.worldFacts) || !s.tradeServiceWorldSafe(world, lease.frame.GetPartnerGuid(), p.required) ||
 		[3]float32{world.GetSelf().GetX(), world.GetSelf().GetY(), world.GetSelf().GetZ()} != p.selfXYZ {
 		return false
 	}
-	position, owner := lease.lastLeasePosition, world.GetOwner()
+	position, owner := lease.lastLeasePosition, giftWorldPeer(world, lease.frame.GetPartnerGuid())
 	if position == nil || !position.Known || !position.MapKnown || position.MapId != owner.GetMapId() {
 		return false
 	}

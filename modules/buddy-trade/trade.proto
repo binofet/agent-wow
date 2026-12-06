@@ -20,7 +20,7 @@ message State {
   bool partner_accepted = 5;
   bool accept_transport_written = 6;
   // Our requested offers are transport intentions; the server does not always
-  // echo them to their sender. Joel reviews them in his normal trade window.
+  // echo them to their sender. The peer sees them in the normal trade window.
   repeated Item own_requested_items = 7;
   uint32 own_requested_copper = 8;
   repeated Item partner_items = 9;
@@ -43,6 +43,8 @@ message State {
   string junk_reason = 26;
   bool water_gift_armed = 27;
   repeated JunkDisposal junk_operations = 35;
+  // Confirmed writes from explicitly requested party gifts, excluding unrelated traffic.
+  optional uint64 gift_transport_writes = 36;
 }
 message JunkDisposal {
   uint32 backpack_slot = 1;
@@ -73,7 +75,12 @@ message JunkRequest {
   uint64 expected_equipment_revision = 10;
   uint64 expected_quest_log_revision = 11;
 }
-message BoundRequest { string session_id = 1; uint64 revision = 2; }
+message BoundRequest {
+  string session_id = 1;
+  uint64 revision = 2;
+  // Open may target a visible player. An omitted target uses the observed owner.
+  uint64 partner_guid = 3;
+}
 message ItemRequest {
   string session_id = 1;
   uint64 revision = 2;

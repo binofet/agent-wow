@@ -12,7 +12,7 @@ import (
 )
 
 func TestPartyGiftCallbackGuardsOriginalModuleWorldAndWindow(t *testing.T) {
-	for _, change := range []string{"current", "other module", "unscoped", "window received before write", "world received before write", "no deadline", "wrong payload", "other session"} {
+	for _, change := range []string{"current", "direct Trade callback without lease", "other module", "unscoped", "window received before write", "world received before write", "no deadline", "wrong payload", "other session"} {
 		t.Run(change, func(t *testing.T) {
 			m, _, _ := friendlyEncounterManager(t)
 			m.worldPackets, m.tradeWindows = 20, 6
@@ -33,15 +33,18 @@ func TestPartyGiftCallbackGuardsOriginalModuleWorldAndWindow(t *testing.T) {
 				if change == "world received before write" {
 					m.worldPackets++
 				}
-				if !modsession.PartyGiftCurrent(ctx) {
+				if !modsession.HasTradeLeaseGuard(ctx) || !modsession.PartyGiftCurrent(ctx) {
 					return modcb.PacketNotDispatchedError("facts changed")
 				}
 				writes++
 				return nil
 			}
-			module, sid := "buddy-trade", friendlyEncounterSession
+			module, sid := actionsModule, friendlyEncounterSession
 			if change == "other module" {
-				module = "buddy-actions"
+				module = "buddy-world"
+			}
+			if change == "direct Trade callback without lease" {
+				module = "buddy-trade"
 			}
 			if change == "other session" {
 				sid = "changed"

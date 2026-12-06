@@ -10,6 +10,7 @@ import (
 
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -262,13 +263,28 @@ func followStride(from position, path []position, index int, budget, maxDZ float
 // nearer verified corner or height boundary can request one earlier tick,
 // without retaining authority or moving the body from a timer callback.
 func (f *followNavigation) groundCheckpoint(from position, at time.Time, speed float64) time.Time {
-	const horizon = 0.6
-	budget := speed * horizon
+	budget := speed * movementinfo.GroundStrideHorizon.Seconds()
 	point, _, used, ok := followStride(from, f.path, f.index, budget, 2)
 	if !ok || math.Abs(float64(point.z-from.z)) > 2 || used <= 0 || used >= budget-0.0001 {
 		return time.Time{}
 	}
 	return at.Add(time.Duration(math.Ceil(used / speed * float64(time.Second))))
+}
+
+type groundStrideKey struct{}
+
+func (f *followNavigation) withGroundStride(ctx context.Context, from position, index int, speed float64) context.Context {
+	// A normalized path start can differ from the received body. The unsampled
+	// join to its first point cannot establish the body's intermediate height.
+	if index == 0 && len(f.path) != 0 && distance(from, f.path[0]) > .005 {
+		return ctx
+	}
+	end, _, _, ok := followStride(from, f.path, index, speed*movementinfo.GroundStrideHorizon.Seconds(), 2)
+	if !ok {
+		return ctx
+	}
+	g := movementinfo.GroundStride{End: movementinfo.FollowPosition{end.x, end.y, end.z}, Speed: float32(speed)}
+	return context.WithValue(ctx, groundStrideKey{}, g)
 }
 
 // An already-verified route to a previous sighting can carry a moving body
@@ -574,7 +590,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	if !s.state.Moving {
 		p := s.pos
 		p.o = followFacing(p, f.path[f.index])
-		if !s.movementLocked(ctx, opcode.MSGMoveStartForward, p, true) {
+		if !s.movementLocked(f.withGroundStride(ctx, p, f.index, speed), opcode.MSGMoveStartForward, p, true) {
 			f.path = nil
 			return false
 		}
@@ -589,7 +605,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		return true
 	}
 	elapsed := now.Sub(s.posAt).Seconds()
-	if elapsed < 0 || elapsed > 0.6 {
+	if elapsed < 0 || elapsed > movementinfo.GroundStrideHorizon.Seconds() {
 		return fail("follow_tick_late", errors.New("formation movement checkpoint is late"))
 	}
 	if elapsed < 0.15 {
@@ -629,7 +645,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	}
 	proof := &navigationSpeedProof{from: s.pos, speed: speed, elapsed: elapsed}
 	ctx = context.WithValue(ctx, navigationSpeedProofKey{}, proof)
-	if !s.movementLocked(ctx, opcode.MSGMoveHeartbeat, p, true) {
+	if !s.movementLocked(f.withGroundStride(ctx, p, index, speed), opcode.MSGMoveHeartbeat, p, true) {
 		f.path = nil
 		s.stopLocked(ctx)
 		if proof.refused && !s.state.MotionUnconfirmed {

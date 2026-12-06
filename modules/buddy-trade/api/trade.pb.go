@@ -116,7 +116,7 @@ type State struct {
 	PartnerAccepted        bool                   `protobuf:"varint,5,opt,name=partner_accepted,json=partnerAccepted,proto3" json:"partner_accepted,omitempty"`
 	AcceptTransportWritten bool                   `protobuf:"varint,6,opt,name=accept_transport_written,json=acceptTransportWritten,proto3" json:"accept_transport_written,omitempty"`
 	// Our requested offers are transport intentions; the server does not always
-	// echo them to their sender. Joel reviews them in his normal trade window.
+	// echo them to their sender. The peer sees them in the normal trade window.
 	OwnRequestedItems   []*Item         `protobuf:"bytes,7,rep,name=own_requested_items,json=ownRequestedItems,proto3" json:"own_requested_items,omitempty"`
 	OwnRequestedCopper  uint32          `protobuf:"varint,8,opt,name=own_requested_copper,json=ownRequestedCopper,proto3" json:"own_requested_copper,omitempty"`
 	PartnerItems        []*Item         `protobuf:"bytes,9,rep,name=partner_items,json=partnerItems,proto3" json:"partner_items,omitempty"`
@@ -139,6 +139,8 @@ type State struct {
 	JunkReason          string          `protobuf:"bytes,26,opt,name=junk_reason,json=junkReason,proto3" json:"junk_reason,omitempty"`
 	WaterGiftArmed      bool            `protobuf:"varint,27,opt,name=water_gift_armed,json=waterGiftArmed,proto3" json:"water_gift_armed,omitempty"`
 	JunkOperations      []*JunkDisposal `protobuf:"bytes,35,rep,name=junk_operations,json=junkOperations,proto3" json:"junk_operations,omitempty"`
+	// Confirmed writes from explicitly requested party gifts, excluding unrelated traffic.
+	GiftTransportWrites *uint64 `protobuf:"varint,36,opt,name=gift_transport_writes,json=giftTransportWrites,proto3,oneof" json:"gift_transport_writes,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -367,6 +369,13 @@ func (x *State) GetJunkOperations() []*JunkDisposal {
 		return x.JunkOperations
 	}
 	return nil
+}
+
+func (x *State) GetGiftTransportWrites() uint64 {
+	if x != nil && x.GiftTransportWrites != nil {
+		return *x.GiftTransportWrites
+	}
+	return 0
 }
 
 type JunkDisposal struct {
@@ -678,9 +687,11 @@ func (x *JunkRequest) GetExpectedQuestLogRevision() uint64 {
 }
 
 type BoundRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
-	Revision      uint64                 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Revision  uint64                 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Open may target a visible player. An omitted target uses the observed owner.
+	PartnerGuid   uint64 `protobuf:"varint,3,opt,name=partner_guid,json=partnerGuid,proto3" json:"partner_guid,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -725,6 +736,13 @@ func (x *BoundRequest) GetSessionId() string {
 func (x *BoundRequest) GetRevision() uint64 {
 	if x != nil {
 		return x.Revision
+	}
+	return 0
+}
+
+func (x *BoundRequest) GetPartnerGuid() uint64 {
+	if x != nil {
+		return x.PartnerGuid
 	}
 	return 0
 }
@@ -1628,7 +1646,8 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x05count\x18\x03 \x01(\rR\x05count\x12\x1b\n" +
 	"\titem_guid\x18\x04 \x01(\x04R\bitemGuid\x12\x12\n" +
 	"\x04name\x18\x05 \x01(\tR\x04name\x12%\n" +
-	"\x0emetadata_known\x18\x06 \x01(\bR\rmetadataKnown\"\xfb\t\n" +
+	"\x0emetadata_known\x18\x06 \x01(\bR\rmetadataKnown\"\xce\n" +
+	"\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -1662,7 +1681,9 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\vjunk_reason\x18\x1a \x01(\tR\n" +
 	"junkReason\x12(\n" +
 	"\x10water_gift_armed\x18\x1b \x01(\bR\x0ewaterGiftArmed\x12M\n" +
-	"\x0fjunk_operations\x18# \x03(\v2$.warcraftbuddy.trade.v1.JunkDisposalR\x0ejunkOperations\"\xc0\x03\n" +
+	"\x0fjunk_operations\x18# \x03(\v2$.warcraftbuddy.trade.v1.JunkDisposalR\x0ejunkOperations\x127\n" +
+	"\x15gift_transport_writes\x18$ \x01(\x04H\x00R\x13giftTransportWrites\x88\x01\x01B\x18\n" +
+	"\x16_gift_transport_writes\"\xc0\x03\n" +
 	"\fJunkDisposal\x12#\n" +
 	"\rbackpack_slot\x18\x01 \x01(\rR\fbackpackSlot\x12\x1b\n" +
 	"\titem_guid\x18\x02 \x01(\x04R\bitemGuid\x12\x14\n" +
@@ -1700,11 +1721,12 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"request_id\x18\t \x01(\tR\trequestId\x12>\n" +
 	"\x1bexpected_equipment_revision\x18\n" +
 	" \x01(\x04R\x19expectedEquipmentRevision\x12=\n" +
-	"\x1bexpected_quest_log_revision\x18\v \x01(\x04R\x18expectedQuestLogRevision\"I\n" +
+	"\x1bexpected_quest_log_revision\x18\v \x01(\x04R\x18expectedQuestLogRevision\"l\n" +
 	"\fBoundRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
-	"\brevision\x18\x02 \x01(\x04R\brevision\"\xe7\x01\n" +
+	"\brevision\x18\x02 \x01(\x04R\brevision\x12!\n" +
+	"\fpartner_guid\x18\x03 \x01(\x04R\vpartnerGuid\"\xe7\x01\n" +
 	"\vItemRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -1890,6 +1912,7 @@ func file_modules_buddy_trade_trade_proto_init() {
 	if File_modules_buddy_trade_trade_proto != nil {
 		return
 	}
+	file_modules_buddy_trade_trade_proto_msgTypes[1].OneofWrappers = []any{}
 	file_modules_buddy_trade_trade_proto_msgTypes[11].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

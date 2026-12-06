@@ -1,6 +1,6 @@
 api_version: 1
 enabled: true
-description: Owner trades and explicit whole-stack gifts between observed party members
+description: Trade with an observed player and exchange explicit whole-stack gifts with party members
 requires: [buddy-world, buddy-actions]
 compose:
   file: compose.yaml

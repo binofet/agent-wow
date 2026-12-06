@@ -78,6 +78,7 @@ PICK_LOCK_ORDER = re.compile(
     r"(?:pick(?: the lock on)?|lockpick|unlock|open) (?:this |that |the )?(?:locked )?chest"
     r"|pick (?:this |that |the )?lock)(?: please)?[.!?]?", re.IGNORECASE)
 NUMERIC_ARGS = ("quest_id", "item_entry", "gold_copper")
+TRADE_PARTNER_ARG = "trade_partner_guid"
 LEGACY_EMOTES = {"WAVE": 101, "BOW": 17, "CHEER": 21}
 DEVELOPMENT_PEERS = {1:"Arlen", 4:"Mira", 5:"Rook", 8:"Nixwick", 87:"Lotharen"}
 DEVELOPMENT_REPLY_PREFIX = "[dev-reply] "
@@ -112,6 +113,7 @@ REPLY_SCHEMA = {
         "emote": {"type": "string", "enum": ["NONE", "WAVE", "BOW", "CHEER"]},
         "action": {"type": "string", "enum": list(ACTIONS)},
         **{key: {"type": "integer", "minimum": 0, "maximum": 2**32 - 1} for key in NUMERIC_ARGS},
+        TRADE_PARTNER_ARG: {"type": "integer", "minimum": 0, "maximum": 2**48 - 1},
     }, "required": ["text", "emote", "action", *NUMERIC_ARGS], "additionalProperties": False,
 }
 DISABLED_CODE_MODE_WARNING = (
@@ -129,7 +131,7 @@ DISCOVER_QUESTS reads the nearest interactable NPC's actual offers. ACCEPT_QUEST
 requests one offered quest: quest_id is the exact observed ID, or0 only for a
 unique available offer. Looting eligible corpses, including quest drops, is
 automatic. Use the observed loot state to explain current progress or waits.
-TURN_IN_QUEST requests completion of an own active quest: use its exact quest_id, or0 only for a unique completed own quest. Reward choices are selected automatically from actual item facts for useful class-compatible equipment/stats, or sell value when none is known usable. Missing item facts cause a short wait, never a request for item IDs. CLAIM_QUEST_REWARD uses quest_id and an optional actual item_entry only when Joel explicitly chose it; otherwise leave item_entry0 for automatic selection. reward_items contains actual observed item names and facts; use those names when discussing rewards. Never call a reward an upgrade without an equipped comparison or claim an unknown weapon proficiency. PLAN_QUEST uses quest_id from the own journal to discuss a next objective; it does not move or start combat. OPEN_TRADE/CANCEL_TRADE controls a trade with Joel. OFFER_TRADE_ITEM
+TURN_IN_QUEST requests completion of an own active quest: use its exact quest_id, or0 only for a unique completed own quest. Reward choices are selected automatically from actual item facts for useful class-compatible equipment/stats, or sell value when none is known usable. Missing item facts cause a short wait, never a request for item IDs. CLAIM_QUEST_REWARD uses quest_id and an optional actual item_entry only when Joel explicitly chose it; otherwise leave item_entry0 for automatic selection. reward_items contains actual observed item names and facts; use those names when discussing rewards. Never call a reward an upgrade without an equipped comparison or claim an unknown weapon proficiency. PLAN_QUEST uses quest_id from the own journal to discuss a next objective; it does not move or start combat. OPEN_TRADE can name the requested visible player by trade_partner_guid. Omit it or use 0 to trade with the current observed owner. CANCEL_TRADE applies to the current window. OFFER_TRADE_ITEM
 uses item_entry from an observed backpack item explicitly requested by Joel;
 it offers one whole stack, never equipment or bag contents. OFFER_TRADE_GOLD
 uses an exact gold_copper amount explicitly stated by Joel (1gold=10000copper,
@@ -2182,7 +2184,7 @@ def plain_text(text, limit=255):
 
 
 def validate_reply(value, emotes=None, allow_silent=False, allow_gm=False, natural=False):
-    allowed = {"text", "emote", "action", *NUMERIC_ARGS}
+    allowed = {"text", "emote", "action", *NUMERIC_ARGS, TRADE_PARTNER_ARG}
     if allow_gm:
         allowed.add("gm_command")
     if (not isinstance(value, dict) or not {"text", "emote"}.issubset(value)
@@ -2213,10 +2215,11 @@ def validate_reply(value, emotes=None, allow_silent=False, allow_gm=False, natur
                 not valid_gm_command(command) or action != "NONE" or value["emote"] != "NONE"):
             raise ConversationError("Model returned an invalid GM command")
         result["gm_command"] = command
-    for key in NUMERIC_ARGS:
+    for key in (*NUMERIC_ARGS, TRADE_PARTNER_ARG):
         if key in value:
             arg = value[key]
-            if type(arg) is not int or not 0 <= arg <= 2**32 - 1:
+            limit = 2**48 if key == TRADE_PARTNER_ARG else 2**32
+            if type(arg) is not int or not 0 <= arg < limit or key == TRADE_PARTNER_ARG and arg and action != "OPEN_TRADE":
                 raise ConversationError("Model returned an invalid numeric game argument")
             result[key] = arg
     return result
@@ -2841,6 +2844,9 @@ class DirectBrain(AgentBrain):
             "a tool acknowledgement or packet write does not prove arrival, a spell effect or completion. "
             "Preserve uncertain actions and inspect their actual state before doing further work. "
             "Owner input takes priority; peer development does not authorize unrelated gameplay. "
+            "A summon is transport of a party member, not an invitation: being grouped does not establish arrival. "
+            "For a requested ritual, inspect current learned and party facts and use the advertised party_summon tools; "
+            "do not substitute an invitation or a text-only success claim. Tool delivery and observed arrival are separate. "
             "Gameplay decisions and tuning belong in your accepted editable Lua; native tools execute "
             "and validate mechanics. Tools enforce current body, permission and action-specific limits. "
             "Reply with ordinary assistant text; use the advertised tools for requested actions. "
@@ -3071,7 +3077,7 @@ class DirectBrain(AgentBrain):
                 raise OwnerInputPending("Fresh owner input is waiting")
             entered()
             serial[0] += 1
-            if name in ("workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
+            if name in ("workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "party_summon", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
                 mutation_entered[0] = True
                 record["mutationToolEntered"] = True
             identity = (self._generation['toolCustodyRequestId'] if literal_command is not None else self.last_request_id) + ":" + str(serial[0])
@@ -3154,14 +3160,15 @@ class DirectBrain(AgentBrain):
             publish()  # Prepared bytes/phase only; no HTTP write or effect inferred.
             value = self.client.generate(
                 system, messages, None, schemas, dispatch,
-                cancelled=interrupted, request_id=self.last_request_id, progress=api_progress,
+                cancelled=interrupted, request_id=(private_context.get('preflightResume') or {}).get('requestId',self.last_request_id), progress=api_progress,
                 natural=True, allow_empty=allow_silent, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=getattr(self, "_assistant_text", None),
+                **({'preflight_resume':private_context['preflightResume']} if private_context.get('preflightResume') is not None else {}),
                 **(dict(archive_read=archive_read) if self.client.provider=='local' and
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
                 **(dict(archive_history=archive_history) if self.client.provider=='local' and
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
-                read_only_tools={"policy_show", "context_read", "chat_read", "session_catalog", "read_observation", "spell_inspect", "find_usable_items", "check_gear_upgrade",
+                read_only_tools={"policy_show", "context_read", "chat_read", "session_catalog", "read_observation", "party_summon_observe", "spell_inspect", "find_usable_items", "check_gear_upgrade",
                     "workspace_read", "lua_evaluate", "gm_task_status", "gm_current_task", "gm_inspect"})
             if interrupted():
                 raise OwnerInputPending("Fresh owner input is waiting")
@@ -4278,14 +4285,20 @@ class BuddyControls:
             return "The questgiver says I haven't met the turn-in requirements yet."
         return self.claim_quest_offer(quest_id, item_entry)
 
-    def execute_trade(self, action, item_entry, gold_copper):
+    def execute_trade(self, action, item_entry, gold_copper, partner_guid=0):
         if not self.trade_available:
             return "Trading isn't ready yet."
         state = self.rpc.call("buddy-trade.state", {})
         bound = self.bound(state)
         if action == "OPEN_TRADE":
+            if partner_guid:
+                if type(partner_guid) is not int or not 0 < partner_guid < 2**48 or partner_guid == self.character_guid:
+                    raise ConversationError("A current player is required for that trade")
+                bound["partnerGuid"] = str(partner_guid)
             self.trade = self.rpc.call("buddy-trade.open", bound)
-            return "I've requested a trade with you. Check your trade window."
+            if self.trade.get("phase") not in ("REQUESTED", "OPEN"):
+                return "The trade request is unconfirmed."
+            return "I've requested the trade. Check the trade window."
         if action == "CANCEL_TRADE":
             self.trade = self.rpc.call("buddy-trade.cancel", bound)
             return "I've requested that our trade be canceled."
@@ -4650,7 +4663,7 @@ class BuddyControls:
                 return "I sent the Pick Lock cast. I lost the connection before I saw the result.", None
 
     def execute(self, action, quest_id=0, item_entry=0, gold_copper=0, problem_text="", report_source="owner",
-                owner_text="", known_players=None, owner_guid=3):
+                owner_text="", known_players=None, owner_guid=3, trade_partner_guid=0):
         if action in ("ENABLE_LOOTING", "DISABLE_LOOTING"):
             return "I automatically loot eligible corpses, including quest drops."
         if action == "RESURRECT_TARGET":
@@ -4745,7 +4758,7 @@ class BuddyControls:
             if action in ("DISCOVER_QUESTS", "ACCEPT_QUEST"):
                 return self.execute_quest(action, quest_id)
             if action in ("OPEN_TRADE", "OFFER_TRADE_ITEM", "OFFER_TRADE_GOLD", "CANCEL_TRADE"):
-                return self.execute_trade(action, item_entry, gold_copper)
+                return self.execute_trade(action, item_entry, gold_copper, trade_partner_guid)
         except ConversationError:
             return "I couldn't confirm that request. I won't retry it automatically."
         if not self.actions_available:
@@ -5018,8 +5031,12 @@ class Conversation:
                     and message.get('self', False) is False)
                 channel = message.get('channel')
                 if sequence == continuation['sequence']:
-                    if not owner or channel != 'WHISPER' or not self.owner_whisper_recipient(message):
+                    if (not owner or channel not in ('WHISPER','PARTY','PARTY_LEADER')
+                            or channel == 'WHISPER' and not self.owner_whisper_recipient(message)):
                         raise ConversationError("Explicit continuation is not this body's retained owner whisper")
+                    if channel != 'WHISPER' and (self.check_owner_continuation_receipt(continuation) is None
+                            or not self.owner_message_applies(message,plain_text(message.get('text')))):
+                        raise ConversationError("Party continuation requires the original admitted preflight-only owner request")
                     plain_text(message.get('text'))
                     retained = message
                 elif sequence > continuation['sequence'] and owner and channel in ('SAY','PARTY','PARTY_LEADER','WHISPER'):
@@ -5065,7 +5082,8 @@ class Conversation:
         self.initialized = True
         if continuation is not None:
             self.check_owner_continuation_body(continuation)
-            self.check_owner_continuation_receipt(continuation)
+            proof = self.check_owner_continuation_receipt(continuation)
+            if proof is not None: continuation = dict(continuation, preflightResume=proof)
             self.active_owner_continuation = continuation
             return dict(result, messages=[retained]) # Keep the actual latest cursor; never rewind it.
         if retained:
@@ -5104,6 +5122,19 @@ class Conversation:
                 or receipt.get('requestSource') != 'owner' or receipt.get('execution') != 'direct_api'
                 or receipt.get('receiptStored') is not True):
             raise ConversationError('Original owner continuation receipt binding differs')
+        api, counts = receipt.get('api'), receipt.get('counts')
+        reason = 'local_prompt_protected_floor_exceeds_budget'
+        if (receipt.get('reason') == reason and isinstance(api,dict) and api.get('requestId') == continuation['requestId']
+                and api.get('reason') == reason and type(api.get('httpRequests')) is int and api['httpRequests'] == 0
+                and type(api.get('toolCalls')) is int and api['toolCalls'] == 0
+                and isinstance(counts,dict) and type(counts.get('completedTools')) is int and counts['completedTools'] == 0
+                and type(counts.get('failedTools')) is int and counts['failedTools'] == 0
+                and receipt.get('tools') == [] and receipt.get('pendingTools') == []
+                and type(receipt.get('omittedTools')) is int and receipt['omittedTools'] == 0
+                and type(receipt.get('omittedPendingTools')) is int and receipt['omittedPendingTools'] == 0
+                and (receipt.get('mutationToolEntered') is None or receipt.get('mutationToolEntered') is False)):
+            return dict(requestId=continuation['requestId'],reason=reason,httpRequests=0,toolCalls=0)
+        return None
 
     def reset_body(self):
         self.continue_owner_whisper = self.active_owner_continuation = None
@@ -5160,7 +5191,7 @@ class Conversation:
     def publish_brain_failure(self, context, previous_request):
         self.publish_brain_evidence(context,previous_request,getattr(self.brain,'last_failure_receipt',None),'brainFailure')
 
-    def generate_reply(self, history, state, still_current=None, *, tool_request_id=None, literal_gm=None, background=False):
+    def generate_reply(self, history, state, still_current=None, *, tool_request_id=None, literal_gm=None, background=False, preflight_resume=None):
         # One synchronous model process remains; a cheap read interrupts it
         # without advancing the chat cursor or undoing already-written code.
         next_poll = [0.0]
@@ -5269,6 +5300,7 @@ class Conversation:
             except ConversationError:
                 pass  # Conversation remains available; no ordinary mutation tool is granted.
         if tool_request_id is not None:context['toolCustodyRequestId'] = tool_request_id
+        if preflight_resume is not None:context['preflightResume'] = copy.deepcopy(preflight_resume)
         if literal_gm is not None:
             if (not isinstance(self.brain,DirectBrain) or not valid_gm_command(literal_gm)
                     or request.get('source')!='owner' or request.get('senderGuid')!='3'
@@ -5630,6 +5662,7 @@ class Conversation:
             reply = validate_reply(self.generate_reply(self.history[history_key], state,
                 **({'still_current': lambda: self.social_current(social_scope), 'background': True} if social else {}),
                 tool_request_id=continuation['requestId'] if continuation is not None else None,
+                **({'preflight_resume':continuation['preflightResume']} if continuation is not None and continuation.get('preflightResume') is not None else {}),
                 **({'literal_gm':direct_literal} if direct_literal is not None else {})),self.reply_emotes,
                 allow_silent=social or development_whisper and development.get("enabled") is True, allow_gm=bool(allow_gm),
                 natural=isinstance(self.brain, DirectBrain))
@@ -5708,7 +5741,7 @@ class Conversation:
         if direct and reply["action"]=="REPAIR_CONTROLLER":
             reply["action"]="NONE" # Direct generation owns the repair; no queued second agent.
         if self.controls and (not peer or reply["action"] in ("REPORT_PROBLEM","REPAIR_CONTROLLER")):
-            arguments = {key: reply[key] for key in NUMERIC_ARGS if key in reply}
+            arguments = {key: reply[key] for key in (*NUMERIC_ARGS, TRADE_PARTNER_ARG) if key in reply}
             if reply["action"] == "RESURRECT_TARGET":
                 arguments.update(owner_text=request, known_players=self.party_agents, owner_guid=self.player_guid)
             if reply["action"] in ("REPORT_PROBLEM","REPAIR_CONTROLLER"):
@@ -6590,7 +6623,7 @@ def main(argv=None):
                         help="Override the registered in-game Lua development worktree")
     parser.add_argument("--resume-whispers", action="store_true",
                         help="Handle the latest unanswered owner whisper in the current live chat body once")
-    parser.add_argument("--continue-owner-whisper", nargs=4, metavar=("CORE_SESSION", "CHAT_SESSION", "SEQUENCE", "ORIGINAL_REQUEST_ID"),
+    parser.add_argument("--continue-owner-whisper", "--continue-owner-request", dest="continue_owner_whisper", nargs=4, metavar=("CORE_SESSION", "CHAT_SESSION", "SEQUENCE", "ORIGINAL_REQUEST_ID"),
                         help="Explicitly continue one genuine retained owner whisper on this exact body; preserve prior tool outcomes")
     parser.add_argument("--poll-seconds", type=float, default=1)
     parser.add_argument("--reply-timeout", type=float, default=None,
