@@ -6,6 +6,9 @@ import (
 	"math"
 )
 
+// Distances along a collision ray this close describe coincident contacts.
+const knockbackContactTolerance = .002
+
 // Different normals at a corner have no unique slide direction. A nearby
 // overhead face also prevents using the wall as the first contact.
 type knockbackFaces struct {
@@ -19,7 +22,7 @@ func newKnockbackFaces() knockbackFaces {
 }
 
 func (h knockbackFaces) oneWall() bool {
-	return h.wall < math.MaxFloat32 && h.other > h.wall+.002
+	return h.wall < math.MaxFloat32 && h.other > h.wall+knockbackContactTolerance
 }
 
 func (h *knockbackFaces) considerWall(d float32, normal Point) {
@@ -179,8 +182,9 @@ func (g *floorGeometry) measureKnockbackFaces(ctx context.Context, origin, direc
 }
 
 // The vertices are relative to the center of the feet. Verify support on
-// this triangle itself using the existing ground-contact band. An overhead
-// plane, a gap, and motion into or along the plane cannot qualify.
+// this triangle itself using the ground-contact band. A floor just above
+// the reported feet can still coincide with them. A deeper penetration,
+// an overhead plane and motion into or along the plane cannot qualify.
 func leavingKnockbackFloor(a, b, c, step Point) bool {
 	n := floorCross(floorSub(b, a), floorSub(c, a))
 	if n.Z*floorDot(n, step) <= 0 {
@@ -188,5 +192,5 @@ func leavingKnockbackFloor(a, b, c, step Point) bool {
 	}
 	const contactBand = .025
 	depth, supported := floorTriangle(Point{Z: contactBand}, Point{Z: -1}, a, b, c, 2*contactBand)
-	return supported && depth >= contactBand
+	return supported && depth >= contactBand-knockbackContactTolerance
 }
