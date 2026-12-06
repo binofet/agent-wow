@@ -14,6 +14,10 @@ import (
 )
 
 type supportAttempt struct {
+	buffProjection    *buffAttempt
+	effectAmbiguous   bool
+	effectLogConsumed bool
+
 	pressManaged bool
 	pressPacket  []byte
 	pressRequest *actionsv1.CastSpellRequest

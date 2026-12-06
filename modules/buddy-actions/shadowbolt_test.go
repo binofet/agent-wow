@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"testing"
@@ -36,7 +37,7 @@ func TestWarlockShadowBoltUsesVerifiedRankManaAndActualClass(t *testing.T) {
 	}
 }
 
-func TestShadowBoltRejectsUnknownHigherRankWrongClassManaAndRange(t *testing.T) {
+func TestShadowBoltTransmitsSelectedPressDespiteGameplayObservations(t *testing.T) {
 	for _, mode := range []string{"unknown", "higher_rank", "class_unknown", "mana", "range", "silenced"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, _ := assistRig(t)
@@ -61,10 +62,7 @@ func TestShadowBoltRejectsUnknownHigherRankWrongClassManaAndRange(t *testing.T) 
 			case "silenced":
 				f.world.Self.UnitFlags |= 0x2000
 			}
-			_, err := castSelectedForTest(s, shadowBolt, enemyGUID)
-			if err == nil || lastCast(f) != 0 {
-				t.Fatal(mode, state(t, s), f.packets)
-			}
+			assertTypedPressAndServerRejection(t, s, f, shadowBolt, func() (*actionsv1.State, error) { return castSelectedForTest(s, shadowBolt, enemyGUID) })
 		})
 	}
 }

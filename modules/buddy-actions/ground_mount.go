@@ -5,10 +5,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/channelstate"
-	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
-	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -212,50 +209,7 @@ func (s *Service) startFollowMountLocked(spell uint32, dismount bool) *followMou
 }
 
 func (s *Service) DismountGround(ctx context.Context, r *actionsv1.DismountGroundRequest) (*actionsv1.State, error) {
-	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetSpellId() == 0 {
-		return nil, status.Error(codes.InvalidArgument, "exact body, visit and ground mount required")
-	}
-	r = proto.Clone(r).(*actionsv1.DismountGroundRequest)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
-		return nil, status.Error(codes.FailedPrecondition, "current connected body required")
-	}
-	w, err := s.readWorldSnapshot(ctx)
-	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.VisitRevision != r.VisitId || modcb.PolicySpellToken(ctx) == "" || !s.admitsPolicyEncounterLocked(ctx, w) {
-		return nil, status.Error(codes.FailedPrecondition, "current body, visit and Lua writer required")
-	}
-	if r.FollowMount != nil {
-		if err := s.admitFollowMountLocked(ctx, w, r.FollowMount, r.SpellId, true, false); err != nil {
-			return nil, err
-		}
-	} else {
-		w = s.surfaceMovementWorldLocked(ctx, w)
-		own := w.GetSelf()
-		mount := s.followMountObservationLocked(ctx, w)
-		if !mount.GetSelfMounted() || mount.SelfGroundSpell != r.SpellId || !s.surfaceOwnMotionAllowed(w) ||
-			!movementflags.GroundCompatible(own.MovementFlags, own.ExtraMovementFlags) || !own.HealthKnown || own.Health == 0 ||
-			!channelstate.Idle(own) || s.traversalOccupiedForMountLocked() || mount.LastPhase == "transport_unknown" || mount.LastPhase == "waiting_for_aura" {
-			return nil, status.Error(codes.FailedPrecondition, "current controllable own ground mount with no unsettled operation required")
-		}
-	}
-	if err = ctx.Err(); err != nil {
-		return nil, status.FromContextError(err).Err()
-	}
-	op := s.startFollowMountLocked(r.SpellId, true)
-	op.ownDismount = r.FollowMount == nil
-	op.cast = &supportAttempt{
-		view:             actionsv1.SpellOperation{SpellId: r.SpellId, VisitId: r.VisitId, Capability: "dismount_ground", Phase: op.phase},
-		policySpellToken: modcb.PolicySpellToken(ctx),
-	}
-	s.supportOp = op.cast
-	err = s.sendPacketLocked(modcb.ForwardPolicySpell(ctx), opcode.CMSGCancelMountAura, nil)
-	op.written = err == nil
-	op.cast.view.TransportWritten = op.written
-	if modcb.PacketWasNotDispatched(err) {
-		op.phase = "not_dispatched"
-	} else if err != nil {
-		op.phase = "transport_unknown"
-	}
-	return s.stateLocked(), err
+	return s.cancelMountPressLocked(ctx, r)
 }

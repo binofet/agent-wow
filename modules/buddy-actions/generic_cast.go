@@ -31,6 +31,9 @@ func (s *Service) genericCastEventLocked(op *supportAttempt, code uint32, p []by
 	if err != nil || source != expectedSource {
 		return errors.New("generic cast source mismatch")
 	}
+	if op.view.Capability != genericCastCapability && op.view.TargetGuid != 0 && !validCastTargetBody(p, off, code == opcode.SMSGSpellGo, op.view.TargetGuid, s.implicitSelfSpellLocked(op.view.SpellId, op.view.TargetGuid)) {
+		return errors.New("unmatched typed cast target body")
+	}
 	pos := off + 8
 	if pos > len(p) {
 		return errors.New("truncated generic cast event")

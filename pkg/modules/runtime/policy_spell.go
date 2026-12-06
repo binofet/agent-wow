@@ -185,6 +185,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		values["self_guid"] = protoreflect.ValueOfUint64(selfGUID)
 	}
 	op := &policySpell{vm: p.vm, capability: capability, spell: uint32(spell), target: targetGUID}
+	if text, ok := action["visitId"].(string); ok {
+		op.encounterVisit, _ = strconv.ParseUint(text, 10, 64)
+	}
 	if capability == "resurrect" {
 		op.castTarget = targetGUID
 		if raw, supplied := action["castTargetGuid"]; supplied {
@@ -687,7 +690,7 @@ func (op *policySpell) decodeEffect(body []byte) (behavior.ActionOutcome, map[st
 	if native.SpellId != op.spell || native.TargetGuid != target && !implicitSelf || native.Capability != op.capability {
 		return "", nil, nil
 	}
-	if op.dismount != nil && native.VisitId == op.encounterVisit && native.Phase == "observed_ground_mount_state" {
+	if op.dismount != nil && (op.encounterVisit == 0 || native.VisitId == op.encounterVisit) && native.Phase == "observed_ground_mount_state" {
 		outcome := behavior.ActionSettledUnverified
 		if native.TransportWritten && native.EffectObserved {
 			outcome = behavior.ActionConfirmed

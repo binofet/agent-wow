@@ -13,6 +13,7 @@ import (
 )
 
 type buffAttempt struct {
+	press            *supportAttempt
 	view             actionsv1.BuffOperation
 	baseline         uint64
 	count            byte
@@ -150,28 +151,5 @@ func (s *Service) buffCastPacketLocked(code uint32, p []byte) (bool, error) {
 // Reserve one exact caller-selected cast. This ledger correlates the ordinary
 // cast packet and fresh aura update; it never retries or selects another spell.
 func (s *Service) startBuffLocked(ctx context.Context, r spellcatalog.Spell, target uint64) {
-	s.buffSequence++
-	s.castCount++
-	s.reserveSpellCooldownLocked(r)
-	s.buffOp = &buffAttempt{view: actionsv1.BuffOperation{Sequence: s.buffSequence, SpellId: r.ID, TargetGuid: target, Phase: "waiting_server"},
-		baseline: s.buffAuraRevision, count: s.castCount, until: s.now().Add(time.Duration(r.CastMs)*time.Millisecond + 3*time.Second),
-		policySpellToken: modcb.PolicySpellToken(ctx)}
-	s.state.BuffAttempts++
-	gcd := s.now().Add(time.Duration(r.GcdMs) * time.Millisecond)
-	if s.nextHeal.Before(gcd) {
-		s.nextHeal = gcd
-	}
-	if s.nextAssist.Before(gcd) {
-		s.nextAssist = gcd
-	}
-	s.state.CastPending = true
-	s.pendingSpell, s.pendingTarget = r.ID, target
-	s.castUntil = s.buffOp.until
-	s.state.LastCastSpellId, s.state.LastCastTargetGuid, s.state.LastCastFailure = r.ID, target, 0
-	if !s.sendLocked(ctx, opcode.CMSGCastSpell, spellPacket(s.castCount, r.ID, target)) {
-		s.buffUnconfirmedLocked("buff_transport_outcome_unconfirmed_no_retry")
-		return
-	}
-	s.buffOp.view.TransportWritten = true
-	s.state.BuffReason = "buff_transport_written_waiting_for_cast_and_aura"
+	_, _ = s.castPressLocked(ctx, &actionsv1.CastSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: r.ID, Targets: &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: target}}, "buff", nil)
 }

@@ -248,6 +248,7 @@ func NewIndependentService(session sessionAPI, selfGUID uint64, sessionID ...str
 }
 
 func (s *Service) stateLocked() *actionsv1.State {
+	s.retireCastPressControlLocked()
 	s.expireInteractionLocked()
 	s.expireMeleeOperationLocked()
 	s.updateClassLocked()

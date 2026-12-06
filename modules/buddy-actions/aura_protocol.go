@@ -114,7 +114,8 @@ func (s *Service) applyBuffAurasLocked(guid uint64, updates []auraDelta, all boo
 				}
 			}
 		}
-		if op := s.buffOp; op != nil && op.view.Phase == "waiting_server" && op.view.TargetGuid == guid && op.view.SpellId == a.spell && a.positive && a.caster == s.selfGUID && a.revision > op.baseline && (!a.durationKnown || a.duration > 0) {
+		s.observeCastPressAuraLocked(guid, a)
+		if op := s.buffOp; op != nil && op.press == nil && op.view.Phase == "waiting_server" && op.view.TargetGuid == guid && op.view.SpellId == a.spell && a.positive && a.caster == s.selfGUID && a.revision > op.baseline && (!a.durationKnown || a.duration > 0) {
 			op.view.AuraConfirmed = true
 			op.view.AuraRevision = a.revision
 		}
@@ -127,6 +128,7 @@ func (s *Service) applyBuffAurasLocked(guid uint64, updates []auraDelta, all boo
 				s.followMount.releaseSpell = 0
 			}
 		}
+		s.retireCastPressControlLocked()
 		s.retireControlBreaksLocked()
 	}
 }

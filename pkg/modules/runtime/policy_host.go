@@ -304,7 +304,7 @@ func (p *SessionPolicy) send(ctx context.Context, decision behavior.Decision, s 
 func spellButtonPress(action map[string]any) bool {
 	capability, _ := action["capability"].(string)
 	switch capability {
-	case "cast_spell", "cancel_spell", "heal", "offense", "buff", "cleanse", "interrupt", "polymorph", "sap", "cast_self", "fear_break", "resurrect", "create_item":
+	case "cast_spell", "cancel_spell", "dismount_ground", "heal", "offense", "buff", "cleanse", "interrupt", "polymorph", "sap", "cast_self", "fear_break", "resurrect", "create_item":
 		return true
 	}
 	return false

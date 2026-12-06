@@ -120,7 +120,7 @@ func TestPolicyControlBreakKnownNoWriteCanRetrySameApplication(t *testing.T) {
 		t.Fatal("typed core refusal consumed exact fear source", r, out, cb.writes)
 	}
 }
-func TestPolicyControlBreakOwnedTrinketExactPacketAndForeignVisit(t *testing.T) {
+func TestPolicyControlBreakExactPacketIgnoresGameplayObservationVetoes(t *testing.T) {
 	for _, mode := range []string{"valid_first", "valid_second", "foreign_key", "stale_visit", "stale_aura"} {
 		t.Run(mode, func(t *testing.T) {
 			m, native, cb := friendlyEncounterManager(t)
@@ -147,12 +147,6 @@ func TestPolicyControlBreakOwnedTrinketExactPacketAndForeignVisit(t *testing.T) 
 				runtimeControlFear(t, native, 7399)
 			}
 			_, r, err := p.Step(ctx, map[string]any{"observationSequence": seq}, nil)
-			if mode != "valid_first" && mode != "valid_second" {
-				if len(cb.writes) != 0 || err == nil && (r == nil || r.Outcome != behavior.ActionNotDispatched) {
-					t.Fatal("foreign/stale control authority wrote", mode, r, err, cb.writes)
-				}
-				return
-			}
 			if err != nil || r == nil || r.Outcome != behavior.ActionTransportAccepted || len(cb.writes) != 1 {
 				t.Fatal(r, err, cb.writes)
 			}

@@ -13,6 +13,7 @@ import (
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/spellcast"
+	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -72,7 +73,11 @@ func (s *Service) sendCastPressLocked(ctx context.Context, r *actionsv1.CastSpel
 	}
 	// Catalog metadata can describe a lifecycle. Missing metadata or learned
 	// status never suppresses the selected press.
-	spell, known := s.learnedContractsLocked()[r.SpellId]
+	catalog := s.spellData
+	if catalog == nil {
+		catalog = spellcatalog.Default()
+	}
+	spell, known := catalog.Lookup(r.SpellId)
 	until := s.now().Add(3*time.Second + time.Duration(spell.CastMs)*time.Millisecond)
 	actualVisit := uint64(0)
 	if s.encounterVisit.bound {
@@ -88,6 +93,7 @@ func (s *Service) sendCastPressLocked(ctx context.Context, r *actionsv1.CastSpel
 	if decorate != nil {
 		decorate(op)
 	}
+	s.prepareCastPressProjectionLocked(op)
 	s.registerCastPressLocked(op)
 	s.supportOp = op
 	s.pendingSpell = r.SpellId
@@ -104,6 +110,7 @@ func (s *Service) sendCastPressLocked(ctx context.Context, r *actionsv1.CastSpel
 	err = s.sendCastPressPacketLocked(ctx, wire, payload)
 	if modcb.PacketWasNotDispatched(err) {
 		op.view.Phase = "not_dispatched"
+		s.projectCastPressTransportLocked(op)
 		s.state.CastPending = false
 		s.pendingSpell = 0
 		s.pendingTarget = 0
@@ -114,6 +121,17 @@ func (s *Service) sendCastPressLocked(ctx context.Context, r *actionsv1.CastSpel
 		op.view.TransportOutcomeUnknown = true
 	} else {
 		op.view.TransportWritten = true
+	}
+	s.projectCastPressTransportLocked(op)
+	if r.FollowMount != nil {
+		m := s.startFollowMountLocked(r.SpellId, false)
+		m.cast = op
+		m.visit = op.view.VisitId
+		m.revision = r.FollowMount.OwnerMountRevision
+		m.written = err == nil
+		if err != nil {
+			m.phase = "transport_unknown"
+		}
 	}
 	return s.castPressResultLocked(op), nil
 }
@@ -157,6 +175,9 @@ func (s *Service) castPressResultLocked(op *supportAttempt) *actionsv1.State {
 	return out
 }
 func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
+	if handled, err := s.castPressEffectPacketLocked(code, p); handled {
+		return true, err
+	}
 	if code == opcode.MSGChannelStart || code == opcode.MSGChannelUpdate {
 		return s.castPressChannelLocked(code, p)
 	}
@@ -204,6 +225,7 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 		return true, nil
 	}
 	op := matches[0]
+	hadStart, hadGo := op.view.ServerCastStart, op.view.ServerCastGo
 	if code == opcode.SMSGSpellStart || code == opcode.SMSGSpellGo {
 		if err := s.genericCastEventLocked(op, code, p, off); err != nil {
 			return true, err
@@ -219,6 +241,7 @@ func (s *Service) castPressPacketLocked(code uint32, p []byte) (bool, error) {
 			s.pendingTarget = 0
 		}
 	}
+	s.projectCastPressResultLocked(op, code, p, off, hadStart, hadGo)
 	s.castPressRevision++
 	s.castPressChanged = append(s.castPressChanged, op)
 	return true, nil
@@ -288,7 +311,7 @@ func (s *Service) reportChangedCastPressesLocked(ctx context.Context) {
 	s.castPressChanged = nil
 }
 func (s *Service) reportCastPressLocked(ctx context.Context, op *supportAttempt) {
-	if op.policySpellToken != "" && (op.view.ServerCastGo || op.view.ServerFailureKnown || op.view.ChannelStarted || op.view.ChannelEnded) {
+	if op.policySpellToken != "" && (op.view.ServerCastGo || op.view.ServerFailureKnown || op.view.ChannelStarted || op.view.ChannelEnded || op.view.Phase == "observed_control_clear_effect_unverified" || op.view.Phase == "observed_ground_mount_state") {
 		_ = modcb.ReportPolicySpellEffect(ctx, op.policySpellToken, &op.view)
 	}
 }

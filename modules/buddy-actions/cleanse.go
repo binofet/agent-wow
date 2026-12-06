@@ -22,7 +22,9 @@ func (s *Service) observedDispelMask(a observedBuffAura) uint32 {
 // one zero byte, a uint32 count, then five bytes per affected aura.
 // https://github.com/azerothcore/azerothcore-wotlk/blob/master/src/server/game/Spells/SpellEffects.cpp
 func (s *Service) observeCleanseLocked(data []byte) error {
-	op := s.supportOp
+	return s.observeCleanseAttemptLocked(s.supportOp, data)
+}
+func (s *Service) observeCleanseAttemptLocked(op *supportAttempt, data []byte) error {
 	if op == nil || op.cleanseAura == 0 || !s.now().Before(op.until) ||
 		(op.view.Phase != "waiting_server" && op.view.Phase != "waiting_cleanse_effect" && op.view.Phase != "transport_unconfirmed_no_retry") {
 		return nil
@@ -64,14 +66,21 @@ func (s *Service) observeCleanseLocked(data []byte) error {
 		for spell := range observed {
 			op.cleanseLogs[spell] = true
 		}
-		s.confirmCleanseLocked()
+		s.confirmCleanseAttemptLocked(op)
 	}
 	return nil
 }
 
 func (s *Service) confirmCleanseLocked() {
-	op := s.supportOp
-	if op == nil || op.cleanseAura == 0 || !op.cleanseLogObserved || !s.now().Before(op.until) {
+	s.confirmCleanseAttemptLocked(s.supportOp)
+	for _, op := range s.castPresses {
+		if op != s.supportOp && op.cleanseAura != 0 {
+			s.confirmCleanseAttemptLocked(op)
+		}
+	}
+}
+func (s *Service) confirmCleanseAttemptLocked(op *supportAttempt) {
+	if op == nil || op.effectAmbiguous || op.cleanseAura == 0 || !op.cleanseLogObserved || !s.now().Before(op.until) {
 		return
 	}
 	set := s.buffAuras[op.view.TargetGuid]

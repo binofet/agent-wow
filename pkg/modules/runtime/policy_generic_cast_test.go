@@ -241,8 +241,8 @@ func TestPolicyGenericCancelIsTerminalWhileOriginalChannelRemainsPending(t *test
 		if e != nil || receipt == nil || receipt.Outcome != behavior.ActionSettledUnverified {
 			t.Fatal("cancel stranded a second pending reservation", out, receipt, e)
 		}
-		if len(cb.writes) != 2 {
-			t.Fatal("cancel replayed", cb.writes)
+		if len(cb.writes) != 2+i {
+			t.Fatal("a distinct cancel press was suppressed", cb.writes)
 		}
 	}
 	_, _ = controlBreakStep(t, m, p)

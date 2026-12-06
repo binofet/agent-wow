@@ -37,12 +37,7 @@ func (p *SessionPolicy) resolveGenericSpell(action map[string]any, cancel bool) 
 	if dismount {
 		method = "dismount_ground"
 		op.capability = method
-		if guard, ok := action["followMount"]; ok {
-			if guard == nil {
-				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "supplied follow witness must be exact")
-			}
-			fields["followMount"] = guard
-		}
+		// The cancel-mount packet has no spell, visit or follow witness fields.
 		r := &actionsv1.DismountGroundRequest{}
 		req = r
 		op.dismount = r
@@ -80,9 +75,6 @@ func (p *SessionPolicy) resolveGenericSpell(action map[string]any, cancel bool) 
 	}
 	if dismount {
 		r := op.dismount
-		if r.SpellId == 0 || r.FollowMount != nil && (r.FollowMount.OwnerGuid == 0 || r.FollowMount.OwnerMountRevision == 0) {
-			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "ground mount and any supplied follow witness must be exact")
-		}
 		op.spell = r.SpellId
 	} else if cancel {
 		op.spell = op.cancelRequest.SpellId
