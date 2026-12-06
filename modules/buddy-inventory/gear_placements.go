@@ -8,7 +8,7 @@ import (
 
 // Hypothetical placement facts share the existing native slot/proficiency
 // checks. An offered template is never turned into a synthetic carried item.
-func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, templates map[uint32]itemMetadata) []*inventoryv1.GearPlacement {
+func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*worldv1.EquipmentSlotState, templates map[uint32]itemMetadata, grip titanGrip, source *worldv1.BackpackSlot) []*inventoryv1.GearPlacement {
 	if w == nil || !m.known {
 		return nil
 	}
@@ -29,9 +29,14 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 		if old.ItemGuid != 0 {
 			p.Displaced = append(p.Displaced, &inventoryv1.GearDisplacedItem{EquipmentSlot: slot, ItemGuid: old.ItemGuid, Entry: old.Entry})
 		}
+		var handReason string
 		if slot == mainhandSlot && m.inventoryType == 17 && equipment[offhandSlot].ItemGuid != 0 {
 			off := equipment[offhandSlot]
-			p.Displaced = append(p.Displaced, &inventoryv1.GearDisplacedItem{EquipmentSlot: offhandSlot, ItemGuid: off.ItemGuid, Entry: off.Entry})
+			var stow bool
+			stow, handReason = offhandPlan(w, m, off, grip, templates)
+			if stow {
+				p.Displaced = append(p.Displaced, &inventoryv1.GearDisplacedItem{EquipmentSlot: offhandSlot, ItemGuid: off.ItemGuid, Entry: off.Entry})
+			}
 		}
 		p.BlockedReason = gearUsability(w, m, proficiency)
 		if p.BlockedReason == "" && m.shield() && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
@@ -41,32 +46,27 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 			p.BlockedReason = "held_item_requires_known_empty_or_one_handed_mainhand"
 		}
 		if p.BlockedReason == "" {
-			p.BlockedReason = gearSlotBlockReason(m, nil, equipment, slot, templates[old.Entry])
+			p.BlockedReason = handReason
+		}
+		if p.BlockedReason == "" {
+			p.BlockedReason = gearSlotBlockReason(m, equipment, slot, templates[old.Entry])
 		}
 		p.MechanicalExecutable = p.BlockedReason == ""
 		out = append(out, p)
 	}
-	if m.class == 1 && m.inventoryType == 18 {
-		bags := map[uint32]*worldv1.InventoryBag{}
-		for _, b := range w.InventoryBags {
-			if b != nil {
-				bags[b.Bag] = b
-			}
-		}
+	if (m.class == 1 || m.class == 11) && m.inventoryType == 18 {
+		v, err := validateWorld(w, w.GetSelf().GetGuid())
 		for bag := uint32(1); bag <= 4; bag++ {
 			p := &inventoryv1.GearPlacement{EquipmentSlot: bag + 18, ProficiencyKnown: true}
-			old := bags[bag]
-			if !w.InventoryKnown || w.InventoryRevision == 0 || old == nil || !old.SlotKnown || !old.ContentsKnown {
+			old := v.bags[bag]
+			if err != nil {
 				p.BlockedReason = "complete_current_bag_layout_required"
 			} else {
 				p.IncumbentItemGuid, p.IncumbentEntry = old.ContainerGuid, old.Entry
 				if old.ContainerGuid != 0 {
 					p.Displaced = append(p.Displaced, &inventoryv1.GearDisplacedItem{EquipmentSlot: bag + 18, ItemGuid: old.ContainerGuid, Entry: old.Entry})
 				}
-				p.BlockedReason = bagUsability(w, m)
-				if p.BlockedReason == "" && old.ContainerGuid != 0 {
-					p.BlockedReason = "occupied_bag_replacement_requires_supported_operation"
-				}
+				p.BlockedReason = bagPlacementReason(v, m, bag, source, templates)
 			}
 			p.MechanicalExecutable = p.BlockedReason == ""
 			out = append(out, p)

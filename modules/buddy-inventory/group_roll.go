@@ -315,6 +315,10 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out.Metadata = s.rollItemMetadata(call, ids)
+	grip := gripUnknown
+	if hasOffhand(w) {
+		grip = s.readTitanGrip(call)
+	}
 	checkedWorld, checkedErr := s.rollWorld(call)
 	placementWorldCurrent := checkedErr == nil && sameGearPlacementWorld(w, checkedWorld)
 	s.mu.Lock()
@@ -337,7 +341,7 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 				key := strconv.FormatUint(uint64(id), 10)
 				fresh.GearTemplates[key] = gearTemplate(template)
 				if equipmentKnown {
-					fresh.GearPlacements[key] = &inventoryv1.GearPlacements{Placements: gearPlacements(w, template, currentEquipment, s.metadata)}
+					fresh.GearPlacements[key] = &inventoryv1.GearPlacements{Placements: gearPlacements(w, template, currentEquipment, s.metadata, grip, nil)}
 				}
 			}
 		}

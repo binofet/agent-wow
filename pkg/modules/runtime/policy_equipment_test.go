@@ -12,6 +12,40 @@ import (
 	"testing"
 )
 
+func (p *gearInputPeer) Equip(_ context.Context, r *inventoryv1.EquipRequest) (*inventoryv1.State, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.bagWrites = append(p.bagWrites, proto.Clone(r).(*inventoryv1.EquipRequest))
+	return proto.Clone(p.state).(*inventoryv1.State), nil
+}
+
+func TestSessionLuaSendsTypedOccupiedBagAndCompoundHandBindings(t *testing.T) {
+	for _, tc := range []struct{ capability, params string }{
+		{"equip_bag", "equipmentSlot=22,expectedContainerGuid='4611686018427387971'"},
+		{"equip_gear", "equipmentSlot=15,expectedEquipmentRevision=3,expectedEquippedItemGuid='4611686018427387971',expectedOffhandItemGuid='4611686018427387972'"},
+	} {
+		t.Run(tc.capability, func(t *testing.T) {
+			m, peer := gearInputManager(t)
+			source := "return {on_event=function() end,export_state=function() return {version=1,data={}} end,import_state=function() end,decide=function(f) return {action={capability='" + tc.capability + "',sessionId=f.session_id,selfGuid='6',requestId='explicit-equip',expectedRevision=1,expectedInventoryRevision=2,source={bag=0,slot=5,itemGuid='4611686018427387970',entry=50101,stackCount=1}," + tc.params + "}} end}"
+			host, err := m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, receipt, err := host.Step(context.Background(), map[string]any{"kind": "tick"}, nil)
+			if err != nil || receipt == nil {
+				t.Fatal(receipt, err)
+			}
+			if tc.capability == "equip_bag" {
+				if len(peer.bagWrites) != 1 || peer.bagWrites[0].GetExpectedContainerGuid() != 4611686018427387971 || peer.bagWrites[0].EquipmentSlot != 22 || peer.bagWrites[0].Source.Slot != 5 {
+					t.Fatal(receipt, peer.bagWrites)
+				}
+			} else if len(peer.writes) != 1 || peer.writes[0].GetExpectedOffhandItemGuid() != 4611686018427387972 || peer.writes[0].ExpectedEquippedItemGuid != 4611686018427387971 {
+				t.Fatal(receipt, peer.writes)
+			}
+		})
+	}
+}
+
 func TestActorEquipmentUsesAcceptedLuaAndExactNativeRequest(t *testing.T) {
 	for _, leader := range []string{"0", "1"} {
 		t.Run("leader-"+leader, func(t *testing.T) {

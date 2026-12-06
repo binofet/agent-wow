@@ -91,6 +91,10 @@ func bagUsability(w *worldv1.SnapshotResponse, m itemMetadata) string {
 	if !normalBag(m) {
 		return "ordinary_general_container_required"
 	}
+	return bagRequirements(w, m)
+}
+
+func bagRequirements(w *worldv1.SnapshotResponse, m itemMetadata) string {
 	p := w.GetSelf()
 	if p == nil || m.allowableClass == 0 || m.allowableRace == 0 ||
 		m.allowableClass != ^uint32(0) && (!p.ClassKnown || p.ClassId == 0 || p.ClassId > 11 || m.allowableClass&(uint32(1)<<(p.ClassId-1)) == 0) ||
@@ -171,24 +175,8 @@ func expectedAfter(before view, r *inventoryv1.Operation, bag itemMetadata) (vie
 		d.StackCount = saved.StackCount
 		d.MetadataKnown = saved.MetadataKnown
 	} else if r.Kind == "equip" {
-		if !normalBag(bag) || bag.entry != saved.Entry || saved.StackCount != 1 {
-			return v, fail("exact_bag_template_required")
-		}
-		n := r.EquipmentSlot - 18
-		if n < 1 || n > 4 {
-			return v, fail("bag_equipment_slot_invalid")
-		}
-		b := v.bags[n]
-		if b.ContainerGuid != 0 {
-			return v, fail("bag_equipment_not_empty")
-		}
-		b.ContainerGuid = saved.ItemGuid
-		b.Entry = saved.Entry
-		b.MetadataKnown = true
-		b.SlotCount = bag.containerSlots
-		b.Slots = nil
-		for i := uint32(0); i < bag.containerSlots; i++ {
-			b.Slots = append(b.Slots, &worldv1.BackpackSlot{Bag: n, Slot: i})
+		if err := replaceBag(v, source, saved, r, bag); err != nil {
+			return v, err
 		}
 	}
 	return validateWorld(w, w.Self.Guid)
