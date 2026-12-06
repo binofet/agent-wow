@@ -9,6 +9,20 @@ local function name(v)
     for i=1,#v do local b=byte_at(v,i);if not (b>=65 and b<=90 or b>=97 and b<=122) then return false end end
     return true
 end
+local function gm_actor(gm)
+    if type(gm)~="table" or type(gm.guid)~="string" and type(gm.guid)~="number" then return end
+    local id=num(gm.guid)
+    if not finite(id) or id<=0 or id>=281474976710656 or id%1~=0 then return end
+    local guid=tostring(gm.guid)
+    for i=1,#guid do local b=byte_at(guid,i);if b<48 or b>57 then return end end
+    if #guid>1 and byte_at(guid,1)==48 then return end
+    local actorName=gm.name
+    -- Older Lotharen observations did not carry a name. Do not extend that
+    -- compatibility default to a newly configured issuer or retained task.
+    if actorName==nil and guid=="87" then actorName="Lotharen" end
+    if not name(actorName) then return end
+    return guid,actorName
+end
 local function pose(p)
     return type(p)=="table" and p.positionKnown==true and p.mapId~=nil
         and finite(p.x) and finite(p.y) and finite(p.z)
@@ -33,7 +47,7 @@ local function group_matches(g,guids,leader)
 end
 local function roster(m,without,withGM)
     local ids={}; for _,p in ipairs(m.members) do if not same(p.guid,without) then ids[#ids+1]=p.guid end end
-    if withGM then ids[#ids+1]="87" end
+    if withGM then ids[#ids+1]=m.gmGuid end
     return ids
 end
 local function unobserved_transport(m,obs,member,p,originalParty)
@@ -150,10 +164,11 @@ local function initialize(frame)
     if g.hostileFactions and type(g.hostileFactions)~="table" or
        g.friendlyFactions and type(g.friendlyFactions)~="table" then return nil,"invalid_task_tuning" end
     local gm=obs.gm or {}
-    if not same(gm.guid,"87") or type(gm.sessionId)~="string" or gm.sessionId=="" then
-        return nil,"verified_lotharen_session_required"
+    local gmGuid,gmName=gm_actor(gm)
+    if not gmGuid or type(gm.sessionId)~="string" or gm.sessionId=="" then
+        return nil,"verified_gm_session_required"
     end
-    local m={version=1,taskId=g.id or "gm-recovery",gmSessionId=gm.sessionId,stage="move",members={},serial=0,
+    local m={version=1,taskId=g.id or "gm-recovery",gmSessionId=gm.sessionId,gmGuid=gmGuid,gmName=gmName,stage="move",members={},serial=0,
         effectTimeoutSeconds=num(g.effectTimeoutSeconds) or 15,clearanceYards=num(g.clearanceYards) or 20,
         destinationProvenance=g.provenance or (g.destination or {}).provenance or (g.player or {}).provenance,
         hostileFactions=g.hostileFactions or {},friendlyFactions=g.friendlyFactions or {}}
@@ -169,7 +184,7 @@ local function initialize(frame)
     if not finite(m.tolerance) or m.tolerance<=0 then return nil,"invalid_destination_tolerance" end
     local seen={}
     for _,p in ipairs(g.members or {}) do
-        if not name(p.name) or not num(p.guid) or num(p.guid)<=0 or same(p.guid,"87") or seen[tostring(p.guid)] then return nil,"invalid_member_identity" end
+        if not name(p.name) or not num(p.guid) or num(p.guid)<=0 or same(p.guid,m.gmGuid) or seen[tostring(p.guid)] then return nil,"invalid_member_identity" end
         seen[tostring(p.guid)]=true
         local observed=find(obs.members,p.guid)
         local groupMember=find((obs.group or {}).members,p.guid)
@@ -195,7 +210,15 @@ local function decide(frame)
     local m=frame.memory or {};local obs=frame.observations or {};local now=num(frame.now)
     if not finite(now) then return result(m,"blocked","current_time_required") end
     if m.version==nil then local err;m,err=initialize(frame);if not m then return result({},"blocked",err) end end
-    if m.version~=1 or not same((obs.gm or {}).guid,"87") or (obs.gm or {}).sessionId~=m.gmSessionId then return result(m,"blocked","gm_session_changed") end
+    local gm=obs.gm or {};local gmGuid,gmName=gm_actor(gm)
+    if m.version~=1 or not gmGuid or gm.sessionId~=m.gmSessionId then return result(m,"blocked","gm_session_changed") end
+    if m.gmGuid==nil and m.gmName==nil then
+        -- Legacy v1 memory was authored exclusively for issuer87. A different
+        -- issuer must never adopt its pending actions or roster cleanup.
+        if gmGuid~="87" then return result(m,"blocked","gm_session_changed") end
+        m.gmGuid,m.gmName="87","Lotharen"
+    end
+    if not same(gmGuid,m.gmGuid) or gmName~=m.gmName then return result(m,"blocked","gm_session_changed") end
     for _,p in ipairs(m.members) do local current=find(obs.members,p.guid)
         if current and p.sessionId and current.sessionId and current.sessionId~=p.sessionId then return result(m,"blocked","member_session_changed:"..p.name) end
     end
@@ -210,12 +233,12 @@ local function decide(frame)
         local present={};local count=0
         for _,p in ipairs(group.members or {}) do
             local id=tostring(p.guid);present[id]=true;count=count+1
-            if id~="87" and not wanted[id] then return result(m,"cleanup_pending","foreign_party_member_preserved") end
+            if id~=m.gmGuid and not wanted[id] then return result(m,"cleanup_pending","foreign_party_member_preserved") end
         end
         if not present[m.originalLeader] then return result(m,"cleanup_pending","original_leader_not_in_observed_party") end
         local cleanupCommand
         if not same(group.leaderGuid,m.originalLeader) then cleanupCommand=".group leader "..m.leader.name
-        elseif present["87"] then cleanupCommand=".group remove Lotharen"
+        elseif present[m.gmGuid] then cleanupCommand=".group remove "..m.gmName
         else
             for _,p in ipairs(m.members) do if not present[p.guid] then cleanupCommand=".group join "..m.leader.name.." "..p.name;break end end
         end
@@ -291,11 +314,11 @@ local function decide(frame)
         elseif stage=="join_gm" then
             out=effect(group_matches(obs.group,roster(m,m.displaced and m.displaced.guid,true),m.originalLeader),"lead_gm")
             if out then return out end
-            if m.stage==stage then return command(stage,".group join "..m.leader.name.." Lotharen") end
+            if m.stage==stage then return command(stage,".group join "..m.leader.name.." "..m.gmName) end
         elseif stage=="lead_gm" then
-            out=effect(group_matches(obs.group,roster(m,m.displaced and m.displaced.guid,true),"87"),"summon_first")
+            out=effect(group_matches(obs.group,roster(m,m.displaced and m.displaced.guid,true),m.gmGuid),"summon_first")
             if out then return out end
-            if m.stage==stage then return command(stage,".group leader Lotharen") end
+            if m.stage==stage then return command(stage,".group leader "..m.gmName) end
         elseif stage=="summon_first" then
             out=effect(colocated(m.displaced and m.displaced.guid),m.displaced and "remove_swap" or "restore_leader")
             if out then return out end
@@ -306,13 +329,13 @@ local function decide(frame)
             end
         elseif stage=="remove_swap" then
             local ids={};for _,id in ipairs(roster(m,m.displaced.guid,true)) do if not same(id,m.swap.guid) then ids[#ids+1]=id end end
-            out=effect(group_matches(obs.group,ids,"87"),"join_displaced")
+            out=effect(group_matches(obs.group,ids,m.gmGuid),"join_displaced")
             if out then return out end
             if m.stage==stage then return command(stage,".group remove "..m.swap.name) end
         elseif stage=="join_displaced" then
-            out=effect(group_matches(obs.group,roster(m,m.swap.guid,true),"87"),"summon_second")
+            out=effect(group_matches(obs.group,roster(m,m.swap.guid,true),m.gmGuid),"summon_second")
             if out then return out end
-            if m.stage==stage then return command(stage,".group join Lotharen "..m.displaced.name) end
+            if m.stage==stage then return command(stage,".group join "..m.gmName.." "..m.displaced.name) end
         elseif stage=="summon_second" then
             out=effect(colocated(),"restore_leader")
             if out then return out end
@@ -328,7 +351,7 @@ local function decide(frame)
         elseif stage=="remove_gm" then
             out=effect(group_matches(obs.group,roster(m,m.swap and m.swap.guid),m.originalLeader),m.swap and "restore_swap" or "revive")
             if out then return out end
-            if m.stage==stage then return command(stage,".group remove Lotharen") end
+            if m.stage==stage then return command(stage,".group remove "..m.gmName) end
         elseif stage=="restore_swap" then
             out=effect(group_matches(obs.group,roster(m),m.originalLeader),"revive")
             if out then return out end
