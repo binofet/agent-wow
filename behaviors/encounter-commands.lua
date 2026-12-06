@@ -7,6 +7,8 @@ local movement = encounter_movement
 local tactics = encounter_tactics
 local icons = {star=1,circle=2,diamond=3,triangle=4,moon=5,square=6,x=7,skull=8}
 local terminal = {confirmed=true, failed=true, not_dispatched=true, settled_unverified=true}
+local spell_presses={cast_spell=true,cancel_spell=true,heal=true,offense=true,buff=true,cleanse=true,
+    interrupt=true,polymorph=true,sap=true,cast_self=true,fear_break=true,resurrect=true,create_item=true}
 local banish_policy=classes.control("banish")
 local banish_ranks=banish_policy and banish_policy.aura_ranks or {}
 local proposed_objective
@@ -1770,6 +1772,19 @@ end
 
 local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task_view,directed_pull)
     out.rangedStance=status
+    local selected=out.action
+    local nav,hold,ground=obs.navigation or {},state.rangedHold,state.rangedGround
+    local movement_pending=nav.motionUnconfirmed==true or hold and (hold.operation or hold.uncertain or
+        hold.sessionId~=obs.sessionId or hold.selfGuid~=obs.selfGuid or hold.visitId and hold.visitId~=obs.visitId) or
+        ground and (ground.operation or ground.uncertain or ground.awaiting)
+    if selected and spell_presses[selected.capability] and selected.sessionId==obs.sessionId and
+       selected.selfGuid==obs.selfGuid and movement_pending then
+        -- Keep the already selected press while movement reconciles. This
+        -- neither replaces the movement operation nor retires its receipt.
+        out.followFormation,out.portalCatchup=nil,nil
+        status.phase="press_during_movement_reconciliation"
+        return
+    end
     if not row then
         local hold,ground=state.rangedHold,state.rangedGround
         if not hold and not (ground and (ground.operation or ground.uncertain or ground.awaiting)) then return end

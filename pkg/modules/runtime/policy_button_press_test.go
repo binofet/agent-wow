@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
@@ -189,6 +193,114 @@ func TestChangedCircumstancePreservesUnknownAndLateReply(t *testing.T) {
 	_, pending = p.vm.Inspect()
 	if len(pending) != 1 || pending[0].ActionID != second.ActionID {
 		t.Fatal("late exact failure could not join original press", pending)
+	}
+}
+
+func TestEncounterDefendsWithEarlierUnknownSpell(t *testing.T) {
+	for _, mode := range []string{"approach", "heal"} {
+		t.Run(mode, func(t *testing.T) {
+			m, native, cb := friendlyEncounterManager(t)
+			runtimeControlBook(t, native, 59752, fixtureSmite, policyLesserHeal)
+			cb.party = &partyv1.StateResponse{SessionId: friendlyEncounterSession, Group: &partyv1.Group{
+				Known: true, InGroup: true, GroupGuid: 77, LeaderGuid: friendlyEncounterSelf,
+				Members: []*partyv1.Member{{Guid: friendlyEncounterSelf, Online: true, Self: true}},
+			}}
+			p, err := m.StartPolicy(context.Background(), followFallbackBundle(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.close()
+			mountEncounterStep(t, m, p)
+			mountEncounterStep(t, m, p)
+			runtimeControlFear(t, native, 7399)
+			cb.world.Self.UnitFlags |= 0x800000
+			send := m.session.SendPacket
+			m.session.SendPacket = func(ctx context.Context, code uint32, body []byte) error {
+				if err := send(ctx, code, body); err != nil {
+					return err
+				}
+				if len(cb.writes) == 1 {
+					return errors.New("unconfirmed fear-break delivery")
+				}
+				return nil
+			}
+			first, out := mountEncounterStep(t, m, p)
+			if first == nil || first.Outcome != behavior.ActionUnknown || first.Payload["capability"] != "fear_break" {
+				t.Fatal("canonical Lua did not enter the original press", first, out)
+			}
+			// A later threat needs defense even though the old press remains unanswered.
+			runtimeControlFear(t, native, 0)
+			cb.world.Self.UnitFlags &^= 0x800000
+			cb.world.Self.UnitFlags |= 0x80000
+			enemy := &worldv1.CreatureState{Guid: policyWolfGUID, Entry: 555, Present: true, MapKnown: true,
+				PositionKnown: true, PositionRevision: 1, X: 45, AliveKnown: true, Alive: true,
+				HealthKnown: true, Health: 100, MaxHealth: 100, UnitFlagsKnown: true, DynamicFlagsKnown: true,
+				AttackVictimKnown: true, AttackVictimGuid: friendlyEncounterSelf, TargetKnown: true, TargetGuid: friendlyEncounterSelf}
+			cb.world.NearbyCreatures, cb.world.RequestedCreature = []*worldv1.CreatureState{enemy}, enemy
+			if mode == "heal" {
+				cb.world.Self.Health = 30
+			}
+			second, next := mountEncounterStep(t, m, p)
+			action, _ := next["action"].(map[string]any)
+			if mode == "approach" && (action["capability"] != "approach_target" || action["targetGuid"] != strconv.FormatUint(policyWolfGUID, 10)) || mode == "heal" && (action["capability"] != "heal" || second == nil || second.ActionID == first.ActionID || len(cb.writes) != 2 || binary.LittleEndian.Uint32(cb.writes[1].Payload[1:]) != policyLesserHeal) {
+				t.Fatal("old spell UNKNOWN blocked new defense", second, next)
+			}
+			_, pending := p.vm.Inspect()
+			for _, row := range pending {
+				if row.ActionID == first.ActionID && row.Outcome == behavior.ActionUnknown {
+					return
+				}
+			}
+			t.Fatal("defense erased the original UNKNOWN", pending)
+		})
+	}
+}
+
+func TestRangedMovementCustodyDoesNotEraseSelectedSpell(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "behaviors", "encounter-commands.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "local commands=(function()\n" + string(raw) + `
+end)(); return {
+ on_event=function()return true end,export_state=function()return {version=1,data={}}end,import_state=function()return true end,
+ decide=function(f)
+  assert(commands.import_state({version=1,data={requests={},rangedHold=f.input.hold}}))
+  local out={action=f.input.action,followFormation={position={x=1,y=0,z=0}},portalCatchup={}}
+  commands.ranged_filter(f.input.obs,f,"1",out,f.input.row,{},nil,nil,nil)
+  return {out=out,held=commands.export_state()}
+ end}`
+	for _, stance := range []string{"ended", "active"} {
+		for _, capability := range []string{"heal", "offense", "cast_spell"} {
+			t.Run(stance+"/"+capability, func(t *testing.T) {
+				vm, err := behavior.NewSession(context.Background(), "point-actor-4", withClassModules(source))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer vm.Close()
+				obs := pointActorObservation("4")
+				obs["navigation"].(map[string]any)["motionUnconfirmed"] = true
+				hold := map[string]any{"owner": "ranged:original", "sessionId": "point-actor-4", "selfGuid": "4", "visitId": "1", "mapId": 349, "uncertain": true, "untilUnixMs": time.Now().UnixMilli() + 10000}
+				action := map[string]any{"capability": capability, "sessionId": "point-actor-4", "selfGuid": "4", "targetGuid": "4", "spellId": float64(2050)}
+				input := map[string]any{"obs": obs, "hold": hold, "action": action}
+				if stance == "active" {
+					input["row"] = map[string]any{"id": "original", "origin": "learned_prior", "creatureEntry": float64(11459), "minRangeYards": float64(14), "maxRangeYards": float64(36), "clearanceYards": float64(2)}
+				}
+				decision, err := vm.Decide(context.Background(), input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := decision.Output["out"].(map[string]any)
+				got, _ := out["action"].(map[string]any)
+				if got["capability"] != capability || got["targetGuid"] != "4" || out["followFormation"] != nil || out["portalCatchup"] != nil {
+					t.Fatal("movement uncertainty erased a selected press or started movement", decision.Output)
+				}
+				retained := decision.Output["held"].(map[string]any)["data"].(map[string]any)["rangedHold"].(map[string]any)
+				if retained["uncertain"] != true || retained["owner"] != hold["owner"] {
+					t.Fatal("press retired uncertain movement ownership", retained)
+				}
+			})
+		}
 	}
 }
 
