@@ -11,6 +11,7 @@ import (
 type knockbackFaces struct {
 	wall, other, cap float32
 	normal           Point
+	leaving          []knockbackSupportFace
 }
 
 func newKnockbackFaces() knockbackFaces {
@@ -30,7 +31,16 @@ func (h *knockbackFaces) considerWall(d float32, normal Point) {
 	}
 }
 
+// A VMAP group may be instanced more than once. The nine body rays must
+// exclude only the exact supporting triangle exited by this chord.
+type knockbackSupportFace struct {
+	spawn    floorSpawn
+	group    *floorGeometry
+	triangle [3]uint32
+}
+
 type knockbackBodyContact struct {
+	leaving   []knockbackSupportFace
 	fraction  float64
 	normal    Point
 	wall, top bool
@@ -43,11 +53,11 @@ func (f *floorReader) knockbackBodyContact(ctx context.Context, from, to Point) 
 	}
 	first := min(faces.wall, faces.other)
 	if first == math.MaxFloat32 {
-		return knockbackBodyContact{}, false, nil
+		return knockbackBodyContact{leaving: faces.leaving}, false, nil
 	}
 	// Retain the cap only when the swept face actually joins the first
 	// contact. A triangle hitting the side below head height cannot qualify.
-	return knockbackBodyContact{fraction: float64(first) / distance(from, to), normal: faces.normal,
+	return knockbackBodyContact{leaving: faces.leaving, fraction: float64(first) / distance(from, to), normal: faces.normal,
 		wall: faces.oneWall(), top: faces.cap <= first+1.0/720}, true, nil
 }
 
@@ -130,7 +140,8 @@ func (g *floorGeometry) measureKnockbackFaces(ctx context.Context, origin, direc
 					-(inv[0][1]*v.X + inv[1][1]*v.Y + inv[2][1]*v.Z) * spawn.scale,
 					(inv[0][2]*v.X + inv[1][2]*v.Y + inv[2][2]*v.Z) * spawn.scale}
 			}
-			side, cap := knockbackTriangleContact(world(a), world(b), world(c), step)
+			pa, pb, pc := world(a), world(b), world(c)
+			side, cap := knockbackTriangleContact(pa, pb, pc, step)
 			fraction := min(side, cap)
 			if fraction > 1 {
 				continue
@@ -154,9 +165,28 @@ func (g *floorGeometry) measureKnockbackFaces(ctx context.Context, origin, direc
 				xy := float32(math.Hypot(float64(nx), float64(ny)))
 				faces.considerWall(d, Point{X: nx / xy, Y: ny / xy})
 			} else {
+				// An upslope corner of the footprint can already overlap the floor
+				// under the launch point. Moving strictly away is not a new impact.
+				if side == 0 && cap > 1 && step.Z > 0 && leavingKnockbackFloor(pa, pb, pc, step) {
+					faces.leaving = append(faces.leaving, knockbackSupportFace{spawn: spawn, group: g, triangle: tri})
+					continue
+				}
 				faces.other = min(faces.other, d)
 			}
 		}
 	}
 	return ctx.Err()
+}
+
+// The vertices are relative to the center of the feet. Verify support on
+// this triangle itself using the existing ground-contact band. An overhead
+// plane, a gap, and motion into or along the plane cannot qualify.
+func leavingKnockbackFloor(a, b, c, step Point) bool {
+	n := floorCross(floorSub(b, a), floorSub(c, a))
+	if n.Z*floorDot(n, step) <= 0 {
+		return false
+	}
+	const contactBand = .025
+	depth, supported := floorTriangle(Point{Z: contactBand}, Point{Z: -1}, a, b, c, 2*contactBand)
+	return supported && depth >= contactBand
 }
