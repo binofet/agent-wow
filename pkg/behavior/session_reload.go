@@ -26,7 +26,9 @@ func (s *Session) Reload(ctx context.Context, source, expectedRevision string) (
 // decide child-watchdog fault, with exactly the already accepted source. A
 // failed candidate is a new closed fault, not permission to retry that error on
 // every observation. The original watchdog health record remains inspectable.
-func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision string) (string, error) {
+// current, when nonnil, acquires the host's lifecycle lock and returns its
+// release; that lock covers only publication, never candidate Lua execution.
+func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
 	s.mu.Lock()
 	eligible := !s.closed && s.fault != nil && s.watchdogFault
 	old := s.vm
@@ -38,7 +40,7 @@ func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision 
 	if sourceRevision(source) != rev || expectedRevision != rev {
 		return rev, ErrRevisionConflict
 	}
-	revision, err := s.Reload(ctx, source, expectedRevision)
+	revision, err := s.reloadGuarded(ctx, source, expectedRevision, nil, current)
 	if err != nil {
 		s.mu.Lock()
 		// A concurrent explicit replacement may have already recovered it.
@@ -54,6 +56,10 @@ func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision 
 }
 
 func (s *Session) reload(ctx context.Context, source, expectedRevision string, afterFence func()) (string, error) {
+	return s.reloadGuarded(ctx, source, expectedRevision, afterFence, nil)
+}
+
+func (s *Session) reloadGuarded(ctx context.Context, source, expectedRevision string, afterFence func(), current func() (release func(), err error)) (string, error) {
 	s.mu.Lock()
 	rev, epoch := s.rev, s.epoch
 	if s.closed {
@@ -154,6 +160,26 @@ func (s *Session) reload(ctx context.Context, source, expectedRevision string, a
 			s.mu.Unlock()
 			return rev, fmt.Errorf("candidate catch-up: %w", err)
 		}
+		var release func()
+		if (consumed == len(s.queue) || recovering && consumed > 0 && window.Err() != nil) && current != nil {
+			// Candidate work may outlive its host's ownership. Validate only
+			// factual lifecycle/identity here; never hold ingress while taking
+			// host locks, or run a game method from this admission check.
+			s.mu.Unlock()
+			var err error
+			release, err = current()
+			s.mu.Lock()
+			if err == nil {
+				err = ctx.Err()
+			}
+			if err != nil {
+				s.mu.Unlock()
+				if release != nil {
+					release()
+				}
+				return rev, err
+			}
+		}
 		if consumed == len(s.queue) || recovering && consumed > 0 && window.Err() != nil {
 			old := s.vm
 			s.vm, s.state, s.rev, s.fault = candidate, state, version, nil
@@ -164,11 +190,17 @@ func (s *Session) reload(ctx context.Context, source, expectedRevision string, a
 			s.swapping = false
 			committed = true
 			s.mu.Unlock()
+			if release != nil {
+				release()
+			}
 			old.close()
 			return version, nil
 		}
 		batch := append([]queuedEvent(nil), s.queue[consumed:]...)
 		s.mu.Unlock()
+		if release != nil {
+			release()
+		}
 		for _, row := range batch {
 			if recovering && consumed > 0 && window.Err() != nil {
 				break

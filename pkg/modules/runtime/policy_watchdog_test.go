@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,7 +157,7 @@ func TestPolicyWatchdogRecoveryDoesNotReopenOtherFaultsOrStop(t *testing.T) {
 				defer func() { close(p.dispatchDone); p.dispatchDone = nil }()
 			}
 			_, _, next := p.Step(context.Background(), nil, nil)
-			if mode == "canceled_parent" {
+			if mode == "canceled_parent" || mode == "parent_deadline" && before.Fault == "" {
 				if next != nil || p.vm.Status().Epoch != before.Epoch {
 					t.Fatal("preexecution cancellation mutated VM", next)
 				}
@@ -164,6 +165,50 @@ func TestPolicyWatchdogRecoveryDoesNotReopenOtherFaultsOrStop(t *testing.T) {
 			}
 			if next == nil || p.vm.Status().Epoch != before.Epoch {
 				t.Fatal("reopened forbidden state", mode, next, p.vm.Status())
+			}
+		})
+	}
+}
+
+// Done is observed by WithCancel after the initial ownership check. This is a
+// deterministic stop/identity transition during candidate preparation.
+type watchdogBoundaryContext struct {
+	context.Context
+	once   sync.Once
+	change func()
+}
+
+func (c *watchdogBoundaryContext) Done() <-chan struct{} { c.once.Do(c.change); return nil }
+func TestPolicyWatchdogRecoveryRechecksPublicationOwnership(t *testing.T) {
+	for _, mode := range []string{"logout", "body", "session", "policy", "module"} {
+		t.Run(mode, func(t *testing.T) {
+			m, p := watchdogHost(t)
+			if _, _, err := p.Step(context.Background(), map[string]any{"expire": true}, nil); !errors.Is(err, behavior.ErrSessionFault) {
+				t.Fatal(err)
+			}
+			before, _ := p.vm.State(context.Background())
+			entered := false
+			parent := &watchdogBoundaryContext{Context: context.Background(), change: func() {
+				entered = true
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				switch mode {
+				case "logout":
+					m.preparing = true
+				case "body":
+					m.session.Identity.CharacterGUID = 5
+				case "session":
+					m.dir = "/private/aw-other"
+				case "policy":
+					m.policy = nil
+				case "module":
+					m.instances["fixture"].healthy = false
+				}
+			}}
+			_, _, err := p.Step(parent, nil, nil)
+			after, _ := p.vm.State(context.Background())
+			if !entered || err == nil || after.Status.Fault == "" || p.vm.RecoverableWatchdog() || !reflect.DeepEqual(before.Checkpoint, after.Checkpoint) || !reflect.DeepEqual(before.Pending, after.Pending) || !reflect.DeepEqual(before.Status.LastExecutionFault, after.Status.LastExecutionFault) {
+				t.Fatal("candidate reopened after ownership change", mode, err, after.Status)
 			}
 		})
 	}

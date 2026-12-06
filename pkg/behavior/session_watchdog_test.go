@@ -3,15 +3,16 @@ package behavior
 import (
 	"context"
 	"errors"
+	lua "github.com/yuin/gopher-lua"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 )
 
 const watchdogSource = `local n=0;local phase=''
 return {on_event=function(e)if e.kind=='expire' then while true do end end return true end,
- decide=function(f)n=n+1;phase=f.input.phase or '';if phase=='decide' then while true do end end;if phase=='lua' then error('ordinary') end;local out={n=n};if f.input.action then out.action={probe=true} end;return out end,
+ decide=function(f)n=n+1;phase=f.input.phase or '';if phase=='decide' then while true do end end;if phase=='parent' then cancel_parent();while true do end end;if phase=='lua' then error('ordinary') end;local out={n=n};if f.input.action then out.action={probe=true} end;return out end,
  export_state=function()if phase=='export' then while true do end end;return {version=1,data={n=n}} end,
  import_state=function(s)n=s.data.n;return true end}`
 
@@ -26,8 +27,9 @@ func TestSessionWatchdogEligibilityIsChildDecideOnly(t *testing.T) {
 			parent := context.Background()
 			if phase == "parent" {
 				var stop context.CancelFunc
-				parent, stop = context.WithTimeout(parent, time.Millisecond)
+				parent, stop = context.WithCancel(parent)
 				defer stop()
+				s.vm.state.SetGlobal("cancel_parent", s.vm.state.NewFunction(func(*lua.LState) int { stop(); return 0 }))
 			}
 			if phase == "event" {
 				_, err = s.Enqueue(Event{Kind: "expire"})
@@ -36,9 +38,6 @@ func TestSessionWatchdogEligibilityIsChildDecideOnly(t *testing.T) {
 				}
 			} else {
 				input := phase
-				if phase == "parent" {
-					input = "decide"
-				}
 				_, err = s.Decide(parent, map[string]any{"phase": input})
 			}
 			if !errors.Is(err, ErrSessionFault) {
@@ -91,7 +90,7 @@ func TestSessionWatchdogRecoveryFailureLatchesWithoutLosingIngress(t *testing.T)
 				}
 			}
 			before, _ := s.State(context.Background())
-			_, err = s.RecoverWatchdog(context.Background(), source, before.Status.Revision)
+			_, err = s.RecoverWatchdog(context.Background(), source, before.Status.Revision, nil)
 			if err == nil || s.RecoverableWatchdog() {
 				t.Fatal("failed candidate still auto-retryable", err, s.Status())
 			}
@@ -100,7 +99,7 @@ func TestSessionWatchdogRecoveryFailureLatchesWithoutLosingIngress(t *testing.T)
 				t.Fatal("failed recovery lost custody/history", before.Status, after.Status)
 			}
 			epoch := after.Status.Epoch
-			if _, err = s.RecoverWatchdog(context.Background(), source, after.Status.Revision); !errors.Is(err, ErrSessionFault) || s.Status().Epoch != epoch {
+			if _, err = s.RecoverWatchdog(context.Background(), source, after.Status.Revision, nil); !errors.Is(err, ErrSessionFault) || s.Status().Epoch != epoch {
 				t.Fatal("retried nonrecoverable candidate failure", err, s.Status())
 			}
 			if !strings.Contains(after.Status.Fault, "watchdog recovery:") {
@@ -120,7 +119,7 @@ func TestSessionWatchdogRecoveryRequiresAcceptedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := s.Status()
-	if _, err = s.RecoverWatchdog(context.Background(), watchdogSource+"\n-- unsent edit", before.Revision); !errors.Is(err, ErrRevisionConflict) || s.Status().Epoch != before.Epoch {
+	if _, err = s.RecoverWatchdog(context.Background(), watchdogSource+"\n-- unsent edit", before.Revision, nil); !errors.Is(err, ErrRevisionConflict) || s.Status().Epoch != before.Epoch {
 		t.Fatal("adopted unaccepted source", err)
 	}
 }
@@ -140,7 +139,7 @@ func TestSessionWatchdogRecoveryFencesOldProposalWithoutChangingClock(t *testing
 	if _, err = s.Decide(context.Background(), map[string]any{"phase": "decide"}); !errors.Is(err, ErrExecutionBudget) {
 		t.Fatal(err)
 	}
-	if _, err = s.RecoverWatchdog(context.Background(), watchdogSource, before.Status.Revision); err != nil {
+	if _, err = s.RecoverWatchdog(context.Background(), watchdogSource, before.Status.Revision, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.ReserveAction(old); !errors.Is(err, ErrFenced) {
@@ -152,5 +151,35 @@ func TestSessionWatchdogRecoveryFencesOldProposalWithoutChangingClock(t *testing
 	}
 	if _, err = s.Decide(context.Background(), nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSessionWatchdogPublicationLockCoversOnlySwap(t *testing.T) {
+	s, err := NewSession(context.Background(), "watchdog", watchdogSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err = s.Decide(context.Background(), map[string]any{"phase": "decide"}); !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal(err)
+	}
+	var owner sync.Mutex
+	calls, releases := 0, 0
+	guard := func() (func(), error) {
+		owner.Lock()
+		calls++
+		if calls == 1 {
+			if _, err = s.Enqueue(Event{Kind: "arrived_at_publication"}); err != nil {
+				owner.Unlock()
+				return nil, err
+			}
+		}
+		return func() { releases++; owner.Unlock() }, nil
+	}
+	if _, err = s.RecoverWatchdog(context.Background(), watchdogSource, s.Status().Revision, guard); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || releases != 2 || s.Status().Buffered != 0 || s.Status().Fault != "" {
+		t.Fatal("lifecycle lock held across replay or lost at publication", calls, releases, s.Status())
 	}
 }

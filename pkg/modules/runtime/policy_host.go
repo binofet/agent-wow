@@ -307,32 +307,44 @@ func (p *SessionPolicy) recoverWatchdogLocked(ctx context.Context) error {
 	if !p.vm.RecoverableWatchdog() {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	state := p.vm.Status()
+	current := func() (func(), error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if p.lifetime.Err() != nil {
+			return nil, behavior.ErrSessionClosed
+		}
+		if p.dispatchDone != nil {
+			return nil, status.Error(codes.FailedPrecondition, "policy action dispatch is in progress")
+		}
+		m := p.manager
+		m.mu.Lock()
+		if !m.started || m.closing || m.preparing || m.prepared || m.err != nil || m.ctx.Err() != nil ||
+			m.policy != p || filepath.Base(m.dir) != state.SessionID ||
+			strconv.FormatUint(m.session.Identity.CharacterGUID, 10) != p.body {
+			m.mu.Unlock()
+			return nil, status.Error(codes.FailedPrecondition, "policy session ownership changed during watchdog recovery")
+		}
+		for _, inst := range m.instances {
+			if !m.invocationAllowed(inst, true) {
+				m.mu.Unlock()
+				return nil, status.Error(codes.FailedPrecondition, "policy module unavailable during watchdog recovery")
+			}
+		}
+		return m.mu.Unlock, nil
 	}
-	if p.lifetime.Err() != nil {
-		return behavior.ErrSessionClosed
-	}
-	if p.dispatchDone != nil {
-		return status.Error(codes.FailedPrecondition, "policy action dispatch is in progress")
-	}
-	catalog, _, err := p.manager.observedSession()
+	release, err := current()
 	if err != nil {
 		return err
 	}
-	state := p.vm.Status()
-	p.manager.mu.Lock()
-	sameHost := p.manager.policy == p
-	p.manager.mu.Unlock()
-	if !sameHost || catalog.SessionID != state.SessionID || catalog.CharacterGUID != p.body {
-		return status.Error(codes.FailedPrecondition, "policy session identity changed")
-	}
+	release()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(p.lifetime, cancel)
 	defer stop()
 	// Same-source VM recovery has no host reload side effects: keep existing
 	// movement-point intent, and never call a game method or clear geometry.
-	_, err = p.vm.RecoverWatchdog(ctx, p.source, state.Revision)
+	_, err = p.vm.RecoverWatchdog(ctx, p.source, state.Revision, current)
 	return err
 }
