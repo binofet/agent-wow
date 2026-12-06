@@ -360,6 +360,46 @@ function M.observe(input)
     end
     return memory
 end
+local function current_reference(row,now,fresh)
+    local at=row and (row.stationaryReference and row.referenceAtMs or row.atMs)
+    return row and row.fresh==true and uint(now) and number(at) and now>=at and now-at<=fresh
+end
+-- Geometry at decision time is a prediction, never a newer received pose.
+-- Each actor advances from its own reference time; neither memory nor the
+-- observation's XYZ, age or revision is changed. Freshness bounds the age
+-- advance, while lookahead separately bounds the future comparison.
+local function predicted_current(row,unit,now,observed_at,fresh,horizon)
+    if not current_reference(row,now,fresh) or not point(row.velocity) then return nil,"velocity_unavailable" end
+    local at=row.stationaryReference and row.referenceAtMs or row.atMs
+    local age=now-at
+    local limit=horizon
+    local trajectory=unit and unit.trajectory
+    if not row.stationaryReference and type(trajectory)=="table" and trajectory.known==true then
+        local duration=tonumber(trajectory.durationMs)
+        local trajectory_age=tonumber(trajectory.ageMs or 0)
+        if not uint(duration) or duration==0 or not uint(trajectory_age) or not uint(observed_at) or now<observed_at or
+           trajectory.cyclic==true or trajectory.transportRelative==true then return nil,"trajectory_unavailable" end
+        trajectory_age=trajectory_age+now-observed_at
+        if trajectory_age>=duration then return nil,"trajectory_expired" end
+        local destination={x=axis(trajectory.destinationX),y=axis(trajectory.destinationY),z=axis(trajectory.destinationZ)}
+        if trajectory.destinationKnown~=true or not point(destination) or math.abs(trajectory_age-age)>2 then
+            return nil,"trajectory_pose_epoch_unknown"
+        end
+        local delta=subtract(destination,row)
+        local seconds=duration/1000
+        local velocity={x=delta.x/seconds,y=delta.y/seconds,z=delta.z/seconds}
+        -- A new leg can turn or change speed. Its chord does not prove a path,
+        -- but a >10% vector disagreement cannot validate the previous trend.
+        if dot(velocity,velocity)==0 or distance(velocity,row.velocity)>.01*dot(velocity,velocity) then
+            return nil,"trajectory_disagrees_with_measured_velocity"
+        end
+        limit=math.min(limit,(duration-trajectory_age)/1000)
+    end
+    local seconds=age/1000
+    return {guid=row.guid,x=row.x+row.velocity.x*seconds,y=row.y+row.velocity.y*seconds,z=row.z+row.velocity.z*seconds,
+        velocity=row.velocity,ageMs=age,horizon=limit,
+        basis=row.stationaryReference and "observed_stopped_reference" or "constant_measured_velocity"}
+end
 local function relative_motion(entity,party,radius,horizon)
     if not entity.velocity or not party.velocity then return end
     local r,v=subtract(entity,party),subtract(entity.velocity,party.velocity)
@@ -386,7 +426,7 @@ end
 function M.monitor(input)
     local obs,spec,memory=input.observation,input.specification,input.memory
     local out={phase="observing",entities={},threats={},holdNewPull=false,gameEffectClaimed=false,
-        observationSequence=input.sequence,prediction="constant measured relative velocity; bounded horizon, not a witnessed path"}
+        observationSequence=input.sequence,prediction="age-advanced measured velocity at decision time; bounded horizon, not a witnessed path"}
     local key=track_scope(obs)
     if not key or type(memory)~="table" or memory.scope~=key or type(memory.entities)~="table" then
         out.phase="unknown";out.reason="motion_scope_unknown";return out
@@ -395,13 +435,16 @@ function M.monitor(input)
     local fresh=setting(spec,"freshnessMs",M.motion_tuning.freshness_ms)
     local horizon=setting(spec,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000
     out.lookaheadMs=horizon*1000
+    out.predictionAtMonotonicMs=now
     local group=(obs.party or {}).group or {}
     local members={}
     for _,m in ipairs(group.members or {}) do if m.online==true and decimal(m.guid) then members[m.guid]=true end end
     if group.known~=true or group.inGroup~=true or not members[obs.selfGuid] then out.phase="unknown";out.reason="party_context_unknown" end
-    local function current(row)
-        local at=row and (row.stationaryReference and row.referenceAtMs or row.atMs)
-        return row and row.fresh==true and uint(now) and number(at) and now>=at and now-at<=fresh
+    local function current(row) return current_reference(row,now,fresh) end
+    local predictions,reasons={},{}
+    for id,row in pairs(memory.entities) do
+        local unit=(row.kind=="player" and obs.players or obs.targets or {})[id]
+        predictions[id],reasons[id]=predicted_current(row,unit,now,memory.nowMs,fresh,horizon)
     end
     for id,row in pairs(memory.entities) do
         local e={guid=id,kind=row.kind,entry=row.entry,positionRevision=row.revision,previousPositionRevision=row.previousRevision,
@@ -411,14 +454,20 @@ function M.monitor(input)
             referenceUsable=current(row),stationaryReference=row.stationaryReference,
             poseAgeMs=number(row.atMs) and uint(now) and now-row.atMs or nil,
             reportedPoseAgeMs=row.reportedPoseAgeMs,referenceObservedAtMs=row.referenceAtMs,
-            measuredVelocity=row.measuredVelocity,engaged=(input.engaged or {})[id]==true}
+            measuredVelocity=row.measuredVelocity,engaged=(input.engaged or {})[id]==true,
+            observedPosition=point(row) and copy(row) or nil,gameEffectClaimed=false}
         local unit=(row.kind=="player" and obs.players or obs.targets or {})[id]
-        if current(row) then
+        local predicted=predictions[id]
+        if current(row) and not predicted then e.reason=reasons[id] or e.reason end
+        if predicted then
+            e.predictedCurrentPosition=copy(predicted)
+            e.predictionAtMonotonicMs,e.predictionAgeMs=now,predicted.ageMs
+            e.predictionBasis,e.predictionHorizonMs=predicted.basis,predicted.horizon*1000
             local best
             for member in pairs(members) do
-                local p=memory.entities[member]
-                if member~=id and current(p) then
-                    local relative=relative_motion(row,p,(input.clearances or {})[id],horizon)
+                local p=predictions[member]
+                if member~=id and p then
+                    local relative=relative_motion(predicted,p,(input.clearances or {})[id],math.min(predicted.horizon,p.horizon))
                     if relative and (not best or relative.timeToDangerMs and not best.timeToDangerMs or
                        relative.timeToDangerMs and best.timeToDangerMs and relative.timeToDangerMs<best.timeToDangerMs or
                        relative.timeToDangerMs==best.timeToDangerMs and relative.closestDistanceYards<best.closestDistanceYards) then best=relative end
@@ -429,9 +478,9 @@ function M.monitor(input)
                unit.factionTemplateHostileToSelf==true and not e.engaged then
                 if e.timeToDangerMs~=nil then out.holdNewPull=true;out.threats[#out.threats+1]=e end
                 if spec and point(spec.laneStart) and point(spec.laneEnd) and row.velocity and number((input.clearances or {})[id]) then
-                    local endp={x=row.x+row.velocity.x*horizon,y=row.y+row.velocity.y*horizon,z=row.z+row.velocity.z*horizon}
+                    local endp={x=predicted.x+row.velocity.x*predicted.horizon,y=predicted.y+row.velocity.y*predicted.horizon,z=predicted.z+row.velocity.z*predicted.horizon}
                     local width=number(spec.laneWidthYards) and spec.laneWidthYards or 0
-                    e.projectedLaneDistanceYards=math.sqrt(separation(row,endp,spec.laneStart,spec.laneEnd))
+                    e.projectedLaneDistanceYards=math.sqrt(separation(predicted,endp,spec.laneStart,spec.laneEnd))
                     if e.projectedLaneDistanceYards<=(input.clearances[id]+width) then
                         e.projectedLaneConflict=true;out.holdNewPull=true
                         if e.timeToDangerMs==nil then out.threats[#out.threats+1]=e end
@@ -447,8 +496,9 @@ function M.monitor(input)
             local radius=(input.clearances or {})[id]
             if number(radius) then
                 for member in pairs(members) do
-                    local p=memory.entities[member]
-                    if current(p) and distance(copy(unit),p)<=(radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*horizon)^2 then
+                    local p=predictions[member]
+                    local age=math.max(0,now-row.atMs)/1000
+                    if p and distance(row,p)<=(radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*(age+horizon))^2 then
                         e.predictionUnknown=true;out.holdNewPull=true
                     end
                 end
@@ -469,8 +519,8 @@ function M.spatial(input)
     if not key or obs.selfGuid~=spec.leaderGuid then out.phase="hold";out.reason="authored_tank_scope_required";return out end
     if type(monitor)~="table" or #monitor.threats==0 then out.reason="no_projected_patrol_conflict";return out end
     if obs.nearbyCreaturesComplete~=true then out.phase="hold";out.reason="creature_coverage_unknown";return out end
-    local self=memory and memory.entities and memory.entities[obs.selfGuid]
-    if not self or not monitor.entities[obs.selfGuid] or not monitor.entities[obs.selfGuid].referenceUsable then out.phase="hold";out.reason="tank_pose_unknown";return out end
+    local self=monitor.entities[obs.selfGuid] and monitor.entities[obs.selfGuid].predictedCurrentPosition
+    if not point(self) then out.phase="hold";out.reason="tank_pose_unknown";return out end
     local horizon=monitor.lookaheadMs/1000
     local function score(p,check_path)
         local least
@@ -483,9 +533,14 @@ function M.spatial(input)
                 local radius=(input.clearances or {})[id]
                 if not number(radius) then return end
                 local from,projected
-                if e.referenceUsable and tracked.velocity then
-                    from=tracked
-                    projected={x=tracked.x+tracked.velocity.x*horizon,y=tracked.y+tracked.velocity.y*horizon,z=tracked.z+tracked.velocity.z*horizon}
+                if point(e.predictedCurrentPosition) and number(e.predictionHorizonMs) then
+                    from=e.predictedCurrentPosition
+                    local future=e.predictionHorizonMs/1000
+                    projected={x=from.x+tracked.velocity.x*future,y=from.y+tracked.velocity.y*future,z=from.z+tracked.velocity.z*future}
+                elseif tracked.velocity then
+                    -- Current trajectory rejected the old trend. Do not turn
+                    -- that failure into clearance from its old source point.
+                    return
                 elseif unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
                     from=copy(unit);projected=from
                     -- Cached stationary/CREATE geometry is not a measured
@@ -521,7 +576,7 @@ function M.spatial(input)
         if cleared then
             local together=true
             for _,member in ipairs(((obs.party or {}).group or {}).members or {}) do
-                local p=memory.entities[member.guid]
+                local p=monitor.entities[member.guid] and monitor.entities[member.guid].predictedCurrentPosition
                 local evidence=monitor.entities[member.guid]
                 if member.online~=true or not p or not evidence or not evidence.referenceUsable or distance(anchor,p)>tether*tether then together=false end
             end
@@ -533,6 +588,7 @@ function M.spatial(input)
     out.phase,out.reason,out.anchor="reposition","greater_projected_patrol_clearance",copy(best)
     out.currentClearanceYards,out.anchorClearanceYards=baseline,best_score
     out.partyTetherYards=tether
+    out.clearanceIsPrediction=true;out.predictionAtMonotonicMs=monitor.predictionAtMonotonicMs
     return out
 end
 return M
