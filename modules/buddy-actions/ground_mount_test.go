@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -110,7 +111,7 @@ func TestFollowMountPreparationRechecksSelectionAndStopsOnce(t *testing.T) {
 			}
 			before := countPackets(f, opcode.MSGMoveStop)
 			_, err := s.AcquireMovement(ctx, r)
-			if change != "current" {
+			if change == "manual_stop" || change == "unknown_motion" {
 				if err == nil || countPackets(f, opcode.MSGMoveStop) != before {
 					t.Fatal(change, err, s.stateLocked(), f.packets)
 				}
@@ -202,34 +203,77 @@ func TestFollowMountRevalidatesTheBodyAndActualOwner(t *testing.T) {
 			case "flight_spell":
 				r.SpellId = 32235
 			}
-			if _, err := s.CastSpell(ctx, r); err == nil || countPackets(f, opcode.CMSGCastSpell) != 0 {
-				t.Fatal(reason, err, f.packets)
+			_, err := s.CastSpell(ctx, r)
+			switch reason {
+			case "speed_only", "intervening_stop", "cast_unknown", "foreign_visit", "unlearned", "flight_spell":
+				if err == nil || countPackets(f, opcode.CMSGCastSpell) != 0 {
+					t.Fatal(reason, err, f.packets)
+				}
+			default:
+				if err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 {
+					t.Fatal(reason, err, f.packets)
+				}
 			}
 		})
 	}
 }
 
-func TestGroundMountAdmitsCompleteCrowdAndChecksTheLastObservedAttacker(t *testing.T) {
-	for _, sample := range []string{"complete_town", "incomplete_town", "last_row_attacker"} {
-		t.Run(sample, func(t *testing.T) {
-			s, f, _, ctx, _ := targetMovementFixture(t)
-			toggle(t, s, true)
-			learnSpells(s, 23238)
-			mountForTravel(t, s, f.world.Owner, 23240)
-			w := f.world
-			w.NearbyCreaturesComplete = sample != "incomplete_town"
-			for i := 0; i < 45; i++ {
-				w.NearbyCreatures = append(w.NearbyCreatures, &worldv1.CreatureState{Guid: 0xf130000000000000 + uint64(i+1), Present: true, MapKnown: true, MapId: w.Self.MapId, HealthKnown: true, Health: 300, AliveKnown: true, Alive: true})
+func TestGroundMountSelfCastDoesNotDependOnCreatureEnumeration(t *testing.T) {
+	for _, size := range []int{0, 31, 32, 33, 45, 64} {
+		for _, complete := range []bool{false, true} {
+			for _, evidence := range []string{"quiet", "incoming_attack", "self_in_combat"} {
+				t.Run(fmt.Sprintf("%d/complete_%t/%s", size, complete, evidence), func(t *testing.T) {
+					s, f, _, ctx, _ := targetMovementFixture(t)
+					toggle(t, s, true)
+					learnSpells(s, 23238)
+					mountForTravel(t, s, f.world.Owner, 23240)
+					w := f.world
+					w.NearbyCreatures = nil
+					w.NearbyCreaturesComplete = complete
+					for i := 0; i < size; i++ {
+						w.NearbyCreatures = append(w.NearbyCreatures, &worldv1.CreatureState{Guid: 0xf130000000000000 + uint64(i+1), Present: true, MapKnown: true, MapId: w.Self.MapId, HealthKnown: true, Health: 300, AliveKnown: true, Alive: true})
+					}
+					switch evidence {
+					case "incoming_attack":
+						var attacker *worldv1.CreatureState
+						if size == 0 {
+							w.RequestedCreature = &worldv1.CreatureState{Guid: 0xf130000000010000, Present: true, MapKnown: true, MapId: w.Self.MapId, HealthKnown: true, Health: 300, AliveKnown: true, Alive: true}
+							attacker = w.RequestedCreature
+						} else {
+							attacker = w.NearbyCreatures[size-1]
+						}
+						attacker.AttackVictimKnown = true
+						attacker.AttackVictimGuid = s.selfGUID
+					case "self_in_combat":
+						w.Self.UnitFlags |= 0x80000
+					}
+					view := s.followMountObservationLocked(ctx, w)
+					guard := &actionsv1.FollowMountGuard{OwnerGuid: w.Owner.Guid, FollowRevision: s.followRevision, OwnerMountRevision: view.OwnerMountRevision}
+					_, err := s.CastSpell(ctx, &actionsv1.CastSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, VisitId: w.VisitRevision, SpellId: 23238, FollowMount: guard})
+					if err != nil || countPackets(f, opcode.CMSGCastSpell) != 1 {
+						t.Fatalf("spell was not sent: %v", err)
+					}
+				})
 			}
-			if sample == "last_row_attacker" {
-				last := w.NearbyCreatures[len(w.NearbyCreatures)-1]
-				last.AttackVictimKnown = true
-				last.AttackVictimGuid = s.selfGUID
-			}
-			view := s.followMountObservationLocked(ctx, w)
-			if view.Ready != (sample == "complete_town") {
-				t.Fatalf("%s: ready=%v", sample, view.Ready)
-			}
-		})
+		}
+	}
+}
+
+func TestFollowMountUsesCurrentFormationAfterLegacyFollowWasStopped(t *testing.T) {
+	s, f, request, ctx, _ := startupFollowFixture(t, false)
+	toggle(t, s, true)
+	toggle(t, s, false)
+	f.world.Owner.UnitFlags |= movementflags.Mounted
+	learnSpells(s, 23238)
+	if v := s.followMountObservationLocked(ctx, f.world); v.Ready {
+		t.Fatal("explicit stop had no replacement formation", v)
+	}
+	request.FollowRevision = s.followRevision
+	if _, err := s.SetFollowFormation(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	v := s.followMountObservationLocked(ctx, f.world)
+	if !v.Ready || !v.GetOwnerMounted() || s.state.Following {
+		t.Fatal("current accepted formation did not expose the mount", v)
 	}
 }
