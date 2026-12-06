@@ -22,6 +22,7 @@ type parsedBodyUpdates struct {
 	impulseCoverage       receivedBodyCoverage
 	rateCoverage          receivedBodyCoverage
 	settledRateCoverage   receivedBodyCoverage
+	livingRateCoverage    receivedBodyCoverage
 	rateMountRevision     uint64
 	rateLivingRevision    uint64
 	ratePending           bool
@@ -180,7 +181,8 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	// Preserve separately committed positive receipts even when the other
 	// producer has already advanced the latest contiguous range past this one.
 	settledHarmless := result == waterWalkUnchanged || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
-	if u.settledRateCoverage.observe(scope, objectUpdate, mount || living || settledHarmless) && living {
+	u.settledRateCoverage.observe(scope, objectUpdate, mount || settledHarmless)
+	if u.livingRateCoverage.observe(scope, objectUpdate, mount || living || settledHarmless) && living {
 		u.rateLivingRevision = scope.MotionRevision
 	}
 	coverageChanged := u.receivedCoverage.observe(scope, objectUpdate, settledHarmless)
@@ -375,7 +377,7 @@ func (u *parsedBodyUpdates) mountPositionCovered(before, current *modv1.Transpor
 // This exception belongs only to rateBodySourceReason. It does not participate
 // in poseProofLocked, general settled inputs, or impulse position coverage.
 func (u *parsedBodyUpdates) livingRatePositionCovered(before, current *modv1.TransportScope) bool {
-	return before.GetMotionRevision() < u.rateLivingRevision && u.settledRateCoverage.covers(before, current)
+	return before.GetMotionRevision() < u.rateLivingRevision && u.livingRateCoverage.covers(before, current)
 }
 
 // A pending non-displacing rate cannot cancel a previously verified server

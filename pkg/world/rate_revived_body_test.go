@@ -10,6 +10,7 @@ import (
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementflags"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/protobuf/proto"
@@ -55,7 +56,7 @@ func TestRateACKAfterMeasuredGhostPoseThenObservedRevival(t *testing.T) {
 	c, conn, pos := measuredGhostRateBody(t, false)
 	source := c.e.s.parsedOwnPose
 	original := proto.Clone(source)
-	prior := proto.Clone(c.e.s.OwnMovementReport())
+	prior := proto.Clone(c.e.ownMovementReport)
 	observedRateRevival(t, c)
 	count := len(conn.frames)
 	c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 49, 5.6666665))
@@ -66,7 +67,7 @@ func TestRateACKAfterMeasuredGhostPoseThenObservedRevival(t *testing.T) {
 		t.Fatal("living non-displacing revival stranded measured protocol pose", c.e.rateAckDiagnostic())
 	}
 	checkRateTestACK(t, conn.frames[count], 49, 5.6666665, pos)
-	if source != c.e.s.parsedOwnPose || !proto.Equal(source, original) || !proto.Equal(prior, c.e.s.OwnMovementReport()) {
+	if source != c.e.s.parsedOwnPose || !proto.Equal(source, original) || !proto.Equal(prior, c.e.ownMovementReport) {
 		t.Fatal("rate proof refreshed or replaced original pose/input")
 	}
 	current := c.e.transport.snapshot()
@@ -154,5 +155,63 @@ func TestLivingRateLateObjectCallbackRetainsStrictGameplayBarrier(t *testing.T) 
 	checkRateTestACK(t, conn.frames[count], 49, 5.6666665, pos)
 	if report, _ := c.e.s.bodyInputReport(modsession.WithSelfBodyInput(context.Background()), ""); report != nil {
 		t.Fatal("out-of-order rate-only receipt granted gameplay input", report)
+	}
+}
+
+func TestLivingRateMountCompositionNeverGrantsOldGameplaySource(t *testing.T) {
+	for _, order := range []string{"mount_then_life", "life_then_mount", "same_batch"} {
+		t.Run(order, func(t *testing.T) {
+			c, conn, pos := rateTestSession(t, false)
+			c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x96, 17)))
+			wire, _ := movementinfo.MoverFrame(99, pos)
+			ctx := modsession.WithBodyInput(context.Background())
+			if _, _, err := c.e.writeContext(ctx, opcode.MSGMoveStop, wire, c.e.transport.snapshot()); err != nil {
+				t.Fatal(err)
+			}
+			original := c.e.s.OwnMovementReport()
+			mount := [][]byte{bodyValuesBlock(99, 0x3b, 8|movementflags.Mounted), bodyValuesBlock(99, 0x45, 0x38f7)}
+			life := bodyValuesBlock(99, 0x96, 1)
+			if order == "same_batch" {
+				class, _ := c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, append(mount, life)...))
+				if class != modcb.BodyUpdateSelfField {
+					t.Fatal("mixed mount/life batch became a pure proof", class)
+				}
+			} else {
+				blocks, classes := [][][]byte{mount, {life}}, []string{modcb.BodyUpdateMountState, modcb.BodyUpdateLivingState}
+				if order == "life_then_mount" {
+					blocks[0], blocks[1], classes[0], classes[1] = blocks[1], blocks[0], classes[1], classes[0]
+				}
+				for i, block := range blocks {
+					if class, _ := c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, block...)); class != classes[i] {
+						t.Fatal("fixture did not produce independent proofs", class, classes[i])
+					}
+				}
+			}
+			current := c.e.transport.snapshot()
+			if c.e.s.bodyUpdates.mountPositionCovered(original.TransportScope, current, true) {
+				t.Fatal("life credit leaked into legacy generic mount proof")
+			}
+			if report, why := c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), ""); report != nil {
+				t.Fatalf("mount/life composition authorized old gameplay STOP: %s", why)
+			}
+			count := len(conn.frames)
+			c.observe(opcode.SMSGForceSwimSpeedChange, rateTestOrder(99, opcode.SMSGForceSwimSpeedChange, 49, 5.6666665))
+			if err := c.e.flushMovementRates(); err != nil {
+				t.Fatal(err)
+			}
+			wantFrames, wantPending := count+1, 0
+			if order == "same_batch" {
+				wantFrames, wantPending = count, 1
+			}
+			if len(conn.frames) != wantFrames || len(c.e.rates.pending) != wantPending {
+				t.Fatal("protocol-only mount/life coverage has wrong admission", c.e.rateAckDiagnostic())
+			}
+			if !proto.Equal(original, c.e.ownMovementReport) {
+				t.Fatal("protocol proof changed the original gameplay receipt")
+			}
+			if report, why := c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), ""); report != nil {
+				t.Fatalf("protocol ACK authorized old gameplay STOP: %s", why)
+			}
+		})
 	}
 }
