@@ -240,18 +240,12 @@ function M.follow_mount(obs,sequence)
     if not follow_requested(nav,obs) or type(fact)~="table" or fact.ready~=true or fact.attemptedForOwnerState==true or
        not portal_revision(nav.ownerGuid) or not portal_binding_revision(nav.followRevision) or
        not portal_revision(fact.ownerMountRevision) or not obs.spellbookKnown then return end
-    for _,p in pairs(obs.players or {}) do
-        if p.inCombat then return end
-    end
-    for _,target in pairs(obs.targets or {}) do
-        if target.engaged==true and target.alive~=false then return end
-    end
     local spell,score,cap
-    if fact.ownerMounted==true and (fact.ownerGroundSpell or 0)>0 and fact.selfMounted==false then
+    if fact.ownerMounted==true and fact.selfMounted==false then
         for id,row in pairs(obs.spells or {}) do
             local speed=row.groundMountSpeedPercent
             local n=tonumber(id)
-            if row.known and row.available and portal_uint32(n) and n>0 and type(speed)=="number" and speed>0 and
+            if row.known and portal_uint32(n) and n>0 and type(speed)=="number" and speed>0 and
                (not score or speed>score or speed==score and n<spell) then spell,score=n,speed end
         end
         cap="cast_spell"

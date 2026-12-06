@@ -378,7 +378,9 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		s.observed++
 		if objectUpdate {
 			reason := next.bodyInputBarrier
-			if state := next.stationaryStateClass(); state != "" {
+			if next.rateOnlyMountTransition() {
+				reason = modcb.BodyUpdateMountState
+			} else if state := next.stationaryStateClass(); state != "" {
 				reason = state
 			}
 			if !scopeMatchesSelf(packet.TransportScope, current, next.visitRevision) || !current.positionKnown && s.knockback == nil {

@@ -204,8 +204,11 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		// World may classify an earlier object after the socket has already
 		// classified a later owner heartbeat. Only the exact written frame
 		// can use its own complete, non-displacing receipt history here.
-		if reason != unobservedBodyUpdate || source != e.lastWrittenPose.packet ||
-			!s.writtenSelfReceiptsLocked(source, current) || !s.bodyUpdates.receivedCoverage.covers(source.TransportScope, current) {
+		completeWritten := reason == unobservedBodyUpdate && source == e.lastWrittenPose.packet &&
+			s.writtenSelfReceiptsLocked(source, current) && s.bodyUpdates.receivedCoverage.covers(source.TransportScope, current)
+		mountOnly := (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) &&
+			s.bodyUpdates.rateMountRevision > source.TransportScope.MotionRevision && s.bodyUpdates.rateCoverage.covers(source.TransportScope, current)
+		if !completeWritten && !mountOnly {
 			return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
 		}
 	}
