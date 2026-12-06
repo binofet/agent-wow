@@ -227,6 +227,47 @@ func TestAutomaticBanishHonorsOwnedAuraWithoutLocalCast(t *testing.T) {
 	noAutomaticBanish(t, p, o, target+1)
 }
 
+func TestAutomaticBanishRetainsReceivedOnlyCustodyThroughUnknownSnapshots(t *testing.T) {
+	for _, mode := range []string{"missing_aura", "missing_target", "same_revision_clear", "older_clear", "unrelated_newer_clear"} {
+		t.Run(mode, func(t *testing.T) {
+			p, o, target := automaticBanish(t)
+			addAutomaticBanishTarget(o, target+1, 1000)
+			n := o.Targets[fallbackGUID(target)]
+			n.VisibleAuras = &worldv1.VisibleCreatureAuras{Revision: 10, Slots: []*worldv1.VisibleCreatureAura{{Slot: 7, SpellId: 18647, CasterGuid: proto.Uint64(fallbackSelf), RemainingMs: proto.Uint32(24000), Negative: true}}}
+			optInBanish(t, p, "secondary-auto")
+			noAutomaticBanish(t, p, o, target+1)
+			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- received-only Banish custody"), p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "missing_aura":
+				n.VisibleAuras = nil
+			case "missing_target":
+				delete(o.Targets, fallbackGUID(target))
+			case "same_revision_clear":
+				n.VisibleAuras = &worldv1.VisibleCreatureAuras{Revision: 10, Complete: true}
+			case "older_clear":
+				n.VisibleAuras = &worldv1.VisibleCreatureAuras{Revision: 9, Complete: true}
+			case "unrelated_newer_clear":
+				n.VisibleAuras = &worldv1.VisibleCreatureAuras{Revision: 11, ClearedSlots: []uint32{8}}
+			}
+			noAutomaticBanish(t, p, o, target+1)
+			view, err := p.host.State(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			commands := view.Checkpoint["data"].(map[string]any)["commands"].(map[string]any)["data"].(map[string]any)
+			custody := commands["banishCast"].(map[string]any)
+			if custody["observedOnly"] != true || custody["target"] != fallbackGUID(target) || custody["slot"] != float64(7) || custody["revision"] != "10" || custody["actionId"] != nil || custody["request"] != nil {
+				t.Fatal("received aura became a cast or lost original custody", custody)
+			}
+			o.Targets[fallbackGUID(target)] = n
+			n.VisibleAuras = &worldv1.VisibleCreatureAuras{Revision: 12, ClearedSlots: []uint32{7}}
+			automaticBanishCast(t, p, o, target+1)
+		})
+	}
+}
+
 func TestAutomaticBanishReleasesOnlyPositivelyRetiredControl(t *testing.T) {
 	for _, mode := range []string{"death_with_cached_aura", "observed_aura_clear_and_evade"} {
 		t.Run(mode, func(t *testing.T) {

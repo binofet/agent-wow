@@ -50,7 +50,7 @@ end
 
 local function banish_custody(obs,row)
     local cast=state.banishCast
-    return banish_here(cast,obs) and (not cast.refused or cast.id==row.id)
+    return banish_here(cast,obs) and (cast.slot~=nil or not cast.refused or cast.id==row.id)
 end
 
 local function banish_cleared(auras,slot,revision)
@@ -467,7 +467,7 @@ local function on_event(event,current)
             end
         end
         local banish=state.banishCast
-        if banish and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
+        if banish and not banish.observedOnly and payload.capability=="cast_spell" and guid(event.receipt.action_id) and
            (not banish.actionId or banish.actionId==event.receipt.action_id) and
            (payload.policy_request_id==banish.request or not payload.policy_request_id and banish.actionId==event.receipt.action_id) and
            (payload.target_guid==banish.target and payload.spell_id==banish.spell or
@@ -804,10 +804,25 @@ local function refresh(obs)
         local aura=banish_aura(target)
         if observed_dead(target) then state.banishCast=nil
         elseif aura and aura.casterGuid==obs.selfGuid and aura.spellId==cast.spell and
-           later_revision(target.visibleAuras.revision,cast.before) then
+           later_revision(target.visibleAuras.revision,cast.revision or cast.before) then
             cast.slot,cast.revision=aura.slot or 0,target.visibleAuras.revision
         elseif not aura and banish_cleared(target and target.visibleAuras,cast.slot,cast.revision) then
             state.banishCast=nil
+        end
+    end
+    -- A received owned aura can predate this policy's cast record. Keep that
+    -- observation in the same single-Banish custody until positive retirement;
+    -- missing/stale snapshots cannot authorize a second cast.
+    if (not banish_here(state.banishCast,obs) or state.banishCast.refused and state.banishCast.slot==nil) and
+       type(obs.sessionId)=="string" and #obs.sessionId>0 and
+       guid(obs.selfGuid) and guid(obs.visitId) then
+        for target,npc in pairs(obs.targets or {}) do
+            local aura=banish_aura(npc)
+            if guid(target) and not observed_dead(npc) and aura and aura.casterGuid==obs.selfGuid then
+                state.banishCast={observedOnly=true,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+                    target=target,spell=aura.spellId,slot=aura.slot or 0,revision=npc.visibleAuras.revision}
+                break
+            end
         end
     end
     local requests = {}
@@ -1188,7 +1203,11 @@ local function import_state(saved)
            row.controlPending ~= nil and not spell_id(row.controlPending) then return false end
     end
     local banish=saved.data.banishCast
-    if banish and (type(banish)~="table" or type(banish.id)~="string" or type(banish.request)~="string" or
+    if banish and (type(banish)~="table" or
+       banish.observedOnly~=nil and type(banish.observedOnly)~="boolean" or
+       banish.observedOnly and (banish.id~=nil or banish.request~=nil or banish.actionId~=nil or
+           banish.outcome~=nil or banish.refused~=nil or banish.before~=nil or banish.slot==nil) or
+       not banish.observedOnly and (type(banish.id)~="string" or type(banish.request)~="string") or
        type(banish.sessionId)~="string" or not guid(banish.selfGuid) or not guid(banish.visitId) or
        not guid(banish.target) or not spell_id(banish.spell) or banish.actionId and not guid(banish.actionId) or
        banish.slot~=nil and (type(banish.slot)~="number" or banish.slot<0 or banish.slot>255 or banish.slot%1~=0 or
