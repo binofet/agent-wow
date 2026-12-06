@@ -11,6 +11,15 @@ func (s *Service) gearContextLocked() *inventoryv1.GearContext {
 	if !s.known {
 		return out
 	}
+	out.SkillsKnown, out.SkillsRevision = s.view.w.SelfSkillsKnown, s.view.w.SelfSkillsRevision
+	if _, known := ownedSkills(s.view.w); known {
+		out.SkillsComplete = true
+		for _, row := range s.view.w.SelfSkills {
+			if row.SkillId != 0 {
+				out.Skills = append(out.Skills, row)
+			}
+		}
+	}
 	self := s.view.w.GetSelf()
 	out.ClassKnown, out.ClassId = self.GetClassKnown(), self.GetClassId()
 	out.RaceKnown, out.RaceId = self.GetRaceKnown(), self.GetRaceId()
@@ -27,6 +36,11 @@ func (s *Service) gearContextLocked() *inventoryv1.GearContext {
 			add(item.Entry)
 		}
 	}
+	for _, bag := range s.view.w.InventoryBags {
+		if bag != nil && bag.ContainerGuid != 0 && bag.MetadataKnown {
+			add(bag.Entry)
+		}
+	}
 	if equipment, known := equipmentView(s.view); known {
 		for _, item := range equipment {
 			if item.ItemGuid != 0 && item.MetadataKnown {
@@ -34,6 +48,7 @@ func (s *Service) gearContextLocked() *inventoryv1.GearContext {
 			}
 		}
 	}
+	out.References = gearReferences(s.view.w, out.Templates, nil)
 	return out
 }
 
@@ -43,7 +58,7 @@ func gearTemplate(m itemMetadata) *inventoryv1.GearTemplate {
 		Resistances: append([]uint32(nil), m.resistances[:]...), ArmorComparisonKnown: !m.specialArmor,
 		Flags: m.flags, Flags2: m.flags2, HasSpell: m.hasSpell, ScalingDistribution: m.scalingDistribution, ScalingValue: m.scalingValue, RequiredLevel: m.requiredLevel}
 	if m.known {
-		row.QueryProperties = &inventoryv1.GearQueryProperties{Known: true, AllowableClass: m.allowableClass, AllowableRace: m.allowableRace, ItemLevel: m.prefixWords[9], RequiredSkill: m.requiredSkill, RequiredSkillRank: m.requiredSkillRank, RequiredSpell: m.requiredSpell, RequiredHonorRank: m.requiredHonorRank, RequiredCityRank: m.requiredCityRank, RequiredReputationFaction: m.requiredReputationFaction, RequiredReputationRank: m.requiredReputationRank, MaxCount: m.maxCount, Stackable: m.stackable, ContainerSlots: m.containerSlots, Bonding: m.bonding, ItemSet: m.itemSet, ItemLimitCategory: m.itemLimitCategory, SocketColors: append([]uint32(nil), m.socketColors[:]...), SocketBonus: m.socketBonus, GemProperties: m.gemProperties, BlockValue: m.tailWords[7], Area: m.tailWords[12], Map: m.tailWords[13], BagFamily: m.bagFamily, Duration: m.duration, StartQuest: m.startQuest, LockId: m.lockID, PrefixWords: append([]uint32(nil), m.prefixWords[:]...), TrailingWords: append([]uint32(nil), m.tailWords[:]...)}
+		row.QueryProperties = &inventoryv1.GearQueryProperties{Known: true, AllowableClass: m.allowableClass, AllowableRace: m.allowableRace, ItemLevel: m.prefixWords[9], RequiredSkill: m.requiredSkill, RequiredSkillRank: m.requiredSkillRank, RequiredSpell: m.requiredSpell, RequiredHonorRank: m.requiredHonorRank, RequiredCityRank: m.requiredCityRank, RequiredReputationFaction: m.requiredReputationFaction, RequiredReputationRank: m.requiredReputationRank, MaxCount: m.maxCount, Stackable: m.stackable, ContainerSlots: m.containerSlots, Bonding: m.bonding, ItemSet: m.itemSet, ItemLimitCategory: m.itemLimitCategory, SocketColors: append([]uint32(nil), m.socketColors[:]...), SocketBonus: m.socketBonus, GemProperties: m.gemProperties, BlockValue: m.tailWords[9], Area: m.tailWords[12], Map: m.tailWords[13], BagFamily: m.bagFamily, Duration: m.duration, StartQuest: m.startQuest, LockId: m.lockID, PrefixWords: append([]uint32(nil), m.prefixWords[:]...), TrailingWords: append([]uint32(nil), m.tailWords[:]...)}
 	}
 	row.RangeModifier, row.AmmoType = m.rangeModifier, m.ammoType
 	row.ComparisonPropertiesKnown = m.known && m.comparisonKnown

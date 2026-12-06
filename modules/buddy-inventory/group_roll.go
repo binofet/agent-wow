@@ -299,6 +299,16 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 			entries[row.Entry] = true
 		}
 	}
+	for _, bag := range w.InventoryBags {
+		if bag != nil && bag.ContainerGuid != 0 && bag.MetadataKnown {
+			entries[bag.Entry] = true
+		}
+		for _, item := range bag.GetSlots() {
+			if item != nil && item.ItemGuid != 0 && item.MetadataKnown {
+				entries[item.Entry] = true
+			}
+		}
+	}
 	ids := make([]uint32, 0, len(entries))
 	for id := range entries {
 		ids = append(ids, id)
@@ -331,6 +341,7 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 				}
 			}
 		}
+		fresh.References = gearReferences(w, fresh.GearTemplates, fresh.Offers)
 	}
 	s.mu.Unlock()
 	fresh.Player, fresh.EquipmentKnown, fresh.EquipmentRevision, fresh.Equipment = out.Player, out.EquipmentKnown, out.EquipmentRevision, out.Equipment
@@ -339,6 +350,7 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 	if fresh.VisitId != w.VisitRevision || fresh.Reason != "" {
 		fresh.Player, fresh.Equipment, fresh.Skills, fresh.Metadata = nil, nil, nil, nil
 		fresh.GearTemplates = nil
+		fresh.References = nil
 		fresh.GearPlacements, fresh.InventoryBags = nil, nil
 		fresh.InventoryKnown, fresh.InventoryRevision = false, 0
 		fresh.EquipmentKnown, fresh.SkillsKnown, fresh.SkillsComplete = false, false, false
