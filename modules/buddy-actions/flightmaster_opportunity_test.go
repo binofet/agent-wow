@@ -166,6 +166,9 @@ func TestFlightmasterOpportunityRereadsTheFollowedOwnerAtGroundArrival(t *testin
 	for _, mode := range []string{"current", "disappeared", "separated", "combat", "different_owner", "new_map"} {
 		t.Run(mode, func(t *testing.T) {
 			x := walkedToFlightmaster(t)
+			// This fixture follows player33; configure that immutable identity
+			// rather than treating an arbitrary World owner as authoritative.
+			x.s.ownerGUID = 33
 			w := x.f.world
 			w.Owner = proto.Clone(w.Self).(*worldv1.PlayerState)
 			w.Owner.Guid, w.Owner.X, w.Owner.Y, w.Owner.Z = 33, x.s.pos.x, x.s.pos.y, x.s.pos.z

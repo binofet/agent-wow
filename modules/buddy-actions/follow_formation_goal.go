@@ -37,7 +37,7 @@ func (s *Service) SetFollowFormation(ctx context.Context, r *actionsv1.FollowFor
 		return nil, status.Error(codes.PermissionDenied, "current attached encounter host required")
 	}
 	current := func() bool {
-		return s.hasPolicyEncounterAccessLocked(ctx) && !s.closed && !s.independent && r.SessionId == s.sessionID && r.SelfGuid == s.selfGUID &&
+		return s.hasPolicyEncounterAccessLocked(ctx) && !s.closed && !s.independent && r.OwnerGuid == s.ownerGUID && r.SessionId == s.sessionID && r.SelfGuid == s.selfGUID &&
 			r.VisitId == s.encounterVisit.revision && r.FollowRevision == s.followRevision
 	}
 	if !current() {
@@ -100,7 +100,7 @@ func (s *Service) SetFollowFormation(ctx context.Context, r *actionsv1.FollowFor
 // legacy Follow toggle. Every packet rechecks this after dependency callbacks.
 func (s *Service) boundFollowFormationGoalLocked(goal followFormationGoal, w *worldv1.SnapshotResponse) bool {
 	return goal == s.followGoal && goal.target.Valid && s.now().Before(goal.until) && !s.independent &&
-		goal.sessionID == s.sessionID && goal.self == s.selfGUID &&
+		goal.sessionID == s.sessionID && goal.self == s.selfGUID && goal.owner == s.ownerGUID &&
 		goal.hostEpoch == s.hostEncounterEpoch && goal.followRevision == s.followRevision &&
 		goal.visit == s.encounterVisit.revision && s.hostEncounterActiveLocked() && s.matchesCurrentEncounterVisitLocked(w)
 }

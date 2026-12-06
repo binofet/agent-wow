@@ -176,7 +176,7 @@ func (s *Service) healingOptionsLocked(w *worldv1.SnapshotResponse, onlineMember
 				continue
 			}
 			out.Patients = append(out.Patients, &actionsv1.HealingPatient{Guid: p.Guid, Health: p.Health, MaxHealth: p.MaxHealth,
-				Distance: s.healDistanceLocked(self, p), IsOwner: p.Guid == ownerGUID, UnderAttack: observedHealingAttack(w, p)})
+				Distance: s.healDistanceLocked(self, p), IsOwner: p.Guid == s.ownerGUID, UnderAttack: observedHealingAttack(w, p)})
 		}
 	}
 	return out
