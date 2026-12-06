@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -213,7 +214,23 @@ func TestWarriorTauntsWitnessedSecondAttackerWithoutSwitchingKillTarget(t *testi
 			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: id, Outcome: behavior.ActionUnknown}}); err != nil {
 				t.Fatal(err)
 			}
-			p.expectNoAction(p.observe(obs))
+			next := p.decide(p.observe(obs))
+			approach, _ := next.Output["action"].(map[string]any)
+			if approach["capability"] != "approach_target" || approach["targetGuid"] != fallbackGUID(fallbackNPC) || next.Output["focusGuid"] != fallbackGUID(fallbackNPC) {
+				t.Fatal("UNKNOWN Taunt suppressed defense or replaced the kill target", next.Output)
+			}
+			wantUnknown := behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: id, Outcome: behavior.ActionUnknown,
+				Action: map[string]any{"capability": "cast_spell", "sessionId": obs.SessionId, "selfGuid": "4",
+					"visitId": fallbackGUID(obs.VisitId), "targetGuid": fallbackGUID(attacker), "spellId": float64(355)}}
+			assertUnchangedPolicyUnknown(t, p.host, wantUnknown)
+			if _, err := p.host.ReserveAction(d); !errors.Is(err, behavior.ErrFenced) {
+				t.Fatal("original Taunt decision could be replayed", err)
+			}
+			approachID, err := p.host.ReserveAction(next)
+			if err != nil || approachID == id {
+				t.Fatal("fresh defense did not get independent custody", approachID, err)
+			}
+			assertUnchangedPolicyUnknown(t, p.host, wantUnknown)
 		})
 	}
 }
@@ -347,10 +364,8 @@ func TestWarriorTankChoosesClapAndCleaveWithSeparateReceipts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	id := reserve(first)
-	receipt(id, behavior.ActionUnknown, 8205, "0", false)
-	p.expectNoAction(p.observe(obs))
-	receipt(id, behavior.ActionSettledUnverified, 8205, "0", true)
+	clapID := reserve(first)
+	receipt(clapID, behavior.ActionUnknown, 8205, "0", false)
 	second := p.decide(p.observe(obs))
 	cleave, _ := second.Output["action"].(map[string]any)
 	targets, _ = cleave["targets"].(map[string]any)
@@ -358,11 +373,43 @@ func TestWarriorTankChoosesClapAndCleaveWithSeparateReceipts(t *testing.T) {
 		targets["mask"] != float64(2) || targets["objectGuid"] != cleave["targetGuid"] {
 		t.Fatal("expected a learned Cleave on the active swing during the global cooldown", second.Output)
 	}
-	id = reserve(second)
-	receipt(id, behavior.ActionUnknown, 11608, fallbackGUID(fallbackNPC), false)
-	p.expectNoAction(p.observe(obs))
-	receipt(id, behavior.ActionSettledUnverified, 11608, fallbackGUID(fallbackNPC), false)
+	wantClap := behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: clapID, Outcome: behavior.ActionUnknown,
+		Action: map[string]any{"capability": "cast_spell", "sessionId": obs.SessionId, "selfGuid": "4",
+			"visitId": fallbackGUID(obs.VisitId), "targetGuid": "4", "spellId": float64(8205)}}
+	assertUnchangedPolicyUnknown(t, p.host, wantClap)
+	if _, err := p.host.ReserveAction(first); !errors.Is(err, behavior.ErrFenced) {
+		t.Fatal("original Thunder Clap decision could be replayed", err)
+	}
+	cleaveID := reserve(second)
+	if cleaveID == clapID {
+		t.Fatal("Cleave reused the UNKNOWN Thunder Clap reservation")
+	}
+	receipt(cleaveID, behavior.ActionUnknown, 11608, fallbackGUID(fallbackNPC), false)
 	out := p.decide(p.observe(obs)).Output
+	// A fresh decision may intentionally choose the same button again. It is
+	// not a replay of the original reservation and must not resolve either cast.
+	if a, _ := out["action"].(map[string]any); a["capability"] != "cast_spell" || a["spellId"] != float64(11608) ||
+		a["targetGuid"] != fallbackGUID(fallbackNPC) || a["observationSequence"] == cleave["observationSequence"] {
+		t.Fatal("UNKNOWN pack casts suppressed a distinct current Cleave decision", out)
+	}
+	if _, err := p.host.ReserveAction(second); !errors.Is(err, behavior.ErrFenced) {
+		t.Fatal("original Cleave decision could be replayed", err)
+	}
+	wantCleave := behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: cleaveID, Outcome: behavior.ActionUnknown,
+		Action: map[string]any{"capability": "cast_spell", "sessionId": obs.SessionId, "selfGuid": "4",
+			"visitId": fallbackGUID(obs.VisitId), "targetGuid": fallbackGUID(fallbackNPC), "spellId": float64(11608)}}
+	assertUnchangedPolicyUnknown(t, p.host, wantClap)
+	assertUnchangedPolicyUnknown(t, p.host, wantCleave)
+	// The correlated Clap GO settles only that operation without inventing an
+	// effect or consuming the independent next-swing UNKNOWN.
+	receipt(clapID, behavior.ActionSettledUnverified, 8205, "0", true)
+	out = p.decide(p.observe(obs)).Output
+	assertUnchangedPolicyUnknown(t, p.host, wantCleave)
+	if p.host.Status().Pending != 1 {
+		t.Fatal("Clap settlement changed the independent Cleave custody", p.host.Outstanding())
+	}
+	receipt(cleaveID, behavior.ActionSettledUnverified, 11608, fallbackGUID(fallbackNPC), false)
+	out = p.decide(p.observe(obs)).Output
 	if a, _ := out["action"].(map[string]any); a["capability"] == "cast_spell" {
 		t.Fatal("replayed an unresolved next swing", out)
 	}

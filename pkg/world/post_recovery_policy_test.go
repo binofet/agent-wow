@@ -2,9 +2,11 @@ package world
 
 import (
 	"context"
+	"errors"
 	classassets "github.com/agent-wow/agent-wow/behaviors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -78,19 +80,29 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := p.host.ReserveAction(heal); !errors.Is(err, behavior.ErrFenced) {
+		t.Fatal("original heal decision could be replayed", err)
+	}
 	healPayload := map[string]any{"capability": "heal", "target_guid": key, "spell_id": action["spellId"]}
 	receive(id, behavior.ActionUnknown, healPayload)
 	if _, err = p.host.Reload(context.Background(), withClassModules(source+"\n-- same-body resource recovery"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
+	// Fresh full health does not establish this heal's effect or settle its
+	// UNKNOWN. The same Lua item policy may still begin a distinct finite rest.
 	self.Health, patient.Health = 100, 100
-	if held := step(); held.Output["action"] != nil || p.host.Status().Pending != 1 {
-		t.Fatal("actual life or reload erased unknown heal custody", held.Output, p.host.Status())
-	}
-	// Settle uncertainty without inventing our own healing effect. Fresh public
-	// health is already full and the same Lua item policy now chooses the drink.
-	receive(id, behavior.ActionSettledUnverified, healPayload)
 	lease := step()
+	wantHeal := behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown,
+		Action: map[string]any{"capability": "heal", "sessionId": fallbackSession, "selfGuid": key,
+			"visitId": fallbackGUID(obs.VisitId), "targetGuid": key, "spellId": action["spellId"]}}
+	assertHealUnknown := func(total int) {
+		t.Helper()
+		pending := p.host.Outstanding()
+		if len(pending) != total || len(pending) == 0 || !reflect.DeepEqual(pending[0], wantHeal) {
+			t.Fatal("independent recovery changed the original UNKNOWN heal identity or outcome", pending, wantHeal)
+		}
+	}
+	assertHealUnknown(1)
 	request, _ := lease.Output["action"].(map[string]any)
 	if request["capability"] != "movement_owner" || request["mode"] != "acquire" {
 		t.Fatal("shared Lua mana policy did not begin its finite rest", lease.Output)
@@ -100,6 +112,10 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	if leaseID == id {
+		t.Fatal("rest reused the UNKNOWN heal reservation")
+	}
+	assertHealUnknown(2)
 	receive(leaseID, behavior.ActionConfirmed, map[string]any{"capability": "movement_owner", "mode": "acquire", "owner": owner,
 		"result": map[string]any{"token": "rest-after-life"}})
 	obs.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: owner, RemainingMs: 2000}
@@ -108,6 +124,7 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 	if item["capability"] != "consume" || item["spellId"] != float64(431) {
 		t.Fatal("post-life resource recovery used a separate native chooser", use.Output)
 	}
+	assertHealUnknown(1)
 	useID, err := p.host.ReserveAction(use)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +143,13 @@ func TestPostRecoverySharedLuaHealingDrinkAndDefenseKeepTheirCustody(t *testing.
 	// before its exact cast. Either action must serve that same shared target,
 	// never another drink or a native recovery wait.
 	defending := attack["capability"] == "offense" || attack["capability"] == "approach_target"
-	if !defending || attack["targetGuid"] != fallbackGUID(fallbackNPC) || p.host.Status().Pending != 0 {
+	if !defending || attack["targetGuid"] != fallbackGUID(fallbackNPC) {
 		t.Fatal("resource recovery suppressed defense or replayed unknown drink", defense.Output, p.host.Status())
 	}
+	assertHealUnknown(1)
+	defenseID, err := p.host.ReserveAction(defense)
+	if err != nil || defenseID == id || defenseID == useID {
+		t.Fatal("fresh defense could not reserve independently of the UNKNOWN heal and prior drink", defenseID, err)
+	}
+	assertHealUnknown(2)
 }

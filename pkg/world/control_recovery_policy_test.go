@@ -2,8 +2,10 @@ package world
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,19 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 )
+
+func assertUnchangedPolicyUnknown(t *testing.T, host *behavior.Session, want behavior.ActionReceipt) {
+	t.Helper()
+	for _, pending := range host.Outstanding() {
+		if pending.ActionID == want.ActionID {
+			if want.Outcome != behavior.ActionUnknown || !reflect.DeepEqual(pending, want) {
+				t.Fatal("independent action changed the original UNKNOWN identity or outcome", pending, want)
+			}
+			return
+		}
+	}
+	t.Fatal("original UNKNOWN disappeared", want, host.Outstanding())
+}
 
 func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *testing.T) {
 	source := readEncounterBundle(t)
@@ -52,6 +67,10 @@ func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	original := d
+	wantUnknown := behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown,
+		Action: map[string]any{"capability": "fear_break", "sessionId": fallbackSession, "selfGuid": fallbackGUID(obs.SelfGuid),
+			"visitId": fallbackGUID(obs.VisitId), "targetGuid": fallbackGUID(obs.SelfGuid), "spellId": float64(59752)}}
 	if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown,
 		Payload: map[string]any{"capability": "fear_break", "target_guid": obs.SelfGuid, "spell_id": 59752, "aura_revision": "1"}}}); err != nil {
 		t.Fatal(err)
@@ -59,8 +78,25 @@ func TestControlRecoverySharedPolicyRankTuningReloadAndHealingAfterControl(t *te
 	if _, err := host.Reload(context.Background(), withClassModules(edited+"\n-- retain own unknown source"), host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
-	if d := step(); d.Output["action"] != nil || host.Status().Pending != 1 {
-		t.Fatal("unknown control break lost custody", d.Output, host.Status())
+	d = step()
+	a, _ = d.Output["action"].(map[string]any)
+	if a["capability"] != "heal" || a["spellId"] != float64(6063) || a["targetGuid"] != "8" {
+		t.Fatal("UNKNOWN control break suppressed a distinct needed heal", d.Output)
+	}
+	assertUnchangedPolicyUnknown(t, host, wantUnknown)
+	if _, err := host.ReserveAction(original); !errors.Is(err, behavior.ErrFenced) {
+		t.Fatal("original control-break decision could be replayed", err)
+	}
+	healID, err := host.ReserveButtonPress(d)
+	if err != nil || healID == id {
+		t.Fatal("fresh healing press did not get independent custody", healID, err)
+	}
+	assertUnchangedPolicyUnknown(t, host, wantUnknown)
+	// This fixture does not dispatch the new heal; retiring that reservation
+	// must not claim either a healing effect or control-break success.
+	if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: healID, Outcome: behavior.ActionNotDispatched}}); err != nil {
+		t.Fatal(err)
 	}
 	// Native positive clearance settles unverified, never as own spell success.
 	if _, err := host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,

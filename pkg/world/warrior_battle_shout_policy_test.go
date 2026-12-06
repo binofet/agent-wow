@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -134,9 +135,34 @@ func TestWarriorBattleShoutWaitsForObservedAuraAcrossUnknownAndReload(t *testing
 		}
 	}
 	receipt(behavior.ActionUnknown)
-	p.expectNoAction(p.observe(obs))
+	wantUnknown := behavior.ActionReceipt{SessionID: obs.SessionId, ActionID: id, Outcome: behavior.ActionUnknown,
+		Action: map[string]any{"capability": "cast_spell", "sessionId": obs.SessionId, "selfGuid": "4",
+			"visitId": fallbackGUID(obs.VisitId), "targetGuid": "4", "spellId": float64(11550)}}
+	defend := func() behavior.Decision {
+		t.Helper()
+		next := p.decide(p.observe(obs))
+		a, _ := next.Output["action"].(map[string]any)
+		if a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackNPC) || next.Output["focusGuid"] != fallbackGUID(fallbackNPC) {
+			t.Fatal("UNKNOWN shout suppressed defense of the current target", next.Output)
+		}
+		assertUnchangedPolicyUnknown(t, p.host, wantUnknown)
+		return next
+	}
+	approach := defend()
+	if _, err := p.host.ReserveAction(d); !errors.Is(err, behavior.ErrFenced) {
+		t.Fatal("original shout decision could be replayed", err)
+	}
+	approachID, err := p.host.ReserveAction(approach)
+	if err != nil || approachID == id {
+		t.Fatal("distinct defensive approach did not get independent custody", approachID, err)
+	}
+	assertUnchangedPolicyUnknown(t, p.host, wantUnknown)
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: obs.SessionId, ActionID: approachID, Outcome: behavior.ActionNotDispatched}}); err != nil {
+		t.Fatal(err)
+	}
 	reloadShoutPolicy(t, p)
-	p.expectNoAction(p.observe(obs))
+	defend()
 	receipt(behavior.ActionSettledUnverified)
 	noShout := func() {
 		t.Helper()
