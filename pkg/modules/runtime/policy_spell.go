@@ -109,6 +109,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 	if capability == "equip_gear" {
 		return p.resolveGearEquip(action)
 	}
+	if capability == "equip_bag" {
+		return p.resolveOwnedEquipment(action, capability)
+	}
 	if capability == "loot_roll" {
 		return p.resolveRoll(action)
 	}

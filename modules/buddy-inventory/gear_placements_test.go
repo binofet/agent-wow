@@ -48,7 +48,7 @@ func TestGenericGearPlacementsCoverEveryWornSlotWithoutOwningAnOffer(t *testing.
 			w, eq, templates := placementWorld(t)
 			w.Self.ClassId = 9
 			m := itemMetadata{known: true, entry: 50120, class: c.class, subclass: c.sub, inventoryType: c.inv, allowableClass: ^uint32(0), allowableRace: ^uint32(0), stackable: 1}
-			rows := gearPlacements(w, m, eq, templates)
+			rows := gearPlacements(w, m, eq, templates, gripUnknown, nil)
 			if len(rows) != len(c.slots) {
 				t.Fatal("missing physical slots", rows)
 			}
@@ -68,18 +68,18 @@ func TestGenericGearPlacementsRetainDisplacementAndMechanicalReasons(t *testing.
 	eq[15].ItemGuid, eq[15].Entry, eq[15].MetadataKnown, eq[15].StackCount = oldPantsGUID, oldMain, true, 1
 	eq[16].ItemGuid, eq[16].Entry, eq[16].MetadataKnown, eq[16].StackCount = otherHandGUID, oldOff, true, 1
 	m := itemMetadata{known: true, entry: 50121, class: 2, subclass: 10, inventoryType: 17, allowableClass: ^uint32(0), allowableRace: ^uint32(0)}
-	p := gearPlacements(w, m, eq, templates)[0]
-	if p.MechanicalExecutable || p.BlockedReason != "two_hand_weapon_requires_known_empty_offhand" || len(p.Displaced) != 2 || p.Displaced[0].ItemGuid != oldPantsGUID || p.Displaced[1].ItemGuid != otherHandGUID {
+	p := gearPlacements(w, m, eq, templates, gripUnknown, nil)[0]
+	if !p.MechanicalExecutable || p.BlockedReason != "" || len(p.Displaced) != 2 || p.Displaced[0].ItemGuid != oldPantsGUID || p.Displaced[1].ItemGuid != otherHandGUID {
 		t.Fatal("two displaced items were hidden", p)
 	}
 	m.requiredLevel = w.Self.Level + 3
-	p = gearPlacements(w, m, eq, templates)[0]
+	p = gearPlacements(w, m, eq, templates, gripUnknown, nil)[0]
 	if p.BlockedReason != "item_required_level_not_met" || !p.ProficiencyKnown || p.RequiredProficiency != 136 || len(p.Displaced) != 2 {
 		t.Fatal("future level facts inferred eligible or lost", p)
 	}
 	m = itemMetadata{known: true, entry: 50122, class: 4, inventoryType: 11, flags: uniqueEquippedFlag, allowableClass: ^uint32(0), allowableRace: ^uint32(0)}
 	eq[11].ItemGuid, eq[11].Entry, eq[11].MetadataKnown, eq[11].StackCount = otherHandGUID, m.entry, true, 1
-	p = gearPlacements(w, m, eq, templates)[0]
+	p = gearPlacements(w, m, eq, templates, gripUnknown, nil)[0]
 	if p.MechanicalExecutable || p.BlockedReason != "unique_item_conflicts_with_paired_slot" {
 		t.Fatal("unique pair conflict lost", p)
 	}
@@ -87,7 +87,7 @@ func TestGenericGearPlacementsRetainDisplacementAndMechanicalReasons(t *testing.
 func TestGenericBagPlacementsDescribeActualContainersWithoutReplacingThem(t *testing.T) {
 	w, eq, templates := placementWorld(t)
 	m := itemMetadata{known: true, entry: 50123, class: 1, inventoryType: 18, containerSlots: 20, stackable: 1, allowableClass: ^uint32(0), allowableRace: ^uint32(0)}
-	rows := gearPlacements(w, m, eq, templates)
+	rows := gearPlacements(w, m, eq, templates, gripUnknown, nil)
 	if len(rows) != 4 {
 		t.Fatal(rows)
 	}
@@ -96,12 +96,12 @@ func TestGenericBagPlacementsDescribeActualContainersWithoutReplacingThem(t *tes
 		if p.EquipmentSlot != uint32(19+i) || p.IncumbentItemGuid != old.ContainerGuid {
 			t.Fatal("bag identity lost", p)
 		}
-		if old.ContainerGuid != 0 && (p.MechanicalExecutable || p.BlockedReason != "occupied_bag_replacement_requires_supported_operation" || len(p.Displaced) != 1) {
+		if old.ContainerGuid != 0 && (!p.MechanicalExecutable || p.BlockedReason != "" || len(p.Displaced) != 1) {
 			t.Fatal("occupied bag silently replaced", p)
 		}
 	}
 	w.InventoryKnown = false
-	for _, p := range gearPlacements(w, m, eq, templates) {
+	for _, p := range gearPlacements(w, m, eq, templates, gripUnknown, nil) {
 		if p.MechanicalExecutable || p.BlockedReason != "complete_current_bag_layout_required" {
 			t.Fatal("unknown bag contents admitted", p)
 		}
