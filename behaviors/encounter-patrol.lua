@@ -78,6 +78,11 @@ local function motion_hint(unit)
     local flags=unit.movementFlags
     return uint(flags) and (flags%256~=0 or math.floor(flags/0x08000000)%2==1)
 end
+M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30}
+local function setting(spec,key,fallback)
+    local v=type(spec)=="table" and spec[key]
+    return number(v) and v>0 and v or fallback
+end
 function M.decide(input)
     if type(input)~="table" then return {plan={phase="hold",reason="current_observation_required",gameEffectClaimed=false}} end
     local obs,spec=input.observation,input.specification
@@ -141,6 +146,16 @@ function M.decide(input)
         end
         return false
     end
+    local function nearby_uncertainty(p,radius)
+        local reach=(number(radius) and radius>0 and radius or 0)+
+            setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*
+            setting(spec,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000
+        return point(p) and intersects(p,p,reach)
+    end
+    local function recent_uncertainty(old,radius)
+        return old and input.nowMs>=old.atMs and input.nowMs-old.atMs<=spec.freshnessMs and
+            nearby_uncertainty(old,radius)
+    end
     local risks,unknown={},false
     if type(obs.targets)~="table" then return result("hold","creature_observation_required",interrupted_memory()) end
     for guid,unit in pairs(obs.targets) do
@@ -157,6 +172,7 @@ function M.decide(input)
             local sample=copy(unit)
             local sameSample=old and old.entry==unit.entry and unit.positionRevision==old.revision and point(sample) and distance(sample,old)==0
             local fresh=unit.positionKnown==true and point(sample) and decimal(unit.positionRevision) and
+                unit.positionInferred~=true and unit.positionEstimated~=true and
                 uint(age) and age<=spec.freshnessMs and age<=input.nowMs and uint(unit.entry) and unit.entry>0
             if sameSample and input.nowMs-old.atMs>spec.freshnessMs then fresh=false end
             local rejected=old and (old.entry~=unit.entry or
@@ -164,7 +180,8 @@ function M.decide(input)
                     old.revision==unit.positionRevision and point(sample) and distance(sample,old)~=0 or
                     newer(unit.positionRevision,old.revision) and uint(age) and input.nowMs-age<=old.atMs))
             if rejected then
-                memory.tracks[guid]=interrupted(old);unknown=true
+                memory.tracks[guid]=interrupted(old)
+                unknown=unknown or fresh and nearby_uncertainty(sample,radius) or recent_uncertainty(old,radius)
             elseif fresh then
                 local current=sample
                 current.revision,current.entry,current.atMs=unit.positionRevision,unit.entry,input.nowMs-age
@@ -180,7 +197,7 @@ function M.decide(input)
                 current.ambiguous=old and old.ambiguous or false
                 if moved then current.moving=true end
                 local knownRadius=number(radius) and radius>0
-                if current.moving and not knownRadius then unknown=true end
+                if current.moving and not knownRadius and nearby_uncertainty(current,radius) then unknown=true end
                 if current.moving and knownRadius then
                     if intersects(current,current,radius) then current.exposed=true
                     elseif moved and intersects(old,current,radius) then
@@ -188,35 +205,39 @@ function M.decide(input)
                         current.ambiguous=true
                     end
                 end
-                if current.ambiguous and not current.exposed then unknown=true end
+                if current.ambiguous and not current.exposed and nearby_uncertainty(current,radius) then unknown=true end
                 if current.exposed then
-                    if not knownRadius then unknown=true
+                    if not knownRadius then unknown=unknown or nearby_uncertainty(current,radius)
                     elseif moved or (sameSample or stop) and old.continuous and old.observedMotion==true then
                         risks[guid]={positionRevision=current.revision,previousPositionRevision=moved and old.revision or old.previousRevision}
-                    else unknown=true end
+                    elseif nearby_uncertainty(current,radius) then unknown=true end
                 end
                 current.observedMotion=moved or (sameSample or stop) and old.continuous and old.observedMotion==true or false
-                if current.moving and not current.observedMotion then unknown=true end
+                if current.moving and not current.observedMotion and nearby_uncertainty(current,radius) then unknown=true end
                 current.previousRevision=moved and old.revision or same and old.previousRevision or nil
                 memory.tracks[guid]=current
             elseif old then
                 memory.tracks[guid]=interrupted(old)
-                if risk(old) or old.moving then unknown=true end
-            elseif motion_hint(unit) then unknown=true end
+                if (risk(old) or old.moving) and recent_uncertainty(old,radius) then unknown=true end
+            end
         elseif type(unit)=="table" and unit.present==true and unit.mapKnown==true and
                (unit.mapId or 0)==(obs.mapId or 0) and motion_hint(unit) and
                (unit.factionTemplateHostileToSelf==nil or unit.factionTemplateHostileToSelf==true and unit.aliveKnown~=true) then
             if old then memory.tracks[guid]=interrupted(old) end
-            unknown=true
+            local age=tonumber(unit.positionAgeMs)
+            if unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and
+               decimal(unit.positionRevision) and uint(age) and age<=spec.freshnessMs and age<=input.nowMs and
+               (not old or unit.positionRevision~=old.revision or input.nowMs-old.atMs<=spec.freshnessMs) and
+               nearby_uncertainty(copy(unit),(input.clearances or {})[guid]) then unknown=true end
         elseif old and not (type(unit)=="table" and unit.present==true and unit.aliveKnown==true and unit.alive==false) then
             memory.tracks[guid]=interrupted(old)
-            if risk(old) or old.moving then unknown=true end
+            if (risk(old) or old.moving) and recent_uncertainty(old,(input.clearances or {})[guid]) then unknown=true end
         end
     end
     for guid,old in pairs(prior.tracks) do
         if record(old) and not (input.engaged or {})[guid] and not obs.targets[guid] then
             memory.tracks[guid]=interrupted(old)
-            if risk(old) or old.moving then unknown=true end
+            if (risk(old) or old.moving) and recent_uncertainty(old,(input.clearances or {})[guid]) then unknown=true end
         end
     end
     if input.inCombat==true then return result("current_encounter","observed_fight_or_control_survivor",memory) end
@@ -233,11 +254,6 @@ end
 -- The same patrol module also keeps continuous received-pose evidence. This
 -- runs at observation ingress, including while decisions are busy or fighting.
 -- Linear projections below are predictions, never an observed route/pack.
-M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30}
-local function setting(spec,key,fallback)
-    local v=type(spec)=="table" and spec[key]
-    return number(v) and v>0 and v or fallback
-end
 local function track_scope(obs)
     if type(obs)~="table" or type(obs.sessionId)~="string" or obs.sessionId=="" or
        not decimal(obs.selfGuid) or not decimal(obs.visitId) or not uint(obs.mapId or 0) then return end
@@ -423,8 +439,10 @@ function M.monitor(input)
                 end
             end
         end
+        -- A cached movement flag cannot make an expired pose spatially current.
+        -- Keep its unknown evidence above, but require a usable source position.
         if row.kind=="creature" and unit and unit.present==true and unit.alive==true and unit.attackable==true and
-           unit.factionTemplateHostileToSelf==true and not e.engaged and e.direction=="unknown" and motion_hint(unit) and
+           unit.factionTemplateHostileToSelf==true and not e.engaged and e.direction=="unknown" and current(row) and motion_hint(unit) and
            unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
             local radius=(input.clearances or {})[id]
             if number(radius) then
@@ -458,8 +476,9 @@ function M.spatial(input)
         local least
         for id,e in pairs(monitor.entities) do
             local unit=(obs.targets or {})[id]
+            -- Stale/invalid mover positions stay in telemetry, not geometry.
             if unit and unit.present==true and unit.alive==true and unit.attackable==true and
-               unit.factionTemplateHostileToSelf==true and not e.engaged then
+               unit.factionTemplateHostileToSelf==true and not e.engaged and e.referenceUsable then
                 local tracked=memory.entities[id]
                 local radius=(input.clearances or {})[id]
                 if not number(radius) then return end
