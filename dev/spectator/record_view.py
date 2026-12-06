@@ -527,9 +527,12 @@ def prepare(env, video):
     shutil.copytree(ADDON, addon_copy)
     open_recount = "true" if args.ui_source is not None else "false"
     capture_screenshot = "false" if OWNED_WINDOW or OFFSCREEN else "true"
+    hide_controls = "true" if OFFSCREEN else "false"
+    recount_placement = '"bottom-right"' if OFFSCREEN else "nil"
     (addon_copy / "RecorderCamera.lua").write_text(
         f'WarcraftBuddyRecorderCamera = {{ zoomOut = {args.camera_zoom_out}, orbit = "{args.camera_orbit}", '
-        f'openRecount = {open_recount}, captureScreenshot = {capture_screenshot} }}\n'
+        f'openRecount = {open_recount}, captureScreenshot = {capture_screenshot}, '
+        f'hideControls = {hide_controls}, recountPlacement = {recount_placement} }}\n'
     )
     (WORK / "WTF").mkdir()
     config = (TEMPLATE / "WTF/Config.wtf").read_text()

@@ -50,6 +50,8 @@ startup:SetScript("OnEvent", function(_, event)
         return
     end
 
+    local settings = WarcraftBuddyRecorderCamera
+    local hideControls = settings and settings.hideControls == true
     local panel = CreateFrame("Frame", nil, UIParent)
     panel:SetSize(440, 56)
     panel:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 28, -102)
@@ -58,6 +60,9 @@ startup:SetScript("OnEvent", function(_, event)
     local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", panel, "TOPLEFT")
     title:SetText(live and ("Watching " .. UnitName("player") .. " live") or "Spectator camera")
+    if hideControls then
+        title:Hide()
+    end
 
     local stopOrbit
     local function stopCameraOrbit()
@@ -91,6 +96,10 @@ startup:SetScript("OnEvent", function(_, event)
         control:SetPoint("TOPLEFT", panel, "TOPLEFT", offset, -28)
         control:SetText(label)
         control:SetScript("OnClick", action)
+        if hideControls then
+            -- The transparent panel still drives the startup orbit timer.
+            control:Hide()
+        end
     end
 
     local function zoomOut(amount)
@@ -108,7 +117,6 @@ startup:SetScript("OnEvent", function(_, event)
     button("Orbit left", 220, function() orbitLeft() end)
     button("Orbit right", 330, function() orbitRight() end)
 
-    local settings = WarcraftBuddyRecorderCamera
     if settings then
         startRecorderCamera = function()
             local function checkpoint()
@@ -120,8 +128,16 @@ startup:SetScript("OnEvent", function(_, event)
                     if settle <= 0 then
                         startup:SetScript("OnUpdate", nil)
                         if settings.openRecount and Recount and Recount.MainWindow then
-                            Recount.MainWindow:SetClampedToScreen(true)
-                            Recount.MainWindow:Show()
+                            local window = Recount.MainWindow
+                            window:SetClampedToScreen(true)
+                            window:Show()
+                            if settings.recountPlacement == "bottom-right" then
+                                window:ClearAllPoints()
+                                window:SetPoint("BOTTOMRIGHT", UIParent, "BOTTOMRIGHT", -16, 150)
+                                if type(window.SavePosition) == "function" then
+                                    window:SavePosition()
+                                end
+                            end
                         end
                         if settings.captureScreenshot ~= false then
                             Screenshot()

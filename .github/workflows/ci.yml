@@ -127,7 +127,8 @@ jobs:
         run: |
           test -x "$WB_TEST_XVFB"
           python3 -B dev/test_spectator_desktop_capture.py -v
-          python3 -B dev/test_spectator_recorder.py SpectatorUIProfileTest -v
+          python3 -B dev/test_spectator_recorder.py SpectatorUIProfileTest SpectatorPackageTest.test_offscreen_presentation_settings_keep_visible_controls_available -v
+          python3 -B dev/test_spectator_addon.py -v
 
       - name: Build and test offscreen graphics backend
         if: matrix.partition == 'core'
