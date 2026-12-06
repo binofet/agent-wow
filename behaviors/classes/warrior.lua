@@ -282,6 +282,12 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   local a=action(family);if a then return a end
  end
 end
+-- Yield ordinary attacks to a safer tank anchor; keep reactive Taunt, Shield
+-- Block and Battle Shout ahead of spatial adjustment. Nothing is committed
+-- for an attack replaced by movement.
+function M.yields_to_reposition(action)
+ return proposed and proposed.action==action and proposed.family~=355 and proposed.family~=2565 and proposed.family~=6673
+end
 function M.commit(action)
  local request
  if proposed and proposed.action==action then

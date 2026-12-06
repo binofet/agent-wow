@@ -88,6 +88,10 @@ local function on_event(event)
         local obs = event.value
         observation = obs
         state.sequence = event.sequence
+        if patrol_policy and patrol_policy.observe then
+            state.patrolMotion=patrol_policy.observe({observation=obs,specification=intent.patrol,
+                nowMs=event.clock and event.clock.monotonicMs,sequence=event.sequence,memory=state.patrolMotion})
+        end
         if obs.worldObservationRevision then
             state.observation = nil
             if healing and host_can_decide(obs) and obs.healing and
@@ -1159,14 +1163,69 @@ local function movement_points(frame)
     return input
 end
 
+local function patrol_clearances(obs)
+    local clearances={}
+    if not encounter_movement_points then return clearances end
+    for _,member in ipairs(((obs.party or {}).group or {}).members or {}) do
+        local view={};for k,v in pairs(obs) do view[k]=v end
+        view.selfGuid=member.guid
+        for id,radius in pairs(encounter_movement_points.creature_clearances(view,{})) do
+            clearances[id]=math.max(clearances[id] or 0,radius)
+        end
+    end
+    return clearances
+end
+local function patrol_monitor(frame,current)
+    if not patrol_policy or not patrol_policy.monitor or not current then return end
+    return patrol_policy.monitor({observation=current,specification=intent.patrol,
+        nowMs=(frame.clock or {}).monotonicMs,sequence=state.sequence,memory=state.patrolMotion,
+        engaged=state.engaged,clearances=patrol_clearances(current)})
+end
+local function patrol_response(frame,current,out)
+    local monitor=patrol_monitor(frame,current)
+    out.patrolMonitor=monitor
+    if not monitor or not current or frame.input.kind~="encounter" or frame.input.observationSequence~=state.sequence or
+       not host_can_decide(current) or not current_visit(current) then return end
+    local action=out.action
+    local target=action and (action.targetGuid or (action.targets or {}).objectGuid)
+    local npc=target and (current.targets or {})[target]
+    local attack=action and (action.capability=="approach_target" or action.capability=="offense" or
+        action.capability=="melee_start" or action.capability=="cast_spell")
+    if monitor.holdNewPull and attack and npc and npc.attackable==true and npc.factionTemplateHostileToSelf==true and
+       not state.engaged[target] and npc.engaged~=true then
+        out.newPullHeld={reason="projected_patrol_conflict",observationSequence=state.sequence,gameEffectClaimed=false}
+        out.action,out.actionRequestId=nil,nil
+        return
+    end
+    if intent.role~="tank" or not patrol_policy.spatial then return end
+    local spatial=patrol_policy.spatial({observation=current,specification=intent.patrol,
+        monitor=monitor,memory=state.patrolMotion,clearances=patrol_clearances(current)})
+    out.patrolSpatial=spatial
+    local claim=out.encounterOwnership
+    local allowed=not action or npc and state.engaged[target] and
+        (action.capability=="approach_target" or action.capability=="offense" or action.capability=="melee_start") or
+        classes.yields_to_reposition and classes.yields_to_reposition(action,current)
+    if spatial.phase~="reposition" or not allowed or #frame.pending~=0 or state.settledAt==state.sequence or
+       not claim or claim.visitId~=current.visitId or claim.observationSequence~=state.sequence or
+       task_support_action or task_view and (task_view.hold or task_view.action) or
+       out.consumable and out.consumable.hold or spell_invocation and spell_invocation.pending() then return end
+    local step=movement and movement.anchor_step and movement.anchor_step(current,state.sequence,spatial.anchor)
+    if step then
+        out.action,out.actionRequestId=step,nil
+        out.followFormation,out.portalCatchup=nil,nil
+        spatial.phase="bounded_anchor_step_proposed"
+        spatial.turnsToTravelHeading=true;spatial.arrivalVerified=false
+    end
+end
+
 local function decide(frame)
     if observation and (observation.interaction or {}).owner=="recovery" then
-        return {phase="operator_recovery_hold"}
+        return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
     end
     if frame.input.kind=="movement_points" then
         local data=movement_points(frame)
         local phase=data and "observation_only" or observation and observation.groundEffectsSupported==true and "movement_point_input_unavailable" or "ground_effect_input_unavailable"
-        local out={movementPoints=data,movementPointStatus={phase=phase,inputAvailable=data~=nil,gameEffectClaimed=false}}
+        local out={patrolMonitor=patrol_monitor(frame,observation),movementPoints=data,movementPointStatus={phase=phase,inputAvailable=data~=nil,gameEffectClaimed=false}}
         local current=observation
         if current and owns_current_observation(current,{input={kind="encounter",observationSequence=frame.input.observationSequence}},(current.players or {})[current.selfGuid]) then
             out.encounterOwnership={visitId=current.visitId,observationSequence=state.sequence,
@@ -1182,6 +1241,7 @@ local function decide(frame)
     if commands and commands.ranged_stance and observation then ranged_config,ranged_status=commands.ranged_stance(observation,frame) end
     if spell_invocation then spell_invocation.capture(frame) end
     local out=decide_encounter(frame)
+    out.patrolMonitor=patrol_monitor(frame,policy_observation or observation)
     if transient_tasks and transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then
         if task_view and out.action and out.action==task_view.action then
             out.actionRequestId=transient_tasks.commit(task_view,out.action)
@@ -1318,6 +1378,7 @@ local function decide(frame)
         out.followFormation,out.portalCatchup=nil,nil
         if not transient_tasks.allow(task_view,current,out.action) then out.action=nil;out.actionRequestId=nil end
     end
+    patrol_response(frame,current,out)
     if shot_proposal and shot_proposal.action==out.action then state.pulseShot={key=shot_proposal.key,target=shot_proposal.target} end
     if commands and commands.ranged_finish then commands.ranged_finish(out.action) end
     if transient_tasks and task_view and task_view.action==out.action then

@@ -356,6 +356,38 @@ M.current_pose=pose
 -- in cloud_points; these are current-scope circles, not a native cloud sensor.
 -- No route/lease/controller is created. An ordinary bounded body input uses
 -- the same writer/physics checks and leaves the normal follow intent enabled.
+-- A short anchor-directed ground input reuses the combat body writer. Cleared
+-- space and the choice to move belong to encounter-patrol, never this actuator.
+function M.anchor_step(obs,sequence,anchor)
+    local self=(obs.players or {})[obs.selfGuid]
+    local nav=obs.navigation or {}
+    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or self.positionInferred==true or
+       self.mapKnown~=true or (self.mapId or 0)~=(obs.mapId or 0) or self.movementKnown~=true or self.moving==true or
+       nav.bodyMovementSupported~=true or nav.creatureClearancesSupported~=true or nav.motionUnconfirmed==true or
+       type(nav.movementOwner)~="table" or nav.movementOwner.active==true or
+       (obs.interaction or {}).owner and (obs.interaction or {}).owner~="" or (obs.recovery or {}).active or
+       not number(self.groundRunSpeed) or self.groundRunSpeed<=0 or not number(self.orientation or 0) or
+       not number(anchor.x) or not number(anchor.y) or not number(anchor.z) then return end
+    local dx,dy=anchor.x-(self.x or 0),anchor.y-(self.y or 0)
+    local d=math.sqrt(dx*dx+dy*dy)
+    if d<.05 or math.abs(anchor.z-(self.z or 0))>1 then return end
+    -- Constant-time atan2 without opening the Lua string/math libraries.
+    local lo,hi=0,1.5707963267948966
+    local ratio=math.abs(dx)/d
+    for _=1,24 do local mid=(lo+hi)/2;if math.cos(mid)>ratio then lo=mid else hi=mid end end
+    local heading=(lo+hi)/2
+    if dx<0 then heading=3.141592653589793-heading end
+    if dy<0 then heading=-heading end
+    local bearing=heading-(self.orientation or 0)
+    while bearing>3.141592653589793 do bearing=bearing-6.283185307179586 end
+    while bearing< -3.141592653589793 do bearing=bearing+6.283185307179586 end
+    local duration=math.min(200,math.floor(d/self.groundRunSpeed*1000))
+    if duration<1 then return end
+    return {capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,durationMs=duration,
+        jump=false,respectCreatureClearances=true}
+end
+
 function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHold)
     if type(points)~="table" or #frame.pending~=0 then return false end
     local self=(obs.players or {})[obs.selfGuid]
