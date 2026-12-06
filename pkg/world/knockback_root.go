@@ -24,6 +24,19 @@ type knockbackRootControl struct {
 	at          time.Time
 	entered     bool
 	writtenFrom *modv1.TransportScope
+	landing     *modv1.WorldPacket
+}
+
+// The owner retains the exact successful terminal write, never a measured-only
+// contact or a report from an earlier/replaced impulse. No pose clock is reset.
+func (e *engine) knockbackLandingCurrent(k *knockbackMotion) bool {
+	if e.impulse != k || !k.finished || k.landed == nil || !proto.Equal(e.ownMovementReport, k.landed) || !sameBodyScope(k.landed.TransportScope, e.transport.scope) {
+		return false
+	}
+	e.s.mu.RLock()
+	defer e.s.mu.RUnlock()
+	r := e.s.motionReports(k.source)
+	return r.order == k.source && r.land == k.landed
 }
 
 func (e *engine) knockbackRootSource(op uint16, body []byte, at time.Time) *knockbackMotion {
@@ -31,7 +44,7 @@ func (e *engine) knockbackRootSource(op uint16, body []byte, at time.Time) *knoc
 		return nil
 	}
 	k := e.impulse
-	if k == nil || k.finished || k.root != nil || k.firstFallFrame || k.source.GetOpcode() != opcode.SMSGMoveKnockBack || at.IsZero() || k.receivedAt.IsZero() || at.Before(k.receivedAt) || e.rates.entered || e.rates.overflow || e.transport.exhausted || e.taxiBody.active() {
+	if k == nil || k.finished && !e.knockbackLandingCurrent(k) || k.root != nil || k.firstFallFrame || k.source.GetOpcode() != opcode.SMSGMoveKnockBack || at.IsZero() || k.receivedAt.IsZero() || at.Before(k.receivedAt) || e.rates.entered || e.rates.overflow || e.transport.exhausted || e.taxiBody.active() {
 		return nil
 	}
 	guid, n := movementinfo.CanonicalMover(body)
@@ -47,7 +60,7 @@ func (e *engine) knockbackRootSource(op uint16, body []byte, at time.Time) *knoc
 }
 
 func (e *engine) knockbackRootCurrent(k *knockbackMotion, r *knockbackRootControl, requested *modv1.TransportScope) bool {
-	if e.impulse != k || k.finished || k.root != r || r.entered || k.contact == nil || e.transport.exhausted || e.rates.entered || e.rates.overflow || e.taxiBody.active() || !proto.Equal(requested, r.scope) {
+	if e.impulse != k || k.finished != (r.landing != nil) || r.landing != nil && (!e.knockbackLandingCurrent(k) || r.landing != k.landed) || k.root != r || r.entered || k.contact == nil || e.transport.exhausted || e.rates.entered || e.rates.overflow || e.taxiBody.active() || !proto.Equal(requested, r.scope) {
 		return false
 	}
 	return e.s.protocolKnockbackPoseCurrent(modsession.WithSelfBodyInput(context.Background()), r.scope, e.transport.scope)
@@ -73,6 +86,13 @@ func (e *engine) writeKnockbackRoot(k *knockbackMotion) error {
 	}
 	age = min(age, time.Duration(k.contact.Time)*time.Millisecond)
 	i := k.airborne(age)
+	if r.landing != nil {
+		var ok bool
+		i, ok = movementinfo.OwnFrame(r.landing.Payload, r.scope.SelfGuid)
+		if !ok {
+			return nil
+		}
+	}
 	i.Flags &^= 0x1ff
 	replyOp := uint32(opcode.CMSGForceMoveRootAck)
 	if r.op == opcode.SMSGForceMoveRoot {
@@ -82,6 +102,9 @@ func (e *engine) writeKnockbackRoot(k *knockbackMotion) error {
 		replyOp = opcode.CMSGForceMoveUnrootAck
 	}
 	i.Time = k.launch.Time + uint32(age.Milliseconds())
+	if r.landing != nil {
+		i.Time = e.timestamp()
+	}
 	wire, err := movementinfo.MoverFrame(r.scope.SelfGuid, i)
 	if err != nil {
 		return err
@@ -99,6 +122,9 @@ func (e *engine) writeKnockbackRoot(k *knockbackMotion) error {
 	}
 	e.rootControlWritten(r.op, r.writtenFrom, info)
 	k.lastScope, k.lastAge, k.rooted = e.transport.snapshot(), age, r.op == opcode.SMSGForceMoveRoot
+	if plainMovementInfo(info) {
+		e.movement.info = append([]byte(nil), info...)
+	}
 	k.root = nil
 	return nil
 }

@@ -88,63 +88,108 @@ func TestKnockbackRootAcknowledgesAndRetainsForcedLanding(t *testing.T) {
 
 func TestKnockbackRootKeepsFinalDrainAndUnknownWriteCustody(t *testing.T) {
 	for _, change := range []string{"control", "life", "unknown", "visit", "body", "partial", "harmless"} {
-		t.Run(change, func(t *testing.T) {
-			c, conn, k := measuredPostureFlight(t, 2)
-			prior := proto.Clone(c.e.ownMovementReport)
-			c.e.beforeScopedWrite = func() error {
-				c.e.beforeScopedWrite = nil
-				switch change {
-				case "control":
-					c.observe(opcode.SMSGClientControlUpdate, append(scopePackedGUID(99), 0))
-				case "life":
-					c.observe(opcode.SMSGUpdateObject, bodyValuesBlock(99, 0x18, 0))
-				case "unknown":
-					c.e.observeTransportScope(opcode.SMSGUpdateObject, []byte{0})
-				case "visit":
-					c.e.observeTransportScope(opcode.SMSGNewWorld, positionBody(429, 1, 2, 3, 0))
-				case "body":
-					c.e.s.state.Character.GUID = 100
-				case "partial":
-					conn.fail = true
-				case "harmless":
-					c.observe(opcode.SMSGStandstateUpdate, []byte{1})
+		for _, afterContact := range []bool{false, true} {
+			name := change
+			if afterContact {
+				name += "/after_contact"
+			}
+			t.Run(name, func(t *testing.T) {
+				c, conn, k := measuredPostureFlight(t, 2)
+				if afterContact {
+					k.start = time.Now().Add(-3 * time.Second)
+					if err := c.e.advanceKnockback(); err != nil || k.landed == nil {
+						t.Fatal("known contact absent", err)
+					}
 				}
-				return nil
-			}
-			before := conn.writes
-			_, err := c.e.handlePacket(packet{opcode: opcode.SMSGForceMoveRoot, body: binary.LittleEndian.AppendUint32(scopePackedGUID(99), 8), receivedAt: time.Now()})
-			if !proto.Equal(prior, c.e.ownMovementReport) || c.e.impulse != k {
-				t.Fatal("control replaced original input source")
-			}
-			if change == "harmless" {
-				if err != nil || conn.writes != before+1 || k.root != nil {
-					t.Fatal("positive classified drain stranded ACK", err, conn.opcodes)
+				prior := proto.Clone(c.e.ownMovementReport)
+				c.e.beforeScopedWrite = func() error {
+					c.e.beforeScopedWrite = nil
+					switch change {
+					case "control":
+						c.observe(opcode.SMSGClientControlUpdate, append(scopePackedGUID(99), 0))
+					case "life":
+						c.observe(opcode.SMSGUpdateObject, bodyValuesBlock(99, 0x18, 0))
+					case "unknown":
+						c.e.observeTransportScope(opcode.SMSGUpdateObject, []byte{0})
+					case "visit":
+						c.e.observeTransportScope(opcode.SMSGNewWorld, positionBody(429, 1, 2, 3, 0))
+					case "body":
+						c.e.s.state.Character.GUID = 100
+					case "partial":
+						conn.fail = true
+					case "harmless":
+						c.observe(opcode.SMSGStandstateUpdate, []byte{1})
+					}
+					return nil
 				}
-				c.e.s.mu.RLock()
-				known := c.e.s.bodyUpdates.rootKnown && c.e.s.bodyUpdates.rootActive
-				c.e.s.mu.RUnlock()
-				if !known {
-					t.Fatal("known ROOT mode lost after harmless final drain")
+				before := conn.writes
+				_, err := c.e.handlePacket(packet{opcode: opcode.SMSGForceMoveRoot, body: binary.LittleEndian.AppendUint32(scopePackedGUID(99), 8), receivedAt: time.Now()})
+				if !proto.Equal(prior, c.e.ownMovementReport) || c.e.impulse != k {
+					t.Fatal("control replaced original input source")
 				}
-				return
-			}
-			if change == "partial" {
-				if err == nil || modcb.PacketWasNotDispatched(err) || conn.writes != before+1 || k.root == nil || !k.root.entered {
-					t.Fatal("unknown ACK lost entered custody", err, conn.opcodes)
+				if change == "harmless" {
+					if err != nil || conn.writes != before+1 || k.root != nil {
+						t.Fatal("positive classified drain stranded ACK", err, conn.opcodes)
+					}
+					c.e.s.mu.RLock()
+					known := c.e.s.bodyUpdates.rootKnown && c.e.s.bodyUpdates.rootActive
+					c.e.s.mu.RUnlock()
+					if !known {
+						t.Fatal("known ROOT mode lost after harmless final drain")
+					}
+					return
 				}
-			} else if err != nil || conn.writes != before || k.root == nil || k.root.entered {
-				t.Fatal("changed body dispatched ACK", err, conn.opcodes)
-			}
-			before = conn.writes
-			conn.fail = false
-			if err := c.e.writeKnockbackRoot(k); err != nil || conn.writes != before {
-				t.Fatal("held/unknown original ACK replayed", err, conn.opcodes)
-			}
-			k.start = time.Now().Add(-3 * time.Second)
-			if err := c.e.advanceKnockback(); err != nil || conn.writes != before || c.e.s.readKnockback(k.source, true) != nil {
-				t.Fatal("unconfirmed ROOT allowed inferred landing", err, conn.opcodes)
-			}
-		})
+				if change == "partial" {
+					if err == nil || modcb.PacketWasNotDispatched(err) || conn.writes != before+1 || k.root == nil || !k.root.entered {
+						t.Fatal("unknown ACK lost entered custody", err, conn.opcodes)
+					}
+				} else if err != nil || conn.writes != before || k.root == nil || k.root.entered {
+					t.Fatal("changed body dispatched ACK", err, conn.opcodes)
+				}
+				before = conn.writes
+				conn.fail = false
+				if err := c.e.writeKnockbackRoot(k); err != nil || conn.writes != before {
+					t.Fatal("held/unknown original ACK replayed", err, conn.opcodes)
+				}
+				k.start = time.Now().Add(-3 * time.Second)
+				if err := c.e.advanceKnockback(); err != nil || conn.writes != before || c.e.s.readKnockback(k.source, true) != nil {
+					t.Fatal("unconfirmed ROOT allowed inferred landing", err, conn.opcodes)
+				}
+			})
+		}
+	}
+}
+
+func TestKnockbackRootUnrootAfterContactKeepsOnlyForcedOrigin(t *testing.T) {
+	c, conn, k := measuredPostureFlight(t, 2)
+	knockbackToWorld(t, c, opcode.SMSGForceMoveRoot, binary.LittleEndian.AppendUint32(scopePackedGUID(99), 8))
+	k.start = time.Now().Add(-3 * time.Second)
+	if err := c.e.advanceKnockback(); err != nil {
+		t.Fatal(err)
+	}
+	land := c.e.s.readKnockback(k.source, true)
+	i, ok := movementinfo.OwnFrame(land.GetPayload(), 99)
+	if !ok || i.Flags != 0x800 {
+		t.Fatal("rooted physical contact missing")
+	}
+	prior := proto.Clone(c.e.ownMovementReport)
+	c.e.s.started = time.Now().Add(-time.Duration(i.Time+8) * time.Millisecond)
+	before := conn.writes
+	knockbackToWorld(t, c, opcode.SMSGForceMoveUnroot, binary.LittleEndian.AppendUint32(scopePackedGUID(99), 9))
+	if conn.writes != before+1 || !proto.Equal(prior, c.e.ownMovementReport) {
+		t.Fatal("UNROOT replaced original physical source", conn.opcodes)
+	}
+	if p, _ := c.e.s.bodyInputReport(modsession.WithSelfBodyInput(context.Background()), ""); p != nil {
+		t.Fatal("protocol bridge granted old gameplay pose")
+	}
+	origin, reason := c.e.impulseOrigin(time.Now())
+	if reason != "" || origin.Time != i.Time || origin.X != i.X || origin.Y != i.Y || origin.Z != i.Z || origin.Flags&0x800 != 0 {
+		t.Fatal("forced origin changed old position/time or lost known mode", origin, reason)
+	}
+	before = conn.writes
+	knockbackToWorld(t, c, opcode.SMSGMoveKnockBack, impulseOrder(99, 10, .6, .8, 10, -6))
+	if c.e.impulse == nil || c.e.impulse == k || conn.writes != before+1 || c.e.impulse.rooted {
+		t.Fatal("next forced order lost original known UNROOT endpoint", conn.opcodes)
 	}
 }
 
