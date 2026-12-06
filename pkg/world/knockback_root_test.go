@@ -208,3 +208,42 @@ func TestKnockbackRootRequiresCanonicalCurrentOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestKnockbackRootModeSurvivesNextForcedOrder(t *testing.T) {
+	c, conn, k := measuredPostureFlight(t, 2)
+	knockbackToWorld(t, c, opcode.SMSGForceMoveRoot, binary.LittleEndian.AppendUint32(scopePackedGUID(99), 8))
+	before := conn.writes
+	knockbackToWorld(t, c, opcode.SMSGMoveKnockBack, impulseOrder(99, 9, .6, .8, 10, -6))
+	next := c.e.impulse
+	if next == nil || next == k || conn.writes != before+1 {
+		t.Fatal("second forced order was not admitted", conn.opcodes)
+	}
+	if next.launch.Flags&0x800 == 0 || next.launch.Flags&0x1ff != 0 {
+		t.Fatal("new forced order discarded acknowledged ROOT", next.launch.Flags)
+	}
+	order, err := movementinfo.DecodeKnockback(next.source.Payload)
+	launch, accepted := order.ReadAcknowledgement(c.e.s.readKnockback(next.source, false).GetPayload())
+	if err != nil || !accepted || launch != next.launch {
+		t.Fatal("Actions cannot decode the actual rooted launch acknowledgement", err, launch)
+	}
+	end := 500 * time.Millisecond
+	q := next.point(end)
+	contact, _ := movementinfo.MoverFrame(99, movementinfo.Info{Time: 500, X: q.X, Y: q.Y, Z: q.Z, Orientation: next.launch.Orientation})
+	c.e.s.acceptKnockbackContact(next.source, contact)
+	c.e.startKnockbackPlan()
+	next.start = time.Now().Add(-end)
+	if err := c.e.advanceKnockback(); err != nil {
+		t.Fatal(err)
+	}
+	land := c.e.s.readKnockback(next.source, true)
+	i, ok := movementinfo.OwnFrame(land.GetPayload(), 99)
+	if !ok || i.Flags != 0x800 {
+		t.Fatal("second forced landing dropped ROOT", i)
+	}
+	c.w.ConfigureSession(knockbackTestClient{c, true})
+	c.e.s.started = time.Now().Add(-time.Duration(i.Time+8) * time.Millisecond)
+	w, err := c.w.Snapshot(context.Background(), &worldv1.SnapshotRequest{})
+	if err != nil || !w.GetSelf().GetPositionKnown() {
+		t.Fatal("second rooted forced contact stayed unknown", err)
+	}
+}

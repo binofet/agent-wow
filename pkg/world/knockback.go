@@ -228,6 +228,10 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string)
 		}
 		q := k.point(age)
 		i := k.launch
+		i.Flags &^= 0x800
+		if k.rooted {
+			i.Flags |= 0x800
+		}
 		i.X, i.Y, i.Z = q.X, q.Y, q.Z
 		return i, ""
 	}
@@ -335,7 +339,7 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 	}
 	scope := e.transport.snapshot()
 	order := &modv1.WorldPacket{Opcode: opcode.SMSGMoveKnockBack, Payload: append([]byte(nil), body...), TransportScope: scope}
-	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, receivedAt: receivedAt, lastScope: scope}
+	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, receivedAt: receivedAt, lastScope: scope, rooted: launch.Flags&0x800 != 0}
 	e.s.mu.Lock()
 	e.s.knockbackReports = knockbackReports{order: order, ack: &modv1.WorldPacket{Opcode: opcode.CMSGMoveKnockBackAck, Payload: ack, TransportScope: scope}}
 	e.s.mu.Unlock()

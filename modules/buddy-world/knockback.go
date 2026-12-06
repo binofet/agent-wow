@@ -18,6 +18,8 @@ import (
 
 func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.WorldPacket, p observed, next *observations) {
 	bound := scopeMatchesSelf(packet.TransportScope, p, next.visitRevision)
+	rootedOrigin := bound && p.movementFlags&0x800 != 0 &&
+		(s.state.players[0].movementKnown || s.knockbackControlRevision != 0 && sameMotionVisit(s.knockback.GetTransportScope(), packet.TransportScope))
 	root := false
 	if bound && s.knockback.GetOpcode() == opcode.SMSGMoveKnockBack &&
 		(packet.Opcode == opcode.SMSGForceMoveRoot || packet.Opcode == opcode.SMSGForceMoveUnroot) && sameMotionVisit(s.knockback.TransportScope, packet.TransportScope) {
@@ -58,6 +60,9 @@ func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.Worl
 		if k, err := movementinfo.DecodeKnockback(packet.Payload); err == nil && k.Mover == p.guid {
 			s.knockback = proto.Clone(packet).(*modv1.WorldPacket)
 			s.knockbackControlRevision = 0
+			if rootedOrigin {
+				s.knockbackControlRevision = packet.TransportScope.MotionRevision
+			}
 		}
 	}
 }

@@ -30,7 +30,13 @@ func (k Knockback) Launch(origin Info, clock uint32) Info {
 	// falling-direction words. MovementInfo retains the realm's field names.
 	// An admitted forced launch starts forward movement with a pending stop.
 	// The server order owns that movement even from a stationary origin.
-	return Info{Flags: flagFalling | 0x4001, Time: clock, X: origin.X, Y: origin.Y, Z: origin.Z, Orientation: origin.Orientation,
+	flags := uint32(flagFalling | 0x4001)
+	if origin.Flags&0x800 != 0 {
+		// A new forced impulse does not revoke an acknowledged ROOT mode.
+		// The falling tail still describes gravity, without voluntary motion.
+		flags = flags&^0x1ff | 0x800
+	}
+	return Info{Flags: flags, Time: clock, X: origin.X, Y: origin.Y, Z: origin.Z, Orientation: origin.Orientation,
 		JumpPresent: true, Jump: Jump{Velocity: k.Vertical, SinAngle: k.Cos, CosAngle: k.Sin, XYSpeed: k.Horizontal}}
 }
 
