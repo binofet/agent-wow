@@ -142,3 +142,45 @@ func TestPatrolRelativeMotionAlignsDifferentActorSampleAges(t *testing.T) {
 		t.Fatal("party prediction refreshed its received position", row)
 	}
 }
+
+func TestPatrolSpatialCannotClearAnAgedUnknownMover(t *testing.T) {
+	in := patrolFacts()
+	obs := in["observation"].(map[string]any)
+	obs["selfGuid"] = "3"
+	players := obs["players"].(map[string]any)
+	delete(players, "4")
+	obs["party"].(map[string]any)["group"].(map[string]any)["members"] = []any{map[string]any{"guid": "3", "online": true}}
+	spec := in["specification"].(map[string]any)
+	spec["freshnessMs"], spec["lookaheadMs"] = 30000, 5000
+	spec["tankAnchors"] = []any{map[string]any{"x": -5, "y": 0, "z": 0}}
+	spec["clearedAreas"] = []any{map[string]any{"center": map[string]any{"x": 0, "y": 0, "z": 0}, "radiusYards": 10}}
+	npc := patrolNPC(in)
+	npc["trajectory"], npc["x"] = nil, 20
+	in["clearances"].(map[string]any)["100"] = 10
+	in["nowMs"] = 12000
+	motionStep(t, in)
+	in["nowMs"], in["sequence"] = 13000, "2"
+	npc["x"], npc["positionRevision"] = 18, "2"
+	// Three synthetic actors: the tank, one measured threat and one mover
+	// whose only received pose is 10s old. Its current position stays unknown.
+	unknown := map[string]any{}
+	for k, v := range npc {
+		unknown[k] = v
+	}
+	unknown["x"], unknown["positionRevision"], unknown["positionAgeMs"], unknown["movementFlags"] = -300, "1", "10000", 1
+	obs["targets"].(map[string]any)["200"] = unknown
+	in["clearances"].(map[string]any)["200"] = 22
+	out := motionStep(t, in)
+	monitor := out["monitor"].(map[string]any)
+	e := monitor["entities"].(map[string]any)["200"].(map[string]any)
+	if e["predictionUnknown"] != true || e["predictedCurrentPosition"] != nil || len(monitor["threats"].([]any)) == 0 {
+		t.Fatal("fixture did not retain unknown coverage beside a measured threat", monitor)
+	}
+	if out["spatial"].(map[string]any)["phase"] == "reposition" {
+		t.Fatal("spatial certified clearance inside the aged mover's unknown reach", out["spatial"])
+	}
+	row := out["memory"].(map[string]any)["entities"].(map[string]any)["200"].(map[string]any)
+	if row["x"] != float64(-300) || row["atMs"] != float64(3000) || row["revision"] != "1" {
+		t.Fatal("unknown uncertainty refreshed the original pose", row)
+	}
+}

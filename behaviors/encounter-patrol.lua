@@ -364,6 +364,11 @@ local function current_reference(row,now,fresh)
     local at=row and (row.stationaryReference and row.referenceAtMs or row.atMs)
     return row and row.fresh==true and uint(now) and number(at) and now>=at and now-at<=fresh
 end
+local function unknown_reach(row,now,radius,spec,horizon)
+    if not number(radius) or not uint(now) or not number(row.atMs) or now<row.atMs then return end
+    return radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*
+        ((now-row.atMs)/1000+horizon)
+end
 -- Geometry at decision time is a prediction, never a newer received pose.
 -- Each actor advances from its own reference time; neither memory nor the
 -- observation's XYZ, age or revision is changed. Freshness bounds the age
@@ -495,10 +500,10 @@ function M.monitor(input)
            unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
             local radius=(input.clearances or {})[id]
             if number(radius) then
+                local reach=unknown_reach(row,now,radius,spec,horizon)
                 for member in pairs(members) do
                     local p=predictions[member]
-                    local age=math.max(0,now-row.atMs)/1000
-                    if p and distance(row,p)<=(radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*(age+horizon))^2 then
+                    if p and reach and distance(row,p)<=reach*reach then
                         e.predictionUnknown=true;out.holdNewPull=true
                     end
                 end
@@ -542,11 +547,12 @@ function M.spatial(input)
                     -- that failure into clearance from its old source point.
                     return
                 elseif unit.positionKnown==true and unit.positionInferred~=true and unit.positionEstimated~=true and point(copy(unit)) then
-                    from=copy(unit);projected=from
+                    from=tracked;projected=from
                     -- Cached stationary/CREATE geometry is not a measured
                     -- velocity. Only a locally relevant unknown mover vetoes
                     -- the anchor, rather than every distant visible creature.
-                    if motion_hint(unit) and separation(self,p,from,from)<=(radius+setting(spec,"maxSampleSpeedYardsPerSecond",M.motion_tuning.max_sample_speed)*horizon)^2 then return end
+                    local reach=unknown_reach(tracked,monitor.predictionAtMonotonicMs,radius,spec,horizon)
+                    if motion_hint(unit) and (not reach or separation(self,p,from,from)<=reach*reach) then return end
                 else return end
                 if check_path then
                     -- Outside danger: do not enter it. Already inside the
