@@ -23,6 +23,7 @@ type parsedBodyUpdates struct {
 	rateCoverage          receivedBodyCoverage
 	settledRateCoverage   receivedBodyCoverage
 	rateMountRevision     uint64
+	rateLivingRevision    uint64
 	ratePending           bool
 	canFlyPending         bool
 	waterWalkPending      bool
@@ -148,14 +149,21 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	// A paired mount update changes pace, but does not change the measured
 	// point. Previous movement attempts and impulse tracking retain the barrier.
 	mount := objectUpdate && result == modcb.BodyUpdateMountState
+	living := objectUpdate && result == modcb.BodyUpdateLivingState
 	if !sameBodyScope(u.rateCoverage.scope, scope) {
 		u.rateMountRevision = 0
+		u.rateLivingRevision = 0
 	}
 	rateHarmless := mount || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result)
 	if u.rateCoverage.observe(scope, objectUpdate, rateHarmless) && mount {
 		u.rateMountRevision = scope.MotionRevision
 	}
 	if result == modcb.BodyUpdateMountState {
+		result = modcb.BodyUpdateSelfField
+	}
+	if result == modcb.BodyUpdateLivingState {
+		// Life transitions continue to revoke every gameplay/impulse proof.
+		// Only stationary rate-ACK coverage receives the separate positive fact.
 		result = modcb.BodyUpdateSelfField
 	}
 	stun := result == modcb.BodyUpdateStunState
@@ -172,7 +180,9 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	// Preserve separately committed positive receipts even when the other
 	// producer has already advanced the latest contiguous range past this one.
 	settledHarmless := result == waterWalkUnchanged || result == modcb.BodyUpdateHarmless || modcb.BodyUpdateIsOwnerOnly(result) || result == modcb.BodyUpdatePosture || channel || stun
-	u.settledRateCoverage.observe(scope, objectUpdate, mount || settledHarmless)
+	if u.settledRateCoverage.observe(scope, objectUpdate, mount || living || settledHarmless) && living {
+		u.rateLivingRevision = scope.MotionRevision
+	}
 	coverageChanged := u.receivedCoverage.observe(scope, objectUpdate, settledHarmless)
 	// A confirmed forced trajectory can continue through nonspatial posture,
 	// but never borrow settled-only stun/channel/control recovery credit.
@@ -360,6 +370,12 @@ func (u *parsedBodyUpdates) mountPositionCovered(before, current *modv1.Transpor
 		return u.settledRateCoverage.covers(before, current)
 	}
 	return u.rateCoverage.covers(before, current)
+}
+
+// This exception belongs only to rateBodySourceReason. It does not participate
+// in poseProofLocked, general settled inputs, or impulse position coverage.
+func (u *parsedBodyUpdates) livingRatePositionCovered(before, current *modv1.TransportScope) bool {
+	return before.GetMotionRevision() < u.rateLivingRevision && u.settledRateCoverage.covers(before, current)
 }
 
 // A pending non-displacing rate cannot cancel a previously verified server

@@ -547,6 +547,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 	players := &state.players
 	count := c.u32()
 	state.bodyInputBarrier, state.bodyInputFields, state.bodyOwnerPositions = "", nil, nil
+	state.livingPosition = livingPositionUpdate{}
 	state.rateMountFields = 0
 	if count > maxBlocks {
 		return errBounds
@@ -561,6 +562,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 			// superseded by these keyed records. Other entities are decoded
 			// normally; their movement and lifecycle do not move this body.
 			if guid == 0 {
+				state.livingPosition.poisoned = true
 				state.bodyInputBarrier = modcb.BodyUpdateUnknownSubject
 			} else if protected && typ != 0 && (typ != 1 || guid == players[0].guid) {
 				state.blockBodyRecord(guid, typ)
@@ -788,9 +790,13 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 			for j := uint32(0); j < n; j++ {
 				guid := c.guid()
 				if guid == 0 {
+					state.livingPosition.poisoned = true
 					state.bodyInputBarrier = modcb.BodyUpdateUnknownSubject
 				} else if typ == 4 && (guid == players[0].guid || guid == players[1].guid) {
 					state.blockBodyRecord(guid, typ)
+				}
+				if guid == players[0].guid {
+					state.livingPosition.poisoned = true
 				}
 				if typ == 4 {
 					state.remove(guid, now)
@@ -887,6 +893,9 @@ func recordCreateSpline(p *observed, m movementinfo.ObjectSpline, now time.Time)
 // Preserve the first physical cause. A later correction of the selected body
 // takes precedence over a change to the optional followed destination.
 func (s *observations) blockBody(reason string) {
+	if reason != modcb.BodyUpdateSelfField && !modcb.BodyUpdateIsOwnerOnly(reason) {
+		s.livingPosition.poisoned = true
+	}
 	if reason != modcb.BodyUpdateSelfField && !modcb.BodyUpdateIsOwnerOnly(reason) {
 		s.rateMountFields |= mountMixedUpdate
 	}
@@ -1001,6 +1010,9 @@ func values(c *cursor, p *observed, now time.Time, create bool, restricted *obse
 			}
 			v := c.u32()
 			field := block*32 + bit
+			if restricted != nil && p != nil && p.guid == restricted.players[0].guid {
+				restricted.recordLivingPositionField(p, field, v)
+			}
 			if restricted != nil && !bodyInputValueUnchanged(p, field, v) {
 				if p != nil && p.isSelf {
 					if field == unitBytes1 && p.known[field] && byte(p.fields[field]) <= 6 && byte(v) <= 6 && p.fields[field]>>8 == v>>8 {
