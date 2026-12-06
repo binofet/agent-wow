@@ -460,7 +460,9 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 
 // An unread movement/lifecycle body cannot certify that an old stationary
 // creature is still at its last position. A keyed failure affects its mover;
-// an undecodable object batch can include any visible creature.
+// an undecodable object batch can include any visible creature. The same
+// unread supersession withdraws active path qualification without replacing
+// retained received geometry, its clock, or the raw position.
 func (s *observations) invalidateCreatureStationarity(op uint32, payload []byte) {
 	if op != opcode.SMSGUpdateObject && op != opcode.SMSGCompressedUpdateObject {
 		var guid uint64
@@ -477,12 +479,14 @@ func (s *observations) invalidateCreatureStationarity(op uint32, payload []byte)
 		if c.err == nil && guid != 0 {
 			if p := s.creatures[guid]; p != nil {
 				p.stationaryPosition = false
+				p.trajectory.linearPathKnown = false
 			}
 			return
 		}
 	}
 	for _, p := range s.creatures {
 		p.stationaryPosition = false
+		p.trajectory.linearPathKnown = false
 	}
 }
 
