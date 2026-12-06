@@ -18,20 +18,21 @@ type policyStateRequest struct {
 }
 
 type policyStateResponse struct {
-	SourceLimitBytes int                        `json:"sourceLimitBytes"`
-	SessionID        string                     `json:"sessionId"`
-	CharacterGUID    string                     `json:"characterGuid"`
-	Revision         string                     `json:"revision"`
-	Generation       string                     `json:"generation"`
-	Cursor           string                     `json:"cursor"`
-	BufferedEvents   int                        `json:"bufferedEvents"`
-	PendingActionIDs []string                   `json:"pendingActionIds"`
-	Swapping         bool                       `json:"swapping"`
-	Fault            string                     `json:"fault"`
-	Clock            behavior.ClockReading      `json:"clock"`
-	Checkpoint       map[string]any             `json:"checkpoint"`
-	LatestDecision   *behavior.DecisionSnapshot `json:"latestDecision"`
-	LastDispatch     *policyDispatchSnapshot    `json:"lastDispatch"`
+	SourceLimitBytes   int                             `json:"sourceLimitBytes"`
+	SessionID          string                          `json:"sessionId"`
+	CharacterGUID      string                          `json:"characterGuid"`
+	Revision           string                          `json:"revision"`
+	Generation         string                          `json:"generation"`
+	Cursor             string                          `json:"cursor"`
+	BufferedEvents     int                             `json:"bufferedEvents"`
+	PendingActionIDs   []string                        `json:"pendingActionIds"`
+	Swapping           bool                            `json:"swapping"`
+	Fault              string                          `json:"fault"`
+	LastExecutionFault *behavior.SessionExecutionFault `json:"lastExecutionFault,omitempty"`
+	Clock              behavior.ClockReading           `json:"clock"`
+	Checkpoint         map[string]any                  `json:"checkpoint"`
+	LatestDecision     *behavior.DecisionSnapshot      `json:"latestDecision"`
+	LastDispatch       *policyDispatchSnapshot         `json:"lastDispatch"`
 }
 
 func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (json.RawMessage, error) {
@@ -77,7 +78,7 @@ func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (
 		Revision:         view.Status.Revision, Generation: strconv.FormatUint(view.Status.Epoch, 10),
 		Cursor: strconv.FormatUint(view.Status.Cursor, 10), BufferedEvents: view.Status.Buffered,
 		PendingActionIDs: make([]string, 0, len(view.Pending)), Swapping: view.Status.Swapping,
-		Fault: view.Status.Fault, Clock: view.Clock, Checkpoint: view.Checkpoint, LatestDecision: view.LatestDecision,
+		Fault: view.Status.Fault, LastExecutionFault: view.Status.LastExecutionFault, Clock: view.Clock, Checkpoint: view.Checkpoint, LatestDecision: view.LatestDecision,
 		LastDispatch: host.dispatchSnapshot(view.Status)}
 	for _, receipt := range view.Pending {
 		out.PendingActionIDs = append(out.PendingActionIDs, strconv.FormatUint(receipt.ActionID, 10))

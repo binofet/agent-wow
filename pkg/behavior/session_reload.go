@@ -22,6 +22,37 @@ func (s *Session) Reload(ctx context.Context, source, expectedRevision string) (
 	return s.reload(ctx, source, expectedRevision, nil)
 }
 
+// RecoverWatchdog uses the existing transactional replacement for an active
+// decide child-watchdog fault, with exactly the already accepted source. A
+// failed candidate is a new closed fault, not permission to retry that error on
+// every observation. The original watchdog health record remains inspectable.
+func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision string) (string, error) {
+	s.mu.Lock()
+	eligible := !s.closed && s.fault != nil && s.watchdogFault
+	old := s.vm
+	rev := s.rev
+	s.mu.Unlock()
+	if !eligible {
+		return rev, ErrSessionFault
+	}
+	if sourceRevision(source) != rev || expectedRevision != rev {
+		return rev, ErrRevisionConflict
+	}
+	revision, err := s.Reload(ctx, source, expectedRevision)
+	if err != nil {
+		s.mu.Lock()
+		// A concurrent explicit replacement may have already recovered it.
+		// Never fault that successor because this candidate failed.
+		if !s.closed && s.vm == old && s.watchdogFault {
+			s.fault = fmt.Errorf("watchdog recovery: %w", err)
+			s.watchdogFault = false
+			s.admissible = 0
+		}
+		s.mu.Unlock()
+	}
+	return revision, err
+}
+
 func (s *Session) reload(ctx context.Context, source, expectedRevision string, afterFence func()) (string, error) {
 	s.mu.Lock()
 	rev, epoch := s.rev, s.epoch
@@ -126,6 +157,7 @@ func (s *Session) reload(ctx context.Context, source, expectedRevision string, a
 		if consumed == len(s.queue) || recovering && consumed > 0 && window.Err() != nil {
 			old := s.vm
 			s.vm, s.state, s.rev, s.fault = candidate, state, version, nil
+			s.watchdogFault = false
 			lastSessionChunk.Store(candidate.compiled)
 			s.latest = nil // the replacement has not made a decision yet
 			s.commitEvents(consumed)

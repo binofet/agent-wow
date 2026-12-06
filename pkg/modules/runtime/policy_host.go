@@ -169,6 +169,10 @@ func (p *SessionPolicy) Step(ctx context.Context, input map[string]any, resolve 
 		p.advance.Unlock()
 		return nil, nil, status.Error(codes.FailedPrecondition, "policy action dispatch is in progress")
 	}
+	if err := p.recoverWatchdogLocked(ctx); err != nil {
+		p.advance.Unlock()
+		return nil, nil, err
+	}
 	if err := p.flushRejectedReceipt(ctx); err != nil {
 		p.advance.Unlock()
 		return nil, nil, err
@@ -294,4 +298,41 @@ func (p *SessionPolicy) Reload(ctx context.Context, source, expectedRevision str
 		p.publishTradeConsent(source, revision)
 	}
 	return revision, err
+}
+
+// A new host step may replace only a decide-watchdog-fenced VM. Never rerun
+// the failed input: Reload imports the last committed checkpoint, preserves the
+// Go reservation ledger and replays retained events before this step decides.
+func (p *SessionPolicy) recoverWatchdogLocked(ctx context.Context) error {
+	if !p.vm.RecoverableWatchdog() {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.lifetime.Err() != nil {
+		return behavior.ErrSessionClosed
+	}
+	if p.dispatchDone != nil {
+		return status.Error(codes.FailedPrecondition, "policy action dispatch is in progress")
+	}
+	catalog, _, err := p.manager.observedSession()
+	if err != nil {
+		return err
+	}
+	state := p.vm.Status()
+	p.manager.mu.Lock()
+	sameHost := p.manager.policy == p
+	p.manager.mu.Unlock()
+	if !sameHost || catalog.SessionID != state.SessionID || catalog.CharacterGUID != p.body {
+		return status.Error(codes.FailedPrecondition, "policy session identity changed")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(p.lifetime, cancel)
+	defer stop()
+	// Same-source VM recovery has no host reload side effects: keep existing
+	// movement-point intent, and never call a game method or clear geometry.
+	_, err = p.vm.RecoverWatchdog(ctx, p.source, state.Revision)
+	return err
 }
