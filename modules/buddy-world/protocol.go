@@ -125,6 +125,9 @@ func position(p *observed, x, y, z, o float32, now time.Time) error {
 		return errFloat
 	}
 	if p != nil {
+		if p.positionRevision == math.MaxUint64 {
+			return errBounds
+		}
 		p.passenger = nil
 		p.x, p.y, p.z, p.orientation = x, y, z, o
 		p.positionKnown = true
@@ -219,6 +222,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		p.mapID, p.mapKnown, p.present = mapID, true, true
 		p.movementKnown = false
 		state.visitRevision++
+		state.retiredUnitRevision = 0
 		return true, nil
 	case opcode.SMSGTransferPending:
 		// Destination map alone for an ordinary transfer. A passenger carries
@@ -236,6 +240,7 @@ func parsePacket(op uint32, payload []byte, state *observations, now time.Time) 
 		}
 		markAbsent(&players[0], now)
 		markAbsent(&players[1], now)
+		state.retireUnitScene()
 		state.nearbyPlayers = make(map[uint64]*observed)
 		state.creatures = make(map[uint64]*observed)
 		state.creatureCoverageLost = false
@@ -620,10 +625,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 					p.vitalsAt = now
 					p.observedAt = now
 				} else if objectType == 4 && publicPlayerGUID(guid) {
-					revision := uint64(0)
-					if p != nil {
-						revision = p.positionRevision
-					}
+					revision := state.unitPositionRevisionForCreate(p)
 					p = &observed{guid: guid, present: true, publicPlayer: true, positionRevision: revision, observedAt: now, vitalsAt: now}
 					setMap(p, players[0])
 					// Public player CREATE omits zero-valued fields. Establish
@@ -638,10 +640,7 @@ func updates(c *cursor, state *observations, now time.Time, op uint32) error {
 					}
 					newPlayer = true
 				} else if objectType == 3 && creatureGUID(guid) {
-					revision := uint64(0)
-					if p != nil {
-						revision = p.positionRevision
-					}
+					revision := state.unitPositionRevisionForCreate(p)
 					p = &observed{guid: guid, present: true, positionRevision: revision, observedAt: now, vitalsAt: now}
 					setMap(p, players[0])
 					for _, f := range []int{objectEntry, unitNPCFlags, unitHealth, unitMaxHealth, unitFlags, unitDynamicFlags, 0x12, 0x13, 0x36, 0x37, 0x3c, 0x42} {

@@ -41,6 +41,7 @@ type observations struct {
 	visitRevision         uint64
 	transportRevision     uint64
 	transportWorldPending bool
+	retiredUnitRevision   uint64
 	nearbyPlayers         map[uint64]*observed
 	creatures             map[uint64]*observed
 	creatureCoverageLost  bool
@@ -128,6 +129,8 @@ func (s *observations) target(guid uint64) *observed {
 	return p
 }
 func (s *observations) remove(guid uint64, now time.Time) {
+	s.retireUnitPosition(s.nearbyPlayers[guid])
+	s.retireUnitPosition(s.creatures[guid])
 	if movingTransportGUID(guid) {
 		delete(s.departingHulls, guid)
 		s.clearPassengersOf(guid)
