@@ -247,6 +247,9 @@ func TestGroundMountSelfCastDoesNotDependOnCreatureEnumeration(t *testing.T) {
 					case "self_in_combat":
 						w.Self.UnitFlags |= 0x80000
 					}
+					if got := s.hasObservedSelfAttackerLocked(w); got != (evidence == "incoming_attack") {
+						t.Fatalf("positive self attack evidence = %t, case %s", got, evidence)
+					}
 					view := s.followMountObservationLocked(ctx, w)
 					guard := &actionsv1.FollowMountGuard{OwnerGuid: w.Owner.Guid, FollowRevision: s.followRevision, OwnerMountRevision: view.OwnerMountRevision}
 					_, err := s.CastSpell(ctx, &actionsv1.CastSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, VisitId: w.VisitRevision, SpellId: 23238, FollowMount: guard})
