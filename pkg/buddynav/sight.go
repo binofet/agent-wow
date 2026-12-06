@@ -38,6 +38,10 @@ func (f *floorReader) lineOfSight(ctx context.Context, from, to Point) (bool, er
 }
 
 func (f *floorReader) lineOfSightAtMinimum(ctx context.Context, from, to Point, minimum float32) (bool, error) {
+	return f.lineOfSightExcept(ctx, from, to, minimum, nil)
+}
+
+func (f *floorReader) lineOfSightExcept(ctx context.Context, from, to Point, minimum float32, leaving []knockbackSupportFace) (bool, error) {
 	length := float32(distance(from, to))
 	if length == 0 || length < minimum {
 		return true, ctx.Err()
@@ -53,7 +57,7 @@ func (f *floorReader) lineOfSightAtMinimum(ctx context.Context, from, to Point, 
 			if err != nil {
 				return false, err
 			}
-			blocked, err := f.sightBlocked(ctx, origin, end, dir, length, spawns)
+			blocked, err := f.sightBlocked(ctx, origin, end, dir, length, spawns, leaving)
 			if err != nil || blocked {
 				return false, err
 			}
@@ -65,7 +69,7 @@ func (f *floorReader) lineOfSightAtMinimum(ctx context.Context, from, to Point, 
 	return true, nil
 }
 
-func (f *floorReader) sightBlocked(ctx context.Context, origin, end, dir Point, length float32, spawns []floorSpawn) (bool, error) {
+func (f *floorReader) sightBlocked(ctx context.Context, origin, end, dir Point, length float32, spawns []floorSpawn, leaving []knockbackSupportFace) (bool, error) {
 	for i, spawn := range spawns {
 		if i%64 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -86,7 +90,19 @@ func (f *floorReader) sightBlocked(ctx context.Context, origin, end, dir Point, 
 		direction := floorMul(spawn.inv, dir)
 		reach := length / spawn.scale
 		for i := range model.groups {
-			_, hit, err := model.groups[i].ray(ctx, local, direction, reach, true)
+			group := &model.groups[i]
+			var excluded func([3]uint32) bool
+			if len(leaving) > 0 {
+				excluded = func(tri [3]uint32) bool {
+					for _, face := range leaving {
+						if face.group == group && face.triangle == tri && face.spawn == spawn {
+							return true
+						}
+					}
+					return false
+				}
+			}
+			_, hit, err := group.rayExcept(ctx, local, direction, reach, true, excluded)
 			if err != nil || hit {
 				return hit, err
 			}
