@@ -1,7 +1,8 @@
--- Patrol-first guidance for an explicitly inspected working area. This does
+-- Patrol evidence and pull priority for an explicitly inspected working area. This does
 -- not infer a spawn group, a repeating route, or an unseen future position.
 -- Execution uses the existing queue, wait_for_pull and pull_back tasks.
 local M={}
+local received_path
 local function number(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
 local function uint(v) return number(v) and v>=0 and v<=9007199254740991 and v%1==0 end
 local function decimal(v)
@@ -83,6 +84,17 @@ local function setting(spec,key,fallback)
     local v=type(spec)=="table" and spec[key]
     return number(v) and v>0 and v or fallback
 end
+local function ordinary_out_of_combat(unit,input,id)
+    local flags=unit.unitFlags or 0
+    if unit.unitFlagsKnown~=true or not uint(flags) or flags>4294967295 or math.floor(flags/524288)%2~=0 then return false end
+    local attack=unit.attackObservation
+    if type(attack)=="table" and (attack.victimKnown==true and decimal(attack.victimGuid) or
+        attack.targetKnown==true and decimal(attack.targetGuid)) then return false end
+    -- A flag or displacement alone can be combat chase/forced movement. The
+    -- existing path decoder accepts only received ordinary ground geometry.
+    return received_path(unit,input.nowMs,input.nowMs,
+        setting(input.specification,"lookaheadMs",M.motion_tuning.lookahead_ms)/1000,input.specification,nil,id)~=nil
+end
 function M.decide(input)
     if type(input)~="table" then return {plan={phase="hold",reason="current_observation_required",gameEffectClaimed=false}} end
     local obs,spec=input.observation,input.specification
@@ -99,6 +111,10 @@ function M.decide(input)
     local key,members=scope(obs,spec)
     if not key then return result("hold","patrol_scope_changed_or_unknown") end
     if input.engaged~=nil and type(input.engaged)~="table" then return result("hold","engagement_observation_required") end
+    local area=input.workingArea
+    if type(area)=="table" and point(area.anchor) and number(area.radiusYards) and area.radiusYards>0 and area.radiusYards<=100 then
+        key=key..":"..tostring(area.id)..":"..tostring(area.anchor.x)..":"..tostring(area.anchor.y)..":"..tostring(area.anchor.z)..":"..tostring(area.radiusYards)
+    else area=nil end
     local prior=input.memory
     if type(prior)~="table" or prior.scope~=key or not uint(prior.nowMs) or prior.nowMs>input.nowMs or
        type(prior.tracks)~="table" then prior={tracks={}} end
@@ -141,6 +157,7 @@ function M.decide(input)
         paths[#paths+1]={a=where,b=where}
     end
     local function intersects(a,b,radius)
+        if area and separation(a,b,area.anchor,area.anchor)<=(radius+area.radiusYards)^2 then return true end
         for _,path in ipairs(paths) do
             if separation(a,b,path.a,path.b)<=(radius+spec.laneWidthYards)^2 then return true end
         end
@@ -160,9 +177,12 @@ function M.decide(input)
     if type(obs.targets)~="table" then return result("hold","creature_observation_required",interrupted_memory()) end
     for guid,unit in pairs(obs.targets) do
         local old=prior.tracks[guid]
+        local ordinary=input.requireOrdinaryOutOfCombatMotion==true and type(unit)=="table" and ordinary_out_of_combat(unit,input,guid) or nil
         if not record(old) then old=nil end
         if (input.engaged or {})[guid]==true then
             -- Combat chase and evade motion are not patrol observations.
+        elseif input.requireOrdinaryOutOfCombatMotion==true and type(unit)=="table" and not ordinary then
+            if old and not (unit.aliveKnown==true and unit.alive==false) then memory.tracks[guid]=interrupted(old) end
         elseif decimal(guid) and type(unit)=="table" and unit.present==true and
            unit.mapKnown==true and (unit.mapId or 0)==(obs.mapId or 0) and
            unit.aliveKnown==true and unit.alive==true and unit.attackable==true and
@@ -173,8 +193,8 @@ function M.decide(input)
             local sameSample=old and old.entry==unit.entry and unit.positionRevision==old.revision and point(sample) and distance(sample,old)==0
             local fresh=unit.positionKnown==true and point(sample) and decimal(unit.positionRevision) and
                 unit.positionInferred~=true and unit.positionEstimated~=true and
-                uint(age) and age<=spec.freshnessMs and age<=input.nowMs and uint(unit.entry) and unit.entry>0
-            if sameSample and input.nowMs-old.atMs>spec.freshnessMs then fresh=false end
+                uint(age) and (age<=spec.freshnessMs or ordinary~=nil) and age<=input.nowMs and uint(unit.entry) and unit.entry>0
+            if sameSample and input.nowMs-old.atMs>spec.freshnessMs and not ordinary then fresh=false end
             local rejected=old and (old.entry~=unit.entry or
                 decimal(unit.positionRevision) and (newer(old.revision,unit.positionRevision) or
                     old.revision==unit.positionRevision and point(sample) and distance(sample,old)~=0 or
@@ -208,11 +228,11 @@ function M.decide(input)
                 if current.ambiguous and not current.exposed and nearby_uncertainty(current,radius) then unknown=true end
                 if current.exposed then
                     if not knownRadius then unknown=unknown or nearby_uncertainty(current,radius)
-                    elseif moved or (sameSample or stop) and old.continuous and old.observedMotion==true then
-                        risks[guid]={positionRevision=current.revision,previousPositionRevision=moved and old.revision or old.previousRevision}
+                    elseif ordinary or moved or (sameSample or stop) and old.continuous and old.observedMotion==true then
+                        risks[guid]={positionRevision=current.revision,previousPositionRevision=old and (moved and old.revision or old.previousRevision),motionSource=ordinary and "received_ordinary_path" or "distinct_received_poses"}
                     elseif nearby_uncertainty(current,radius) then unknown=true end
                 end
-                current.observedMotion=moved or (sameSample or stop) and old.continuous and old.observedMotion==true or false
+                current.observedMotion=ordinary and true or moved or (sameSample or stop) and old.continuous and old.observedMotion==true or false
                 if current.moving and not current.observedMotion and nearby_uncertainty(current,radius) then unknown=true end
                 current.previousRevision=moved and old.revision or same and old.previousRevision or nil
                 memory.tracks[guid]=current
@@ -279,7 +299,7 @@ local function same_path(a,b)
     end
     return true
 end
-local function received_path(unit,now,observed_at,horizon,spec,reference_epoch,guid)
+received_path=function(unit,now,observed_at,horizon,spec,reference_epoch,guid)
     local t=unit and unit.trajectory
     if type(t)~="table" or t.known~=true or t.linearPathKnown~=true or t.stopped==true or
        t.cyclic==true or t.transportRelative==true or t.destinationKnown~=true or

@@ -435,11 +435,12 @@ func TestPatrolFullBundleKeepsActualFightAndQueueAcrossPolicyReload(t *testing.T
 	npc.FactionTemplateHostileToSelf = proto.Bool(true)
 	npc.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 1000, DestinationKnown: true, DestinationX: 20}
 	first := p.decide(p.observe(o)).Output
-	if plan, _ := first["patrolPlan"].(map[string]any); plan["phase"] != "hold" {
-		t.Fatal(first)
+	if plan, _ := first["patrolPlan"].(map[string]any); plan["priorityApplied"] == true || plan["targetGuid"] != nil {
+		t.Fatal("unqualified movement became a pull priority", first)
 	}
 	time.Sleep(2 * time.Millisecond) // distinct received pose time, not a scheduling deadline
-	npc.X, npc.PositionRevision = 8, 2
+	npc.X, npc.PositionRevision, npc.UnitFlagsKnown = 8, 2, true
+	npc.Trajectory = &worldv1.CreatureTrajectory{Known: true, LinearPathKnown: true, NodeCount: 1, LinearPath: []*worldv1.CreatureTrajectoryPoint{{X: 8}, {X: 20}}, DurationMs: 1000, DestinationKnown: true, DestinationX: 20}
 	second := p.decide(p.observe(o)).Output
 	if second["patrolPlan"].(map[string]any)["phase"] != "isolate_patrol" {
 		t.Fatal(second)

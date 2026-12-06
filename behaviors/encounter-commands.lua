@@ -356,6 +356,30 @@ local function unissued_ranged_pick_left_lane(o,obs)
     return minimum<rank.maxRange and (d<minimum*minimum or d>rank.maxRange*rank.maxRange)
 end
 
+-- Only an untouched automatic future choice may yield to the maintained
+-- queue. Entered aim/approach/shot and its UNKNOWN receipt keep their owner.
+local function patrol_area(obs)
+    local o=state.leadObjective
+    local group=(obs.party or {}).group
+    if o and not o.ended and group and group.known==true and not objective_scope(o,obs) then
+        return {id=o.id,anchor=o.anchor,radiusYards=o.radiusYards}
+    end
+end
+local function patrol_first(frame,obs,id)
+    local o=state.leadObjective
+    if not o or o.ended then return true end
+    local npc=(obs.targets or {})[id]
+    if objective_scope(o,obs) or not npc or o.observed[id]~=npc.entry or o.defeated[id] or
+       not inside_objective(o,npc) then return false end
+    if o.selected and o.selected~=id then
+        local receipt=o.lastReceipt and o.lastReceipt.payload
+        if #frame.pending>0 or o.operation or o.issued or o.openingStarted or o.rangedAim or o.approach or o.positionCheck or
+           receipt and receipt.target_guid==o.selected then return false end
+        o.selected,o.selectedAt=nil,nil
+        proposed_objective=nil
+    end
+    return true
+end
 local function objective_status(frame,obs,out,busy,directive)
     local o=state.leadObjective
     if not o or not obs then return end
@@ -370,17 +394,18 @@ local function objective_status(frame,obs,out,busy,directive)
     if not reason and not o.selected then
         if busy or out.focusGuid or out.action or (out.consumable or {}).hold or out.portalCatchup then reason="waiting_for_current_work"
         else
+            local preferred=out.patrolPlan and out.patrolPlan.priorityApplied and out.patrolPlan.targetGuid
             for _,row in ipairs(out.queue or {}) do
                 local id=row.targetGuid
                 local npc=(obs.targets or {})[id]
-                if o.observed[id] and not o.defeated[id] and not row.protected and npc and npc.attackable and
+                if (not preferred or id==preferred) and o.observed[id] and not o.defeated[id] and not row.protected and npc and npc.attackable and
                    npc.aliveKnown and npc.alive and npc.entry==o.observed[id] and inside_objective(o,npc) and
                    (not o.pullSpellId or ranged_objective_lane(o,obs,id)) then
                     o.selected,o.selectedAt=id,state.sequence;break
                 end
             end
             if not o.selected then
-                reason=o.pullSpellId and "waiting_for_ranged_lane" or "waiting_for_authorized_guardians"
+                reason=preferred and "waiting_for_patrol_lane" or o.pullSpellId and "waiting_for_ranged_lane" or "waiting_for_authorized_guardians"
                 local observed,remaining=0,0
                 for id in pairs(o.observed) do
                     observed=observed+1
@@ -2148,6 +2173,6 @@ local function commit_banish(selected)
     end
 end
 
-return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,
+return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,patrol_first=patrol_first,patrol_area=patrol_area,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}
