@@ -8,17 +8,35 @@ import (
 
 // One small sloped triangle sits above the rest of the map. A stationary
 // body's uphill foot is inside the slope while its center rests on top.
-func knockbackLaunchSlope(start Point) *floorReader {
+func knockbackLaunchSlope(start Point, floorOffset float32) *floorReader {
 	f := knockbackSurfaceReader(0, 0, 0, true)
 	g := &f.models["faces"].groups[0]
 	for _, v := range []Point{{X: -1, Y: -1}, {X: 1, Y: -1}, {Y: 1}} {
-		g.vertices = append(g.vertices, Point{-(start.X + v.X), -(start.Y + v.Y), start.Z - .0003 - .7*v.Y})
+		g.vertices = append(g.vertices, Point{-(start.X + v.X), -(start.Y + v.Y), start.Z + floorOffset - .7*v.Y})
 	}
 	g.triangles = append(g.triangles, [3]uint32{0, 1, 2})
 	return f
 }
 
 func TestKnockbackLeavesItsSupportingSlope(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		floorOffset float32
+	}{
+		{"slightly_below_feet", -.0003},
+		{"on_foot_plane", 0},
+		{"slightly_above_feet", .00036},
+		{"below_within_ground_contact_band", -.024},
+		{"above_within_contact_coincidence", .0019},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkKnockbackLeavesSlope(t, tc.floorOffset)
+		})
+	}
+}
+
+func checkKnockbackLeavesSlope(t *testing.T, floorOffset float32) {
+	t.Helper()
 	isolateMapCache(t)
 	ctx := context.Background()
 	dir := regionAssetDirectories(t)
@@ -31,7 +49,7 @@ func TestKnockbackLeavesItsSupportingSlope(t *testing.T) {
 	<-currentMapPlanners.gate
 	p, err := cachedMapPlanner(ctx, dir, window)
 	if err == nil {
-		f := knockbackLaunchSlope(start)
+		f := knockbackLaunchSlope(start, floorOffset)
 		f.window, f.dir, f.mapID = p.floors.window, p.floors.dir, p.floors.mapID
 		p.floors = f
 	}
@@ -62,12 +80,15 @@ func TestKnockbackRejectsOtherInitialSlopeIntersections(t *testing.T) {
 		step       Point
 	}{
 		{"moving_into_slope", 0, Point{Y: -.4, Z: .05}},
+		{"moving_into_coincident_floor", -.00065, Point{Y: -.4, Z: .05}},
 		{"penetrating_at_center", -.02, Point{X: .2, Y: .2, Z: .35}},
+		{"past_contact_coincidence", -.003, Point{X: .2, Y: .2, Z: .35}},
+		{"past_upper_ground_band", -.03, Point{X: .2, Y: .2, Z: .35}},
 		{"no_support_at_center", .04, Point{X: .2, Y: .2, Z: .35}},
 		{"descending", 0, Point{X: .2, Y: .4, Z: -.02}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := knockbackLaunchSlope(foot)
+			f := knockbackLaunchSlope(foot, -.0003)
 			from := foot
 			from.Z += tc.feetOffset
 			to := Point{from.X + tc.step.X, from.Y + tc.step.Y, from.Z + tc.step.Z}
@@ -80,12 +101,18 @@ func TestKnockbackRejectsOtherInitialSlopeIntersections(t *testing.T) {
 }
 
 func TestKnockbackClearanceLeavesOnlyItsExactSupportingFace(t *testing.T) {
+	t.Run("floor_below_feet", func(t *testing.T) { checkKnockbackClearanceLeavesExactFace(t, -.0003) })
+	t.Run("floor_above_feet", func(t *testing.T) { checkKnockbackClearanceLeavesExactFace(t, .00036) })
+}
+
+func checkKnockbackClearanceLeavesExactFace(t *testing.T, floorOffset float32) {
+	t.Helper()
 	ctx := context.Background()
 	for _, obstruction := range []string{"none", "same_group_other_triangle", "same_model_other_spawn"} {
 		t.Run(obstruction, func(t *testing.T) {
 			from := Point{1, 1, 1}
 			to := Point{1.15, 1.15, 1.35}
-			f := knockbackLaunchSlope(from)
+			f := knockbackLaunchSlope(from, floorOffset)
 			contact, hit, err := f.knockbackBodyContact(ctx, from, to)
 			if err != nil || hit || len(contact.leaving) != 1 {
 				t.Fatalf("wrong initial support: hit=%t contact=%+v err=%v", hit, contact, err)
