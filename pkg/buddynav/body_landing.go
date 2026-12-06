@@ -162,7 +162,7 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 				}
 				// Fully measure the remaining corridor. A second contact
 				// needs a separate physical response and cannot be skipped.
-				remainder := &knockbackHorizontalStop{sweep: stop.sweep, continuation: true}
+				remainder := &knockbackHorizontalStop{sweep: stop.sweep, clearExcept: stop.clearExcept, continuation: true}
 				path, err := traceBodyFallWithHorizontalStop(ctx, points, slide.Bearing, slide.Speed, slide.Vertical, slide.FallAge, true, floor, clear, water, remainder)
 				if err != nil {
 					return nil, err
@@ -174,7 +174,7 @@ func traceBodyFallWithHorizontalStop(ctx context.Context, points []BodyMotionSam
 				return path, nil
 			}
 		}
-		if err := clearBodyMotionSegment(previous, q, bearing, clear); err != nil {
+		if err := stop.clearSegment(previous, q, bearing, clear); err != nil {
 			return nil, fmt.Errorf("body landing corridor at %gs: %v to %v: %w", next, previous, q, err)
 		}
 		elapsed := time.Duration(next * float64(time.Second))

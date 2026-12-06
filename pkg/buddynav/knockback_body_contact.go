@@ -88,7 +88,8 @@ func knockbackTriangleContact(a, b, c, step Point) (side, cap float32) {
 // Classify the localized first contact of the curved trajectory. A later
 // feature on the coarse chord cannot supply the normal or the cap witness.
 func (stop *knockbackHorizontalStop) firstImpact(flight KnockbackFlight, previous, end Point, startTime, endTime float64, clear bodyClear) (*movementinfo.KnockbackImpact, error) {
-	_, hit, err := stop.sweep(previous, end)
+	coarse, hit, err := stop.sweep(previous, end)
+	stop.leaving = coarse.leaving
 	if err != nil || !hit {
 		return nil, err
 	}
@@ -120,11 +121,19 @@ func (stop *knockbackHorizontalStop) firstImpact(flight KnockbackFlight, previou
 	// Keep the entire approach through the last clear instant subject to the
 	// original nine body rays, including rising MAP terrain. Round the actual
 	// transition down so the outgoing frame never crosses the measured wall.
-	if err := clearBodyMotionSegment(previous, flight.position(lo), flight.Bearing, clear); err != nil {
+	stop.leaving = first.leaving
+	if err := stop.clearSegment(previous, flight.position(lo), flight.Bearing, clear); err != nil {
 		return nil, err
 	}
 	at := time.Duration(lo * float64(time.Second)).Truncate(time.Millisecond)
 	remainingApex := flight.Vertical/BodyGravity - (flight.FallAge.Seconds() + startTime)
 	return &movementinfo.KnockbackImpact{AtMs: uint32(at.Milliseconds()), NormalX: first.normal.X, NormalY: first.normal.Y,
 		RestartFall: first.top && contact.Z > previous.Z && remainingApex >= 0 && distance(previous, contact) <= remainingApex*flight.Speed}, nil
+}
+
+func (stop *knockbackHorizontalStop) clearSegment(from, to Point, bearing float64, clear bodyClear) error {
+	if stop != nil && len(stop.leaving) > 0 && stop.clearExcept != nil {
+		clear = func(a, b Point) (bool, error) { return stop.clearExcept(a, b, stop.leaving) }
+	}
+	return clearBodyMotionSegment(from, to, bearing, clear)
 }
