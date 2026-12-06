@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math"
 	"sort"
+	"strconv"
 	"time"
 
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
@@ -306,12 +307,22 @@ func (s *Service) Rolls(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.Rol
 	out.Metadata = s.rollItemMetadata(call, ids)
 	s.mu.Lock()
 	fresh := s.rollSnapshotLocked()
+	// Do not attach a query batch to an offer view changed while it was read.
+	if fresh.Revision == out.Revision && fresh.VisitId == out.VisitId && fresh.Reason == "" {
+		fresh.GearTemplates = map[string]*inventoryv1.GearTemplate{}
+		for _, id := range ids {
+			if template, present := s.metadata[id]; present && template.known && s.queried[id] {
+				fresh.GearTemplates[strconv.FormatUint(uint64(id), 10)] = gearTemplate(template)
+			}
+		}
+	}
 	s.mu.Unlock()
 	fresh.Player, fresh.EquipmentKnown, fresh.EquipmentRevision, fresh.Equipment = out.Player, out.EquipmentKnown, out.EquipmentRevision, out.Equipment
 	fresh.SkillsKnown, fresh.SkillsRevision, fresh.SkillsComplete, fresh.Skills = out.SkillsKnown, out.SkillsRevision, out.SkillsComplete, out.Skills
 	fresh.Metadata = out.Metadata
 	if fresh.VisitId != w.VisitRevision || fresh.Reason != "" {
 		fresh.Player, fresh.Equipment, fresh.Skills, fresh.Metadata = nil, nil, nil, nil
+		fresh.GearTemplates = nil
 		fresh.EquipmentKnown, fresh.SkillsKnown, fresh.SkillsComplete = false, false, false
 	} else {
 		fresh.Reason = out.Reason

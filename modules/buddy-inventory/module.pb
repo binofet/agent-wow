@@ -3025,7 +3025,7 @@ BuddyTradeA
 LookupItems*.warcraftbuddy.trade.v1.LookupItemsRequest+.warcraftbuddy.trade.v1.LookupItemsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-trade/api;tradev1bproto3
-¿ê
+“õ
 'modules/buddy-inventory/inventory.protowarcraftbuddy.inventory.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.protomodules/buddy-trade/trade.proto"É
 ItemRef
 bag (Rbag
@@ -3178,7 +3178,7 @@ request_id (	R	requestId
 GearDamage
 minimum (Rminimum
 maximum (Rmaximum
-school (Rschool"¶
+school (Rschool"ö
 GearTemplate
 item_id (RitemId
 	available (R	available
@@ -3200,7 +3200,13 @@ item_class (R	itemClass
 	has_spell (RhasSpell1
 scaling_distribution (RscalingDistribution#
 scaling_value (RscalingValue%
-required_level (RrequiredLevel"∫
+required_level (RrequiredLevelJ
+item_spells (2).warcraftbuddy.inventory.v1.GearItemSpellR
+itemSpells*
+item_spells_known (RitemSpellsKnown%
+range_modifier (RrangeModifier
+	ammo_type (RammoType6
+weapon_comparison_known (RweaponComparisonKnown"∫
 GearDestination%
 equipment_slot (RequipmentSlot=
 expected_equipped_item_guid (RexpectedEquippedItemGuid
@@ -3436,7 +3442,7 @@ request_id (	R	requestId
 server_vote_observed (RserverVoteObserved
 phase	 (	Rphase
 	loot_slot
- (RlootSlot"Î
+ (RlootSlot"∏
 	RollState
 
 session_id (	R	sessionId
@@ -3455,7 +3461,11 @@ session_id (	R	sessionId
 skills_complete (RskillsComplete:
 skills (2".warcraftbuddy.world.v1.SkillStateRskills?
 metadata (2#.warcraftbuddy.trade.v1.ItemDetailsRmetadata
-reason (	Rreason"Å
+reason (	Rreason_
+gear_templates (28.warcraftbuddy.inventory.v1.RollState.GearTemplatesEntryRgearTemplatesj
+GearTemplatesEntry
+key (	Rkey>
+value (2(.warcraftbuddy.inventory.v1.GearTemplateRvalue:8"Å
 RollRequest
 
 session_id (	R	sessionId
@@ -3517,7 +3527,49 @@ all_passed
 
 session_id (	R	sessionId
 	self_guid (RselfGuidH
-results (2..warcraftbuddy.inventory.v1.ObservedRollResultRresults2ÿ
+results (2..warcraftbuddy.inventory.v1.ObservedRollResultRresults"‹
+GearItemSpell
+slot (Rslot
+spell_id (RspellId
+trigger (Rtrigger
+charges (Rcharges
+cooldown_ms (R
+cooldownMs
+category (Rcategory0
+category_cooldown_ms (RcategoryCooldownMs6
+client_definition_known (RclientDefinitionKnown!
+client_build	 (RclientBuild
+
+attributes
+ (R
+attributesE
+effects (2+.warcraftbuddy.inventory.v1.GearSpellEffectReffects%
+duration_index (RdurationIndex
+
+conditions (R
+conditions
+stances (Rstances
+stances_not (R
+stancesNot
+target_mask (R
+targetMask
+focus (Rfocus"Ô
+GearSpellEffect
+kind (Rkind
+aura (Raura
+points (Rpoints
+dice (Rdice
+
+misc_value (R	miscValue
+	per_level (RperLevel
+target_a (RtargetA
+target_b (RtargetB#
+trigger_spell	 (RtriggerSpell
+	period_ms
+ (RperiodMs
+chain (Rchain!
+radius_index (RradiusIndex
+	item_type (RitemType2ÿ
 BuddyInventoryF
 Rolls.google.protobuf.Empty%.warcraftbuddy.inventory.v1.RollStateV
 Roll'.warcraftbuddy.inventory.v1.RollRequest%.warcraftbuddy.inventory.v1.RollStateE

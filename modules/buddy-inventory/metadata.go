@@ -7,6 +7,8 @@ import (
 )
 
 type itemMetadata struct {
+	comparisonKnown                                                                                       bool
+	rangeModifier                                                                                         float32
 	socketColors                                                                                          [3]uint32
 	socketBonus, gemProperties                                                                            uint32
 	name                                                                                                  string
@@ -15,6 +17,7 @@ type itemMetadata struct {
 	entry, class, subclass, quality, flags, flags2, inventoryType, containerSlots, ammoType               uint32
 	bonding, startQuest, lockID, pageText, bagFamily, duration, maxDurability                             uint32
 	hasSpell                                                                                              bool
+	spells                                                                                                [5]itemSpell
 	onUseSpells                                                                                           [5]uint32
 	onUseCharges                                                                                          [5]int32
 	hasRequirement                                                                                        bool
@@ -27,6 +30,10 @@ type itemMetadata struct {
 	specialArmor                                                                                          bool
 	damages                                                                                               [2]itemDamage
 	delay                                                                                                 uint32
+}
+type itemSpell struct {
+	id, trigger, category               uint32
+	charges, cooldown, categoryCooldown int32
 }
 type itemDamage struct {
 	minimum, maximum float32
@@ -166,6 +173,7 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 	if math.IsNaN(float64(rangeModifier)) || math.IsInf(float64(rangeModifier), 0) || rangeModifier < 0 {
 		return m, malformed
 	}
+	m.rangeModifier = rangeModifier
 	for i := range m.onUseSpells {
 		spell, ok := read()
 		if !ok {
@@ -176,6 +184,7 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 		if !ok || len(data)-at < 16 {
 			return m, malformed
 		}
+		m.spells[i] = itemSpell{spell, trigger, binary.LittleEndian.Uint32(data[at+8:]), int32(binary.LittleEndian.Uint32(data[at:])), int32(binary.LittleEndian.Uint32(data[at+4:])), int32(binary.LittleEndian.Uint32(data[at+12:]))}
 		if spell != 0 && trigger == 0 { // ITEM_SPELLTRIGGER_ON_USE
 			m.onUseSpells[i] = spell
 			m.onUseCharges[i] = int32(binary.LittleEndian.Uint32(data[at:]))
@@ -209,6 +218,12 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 		return m, malformed
 	}
 	m.specialArmor = m.specialArmor || modifier != 0
+	// Full observed comparison coverage. Unlike the legacy Trade projection,
+	// resistance/ammo/range/spell fields are all represented in GearTemplate.
+	m.comparisonKnown = (m.class == 2 || m.class == 4) && m.containerSlots == 0 && m.scalingDistribution == 0 && m.scalingValue == 0 && m.bonding <= 2 && m.maxCount == 0 && m.stackable == 1
+	for _, index := range []int{0, 1, 2, 3, 4, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28} {
+		m.comparisonKnown = m.comparisonKnown && tail[index] == 0
+	}
 	m.known = true
 	return m, nil
 }
