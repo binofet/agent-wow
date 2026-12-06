@@ -26,7 +26,10 @@ func (s *Service) harvestPartyLocked(ctx context.Context) ([]uint64, string) {
 		return nil, "harvest_current_party_unavailable"
 	}
 	g := state.Group
-	protected := map[uint64]bool{s.selfGUID: true, ownerGUID: true}
+	protected := map[uint64]bool{s.selfGUID: true}
+	if s.ownerGUID != 0 {
+		protected[s.ownerGUID] = true
+	}
 	if !g.InGroup {
 		if len(g.Members) != 0 {
 			return nil, "harvest_current_party_inconsistent"

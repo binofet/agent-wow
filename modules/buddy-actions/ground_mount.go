@@ -132,7 +132,7 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 		v.LastPhase, v.TransportWritten, v.EffectObserved = op.phase, op.written, op.effect
 	}
 	if s.independent || (!s.state.Following || !s.now().Before(s.followUntil)) && (s.followRevision != 0 || !s.currentFollowFormationGoalLocked(s.followGoal, w)) ||
-		owner.GetGuid() != ownerGUID || !owner.GetPresent() || !owner.GetMapKnown() || !me.GetMapKnown() || owner.MapId != me.MapId {
+		owner.GetGuid() != s.ownerGUID || !owner.GetPresent() || !owner.GetMapKnown() || !me.GetMapKnown() || owner.MapId != me.MapId {
 		return v
 	}
 	theirs, ownerSlot, ownerAura := s.observedMountLocked(owner)
@@ -204,7 +204,7 @@ func (s *Service) followMountObservationLocked(ctx context.Context, w *worldv1.S
 	}
 	if len(w.NearbyCreatures) > 32 || s.hasObservedSelfAttackerLocked(w) || s.state.MotionUnconfirmed || s.traversalOccupiedForMountLocked() || s.clientControlLost || s.clientControlRestoring ||
 		(me.UnitFlags|owner.UnitFlags)&0x80000 != 0 || (me.UnitFlags_2|owner.UnitFlags_2)&movementflags.ForcedOrFeign != 0 ||
-		safePlayerMovementFlags(w, s.selfGUID, movementflags.GroundCompatible, ownerMode, s.groundTravelUnitFlags) != "" ||
+		safePlayerMovementFlags(w, s.selfGUID, movementflags.GroundCompatible, ownerMode, s.groundTravelUnitFlags, s.ownerGUID) != "" ||
 		v.SelfRunSpeed == nil || v.OwnerRunSpeed == nil || !me.HealthKnown || me.Health == 0 || !channelstate.Idle(me) {
 		return v
 	}

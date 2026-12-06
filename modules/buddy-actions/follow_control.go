@@ -67,7 +67,7 @@ func (s *Service) followFormationLocked(ctx context.Context, world *worldv1.Snap
 // verified ground segments. Keep the shared combat/interaction guard strict.
 func (s *Service) safeFollowPlayers(world *worldv1.SnapshotResponse, selfGUID uint64, groundFollow bool) string {
 	if !groundFollow || world == nil || world.Owner == nil {
-		return safePlayers(world, selfGUID)
+		return safePlayers(world, selfGUID, s.ownerGUID)
 	}
 	// FALLING and FALLING_FAR describe a jump/fall, not swimming or flight.
 	// Require a fresh target even for a purely vertical jump.
@@ -75,15 +75,15 @@ func (s *Service) safeFollowPlayers(world *worldv1.SnapshotResponse, selfGUID ui
 	if (world.GetSelf().GetUnitFlags()|world.Owner.GetUnitFlags())&movementflags.Mounted != 0 {
 		// An airborne leader may guide an ordinary pedestrian below. A mounted
 		// route requires both actual bodies to remain on ordinary ground.
-		return safePlayerMovementFlags(world, selfGUID, movementflags.GroundCompatible, movementflags.GroundCompatible, s.groundTravelUnitFlags)
+		return safePlayerMovementFlags(world, selfGUID, movementflags.GroundCompatible, movementflags.GroundCompatible, s.groundTravelUnitFlags, s.ownerGUID)
 	}
 	if world.Owner.MovementFlags&falling == 0 {
-		return safePlayers(world, selfGUID)
+		return safePlayers(world, selfGUID, s.ownerGUID)
 	}
 	copyWorld := proto.Clone(world).(*worldv1.SnapshotResponse)
 	owner := copyWorld.Owner
 	owner.MovementFlags &^= falling
-	if reason := safePlayers(copyWorld, selfGUID); reason != "" {
+	if reason := safePlayers(copyWorld, selfGUID, s.ownerGUID); reason != "" {
 		return reason
 	}
 	if owner.PositionAgeMs > 2000 {

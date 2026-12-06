@@ -66,7 +66,7 @@ func (s *Service) surfaceGoalCurrentLocked(w *worldv1.SnapshotResponse, g *actio
 	passenger, ok := receivedPassenger(o, w.GetVisitRevision())
 	if g == nil || !ok || !s.hostEncounterActiveLocked() || sf.hostEpoch != s.hostEncounterEpoch || !s.now().Before(sf.until) ||
 		s.closed || s.independent || s.sessionID != g.SessionId || s.selfGUID != g.SelfGuid || s.followRevision != g.FollowRevision ||
-		!s.matchesCurrentEncounterVisitLocked(w) || g.VisitId != w.VisitRevision || g.OwnerGuid != o.GetGuid() || o.GetMapId() != w.GetSelf().GetMapId() ||
+		!s.matchesCurrentEncounterVisitLocked(w) || g.VisitId != w.VisitRevision || g.OwnerGuid != s.ownerGUID || g.OwnerGuid != o.GetGuid() || o.GetMapId() != w.GetSelf().GetMapId() ||
 		!o.GetMapKnown() || !o.GetPositionKnown() {
 		return false
 	}

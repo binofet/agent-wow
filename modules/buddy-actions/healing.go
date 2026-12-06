@@ -118,11 +118,8 @@ func observedHealingPlayer(w *worldv1.SnapshotResponse, guid uint64) *worldv1.Pl
 	if guid == w.Self.Guid {
 		return w.Self
 	}
-	if guid == ownerGUID {
-		if w.Owner != nil && w.Owner.Guid == ownerGUID {
-			return w.Owner
-		}
-		return nil
+	if w.Owner != nil && guid != 0 && w.Owner.Guid == guid {
+		return w.Owner
 	}
 	if len(w.NearbyPlayers) > 64 {
 		return nil

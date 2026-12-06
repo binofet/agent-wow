@@ -114,7 +114,7 @@ func (s *Service) observeDungeonPortalLocked(w *worldv1.SnapshotResponse, now ti
 	if s.followPortal.notified {
 		return
 	}
-	if owner == nil || owner.Guid != ownerGUID {
+	if owner == nil || owner.Guid != s.ownerGUID {
 		s.followPortal = dungeonPortalFollow{}
 		s.portalGoal = portalCatchupGoal{}
 		return
@@ -137,7 +137,7 @@ func (s *Service) observeDungeonPortalLocked(w *worldv1.SnapshotResponse, now ti
 	// Reappearance ends this crossing attempt. A later disappearance requires
 	// a new sighting at an entrance, even if the character remains nearby.
 	s.followPortal = dungeonPortalFollow{}
-	if safePlayers(w, s.selfGUID) != "" || owner.PositionInferred {
+	if safePlayers(w, s.selfGUID, s.ownerGUID) != "" || owner.PositionInferred {
 		return
 	}
 	ground := playerPosition(owner)
@@ -199,7 +199,7 @@ func (s *Service) portalSourceWitnessCurrentLocked(w *worldv1.SnapshotResponse) 
 		(f.sourceVisit == 0 || s.matchesCurrentEncounterVisitLocked(w)) &&
 		samePortalCoreVisit(f.sourceScope, portalObservedWorldScope(w, s.selfGUID)) &&
 		f.portal.trigger != 0 &&
-		owner != nil && owner.Guid == ownerGUID && !owner.Present &&
+		owner != nil && owner.Guid == s.ownerGUID && !owner.Present &&
 		(!owner.MapKnown || owner.MapId == f.portal.source || owner.MapId == f.portal.destination) &&
 		(!f.requiresPartyZone || f.groupGUID != 0 && owner.MapKnown && owner.MapId == f.portal.destination) &&
 		safeQuestCharacter(w, s.selfGUID) == "" && p.MapId == f.portal.source &&
@@ -306,7 +306,7 @@ func (s *Service) followDungeonPortalLocked(ctx context.Context, w *worldv1.Snap
 		}
 		group := s.readPartyStateLocked(ctx)
 		g := group.GetGroup()
-		if group.GetSessionId() != s.sessionID || g.GetGroupGuid() == 0 || !s.onlineHealingGroup(g)[ownerGUID] || f.zoneRequested && f.groupGUID != g.GroupGuid {
+		if group.GetSessionId() != s.sessionID || g.GetGroupGuid() == 0 || !s.onlineHealingGroup(g)[s.ownerGUID] || f.zoneRequested && f.groupGUID != g.GroupGuid {
 			s.followPortal = dungeonPortalFollow{}
 			s.portalGoal = portalCatchupGoal{}
 			return false
@@ -314,7 +314,7 @@ func (s *Service) followDungeonPortalLocked(ctx context.Context, w *worldv1.Snap
 		if !f.zoneRequested {
 			f.zoneRequested, f.groupGUID = true, g.GroupGuid
 			if !w.GetOwner().GetMapKnown() {
-				_ = s.sendPacketLocked(ctx, opcode.CMSGRequestPartyMemberStats, binary.LittleEndian.AppendUint64(nil, ownerGUID))
+				_ = s.sendPacketLocked(ctx, opcode.CMSGRequestPartyMemberStats, binary.LittleEndian.AppendUint64(nil, s.ownerGUID))
 			}
 		}
 		if !w.GetOwner().GetMapKnown() || w.Owner.MapId != f.portal.destination {
@@ -432,8 +432,8 @@ func (s *Service) followDungeonPortalLocked(ctx context.Context, w *worldv1.Snap
 func (s *Service) portalPartyCurrentLocked(ctx context.Context) bool {
 	f := s.followPortal
 	if !f.requiresPartyZone {
-		return s.healingPartyLocked(ctx)[ownerGUID]
+		return s.healingPartyLocked(ctx)[s.ownerGUID]
 	}
 	state := s.readPartyStateLocked(ctx)
-	return f.groupGUID != 0 && state.GetSessionId() == s.sessionID && state.GetGroup().GetGroupGuid() == f.groupGUID && s.onlineHealingGroup(state.GetGroup())[ownerGUID]
+	return f.groupGUID != 0 && state.GetSessionId() == s.sessionID && state.GetGroup().GetGroupGuid() == f.groupGUID && s.onlineHealingGroup(state.GetGroup())[s.ownerGUID]
 }

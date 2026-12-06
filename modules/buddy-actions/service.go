@@ -18,6 +18,7 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	"github.com/agent-wow/agent-wow/pkg/dungeontrace"
 	"github.com/agent-wow/agent-wow/pkg/harvestguard"
@@ -68,6 +69,7 @@ type Service struct {
 	traceBoundary                              dungeonTraceBoundary
 	sessionID                                  string
 	selfGUID                                   uint64
+	ownerGUID                                  uint64
 	independent                                bool
 	hostStandingHealing                        bool
 	hostSelfMana                               bool
@@ -211,11 +213,21 @@ type Service struct {
 }
 
 func NewService(session sessionAPI, selfGUID uint64, sessionID ...string) *Service {
-	s := &Service{session: session, selfGUID: selfGUID, now: time.Now, state: actionsv1.State{Reason: "disabled", Limitation: limitation}, weaponQueries: make(map[uint32]bool), weapons: make(map[uint32]weaponProof), approachDelay: waitApproach, planPath: planNavigation, planMapPath: planMapNavigation, planRecoveryPath: planRecoveryNavigation, planLegPath: planLegNavigation, planColdridgePath: planColdridgeNavigation, planColdridge182Path: planColdridge182Navigation}
+	s := &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: actionsv1.State{Reason: "disabled", Limitation: limitation}, weaponQueries: make(map[uint32]bool), weapons: make(map[uint32]weaponProof), approachDelay: waitApproach, planPath: planNavigation, planMapPath: planMapNavigation, planRecoveryPath: planRecoveryNavigation, planLegPath: planLegNavigation, planColdridgePath: planColdridgeNavigation, planColdridge182Path: planColdridge182Navigation}
 	if len(sessionID) == 1 && len(sessionID[0]) <= 128 {
 		s.sessionID = sessionID[0]
 	}
 	return s
+}
+
+// NewServiceWithOwner binds follow transport to one validated player identity.
+func NewServiceWithOwner(session sessionAPI, selfGUID, followedOwner uint64, sessionID ...string) (*Service, error) {
+	if err := buddyidentity.ValidateFollowOwner(selfGUID, followedOwner); err != nil {
+		return nil, err
+	}
+	s := NewService(session, selfGUID, sessionID...)
+	s.ownerGUID = followedOwner
+	return s, nil
 }
 
 // NewIndependentService keeps self-scoped actions available without granting
@@ -223,6 +235,7 @@ func NewService(session sessionAPI, selfGUID uint64, sessionID ...string) *Servi
 func NewIndependentService(session sessionAPI, selfGUID uint64, sessionID ...string) *Service {
 	s := NewService(session, selfGUID, sessionID...)
 	s.independent = true
+	s.ownerGUID = 0
 	s.state.Limitation += " Independent mode disables owner follow, healing and assistance; own quest travel and practice retain their existing safety bounds."
 	return s
 }
@@ -718,7 +731,7 @@ func (s *Service) snapshot(ctx context.Context, creatureGUID ...uint64) (*worldv
 	if s.navDataDir != "" {
 		s.rememberFollowDestinationLocked(out, s.state.Following)
 		if s.state.Following {
-			s.swimTrail.observe(out, s.selfGUID)
+			s.swimTrail.observe(out, s.selfGUID, s.ownerGUID)
 		}
 	}
 	s.lastWorld = out
@@ -761,6 +774,8 @@ func (s *Service) readWorldSnapshotRequest(ctx context.Context, query *worldv1.S
 	if s.independent {
 		// A mixed-version world module must not restore owner authority.
 		out.Owner, out.OwnerTarget = nil, nil
+	} else if out.Owner != nil && out.Owner.Guid != s.ownerGUID {
+		return nil, errors.New("world followed-owner identity does not match Actions configuration")
 	}
 	return out, nil
 }
@@ -770,26 +785,36 @@ func distance(a, b position) float64 {
 	return math.Sqrt(math.Pow(float64(a.x-b.x), 2) + math.Pow(float64(a.y-b.y), 2) + math.Pow(float64(a.z-b.z), 2))
 }
 
-func safePlayers(snapshot *worldv1.SnapshotResponse, selfGUID uint64) string {
-	return safePlayerMovement(snapshot, selfGUID, false)
+func configuredOwnerOrDefault(configured []uint64) uint64 {
+	if len(configured) == 0 {
+		return ownerGUID
+	}
+	if len(configured) == 1 {
+		return configured[0]
+	}
+	return 0
 }
 
-func safePlayerMovement(snapshot *worldv1.SnapshotResponse, selfGUID uint64, swimFollow bool) string {
+func safePlayers(snapshot *worldv1.SnapshotResponse, selfGUID uint64, configuredOwner ...uint64) string {
+	return safePlayerMovement(snapshot, selfGUID, false, configuredOwner...)
+}
+
+func safePlayerMovement(snapshot *worldv1.SnapshotResponse, selfGUID uint64, swimFollow bool, configuredOwner ...uint64) string {
 	compatible := movementflags.GroundCompatible
 	if swimFollow {
 		compatible = swimFollowCompatible
 	}
-	return safePlayerMovementModes(snapshot, selfGUID, compatible, compatible)
+	return safePlayerMovementModes(snapshot, selfGUID, compatible, compatible, configuredOwner...)
 }
-func safePlayerMovementModes(snapshot *worldv1.SnapshotResponse, selfGUID uint64, selfMode, ownerMode func(uint32, uint32) bool) string {
-	return safePlayerMovementFlags(snapshot, selfGUID, selfMode, ownerMode, (*worldv1.PlayerState).GetUnitFlags)
+func safePlayerMovementModes(snapshot *worldv1.SnapshotResponse, selfGUID uint64, selfMode, ownerMode func(uint32, uint32) bool, configuredOwner ...uint64) string {
+	return safePlayerMovementFlags(snapshot, selfGUID, selfMode, ownerMode, (*worldv1.PlayerState).GetUnitFlags, configuredOwner...)
 }
-func safePlayerMovementFlags(snapshot *worldv1.SnapshotResponse, selfGUID uint64, selfMode, ownerMode func(uint32, uint32) bool, unitFlags func(*worldv1.PlayerState) uint32) string {
+func safePlayerMovementFlags(snapshot *worldv1.SnapshotResponse, selfGUID uint64, selfMode, ownerMode func(uint32, uint32) bool, unitFlags func(*worldv1.PlayerState) uint32, configuredOwner ...uint64) string {
 	if snapshot == nil || snapshot.Self == nil || snapshot.Owner == nil {
 		return "players_unknown"
 	}
 	a, b := snapshot.Self, snapshot.Owner
-	if a.Guid != selfGUID || b.Guid != ownerGUID {
+	if buddyidentity.ValidateFollowOwner(selfGUID, configuredOwnerOrDefault(configuredOwner)) != nil || a.Guid != selfGUID || b.Guid != configuredOwnerOrDefault(configuredOwner) {
 		return "player_identity_mismatch"
 	}
 	if !a.Present || !b.Present {
@@ -1150,7 +1175,7 @@ func (s *Service) writeMovementLocked(ctx context.Context, op uint32, p position
 	}
 	if moving && swim != nil {
 		owner, bound := ctx.Value(destinationOwnerKey{}).(destinationOwner)
-		if bound && (w.GetSelf().GetUnitFlags_2()&movementflags.CannotTurn != 0 && math.Abs(math.Remainder(float64(p.o-s.pos.o), 2*math.Pi)) > .00001 || !owner.surfaceCurrent(ctx, s, w) || (swim.wet || s.swimming) && !waterMovementAllowed(w)) || !bound && (!s.state.Following || !s.now().Before(s.followUntil) || safePlayerMovement(w, s.selfGUID, true) != "") {
+		if bound && (w.GetSelf().GetUnitFlags_2()&movementflags.CannotTurn != 0 && math.Abs(math.Remainder(float64(p.o-s.pos.o), 2*math.Pi)) > .00001 || !owner.surfaceCurrent(ctx, s, w) || (swim.wet || s.swimming) && !waterMovementAllowed(w)) || !bound && (!s.state.Following || !s.now().Before(s.followUntil) || safePlayerMovement(w, s.selfGUID, true, s.ownerGUID) != "") {
 			s.state.Reason = "swim_follow_observation_changed"
 			return false
 		}
