@@ -120,6 +120,7 @@ func (e *engine) flushCanFlyClears() error {
 		if err != nil {
 			return err
 		}
+		e.rates.modePose = &modv1.WorldPacket{Opcode: opcode.CMSGMoveSetCanFlyAck, Payload: bytes.Clone(ack), TransportScope: e.transport.snapshot()}
 		e.s.recordBodyUpdate(e.transport.scope, modcb.BodyUpdateHarmless, false)
 		e.canFly.last, e.canFly.written = c.order, true
 		e.canFly.pending = e.canFly.pending[1:]
@@ -185,10 +186,8 @@ func (e *engine) observeCanFlyImage(op uint16, body []byte, before uint64) {
 		if op == opcode.SMSGUpdateObject || op == opcode.SMSGCompressedUpdateObject || movementinfo.OrdinaryFollowMovement(uint32(op)) || op == opcode.MSGMoveJump || op == opcode.MSGMoveFallLand || op == opcode.MSGMoveTeleport {
 			return
 		}
-		if f, ok := movementinfo.RateFamilyFor(uint32(op)); ok && op == f.Order {
-			if o, valid := movementinfo.ReadMovementRate(uint32(op), body); valid && o.GUID == self {
-				return
-			}
+		if order, ok := readMovementOrder(op, body); ok && order.GUID == self {
+			return
 		}
 		if e.transport.scope.GetMotionRevision() != before {
 			e.movement.canFlyInfo = nil

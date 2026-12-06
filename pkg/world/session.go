@@ -17,7 +17,6 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/modules/runtime"
 	"github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
-	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/worldconn"
 	"google.golang.org/grpc/codes"
@@ -268,7 +267,7 @@ func (s *Session) sendPacket(ctx context.Context, op uint32, body []byte, scope 
 	if !(strings.HasPrefix(name, "CMSG_") || strings.HasPrefix(name, "MSG_")) {
 		return status.Error(codes.InvalidArgument, "opcode must be client or bidirectional")
 	}
-	if r, ok := movementinfo.RateFamilyFor(op); ok && uint32(r.Ack) == op {
+	if ownsMovementMeasurementAck(op) {
 		return status.Error(codes.PermissionDenied, "opcode is owned by the session")
 	}
 	switch op {
