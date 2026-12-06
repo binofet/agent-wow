@@ -1,5 +1,5 @@
 ## Interface: 30300
-## Title: Warcraft Buddy Large Cursor
-## Notes: High contrast pointer. /wbcursor 96, /wbcursor off, /wbcursor on.
+## Title: Warcraft Buddy Cursor
+## Notes: Smooth high-contrast pointer. /wbcursor 48, /wbcursor off, /wbcursor on.
 ## SavedVariables: WarcraftBuddyCursorDB
 Cursor.lua

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128">
+<defs>
+<linearGradient id="linear-pattern-0" gradientUnits="userSpaceOnUse" x1="14" y1="10" x2="73" y2="115">
+<stop offset="0" stop-color="rgb(100%, 100%, 98%)" stop-opacity="1"/>
+<stop offset="0.5" stop-color="rgb(94%, 97%, 98%)" stop-opacity="1"/>
+<stop offset="1" stop-color="rgb(62%, 74%, 79%)" stop-opacity="1"/>
+</linearGradient>
+</defs>
+<path fill="none" stroke-width="8" stroke-linecap="butt" stroke-linejoin="round" stroke="rgb(0%, 0%, 0%)" stroke-opacity="0.24" stroke-miterlimit="10" d="M 13.998437 10 L 13.998437 96 L 36.998438 77 L 54.998438 115 L 72.998437 106 L 54.998438 68 L 87.998437 68 Z M 13.998437 10 " transform="matrix(1, 0, 0, 1, 1.4, 2)"/>
+<path fill-rule="nonzero" fill="rgb(0%, 0%, 0%)" fill-opacity="0.24" d="M 15.398438 12 L 15.398438 98 L 38.398438 79 L 56.398438 117 L 74.398438 108 L 56.398438 70 L 89.398438 70 Z M 15.398438 12 "/>
+<path fill="none" stroke-width="6" stroke-linecap="butt" stroke-linejoin="round" stroke="rgb(3.5%, 5.5%, 7%)" stroke-opacity="1" stroke-miterlimit="10" d="M 14 10 L 14 96 L 37 77 L 55 115 L 73 106 L 55 68 L 88 68 Z M 14 10 "/>
+<path fill="none" stroke-width="2.7" stroke-linecap="butt" stroke-linejoin="round" stroke="rgb(80%, 67%, 39%)" stroke-opacity="1" stroke-miterlimit="10" d="M 14 10 L 14 96 L 37 77 L 55 115 L 73 106 L 55 68 L 88 68 Z M 14 10 "/>
+<path fill-rule="nonzero" fill="url(#linear-pattern-0)" d="M 14 10 L 14 96 L 37 77 L 55 115 L 73 106 L 55 68 L 88 68 Z M 14 10 "/>
+<path fill="none" stroke-width="1.2" stroke-linecap="butt" stroke-linejoin="round" stroke="rgb(100%, 100%, 100%)" stroke-opacity="0.78" stroke-miterlimit="10" d="M 17 20 L 17 88 M 40 77 L 57 109 "/>
+</svg>

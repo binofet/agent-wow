@@ -1,58 +1,59 @@
--- An unprotected visual overlay; the game's contextual pointer and clicks remain intact.
+-- A visual overlay only: contextual cursors, mouse input and clicks stay native.
 local pointer = CreateFrame("Frame", nil, UIParent)
 pointer:SetFrameStrata("TOOLTIP")
 pointer:EnableMouse(false)
-local rows, previousSize, previousScale = {}, nil, nil
--- A black silhouette with a white inset, drawn using solid UI textures.
-local shape = {{0,1},{0,2},{0,3},{0,4},{0,5},{0,6},{0,7},{0,8},
-    {0,9},{0,10},{0,11},{0,7},{0,3},{3,6},{4,7},{5,8}}
-for i, span in ipairs(shape) do
-    local edge = pointer:CreateTexture(nil, "BACKGROUND")
-    edge:SetTexture(0, 0, 0, 1)
-    local fill = pointer:CreateTexture(nil, "ARTWORK")
-    fill:SetTexture(1, 1, 1, 1)
-    rows[i] = {edge=edge, fill=fill, left=span[1], right=span[2]}
+pointer:Hide()
+local texture = pointer:CreateTexture(nil, "OVERLAY")
+texture:SetTexture([[Interface\AddOns\WarcraftBuddyCursor\Pointer]])
+texture:SetAllPoints(pointer)
+texture:SetBlendMode("BLEND")
+local previousSize, previousScale
+
+local function clamp(size)
+    if type(size) ~= "number" or size ~= size or size == math.huge or size == -math.huge then return 48 end
+    return math.max(16, math.min(192, size))
 end
-local function settings()
+
+pointer:RegisterEvent("ADDON_LOADED")
+pointer:SetScript("OnEvent", function(self, event, name)
+    if name ~= "WarcraftBuddyCursor" then return end
     if type(WarcraftBuddyCursorDB) ~= "table" then WarcraftBuddyCursorDB = {} end
     local db = WarcraftBuddyCursorDB
-    if type(db.size) ~= "number" or db.size ~= db.size then db.size = 96 end
-    db.size = math.max(32, math.min(192, db.size))
-    return db
-end
-pointer:SetScript("OnUpdate", function()
-    local db = settings()
-    if db.enabled == false or IsMouselooking() then pointer:SetAlpha(0) else pointer:SetAlpha(1) end
+    if db.styleVersion ~= 2 then
+        -- Migrate the earlier block cursor once, preserving a chosen on/off state.
+        db.size = clamp((type(db.size) == "number" and db.size or 96) / 2)
+        db.styleVersion = 2
+    end
+    db.size = clamp(db.size)
+    self:UnregisterEvent("ADDON_LOADED")
+    self:Show()
+end)
+
+pointer:SetScript("OnUpdate", function(self)
+    local db = WarcraftBuddyCursorDB
+    if type(db) ~= "table" then return end
+    if db.enabled == false or IsMouselooking() then self:SetAlpha(0) else self:SetAlpha(1) end
     local scale = UIParent:GetEffectiveScale()
     if not scale or scale <= 0 then return end
-    local unit = db.size / (16 * scale)
-    if previousSize ~= db.size or previousScale ~= scale then
-        pointer:SetWidth(db.size / scale)
-        pointer:SetHeight(db.size / scale)
-        for i, row in ipairs(rows) do
-            row.edge:ClearAllPoints()
-            row.edge:SetPoint("TOPLEFT", pointer, "TOPLEFT", row.left * unit, -(i-1) * unit)
-            row.edge:SetWidth((row.right-row.left) * unit)
-            row.edge:SetHeight(unit)
-            row.fill:ClearAllPoints()
-            row.fill:SetPoint("TOPLEFT", row.edge, "TOPLEFT", unit, 0)
-            row.fill:SetWidth(math.max(0.01, row.right-row.left-2) * unit)
-            row.fill:SetHeight(unit)
-            if i > 1 and i < 16 and row.right-row.left > 2 then row.fill:Show() else row.fill:Hide() end
-        end
-        previousSize, previousScale = db.size, scale
+    local size = clamp(db.size)
+    if previousSize ~= size or previousScale ~= scale then
+        self:SetWidth(size / scale)
+        self:SetHeight(size / scale)
+        previousSize, previousScale = size, scale
     end
     local x, y = GetCursorPosition()
-    pointer:ClearAllPoints()
-    pointer:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x/scale, y/scale)
+    self:ClearAllPoints()
+    -- The SVG's arrow tip is (14,10) in a 128-square canvas.
+    self:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", (x - size * 14 / 128) / scale, (y + size * 10 / 128) / scale)
 end)
+
 SLASH_WARCRAFTBUDDYCURSOR1 = "/wbcursor"
 SlashCmdList.WARCRAFTBUDDYCURSOR = function(message)
-    local db = settings()
+    local db = WarcraftBuddyCursorDB
+    if type(db) ~= "table" then return end
     message = string.lower((message or ""):match("^%s*(.-)%s*$"))
     if message == "off" then db.enabled = false
     elseif message == "on" then db.enabled = true
-    elseif tonumber(message) then db.size = tonumber(message); db.enabled = true end
-    settings()
-    DEFAULT_CHAT_FRAME:AddMessage("Large cursor: " .. (db.enabled == false and "off" or tostring(db.size) .. " pixels") .. ". /wbcursor 96 | on | off")
+    elseif tonumber(message) then db.size = clamp(tonumber(message)); db.enabled = true end
+    DEFAULT_CHAT_FRAME:AddMessage("Cursor: " .. (db.enabled == false and "off" or tostring(db.size) .. " pixels") .. ". /wbcursor 48 | on | off")
 end
