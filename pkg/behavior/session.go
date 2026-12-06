@@ -38,15 +38,26 @@ var (
 // SessionStatus identifies the current revision and the state of the Go-owned
 // queue and action ledger. Fault fences action reservation until a valid reload.
 type SessionStatus struct {
-	SessionID string
-	Revision  string
-	Epoch     uint64
-	Cursor    uint64
-	Buffered  int
-	Pending   int
-	Swapping  bool
-	Closed    bool
-	Fault     string
+	SessionID          string
+	Revision           string
+	Epoch              uint64
+	Cursor             uint64
+	Buffered           int
+	Pending            int
+	Swapping           bool
+	Closed             bool
+	Fault              string
+	LastExecutionFault *SessionExecutionFault
+}
+
+// SessionExecutionFault retains the latest watchdog health error after recovery.
+// Its cursor is the last committed event, not a claim about the failed input.
+type SessionExecutionFault struct {
+	Revision   string       `json:"revision"`
+	Generation string       `json:"generation"`
+	Cursor     string       `json:"cursor"`
+	Clock      ClockReading `json:"clock"`
+	Error      string       `json:"error"`
 }
 
 // Decision contains a detached Lua object and a one-use admission ticket
@@ -62,21 +73,23 @@ type Decision struct {
 // independent of the legacy per-evaluation Runtime, whose contract is unchanged.
 // A Session is not a transport and never submits an action by itself.
 type Session struct {
-	id       string
-	options  SessionOptions
-	step     chan struct{} // VM execution, replacement, and close
-	mu       sync.Mutex    // ingress, status, and action reservation
-	vm       *sessionVM
-	state    map[string]any    // detached last successfully exported state
-	latest   *DecisionSnapshot // immutable last committed decision, guarded by mu
-	rev      string
-	epoch    uint64
-	cursor   uint64
-	tail     uint64
-	swapping bool
-	staging  bool
-	closed   bool
-	fault    error
+	id                 string
+	options            SessionOptions
+	step               chan struct{} // VM execution, replacement, and close
+	mu                 sync.Mutex    // ingress, status, and action reservation
+	vm                 *sessionVM
+	state              map[string]any    // detached last successfully exported state
+	latest             *DecisionSnapshot // immutable last committed decision, guarded by mu
+	rev                string
+	epoch              uint64
+	cursor             uint64
+	tail               uint64
+	swapping           bool
+	staging            bool
+	closed             bool
+	fault              error
+	watchdogFault      bool // only an active decide child-watchdog fault is recoverable
+	lastExecutionFault *SessionExecutionFault
 
 	queue          []queuedEvent
 	queueBytes     int
@@ -185,7 +198,20 @@ func (s *Session) statusLocked() SessionStatus {
 	if s.fault != nil {
 		out.Fault = s.fault.Error()
 	}
+	if s.lastExecutionFault != nil {
+		copy := *s.lastExecutionFault
+		out.LastExecutionFault = &copy
+	}
 	return out
+}
+
+// RecoverableWatchdog reports only a failed decide callback's own watchdog.
+// Parent cancellation and every other callback/validation fault remain closed.
+// Recovery still requires the host's accepted source and the ordinary Reload.
+func (s *Session) RecoverableWatchdog() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.fault != nil && s.watchdogFault
 }
 
 // Outstanding provides the committed lifecycle status of each unretired
@@ -252,19 +278,19 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	frame["clock"] = clock.frame()
 	output, err := s.vm.decide(ctx, frame)
 	if err != nil {
-		return Decision{}, s.fail(err)
+		return Decision{}, s.fail(err, errors.Is(err, ErrExecutionBudget))
 	}
 	var hasAction bool
 	if raw, exists := output["action"]; exists {
 		action, valid := raw.(map[string]any)
 		if !valid || len(action) == 0 {
-			return Decision{}, s.fail(errors.New("policy action must be a nonempty object"))
+			return Decision{}, s.fail(errors.New("policy action must be a nonempty object"), false)
 		}
 		hasAction = true
 	}
 	state, err := s.vm.exportState(ctx)
 	if err != nil {
-		return Decision{}, s.fail(err)
+		return Decision{}, s.fail(err, false)
 	}
 	latestOutput := cloneSessionObject(output)
 	s.mu.Lock()
@@ -381,7 +407,7 @@ func (s *Session) drainWindow(ctx, window context.Context, through uint64, bound
 		s.mu.Unlock()
 		state, err := applyEvent(ctx, s.vm, row)
 		if err != nil {
-			return s.fail(err)
+			return s.fail(err, false)
 		}
 		s.mu.Lock()
 		s.state = state
@@ -398,9 +424,16 @@ func applyEvent(ctx context.Context, vm *sessionVM, row queuedEvent) (map[string
 	return vm.exportState(ctx)
 }
 
-func (s *Session) fail(err error) error {
+func (s *Session) fail(err error, recoverable bool) error {
 	s.mu.Lock()
 	s.fault = err
+	s.watchdogFault = recoverable
+	if errors.Is(err, ErrExecutionBudget) {
+		now := s.clockNow()
+		s.lastExecutionFault = &SessionExecutionFault{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
+			Cursor: strconv.FormatUint(s.cursor, 10), Error: err.Error(),
+			Clock: ClockReading{MonotonicMs: max(0, now.Sub(s.clockStart).Milliseconds()), UnixMs: now.UnixMilli()}}
+	}
 	s.admissible = 0
 	s.mu.Unlock()
 	s.vm.close()
