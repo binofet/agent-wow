@@ -134,6 +134,8 @@ jobs:
         run: |
           sudo apt-get install -y g++ g++-mingw-w64-i686-posix pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev
           make -C dev/spectator/gpu BUILD="$RUNNER_TEMP/spectator-gpu" test
+          python3 -B dev/test_spectator_gpu_audio.py -v
+          python3 -B dev/test_spectator_gpu_recorder.py -v
 
   native:
     name: Native checks (${{ matrix.partition }})

@@ -32,7 +32,9 @@ function M.choose(frame,obs,...)
  if p and p.choose then return p.choose(frame,obs,...) end
 end
 function M.commit(action)
- for _,name in ipairs(names) do local p=class_modules[name];if p.commit then p.commit(action) end end
+ local request
+ for _,name in ipairs(names) do local p=class_modules[name];if p.commit then request=p.commit(action) or request end end
+ return request
 end
 function M.export_state()
  local states={}

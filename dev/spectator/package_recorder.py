@@ -10,16 +10,31 @@ import shutil
 
 
 LAUNCHER = "record_view.py"
-HELPERS = ("audio_capture.py", "desktop_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py")
+HELPERS = ("audio_capture.py", "desktop_capture.py", "isolated_input.py", "ui_profile.py", "video_settings.py",
+           "gpu_capture.py", "gpu_audio.py")
 ADDON_DIR = Path("addons/WarcraftBuddySpectator")
 ADDON_FILES = ("RecorderCamera.lua", "WarcraftBuddySpectator.lua", "WarcraftBuddySpectator.toc")
 
 
-def stage(observer, destination):
+def stage(observer, destination, *, gpu_build=None, gpu_proton=None):
     source = Path(__file__).resolve().parent
     repo = source.parents[1]
     if not observer.is_file() or not os.access(observer, os.X_OK):
         raise ValueError("the observer must be a built, executable observer-replay binary")
+    if (gpu_build is None) != (gpu_proton is None):
+        raise ValueError("--gpu-build and --gpu-proton are required together")
+    gpu_files, runtime_files = {}, {}
+    if gpu_build is not None:
+        if __package__:
+            from .gpu_capture import GPU_FILES, RUNTIME_FILES
+        else:
+            from gpu_capture import GPU_FILES, RUNTIME_FILES
+        for name in GPU_FILES:
+            path = gpu_build / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"the GPU build is missing its regular {name}")
+        for name in RUNTIME_FILES:
+            runtime_files[name] = sha256((gpu_proton.parent / name).read_bytes()).hexdigest()
 
     destination.mkdir(mode=0o700)
     (destination / ADDON_DIR).mkdir(mode=0o700, parents=True)
@@ -44,6 +59,12 @@ def stage(observer, destination):
         "launcher": {"sha256": launcher_hash},
         "launcherFiles": helpers,
     }
+    if gpu_build is not None:
+        (destination / "gpu").mkdir(mode=0o700)
+        for name in GPU_FILES:
+            relative = Path("gpu") / name
+            gpu_files[relative.as_posix()] = copy(gpu_build / name, relative)
+        manifest.update(gpuFiles=gpu_files, gpuRuntimeFiles=runtime_files)
     (destination / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
@@ -51,10 +72,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("observer", type=Path, help="built cmd/observer-replay executable")
     parser.add_argument("destination", type=Path, help="new local instance directory")
+    parser.add_argument("--gpu-build", type=Path, help="built opt-in offscreen backend, including the input helper")
+    parser.add_argument("--gpu-proton", type=Path, help="installed Proton script to pin with the offscreen backend")
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        stage(args.observer.resolve(), args.destination.resolve())
+        stage(args.observer.resolve(), args.destination.resolve(),
+              gpu_build=args.gpu_build.resolve() if args.gpu_build else None,
+              gpu_proton=args.gpu_proton.resolve() if args.gpu_proton else None)
     except (OSError, ValueError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
