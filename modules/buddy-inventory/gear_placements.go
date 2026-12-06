@@ -49,7 +49,7 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 			p.BlockedReason = handReason
 		}
 		if p.BlockedReason == "" {
-			p.BlockedReason = gearSlotBlockReason(m, equipment, slot, templates[old.Entry])
+			p.BlockedReason = gearSlotBlockReason(w, m, equipment, slot, templates, source)
 		}
 		p.MechanicalExecutable = p.BlockedReason == ""
 		out = append(out, p)

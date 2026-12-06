@@ -43,6 +43,37 @@ func canStoreInObservedBag(item itemMetadata, bag *worldv1.InventoryBag, templat
 	return bag.ContainerGuid != 0 && meta.containerSlots == bag.SlotCount && fitsContainer(item, meta)
 }
 
+// For owned gear, SwapItem must return the incumbent to the incoming item's
+// exact carried slot. Both items must fit that container.
+func gearSourceBagReason(w *worldv1.SnapshotResponse, incoming itemMetadata, source *worldv1.BackpackSlot, current *worldv1.EquipmentSlotState, templates map[uint32]itemMetadata) string {
+	if source == nil {
+		return ""
+	}
+	if !source.MetadataKnown || source.Entry != incoming.entry || source.StackCount != 1 {
+		return "exact_single_owned_item_in_supported_bag_required"
+	}
+	if source.Bag == 0 {
+		return ""
+	}
+	for _, b := range w.GetInventoryBags() {
+		if b.GetBag() != source.Bag {
+			continue
+		}
+		bag := templates[b.Entry]
+		if _, known := containerFamily(bag); !known || !b.MetadataKnown || b.ContainerGuid == 0 || bag.containerSlots != b.SlotCount || source.Slot >= b.SlotCount {
+			return "owned_item_source_bag_family_unverified"
+		}
+		if !fitsContainer(incoming, bag) {
+			return "owned_item_source_bag_family_incompatible"
+		}
+		if current.ItemGuid != 0 && !fitsContainer(templates[current.Entry], bag) {
+			return "displaced_item_cannot_return_to_source_bag"
+		}
+		return ""
+	}
+	return "owned_item_source_bag_family_unverified"
+}
+
 func bagPlacementReason(v view, m itemMetadata, index uint32, source *worldv1.BackpackSlot, templates map[uint32]itemMetadata) string {
 	if index == 0 || index >= uint32(len(v.bags)) || v.bags[index] == nil {
 		return "complete_current_bag_layout_required"
