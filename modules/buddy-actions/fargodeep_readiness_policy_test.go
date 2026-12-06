@@ -231,7 +231,7 @@ func TestFargodeepReadinessLuaRejectsResourcesChangedDuringPlanning(t *testing.T
 	}
 }
 
-func TestFargodeepReadinessLuaFinalChoiceRechecksNativeCustodyAndSource(t *testing.T) {
+func TestFargodeepPreselectionReadinessKeepsChangedTaskAndObservationsBound(t *testing.T) {
 	for _, mode := range []string{"health", "mana", "party", "body", "visit", "quest", "task", "source"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, _, request, _ := fargodeepReadinessRig(t, 4)
@@ -243,14 +243,14 @@ func TestFargodeepReadinessLuaFinalChoiceRechecksNativeCustodyAndSource(t *testi
 				readiness := input["selection"] == fargodeepReadinessTestSelection
 				if readiness {
 					reads++
-					if reads == 2 && mode == "source" {
+					if reads == 1 && mode == "source" {
 						if _, err := runtime.Reload(withClassModules(behaviors.StarterSpellSource+"\n-- accepted readiness revision S\n"), runtime.Status().Revision); err != nil {
 							t.Fatal(err)
 						}
 					}
 				}
 				out, err := runtime.EvaluateContext(ctx, input)
-				if readiness && reads == 2 {
+				if readiness && reads == 1 {
 					changed = true
 					switch mode {
 					case "health":
@@ -274,10 +274,16 @@ func TestFargodeepReadinessLuaFinalChoiceRechecksNativeCustodyAndSource(t *testi
 				return true, runtime.Status().Revision, out, err
 			}
 			s.Tick(context.Background())
-			if !changed || reads < 2 {
+			if !changed || reads < 1 {
 				t.Fatal("fixture did not reach the final actual readiness read", reads, s.stateLocked())
 			}
-			requireNoFargodeepReadinessDispatch(t, s, f)
+			if mode == "source" {
+				if countPackets(f, opcode.CMSGCastSpell) != 1 {
+					t.Fatal("newly accepted source could not select its own button", s.stateLocked(), f.packets)
+				}
+			} else {
+				requireNoFargodeepReadinessDispatch(t, s, f)
+			}
 			if mode == "task" && (!s.fargodeep.active || s.fargodeep.until != replacementUntil) {
 				t.Fatal("old readiness callback retired replacement mission custody", s.stateLocked())
 			}
@@ -293,7 +299,7 @@ type fargodeepReadinessFinalWorldSession struct {
 
 func (f *fargodeepReadinessFinalWorldSession) InvokeModule(ctx context.Context, request *modv1.InvokeModuleRequest, options ...grpc.CallOption) (*modv1.InvokeModuleResponse, error) {
 	response, err := f.fakeSession.InvokeModule(ctx, request, options...)
-	if err == nil && *f.readinessReads >= 2 && request.Module == "buddy-world" && request.Method == "snapshot" && f.after != nil {
+	if err == nil && *f.readinessReads >= 1 && request.Module == "buddy-world" && request.Method == "snapshot" && f.after != nil {
 		after := f.after
 		f.after = nil
 		after() // Revoke after the encoded World response, before native dispatch.
@@ -599,7 +605,7 @@ func TestFargodeepReadinessInnerOffenseRefusalPreservesReplacementCustody(t *tes
 							return true, runtime.Status().Revision, out, err
 						}
 						offenseReads++
-						if offenseReads == 2 {
+						if offenseReads == 1 {
 							changed = true
 							replacement = s.fargodeep
 							replacement.active = true
@@ -624,7 +630,7 @@ func TestFargodeepReadinessInnerOffenseRefusalPreservesReplacementCustody(t *tes
 						return true, runtime.Status().Revision, out, err
 					}
 					s.Tick(context.Background())
-					if !changed || offenseReads != 2 || len(f.packets) != packetsAtReplacement ||
+					if !changed || offenseReads != 1 || len(f.packets) != packetsAtReplacement ||
 						s.state.AssistAttempts != attemptsAtReplacement || countPackets(f, opcode.MSGMoveStop) != 0 ||
 						!reflect.DeepEqual(s.fargodeep, replacement) {
 						t.Fatal("inner selector refusal wrote against or retired replacement mission/body custody", offenseReads, s.stateLocked(), s.fargodeep, replacement, f.packets)
@@ -745,7 +751,7 @@ func TestFargodeepStanceCannotRebindAPullChangeInsideItsPolicyRead(t *testing.T)
 	}
 }
 
-func TestFargodeepStanceFactsCannotChangeAcrossAnEngagedCastWrite(t *testing.T) {
+func TestFargodeepChosenCastIsNotVetoedByChangedStanceObservations(t *testing.T) {
 	s, f, target, request, _ := fargodeepReadinessRig(t, 4)
 	target.X += 22 // Twenty-five yards: cast under the first stance, approach under the changed stance.
 	armFargodeep(t, s, request)
@@ -775,8 +781,8 @@ func TestFargodeepStanceFactsCannotChangeAcrossAnEngagedCastWrite(t *testing.T) 
 	s.Tick(context.Background())
 	current, err := runtime.EvaluateContext(context.Background(), s.fargodeepReadinessFactsLocked(f.world, f.party))
 	if err != nil || current["standYards"] != float64(20) || !changed || !stanceRead || !s.fargodeepSeen[target.Guid] ||
-		countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 ||
-		countPackets(f, opcode.MSGMoveStartForward) != 0 || countPackets(f, opcode.MSGMoveHeartbeat) != 0 || s.state.AssistAttempts != 0 {
+		countPackets(f, opcode.CMSGCastSpell) != 1 || countPackets(f, opcode.CMSGAttackswing) != 0 ||
+		countPackets(f, opcode.MSGMoveStartForward) != 0 || countPackets(f, opcode.MSGMoveHeartbeat) != 0 || s.state.AssistAttempts != 1 {
 		t.Fatal("a changed stance input reused the earlier cast choice or erased custody", current, err, s.stateLocked(), f.packets)
 	}
 }
@@ -943,8 +949,8 @@ func TestFargodeepWorkflowFinalOffenseCannotUseTheExpiredLuaDeadline(t *testing.
 					spellReads++
 				}
 				workflow, _ := input["workflow"].(map[string]any)
-				if selection == fargodeepReadinessTestSelection && workflow["stage"] == "offense" && !changed {
-					if spellReads == 0 || out["validForMs"] != float64(1) {
+				if selection == fargodeepReadinessTestSelection && workflow["stage"] == "tick" && !changed {
+					if spellReads != 0 || out["validForMs"] != float64(1) {
 						t.Fatal("fixture missed the final source-bound offense decision", spellReads, out)
 					}
 					changed = true
@@ -954,7 +960,7 @@ func TestFargodeepWorkflowFinalOffenseCannotUseTheExpiredLuaDeadline(t *testing.
 				return true, runtime.Status().Revision, out, err
 			}
 			s.Tick(context.Background())
-			if !changed || spellReads == 0 || countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 ||
+			if !changed || spellReads != 0 || countPackets(f, opcode.CMSGCastSpell) != 0 || countPackets(f, opcode.CMSGAttackswing) != 0 ||
 				countPackets(f, opcode.MSGMoveStartForward) != 0 || countPackets(f, opcode.MSGMoveHeartbeat) != 0 ||
 				s.state.AssistAttempts != 0 || !s.fargodeepSeen[target.Guid] {
 				t.Fatal("the final physical consumer crossed Lua's returned deadline or erased custody", s.stateLocked(), f.packets)

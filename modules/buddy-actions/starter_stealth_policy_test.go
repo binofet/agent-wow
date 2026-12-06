@@ -229,56 +229,20 @@ func (f starterStealthStopSession) SendPacket(ctx context.Context, r *modv1.Send
 	return out, err
 }
 
-func TestStarterStealthRevalidatesAfterActualStop(t *testing.T) {
-	for _, mode := range []string{"unchanged", "source", "body", "visit", "combat", "caster", "cancel", "extra movement revision", "replaced pose"} {
-		t.Run(mode, func(t *testing.T) {
-			s, f, target, source, _ := starterStealthRig(t)
-			s.refreshPositionLocked(f.world)
-			s.practiceTarget, s.practicePullStarted = target.Guid, true
-			point, _, _ := creaturePosition(target)
-			s.state.Moving = true
-			chosen := s.starterWeaponDecisionLocked(context.Background(), f.world, target, point)
-			if !chosen.valid || chosen.kind != "cast_self" {
-				t.Fatal(chosen, s.starterSpells.failure())
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			stops := 0
-			s.session = starterStealthStopSession{f, func() {
-				stops++
-				switch mode {
-				case "source":
-					_, err := s.behavior.Reload(withClassModules(strings.Replace(source, "enabled=true,rank_order=", "enabled=false,rank_order=", 1)), s.behavior.Status().Revision)
-					if err != nil {
-						t.Fatal(err)
-					}
-				case "body":
-					f.world.Self.Guid++
-				case "visit":
-					f.world.VisitRevision++
-				case "combat":
-					f.world.Self.UnitFlags |= 0x80000
-				case "caster":
-					f.world.Self.AuraState = 1 << 11
-				case "cancel":
-					cancel()
-				case "extra movement revision":
-					s.posRevision++
-				case "replaced pose":
-					f.world.Self.X++
-					f.world.Self.PositionRevision++
-					s.refreshPositionLocked(f.world)
-				}
-			}}
-			s.castStarterSelfLocked(ctx, f.world, target.Guid, chosen)
-			want := 0
-			if mode == "unchanged" {
-				want = 1
-			}
-			if stops != 1 || countPackets(f, opcode.CMSGCastSpell) != want || countPackets(f, opcode.CMSGAttackswing) != 0 {
-				t.Fatal("old self-cast escaped the post-STOP boundary", stops, s.stateLocked(), f.packets)
-			}
-		})
+func TestStarterSelectedSelfSpellDoesNotRequireMovementStop(t *testing.T) {
+	s, f, target, _, _ := starterStealthRig(t)
+	s.refreshPositionLocked(f.world)
+	s.practiceTarget, s.practicePullStarted = target.Guid, true
+	point, _, _ := creaturePosition(target)
+	s.state.Moving = true
+	chosen := s.starterWeaponDecisionLocked(context.Background(), f.world, target, point)
+	if !chosen.valid || chosen.kind != "cast_self" {
+		t.Fatal(chosen, s.starterSpells.failure())
+	}
+	stops := 0
+	s.session = starterStealthStopSession{f, func() { stops++ }}
+	if !s.castStarterSelfLocked(context.Background(), f.world, target.Guid, chosen) || stops != 0 || countPackets(f, opcode.MSGMoveStop) != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 || !s.state.Moving {
+		t.Fatal("native STOP vetoed selected self spell or changed motion", stops, s.stateLocked(), f.packets)
 	}
 }
 

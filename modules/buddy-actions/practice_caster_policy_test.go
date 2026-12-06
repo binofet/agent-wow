@@ -333,7 +333,7 @@ func TestPracticeCasterEarlyLifecycleCooldownAllowsOnlyCurrentLuaBaseline(t *tes
 				baseline = smite
 			}
 			op := s.stateLocked().GetLastSpellOperation()
-			if !injected || spellReads != 2 || lastCast(f) != baseline || lastCast(f) == best ||
+			if !injected || spellReads != 1 || lastCast(f) != baseline || lastCast(f) == best ||
 				countPackets(f, opcode.CMSGCastSpell) != 1 || countPackets(f, opcode.CMSGAttackswing) != 0 || s.state.AssistAttempts != 1 ||
 				!s.now().Before(s.spellReady[best]) || op == nil || op.SpellId != baseline || op.TargetGuid != target.Guid ||
 				!op.TransportWritten || op.ServerCastGo || op.EffectObserved {

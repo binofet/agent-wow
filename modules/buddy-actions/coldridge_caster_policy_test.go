@@ -142,47 +142,24 @@ func TestColdridgeCasterLuaRefusalNeverFallsBackOrReservesFirstPull(t *testing.T
 	}
 }
 
-func TestColdridgeCasterLuaFinalPolicyReadRechecksFactsAndGoalAuthority(t *testing.T) {
-	for _, mode := range []string{"mana", "body", "claim", "objective", "cooldown", "baseline", "policy"} {
-		t.Run(mode, func(t *testing.T) {
-			s, f, target, _ := coldridgeCasterRig(t)
-			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-			reads := 0
-			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
-				if input["selection"] == "coldridge_cast" {
-					reads++
-				}
-				out, err := runtime.EvaluateContext(ctx, input)
-				if input["selection"] == "coldridge_cast" && reads == 2 {
-					switch mode {
-					case "mana":
-						f.world.Self.Power = 0
-					case "body":
-						f.world.Self.PositionRevision++
-					case "claim":
-						target.AttackVictimKnown, target.AttackVictimGuid = true, 3
-					case "objective":
-						cold182GoalQuest(f.world).ObjectiveCounts[0] = 10
-					case "cooldown":
-						if s.spellReady == nil {
-							s.spellReady = map[uint32]time.Time{}
-						}
-						s.spellReady[coldridgeLearnedShadowBolt] = s.now().Add(time.Minute)
-					case "baseline":
-						s.setKnownSpell(shadowBolt, false)
-					case "policy":
-						out = map[string]any{"kind": "wait", "spellId": 0}
-					}
-				}
-				return true, runtime.Status().Revision, out, err
-			}
-			s.Tick(context.Background())
-			s.Tick(context.Background())
-			if reads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 ||
-				s.practicePullStarted || s.state.PracticePulls != 0 {
-				t.Fatal("changed final facts/goal authorized a cast or first-pull reservation", reads, s.stateLocked(), f.packets)
-			}
-		})
+func TestColdridgeCastUsesOneLuaDecisionWithoutPermissionReread(t *testing.T) {
+	s, f, target, _ := coldridgeCasterRig(t)
+	runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
+	reads := 0
+	s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+		out, err := runtime.EvaluateContext(ctx, input)
+		if input["selection"] == "coldridge_cast" {
+			reads++
+			f.world.Self.Power = 0
+			target.AttackVictimKnown = true
+			target.AttackVictimGuid = 3
+		}
+		return true, runtime.Status().Revision, out, err
+	}
+	s.Tick(context.Background())
+	s.Tick(context.Background())
+	if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || lastCast(f) != coldridgeLearnedShadowBolt || !s.practicePullStarted || s.state.PracticePulls != 1 {
+		t.Fatal("native gameplay observations vetoed the chosen Coldridge button", reads, s.stateLocked(), f.packets)
 	}
 }
 
@@ -215,60 +192,50 @@ func TestColdridgeCasterLuaCallbacksCannotReplaceCurrentBinding(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, f, target, advance := coldridgeCasterRig(t)
 			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
+			defer cancel()
 			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-			reads := 0
-			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+			changed := false
+			s.starterSpells.remote = func(call context.Context, input map[string]any) (bool, string, map[string]any, error) {
+				out, err := runtime.EvaluateContext(call, input)
 				if input["selection"] == "coldridge_cast" {
-					reads++
+					changed = true
+					switch mode {
+					case "lease":
+						advance(11 * time.Minute)
+					case "context":
+						cancel()
+					case "session":
+						s.sessionID = "replacement-Coldridge-body"
+					case "goal":
+						s.coldridgeGoal.questID = 179
+					case "target":
+						s.practiceTarget = target.Guid + 1
+					}
 				}
-				out, err := runtime.EvaluateContext(ctx, input)
 				return true, runtime.Status().Revision, out, err
 			}
-			late := &starterWeaponFinalWorldSession{fakeSession: f, weaponReads: &reads, afterFinalWorld: func() {
-				switch mode {
-				case "lease":
-					advance(11 * time.Minute)
-				case "context":
-					cancel()
-				case "session":
-					s.sessionID = "replaced-Coldridge-body"
-				case "goal":
-					s.coldridgeGoal.questID = 179
-				case "target":
-					s.practiceTarget = target.Guid + 1
-				}
-			}}
-			s.session = late
 			s.Tick(ctx)
 			s.Tick(ctx)
-			if reads != 2 || late.finalWorldReads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 ||
-				s.state.AssistAttempts != 0 || s.practicePullStarted || s.state.PracticePulls != 0 {
-				t.Fatal("final World callback extended or replaced the bound Coldridge mission", reads, late.finalWorldReads, s.stateLocked(), f.packets)
+			if !changed || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.PracticePulls != 0 {
+				t.Fatal("actual task/body replacement or stop was ignored", changed, s.stateLocked(), f.packets)
 			}
 		})
 	}
-	t.Run("stop_replacement_has_no_later_facing_or_cast", func(t *testing.T) {
+
+	t.Run("selected_cast_needs_no_stop", func(t *testing.T) {
 		s, f, _, _ := coldridgeCasterRig(t)
 		s.Tick(context.Background())
-		triggered := false
-		var replacementUntil time.Time
-		callback := &coldridgeCasterSendSession{fakeSession: f}
-		callback.after = func(packet *modv1.SendPacketRequest) {
+		stopped := false
+		callback := &coldridgeCasterSendSession{fakeSession: f, after: func(packet *modv1.SendPacketRequest) {
 			if packet.Opcode == opcode.MSGMoveStop {
-				triggered = true
-				callback.after = nil // Clear before stopPracticeLocked can owe STOP.
-				replacementUntil = coldridgeCasterReplaceBinding(s)
+				stopped = true
 			}
-		}
+		}}
 		s.session = callback
 		s.state.Moving = true
 		s.Tick(context.Background())
-		if !triggered || countPackets(f, opcode.MSGMoveStop) != 1 || countPackets(f, opcode.MSGMoveSetFacing) != 0 ||
-			countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.PracticePulls != 0 || s.practicePullStarted ||
-			!s.state.Practicing || s.practiceUntil != replacementUntil || s.practiceTarget != 0 ||
-			s.state.PracticeTargetGuid != 0 || s.state.PracticePhase != "replacement_waiting_for_new_pull" {
-			t.Fatal("old STOP frame wrote later offense or replaced the new task intent", s.stateLocked(), f.packets)
+		if stopped || countPackets(f, opcode.MSGMoveStop) != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.PracticePulls != 1 {
+			t.Fatal("a native STOP prerequisite blocked selected cast", stopped, s.stateLocked(), f.packets)
 		}
 	})
 	t.Run("cast_replacement_keeps_receipt_and_new_phase", func(t *testing.T) {

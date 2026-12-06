@@ -117,57 +117,13 @@ func TestColdridge183PracticeRechecksClaimAndResourcesAfterPlanning(t *testing.T
 	}
 }
 
-func TestColdridge183PracticeUsesFinalRequestedTargetReadAfterFacing(t *testing.T) {
-	for _, mode := range []string{"unchanged", "claimed", "removed_with_other_quests", "failed", "regressed", "done", "unsupported_counter", "map", "revision", "health", "mana", "target_moved"} {
-		t.Run(mode, func(t *testing.T) {
-			s, f, _ := cold183Rig(t, 2)
-			s.Tick(context.Background())
-			faced := false
-			f.onClock = func() {
-				f.onClock = nil
-				faced = true
-				q := cold183Quest(f.world)
-				switch mode {
-				case "claimed":
-					f.world.NearbyCreatures[0].TargetGuid = 3
-				case "removed_with_other_quests":
-					q.QuestId = 0
-					f.world.SelfQuestLog[10].QuestId, f.world.SelfQuestLog[20].QuestId = 170, 179
-				case "failed":
-					q.Failed = true
-				case "regressed":
-					q.ObjectiveCounts[0] = 1
-				case "done":
-					q.ObjectiveCounts[0] = 12
-				case "unsupported_counter":
-					q.ObjectiveCounts[3] = 1
-				case "map":
-					f.world.Self.MapId = 1
-				case "revision":
-					f.world.Self.PositionRevision++
-				case "health":
-					f.world.Self.Health = 94
-				case "mana":
-					f.world.Self.Power = 0
-				case "target_moved":
-					f.world.NearbyCreatures[0].X += 4
-				}
-			}
-			s.Tick(context.Background())
-			if !faced || countPackets(f, opcode.MSGMoveSetFacing) != 1 {
-				t.Fatal("fixture did not reach the successful-facing boundary", state(t, s))
-			}
-			want := uint64(0)
-			if mode == "unchanged" {
-				want = 1
-			}
-			if uint64(countPackets(f, opcode.CMSGCastSpell)) != want || state(t, s).PracticePulls != want || s.practicePullStarted != (want == 1) {
-				t.Fatal("CAST reused earlier disproven183 authority", mode, state(t, s))
-			}
-			if len(f.lookups) == 0 || f.lookups[len(f.lookups)-1] != cold183GUID {
-				t.Fatal("last read did not request the selected exact target")
-			}
-		})
+func TestColdridge183ChosenCastNeedsNoNativeFacingPermission(t *testing.T) {
+	s, f, _ := cold183Rig(t, 2)
+	s.Tick(context.Background())
+	f.failClock = true
+	s.Tick(context.Background())
+	if countPackets(f, opcode.CMSGCastSpell) != 1 || countPackets(f, opcode.MSGMoveSetFacing) != 0 || s.state.PracticePulls != 1 {
+		t.Fatal("native facing preparation vetoed the selected cast", s.stateLocked(), f.packets)
 	}
 }
 

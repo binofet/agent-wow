@@ -147,7 +147,7 @@ func TestFargodeepHealsPartyBeforeOffenseAndPreservesHealReserve(t *testing.T) {
 	target.AttackVictimKnown, target.AttackVictimGuid, target.AttackAgeMs = true, 5, 100
 	f.world.Self.Power = 20
 	tickLuaHealing(t, s)
-	if got := state(t, s); got.AssistAttempts != 0 || got.Reason != "no_affordable_learned_damage_spell_in_range" {
+	if got := state(t, s); got.AssistAttempts != 0 || got.Reason != "Lua selected waiting" {
 		t.Fatal(got)
 	}
 }
@@ -300,46 +300,15 @@ func TestFargodeepRouteFailureAndPlanRacesNeverPullOrMove(t *testing.T) {
 		})
 	}
 }
-func TestFargodeepPrewriteCallbacksRevalidatePartyTargetQuestManaAndBody(t *testing.T) {
-	for _, mode := range []string{"victim", "party", "quest", "mana", "correction", "map", "expiry"} {
-		t.Run(mode, func(t *testing.T) {
-			s, f, c, r, advance := fargodeepRig(t, 4)
-			r.EngagerGuid = 4
-			armFargodeep(t, s, r)
-			advance(200 * time.Millisecond)
-			fired := false
-			f.onClock = func() {
-				if fired {
-					return
-				}
-				fired = true
-				switch mode {
-				case "victim":
-					c.AttackVictimKnown = true
-					c.AttackVictimGuid = 99
-				case "party":
-					f.party.Group.InGroup = false
-				case "quest":
-					for _, q := range f.world.SelfQuestLog[:2] {
-						q.State = 1
-						q.Complete = true
-					}
-				case "mana":
-					f.world.Self.Power = 0
-				case "correction":
-					f.world.Self.PositionRevision++
-					f.world.Self.X = 20
-				case "map":
-					f.world.Self.MapId = 1
-				case "expiry":
-					advance(3 * time.Minute)
-				}
-			}
-			s.Tick(context.Background())
-			if !fired || countPackets(f, opcode.CMSGCastSpell) != 0 || state(t, s).AssistAttempts != 0 {
-				t.Fatal(mode, fired, state(t, s), f.packets)
-			}
-		})
+func TestFargodeepChosenCastNeedsNoNativeFacingPermissionRead(t *testing.T) {
+	s, f, _, request, _ := fargodeepRig(t, 4)
+	request.EngagerGuid = 4
+	armFargodeep(t, s, request)
+	clocks := 0
+	f.onClock = func() { clocks++; f.world.Self.Power = 0 }
+	s.Tick(context.Background())
+	if clocks != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.AssistAttempts != 1 {
+		t.Fatal("native preparation reread or vetoed the selected cast", clocks, s.stateLocked(), f.packets)
 	}
 }
 func TestFargodeepBoundCancellationDeathExpiryAndReplay(t *testing.T) {
@@ -459,8 +428,8 @@ func TestFargodeepGCDDoesNotConsumeTheOnlyInitialAttack(t *testing.T) {
 	s.nextAssist = s.now().Add(time.Second)
 	advance(200 * time.Millisecond)
 	s.Tick(context.Background())
-	if s.fargodeep.pulled || countPackets(f, opcode.CMSGCastSpell) != 0 {
-		t.Fatal("GCD falsely consumed pull", state(t, s))
+	if !s.fargodeep.pulled || countPackets(f, opcode.CMSGCastSpell) != 1 {
+		t.Fatal("native GCD observation vetoed Lua's selected press", s.stateLocked(), f.packets)
 	}
 	advance(time.Second)
 	s.Tick(context.Background())
@@ -533,28 +502,16 @@ func TestFargodeepActualAggroDuringApproachBecomesDefense(t *testing.T) {
 	}
 }
 
-func TestFargodeepRogueRechecksActualEnergyAfterFacing(t *testing.T) {
-	for _, mode := range []string{"low energy", "unknown energy", "wrong power type"} {
-		t.Run(mode, func(t *testing.T) {
-			s, f, c, r, _ := fargodeepRig(t, 5)
-			armFargodeep(t, s, r)
-			c.AttackVictimKnown, c.AttackVictimGuid, c.AttackAgeMs = true, 5, 100
-			f.world.Self.UnitFlags = 0x80000
-			f.onClock = func() {
-				switch mode {
-				case "low energy":
-					f.world.Self.Power = 0
-				case "unknown energy":
-					f.world.Self.PowerKnown = false
-				case "wrong power type":
-					f.world.Self.PowerType = 0
-				}
-			}
-			s.Tick(context.Background())
-			if got := state(t, s); countPackets(f, opcode.CMSGAttackswing) != 0 || countPackets(f, opcode.CMSGCastSpell) != 0 || got.AssistAttempts != 0 {
-				t.Fatal(got, f.packets)
-			}
-		})
+func TestFargodeepSelectedStrikeIsNotVetoedByChangedEnergy(t *testing.T) {
+	s, f, target, request, _ := fargodeepRig(t, 5)
+	armFargodeep(t, s, request)
+	target.AttackVictimKnown, target.AttackVictimGuid, target.AttackAgeMs = true, 5, 100
+	f.world.Self.UnitFlags = 0x80000
+	clocks := 0
+	f.onClock = func() { clocks++; f.world.Self.Power = 0 }
+	s.Tick(context.Background())
+	if clocks != 1 || f.world.Self.Power != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.AssistAttempts != 1 {
+		t.Fatal("changed energy observation vetoed the Lua-selected strike", clocks, s.stateLocked(), f.packets)
 	}
 }
 
@@ -713,29 +670,16 @@ func TestFargodeepMovingPlanIsDiscardedAndTwelveFreshReplansAreBounded(t *testin
 	}
 }
 
-func TestFargodeepPatrolChangingDuringFinalFacingCannotUseStaleRoute(t *testing.T) {
-	for _, mode := range []string{"endpoint moved", "midleg", "cyclic"} {
-		t.Run(mode, func(t *testing.T) {
-			s, f, c, r, advance := fargodeepRig(t, 4)
-			r.EngagerGuid = 4
-			ordinaryFargodeepPatrol(c, 4000)
-			armFargodeep(t, s, r)
-			advance(200 * time.Millisecond)
-			f.onClock = func() {
-				switch mode {
-				case "endpoint moved":
-					c.Trajectory.DestinationY += 40
-				case "midleg":
-					c.Trajectory.AgeMs, c.PositionAgeMs = 1000, 1000
-				case "cyclic":
-					c.Trajectory.Cyclic = true
-				}
-			}
-			s.Tick(context.Background())
-			if countPackets(f, opcode.CMSGCastSpell) != 0 || state(t, s).AssistAttempts != 0 {
-				t.Fatal(state(t, s), f.packets)
-			}
-		})
+func TestFargodeepChosenRangedCastDoesNotMakeNativeFacingRead(t *testing.T) {
+	s, f, target, request, _ := fargodeepRig(t, 4)
+	request.EngagerGuid = 4
+	ordinaryFargodeepPatrol(target, 4000)
+	armFargodeep(t, s, request)
+	clocks := 0
+	f.onClock = func() { clocks++; target.Trajectory.DestinationY += 40 }
+	s.Tick(context.Background())
+	if clocks != 0 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.AssistAttempts != 1 {
+		t.Fatal("native facing reread suppressed an already-selected cast", clocks, s.stateLocked(), f.packets)
 	}
 }
 

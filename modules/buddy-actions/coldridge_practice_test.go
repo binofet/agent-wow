@@ -589,87 +589,22 @@ func TestColdridgeThreatRechecksUnclaimedTargetAfterRoutePlan(t *testing.T) {
 	}
 }
 
-func TestColdridgeThreatWaitingForDispatchNeverClaimsAnOwnedPull(t *testing.T) {
-	for _, wait := range []string{"assist_cooldown", "heal_cooldown", "facing_clock_failure"} {
-		for _, claim := range []string{"nonzero_target", "combat_unknown_victim", "own_victim_without_cast"} {
-			t.Run(wait+"/"+claim, func(t *testing.T) {
-				s, f, advance := coldThreatRig(t, 707, 0, 0)
-				s.Tick(context.Background()) // Complete verified route, no CAST.
-				switch wait {
-				case "assist_cooldown":
-					s.nextAssist = s.now().Add(time.Second)
-				case "heal_cooldown":
-					s.nextHeal = s.now().Add(time.Second)
-				case "facing_clock_failure":
-					f.failClock = true
-				}
-				s.Tick(context.Background())
-				if countPackets(f, opcode.CMSGCastSpell) != 0 || s.practicePullStarted || state(t, s).PracticePulls != 0 || s.practiceRoute == nil {
-					t.Fatal("waiting/cannot-face reserved an own fight before first cast", state(t, s))
-				}
-				c := f.world.NearbyCreatures[0]
-				switch claim {
-				case "nonzero_target":
-					c.TargetKnown, c.TargetGuid = true, 3
-				case "combat_unknown_victim":
-					c.UnitFlags |= 0x80000
-				case "own_victim_without_cast":
-					c.AttackVictimKnown, c.AttackVictimGuid = true, s.selfGUID
-				}
-				f.failClock = false
-				advance(time.Second)
-				s.Tick(context.Background())
-				if countPackets(f, opcode.CMSGCastSpell) != 0 || s.practicePullStarted || state(t, s).PracticePulls != 0 {
-					t.Fatal("cooldown/facing wait created an exemption from fresh claim checks", state(t, s))
-				}
-			})
-		}
-	}
-}
-
-func TestColdridgeThreatSuccessfulFacingRechecksLatestDispatchSnapshot(t *testing.T) {
-	for _, change := range []string{"unchanged", "target_claimed", "quest_complete", "quest_failed", "counts_regressed", "self_map_corrected", "self_revision_corrected"} {
-		t.Run(change, func(t *testing.T) {
-			s, f, _ := coldThreatRig(t, 707, 2, 0)
-			s.Tick(context.Background()) // Verified route from the original snapshot.
-			if s.practiceTarget != coldThreatGUID(707) || s.practiceRoute == nil || lastCast(f) != 0 {
-				t.Fatal("fixture did not reach planned unpulled target", state(t, s))
-			}
-			facingClockObserved := false
-			f.onClock = func() {
-				// GetClock is followed by movementLocked's fresh world read.
-				// Facing can succeed even when that read disproves the old pull.
-				f.onClock = nil
-				facingClockObserved = true
-				q := coldThreatQuest(f)
-				switch change {
-				case "target_claimed":
-					f.world.NearbyCreatures[0].TargetGuid = 3
-				case "quest_complete":
-					q.ObjectiveCounts, q.Complete, q.State = []uint32{6, 6, 0, 0}, true, 1
-				case "quest_failed":
-					q.Failed, q.State = true, 2
-				case "counts_regressed":
-					q.ObjectiveCounts[0] = 1
-				case "self_map_corrected":
-					f.world.Self.MapId = 1
-				case "self_revision_corrected":
-					f.world.Self.X += 4
-					f.world.Self.PositionRevision++
-				}
-				f.world.SelfQuestLogRevision++
+func TestColdridgeSelectedCastIsNotVetoedByNativeTimersOrFacing(t *testing.T) {
+	for _, mode := range []string{"assist_cooldown", "heal_cooldown", "facing_clock_failure"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, _ := coldThreatRig(t, 707, 0, 0)
+			s.Tick(context.Background())
+			switch mode {
+			case "assist_cooldown":
+				s.nextAssist = s.now().Add(time.Second)
+			case "heal_cooldown":
+				s.nextHeal = s.now().Add(time.Second)
+			case "facing_clock_failure":
+				f.failClock = true
 			}
 			s.Tick(context.Background())
-			if !facingClockObserved || countPackets(f, opcode.MSGMoveSetFacing) != 1 {
-				t.Fatal("fixture did not complete the successful-facing seam", state(t, s))
-			}
-			got := state(t, s)
-			if change == "unchanged" {
-				if countPackets(f, opcode.CMSGCastSpell) != 1 || s.pendingTarget != coldThreatGUID(707) || !s.practicePullStarted || got.PracticePulls != 1 || got.PracticeKills != 0 || got.ShadowBoltDamageEvents != 0 {
-					t.Fatal("unchanged fresh profile failed cast or fabricated progress", got)
-				}
-			} else if countPackets(f, opcode.CMSGCastSpell) != 0 || s.practicePullStarted || got.PracticePulls != 0 {
-				t.Fatal("successful facing reused disproven earlier snapshot for CAST", change, got)
+			if countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.PracticePulls != 1 {
+				t.Fatal("native timer/facing vetoed selected command", s.stateLocked(), f.packets)
 			}
 		})
 	}

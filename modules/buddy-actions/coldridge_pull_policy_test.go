@@ -105,84 +105,19 @@ func TestColdridgePullLuaPublicTuningCASEnablesAllSitesAtUnchangedResources(t *t
 	}
 }
 
-func TestColdridgePullLuaRechecksChangedResourcesAndFinalCallbackAuthority(t *testing.T) {
-	for _, stage := range []string{"after_plan", "after_facing", "second_choice", "cooldown_low_mana", "recovered_negative", "final_lease", "final_context"} {
-		t.Run(stage, func(t *testing.T) {
-			s, f, advance := cold183Rig(t, 2)
-			f.world.Self.Health, f.world.Self.Power = 95, 59
-			ctx, cancel := context.WithCancel(context.Background())
-			t.Cleanup(cancel)
-			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-			castReads := 0
-			changed := false
-			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
-				if input["selection"] == "coldridge_cast" {
-					castReads++
-				}
-				out, err := runtime.EvaluateContext(ctx, input)
-				if stage == "recovered_negative" && !changed && input["selection"] == "coldridge_cast" {
-					if err != nil || out["kind"] != "pull_wait" {
-						t.Fatal("actual low-resource Lua choice did not refuse the selected pull", out, err)
-					}
-					f.world.Self.Power = 59 // Recovery occurs after the actual negative decision.
-					changed = true
-				}
-				if stage == "second_choice" && input["selection"] == "coldridge_cast" && castReads == 2 {
-					f.world.Self.BaseMana = 99 // The unchanged59 mana now falls short of ceil(99*.60).
-					changed = true
-				}
-				return true, runtime.Status().Revision, out, err
-			}
-			s.Tick(ctx)
-			if stage == "after_plan" || stage == "cooldown_low_mana" || stage == "recovered_negative" {
-				f.world.Self.Power = 58
-				changed = stage != "recovered_negative"
-				if stage == "cooldown_low_mana" {
-					s.nextAssist = s.now().Add(time.Second)
-				}
-			} else if stage == "after_facing" {
-				f.onClock = func() {
-					f.onClock = nil
-					f.world.Self.Health = 94
-					changed = true
-				}
-			} else if stage == "final_lease" || stage == "final_context" {
-				late := &starterWeaponFinalWorldSession{fakeSession: f, weaponReads: &castReads, afterFinalWorld: func() {
-					changed = true
-					if stage == "final_context" {
-						cancel()
-					} else {
-						s.practiceUntil = s.now()
-					}
-				}}
-				s.session = late
-			}
-			s.Tick(ctx)
-			if !changed || countPackets(f, opcode.CMSGCastSpell) != 0 || s.practicePullStarted || s.state.PracticePulls != 0 || s.state.AssistAttempts != 0 {
-				t.Fatal("stale readiness or revoked final authority admitted a first pull", stage, castReads, s.stateLocked(), f.packets)
-			}
-			if stage == "after_plan" || stage == "after_facing" || stage == "second_choice" || stage == "cooldown_low_mana" || stage == "recovered_negative" {
-				if s.state.Practicing {
-					t.Fatal("selected but unpulled readiness refusal did not stop the old mission", stage, s.stateLocked())
-				}
-				f.world.Self.Health, f.world.Self.Power, f.world.Self.BaseMana = 95, 59, 98
-				s.Tick(context.Background())
-				if s.state.Practicing || countPackets(f, opcode.CMSGCastSpell) != 0 {
-					t.Fatal("resource recovery silently resumed a stopped selected pull", stage, s.stateLocked(), f.packets)
-				}
-				if remaining := s.nextAssist.Sub(s.now()); remaining > 0 {
-					advance(remaining) // Keep the original real cooldown through refusal and recovery.
-				}
-				if _, err := s.Practice(context.Background(), &actionsv1.ToggleRequest{Enabled: true}); err != nil {
-					t.Fatal("explicit public rearm could not start a fresh authorized run", err)
-				}
-				s.Tick(context.Background())
-				s.Tick(context.Background())
-				if countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.PracticePulls != 1 {
-					t.Fatal("explicit public rearm failed to restore a freshly observed ready pull", stage, s.stateLocked(), f.packets)
-				}
-			}
-		})
+func TestColdridgeLuaWaitsForResourcesAndMayMakeAFreshDecision(t *testing.T) {
+	s, f, _ := cold183Rig(t, 2)
+	f.world.Self.Health, f.world.Self.Power = 95, 59
+	s.Tick(context.Background())
+	f.world.Self.Power = 58
+	s.Tick(context.Background())
+	if countPackets(f, opcode.CMSGCastSpell) != 0 || !s.state.Practicing || s.practicePullStarted {
+		t.Fatal("Lua refusal cast or killed the continuing mission", s.stateLocked(), f.packets)
+	}
+	f.world.Self.Power = 59
+	s.Tick(context.Background())
+	if countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.PracticePulls != 1 {
+		t.Fatal("a fresh Lua decision could not continue after resources recovered", s.stateLocked(), f.packets)
 	}
 }
 

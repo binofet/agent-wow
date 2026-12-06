@@ -30,7 +30,12 @@ func (s *Service) starterColdridgeCasterLocked(ctx context.Context, original *wo
 	if !s.writeStarterNamedOffenseLocked(ctx, selected.spell, guid) {
 		return false
 	}
-	if current() && !s.practicePullStarted {
+	// The write owns its receipt even if its callback replaced the task. The
+	// old frame must not publish a phase or pull flag into that newer task.
+	if !s.starterTaskCommandCurrentLocked(ctx, binding) || s.coldridgeGoal.questID != quest {
+		return false
+	}
+	if !s.practicePullStarted {
 		s.practicePullStarted, s.practiceRoute = true, nil
 		s.state.PracticePulls++
 	}

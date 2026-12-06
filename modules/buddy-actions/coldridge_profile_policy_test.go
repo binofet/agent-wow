@@ -108,37 +108,23 @@ func TestColdridgeProfileActualLuaCASEditChangesSameBodyTargetAndCast(t *testing
 	}
 }
 
-func TestColdridgeProfileLateChangeBeforeCastUsesCurrentLuaProfile(t *testing.T) {
-	for _, field := range []string{"maxHealth", "faction", "level"} {
-		t.Run(field, func(t *testing.T) {
-			s, f, _ := coldThreatRig(t, 707, 0, 0)
-			target := f.world.NearbyCreatures[0]
-			runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
-			reads := 0
-			s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
-				out, err := runtime.EvaluateContext(ctx, input)
-				if input["selection"] == "coldridge_cast" {
-					reads++
-					if reads == 2 {
-						switch field {
-						case "maxHealth":
-							target.MaxHealth++
-						case "faction":
-							target.FactionTemplate++
-						case "level":
-							target.Level++
-						}
-					}
-				}
-				return true, runtime.Status().Revision, out, err
-			}
-			s.Tick(context.Background())
-			s.Tick(context.Background())
-			if reads != 2 || countPackets(f, opcode.CMSGCastSpell) != 0 || s.state.AssistAttempts != 0 ||
-				s.practicePullStarted || s.state.PracticePulls != 0 {
-				t.Fatal("later actual profile change passed the final Lua/native boundary", reads, s.stateLocked(), f.packets)
-			}
-		})
+func TestColdridgeChosenCastIsNotReselectedFromChangedTargetProfile(t *testing.T) {
+	s, f, _ := coldThreatRig(t, 707, 0, 0)
+	target := f.world.NearbyCreatures[0]
+	runtime := starterLuaRuntime(t, behaviors.StarterSpellSource)
+	reads := 0
+	s.starterSpells.remote = func(ctx context.Context, input map[string]any) (bool, string, map[string]any, error) {
+		out, err := runtime.EvaluateContext(ctx, input)
+		if input["selection"] == "coldridge_cast" {
+			reads++
+			target.MaxHealth++
+		}
+		return true, runtime.Status().Revision, out, err
+	}
+	s.Tick(context.Background())
+	s.Tick(context.Background())
+	if reads != 1 || countPackets(f, opcode.CMSGCastSpell) != 1 || s.state.PracticePulls != 1 {
+		t.Fatal("native target-profile reread replaced selected button", reads, s.stateLocked(), f.packets)
 	}
 }
 
