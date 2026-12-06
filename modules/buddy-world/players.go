@@ -59,6 +59,7 @@ func (s *observations) putNearbyPlayer(p *observed) {
 		if worse(p, worst) {
 			return
 		}
+		s.retireUnitPosition(worst)
 		delete(s.nearbyPlayers, worst.guid)
 	}
 	s.nearbyPlayers[p.guid] = p
