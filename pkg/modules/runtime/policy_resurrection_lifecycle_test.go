@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestPolicyResurrectionObservedLifeSettlesUnknownLedgerBeforeNewDeath(t *testing.T) {
+func TestPolicyResurrectionObservedLifePreservesUnknownBeforeNewDeath(t *testing.T) {
 	ctx := context.Background()
 	const sid = "unknown-resurrection"
 	script, err := os.ReadFile(filepath.Join("..", "..", "..", "behaviors", "support.lua"))
@@ -25,7 +25,6 @@ func TestPolicyResurrectionObservedLifeSettlesUnknownLedgerBeforeNewDeath(t *tes
  return {on_event=support.on_event,export_state=support.export_state,import_state=support.import_state,
  decide=function(frame)
    support.on_event({kind="encounter_observation",value=frame.input})
-   if #frame.pending~=0 then return {} end
    return {action=support.resurrect(frame.input,frame)}
  end}`
 	vm, err := behavior.NewSession(ctx, sid, source)
@@ -40,7 +39,7 @@ func TestPolicyResurrectionObservedLifeSettlesUnknownLedgerBeforeNewDeath(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := vm.ReserveAction(first)
+	id, err := vm.ReserveButtonPress(first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,22 +59,21 @@ func TestPolicyResurrectionObservedLifeSettlesUnknownLedgerBeforeNewDeath(t *tes
 	if pending, err := vm.Decide(ctx, input); err != nil || len(pending.Output) != 0 {
 		t.Fatal("pending resurrection replayed", pending.Output, err)
 	}
-	// The native support boundary emits this terminal receipt only after an
-	// actual alive observation; absence of own GO must not become own success.
+	// Somebody's revival changes the goal without resolving our unanswered
+	// cast. Its original token must still accept a later exact server reply.
 	native := &actionsv1.SpellOperation{Capability: "resurrect", SpellId: 2006, TargetGuid: 3, Phase: "observed_alive_without_cast_confirmation"}
 	body, err := proto.Marshal(native)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manager.recordPolicyEffect(actionsModule, token, body, false)
-	if err = vm.Drain(ctx); err != nil || vm.Status().Pending != 0 {
-		t.Fatal("positive life left the attached VM pending forever", vm.Status(), err)
+	if err = vm.Drain(ctx); err != nil || vm.Status().Pending != 1 {
+		t.Fatal("unattributed life erased the original UNKNOWN", vm.Status(), err)
 	}
-	if op.effect == nil || op.effect.Outcome != behavior.ActionSettledUnverified || op.effect.Payload["effect_observed"] != false || op.effect.Payload["server_cast_go"] != false {
-		t.Fatal("unattributed life invented own success", op.effect)
+	if op.effect != nil || manager.policySpells.active[token] != op {
+		t.Fatal("unattributed life settled the cast or discarded its token", op.effect)
 	}
-	// Until the module receives that actual life observation, even a terminal
-	// unverified receipt must not rearm a still-dead patient.
+	// The Lua task still prevents replaying its original one-shot resurrection.
 	if same, err := vm.Decide(ctx, input); err != nil || len(same.Output) != 0 {
 		t.Fatal("same death rearmed by unverified settlement", same.Output, err)
 	}
@@ -96,8 +94,12 @@ func TestPolicyResurrectionObservedLifeSettlesUnknownLedgerBeforeNewDeath(t *tes
 	if action["capability"] != "resurrect" || action["targetGuid"] != "3" {
 		t.Fatal("later observed death remained hidden", next.Output)
 	}
-	nextID, err := vm.ReserveAction(next)
+	nextID, err := vm.ReserveButtonPress(next)
 	if err != nil || nextID <= id {
 		t.Fatal("later Lua selection cannot reserve after positive life", nextID, err)
+	}
+	pending := vm.Outstanding()
+	if len(pending) != 2 || pending[0].ActionID != id || pending[0].Outcome != behavior.ActionUnknown || pending[1].ActionID != nextID {
+		t.Fatal("new death press replaced the original UNKNOWN", pending)
 	}
 }
