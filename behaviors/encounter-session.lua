@@ -1324,7 +1324,7 @@ local function decide(frame)
         out.actionRequestId=transient_tasks.commit(task_view,out.action)
     end
     if spell_invocation then out.actionRequestId=spell_invocation.commit(out.action) or out.actionRequestId end
-    classes.commit(out.action)
+    out.actionRequestId=classes.commit(out.action) or out.actionRequestId
     if auto_equipment then auto_equipment.commit(out.action) end
     if commands and commands.body_input then
         commands.body_input(frame,current,out,task_view and (task_view.task or task_view.hold) or

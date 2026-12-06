@@ -3025,7 +3025,7 @@ BuddyTradeA
 LookupItems*.warcraftbuddy.trade.v1.LookupItemsRequest+.warcraftbuddy.trade.v1.LookupItemsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-trade/api;tradev1bproto3
-’œ
+ü­
 'modules/buddy-inventory/inventory.protowarcraftbuddy.inventory.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.protomodules/buddy-trade/trade.proto"ƒ
 ItemRef
 bag (Rbag
@@ -3178,7 +3178,7 @@ request_id (	R	requestId
 GearDamage
 minimum (Rminimum
 maximum (Rmaximum
-school (Rschool"Ú
+school (Rschool"¶
 GearTemplate
 item_id (RitemId
 	available (R	available
@@ -3207,12 +3207,13 @@ itemSpells*
 range_modifier (RrangeModifier
 	ammo_type (RammoType6
 weapon_comparison_known (RweaponComparisonKnown>
-comparison_properties_known (RcomparisonPropertiesKnown"º
+comparison_properties_known (RcomparisonPropertiesKnownZ
+query_properties (2/.warcraftbuddy.inventory.v1.GearQueryPropertiesRqueryProperties"º
 GearDestination%
 equipment_slot (RequipmentSlot=
 expected_equipped_item_guid (RexpectedEquippedItemGuid
 eligible (Religible%
-blocked_reason (	RblockedReason"‹
+blocked_reason (	RblockedReason"Ö
 GearItemFacts-
 enhancements_known (RenhancementsKnown)
 has_enhancements (RhasEnhancements)
@@ -3222,7 +3223,10 @@ durability (R
 durability%
 max_durability (RmaxDurabilityO
 destinations (2+.warcraftbuddy.inventory.v1.GearDestinationRdestinations]
-enhancement_details (2,.warcraftbuddy.world.v1.ItemEnhancementStateRenhancementDetails"Â
+enhancement_details (2,.warcraftbuddy.world.v1.ItemEnhancementStateRenhancementDetailsI
+
+placements (2).warcraftbuddy.inventory.v1.GearPlacementR
+placements"Â
 GearContext
 class_known (R
 classKnown
@@ -3443,7 +3447,8 @@ request_id (	R	requestId
 server_vote_observed (RserverVoteObserved
 phase	 (	Rphase
 	loot_slot
- (RlootSlot"¸
+ (RlootSlot"°
+
 	RollState
 
 session_id (	R	sessionId
@@ -3463,10 +3468,17 @@ session_id (	R	sessionId
 skills (2".warcraftbuddy.world.v1.SkillStateRskills?
 metadata (2#.warcraftbuddy.trade.v1.ItemDetailsRmetadata
 reason (	Rreason_
-gear_templates (28.warcraftbuddy.inventory.v1.RollState.GearTemplatesEntryRgearTemplatesj
+gear_templates (28.warcraftbuddy.inventory.v1.RollState.GearTemplatesEntryRgearTemplatesb
+gear_placements (29.warcraftbuddy.inventory.v1.RollState.GearPlacementsEntryRgearPlacementsK
+inventory_bags (2$.warcraftbuddy.world.v1.InventoryBagRinventoryBags'
+inventory_known (RinventoryKnown-
+inventory_revision (RinventoryRevisionj
 GearTemplatesEntry
 key (	Rkey>
-value (2(.warcraftbuddy.inventory.v1.GearTemplateRvalue:8"
+value (2(.warcraftbuddy.inventory.v1.GearTemplateRvalue:8m
+GearPlacementsEntry
+key (	Rkey@
+value (2*.warcraftbuddy.inventory.v1.GearPlacementsRvalue:8"
 RollRequest
 
 session_id (	R	sessionId
@@ -3570,7 +3582,60 @@ misc_value (R	miscValue
  (RperiodMs
 chain (Rchain!
 radius_index (RradiusIndex
-	item_type (RitemType2Ø
+	item_type (RitemType"®
+GearQueryProperties
+known (Rknown'
+allowable_class (RallowableClass%
+allowable_race (RallowableRace
+
+item_level (R	itemLevel%
+required_skill (RrequiredSkill.
+required_skill_rank (RrequiredSkillRank%
+required_spell (RrequiredSpell.
+required_honor_rank (RrequiredHonorRank,
+required_city_rank	 (RrequiredCityRank>
+required_reputation_faction
+ (RrequiredReputationFaction8
+required_reputation_rank (RrequiredReputationRank
+	max_count (RmaxCount
+	stackable (R	stackable'
+container_slots (RcontainerSlots
+bonding (Rbonding
+item_set (RitemSet.
+item_limit_category (RitemLimitCategory#
+socket_colors (RsocketColors!
+socket_bonus (RsocketBonus%
+gem_properties (RgemProperties
+block_value (R
+blockValue
+area (Rarea
+map (Rmap
+
+bag_family (R	bagFamily
+duration (Rduration
+start_quest (R
+startQuest
+lock_id (RlockId!
+prefix_words (RprefixWords%
+trailing_words (RtrailingWords"m
+GearDisplacedItem%
+equipment_slot (RequipmentSlot
+	item_guid (RitemGuid
+entry (Rentry"Ë
+GearPlacement%
+equipment_slot (RequipmentSlot.
+incumbent_item_guid (RincumbentItemGuid'
+incumbent_entry (RincumbentEntryK
+	displaced (2-.warcraftbuddy.inventory.v1.GearDisplacedItemR	displaced3
+mechanical_executable (RmechanicalExecutable%
+blocked_reason (	RblockedReason+
+proficiency_known (RproficiencyKnown1
+required_proficiency (RrequiredProficiency1
+observed_proficiency	 (RobservedProficiency"[
+GearPlacementsI
+
+placements (2).warcraftbuddy.inventory.v1.GearPlacementR
+placements2Ø
 BuddyInventoryF
 Rolls.google.protobuf.Empty%.warcraftbuddy.inventory.v1.RollStateV
 Roll'.warcraftbuddy.inventory.v1.RollRequest%.warcraftbuddy.inventory.v1.RollStateE

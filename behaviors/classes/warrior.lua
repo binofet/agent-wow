@@ -22,6 +22,17 @@ local state={cooldowns={}}
 local proposed
 local inventory
 local function number(v) local n=tonumber(v);return n and n==n and n-n==0 and n or nil end
+local function observed_shout(obs)
+ if obs.sessionId~=state.session or obs.selfGuid~=state.self then return false end
+ for _,row in pairs(obs.spells or {}) do
+  if row.known==true and row.metadataKnown==true and row.familyId==6673 and
+     row.selfAuraKnown==true and row.selfAuraActive==true then
+   state.shoutAttempt=nil
+   return true
+  end
+ end
+ return false
+end
 local function shield(obs)
  local v=inventory
  if not v or v.sessionId~=obs.sessionId or v.selfGuid~=obs.selfGuid or v.equipmentKnown~=true then return false end
@@ -139,6 +150,20 @@ local function cast_slot(family)
 end
 function M.on_event(e)
  if e.kind=='inventory_observation' then inventory=e.value end
+ if e.kind=='encounter_observation' and type(e.value)=='table' then observed_shout(e.value) end
+ local shout,receipt=state.shoutAttempt,e.receipt
+ if shout and receipt then
+  local p=receipt.payload or {}
+  local matches=p.policy_request_id==shout.requestId or shout.actionId and shout.actionId==receipt.action_id
+  if matches and p.capability=='cast_spell' and
+     (p.spell_id==shout.spell or p.admissionRejected==true and p.transport_written==false) then
+   shout.actionId=receipt.action_id
+   -- GO is launch evidence only. Keep one attempt until an observed aura,
+   -- definite nonwrite or native rejection reconciles this absence episode.
+   if receipt.outcome=='not_dispatched' or receipt.outcome=='failed' and
+      (p.transport_written==false or p.phase=='server_rejected_no_replay') then state.shoutAttempt=nil end
+  end
+ end
  local cast,receipt=state.lastPackCast,e.receipt
  if cast and receipt then
   local p=receipt.payload or {}
@@ -167,6 +192,10 @@ function M.import_state(c)
  local cast=c.data.lastPackCast
  if cast and (type(cast)~='table' or cast.slot~='swing' and cast.slot~='clap' or not number(cast.id) or
     type(cast.target)~='string' or type(cast.visit)~='string') then return false end
+ local shout=c.data.shoutAttempt
+ if shout and (type(shout)~='table' or not number(shout.spell) or shout.spell<=0 or shout.spell%1~=0 or shout.spell>4294967295 or
+    type(shout.visit)~='string' or type(shout.requestId)~='string' or #shout.requestId==0 or #shout.requestId>256 or
+    shout.actionId~=nil and type(shout.actionId)~='string') then return false end
  for _,v in pairs(c.data.cooldowns) do if not number(v) or v<0 then return false end end
  state=c.data;inventory=nil;return true
 end
@@ -179,6 +208,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  local now=frame.clock and number(frame.clock.monotonicMs)
  if not now then return end
  if state.session~=obs.sessionId or state.self~=obs.selfGuid then state={session=obs.sessionId,self=obs.selfGuid,cooldowns={}} end
+ local shout_active=observed_shout(obs)
  intent=intent or {}
  local function action(family,self_only,margin)
   -- Cleave queues the next weapon swing and has no global cooldown.
@@ -188,6 +218,8 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   local selected=rank(obs,family,now)
   if not selected then return end
   local row=selected.row
+  if family==6673 and (obs.spellbookKnown~=true or row.selfAuraKnown~=true or
+     row.selfAuraActive==true or shout_active or state.shoutAttempt) then return end
   local target=focus
   if family==355 then
    target=taunt_target(obs,self,focus,queue,row,pulse_radius)
@@ -227,6 +259,9 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  if tank and victim==obs.selfGuid and self.healthKnown==true and (self.maxHealth or 0)>0 and self.health/self.maxHealth<=M.tuning.shield_block_health_fraction then
   local a=action(2565,true);if a then return a end
  end
+ -- The human run demonstrates Battle Shout, not a fixed refresh timer.
+ -- Its area effect uses the existing implicit-self learned cast contract.
+ local shout=action(6673,true);if shout then return shout end
  local spec=intent.spec
  local function learned(family)
   for _,r in pairs(obs.spells or {}) do if r.known==true and r.metadataKnown==true and r.familyId==family then return true end end
@@ -248,8 +283,13 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  end
 end
 function M.commit(action)
+ local request
  if proposed and proposed.action==action then
   local p=proposed
+  if p.family==6673 then
+   request='warrior-shout:'..action.visitId..':'..action.observationSequence
+   state.shoutAttempt={spell=action.spellId,visit=action.visitId,requestId=request}
+  end
   local slot=cast_slot(p.family)
   if slot then
    state.lastPackCast={id=action.spellId,slot=slot,visit=action.visitId,target=action.targets.objectGuid or '0'}
@@ -262,5 +302,6 @@ function M.commit(action)
   state.gcdUntil=math.max(state.gcdUntil or 0,p.now+(number(p.row.globalCooldownMs) or 0))
  end
  proposed=nil
+ return request
 end
 return M
