@@ -579,12 +579,9 @@ local function decide_encounter(frame)
             partyDPS=obs.partyDPS or intent.partyDPS, switchSeconds=obs.switchSeconds or intent.switchSeconds,
             tuning=intent.targetTuning})
     end
-    out.queue, out.burstIntent, state.burstIntent = queue.queue, queue.burstIntent, queue.burstIntent
     -- The global queue still retains future candidates during a fight. They
     -- are not the next pull until the present encounter (including CC) ends.
-    out.nextPullGuid = not in_combat and queue.queue[1] and queue.queue[1].targetGuid or nil
-    -- Guidance never admits an enemy, changes the queue or cancels an action.
-    -- A leader executes it with the existing finite wait/pull task lifecycle.
+    -- Qualify observed roaming threats through the existing patrol tracker.
     if patrol_policy and intent.patrol and frame.input.kind=="encounter" and
        frame.input.observationSequence==state.sequence and host_can_decide(obs) and type(frame.clock)=="table" then
         local clearances={}
@@ -600,11 +597,35 @@ local function decide_encounter(frame)
         end
         local patrol=patrol_policy.decide({observation=observation,specification=intent.patrol,
             nowMs=frame.clock.monotonicMs,sequence=state.sequence,memory=state.patrol,
-            clearances=clearances,queue=queue.queue,engaged=state.engaged,inCombat=in_combat,pending=#frame.pending>0})
+            workingArea=commands and commands.patrol_area and commands.patrol_area(obs),motionMemory=state.patrolMotion,
+            clearances=clearances,queue=queue.queue,engaged=state.engaged,inCombat=in_combat,pending=#frame.pending>0,requireOrdinaryOutOfCombatMotion=true})
         out.patrolPlan,state.patrol=patrol.plan,patrol.memory
     elseif patrol_policy and intent.patrol then
         out.patrolPlan={phase="hold",reason="current_encounter_sequence_required",gameEffectClaimed=false}
     end
+    local patrol=out.patrolPlan
+    local explicit=directive.explicitPullGuid or directive.focusGuid or #(directive.killOrder or {})>0 or
+        directive.pullGuid and directive.pullGuid~=directive.objectivePull
+    if patrol and patrol.phase=="isolate_patrol" and not explicit and not in_combat and #frame.pending==0 and
+       commands and commands.patrol_first and commands.patrol_first(frame,obs,patrol.targetGuid) then
+        local prior=directive.objectivePull
+        if prior and prior~=patrol.targetGuid then
+            targets[prior].pullRequested=nil
+            if obs.targets[prior] then obs.targets[prior].pullRequested=nil end
+            directive=commands.queue_intent(obs,frame,false);prior_intent=directive
+        end
+        local preferred={patrol.targetGuid}
+        for _,id in ipairs(order) do if id~=patrol.targetGuid then preferred[#preferred+1]=id end end
+        order=preferred
+        queue=tactics.decide({kind="combat_queue",targets=queue_targets,explicitOrder=order,
+            currentFocus=not fallback and state.focusGuid or nil,
+            ownerFocus=directive.focusGuid or leader_alive and obs.observedOwnerFocus or nil,
+            partyDPS=obs.partyDPS or intent.partyDPS,switchSeconds=obs.switchSeconds or intent.switchSeconds,tuning=intent.targetTuning})
+        first_focus=queue.focusGuid
+        patrol.priorityApplied=true
+    end
+    out.queue,out.burstIntent,state.burstIntent=queue.queue,queue.burstIntent,queue.burstIntent
+    out.nextPullGuid=not in_combat and queue.queue[1] and queue.queue[1].targetGuid or nil
     for _, row in ipairs(queue.queue) do
         if row.protected then out.protected[#out.protected+1] = row.targetGuid end
     end
@@ -1212,7 +1233,14 @@ local function patrol_response(frame,current,out)
     local npc=target and (current.targets or {})[target]
     local attack=action and (action.capability=="approach_target" or action.capability=="offense" or
         action.capability=="melee_start" or action.capability=="cast_spell")
-    if monitor.holdNewPull and attack and npc and npc.attackable==true and npc.factionTemplateHostileToSelf==true and
+    local isolating=out.patrolPlan and out.patrolPlan.priorityApplied==true and out.patrolPlan.targetGuid==target and monitor.phase=="observing"
+    if isolating then
+        for id,e in pairs(monitor.entities or {}) do
+            if id~=target and e.kind=="creature" and not e.engaged and
+               (e.timeToDangerMs~=nil or e.projectedLaneConflict or e.predictionUnknown) then isolating=false;break end
+        end
+    end
+    if monitor.holdNewPull and not isolating and attack and npc and npc.attackable==true and npc.factionTemplateHostileToSelf==true and
        not state.engaged[target] and npc.engaged~=true then
         out.newPullHeld={reason="projected_patrol_conflict",observationSequence=state.sequence,gameEffectClaimed=false}
         out.action,out.actionRequestId=nil,nil
