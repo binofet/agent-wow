@@ -394,6 +394,7 @@ message GearPlacement {
  repeated GearDisplacedItem displaced = 4;
  bool mechanical_executable = 5; string blocked_reason = 6;
  bool proficiency_known = 7; uint32 required_proficiency = 8; uint32 observed_proficiency = 9;
+  bool level_only_blocker = 10;
 }
 message GearPlacements { repeated GearPlacement placements = 1; }
 

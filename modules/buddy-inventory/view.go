@@ -95,13 +95,16 @@ func bagUsability(w *worldv1.SnapshotResponse, m itemMetadata) string {
 }
 
 func bagRequirements(w *worldv1.SnapshotResponse, m itemMetadata) string {
+	return bagRequirementsWithLevel(w, m, true)
+}
+func bagRequirementsWithLevel(w *worldv1.SnapshotResponse, m itemMetadata, checkLevel bool) string {
 	p := w.GetSelf()
 	if p == nil || m.allowableClass == 0 || m.allowableRace == 0 ||
 		m.allowableClass != ^uint32(0) && (!p.ClassKnown || p.ClassId == 0 || p.ClassId > 11 || m.allowableClass&(uint32(1)<<(p.ClassId-1)) == 0) ||
 		m.allowableRace != ^uint32(0) && (!p.RaceKnown || p.RaceId == 0 || p.RaceId > 11 || m.allowableRace&(uint32(1)<<(p.RaceId-1)) == 0) {
 		return "bag_class_or_race_requirement_unproven"
 	}
-	if m.requiredLevel != 0 && (!p.LevelKnown || p.Level < m.requiredLevel) {
+	if checkLevel && m.requiredLevel != 0 && (!p.LevelKnown || p.Level < m.requiredLevel) {
 		return "bag_required_level_not_met"
 	}
 	if m.requiredSpell != 0 || m.requiredHonorRank != 0 || m.requiredCityRank != 0 || m.requiredReputationFaction != 0 || m.requiredReputationRank != 0 || m.requiredSkill == 0 && m.requiredSkillRank != 0 {

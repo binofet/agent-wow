@@ -5295,6 +5295,7 @@ type GearPlacement struct {
 	ProficiencyKnown     bool                   `protobuf:"varint,7,opt,name=proficiency_known,json=proficiencyKnown,proto3" json:"proficiency_known,omitempty"`
 	RequiredProficiency  uint32                 `protobuf:"varint,8,opt,name=required_proficiency,json=requiredProficiency,proto3" json:"required_proficiency,omitempty"`
 	ObservedProficiency  uint32                 `protobuf:"varint,9,opt,name=observed_proficiency,json=observedProficiency,proto3" json:"observed_proficiency,omitempty"`
+	LevelOnlyBlocker     bool                   `protobuf:"varint,10,opt,name=level_only_blocker,json=levelOnlyBlocker,proto3" json:"level_only_blocker,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -5390,6 +5391,13 @@ func (x *GearPlacement) GetObservedProficiency() uint32 {
 		return x.ObservedProficiency
 	}
 	return 0
+}
+
+func (x *GearPlacement) GetLevelOnlyBlocker() bool {
+	if x != nil {
+		return x.LevelOnlyBlocker
+	}
+	return false
 }
 
 type GearPlacements struct {
@@ -6168,7 +6176,7 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\x11GearDisplacedItem\x12%\n" +
 	"\x0eequipment_slot\x18\x01 \x01(\rR\requipmentSlot\x12\x1b\n" +
 	"\titem_guid\x18\x02 \x01(\x04R\bitemGuid\x12\x14\n" +
-	"\x05entry\x18\x03 \x01(\rR\x05entry\"\xcb\x03\n" +
+	"\x05entry\x18\x03 \x01(\rR\x05entry\"\xf9\x03\n" +
 	"\rGearPlacement\x12%\n" +
 	"\x0eequipment_slot\x18\x01 \x01(\rR\requipmentSlot\x12.\n" +
 	"\x13incumbent_item_guid\x18\x02 \x01(\x04R\x11incumbentItemGuid\x12'\n" +
@@ -6178,7 +6186,9 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\x0eblocked_reason\x18\x06 \x01(\tR\rblockedReason\x12+\n" +
 	"\x11proficiency_known\x18\a \x01(\bR\x10proficiencyKnown\x121\n" +
 	"\x14required_proficiency\x18\b \x01(\rR\x13requiredProficiency\x121\n" +
-	"\x14observed_proficiency\x18\t \x01(\rR\x13observedProficiency\"[\n" +
+	"\x14observed_proficiency\x18\t \x01(\rR\x13observedProficiency\x12,\n" +
+	"\x12level_only_blocker\x18\n" +
+	" \x01(\bR\x10levelOnlyBlocker\"[\n" +
 	"\x0eGearPlacements\x12I\n" +
 	"\n" +
 	"placements\x18\x01 \x03(\v2).warcraftbuddy.inventory.v1.GearPlacementR\n" +
