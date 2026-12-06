@@ -1,0 +1,145 @@
+{
+  "formatVersion": 1,
+  "component": "GPU Screen Recorder CLI",
+  "upstream": {
+    "canonicalRepository": "https://repo.dec05eba.com/gpu-screen-recorder",
+    "tag": "6.2.1",
+    "revision": "663efa8d52ec9c4914d521be82f67769a456fdc7",
+    "tree": "223a478f373241c9adce2800b68ac0dfd1606add"
+  },
+  "derivedSource": {
+    "revision": "2b7db40a2ca2d1cf442ad47d1611b27fb93baa4d",
+    "tree": "e8618f345fbe12f3d82649847df4c7be28da7079",
+    "parentRevision": "663efa8d52ec9c4914d521be82f67769a456fdc7",
+    "patch": "wow-window-only-no-driver-write.patch",
+    "patchSHA256": "0b7ab98fb6d8aa66d54cce1ea88ca5f5f89fe9ba03df9c1f38538dcf793ff2be",
+    "changes": [
+      "Portal ScreenCast SelectSources requests the window source type (2) instead of all source types.",
+      "Remove the automatic NVIDIA application-profile writer and its pre-argument-parsing call."
+    ],
+    "changedFileSHA256": {
+      "src/capture/portal.c": "ff7bc02bae16b4fd6a9f2c5d34f34044820a294c8bdb54c395f2af8c1b1c0273",
+      "src/cli/main.c": "2f1d27a49463c4b691342892e48ddf15dec5e619f34521f14123e64900ccf746"
+    }
+  },
+  "build": {
+    "system": "Meson with Ninja",
+    "arguments": [
+      "--buildtype=release",
+      "--wrap-mode=nodownload",
+      "--prefix=<BUILD_DIR>/not-installed",
+      "-Dportal=true",
+      "-Dapp_audio=true",
+      "-Dsystemd=false",
+      "-Dcapabilities=false",
+      "-Dnvidia_suspend_fix=false",
+      "-Dplugin_examples=false",
+      "-Dffmpeg_static=false",
+      "-Dffmpeg_shared=false",
+      "-Dffmpeg_decoding=false"
+    ],
+    "options": {
+      "portal": true,
+      "app_audio": true,
+      "systemd": false,
+      "capabilities": false,
+      "nvidia_suspend_fix": false,
+      "plugin_examples": false,
+      "ffmpeg_static": false,
+      "ffmpeg_shared": false,
+      "ffmpeg_decoding": false
+    },
+    "compileTarget": "gpu-screen-recorder",
+    "setupArgumentTemplate": [
+      "meson",
+      "setup",
+      "<BUILD_DIR>",
+      "<SOURCE_DIR>",
+      "--buildtype=release",
+      "--wrap-mode=nodownload",
+      "--prefix=<BUILD_DIR>/not-installed",
+      "-Dportal=true",
+      "-Dapp_audio=true",
+      "-Dsystemd=false",
+      "-Dcapabilities=false",
+      "-Dnvidia_suspend_fix=false",
+      "-Dplugin_examples=false",
+      "-Dffmpeg_static=false",
+      "-Dffmpeg_shared=false",
+      "-Dffmpeg_decoding=false"
+    ],
+    "compileArgumentTemplate": [
+      "meson",
+      "compile",
+      "-C",
+      "<BUILD_DIR>",
+      "gpu-screen-recorder"
+    ],
+    "installationPerformed": false,
+    "installTargetRequired": false,
+    "ffmpegLinkage": "External shared FFmpeg libraries; both bundled FFmpeg build options are disabled.",
+    "qualifiedFFmpegVersion": "8.0.1",
+    "scope": "Source/build recipe only. No capture command, installer, controller, binaries, assets, profiles or recordings are included."
+  },
+  "dependencies": {
+    "tools": [
+      "C compiler",
+      "Meson",
+      "Ninja",
+      "pkg-config",
+      "wayland-scanner"
+    ],
+    "pkgConfigModules": [
+      "libavcodec",
+      "libavformat",
+      "libavutil",
+      "x11",
+      "xcomposite",
+      "xrandr",
+      "xfixes",
+      "xdamage",
+      "libpulse",
+      "libswresample",
+      "libavfilter",
+      "libva",
+      "libva-drm",
+      "libdrm",
+      "wayland-egl",
+      "wayland-client",
+      "dbus-1",
+      "libcap",
+      "libpipewire-0.3",
+      "libspa-0.2",
+      "wayland-scanner"
+    ],
+    "headers": [
+      "Vulkan headers",
+      "Linux API headers"
+    ],
+    "minimumVersions": "The pinned upstream Meson definitions declare no numeric minimum versions for these dependency modules. FFmpeg 8.0.1 identifies the qualified build, not a newly invented universal minimum.",
+    "linuxLibcap": "libcap remains a compile dependency when the capabilities installation option is disabled."
+  },
+  "licenses": {
+    "project": {
+      "notice": "GNU General Public License, version 3; retain the upstream LICENSE file.",
+      "upstreamFile": "LICENSE",
+      "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+    },
+    "upstreamExternalLicenseFiles": {
+      "external_licenses/LICENSE-NvFBC": "f2a6c8795760bf58578bc0c56c69f194e888e4cb64e425e050e92ba429ba3d5b",
+      "external_licenses/LICENSE-nvEncodeAPI": "8ce07648f46e2fd04e23d16327d4e958eba2149d0964a3f6fe5209eab8e868cd",
+      "external_licenses/LICENSE-sj": "677ecc43c2c13855aafdb2c539c4d2b162c78112499985e6c3b8f68435d75bf0",
+      "external_licenses/LICENSE-stb_image_write": "638747fe8c470617c98e968f9168e7fe14c6bc230b495fc2c2d740ea693ca404",
+      "external_licenses/LICENSE-wayland-protocols": "37a27a2b4377cbf56c2310969a28111a027f79d8403be4c4fd09e394ddc84aac"
+    },
+    "ffmpeg": {
+      "developmentHeaderNotice": "LGPL-2.1-or-later, as stated by the public FFmpeg avcodec.h header.",
+      "sourcePackageAlsoContainsGPLComponents": [
+        "GPL-2-or-later",
+        "GPL-3-or-later"
+      ],
+      "linkageNote": "The recipe uses external shared libraries and does not redistribute them. Preserve the selected FFmpeg build and codec dependencies' own license notices; the LGPL header notice is not a claim about every linked runtime component."
+    },
+    "distributionBoundary": "This recipe and patch do not replace or remove the upstream LICENSE or external_licenses notices."
+  }
+}
