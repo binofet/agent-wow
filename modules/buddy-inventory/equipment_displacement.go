@@ -61,16 +61,26 @@ func bagPlacementReason(v view, m itemMetadata, index uint32, source *worldv1.Ba
 		if _, known := v.source(ref(source)); !known {
 			return "exact_owned_bag_source_required"
 		}
-		if old.ContainerGuid != 0 && !canStoreInObservedBag(templates[old.Entry], v.bags[source.Bag], templates) {
-			return "displaced_bag_cannot_return_to_source"
+		if old.ContainerGuid != 0 && source.Bag != 0 {
+			carrier := v.bags[source.Bag]
+			carrierTemplate := templates[carrier.Entry]
+			if !templates[old.Entry].known || !carrierTemplate.known || carrierTemplate.containerSlots != carrier.SlotCount {
+				return "displaced_bag_source_family_unverified"
+			}
+			if !canStoreInObservedBag(templates[old.Entry], carrier, templates) {
+				return "displaced_bag_cannot_return_to_source"
+			}
 		}
 	}
 	if m.class == 11 {
 		for n, other := range v.bags {
 			if uint32(n) != index && other.ContainerGuid != 0 {
 				meta := templates[other.Entry]
-				if !meta.known || meta.class == 11 {
-					return "another_quiver_present_or_unverified"
+				if !meta.known {
+					return "other_equipped_container_template_pending"
+				}
+				if meta.class == 11 {
+					return "another_quiver_or_ammo_pouch_equipped"
 				}
 			}
 		}

@@ -8,12 +8,43 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const wornBagGUID = uint64(0x4000000000003050)
+
+type refusedEquipmentSend struct{ *fakeInventory }
+
+func (f refusedEquipmentSend) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	if r.Opcode == opcode.CMSGAutoequipItemSlot {
+		return nil, modcb.PacketNotDispatchedError("retired writer")
+	}
+	return f.fakeInventory.SendPacket(ctx, r, opts...)
+}
+
+func TestNeverDispatchedSwapCannotClaimAnotherWritersMatchingInventory(t *testing.T) {
+	s, f, r := filledBagFixture(t)
+	s.session = refusedEquipmentSend{f}
+	if _, err := s.Equip(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	op := waitInventory(t, s).Operation
+	if op.Status != "BLOCKED" || op.TransportWritten || len(f.packets) != 0 {
+		t.Fatal(op, f.packets)
+	}
+	f.mu.Lock()
+	publishBagSwap(f.w, r.Source, 20)
+	f.mu.Unlock()
+	fresh := stateInventory(t, s).Operation
+	if fresh.Status != "BLOCKED" || fresh.InventoryConfirmed || fresh.EquipmentConfirmed {
+		t.Fatal("another writer's matching vector credited to unwritten operation", fresh)
+	}
+}
 
 func carriedSlot(bag, slot uint32, guid uint64, entry, count uint32) *worldv1.BackpackSlot {
 	return &worldv1.BackpackSlot{Bag: bag, Slot: slot, ItemGuid: guid, Entry: entry, StackCount: count, MetadataKnown: guid != 0}

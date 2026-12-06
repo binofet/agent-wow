@@ -819,6 +819,11 @@ func (s *Service) run(op *operation) {
 	_, sendErr := s.session.SendPacket(op.ctx, packet)
 	s.mu.Lock()
 	r.TransportWritten = sendErr == nil
+	displacementNotDispatched := op.displacesContentsOrOffhand() && modcb.PacketWasNotDispatched(sendErr)
+	if displacementNotDispatched {
+		// Publish the definitive disposition before another snapshot can run.
+		r.Status, r.Reason = "BLOCKED", "equipment_packet_known_not_dispatched"
+	}
 	if r.Kind == "socket_gems" {
 		op.socketSendReturned = true
 		op.socketNotDispatched = modcb.PacketWasNotDispatched(sendErr)
@@ -828,7 +833,7 @@ func (s *Service) run(op *operation) {
 	}
 	s.mu.Unlock()
 	unlockWrite()
-	if op.displacesContentsOrOffhand() && modcb.PacketWasNotDispatched(sendErr) {
+	if displacementNotDispatched {
 		s.finish(op, "BLOCKED", "equipment_packet_known_not_dispatched")
 		return
 	}
@@ -865,7 +870,7 @@ func safeOperationLeaseState(a *actionsv1.State, allowPassive bool) bool {
 }
 func (s *Service) evidenceLocked(v view) {
 	op := s.last
-	if op == nil || !op.attempted || op.receipt.Status == "CONFIRMED" || op.receipt.Status == "SERVER_REJECTED" {
+	if op == nil || !op.attempted || (op.receipt.Status != "REQUESTED" && op.receipt.Status != "OUTCOME_UNCONFIRMED") {
 		return
 	}
 	r := op.receipt
@@ -993,7 +998,7 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 			if op.displacesContentsOrOffhand() {
 				// No operation identifier exists on this error. A delayed failure
 				// cannot release or replay a possibly entered compound swap.
-				if !op.displacementRetired && s.view.w.GetVisitRevision() == op.displacementVisit {
+				if r.Status == "REQUESTED" && !op.displacementRetired && s.view.w.GetVisitRevision() == op.displacementVisit {
 					r.ServerErrorObserved, r.ServerError = true, uint32(f.code)
 				}
 				return &emptypb.Empty{}, nil
