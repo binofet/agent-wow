@@ -209,7 +209,7 @@ func (s *Service) exactGearDestinationLocked(i *worldv1.BackpackSlot, slot uint3
 		return reason
 	}
 	stow := false
-	if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && m.inventoryType == 17 {
+	if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && changesHandConfiguration(m, s.metadata[equipment[slot].Entry]) {
 		var reason string
 		stow, reason = offhandPlan(s.view.w, m, equipment[offhandSlot], s.titanGrip, s.metadata)
 		if reason != "" {
@@ -236,9 +236,6 @@ func gearSlotBlockReason(m itemMetadata, equipment [19]*worldv1.EquipmentSlotSta
 		if m.maxCount == 1 && current.ItemGuid != 0 && current.Entry == m.entry {
 			return "multiple_copies_of_unique_owned_item"
 		}
-	}
-	if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && m.inventoryType != 17 && currentTemplate.inventoryType == 17 {
-		return "two_hand_weapon_requires_known_empty_offhand"
 	}
 	if current.ItemGuid != 0 && (!current.MetadataKnown || current.StackCount != 1) {
 		return "displaced_owned_item_metadata_required"

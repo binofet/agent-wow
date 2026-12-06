@@ -361,6 +361,17 @@ func TestTwoHandPlacementDistinguishesTitansGripFromForcedStow(t *testing.T) {
 	if observedTitanGrip(book, "foreign", s.selfGUID) != gripUnknown || observedTitanGrip(book, "body", 123) != gripUnknown {
 		t.Fatal("foreign talent evidence accepted")
 	}
+	// A legal retained offhand must also remain usable when replacing the
+	// current two-hander with a one-handed weapon.
+	oldMain := s.metadata[eq[mainhandSlot].Entry]
+	oldMain.inventoryType, oldMain.subclass = 17, 8
+	s.metadata[eq[mainhandSlot].Entry] = oldMain
+	m.inventoryType, m.subclass = 21, 7
+	f.w.SelfSkills[0].SkillId = 43
+	p := gearPlacements(f.w, m, eq, s.metadata, gripPresent, nil)[0]
+	if !p.MechanicalExecutable || len(p.Displaced) != 1 {
+		t.Fatal("replacing a Titan's Grip mainhand unexpectedly blocked or stowed offhand", p)
+	}
 }
 
 func TestCompoundSwapVisitAndUncorrelatedErrorKeepOriginalCustody(t *testing.T) {

@@ -704,7 +704,7 @@ func (s *Service) run(op *operation) {
 	}
 	s.mu.Lock()
 	preRenewSelf := s.view.w.Self
-	checkGrip := op.receipt.Kind == "equip_gear" && op.receipt.EquipmentSlot == mainhandSlot && s.metadata[op.receipt.Source.Entry].inventoryType == 17 && hasOffhand(s.view.w)
+	checkGrip := op.receipt.Kind == "equip_gear" && op.receipt.EquipmentSlot == mainhandSlot && hasOffhand(s.view.w)
 	s.mu.Unlock()
 	// Owner labels alone cannot prove that our exact token still owns the
 	// controller. A replacement trade lease must not authorize this old write.
@@ -819,8 +819,8 @@ func (s *Service) run(op *operation) {
 	_, sendErr := s.session.SendPacket(op.ctx, packet)
 	s.mu.Lock()
 	r.TransportWritten = sendErr == nil
-	displacementNotDispatched := op.displacesContentsOrOffhand() && modcb.PacketWasNotDispatched(sendErr)
-	if displacementNotDispatched {
+	equipmentNotDispatched := (r.Kind == "equip" || r.Kind == "equip_gear") && modcb.PacketWasNotDispatched(sendErr)
+	if equipmentNotDispatched {
 		// Publish the definitive disposition before another snapshot can run.
 		r.Status, r.Reason = "BLOCKED", "equipment_packet_known_not_dispatched"
 	}
@@ -833,7 +833,7 @@ func (s *Service) run(op *operation) {
 	}
 	s.mu.Unlock()
 	unlockWrite()
-	if displacementNotDispatched {
+	if equipmentNotDispatched {
 		s.finish(op, "BLOCKED", "equipment_packet_known_not_dispatched")
 		return
 	}
@@ -975,6 +975,9 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 		return &emptypb.Empty{}, nil
 	}
 	r := op.receipt
+	if (r.Kind == "equip" || r.Kind == "equip_gear") && r.Status != "REQUESTED" && r.Status != "OUTCOME_UNCONFIRMED" {
+		return &emptypb.Empty{}, nil
+	}
 	if r.Kind == "socket_gems" {
 		s.observeSocketErrorLocked(op, p)
 		return &emptypb.Empty{}, nil

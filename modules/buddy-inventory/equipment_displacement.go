@@ -150,34 +150,38 @@ func observedTitanGrip(book *actionsv1.SpellToolkitState, sid string, self uint6
 	return gripAbsent
 }
 
-// Player::AutoUnequipOffhandIfNeed forces these three subclasses even with
-// Titan's Grip. Other two-handed weapons may legally leave the offhand worn.
+func alwaysStowsOffhand(m itemMetadata) bool {
+	return m.class == 2 && (m.subclass == 6 || m.subclass == 10 || m.subclass == 20)
+}
+
+func changesHandConfiguration(incoming, current itemMetadata) bool {
+	return incoming.inventoryType == 17 || current.inventoryType == 17 || alwaysStowsOffhand(incoming)
+}
+
+// Player::AutoUnequipOffhandIfNeed forces polearms, staves and fishing poles
+// even with Titan's Grip. A one-handed replacement can retain the same offhand.
 func offhandPlan(w *worldv1.SnapshotResponse, m itemMetadata, off *worldv1.EquipmentSlotState, grip titanGrip, templates map[uint32]itemMetadata) (stow bool, reason string) {
-	if off.GetItemGuid() == 0 || m.inventoryType != 17 {
+	if off.GetItemGuid() == 0 {
 		return false, ""
 	}
 	held := templates[off.Entry]
 	if !off.MetadataKnown || off.StackCount != 1 || !held.known {
 		return false, "offhand_item_metadata_required"
 	}
-	switch m.subclass {
-	case 6, 10, 20: // polearm, staff, fishing pole
-	default:
-		if grip == gripUnknown {
+	twoHanded := m.inventoryType == 17 || held.inventoryType == 17
+	forced := alwaysStowsOffhand(m) || twoHanded && grip == gripAbsent
+	if !forced && (held.inventoryType == 13 || held.inventoryType == 22) {
+		skills, known := ownedSkills(w)
+		if !known {
+			return false, "current_dual_wield_proficiency_required"
+		}
+		forced = skills[dualWieldSkill] == 0
+	}
+	if !forced {
+		if twoHanded && grip == gripUnknown {
 			return false, "current_titans_grip_observation_required"
 		}
-		if grip == gripPresent {
-			if held.inventoryType != 13 && held.inventoryType != 22 {
-				return false, ""
-			}
-			skills, known := ownedSkills(w)
-			if !known {
-				return false, "current_dual_wield_proficiency_required"
-			}
-			if skills[dualWieldSkill] != 0 {
-				return false, ""
-			}
-		}
+		return false, ""
 	}
 	v, err := validateWorld(w, w.GetSelf().GetGuid())
 	if err != nil {

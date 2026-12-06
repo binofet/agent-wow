@@ -30,7 +30,7 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 			p.Displaced = append(p.Displaced, &inventoryv1.GearDisplacedItem{EquipmentSlot: slot, ItemGuid: old.ItemGuid, Entry: old.Entry})
 		}
 		var handReason string
-		if slot == mainhandSlot && m.inventoryType == 17 && equipment[offhandSlot].ItemGuid != 0 {
+		if slot == mainhandSlot && equipment[offhandSlot].ItemGuid != 0 && changesHandConfiguration(m, templates[old.Entry]) {
 			off := equipment[offhandSlot]
 			var stow bool
 			stow, handReason = offhandPlan(w, m, off, grip, templates)
