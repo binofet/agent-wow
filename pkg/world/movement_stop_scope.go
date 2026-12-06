@@ -18,6 +18,16 @@ import (
 // the owner loop writes it. World/Actions queues can lag a same-map entry.
 // Legacy unscoped STOP remains available through its existing path.
 func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []byte, requested *modv1.TransportScope, prior *modv1.WorldPacket) error {
+	if r, ok := ctx.Value(knockbackRootKey{}).(*knockbackRootControl); ok {
+		k := e.impulse
+		if k == nil || !e.knockbackRootCurrent(k, r, requested) ||
+			(op != opcode.CMSGForceMoveRootAck || r.op != opcode.SMSGForceMoveRoot) && (op != opcode.CMSGForceMoveUnrootAck || r.op != opcode.SMSGForceMoveUnroot) {
+			return modcb.PacketNotDispatchedError("forced root acknowledgement source changed")
+		}
+		r.entered = true
+		r.writtenFrom = e.transport.snapshot()
+		return nil
+	}
 	if gift, valid, supplied := modcb.IncomingPartyGift(ctx); supplied {
 		if !valid || !gift.Allows(op, body) || !sameTransferVisit(e.transport.scope, requested) ||
 			gift.Partner == requested.GetSelfGuid() || e.transport.exhausted || !modsession.PartyGiftCurrent(ctx) {

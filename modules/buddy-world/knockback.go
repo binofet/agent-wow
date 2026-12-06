@@ -18,8 +18,19 @@ import (
 
 func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.WorldPacket, p observed, next *observations) {
 	bound := scopeMatchesSelf(packet.TransportScope, p, next.visitRevision)
-	if !bound || p.receivedMotionInvalid || p.receivedPosition || p.receivedOwnCreate || p.known[unitHealth] && p.fields[unitHealth] == 0 {
+	root := false
+	if bound && s.knockback.GetOpcode() == opcode.SMSGMoveKnockBack &&
+		(packet.Opcode == opcode.SMSGForceMoveRoot || packet.Opcode == opcode.SMSGForceMoveUnroot) && sameMotionVisit(s.knockback.TransportScope, packet.TransportScope) {
+		guid, n := movementinfo.CanonicalMover(packet.Payload)
+		root = guid == p.guid && guid != 0 && n+4 == len(packet.Payload) && packet.TransportScope.MotionRevision > s.knockback.TransportScope.MotionRevision
+	}
+	if !bound || p.receivedMotionInvalid && !root || p.receivedPosition || p.receivedOwnCreate || p.known[unitHealth] && p.fields[unitHealth] == 0 {
 		s.knockback = nil
+		s.knockbackControlRevision = 0
+	} else if root {
+		// ROOT changes a mode, not the received trajectory or its endpoint.
+		// Only a later physical terminal frame matching that mode can settle it.
+		s.knockbackControlRevision = packet.TransportScope.MotionRevision
 	}
 	if bound && p.receivedMovement && p.positionKnown && p.known[unitHealth] && p.fields[unitHealth] > 0 && p.receivedMovementInfo.AllFinite() {
 		wire, err := movementinfo.MoverFrame(p.guid, p.receivedMovementInfo)
@@ -39,12 +50,14 @@ func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.Worl
 				}
 			}
 			s.knockback = proto.Clone(packet).(*modv1.WorldPacket)
+			s.knockbackControlRevision = 0
 			_ = grpc.SetTrailer(ctx, metadata.Pairs(modcb.StandingPlacementTrailer, "1"))
 		}
 	}
 	if bound && packet.Opcode == opcode.SMSGMoveKnockBack {
 		if k, err := movementinfo.DecodeKnockback(packet.Payload); err == nil && k.Mover == p.guid {
 			s.knockback = proto.Clone(packet).(*modv1.WorldPacket)
+			s.knockbackControlRevision = 0
 		}
 	}
 }
@@ -53,7 +66,7 @@ func (s *Service) observeKnockbackLocked(ctx context.Context, packet *modv1.Worl
 // pose. Keep its provenance distinct from the last realm MovementInfo.
 func (s *Service) settleKnockback(ctx context.Context) {
 	s.mu.Lock()
-	order, client := s.knockback, s.session
+	order, client, controlRevision := s.knockback, s.session, s.knockbackControlRevision
 	s.mu.Unlock()
 	if order == nil || client == nil {
 		return
@@ -67,7 +80,9 @@ func (s *Service) settleKnockback(ctx context.Context) {
 		return
 	}
 	i, ok := movementinfo.OwnFrame(r.Payload, order.TransportScope.SelfGuid)
-	if !ok || !(r.Opcode == opcode.MSGMoveFallLand && i.Flags == 0 || r.Opcode == opcode.MSGMoveStartSwim && i.BodyWaterEntry(false)) {
+	water := i
+	water.Flags &^= 0x800
+	if !ok || !(r.Opcode == opcode.MSGMoveFallLand && i.Flags&^uint32(0x800) == 0 || r.Opcode == opcode.MSGMoveStartSwim && water.BodyWaterEntry(false)) {
 		return
 	}
 	// MovementInfo and GetClock use the same wrapping session clock. A late
@@ -79,7 +94,10 @@ func (s *Service) settleKnockback(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := &s.state.players[0]
-	if ctx.Err() != nil || s.knockback != order || p.known[unitHealth] && p.fields[unitHealth] == 0 || !scopeMatchesSelf(r.TransportScope, *p, s.state.visitRevision) {
+	if ctx.Err() != nil || s.knockback != order || s.knockbackControlRevision != controlRevision || p.known[unitHealth] && p.fields[unitHealth] == 0 || !scopeMatchesSelf(r.TransportScope, *p, s.state.visitRevision) {
+		return
+	}
+	if controlRevision == 0 && i.Flags&0x800 != 0 || controlRevision != 0 && (r.TransportScope.MotionRevision <= controlRevision || i.Flags&0x800 != p.movementFlags&0x800) {
 		return
 	}
 	if order.Opcode == opcode.MSGMoveTeleportAck {
@@ -101,4 +119,5 @@ func (s *Service) settleKnockback(ctx context.Context) {
 		p.observedAt = p.positionAt
 	}
 	s.knockback = nil
+	s.knockbackControlRevision = 0
 }

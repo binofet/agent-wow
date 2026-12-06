@@ -70,6 +70,7 @@ type knockbackMotion struct {
 	launch         movementinfo.Info
 	start          time.Time
 	ackAt          time.Time
+	receivedAt     time.Time
 	lastScope      *modv1.TransportScope
 	contact        *movementinfo.Info
 	next           <-chan time.Time
@@ -77,6 +78,9 @@ type knockbackMotion struct {
 	firstFallFrame bool
 	horizontalStop *time.Duration
 	impact         *movementinfo.KnockbackImpact
+	root           *knockbackRootControl
+	rooted         bool
+	lastAge        time.Duration
 }
 
 // All fields are protected by the Session mutex. A new received order
@@ -331,7 +335,7 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 	}
 	scope := e.transport.snapshot()
 	order := &modv1.WorldPacket{Opcode: opcode.SMSGMoveKnockBack, Payload: append([]byte(nil), body...), TransportScope: scope}
-	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, lastScope: scope}
+	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, receivedAt: receivedAt, lastScope: scope}
 	e.s.mu.Lock()
 	e.s.knockbackReports = knockbackReports{order: order, ack: &modv1.WorldPacket{Opcode: opcode.CMSGMoveKnockBackAck, Payload: ack, TransportScope: scope}}
 	e.s.mu.Unlock()
@@ -403,7 +407,16 @@ func (e *engine) advanceKnockback() error {
 		return nil
 	}
 	k.next = nil
+	if k.root != nil {
+		if err := e.writeKnockbackRoot(k); err != nil {
+			return err
+		}
+		if k.root != nil { // An unknown or changed control order is never replayed.
+			return nil
+		}
+	}
 	age := time.Since(k.start).Truncate(time.Millisecond)
+	age = max(age, k.lastAge)
 	end := time.Duration(k.contact.Time) * time.Millisecond
 	if k.firstFallFrame {
 		// A near-teleport ACK has no airborne MovementInfo. Start the clock
@@ -427,6 +440,11 @@ func (e *engine) advanceKnockback() error {
 		}
 	}
 	i.Time = k.launch.Time + uint32(age.Milliseconds())
+	i.Flags &^= 0x800
+	if k.rooted {
+		i.Flags &^= 0x1ff
+		i.Flags |= 0x800
+	}
 	wire, err := movementinfo.MoverFrame(k.source.TransportScope.SelfGuid, i)
 	if err != nil {
 		return err
@@ -445,6 +463,7 @@ func (e *engine) advanceKnockback() error {
 		k.start = e.bodyWrittenAt
 	}
 	k.lastScope = e.transport.snapshot()
+	k.lastAge = age
 	if final {
 		k.finished = true
 		e.s.mu.Lock()
