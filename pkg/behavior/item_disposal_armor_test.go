@@ -524,7 +524,7 @@ func TestItemDisposalArmorUsesEditableActualSharedGearScorer(t *testing.T) {
 	before := disposalArmorClone(t, frame)
 	disposalArmorResult(t, r, frame, "eligible")
 	editScorer := func(gear string) string {
-		const expression = "local gain=(candidate.armor or 0)-(current.armor or 0)"
+		const expression = "local score=armor*armorWeight+block*blockWeight+dpsScore+capacity*capacityWeight"
 		if strings.Count(gear, expression) != 1 {
 			t.Fatal("real shared armor score expression changed")
 		}

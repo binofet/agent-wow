@@ -4,13 +4,20 @@ local classes=assert(encounter_classes,"class policy closure required")
 -- Joel's assigned disenchanter is the verified Mira body GUID4. This role is
 -- authored Lua intent; the observed self GUID still binds every offer/vote.
 -- Keep the legacy deadline knob name for authored policies. It controls when
--- incomplete facts fall back to the assigned Mira DE / other Pass intent.
+-- incomplete facts fall back to Pass. Confirmed non-upgrades can be disenchanted.
 -- Never propose Greed; legacy Greed reservations remain importable below.
 local M = {tuning = {future_levels = 3, pass_below_ms = 1500, disenchanter_guid = "4"}}
 local observation, sequence, proposed
 local state = {reservations = {}}
 local UINT32 = 4294967295
-local armor_slots = {[1]=0,[3]=2,[5]=4,[20]=4,[6]=5,[7]=6,[8]=7,[9]=8,[10]=9,[16]=14}
+-- Earlier RollState versions only expose native ItemDetails and wearer skills.
+-- These Wrath inventory-type slots serve those observations; new views provide
+-- the actual mechanical placement array, including compound displacement.
+local legacy_slots={[1]={0},[2]={1},[3]={2},[4]={3},[5]={4},[6]={5},[7]={6},[8]={7},
+    [9]={8},[10]={9},[11]={10,11},[12]={12,13},[13]={15},[14]={16},[15]={17},[16]={14},
+    [17]={15},[19]={18},[20]={4},[21]={15},[22]={16},[23]={16},[25]={17},[26]={17},[28]={17}}
+local weapon_skills={[0]=44,172,45,46,54,160,229,43,55,[10]=136,[13]=473,[15]=173,
+    [16]=176,[17]=253,[18]=226,[19]=228,[20]=356}
 local armor_skills = {[1]=415,[2]=414,[3]=413,[4]=293}
 
 local function uint(n, limit)
@@ -39,27 +46,6 @@ local function millis(v)
     end
     if uint(v,600000) then return v end
 end
-local function profile(item,gear)
-    if type(item)~="table" or item.available~=true or not absent_false(item.pending) or
-        not uint(item.itemId,UINT32) or item.itemId==0 or not uint(item.quality or 0,4) or
-        (item.flags or 0)~=0 or (item.flags2 or 0)~=0 or
-        not uint(item.itemLevel or 0,UINT32) or not uint(item.armor or 0,UINT32) then return nil end
-    if gear and gear.is_wand and gear.is_wand(item) then return {kind="wand",slot=17,skill=228} end
-    local equipped_effect=gear and gear.role_comparison and gear.role_comparison(item)
-    if not absent_false(item.hasSpell) and not equipped_effect then return nil end
-    if item.itemClass==4 and (item.armorComparisonKnown==true or equipped_effect) and armor_skills[item.subclass] and
-        armor_slots[item.inventoryType]~=nil and (item.inventoryType~=16 or item.subclass==1) then
-        return {kind="armor",slot=armor_slots[item.inventoryType],skill=armor_skills[item.subclass]}
-    end
-    if item.itemClass==2 and (item.weaponComparisonKnown==true or equipped_effect) then
-        local skill
-        if item.inventoryType==13 or item.inventoryType==21 then
-            if item.subclass==4 then skill=54 elseif item.subclass==15 then skill=173 end
-        elseif item.inventoryType==17 and item.subclass==10 then skill=136 end
-        if skill then return {kind="weapon",slot=15,skill=skill,twohand=item.inventoryType==17} end
-    end
-end
-
 -- The roll metadata carries requirements. The same solicited query in
 -- gearTemplates also exposes the five spell slots, resistances and range.
 local function joined_gear_template(view,item)
@@ -68,7 +54,14 @@ local function joined_gear_template(view,item)
        facts.itemClass~=item.itemClass or facts.subclass~=item.subclass or facts.inventoryType~=item.inventoryType or
        facts.quality~=item.quality or (facts.requiredLevel or 0)~=(item.requiredLevel or 0) or
        (facts.flags or 0)~=(item.flags or 0) or (facts.flags2 or 0)~=(item.flags2 or 0) or
-       (facts.armor or 0)~=(item.armor or 0) or (facts.hasSpell==true)~=(item.hasSpell==true) or facts.delayMs~=item.delayMs then return end
+       (facts.armor or 0)~=(item.armor or 0) or (facts.hasSpell==true)~=(item.hasSpell==true) or (facts.delayMs or 0)~=(item.delayMs or 0) then return end
+    local props=facts.queryProperties
+    if props then
+        if props.known~=true then return end
+        for _,field in ipairs({"allowableClass","allowableRace","requiredSkill","requiredSkillRank","requiredSpell","requiredHonorRank","requiredCityRank","requiredReputationFaction","requiredReputationRank","itemLevel"}) do
+            if (props[field] or 0)~=(item[field] or 0) then return end
+        end
+    end
     for _,fields in ipairs({{"stats","type","value"},{"damages","minimum","maximum","school"}}) do
         local a,b=facts[fields[1]] or {},item[fields[1]] or {}
         if type(a)~="table" or type(b)~="table" or #a~=#b then return end
@@ -108,58 +101,93 @@ local function skills(view)
     end
     return out
 end
-local function classification(view,offer,templates,gear)
-    local item=templates[tostring(offer.itemEntry)]
-    local next=profile(item,gear)
-    if not next or offer.itemCount~=1 or (offer.randomSuffix or 0)~=0 or (offer.randomProperty or 0)~=0 then return "unknown" end
+local function legacy_placements(item,player,ranks,slots)
+    local inv=item.inventoryType or 0
+    local possible=legacy_slots[inv]
+    if not possible then return nil,"gear_placement_facts_required" end
+    local proficiency=0
+    if item.itemClass==2 then
+        proficiency=weapon_skills[item.subclass or 0]
+        if not proficiency then return nil,"weapon_proficiency_unknown" end
+    elseif item.itemClass==4 then
+        proficiency=item.subclass==6 and 433 or armor_skills[item.subclass] or 0
+    end
+    if proficiency>0 and not ranks[proficiency] then return nil,"observed_proficiency_required" end
+    if inv==28 or inv==22 then return nil,"current_relic_or_offhand_placement_required" end
+    if inv==17 and (slots[16].itemGuid or "0")~="0" then return nil,"compound_placement_observation_required" end
+    if (inv==14 or inv==23) and (slots[15].itemGuid or "0")~="0" then return nil,"current_offhand_placement_required" end
+    if inv==13 and (ranks[118] or 0)>0 then return nil,"current_dual_wield_placements_required" end
+    if item.itemClass==4 and armor_skills[item.subclass] and item.subclass>(classes.get(player.classId).max_armor or 0) then
+        return false,"item_class_or_race_restricted"
+    end
+    local out={}
+    for _,slot in ipairs(possible) do
+        out[#out+1]={equipmentSlot=slot,expectedEquippedItemGuid=slots[slot].itemGuid or "0",eligible=true}
+    end
+    return out
+end
+local function classification(view,offer,templates,hydrated,gear,context)
+    local key=tostring(offer.itemEntry)
+    local item=templates[key]
+    if type(item)~="table" or item.available~=true or item.pending==true or item.itemId~=offer.itemEntry then
+        return "unknown","offered_item_template_pending"
+    end
+    if not uint(item.quality or 0,7) or offer.itemCount~=1 then
+        return "unknown","offered_item_instance_properties_unresolved"
+    end
     local player=view.player
     if type(player)~="table" or player.guid~=view.selfGuid or player.present~=true or player.mapKnown~=true or
         (player.mapId or 0)~=(offer.mapId or 0) or player.classKnown~=true or player.raceKnown~=true or player.levelKnown~=true or
         not uint(player.classId,11) or not classes.get(player.classId) or not uint(player.raceId,11) or player.raceId==0 or
-        not uint(player.level,UINT32) or player.level==0 then return "unknown" end
-    local armor=classes.get(player.classId).max_armor
-    if next.kind=="armor" and (not uint(armor,4) or armor<1) then return "unknown" end
-    if not uint(item.allowableClass,UINT32) or not uint(item.allowableRace,UINT32) then return "unknown" end
-    if not bit(item.allowableClass,player.classId-1) or not bit(item.allowableRace,player.raceId-1) or
-        next.kind=="armor" and item.subclass>armor then return "not_useful" end
+        not uint(player.level,UINT32) or player.level==0 then return "unknown","current_wearer_facts_required" end
+    local instance={offered=true,randomProperty=offer.randomProperty or 0,randomSuffix=offer.randomSuffix or 0}
+    if not hydrated[key] then return "unknown","item_query_join_unavailable" end
+    if not gear or type(gear.uncertainty)~="function" then return "unknown","shared_equipment_appraisal_required" end
+    local unvalued,detail=gear.uncertainty(hydrated[key],instance,context)
+    if unvalued then return "unknown",unvalued,{known=false,itemEntry=offer.itemEntry,effectId=detail} end
+    if not uint(item.allowableClass,UINT32) or not uint(item.allowableRace,UINT32) then return "unknown","item_requirements_unknown" end
+    if not bit(item.allowableClass,player.classId-1) or not bit(item.allowableRace,player.raceId-1) then return "not_useful","item_class_or_race_restricted" end
     for _,field in ipairs({"requiredSpell","requiredHonorRank","requiredCityRank","requiredReputationFaction","requiredReputationRank"}) do
-        if (item[field] or 0)~=0 then return "unknown" end
+        if (item[field] or 0)~=0 then return "unknown","special_equip_requirement_unobserved" end
     end
-    if not uint(item.requiredLevel or 0,UINT32) then return "unknown" end
-    if (item.requiredLevel or 0)>player.level+M.tuning.future_levels then return "not_useful" end
+    if not uint(item.requiredLevel or 0,UINT32) then return "unknown","item_level_unknown" end
+    local future=player.level+M.tuning.future_levels
+    if (item.requiredLevel or 0)>future then return "not_useful","outside_future_level_preference" end
     local ranks,slots=skills(view),equipment(view)
-    if not ranks or not slots or (ranks[next.skill] or 0)==0 then return "unknown" end
-    if not uint(item.requiredSkill or 0,65535) or not uint(item.requiredSkillRank or 0,65535) then return "unknown" end
-    if (item.requiredSkill or 0)~=0 and ((ranks[item.requiredSkill] or 0)==0 or
-        ranks[item.requiredSkill]<(item.requiredSkillRank or 0)) then return "unknown" end
-    if next.twohand and (slots[16].itemGuid or "0")~="0" then return "unknown" end
-    local equipped=slots[next.slot]
-    if (equipped.itemGuid or "0")~="0" and
-        (equipped.enhancementsKnown~=true or not absent_false(equipped.hasEnhancements) or equipped.durabilityKnown~=true or
-        not uint(equipped.durability or 0,UINT32) or not uint(equipped.maxDurability or 0,UINT32) or
-        (equipped.maxDurability or 0)>0 and ((equipped.durability or 0)==0 or equipped.durability>equipped.maxDurability)) then return "unknown" end
-    local current=templates[tostring(equipped.entry)]
-    if (equipped.itemGuid or "0")~="0" then
-        local old=profile(current,gear)
-        if not old or old.kind~=next.kind or old.slot~=next.slot then return "unknown" end
+    if not ranks or not slots then return "unknown","current_skill_and_equipment_facts_required" end
+    if not uint(item.requiredSkill or 0,65535) or not uint(item.requiredSkillRank or 0,65535) then return "unknown","item_skill_requirement_unknown" end
+    if (item.requiredSkill or 0)~=0 and ((ranks[item.requiredSkill] or 0)==0 or ranks[item.requiredSkill]<(item.requiredSkillRank or 0)) then
+        return "unknown","observed_proficiency_required"
     end
-    if type(gear)~="table" or type(gear.preview)~="function" then return "unknown" end
-    local role=gear.role_comparison and (gear.role_comparison(item) or gear.role_comparison(current))
-    if role then
-        item=joined_gear_template(view,item)
-        if current then current=joined_gear_template(view,current) end
-        if not item or (equipped.itemGuid or "0")~="0" and not current then return "unknown","item_query_join_unavailable",nil,true end
+    if not gear or type(gear.appraise)~="function" then return "unknown","shared_equipment_appraisal_required" end
+    local placements,reason
+    local legacy=view.gearPlacements==nil
+    if legacy then
+        if view.gearTemplates==nil and (item.hasSpell==true or item.armorComparisonKnown~=true or
+            item.itemClass==2 and item.weaponComparisonKnown~=true or (item.flags or 0)~=0 or (item.flags2 or 0)~=0) then
+            return "unknown","complete_item_query_required"
+        end
+        placements,reason=legacy_placements(item,player,ranks,slots)
+        if not placements then return placements==false and "not_useful" or "unknown",reason end
+    else
+        local group=type(view.gearPlacements)=="table" and view.gearPlacements[key]
+        if type(group)~="table" then return "unknown","current_gear_placements_required" end
+        placements=group.placements or {}
+        if not list(placements,23) then return "unknown","invalid_gear_placements" end
     end
-    -- The candidate is an unowned offer, with no invented item GUID or
-    -- instance enhancements. Actual worn facts were validated above.
-    local compared=gear.preview{candidate=item,candidateFacts={},current=current,currentFacts=equipped,
-        context={classId=player.classId},options={allow_unknown_enhancements=true}}
-    if type(compared)~="table" or type(compared.upgrade)~="boolean" or type(compared.scoreGain)~="number" or
-        compared.scoreGain~=compared.scoreGain or compared.scoreGain-compared.scoreGain~=0 or
-        type(compared.reason)~="string" or #compared.reason>128 then return "unknown" end
-    if compared.upgrade then return "useful",compared.reason,compared.comparison,role end
-    if compared.reason=="" or compared.reason=="comparison_not_an_upgrade" then return "not_useful",compared.reason,compared.comparison,role end
-    return "unknown",compared.reason,nil,role
+    for _,p in ipairs(placements) do
+        if type(p)~="table" then return "unknown","invalid_gear_placements" end
+        local worn=slots[p.equipmentSlot or 0]
+        if worn and (worn.itemGuid or "0")~="0" and
+            (worn.durabilityKnown~=true or not uint(worn.durability or 0,UINT32) or not uint(worn.maxDurability or 0,UINT32) or
+             (worn.maxDurability or 0)>0 and ((worn.durability or 0)==0 or worn.durability>worn.maxDurability)) then
+            return "unknown","displaced_item_durability_unknown"
+        end
+    end
+    local result=gear.appraise({candidate=hydrated[key],candidateFacts=instance,placements=placements,
+        templates=hydrated,view=view,context=context,options={futureLevel=future},legacy=legacy})
+    local classification=result.upgrade and "useful" or result.unknown and "unknown" or "not_useful"
+    return classification,result.reason,result.comparison,result.slot
 end
 local function offer_valid(o,visit)
     return type(o)=="table" and decimal(o.rollGuid) and decimal(o.revision) and o.visitId==visit and
@@ -189,13 +217,30 @@ function M.decide(frame,gear)
     observation,sequence=nil,nil
     if type(view)~="table" or type(view.sessionId)~="string" or #view.sessionId<1 or #view.sessionId>128 or
         frame.session_id~=view.sessionId or not decimal(view.selfGuid) or not decimal(view.visitId) or
-        not list(view.offers,16) or not list(view.metadata or {},35) then return {} end
+        not list(view.offers,16) or not list(view.metadata or {},199) then return {} end
     if state.sessionId and (state.sessionId~=view.sessionId or state.selfGuid~=view.selfGuid) then return {} end
+    if view.reason=="gear_placement_observation_changed" then return {assessment={classification="unknown",reason=view.reason}} end
     local templates,seen={},{}
     for _,item in ipairs(view.metadata or {}) do
         if type(item)~="table" or not uint(item.itemId,UINT32) or item.itemId==0 or templates[tostring(item.itemId)] then return {} end
         templates[tostring(item.itemId)]=item
     end
+    local hydrated=templates
+    if view.gearTemplates~=nil then
+        if type(view.gearTemplates)~="table" then return {} end
+        hydrated={}
+        local required={}
+        for _,row in ipairs(view.offers) do if type(row)=="table" then required[tostring(row.itemEntry)]=true end end
+        for _,row in ipairs(view.equipment or {}) do if type(row)=="table" then required[tostring(row.entry)]=true end end
+        for _,bag in ipairs(view.inventoryBags or {}) do if type(bag)=="table" then required[tostring(bag.entry)]=true end end
+        for entry in pairs(required) do
+            if templates[entry] then hydrated[entry]=joined_gear_template(view,templates[entry]) end
+        end
+    end
+    local wearer=view.player or {}
+    local context={classId=wearer.classId,levelKnown=wearer.levelKnown,level=wearer.level,
+        skillsKnown=view.skillsKnown,skillsComplete=view.skillsComplete,skillsRevision=view.skillsRevision,
+        skills=view.skills,references=view.references}
     local ordered={}
     for _,o in ipairs(view.offers) do
         if not offer_valid(o,view.visitId) or seen[o.rollGuid] then return {} end
@@ -212,19 +257,13 @@ function M.decide(frame,gear)
     local firstAssessment
     for _,o in ipairs(ordered) do
         if millis(o.remainingMs)>0 and not state.reservations[key(o)] then
-            local result,reason,comparison,role=classification(view,o,templates,gear)
-            local entry=tostring(o.itemEntry)
-            local item=templates[entry]
-            local observed=type(view.gearTemplates)=="table" and view.gearTemplates[entry]
-            role=role or type(item)=="table" and item.hasSpell==true or type(observed)=="table" and observed.hasSpell==true or
-                gear and gear.is_wand and (gear.is_wand(item) or gear.is_wand(observed))
-            local assessment=role and {itemEntry=o.itemEntry,classification=result,
-                reason=reason or "item_requirements_or_equipment_unknown",comparison=comparison} or nil
+            local result,reason,comparison,slot=classification(view,o,templates,hydrated,gear,context)
+            local assessment={itemEntry=o.itemEntry,classification=result,reason=reason,comparison=comparison,equipmentSlot=slot}
             firstAssessment=firstAssessment or assessment
             local choice
             if result=="useful" and bit(o.offeredMask,1) then choice="need"
             elseif result~="unknown" or millis(o.remainingMs)<=M.tuning.pass_below_ms then
-                if view.selfGuid==M.tuning.disenchanter_guid and bit(o.offeredMask,3) and not (role and result=="unknown") then choice="disenchant"
+                if view.selfGuid==M.tuning.disenchanter_guid and bit(o.offeredMask,3) and result=="not_useful" then choice="disenchant"
                 elseif bit(o.offeredMask,0) then choice="pass" end
             end
             if choice then

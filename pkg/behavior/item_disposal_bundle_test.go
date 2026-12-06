@@ -21,7 +21,7 @@ func TestItemDisposalActualEncounterBundleUsesItsSharedGear(t *testing.T) {
 	}
 	frame := projected.Frame
 	frame["gear"] = map[string]any{"compare": "caller cannot supply functions"}
-	const expression = "local gain=(candidate.armor or 0)-(current.armor or 0)"
+	const expression = "local score=armor*armorWeight+block*blockWeight+dpsScore+capacity*capacityWeight"
 	if strings.Count(string(bundle), expression) != 1 {
 		t.Fatal("actual bundle must contain exactly one shared gear scorer")
 	}

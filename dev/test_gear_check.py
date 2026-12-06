@@ -50,10 +50,30 @@ class Check(unittest.TestCase):
  def test_owned_actual_lua_exact_guid_source_and_worn(self):
   self.inv['items']=self.evaluate(dict(inventory=self.inv))['items'];before=copy.deepcopy(self.inv);r=self.check(exact=ITEM);self.assertEqual(r['status'],'upgrade');self.assertEqual(r['comparisons'][0]['worn']['entry'],101);self.assertEqual(self.inv,before)
   self.inv['inventoryBags'][0]['slots'][0]['itemGuid']='99';self.assertEqual(self.check(exact=ITEM)['status'],'unknown')
+ def test_owned_two_hand_placement_accounts_for_both_actual_items(self):
+  self.code('gear.tuning.statWeights={[5]=1}')
+  staff=template(100);staff.update(itemClass=2,subclass=10,inventoryType=17,delayMs=1000,
+      damages=[dict(minimum=15,maximum=15,school=0)],stats=[])
+  old=copy.deepcopy(staff);old.update(itemId=101,subclass=4,inventoryType=21,damages=[dict(minimum=10,maximum=10,school=0)])
+  off=template(102);off.update(inventoryType=23,stats=[dict(type=5,value=7)])
+  self.inv['gearContext']['templates']={'100':staff,'101':old,'102':off}
+  self.inv['equipment'][6]=dict(slot=6,slotKnown=True)
+  for idx,entry,guid in ((15,101,OLD),(16,102,'9102')):
+   self.inv['equipment'][idx].update(entry=entry,itemGuid=guid,metadataKnown=True,enhancementsKnown=True)
+  facts=self.inv['items'][0]['gearFacts']
+  facts['destinations']=[dict(equipmentSlot=15,expectedEquippedItemGuid=OLD,blockedReason='two_hand_weapon_requires_exact_offhand_binding')]
+  facts['placements']=[dict(equipmentSlot=15,incumbentItemGuid=OLD,incumbentEntry=101,mechanicalExecutable=True,
+      displaced=[dict(equipmentSlot=15,itemGuid=OLD,entry=101),dict(equipmentSlot=16,itemGuid='9102',entry=102)])]
+  row=self.check(exact=ITEM)['comparisons'][0]
+  self.assertEqual((row['status'],row['expectedOffhandItemGuid'],row['scoreGain']),('not_upgrade','9102',-2))
+  staff['damages'][0].update(minimum=24,maximum=24)
+  self.assertEqual(self.check(exact=ITEM)['status'],'upgrade')
+  facts['placements'][0]['displaced'][1]['itemGuid']='999'
+  self.assertEqual(self.check(exact=ITEM)['reason'],'displaced_item_observation_changed')
  def test_unowned_base_is_comparable_without_invented_ownership(self):
   self.inv['items']=[];r=self.check();self.assertEqual(r['status'],'upgrade');self.assertFalse(r['comparisons'][0]['candidate']['owned']);self.assertIn('Hypothetical',r['candidateAssumption']);self.assertFalse(r['gameEffectClaimed']);self.assertEqual(self.check(exact=ITEM)['reason'],'exact_owned_item_not_observed')
  def test_tradeoff_and_role_weights_use_actual_actor_lua(self):
-  self.inv['items']=[];self.templates[100]['stats']=[dict(type=4,value=5)];self.templates[101]['stats']=[dict(type=7,value=5)];self.assertEqual(self.check()['status'],'not_upgrade')
+  self.inv['items']=[];self.templates[100]['stats']=[dict(type=4,value=1)];self.templates[101]['stats']=[dict(type=7,value=5)];self.assertEqual(self.check()['status'],'not_upgrade')
   self.code(classes=tuned_class_source('rogue','{statWeights={[4]=10,[7]=0},armorWeight=0}'));self.assertEqual(self.check()['status'],'upgrade')
  def test_worn_enhancements_remain_actual_and_policy_tuning_preserved(self):
   self.inv['items']=[];worn=self.inv['equipment'][6];worn.pop('enhancementsKnown');self.assertEqual(self.check()['reason'],'enhancement_context_pending')
@@ -116,7 +136,7 @@ class Check(unittest.TestCase):
     self.assertIn('observed_template_and_enhancement_coverage_required',r['reason'])
     self.assertFalse(r['gameEffectClaimed'])
  def test_actual_normal_readonly_inspect_resolves_without_packet_or_policy_change(self):
-  self.inv['items']=[];self.code('gear.tuning.allow_enhanced_comparison=true')
+  self.code('gear.tuning.allow_enhanced_comparison=true')
   self.inv['equipment'][6].update(hasEnhancements=True,enhancementDetails=dict(idKnownMask=4095,durationKnownMask=4095,chargesKnownMask=4095,propertySeedKnown=True,randomPropertyIdKnown=True,enchantments=[dict(id=15)]))
   test=self;calls=[]
   class RPC:
@@ -151,7 +171,7 @@ class Check(unittest.TestCase):
   self.inv['items']=[];self.inv['equipment'][6]['entry']=1366;self.inv['gearContext']['templates']={}
   r=g.check_inventory(self.inv,session_id=SID,character_guid=GUID,item_entry=2962,world=self.world,lookup=gear_reference.lookup,evaluate=self.evaluate,policy_revision=self.rev)
   self.assertEqual(r['status'],'upgrade');self.assertEqual(r['comparisons'][0]['worn']['entry'],1366)
-  c=template(500);c.update(inventoryType=12,subclass=0,hasSpell=True,armorComparisonKnown=False);self.templates[500]=c;r=self.check(500);self.assertEqual(r['status'],'unknown');self.assertEqual(r['reason'],'special_template_requires_policy_choice')
+  c=template(500);c.update(inventoryType=12,subclass=0,hasSpell=True,armorComparisonKnown=False);self.templates[500]=c;r=self.check(500);self.assertEqual(r['status'],'unknown');self.assertEqual(r['reason'],'item_spell_slots_unknown')
  def test_equipment_duplicate_guid_and_unobserved_empty_never_invent_slot(self):
   self.inv['items']=[];self.inv['equipment'][7].update(itemGuid=OLD,entry=101);self.assertEqual(self.check()['reason'],'complete_own_equipment_baseline_required')
   self.inv['equipment'][7]=dict(slot=7,slotKnown=False);self.assertEqual(self.check()['status'],'unknown')
@@ -172,19 +192,30 @@ class Check(unittest.TestCase):
   self.assertEqual(json.loads(output.getvalue())['status'],'upgrade')
  def test_actual_agent_tool_calls_real_shared_inspector_without_mutation(self):
   self.inv['items']=[];test=self;calls=[]
+  placement=dict(equipmentSlot=6,incumbentItemGuid=OLD,incumbentEntry=101,mechanicalExecutable=True,
+                 displaced=[dict(equipmentSlot=6,itemGuid=OLD,entry=101)])
+  roll=dict(sessionId=SID,selfGuid=GUID,player={'guid':GUID},revision='3',visitId='1',inventoryRevision='5',equipmentRevision='8',
+      inventoryKnown=True,equipmentKnown=True,equipment=self.inv['equipment'],inventoryBags=self.inv['inventoryBags'],
+      offers=[dict(available=True,rollGuid='902',revision='1',visitId='1',itemEntry=100,itemCount=1,remainingMs=5000)],
+      gearPlacements={'100':dict(placements=[placement])},gearTemplates=self.inv['gearContext']['templates'])
   class RPC:
    url='http://127.0.0.1:8087/rpc'
    def call(self,name,params):
     calls.append(name)
-    if name=='session.describe':return dict(sessionId=SID,characterGuid=GUID,revision='c')
+    if name=='session.describe':return dict(sessionId=SID,characterGuid=GUID,revision='c',methods=[dict(name='buddy-inventory.rolls',effect='read')])
     if name=='session.policy_source':return dict(sessionId=SID,characterGuid=GUID,source=test.source,revision=test.rev)
     if name=='buddy-inventory.state':return copy.deepcopy(test.inv)
     if name=='buddy-world.snapshot':return copy.deepcopy(test.world)
+    if name=='buddy-inventory.rolls':return copy.deepcopy(roll)
     raise AssertionError(name)
   helper=SimpleNamespace(inspect=lambda rpc,**kwargs:g.inspect(rpc,lookup=self.templates.get,bridge=self.bridge,**kwargs))
   tools=direct_tools.DirectTools(RPC(),SID,GUID,None,R,owner_allowed=lambda:True,helpers={'gear_check':helper})
   result=tools.dispatch('check_gear_upgrade',dict(item_entry=100))
-  self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'upgrade');self.assertEqual(set(calls),{'session.describe','session.policy_source','buddy-inventory.state','buddy-world.snapshot'})
+  self.assertTrue(result['ok'],result);self.assertEqual(result['result']['status'],'upgrade');self.assertEqual(set(calls),{'session.describe','session.policy_source','buddy-inventory.state','buddy-world.snapshot','buddy-inventory.rolls'})
+  self.assertEqual(result['result']['comparisonScope'],'current_unowned_offer')
+  self.assertNotIn('itemGuid',result['result']['comparisons'][0]['candidate'])
+  roll['inventoryRevision']='6'
+  self.assertEqual(g.inspect(RPC(),session_id=SID,character_guid=GUID,item_entry=100,bridge=self.bridge)['reason'],'current_native_offer_placement_required')
  def test_readonly_actor_policy_failure_is_unknown_not_false_negative(self):
   self.inv['items']=[]
   r=g.check_inventory(self.inv,session_id=SID,character_guid=GUID,item_entry=100,world=self.world,lookup=self.templates.get,evaluate=lambda _:(_ for _ in ()).throw(RuntimeError('private details')),policy_revision=self.rev)
@@ -199,7 +230,7 @@ class Check(unittest.TestCase):
   self.assertEqual(self.check(600)['status'],'upgrade')
   main['inventoryType']=17;self.assertEqual(self.check(600)['reason'],'two_hand_mainhand_blocks_offhand')
  def test_inspect_source_body_before_after_and_no_mutations(self):
-  self.inv['items']=[];calls=[];test=self
+  calls=[];test=self
   class RPC:
    rebind=False
    def call(self,name,params):

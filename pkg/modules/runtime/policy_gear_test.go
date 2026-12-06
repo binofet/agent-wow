@@ -117,16 +117,27 @@ func TestLegacyGearComparisonUsesCurrentLuaSourceWithoutAdvancingGameplay(t *tes
 		t.Fatal(err)
 	}
 	state := readGearState(t, m)
-	if state.Items[0].ConservativeUpgrade || state.Items[0].GearBlockedReason != "enhanced_item_comparison_requires_policy_choice" || state.GearContext.PolicyRevision != host.vm.Status().Revision {
+	if state.Items[0].ConservativeUpgrade || state.Items[0].GearBlockedReason != "complete_native_enhancement_fields_required" || state.GearContext.PolicyRevision != host.vm.Status().Revision {
 		t.Fatal("shared Lua default comparison missing", state)
 	}
 	if err = requestGearState(t, m, state); err == nil || len(peer.writes) != 0 {
 		t.Fatal("legacy request bypassed Lua comparison", err)
 	}
 	assertFollowFallbackState(t, host, before)
-	tuned := strings.Replace(source, "allow_enhanced_comparison=false", "allow_enhanced_comparison=true", 1)
+	// A policy threshold can change a decision on known gear. Missing observed
+	// enhancement slots stay unknown even when the actor edits its weights.
+	peer.mu.Lock()
+	peer.state.Items[0].GearFacts.HasEnhancements = false
+	peer.mu.Unlock()
+	tuned := strings.Replace(source, "minimum_score_gain=0", "minimum_score_gain=100", 1)
+	if _, err = host.Reload(context.Background(), tuned, host.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	if guarded := readGearState(t, m); guarded.Items[0].ConservativeUpgrade || guarded.Items[0].GearBlockedReason != "comparison_not_an_upgrade" {
+		t.Fatal("edited threshold did not preserve the known observation", guarded)
+	}
 	prior := host.vm.Status()
-	if _, err = host.Reload(context.Background(), tuned, prior.Revision); err != nil {
+	if _, err = host.Reload(context.Background(), source, prior.Revision); err != nil {
 		t.Fatal(err)
 	}
 	state = readGearState(t, m)

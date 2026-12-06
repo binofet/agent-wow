@@ -100,6 +100,10 @@ func TestGearPolicyNewStatPenaltyCannotHideBehindArmorOrWeaponDPS(t *testing.T) 
 			"damages": []any{map[string]any{"minimum": 8, "maximum": 12}}}
 		current := map[string]any{"itemId": 90002, "available": true, "itemClass": class, "inventoryType": 5, "armorComparisonKnown": true,
 			"armor": 10, "delayMs": 2000, "damages": []any{map[string]any{"minimum": 4, "maximum": 6}}}
+		if class == 4 {
+			delete(candidate, "damages")
+			delete(current, "damages")
+		}
 		out := runGearPolicy(t, map[string]any{"candidate": candidate, "current": current,
 			"source": map[string]any{"enhancementsKnown": true}, "equipped": map[string]any{"itemGuid": "1", "enhancementsKnown": true}}, true)
 		if out["upgrade"] != false || out["reason"] != "comparison_not_an_upgrade" {

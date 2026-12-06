@@ -58,6 +58,7 @@ func TestWandFullBundleNeedsAndEquipsTheSameUpgrade(t *testing.T) {
 	f.w.SelfSkills[0] = &worldv1.SkillState{Slot: 0, SkillId: 228, Value: 145, MaxValue: 275}
 	f.w.SelfEquipment[6] = &worldv1.EquipmentSlotState{Slot: 6, SlotKnown: true}
 	f.w.SelfEquipment[17] = &worldv1.EquipmentSlotState{Slot: 17, SlotKnown: true, ItemGuid: oldPantsGUID, Entry: worn, StackCount: 1, MetadataKnown: true, EnhancementsKnown: true, DurabilityKnown: true, Durability: 22, MaxDurability: 25}
+	f.w.InventoryBags[0].Slots[1] = &worldv1.BackpackSlot{Slot: 1}
 	f.w.InventoryBags[0].Slots[2] = &worldv1.BackpackSlot{Slot: 2}
 	f.afterSend = func(packet *modv1.SendPacketRequest) {
 		if packet.Opcode == opcode.CMSGItemQuerySingle {
@@ -69,14 +70,19 @@ func TestWandFullBundleNeedsAndEquipsTheSameUpgrade(t *testing.T) {
 	}
 	rollTestPacket(t, s, opcode.SMSGLootStartRoll, rollTestOffer(rollTestGUID, candidate, 0, 0, 60000, 15))
 	view := readRollTest(t, s)
-	if len(view.Metadata) != 2 {
-		t.Fatal("both solicited replies required", view.Metadata)
-	}
+	seen := map[uint32]bool{}
 	for _, item := range view.Metadata {
+		if item.ItemId != candidate && item.ItemId != worn {
+			continue // The same response can include an unrelated carried item still awaiting its reply.
+		}
+		seen[item.ItemId] = true
 		facts := view.GearTemplates[strconv.FormatUint(uint64(item.ItemId), 10)]
 		if item.WeaponComparisonKnown || !facts.GetWeaponComparisonKnown() || facts.GetRangeModifier() != 100 {
 			t.Fatal("represented range must remain distinct from legacy comparison coverage", item, facts)
 		}
+	}
+	if !seen[candidate] || !seen[worn] {
+		t.Fatal("both solicited wand replies required", view.Metadata)
 	}
 	bundle, err := exec.Command("python3", "-B", "../../dev/encounter-bundle").Output()
 	if err != nil {

@@ -103,7 +103,7 @@ end}
             stackCount=1, metadataKnown=True, enhancementsKnown=True, durabilityKnown=True,
             durability=30, maxDurability=30)
 
-    def assert_wait_then_fallback(self, expected="disenchant"):
+    def assert_wait_then_fallback(self, expected="pass"):
         self.assertNotIn('action', self.tick())
         self.view['offers'][0]['remainingMs'] = '1500'
         self.assertEqual(self.tick()['action']['choice'], expected)
@@ -280,7 +280,7 @@ end}
                         if not useful:
                             self.equip();self.view['metadata'].append(armor(5001,armor=20))
                         self.view['offers'][0]['offeredMask']=mask
-                        expected=('need' if useful and mask&2 else 'disenchant' if actor=='4' and mask&8 else 'pass' if mask&1 else None)
+                        expected=('need' if useful and mask&2 else 'disenchant' if not useful and actor=='4' and mask&8 else 'pass' if mask&1 else None)
                         action=self.tick().get('action')
                         self.assertEqual(action and action['choice'],expected)
                         if action:self.assertEqual(action['offeredMask'],mask)
@@ -294,7 +294,7 @@ end}
                     self.view['offers'][0].update(offeredMask=mask,remainingMs='1501')
                     self.assertNotIn('action',self.tick())
                     self.view['offers'][0]['remainingMs']='1500'
-                    expected='disenchant' if actor=='4' and mask&8 else 'pass' if mask&1 else None
+                    expected='pass' if mask&1 else None
                     action=self.tick().get('action')
                     self.assertEqual(action and action['choice'],expected)
                     self.view['offers']=[self.offer(rollGuid=str(int(GUID)+1),offeredMask=mask,remainingMs='0')]
@@ -312,9 +312,9 @@ end}
     def test_same_shared_scorer_edit_changes_next_offer_without_replaying_reserved_vote(self):
         self.equip()
         self.view['metadata'][0]['stats'] = [dict(type=5, value=3)]
-        self.view['metadata'].append(armor(5001, armor=20))
+        self.view['metadata'].append(armor(5001, armor=45))
         self.choice('disenchant')
-        classes = tuned_class_source('mage', '{armorWeight=1,statWeights={[5]=20}}')
+        classes = tuned_class_source('mage', '{armorWeight=1,statWeights={[5]=40}}')
         self.source = self.compose(self.gear_source, classes=classes)
         self.assertNotIn('action', self.tick())
         self.view['offers'] = [self.offer(rollGuid=str(int(GUID)+1), revision='2')]
@@ -322,11 +322,11 @@ end}
 
     def test_actual_preview_receives_no_fabricated_candidate_guid(self):
         actual = 'local gear=(function()\n'+self.gear_source+'\nend)()\n'+"""
-local preview=gear.preview
-gear.preview=function(frame)
+local appraise=gear.appraise
+gear.appraise=function(frame)
     assert(frame.candidateFacts.itemGuid==nil and frame.candidateFacts.enhancementsKnown==nil)
-    assert(frame.currentFacts.itemGuid=='4611686018427387905')
-    return preview(frame)
+    assert(frame.view.equipment[5].itemGuid=='4611686018427387905')
+    return appraise(frame)
 end
 return gear
 """
@@ -452,6 +452,96 @@ return gear
                 decision = self.tick()
                 self.assertEqual(decision['action']['choice'], 'need')
                 self.assertAlmostEqual(decision['assessment']['comparison']['scoreGain'], 51.0625)
+
+    def test_role_appraisal_is_independent_of_gear_category(self):
+        cases = [(2, 7, 21, 15, 43), (2, 2, 15, 17, 45), (4, 0, 2, 1, 0),
+                 (4, 0, 11, 11, 0), (4, 0, 12, 13, 0), (4, 0, 23, 16, 0),
+                 (4, 6, 14, 16, 433), (4, 0, 28, 17, 0), (4, 1, 4, 3, 415),
+                 (4, 0, 19, 18, 0)]
+        for kind, subclass, invtype, slot, skill in cases:
+            with self.subTest(invtype=invtype):
+                self.setUp()
+                old, new = self.wand_observation()
+                for item in (old, new, *self.view['metadata']):
+                    item.update(itemClass=kind, subclass=subclass, inventoryType=invtype,
+                                comparisonPropertiesKnown=True, rangeModifier=0)
+                    if kind != 2:
+                        item.update(delayMs=0, damages=[])
+                if invtype in (14, 15):
+                    self.view['player']['classId'] = 2 if invtype == 14 else 3
+                    old['stats'] = []
+                    self.view['metadata'][0]['stats'] = []
+                self.view['skills'] = [dict(skillId=skill, value=50, maxValue=75)] if skill else []
+                self.view['equipment'][17] = dict(slot=17, slotKnown=True)
+                self.equip(slot, old['itemId'])
+                occupied = self.view['equipment'][slot]
+                self.view['gearPlacements'] = {str(new['itemId']):dict(placements=[dict(
+                    equipmentSlot=slot, incumbentItemGuid=occupied['itemGuid'], incumbentEntry=old['itemId'],
+                    mechanicalExecutable=True, proficiencyKnown=True, requiredProficiency=skill,
+                    observedProficiency=50 if skill else 0, displaced=[dict(equipmentSlot=slot,
+                        itemGuid=occupied['itemGuid'], entry=old['itemId'])])])}
+                decision = self.tick()
+                self.assertEqual((decision.get('action') or {}).get('choice'), 'need')
+                self.assertEqual(decision['assessment']['comparison']['spellPowerGain'], 13)
+
+    def test_legendary_ring_prices_both_actual_slots(self):
+        old, new = self.wand_observation()
+        for item in (old, new, *self.view['metadata']):
+            item.update(itemClass=4, subclass=0, inventoryType=11, quality=5,
+                        delayMs=0, damages=[], comparisonPropertiesKnown=True)
+        strong = dict(old, itemId=6010, stats=[dict(type=45, value=40)])
+        self.view['gearTemplates']['6010'] = strong
+        self.view['metadata'].append(dict(strong))
+        self.view['equipment'][17] = dict(slot=17, slotKnown=True)
+        self.equip(10, strong['itemId'])
+        self.equip(11, old['itemId'])
+        self.view['equipment'][11]['itemGuid'] = '4611686018427387906'
+        placements = []
+        for slot in (10, 11):
+            worn = self.view['equipment'][slot]
+            removed = dict(equipmentSlot=slot, itemGuid=worn['itemGuid'], entry=worn['entry'])
+            placements.append(dict(equipmentSlot=slot, incumbentItemGuid=worn['itemGuid'],
+                incumbentEntry=worn['entry'], mechanicalExecutable=True, displaced=[removed]))
+        self.view['gearPlacements'] = {'6000': dict(placements=placements)}
+        decision = self.tick()
+        self.assertEqual((decision['action']['choice'], decision['assessment']['equipmentSlot']), ('need', 11))
+
+    def test_complete_suffix_offer_and_observed_instance_use_the_same_reference(self):
+        import enchantment_reference as reference
+        item = self.view['metadata'][0]
+        item['stats'] = []
+        self.equip(4, 5001)
+        self.view['metadata'].append(armor(5001, stats=[dict(type=5, value=6)]))
+        meta = reference.metadata()
+        refs = dict(available=True, build=meta['build'], indexSha256=meta['indexSHA256'], scope=meta['scope'],
+                    randomSuffixes={'10': reference.suffix(10)},
+                    enchantments={str(i):reference.lookup(i) for i in (2804,2805)})
+        self.view['references'] = refs
+        self.view['offers'][0].update(randomProperty=2**32-10, randomSuffix=15)
+        self.assertEqual(self.tick()['action']['choice'], 'need')
+        # The same now-observed suffix in the worn item removes the apparent gain.
+        self.view['offers'][0].update(rollGuid=str(int(GUID)+1), randomProperty=0, randomSuffix=0)
+        self.view['equipment'][4].update(hasEnhancements=True, enhancementDetails=dict(
+            propertySeedKnown=True, propertySeed=15, randomPropertyIdKnown=True, randomPropertyId=-10,
+            idKnownMask=4095, durationKnownMask=4095, chargesKnownMask=4095,
+            enchantments=[dict(slot=7, id=2804), dict(slot=8, id=2805)]))
+        self.assertEqual(self.tick()['action']['choice'], 'disenchant')
+        self.view['offers'][0].update(rollGuid=str(int(GUID)+2), remainingMs='1500')
+        self.view['equipment'][4]['enhancementDetails']['idKnownMask'] = 4094
+        decision = self.tick()
+        self.assertEqual((decision['action']['choice'], decision['assessment']['reason']),
+                         ('pass', 'complete_native_enhancement_fields_required'))
+        self.view['equipment'][4]['enhancementDetails']['idKnownMask'] = 4095
+        self.view['equipment'][4]['enhancementDetails']['enchantments'][0]['id'] = 15
+        self.view['offers'][0].update(rollGuid=str(int(GUID)+3))
+        decision = self.tick()
+        self.assertEqual((decision['action']['choice'], decision['assessment']['reason']),
+                         ('pass', 'observed_random_slot_does_not_match_reference'))
+
+    def test_changed_join_never_falls_back_to_a_legacy_offer(self):
+        self.view['reason'] = 'gear_placement_observation_changed'
+        self.view['offers'][0]['remainingMs'] = '1'
+        self.assertNotIn('action', self.tick())
 
     def robe_observation(self):
         old, new = self.wand_observation()
@@ -604,12 +694,12 @@ return gear
                 output = self.bridge.evaluate(self.source, frame)
                 self.assertNotIn('action', output['decision'])
 
-    def test_unknown_mira_disenchants_only_after_wait_and_pass_is_explicit(self):
+    def test_unknown_offer_cannot_be_disenchanted_and_pass_is_explicit(self):
         self.view['metadata'] = []
         self.view['offers'][0]['offeredMask'] = 8
         self.assertNotIn('action', self.tick())
         self.view['offers'][0]['remainingMs'] = '1'
-        self.assertEqual(self.tick()['action']['choice'],'disenchant')
+        self.assertNotIn('action', self.tick())
         self.setUp()
         self.view['offers'][0]['offeredMask'] = 1
         self.choice('pass')  # Complete facts, but no eligible positive choice.
