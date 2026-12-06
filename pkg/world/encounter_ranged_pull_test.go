@@ -87,7 +87,7 @@ export_state=tasks.export_state,import_state=tasks.import_state}`
 // Ground geometry is a synthetic local lane, not a recorded dungeon route.
 func rangedPull(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
 	t.Helper()
-	p, o := newFallbackPolicyTest(t, ""), pullBackObservation()
+	p, o := newRangedRoutePolicy(t, ""), pullBackObservation()
 	o.Players["4"].PositionRevision = 11
 	o.Players["4"].GroundRunSpeed = proto.Float32(7)
 	o.Navigation.BodyMovementSupported, o.Navigation.CreatureClearancesSupported = true, true
@@ -144,6 +144,7 @@ func TestRangedPullNativeGOPromptlyReturnsWithoutDamageOrModelInput(t *testing.T
 	d = pullAction(t, p, o, "movement_owner")
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:bow", "return-token")
 	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:bow", RemainingMs: 3000}
+	prepareRangedRoute(t, p, o, straightRangedRoute(o, 10))
 	d = pullAction(t, p, o, "move_body")
 	a := d.Output["action"].(map[string]any)
 	if a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 200 || d.Output["task"].(map[string]any)["contact"] != nil {
@@ -154,11 +155,11 @@ func TestRangedPullNativeGOPromptlyReturnsWithoutDamageOrModelInput(t *testing.T
 	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil || out["task"].(map[string]any)["phase"] != "waiting_for_return_step_evidence" {
 		t.Fatal(out)
 	}
-	if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- return checkpoint"), p.host.Status().Revision); err != nil {
+	if _, err := p.host.Reload(context.Background(), rangedRouteSource(t, "")+"\n-- return checkpoint", p.host.Status().Revision); err != nil {
 		t.Fatal(err)
 	}
-	o.Players["4"].X, o.Players["4"].PositionEstimated = 10, true
-	d = pullAction(t, p, o, "movement_owner")
+	advanceRangedPose(t, o, d, false)
+	d = driveRangedRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), false, false)
 	arrival := d.Output["task"].(map[string]any)["arrival"].(map[string]any)
 	if arrival["positionSource"] != "client_written" || arrival["realmArrivalConfirmed"] != false || d.Output["queue"] == nil || d.Output["encounterOwnership"] == nil {
 		t.Fatal(d.Output)
@@ -180,7 +181,7 @@ func settleRangedBody(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, 
 	a := d.Output["action"].(map[string]any)
 	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome,
 		Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "self_guid": "4", "visit_id": "1",
-			"sequence_id": a["sequenceId"], "transport_written": true, "effect_observed": false}}})
+			"sequence_id": a["sequenceId"], "phase": "body_input_written", "transport_written": true, "effect_observed": false}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +192,7 @@ func TestRangedPullUnknownShotNeverRetriesOrMovesAndSurvivesReload(t *testing.T)
 	rangedShotReceipt(t, p, rangedPullCast(t, p, o), behavior.ActionUnknown, false)
 	for i := 0; i < 3; i++ {
 		if i == 1 {
-			if _, err := p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- unknown shot"), p.host.Status().Revision); err != nil {
+			if _, err := p.host.Reload(context.Background(), rangedRouteSource(t, "")+"\n-- unknown shot", p.host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
 			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "bow"})
@@ -217,7 +218,7 @@ func TestRangedPullWithoutGONeverWithdrawsAsIfShotSucceeded(t *testing.T) {
 }
 
 func TestRangedPullOutboundAndReturnUseBoundedGroundInput(t *testing.T) {
-	p, o := newFallbackPolicyTest(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
+	p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
 	o.Players["4"].ClassId = 1
 	o.Players["4"].PositionRevision = 11
 	o.Players["4"].GroundRunSpeed = proto.Float32(7)
@@ -230,13 +231,14 @@ func TestRangedPullOutboundAndReturnUseBoundedGroundInput(t *testing.T) {
 	d := pullAction(t, p, o, "movement_owner")
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:bow", "outbound-token")
 	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:bow", RemainingMs: 3000}
+	prepareRangedRoute(t, p, o, straightRangedRoute(o, 20))
 	d = pullAction(t, p, o, "move_body")
 	if a := d.Output["action"].(map[string]any); a["durationMs"].(float64) > 200 || a["targetGuid"] != nil {
 		t.Fatal("unbounded target chase", d.Output)
 	}
 	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
-	o.Players["4"].X, o.Players["4"].PositionEstimated = 20, true
-	d = pullAction(t, p, o, "movement_owner")
+	advanceRangedPose(t, o, d, false)
+	d = driveRangedRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), false, false)
 	if a := d.Output["action"].(map[string]any); a["mode"] != "release" || a["token"] != "outbound-token" {
 		t.Fatal(d.Output)
 	}
@@ -250,6 +252,7 @@ func TestRangedPullOutboundAndReturnUseBoundedGroundInput(t *testing.T) {
 	d = pullAction(t, p, o, "movement_owner")
 	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:bow", "return-token")
 	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:bow", RemainingMs: 3000}
+	prepareRangedRoute(t, p, o, straightRangedRoute(o, 10))
 	d = pullAction(t, p, o, "move_body")
 	if a := d.Output["task"].(map[string]any)["anchor"].(map[string]any); a["x"] != float64(10) {
 		t.Fatal("outbound overwrote return anchor", d.Output)
@@ -353,7 +356,7 @@ func TestRangedPullRequiresActualLearnedReadyAvailableRankAndProtectsCC(t *testi
 func TestRangedPullRejectsUnwitnessedOrDifferentAnchor(t *testing.T) {
 	for _, mode := range []string{"revision", "body", "visit", "position", "inferred", "moving", "unknown_movement"} {
 		t.Run(mode, func(t *testing.T) {
-			p, o := newFallbackPolicyTest(t, ""), pullBackObservation()
+			p, o := newRangedRoutePolicy(t, ""), pullBackObservation()
 			o.Players["4"].PositionRevision = 11
 			o.Navigation.BodyMovementSupported = true
 			if mode == "inferred" {

@@ -315,7 +315,7 @@ func (p *SessionPolicy) prepareObservedAction(capability, sid, self string, guid
 				unknown = unknown || value.MotionUnconfirmed || value.Moving || value.Traveling
 			}
 		case *actionsv1.RouteLeg:
-			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.MapId == request.(*actionsv1.PlanRouteLegRequest).MapId
+			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.MapId == request.(*actionsv1.PlanRouteLegRequest).MapId && value.VisitId == visit
 		}
 		encoded, encodeErr := (protojson.MarshalOptions{EmitUnpopulated: true}).Marshal(result)
 		var value map[string]any

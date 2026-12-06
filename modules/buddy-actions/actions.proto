@@ -280,6 +280,11 @@ message RouteLeg {
   uint32 point_count = 7;
   bool goal_reached = 8;
   uint64 server_position_revision = 9;
+  // All actual validated navigation points, including start and endpoint.
+  // Geometry only: these points carry no pose age, revision or authority.
+  repeated RouteLegPoint planned_points = 10;
+  // Actual World observation visit; zero remains unknown for direct readers.
+  uint64 visit_id = 11;
 }
 // An owned quests lease permits only the fixed, measured crypt exit route.
 message ExitCryptRequest { string token = 1; }
@@ -1744,4 +1749,11 @@ message MeleeWithdrawal {
   bool stop_transport_unknown = 3;
   bool server_stop_observed = 4;
   string phase = 5;
+}
+
+// Planned navigation geometry, never an observed player pose.
+message RouteLegPoint {
+  float x = 1;
+  float y = 2;
+  float z = 3;
 }

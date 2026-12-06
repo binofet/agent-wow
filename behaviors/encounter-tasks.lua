@@ -188,6 +188,61 @@ local function key_event(task,event)
     end
 end
 
+local function clear_ranged_route(task)
+    task.route,task.routeStatus,task.routeArrivalReady=nil,nil,nil
+    if task.routeRead then task.routeRead.superseded=true end
+end
+local function ranged_read_event(task,event)
+    if event.kind=="encounter_observation" and type(event.value)=="table" then
+        local o=event.value;local p=(o.players or {})[o.selfGuid]
+        -- The outer scheduler may suppress a replaced body's decide call.
+        -- Latch a known replacement in event order before any unknown gap.
+        if id(o.sessionId) and o.sessionId~=task.sessionId or guid(o.selfGuid) and o.selfGuid~=task.selfGuid then
+            finish(task,"body_changed")
+        elseif guid(o.visitId) and o.visitId~=task.visitId or number(o.mapId) and o.mapId~=task.mapId then
+            finish(task,"visit_changed")
+        end
+        if o.sessionId~=task.sessionId or o.selfGuid~=task.selfGuid or o.visitId~=task.visitId or o.mapId~=task.mapId or
+           not alive(p) or not position(p,o.mapId) or p.positionInferred==true or p.movementKnown~=true or
+           (o.navigation or {}).motionUnconfirmed==true then clear_ranged_route(task) end
+    end
+    local op,r=task.routeRead,event.receipt
+    if not op or not r or (r.payload or {}).policy_request_id~=op.id or (r.payload or {}).capability~=op.capability then return end
+    op.receipt=r
+    if r.outcome=="unknown" or r.outcome=="settled_unverified" or (r.payload or {}).reconciliationRequired then
+        op.uncertain=true;task.route,task.routeStatus=nil,nil;return
+    end
+    if r.outcome~="confirmed" and r.outcome~="failed" and r.outcome~="not_dispatched" then return end
+    task.lastRouteRead={operation=op,receipt=r};task.routeRead=nil
+    if op.superseded or task.finishing then return end
+    if r.outcome~="confirmed" then task.routeError=(r.payload or {}).error;finish(task,"route_read_refused");return end
+    local result=(r.payload or {}).result
+    if op.capability=="instance_entry_status" then
+        local p=type(result)=="table" and result.position
+        if type(result)~="table" or result.sessionId~=task.sessionId or result.selfGuid~=task.selfGuid or
+           type(p)~="table" or p.known~=true or p.mapKnown~=true or p.mapId~=task.mapId or
+           not guid(p.revision) or not number(p.x or 0) or not number(p.y or 0) or not number(p.z or 0) or
+           result.motionUnconfirmed==true or result.moving==true or result.traveling==true then
+            finish(task,"route_status_unavailable");return
+        end
+        task.routeStatus={position={x=p.x or 0,y=p.y or 0,z=p.z or 0,revision=p.revision},
+            rawRevision=op.rawRevision,sequence=op.sequence}
+    else
+        local leg,reason
+        if instance_entry and instance_entry.route_leg then leg,reason=instance_entry.route_leg(task,op,result,true) end
+        if not leg or leg.serverPositionRevision~=op.rawRevision or not near(leg.start,op.from,.05) then
+            task.routeError=reason;finish(task,reason or "route_reply_unbound");return
+        end
+        for _,point in ipairs(leg.plannedPoints) do
+            if not near(point,task.returnAnchor,30) or math.abs(point.z-task.returnAnchor.z)>1 then
+                finish(task,"route_leaves_local_pull_lane");return
+            end
+        end
+        task.route={leg=leg,index=1,clientRevision=leg.start.revision,rawRevision=leg.serverPositionRevision,
+            expected={x=leg.start.x,y=leg.start.y,z=leg.start.z},sequence=op.sequence,goal=op.goal}
+    end
+end
+
 function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
@@ -203,6 +258,7 @@ function M.on_event(event)
     if task and task.kind=="use_owned_key" then key_event(task,event) end
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
+    if task and task.kind=="ranged_pull" then ranged_read_event(task,event) end
     local receipt=event.receipt
     if task and task.kind=="ranged_pull" and task.returnPending and receipt then
         local p=receipt.payload or {};local op=task.returnPending
@@ -213,7 +269,8 @@ function M.on_event(event)
             if not p.reconciliationRequired and (receipt.outcome=="failed" or receipt.outcome=="not_dispatched") then
                 op.refused=true;finish(task,"return_step_refused")
             elseif (receipt.outcome=="confirmed" or receipt.outcome=="settled_unverified") and
-                   p.transport_written==true and not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+                   p.transport_written==true and (p.phase=="body_input_written" or p.phase=="body_settled_written") and
+                   not p.grpc_status and not p.reconciliationRequired then op.settled=true end
         end
     end
     if task and task.aimRequest and receipt then
@@ -331,11 +388,67 @@ local function status(task,phase)
             guideGuid=task.guideGuid,destinationGuid=task.destinationGuid,
             targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
             anchor=task.returnAnchor or task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
-            firingPoint=task.firingPoint,deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival}
+            firingPoint=task.firingPoint,deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival,
+            routeError=task.routeError,route=task.route and {pointIndex=task.route.index,pointCount=task.route.leg.pointCount,
+                plannedNextPoint=task.route.leg.plannedPoints[task.route.index],rawPositionRevision=task.route.rawRevision,
+                clientPositionRevision=task.route.clientRevision,visitId=task.route.leg.visitId}}
 end
 
 -- Generic learned shot, once. GO starts withdrawal; contact/effect are separate
 -- evidence. No facing/range refusal, timeout or UNKNOWN authorizes another shot.
+local function ranged_route_step(task,obs,sequence,destination,p,can_act)
+    local self=(obs.players or {})[obs.selfGuid]
+    local view={task=task,hold=true,status=status(task,task.outbound and "routing_to_authored_firing_point" or "routing_to_anchor")}
+    local route=task.route
+    if route and (route.rawRevision~=self.positionRevision or not near(route.expected,p,.05) or
+       self.positionEstimated==true and self.writtenPositionRevision~=route.clientRevision or not near(route.goal,destination,0)) then
+        clear_ranged_route(task);route=nil
+    end
+    if route then
+        if sequence==route.sequence then view.status.phase="waiting_for_route_observation";return view end
+        local points=route.leg.plannedPoints
+        -- Consume only corners actually reached by this body. Dense/duplicate
+        -- geometry may share a point; no endpoint lookahead cuts a corner.
+        while route.index<=#points do
+            local q=points[route.index]
+            local dx,dy=p.x-q.x,p.y-q.y
+            if dx*dx+dy*dy>.05*.05 or math.abs(p.z-q.z)>1 then break end
+            route.index=route.index+1
+        end
+        if route.index>#points then
+            clear_ranged_route(task)
+            task.routeArrivalReady=near(p,destination,task.arrivalYards)==true or nil
+            if near(route.leg.start,p,.05) and not task.routeArrivalReady then finish(task,"route_leg_no_progress") end
+            view.status.phase="replanning_route_leg";return view
+        end
+        if can_act then
+            view.action=encounter_movement.anchor_step(obs,sequence,points[route.index],
+                {token=task.token,owner="task:"..task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId})
+            view.from,view.positionRevision,view.clientRevision=p,self.positionRevision,route.clientRevision
+            if not view.action then view.status.phase="route_corner_ground_step_unavailable" end
+        end
+        view.status=status(task,view.status.phase)
+        return view
+    end
+    if not instance_entry or not instance_entry.route_leg then finish(task,"route_waypoint_mechanic_unavailable");return view end
+    local known=task.routeStatus
+    if known and (known.rawRevision~=self.positionRevision or not near(known.position,p,.05) or
+       self.positionEstimated==true and self.writtenPositionRevision~=known.position.revision) then
+        task.routeStatus=nil;known=nil
+    end
+    local a={capability=known and "plan_route_leg" or "instance_entry_status",sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId}
+    if known then
+        a.expectedPositionRevision=known.position.revision;a.mapId=task.mapId
+        a.x,a.y,a.z=destination.x,destination.y,destination.z
+    end
+    view.status.phase=known and "planning_current_route_leg" or "reading_route_start"
+    view.routeQuery={capability=a.capability,sequence=sequence,rawRevision=self.positionRevision,
+        expectedPositionRevision=a.expectedPositionRevision,from=known and known.position or nil,
+        goal={x=destination.x,y=destination.y,z=destination.z}}
+    view.action=can_act and a or nil
+    return view
+end
+
 local function ranged_pull_step(task,obs,frame,can_act)
     local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
     if not spell_request then finish(task,"pull_spell_mechanic_unavailable");return end
@@ -354,7 +467,7 @@ local function ranged_pull_step(task,obs,frame,can_act)
             return waiting(c and c.phase=="outcome_unknown" and "pull_cast_outcome_unknown" or "waiting_for_pull_cast_custody")
         end
         if not r or r.serverCastGo~=true then finish(task,"pull_cast_without_observed_go");return end
-        task.returning=true
+        if not task.returning then clear_ranged_route(task);task.routeRequired=nil;task.returning=true end
         return
     end
     local self=(obs.players or {})[obs.selfGuid];local npc=(obs.targets or {})[task.targetGuid]
@@ -654,6 +767,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         end
         if guid(obs.visitId) and obs.visitId~=bound.visitId or number(obs.mapId) and obs.mapId~=bound.mapId then finish(task,"visit_changed") end
         if not id(obs.sessionId) or not guid(obs.selfGuid) or not guid(obs.visitId) or not number(obs.mapId) then
+            clear_ranged_route(task)
             return {status=status(task,"waiting_for_ranged_pull_context"),task=task,hold=true}
         end
     end
@@ -701,6 +815,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if task.released and not ritual then
         if task.kind=="ranged_pull" and task.handoffToShot and not task.finishing then
             task.released,task.granted,task.outbound,task.handoffToShot=nil,nil,nil,nil
+            clear_ranged_route(task);task.routeRequired=nil
         elseif task.pausedForEncounter and not task.finishing then
             task.released,task.granted,task.approached,task.stopIssued=nil,nil,nil,nil
         else pop(task);return {status=state.last} end
@@ -769,6 +884,9 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             if #frame.pending~=0 or child and (child.current or child.pendingCleanup) then
                 return {status=status(task,"finishing_with_pull_cast_unsettled"),task=task,hold=true}
             end
+        end
+        if task.kind=="ranged_pull" and task.routeRead then
+            return {status=status(task,"finishing_with_route_read_unsettled"),task=task,hold=true}
         end
         if task.kind=="ranged_pull" and task.returnPending and not task.returnPending.settled and
            not task.returnPending.refused then
@@ -843,6 +961,9 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if task.token then finish(task,"guide_lost") end
         return {status=status(task,"waiting_for_visible_guide"),task=task,hold=true}
     end
+    if task.kind=="ranged_pull" and task.routeRead then
+        return {status=status(task,task.routeRead.uncertain and "route_read_outcome_unknown" or "waiting_for_route_read"),task=task,hold=true}
+    end
     if not task.token then
         if owner.active==true then return {status=status(task,"waiting_for_owned_lease_expiry"),task=task} end
         return {status=status(task,"acquiring_movement_ownership"),task=task,hold=true,
@@ -860,21 +981,29 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         end
         local op=task.returnPending
         if op then
-            if not op.settled or sequence==op.sequence or
-               not newer_revision(self.positionRevision,op.positionRevision) and
-               not (self.positionEstimated==true and not near(p,op.from,0)) then
+            local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and
+                guid(op.clientRevision) and newer_revision(self.writtenPositionRevision,op.clientRevision)
+            local received=self.positionEstimated~=true and newer_revision(self.positionRevision,op.positionRevision)
+            if not op.settled or sequence==op.sequence or not written and not received then
                 view.status.phase="waiting_for_return_step_evidence";return view
             end
             task.lastReturnReceipt=op.receipt;task.returnPending=nil
+            if near(p,op.from,.001) then clear_ranged_route(task);finish(task,"route_step_no_progress")
+            elseif task.route and written and self.positionRevision==task.route.rawRevision then
+                task.route.expected=p;task.route.clientRevision=self.writtenPositionRevision
+            else clear_ranged_route(task) end
         end
-        if task.handoffToShot then
+        if task.finishing then
+            view.status=status(task,"releasing_movement_ownership")
+            view.action=can_act and action(obs,task,"release") or nil
+        elseif task.handoffToShot then
             view.status.phase="releasing_for_single_shot"
             view.action=can_act and action(obs,task,"release") or nil
-        elseif task.outbound and near(p,destination,task.arrivalYards) then
+        elseif task.outbound and near(p,destination,task.arrivalYards) and (not task.routeRequired or task.routeArrivalReady) then
             task.handoffToShot=true
             view.status.phase="releasing_for_single_shot"
             view.action=can_act and action(obs,task,"release") or nil
-        elseif not task.outbound and near(p,destination,task.arrivalYards) then
+        elseif not task.outbound and near(p,destination,task.arrivalYards) and (not task.routeRequired or task.routeArrivalReady) then
             task.arrival={position=p,positionRevision=self.positionRevision,observationSequence=sequence,
                 positionSource=self.positionEstimated==true and "client_written" or "received",realmArrivalConfirmed=false}
             finish(task,"anchor_arrival_observed")
@@ -882,11 +1011,8 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             view.action=can_act and action(obs,task,"release") or nil
         elseif (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
             view.action=can_act and action(obs,task,"renew") or nil
-        elseif can_act then
-            view.action=encounter_movement.anchor_step(obs,sequence,destination,
-                {token=task.token,owner="task:"..task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId})
-            view.from,view.positionRevision=p,self.positionRevision
-            if not view.action then view.status.phase="return_ground_step_unavailable" end
+        else
+            return ranged_route_step(task,obs,sequence,destination,p,can_act)
         end
         return view
     end
@@ -954,10 +1080,16 @@ function M.step(...)
 end
 
 function M.commit(view,chosen)
+    if view and view.task and view.task.kind=="ranged_pull" and view.routeQuery and chosen and chosen==view.action then
+        local task=view.task;task.routeSerial=(task.routeSerial or 0)+1
+        local op=view.routeQuery;op.id="route:"..task.id..":"..task.routeSerial
+        clear_ranged_route(task);task.routeRequired=true;task.routeRead=op
+        return op.id
+    end
     if view and view.task and view.task.kind=="ranged_pull" and chosen and chosen==view.action and chosen.capability=="move_body" then
         local task=view.task;task.returnSerial=(task.returnSerial or 0)+1
         local request="return:"..task.id..":"..task.returnSerial
-        task.returnPending={id=request,sequence=task.observationSequence,positionRevision=view.positionRevision,from=view.from}
+        task.returnPending={id=request,sequence=task.observationSequence,positionRevision=view.positionRevision,clientRevision=view.clientRevision,from=view.from}
         return request
     end
     if view and view.task and view.task.kind=="use_owned_key" and chosen and chosen==view.action then
@@ -1093,6 +1225,34 @@ function M.pull_spell_proposal(view,proposed,spell)
     end
 end
 function M.export_state() return {version=1,data=state} end
+local function valid_route_checkpoint(task)
+    local function point(p) return type(p)=="table" and number(p.x) and number(p.y) and number(p.z) end
+    local serial=task.routeSerial
+    if serial~=nil and (not number(serial) or serial<0 or serial%1~=0 or serial>9007199254740991) or
+       task.routeRequired~=nil and type(task.routeRequired)~="boolean" or
+       task.routeArrivalReady~=nil and type(task.routeArrivalReady)~="boolean" then return false end
+    local read=task.routeRead
+    if read~=nil and (type(read)~="table" or read.id~="route:"..task.id..":"..tostring(serial) or
+       (read.capability~="instance_entry_status" and read.capability~="plan_route_leg") or
+       not guid(read.sequence) or not guid(read.rawRevision) or not point(read.goal) or
+       read.capability=="plan_route_leg" and (not guid(read.expectedPositionRevision) or not point(read.from)) or
+       read.uncertain~=nil and type(read.uncertain)~="boolean" or read.superseded~=nil and type(read.superseded)~="boolean") then return false end
+    local current=task.routeStatus
+    if current~=nil and (type(current)~="table" or not point(current.position) or not guid(current.position.revision) or
+       not guid(current.rawRevision) or not guid(current.sequence)) then return false end
+    local route=task.route
+    if route~=nil then
+        if type(route)~="table" or type(route.leg)~="table" or not instance_entry or not instance_entry.route_leg or
+           not guid(route.clientRevision) or not guid(route.rawRevision) or not guid(route.sequence) or
+           not point(route.expected) or not point(route.goal) or not number(route.index) or route.index%1~=0 then return false end
+        local leg=instance_entry.route_leg(task,{expectedPositionRevision=(route.leg.start or {}).revision},route.leg,true)
+        local goal=task.outbound and task.firingPoint or task.returnAnchor
+        if not leg or route.rawRevision~=leg.serverPositionRevision or route.index<1 or route.index>#leg.plannedPoints+1 or
+           not near(route.goal,goal,0) or not (route.clientRevision==leg.start.revision or newer_revision(route.clientRevision,leg.start.revision)) then return false end
+    end
+    return true
+end
+
 function M.import_state(checkpoint)
     if type(checkpoint)~="table" or checkpoint.version~=1 or type(checkpoint.data)~="table" or
        type(checkpoint.data.retired)~="table" then return false end
@@ -1114,12 +1274,14 @@ function M.import_state(checkpoint)
             task.sessionId==task.returnAnchor.sessionId and task.selfGuid==task.returnAnchor.selfGuid and
             task.visitId==task.returnAnchor.visitId and task.mapId==task.returnAnchor.mapId and
             number(task.arrivalYards) and task.arrivalYards>=.5 and task.arrivalYards<=3 and
+            valid_route_checkpoint(task) and
             (task.childQueued==nil or type(task.childQueued)=="boolean") and
             (task.outbound==nil or type(task.outbound)=="boolean") and
             (task.firingPoint==nil or type(task.firingPoint)=="table" and number(task.firingPoint.x) and number(task.firingPoint.y) and
                 number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,30) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=1) and
             (task.returnPending==nil or type(task.returnPending)=="table" and id(task.returnPending.id) and
                 guid(task.returnPending.sequence) and guid(task.returnPending.positionRevision) and
+                (task.returnPending.clientRevision==nil or guid(task.returnPending.clientRevision)) and
                 type(task.returnPending.from)=="table" and number(task.returnPending.from.x) and number(task.returnPending.from.y) and number(task.returnPending.from.z))
         local key=type(task)=="table" and task.kind=="use_owned_key" and key_task_id(task.id) and guid(task.keyGuid) and guid(task.objectGuid) and uint32(task.keyEntry) and uint32(task.objectEntry) and uint32(task.spellId)
         local summon=summoning and summoning.validate(task)

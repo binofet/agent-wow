@@ -3,6 +3,7 @@ package modrt
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -137,7 +138,7 @@ func TestPolicyInstanceEntryTypedReadsAndTravelUseInstalledContracts(t *testing.
 					if method != actionsv1.BuddyActions_PlanRouteLeg_FullMethodName || r.ExpectedPositionRevision != 7 || r.MapId != 0 || r.X != 1 || r.Y != 2 || r.Z != 3 {
 						t.Fatal("typed route request changed", method, r)
 					}
-					proto.Merge(result, &actionsv1.RouteLeg{SessionId: r.SessionId, SelfGuid: r.SelfGuid, MapId: r.MapId, ServerPositionRevision: 7})
+					proto.Merge(result, &actionsv1.RouteLeg{SessionId: r.SessionId, SelfGuid: r.SelfGuid, MapId: r.MapId, VisitId: 1, ServerPositionRevision: 7})
 				case "instance_entry_status", "travel_to":
 					want := actionsv1.BuddyActions_Status_FullMethodName
 					if capability == "travel_to" {
@@ -463,6 +464,30 @@ func TestPolicyInstanceEntryRejectsIncompatibleInstalledReferenceContract(t *tes
 			x.m.instances[actionsModule].definition, _ = registry.Lookup(actionsModule)
 			if _, err := x.p.resolveKnownSpell(instanceEntryAction("area_trigger_reference")); status.Code(err) != codes.FailedPrecondition || len(x.calls) != 0 {
 				t.Fatal("incompatible installed contract reached native code", mode, err, x.calls)
+			}
+		})
+	}
+}
+
+func TestPolicyInstanceEntryRouteRequiresActualMatchingVisit(t *testing.T) {
+	for _, visit := range []uint64{0, 1, 2} {
+		t.Run(fmt.Sprint(visit), func(t *testing.T) {
+			x := newInstanceEntryFixture(t)
+			x.handle = func(_ context.Context, _ string, request, result proto.Message) error {
+				r := request.(*actionsv1.PlanRouteLegRequest)
+				proto.Merge(result, &actionsv1.RouteLeg{SessionId: r.SessionId, SelfGuid: r.SelfGuid, MapId: r.MapId, VisitId: visit, ServerPositionRevision: 19,
+					PlannedPoints: []*actionsv1.RouteLegPoint{{X: 1, Y: 2, Z: 3}, {X: 1, Y: 3, Z: 3}}})
+				return nil
+			}
+			receipt := x.step(t, instanceEntryAction("plan_route_leg"))
+			if visit == 1 {
+				result, _ := receipt.Payload["result"].(map[string]any)
+				points, _ := result["plannedPoints"].([]any)
+				if receipt.Outcome != behavior.ActionConfirmed || result["visitId"] != "1" || len(points) != 2 {
+					t.Fatal("current route geometry or visit lost", receipt)
+				}
+			} else if receipt.Outcome != behavior.ActionNotDispatched || receipt.Payload["phase"] != "reply_unverified" || receipt.Payload["result"] != nil {
+				t.Fatal("unknown or replaced native route visit exported", receipt)
 			}
 		})
 	}
