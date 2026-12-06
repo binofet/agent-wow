@@ -8920,8 +8920,11 @@ type EncounterPlayer struct {
 	// Static DBC detection modifier on a received current own aura.
 	// Effective server spell amounts may differ from catalog base points.
 	DetectedRangeAuraBaseYards int32 `protobuf:"varint,44,opt,name=detected_range_aura_base_yards,json=detectedRangeAuraBaseYards,proto3" json:"detected_range_aura_base_yards,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// Actions' monotonic counter for the actual scoped client-written pose.
+	// Does not replace/refresh the separate raw World position_revision.
+	WrittenPositionRevision uint64 `protobuf:"varint,45,opt,name=written_position_revision,json=writtenPositionRevision,proto3" json:"written_position_revision,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *EncounterPlayer) Reset() {
@@ -9258,6 +9261,13 @@ func (x *EncounterPlayer) GetSwimming() bool {
 func (x *EncounterPlayer) GetDetectedRangeAuraBaseYards() int32 {
 	if x != nil {
 		return x.DetectedRangeAuraBaseYards
+	}
+	return 0
+}
+
+func (x *EncounterPlayer) GetWrittenPositionRevision() uint64 {
+	if x != nil {
+		return x.WrittenPositionRevision
 	}
 	return 0
 }
@@ -16403,7 +16413,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x0eEncounterParty\x123\n" +
 	"\x05group\x18\x01 \x01(\v2\x1d.warcraftbuddy.party.v1.GroupR\x05group\x12J\n" +
 	"\fraid_targets\x18\x02 \x01(\v2'.warcraftbuddy.party.v1.RaidTargetStateR\vraidTargets\x12\x1a\n" +
-	"\brevision\x18\x03 \x01(\x04R\brevision\"\x95\f\n" +
+	"\brevision\x18\x03 \x01(\x04R\brevision\"\xd1\f\n" +
 	"\x0fEncounterPlayer\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x18\n" +
 	"\apresent\x18\x02 \x01(\bR\apresent\x12\x1b\n" +
@@ -16457,7 +16467,8 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x10ground_run_speed\x18) \x01(\x02H\x02R\x0egroundRunSpeed\x88\x01\x01\x125\n" +
 	"\x14selected_target_guid\x18* \x01(\x04H\x03R\x12selectedTargetGuid\x88\x01\x01\x12\x1a\n" +
 	"\bswimming\x18+ \x01(\bR\bswimming\x12B\n" +
-	"\x1edetected_range_aura_base_yards\x18, \x01(\x05R\x1adetectedRangeAuraBaseYardsB\t\n" +
+	"\x1edetected_range_aura_base_yards\x18, \x01(\x05R\x1adetectedRangeAuraBaseYards\x12:\n" +
+	"\x19written_position_revision\x18- \x01(\x04R\x17writtenPositionRevisionB\t\n" +
 	"\a_map_idB\b\n" +
 	"\x06_aliveB\x13\n" +
 	"\x11_ground_run_speedB\x17\n" +

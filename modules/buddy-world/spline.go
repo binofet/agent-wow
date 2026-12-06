@@ -22,6 +22,39 @@ type observedTrajectory struct {
 	transport                                          uint64
 	transportKnown                                     bool
 	seat                                               int8
+	linearPathKnown                                    bool
+	linearPath                                         *receivedLinearPath
+	nodeCount                                          uint32
+}
+
+type receivedLinearPath struct {
+	points [][3]float32
+}
+
+// Only these received flags leave the wire's linear geometry unchanged.
+const linearPathFlags uint32 = 0x1000 | 0x4000 | 0x08000000
+
+func (t observedTrajectory) clone() observedTrajectory {
+	if t.linearPath != nil {
+		t.linearPath = &receivedLinearPath{points: append([][3]float32(nil), t.linearPath.points...)}
+	}
+	return t
+}
+
+func unpackLinearPoint(packed uint32, middle [3]float32) ([3]float32, error) {
+	// ByteBuffer::appendPackXYZ stores signed 11/11/10-bit quarter-yard
+	// offsets; PacketBuilder::WriteLinearPath subtracts them from the midpoint.
+	p := [3]float32{
+		middle[0] - float32(int32(packed<<21)>>21)*0.25,
+		middle[1] - float32(int32(packed<<10)>>21)*0.25,
+		middle[2] - float32(int32(packed)>>22)*0.25,
+	}
+	for _, v := range p {
+		if !validFloat(v) {
+			return p, errFloat
+		}
+	}
+	return p, nil
 }
 
 // These modes do not establish arrival at a finite endpoint. Enter_Cycle is
@@ -115,6 +148,7 @@ func monsterMove(c *cursor, p *observed, transport bool, now time.Time) error {
 		if nodes == 0 || nodes > maxBlocks {
 			return errBounds
 		}
+		t.nodeCount = nodes
 		if t.flags&0x42000 != 0 {
 			if uint64(nodes)*12 > uint64(len(c.b)-c.off) {
 				return errShort
@@ -137,9 +171,29 @@ func monsterMove(c *cursor, p *observed, transport bool, now time.Time) error {
 			if err != nil {
 				return err
 			}
-			// Linear intermediate nodes are signed packed XYZ offsets around
-			// (start+destination)/2; each consumes exactly one uint32.
-			c.skip(int(nodes-1) * 4)
+			middle := [3]float32{(start[0] + t.destination[0]) / 2, (start[1] + t.destination[1]) / 2, (start[2] + t.destination[2]) / 2}
+			retain := !transport && t.flags & ^linearPathFlags == 0
+			if retain {
+				t.linearPath = &receivedLinearPath{points: make([][3]float32, 0, nodes+1)}
+				t.linearPath.points = append(t.linearPath.points, start)
+			}
+			for i := uint32(1); i < nodes; i++ {
+				packed := c.u32()
+				if c.err != nil {
+					return c.err
+				}
+				node, err := unpackLinearPoint(packed, middle)
+				if err != nil {
+					return err
+				}
+				if retain {
+					t.linearPath.points = append(t.linearPath.points, node)
+				}
+			}
+			if retain {
+				t.linearPath.points = append(t.linearPath.points, t.destination)
+				t.linearPathKnown = true
+			}
 		}
 		if err := c.done(); err != nil {
 			return err
