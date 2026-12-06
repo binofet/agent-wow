@@ -253,8 +253,9 @@ local function objective_wait(o,frame,obs,in_combat)
 end
 
 -- An opt-in opener uses the same queue and bounded spell-position actuator.
--- Select only a currently reachable ranged candidate; never close to melee to
--- repair an unavailable lane. A native returned aim binds both LOS endpoints.
+-- An authorized in-area target may start beyond bow range: the existing
+-- range-band approach finds a firing position. Never repair the minimum range
+-- by falling back to melee. A returned aim binds both LOS endpoints.
 local function ranged_objective_pose(unit,obs,own)
     if not unit or not unit.present or unit.positionInferred or not unit.mapKnown or unit.mapId~=obs.mapId or
        not guid(unit.positionRevision) or unit.positionEstimated and not own or
@@ -262,6 +263,8 @@ local function ranged_objective_pose(unit,obs,own)
     return movement and movement.current_pose and movement.current_pose(unit)
 end
 local function ranged_objective_lane(o,obs,id)
+    local npc=(obs.targets or {})[id]
+    if not npc or o.observed[id]~=npc.entry or not inside_objective(o,npc) then return end
     local rank=(obs.spells or {})[tostring(o.pullSpellId)]
     local from=ranged_objective_pose((obs.players or {})[obs.selfGuid],obs,true)
     local to=ranged_objective_pose((obs.targets or {})[id],obs,false)
@@ -270,7 +273,7 @@ local function ranged_objective_lane(o,obs,id)
        not from or not to then return end
     local minimum=math.max(o.pullMinRangeYards,rank.minRange or 0)
     local d=(from.x-to.x)^2+(from.y-to.y)^2+(from.z-to.z)^2
-    if minimum>=rank.maxRange or d<minimum*minimum or d>rank.maxRange*rank.maxRange then return end
+    if minimum>=rank.maxRange or d<minimum*minimum then return end
     return rank,from,to,minimum
 end
 local function ranged_endpoint(p)
@@ -360,7 +363,9 @@ local function unissued_ranged_pick_left_lane(o,obs)
        not finite(rank.minRange or 0) or not from or not to then return false end
     local minimum=math.max(o.pullMinRangeYards,rank.minRange or 0)
     local d=(from.x-to.x)^2+(from.y-to.y)^2+(from.z-to.z)^2
-    return minimum<rank.maxRange and (d<minimum*minimum or d>rank.maxRange*rank.maxRange)
+    -- A farther in-area target still owns its ordinary approach. Only an
+    -- unentered choice leaving the area or entering the bow dead zone yields.
+    return not inside_objective(o,npc) or minimum<rank.maxRange and d<minimum*minimum
 end
 
 -- Only an untouched automatic future choice may yield to the maintained
