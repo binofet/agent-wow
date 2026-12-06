@@ -1770,21 +1770,8 @@ local function ranged_travel_safe(obs,row,in_combat,attack_age_limit)
     return true
 end
 
-local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task_view,directed_pull)
+local function ranged_positioning(obs,frame,sequence,out,row,status,choose_spell,task_view,directed_pull)
     out.rangedStance=status
-    local selected=out.action
-    local nav,hold,ground=obs.navigation or {},state.rangedHold,state.rangedGround
-    local movement_pending=nav.motionUnconfirmed==true or hold and (hold.operation or hold.uncertain or
-        hold.sessionId~=obs.sessionId or hold.selfGuid~=obs.selfGuid or hold.visitId and hold.visitId~=obs.visitId) or
-        ground and (ground.operation or ground.uncertain or ground.awaiting)
-    if selected and spell_presses[selected.capability] and selected.sessionId==obs.sessionId and
-       selected.selfGuid==obs.selfGuid and movement_pending then
-        -- Keep the already selected press while movement reconciles. This
-        -- neither replaces the movement operation nor retires its receipt.
-        out.followFormation,out.portalCatchup=nil,nil
-        status.phase="press_during_movement_reconciliation"
-        return
-    end
     if not row then
         local hold,ground=state.rangedHold,state.rangedGround
         if not hold and not (ground and (ground.operation or ground.uncertain or ground.awaiting)) then return end
@@ -2057,6 +2044,23 @@ local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task
             status.positionReady=result and result.ready==true
             if not status.positionReady then out.action=result and result.action;status.phase=result and result.phase or "range_band_unavailable" end
         end
+    end
+end
+
+local function ranged_filter(obs,frame,sequence,out,row,status,choose_spell,task_view,directed_pull)
+    local selected=out.action
+    -- First reconcile the actual pose and allow a useful movement/cleanup
+    -- proposal to win. A remaining movement wait cannot discard a press.
+    ranged_positioning(obs,frame,sequence,out,row,status,choose_spell,task_view,directed_pull)
+    local nav,hold,ground=obs.navigation or {},state.rangedHold,state.rangedGround
+    local waiting=nav.motionUnconfirmed==true or hold and (hold.operation or hold.uncertain or
+        hold.sessionId~=obs.sessionId or hold.selfGuid~=obs.selfGuid or hold.visitId and hold.visitId~=obs.visitId) or
+        ground and (ground.operation or ground.uncertain or ground.awaiting)
+    if out.action==nil and waiting and selected and spell_presses[selected.capability] and
+       selected.sessionId==obs.sessionId and selected.selfGuid==obs.selfGuid then
+        out.action=selected
+        out.followFormation,out.portalCatchup=nil,nil
+        status.selectedPressContinues=true
     end
 end
 
