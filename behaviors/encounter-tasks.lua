@@ -35,6 +35,28 @@ local function witnessed_position(player,map)
     if player and player.positionEstimated~=true and player.positionInferred~=true then return position(player,map) end
 end
 local function uint32(n) return number(n) and n>0 and n<=4294967295 and n%1==0 end
+local function ranged_anchor(a)
+    return type(a)=="table" and id(a.sessionId) and guid(a.selfGuid) and guid(a.visitId) and
+        number(a.mapId) and a.mapId>=0 and a.mapId%1==0 and guid(a.positionRevision) and
+        number(a.x) and number(a.y) and number(a.z)
+end
+local function same_anchor(a,b)
+    return ranged_anchor(a) and ranged_anchor(b) and a.sessionId==b.sessionId and a.selfGuid==b.selfGuid and
+        a.visitId==b.visitId and a.mapId==b.mapId and a.positionRevision==b.positionRevision and near(a,b,0)
+end
+-- Input must name the current stopped own pose, not arbitrary return XYZ.
+-- Preserve received versus client-written provenance without inventing a route.
+local function witness_anchor(o,sequence)
+    local self=(o.players or {})[o.selfGuid];local nav=o.navigation or {}
+    local p=position(self,o.mapId)
+    if not alive(self) or not p or self.guid~=o.selfGuid or not guid(self.positionRevision) or
+       self.positionInferred==true or self.movementKnown~=true or self.moving==true or self.swimming==true or
+       nav.motionUnconfirmed==true or nav.bodyMovementSupported~=true then return end
+    p.sessionId,p.selfGuid,p.visitId,p.mapId=o.sessionId,o.selfGuid,o.visitId,o.mapId
+    p.positionRevision,p.sequence=self.positionRevision,sequence
+    p.positionSource=self.positionEstimated==true and "client_written" or "received"
+    if ranged_anchor(p) then return p end
+end
 local function finish(task,reason) task.finishing=task.finishing or reason end
 -- The authored slot stays fixed across the exploration release and the fresh
 -- movement lease. Accept a current own written pose and reject inferred splines.
@@ -52,7 +74,7 @@ end
 local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
         targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
-        anchor=task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival}
+        anchor=task.returnAnchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival}
     if task.kind=="enter_instance" or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
@@ -73,6 +95,22 @@ local function request(v)
         return {id=v.id,kind=v.task,targetGuid=v.targetGuid,tankGuid=v.tankGuid,spellId=v.spellId,
             childId="pull:"..v.id,guideGuid=v.tankGuid,destinationGuid=v.tankGuid,maxOutwardYards=v.maxOutwardYards,
             responseYards=v.responseYards or M.tuning.pull_regroup_yards,deadline=v.deadlineMonotonicMs}
+    end
+    if v.task=="ranged_pull" then
+        if not guid(v.targetGuid) or not uint32(v.spellId) or not ranged_anchor(v.anchor) or
+           v.targetGuid==v.anchor.selfGuid or not state.observed or
+           v.anchor.sessionId~=state.observed.sessionId or v.anchor.selfGuid~=state.observed.selfGuid or
+           v.anchor.visitId~=state.observed.visitId or v.anchor.mapId~=state.observed.mapId or
+           v.arrivalYards~=nil and (not number(v.arrivalYards) or v.arrivalYards<.5 or v.arrivalYards>3) then return end
+        local a=state.observed.anchor
+        if not same_anchor(a,v.anchor) then return end
+        local f=v.firingPoint
+        if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
+           not near(a,f,30) or math.abs(a.z-f.z)>1) then return end
+        return {id=v.id,kind=v.task,targetGuid=v.targetGuid,spellId=v.spellId,childId="ranged:"..v.id,
+            sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,returnAnchor=a,
+            firingPoint=f and {x=f.x,y=f.y,z=f.z} or nil,outbound=f~=nil,
+            arrivalYards=v.arrivalYards or 1.5,deadline=v.deadlineMonotonicMs}
     end
     if v.task=="rally_to" then
         if not guid(v.guideGuid) or not v.deadlineMonotonicMs or
@@ -155,6 +193,7 @@ function M.on_event(event)
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
+        state.observed.anchor=witness_anchor(o,event.sequence)
     end
     local task=state.current
     if task and (task.parentId or task.holdId and task.arrivalPending) and event.kind=="encounter_observation" and
@@ -165,6 +204,18 @@ function M.on_event(event)
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     local receipt=event.receipt
+    if task and task.kind=="ranged_pull" and task.returnPending and receipt then
+        local p=receipt.payload or {};local op=task.returnPending
+        if p.policy_request_id==op.id and p.capability=="move_body" and
+           (p.self_guid==task.selfGuid and p.visit_id==task.visitId and p.sequence_id==op.sequence or
+            receipt.outcome=="not_dispatched" and p.admissionRejected==true and p.transport_written==false) then
+            op.receipt=receipt
+            if not p.reconciliationRequired and (receipt.outcome=="failed" or receipt.outcome=="not_dispatched") then
+                op.refused=true;finish(task,"return_step_refused")
+            elseif (receipt.outcome=="confirmed" or receipt.outcome=="settled_unverified") and
+                   p.transport_written==true and not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+        end
+    end
     if task and task.aimRequest and receipt then
         local p=receipt.payload or {}
         if p.policy_request_id==task.aimRequest and p.capability=="approach_target" and guid(receipt.action_id) and
@@ -245,7 +296,7 @@ function M.on_event(event)
         if state.next and (v.id==nil or v.id==state.next.id) then
             state.retired[state.next.id]="canceled";state.next=nil
         end
-    elseif v.task=="wait_here" or v.task=="wait_for_pull" or destination_task(v.task) or v.task=="rally_to" or v.task=="party_summon" or v.task=="pull_back" or v.task=="use_owned_key" then
+    elseif v.task=="wait_here" or v.task=="wait_for_pull" or destination_task(v.task) or v.task=="rally_to" or v.task=="party_summon" or v.task=="pull_back" or v.task=="ranged_pull" or v.task=="use_owned_key" then
         local next_task
         if v.task=="party_summon" then next_task=summoning and summoning.request(v)
         elseif destination_task(v.task) then
@@ -279,8 +330,50 @@ local function status(task,phase)
     return {id=task.id,kind=task.kind,phase=phase,ownerGuid=task.ownerGuid,assist=task.assist,
             guideGuid=task.guideGuid,destinationGuid=task.destinationGuid,
             targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
-            anchor=task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
-            deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival}
+            anchor=task.returnAnchor or task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
+            firingPoint=task.firingPoint,deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival}
+end
+
+-- Generic learned shot, once. GO starts withdrawal; contact/effect are separate
+-- evidence. No facing/range refusal, timeout or UNKNOWN authorizes another shot.
+local function ranged_pull_step(task,obs,frame,can_act)
+    local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
+    if not spell_request then finish(task,"pull_spell_mechanic_unavailable");return end
+    if task.outbound then return end
+    if task.childQueued then
+        task.cast=spell_request.request_status(task.childId) or task.cast
+        local c=task.cast;local r=c and c.receipt
+        local npc=(obs.targets or {})[task.targetGuid]
+        if c and c.current and not c.issued and (not alive(npc) or npc.attackable~=true or npc.protected==true) then
+            finish(task,"pull_target_unavailable");return
+        end
+        if r and r.effectObserved==true and r.targetGuid==task.targetGuid then
+            task.contact={kind="observed_spell_effect",targetGuid=task.targetGuid,actionId=r.actionId}
+        end
+        if c and (c.current or c.pendingCleanup) or #frame.pending~=0 then
+            return waiting(c and c.phase=="outcome_unknown" and "pull_cast_outcome_unknown" or "waiting_for_pull_cast_custody")
+        end
+        if not r or r.serverCastGo~=true then finish(task,"pull_cast_without_observed_go");return end
+        task.returning=true
+        return
+    end
+    local self=(obs.players or {})[obs.selfGuid];local npc=(obs.targets or {})[task.targetGuid]
+    local rank=(obs.spells or {})[tostring(task.spellId)];local nav=obs.navigation or {}
+    if not alive(npc) or npc.attackable~=true or npc.protected==true then finish(task,"pull_target_unavailable");return end
+    if not alive(self) or not position(self,obs.mapId) or self.positionInferred==true or
+       self.movementKnown~=true or nav.motionUnconfirmed==true then return waiting("waiting_for_pull_body_witness") end
+    if not near(position(self,obs.mapId),task.returnAnchor,30) then finish(task,"return_anchor_outside_local_lane");return end
+    if not rank or rank.known~=true or rank.metadataKnown~=true or rank.ready~=true or rank.available~=true then
+        return waiting("waiting_for_learned_pull_spell")
+    end
+    if not can_act or spell_request.pending() then return waiting("waiting_for_spell_custody") end
+    spell_request.on_event({kind="command",value={task="cast_spell",id=task.childId,spellId=task.spellId,
+        targets={mask=2,objectGuid=task.targetGuid},requirements={stationary=true}}})
+    local child=spell_request.request_status(task.childId)
+    if not child or not child.current or child.spellId~=task.spellId or
+       not child.targets or child.targets.objectGuid~=task.targetGuid then finish(task,"pull_child_not_admitted");return end
+    task.childQueued=true;task.cast=child
+    return waiting("waiting_for_pull_cast_custody")
 end
 local function pulled_to_anchor(obs,task,targets)
     for target,npc in pairs(targets or {}) do
@@ -594,7 +687,9 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         task.uncertain,task.uncertainUntil,task.token,task.granted=nil,nil,nil,nil
     end
     if task.released and not ritual then
-        if task.pausedForEncounter and not task.finishing then
+        if task.kind=="ranged_pull" and task.handoffToShot and not task.finishing then
+            task.released,task.granted,task.outbound,task.handoffToShot=nil,nil,nil,nil
+        elseif task.pausedForEncounter and not task.finishing then
             task.released,task.granted,task.approached,task.stopIssued=nil,nil,nil,nil
         else pop(task);return {status=state.last} end
     end
@@ -635,6 +730,10 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         local view=pull_step(task,obs,frame,sequence,can_act)
         if view then return view end
     end
+    if task.kind=="ranged_pull" and not task.finishing then
+        local view=ranged_pull_step(task,obs,frame,can_act)
+        if view then return view end
+    end
     local rally=task.kind=="rally_to" or task.kind=="pull_back"
     if rally and not task.finishing then
         local guide=players[task.guideGuid]
@@ -649,7 +748,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     end
     if task.kind=="rally_to" and not task.finishing then task.pausedForEncounter=pause_rally==true or nil end
     if task.finishing or task.pausedForEncounter then
-        if task.kind=="pull_back" and task.childQueued and spell_request then
+        if (task.kind=="pull_back" or task.kind=="ranged_pull") and task.childQueued and spell_request then
             local child=spell_request.request_status(task.childId)
             if child and child.current and child.issued~=true and not task.cancelChild then
                 spell_request.on_event({kind="command",value={task="cancel_spell_request",id=task.childId}});task.cancelChild=true
@@ -658,6 +757,10 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             if #frame.pending~=0 or child and (child.current or child.pendingCleanup) then
                 return {status=status(task,"finishing_with_pull_cast_unsettled"),task=task,hold=true}
             end
+        end
+        if task.kind=="ranged_pull" and task.returnPending and not task.returnPending.settled and
+           not task.returnPending.refused then
+            return {status=status(task,"finishing_with_return_step_unsettled"),task=task,hold=true}
         end
         if task.token and owner.active==true and owner.owner=="task:"..task.id then
             if task.parentId and (bound.visitId~=obs.visitId or bound.mapId~=obs.mapId or task.holdReleaseRefused) then
@@ -733,6 +836,48 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return {status=status(task,"acquiring_movement_ownership"),task=task,hold=true,
                 action=can_act and action(obs,task,"acquire") or nil}
     end
+    if task.kind=="ranged_pull" then
+        local destination=task.outbound and task.firingPoint or task.returnAnchor
+        local view={status=status(task,task.outbound and "walking_to_authored_firing_point" or "withdrawing_to_anchor"),task=task,hold=true}
+        if nav.motionUnconfirmed==true or self.movementKnown~=true or self.moving==true then
+            view.status.phase="waiting_for_return_motion_confirmation";return view
+        end
+        local p=position(self,obs.mapId)
+        if not p or self.positionInferred==true or not guid(self.positionRevision) then
+            view.status.phase="waiting_for_return_position";return view
+        end
+        local op=task.returnPending
+        if op then
+            if not op.settled or sequence==op.sequence or
+               not newer_revision(self.positionRevision,op.positionRevision) and
+               not (self.positionEstimated==true and not near(p,op.from,0)) then
+                view.status.phase="waiting_for_return_step_evidence";return view
+            end
+            task.lastReturnReceipt=op.receipt;task.returnPending=nil
+        end
+        if task.handoffToShot then
+            view.status.phase="releasing_for_single_shot"
+            view.action=can_act and action(obs,task,"release") or nil
+        elseif task.outbound and near(p,destination,task.arrivalYards) then
+            task.handoffToShot=true
+            view.status.phase="releasing_for_single_shot"
+            view.action=can_act and action(obs,task,"release") or nil
+        elseif not task.outbound and near(p,destination,task.arrivalYards) then
+            task.arrival={position=p,positionRevision=self.positionRevision,observationSequence=sequence,
+                positionSource=self.positionEstimated==true and "client_written" or "received",realmArrivalConfirmed=false}
+            finish(task,"anchor_arrival_observed")
+            view.status=status(task,"releasing_movement_ownership")
+            view.action=can_act and action(obs,task,"release") or nil
+        elseif (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
+            view.action=can_act and action(obs,task,"renew") or nil
+        elseif can_act then
+            view.action=encounter_movement.anchor_step(obs,sequence,destination,
+                {token=task.token,owner="task:"..task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId})
+            view.from,view.positionRevision=p,self.positionRevision
+            if not view.action then view.status.phase="return_ground_step_unavailable" end
+        end
+        return view
+    end
     if ritual then
         if (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
             return {status=status(task,"renewing_movement_ownership"),task=task,hold=true,
@@ -796,6 +941,12 @@ function M.step(...)
 end
 
 function M.commit(view,chosen)
+    if view and view.task and view.task.kind=="ranged_pull" and chosen and chosen==view.action and chosen.capability=="move_body" then
+        local task=view.task;task.returnSerial=(task.returnSerial or 0)+1
+        local request="return:"..task.id..":"..task.returnSerial
+        task.returnPending={id=request,sequence=task.observationSequence,positionRevision=view.positionRevision,from=view.from}
+        return request
+    end
     if view and view.task and view.task.kind=="use_owned_key" and chosen and chosen==view.action then
         local task=view.task;task.keySerial=(task.keySerial or 0)+1
         local request="key_"..task.id.."_"..task.keySerial
@@ -839,6 +990,25 @@ end
 function M.allow(view,obs,proposed)
     if not proposed or not view or not view.hold then return true end
     local cap=proposed.capability
+    if view.task and view.task.kind=="ranged_pull" then
+        if proposed==view.action or proposed==view.pullSpellAction then return true end
+        if cap=="movement_owner" then return proposed.mode=="release" end
+        if cap=="approach_target" then
+            local patient=(obs.players or {})[proposed.targetGuid]
+            if patient and (patient.aliveKnown==true and patient.alive==false or
+               patient.healthKnown==true and number(patient.health) and number(patient.maxHealth) and patient.health<patient.maxHealth) then return true end
+            for _,row in ipairs((obs.healing or {}).patients or {}) do
+                if row.guid==proposed.targetGuid and number(row.health) and number(row.maxHealth) and row.health<row.maxHealth then return true end
+            end
+        end
+        if cap=="approach_target" or cap=="move_body" or cap=="movement_points_step" or cap=="travel_to" or cap=="cast_spell" then return false end
+        if cap=="offense" or cap=="melee_start" then
+            local npc=(obs.targets or {})[proposed.targetGuid]
+            return npc and npc.engaged==true and npc.protected~=true and
+                near(position(npc,obs.mapId),position((obs.players or {})[obs.selfGuid],obs.mapId),5) or false
+        end
+        return true
+    end
     if view.stationary then
         if proposed==view.action then return true end
         if cap=="movement_owner" then return proposed.mode=="release" end
@@ -890,12 +1060,15 @@ end
 -- this task still obtains its own normal finite lease, never a foreign token.
 function M.pull_context(obs)
     local task=state.current
-    if task and task.kind=="pull_back" and (task.pullReady or task.finishing) and
+    if task and (task.kind=="pull_back" and (task.pullReady or task.finishing) or task.kind=="ranged_pull") and
        task.sessionId==obs.sessionId and task.selfGuid==obs.selfGuid and task.visitId==obs.visitId and task.mapId==obs.mapId then
         return {id=task.id,targetGuid=task.targetGuid,tankGuid=task.tankGuid}
     end
 end
 function M.pull_spell_proposal(view,proposed,spell)
+    if view and view.task and view.task.kind=="ranged_pull" and proposed and spell and spell.id==view.task.childId then
+        view.pullSpellAction=proposed
+    end
     if view and view.task and view.task.kind=="pull_back" and proposed and spell and spell.id==view.task.childId then
         if proposed.capability~="cast_spell" or view.pullCastReady then view.pullSpellAction=proposed
         elseif view.aimRecheck then
@@ -923,9 +1096,21 @@ function M.import_state(checkpoint)
         local rally=type(task)=="table" and task.kind=="rally_to" and guid(task.guideGuid) and
             (task.destinationGuid==nil or guid(task.destinationGuid)) and number(task.responseYards) and
             task.responseYards>0 and number(task.deadline)
+        local ranged=type(task)=="table" and task.kind=="ranged_pull" and guid(task.targetGuid) and uint32(task.spellId) and
+            task.childId=="ranged:"..task.id and ranged_anchor(task.returnAnchor) and task.targetGuid~=task.selfGuid and
+            task.sessionId==task.returnAnchor.sessionId and task.selfGuid==task.returnAnchor.selfGuid and
+            task.visitId==task.returnAnchor.visitId and task.mapId==task.returnAnchor.mapId and
+            number(task.arrivalYards) and task.arrivalYards>=.5 and task.arrivalYards<=3 and
+            (task.childQueued==nil or type(task.childQueued)=="boolean") and
+            (task.outbound==nil or type(task.outbound)=="boolean") and
+            (task.firingPoint==nil or type(task.firingPoint)=="table" and number(task.firingPoint.x) and number(task.firingPoint.y) and
+                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,30) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=1) and
+            (task.returnPending==nil or type(task.returnPending)=="table" and id(task.returnPending.id) and
+                guid(task.returnPending.sequence) and guid(task.returnPending.positionRevision) and
+                type(task.returnPending.from)=="table" and number(task.returnPending.from.x) and number(task.returnPending.from.y) and number(task.returnPending.from.z))
         local key=type(task)=="table" and task.kind=="use_owned_key" and key_task_id(task.id) and guid(task.keyGuid) and guid(task.objectGuid) and uint32(task.keyEntry) and uint32(task.objectEntry) and uint32(task.spellId)
         local summon=summoning and summoning.validate(task)
-        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not summon and not key and (not instance_entry or not instance_entry.validate(task))) or
+        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not ranged and not summon and not key and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
            task.assist~=nil and (task.kind~="wait_here" or type(task.assist)~="boolean") or
            task.holdId~=nil and (task.kind~="go_to" or not id(task.holdId) or task.holdId==task.id) or
