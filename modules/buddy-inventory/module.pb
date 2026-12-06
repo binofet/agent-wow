@@ -3025,7 +3025,7 @@ BuddyTradeA
 LookupItems*.warcraftbuddy.trade.v1.LookupItemsRequest+.warcraftbuddy.trade.v1.LookupItemsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-trade/api;tradev1bproto3
-ü­
+Ä¯
 'modules/buddy-inventory/inventory.protowarcraftbuddy.inventory.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.protomodules/buddy-trade/trade.proto"ƒ
 ItemRef
 bag (Rbag
@@ -3057,7 +3057,7 @@ consumableH
 gear_facts (2).warcraftbuddy.inventory.v1.GearItemFactsR	gearFacts0
 ammo_select_eligible (RammoSelectEligible.
 ammo_blocked_reason (	RammoBlockedReasonW
-enhancement_use (2..warcraftbuddy.inventory.v1.ItemEnhancementUseRenhancementUse"
+enhancement_use (2..warcraftbuddy.inventory.v1.ItemEnhancementUseRenhancementUse"¨
 	Operation
 
 request_id (	R	requestId
@@ -3097,7 +3097,9 @@ ammo_entry (R	ammoEntry.
 baseline_ammo_entry  (RbaselineAmmoEntry%
 ammo_confirmed! (RammoConfirmedX
 enhancement" (26.warcraftbuddy.inventory.v1.ItemEnhancementApplicationRenhancementN
-	socketing# (20.warcraftbuddy.inventory.v1.GemSocketApplicationR	socketing"¦
+	socketing# (20.warcraftbuddy.inventory.v1.GemSocketApplicationR	socketing=
+displaced_offhand_item_guid$ (RdisplacedOffhandItemGuidJ
+stowed_offhand% (2#.warcraftbuddy.inventory.v1.ItemRefRstowedOffhand"¦
 State
 
 session_id (	R	sessionId
@@ -3343,7 +3345,7 @@ request_id (	R	requestId+
 vendor_guid (R
 vendorGuidD
 expected_unit_sell_price_copper (RexpectedUnitSellPriceCopper8
-expected_copper_revision (RexpectedCopperRevision"â
+expected_copper_revision (RexpectedCopperRevision"Ÿ
 EquipGearRequest
 
 session_id (	R	sessionId
@@ -3355,7 +3357,9 @@ request_id (	R	requestId+
 equipment_slot (RequipmentSlot>
 expected_equipment_revision (RexpectedEquipmentRevision=
 expected_equipped_item_guid (RexpectedEquippedItemGuid@
-require_conservative_upgrade	 (RrequireConservativeUpgrade"Ü
+require_conservative_upgrade	 (RrequireConservativeUpgrade;
+expected_offhand_item_guid
+ (RexpectedOffhandItemGuid"Ü
 SelectAmmoRequest
 
 session_id (	R	sessionId

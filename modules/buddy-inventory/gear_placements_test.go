@@ -145,7 +145,23 @@ func TestRollJoinedPlacementFactsRefuseLoadoutChangeDuringQuery(t *testing.T) {
 	}
 	rollTestPacket(t, s, opcode.SMSGLootStartRoll, rollTestOffer(rollTestGUID, entry, 0, 0, 60000, 15))
 	out := readRollTest(t, s)
-	if len(out.Metadata) == 0 || len(out.GearTemplates) != 0 || len(out.GearPlacements) != 0 || out.InventoryKnown {
+	if out.Reason != "gear_placement_observation_changed" || len(out.Metadata) != 0 || len(out.GearTemplates) != 0 || len(out.GearPlacements) != 0 || out.InventoryKnown {
 		t.Fatal("query fact joined to stale loadout", out)
+	}
+}
+
+func TestRollJoinedPlacementFactsMarkChangedOfferViewUnavailable(t *testing.T) {
+	const entry = uint32(50126)
+	s, f, _ := newRollTest(t)
+	f.afterSend = func(packet *modv1.SendPacketRequest) {
+		if packet.Opcode == opcode.CMSGItemQuerySingle {
+			rollTestPacket(t, s, opcode.SMSGItemQuerySingleResponse, rollMetadataWire(entry))
+			rollTestPacket(t, s, opcode.SMSGLootStartRoll, rollTestOffer(rollTestGUID+1, entry, 1, 0, 60000, 15))
+		}
+	}
+	rollTestPacket(t, s, opcode.SMSGLootStartRoll, rollTestOffer(rollTestGUID, entry, 0, 0, 60000, 15))
+	out := readRollTest(t, s)
+	if out.Reason != "gear_placement_observation_changed" || len(out.Metadata) != 0 || out.EquipmentKnown || len(out.GearTemplates) != 0 {
+		t.Fatal("changed offer view appeared healthy legacy data", out)
 	}
 }
