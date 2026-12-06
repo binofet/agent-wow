@@ -821,7 +821,7 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 	if root == "" {
 		t.Skip("set BUDDY_NAV_POOL_TEST_DATA_DIR to the copied navigation assets")
 	}
-	for _, timing := range []string{"before_start", "after_start", "own_death_before_start", "settled_swim_rate", "settled_run_rate"} {
+	for _, timing := range []string{"before_start", "after_start", "own_death_before_start", "settled_swim_rate", "settled_run_rate", "settled_mounted_run_rate"} {
 		t.Run(timing, func(t *testing.T) {
 			base, conn := newBodyContinuitySession(t)
 			c := &idleGroundTripSession{bodyContinuitySession: base}
@@ -877,18 +877,36 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 				conn.opcodes[len(conn.opcodes)-1] != opcode.MSGMoveStop || state.GetMoving() || state.GetMotionUnconfirmed() || state.GetReason() != "exploration_within_distance" {
 				t.Fatal("ordinary leased ground trip did not finish at rest", state, conn.opcodes)
 			}
-			if timing == "settled_swim_rate" || timing == "settled_run_rate" {
+			if timing == "settled_swim_rate" || timing == "settled_run_rate" || timing == "settled_mounted_run_rate" {
 				op := uint16(opcode.SMSGForceSwimSpeedChange)
-				if timing == "settled_run_rate" {
+				speed := float32(7)
+				if timing != "settled_swim_rate" {
 					op = opcode.SMSGForceRunSpeedChange
+				}
+				if timing == "settled_mounted_run_rate" {
+					c.observe(opcode.SMSGStandstateUpdate, []byte{1})
+					c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t, bodyValuesBlock(99, 0x4a, 1)))
+					c.observe(opcode.SMSGStandstateUpdate, []byte{0})
+					speed = 14
 				}
 				method, ok := worldRateRoutes(t).Packet(op)
 				if !ok || method.Path() != "/warcraftbuddy.world.v1.BuddyWorld/OnPacket" {
 					t.Fatal("rate cannot reach the selected World module", op)
 				}
-				_, packet := c.observe(op, rateTestOrder(99, op, 16, 7))
+				_, packet := c.observe(op, rateTestOrder(99, op, 16, speed))
 				if _, err := a.OnPacket(ctx, packet); err != nil {
 					t.Fatal(err)
+				}
+				if timing == "settled_mounted_run_rate" {
+					_, fields := c.observe(opcode.SMSGCompressedUpdateObject, compressedBodyUpdates(t,
+						bodyValuesBlock(99, 0x3b, 0x08000008), bodyValuesBlock(99, 0x45, 0x38da)))
+					aura := binary.LittleEndian.AppendUint32(append(scopePackedGUID(99), 8), 23161)
+					_, mounted := c.observe(opcode.SMSGAuraUpdate, append(aura, 0x19, 60, 1))
+					for _, received := range []*modv1.WorldPacket{fields, mounted} {
+						if _, err := a.OnPacket(ctx, received); err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 				family, _ := movementinfo.RateFamilyFor(uint32(op))
 				if err := c.e.flushMovementRates(); err != nil || conn.opcodes[len(conn.opcodes)-1] != uint32(family.Ack) {
@@ -897,7 +915,7 @@ func TestLeasedGroundTravelAcrossParsedTrafficAtStartAndHeartbeat(t *testing.T) 
 				before := len(conn.opcodes)
 				state, err = a.TravelTo(ctx, &actionsv1.TravelToRequest{Token: lease.Token, MapId: 0, X: x, Y: y, Z: z, ArrivalDistance: 3})
 				frames := conn.opcodes[before:]
-				if err != nil || len(frames) < 3 || frames[0] != opcode.MSGMoveStartForward || frames[len(frames)-1] != opcode.MSGMoveStop ||
+				if err != nil || len(frames) < 3 || frames[0] != opcode.MSGMoveStartForward || !slices.Contains(frames, opcode.MSGMoveHeartbeat) || frames[len(frames)-1] != opcode.MSGMoveStop ||
 					state.GetMotionUnconfirmed() || state.GetReason() != "exploration_within_distance" {
 					w, _ := c.w.Snapshot(ctx, &worldv1.SnapshotRequest{})
 					report, reason := c.e.s.bodyInputReport(modsession.WithSettledBodySource(ctx), "")

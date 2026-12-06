@@ -206,9 +206,9 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		// can use its own complete, non-displacing receipt history here.
 		completeWritten := reason == unobservedBodyUpdate && source == e.lastWrittenPose.packet &&
 			s.writtenSelfReceiptsLocked(source, current) && s.bodyUpdates.receivedCoverage.covers(source.TransportScope, current)
-		mountOnly := (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) &&
-			s.bodyUpdates.rateMountRevision > source.TransportScope.MotionRevision && s.bodyUpdates.rateCoverage.covers(source.TransportScope, current)
-		if !completeWritten && !mountOnly {
+		mountPosition := (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) &&
+			s.bodyUpdates.mountPositionCovered(source.TransportScope, current, modsession.IsSettledBodySource(proof))
+		if !completeWritten && !mountPosition {
 			return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
 		}
 	}
