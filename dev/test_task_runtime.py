@@ -274,8 +274,8 @@ class RuntimeTests(unittest.TestCase):
         self.folder = self.root / 'state'
         self.shared = m.SharedBoard(self.root / 'shared')
 
-    def runner(self, store):
-        return m.Runner(store, self.bridge, self.rpc, 87, 'aw-test', self.goal, self.source, self.library, shared=self.shared)
+    def runner(self, store, **options):
+        return m.Runner(store, self.bridge, self.rpc, 87, 'aw-test', self.goal, self.source, self.library, shared=self.shared, **options)
 
     def buy(self, request='buy-1'):
         return dict(memory={'attempted': True}, phase='buying', action=dict(id=request, method='vendor.buy', params={'quantity': 1}))
@@ -816,6 +816,135 @@ class RuntimeTests(unittest.TestCase):
         raw=json.dumps(dict(jsonrpc='2.0',id=1,result=dict(payload='x'*1048576))).encode()
         with patch.object(rpc.opener,'open',return_value=io.BytesIO(raw)):
             with self.assertRaisesRegex(m.Error,'rpc_response_size_bound'):rpc.call('vendor.state',{})
+
+    def large_inventory_flow(self):
+        gear=[dict(itemGuid=str(2**62+i),entry=100+i,slot=i,stackCount=1,
+            metadata=dict(name='reference gear '+str(i),description='x'*1200)) for i in range(17)]
+        inventory=dict(revision='17',items=gear,
+            bags=[dict(bag=i,itemGuid=str(2**62+100+i),slots=16,items=[]) for i in range(4)])
+        reply=dict(confirmed=True,inventory=inventory,equipment=gear)
+        self.assertLess(len(m.packed(inventory,131072)),m.MAX_INPUT)
+        self.assertGreater(len(m.packed(reply,131072)),m.MAX_INPUT)
+        self.goal['observations']['stock']['select']=['inventory']
+        original=self.rpc.call
+        def call(method,params,timeout=5):
+            if method=='vendor.state':
+                self.rpc.calls.append((method,copy.deepcopy(params)))
+                return dict(inventory=copy.deepcopy(inventory))
+            if method=='vendor.buy':
+                self.rpc.calls.append((method,copy.deepcopy(params)));self.rpc.count+=1
+                return copy.deepcopy(reply)
+            return original(method,params,timeout)
+        self.rpc.call=call
+        def decide(value):
+            if value['pending']:return dict(memory=value['memory'],phase='await-original')
+            if value['last'] and value['last'].get('response',{}).get('confirmed'):
+                return dict(memory=dict(confirmed=True),phase='observed',done=True)
+            return self.buy()
+        self.bridge.decide=decide
+        return inventory,reply
+
+    def test_explicit_policy_budget_keeps_full_inventory_reply_and_combined_next_frame(self):
+        inventory,reply=self.large_inventory_flow()
+        with m.Store(self.folder) as store:
+            runner=self.runner(store,policy_value_bytes=131072)
+            runner.tick()
+            self.assertEqual(store.load()['last']['response'],reply)
+            self.assertEqual(store.load()['pending'],[])
+            self.assertEqual(store.load()['attempts'][0]['outcome'],'rpc_result')
+            before=store.load()
+            with self.assertRaisesRegex(m.Error,'json_size_bound'):self.runner(store)
+            self.assertEqual(store.load(),before)
+            runner=self.runner(store,policy_value_bytes=131072);runner.tick();runner.tick()
+            self.assertTrue(runner.data['done'])
+            frame=self.bridge.inputs[-1]
+            self.assertGreater(len(m.packed(frame,131072)),m.MAX_INPUT)
+            self.assertEqual(frame['observations']['stock']['inventory'],inventory)
+            self.assertEqual(frame['last']['response'],reply)
+            self.assertEqual(m.status(runner.data)['policyValueBytes'],131072)
+        self.assertEqual(len(self.purchases()),1)
+
+    @unittest.skipUnless(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY'),'optional compiled local typed bridge')
+    def test_real_typed_evaluator_accepts_large_combined_frame_under_same_explicit_budget(self):
+        self.large_inventory_flow()
+        typed=m.Bridge(os.environ['BUDDY_LUAPOLICY_TEST_BINARY'],m.ROOT/'modules',value_bytes=131072)
+        self.bridge.value_bytes=131072
+        self.bridge.evaluate=typed.evaluate
+        self.source.write_text('return {decide=function(s) '
+            'if #s.pending>0 then return {memory=s.memory,phase="await-original"} '
+            'elseif s.last and s.last.response and s.last.response.confirmed then '
+            'return {memory={confirmed=true},phase="observed",done=true} '
+            'else return {memory={},phase="issued",action={id="buy-1",method="vendor.buy",params={quantity=1}}} end end}')
+        with m.Store(self.folder) as store:
+            runner=self.runner(store,policy_value_bytes=131072)
+            runner.tick();runner.tick()
+            self.assertTrue(runner.data['done'])
+            self.assertEqual(runner.data['memory'],{'confirmed':True})
+            self.assertEqual(runner.data['pending'],[])
+        self.assertEqual(len(self.purchases()),1)
+
+    def test_default_large_reply_stays_unknown_and_budget_increase_never_replays(self):
+        self.large_inventory_flow()
+        with m.Store(self.folder) as store:
+            runner=self.runner(store);runner.tick()
+            pending=copy.deepcopy(store.load()['pending']);identity=store.load()['identity']
+            self.assertEqual(len(pending),1)
+            self.assertEqual(store.load()['last']['error'],'json_size_bound')
+            for options in ({},{'policy_value_bytes':131072}):
+                runner=self.runner(store,**options);runner.tick()
+                self.assertEqual(runner.data['pending'],pending)
+                self.assertEqual(runner.data['identity'],identity)
+                with self.assertRaisesRegex(m.Error,'already_attempted'):
+                    runner.request(dict(id='buy-1',method='vendor.buy',params={'quantity':1}))
+                with self.assertRaisesRegex(m.Error,'pending_outcome_blocks_mutation'):
+                    runner.request(dict(id='new-id',method='vendor.buy',params={'quantity':1}))
+        self.assertEqual(len(self.purchases()),1)
+
+    def test_large_rejected_frame_and_checkpoint_preserve_original_unknown(self):
+        self.bridge.decide=lambda value:dict(memory={'retained':'x'*40000},phase='issued',action=self.buy()['action'])
+        self.rpc.hook=lambda method,_:(_ for _ in ()).throw(m.Error('lost')) if method=='vendor.buy' else None
+        with m.Store(self.folder) as store:
+            runner=self.runner(store,policy_value_bytes=131072);runner.tick()
+            pending=copy.deepcopy(runner.data['pending'])
+            def reject(_source,value):
+                raise m.BridgeFailure('evaluate','actual evaluator rejection',m.packed(value,131072),131072)
+            self.bridge.evaluate=reject
+            with self.assertRaises(m.BridgeFailure):runner.tick()
+            evidence=store.load()['bridgeFailure']
+            raw=m.read_file(store.folder/evidence['inputFile'],131072,True)
+            self.assertGreater(len(raw),m.MAX_INPUT)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(),evidence['inputSHA256'])
+            self.assertEqual(store.load()['pending'],pending)
+            self.assertEqual(len(self.purchases()),1)
+
+    def test_value_budget_is_bounded_and_does_not_widen_native_params_or_goals(self):
+        with m.Store(self.folder) as store:
+            for budget in (0,-1,True,m.MAX_POLICY_VALUE+1):
+                with self.subTest(budget=budget),self.assertRaisesRegex(m.Error,'policy_value_budget_invalid'):
+                    self.runner(store,policy_value_bytes=budget)
+            runner=self.runner(store,policy_value_bytes=131072)
+            with self.assertRaisesRegex(m.Error,'json_size_bound'):
+                runner.request(dict(id='large',method='vendor.buy',params={'payload':'x'*m.MAX_INPUT}))
+            self.assertEqual(runner.data['attempts'],[]);self.assertEqual(self.purchases(),[])
+            self.goal['params']['large']='x'*m.MAX_INPUT
+            with self.assertRaisesRegex(m.Error,'json_size_bound'):self.runner(store,policy_value_bytes=131072)
+
+    def test_cli_uses_same_explicit_value_budget_for_runner_and_typed_bridge(self):
+        goal=self.root/'goal.json';goal.write_bytes(m.packed(self.goal,m.MAX_INPUT))
+        self.bridge.decide=lambda value:dict(memory={'retained':'x'*40000},phase='complete',done=True)
+        with patch.object(m,'Bridge',return_value=self.bridge) as bridge,patch.object(m,'RPC',return_value=self.rpc),patch.object(m.signal,'signal'),patch('sys.stdout',new_callable=io.StringIO):
+            self.assertEqual(m.main(['run','--guid','87','--session-id','aw-test','--rpc-url',self.rpc.url,
+                '--goal',str(goal),'--source',str(self.source),'--state-dir',str(self.folder),
+                '--policy-value-bytes','131072']),0)
+        self.assertEqual(bridge.call_args.kwargs['value_bytes'],131072)
+        self.assertEqual(m.Store(self.folder).load()['policyValueBytes'],131072)
+
+    def test_mismatched_typed_bridge_budget_is_rejected_before_rpc(self):
+        self.bridge.value_bytes=m.MAX_INPUT
+        with m.Store(self.folder) as store:
+            with self.assertRaisesRegex(m.Error,'policy_bridge_value_budget_mismatch'):
+                self.runner(store,policy_value_bytes=131072)
+        self.assertEqual(self.rpc.calls,[])
 
     def test_last_effect_is_catalog_derived_for_read_query_and_mutation_errors_and_success(self):
         for method,effect in (('vendor.state','read'),('vendor.list','query'),('vendor.buy','mutation')):
