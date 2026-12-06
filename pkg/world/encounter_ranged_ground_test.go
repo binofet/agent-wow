@@ -257,7 +257,7 @@ func TestRangedLegacyGroundActualGenericCastReceiptShape(t *testing.T) {
 				if ground["uncertain"] != true || op["actionId"] != fallbackGUID(id) || op["kind"] != "cast_spell" {
 					t.Fatal("new defense erased old generic UNKNOWN", ground)
 				}
-				newID, err := p.host.ReserveAction(next)
+				newID, err := p.host.ReserveButtonPress(next)
 				if err != nil || newID == id {
 					t.Fatal("new defense was not a distinct operation", newID, id, err)
 				}
