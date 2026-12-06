@@ -20,7 +20,7 @@ from spectator.ui_profile import import_ui_profile, lua_literal, read_recount_se
 
 
 class SpectatorUIProfileTest(unittest.TestCase):
-    def test_imported_recount_layout_resets_new_instances_without_confirmation(self):
+    def test_imported_recount_layout_silences_automatic_reset_confirmations(self):
         for saved_layout in (False, True):
             with self.subTest(saved_layout=saved_layout), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -35,6 +35,8 @@ class SpectatorUIProfileTest(unittest.TestCase):
                         "profileKeys": {"Joel - OriginalRealm": "Original"},
                         "profiles": {"Original": {"MainWindowWidth": 240,
                             "AutoDeleteNewInstance": False, "ConfirmDeleteInstance": True,
+                            "ConfirmDeleteGroup": True, "ConfirmDeleteRaid": True,
+                            "DeleteJoinGroup": False, "DeleteJoinRaid": False,
                             "DeleteNewInstanceOnly": False, "LastInstanceName": "Old instance",
                             "combatants": {"old": {"damage": 100}}}},
                         "combatants": {"old": {"damage": 100}},
@@ -44,7 +46,8 @@ class SpectatorUIProfileTest(unittest.TestCase):
                 copied = target / "WTF/Account/OBSERVER/SavedVariables/Recount.lua"
                 data = read_recount_settings(copied.read_text())
                 expected = {"MainWindowVis": True, "AutoDeleteNewInstance": True,
-                            "ConfirmDeleteInstance": False, "DeleteNewInstanceOnly": True}
+                            "ConfirmDeleteInstance": False, "DeleteNewInstanceOnly": True,
+                            "ConfirmDeleteGroup": False, "ConfirmDeleteRaid": False}
                 if saved_layout:
                     expected["MainWindowWidth"] = 240
                 self.assertEqual(data, {"profileKeys": {"Joel - ObserverRealm": "Copied UI"},
