@@ -3,8 +3,10 @@ package behaviors
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -317,4 +319,108 @@ func TestHealingConsidersTheEntireRaid(t *testing.T) {
 	}
 	sequence := enqueueHealing(t, session, healingObservation(true, 100, patients, spells))
 	requireHeal(t, decideHealing(t, session, sequence), "40", 2024)
+}
+
+func TestHealingImportsLegacyBooleanRefusalsWithoutLosingIntent(t *testing.T) {
+	for _, requested := range []bool{false, true} {
+		for _, overflow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("requested_%t/overflow_%t", requested, overflow), func(t *testing.T) {
+				// Exact legacy field types and observed failed-patient set. These
+				// are policy memories, not evidence that a future press must fail.
+				source := "local healing=(function()\n" + healingPolicy(t) + fmt.Sprintf(`
+end)()
+assert(healing.import_state({version=1,data={requestPending=%t,visit="2",
+ proposed={id="1689",spell=10916,target="92"},
+ refused={["91"]=true,["93"]=true,["94"]=true,["95"]=true},refusalOverflow=%t}}))
+return healing`, requested, overflow)
+				session := newHealingSession(t, source)
+				state, err := session.State(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				data := state.Checkpoint["data"].(map[string]any)
+				wantProposed := map[string]any{"id": "1689", "spell": float64(10916), "target": "92"}
+				if data["requestPending"] != requested || data["visit"] != "2" || !reflect.DeepEqual(data["proposed"], wantProposed) {
+					t.Fatal("legacy migration lost the current request/proposal", data)
+				}
+				if data["refused"] != nil || data["refusalOverflow"] != nil {
+					t.Fatal("legacy permanent veto survived migration", data)
+				}
+				// Bounded real-readback projection: ready priest92, mana4561,
+				// injured mage93, learned Flash Heal10916 and no measured range.
+				view := healingObservation(true, 4561, []any{map[string]any{"guid": "93", "health": 2273, "maxHealth": 2750}},
+					[]any{healRank(10916, 50, 6, 704, 229, 1500, 0, 40, false)})
+				view["caster"].(map[string]any)["guid"], view["visitId"] = "92", "2"
+				out := decideHealing(t, session, enqueueHealing(t, session, view)).Output
+				action, _ := out["action"].(map[string]any)
+				if action["capability"] != "heal" || action["selfGuid"] != "92" || action["targetGuid"] != "93" ||
+					action["spellId"] != float64(10916) || action["rangeUnknown"] != true {
+					t.Fatal("imported failure memory suppressed a fresh needed heal", out)
+				}
+			})
+		}
+	}
+}
+
+func TestHealingKnownFailureAllowsDistinctFreshNeedWithoutReplayingSnapshot(t *testing.T) {
+	for _, outcome := range []behavior.ActionOutcome{behavior.ActionFailed, behavior.ActionNotDispatched, behavior.ActionSettledUnverified} {
+		t.Run(string(outcome), func(t *testing.T) {
+			source := healingPolicy(t)
+			session := newHealingSession(t, source)
+			ally := map[string]any{"guid": "3", "health": 2273, "maxHealth": 2750}
+			view := healingObservation(true, 4561, []any{ally}, []any{healRank(10916, 50, 6, 704, 229, 1500, 0, 40, false)})
+			view["visitId"] = "2"
+			sequence := enqueueHealing(t, session, view)
+			first := decideHealing(t, session, sequence)
+			firstID, err := session.ReserveButtonPress(first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := session.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+				SessionID: "healer-session", ActionID: firstID, Outcome: outcome,
+				Payload: map[string]any{"capability": "heal", "target_guid": "3", "spell_id": 10916}}}); err != nil {
+				t.Fatal(err)
+			}
+			// A receipt does not renew an already-consumed observation.
+			requireHeal(t, decideHealing(t, session, sequence), "", 0)
+			if _, err := session.Reload(context.Background(), source+"\n-- same visit", session.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			ally["health"] = 2200 // Continued need is observed anew, without a new range measurement.
+			second := decideHealing(t, session, enqueueHealing(t, session, view))
+			action, _ := second.Output["action"].(map[string]any)
+			if action["capability"] != "heal" || action["targetGuid"] != "3" || action["spellId"] != float64(10916) || action["rangeUnknown"] != true {
+				t.Fatal("known failure permanently blacklisted an injured patient", second.Output)
+			}
+			secondID, err := session.ReserveButtonPress(second)
+			if err != nil || secondID == firstID {
+				t.Fatal("new observation did not receive a distinct press identity", secondID, err)
+			}
+			if _, err := session.ReserveButtonPress(first); !errors.Is(err, behavior.ErrFenced) {
+				t.Fatal("original decision could be replayed", err)
+			}
+			// A late reply for the retired original cannot settle the new press.
+			if _, err := session.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+				SessionID: "healer-session", ActionID: firstID, Outcome: behavior.ActionConfirmed}}); !errors.Is(err, behavior.ErrInvalidReceipt) {
+				t.Fatal("late original result was assigned to a new press", err)
+			}
+			if _, err := session.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+				SessionID: "healer-session", ActionID: secondID, Outcome: behavior.ActionUnknown}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := session.Drain(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			unknown := session.Outstanding()
+			if len(unknown) != 1 || unknown[0].ActionID != secondID || unknown[0].Outcome != behavior.ActionUnknown {
+				t.Fatal("new press lost its unresolved custody", unknown)
+			}
+			if _, err := session.Reload(context.Background(), source+"\n-- preserve UNKNOWN", session.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(session.Outstanding(), unknown) {
+				t.Fatal("reload rewrote the current UNKNOWN", unknown, session.Outstanding())
+			}
+		})
+	}
 }
