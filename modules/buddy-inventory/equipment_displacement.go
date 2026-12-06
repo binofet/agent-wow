@@ -75,13 +75,16 @@ func gearSourceBagReason(w *worldv1.SnapshotResponse, incoming itemMetadata, sou
 }
 
 func bagPlacementReason(v view, m itemMetadata, index uint32, source *worldv1.BackpackSlot, templates map[uint32]itemMetadata) string {
+	return bagPlacementReasonWithLevel(v, m, index, source, templates, true)
+}
+func bagPlacementReasonWithLevel(v view, m itemMetadata, index uint32, source *worldv1.BackpackSlot, templates map[uint32]itemMetadata, checkLevel bool) string {
 	if index == 0 || index >= uint32(len(v.bags)) || v.bags[index] == nil {
 		return "complete_current_bag_layout_required"
 	}
 	if _, known := containerFamily(m); !known || m.stackable != 1 {
 		return "known_equipable_container_template_required"
 	}
-	if reason := bagRequirements(v.w, m); reason != "" {
+	if reason := bagRequirementsWithLevel(v.w, m, checkLevel); reason != "" {
 		return reason
 	}
 	old := v.bags[index]

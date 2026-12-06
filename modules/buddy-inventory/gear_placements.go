@@ -39,18 +39,25 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 			}
 		}
 		p.BlockedReason = gearUsability(w, m, proficiency)
-		if p.BlockedReason == "" && m.shield() && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
-			p.BlockedReason = "shield_requires_known_empty_or_one_handed_mainhand"
+		// Prove all non-level checks against the actual current body/loadout. Never
+		// raise observed level or invent a future skill/hand/storage state.
+		otherReason := gearUsabilityWithLevel(w, m, proficiency, false)
+		if otherReason == "" && m.shield() && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
+			otherReason = "shield_requires_known_empty_or_one_handed_mainhand"
 		}
-		if p.BlockedReason == "" && m.inventoryType == 23 && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
-			p.BlockedReason = "held_item_requires_known_empty_or_one_handed_mainhand"
+		if otherReason == "" && m.inventoryType == 23 && !knownOneHandedOrEmpty(equipment[mainhandSlot], templates) {
+			otherReason = "held_item_requires_known_empty_or_one_handed_mainhand"
+		}
+		if otherReason == "" {
+			otherReason = handReason
+		}
+		if otherReason == "" {
+			otherReason = gearSlotBlockReason(w, m, equipment, slot, templates, source)
 		}
 		if p.BlockedReason == "" {
-			p.BlockedReason = handReason
+			p.BlockedReason = otherReason
 		}
-		if p.BlockedReason == "" {
-			p.BlockedReason = gearSlotBlockReason(w, m, equipment, slot, templates, source)
-		}
+		p.LevelOnlyBlocker = p.BlockedReason == "item_required_level_not_met" && otherReason == ""
 		p.MechanicalExecutable = p.BlockedReason == ""
 		out = append(out, p)
 	}
@@ -67,6 +74,7 @@ func gearPlacements(w *worldv1.SnapshotResponse, m itemMetadata, equipment [19]*
 					p.Displaced = append(p.Displaced, &inventoryv1.GearDisplacedItem{EquipmentSlot: bag + 18, ItemGuid: old.ContainerGuid, Entry: old.Entry})
 				}
 				p.BlockedReason = bagPlacementReason(v, m, bag, source, templates)
+				p.LevelOnlyBlocker = p.BlockedReason == "bag_required_level_not_met" && w.Self.LevelKnown && w.Self.Level < m.requiredLevel && bagPlacementReasonWithLevel(v, m, bag, source, templates, false) == ""
 			}
 			p.MechanicalExecutable = p.BlockedReason == ""
 			out = append(out, p)

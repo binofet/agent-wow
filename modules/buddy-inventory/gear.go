@@ -126,6 +126,9 @@ func armorUsability(w *worldv1.SnapshotResponse, m itemMetadata) string {
 }
 
 func gearUsability(w *worldv1.SnapshotResponse, m itemMetadata, proficiency uint32) string {
+	return gearUsabilityWithLevel(w, m, proficiency, true)
+}
+func gearUsabilityWithLevel(w *worldv1.SnapshotResponse, m itemMetadata, proficiency uint32, checkLevel bool) string {
 	p := w.GetSelf()
 	if p == nil || !p.ClassKnown || p.ClassId == 0 || p.ClassId > 11 || !p.RaceKnown || p.RaceId == 0 || p.RaceId > 11 || !p.LevelKnown || p.Level == 0 {
 		return "actual_class_race_level_required"
@@ -133,7 +136,7 @@ func gearUsability(w *worldv1.SnapshotResponse, m itemMetadata, proficiency uint
 	if m.allowableClass&(uint32(1)<<(p.ClassId-1)) == 0 || m.allowableRace&(uint32(1)<<(p.RaceId-1)) == 0 {
 		return "item_class_or_race_restricted"
 	}
-	if p.Level < m.requiredLevel {
+	if checkLevel && p.Level < m.requiredLevel {
 		return "item_required_level_not_met"
 	}
 	if m.requiredSpell != 0 || m.requiredHonorRank != 0 || m.requiredCityRank != 0 || m.requiredReputationFaction != 0 || m.requiredReputationRank != 0 {
