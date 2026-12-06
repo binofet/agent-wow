@@ -176,7 +176,10 @@ local function classification(view,offer,templates,hydrated,gear,context)
         if not list(placements,23) then return "unknown","invalid_gear_placements" end
     end
     for _,p in ipairs(placements) do
-        if type(p)~="table" then return "unknown","invalid_gear_placements" end
+        if type(p)~="table" or not uint(p.equipmentSlot or 0,22) then return "unknown","invalid_gear_placements" end
+        if (p.equipmentSlot or 0)>=19 and (view.inventoryKnown~=true or not revision(view.inventoryRevision)) then
+            return "unknown","current_inventory_baseline_required"
+        end
         local worn=slots[p.equipmentSlot or 0]
         if worn and (worn.itemGuid or "0")~="0" and
             (worn.durabilityKnown~=true or not uint(worn.durability or 0,UINT32) or not uint(worn.maxDurability or 0,UINT32) or

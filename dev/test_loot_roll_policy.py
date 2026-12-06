@@ -381,6 +381,23 @@ return gear
                 else:
                     self.assert_wait_then_fallback()
 
+    def test_future_bag_need_uses_its_own_level_proof_and_inventory_revision(self):
+        for proof, revision in ((True,'5'), (False,'5'), (True,None)):
+            with self.subTest(proof=proof, revision=revision):
+                self.setUp()
+                bag=self.view['metadata'][0]
+                bag.update(itemClass=1,subclass=0,inventoryType=18,requiredLevel=11,containerSlots=14,stats=[],armor=0)
+                self.view['gearTemplates']={'5000':dict(bag,resistances=[0]*6)}
+                self.view['inventoryKnown']=True
+                self.view['inventoryRevision']=revision
+                self.view['inventoryBags']=[dict(bag=1,slotKnown=True,contentsKnown=True)]
+                self.view['gearPlacements']={'5000':dict(placements=[dict(equipmentSlot=19,
+                    blockedReason='bag_required_level_not_met',proficiencyKnown=True,levelOnlyBlocker=proof)])}
+                if proof and revision:
+                    self.choice('need')
+                else:
+                    self.assert_wait_then_fallback()
+
     def test_unknown_identity_proficiency_equipment_or_metadata_waits_then_role_fallback(self):
         for fault in ('class', 'race', 'level', 'skills', 'incomplete_skills', 'equipment', 'missing', 'omitted', 'special'):
             with self.subTest(fault=fault):

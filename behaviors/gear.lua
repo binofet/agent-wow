@@ -488,12 +488,15 @@ local function assess_placement(candidate,instance,p,rows,templates,options,lega
  local executable=p.mechanicalExecutable==true or legacy and p.eligible==true
  if not executable then
   local level=options.futureLevel
-  if blocked=="item_required_level_not_met" and p.levelOnlyBlocker==true and level and (candidate.requiredLevel or 0)<=level
+  local levelBlocked=blocked=="item_required_level_not_met" or blocked=="bag_required_level_not_met"
+  if levelBlocked and p.levelOnlyBlocker==true and level and (candidate.requiredLevel or 0)<=level
      and p.proficiencyKnown==true and ((p.requiredProficiency or 0)==0 or (p.observedProficiency or 0)>0) then
    executable=true
+  elseif levelBlocked and level and (candidate.requiredLevel or 0)<=level then
+   return negative(slot,"other_placement_requirements_unverified")
   else
    return negative(slot,blocked~="" and blocked or "placement_unavailable",permanent[blocked] or
-     level and blocked=="item_required_level_not_met" and (candidate.requiredLevel or 0)>level)
+     level and levelBlocked and (candidate.requiredLevel or 0)>level)
   end
  end
  local worn=rows[slot]
