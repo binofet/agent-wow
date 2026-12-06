@@ -266,7 +266,15 @@ func TestCompanionFollowsOwnersGroundMountAndDismount(t *testing.T) {
 			mountEncounterStep(t, m, p)
 		}
 		view, _ = native.EncounterObservation(context.Background(), &emptypb.Empty{})
-		if p.vm.Status().Pending != 0 || view.GetNavigation().GetGroundMount().GetEffectObserved() != (ambiguous != "dismount") || view.GetNavigation().GetGroundMount().LastPhase != "observed_ground_mount_state" {
+		wantPending := 0
+		if ambiguous == "dismount" {
+			wantPending = 1
+			_, pending := p.vm.Inspect()
+			if len(pending) != 1 || pending[0].ActionID != receipt.ActionID || pending[0].Outcome != behavior.ActionUnknown {
+				t.Fatal("observed unmount erased the unresolved dismount command", pending)
+			}
+		}
+		if p.vm.Status().Pending != wantPending || view.GetNavigation().GetGroundMount().GetEffectObserved() != (ambiguous != "dismount") || view.GetNavigation().GetGroundMount().LastPhase != "observed_ground_mount_state" {
 			t.Fatal(p.vm.Status(), view.GetNavigation().GetGroundMount())
 		}
 	}
