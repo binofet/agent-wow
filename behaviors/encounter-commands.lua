@@ -545,10 +545,18 @@ local function objective_status(frame,obs,out,busy,directive)
             if a.capability~="approach_target" then o.issued=true end
         end
     end
+    local self=(obs.players or {})[o.selfGuid]
+    -- An idle child outside its authored area needs a new plan. Movement,
+    -- current work and incomplete own pose are not an area-replanning notice.
+    local area_blocked=reason=="waiting_for_objective_area" and not busy and not out.action and not out.focusGuid and
+        not out.portalCatchup and not (out.consumable or {}).hold and self and
+        self.movementKnown==true and self.moving~=true and (obs.targetMovement or {}).phase~="approaching" and
+        ranged_objective_pose(self,obs,true)~=nil
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
-        goalStatus=reason=="waiting_for_objective_candidates" and "blocked" or nil,
-        reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or nil}
+        goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked) and "blocked" or nil,
+        reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or
+            area_blocked and "leader_outside_authorized_objective_area" or nil}
 end
 
 local function body_input(frame,obs,out,other_task,task_active)
