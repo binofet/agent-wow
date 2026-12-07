@@ -72,6 +72,7 @@ jobs:
         run: |
           python3 -B dev/test_converse.py
           python3 -B dev/test_owner_goal.py
+          python3 -B dev/test_companion_shell.py
 
       - name: Test demonstration evidence ingestion
         if: matrix.partition == 'core'
