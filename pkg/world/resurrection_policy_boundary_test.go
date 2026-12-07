@@ -28,8 +28,8 @@ func TestSharedLuaSessionApproachesAndResurrectsObservedNonpartyAlly(t *testing.
 	}
 	obs.Support.Resurrections[0].Ready = true
 	out = p.decide(observeSparseEncounter(t, p, obs)).Output
-	if action, _ := out["action"].(map[string]any); action["capability"] != "approach_target" {
-		t.Fatal("ordinary spell range alone authorized the landing", out)
+	if action, _ := out["action"].(map[string]any); action["capability"] != "resurrect" || action["castTargetGuid"] != fallbackGUID(corpse) {
+		t.Fatal("in-range corpse unnecessarily required a movement/landing check", out)
 	}
 	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: corpse, VisitId: obs.VisitId,
 		RangeYards: 30, MinRangeYards: 22.5, RequireLos: true, Phase: "in_position", Ready: true}
