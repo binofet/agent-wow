@@ -171,6 +171,32 @@ class OwnerInboxTests(unittest.TestCase):
         self.assertTrue(inbox.public_context(self.state,'bounded-run')['omissions'])
         inbox.initialize(self.state,dict(self.binding,sessionId='aw-replacement'))
         with self.assertRaisesRegex(inbox.InboxError,'binding_changed'):inbox.public_context(self.state,'bounded-run')
+    def test_diagnostic_lock_contention_is_nonblocking_and_authoritative_queue_stays_intact(self):
+        import time
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('nonblocking-run',{})
+        receipt=self.submit('Original authoritative prompt')
+        with open(self.state/'owner-inbox'/'lock','r+') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            start=time.monotonic()
+            with self.assertRaisesRegex(inbox.InboxError,'publication_busy'):publisher.emit(dict(kind='tool_start',name='policy_input'))
+            self.assertLess(time.monotonic()-start,.5)
+        publisher.flush()
+        self.assertEqual(inbox.pending(self.state,self.binding)[0]['requestId'],receipt['requestId'])
+    def test_environment_and_private_key_streams_are_redacted_before_disk(self):
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('protected-format-run',{})
+        publisher.emit(dict(kind='tool_start',operationId='env-op',name='shell_execute',arguments=dict(command='env')))
+        publisher.emit(dict(kind='shell_output',operationId='env-op',stream='stdout',text='SYNTHETIC_SESSION_TOKEN=fixture-environment-body'))
+        publisher.emit(dict(kind='tool_start',operationId='key-op',name='shell_execute',arguments=dict(command='cat key.pem')))
+        publisher.emit(dict(kind='shell_output',operationId='key-op',stream='stdout',text='-----BEGIN '))
+        publisher.emit(dict(kind='shell_output',operationId='key-op',stream='stdout',text='PRIVATE KEY-----\nfixture-private-key-body\n-----END PRIVATE KEY-----'))
+        publisher.flush()
+        stored=(self.state/'owner-inbox'/'run.json').read_text()
+        self.assertNotIn('fixture-environment-body',stored);self.assertNotIn('fixture-private-key-body',stored)
+        self.assertNotIn('BEGIN PRIVATE KEY',stored);self.assertIn('redacted',stored)
+    def test_projection_budget_includes_numeric_values_keys_and_containers(self):
+        safe,redactions,omissions=inbox._display_value({str(i):list(range(256)) for i in range(16)},budget=128)
+        self.assertLessEqual(len(json.dumps(safe,ensure_ascii=False).encode()),128)
+        self.assertTrue(omissions)
     def test_invalid_prompt_and_request_are_not_journaled(self):
         for text in ('','   ','x'*32769):
             with self.assertRaises(inbox.InboxError):self.submit(text)

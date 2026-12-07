@@ -64,14 +64,15 @@ def _valid_binding(binding):
 
 
 @contextmanager
-def _store(state_dir, *, create=False):
+def _store(state_dir, *, create=False, blocking=True):
     state = _directory(state_dir)
     folder = state / 'owner-inbox'
     if create:
         folder.mkdir(mode=0o700, exist_ok=True)
     _directory(folder)
     with os.fdopen(_open(folder / 'lock', os.O_RDWR | (os.O_CREAT if create else 0)), 'a+b') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:raise InboxError('diagnostic_publication_busy') from None
         yield state, folder
 
 
@@ -313,6 +314,8 @@ _PRIVATE_KEYS = re.compile(r'password|passwd|secret|credential|authorization|api
 
 
 def _safe_text(value):
+    if re.search(r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----',value):return '[redacted private key]'
+    value=re.sub(r'(?im)^\s*[A-Z0-9_]*(?:TOKEN|PASSWORD|SECRET|API_KEY|PRIVATE_KEY)\s*=.*$','[redacted environment value]',value)
     if re.search(r'(?i)[\"\'](?:senderGuid|chatType|channel)[\"\']\s*:',value) and re.search(r'[\"\']text[\"\']\s*:',value):return '[redacted private game chat]'
     value=re.sub(r'(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+',r'\1[redacted]',value)
     value=re.sub(r'(?i)(["\']?(?:password|passwd|api[_-]?key|access[_-]?token|secret|authorization)["\']?\s*[:=]\s*)["\']?[^\s,"\'\n}]+',r'\1[redacted]',value)
@@ -331,17 +334,24 @@ def _display_value(value, *, budget=65536, string_limit=RUN_TEXT_CHARS):
             if not math.isfinite(item):
                 if len(omissions)<64:omissions.append(path)
                 return None
-        if item is None or type(item) in (bool,int,float):return item
+        if item is None or type(item) in (bool,int,float):
+            remaining[0]-=len(json.dumps(item,ensure_ascii=False).encode())
+            return item
         if isinstance(item,str):
             safe=_safe_text(item)
             if safe!=item and len(redactions)<64:redactions.append(path)
-            keep=min(string_limit,max(0,remaining[0]));remaining[0]-=min(len(safe),keep)
-            if len(safe)>keep:
+            keep=min(string_limit,max(0,remaining[0]-2));raw=safe.encode();prefix=raw[:keep].decode('utf-8','ignore');remaining[0]-=len(json.dumps(prefix,ensure_ascii=False).encode())
+            if len(raw)>keep:
                 if len(omissions)<64:omissions.append(path)
-                return safe[:keep]+'\n[omitted: display bound]'
+                return prefix+'\n[omitted: display bound]'
             return safe
         if isinstance(item,list):
-            result=[visit(v,path+'['+str(n)+']',depth+1) for n,v in enumerate(item[:256])]
+            remaining[0]-=2;result=[]
+            for n,v in enumerate(item[:256]):
+                if remaining[0]<48:
+                    if len(omissions)<64:omissions.append(path)
+                    break
+                remaining[0]-=1;result.append(visit(v,path+'['+str(n)+']',depth+1))
             if len(item)>256:
                 result.append('[omitted: display bound]')
                 if len(omissions)<64:omissions.append(path)
@@ -351,13 +361,17 @@ def _display_value(value, *, budget=65536, string_limit=RUN_TEXT_CHARS):
             if 'text' in keys and ('senderguid' in keys or 'chattype' in keys or 'channel' in keys):
                 if len(redactions)<64:redactions.append(path)
                 return '[redacted private game chat]'
-            result={}
+            remaining[0]-=2;result={}
             for n,(key,v) in enumerate(item.items()):
+                if remaining[0]<64:
+                    if len(omissions)<64:omissions.append(path)
+                    break
                 if n>=256:
                     result['displayOmitted']='remaining fields'
                     if len(omissions)<64:omissions.append(path)
                     break
                 if not isinstance(key,str):continue
+                remaining[0]-=len(json.dumps(key,ensure_ascii=False).encode())+2
                 normal=re.sub('[^a-z0-9]','',key.lower())
                 if _PRIVATE_KEYS.search(normal) or normal in ('chat','headers','environment','env','rawclient','clienthandle','rpcclient'):
                     result[key]='[redacted]'
@@ -366,7 +380,11 @@ def _display_value(value, *, budget=65536, string_limit=RUN_TEXT_CHARS):
             return result
         if len(omissions)<64:omissions.append(path)
         return '[omitted: non-JSON value]'
-    return visit(value,'$'),redactions,omissions
+    result=visit(value,'$')
+    if len(json.dumps(result,ensure_ascii=False).encode())>budget:
+        omissions.append('$')
+        result={'displayOmitted':True,'reason':'serialized_display_bound'} if budget>=64 else None
+    return result,[_safe_text(p)[:256] for p in redactions],[_safe_text(p)[:256] for p in omissions]
 
 
 def _write_run_json(folder,name,value):
@@ -398,7 +416,7 @@ class RunPublisher:
         if not _valid_binding(binding):raise InboxError('exact_captain_binding_required')
         self.state_dir=state_dir;self.binding=dict(binding);self.last_flush=0;self.sequence=0
         self.data=dict(id=None,phase='unavailable',context={},usage={},timeline=[],omittedEvents=0)
-        with _store(state_dir) as (_,folder):
+        with _store(state_dir,blocking=False) as (_,folder):
             if (folder/'run.json').exists():
                 prior=_json(folder/'run.json')
                 if prior.get('binding')==binding and isinstance(prior.get('timeline'),list):
@@ -412,15 +430,16 @@ class RunPublisher:
     def context_snapshot(self,value):
         safe,redactions,omissions=_display_value(value,budget=1024*1024,string_limit=65536)
         text=json.dumps(safe,ensure_ascii=False,indent=2)
+        if len(text.encode())>1024*1024:text=json.dumps(safe,ensure_ascii=False,separators=(',',':'))
         captured=int(time.time()*1000)
         record=dict(binding=self.binding,runId=self.data['id'],source='captain_prepared_input',capturedAtUnixMs=captured,text=text,
             redactions=redactions,omissions=omissions,snapshotBytes=len(text.encode()))
-        with _store(self.state_dir) as (_,folder):_write_run_json(folder,_context_name(self.data['id']),record)
+        with _store(self.state_dir,blocking=False) as (_,folder):_write_run_json(folder,_context_name(self.data['id']),record)
         self.data['context']['snapshot']=dict(runId=self.data['id'],available=True,bytes=record['snapshotBytes'],chars=len(text),capturedAtUnixMs=captured,
             redactionCount=len(redactions),omissionCount=len(omissions))
         self.flush()
     def emit(self,event):
-        if not isinstance(event,dict) or not isinstance(event.get('kind'),str):return
+        if not isinstance(event,dict) or not isinstance(event.get('kind'),str) or not re.fullmatch('[a-z_]{1,64}',event['kind']):return
         if event['kind']=='context_snapshot':self.context_snapshot(event.get('value'));return
         allowed=('kind','atUnixMs','requestId','requestIndex','operationId','name','arguments','result','command','cwd','pid',
             'stream','text','offsetBytes','outcome','exitStatus','exitCode','status','source','usage','rawUsage','tokens',
@@ -431,13 +450,15 @@ class RunPublisher:
         if event['kind']=='tool_start':
             args=event.get('arguments') if isinstance(event.get('arguments'),dict) else {}
             command=args.get('command','')
-            if event.get('name')=='chat_read' or isinstance(command,str) and re.search(r'(?i)(?:\.ssh/|\.aws/|\.gnupg/|credentials|auth\.json|tokens?\.json|private[-_]?chat|buddy-chat|/proc/[^ ]*/environ|os\.environ|\bprintenv\b)',command):
+            if event.get('name')=='chat_read' or isinstance(command,str) and re.search(r'(?i)(?:\.ssh/|\.aws/|\.gnupg/|credentials|auth\.json|tokens?\.json|\.(?:pem|key)\b|private[-_]?chat|buddy-chat|/proc/[^ ]*/environ|os\.environ|(?:^|[;&|\s])(?:/usr/bin/)?(?:env|printenv|set|export)(?:\s|$|[;&|]))',command):
                 self.protected_operations.add(operation)
         if operation in self.protected_operations:
             for key in ('arguments','result','command','stdout','stderr','text'):
                 if key in row:row[key]='[redacted protected tool payload]'
             row['redacted']=True
         row,redactions,omissions=_display_value(row,budget=65536)
+        if not isinstance(row,dict):row={'displayOmitted':True}
+        row.setdefault('kind',event['kind'])
         row.update(runId=self.data['id'],atUnixMs=event.get('atUnixMs') if type(event.get('atUnixMs')) is int else int(time.time()*1000))
         if redactions:row['redactions']=redactions
         if omissions:row['omissions']=omissions
@@ -485,7 +506,7 @@ class RunPublisher:
         self.data.update(binding=self.binding,newestSequence=self.sequence,
             oldestSequence=self.data['timeline'][0]['sequence'] if self.data['timeline'] else self.sequence,
             hasEarlier=self.data['omittedEvents']>0)
-        with _store(self.state_dir) as (_,folder):_write_run_json(folder,'run.json',self.data)
+        with _store(self.state_dir,blocking=False) as (_,folder):_write_run_json(folder,'run.json',self.data)
         self.last_flush=time.monotonic()
 
 
