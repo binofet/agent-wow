@@ -49,7 +49,7 @@ func (s *Service) AcquireIdleInteraction(ctx context.Context, request *actionsv1
 		return nil, status.FromContextError(err).Err()
 	}
 	started := s.now()
-	if reason := s.idleInteractionGuardLocked(r, started); reason != "" {
+	if reason := s.idleInteractionGuardLocked(ctx, r, started); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	token := r.Token
@@ -101,7 +101,7 @@ func (s *Service) AcquireIdleInteraction(ctx context.Context, request *actionsv1
 	if now.Before(started) || !now.Before(until) {
 		return nil, status.Error(codes.FailedPrecondition, "interaction admission deadline expired")
 	}
-	if reason := s.idleInteractionGuardLocked(r, now); reason != "" {
+	if reason := s.idleInteractionGuardLocked(ctx, r, now); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	if s.flightpathActivation.operation.GetPending() && !natural {
@@ -133,7 +133,7 @@ func (s *Service) AcquireIdleInteraction(ctx context.Context, request *actionsv1
 	return result, nil
 }
 
-func (s *Service) idleInteractionGuardLocked(r *actionsv1.IdleInteractionRequest, now time.Time) string {
+func (s *Service) idleInteractionGuardLocked(ctx context.Context, r *actionsv1.IdleInteractionRequest, now time.Time) string {
 	if s.closed || s.session == nil || s.sessionID != r.SessionId || s.selfGUID != r.SelfGuid ||
 		!s.encounterVisit.bound || s.encounterVisit.revision != r.VisitId {
 		return "current connected body and bound visit required"
@@ -156,7 +156,7 @@ func (s *Service) idleInteractionGuardLocked(r *actionsv1.IdleInteractionRequest
 		s.pendingMeleeOperationLocked() != nil || s.state.AutoAttackRequested || s.state.AutoAttacking || s.state.AutoAttackUnconfirmed ||
 		s.autoTarget != 0 || s.autoStopping || s.encounterSwing.target != 0 || s.state.Traveling || s.questApproaching ||
 		s.state.Practicing || s.fargodeep.active || s.recovery.state.Active || s.recovery.token != "" ||
-		s.targetMovementExecuting || s.targetMovement.view.TargetGuid != 0 && s.targetMovement.view.VisitId == r.VisitId && now.Before(s.targetMovement.until) || s.followGoalExecuting != nil ||
+		s.targetMovementExecuting || s.targetMovement.view.TargetGuid != 0 && s.targetMovement.view.VisitId == r.VisitId && now.Before(s.targetMovement.until) && !s.idleTargetIntentWriterLocked(ctx, r) || s.followGoalExecuting != nil ||
 		s.movementOwner.owner != "" && now.Before(s.movementOwner.until) ||
 		s.flightpath.operation.GetPending() || s.flightpathActivation.operation.GetPending() && !s.acceptedFlightpathIdleCandidateLocked(r) {
 		return "body action or foreign custody must already be idle"
@@ -190,6 +190,16 @@ func (s *Service) idleInteractionGuardLocked(r *actionsv1.IdleInteractionRequest
 		return "previous buff cast is unsettled"
 	}
 	return ""
+}
+
+// A completed ApproachTarget leaves a short-lived intent, not a physical
+// action. The same current Lua writer may choose exploration next without
+// clearing that intent or replaying it. Actual motion, UNKNOWN and foreign
+// leases still fail the separate guards above.
+func (s *Service) idleTargetIntentWriterLocked(ctx context.Context, r *actionsv1.IdleInteractionRequest) bool {
+	m := &s.targetMovement
+	return r.Owner == "exploration" && m.writerSession == r.SessionId && m.writerSelf == r.SelfGuid &&
+		m.writerEpoch != 0 && m.writerEpoch == s.hostEncounterEpoch && s.hasPolicyEncounterAccessLocked(ctx)
 }
 
 func (s *Service) acceptedFlightpathIdleCandidateLocked(r *actionsv1.IdleInteractionRequest) bool {

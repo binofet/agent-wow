@@ -22,6 +22,9 @@ import (
 // Each fresh Lua decision advances the route once; Tick cannot author a move.
 type targetMovementIntent struct {
 	view             actionsv1.TargetMovementState
+	writerSession    string
+	writerSelf       uint64
+	writerEpoch      uint64
 	until            time.Time
 	nav              followNavigation
 	constraintTarget position
@@ -87,6 +90,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		movement.nav.Reset()
 	}
 	movement.view = actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId, RangeYards: r.RangeYards, Behind: r.Behind, RequireLos: r.RequireLos, MinRangeYards: r.MinRangeYards, ClearanceYards: r.ClearanceYards, ClearanceTargetGuids: append([]uint64(nil), r.ClearanceTargetGuids...)}
+	movement.writerSession, movement.writerSelf, movement.writerEpoch = s.sessionID, s.selfGUID, s.hostEncounterEpoch
 	movement.until = s.now().Add(encounterLeaseDuration)
 	if r.Stop {
 		movement.nav.Reset()

@@ -229,7 +229,7 @@ func (s *Service) GossipInteract(ctx context.Context, request *actionsv1.GossipR
 		return nil, status.Error(codes.ResourceExhausted, "gossip sequence exhausted")
 	}
 	idle := &actionsv1.IdleInteractionRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, VisitId: r.VisitId, Owner: "exploration", Token: r.Token}
-	if reason := s.idleInteractionGuardLocked(idle, s.now()); reason != "" {
+	if reason := s.idleInteractionGuardLocked(ctx, idle, s.now()); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	opcodeID, payload, err := g.payload(r)
@@ -268,7 +268,7 @@ func (s *Service) GossipInteract(ctx context.Context, request *actionsv1.GossipR
 		return nil, status.Error(codes.FailedPrecondition, "NPC or body changed after sight check")
 	}
 	now := s.now()
-	if reason := s.idleInteractionGuardLocked(idle, now); reason != "" {
+	if reason := s.idleInteractionGuardLocked(ctx, idle, now); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	if err := ctx.Err(); err != nil {
