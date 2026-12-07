@@ -64,11 +64,12 @@ class CompanionShell:
         self.workspace = Path(workspace).resolve()
         if not self.workspace.is_dir(): raise ShellError('developer_workspace_missing')
         self.identity = dict(sessionId=session_id, characterGuid=str(guid), workspace=str(self.workspace))
+        self.executor_sha256 = digest(Path(__file__).read_bytes())
         self.folder = Path(receipt_root) / 'shell' / digest(encoded(self.identity))
         self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def view(self):
-        return dict(**self.identity, sandboxed=False, environment='inherited host environment',
+        return dict(**self.identity, sandboxed=False, executorSourceSHA256=self.executor_sha256, environment='inherited host environment',
                     meaning='Commands edit the actual developer workspace. Shell exit is not a game effect; apply Lua through the existing policy CAS workflow.')
 
     def location(self, cwd):
@@ -111,6 +112,7 @@ class CompanionShell:
             current()
             record=dict(tool='shell_execute',**self.identity,requestId=request_id,operationId=operation_id,
                         argumentsSHA256=arguments,command=command,cwd=str(location),sandboxed=False,
+                        executorSourceSHA256=self.executor_sha256,
                         outcome='entered',replayAllowed=False,enteredAt=time.time(),gameEffectClaimed=False)
             # A durable intent precedes Popen. A later host cannot safely infer
             # that a child never started, and may only read this original entry.

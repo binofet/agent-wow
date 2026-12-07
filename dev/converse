@@ -3085,7 +3085,7 @@ class DirectBrain(AgentBrain):
                 raise OwnerInputPending("Fresh owner input is waiting")
             entered()
             serial[0] += 1
-            if name in ("workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "party_summon", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
+            if name in ("shell_execute", "workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "party_summon", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
                 mutation_entered[0] = True
                 record["mutationToolEntered"] = True
             identity = (self._generation['toolCustodyRequestId'] if literal_command is not None else self.last_request_id) + ":" + str(serial[0])
