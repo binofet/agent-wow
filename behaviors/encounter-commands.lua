@@ -763,8 +763,9 @@ local function on_event(event,current)
             observe_objective(state.leadObjective,obs)
             observe_refused_ranged_lane(state.leadObjective,obs)
         end
-        if state.session and state.session~=obs.sessionId or state.selfGuid and state.selfGuid~=obs.selfGuid or
-           state.pull and state.pull.visitId and state.pull.visitId~=obs.visitId then
+        if state.session and type(obs.sessionId)=="string" and #obs.sessionId>0 and state.session~=obs.sessionId or
+           state.selfGuid and guid(obs.selfGuid) and state.selfGuid~=obs.selfGuid or
+           state.pull and state.pull.visitId and guid(obs.visitId) and state.pull.visitId~=obs.visitId then
             retire_pull("body_or_visit_changed")
         end
         local self=(obs.players or {})[obs.selfGuid]
@@ -772,7 +773,12 @@ local function on_event(event,current)
             not (obs.navigation or {}).independent or nil
         if not lyceum_push(obs) or self and self.aliveKnown and not self.alive then state.lyceumPush=nil end
         if self and self.aliveKnown==true and self.alive==false then retire_pull("body_dead") end
-        state.session,state.visitId,state.selfGuid,state.mapId=obs.sessionId,obs.visitId,obs.selfGuid,obs.mapId
+        -- Missing identity is unknown, not evidence that an owned producer
+        -- moved to another body/visit. Keep its last positive scope.
+        if type(obs.sessionId)=="string" and #obs.sessionId>0 then state.session=obs.sessionId end
+        if guid(obs.visitId) then state.visitId=obs.visitId end
+        if guid(obs.selfGuid) then state.selfGuid=obs.selfGuid end
+        if type(obs.mapId)=="number" then state.mapId=obs.mapId end
     end
     if event.kind ~= "command" or type(event.value) ~= "table" then return true end
     local value = event.value

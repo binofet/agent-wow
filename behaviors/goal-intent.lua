@@ -153,7 +153,12 @@ function M.on_event(event,child_kind)
        c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback" or
        c.sessionId~=nil and c.sessionId~=g.sessionId or c.selfGuid~=nil and c.selfGuid~=g.selfGuid or
        c.visitId~=nil and c.visitId~=observation.visitId then return true end
-    local kind=child_kind and child_kind(c)
+    -- Standalone callers historically supply their own child views/handlers.
+    -- Keep that interface; the canonical session passes its actual resolver
+    -- so unsupported commands cannot partly execute in that composition.
+    local kind
+    if child_kind then kind=child_kind(c)
+    else kind=c.task=="lead_objective" and "objective" or c.task=="cast_spell" and "spell" or "task" end
     if not kind then
         g.lastPlannerRequest=p;g.lastRejectedChild={id=c.id,task=c.task,commandSequence=event.sequence}
         request(g,"unsupported_goal_child");return true

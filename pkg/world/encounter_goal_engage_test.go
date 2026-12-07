@@ -318,3 +318,34 @@ func TestOwnerGoalEngageRetiresOnlyOnObservedScopeOrDeath(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnerGoalEngageSurvivesMissingIdentityIngress(t *testing.T) {
+	for _, field := range []string{"session", "self", "visit"} {
+		t.Run(field, func(t *testing.T) {
+			p, o, source, first := ownerEngageFixture(t)
+			before := first.Output["engageIntent"]
+			gap := proto.Clone(o).(*actionsv1.EncounterObservationResponse)
+			switch field {
+			case "session":
+				gap.SessionId = ""
+			case "self":
+				gap.SelfGuid = 0
+			case "visit":
+				gap.VisitId = 0
+			}
+			// No decision during the gap: ingress alone must not erase intent.
+			observeSparseEncounter(t, p, gap)
+			out := p.decide(observeSparseEncounter(t, p, o)).Output
+			if !reflect.DeepEqual(before, out["engageIntent"]) || out["goalIntent"].(map[string]any)["phase"] != "playing" {
+				t.Fatal("missing ingress identity became a positive scope replacement", before, out)
+			}
+			if _, err := p.host.Reload(context.Background(), source, p.host.Status().Revision); err != nil {
+				t.Fatal(err)
+			}
+			out = p.decide(observeSparseEncounter(t, p, o)).Output
+			if !reflect.DeepEqual(before, out["engageIntent"]) {
+				t.Fatal("reload lost the retained owned engage after an observation gap", out)
+			}
+		})
+	}
+}
