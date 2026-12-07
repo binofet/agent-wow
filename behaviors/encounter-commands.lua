@@ -254,7 +254,10 @@ local function continue_refused_pull(o,op,receipt)
     -- receipts. Reopening the goal creates new operations, never a replay.
     local refusal={receipt=receipt,request=op and op.id,kind=op and op.kind or p.capability,
         target=p.target_guid,spell=p.spell_id,from=op and op.from or aim and aim.from,to=op and op.to or aim and aim.to}
-    if p.capability=="approach_target" then o.lastRejectedMovement=refusal
+    if p.capability=="approach_target" then
+        refusal.approach=op and op.approach
+        refusal.bodyPose,refusal.targetPose=op and op.bodyPose,op and op.targetPose
+        o.lastRejectedMovement=refusal
     else o.lastRejectedPull=refusal end
     o.operation=nil
     if not active then return true end -- cancellation/replaced scope remains authoritative
@@ -283,6 +286,31 @@ local function current_position_check(o,obs)
         end
         return check
     end
+end
+
+local function objective_route_refusal(o,obs)
+    local view=obs.targetMovement or {}
+    local phase=view.phase
+    if view.ready==true or (phase~="creature_clearance_route_unavailable" and phase~="range_band_route_unavailable" and
+       phase~="positioning_route_unavailable" and phase~="rear_route_blocked_by_creature_clearance") or
+       not movement or not movement.matches_target_request then return end
+    local check=current_position_check(o,obs)
+    if check and known_unwritten_position_check(check.receipt) and
+       movement.matches_target_request(view,o.visitId,o.selected,check.request) then
+        -- Installed older Core receipts omit the native result. This is a
+        -- current context notice only: keep that exact receipt/check intact.
+        return phase,check.receipt
+    end
+    local rejected=o.lastRejectedMovement
+    local r=rejected and rejected.receipt
+    local p=r and r.payload
+    if rejected and type(rejected.approach)=="table" and r and o.lastReceipt and
+       r.action_id==o.lastReceipt.action_id and guid(r.action_id) and definite_pull_refusal(r) and
+       p.capability=="approach_target" and p.phase==phase and p.native_movement_phase==phase and
+       p.self_guid==o.selfGuid and p.target_guid==o.selected and p.visit_id==o.visitId and
+       not changed_pose(rejected.bodyPose,(obs.players or {})[o.selfGuid],o.mapId) and
+       not changed_pose(rejected.targetPose,(obs.targets or {})[o.selected],o.mapId) and
+       movement.matches_target_request(view,o.visitId,o.selected,rejected.approach) then return phase,r end
 end
 
 -- A future pull can wait for ordinary healing/drinking without needing a
@@ -623,12 +651,25 @@ local function objective_status(frame,obs,out,busy,directive)
         not out.portalCatchup and not (out.consumable or {}).hold and self and
         self.movementKnown==true and self.moving~=true and (obs.targetMovement or {}).phase~="approaching" and
         ranged_objective_pose(self,obs,true)~=nil
+    local route_phase,route_receipt
+    local nav=obs.navigation or {}
+    if (reason=="waiting_for_checked_target_position" or reason=="waiting_for_stopped_body") and
+       not o.operation and #frame.pending==0 and readiness.ready and not busy and not out.action and not out.focusGuid and
+       not out.portalCatchup and not (out.consumable or {}).hold and self and self.movementKnown==true and self.moving~=true and
+       self.combatKnown==true and self.inCombat~=true and ranged_objective_pose(self,obs,true)~=nil and
+       obs.sessionId==o.sessionId and obs.selfGuid==o.selfGuid and obs.visitId==o.visitId and obs.mapId==o.mapId and
+       not nav.motionUnconfirmed and not (nav.movementOwner or {}).active and not (obs.recovery or {}).active and
+       not ((obs.interaction or {}).owner and obs.interaction.owner~="") then
+        route_phase,route_receipt=objective_route_refusal(o,obs)
+        if route_phase then reason="waiting_for_route_alternative" end
+    end
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
         partyReadiness=readiness,
-        goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked) and "blocked" or nil,
+        goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked or route_phase) and "blocked" or nil,
+        movementReceipt=route_receipt,
         reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or
-            area_blocked and "leader_outside_authorized_objective_area" or nil}
+            area_blocked and "leader_outside_authorized_objective_area" or route_phase}
 end
 
 local function body_input(frame,obs,out,other_task,task_active)

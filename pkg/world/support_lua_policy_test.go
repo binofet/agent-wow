@@ -78,11 +78,12 @@ func TestLuaSupportApproachesAndUsesTheOwnedCorpse(t *testing.T) {
 	}
 }
 
-func TestEncounterResurrectionPositionsTheCasterForThePatient(t *testing.T) {
+func TestEncounterResurrectionChecksTheNeededCorpseApproach(t *testing.T) {
 	p := newFallbackPolicyTest(t, "")
 	obs := supportResObservation()
 	const corpse = uint64(0xf101000000000035)
 	obs.Support.Resurrections[0].CastTargetGuid = corpse
+	obs.Support.Resurrections[0].Ready = false // This test exercises an actual needed approach.
 	// The selected older GM feed omits completeness and directional reaction.
 	obs.NearbyCreaturesComplete = false
 	own, patient := obs.Players[fallbackGUID(fallbackSelf)], obs.Players[fallbackGUID(fallbackLeader)]
@@ -106,7 +107,7 @@ func TestEncounterResurrectionPositionsTheCasterForThePatient(t *testing.T) {
 			t.Fatalf("caster must withdraw from the patient's potential attacker: %v", a)
 		}
 	}
-	check() // Normal option is already ready. The caster is out of combat three yards from the mob.
+	check() // The unready corpse approach still respects the patient's potential attacker.
 	mob.FactionTemplateHostileToSelf = proto.Bool(false)
 	mob.Attackable = false // Missing/negative targetability does not say whether it can attack the patient.
 	check()                // A later adapter can report a neutral caster reaction for the same patient hazard.
@@ -125,6 +126,7 @@ func TestEncounterResurrectionPositionsTheCasterForThePatient(t *testing.T) {
 	check()
 	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: corpse, VisitId: obs.VisitId, RangeYards: 30, MinRangeYards: 22.5,
 		RequireLos: true, ClearanceTargetGuids: []uint64{fallbackNPC}, ClearanceYards: 20, Ready: true, Phase: "in_position"}
+	obs.Support.Resurrections[0].Ready = true
 	cast := p.decide(p.observe(obs))
 	if a, _ := cast.Output["action"].(map[string]any); a["capability"] != "resurrect" || a["targetGuid"] != fallbackGUID(fallbackLeader) || a["castTargetGuid"] != fallbackGUID(corpse) {
 		t.Fatalf("clear stationary caster, exact native range/LOS and patient: %v", a)
@@ -139,6 +141,7 @@ func TestEncounterResurrectionPositionsTheCasterForThePatient(t *testing.T) {
 	patient.Alive = proto.Bool(false)
 	options[0].CastTargetGuid = fallbackLeader
 	obs.Support.Resurrections = options
+	options[0].Ready = false
 	if a := decide(); a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackLeader) || a["minRangeYards"] != 22.5 {
 		t.Fatalf("new death at the caster's feet reused the old landing: %v", a)
 	}

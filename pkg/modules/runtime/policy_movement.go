@@ -26,20 +26,23 @@ import (
 )
 
 type policyMovement struct {
-	self         uint64
-	stop         bool
-	body         bool
-	jump         bool
-	landing      bool
-	followsOwner bool
-	airborne     bool
-	idleBound    bool
-	unknown      bool
-	sequence     uint64
-	durationMs   uint32
-	surface      *policySurfaceInput
-	phase        string
-	detail       string
+	self           uint64
+	stop           bool
+	body           bool
+	jump           bool
+	landing        bool
+	followsOwner   bool
+	airborne       bool
+	idleBound      bool
+	unknown        bool
+	sequence       uint64
+	durationMs     uint32
+	surface        *policySurfaceInput
+	phase          string
+	detail         string
+	approachBound  bool
+	approachReady  bool
+	reconciliation bool
 }
 
 func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispatch, error) {
@@ -193,10 +196,58 @@ func (m *Manager) invokePolicyMovement(ctx context.Context, inst *instance, md m
 		}
 	}
 	m.policySpells.mu.Unlock()
+	if op.capability == "approach_target" && (outcome == behavior.ActionUnknown || op.movement.unknown || op.movement.reconciliation) {
+		// A refused route is distinct from an entered/unknown cleanup STOP.
+		// Keep that uncertainty owned by this action, including a written prefix.
+		payload["reconciliationRequired"] = true
+		if op.movement.unknown {
+			payload["transport_outcome_unknown"] = true
+		}
+		return behavior.ActionUnknown, payload
+	}
 	if outcome == behavior.ActionTransportAccepted || outcome == behavior.ActionUnknown {
 		outcome = behavior.ActionSettledUnverified
 	}
 	return outcome, payload
+}
+
+// The RPC reply is associated with this dispatch. Require its complete native
+// request echo and actual body before using its route result as a known fact.
+func (op *policySpell) observeApproachResult(req proto.Message, state *actionsv1.State) {
+	if op.capability != "approach_target" || op.movement == nil || req == nil || state == nil ||
+		req.ProtoReflect().Descriptor().FullName() != (&actionsv1.ApproachTargetRequest{}).ProtoReflect().Descriptor().FullName() {
+		return
+	}
+	wire, err := proto.Marshal(req)
+	if err != nil {
+		return
+	}
+	r := &actionsv1.ApproachTargetRequest{}
+	if proto.Unmarshal(wire, r) != nil || r.Stop || r.SessionId != op.origin.SessionID || r.SelfGuid != op.movement.self ||
+		state.SessionId != r.SessionId || state.SelfGuid != r.SelfGuid || r.TargetGuid != op.target || r.VisitId != op.encounterVisit {
+		return
+	}
+	v := state.TargetMovement
+	if v == nil || !proto.Equal(v, &actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId,
+		RangeYards: r.RangeYards, RequireLos: r.RequireLos, Behind: r.Behind, MinRangeYards: r.MinRangeYards,
+		ClearanceYards: r.ClearanceYards, ClearanceTargetGuids: r.ClearanceTargetGuids, Phase: v.Phase, Ready: v.Ready}) {
+		return
+	}
+	op.movement.approachBound = true
+	op.movement.approachReady = v.Ready
+	op.movement.phase = v.Phase
+	op.movement.reconciliation = state.MotionUnconfirmed
+}
+
+func (op *policySpell) approachRefusedBeforeWrite() bool {
+	if op.movement == nil || !op.movement.approachBound || op.movement.approachReady || op.attempted || op.written || op.movement.unknown || op.movement.reconciliation {
+		return false
+	}
+	switch op.movement.phase {
+	case "creature_clearance_route_unavailable", "range_band_route_unavailable", "positioning_route_unavailable", "rear_route_blocked_by_creature_clearance":
+		return true
+	}
+	return false
 }
 
 func routeScopeBound(scope *modv1.TransportScope) bool {
@@ -300,10 +351,14 @@ func (op *policySpell) movementPayload(phase string, written bool) map[string]an
 	if op.movement.body && op.movement.phase != "" {
 		phase = op.movement.phase
 	}
-	return map[string]any{"capability": op.capability, "phase": phase, "self_guid": strconv.FormatUint(op.movement.self, 10),
+	payload := map[string]any{"capability": op.capability, "phase": phase, "self_guid": strconv.FormatUint(op.movement.self, 10),
 		"target_guid": strconv.FormatUint(op.target, 10), "visit_id": strconv.FormatUint(op.encounterVisit, 10),
 		"sequence_id":       strconv.FormatUint(op.movement.sequence, 10),
 		"transport_written": written, "effect_observed": false, "detail": op.movement.detail}
+	if op.movement.approachBound {
+		payload["native_movement_phase"] = op.movement.phase
+	}
+	return payload
 }
 
 func (op *policySpell) matchesMovementPacket(code uint32, body []byte) bool {
