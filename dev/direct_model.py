@@ -540,7 +540,9 @@ class _ChatStream:
             if 'role' in delta and delta['role']!='assistant':raise ModelError('provider_stream_invalid_role')
             for key in ('content','reasoning','reasoning_content'):
                 text=delta.get(key)
-                if text is not None and not isinstance(text,str):raise ModelError('provider_stream_invalid_text')
+                if text is not None and not isinstance(text,str):
+                    if key=='content':raise ModelError('provider_stream_invalid_text')
+                    continue  # Unknown diagnostic metadata cannot veto the response.
                 if text:
                     self.message[key]=self.message.get(key,'')+text
                     events.append(dict(kind='provider_text' if key=='content' else 'provider_reasoning',text=text,field=key,source='provider'))
@@ -1223,9 +1225,10 @@ class DirectModel:
         if isinstance(self.local_token_counter, LMStudioPromptCounter):
             audit['meter'] = copy.deepcopy(self.local_token_counter.last_measurement)
         self.last_receipt["promptBudget"] = copy.deepcopy(audit)
-        self._emit('provider_context',requestIndex=self.last_receipt['httpRequests']+1,source='sdk_tool_aware_template' if isinstance(self.local_token_counter,LMStudioPromptCounter) else 'configured_token_counter',
-                   contextUsedTokens=tokens,configuredLimitTokens=self.local_prompt_token_limit,contextWindowTokens=None,
-                   tokenCountKnown=tokens is not None,payloadBytes=size,payloadSHA256=audit['exactPayloadSHA256'])
+        if callable(getattr(self,'_telemetry_callback',None)):
+            self._emit('provider_context',requestIndex=self.last_receipt.get('httpRequests',0)+1,source='sdk_tool_aware_template' if isinstance(self.local_token_counter,LMStudioPromptCounter) else 'configured_token_counter',
+                       contextUsedTokens=tokens,configuredLimitTokens=self.local_prompt_token_limit,contextWindowTokens=None,
+                       tokenCountKnown=tokens is not None,payloadBytes=size,payloadSHA256=audit['exactPayloadSHA256'])
         if not fits(size, tokens):
             raise ModelError("local_prompt_protected_floor_exceeds_budget")
         return payload(), audit
