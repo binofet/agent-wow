@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -321,24 +322,82 @@ func TestGoToReplansAfterBoundStartChanges(t *testing.T) {
 }
 
 func TestGoToUnknownTravelRetainsCustodyWithoutReplaying(t *testing.T) {
-	p := prepareGoTo(t, 15)
-	p.dispatch("plan_route_leg")
-	action := p.action("travel_to")
-	p.receipt(p.reserve(), action, nil, true)
-	p.step()
-	before, err := p.vm.State(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.vm.Reload(t.Context(), p.source, before.Status.Revision); err != nil {
-		t.Fatal(err)
-	}
-	p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
-	for range 3 {
-		out := p.step()
-		if out["action"] != nil || out["task"].(map[string]any)["phase"] != "reconcile_travel_to" || p.s.interactionToken == "" {
-			t.Fatal("unknown transport was replayed or cleanup was invented", out)
-		}
+	for _, outcome := range []behavior.ActionOutcome{behavior.ActionUnknown, behavior.ActionSettledUnverified} {
+		t.Run(string(outcome), func(t *testing.T) {
+			p := prepareGoTo(t, 15)
+			p.dispatch("plan_route_leg")
+			action := p.action("travel_to")
+			originalID := p.reserve()
+			// This retained fixture models a lost native reply, not proof of
+			// travel or arrival. The original receipt must remain unchanged.
+			p.receipt(originalID, action, nil, true)
+			p.step()
+			original := p.currentTask()
+			history, uncertain := original["history"], original["uncertain"]
+			lease := p.s.interactionToken
+			reload := func() {
+				t.Helper()
+				if _, err := p.vm.Reload(t.Context(), p.source, p.vm.Status().Revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reload()
+			p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+			stop := p.action("stop_movement")
+			requestID := p.decision.Output["actionRequestId"]
+			if requestID != "trip-1:cleanup-stop" || stop["sessionId"] != p.s.sessionID ||
+				stop["selfGuid"] != strconv.FormatUint(p.s.selfGUID, 10) || stop["targetGuid"] != stop["selfGuid"] ||
+				stop["visitId"] != strconv.FormatUint(p.f.world.VisitRevision, 10) || stop["rangeYards"] != float64(0) {
+				t.Fatal("cancel did not select a distinct bound self STOP", p.decision.Output)
+			}
+			stopID := p.reserve()
+			if stopID == originalID {
+				t.Fatal("cleanup reused the original travel reservation")
+			}
+			packets, methods := len(p.f.packets), len(p.methods)
+			reload()
+			if out := p.step(); out["action"] != nil {
+				t.Fatal("committed STOP was replayed before its reply", out)
+			}
+			// Match the normal STOP receipt surface: no returned State and no
+			// effect proof. Neither UNKNOWN nor known-unwritten can release it.
+			payload := map[string]any{"capability": "stop_movement", "policy_request_id": requestID,
+				"self_guid": stop["selfGuid"], "target_guid": stop["targetGuid"], "visit_id": stop["visitId"],
+				"sequence_id": "0", "phase": "transport_unconfirmed_no_retry", "transport_written": false, "effect_observed": false}
+			if _, err := p.vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+				SessionID: p.s.sessionID, ActionID: stopID, Outcome: outcome, Payload: payload}}); err != nil {
+				t.Fatal(err)
+			}
+			reload()
+			for range 3 {
+				out := p.step()
+				task := p.currentTask()
+				cleanup := task["travelCleanup"].(map[string]any)
+				archived := cleanup["original"].(map[string]any)
+				receipt := cleanup["receipt"].(map[string]any)
+				status := out["task"].(map[string]any)
+				if out["action"] != nil || status["phase"] != "destination_cleanup_needs_reconciliation" ||
+					status["goalStatus"] != "blocked" || status["uncertain"] != true || p.s.interactionToken != lease ||
+					!reflect.DeepEqual(task["history"], history) || !reflect.DeepEqual(task["uncertain"], uncertain) ||
+					!reflect.DeepEqual(archived["history"], history) || !reflect.DeepEqual(archived["uncertain"], uncertain) ||
+					cleanup["requestId"] != requestID || cleanup["entered"] != true || cleanup["proof"] != nil ||
+					receipt["action_id"] != strconv.FormatUint(stopID, 10) || receipt["outcome"] != string(outcome) ||
+					len(p.f.packets) != packets || len(p.methods) != methods {
+					t.Fatal("cleanup replayed travel/STOP, lost custody, or invented settlement", out, task)
+				}
+			}
+			state, err := p.vm.State(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantPending := 0
+			if outcome == behavior.ActionUnknown {
+				wantPending = 1
+			}
+			if len(state.Pending) != wantPending {
+				t.Fatal("cleanup rewrote its UNKNOWN reservation", state.Pending)
+			}
+		})
 	}
 }
 
