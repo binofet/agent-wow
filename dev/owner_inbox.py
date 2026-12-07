@@ -33,7 +33,7 @@ def _directory(path):
 
 def _open(path, flags):
     try:
-        fd = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except OSError:
         raise InboxError('private_inbox_file_unavailable') from None
     info = os.fstat(fd)
@@ -298,8 +298,11 @@ def public_view(state_dir):
                 activity['error'] = reason
             run={}
             if (folder/'run.json').exists():
-                observed=_json(folder/'run.json')
-                if observed.get('binding')==_binding(folder):run={k:v for k,v in observed.items() if k!='binding'}
+                try:
+                    observed=_json(folder/'run.json')
+                    if observed.get('binding')==_binding(folder):run={k:v for k,v in observed.items() if k!='binding'}
+                except (InboxError,OSError,ValueError):run=dict(phase='unavailable',error='diagnostic_snapshot_unavailable')
+            if status.get('ownerRunError')=='diagnostic_publication_unavailable':run['error']='diagnostic_publication_unavailable'
             return dict(binding=binding, messages=list(messages.values()), activity=activity,
                 status=dict(running=running, phase=phase),run=run)
     except InboxError as error:

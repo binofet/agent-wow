@@ -197,6 +197,17 @@ class OwnerInboxTests(unittest.TestCase):
         safe,redactions,omissions=inbox._display_value({str(i):list(range(256)) for i in range(16)},budget=128)
         self.assertLessEqual(len(json.dumps(safe,ensure_ascii=False).encode()),128)
         self.assertTrue(omissions)
+    def test_bad_or_fifo_diagnostic_snapshot_cannot_hide_authoritative_chat(self):
+        import time
+        receipt=self.submit('Chat survives a bad optional display file.')
+        path=self.state/'owner-inbox'/'run.json';path.write_text('{bad');path.chmod(0o600)
+        view=inbox.public_view(self.state)
+        self.assertEqual(view['binding'],self.binding);self.assertEqual(view['messages'][0]['id'],receipt['requestId'])
+        self.assertEqual(view['run']['error'],'diagnostic_snapshot_unavailable')
+        path.unlink();os.mkfifo(path,0o600)
+        start=time.monotonic();view=inbox.public_view(self.state)
+        self.assertLess(time.monotonic()-start,.5)
+        self.assertEqual(view['binding'],self.binding);self.assertTrue(view['status']['running'])
     def test_invalid_prompt_and_request_are_not_journaled(self):
         for text in ('','   ','x'*32769):
             with self.assertRaises(inbox.InboxError):self.submit(text)

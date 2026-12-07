@@ -4886,6 +4886,7 @@ class Conversation:
         self.owner_reply_serial=0
         self.owner_reply_last=None
         self.owner_run=None
+        self.owner_run_error=False
         if self.owner_goal_path is not None:
             if not isinstance(brain,DirectBrain):raise ConversationError('External owner goals require DirectBrain')
             try:self.owner_goal=parse_goal(read_json(self.owner_goal_path),self.character_guid)
@@ -4936,9 +4937,14 @@ class Conversation:
         try:
             if self.owner_run is None:self.owner_run=owner_inbox.RunPublisher(self.brain.state_dir,self.inbox_binding())
             self.owner_run.emit(event)
+            if self.owner_run_error:
+                self.owner_run_error=False
+                self._status_callback(ownerRunError=None,**self.status_identity())
         except Exception:
-            try:self._status_callback(ownerRunError='diagnostic_publication_unavailable',**self.status_identity())
-            except Exception:pass
+            if not self.owner_run_error:
+                self.owner_run_error=True
+                try:self._status_callback(ownerRunError='diagnostic_publication_unavailable',**self.status_identity())
+                except Exception:pass
 
     def owner_feedback_waiting(self):
         if not self.owner_inbox_enabled or not self.owner_inbox_initialized:return False
