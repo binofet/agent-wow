@@ -211,6 +211,10 @@ func (m *Manager) writePolicyScopedMovement(ctx context.Context, token, sessionI
 	registry.mu.Lock()
 	follows, route, _ := modcb.IncomingRouteBodyInput(ctx)
 	op := registry.active[token]
+	// A distinct explicit STOP may carry the native travel scope it is
+	// cleaning up. Native admission binds the World visit; the physical
+	// writer validates its independent Core scope. This grants only STOP.
+	explicitStop := op != nil && op.capability == "stop_movement" && op.movement != nil && op.movement.stop
 	hull, birth, packets, validHull, hasHull := modcb.IncomingRouteHull(ctx)
 	visit, sequence, selection := modcb.IncomingSurfaceBodySelection(ctx)
 	surface := route && !follows && hasHull && validHull && selection && visit != 0 && sequence != 0 && op != nil && op.capability == "move_body" && op.encounterVisit == visit && op.movement != nil && op.movement.sequence == sequence && op.movement.body && !op.movement.followsOwner
@@ -219,13 +223,13 @@ func (m *Manager) writePolicyScopedMovement(ctx context.Context, token, sessionI
 		registry.mu.Unlock()
 		return true, modcb.PacketNotDispatchedError("route frame is outside the active travel dispatch")
 	}
-	if op == nil || op.movement == nil || !surface && !op.movement.idleBound && !op.movement.landing && !(op.capability == "release_interaction" && op.movement.stop) {
+	if op == nil || op.movement == nil || !surface && !op.movement.idleBound && !op.movement.landing && !explicitStop && !(op.capability == "release_interaction" && op.movement.stop) {
 		registry.mu.Unlock()
 		return false, nil
 	}
 	movement := op.movement
 	allowed := surface || (movement.idleBound || movement.landing) && op.capability == "move_body" && movement.body || movement.idleBound && op.capability == "travel_to" && !movement.body ||
-		op.capability == "release_interaction" && movement.stop
+		explicitStop || op.capability == "release_interaction" && movement.stop
 	attempt := modcb.IncomingMovementAttempt(ctx)
 	if !op.admitted || !allowed || (movement.landing || route) && attempt == "" ||
 		op.origin.Writer != "lua" || op.origin.ActionID == "" || op.origin.SessionID != sessionID || op.origin.Module != module || module != actionsModule ||
@@ -258,7 +262,7 @@ func (m *Manager) writePolicyScopedMovement(ctx context.Context, token, sessionI
 			ctx = modsession.WithSelfBodyInput(ctx)
 		}
 		origin.MovementAttempt = attempt
-	} else if movement.idleBound && op.capability == "travel_to" || op.capability == "release_interaction" && movement.stop {
+	} else if movement.idleBound && op.capability == "travel_to" || explicitStop || op.capability == "release_interaction" && movement.stop {
 		// Keep the exact identity on a strictly scoped ground step or owed
 		// STOP. This does not qualify its source to advance before writing.
 		origin.MovementAttempt = attempt

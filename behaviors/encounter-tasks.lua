@@ -75,7 +75,7 @@ local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
         targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
         anchor=task.returnAnchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival}
-    if task.kind=="enter_instance" or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
+    if task.kind=="enter_instance" or task.kind=="go_to" and task.travelCleanup or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
 end
@@ -1117,7 +1117,10 @@ function M.commit(view,chosen)
         elseif chosen.capability=="stop_movement" then view.task.stopIssued=true end
     end
     if view and view.task and destination_task(view.task.kind) and instance_entry then
-        return instance_entry.commit(view.task,chosen)
+        -- Defense may win the scheduler while this task retains travel
+        -- uncertainty. Its separate press is not the destination's operation.
+        if chosen==view.action then return instance_entry.commit(view.task,chosen) end
+        return
     end
     if view and view.task and chosen and chosen.capability=="movement_owner" and chosen.owner=="task:"..view.task.id then
         view.task.operation={mode=chosen.mode,owner=chosen.owner,leaseMs=chosen.leaseMs,

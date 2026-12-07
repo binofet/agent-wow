@@ -82,7 +82,7 @@ function eventItem(event){
 function toolItem(group){
   const rows=group.rows,start=rows.find(row=>row.kind==='shell_start')||rows.find(row=>row.kind==='tool_start')||rows[0];const end=[...rows].reverse().find(row=>['shell_exit','tool_end','tool_error','shell_receipt'].includes(row.kind));const shell=rows.some(row=>String(row.kind).startsWith('shell_'));const name=shell?'Shell':title(start.name||'Tool');
   const status=end?(known(end.exitStatus)||typeof end.exitStatus==='number'?'Exit '+end.exitStatus:title(end.status||end.outcome||end.kind)):title(start.status||'running');
-  const key='tool:'+group.key,collapsed=!shell&&start.name==='read_observation';
+  const key='tool:'+group.key,collapsed=!shell&&['read_observation','policy_input'].includes(start.name);
   const make=()=>{const item=details(key,name,status,'',!collapsed);item.populate(()=>{const command=start.command||rows.find(row=>row.command)?.command;
   if(command){const line=node('div','shell-command');line.append(node('code','',command));const copy=node('button','copy','Copy');copy.type='button';copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(command);copy.textContent='Copied'}catch{copy.textContent='Unavailable'}});line.append(copy);item.body.append(line)}
   if(start.cwd)item.body.append(node('p','event-note',start.cwd));
