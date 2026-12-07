@@ -74,7 +74,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || r.VisitId != s.encounterVisit.revision || !s.admitsPolicyEncounterLocked(ctx, w) {
 		return nil, status.Error(codes.FailedPrecondition, "current observed visit and its Lua writer required")
 	}
-	if safeSelfCombat(w, s.selfGUID) != "" || s.clientControlLost || s.clientControlRestoring || !s.refreshPositionLocked(w) || s.state.MotionUnconfirmed {
+	if safeSelfCombat(w, s.selfGUID) != "" || s.clientControlLost || s.clientControlRestoring || !s.refreshPositionLocked(w) || !r.Stop && s.state.MotionUnconfirmed {
 		return nil, status.Error(codes.FailedPrecondition, "current controllable own ground position required")
 	}
 	ctx = modcb.ForwardPolicySpell(ctx)
@@ -95,7 +95,13 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	if r.Stop {
 		movement.nav.Reset()
 		movement.view.Phase = "stopped"
-		movement.view.Ready = s.stopLocked(ctx)
+		// A distinct STOP owns a new cleanup attempt, not a replay of the
+		// uncertain trip. The common explicit-stop path still validates its
+		// current physical source and restores uncertainty if it cannot stop.
+		movement.view.Ready = s.explicitStopLocked(ctx)
+		if !movement.view.Ready {
+			movement.view.Phase = "movement_stop_unconfirmed"
+		}
 		return s.stateLocked(), nil
 	}
 	if s.bodyMoving || s.state.CastPending || s.state.Traveling || s.state.InteractionOwner != "" || s.recovery.state.Active {
