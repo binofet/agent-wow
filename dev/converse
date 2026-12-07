@@ -37,6 +37,8 @@ import urllib.request
 import uuid
 
 
+from owner_goal import ExternalOwnerRequest, GoalError, parse_goal, goal_identity, request_key
+
 ROOT = Path(__file__).resolve().parent.parent
 _gm_task_spec=importlib.util.spec_from_file_location("gm_tasks",ROOT/"dev/gm_tasks.py")
 gm_tasks=importlib.util.module_from_spec(_gm_task_spec)
@@ -2654,6 +2656,10 @@ class AgentBrain:
                 and development.get('enabled') is True and development.get('directDevelopment') is True
                 and development.get('workspace')==str(self.developer_workspace)
                 and callable(request.owned_learning_check))
+        if isinstance(request,dict) and request.get('source')=='external_owner':
+            allowed=(type(request) is ExternalOwnerRequest and isinstance(development,dict)
+                and development.get('enabled') is True and development.get('directDevelopment') is True
+                and development.get('workspace')==str(self.developer_workspace) and callable(request.owned_goal_check))
         if not allowed: return False
         try:
             guid, owner = integer(development.get("selfGuid",0)), integer(development.get("ownerGuid",0))
@@ -2663,6 +2669,8 @@ class AgentBrain:
                 and str(guid)==state.get("character",{}).get("guid")
                 and isinstance(sid,str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}",sid) is not None
                 and (request["source"]!="owner" or str(owner)==request.get("senderGuid")))
+            if current and request['source']=='external_owner':
+                return request.owned_goal_check(guid,sid,development['rpcUrl'],request.get('goalRequestKey'))
             if current and request['source']=='combat_review':
                 return request.owned_review_check(guid, sid, development['rpcUrl'], request.get('reviewKey'))
             if current and request['source']=='spell_learning':
@@ -2886,11 +2894,11 @@ class DirectBrain(AgentBrain):
         request = state.get("current_request", {})
         request = request if isinstance(request, dict) else {}
         developer = self.development_enabled(state)
-        if request.get("source") in ("mission_fault", "combat_review", "spell_learning") and not developer:
+        if request.get("source") in ("mission_fault", "combat_review", "spell_learning", "external_owner") and not developer:
             raise ConversationError("Internal developer binding changed")
         allow_gm = (self.character_name.casefold() == "lotharen" and request.get("source") == "owner"
                     and state.get("gm_controls_available") is True)
-        allow_silent = request.get("social_only") is True or request.get("source") == "initiative" or developer and (request.get("source") in ("combat_review", "spell_learning")
+        allow_silent = request.get("social_only") is True or request.get("source") == "initiative" or developer and (request.get("source") in ("combat_review", "spell_learning", "external_owner")
             or request.get("source") == "party_agent" and request.get("verifiedPeer") is True
             and request.get("developmentWhisper") is True)
         emotes = supported_emotes(state)
@@ -4815,7 +4823,7 @@ class BuddyControls:
 
 
 class Conversation:
-    def __init__(self, rpc, brain, player_guid=3, status=lambda **kw: None, stopped=lambda: False, player_name="Joel", controls=None, banter_seconds=0, character_name="Arlen", character_class="priest", character_guid=1, party_agents=None, resume_whispers=False, continue_owner_whisper=None, poll_seconds=1, peer_banter=False):
+    def __init__(self, rpc, brain, player_guid=3, status=lambda **kw: None, stopped=lambda: False, player_name="Joel", controls=None, banter_seconds=0, character_name="Arlen", character_class="priest", character_guid=1, party_agents=None, resume_whispers=False, continue_owner_whisper=None, poll_seconds=1, peer_banter=False, owner_goal=None):
         self.rpc, self.brain, self.player_guid, self._status_callback = rpc, brain, player_guid, status
         self.cursor = 0
         self.session_id = ""
@@ -4851,6 +4859,18 @@ class Conversation:
         self.combat_review_active = None
         self.combat_reviewed = set()
         self.spell_learning_active=None
+        self.owner_goal_path=Path(owner_goal) if owner_goal is not None else None
+        self.owner_goal=None
+        self.owner_goal_turn=None
+        if self.owner_goal_path is not None:
+            if not isinstance(brain,DirectBrain):raise ConversationError('External owner goals require DirectBrain')
+            try:self.owner_goal=parse_goal(read_json(self.owner_goal_path),self.character_guid)
+            except GoalError as error:raise ConversationError(str(error)) from None
+            prior=read_json(Path(brain.state_dir)/'external-owner-goal.json')
+            identity=request_key(self.owner_goal,'commission')
+            if prior and prior.get('identitySHA256')!=identity:
+                raise ConversationError('External owner goal state belongs to another commission; use its own state directory')
+            if not prior:write_json(Path(brain.state_dir)/'external-owner-goal.json',dict(identitySHA256=identity,phase='active'))
 
     def status_identity(self):
         # Core and Chat have distinct session identifiers. Publish only facts
@@ -4872,7 +4892,7 @@ class Conversation:
 
     def development_context(self, source, peer_verified=False):
         workspace = getattr(self.brain,"developer_workspace",None)
-        if workspace is None or source not in ("owner","party_agent","mission_fault","combat_review","spell_learning") or (source=="party_agent" and not peer_verified):
+        if workspace is None or source not in ("owner","party_agent","mission_fault","combat_review","spell_learning","external_owner") or (source=="party_agent" and not peer_verified):
             return {"enabled":False}
         controls = self.controls
         actions = getattr(controls,"actions",{})
@@ -5217,12 +5237,19 @@ class Conversation:
                 if result.get("sessionId") != bound_chat:
                     interrupt_reason[0] = "chat_body_changed"
                     self.reset_body(); return True
-                if self.owner_message_waiting(result):return True
+                if self.owner_message_waiting(result):
+                    if self.owner_goal_turn is not None:self.stop_owner_goal('newer_owner_input')
+                    return True
                 if still_current is not None:
                     if self.combat_review_peer_waiting(result):
                         interrupt_reason[0] = "peer_input_waiting"
                         return True
                     if not still_current():
+                        if self.owner_goal_turn is not None:
+                            try:
+                                value=parse_goal(read_json(self.owner_goal_path),self.character_guid)
+                                if value['status']=='cancelled':self.stop_owner_goal('external_owner_cancel')
+                            except GoalError:pass
                         interrupt_reason[0] = "owned_body_changed"
                         return True
                 return False
@@ -5299,6 +5326,10 @@ class Conversation:
                     if callable(prepare): context['followPrepare'] = prepare
             except ConversationError:
                 pass  # Conversation remains available; no ordinary mutation tool is granted.
+        if type(request) is ExternalOwnerRequest and request.get('source')=='external_owner':
+            if self.external_goal_current(self.character_guid,sid,getattr(self.rpc,'url',None),request.get('goalRequestKey')):
+                context.update(sessionId=sid,rpcUrl=self.rpc.url,
+                    ownerAllowed=lambda: self.external_goal_current(self.character_guid,sid,self.rpc.url,request.get('goalRequestKey')))
         if tool_request_id is not None:context['toolCustodyRequestId'] = tool_request_id
         if preflight_resume is not None:context['preflightResume'] = copy.deepcopy(preflight_resume)
         if literal_gm is not None:
@@ -5394,6 +5425,132 @@ class Conversation:
                 text=str(error);outcome='send_unconfirmed'
         self.status(lastGmCommand={"outcome": outcome, "sessionId": game_session, "cursor": self.cursor})
         self.send_reply({"text": text, "emote": "NONE"}, channel, target_guid=sender, history_key=history_key)
+
+    def external_goal_current(self,guid,sid,url,key):
+        if (self.owner_goal is None or self.owner_goal_turn!=key or guid!=self.character_guid or
+                sid!=self.owner_goal['sessionId'] or url!=getattr(self.rpc,'url',None) or self.stopped()):return False
+        try:
+            current=parse_goal(read_json(self.owner_goal_path),self.character_guid)
+            state=read_json(Path(self.brain.state_dir)/'external-owner-goal.json')
+            if goal_identity(current)!=goal_identity(self.owner_goal) or current['status']!='active' or state.get('phase')!='active':return False
+            native=self.rpc.call('session.describe',{},timeout=.5)
+            if native.get('sessionId')!=sid or str(native.get('characterGuid'))!=str(guid):return False
+            if not self.same_body(timeout=.5):
+                self.stop_owner_goal('newer_owner_input_or_chat_boundary');return False
+            return True
+        except (ConversationError,GoalError):return False
+
+    def owner_goal_event(self,value,key):
+        # Reuse the maintained fsync-before-entry once journal. A lost send
+        # acknowledgement never licenses replay of this original delivery.
+        goal=self.owner_goal;folder=Path(self.brain.state_dir)/'external-goal-deliveries'
+        if reserve_mission_fault(folder,self.character_guid,self.rpc.url,key)!='reserved':return 'already_reserved'
+        try:
+            native=self.rpc.call('session.describe',{},timeout=.5)
+            if native.get('sessionId')!=goal['sessionId'] or str(native.get('characterGuid'))!=goal['selfGuid']:
+                finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'not_started');return 'body_changed'
+            methods=[*native.get('methods',[]),*native.get('hostMethods',[])]
+            if not any(row.get('name')=='session.send_event' and row.get('effect')=='mutation' for row in methods):
+                finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'not_started');return 'policy_input_unavailable'
+            result=self.rpc.call('session.send_event',dict(sessionId=goal['sessionId'],characterGuid=goal['selfGuid'],kind='command',value=value))
+            if (result.get('status')!='queued' or result.get('sessionId')!=goal['sessionId'] or
+                    str(result.get('characterGuid'))!=goal['selfGuid'] or integer(result.get('sequence',0))<=0):
+                raise ConversationError('External goal input acknowledgement is unconfirmed')
+            finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'model_returned')
+            return 'queued'
+        except Exception:
+            finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown')
+            raise
+
+    def stop_owner_goal(self,reason):
+        if self.owner_goal is None:return
+        path=Path(self.brain.state_dir)/'external-owner-goal.json';state=read_json(path)
+        if state.get('phase')!='active':return
+        state.update(phase='cancelled',reason=reason);write_json(path,state)
+        goal=self.owner_goal
+        value=dict(task='goal_stop',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
+            sessionId=goal['sessionId'],selfGuid=goal['selfGuid'])
+        outcome=self.owner_goal_event(value,request_key(goal,'cancel'))
+        self.status(ownerGoalPhase='cancelled',ownerGoalCancellationDelivery=outcome)
+
+    def service_owner_goal(self):
+        if self.owner_goal is None or not self.session_id:return False
+        goal=self.owner_goal;path=Path(self.brain.state_dir)/'external-owner-goal.json'
+        try:current=parse_goal(read_json(self.owner_goal_path),self.character_guid)
+        except GoalError as error:raise ConversationError(str(error)) from None
+        if goal_identity(current)!=goal_identity(goal):raise ConversationError('External goal identity changed; no prior authority reused')
+        if current['status']=='cancelled':self.stop_owner_goal('external_owner_cancel');return True
+        if read_json(path).get('phase')!='active':return False
+        development=self.development_context('external_owner')
+        if not development.get('enabled'):return False
+        if development['sessionId']!=goal['sessionId']:
+            state=read_json(path);state.update(phase='body_changed');write_json(path,state)
+            self.status(ownerGoalPhase='body_changed');return False
+        identity=dict(sessionId=goal['sessionId'],characterGuid=goal['selfGuid'])
+        view=self.rpc.call('session.policy_state',identity,timeout=.5)
+        if view.get('sessionId')!=goal['sessionId'] or str(view.get('characterGuid'))!=goal['selfGuid']:
+            raise ConversationError('External goal policy body changed')
+        publication=((view.get('checkpoint') or {}).get('data') or {}).get('goalIntent')
+        if not isinstance(publication,dict) or publication.get('version')!=1:
+            self.status(ownerGoalPhase='goal_handler_unavailable');return False
+        output=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent')
+        if not isinstance(output,dict):
+            self.status(ownerGoalPhase='waiting_for_goal_observation');return False
+        if output.get('phase')=='uncommissioned':
+            if output.get('sessionId')!=goal['sessionId'] or output.get('selfGuid')!=goal['selfGuid'] or not str(output.get('visitId','')).isdecimal() or int(output['visitId'])<=0:
+                self.status(ownerGoalPhase='waiting_for_bound_goal_observation');return False
+            value=dict(goal_identity(goal),task='goal_intent');value.pop('version',None)
+            self.status(ownerGoalPhase='delivering',ownerGoalDelivery=self.owner_goal_event(value,request_key(goal,'initial')))
+            return True
+        if (output.get('id')!=goal['id'] or output.get('sessionId')!=goal['sessionId'] or
+                output.get('selfGuid')!=goal['selfGuid'] or output.get('originalRequestRef')!=goal['originalRequestRef'] or output.get('originalRequestSHA256')!=goal['originalRequestSHA256']):
+            raise ConversationError('Lua goal acknowledgement differs from original commission')
+        self.status(ownerGoalPhase=output.get('phase'),ownerGoalId=goal['id'])
+        if output.get('phase') in ('complete','cancelled','body_changed'):
+            state=read_json(path);state.update(phase=output['phase'],criterionObserved=output.get('missionCompletionVerified') is True);write_json(path,state);return False
+        planner=output.get('plannerRequest')
+        if not isinstance(planner,dict) or not isinstance(planner.get('id'),str) or not isinstance(planner.get('reason'),str):return False
+        key=request_key(goal,planner['id']);folder=Path(self.brain.state_dir)/'external-goal-turns'
+        self.owner_goal_turn=key
+        current_turn=lambda:self.external_goal_current(self.character_guid,goal['sessionId'],self.rpc.url,key)
+        if not current_turn():return False
+        if not self.same_body(timeout=.5):self.stop_owner_goal('newer_owner_input_or_chat_boundary');return False
+        if reserve_mission_fault(folder,self.character_guid,self.rpc.url,key)!='reserved':
+            self.status(ownerGoalPlannerPhase='original_turn_retained',ownerGoalPlannerRequest=planner['id']);return False
+        started=False
+        try:
+            if not current_turn():return True
+            state=dict(self.controls.context(),development=development,
+                character=dict(name=self.character_name,**{'class':self.character_class},guid=str(self.character_guid)),
+                owner_goal=copy.deepcopy(output),current_request=ExternalOwnerRequest(source='external_owner',
+                    originalRequestRef=goal['originalRequestRef'],goalRequestKey=key,controls_allowed=True,
+                    owned_goal_check=self.external_goal_current,repair_requests_allowed=False))
+            cue=dict(speaker='External owner commission (Codex; not game chat)',text=goal['purpose'])
+            cue['text']+=('\nOriginal human request reference: '+goal['originalRequestRef']+
+                '\nContinue this high-level purpose through your SAME canonical Lua. Lua plays continuously; choose purpose/next existing task, not manual pull-by-pull piloting. '+
+                'Read current policy/observations, then use policy_input with {task:"goal_plan",goalId:"'+goal['id']+'",originalRequestRef:<unchanged>,sessionId:<bound>,selfGuid:<bound>,plannerRequestId:"'+planner['id']+'",command:<one existing structured Lua task with unique id>}. '+
+                'The goal_plan atomically hands that command to the existing Lua stack. After repairing a blocked child, goal_plan with continueChild:true instead of command keeps that exact existing child. Keep every original pending/UNKNOWN receipt; never replay it. '+
+                'Missing behavior may be repaired with the existing owned policy CAS tools. Child completion requests another plan and does not prove a dungeon clear. '+
+                'Only the owner-supplied completion facts can finish this goal. If absent, report completion as unverified and preserve the purpose. '+
+                'Do not fabricate an in-game whisper, sender GUID, chat/emote, GM permission, or observed effect. No text-only tactical promise. This is internal planning; empty final text is permitted.')
+            started=True
+            self.status(phase='thinking',ownerGoalPlannerPhase='entered',ownerGoalPlannerRequest=planner['id'])
+            validate_reply(self.generate_reply([cue],state,still_current=current_turn,background=True,tool_request_id=key),allow_silent=True,natural=True)
+            if not current_turn():raise OwnerInputPending('External goal was interrupted by newer owner input or scope')
+            finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'model_returned')
+            if current_turn():
+                value=dict(task='goal_planner_result',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
+                    sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],plannerRequestId=planner['id'],outcome='returned')
+                self.owner_goal_event(value,request_key(goal,'returned:'+planner['id']))
+            self.status(phase='listening',ownerGoalPlannerPhase='returned',ownerGoalPlannerRequest=planner['id'])
+        except (Stopped,OwnerInputPending):
+            finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
+            raise
+        except Exception:
+            finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
+            raise
+        finally:self.owner_goal_turn=None
+        return True
 
     def refresh_controls(self):
         if not self.controls:
@@ -5539,6 +5696,7 @@ class Conversation:
             self.poll_shared_quest()
             self.status(phase="listening", cursor=self.cursor)
             if self.service_water_supply():return
+            if self.service_owner_goal():return
             if self.maybe_repair_mission():return
             if self.maybe_review_combat():return
             if self.maybe_review_learned_spells():return
@@ -5552,6 +5710,7 @@ class Conversation:
             return "PARTY" if entry["channel"] in ("PARTY", "PARTY_LEADER") else entry["channel"]
         owners = [entry for entry in selected if integer(entry["sender_guid"]) == self.player_guid]
         if owners:
+            self.stop_owner_goal('newer_owner_input')
             selected = owners
         peer = integer(selected[-1]["sender_guid"]) != self.player_guid
         sender = integer(selected[-1]["sender_guid"])
@@ -6621,6 +6780,7 @@ def main(argv=None):
                         help="Explicit Codex reasoning effort; omitted preserves the CLI default")
     parser.add_argument("--developer-workspace",type=Path,
                         help="Override the registered in-game Lua development worktree")
+    parser.add_argument("--owner-goal",type=Path,help="Explicit owned external commission JSON; exact current SID/GUID and original human request reference, never a fabricated whisper")
     parser.add_argument("--resume-whispers", action="store_true",
                         help="Handle the latest unanswered owner whisper in the current live chat body once")
     parser.add_argument("--continue-owner-whisper", "--continue-owner-request", dest="continue_owner_whisper", nargs=4, metavar=("CORE_SESSION", "CHAT_SESSION", "SEQUENCE", "ORIGINAL_REQUEST_ID"),
@@ -6641,6 +6801,8 @@ def main(argv=None):
         local_prompt_meter_sdk_timeout=args.local_prompt_meter_sdk_timeout).items() if value is not None}
     if local_limits and args.model_provider != 'local':
         parser.error('Local prompt/output limits require the local provider')
+    if args.owner_goal is not None and (args.command!='run' or args.model_provider not in ('local','openai','claude','gemini') or args.resume_whispers or args.continue_owner_whisper):
+        parser.error('External goals require a direct-model run and their own original request custody')
     if args.continue_owner_whisper is not None:
         try:owner_whisper_continuation(args.continue_owner_whisper)
         except ConversationError as error:parser.error(str(error))
@@ -6725,7 +6887,7 @@ def main(argv=None):
         controls = BuddyControls(rpc, args.player_name, args.character_class, args.owner_quest_context, args.character_guid,
                                  supply_state_dir=state, profile_identity=identity)
         conversation = Conversation(rpc, brain, args.player_guid, status, stopped, poll_seconds=args.poll_seconds,
-                                    controls=controls, banter_seconds=args.banter_seconds, peer_banter=args.peer_banter, player_name=args.player_name, character_name=args.character_name, character_class=args.character_class, character_guid=args.character_guid, party_agents=roster, resume_whispers=args.resume_whispers, continue_owner_whisper=args.continue_owner_whisper)
+                                    controls=controls, banter_seconds=args.banter_seconds, peer_banter=args.peer_banter, player_name=args.player_name, character_name=args.character_name, character_class=args.character_class, character_guid=args.character_guid, party_agents=roster, resume_whispers=args.resume_whispers, continue_owner_whisper=args.continue_owner_whisper,owner_goal=args.owner_goal)
         deadline = time.monotonic() + args.max_hours * 3600
         status()
         print(f"{args.character_name} ({args.character_class}) is listening for {args.player_name} and addressed roster party messages.", flush=True)
@@ -6747,7 +6909,8 @@ def main(argv=None):
                 while time.monotonic() < until and not stopped():
                     time.sleep(0.1)
         finally:
-            status(phase="stopped")
+            try:conversation.stop_owner_goal('host_stopped')
+            finally:status(phase="stopped")
         return 0
 
 

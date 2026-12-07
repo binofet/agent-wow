@@ -25,6 +25,7 @@ local spell_invocation = encounter_spell_invocation
 local transient_tasks = encounter_tasks
 local patrol_policy = encounter_patrol
 local flightpoint = encounter_flightpoint
+local goal_intent=encounter_goal_intent
 local intent = encounter_intent or {}
 if encounter_priors and encounter_priors.set_role then encounter_priors.set_role(intent.role) end
 local state = {bindings={}, defeated={}, controls={}, engaged={}}
@@ -70,6 +71,13 @@ local function host_can_decide(obs)
 end
 
 local function on_event(event)
+    if goal_intent then
+        local handled,child=goal_intent.on_event(event)
+        if handled then
+            if child then return on_event(child) end
+            return true
+        end
+    end
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
     if control_recovery and not control_recovery.on_event(event) then return false end
@@ -137,7 +145,7 @@ end
 
 local function export_state()
     local class_state=classes.export_state()
-    return {version=1, data={classPolicies=class_state,warrior=class_state.classes.warrior,controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
+    return {version=1, data={goalIntent=goal_intent and goal_intent.export_state(),classPolicies=class_state,warrior=class_state.classes.warrior,controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
                             selfMana=self_mana and self_mana.export_state(), commands=commands and commands.export_state(),
                             tasks=transient_tasks and transient_tasks.export_state(),
                             flightpoint=flightpoint and flightpoint.export_state(),
@@ -151,6 +159,11 @@ local function export_state()
 end
 
 local function import_state(checkpoint)
+    if checkpoint.data and checkpoint.data.goalIntent then
+        if goal_intent then
+            if not goal_intent.import_state(checkpoint.data.goalIntent) then return false end
+        elseif checkpoint.data.goalIntent.goal then return false end
+    end
     if checkpoint.version ~= 1 or type(checkpoint.data) ~= "table" then return false end
     if checkpoint.data.deathRecovery and (not death_recovery or not death_recovery.import_state(checkpoint.data.deathRecovery)) then return false end
     if checkpoint.data.buffs and (not buffs or not buffs.import_state(checkpoint.data.buffs)) then return false end
@@ -1480,7 +1493,12 @@ local function decide(frame)
     return out
 end
 
-return {decide=decide, on_event=on_event, export_state=export_state, import_state=import_state,
+local function decide_with_goal(frame)
+    local out=decide(frame)
+    if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out) end
+    return out
+end
+return {decide=decide_with_goal, on_event=on_event, export_state=export_state, import_state=import_state,
         movement_points=(type(intent.movement_points)=="function" or type(intent.cloud_points)=="function") and movement_points or nil,
         creature_clearances=encounter_movement_points and encounter_movement_points.creature_clearances,
         conversation_admission=encounter_conversation_admission and encounter_conversation_admission.decide,
