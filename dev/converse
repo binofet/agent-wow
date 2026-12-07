@@ -3166,7 +3166,6 @@ class DirectBrain(AgentBrain):
                     or not isinstance(row.get("text"), str) for row in incoming):
                 raise ConversationError("Current conversation input is invalid")
             messages = [{"role":"user", "content":row["text"]} for row in incoming]
-            debug_event(dict(kind='context_snapshot',value=dict(observations=prompt_state,publicInstructions=(self.developer_persona if developer else self.persona),ownerConsoleMessages=messages)))
             generation = self._generation
             binding = dict(provider=self.client.provider, model=self.model, baseURL=self.client.base_url,
                 sessionId=generation.get("sessionId"),
@@ -3178,6 +3177,7 @@ class DirectBrain(AgentBrain):
             transcript_path = self.state_dir / "api-conversations" / (hashlib.sha256(
                 conversation_key.encode("utf-8")).hexdigest() + ".json")
             schemas = tools.tool_schemas() if tools is not None else [context_tool_schema()]
+            debug_event(dict(kind='context_snapshot',value=dict(observations=prompt_state,publicInstructions=system.partition('\nCurrent observations and control state JSON:\n')[0],ownerConsoleMessages=messages,publicToolSchemas=schemas)))
             record["promptMetrics"].update(systemBytes=len(system.encode("utf-8")),
                 messagesBytes=len(encode(messages)), toolSchemaBytes=len(encode(schemas)))
             record["requestPreparedAtUnixMs"] = int(time.time()*1000)

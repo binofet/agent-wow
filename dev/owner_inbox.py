@@ -326,6 +326,11 @@ def _display_value(value, *, budget=65536, string_limit=RUN_TEXT_CHARS):
         if depth>10 or remaining[0]<=0:
             if len(omissions)<64:omissions.append(path)
             return '[omitted: display bound]'
+        if type(item) is float:
+            import math
+            if not math.isfinite(item):
+                if len(omissions)<64:omissions.append(path)
+                return None
         if item is None or type(item) in (bool,int,float):return item
         if isinstance(item,str):
             safe=_safe_text(item)
@@ -407,10 +412,11 @@ class RunPublisher:
     def context_snapshot(self,value):
         safe,redactions,omissions=_display_value(value,budget=1024*1024,string_limit=65536)
         text=json.dumps(safe,ensure_ascii=False,indent=2)
-        record=dict(binding=self.binding,runId=self.data['id'],source='captain_prepared_input',text=text,
+        captured=int(time.time()*1000)
+        record=dict(binding=self.binding,runId=self.data['id'],source='captain_prepared_input',capturedAtUnixMs=captured,text=text,
             redactions=redactions,omissions=omissions,snapshotBytes=len(text.encode()))
         with _store(self.state_dir) as (_,folder):_write_run_json(folder,_context_name(self.data['id']),record)
-        self.data['context']['snapshot']=dict(runId=self.data['id'],available=True,bytes=record['snapshotBytes'],chars=len(text),
+        self.data['context']['snapshot']=dict(runId=self.data['id'],available=True,bytes=record['snapshotBytes'],chars=len(text),capturedAtUnixMs=captured,
             redactionCount=len(redactions),omissionCount=len(omissions))
         self.flush()
     def emit(self,event):
@@ -425,7 +431,7 @@ class RunPublisher:
         if event['kind']=='tool_start':
             args=event.get('arguments') if isinstance(event.get('arguments'),dict) else {}
             command=args.get('command','')
-            if event.get('name')=='chat_read' or isinstance(command,str) and re.search(r'(?i)(?:\.ssh/|\.aws/|\.gnupg/|credentials|private[-_]?chat|buddy-chat|/proc/[^ ]*/environ|os\.environ|\bprintenv\b)',command):
+            if event.get('name')=='chat_read' or isinstance(command,str) and re.search(r'(?i)(?:\.ssh/|\.aws/|\.gnupg/|credentials|auth\.json|tokens?\.json|private[-_]?chat|buddy-chat|/proc/[^ ]*/environ|os\.environ|\bprintenv\b)',command):
                 self.protected_operations.add(operation)
         if operation in self.protected_operations:
             for key in ('arguments','result','command','stdout','stderr','text'):
@@ -492,5 +498,5 @@ def public_context(state_dir,run_id,offset=0,limit=16384):
         text=record.get('text')
         if not isinstance(text,str):raise InboxError('invalid_context_snapshot')
         end=min(offset+limit,len(text))
-        return dict(runId=run_id,source='captain_prepared_input',offset=offset,nextOffset=end,totalChars=len(text),
+        return dict(runId=run_id,source='captain_prepared_input',capturedAtUnixMs=record.get('capturedAtUnixMs'),offset=offset,nextOffset=end,totalChars=len(text),
             snapshotBytes=record['snapshotBytes'],text=text[offset:end],hasMore=end<len(text),redactions=record['redactions'],omissions=record['omissions'])

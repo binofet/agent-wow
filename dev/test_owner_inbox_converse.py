@@ -99,6 +99,42 @@ class OwnerInboxConversationTests(unittest.TestCase):
             self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'undelivered')
             with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit('New feedback after terminal state')
             self.assertFalse(loop.service_owner_goal());self.assertEqual(http.requests,[])
+    def test_actual_model_context_tool_timeline_and_provider_usage_reach_console(self):
+        first=fixture.chat(('observed-plan','policy_input',dict(value=self.plan(2,'observed-child'))))
+        first['choices'][0]['message']['reasoning_content']='Provider-supplied reasoning for this local model.'
+        first['usage']=dict(prompt_tokens=11,completion_tokens=5,total_tokens=16)
+        second=fixture.spoken('Public answer after the actual tool result.')
+        second['usage']=dict(prompt_tokens=13,completion_tokens=2,total_tokens=15)
+        with fixture.FakeHTTP([first,second]) as http:
+            loop=self.loop(http);loop.service_owner_goal();self.submit('Actual owner context question.')
+            loop.service_owner_goal();loop.service_owner_goal()
+            view=inbox.public_view(self.state);run=view['run'];kinds=[r['kind'] for r in run['timeline']]
+            for kind in ('provider_request','provider_reasoning','provider_usage','tool_start','tool_end','run_end'):self.assertIn(kind,kinds)
+            self.assertEqual(run['phase'],'completed')
+            self.assertEqual(run['usage']['lastRequest']['inputTokens'],13)
+            self.assertEqual(run['usage']['turnTotals']['inputTokens'],24)
+            self.assertEqual(run['usage']['turnTotals']['outputTokens'],7)
+            self.assertIsNone(run['context']['limits']['contextCapacityTokens'])
+            pages=[];offset=0
+            while True:
+                page=inbox.public_context(self.state,run['id'],offset,65536);pages.append(page['text'])
+                if not page['hasMore']:break
+                offset=page['nextOffset']
+            actual=''.join(pages)
+            self.assertIn('Actual owner context question.',actual);self.assertIn('preserve-me',actual)
+            status=converse.read_json(self.state/'status.json')
+            self.assertEqual(status['brainProgress']['api']['usage']['prompt_tokens'],24)
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action']);self.assertEqual(self.rpc.replies,[])
+    def test_diagnostic_failure_cannot_veto_or_replay_an_actual_model_tool(self):
+        class UnavailableDisplay:
+            def start(self,*args):pass
+            def emit(self,*args):raise OSError('fixture unavailable display')
+        with fixture.FakeHTTP([fixture.chat(('still-entered','policy_input',dict(value=self.plan(1,'still-plays')))),fixture.spoken('Still completed.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();loop.owner_run=UnavailableDisplay()
+            loop.service_owner_goal()
+            self.assertEqual(self.rpc.goal['child']['id'],'still-plays')
+            self.assertEqual(len(http.requests),2);self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+            self.assertEqual(converse.read_json(self.state/'status.json')['ownerRunError'],'diagnostic_publication_unavailable')
     def test_explicit_cancel_cannot_be_revived_by_feedback(self):
         with fixture.FakeHTTP([]) as http:
             loop=self.loop(http);loop.service_owner_goal();self.submit('New feedback must not revive a canceled purpose.')
