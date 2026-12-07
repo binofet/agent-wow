@@ -122,13 +122,20 @@ def _tail(folder):
     return last
 
 
+def _binding(folder):
+    binding=None
+    for row in _events(folder):
+        if row['kind']=='binding':binding=row['binding']
+    return binding
+
+
 def initialize(state_dir, binding, recover=False):
     """Captain-only: publish its positively observed scope, retaining history."""
     if not _valid_binding(binding):
         raise InboxError('exact_captain_binding_required')
     with _store(state_dir, create=True) as (_, folder):
         last = _tail(folder)
-        if last is None or last['binding'] != binding:
+        if _binding(folder) != binding:
             last=_append(folder, dict(kind='binding', binding=dict(binding)), last['sequence'] if last else 0)
         if recover:
             processing={}
@@ -141,8 +148,7 @@ def initialize(state_dir, binding, recover=False):
 
 def _current(state, folder, expected_session_id=None):
     status = _json(state / 'status.json')
-    last = _tail(folder)
-    binding = last['binding'] if last else None
+    binding = _binding(folder)
     if (not binding or status.get('ownerInboxEnabled') is not True
             or status.get('phase') in ('stopped', 'starting', 'reconnecting')
             or status.get('ownerGoalPhase') in ('complete','cancelled','body_changed','cancellation_requested','cancellation_unconfirmed')

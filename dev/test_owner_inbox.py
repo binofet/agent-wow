@@ -63,6 +63,16 @@ class OwnerInboxTests(unittest.TestCase):
         inbox.initialize(self.state,second,recover=True)
         self.assertEqual(inbox.pending(self.state,second),[])
         with self.assertRaises(inbox.InboxError):self.submit()
+    def test_rebinding_retains_old_uncertain_prompt_without_rebinding_to_its_history(self):
+        receipt=self.submit()
+        inbox.mark(self.state,self.binding,[receipt['requestId']],'processing','original-turn')
+        newer=dict(self.binding,sessionId='aw-new-body',goalId='new-purpose')
+        inbox.initialize(self.state,newer,recover=True)
+        self.binding=newer;self.publish()
+        self.assertEqual(inbox.public_view(self.state)['binding'],newer)
+        self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'unknown')
+        self.assertEqual(self.submit('A genuinely new request.')['sessionId'],'aw-new-body')
+        self.assertEqual(len(inbox.pending(self.state,newer)),1)
     def test_public_view_only_natural_reply_and_safe_activity(self):
         receipt=self.submit();inbox.reply(self.state,self.binding,'<think>private internal text</think>My public plan.','turn:reply',receipt['requestId'])
         inbox.reply(self.state,self.binding,'duplicate','turn:reply')
