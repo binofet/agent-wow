@@ -25,6 +25,7 @@ local spell_invocation = encounter_spell_invocation
 local transient_tasks = encounter_tasks
 local patrol_policy = encounter_patrol
 local flightpoint = encounter_flightpoint
+local goal_intent=encounter_goal_intent
 local intent = encounter_intent or {}
 if encounter_priors and encounter_priors.set_role then encounter_priors.set_role(intent.role) end
 local state = {bindings={}, defeated={}, controls={}, engaged={}}
@@ -72,6 +73,11 @@ local function host_can_decide(obs)
 end
 
 local function on_event(event)
+    if goal_intent then
+        local handled,child=goal_intent.on_event(event)
+        if child and not on_event(child) then return false end
+        if handled then return true end
+    end
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
     if control_recovery and not control_recovery.on_event(event) then return false end
@@ -139,7 +145,7 @@ end
 
 local function export_state()
     local class_state=classes.export_state()
-    return {version=1, data={classPolicies=class_state,warrior=class_state.classes.warrior,controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
+    return {version=1, data={goalIntent=goal_intent and goal_intent.export_state(),classPolicies=class_state,warrior=class_state.classes.warrior,controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
                             selfMana=self_mana and self_mana.export_state(), commands=commands and commands.export_state(),
                             tasks=transient_tasks and transient_tasks.export_state(),
                             flightpoint=flightpoint and flightpoint.export_state(),
@@ -153,6 +159,11 @@ local function export_state()
 end
 
 local function import_state(checkpoint)
+    if checkpoint.data and checkpoint.data.goalIntent then
+        if goal_intent then
+            if not goal_intent.import_state(checkpoint.data.goalIntent) then return false end
+        elseif checkpoint.data.goalIntent.goal then return false end
+    end
     if checkpoint.version ~= 1 or type(checkpoint.data) ~= "table" then return false end
     if checkpoint.data.deathRecovery and (not death_recovery or not death_recovery.import_state(checkpoint.data.deathRecovery)) then return false end
     if checkpoint.data.buffs and (not buffs or not buffs.import_state(checkpoint.data.buffs)) then return false end
@@ -1291,7 +1302,7 @@ local function pending_for_current_goals(frame)
     return current
 end
 
-local function decide(frame)
+local function decide_core(frame)
     -- Planning, defense and spatial response consume the same immutable
     -- observation in this callback. Project every entity once for each view;
     -- the next callback always recomputes with its new clock and facts.
@@ -1483,6 +1494,32 @@ local function decide(frame)
     return out
 end
 
+-- Read existing lifecycle custody only; goal completion must not interpret a
+-- missing output row as proof that a queued/uncertain child disappeared.
+local function goal_child_retained(child)
+    if child.kind=="spell" and spell_invocation then
+        local data=spell_invocation.export_state().data
+        for _,name in ipairs({"current","nextCast","releasing"}) do if data[name] and data[name].id==child.id then return true end end
+        local row=spell_invocation.request_status(child.id)
+        return row and (row.current==true or row.pendingCleanup==true or (row.receipt or {}).outcome=="unknown" or
+            ((row.receipt or {}).payload or {}).reconciliationRequired==true) or false
+    elseif child.kind=="task" and transient_tasks then
+        local data=transient_tasks.export_state().data
+        return data.current and data.current.id==child.id or data.next and data.next.id==child.id or false
+    elseif child.kind=="objective" and commands then
+        local data=commands.export_state().data
+        for _,name in ipairs({"leadObjective","priorLead"}) do
+            local row=data[name]
+            if row and row.id==child.id and (not row.ended or row.operation) then return true end
+        end
+        return false
+    end
+end
+local function decide(frame)
+    local out=decide_core(frame)
+    if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
+    return out
+end
 return {decide=decide, on_event=on_event, export_state=export_state, import_state=import_state,
         movement_points=(type(intent.movement_points)=="function" or type(intent.cloud_points)=="function") and movement_points or nil,
         creature_clearances=encounter_movement_points and encounter_movement_points.creature_clearances,
