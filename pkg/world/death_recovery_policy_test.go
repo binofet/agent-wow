@@ -62,8 +62,11 @@ func TestDeathRecoveryComposedPolicyTuningReloadAndPendingCustody(t *testing.T) 
 		t.Fatal(err)
 	}
 	obs.Recovery.GhostObserved = true
-	if d := step(); d.Output["action"] != nil || host.Status().Pending != 1 {
-		t.Fatal("unknown custody erased", d.Output, host.Status())
+	if d := step(); d.Output["action"].(map[string]any)["capability"] != "query_corpse" || host.Status().Pending != 1 {
+		t.Fatal("positive ghost observation did not permit corpse query beside retained release UNKNOWN", d.Output, host.Status())
+	}
+	if rows := host.Outstanding(); len(rows) != 1 || rows[0].ActionID != id || rows[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("query erased original release custody", rows)
 	}
 	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "release_spirit", "self_guid": fallbackGUID(fallbackSelf), "death_epoch": "1"}}}); err != nil {
 		t.Fatal(err)

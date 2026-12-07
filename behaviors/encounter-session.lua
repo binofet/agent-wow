@@ -46,8 +46,6 @@ local patrol_clearances
 local patrol_clearance_projection, patrol_monitor_projection
 local unmounted_combat_actions={approach_target=true,melee_start=true,offense=true,cast_spell=true,
     heal=true,cleanse=true,interrupt=true,resurrect=true,sap=true,polymorph=true}
-local spell_presses={cast_spell=true,cancel_spell=true,heal=true,offense=true,buff=true,cleanse=true,
-    interrupt=true,polymorph=true,sap=true,cast_self=true,fear_break=true,resurrect=true,create_item=true}
 -- Existing interactions yield to observed needs chosen here, never a native
 -- emergency controller. Loot closes its actual window through corpse-loot.
 local interaction_tuning = {yield_for_healing=true, yield_for_engagement=true}
@@ -805,7 +803,7 @@ local function decide_encounter(frame)
     if commands then command_action, command_status = commands.control_action(obs, frame, first_focus or out.focusGuid, control ~= nil and control ~= false,
         function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
     out.controlStatus = command_status
-    if command_action then out.action = command_action; return out end
+    if command_action then out.action,out.actionRequestId=command_action,command_action.requestId;return out end
     local function planned_control_action()
         if control and control.casterGuid == obs.selfGuid then
             for _, row in ipairs(plan.controls or {}) do
@@ -1283,6 +1281,15 @@ local function patrol_response(frame,current,out)
        not claim or claim.visitId~=current.visitId or claim.observationSequence~=state.sequence or
        task_support_action or task_view and (task_view.hold or task_view.action) or
        out.consumable and out.consumable.hold or spell_invocation and spell_invocation.pending() then return end
+    -- This automatic reposition producer must not repeat its own uncertain
+    -- finite step. It can keep observing while independent defense/tasks run.
+    for _,row in ipairs(frame.retainedUnknownActions or {}) do
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then
+            spatial.phase="waiting_for_owned_movement_receipt"
+            spatial.actionId=row.action_id
+            return
+        end
+    end
     local step=movement and movement.anchor_step and movement.anchor_step(current,state.sequence,spatial.anchor)
     if step then
         out.action,out.actionRequestId=step,nil
@@ -1294,26 +1301,24 @@ end
 
 local function pending_for_current_goals(frame)
     local obs=observation
-    local mount=obs and (obs.navigation or {}).groundMount
     if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
        frame.input.observationSequence~=state.sequence then return frame end
-    local pending={}
+    local pending,retained={},{}
     for _,row in ipairs(frame.pending or {}) do
         local action=row.action or {}
-        -- An unanswered spell result is not a global defense lock. One-shot
-        -- task state still owns its original command; a fresh decision may
-        -- choose another press without resolving that command's Go receipt.
+        -- A historical UNKNOWN is custody, not a global admission lock. Each
+        -- task's own operation/issued/preparation state still owns that exact
+        -- command. New goals, defense and distinct presses use current facts;
+        -- the original Go reservation is neither removed nor replayed here.
         local own=row.outcome=="unknown" and action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid
-        local independent=own and spell_presses[action.capability]
-        local reached=own and action.capability=="dismount_ground" and action.visitId==obs.visitId and
-            type(mount)=="table" and mount.selfMounted==false and (mount.selfGroundSpell or 0)==0 and
-            mount.lastPhase=="observed_ground_mount_state"
-        if not independent and not reached then pending[#pending+1]=row end
+        if own and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
+        else pending[#pending+1]=row end
     end
     if #pending==#frame.pending then return frame end
     local current={}
     for key,value in pairs(frame) do current[key]=value end
     current.pending=pending
+    current.retainedUnknownActions=retained
     return current
 end
 
@@ -1322,7 +1327,6 @@ local function decide_core(frame)
     -- observation in this callback. Project every entity once for each view;
     -- the next callback always recomputes with its new clock and facts.
     patrol_clearance_projection,patrol_monitor_projection={},{}
-    frame=pending_for_current_goals(frame)
     if observation and (observation.interaction or {}).owner=="recovery" then
         return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
     end
@@ -1506,6 +1510,7 @@ local function decide_core(frame)
         commands.objective_status(frame,current,out,task_view and (task_view.task or task_view.hold) or
             spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active(),prior_intent)
     end
+    if movement and movement.commit_cloud then out.actionRequestId=movement.commit_cloud(out.action) or out.actionRequestId end
     return out
 end
 
@@ -1534,7 +1539,9 @@ local function goal_child_retained(child)
     end
 end
 local function decide(frame)
+    frame=pending_for_current_goals(frame)
     local out=decide_core(frame)
+    out.retainedUnknownActions=frame.retainedUnknownActions
     if commands and commands.engage_status then out.engageIntent=commands.engage_status(policy_observation or observation) end
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     return out

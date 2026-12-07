@@ -518,7 +518,9 @@ local function returned_pull_aim(task)
     local p=type(r)=="table" and r.payload
     return type(p)=="table" and r.outcome=="settled_unverified" and not p.grpc_status and not p.reconciliationRequired and
         (p.phase=="transport_written" and p.transport_written==true or
-         p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false)
+         p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false or
+         p.phase=="movement_checkpoint_pending" and p.native_movement_phase=="approaching" and p.transport_written==false and
+             not p.transport_outcome_unknown and not p.correlation_ambiguous)
 end
 local function pull_position_after_aim(task,self,sequence)
     if not task.maxOutwardYards or not task.aimRequest then return true end
@@ -879,6 +881,15 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     end
     if task.kind=="rally_to" and not task.finishing then task.pausedForEncounter=pause_rally==true or nil end
     if task.finishing or task.pausedForEncounter then
+        if ritual and task.pending then
+            -- The ritual's exact unsettled channel still owns its stationary
+            -- token. Unrelated historical UNKNOWNs do not enter this guard.
+            local view={status=status(task,task.token and "releasing_movement_ownership" or
+                "finishing_with_unsettled_"..task.pending.stage),task=task,hold=true}
+            view.status.unsettledActionId=task.pending.actionId
+            view.status.unsettledStage=task.pending.stage
+            return view
+        end
         if (task.kind=="pull_back" or task.kind=="ranged_pull") and task.childQueued and spell_request then
             local child=spell_request.request_status(task.childId)
             if child and child.current and child.issued~=true and not task.cancelChild then

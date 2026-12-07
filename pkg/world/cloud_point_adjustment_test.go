@@ -155,7 +155,8 @@ func TestCloudPointDenseInputKeepsLateUnderfootPoint(t *testing.T) {
 	}
 }
 func TestCloudPointIntersectingNextLegUsesSideOffsetAndUnknownIsNotReplayed(t *testing.T) {
-	p, o := cloudPointPolicy(t, "function(now)if now==100000 then return {} end return {{x=7,y=0,z=0,radiusYards=5,expiresAtMs=120000}} end")
+	provider := "function(now)if now==100000 then return {} end return {{x=7,y=0,z=0,radiusYards=5,expiresAtMs=120000}} end"
+	p, o := cloudPointPolicy(t, provider)
 	o.Players["4"].InCombat = true
 	addFallbackTarget(o, fallbackNPC, fallbackSelf, 100)
 	n := o.Targets[fallbackGUID(fallbackNPC)]
@@ -183,6 +184,32 @@ func TestCloudPointIntersectingNextLegUsesSideOffsetAndUnknownIsNotReplayed(t *t
 	d = cloudPointStep(t, p, o, 100100)
 	if d.Output["action"] != nil || p.host.Status().Pending != 1 {
 		t.Fatal("unknown input replayed by point consumer", d.Output)
+	}
+	checkpoint, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloud := checkpoint.Checkpoint["data"].(map[string]any)["movement"].(map[string]any)["cloudStep"].(map[string]any)
+	if cloud["unknown"] != true || cloud["actionId"] != fallbackGUID(id) {
+		t.Fatal("owned uncertainty was only a bounded-frame fact", cloud)
+	}
+	source := "local authored=" + provider + "\nlocal encounter_intent={movement_points=function(frame) return authored(frame.clock.unixMs) end}\n" + withStandingRange(readEncounterBundle(t))
+	source = strings.Replace(source, "local function decide(frame)", "local function decide(frame)\nframe.clock={monotonicMs=frame.input.now or 100000,unixMs=frame.input.now or 100000}", 1)
+	if _, err = p.host.Reload(context.Background(), withClassModules(source), p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	d = cloudPointStep(t, p, o, 100100)
+	if d.Output["action"] != nil {
+		t.Fatal("reload lost this producer's exact UNKNOWN", d.Output)
+	}
+	// Expired geometry owns no future move. The original uncertain sidestep
+	// remains retained while a fresh pose permits an independent approach.
+	o.Players["4"].PositionRevision = 2
+	d = cloudPointStep(t, p, o, 120001)
+	next, _ := d.Output["action"].(map[string]any)
+	rows := p.host.Outstanding()
+	if next["capability"] != "approach_target" || len(rows) != 1 || rows[0].ActionID != id || rows[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("expired cloud geometry blocked unrelated movement or lost original custody", d.Output, rows)
 	}
 }
 func TestCloudPointPreservesForeignRangedLease(t *testing.T) {

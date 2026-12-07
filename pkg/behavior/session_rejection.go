@@ -16,8 +16,18 @@ func (s *Session) RejectAction(decision Decision) (uint64, error) {
 	if s.swapping || s.fault != nil || decision.owner != s || decision.epoch != s.epoch || decision.serial == 0 || decision.serial != s.serial || decision.serial <= s.consumedSerial {
 		return 0, ErrFenced
 	}
-	if len(s.pending) == maxPendingActions {
-		return 0, ErrActionCapacity
+	// A rejection never writes a packet, so neither retained UNKNOWN history nor
+	// a full in-flight dispatch bound may stop Lua from learning that its
+	// proposal was not sent. Only unretired rejection records are bounded; each
+	// retires when its own not_dispatched receipt is applied.
+	rejected := 0
+	for _, operation := range s.pending {
+		if operation.rejected && operation.applied == ActionReserved {
+			rejected++
+			if rejected >= maxPendingActions {
+				return 0, ErrActionCapacity
+			}
+		}
 	}
 	if s.nextAction == ^uint64(0) {
 		return 0, errors.New("behavior action sequence exhausted")

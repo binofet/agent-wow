@@ -416,6 +416,9 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 			if op.approachRefusedBeforeWrite() {
 				return behavior.ActionNotDispatched, op.payload(op.movement.phase, false, false, false)
 			}
+			if op.approachCheckpointWithoutWrite() {
+				return behavior.ActionSettledUnverified, op.payload("movement_checkpoint_pending", false, false, false)
+			}
 			if reason, known := op.movementPointsNoDispatch(md, state); known {
 				return behavior.ActionNotDispatched, op.payload(reason, false, false, false)
 			}

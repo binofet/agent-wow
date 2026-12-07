@@ -129,7 +129,8 @@ local function cancel(value, stop_movement)
             (not value.targetGuid or value.targetGuid == row.targetGuid or value.targetGuid == row.boundGuid)
         if not matches then requests[#requests+1] = row
         elseif stop_movement and row.boundGuid and row.visitId then
-            state.stopping={targetGuid=row.boundGuid,visitId=row.visitId}
+            state.stopping={targetGuid=row.boundGuid,visitId=row.visitId,approachRequestId=row.approachRequestId,
+                approachActionId=row.approachActionId,approachUnknown=row.approachUnknown,approachScope=row.approachScope}
         end
     end
     state.requests = requests
@@ -368,7 +369,11 @@ local function objective_wait(o,frame,obs,in_combat,readiness)
     if o.ended then return o.ended end
     if frame.input.kind~="encounter" or frame.input.observationSequence~=state.sequence or state.sequence==o.requestedAt or state.sequence==state.settledAt or
        obs.sessionId~=frame.session_id or obs.hostOwned~=true or obs.nearbyCreaturesComplete~=true then return "waiting_for_current_encounter" end
-    if o.operation or state.priorLead and state.priorLead.operation or #frame.pending>0 then return "waiting_for_action_receipt" end
+    -- Exact owned operations retain their unresolved receipt across goals and
+    -- reloads. The canonical frame separates historical UNKNOWN custody from
+    -- still-entered actions; an unrelated old UNKNOWN is not this child's wait.
+    if o.operation or state.priorLead and state.priorLead.operation then return "waiting_for_action_receipt" end
+    if #frame.pending>0 then return "waiting_for_action_receipt" end
     local group=(obs.party or {}).group or {}
     if not group.known or not o.members or group.groupGuid~=o.groupGuid or group.leaderGuid~=obs.selfGuid then return "waiting_for_group" end
     if in_combat then return "defending_current_encounter" end
@@ -705,6 +710,19 @@ local function on_event(event,current)
     if event.receipt and terminal[event.receipt.outcome] then state.settledAt = state.sequence end
     if event.receipt then
         local payload, outcome = event.receipt.payload or {}, event.receipt.outcome
+        local function approach_receipt(row)
+            if not row or not row.approachRequestId then return end
+            local scope=row.approachScope
+            if type(scope)=="table" and payload.capability=="approach_target" and payload.policy_request_id==row.approachRequestId and
+               payload.target_guid==scope.targetGuid and payload.visit_id==scope.visitId and payload.self_guid==scope.selfGuid or
+               row.approachActionId and row.approachActionId==event.receipt.action_id then
+                row.approachActionId=event.receipt.action_id
+                row.approachUnknown=outcome=="unknown" or payload.reconciliationRequired==true
+                if terminal[outcome] and not row.approachUnknown then row.approachRequestId=nil end
+            end
+        end
+        for _,row in ipairs(state.requests) do approach_receipt(row) end
+        approach_receipt(state.stopping)
         if payload.capability=="query_creature_template" and outcome=="not_dispatched" and
            payload.transport_written==false and (payload.phase=="creature_not_observed" or payload.retryFreshObservation==true) then
             for _, row in ipairs(state.requests) do
@@ -751,6 +769,15 @@ local function on_event(event,current)
                         o.firstMeleeStart=o.firstMeleeStart or event.receipt
                         o.positionedSwing=nil
                     end
+                    o.operation=nil
+                elseif op.kind=="approach_target" and outcome=="settled_unverified" and
+                       payload.phase=="movement_checkpoint_pending" and payload.native_movement_phase=="approaching" and
+                       payload.transport_written==false and not payload.grpc_status and
+                       not payload.transport_outcome_unknown and not payload.correlation_ambiguous then
+                    -- This call observed an ongoing prior stride without a
+                    -- new write. Continue on fresh observations; it proves no
+                    -- arrival, aim endpoint, swing or physical effect.
+                    o.approach=o.selected
                     o.operation=nil
                 elseif op.kind=="approach_target" and type(op.approach)=="table" and known_unwritten_position_check(event.receipt) then
                     -- A no-packet native range/LOS check has no later effect receipt.
@@ -1260,8 +1287,35 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
     ranged_control_proposal=nil
     proposed_banish=nil
     refresh(obs)
+    local function owned_approach(request)
+        local target,visit,requestId=request.boundGuid or request.targetGuid,request.visitId,request.approachRequestId
+        local scope=request.approachScope
+        if type(requestId)~="string" or type(scope)~="table" or scope.sessionId~=obs.sessionId or scope.selfGuid~=obs.selfGuid or
+           scope.visitId~=obs.visitId or visit~=scope.visitId or target~=scope.targetGuid then return false end
+        if request.approachUnknown then return true end
+        for _,row in ipairs(frame.retainedUnknownActions or {}) do
+            local a=row.action or {}
+            if a.capability=="approach_target" and a.targetGuid==target and a.visitId==visit and a.requestId==requestId then
+                request.approachUnknown,request.approachActionId=true,row.action_id
+                return true
+            end
+        end
+        return false
+    end
+    local function control_move(request,proposal)
+        if proposal and proposal.capability=="approach_target" then
+            proposal.requestId="control:"..request.id..":"..frame.input.observationSequence
+            request.approachRequestId=proposal.requestId
+            request.approachScope={sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,targetGuid=request.boundGuid}
+            request.approachUnknown,request.approachActionId=nil,nil
+        end
+        return proposal
+    end
     local stop=state.stopping
     if stop then
+        if owned_approach(stop) then
+            return nil,{pending=true,phase="waiting_for_control_stop",targetGuid=stop.targetGuid}
+        end
         local self=(obs.players or {})[obs.selfGuid]
         local moved=obs.targetMovement or {}
         if obs.visitId~=stop.visitId or (obs.navigation or {}).motionUnconfirmed~=true and
@@ -1285,7 +1339,8 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         end
     end
     for _, request in ipairs(state.requests) do
-        if request.auto and #frame.pending == 0 and not request.controlActive and not request.controlPending and not request.stealthPending and
+        if request.auto and #frame.pending == 0 and not owned_approach(request) and
+           not request.controlActive and not request.controlPending and not request.stealthPending and
            not (request.technique=="banish" and banish_custody(obs,request)) then
             local target = automatic_target(obs,request,focusGuid)
             if target then request.boundGuid,request.visitId = target,obs.visitId
@@ -1302,6 +1357,10 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
     if not first then return end
     local status = {pending=true, requestId=first.id, technique=first.technique,
                     targetGuid=first.boundGuid, phase="waiting_for_target"}
+    if owned_approach(first) then
+        status.phase="waiting_for_control_action_receipt"
+        return nil,status
+    end
     if #frame.pending ~= 0 or state.settledAt == frame.input.observationSequence then return nil,status end
     local self = (obs.players or {})[obs.selfGuid]
     if obs.sessionId ~= frame.session_id or not guid(obs.visitId) or not alive(self) or
@@ -1388,14 +1447,14 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
                 local moved = movement.decide(obs,frame.input.observationSequence,request.boundGuid,options)
                 if moved.action or moved.ready ~= true then
                     status.phase = "approaching_control"
-                    return moved.action,status
+                    return control_move(request,moved.action),status
                 end
             elseif self.moving == true or not separation or separation > range or
                not movement_ready(obs,request.boundGuid,range,request.behind == true) then
                 status.phase = "approaching_control"
                 local move = action(obs,frame,"approach_target",request.boundGuid)
                 move.rangeYards,move.requireLos,move.behind = range,true,request.behind == true
-                return move,status
+                return control_move(request,move),status
             end
             if spell.row.ready == true then
                 status.phase = "casting_control"

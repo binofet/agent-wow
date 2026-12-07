@@ -248,7 +248,21 @@ func (s *Session) pendingFrameLocked() []any {
 	// The executable frame keeps the existing bounded projection. The full
 	// ledger remains available through Outstanding/State, including older
 	// UNKNOWNs; reaching this display bound never refuses another press.
-	rows = rows[max(0, len(rows)-maxPendingActions):]
+	if len(rows) > maxPendingActions {
+		active, history := make([]ActionReceipt, 0), make([]ActionReceipt, 0)
+		for _, row := range rows {
+			if row.Outcome == ActionUnknown {
+				history = append(history, row)
+			} else {
+				active = append(active, row)
+			}
+		}
+		active = active[max(0, len(active)-maxPendingActions):]
+		remaining := maxPendingActions - len(active)
+		// Keep active custody even when old UNKNOWN history fills the frame.
+		// History goes first so the existing byte-budget fitter trims it first.
+		rows = append(history[max(0, len(history)-remaining):], active...)
+	}
 	state := make([]any, 0, len(rows))
 	for _, r := range rows {
 		row := map[string]any{
@@ -376,8 +390,20 @@ func (s *Session) reserveAction(decision Decision, press bool) (uint64, error) {
 		decision.serial == 0 || decision.serial != s.admissible {
 		return 0, ErrFenced
 	}
-	if !press && len(s.pending) >= maxPendingActions {
-		return 0, ErrActionCapacity
+	if !press {
+		// A returned UNKNOWN retains result identity, not a live dispatch slot.
+		// Keep every such receipt for later correlation without letting history
+		// fence a distinct current action. Reserved and accepted operations still
+		// consume the unchanged in-flight bound until their result is applied.
+		active := 0
+		for _, operation := range s.pending {
+			if operation.applied != ActionUnknown {
+				active++
+				if active >= maxPendingActions {
+					return 0, ErrActionCapacity
+				}
+			}
+		}
 	}
 	if s.nextAction == ^uint64(0) {
 		return 0, errors.New("behavior action sequence exhausted")
