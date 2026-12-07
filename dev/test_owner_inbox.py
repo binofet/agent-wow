@@ -18,6 +18,7 @@ class OwnerInboxTests(unittest.TestCase):
         self.lock=open(self.state/'lock','w+');os.chmod(self.state/'lock',0o600)
         fcntl.flock(self.lock,fcntl.LOCK_EX);self.addCleanup(self.lock.close)
         inbox.initialize(self.state,self.binding)
+        goal=self.state/'external-owner-goal.json';goal.write_text(json.dumps(dict(phase='active')));goal.chmod(0o600)
         self.publish()
     def publish(self,**kw):
         row=dict(ownerInboxEnabled=True,phase='listening',coreSessionId=self.binding['sessionId'],
@@ -82,6 +83,14 @@ class OwnerInboxTests(unittest.TestCase):
         self.assertEqual(view['messages'][1]['replyTo'],receipt['requestId'])
         self.assertEqual(view['activity'],dict(phase='listening',tools=['policy_input'],error='public_error'))
         self.assertNotIn('SECRET',json.dumps(view));self.assertNotIn('private internal',json.dumps(view))
+    def test_terminal_durable_goal_and_completing_status_reject_even_while_host_listens(self):
+        for phase in ('complete','cancelled','body_changed','cancellation_requested'):
+            (self.state/'external-owner-goal.json').write_text(json.dumps(dict(phase=phase)))
+            with self.subTest(phase=phase),self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit()
+        (self.state/'external-owner-goal.json').write_text(json.dumps(dict(phase='active')))
+        self.publish(ownerGoalPhase='completing')
+        with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit()
+        self.assertEqual(inbox.pending(self.state,self.binding),[])
     def test_invalid_prompt_and_request_are_not_journaled(self):
         for text in ('','   ','x'*32769):
             with self.assertRaises(inbox.InboxError):self.submit(text)

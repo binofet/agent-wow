@@ -13,6 +13,7 @@ import uuid
 MAX_PROMPT_BYTES = 32768
 MAX_EVENT_BYTES = 8 * 1024 * 1024
 RECENT_MESSAGES = 100
+NON_CONSUMING_GOAL_PHASES = frozenset(('complete', 'completing', 'cancelled', 'body_changed', 'cancellation_requested', 'cancellation_unconfirmed'))
 
 
 class InboxError(ValueError):
@@ -151,11 +152,13 @@ def _current(state, folder, expected_session_id=None):
     binding = _binding(folder)
     if (not binding or status.get('ownerInboxEnabled') is not True
             or status.get('phase') in ('stopped', 'starting', 'reconnecting')
-            or status.get('ownerGoalPhase') in ('complete','cancelled','body_changed','cancellation_requested','cancellation_unconfirmed')
             or status.get('coreSessionId') != binding['sessionId']
             or str(status.get('coreCharacterGuid')) != binding['selfGuid']
             or status.get('ownerGoalId') != binding['goalId']):
         raise InboxError('current_captain_binding_unavailable')
+    goal_state = _json(state / 'external-owner-goal.json')
+    if goal_state.get('phase') != 'active' or status.get('ownerGoalPhase') in NON_CONSUMING_GOAL_PHASES:
+        raise InboxError('captain_goal_not_accepting_feedback')
     # An owned host lock, not a reused PID or old status file, proves liveness.
     with os.fdopen(_open(state / 'lock', os.O_RDWR), 'r+b') as host_lock:
         try:
@@ -221,7 +224,7 @@ def pending(state_dir, binding, after_sequence=0):
 
 
 def mark(state_dir, binding, requests, status, turn_key):
-    if status not in ('processing', 'processed', 'interrupted', 'unknown'):
+    if status not in ('processing', 'processed', 'interrupted', 'unknown', 'undelivered'):
         raise InboxError('invalid_prompt_state')
     with _store(state_dir) as (_, folder):
         wanted=set(requests);found=set();last=0
@@ -265,8 +268,10 @@ def public_view(state_dir):
             try:
                 binding, status = _current(state, folder)
                 running = True
-            except InboxError:
+                unavailable = None
+            except InboxError as error:
                 binding, status, running = None, {}, False
+                unavailable = str(error)
             messages = OrderedDict()
             for row in _events(folder):
                 if row['kind'] in ('prompt', 'reply'):
@@ -284,6 +289,7 @@ def public_view(state_dir):
             phase = status.get('phase', 'unavailable')
             if not isinstance(phase,str) or not re.fullmatch(r'[a-z][a-z_0-9]{0,95}',phase):phase='unavailable'
             activity = dict(phase=phase, tools=tools)
+            if unavailable:activity['error']=unavailable
             failure = status.get('brainFailure') if isinstance(status.get('brainFailure'), dict) else {}
             reason = failure.get('reason')
             if isinstance(reason, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', reason):

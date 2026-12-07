@@ -78,6 +78,27 @@ class OwnerInboxConversationTests(unittest.TestCase):
             with self.assertRaises(converse.ConversationError):loop.service_owner_goal()
             self.assertTrue(loop.service_owner_goal());self.assertEqual(len(attempts),1);self.assertEqual(http.requests,[])
             self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+    def test_completion_disables_submission_and_marks_only_queued_feedback_undelivered(self):
+        with fixture.FakeHTTP([]) as http:
+            loop=self.loop(http);loop.service_owner_goal()
+            entered=self.submit('Original entered human request')
+            inbox.mark(self.state,loop.inbox_binding(),[entered['requestId']],'processing','original-turn')
+            queued=self.submit('Not entered before completion')
+            self.rpc.goal.update(phase='completing',plannerRequest=None)
+            self.assertFalse(loop.service_owner_goal())
+            messages=inbox.public_view(self.state)['messages']
+            self.assertEqual([r['status'] for r in messages],['processing','undelivered'])
+            with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit('Too late')
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action']);self.assertEqual(http.requests,[])
+    def test_terminal_state_on_host_recreation_does_not_accept_or_strand_queued_prompts(self):
+        with fixture.FakeHTTP([]) as http:
+            loop=self.loop(http);loop.service_owner_goal();self.submit('Not consumed before terminal checkpoint')
+            path=self.state/'external-owner-goal.json'
+            converse.write_json(path,dict(converse.read_json(path),phase='cancelled'))
+            loop.status(phase='listening')
+            self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'undelivered')
+            with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit('New feedback after terminal state')
+            self.assertFalse(loop.service_owner_goal());self.assertEqual(http.requests,[])
     def test_explicit_cancel_cannot_be_revived_by_feedback(self):
         with fixture.FakeHTTP([]) as http:
             loop=self.loop(http);loop.service_owner_goal();self.submit('New feedback must not revive a canceled purpose.')
@@ -85,5 +106,7 @@ class OwnerInboxConversationTests(unittest.TestCase):
             before=len(self.rpc.commands);self.assertFalse(loop.service_owner_goal())
             self.assertEqual(len(self.rpc.commands),before);self.assertEqual(self.rpc.goal['phase'],'cancelled')
             self.assertEqual(http.requests,[])
+            self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'undelivered')
+            with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit('After cancel')
 
 if __name__=='__main__':unittest.main()

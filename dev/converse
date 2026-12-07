@@ -4904,7 +4904,13 @@ class Conversation:
             owner_inbox.initialize(self.brain.state_dir,self.inbox_binding(),recover=not self.owner_inbox_initialized)
             self.owner_inbox_initialized=True
             fields.update(ownerInboxEnabled=True,ownerGoalId=self.owner_goal['id'])
+            durable_phase=read_json(Path(self.brain.state_dir)/'external-owner-goal.json').get('phase')
+            if durable_phase in owner_inbox.NON_CONSUMING_GOAL_PHASES:fields['ownerGoalPhase']=durable_phase
         self._status_callback(**dict(fields, **identity))
+        if self.owner_inbox_initialized and fields.get('ownerGoalPhase') in owner_inbox.NON_CONSUMING_GOAL_PHASES:
+            queued=owner_inbox.pending(self.brain.state_dir,self.inbox_binding())
+            if queued:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),[r['requestId'] for r in queued],
+                'undelivered','goal_not_consuming:'+fields['ownerGoalPhase'])
 
     def owner_feedback_waiting(self):
         if not self.owner_inbox_enabled or not self.owner_inbox_initialized:return False
