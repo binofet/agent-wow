@@ -285,7 +285,58 @@ local function current_position_check(o,obs)
     end
 end
 
-local function objective_wait(o,frame,obs,in_combat)
+-- A future pull can wait for ordinary healing/drinking without needing a
+-- new plan. Missing or separated required members need an observable context
+-- notice instead; absence never supplies another actor's life or map facts.
+local function objective_party_readiness(o,obs)
+    local out={ready=true,members={},requiresPlanner=false,minHealthPercent=o.minHealthPercent,minManaPercent=o.minManaPercent}
+    local group=(obs.party or {}).group or {}
+    if obs.sessionId~=o.sessionId or obs.selfGuid~=o.selfGuid or obs.visitId~=o.visitId or obs.mapId~=o.mapId or
+       group.known~=true or group.inGroup~=true or group.groupGuid~=o.groupGuid or group.leaderGuid~=o.selfGuid or not o.members then
+        out.ready=false;out.scopeKnown=false;return out
+    end
+    out.scopeKnown=true
+    local roster,context={},{}
+    for _,m in ipairs(group.members or {}) do roster[m.guid]=m end
+    for id in pairs(o.members) do
+        local m,p=roster[id],(obs.players or {})[id]
+        local row={guid=id,online=m and m.online==true or false,reasons={}}
+        local needs
+        local function add(reason,inspect)
+            row.reasons[#row.reasons+1]=reason
+            if inspect then needs=needs and needs..","..reason or reason end
+        end
+        if not m then add("member_not_in_roster",true)
+        elseif m.online~=true then add("member_offline",true) end
+        if not p or p.present~=true then add("member_observation_missing",true)
+        else
+            row.present=true
+            row.mapKnown=p.mapKnown==true;if row.mapKnown then row.mapId=p.mapId end
+            row.aliveKnown=p.aliveKnown==true;if row.aliveKnown then row.alive=p.alive==true end
+            row.combatKnown=p.combatKnown==true;if row.combatKnown then row.inCombat=p.inCombat==true end
+            row.healthKnown=p.healthKnown==true;if row.healthKnown then row.health,row.maxHealth=p.health or 0,p.maxHealth or 0 end
+            row.powerKnown=p.powerKnown==true;if row.powerKnown then row.power,row.maxPower,row.powerType=p.power or 0,p.maxPower or 0,p.powerType or 0 end
+            if not row.mapKnown then add("member_map_unknown",true)
+            elseif p.mapId~=o.mapId then add("member_on_different_map",true) end
+            if not row.aliveKnown then add("member_life_unknown",true)
+            elseif not row.alive then add("member_dead",true) end
+            if p.combatKnown~=true then add("member_combat_unknown",true)
+            elseif p.inCombat==true then add("member_in_combat") end
+            if p.healthKnown~=true or (p.maxHealth or 0)<=0 then add("member_health_unknown",true)
+            elseif (p.health or 0)*100<p.maxHealth*o.minHealthPercent then add("member_low_health") end
+            if p.powerKnown~=true or (p.powerType or 0)==0 and (p.maxPower or 0)<=0 then add("member_power_unknown",true)
+            elseif (p.powerType or 0)==0 and (p.power or 0)*100<p.maxPower*o.minManaPercent then add("member_low_mana") end
+        end
+        row.ready=#row.reasons==0;row.reason=row.reasons[1]
+        if not row.ready then out.ready=false end
+        if needs then out.requiresPlanner=true;context[id]=needs end
+        out.members[id]=row
+    end
+    if out.requiresPlanner then out.context=context end
+    return out
+end
+
+local function objective_wait(o,frame,obs,in_combat,readiness)
     if o.ended then return o.ended end
     if frame.input.kind~="encounter" or frame.input.observationSequence~=state.sequence or state.sequence==o.requestedAt or state.sequence==state.settledAt or
        obs.sessionId~=frame.session_id or obs.hostOwned~=true or obs.nearbyCreaturesComplete~=true then return "waiting_for_current_encounter" end
@@ -314,13 +365,7 @@ local function objective_wait(o,frame,obs,in_combat)
     if nav.motionUnconfirmed or (nav.movementOwner or {}).active or (obs.recovery or {}).active or
        active and (active~=o.selected or not confirmed_swing(o)) or
        (obs.interaction or {}).owner and obs.interaction.owner~="" or obs.targetProtectionOverflow then return "waiting_for_body" end
-    for _,m in ipairs(group.members or {}) do
-        local p=(obs.players or {})[m.guid]
-        if not m.online or not p or not p.present or not p.mapKnown or p.mapId~=o.mapId or not p.aliveKnown or not p.alive or
-           not p.combatKnown or p.inCombat or not p.healthKnown or (p.maxHealth or 0)<=0 or
-           (p.health or 0)*100<p.maxHealth*o.minHealthPercent or not p.powerKnown or
-           (p.powerType or 0)==0 and ((p.maxPower or 0)<=0 or (p.power or 0)*100<p.maxPower*o.minManaPercent) then return "waiting_for_party_readiness" end
-    end
+    if not (readiness or objective_party_readiness(o,obs)).ready then return "waiting_for_party_readiness" end
     if not inside_objective(o,self) then return "waiting_for_objective_area" end
 end
 
@@ -505,7 +550,8 @@ end
 local function objective_status(frame,obs,out,busy,directive)
     local o=state.leadObjective
     if not o or not obs then return end
-    local reason=objective_wait(o,frame,obs,directive and directive.objectiveCombat)
+    local readiness=objective_party_readiness(o,obs)
+    local reason=objective_wait(o,frame,obs,directive and directive.objectiveCombat,readiness)
     if o.selected and o.defeated[o.selected] and not o.operation then
         o.selected,o.issued,o.meleeStart,o.positionedSwing,o.rangedAim,o.openingStarted=nil,nil,nil,nil,nil,nil
     end
@@ -579,6 +625,7 @@ local function objective_status(frame,obs,out,busy,directive)
         ranged_objective_pose(self,obs,true)~=nil
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
         (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
+        partyReadiness=readiness,
         goalStatus=(reason=="waiting_for_objective_candidates" or area_blocked) and "blocked" or nil,
         reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or
             area_blocked and "leader_outside_authorized_objective_area" or nil}
