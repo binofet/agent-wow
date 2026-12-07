@@ -375,3 +375,68 @@ func TestOwnerGoalCompletedChildDoesNotWaitForUnrelatedHealUnknown(t *testing.T)
 		t.Fatal("unrelated UNKNOWN prevented child admission handback", out)
 	}
 }
+
+func TestOwnerGoalFeedbackSupersedesActivePlannerAndRejectsOldPlan(t *testing.T) {
+	p, o, source := ownerGoalPolicy(t)
+	g := registerOwnerGoal(t, p, o)
+	old := g["plannerRequest"].(map[string]any)["id"]
+	feedback := ownerGoalCommand("goal_feedback")
+	feedback["feedbackId"] = "63a57c28-ec64-4d57-9486-bbd4342054de"
+	feedback["feedbackSequence"] = "2"
+	waitTaskCommand(t, p, feedback)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	g = out["goalIntent"].(map[string]any)
+	fresh := g["plannerRequest"].(map[string]any)["id"]
+	if old == fresh || g["plannerRequest"].(map[string]any)["reason"] != "external_owner_feedback" {
+		t.Fatal("feedback failed to supersede active planner", out)
+	}
+	v := ownerGoalCommand("goal_plan")
+	v["plannerRequestId"] = old
+	v["command"] = map[string]any{"task": "wait_for_pull", "id": "stale-child"}
+	waitTaskCommand(t, p, v)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["task"] != nil || out["goalIntent"].(map[string]any)["plannerRequest"].(map[string]any)["id"] != fresh {
+		t.Fatal("superseded model request entered child stack", out)
+	}
+	if _, err := p.host.Reload(context.Background(), source+"\n-- retain feedback identity", p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	waitTaskCommand(t, p, feedback)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["goalIntent"].(map[string]any)["plannerRequest"].(map[string]any)["id"] != fresh {
+		t.Fatal("duplicate feedback made another model request", out)
+	}
+	v["plannerRequestId"] = fresh
+	v["command"] = map[string]any{"task": "wait_for_pull", "id": "fresh-child"}
+	waitTaskCommand(t, p, v)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["task"].(map[string]any)["id"] != "fresh-child" {
+		t.Fatal("fresh plan did not reach same canonical stack", out)
+	}
+}
+
+func TestOwnerGoalFeedbackRetainsChildUnknownAndExplicitStop(t *testing.T) {
+	p, o, _ := ownerGoalPolicy(t)
+	g := registerOwnerGoal(t, p, o)
+	v := ownerGoalCommand("goal_plan")
+	v["plannerRequestId"] = g["plannerRequest"].(map[string]any)["id"]
+	v["command"] = map[string]any{"task": "wait_for_pull", "id": "original-child"}
+	waitTaskCommand(t, p, v)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	settleWaitOwnership(t, p, d, behavior.ActionUnknown, "acquire", "task:original-child", "")
+	feedback := ownerGoalCommand("goal_feedback")
+	feedback["feedbackId"] = "63a57c28-ec64-4d57-9486-bbd4342054de"
+	feedback["feedbackSequence"] = "3"
+	waitTaskCommand(t, p, feedback)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if p.host.Status().Pending != 1 || out["action"] != nil || out["goalIntent"].(map[string]any)["phase"] != "planning" {
+		t.Fatal("feedback cleared/replayed UNKNOWN or failed planner handback", out, p.host.Status())
+	}
+	waitTaskCommand(t, p, ownerGoalCommand("goal_stop"))
+	feedback["feedbackSequence"] = "4"
+	waitTaskCommand(t, p, feedback)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["goalIntent"].(map[string]any)["phase"] != "cancelled" || out["goalIntent"].(map[string]any)["plannerRequest"] != nil || p.host.Status().Pending != 1 {
+		t.Fatal("feedback revived explicit stop or lost original UNKNOWN", out, p.host.Status())
+	}
+}
