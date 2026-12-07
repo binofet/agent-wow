@@ -88,7 +88,7 @@ function M.on_event(event)
         return false
     end
     local v=event.kind=="command" and event.value
-    if type(v)~="table" or (v.task~="goal_intent" and v.task~="goal_plan" and v.task~="goal_stop" and v.task~="goal_handoff" and v.task~="goal_planner_result") then return false end
+    if type(v)~="table" or (v.task~="goal_intent" and v.task~="goal_plan" and v.task~="goal_stop" and v.task~="goal_handoff" and v.task~="goal_planner_result" and v.task~="goal_feedback") then return false end
     if v.task=="goal_intent" then
         local old=state.goal
         if old and (not terminal(old) or old.id==v.id and old.sessionId==v.sessionId and old.selfGuid==v.selfGuid) or
@@ -110,6 +110,15 @@ function M.on_event(event)
         return true,cleanup(event,g)
     end
     if terminal(g) or g.phase=="completing" then return true end
+    if v.task=="goal_feedback" then
+        if not text(v.feedbackId,80) or not guid(v.feedbackSequence) then return true end
+        local old=g.feedback
+        if old and (#v.feedbackSequence<#old.sequence or #v.feedbackSequence==#old.sequence and v.feedbackSequence<=old.sequence) then return true end
+        g.lastPlannerRequest=g.plannerRequest or g.lastPlannerRequest
+        g.feedback={id=v.feedbackId,sequence=v.feedbackSequence}
+        request(g,"external_owner_feedback")
+        return true
+    end
     if v.task=="goal_planner_result" then
         if g.plannerRequest and g.plannerRequest.id==v.plannerRequestId and v.outcome=="returned" then
             g.lastPlannerRequest=g.plannerRequest;request(g,"planner_returned_without_lua_plan")
@@ -125,7 +134,7 @@ function M.on_event(event)
         g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="playing";return true
     end
     if not p or v.plannerRequestId~=p.id or type(c)~="table" or not text(c.task,80) or not text(c.id,80) or
-       c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or
+       c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback" or
        c.sessionId~=nil and c.sessionId~=g.sessionId or c.selfGuid~=nil and c.selfGuid~=g.selfGuid or
        c.visitId~=nil and c.visitId~=observation.visitId then return true end
     g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="awaiting_child_observation"
@@ -177,7 +186,7 @@ function M.decorate(frame,o,out,child_retained)
         end
     end
     out.goalIntent={id=g.id,sessionId=g.sessionId,selfGuid=g.selfGuid,originalRequestRef=g.originalRequestRef,
-        originalRequestSHA256=g.originalRequestSHA256,purpose=g.purpose,phase=g.phase,child=g.child,plannerRequest=g.plannerRequest,
+        originalRequestSHA256=g.originalRequestSHA256,purpose=g.purpose,phase=g.phase,feedback=g.feedback,child=g.child,plannerRequest=g.plannerRequest,
         completion=g.completion,completionObserved=g.completionObserved,completionWitnessLimited=g.completionWitnessLimited,observedDeaths=g.observedDeaths,observedCreatureEntries=g.observedCreatureEntries,completionVisit=g.completionVisit,missionCompletionVerified=g.phase=="complete"}
 end
 function M.export_state() return state end
@@ -192,6 +201,7 @@ function M.import_state(saved)
        (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil or g.phase=="planning" and g.plannerRequest==nil or
        (g.phase~="planning" and g.phase~="playing" and g.phase~="awaiting_child_observation" and g.phase~="completing" and g.phase~="cancelled" and g.phase~="complete" and g.phase~="body_changed") or
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
+       g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence)) or
        g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell"))) then return false end
     if g then
         local entries,targets={},{}

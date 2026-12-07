@@ -37,6 +37,7 @@ import urllib.request
 import uuid
 
 
+import owner_inbox
 from owner_goal import ExternalOwnerRequest, GoalError, parse_goal, goal_identity, request_key
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -4823,7 +4824,7 @@ class BuddyControls:
 
 
 class Conversation:
-    def __init__(self, rpc, brain, player_guid=3, status=lambda **kw: None, stopped=lambda: False, player_name="Joel", controls=None, banter_seconds=0, character_name="Arlen", character_class="priest", character_guid=1, party_agents=None, resume_whispers=False, continue_owner_whisper=None, poll_seconds=1, peer_banter=False, owner_goal=None):
+    def __init__(self, rpc, brain, player_guid=3, status=lambda **kw: None, stopped=lambda: False, player_name="Joel", controls=None, banter_seconds=0, character_name="Arlen", character_class="priest", character_guid=1, party_agents=None, resume_whispers=False, continue_owner_whisper=None, poll_seconds=1, peer_banter=False, owner_goal=None, owner_inbox_enabled=False):
         self.rpc, self.brain, self.player_guid, self._status_callback = rpc, brain, player_guid, status
         self.cursor = 0
         self.session_id = ""
@@ -4862,6 +4863,12 @@ class Conversation:
         self.owner_goal_path=Path(owner_goal) if owner_goal is not None else None
         self.owner_goal=None
         self.owner_goal_turn=None
+        self.owner_inbox_enabled=owner_inbox_enabled
+        self.owner_inbox_initialized=False
+        self.owner_feedback_through=0
+        self.owner_feedback_requests=[]
+        self.owner_reply_serial=0
+        self.owner_reply_last=None
         if self.owner_goal_path is not None:
             if not isinstance(brain,DirectBrain):raise ConversationError('External owner goals require DirectBrain')
             try:self.owner_goal=parse_goal(read_json(self.owner_goal_path),self.character_guid)
@@ -4887,8 +4894,30 @@ class Conversation:
                     coreCharacterGuid=str(self.character_guid) if bound else None,
                     chatSessionId=self.session_id if self.initialized and self.session_id else None)
 
+    def inbox_binding(self):
+        goal=self.owner_goal
+        return dict(sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],goalId=goal['id']) if goal else None
+
     def status(self, **fields):
-        self._status_callback(**dict(fields, **self.status_identity()))
+        identity=self.status_identity()
+        if self.owner_inbox_enabled and self.owner_goal and identity.get('coreSessionId')==self.owner_goal['sessionId']:
+            owner_inbox.initialize(self.brain.state_dir,self.inbox_binding(),recover=not self.owner_inbox_initialized)
+            self.owner_inbox_initialized=True
+            fields.update(ownerInboxEnabled=True,ownerGoalId=self.owner_goal['id'])
+        self._status_callback(**dict(fields, **identity))
+
+    def owner_feedback_waiting(self):
+        if not self.owner_inbox_enabled or not self.owner_inbox_initialized:return False
+        return bool(owner_inbox.pending(self.brain.state_dir,self.inbox_binding(),self.owner_feedback_through))
+
+    def owner_reply(self,text):
+        if not self.owner_inbox_enabled or not self.owner_goal_turn:return
+        text=owner_inbox.natural_text(text)
+        if not text:return
+        self.owner_reply_serial+=1;self.owner_reply_last=text
+        owner_inbox.reply(self.brain.state_dir,self.inbox_binding(),text,
+            self.owner_goal_turn+':assistant:'+str(self.owner_reply_serial),
+            self.owner_feedback_requests[-1] if self.owner_feedback_requests else None)
 
     def development_context(self, source, peer_verified=False):
         workspace = getattr(self.brain,"developer_workspace",None)
@@ -5220,6 +5249,8 @@ class Conversation:
         interrupt_reason = ["owner_input_waiting"]
         bound_chat, bound_cursor, bound_guid = self.session_id, self.cursor, self.character_guid
         def check_freshness(*, force=False):
+            if self.owner_feedback_waiting():
+                interrupt_reason[0]='external_owner_feedback_waiting';return True
             now = time.monotonic()
             if not force and now < next_poll[0]: return False
             next_poll[0] = now + 0.75
@@ -5354,6 +5385,7 @@ class Conversation:
             def assistant_text(text):
                 if self.stopped(): raise Stopped("Conversation stop requested")
                 if cancelled() or not self.same_body(): raise OwnerInputPending("Fresh owner input is waiting")
+                if request.get('source')=='external_owner':self.owner_reply(text)
                 channel = request.get("channel")
                 if channel not in ("SAY", "PARTY", "WHISPER"): return
                 sender = integer(request.get("senderGuid", "0"))
@@ -5432,7 +5464,7 @@ class Conversation:
         try:
             current=parse_goal(read_json(self.owner_goal_path),self.character_guid)
             state=read_json(Path(self.brain.state_dir)/'external-owner-goal.json')
-            if goal_identity(current)!=goal_identity(self.owner_goal) or current['status']!='active' or state.get('phase')!='active':return False
+            if goal_identity(current)!=goal_identity(self.owner_goal) or current['status']!='active' or state.get('phase')!='active' or self.owner_feedback_waiting():return False
             native=self.rpc.call('session.describe',{},timeout=.5)
             if native.get('sessionId')!=sid or str(native.get('characterGuid'))!=str(guid):return False
             if not self.same_body(timeout=.5):
@@ -5519,6 +5551,19 @@ class Conversation:
         self.status(ownerGoalPhase=output.get('phase'),ownerGoalId=goal['id'])
         if output.get('phase') in ('complete','cancelled','body_changed'):
             state=read_json(path);state.update(phase=output['phase'],criterionObserved=output.get('missionCompletionVerified') is True);write_json(path,state);return False
+        feedback=[]
+        if self.owner_inbox_enabled and self.owner_inbox_initialized:
+            feedback=owner_inbox.pending(self.brain.state_dir,self.inbox_binding())
+            if feedback:
+                latest=feedback[-1]
+                acknowledged=output.get('feedback') or {}
+                if acknowledged.get('id')!=latest['requestId'] or acknowledged.get('sequence')!=str(latest['sequence']):
+                    value=dict(task='goal_feedback',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
+                        sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],feedbackId=latest['requestId'],feedbackSequence=str(latest['sequence']))
+                    delivery=self.owner_goal_event(value,request_key(goal,'feedback:'+latest['requestId']))
+                    self.status(ownerFeedbackPhase='waiting_for_lua_acknowledgement',ownerFeedbackDelivery=delivery)
+                    return True
+                self.owner_feedback_through=latest['sequence']
         planner=output.get('plannerRequest')
         if not isinstance(planner,dict) or not isinstance(planner.get('id'),str) or not isinstance(planner.get('reason'),str):return False
         key=request_key(goal,planner['id']);folder=Path(self.brain.state_dir)/'external-goal-turns'
@@ -5527,10 +5572,15 @@ class Conversation:
         if not current_turn():return False
         if not self.same_body(timeout=.5):self.stop_owner_goal('newer_owner_input_or_chat_boundary');return False
         if reserve_mission_fault(folder,self.character_guid,self.rpc.url,key)!='reserved':
+            if feedback:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),[r['requestId'] for r in feedback],'unknown',key)
+            self.owner_goal_turn=None
             self.status(ownerGoalPlannerPhase='original_turn_retained',ownerGoalPlannerRequest=planner['id']);return False
         started=False
+        feedback_ids=[row['requestId'] for row in feedback]
+        self.owner_feedback_requests=feedback_ids;self.owner_reply_serial=0;self.owner_reply_last=None
         try:
             if not current_turn():return True
+            if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'processing',key)
             state=dict(self.controls.context(),development=development,
                 character=dict(name=self.character_name,**{'class':self.character_class},guid=str(self.character_guid)),
                 owner_goal=copy.deepcopy(output),current_request=ExternalOwnerRequest(source='external_owner',
@@ -5546,21 +5596,31 @@ class Conversation:
                 'Do not fabricate an in-game whisper, sender GUID, chat/emote, GM permission, or observed effect. No text-only tactical promise. This is internal planning; empty final text is permitted.')
             started=True
             self.status(phase='thinking',ownerGoalPlannerPhase='entered',ownerGoalPlannerRequest=planner['id'])
-            validate_reply(self.generate_reply([cue],state,still_current=current_turn,background=True,tool_request_id=key),allow_silent=True,natural=True)
+            incoming=[cue,*[dict(speaker='Owner (captain console; not game chat)',text=row['text']) for row in feedback]]
+            if feedback:
+                state['current_request']['messages']=incoming
+                state['current_request']['ownerFeedbackIds']=feedback_ids
+                state['owner_feedback_history']=owner_inbox.public_view(self.brain.state_dir)['messages']
+            response=validate_reply(self.generate_reply(incoming,state,still_current=current_turn,background=True,tool_request_id=key),allow_silent=True,natural=True)
+            if response['text'] and owner_inbox.natural_text(response['text'])!=self.owner_reply_last:self.owner_reply(response['text'])
             if not current_turn():raise OwnerInputPending('External goal was interrupted by newer owner input or scope')
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'model_returned')
             if current_turn():
                 value=dict(task='goal_planner_result',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
                     sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],plannerRequestId=planner['id'],outcome='returned')
                 self.owner_goal_event(value,request_key(goal,'returned:'+planner['id']))
+            if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'processed',key)
             self.status(phase='listening',ownerGoalPlannerPhase='returned',ownerGoalPlannerRequest=planner['id'])
         except (Stopped,OwnerInputPending):
+            if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'interrupted' if started else 'unknown',key)
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
             raise
         except Exception:
+            if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'unknown',key)
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
             raise
-        finally:self.owner_goal_turn=None
+        finally:
+            self.owner_goal_turn=None;self.owner_feedback_requests=[]
         return True
 
     def refresh_controls(self):
@@ -6791,6 +6851,7 @@ def main(argv=None):
                         help="Explicit Codex reasoning effort; omitted preserves the CLI default")
     parser.add_argument("--developer-workspace",type=Path,
                         help="Override the registered in-game Lua development worktree")
+    parser.add_argument("--owner-inbox",action="store_true",help="Enable the private owner-feedback inbox for this same externally commissioned captain")
     parser.add_argument("--owner-goal",type=Path,help="Explicit owned external commission JSON; exact current SID/GUID and original human request reference, never a fabricated whisper")
     parser.add_argument("--resume-whispers", action="store_true",
                         help="Handle the latest unanswered owner whisper in the current live chat body once")
@@ -6812,6 +6873,8 @@ def main(argv=None):
         local_prompt_meter_sdk_timeout=args.local_prompt_meter_sdk_timeout).items() if value is not None}
     if local_limits and args.model_provider != 'local':
         parser.error('Local prompt/output limits require the local provider')
+    if args.owner_inbox and (args.owner_goal is None or args.command!='run'):
+        parser.error('--owner-inbox requires the same --owner-goal captain run')
     if args.owner_goal is not None and (args.command!='run' or args.model_provider not in ('local','openai','claude','gemini') or args.resume_whispers or args.continue_owner_whisper):
         parser.error('External goals require a direct-model run and their own original request custody')
     if args.continue_owner_whisper is not None:
@@ -6898,7 +6961,7 @@ def main(argv=None):
         controls = BuddyControls(rpc, args.player_name, args.character_class, args.owner_quest_context, args.character_guid,
                                  supply_state_dir=state, profile_identity=identity)
         conversation = Conversation(rpc, brain, args.player_guid, status, stopped, poll_seconds=args.poll_seconds,
-                                    controls=controls, banter_seconds=args.banter_seconds, peer_banter=args.peer_banter, player_name=args.player_name, character_name=args.character_name, character_class=args.character_class, character_guid=args.character_guid, party_agents=roster, resume_whispers=args.resume_whispers, continue_owner_whisper=args.continue_owner_whisper,owner_goal=args.owner_goal)
+                                    controls=controls, banter_seconds=args.banter_seconds, peer_banter=args.peer_banter, player_name=args.player_name, character_name=args.character_name, character_class=args.character_class, character_guid=args.character_guid, party_agents=roster, resume_whispers=args.resume_whispers, continue_owner_whisper=args.continue_owner_whisper,owner_goal=args.owner_goal,owner_inbox_enabled=args.owner_inbox)
         deadline = time.monotonic() + args.max_hours * 3600
         status()
         print(f"{args.character_name} ({args.character_class}) is listening for {args.player_name} and addressed roster party messages.", flush=True)
