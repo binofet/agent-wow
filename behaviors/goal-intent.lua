@@ -111,11 +111,19 @@ function M.on_event(event)
     end
     if terminal(g) or g.phase=="completing" then return true end
     if v.task=="goal_feedback" then
-        if not text(v.feedbackId,80) or not guid(v.feedbackSequence) then return true end
+        if not text(v.feedbackId,80) or not guid(v.feedbackSequence) or not guid(event.sequence) then return true end
         local old=g.feedback
-        if old and (#v.feedbackSequence<#old.sequence or #v.feedbackSequence==#old.sequence and v.feedbackSequence<=old.sequence) then return true end
+        -- The caller's inbox counter is identity, not native queue ordering.
+        -- Legacy feedback has no commandSequence; retain it without allowing
+        -- its unrelated counter domain to veto a later native command.
+        if old and old.commandSequence and (#event.sequence<#old.commandSequence or
+           #event.sequence==#old.commandSequence and event.sequence<=old.commandSequence) then return true end
+        if old and old.id==v.feedbackId and old.sequence==v.feedbackSequence then
+            old.commandSequence=event.sequence
+            return true
+        end
         g.lastPlannerRequest=g.plannerRequest or g.lastPlannerRequest
-        g.feedback={id=v.feedbackId,sequence=v.feedbackSequence}
+        g.feedback={id=v.feedbackId,sequence=v.feedbackSequence,commandSequence=event.sequence}
         request(g,"external_owner_feedback")
         return true
     end
@@ -205,7 +213,8 @@ function M.import_state(saved)
        (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil or g.phase=="planning" and g.plannerRequest==nil or
        (g.phase~="planning" and g.phase~="playing" and g.phase~="awaiting_child_observation" and g.phase~="completing" and g.phase~="cancelled" and g.phase~="complete" and g.phase~="body_changed") or
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
-       g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence)) or
+       g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence) or
+           g.feedback.commandSequence~=nil and not guid(g.feedback.commandSequence)) or
        g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell"))) then return false end
     if g then
         local entries,targets={},{}

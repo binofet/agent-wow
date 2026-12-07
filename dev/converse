@@ -5580,7 +5580,9 @@ class Conversation:
             if not returned:return False
             latest=max(returned,key=lambda row:row['sequence']);observed=output.get('feedback') or {}
             sequence=observed.get('sequence')
-            if isinstance(sequence,str) and sequence.isdecimal() and int(sequence)>=latest['sequence']:return False
+            # Inbox counters do not share the native command sequence domain.
+            # Only this exact prompt identity and counter prove its handoff.
+            if observed.get('id')==latest['id'] and sequence==str(latest['sequence']):return False
             value=dict(task='goal_feedback',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],feedbackId=latest['id'],feedbackSequence=str(latest['sequence']))
             outcome=self.owner_goal_event(value,request_key(goal,'feedback-returned:'+latest['id']),timeout=.5)
             self.status(ownerFeedbackHandoff=outcome,ownerFeedbackHandoffId=latest['id'])
