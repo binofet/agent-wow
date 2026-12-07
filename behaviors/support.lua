@@ -185,7 +185,12 @@ local function resurrect(obs,frame,requested_only,movement,aggro)
   end
   local prior=state.resurrections[best.patientGuid]
   local landing
-  if movement then
+  if best.ready==true and not (prior and prior.reposition) then
+    -- The observed corpse is already in spell range. Press the resurrection
+    -- here; an unrelated navigation/landing check is not a cast prerequisite.
+    -- A definite cast refusal can still ask for the existing reposition path.
+    landing={phase="in_range_no_movement_needed",patientGuid=best.patientGuid,castTargetGuid=best.castTargetGuid}
+  elseif movement then
     local move,ready,phase=resurrection_position(obs,best,movement,aggro)
     landing={phase=phase,patientGuid=best.patientGuid,castTargetGuid=best.castTargetGuid,
       nearbyCreaturesComplete=obs.nearbyCreaturesComplete==true}
