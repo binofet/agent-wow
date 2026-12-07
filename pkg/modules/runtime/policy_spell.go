@@ -370,6 +370,7 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 		}
 	}
 	if state, ok := result.(*actionsv1.State); ok {
+		op.observeApproachResult(req, state)
 		if op.withdrawingMelee() && op.written {
 			w := state.GetLastMeleeWithdrawal()
 			start := w.GetStart()
@@ -412,6 +413,9 @@ func (m *Manager) invokePolicySpell(ctx context.Context, inst *instance, md modd
 			return behavior.ActionSettledUnverified, policyDispatchError(op.payload("cancel_transport_unverified", op.written, false, false), err)
 		}
 		if err == nil {
+			if op.approachRefusedBeforeWrite() {
+				return behavior.ActionNotDispatched, op.payload(op.movement.phase, false, false, false)
+			}
 			if reason, known := op.movementPointsNoDispatch(md, state); known {
 				return behavior.ActionNotDispatched, op.payload(reason, false, false, false)
 			}
@@ -452,7 +456,7 @@ func (m *Manager) writePolicySpell(ctx context.Context, token, sessionID, module
 	spells := &m.policySpells
 	spells.mu.Lock()
 	op := spells.active[token]
-	if op == nil || !op.admitted || op.withdrawingMelee() || op.instanceEntry != nil || op.movement != nil && (op.movement.idleBound || op.movement.landing) || op.attempted && op.movement == nil || op.origin.SessionID != sessionID ||
+	if op == nil || !op.admitted || op.withdrawingMelee() || op.instanceEntry != nil || op.movement != nil && (op.movement.idleBound || op.movement.landing || op.movement.unknown) || op.attempted && op.movement == nil || op.origin.SessionID != sessionID ||
 		op.origin.Module != module || !op.matchesActionPacket(code, payload) {
 		spells.mu.Unlock()
 		return modcb.PacketNotDispatchedError("invalid policy spell callback")
@@ -469,6 +473,15 @@ func (m *Manager) writePolicySpell(ctx context.Context, token, sessionID, module
 
 	err := m.session.SendPacket(modsession.WithWriteOrigin(ctx, origin), code, payload)
 	spells.mu.Lock()
+	if op.capability == "approach_target" && op.movement != nil {
+		if err != nil {
+			op.movement.detail = err.Error()
+			op.movement.unknown = op.movement.unknown || !modcb.PacketWasNotDispatched(err)
+		}
+		if modcb.PacketWasNotDispatched(err) && !op.written && !op.movement.unknown {
+			op.attempted = false
+		}
+	}
 	if (op.genericRequest != nil || op.cancelRequest != nil || op.gather != nil) && modcb.PacketWasNotDispatched(err) {
 		op.attempted = false
 	}
