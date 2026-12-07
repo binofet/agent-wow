@@ -42,6 +42,12 @@ local function forwarded(event,value)
     return {kind="command",value=value,sequence=event.sequence,clock=event.clock}
 end
 local function terminal(g) return g.phase=="cancelled" or g.phase=="complete" or g.phase=="body_changed" end
+local function same_party_context(a,b)
+    if type(a)~="table" or type(b)~="table" then return false end
+    for id,reason in pairs(a) do if b[id]~=reason then return false end end
+    for id in pairs(b) do if a[id]==nil then return false end end
+    return true
+end
 local function child_view(g,out)
     return g.child and (g.child.kind=="objective" and out.leadObjective or g.child.kind=="spell" and out.spellInvocation or
         g.child.kind=="engage" and out.engageIntent or out.task)
@@ -149,7 +155,7 @@ function M.on_event(event,child_kind)
         -- A new explicit continuation consumes the prior notice, not the child
         -- or its unresolved operation. A still-blocked child may request one
         -- fresh plan on its next observed view.
-        g.child.plannerNotice=nil
+        g.child.plannerNotice=nil;g.child.partyReadinessNotice=nil
         g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="playing";return true
     end
     if not p or v.plannerRequestId~=p.id or type(c)~="table" or not text(c.task,80) or not text(c.id,80) or
@@ -192,6 +198,11 @@ function M.decorate(frame,o,out,child_retained)
                         request(g,"child_finished_mission_unverified")
                     elseif g.child.kind=="engage" and child.active==false then
                         request(g,"child_intent_retired")
+                    elseif g.child.kind=="objective" and (child.partyReadiness or {}).requiresPlanner==true and
+                       type(child.partyReadiness.context)=="table" and
+                       not same_party_context(g.child.partyReadinessNotice,child.partyReadiness.context) then
+                        g.child.partyReadinessNotice=child.partyReadiness.context
+                        request(g,"child_party_context_needs_plan")
                     elseif (child.goalStatus=="blocked" or child.phase=="blocked") and g.child.plannerNotice~=child.phase then
                         g.child.plannerNotice=child.phase;request(g,"child_navigation_blocked")
                     elseif g.child.kind=="objective" and g.child.plannerNotice~=child.phase and
