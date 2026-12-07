@@ -424,11 +424,11 @@ class RunPublisher:
                 prior=_json(folder/'run.json')
                 if prior.get('binding')==binding and isinstance(prior.get('timeline'),list):
                     self.data=prior;self.sequence=prior.get('newestSequence',0)
-        self.requests={};self.stream_text={};self.protected_operations=set();self.format_scans=OrderedDict()
+        self.requests={};self.stream_text={};self.protected_operations=set();self.format_scans=OrderedDict();self.provider_totals=None
     def start(self,run_id,context):
         _context_name(run_id)
         self.data.update(id=run_id,phase='running',context=_display_value(context)[0],usage={})
-        self.requests={};self.stream_text={};self.protected_operations=set();self.format_scans=OrderedDict()
+        self.requests={};self.stream_text={};self.protected_operations=set();self.format_scans=OrderedDict();self.provider_totals=None
         self.emit(dict(kind='run_start',atUnixMs=int(time.time()*1000)))
     def context_snapshot(self,value):
         safe,redactions,omissions=_display_value(value,budget=1024*1024,string_limit=65536)
@@ -492,6 +492,7 @@ class RunPublisher:
             self.data['timeline'].append(row)
             if stream:self.stream_text[row['id']]=(row.get('text','') if operation in self.protected_operations else event.get('text',''))[:RUN_TEXT_CHARS]
         if row['kind']=='provider_request':
+            self.provider_totals=None
             index=str(row.get('requestIndex',row.get('requestId','unknown')))
             self.requests.setdefault(index,{})
             self.data['usage']['lastRequest']=dict(inputTokens=None,outputTokens=None,totalTokens=None,requestIndex=row.get('requestIndex'),source='provider',status='pending')
@@ -508,9 +509,10 @@ class RunPublisher:
                 turnTotals=dict(totals,coveredRequests=len(self.requests),complete=all({'inputTokens','outputTokens','totalTokens'}<=set(r) for r in self.requests.values())))
         if self.requests:
             totals={k:sum(r[k] for r in self.requests.values() if k in r) if any(k in r for r in self.requests.values()) else None for k in ('inputTokens','outputTokens','totalTokens')}
-            self.data['usage']['turnTotals']=dict(totals,coveredRequests=sum(bool(r) for r in self.requests.values()),observedRequests=len(self.requests),complete=all({'inputTokens','outputTokens','totalTokens'}<=set(r) for r in self.requests.values()))
+            self.data['usage']['turnTotals']=self.provider_totals if self.provider_totals is not None else dict(totals,source='observed_response_sum',coveredRequests=sum(bool(r) for r in self.requests.values()),observedRequests=len(self.requests),complete=all({'inputTokens','outputTokens','totalTokens'}<=set(r) for r in self.requests.values()))
         if row['kind']=='provider_usage' and isinstance(row.get('turnTokens'),dict):
             self.data['usage']['turnTotals']=dict({k:v if type(v) is int and v>=0 else None for k,v in row['turnTokens'].items() if k in ('inputTokens','outputTokens','totalTokens','cachedInputTokens','reasoningOutputTokens')},source='provider_reported',coveredRequests=row.get('usageReports'),observedRequests=row.get('httpRequests'),complete=type(row.get('usageReports')) is int and row.get('usageReports')==row.get('httpRequests') and all(type(row['turnTokens'].get(k)) is int for k in ('inputTokens','outputTokens','totalTokens')))
+            self.provider_totals=self.data['usage']['turnTotals']
         if row['kind']=='provider_context':
             tokens=row.get('contextUsedTokens',row.get('tokens'));limit=row.get('configuredLimitTokens',row.get('configuredInputLimit'));capacity=row.get('contextWindowTokens',row.get('actualModelCapacity'))
             self.data['usage']['context']=dict(tokens=tokens,configuredInputLimit=limit,actualModelCapacity=capacity,source=row.get('source'),tokenCountKnown=row.get('tokenCountKnown',type(tokens) is int),payloadBytes=row.get('payloadBytes'))

@@ -161,6 +161,9 @@ class OwnerInboxTests(unittest.TestCase):
         publisher.emit(dict(kind='provider_usage',requestIndex=2,tokens=dict(inputTokens=None,outputTokens=None,totalTokens=None),
             turnTokens=dict(inputTokens=None,outputTokens=None,totalTokens=None),usageReports=1,httpRequests=2))
         self.assertIsNone(inbox.public_view(self.state)['run']['usage']['turnTotals']['inputTokens'])
+        publisher.emit(dict(kind='run_end',outcome='completed'))
+        self.assertIsNone(inbox.public_view(self.state)['run']['usage']['turnTotals']['inputTokens'])
+        self.assertEqual(inbox.public_view(self.state)['run']['usage']['turnTotals']['source'],'provider_reported')
     def test_run_total_display_budget_is_explicit_and_context_cannot_cross_binding(self):
         publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('bounded-run',{})
         publisher.context_snapshot(dict(actor={'guid':'91'},publicInstructions='x'*70000))
