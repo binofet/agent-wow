@@ -248,7 +248,21 @@ func (s *Session) pendingFrameLocked() []any {
 	// The executable frame keeps the existing bounded projection. The full
 	// ledger remains available through Outstanding/State, including older
 	// UNKNOWNs; reaching this display bound never refuses another press.
-	rows = rows[max(0, len(rows)-maxPendingActions):]
+	if len(rows) > maxPendingActions {
+		active, history := make([]ActionReceipt, 0), make([]ActionReceipt, 0)
+		for _, row := range rows {
+			if row.Outcome == ActionUnknown {
+				history = append(history, row)
+			} else {
+				active = append(active, row)
+			}
+		}
+		active = active[max(0, len(active)-maxPendingActions):]
+		remaining := maxPendingActions - len(active)
+		// Keep active custody even when old UNKNOWN history fills the frame.
+		// History goes first so the existing byte-budget fitter trims it first.
+		rows = append(history[max(0, len(history)-remaining):], active...)
+	}
 	state := make([]any, 0, len(rows))
 	for _, r := range rows {
 		row := map[string]any{

@@ -109,3 +109,37 @@ func TestActionCapacityStillBoundsActualReservationsAndAcceptedWrites(t *testing
 		})
 	}
 }
+
+// A refused proposal must always reach Lua as not_dispatched, otherwise the
+// policy waits forever for a receipt the host could not record.
+func TestActionCapacityRejectionAlwaysRecordableBesideFullLedger(t *testing.T) {
+	for _, fill := range []ActionOutcome{ActionUnknown, ActionReserved} {
+		s := newTestSessionWithPolicy(t, capacityMovementPolicy)
+		for i := 0; i < maxPendingActions; i++ {
+			id := sessionReserve(t, s, capacityDecision(t, s, fmt.Sprintf("old-%d", i)))
+			if fill == ActionUnknown {
+				capacityReceipt(t, s, id, ActionUnknown)
+			}
+		}
+		d := capacityDecision(t, s, "refused")
+		if fill == ActionReserved {
+			if _, err := s.ReserveAction(d); !errors.Is(err, ErrActionCapacity) {
+				t.Fatal("256 in-flight reservations must still bound dispatch", err)
+			}
+		}
+		id, err := s.RejectAction(d)
+		if err != nil {
+			t.Fatalf("fill=%s: refusal could not be recorded: %v", fill, err)
+		}
+		before := len(s.Outstanding())
+		if _, err := s.Enqueue(Event{Kind: "action_result", Receipt: &ActionReceipt{SessionID: s.id, ActionID: id, Outcome: ActionNotDispatched, NeverDispatched: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Drain(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if after := len(s.Outstanding()); after != before-1 {
+			t.Fatalf("fill=%s: rejection did not retire (%d -> %d)", fill, before, after)
+		}
+	}
+}
