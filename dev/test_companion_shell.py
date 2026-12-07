@@ -1,10 +1,12 @@
 import http.server
+import signal
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -65,6 +67,19 @@ class ShellTests(unittest.TestCase):
         self.assertTrue(marker.exists()); self.assertFalse(after.exists())
         with mock.patch('companion_shell.subprocess.Popen',side_effect=AssertionError('replayed')):
             with self.assertRaises(ShellUnknown):self.execute_python(code)
+
+    def test_interrupt_terminates_term_resistant_descendant_after_leader_exits(self):
+        ready=self.source/'descendant-ready'; after=self.source/'late-effect'
+        child=("import signal,time; from pathlib import Path; "
+               "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+               f"Path({str(ready)!r}).write_text('ready'); time.sleep(2.4); "
+               f"Path({str(after)!r}).write_text('survived')")
+        code=f"import subprocess,time,sys; subprocess.Popen([sys.executable,'-c',{child!r}]); time.sleep(8)"
+        def current():
+            if ready.exists():raise RuntimeError('owner_input_waiting')
+        with self.assertRaises(ShellUnknown):self.execute_python(code,current=current)
+        time.sleep(2.5)
+        self.assertFalse(after.exists(),'descendant continued after owner interruption')
 
     def test_lost_spawn_result_stays_unknown_across_host_instance(self):
         with mock.patch('companion_shell.subprocess.Popen',side_effect=OSError('lost boundary')):

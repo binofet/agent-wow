@@ -88,14 +88,20 @@ class CompanionShell:
 
     @staticmethod
     def _stop(process):
-        if process.poll() is not None:return
+        if process.returncode is not None:return
+        # Do not reap the group leader until group cleanup is complete. Its
+        # unreaped PID keeps this owned process-group identity from recycling.
         try: os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError: pass
-        try: process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try: os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError: pass
-            process.wait()
+        grace=time.monotonic()+2
+        while time.monotonic()<grace:
+            try: os.killpg(process.pid,0)
+            except ProcessLookupError: break
+            time.sleep(.025)
+        # Leader exit alone says nothing about TERM-resistant descendants.
+        try: os.killpg(process.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        process.wait()
 
     def execute(self, command, cwd, request_id, operation_id, current):
         if not isinstance(request_id, str) or not request_id or not isinstance(operation_id, str) or not operation_id:
