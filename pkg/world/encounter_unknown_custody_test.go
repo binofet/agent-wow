@@ -205,6 +205,7 @@ func TestPullBackKnownCheckpointContinuesAimWithoutCasting(t *testing.T) {
 		t.Fatal(err)
 	}
 	o.Players["4"].PositionEstimated = true
+	o.Players["4"].PositionRevision = 17
 	o.Players["4"].Moving = true
 	o.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 28, RequireLos: true, Phase: "approaching"}
 	next := p.decide(observeSparseEncounter(t, p, o))
