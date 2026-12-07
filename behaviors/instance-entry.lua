@@ -88,6 +88,24 @@ function M.request(v,observed)
 end
 function M.validate(task)
     if task.kind=="go_to" then
+        local c=task.travelCleanup
+        if c~=nil then
+            if type(c)~="table" or type(c.original)~="table" or c.original.travelCleanup~=nil or
+               c.original.id~=task.id or c.original.kind~="go_to" or c.original.sessionId~=task.sessionId or
+               c.original.selfGuid~=task.selfGuid or c.original.visitId~=task.visitId or c.original.mapId~=task.mapId or
+               type(c.original.history)~="table" or type(c.original.uncertain)~="table" or
+               c.original.uncertain.capability~="travel_to" or c.original.uncertain.sessionId~=task.sessionId or
+               c.original.uncertain.selfGuid~=task.selfGuid or c.original.uncertain.visitId~=task.visitId or
+               c.original.uncertain.mapId~=task.mapId or type(c.original.token)~="string" or c.original.token=="" or
+               c.original.uncertain.token~=c.original.token or type(task.id)~="string" or c.requestId~=task.id..":cleanup-stop" or
+               type(c.receipts)~="table" or c.entered~=nil and c.entered~=true or
+               c.actionId~=nil and not ident(c.actionId) or c.writtenSequence~=nil and not ident(c.writtenSequence) or
+               c.scopeChanged~=nil and c.scopeChanged~=true or
+               not c.entered and (c.receipt~=nil or c.actionId~=nil or c.writtenSequence~=nil or c.proof~=nil) or
+               c.proof~=nil and (type(c.proof)~="table" or not later_revision(c.proof.sequence,c.writtenSequence) or
+                c.proof.sessionId~=task.sessionId or c.proof.selfGuid~=task.selfGuid or c.proof.visitId~=task.visitId or
+                c.proof.mapId~=task.mapId) then return false end
+        end
         return taskid(task.id) and ident(task.selfGuid) and ident(task.visitId) and type(task.sessionId)=="string" and
             uint(task.mapId) and bounded_point(task.routeGoal) and arrival_radius(task.arrivalDistance) and
             type(task.history)=="table" and type(task.serial)=="number" and
@@ -105,6 +123,11 @@ local function base(task,obs,cap)
     return {capability=cap,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=obs.visitId}
 end
 local function result_bound(task,r) return r and r.sessionId==task.sessionId and r.selfGuid==task.selfGuid end
+local function detached(value)
+    if type(value)~="table" then return value end
+    local result={};for key,row in pairs(value) do result[key]=detached(row) end
+    return result
+end
 -- Shared receipt validation for ordinary coordinate travel and a task-owned
 -- combat route. Planned points never become an observed pose or permission.
 function M.route_leg(task,op,r,waypoints)
@@ -222,6 +245,21 @@ function M.on_event(task,event)
         -- Death can be followed by revival before the next decision. Retire
         -- this intent after reconciling the original operation and lease.
         if self and self.aliveKnown==true and self.alive==false then task.finishing=task.finishing or "dead" end
+        local c=task.travelCleanup;local o=event.value or {};local nav=o.navigation;local movement=o.targetMovement
+        if c and (type(o.sessionId)=="string" and o.sessionId~="" and o.sessionId~=task.sessionId or
+           ident(o.selfGuid) and o.selfGuid~=task.selfGuid or ident(o.visitId) and o.visitId~=task.visitId or
+           uint(o.mapId) and o.mapId~=task.mapId) then c.scopeChanged=true end
+        if c and not c.scopeChanged and c.writtenSequence and not c.proof and later_revision(event.sequence,c.writtenSequence) and
+           self and self.aliveKnown==true and self.alive==true and self.movementKnown==true and self.moving~=true and
+           self.positionKnown==true and self.positionInferred~=true and type(nav)=="table" and nav.motionUnconfirmed~=true and
+           type(o.recovery)=="table" and o.recovery.motionPending~=true and type(movement)=="table" and
+           movement.targetGuid==task.selfGuid and movement.visitId==task.visitId and movement.phase=="stopped" and movement.ready==true then
+            c.proof={sequence=event.sequence,sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
+                movementKnown=true,moving=false,targetMovement=detached(movement)}
+            -- Retire only this task's input hold. The original uncertain
+            -- operation and its complete frame remain in the cleanup archive.
+            task.uncertain=nil;task.error=nil;task.actions=nil;task.cleanupStatus=nil
+        end
         local interruption=task.stage=="check_travel_interruption" and task.lastTravelInterruption
         if op and op.capability=="travel_to" then
             op.combatSequence=living_combat(self)==true and event.sequence or nil
@@ -230,6 +268,20 @@ function M.on_event(task,event)
             -- original stop in event order so a later fight cannot relabel it.
             if living_combat(self)==true then interruption.combatSequence=event.sequence
             elseif not interruption.combatSequence then task.blocked=true;task.error=interruption.receipt.payload.result.reason end
+        end
+        return
+    end
+    local c=task.travelCleanup
+    if c and c.entered and receipt and (receipt.payload or {}).capability=="stop_movement" then
+        local p=receipt.payload
+        if p.policy_request_id~=c.requestId or p.self_guid~=task.selfGuid or p.target_guid~=task.selfGuid or
+           p.visit_id~=task.visitId or not ident(receipt.action_id) or c.actionId and c.actionId~=receipt.action_id then return end
+        c.actionId=receipt.action_id;c.receipts[#c.receipts+1]=receipt;c.receipt=receipt
+        if op and op.cleanupStop then task.operation=nil end
+        if (receipt.outcome=="confirmed" or receipt.outcome=="settled_unverified") and p.phase=="transport_written" and
+           p.transport_written==true and p.effect_observed==false and p.reconciliationRequired~=true and
+           p.transport_outcome_unknown~=true and p.correlation_ambiguous~=true and ident(event.sequence) then
+            c.writtenSequence=event.sequence
         end
         return
     end
@@ -350,6 +402,12 @@ function M.commit(task,chosen)
     local op={};for k,v in pairs(chosen) do op[k]=v end
     if task.cleanupRead and chosen.capability=="instance_entry_status" then op.cleanup=true;task.cleanupRead=nil end
     task.operation=op
+    if task.travelCleanup and not task.travelCleanup.entered and chosen.capability=="stop_movement" and
+       chosen.sessionId==task.sessionId and chosen.selfGuid==task.selfGuid and chosen.visitId==task.visitId and
+       chosen.targetGuid==task.selfGuid and chosen.rangeYards==0 then
+        task.travelCleanup.entered=true;op.cleanupStop=true
+        return task.travelCleanup.requestId
+    end
     if chosen.capability=="melee_stop" and chosen.expectedStartRevision then
         op.requestId=task.id..":withdraw:"..chosen.expectedStartRevision
         return op.requestId
@@ -516,6 +574,26 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     end
     local self=(obs.players or {})[obs.selfGuid]
     if self and self.aliveKnown==true and self.alive==false then task.finishing=task.finishing or "dead" end
+    local old=task.uncertain
+    if task.kind=="go_to" and old and not task.operation and
+       (task.finishing=="canceled" or task.finishing=="superseded") and destination_self(task,obs) and
+       self.aliveKnown==true and self.alive==true and
+       (task.travelCleanup or type(frame.pending)=="table" and next(frame.pending)==nil) and
+       old.capability=="travel_to" and old.sessionId==task.sessionId and old.selfGuid==task.selfGuid and
+       old.visitId==task.visitId and old.mapId==task.mapId and old.token==task.token and task.token then
+        local c=task.travelCleanup
+        if not c then
+            c={original=detached(task),requestId=task.id..":cleanup-stop",receipts={}}
+            task.travelCleanup=c
+        end
+        if not c.entered and not c.scopeChanged then
+            local a=base(task,obs,"stop_movement");a.targetGuid=task.selfGuid;a.rangeYards=0
+            return propose("stopping_canceled_uncertain_destination",a)
+        end
+        local waiting=view(task,"destination_cleanup_needs_reconciliation")
+        waiting.status.goalStatus="blocked"
+        return waiting
+    end
     -- A canceled walk on the old map cannot arrive at its old coordinates
     -- after another transfer. Keep its unsettled operation in the checkpoint.
     local walk=task.operation or task.uncertain
