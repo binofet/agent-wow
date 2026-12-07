@@ -1302,7 +1302,7 @@ local function pending_for_current_goals(frame)
     return current
 end
 
-local function decide(frame)
+local function decide_core(frame)
     -- Planning, defense and spatial response consume the same immutable
     -- observation in this callback. Project every entity once for each view;
     -- the next callback always recomputes with its new clock and facts.
@@ -1494,12 +1494,33 @@ local function decide(frame)
     return out
 end
 
-local function decide_with_goal(frame)
-    local out=decide(frame)
-    if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out) end
+-- Read existing lifecycle custody only; goal completion must not interpret a
+-- missing output row as proof that a queued/uncertain child disappeared.
+local function goal_child_retained(child)
+    if child.kind=="spell" and spell_invocation then
+        local data=spell_invocation.export_state().data
+        for _,name in ipairs({"current","nextCast","releasing"}) do if data[name] and data[name].id==child.id then return true end end
+        local row=spell_invocation.request_status(child.id)
+        return row and (row.current==true or row.pendingCleanup==true or (row.receipt or {}).outcome=="unknown" or
+            ((row.receipt or {}).payload or {}).reconciliationRequired==true) or false
+    elseif child.kind=="task" and transient_tasks then
+        local data=transient_tasks.export_state().data
+        return data.current and data.current.id==child.id or data.next and data.next.id==child.id or false
+    elseif child.kind=="objective" and commands then
+        local data=commands.export_state().data
+        for _,name in ipairs({"leadObjective","priorLead"}) do
+            local row=data[name]
+            if row and row.id==child.id and (not row.ended or row.operation) then return true end
+        end
+        return false
+    end
+end
+local function decide(frame)
+    local out=decide_core(frame)
+    if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     return out
 end
-return {decide=decide_with_goal, on_event=on_event, export_state=export_state, import_state=import_state,
+return {decide=decide, on_event=on_event, export_state=export_state, import_state=import_state,
         movement_points=(type(intent.movement_points)=="function" or type(intent.cloud_points)=="function") and movement_points or nil,
         creature_clearances=encounter_movement_points and encounter_movement_points.creature_clearances,
         conversation_admission=encounter_conversation_admission and encounter_conversation_admission.decide,

@@ -281,3 +281,26 @@ func TestOwnerGoalEntryWitnessMemoryStaysPerCriterionAndStopsAtCompletion(t *tes
 		t.Fatal("terminal completion kept accumulating witnesses")
 	}
 }
+
+func TestOwnerGoalFulfilledAfterIgnoredChildDoesNotWaitForever(t *testing.T) {
+	p, o, _ := ownerGoalPolicy(t)
+	v := ownerGoalCommand("goal_intent")
+	v["purpose"] = "Observe a definite outcome despite an ignored child"
+	v["completion"] = map[string]any{"kind": "observed_deaths", "targetGuids": []any{fallbackGUID(fallbackNPC)}}
+	waitTaskCommand(t, p, v)
+	addFallbackTarget(o, fallbackNPC, 0, 500)
+	g := p.decide(observeSparseEncounter(t, p, o)).Output["goalIntent"].(map[string]any)
+	plan := ownerGoalCommand("goal_plan")
+	plan["plannerRequestId"] = g["plannerRequest"].(map[string]any)["id"]
+	plan["command"] = map[string]any{"task": "lead_objective", "id": "ignored-child"}
+	waitTaskCommand(t, p, plan)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["goalIntent"].(map[string]any)["plannerRequest"].(map[string]any)["reason"] != "child_intent_not_observed" {
+		t.Fatal(out)
+	}
+	o.Targets[fallbackGUID(fallbackNPC)].Alive = proto.Bool(false)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["goalIntent"].(map[string]any)["phase"] != "complete" {
+		t.Fatal("fulfilled purpose waited for a child absent from actual canonical custody", out)
+	}
+}

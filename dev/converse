@@ -6920,7 +6920,8 @@ def main(argv=None):
                 while time.monotonic() < until and not stopped():
                     time.sleep(0.1)
         finally:
-            try:conversation.stop_owner_goal('host_stopped')
+            try:
+                if args.owner_goal is not None:conversation.stop_owner_goal('host_stopped')
             finally:status(phase="stopped")
         return 0
 

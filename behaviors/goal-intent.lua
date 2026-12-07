@@ -132,7 +132,7 @@ function M.on_event(event)
     g.child={id=c.id,kind=c.task=="lead_objective" and "objective" or c.task=="cast_spell" and "spell" or "task",commandSequence=event.sequence}
     return true,forwarded(event,c)
 end
-function M.decorate(frame,o,out)
+function M.decorate(frame,o,out,child_retained)
     local g=state.goal
     if not g then
         if o and guid(o.selfGuid) and guid(o.visitId) and frame.session_id==o.sessionId and
@@ -167,10 +167,12 @@ function M.decorate(frame,o,out)
             local child=child_view(g,out)
             local owner=(o.navigation or {}).movementOwner or {}
             local ownLease=owner.active==true and g.child and (owner.owner=="task:"..g.child.id or owner.owner=="spell:"..g.child.id)
-            if child and child.id==g.child.id and #frame.pending==0 and not ownLease and
-               (child.phase=="complete" or child.phase=="canceled" or g.child.kind=="spell" and
-                (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed")) then
-                g.child.observedPhase=child.phase;g.phase="complete"
+            local retained=child_retained and child_retained(g.child)
+            local terminal_view=child and child.id==g.child.id and
+                (child.phase=="complete" or child.phase=="canceled" or g.child.kind=="spell" and
+                 (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed"))
+            if #frame.pending==0 and not ownLease and retained~=true and (terminal_view or retained==false) then
+                g.child.observedPhase=terminal_view and child.phase or "canonical_child_absence_observed";g.phase="complete"
             end
         end
     end
