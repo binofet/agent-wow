@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	"errors"
 	"math"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -11,15 +12,16 @@ import (
 )
 
 func planLegNavigation(ctx context.Context, root string, mapID uint32, from, to position) ([]position, error) {
-	points, err := buddynav.PlanLegContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: to.x, Y: to.y, Z: to.z})
-	if err != nil {
+	points, err := buddynav.PlanLegProgressContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: to.x, Y: to.y, Z: to.z})
+	var incomplete *buddynav.PartialGuidance
+	if err != nil && !errors.As(err, &incomplete) {
 		return nil, err
 	}
 	path := make([]position, len(points))
 	for i, p := range points {
 		path[i] = position{x: p.X, y: p.Y, z: p.Z}
 	}
-	return path, nil
+	return path, err
 }
 
 // PlanRouteLeg is observational only: no lease, controller, cast, packet or
@@ -59,8 +61,13 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	if err != nil {
+	var incomplete *buddynav.PartialGuidance
+	if err != nil && !errors.As(err, &incomplete) {
 		return nil, status.Error(codes.FailedPrecondition, navigationDiagnostic(err, root))
+	}
+	guidance := "complete_corridor"
+	if incomplete != nil {
+		guidance = "partial_corridor"
 	}
 	length, valid := validRouteLeg(path, from, goal)
 	if !valid {
@@ -85,8 +92,9 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 		// No revision/age is assigned to a planned geometry point.
 		Endpoint:   &actionsv1.ClientPosition{Known: true, MapKnown: true, MapId: mapID, X: end.x, Y: end.y, Z: end.z},
 		PathLength: float32(length), PointCount: uint32(len(path)),
-		GoalReached: distance(end, goal) <= 2, ServerPositionRevision: rawRevision,
-		PlannedPoints: planned, VisitId: visit,
+		GoalReached: incomplete == nil && distance(end, goal) <= 2, ServerPositionRevision: rawRevision,
+		GuidanceStatus: guidance,
+		PlannedPoints:  planned, VisitId: visit,
 	}, nil
 }
 

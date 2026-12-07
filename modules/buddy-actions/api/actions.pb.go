@@ -2641,9 +2641,12 @@ type RouteLeg struct {
 	// Geometry only: these points carry no pose age, revision or authority.
 	PlannedPoints []*RouteLegPoint `protobuf:"bytes,10,rep,name=planned_points,json=plannedPoints,proto3" json:"planned_points,omitempty"`
 	// Actual World observation visit; zero remains unknown for direct readers.
-	VisitId       uint64 `protobuf:"varint,11,opt,name=visit_id,json=visitId,proto3" json:"visit_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	VisitId uint64 `protobuf:"varint,11,opt,name=visit_id,json=visitId,proto3" json:"visit_id,omitempty"`
+	// Geometry evidence: complete_corridor or partial_corridor; omitted is unknown.
+	// Partial guidance never establishes GoalReached or physical arrival.
+	GuidanceStatus string `protobuf:"bytes,12,opt,name=guidance_status,json=guidanceStatus,proto3" json:"guidance_status,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *RouteLeg) Reset() {
@@ -2751,6 +2754,13 @@ func (x *RouteLeg) GetVisitId() uint64 {
 		return x.VisitId
 	}
 	return 0
+}
+
+func (x *RouteLeg) GetGuidanceStatus() string {
+	if x != nil {
+		return x.GuidanceStatus
+	}
+	return ""
 }
 
 // An owned quests lease permits only the fixed, measured crypt exit route.
@@ -15838,7 +15848,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x06map_id\x18\x04 \x01(\rR\x05mapId\x12\f\n" +
 	"\x01x\x18\x05 \x01(\x02R\x01x\x12\f\n" +
 	"\x01y\x18\x06 \x01(\x02R\x01y\x12\f\n" +
-	"\x01z\x18\a \x01(\x02R\x01z\"\xed\x03\n" +
+	"\x01z\x18\a \x01(\x02R\x01z\"\x96\x04\n" +
 	"\bRouteLeg\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -15854,7 +15864,8 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x18server_position_revision\x18\t \x01(\x04R\x16serverPositionRevision\x12N\n" +
 	"\x0eplanned_points\x18\n" +
 	" \x03(\v2'.warcraftbuddy.actions.v1.RouteLegPointR\rplannedPoints\x12\x19\n" +
-	"\bvisit_id\x18\v \x01(\x04R\avisitId\"(\n" +
+	"\bvisit_id\x18\v \x01(\x04R\avisitId\x12'\n" +
+	"\x0fguidance_status\x18\f \x01(\tR\x0eguidanceStatus\"(\n" +
 	"\x10ExitCryptRequest\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\"_\n" +
 	"\x10InteractionLease\x12\x14\n" +
