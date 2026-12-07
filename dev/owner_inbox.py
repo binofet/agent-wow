@@ -285,6 +285,7 @@ def public_view(state_dir):
                     messages[row['requestId']]['status'] = row['status']
             progress = status.get('brainProgress') if isinstance(status.get('brainProgress'), dict) else {}
             name = progress.get('lastTool')
+            if isinstance(name, dict):name = name.get('name')
             tools = [name] if isinstance(name, str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,95}', name) else []
             phase = status.get('phase', 'unavailable')
             if not isinstance(phase,str) or not re.fullmatch(r'[a-z][a-z_0-9]{0,95}',phase):phase='unavailable'

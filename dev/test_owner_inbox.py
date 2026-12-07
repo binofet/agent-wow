@@ -83,6 +83,17 @@ class OwnerInboxTests(unittest.TestCase):
         self.assertEqual(view['messages'][1]['replyTo'],receipt['requestId'])
         self.assertEqual(view['activity'],dict(phase='listening',tools=['policy_input'],error='public_error'))
         self.assertNotIn('SECRET',json.dumps(view));self.assertNotIn('private internal',json.dumps(view))
+    def test_public_activity_accepts_observed_tool_record_name_without_private_fields(self):
+        actual=dict(itemId='observed-tool-item',type='function',name='shell_execute',status='completed',arguments='PRIVATE_COMMAND')
+        for row,expected in ((actual,['shell_execute']),('policy_input',['policy_input']),
+                (dict(actual,name='<script>'),[]),(dict(actual,name={'nested':'shell_execute'}),[]),
+                (dict(itemId='missing-name',status='completed'),[]),(['shell_execute'],[])):
+            with self.subTest(lastTool=row):
+                self.publish(brainProgress=dict(lastTool=row))
+                view=inbox.public_view(self.state)
+                self.assertEqual(view['activity']['tools'],expected)
+                self.assertNotIn('PRIVATE_COMMAND',json.dumps(view))
+                self.assertNotIn('observed-tool-item',json.dumps(view))
     def test_terminal_durable_goal_and_completing_status_reject_even_while_host_listens(self):
         for phase in ('complete','cancelled','body_changed','cancellation_requested'):
             (self.state/'external-owner-goal.json').write_text(json.dumps(dict(phase=phase)))
