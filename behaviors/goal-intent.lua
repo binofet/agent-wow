@@ -47,8 +47,11 @@ local function child_view(g,out)
         g.child.kind=="engage" and out.engageIntent or out.task)
 end
 local function cleanup(event,g)
-    return g.child and forwarded(event,{task=g.child.kind=="spell" and "cancel_spell_request" or "cancel_task",id=g.child.id,
-        expectedCommandSequence=g.child.commandSequence,sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=g.visitId}) or nil
+    if not g.child then return end
+    local engage=g.child.kind=="engage"
+    return forwarded(event,{task=engage and "engage" or g.child.kind=="spell" and "cancel_spell_request" or "cancel_task",id=g.child.id,
+        cancel=engage or nil,expectedCommandSequence=g.child.commandSequence,
+        sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=g.visitId})
 end
 local function observed_completion(g,o)
     if not g.completion or terminal(g) or g.completionObserved or not bound(g,o) then return false end

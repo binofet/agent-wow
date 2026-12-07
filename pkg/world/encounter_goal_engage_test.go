@@ -208,7 +208,7 @@ func TestOwnerGoalEngageCleanupRequiresItsExactBodyAndVisit(t *testing.T) {
 		t.Run(field, func(t *testing.T) {
 			p, o, _, d := ownerEngageFixture(t)
 			engage := d.Output["engageIntent"].(map[string]any)
-			cancel := map[string]any{"task": "cancel_task", "id": engage["id"], "expectedCommandSequence": engage["commandSequence"],
+			cancel := map[string]any{"task": "engage", "cancel": true, "id": engage["id"], "expectedCommandSequence": engage["commandSequence"],
 				"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1"}
 			cancel[field] = "999"
 			waitTaskCommand(t, p, cancel)
@@ -347,5 +347,43 @@ func TestOwnerGoalEngageSurvivesMissingIdentityIngress(t *testing.T) {
 				t.Fatal("reload lost the retained owned engage after an observation gap", out)
 			}
 		})
+	}
+}
+
+func TestOwnerGoalEngageCleanupPreservesNewerTaskWithSameID(t *testing.T) {
+	p, o, source, _ := ownerEngageFixture(t)
+	waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "engage-child"})
+	p.decide(observeSparseEncounter(t, p, o))
+	before, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskData := func(s behavior.SessionState) map[string]any {
+		return s.Checkpoint["data"].(map[string]any)["tasks"].(map[string]any)["data"].(map[string]any)
+	}
+	original := taskData(before)["current"]
+	if original == nil {
+		t.Fatal("fixture did not enter the newer direct task")
+	}
+	handoff := ownerGoalCommand("goal_handoff")
+	handoff["reason"] = "next_direction"
+	waitTaskCommand(t, p, handoff)
+	if err = p.host.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	after, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(original, taskData(after)["current"]) {
+		t.Fatal("engage producer cleanup mutated a newer task's intent or operation", original, taskData(after)["current"])
+	}
+	if _, err = p.host.Reload(context.Background(), source, p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	p.decide(observeSparseEncounter(t, p, o))
+	after, err = p.host.State(context.Background())
+	if err != nil || taskData(after)["current"].(map[string]any)["finishing"] != nil {
+		t.Fatal("reload lost newer task custody after engage cleanup", after, err)
 	}
 }

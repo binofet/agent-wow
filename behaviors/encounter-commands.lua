@@ -782,10 +782,11 @@ local function on_event(event,current)
     end
     if event.kind ~= "command" or type(event.value) ~= "table" then return true end
     local value = event.value
-    if value.task=="cancel_task" and state.pull and value.id==state.pull.id and
-       guid(value.expectedCommandSequence) and value.expectedCommandSequence==state.pull.commandSequence and
-       value.sessionId==state.pull.sessionId and value.selfGuid==state.pull.selfGuid and value.visitId==state.pull.visitId then
-        retire_pull("canceled")
+    if value.task=="engage" and value.expectedCommandSequence~=nil and (value.cancel==true or value.enabled==false) then
+        if state.pull and value.id==state.pull.id and guid(value.expectedCommandSequence) and
+           value.expectedCommandSequence==state.pull.commandSequence and value.sessionId==state.pull.sessionId and
+           value.selfGuid==state.pull.selfGuid and value.visitId==state.pull.visitId then retire_pull("canceled") end
+        return true
     end
     local objective=state.leadObjective
     if value.task=="lead_objective" then

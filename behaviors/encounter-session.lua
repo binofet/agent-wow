@@ -79,6 +79,13 @@ local function goal_child_kind(command)
     if transient_tasks and transient_tasks.supports and transient_tasks.supports(command.task) then return "task" end
 end
 local function on_event(event)
+    local value=event.kind=="command" and event.value
+    if type(value)=="table" and value.task=="engage" and value.expectedCommandSequence~=nil and
+       (value.cancel==true or value.enabled==false) then
+        -- This producer's scoped cleanup must not reach another task, spell
+        -- or objective that happens to reuse the old engage ID.
+        return not commands or commands.on_event(event,observation)
+    end
     if goal_intent then
         local handled,child,prior=goal_intent.on_event(event,goal_child_kind)
         if prior and not on_event(prior) then return false end
