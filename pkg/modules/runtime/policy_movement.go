@@ -212,8 +212,8 @@ func (m *Manager) writePolicyScopedMovement(ctx context.Context, token, sessionI
 	follows, route, _ := modcb.IncomingRouteBodyInput(ctx)
 	op := registry.active[token]
 	// A distinct explicit STOP may carry the native travel scope it is
-	// cleaning up. It still needs this dispatch's exact body/visit, STOP
-	// packet and current physical writer; it grants no new travel input.
+	// cleaning up. Native admission binds the World visit; the physical
+	// writer validates its independent Core scope. This grants only STOP.
 	explicitStop := op != nil && op.capability == "stop_movement" && op.movement != nil && op.movement.stop
 	hull, birth, packets, validHull, hasHull := modcb.IncomingRouteHull(ctx)
 	visit, sequence, selection := modcb.IncomingSurfaceBodySelection(ctx)
@@ -234,7 +234,6 @@ func (m *Manager) writePolicyScopedMovement(ctx context.Context, token, sessionI
 	if !op.admitted || !allowed || (movement.landing || route) && attempt == "" ||
 		op.origin.Writer != "lua" || op.origin.ActionID == "" || op.origin.SessionID != sessionID || op.origin.Module != module || module != actionsModule ||
 		movement.unknown || scope == nil || scope.ConnectionId == "" || !scope.VisitBound || scope.VisitRevision == 0 || scope.MotionRevision == 0 || scope.SelfGuid != movement.self ||
-		explicitStop && scope.VisitRevision != op.encounterVisit ||
 		(!route && !op.matchesMovementPacket(code, payload) || route && !routeScopeBound(scope)) || ctx.Err() != nil || m.session.SendScopedPacket == nil {
 		registry.mu.Unlock()
 		return true, modcb.PacketNotDispatchedError("scoped callback is outside the exact idle movement dispatch")

@@ -38,8 +38,9 @@ func TestPolicyExplicitStopUsesScopedCallbackWithoutReplayingOldUnknown(t *testi
 			}
 			before := x.p.vm.Outstanding()
 			attempt := strings.Repeat("b", 64)
+			// Core's physical visit counter is independent of the World/Lua
+			// visit (1) already checked by the native request below.
 			scope := instanceEntryScope()
-			scope.VisitRevision = 1
 			physical, fallback := 0, 0
 			var token string
 			x.m.session.SendPacket = func(context.Context, uint32, []byte) error { fallback++; return nil }
@@ -119,16 +120,24 @@ func TestPolicyExplicitStopUsesScopedCallbackWithoutReplayingOldUnknown(t *testi
 }
 
 func TestPolicyExplicitScopedStopDoesNotAdmitOtherMotionOrStaleSources(t *testing.T) {
-	for _, mode := range []string{"start", "heartbeat", "foreign_body", "foreign_visit", "foreign_session", "approach", "old_unknown", "retired"} {
+	for _, mode := range []string{"start", "heartbeat", "foreign_body", "foreign_visit", "foreign_motion", "foreign_session", "approach", "old_unknown", "retired"} {
 		t.Run(mode, func(t *testing.T) {
 			m := New(nil, nil, nil)
 			t.Cleanup(m.cancel)
-			op := &policySpell{capability: "stop_movement", encounterVisit: 9, admitted: true, movement: &policyMovement{self: 22, stop: true},
+			op := &policySpell{capability: "stop_movement", encounterVisit: 1, admitted: true, movement: &policyMovement{self: 22, stop: true},
 				origin: modsession.WriteOrigin{SessionID: "cleanup", Module: actionsModule, Writer: "lua", ActionID: "2"}}
 			token := strings.Repeat("c", 64)
 			m.policySpells.active = map[string]*policySpell{token: op}
 			writes := 0
-			m.session.SendScopedPacket = func(context.Context, uint32, []byte, *modv1.TransportScope) error { writes++; return nil }
+			m.session.SendScopedPacket = func(_ context.Context, _ uint32, _ []byte, scope *modv1.TransportScope) error {
+				// The physical writer validates its current Core source. It
+				// must never compare that revision to World's separate counter.
+				if !proto.Equal(scope, instanceEntryScope()) {
+					return modcb.PacketNotDispatchedError("physical source no longer current")
+				}
+				writes++
+				return nil
+			}
 			m.session.SendPacket = func(context.Context, uint32, []byte) error { t.Fatal("scoped STOP fell back"); return nil }
 			code, body, scope, sid := uint32(opcode.MSGMoveStop), policyMovementPacket(22), instanceEntryScope(), "cleanup"
 			switch mode {
@@ -140,6 +149,8 @@ func TestPolicyExplicitScopedStopDoesNotAdmitOtherMotionOrStaleSources(t *testin
 				body, scope.SelfGuid = policyMovementPacket(23), 23
 			case "foreign_visit":
 				scope.VisitRevision++
+			case "foreign_motion":
+				scope.MotionRevision++
 			case "foreign_session":
 				sid = "replaced"
 			case "approach":
