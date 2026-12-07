@@ -31,6 +31,31 @@ local function observed_dead(target)
     return target and target.present==true and target.aliveKnown==true and target.alive==false
 end
 
+local function retire_pull(phase)
+    if state.pull then
+        state.pull.phase=phase
+        state.lastEngage=state.pull
+        state.pull=nil
+    end
+end
+
+-- This is the command producer's lifecycle, not an attack/effect receipt.
+-- Older checkpoints have no ID/sequence provenance and remain explicitly
+-- unowned; a goal must not guess that a matching target belongs to it.
+local function engage_status(obs)
+    local row=state.pull or state.lastEngage
+    if not row then return end
+    local target=obs and (obs.targets or {})[row.targetGuid]
+    return {id=row.id,commandSequence=row.commandSequence,targetGuid=row.targetGuid,
+        sessionId=row.sessionId,selfGuid=row.selfGuid,visitId=row.visitId,
+        active=state.pull==row,ownershipKnown=row.id~=nil and guid(row.commandSequence)~=nil and
+            type(row.sessionId)=="string" and #row.sessionId>0 and guid(row.selfGuid)~=nil and guid(row.visitId)~=nil,
+        phase=state.pull==row and (target and target.engaged==true and "observed_engagement" or
+            target and target.present==true and target.aliveKnown==true and target.alive==true and
+            "engage_requested" or "waiting_for_target_observation") or row.phase,
+        gameEffectClaimed=false}
+end
+
 -- Banish does not break on damage, so it is in the creature's received aura
 -- slots, separate from the native break-on-damage protection list.
 local function banish_aura(target)
@@ -738,16 +763,31 @@ local function on_event(event,current)
             observe_objective(state.leadObjective,obs)
             observe_refused_ranged_lane(state.leadObjective,obs)
         end
-        if state.session and state.session~=obs.sessionId then state.pull=nil end
+        if state.session and type(obs.sessionId)=="string" and #obs.sessionId>0 and state.session~=obs.sessionId or
+           state.selfGuid and guid(obs.selfGuid) and state.selfGuid~=obs.selfGuid or
+           state.pull and state.pull.visitId and guid(obs.visitId) and state.pull.visitId~=obs.visitId then
+            retire_pull("body_or_visit_changed")
+        end
         local self=(obs.players or {})[obs.selfGuid]
         state.canStartPush=obs.mapId==230 and self and self.present and self.aliveKnown and self.alive and
             not (obs.navigation or {}).independent or nil
         if not lyceum_push(obs) or self and self.aliveKnown and not self.alive then state.lyceumPush=nil end
-        if self and self.aliveKnown==true and self.alive==false then state.pull=nil end
-        state.session,state.visitId,state.selfGuid,state.mapId=obs.sessionId,obs.visitId,obs.selfGuid,obs.mapId
+        if self and self.aliveKnown==true and self.alive==false then retire_pull("body_dead") end
+        -- Missing identity is unknown, not evidence that an owned producer
+        -- moved to another body/visit. Keep its last positive scope.
+        if type(obs.sessionId)=="string" and #obs.sessionId>0 then state.session=obs.sessionId end
+        if guid(obs.visitId) then state.visitId=obs.visitId end
+        if guid(obs.selfGuid) then state.selfGuid=obs.selfGuid end
+        if type(obs.mapId)=="number" then state.mapId=obs.mapId end
     end
     if event.kind ~= "command" or type(event.value) ~= "table" then return true end
     local value = event.value
+    if value.task=="engage" and value.expectedCommandSequence~=nil and (value.cancel==true or value.enabled==false) then
+        if state.pull and value.id==state.pull.id and guid(value.expectedCommandSequence) and
+           value.expectedCommandSequence==state.pull.commandSequence and value.sessionId==state.pull.sessionId and
+           value.selfGuid==state.pull.selfGuid and value.visitId==state.pull.visitId then retire_pull("canceled") end
+        return true
+    end
     local objective=state.leadObjective
     if value.task=="lead_objective" then
         if not valid_objective(value) or not state.session or value.sessionId~=state.session or value.selfGuid~=state.selfGuid or
@@ -824,8 +864,13 @@ local function on_event(event,current)
             if not same then state.rangedPending=next end
         end
     elseif value.task == "engage" then
-        if value.enabled==false or value.cancel==true then state.pull=nil
-        elseif guid(value.targetGuid) then state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true} end
+        if value.enabled==false or value.cancel==true then retire_pull("canceled")
+        elseif guid(value.targetGuid) then
+            retire_pull("superseded")
+            state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true,
+                id=type(value.id)=="string" and #value.id>0 and #value.id<=80 and value.id or nil,
+                commandSequence=event.sequence,sessionId=state.session,selfGuid=state.selfGuid}
+        end
     elseif value.task == "control" then
         if value.cancel == true or value.enabled == false then
             if value.auto == true and value.technique~="banish" then state.autoPolymorph = false end
@@ -1008,7 +1053,7 @@ local function queue_intent(obs,frame,in_combat)
         pull.visitId=pull.visitId or obs.visitId
         local npc=(obs.targets or {})[pull.targetGuid]
         if pull.visitId~=obs.visitId or npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then
-            state.pull=nil
+            retire_pull(pull.visitId~=obs.visitId and "body_or_visit_changed" or "complete")
         elseif alive(npc) and npc.mapKnown==true and npc.mapId==obs.mapId then
             out.pullGuid=pull.targetGuid
             if pull.pull==true then out.explicitPullGuid=pull.targetGuid end
@@ -1353,6 +1398,12 @@ local function import_state(saved)
        banish.slot~=nil and (type(banish.slot)~="number" or banish.slot<0 or banish.slot>255 or banish.slot%1~=0 or
            not guid(banish.revision))) then return false end
     if saved.data.focus ~= nil and not selector(saved.data.focus) then return false end
+    for _,row in pairs({pull=saved.data.pull,lastEngage=saved.data.lastEngage}) do
+        if type(row)~="table" or not guid(row.targetGuid) or row.visitId~=nil and not guid(row.visitId) or
+           row.id~=nil and (type(row.id)~="string" or #row.id==0 or #row.id>80) or
+           row.commandSequence~=nil and not guid(row.commandSequence) or
+           row.sessionId~=nil and type(row.sessionId)~="string" or row.selfGuid~=nil and not guid(row.selfGuid) then return false end
+    end
     if saved.data.killOrder ~= nil then
         if type(saved.data.killOrder) ~= "table" or #saved.data.killOrder > 32 then return false end
         for _, target in ipairs(saved.data.killOrder) do if not guid(target) and not icons[target] then return false end end
@@ -2287,5 +2338,6 @@ local function commit_banish(selected)
 end
 
 return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,patrol_first=patrol_first,patrol_area=patrol_area,
+        engage_status=engage_status,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}

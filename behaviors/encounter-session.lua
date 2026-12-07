@@ -72,9 +72,23 @@ local function host_can_decide(obs)
         (obs.hostOwned == nil and not obs.worldObservationRevision)
 end
 
+local function goal_child_kind(command)
+    if command.task=="engage" and commands then return "engage" end
+    if command.task=="lead_objective" and commands then return "objective" end
+    if command.task=="cast_spell" and spell_invocation then return "spell" end
+    if transient_tasks and transient_tasks.supports and transient_tasks.supports(command.task) then return "task" end
+end
 local function on_event(event)
+    local value=event.kind=="command" and event.value
+    if type(value)=="table" and value.task=="engage" and value.expectedCommandSequence~=nil and
+       (value.cancel==true or value.enabled==false) then
+        -- This producer's scoped cleanup must not reach another task, spell
+        -- or objective that happens to reuse the old engage ID.
+        return not commands or commands.on_event(event,observation)
+    end
     if goal_intent then
-        local handled,child=goal_intent.on_event(event)
+        local handled,child,prior=goal_intent.on_event(event,goal_child_kind)
+        if prior and not on_event(prior) then return false end
         if child and not on_event(child) then return false end
         if handled then return true end
     end
@@ -637,7 +651,8 @@ local function decide_encounter(frame)
     -- because Skull, the leader, or another control is not currently ready.
     if queue.focusGuid then
         out.focusGuid, state.focusGuid = queue.focusGuid, queue.focusGuid
-        out.phase = fallback and "engaged_defense" or "engaged_focus"
+        out.phase = targets[queue.focusGuid] and targets[queue.focusGuid].engaged==true and
+            (fallback and "engaged_defense" or "engaged_focus") or "future_pull_focus"
     end
     local control = not fallback and leader_alive and marked.phase == "apply_control" and marked.control
 
@@ -1513,10 +1528,14 @@ local function goal_child_retained(child)
             if row and row.id==child.id and (not row.ended or row.operation) then return true end
         end
         return false
+    elseif child.kind=="engage" and commands then
+        local pull=commands.export_state().data.pull
+        return pull and pull.id==child.id and pull.commandSequence==child.commandSequence or false
     end
 end
 local function decide(frame)
     local out=decide_core(frame)
+    if commands and commands.engage_status then out.engageIntent=commands.engage_status(policy_observation or observation) end
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     return out
 end
