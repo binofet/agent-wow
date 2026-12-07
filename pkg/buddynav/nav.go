@@ -481,18 +481,28 @@ func (p *planner) groundStrip(a, b Point, start, end detour.DtPolyRef, polys []d
 	var count int
 	st := p.query.FindPath(start, end, x[:], y[:], p.filter, polys, &count, len(polys))
 	if st != detour.DT_SUCCESS || count == 0 || polys[count-1] != end {
-		return 0, errors.New("navigation polygon path is partial, exhausted, or unavailable")
+		last := detour.DtPolyRef(0)
+		if count > 0 && count <= len(polys) {
+			last = polys[count-1]
+		}
+		pool := p.query.GetNodePool()
+		return 0, fmt.Errorf("navigation polygon path is partial, exhausted, or unavailable (status=0x%x nodes=%d/%d polygons=%d/%d destination_reached=%t)", st, pool.GetNodeCount(), pool.GetMaxNodes(), count, len(polys), last == end)
 	}
 	return count, nil
 }
 
 func (p *planner) findPathBetween(a, b Point, start, end detour.DtPolyRef) (*pathfinding.PathResult, error) {
-	x, y := recast(a), recast(b)
 	var polys [512]detour.DtPolyRef
 	count, err := p.groundStrip(a, b, start, end, polys[:])
 	if err != nil {
 		return nil, err
 	}
+	return p.pathAlongStrip(a, b, polys[:count])
+}
+
+func (p *planner) pathAlongStrip(a, b Point, polys []detour.DtPolyRef) (*pathfinding.PathResult, error) {
+	x, y := recast(a), recast(b)
+	count := len(polys)
 	var positions [MaxPoints * 3]float32
 	var flags [MaxPoints]detour.DtStraightPathFlags
 	var refs [MaxPoints]detour.DtPolyRef
@@ -516,6 +526,39 @@ func (p *planner) findPathBetween(a, b Point, start, end detour.DtPolyRef) (*pat
 	}
 	return r, nil
 }
+
+// Only opt-in short-leg planning may use an incomplete corridor as guidance.
+// A real physical route is still replanned independently before points escape.
+func (p *planner) findGuidancePath(a, b Point) (*pathfinding.PathResult, error) {
+	p.routeSurfaces = nil
+	start, _, err := p.groundRef(a)
+	if err != nil {
+		return nil, fmt.Errorf("start: %w", err)
+	}
+	end, _, err := p.groundRef(b)
+	if err != nil {
+		return nil, fmt.Errorf("destination: %w", err)
+	}
+	x, y := recast(a), recast(b)
+	var polys [512]detour.DtPolyRef
+	var count int
+	st := p.query.FindPath(start, end, x[:], y[:], p.filter, polys[:], &count, len(polys))
+	valid := count > 0 && count <= len(polys)
+	complete := valid && st == detour.DT_SUCCESS && polys[count-1] == end
+	partial := valid && count >= 2 && st == detour.DT_SUCCESS|detour.DT_PARTIAL_RESULT && polys[count-1] != end
+	if !complete && !partial {
+		return nil, fmt.Errorf("navigation guidance unavailable (status=0x%x nodes=%d/%d polygons=%d/%d)", st, p.query.GetNodePool().GetNodeCount(), p.query.GetNodePool().GetMaxNodes(), count, len(polys))
+	}
+	r, err := p.pathAlongStrip(a, b, polys[:count])
+	if err != nil {
+		return nil, err
+	}
+	if partial {
+		r.Type = pathfinding.PathfindIncomplete
+	}
+	return r, nil
+}
+
 func (p *planner) terrain(q Point) (float32, bool, error) {
 	if !worldPoint(q) || p.floors.window != nil && !p.floors.window.contains(q) {
 		return 0, false, errors.New("terrain query outside navigation bounds")

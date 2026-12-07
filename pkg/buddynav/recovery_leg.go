@@ -18,10 +18,25 @@ const (
 	RecoveryMaxTargetDistance = LegMaxTargetDistance
 	RecoveryMaxLegLength      = LegMaxLength
 	recoveryCorridorLength    = 2400.0
-	recoveryCorridorNodes     = 16384
 	reclaimDetourRadius       = 30.0
 	reclaimDetourMaxDistance  = 32.0
 )
+
+// PartialGuidance accompanies a physically verified short leg when the loaded
+// graph has no complete corridor to the requested goal. Callers must opt in to
+// that distinction; this never means that the full goal was reached.
+type PartialGuidance struct{}
+
+func (*PartialGuidance) Error() string {
+	return "full goal corridor incomplete; verified physical short leg only"
+}
+
+// PlanLegProgressContext can return points together with *PartialGuidance. Only
+// those separately sampled points are usable; the full requested goal remains
+// unverified. PlanLegContext and recovery callers retain complete-corridor rules.
+func PlanLegProgressContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point) ([]Point, error) {
+	return planLegRangeModeContext(ctx, dataDir, mapID, start, destination, false, reclaimDetourMaxDistance, true)
+}
 
 // PlanRecoveryLegContext returns one physically verified short leg toward an
 // observed corpse on the actual current map. A complete Detour corridor to the
@@ -54,7 +69,10 @@ func PlanRecoveryLegRangeContext(ctx context.Context, dataDir string, mapID uint
 func planLegContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point, reclaimDetour bool) ([]Point, error) {
 	return planLegRangeContext(ctx, dataDir, mapID, start, destination, reclaimDetour, reclaimDetourMaxDistance)
 }
-func planLegRangeContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point, reclaimDetour bool, arrival float64) (points []Point, err error) {
+func planLegRangeContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point, reclaimDetour bool, arrival float64) ([]Point, error) {
+	return planLegRangeModeContext(ctx, dataDir, mapID, start, destination, reclaimDetour, arrival, false)
+}
+func planLegRangeModeContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point, reclaimDetour bool, arrival float64, allowPartial bool) (points []Point, err error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	defer func() {
@@ -87,8 +105,12 @@ func planLegRangeContext(ctx context.Context, dataDir string, mapID uint32, star
 	// normal short route. Keep its query separate: every physical leg still uses
 	// the cached normal 4096-node query, and the gate makes both exclusive.
 	normal := p.query
+	capacity, err := corridorNodeCapacity(ctx, p.mesh, p.filter)
+	if err != nil {
+		return nil, err
+	}
 	guide := detour.DtAllocNavMeshQuery()
-	if st := guide.Init(p.mesh, recoveryCorridorNodes); detour.DtStatusFailed(st) {
+	if st := guide.Init(p.mesh, capacity); detour.DtStatusFailed(st) {
 		return nil, errors.New("initialize bounded recovery corridor query")
 	}
 	p.query = guide
@@ -98,7 +120,7 @@ func planLegRangeContext(ctx context.Context, dataDir string, mapID uint32, star
 		defer func() { p.query = guide }()
 		return p.groundRoute(ctx, w.contains, fmt.Sprintf("map %d recovery tile window", mapID), start, goal)
 	}
-	points, err = recoveryLeg(ctx, p, w, start, destination, physical)
+	points, err = recoveryLegMode(ctx, p, w, start, destination, physical, allowPartial)
 	var ledge *physicalDiscontinuity
 	if reclaimDetour && errors.As(err, &ledge) {
 		if path := planRangeDetour(ctx, w, start, destination, arrival, physical); path != nil {
@@ -166,14 +188,27 @@ func newRecoveryWindow(mapID uint32, start, corpse Point) (mapWindow, error) {
 // movement authority. Capture all guidance points before short-leg replanning
 // replaces the planner's route-surface bindings.
 func recoveryLeg(ctx context.Context, p *planner, w mapWindow, start, corpse Point, physical func(Point) ([]Point, error)) ([]Point, error) {
+	return recoveryLegMode(ctx, p, w, start, corpse, physical, false)
+}
+func recoveryLegMode(ctx context.Context, p *planner, w mapWindow, start, corpse Point, physical func(Point) ([]Point, error), allowPartial bool) ([]Point, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	r, err := p.findPath(start, corpse)
+	var r *pathfinding.PathResult
+	var err error
+	if allowPartial {
+		r, err = p.findGuidancePath(start, corpse)
+	} else {
+		r, err = p.findPath(start, corpse)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("complete recovery corridor: %w", err)
 	}
-	if r == nil || r.Type != pathfinding.PathfindNormal || len(r.Points) < 2 || len(r.Points) > MaxPoints {
+	partial := r != nil && r.Type == pathfinding.PathfindIncomplete
+	if r == nil || r.Type != pathfinding.PathfindNormal && !(allowPartial && partial) || len(r.Points) < 2 || len(r.Points) > MaxPoints {
 		return nil, errors.New("recovery requires a complete normal bounded mesh corridor")
 	}
 	raw := make([]Point, len(r.Points))
@@ -187,7 +222,7 @@ func recoveryLeg(ctx context.Context, p *planner, w mapWindow, start, corpse Poi
 			length += distance(raw[i-1], raw[i])
 		}
 	}
-	if distance(raw[0], start) > EndpointTolerance || distance(raw[len(raw)-1], corpse) > EndpointTolerance || length > recoveryCorridorLength {
+	if distance(raw[0], start) > EndpointTolerance || !partial && distance(raw[len(raw)-1], corpse) > EndpointTolerance || length > recoveryCorridorLength {
 		return nil, errors.New("recovery corridor endpoint or 2400yd length bound failed")
 	}
 	var candidates []Point
@@ -198,6 +233,9 @@ func recoveryLeg(ctx context.Context, p *planner, w mapWindow, start, corpse Poi
 		var goal Point
 		if length <= budget {
 			goal = corpse
+			if partial {
+				goal = raw[len(raw)-1]
+			}
 		} else {
 			goal, err = recoveryCorridorPoint(p, raw, budget)
 			if err != nil {
@@ -225,6 +263,9 @@ func recoveryLeg(ctx context.Context, p *planner, w mapWindow, start, corpse Poi
 			return nil, err
 		}
 		if err == nil && validRecoveryLeg(path, w, start, goal, corpse) {
+			if partial {
+				return path, &PartialGuidance{}
+			}
 			return path, nil
 		}
 		if err == nil {

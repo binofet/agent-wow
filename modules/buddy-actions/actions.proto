@@ -285,6 +285,9 @@ message RouteLeg {
   repeated RouteLegPoint planned_points = 10;
   // Actual World observation visit; zero remains unknown for direct readers.
   uint64 visit_id = 11;
+  // Geometry evidence: complete_corridor or partial_corridor; omitted is unknown.
+  // Partial guidance never establishes GoalReached or physical arrival.
+  string guidance_status = 12;
 }
 // An owned quests lease permits only the fixed, measured crypt exit route.
 message ExitCryptRequest { string token = 1; }

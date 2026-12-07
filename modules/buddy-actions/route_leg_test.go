@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"testing"
+
+	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -229,4 +232,65 @@ func TestRouteLegRejectsMalformedOutputAndCancellation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRouteLegPartialGuidanceNeverClaimsCloseGoalArrival(t *testing.T) {
+	s, f, req := routeLegRig(t)
+	req.X = f.world.Self.X + 4
+	s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+		end := goal
+		end.x--
+		return denseRouteLeg(from, end), &buddynav.PartialGuidance{}
+	}
+	before := proto.Clone(&s.state)
+	out, err := s.PlanRouteLeg(context.Background(), req)
+	if err != nil || out == nil || out.GuidanceStatus != "partial_corridor" || out.GoalReached || out.PointCount != 4 || out.Endpoint.X != req.X-1 {
+		t.Fatal(out, err)
+	}
+	if len(f.packets) != 0 || !proto.Equal(before, &s.state) {
+		t.Fatal("observational prefix changed state")
+	}
+	s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+		return denseRouteLeg(from, goal), nil
+	}
+	out, err = s.PlanRouteLeg(context.Background(), req)
+	if err != nil || out.GuidanceStatus != "complete_corridor" || !out.GoalReached {
+		t.Fatal(out, err)
+	}
+}
+
+// Optional offline capability qualification with independently held client data.
+// Historical dynamic creature exclusions and actual travel remain unproven.
+func TestRouteLegRecordedLongEntryReturnsExplicitStaticPartialProgress(t *testing.T) {
+	root := os.Getenv("BUDDY_NAV_ENTRY_TEST_DATA_DIR")
+	if root == "" {
+		t.Skip("set independent static navigation assets")
+	}
+	s, f, req := routeLegRig(t)
+	f.world.Self.MapId = 1
+	f.world.Self.X, f.world.Self.Y, f.world.Self.Z = -4590.41, 1632.08, 93.9738
+	f.world.Self.PositionRevision = 7
+	f.world.VisitRevision = 9
+	s.navDataDir = root
+	s.planLegPath = planLegNavigation
+	req.MapId, req.X, req.Y, req.Z = 1, -3837.79, 1250.23, 160.223
+	if _, err := s.snapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	req.ExpectedPositionRevision = s.clientPositionLocked().Revision
+	before := proto.Clone(&s.state)
+	out, err := s.PlanRouteLeg(context.Background(), req)
+	if err != nil || out == nil || out.GuidanceStatus != "partial_corridor" || out.GoalReached || out.PointCount < 2 || out.VisitId != 9 || out.ServerPositionRevision != 7 {
+		t.Fatal(out, err)
+	}
+	if len(f.packets) != 0 || !proto.Equal(before, &s.state) || out.Start.X != f.world.Self.X {
+		t.Fatal("query mutated body", out)
+	}
+	end := position{x: out.Endpoint.X, y: out.Endpoint.Y, z: out.Endpoint.Z}
+	start := playerPosition(f.world.Self)
+	goal := position{x: req.X, y: req.Y, z: req.Z}
+	if distance(end, start) <= 1 || distance(end, goal) >= distance(start, goal) {
+		t.Fatal("no static headway", out)
+	}
+	t.Logf("read-only static capability: points=%d start=%s endpoint=%s fullGoalReached=%v guidance=%s", out.PointCount, out.Start, out.Endpoint, out.GoalReached, out.GuidanceStatus)
 }

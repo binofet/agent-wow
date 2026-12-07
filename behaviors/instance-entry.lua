@@ -113,6 +113,9 @@ function M.route_leg(task,op,r,waypoints)
     if task.kind=="go_to" or waypoints then
         if not point(r.start) or not ident(r.serverPositionRevision) then return nil,"route_reply_unbound" end
     end
+    local guidance=r.guidanceStatus
+    if guidance~=nil and guidance~="" and guidance~="complete_corridor" and guidance~="partial_corridor" or
+       guidance=="partial_corridor" and r.goalReached==true then return nil,"route_guidance_inconsistent" end
     if not waypoints then return r end
     if r.visitId~=task.visitId or r.start.known~=true or r.start.mapKnown~=true or r.start.mapId~=task.mapId or
        r.endpoint.known~=true or r.endpoint.mapKnown~=true or r.endpoint.mapId~=task.mapId or
@@ -355,6 +358,7 @@ function M.commit(task,chosen)
 end
 local function view(task,phase,action)
     return {task=task,hold=true,action=action,status={id=task.id,kind=task.kind,phase=phase,error=task.error,
+        goalStatus=task.blocked and "blocked" or nil,guidanceStatus=task.route and task.route.guidanceStatus,
         destinationMapId=task.destinationMapId or (task.kind=="go_to" and task.mapId or nil),
         destination=task.kind=="go_to" and task.routeGoal or nil,triggerId=task.volume and task.volume.triggerId,
         clientRequestId=task.notifyId,delivery=task.native,uncertain=task.uncertain~=nil}}
@@ -601,6 +605,6 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     end
     local a=request(task,obs,"plan_route_leg");a.expectedPositionRevision=p.revision;a.mapId=task.mapId
     local goal=task.routeGoal or approach(task.volume,p);a.x,a.y,a.z=goal.x,goal.y,goal.z
-    return propose("planning_complete_ground_entry_route",a)
+    return propose("planning_verified_ground_entry_leg",a)
 end
 return M
