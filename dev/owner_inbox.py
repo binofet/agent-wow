@@ -319,7 +319,7 @@ _PRIVATE_KEYS = re.compile(r'password|passwd|secret|credential|authorization|api
 def _safe_text(value):
     if re.search(r'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----',value):return '[redacted private key]'
     value=re.sub(r'(?im)^\s*[A-Z0-9_]*(?:TOKEN|PASSWORD|SECRET|API_KEY|PRIVATE_KEY)\s*=.*$','[redacted environment value]',value)
-    if re.search(r'(?i)[\"\'](?:senderGuid|chatType|channel)[\"\']\s*:',value) and re.search(r'[\"\']text[\"\']\s*:',value):return '[redacted private game chat]'
+    if re.search(r'(?i)[\"\'](?:senderGuid|chatType)[\"\']\s*:',value) or re.search(r'(?i)[\"\']channel[\"\']\s*:',value) and re.search(r'[\"\']text[\"\']\s*:',value):return '[redacted private game chat]'
     value=re.sub(r'(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+',r'\1[redacted]',value)
     value=re.sub(r'(?i)(["\']?(?:password|passwd|api[_-]?key|access[_-]?token|secret|authorization)["\']?\s*[:=]\s*)["\']?[^\s,"\'\n}]+',r'\1[redacted]',value)
     value=re.sub(r'\b(?:sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{12,})\b','[redacted]',value)
@@ -452,8 +452,8 @@ class RunPublisher:
         if isinstance(operation,str):row['toolId']=operation
         if event['kind']=='shell_output' and isinstance(operation,str) and operation not in self.protected_operations:
             key=(operation,event.get('stream'))
-            scanned=(self.format_scans.get(key,'')+event.get('text',''))[-4096:]
-            self.format_scans[key]=scanned;self.format_scans.move_to_end(key)
+            scanned=self.format_scans.get(key,'')+event.get('text','')
+            self.format_scans[key]=scanned[-4096:];self.format_scans.move_to_end(key)
             while len(self.format_scans)>RUN_TIMELINE_EVENTS*2:self.format_scans.popitem(last=False)
             if _safe_text(scanned)!=scanned:
                 self.protected_operations.add(operation)
