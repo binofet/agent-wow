@@ -139,8 +139,15 @@ func TestDistinctButtonPressesKeepUnknownsPastOrdinaryLedgerCapacity(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.ReserveAction(d); !errors.Is(err, ErrActionCapacity) {
-		t.Fatal("ordinary action capacity changed", err)
+	if id, err := s.ReserveAction(d); err != nil || id != 301 {
+		t.Fatal("historical UNKNOWNs blocked a distinct ordinary action", id, err)
+	}
+	if _, err = s.ReserveButtonPress(d); !errors.Is(err, ErrFenced) {
+		t.Fatal("same ordinary reservation ticket replayed as a press", err)
+	}
+	d, err = s.Decide(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if _, err = s.ReserveButtonPress(d); err != nil {
 		t.Fatal("ordinary capacity blocked button", err)
