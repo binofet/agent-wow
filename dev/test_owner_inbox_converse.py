@@ -98,14 +98,16 @@ class OwnerInboxConversationTests(unittest.TestCase):
             with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit('New feedback after terminal state')
             self.assertFalse(loop.service_owner_goal());self.assertEqual(http.requests,[])
     def test_console_feedback_reaches_same_model_when_lua_goal_output_is_unavailable(self):
-        for mode in ('held_output','missing_handler','read_failure'):
+        for mode in ('held_output','missing_handler','read_failure','empty_goal','partial_goal','blank_fields'):
             with self.subTest(mode=mode),fixture.FakeHTTP([fixture.spoken('I can inspect and repair while Lua is held.')]) as http:
                 loop=self.loop(http);original=self.rpc.call
                 def held(method,params,timeout=None):
                     if method=='session.policy_state':
                         if mode=='read_failure':raise converse.ConversationError('fixture unavailable Lua observation')
                         data={} if mode=='missing_handler' else dict(goalIntent=dict(version=1))
-                        return dict(sessionId=self.rpc.core,characterGuid=self.rpc.guid,checkpoint=dict(data=data),latestDecision=dict(output=dict(phase='gm_recovery_hold')),pendingActionIds=list(self.rpc.pending))
+                        goal_output={} if mode=='empty_goal' else dict(id=self.spec['id'],phase='cancelled') if mode=='partial_goal' else dict(id='',sessionId='',selfGuid='')
+                        output=dict(goalIntent=goal_output) if mode in ('empty_goal','partial_goal','blank_fields') else dict(phase='gm_recovery_hold')
+                        return dict(sessionId=self.rpc.core,characterGuid=self.rpc.guid,checkpoint=dict(data=data),latestDecision=dict(output=output),pendingActionIds=list(self.rpc.pending))
                     return original(method,params,timeout=timeout)
                 self.rpc.call=held
                 receipt=self.submit('Can you still hear me while the policy is held?')
@@ -117,6 +119,13 @@ class OwnerInboxConversationTests(unittest.TestCase):
                 self.host_lock.close()
                 import shutil
                 shutil.rmtree(self.state);self.state.mkdir(mode=0o700)
+    def test_console_feedback_still_rejects_known_foreign_lua_goal(self):
+        with fixture.FakeHTTP([]) as http:
+            loop=self.loop(http);loop.service_owner_goal()
+            self.rpc.goal.update(id='known-different-commission')
+            self.submit('Do not overwrite a positively different commission.')
+            with self.assertRaisesRegex(converse.ConversationError,'differs'):loop.service_owner_goal()
+            self.assertEqual(http.requests,[]);self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
     def test_unavailable_lua_does_not_replay_an_entered_console_turn(self):
         with fixture.FakeHTTP([(500,dict(error='fixture model failure'))]) as http:
             loop=self.loop(http);original=self.rpc.call

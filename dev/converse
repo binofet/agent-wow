@@ -5552,11 +5552,12 @@ class Conversation:
             # Console conversation belongs to the real owner, independently of
             # whether a held/faulted Lua policy currently publishes a planner.
             if isinstance(output,dict) and output.get('phase')!='uncommissioned':
-                if (output.get('id')!=goal['id'] or output.get('sessionId')!=goal['sessionId'] or
-                        output.get('selfGuid')!=goal['selfGuid'] or output.get('originalRequestRef')!=goal['originalRequestRef'] or
-                        output.get('originalRequestSHA256')!=goal['originalRequestSHA256']):
+                expected=dict(id=goal['id'],sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],
+                    originalRequestRef=goal['originalRequestRef'],originalRequestSHA256=goal['originalRequestSHA256'])
+                if any(isinstance(output.get(k),str) and output[k] and output[k]!=v for k,v in expected.items()):
                     raise ConversationError('Lua goal acknowledgement differs from original commission')
-                if output.get('phase') in owner_inbox.NON_CONSUMING_GOAL_PHASES:
+                matched=all(output.get(k)==v for k,v in expected.items())
+                if matched and output.get('phase') in owner_inbox.NON_CONSUMING_GOAL_PHASES:
                     self.status(ownerGoalPhase=output['phase'])
                     if output['phase'] in ('complete','cancelled','body_changed'):
                         state=read_json(path);state['phase']=output['phase'];write_json(path,state)
