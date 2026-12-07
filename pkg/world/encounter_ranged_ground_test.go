@@ -216,6 +216,13 @@ func TestRangedLegacyGroundRefusalUnknownReloadAndVisit(t *testing.T) {
 				if b != nil && b["capability"] == "move_body" && b["bearingRadians"] == a["bearingRadians"] {
 					t.Fatal("retried unchanged refused ray", next.Output)
 				}
+			} else if mode == "unknown" {
+				if b != nil && b["capability"] != "offense" && b["capability"] != "cast_spell" {
+					t.Fatal("original unknown ground input was repeated", next.Output)
+				}
+				if p.host.Status().Pending != 1 {
+					t.Fatal("original UNKNOWN was removed", p.host.Status())
+				}
 			} else if b != nil && b["capability"] != "movement_owner" {
 				t.Fatal("unsettled/old visit input replayed", next.Output)
 			}

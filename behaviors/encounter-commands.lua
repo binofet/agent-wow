@@ -1273,8 +1273,18 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
     ranged_control_proposal=nil
     proposed_banish=nil
     refresh(obs)
+    local function owned_approach(target,visit)
+        for _,row in ipairs(frame.retainedUnknownActions or {}) do
+            local a=row.action or {}
+            if a.capability=="approach_target" and a.targetGuid==target and a.visitId==visit then return true end
+        end
+        return false
+    end
     local stop=state.stopping
     if stop then
+        if owned_approach(stop.targetGuid,stop.visitId) then
+            return nil,{pending=true,phase="waiting_for_control_stop",targetGuid=stop.targetGuid}
+        end
         local self=(obs.players or {})[obs.selfGuid]
         local moved=obs.targetMovement or {}
         if obs.visitId~=stop.visitId or (obs.navigation or {}).motionUnconfirmed~=true and
@@ -1298,7 +1308,8 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         end
     end
     for _, request in ipairs(state.requests) do
-        if request.auto and #frame.pending == 0 and not request.controlActive and not request.controlPending and not request.stealthPending and
+        if request.auto and #frame.pending == 0 and not owned_approach(request.boundGuid,request.visitId) and
+           not request.controlActive and not request.controlPending and not request.stealthPending and
            not (request.technique=="banish" and banish_custody(obs,request)) then
             local target = automatic_target(obs,request,focusGuid)
             if target then request.boundGuid,request.visitId = target,obs.visitId
@@ -1315,6 +1326,10 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
     if not first then return end
     local status = {pending=true, requestId=first.id, technique=first.technique,
                     targetGuid=first.boundGuid, phase="waiting_for_target"}
+    if owned_approach(first.boundGuid,first.visitId) then
+        status.phase="waiting_for_control_action_receipt"
+        return nil,status
+    end
     if #frame.pending ~= 0 or state.settledAt == frame.input.observationSequence then return nil,status end
     local self = (obs.players or {})[obs.selfGuid]
     if obs.sessionId ~= frame.session_id or not guid(obs.visitId) or not alive(self) or

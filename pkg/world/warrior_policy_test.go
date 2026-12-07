@@ -284,12 +284,23 @@ func TestActiveMeleeRechecksFacingAfterTargetCrossesBehind(t *testing.T) {
 	}
 	receipt(behavior.ActionUnknown)
 	self.Orientation = 6.2520647 // New own heading toward the same target.
-	p.expectNoAction(p.observe(obs))
+	independentDecision := p.decide(p.observe(obs))
+	independent := independentDecision.Output
+	press, _ := independent["action"].(map[string]any)
+	rows := p.host.Outstanding()
+	if press["capability"] != "cast_spell" || press["spellId"] != float64(78) || press["targetGuid"] != fallbackGUID(fallbackNPC) ||
+		len(rows) != 1 || rows[0].ActionID != id || rows[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("current facing did not permit a distinct strike beside retained turn UNKNOWN", independent, rows)
+	}
+	pressID, err := p.host.ReserveAction(independentDecision)
+	if err != nil {
+		t.Fatal(err)
+	}
 	receipt(behavior.ActionSettledUnverified)
 	out := p.decide(p.observe(obs)).Output
-	action, _ = out["action"].(map[string]any)
-	if action["capability"] != "cast_spell" || action["spellId"] != float64(78) || action["targetGuid"] != fallbackGUID(fallbackNPC) {
-		t.Fatalf("expected Heroic Strike on the existing swing once the turn settled and own facing changed: %+v", out)
+	rows = p.host.Outstanding()
+	if out["action"] != nil || len(rows) != 1 || rows[0].ActionID != pressID || rows[0].Outcome != behavior.ActionReserved {
+		t.Fatal("settling the old turn repeated or erased the distinct entered strike", out, rows)
 	}
 }
 

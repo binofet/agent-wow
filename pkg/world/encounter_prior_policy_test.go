@@ -196,8 +196,13 @@ func TestEncounterPriorUnknownMovementCustodyCannotOpen(t *testing.T) {
 			o.Targets[fallbackGUID(fallbackNPC)].AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: 3, AgeMs: 1}
 			for i := 0; i < 3; i++ {
 				out := p.decide(observeRanged(t, p, o, false)).Output
-				if out["action"] != nil {
-					t.Fatal("prior replayed unsettled native action", out)
+				a, _ := out["action"].(map[string]any)
+				if !unknown && a != nil || unknown && (a["capability"] != "offense" || a["targetGuid"] != fallbackGUID(fallbackNPC)) {
+					t.Fatal("entered custody lost or independent defense suppressed", out)
+				}
+				rows := p.host.Outstanding()
+				if len(rows) != 1 || rows[0].ActionID != id || unknown && rows[0].Outcome != behavior.ActionUnknown {
+					t.Fatal("original movement reservation changed", rows)
 				}
 			}
 		})

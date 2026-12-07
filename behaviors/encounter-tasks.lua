@@ -881,6 +881,15 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     end
     if task.kind=="rally_to" and not task.finishing then task.pausedForEncounter=pause_rally==true or nil end
     if task.finishing or task.pausedForEncounter then
+        if ritual and task.pending then
+            -- The ritual's exact unsettled channel still owns its stationary
+            -- token. Unrelated historical UNKNOWNs do not enter this guard.
+            local view={status=status(task,task.token and "releasing_movement_ownership" or
+                "finishing_with_unsettled_"..task.pending.stage),task=task,hold=true}
+            view.status.unsettledActionId=task.pending.actionId
+            view.status.unsettledStage=task.pending.stage
+            return view
+        end
         if (task.kind=="pull_back" or task.kind=="ranged_pull") and task.childQueued and spell_request then
             local child=spell_request.request_status(task.childId)
             if child and child.current and child.issued~=true and not task.cancelChild then

@@ -394,6 +394,17 @@ end
 
 function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHold)
     if type(points)~="table" or #frame.pending~=0 then return false end
+    for _,row in ipairs(frame.retainedUnknownActions or {}) do
+        local a=row.action or {}
+        if a.capability=="move_body" and a.visitId==obs.visitId then
+            -- This automatic geometry producer cannot repeat its uncertain
+            -- sidestep. Independent casts/heals retain the selected action.
+            local cap=out.action and out.action.capability
+            if cap=="move_body" or cap=="approach_target" then out.action=nil;out.actionRequestId=nil end
+            out.cloudAdjustment={phase="waiting_for_owned_movement_receipt",actionId=row.action_id}
+            return false
+        end
+    end
     local self=(obs.players or {})[obs.selfGuid]
     local nav=obs.navigation or {}
     local owns=type(ownHold)=="table" and type(ownHold.token)=="string" and #ownHold.token>0 and

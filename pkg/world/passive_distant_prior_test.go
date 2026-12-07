@@ -308,8 +308,11 @@ func TestPassivePriorRetainsStationaryCareAfterCorrelatedGroundSettlement(t *tes
 	o.Healing.Patients[0].Health = 20
 	o.Players["8"].Health = 20
 	out := p.decide(observeRanged(t, p, o, false)).Output
-	if out["action"] != nil || len(p.host.Outstanding()) != 1 {
-		t.Fatal("unresolved harness custody permitted another effect", out)
+	heal, _ := out["action"].(map[string]any)
+	rows := p.host.Outstanding()
+	if heal["capability"] != "heal" || heal["targetGuid"] != "8" || heal["spellId"] != float64(6063) ||
+		len(rows) != 1 || rows[0].ActionID != id || rows[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("independent healing or original uncertain ground custody lost", out, rows)
 	}
 	// A later exact correlated receipt may settle the original reservation; it
 	// is not an erased ledger, reissued input, or invented server pose.
