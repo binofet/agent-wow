@@ -31,6 +31,16 @@ class ShellTests(unittest.TestCase):
         with mock.patch.object(self.shell,'argv',return_value=[sys.executable,'-B','-c',code]):
             return self.shell.execute(code,'.','request1',operation,current)
 
+    def test_developer_persona_uses_current_team_and_gm_bindings(self):
+        from test_direct_brain import converse
+        persona=converse.character_persona('Eviljoel','warrior',developer=True)
+        self.assertNotIn('The realm is on joelmax',persona)
+        self.assertNotIn('GM commands use Lotharen (GUID87)',persona)
+        self.assertNotIn('Arlen1, Mira4',persona)
+        self.assertIn('current host-supplied team bindings',persona)
+        self.assertIn('acting model body',persona)
+        self.assertIn('shell_execute',persona)
+
     def test_actual_workspace_new_files_and_real_cwd(self):
         self.assertEqual(self.shell.workspace,self.source)
         self.assertFalse(self.shell.view()['sandboxed'])
