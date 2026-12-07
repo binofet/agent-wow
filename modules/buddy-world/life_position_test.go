@@ -125,3 +125,72 @@ func TestLivingPositionRejectsIntermediateDeathAndIncompleteLife(t *testing.T) {
 		})
 	}
 }
+
+// Own mage93/warlock95 revival observations also clear the ghost animation
+// tier (bytes1 byte3), unlike the earlier stationary own91 fixture.
+func TestLivingPositionGhostAnimationRequiresSameBatchGhostClear(t *testing.T) {
+	for _, ghostFirst := range []bool{false, true} {
+		s := livingPositionFixture(t)
+		s = livingPositionBatch(t, s, deltaFixture(91, map[int]uint32{unitBytes1: 0x01000000}))
+		animation := deltaFixture(91, map[int]uint32{unitBytes1: 0})
+		life := deltaFixture(91, map[int]uint32{unitHealth: 50, playerFlags: 1, unitDynamicFlags: 0, unitNPCFlags: 0})
+		blocks := [][]byte{animation, life}
+		if ghostFirst {
+			blocks[0], blocks[1] = life, animation
+		}
+		s = livingPositionBatch(t, s, blocks...)
+		if s.livingPositionClass() != modcb.BodyUpdateLivingState || s.bodyInputBarrier != modcb.BodyUpdateSelfField {
+			t.Fatal("paired ghost animation lost protocol-only classification", ghostFirst, s.livingPosition, s.bodyInputBarrier)
+		}
+	}
+}
+
+func TestLivingPositionGhostAnimationPreservesUncertainAndAdverseBatches(t *testing.T) {
+	for _, kind := range []string{"no_ghost_transition", "unknown_animation", "unknown_ghost", "hover", "lower_stand", "lower_pet", "lower_visibility", "animation_reverse", "ghost_reverse", "separate_animation_first", "separate_ghost_first", "unchanged_control", "unchanged_geometry"} {
+		t.Run(kind, func(t *testing.T) {
+			s := livingPositionFixture(t)
+			s = livingPositionBatch(t, s, deltaFixture(91, map[int]uint32{unitBytes1: 0x01000000}))
+			life := deltaFixture(91, map[int]uint32{unitHealth: 50, playerFlags: 1, unitBytes1: 0, unitDynamicFlags: 0, unitNPCFlags: 0})
+			blocks := [][]byte{life}
+			switch kind {
+			case "no_ghost_transition":
+				s = livingPositionBatch(t, s, deltaFixture(91, map[int]uint32{playerFlags: 1}))
+			case "unknown_animation":
+				s.players[0].known[unitBytes1] = false
+			case "unknown_ghost":
+				s.players[0].known[playerFlags] = false
+			case "hover":
+				s.players[0].fields[unitBytes1] = 0x02000000
+			case "lower_stand":
+				s.players[0].fields[unitBytes1] |= 1
+			case "lower_pet":
+				s.players[0].fields[unitBytes1] |= 0x100
+			case "lower_visibility":
+				s.players[0].fields[unitBytes1] |= 0x10000
+			case "animation_reverse":
+				blocks = append(blocks, deltaFixture(91, map[int]uint32{unitBytes1: 0x01000000}), deltaFixture(91, map[int]uint32{unitBytes1: 0}))
+			case "ghost_reverse":
+				blocks = append(blocks, deltaFixture(91, map[int]uint32{playerFlags: 17}), life)
+			case "separate_animation_first":
+				s = livingPositionBatch(t, s, deltaFixture(91, map[int]uint32{unitBytes1: 0}))
+				if s.livingPositionClass() != "" {
+					t.Fatal("animation alone acquired living credit")
+				}
+				// An independently accepted later life-only batch cannot bridge the
+				// already-unclassified animation packet's position coverage gap.
+				return
+			case "separate_ghost_first":
+				s = livingPositionBatch(t, s, deltaFixture(91, map[int]uint32{unitHealth: 50, playerFlags: 1}))
+				blocks = [][]byte{deltaFixture(91, map[int]uint32{unitBytes1: 0})}
+			case "unchanged_control":
+				blocks = append(blocks, deltaFixture(91, map[int]uint32{unitFlags: 8}))
+			case "unchanged_geometry":
+				blocks = append(blocks, deltaFixture(91, map[int]uint32{0x41: math.Float32bits(.5)}))
+			}
+			s = livingPositionBatch(t, s, blocks...)
+			if got := s.livingPositionClass(); got != "" {
+				t.Fatal("unpaired or adverse animation acquired life position proof", got, s.livingPosition)
+			}
+		})
+	}
+}

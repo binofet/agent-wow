@@ -6,7 +6,8 @@ import modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 // diagnostic field vector. It describes position continuity for a protocol ACK,
 // never continuity of an old gameplay input through death or resurrection.
 type livingPositionUpdate struct {
-	seen, changed, poisoned bool
+	seen, changed, poisoned         bool
+	ghostCleared, animationGrounded bool
 }
 
 func (s *observations) recordLivingPositionField(p *observed, field int, value uint32) {
@@ -38,6 +39,21 @@ func (s *observations) recordLivingPositionField(p *observed, field int, value u
 				u.poisoned = true
 			}
 			u.changed = u.changed || old&mask != 0 && value&mask == 0
+			if field == playerFlags && old&mask != 0 && value&mask == 0 {
+				u.ghostCleared = true
+			}
+		case unitBytes1:
+			// AzerothCore Player::BuildPlayerRepop sets animation byte3 to
+			// ALWAYS_STAND(1); ResurrectPlayer restores GROUND(0). This exact
+			// change does not move the measured point. It is only a candidate
+			// until this complete batch also explicitly clears known GHOST.
+			if old != value {
+				if old>>24 == 1 && value>>24 == 0 && old&0xffffff == value&0xffffff {
+					u.animationGrounded = true
+				} else {
+					u.poisoned = true
+				}
+			}
 		default:
 			// Revival batches can repeat public stand/NPC metadata. Even an
 			// otherwise harmless change is outside this narrow life proof.
@@ -58,7 +74,8 @@ func (s *observations) recordLivingPositionField(p *observed, field int, value u
 
 func (s *observations) livingPositionClass() string {
 	p, u := &s.players[0], s.livingPosition
-	if s.bodyInputBarrier != modcb.BodyUpdateSelfField || !u.seen || !u.changed || u.poisoned || !p.isSelf || p.guid == 0 ||
+	if s.bodyInputBarrier != modcb.BodyUpdateSelfField || !u.seen || !u.changed || u.poisoned ||
+		u.animationGrounded && !u.ghostCleared || !p.isSelf || p.guid == 0 ||
 		p.receivedMovement || p.receivedPosition || p.receivedSpline || p.receivedOwnCreate || p.receivedMotionInvalid ||
 		!p.known[unitDynamicFlags] || p.fields[unitDynamicFlags]&0x20 != 0 {
 		return ""
