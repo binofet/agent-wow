@@ -141,3 +141,75 @@ func TestEnteredApproachStillRetainsCurrentTransportCustody(t *testing.T) {
 		t.Fatal(rows)
 	}
 }
+
+func TestObjectiveKnownCheckpointContinuesWithoutClaimingArrival(t *testing.T) {
+	p, o := leadObjectiveFixture(t, fallbackSelf)
+	o.MeleeKnown = true
+	o.Spells = nil
+	objectiveTick(t, p, o, "guardian_selected")
+	d := objectiveTick(t, p, o, "waiting_for_action_receipt")
+	target := d.Output["leadObjective"].(map[string]any)["selectedGuid"].(string)
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "approach_target", "policy_request_id": d.Output["actionRequestId"], "target_guid": target, "phase": "movement_checkpoint_pending", "native_movement_phase": "approaching", "transport_written": false, "effect_observed": false}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Players["4"].Moving = true
+	o.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: o.Targets[target].Guid, VisitId: 1, RangeYards: 3.5, RequireLos: true, Phase: "approaching"}
+	next := p.decide(observeSparseEncounter(t, p, o))
+	a, _ := next.Output["action"].(map[string]any)
+	if a["capability"] != "approach_target" || next.Output["actionRequestId"] == d.Output["actionRequestId"] {
+		t.Fatal("known checkpoint did not continue with a distinct movement decision", next.Output)
+	}
+	state, err := p.host.State(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := state.Checkpoint["data"].(map[string]any)["commands"].(map[string]any)["data"].(map[string]any)["leadObjective"].(map[string]any)
+	if data["positionCheck"] != nil || data["rangedAim"] != nil || data["issued"] == true {
+		t.Fatal("checkpoint fabricated position/shot readiness", data)
+	}
+	nextID, err := p.host.ReserveAction(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: nextID, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "approach_target", "policy_request_id": next.Output["actionRequestId"], "target_guid": target, "phase": "transport_written", "transport_written": true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Players["4"].Moving = false
+	o.TargetMovement.Phase = "in_position"
+	o.TargetMovement.Ready = true
+	o.Targets[target].MeleeReady = true
+	final := p.decide(observeSparseEncounter(t, p, o))
+	if final.Output["action"].(map[string]any)["capability"] != "melee_start" {
+		t.Fatal("fresh actual readiness failed to permit next button", final.Output)
+	}
+}
+
+func TestPullBackKnownCheckpointContinuesAimWithoutCasting(t *testing.T) {
+	p, o := beginPullBack(t)
+	acquire := pullAction(t, p, o, "movement_owner")
+	settleWaitOwnership(t, p, acquire, behavior.ActionConfirmed, "acquire", "task:back", "checkpoint-aim")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:back", RemainingMs: 3000}
+	aim := pullAction(t, p, o, "approach_target")
+	id, err := p.host.ReserveAction(aim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "approach_target", "policy_request_id": aim.Output["actionRequestId"], "self_guid": "4", "target_guid": fallbackGUID(fallbackNPC), "visit_id": "1", "phase": "movement_checkpoint_pending", "native_movement_phase": "approaching", "transport_written": false, "effect_observed": false}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Players["4"].PositionEstimated = true
+	o.Players["4"].Moving = true
+	o.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 28, RequireLos: true, Phase: "approaching"}
+	next := p.decide(observeSparseEncounter(t, p, o))
+	a, _ := next.Output["action"].(map[string]any)
+	if a["capability"] != "approach_target" || next.Output["task"].(map[string]any)["cast"] != nil {
+		t.Fatal("checkpoint froze aim or authorized a shot", next.Output)
+	}
+}

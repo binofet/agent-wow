@@ -756,6 +756,15 @@ local function on_event(event,current)
                         o.positionedSwing=nil
                     end
                     o.operation=nil
+                elseif op.kind=="approach_target" and outcome=="settled_unverified" and
+                       payload.phase=="movement_checkpoint_pending" and payload.native_movement_phase=="approaching" and
+                       payload.transport_written==false and not payload.grpc_status and
+                       not payload.transport_outcome_unknown and not payload.correlation_ambiguous then
+                    -- This call observed an ongoing prior stride without a
+                    -- new write. Continue on fresh observations; it proves no
+                    -- arrival, aim endpoint, swing or physical effect.
+                    o.approach=o.selected
+                    o.operation=nil
                 elseif op.kind=="approach_target" and type(op.approach)=="table" and known_unwritten_position_check(event.receipt) then
                     -- A no-packet native range/LOS check has no later effect receipt.
                     -- Keep its outcome; only fresh exact readiness may authorize a different action.

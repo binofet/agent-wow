@@ -518,7 +518,9 @@ local function returned_pull_aim(task)
     local p=type(r)=="table" and r.payload
     return type(p)=="table" and r.outcome=="settled_unverified" and not p.grpc_status and not p.reconciliationRequired and
         (p.phase=="transport_written" and p.transport_written==true or
-         p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false)
+         p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false or
+         p.phase=="movement_checkpoint_pending" and p.native_movement_phase=="approaching" and p.transport_written==false and
+             not p.transport_outcome_unknown and not p.correlation_ambiguous)
 end
 local function pull_position_after_aim(task,self,sequence)
     if not task.maxOutwardYards or not task.aimRequest then return true end

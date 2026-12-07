@@ -1284,7 +1284,7 @@ local function patrol_response(frame,current,out)
     -- This automatic reposition producer must not repeat its own uncertain
     -- finite step. It can keep observing while independent defense/tasks run.
     for _,row in ipairs(frame.retainedUnknownActions or {}) do
-        if (row.action or {}).capability=="move_body" then
+        if (row.action or {}).capability=="move_body" and row.action.visitId==current.visitId then
             spatial.phase="waiting_for_owned_movement_receipt"
             spatial.actionId=row.action_id
             return
