@@ -368,7 +368,11 @@ local function objective_wait(o,frame,obs,in_combat,readiness)
     if o.ended then return o.ended end
     if frame.input.kind~="encounter" or frame.input.observationSequence~=state.sequence or state.sequence==o.requestedAt or state.sequence==state.settledAt or
        obs.sessionId~=frame.session_id or obs.hostOwned~=true or obs.nearbyCreaturesComplete~=true then return "waiting_for_current_encounter" end
-    if o.operation or state.priorLead and state.priorLead.operation or #frame.pending>0 then return "waiting_for_action_receipt" end
+    -- Exact owned operations retain their unresolved receipt across goals and
+    -- reloads. The canonical frame separates historical UNKNOWN custody from
+    -- still-entered actions; an unrelated old UNKNOWN is not this child's wait.
+    if o.operation or state.priorLead and state.priorLead.operation then return "waiting_for_action_receipt" end
+    if #frame.pending>0 then return "waiting_for_action_receipt" end
     local group=(obs.party or {}).group or {}
     if not group.known or not o.members or group.groupGuid~=o.groupGuid or group.leaderGuid~=obs.selfGuid then return "waiting_for_group" end
     if in_combat then return "defending_current_encounter" end
