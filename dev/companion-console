@@ -8,9 +8,9 @@ import os
 from pathlib import Path
 import secrets
 import stat
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
-from owner_inbox import InboxError, public_view, submit_prompt
+from owner_inbox import InboxError, public_view, public_context, submit_prompt
 
 
 class ConsoleServer(ThreadingHTTPServer):
@@ -77,6 +77,29 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             html = self.server.template.replace('__CONSOLE_NONCE__', self.server.nonce)
             html = html.replace('__CONSOLE_TOKEN_JSON__', json.dumps(self.server.token))
             self.respond(200, html, 'text/html; charset=utf-8')
+        elif path == '/api/context':
+            if not self.authorized():
+                return
+            try:
+                query=parse_qs(urlsplit(self.path).query,keep_blank_values=True)
+                if (not set(query)<= {'runId','offset','limit'} or 'runId' not in query
+                        or any(len(values)!=1 for values in query.values())):
+                    raise ValueError('A single runId and bounded page are required.')
+                run_id=query['runId'][0]
+                if not 1<=len(run_id)<=256:
+                    raise ValueError('A runId is required.')
+                offset=int(query.get('offset',['0'])[0]);limit=int(query.get('limit',['16384'])[0])
+                if offset<0 or not 1<=limit<=65536:
+                    raise ValueError('Context page is outside its bounds.')
+            except ValueError as error:
+                self.respond(400, {'error':str(error)})
+                return
+            try:
+                self.respond(200,public_context(self.server.state_dir,run_id,offset,limit))
+            except InboxError as error:
+                self.respond(409, {'error':str(error)})
+            except (OSError,ValueError):
+                self.respond(503, {'error':'The prepared context is unavailable. Conversation remains connected.'})
         elif path == '/api/state':
             if not self.authorized():
                 return

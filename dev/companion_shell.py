@@ -5,6 +5,7 @@ no other model/provider executes them. Durable operation custody prevents an
 entered command from being replayed after a lost result or owner interruption.
 """
 import contextlib
+import codecs
 import fcntl
 import hashlib
 import json
@@ -103,9 +104,19 @@ class CompanionShell:
         except ProcessLookupError: pass
         process.wait()
 
-    def execute(self, command, cwd, request_id, operation_id, current):
+    def execute(self, command, cwd, request_id, operation_id, current, telemetry=None):
         if not isinstance(request_id, str) or not request_id or not isinstance(operation_id, str) or not operation_id:
             raise ShellError('host_request_and_operation_identity_required')
+        sequence=0
+        def emit(kind, **fields):
+            nonlocal sequence
+            if not callable(telemetry):return
+            sequence+=1
+            event=dict(kind=kind,sequence=sequence,atUnixMs=int(time.time()*1000),
+                       requestId=request_id,operationId=operation_id,sessionId=self.identity['sessionId'],
+                       characterGuid=self.identity['characterGuid'],source='shell',**fields)
+            try:telemetry(event)
+            except Exception:pass  # Visibility must not change command custody.
         argv=self.argv(command); location=self.location(cwd)
         key=digest(encoded([request_id, operation_id]))
         receipt=self.folder/(key+'.json')
@@ -114,6 +125,7 @@ class CompanionShell:
             if receipt.exists():
                 old=json.loads(receipt.read_text())
                 if old.get('argumentsSHA256')!=arguments:raise ShellError('shell_operation_arguments_changed')
+                emit('shell_receipt',outcome=old['outcome'],historicalReceipt=True,exitStatus=old.get('exitStatus'),replayAllowed=False)
                 if old['outcome']!='completed':raise ShellUnknown(old)
                 return dict(old,historicalReceipt=True)
             current()
@@ -125,15 +137,47 @@ class CompanionShell:
             # that a child never started, and may only read this original entry.
             save(receipt,record)
             process=None
+            offsets=dict(stdout=0,stderr=0)
+            decoders={key:codecs.getincrementaldecoder('utf-8')(errors='replace') for key in offsets}
+            def read_output(final=False):
+                if not callable(telemetry):return
+                for label in offsets:
+                    output=self.folder/(key+'.'+label)
+                    if not output.exists():continue
+                    # A background child may retain stdout after the shell
+                    # leader exits. Drain only the bytes observed at this point,
+                    # never chase a moving EOF as part of diagnostic delivery.
+                    end=output.stat().st_size if final else None
+                    with output.open('rb') as stream:
+                        stream.seek(offsets[label])
+                        remaining=max(0,end-offsets[label]) if final else 4096
+                        while remaining:
+                            if final:current()  # A new owner turn may skip display work.
+                            chunk=stream.read(min(4096,remaining))
+                            if not chunk:break
+                            start=offsets[label];offsets[label]+=len(chunk)
+                            text=decoders[label].decode(chunk)
+                            emit('shell_output',stream=label,text=text,offsetBytes=start,bytes=len(chunk))
+                            remaining-=len(chunk)
+                            if not final:break
+                    if final:
+                        text=decoders[label].decode(b'',final=True)
+                        if text:emit('shell_output',stream=label,text=text,offsetBytes=offsets[label],bytes=0)
+            def pump(final=False):
+                try:read_output(final)
+                except Exception:pass  # Diagnostic reads cannot change execution.
             try:
                 current()
                 with (self.folder/(key+'.stdout')).open('w+b') as stdout, (self.folder/(key+'.stderr')).open('w+b') as stderr:
                     process=subprocess.Popen(argv,cwd=location,stdin=subprocess.DEVNULL,stdout=stdout,stderr=stderr,
                                              start_new_session=True,close_fds=True)
                     record.update(pid=process.pid);save(receipt,record)
+                    emit('shell_start',command=command,cwd=str(location),pid=process.pid,status='running')
                     while process.poll() is None:
                         current()
+                        pump()
                         time.sleep(.05)
+                    pump(final=True)
                     record.update(outcome='completed',exitStatus=process.returncode,completedAt=time.time())
                     for label,stream in (('stdout',stdout),('stderr',stderr)):
                         size=stream.tell();stream.seek(0)
@@ -142,9 +186,11 @@ class CompanionShell:
                         record[label+'Bytes']=size
                         record[label+'Truncated']=size>len(value)
                     save(receipt,record)
+                emit('shell_exit',outcome=record['outcome'],exitStatus=process.returncode,status='completed')
                 return record
             except BaseException as error:
                 if process is not None:self._stop(process)
+                pump(final=True)
                 record.update(outcome='unknown',interrupted=True,errorType=type(error).__name__,completedAt=time.time())
                 if process is not None:record['exitStatus']=process.returncode
                 for label in ('stdout','stderr'):
@@ -156,4 +202,5 @@ class CompanionShell:
                         record[label+'Bytes']=size
                         record[label+'Truncated']=size>len(value)
                 save(receipt,record)
+                emit('shell_exit',outcome='unknown',exitStatus=record.get('exitStatus'),status='interrupted',replayAllowed=False)
                 raise ShellUnknown(record) from error

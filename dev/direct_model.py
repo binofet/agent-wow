@@ -513,6 +513,73 @@ def _schema(value, schema, depth=0):
         raise ModelError("json_schema_mismatch")
 
 
+class _ChatStream:
+    """Assemble one OpenAI-compatible SSE response before any tool dispatch."""
+    def __init__(self):
+        self.data=[]; self.done=False; self.model=None; self.usage=None
+        self.message=dict(role='assistant',content=''); self.tools={}; self.finish=None
+
+    def line(self, raw):
+        line=raw.decode('utf-8').rstrip('\r\n')
+        if line.startswith('data:'):
+            self.data.append(line[5:].lstrip(' ')); return []
+        if line or not self.data:return []
+        data='\n'.join(self.data);self.data=[]
+        if data=='[DONE]':self.done=True;return []
+        value=_decode(data.encode())
+        if not isinstance(value,dict) or value.get('error'):raise ModelError('provider_stream_error')
+        if isinstance(value.get('model'),str):self.model=value['model']
+        if isinstance(value.get('usage'),dict):self.usage=value['usage']
+        choices=value.get('choices',[])
+        if not isinstance(choices,list) or len(choices)>1:raise ModelError('provider_stream_invalid_choices')
+        events=[]
+        for choice in choices:
+            if not isinstance(choice,dict) or choice.get('index',0)!=0:raise ModelError('provider_stream_invalid_choice')
+            delta=choice.get('delta',{})
+            if not isinstance(delta,dict):raise ModelError('provider_stream_invalid_delta')
+            if 'role' in delta and delta['role']!='assistant':raise ModelError('provider_stream_invalid_role')
+            for key in ('content','reasoning','reasoning_content'):
+                text=delta.get(key)
+                if text is not None and not isinstance(text,str):
+                    if key=='content':raise ModelError('provider_stream_invalid_text')
+                    continue  # Unknown diagnostic metadata cannot veto the response.
+                if text:
+                    self.message[key]=self.message.get(key,'')+text
+                    events.append(dict(kind='provider_text' if key=='content' else 'provider_reasoning',text=text,field=key,source='provider'))
+            if delta.get('refusal'):raise ModelError('provider_invalid_response')
+            fragments=delta.get('tool_calls',[])
+            if not isinstance(fragments,list):raise ModelError('provider_stream_invalid_tools')
+            for fragment in fragments:
+                if not isinstance(fragment,dict):raise ModelError('provider_stream_invalid_tools')
+                index=fragment.get('index')
+                if type(index) is not int or not 0<=index<16:raise ModelError('provider_stream_invalid_tool_index')
+                tool=self.tools.setdefault(index,dict(id='',type='function',function=dict(name='',arguments='')))
+                if 'type' in fragment and fragment['type']!='function':raise ModelError('provider_stream_invalid_tool_type')
+                if 'id' in fragment:
+                    if not isinstance(fragment['id'],str):raise ModelError('provider_stream_invalid_tool_id')
+                    tool['id']+=fragment['id']
+                function=fragment.get('function',{})
+                if not isinstance(function,dict):raise ModelError('provider_stream_invalid_function')
+                for key in ('name','arguments'):
+                    if key in function:
+                        if not isinstance(function[key],str):raise ModelError('provider_stream_invalid_function')
+                        tool['function'][key]+=function[key]
+            finish=choice.get('finish_reason')
+            if finish is not None:
+                if self.finish is not None and finish!=self.finish:raise ModelError('provider_stream_changed_finish')
+                self.finish=finish
+        return events
+
+    def result(self):
+        if not self.done or self.finish not in ('tool_calls','stop') or self.data:
+            raise ModelError('provider_incomplete_stream')
+        if self.tools:self.message['tool_calls']=[self.tools[n] for n in sorted(self.tools)]
+        result=dict(choices=[dict(message=self.message,finish_reason=self.finish)])
+        if self.model is not None:result['model']=self.model
+        if self.usage is not None:result['usage']=self.usage
+        return result
+
+
 class DirectModel:
     def __init__(self, provider, model, base_url, api_key_env=None, timeout=None, *,
                  max_tool_rounds=None, max_request_bytes=8*1024*1024, max_response_bytes=1024*1024,
@@ -571,6 +638,34 @@ class DirectModel:
         self.local_prompt_token_limit, self.local_token_counter = local_prompt_token_limit, local_token_counter
         self.local_max_output_tokens = local_max_output_tokens
 
+    def _emit(self, kind, **fields):
+        callback=getattr(self,'_telemetry_callback',None)
+        if not callable(callback):return
+        self._telemetry_sequence+=1
+        event=dict(kind=kind,sequence=self._telemetry_sequence,atUnixMs=int(time.time()*1000),
+                   requestId=self.last_receipt.get('requestId'),requestIndex=self.last_receipt.get('requestIndex'))
+        event.update(fields)
+        try:callback(event)
+        except Exception:
+            # Display failures must not alter transport, action custody or retries.
+            self.last_receipt['telemetryErrors']=self.last_receipt.get('telemetryErrors',0)+1
+
+    @staticmethod
+    def _token_metrics(usage):
+        if not isinstance(usage,dict):usage={}
+        def count(*keys):
+            for key in keys:
+                value=usage
+                for part in key.split('.'):
+                    value=value.get(part) if isinstance(value,dict) else None
+                if type(value) is int and 0<=value<2**53:return value
+            return None
+        return dict(inputTokens=count('prompt_tokens','input_tokens','promptTokenCount'),
+                    outputTokens=count('completion_tokens','output_tokens','candidatesTokenCount'),
+                    totalTokens=count('total_tokens','totalTokenCount'),
+                    cachedInputTokens=count('prompt_tokens_details.cached_tokens','input_tokens_details.cached_tokens','cache_read_input_tokens'),
+                    reasoningOutputTokens=count('completion_tokens_details.reasoning_tokens','output_tokens_details.reasoning_tokens','thoughtsTokenCount'))
+
     def _check(self, cancelled, deadline):
         if cancelled is not None and cancelled():
             raise Cancelled("cancelled")
@@ -579,7 +674,7 @@ class DirectModel:
 
     def _http(self, payload, cancelled, deadline, progress=None):
         self._check(cancelled, deadline)
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json" if payload.get("stream") is True else "application/json"}
         if self.api_key_env:
             key = os.environ.get(self.api_key_env)
             if not key or any(ord(c)<33 or ord(c)>126 for c in key):
@@ -605,6 +700,7 @@ class DirectModel:
         remaining = None if deadline is None else max(.001, deadline-time.monotonic())
         connection = connection_type(target.hostname, target.port, timeout=remaining)
         result, aborted, holder = queue.Queue(maxsize=1), threading.Event(), {}
+        chunks=queue.Queue()
         def worker():
             try:
                 connection.connect()
@@ -613,24 +709,42 @@ class DirectModel:
                     return
                 connection.request("POST", target.path or "/", body=body, headers=headers)
                 response = connection.getresponse()
-                raw = response.read(self.max_response_bytes+1)
+                if payload.get('stream') is True and 200<=response.status<300 and 'text/event-stream' in response.getheader('Content-Type','').lower():
+                    parser=_ChatStream();received=0
+                    while not parser.done and not aborted.is_set():
+                        line=response.readline(self.max_response_bytes-received+1)
+                        if not line:break
+                        received+=len(line)
+                        if received>self.max_response_bytes:raise ModelError('provider_response_bound')
+                        for event in parser.line(line):chunks.put(event)
+                    raw=_packed(parser.result(),self.max_response_bytes)
+                    holder['streamed']=True
+                else:raw = response.read(self.max_response_bytes+1)
                 result.put((response.status, raw, None))
             except Exception as error:
                 result.put((None, None, type(error).__name__))
             finally:
                 connection.close()
         self.last_receipt["httpRequests"] += 1
+        self._emit('provider_request',model=self.model,requestBytes=len(body),streaming=payload.get('stream') is True,phase='started',transportWritten=None)
+        def publish_chunks():
+            while True:
+                try:event=chunks.get_nowait()
+                except queue.Empty:break
+                self._emit(event.pop('kind'),**event)
         threading.Thread(target=worker, name="direct-model-http", daemon=True).start()
         waiting = getattr(cancelled, "waiting", None)
         try:
             while True:
                 self._check(cancelled, deadline)
+                publish_chunks()
                 try:
                     status, raw, error = result.get(timeout=.05)
                     break
                 except queue.Empty:
                     if waiting is not None: waiting()
             self._check(cancelled, deadline)
+            publish_chunks()
         except BaseException:
             aborted.set()
             sock = holder.get("socket")
@@ -657,12 +771,15 @@ class DirectModel:
             raise ModelError("provider_http_error")
         if not isinstance(value,dict):
             raise ModelError("provider_invalid_response")
+        if holder.get('streamed'):self._streamed_requests.add(index)
         return value
 
     def _payload(self, system, conversation, tools, *, natural=False):
         if self.provider in ("local", "openai"):
             result = dict(model=self.model, messages=[dict(role="system",content=system),*conversation],
                 tools=[dict(type="function",function=t) for t in tools], tool_choice="auto" if natural else "required", stream=False)
+            if natural and self.provider=='local' and callable(getattr(self,'_telemetry_callback',None)):
+                result.update(stream=True,stream_options=dict(include_usage=True))
             if not natural: result["max_tokens"] = self.max_output_tokens
             elif self.provider == "local" and self.local_max_output_tokens is not None:
                 result["max_tokens"] = self.local_max_output_tokens
@@ -708,6 +825,16 @@ class DirectModel:
             for key, count in usage.items():
                 if key in allowed_usage and type(count) is int and 0 <= count < 2**53:
                     self.last_receipt["usage"][key] = self.last_receipt["usage"].get(key,0) + count
+        metrics=self._token_metrics(usage)
+        if callable(getattr(self,'_telemetry_callback',None)):
+            self._telemetry_usage_reports+=1
+            for key,count in metrics.items():
+                if count is None:self._telemetry_usage_unknown.add(key)
+                else:self._telemetry_usage_totals[key]=self._telemetry_usage_totals.get(key,0)+count
+            complete=self._telemetry_usage_reports==self.last_receipt['httpRequests']
+            turn={key:self._telemetry_usage_totals.get(key) if complete and key not in self._telemetry_usage_unknown else None for key in metrics}
+            self._emit('provider_usage',source='provider',tokens=metrics,turnTokens=turn,
+                       usageReports=self._telemetry_usage_reports,httpRequests=self.last_receipt['httpRequests'])
         reported = value.get("modelVersion" if self.provider == "gemini" else "model")
         if isinstance(reported,str):self.last_receipt["providerReportedModel"] = _safe(reported,128)
         if self.provider in ("local", "openai"):
@@ -717,6 +844,11 @@ class DirectModel:
             native = choices[0].get("message")
             if not isinstance(native,dict) or native.get("role")!="assistant" or native.get("refusal"):
                 raise ModelError("provider_invalid_response")
+            if self.last_receipt.get('requestIndex') not in getattr(self,'_streamed_requests',set()):
+                for field in ('reasoning','reasoning_content','content'):
+                    text=native.get(field)
+                    if isinstance(text,str) and text:self._emit('provider_text' if field=='content' else 'provider_reasoning',text=text,field=field,source='provider')
+            self._emit('provider_complete',source='provider',finishReason=choices[0]['finish_reason'],httpStatus=self.last_receipt.get('httpStatus'))
             raw_calls = native.get("tool_calls", [])
             if not isinstance(raw_calls,list):raise ModelError("invalid_tool_call")
             calls = []
@@ -1093,6 +1225,10 @@ class DirectModel:
         if isinstance(self.local_token_counter, LMStudioPromptCounter):
             audit['meter'] = copy.deepcopy(self.local_token_counter.last_measurement)
         self.last_receipt["promptBudget"] = copy.deepcopy(audit)
+        if callable(getattr(self,'_telemetry_callback',None)):
+            self._emit('provider_context',requestIndex=self.last_receipt.get('httpRequests',0)+1,source='sdk_tool_aware_template' if isinstance(self.local_token_counter,LMStudioPromptCounter) else 'configured_token_counter',
+                       contextUsedTokens=tokens,configuredLimitTokens=self.local_prompt_token_limit,contextWindowTokens=None,
+                       tokenCountKnown=tokens is not None,payloadBytes=size,payloadSHA256=audit['exactPayloadSHA256'])
         if not fits(size, tokens):
             raise ModelError("local_prompt_protected_floor_exceeds_budget")
         return payload(), audit
@@ -1367,7 +1503,13 @@ class DirectModel:
 
     def generate(self, system, messages, reply_schema, tools, dispatch, *, cancelled=None, request_id=None, progress=None,
                  natural=False, transcript_path=None, conversation_key=None, assistant_text=None, read_only_tools=None,
-                 archive_read=None, archive_history=None, allow_empty=False, preflight_resume=None):
+                 archive_read=None, archive_history=None, allow_empty=False, preflight_resume=None, telemetry=None):
+        self._telemetry_callback=telemetry
+        self._telemetry_sequence=0
+        self._streamed_requests=set()
+        self._telemetry_usage_reports=0
+        self._telemetry_usage_totals={}
+        self._telemetry_usage_unknown=set()
         if natural:
             return self._generate_natural(system, messages, reply_schema, tools, dispatch, cancelled=cancelled,
                 request_id=request_id, progress=progress, transcript_path=transcript_path, conversation_key=conversation_key,

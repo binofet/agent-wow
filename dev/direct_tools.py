@@ -525,7 +525,7 @@ class DirectTools:
                  allowed=lambda: False, cancelled=lambda: False, request_id=None,
                  helpers=None, runner=None, max_bytes=8 * 1024 * 1024, execution_ms=1000, context=None,
                  gm_allowed=lambda: False, chat_session_id=None, chat_cursor=None,
-                 owner_allowed=lambda: False, receipt_root=None, follow_prepare=None, gm_owner_request=None, gm_guid=GM_ACTOR_GUID):
+                 owner_allowed=lambda: False, receipt_root=None, follow_prepare=None, gm_owner_request=None, gm_guid=GM_ACTOR_GUID, shell_telemetry=None):
         require(isinstance(session_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", session_id),
                 "explicit_session_required")
         require(str(self_guid).isdigit() and 0 < int(self_guid) < 2**48, "explicit_actor_required")
@@ -552,6 +552,7 @@ class DirectTools:
         self.receipt_root = Path(receipt_root).absolute() if receipt_root is not None else self.root / 'data/converse'
         self.allowed, self.cancelled, self.request_id = allowed, cancelled, request_id
         self.owner_allowed = owner_allowed
+        self.shell_telemetry = shell_telemetry
         require(follow_prepare is None or callable(follow_prepare), 'invalid_follow_preparation')
         self.follow_prepare = follow_prepare
         self.gm_allowed = gm_allowed
@@ -585,7 +586,8 @@ class DirectTools:
         self._catalog()
         try:
             return shell.execute(args["command"], args.get("cwd", "."), self.request_id,
-                                 operation_id or uuid.uuid4().hex, current)
+                                 operation_id or uuid.uuid4().hex, current,
+                                 **(dict(telemetry=self.shell_telemetry) if callable(self.shell_telemetry) else {}))
         except ShellUnknown as error:
             self.unknown_receipt = copy.deepcopy(error.receipt)
             self.last_receipt = self.unknown_receipt
