@@ -278,6 +278,30 @@ class OwnerInboxConversationTests(unittest.TestCase):
         self.assert_completed_feedback_hands_back_active_child('playing')
     def test_completed_feedback_hands_back_awaiting_child_without_native_planner(self):
         self.assert_completed_feedback_hands_back_active_child('awaiting_child_observation')
+    def assert_feedback_handoff_requires_exact_identity_and_inbox_sequence(self,mismatch):
+        with fixture.FakeHTTP([fixture.spoken('Known returned owner input.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();child=self.active_child_without_planner('playing')
+            receipt=self.submit('A new input must reach the existing child without replay.')
+            self.rpc.goal['feedback']=dict(
+                id=receipt['requestId'] if mismatch=='same_id_higher_sequence' else 'retained-feedback',
+                sequence=str(receipt['sequence']) if mismatch=='different_id_same_sequence' else '81400')
+            self.assertTrue(loop.service_owner_goal())
+            handoffs=[row['value'] for row in self.rpc.commands if row['value']['task']=='goal_feedback']
+            self.assertEqual(len(handoffs),1)
+            self.assertEqual(handoffs[0]['feedbackId'],receipt['requestId'])
+            self.assertEqual(handoffs[0]['feedbackSequence'],str(receipt['sequence']))
+            self.assertEqual(self.rpc.goal['child'],child)
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+            before=len(self.rpc.commands)
+            self.assertFalse(loop.handoff_returned_owner_feedback(self.rpc.goal))
+            self.assertEqual(len(self.rpc.commands),before)
+            self.assertEqual(len(http.requests),1)
+    def test_feedback_handoff_different_id_higher_sequence(self):
+        self.assert_feedback_handoff_requires_exact_identity_and_inbox_sequence('different_id_higher_sequence')
+    def test_feedback_handoff_same_id_wrong_sequence(self):
+        self.assert_feedback_handoff_requires_exact_identity_and_inbox_sequence('same_id_higher_sequence')
+    def test_feedback_handoff_different_id_same_sequence(self):
+        self.assert_feedback_handoff_requires_exact_identity_and_inbox_sequence('different_id_same_sequence')
     def test_idle_recreation_reconciles_latest_processed_feedback_without_planner_or_replay(self):
         with fixture.FakeHTTP([fixture.spoken('First known reply.'),fixture.spoken('Latest known reply.')]) as http:
             loop=self.loop(http);loop.service_owner_goal();child=self.active_child_without_planner('playing')

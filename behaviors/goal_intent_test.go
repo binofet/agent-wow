@@ -2,6 +2,7 @@ package behaviors
 
 import (
 	"context"
+	"errors"
 	"os"
 	"reflect"
 	"strconv"
@@ -22,6 +23,13 @@ type goalNoticeRig struct {
 }
 
 func newGoalNoticeRig(t *testing.T) *goalNoticeRig {
+	r := newGoalNoticeRigWithBootstrap(t, "")
+	r.observe(nil)
+	r.command(map[string]any{"task": "goal_intent", "id": "purpose", "purpose": "Keep the same child playing", "originalRequestRef": "fixture:owner", "originalRequestSHA256": strings.Repeat("a", 64)})
+	return r
+}
+
+func newGoalNoticeRigWithBootstrap(t *testing.T, bootstrap string) *goalNoticeRig {
 	t.Helper()
 	module, err := os.ReadFile("goal-intent.lua")
 	if err != nil {
@@ -31,15 +39,22 @@ func newGoalNoticeRig(t *testing.T) *goalNoticeRig {
 end)()
 local observed,child,forwards,last_forward
 forwards=0
+` + bootstrap + `
 function on_event(event)
+    -- Reproduce an already-retained native event without making its ordering
+    -- depend on when this test's outer fixture delivery was enqueued.
+    if event.kind=="fixture_retained_goal_event" then event=event.value end
     if event.kind=="encounter_observation" then observed=event.value;child=event.value.child end
     local _,forward=goal.on_event(event)
     if forward then forwards=forwards+1;last_forward=forward.value end
     return true
 end
 function decide(frame)
-    local out={task=child,forwardCount=forwards,lastForward=last_forward}
+    local out={task=child,leadObjective=child,forwardCount=forwards,lastForward=last_forward}
     goal.decorate(frame,observed,out)
+    if (frame.input or {}).fixtureOriginalAction then
+        out.action={capability="go_to",requestId="original-motion",sessionId="notice-session",selfGuid="91",visitId="7"}
+    end
     return out
 end
 function export_state() return {version=1,data={goal=goal.export_state(),child=child,forwards=forwards,lastForward=last_forward}} end
@@ -57,20 +72,20 @@ return {on_event=on_event,decide=decide,export_state=export_state,import_state=i
 	}
 	t.Cleanup(vm.Close)
 	r := &goalNoticeRig{t: t, vm: vm, source: source}
-	r.observe(nil)
-	r.command(map[string]any{"task": "goal_intent", "id": "purpose", "purpose": "Keep the same child playing", "originalRequestRef": "fixture:owner", "originalRequestSHA256": strings.Repeat("a", 64)})
 	return r
 }
 
-func (r *goalNoticeRig) command(v map[string]any) {
+func (r *goalNoticeRig) command(v map[string]any) uint64 {
 	r.t.Helper()
 	v["sessionId"], v["selfGuid"] = "notice-session", "91"
 	if v["task"] != "goal_intent" {
 		v["goalId"], v["originalRequestRef"] = "purpose", "fixture:owner"
 	}
-	if _, err := r.vm.Enqueue(behavior.Event{Kind: "command", Value: v}); err != nil {
+	sequence, err := r.vm.Enqueue(behavior.Event{Kind: "command", Value: v})
+	if err != nil {
 		r.t.Fatal(err)
 	}
+	return sequence
 }
 
 func (r *goalNoticeRig) observe(child map[string]any) map[string]any {
@@ -179,5 +194,114 @@ func TestGoalIntentNoticeWaitUnknownReloadStopAndBodyStayClosed(t *testing.T) {
 				t.Fatal("unresolved view or reload alone re-armed planning", out)
 			}
 		})
+	}
+}
+
+func retainedGoalFeedbackRig(t *testing.T) (*goalNoticeRig, map[string]any) {
+	t.Helper()
+	// Mechanical projection of the retained checkpoint: the child and planner
+	// serial are unchanged, but the old caller used a different counter domain.
+	r := newGoalNoticeRigWithBootstrap(t, `
+assert(goal.import_state({version=1,sequence="92471",goal={id="purpose",
+ originalRequestRef="fixture:owner",originalRequestSHA256="`+strings.Repeat("a", 64)+`",
+ purpose="Keep the same child playing",sessionId="notice-session",selfGuid="91",visitId="7",
+ serial=20,phase="playing",feedback={id="retained-feedback",sequence="81400"},
+ lastPlannerRequest={id="goal:purpose:20",reason="external_owner_feedback"},
+ child={id="retained-child-022",kind="objective",commandSequence="76683"}}}))
+forwards=1
+`)
+	child := map[string]any{"id": "retained-child-022", "phase": "waiting_for_ranged_lane",
+		"originalOperation": map[string]any{"requestId": "original-motion", "outcome": "unknown"}}
+	return r, child
+}
+
+func TestGoalFeedbackLegacyCounterAcceptsFreshNativeCommandWithoutReplayingChild(t *testing.T) {
+	r, child := retainedGoalFeedbackRig(t)
+	before := r.observe(child)
+	if noticePlanner(before) != "" {
+		t.Fatal("retained child unexpectedly requested a new plan", before)
+	}
+	decision, err := r.vm.Decide(context.Background(), map[string]any{"fixtureOriginalAction": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalID, err := r.vm.ReserveAction(decision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: "notice-session", ActionID: originalID, Outcome: behavior.ActionUnknown,
+		Payload: map[string]any{"requestId": "original-motion"}}}); err != nil {
+		t.Fatal(err)
+	}
+	r.observe(child)
+	prior, err := r.vm.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An exact legacy duplicate is still a duplicate, not another planner turn.
+	r.command(map[string]any{"task": "goal_feedback", "feedbackId": "retained-feedback", "feedbackSequence": "81400"})
+	if out := r.observe(child); noticePlanner(out) != "" {
+		t.Fatal("legacy duplicate reopened planning", out)
+	}
+	sequence := r.command(map[string]any{"task": "goal_feedback", "feedbackId": "new-owner-input", "feedbackSequence": "173"})
+	out := r.observe(child)
+	feedback := noticeGoal(out)["feedback"].(map[string]any)
+	if noticePlanner(out) != "goal:purpose:21" || feedback["id"] != "new-owner-input" || feedback["sequence"] != "173" || feedback["commandSequence"] != strconv.FormatUint(sequence, 10) {
+		t.Fatal("new owner feedback was vetoed by the unrelated legacy counter", out)
+	}
+	if !reflect.DeepEqual(noticeGoal(out)["child"], noticeGoal(before)["child"]) || !reflect.DeepEqual(out["task"], child) || out["forwardCount"] != float64(1) {
+		t.Fatal("feedback changed or replayed the retained child", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- retain native feedback ordering", r.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	out = r.observe(child)
+	if noticePlanner(out) != "goal:purpose:21" || !reflect.DeepEqual(noticeGoal(out)["feedback"], feedback) {
+		t.Fatal("reload lost accepted feedback identity/order", out)
+	}
+	after, err := r.vm.State(context.Background())
+	if err != nil || !reflect.DeepEqual(prior.Pending, after.Pending) || len(after.Pending) != 1 || after.Pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("feedback/reload rewrote the original UNKNOWN reservation", after.Pending, err)
+	}
+	if _, err := r.vm.ReserveAction(decision); !errors.Is(err, behavior.ErrFenced) {
+		t.Fatal("feedback allowed replay of the original decision", err)
+	}
+}
+
+func TestGoalFeedbackOrdersNativeEventsAndKeepsExactDuplicatesIdempotent(t *testing.T) {
+	r, child := retainedGoalFeedbackRig(t)
+	r.observe(child)
+	r.command(map[string]any{"task": "goal_feedback", "feedbackId": "new-owner-input", "feedbackSequence": "173"})
+	first := r.observe(child)
+	duplicateSequence := r.command(map[string]any{"task": "goal_feedback", "feedbackId": "new-owner-input", "feedbackSequence": "173"})
+	out := r.observe(child)
+	if noticePlanner(out) != noticePlanner(first) || noticeGoal(out)["feedback"].(map[string]any)["commandSequence"] != strconv.FormatUint(duplicateSequence, 10) {
+		t.Fatal("duplicate minted a request or lost the native ordering watermark", out)
+	}
+	for _, test := range []struct{ name, sequence, sid string }{
+		{"older", "1", "notice-session"},
+		{"equal", strconv.FormatUint(duplicateSequence, 10), "notice-session"},
+		{"invalid", "0", "notice-session"},
+		{"other_body", "18446744073709551615", "other-session"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// Deliver the exact retained native envelope, including its original
+			// sequence. A large caller counter cannot make an old event newer.
+			_, err := r.vm.Enqueue(behavior.Event{Kind: "fixture_retained_goal_event", Value: map[string]any{
+				"kind": "command", "sequence": test.sequence, "value": map[string]any{
+					"task": "goal_feedback", "goalId": "purpose", "originalRequestRef": "fixture:owner",
+					"sessionId": test.sid, "selfGuid": "91", "feedbackId": "stale-input", "feedbackSequence": "18446744073709551615"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if again := r.observe(child); noticePlanner(again) != noticePlanner(out) || !reflect.DeepEqual(noticeGoal(again)["feedback"], noticeGoal(out)["feedback"]) || again["forwardCount"] != float64(1) {
+				t.Fatal("stale or foreign feedback changed the current request", again)
+			}
+		})
+	}
+	r.command(map[string]any{"task": "goal_feedback", "feedbackId": "later-distinct-input", "feedbackSequence": "1"})
+	if later := r.observe(child); noticePlanner(later) != "goal:purpose:22" || later["forwardCount"] != float64(1) {
+		t.Fatal("a distinct later native input was blocked by caller counter order", later)
 	}
 }
