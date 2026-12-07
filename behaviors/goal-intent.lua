@@ -43,10 +43,12 @@ local function forwarded(event,value)
 end
 local function terminal(g) return g.phase=="cancelled" or g.phase=="complete" or g.phase=="body_changed" end
 local function child_view(g,out)
-    return g.child and (g.child.kind=="objective" and out.leadObjective or g.child.kind=="spell" and out.spellInvocation or out.task)
+    return g.child and (g.child.kind=="objective" and out.leadObjective or g.child.kind=="spell" and out.spellInvocation or
+        g.child.kind=="engage" and out.engageIntent or out.task)
 end
 local function cleanup(event,g)
-    return g.child and forwarded(event,{task=g.child.kind=="spell" and "cancel_spell_request" or "cancel_task",id=g.child.id}) or nil
+    return g.child and forwarded(event,{task=g.child.kind=="spell" and "cancel_spell_request" or "cancel_task",id=g.child.id,
+        expectedCommandSequence=g.child.commandSequence,sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=g.visitId}) or nil
 end
 local function observed_completion(g,o)
     if not g.completion or terminal(g) or g.completionObserved or not bound(g,o) then return false end
@@ -78,7 +80,7 @@ local function observed_completion(g,o)
     g.completionObserved=true;g.plannerRequest=nil;g.phase=g.child and "completing" or "complete"
     return true
 end
-function M.on_event(event)
+function M.on_event(event,child_kind)
     if event.kind=="encounter_observation" then
         observation=event.value;state.sequence=event.sequence
         local g=state.goal
@@ -135,7 +137,9 @@ function M.on_event(event)
     end
     if v.task=="goal_handoff" then
         if not g.plannerRequest and text(v.reason,256) then request(g,v.reason) end
-        return true
+        -- An explicit handoff withdraws this goal's standing engage producer.
+        -- Other task/spell custody remains until normal replacement/cleanup.
+        return true,text(v.reason,256) and g.child and g.child.kind=="engage" and cleanup(event,g) or nil
     end
     local p,c=g.plannerRequest,v.command
     if p and v.plannerRequestId==p.id and v.continueChild==true and g.child then
@@ -149,9 +153,15 @@ function M.on_event(event)
        c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback" or
        c.sessionId~=nil and c.sessionId~=g.sessionId or c.selfGuid~=nil and c.selfGuid~=g.selfGuid or
        c.visitId~=nil and c.visitId~=observation.visitId then return true end
+    local kind=child_kind and child_kind(c)
+    if not kind then
+        g.lastPlannerRequest=p;g.lastRejectedChild={id=c.id,task=c.task,commandSequence=event.sequence}
+        request(g,"unsupported_goal_child");return true
+    end
+    local prior=g.child and g.child.kind=="engage" and cleanup(event,g) or nil
     g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="awaiting_child_observation"
-    g.child={id=c.id,kind=c.task=="lead_objective" and "objective" or c.task=="cast_spell" and "spell" or "task",commandSequence=event.sequence}
-    return true,forwarded(event,c)
+    g.child={id=c.id,kind=kind,commandSequence=event.sequence}
+    return true,forwarded(event,c),prior
 end
 function M.decorate(frame,o,out,child_retained)
     local g=state.goal
@@ -167,11 +177,13 @@ function M.decorate(frame,o,out,child_retained)
             if g.visitId~=o.visitId then g.visitId=o.visitId;request(g,"visit_changed")
             else
                 local child=child_view(g,out)
-                if child and child.id==g.child.id then
+                if child and child.id==g.child.id and (g.child.kind~="engage" or child.commandSequence==g.child.commandSequence) then
                     g.phase="playing";g.child.observedPhase=child.phase
                     if child.phase=="complete" or child.phase=="observed_guardians_defeated_pylon_unverified" or
                        g.child.kind=="spell" and (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed") then
                         request(g,"child_finished_mission_unverified")
+                    elseif g.child.kind=="engage" and child.active==false then
+                        request(g,"child_intent_retired")
                     elseif (child.goalStatus=="blocked" or child.phase=="blocked") and g.child.plannerNotice~=child.phase then
                         g.child.plannerNotice=child.phase;request(g,"child_navigation_blocked")
                     elseif g.child.kind=="objective" and g.child.plannerNotice~=child.phase and
@@ -199,7 +211,7 @@ function M.decorate(frame,o,out,child_retained)
     end
     out.goalIntent={id=g.id,sessionId=g.sessionId,selfGuid=g.selfGuid,originalRequestRef=g.originalRequestRef,
         originalRequestSHA256=g.originalRequestSHA256,purpose=g.purpose,phase=g.phase,feedback=g.feedback,child=g.child,plannerRequest=g.plannerRequest,
-        completion=g.completion,completionObserved=g.completionObserved,completionWitnessLimited=g.completionWitnessLimited,observedDeaths=g.observedDeaths,observedCreatureEntries=g.observedCreatureEntries,completionVisit=g.completionVisit,missionCompletionVerified=g.phase=="complete"}
+        lastRejectedChild=g.lastRejectedChild,completion=g.completion,completionObserved=g.completionObserved,completionWitnessLimited=g.completionWitnessLimited,observedDeaths=g.observedDeaths,observedCreatureEntries=g.observedCreatureEntries,completionVisit=g.completionVisit,missionCompletionVerified=g.phase=="complete"}
 end
 function M.export_state() return state end
 function M.import_state(saved)
@@ -215,7 +227,11 @@ function M.import_state(saved)
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
        g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence) or
            g.feedback.commandSequence~=nil and not guid(g.feedback.commandSequence)) or
-       g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell"))) then return false end
+       g.lastRejectedChild~=nil and (type(g.lastRejectedChild)~="table" or not text(g.lastRejectedChild.id,80) or
+           not text(g.lastRejectedChild.task,80) or not guid(g.lastRejectedChild.commandSequence)) or
+       g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or
+           (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell" and g.child.kind~="engage") or
+           g.child.kind=="engage" and not guid(g.child.commandSequence))) then return false end
     if g then
         local entries,targets={},{}
         for _,entry in ipairs((g.completion or {}).creatureEntries or {}) do entries[tostring(entry)]=true end

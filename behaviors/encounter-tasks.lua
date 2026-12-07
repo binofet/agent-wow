@@ -6,6 +6,10 @@ local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
 local spell_request = encounter_spell_invocation
 local function destination_task(kind) return kind=="enter_instance" or kind=="go_to" end
+function M.supports(kind)
+    return kind=="wait_here" or kind=="wait_for_pull" or destination_task(kind) or kind=="rally_to" or
+        kind=="party_summon" or kind=="pull_back" or kind=="ranged_pull" or kind=="use_owned_key"
+end
 local function number(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function id(s) return type(s)=="string" and #s>0 and #s<=80 end
 local function guid(s)
@@ -353,7 +357,7 @@ function M.on_event(event)
         if state.next and (v.id==nil or v.id==state.next.id) then
             state.retired[state.next.id]="canceled";state.next=nil
         end
-    elseif v.task=="wait_here" or v.task=="wait_for_pull" or destination_task(v.task) or v.task=="rally_to" or v.task=="party_summon" or v.task=="pull_back" or v.task=="ranged_pull" or v.task=="use_owned_key" then
+    elseif M.supports(v.task) then
         local next_task
         if v.task=="party_summon" then next_task=summoning and summoning.request(v)
         elseif destination_task(v.task) then
