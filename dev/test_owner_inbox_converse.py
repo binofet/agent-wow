@@ -70,10 +70,12 @@ class OwnerInboxConversationTests(unittest.TestCase):
             original=self.rpc.call;attempts=[]
             def unavailable(method,params,timeout=None):
                 if method=='session.send_event' and params['value']['task']=='goal_feedback':
+                    self.assertEqual(len(http.requests),1)
+                    self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'processed')
                     attempts.append(copy.deepcopy(params));raise converse.ConversationError('fixture unavailable Lua delivery')
                 return original(method,params,timeout=timeout)
             self.rpc.call=unavailable
-            self.assertTrue(loop.service_owner_goal());self.assertEqual(attempts,[]);self.assertEqual(len(http.requests),1)
+            self.assertTrue(loop.service_owner_goal());self.assertEqual(len(attempts),1);self.assertEqual(len(http.requests),1)
             self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'processed')
             self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
     def test_completion_disables_submission_and_marks_only_queued_feedback_undelivered(self):
@@ -105,7 +107,7 @@ class OwnerInboxConversationTests(unittest.TestCase):
         second['usage']=dict(prompt_tokens=13,completion_tokens=2,total_tokens=15)
         with fixture.FakeHTTP([first,second]) as http:
             loop=self.loop(http);loop.service_owner_goal();self.submit('Actual owner context question.')
-            loop.service_owner_goal();loop.service_owner_goal()
+            loop.service_owner_goal()
             view=inbox.public_view(self.state);run=view['run'];kinds=[r['kind'] for r in run['timeline']]
             for kind in ('provider_request','provider_reasoning','provider_usage','tool_start','tool_end','run_end'):self.assertIn(kind,kinds)
             self.assertEqual(run['phase'],'completed')
@@ -233,6 +235,7 @@ class OwnerInboxConversationTests(unittest.TestCase):
     def test_unknown_metadata_delivery_never_undoes_known_reply_or_replays_after_recreation(self):
         with fixture.FakeHTTP([fixture.spoken('A known returned conversation.')]) as http:
             loop=self.loop(http);loop.service_owner_goal();self.retained_planner(loop)
+            child=self.active_child_without_planner('playing')
             receipt=self.submit('Keep this known conversation result.')
             original=self.rpc.call;attempts=[]
             def lost(method,params,timeout=None):
@@ -247,6 +250,7 @@ class OwnerInboxConversationTests(unittest.TestCase):
             goal=copy.deepcopy(self.rpc.goal);self.host_lock.close();second=self.loop(http);self.rpc.goal=goal
             self.assertFalse(second.service_owner_goal());self.assertEqual(len(http.requests),1)
             self.assertEqual(self.rpc.commands,[])
+            self.assertEqual(self.rpc.goal['child'],child)
             self.assertEqual(len(attempts),1);self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'processed')
             self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
     def test_processed_prompt_without_matching_known_model_return_cannot_create_handoff(self):
@@ -257,6 +261,56 @@ class OwnerInboxConversationTests(unittest.TestCase):
             before=len(self.rpc.commands)
             self.assertFalse(loop.service_owner_goal());self.assertEqual(len(self.rpc.commands),before)
             self.assertEqual(http.requests,[])
+    def active_child_without_planner(self,phase):
+        child=dict(id='original-blocked-go-to',kind='task',observedPhase='blocked')
+        self.rpc.goal.update(phase=phase,plannerRequest=None,child=copy.deepcopy(child))
+        return child
+    def assert_completed_feedback_hands_back_active_child(self,phase):
+        with fixture.FakeHTTP([fixture.spoken('Known completed owner feedback.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();child=self.active_child_without_planner(phase)
+            receipt=self.submit('Inspect the existing blocked child and continue.')
+            self.assertTrue(loop.service_owner_goal())
+            self.assertEqual(self.rpc.goal.get('feedback',{}).get('id'),receipt['requestId'])
+            self.assertEqual(self.rpc.goal['child'],child)
+            self.assertEqual(self.rpc.goal['plannerRequest']['id'],'goal:dm-purpose:2')
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action']);self.assertEqual(len(http.requests),1)
+    def test_completed_feedback_hands_back_playing_child_without_native_planner(self):
+        self.assert_completed_feedback_hands_back_active_child('playing')
+    def test_completed_feedback_hands_back_awaiting_child_without_native_planner(self):
+        self.assert_completed_feedback_hands_back_active_child('awaiting_child_observation')
+    def test_idle_recreation_reconciles_latest_processed_feedback_without_planner_or_replay(self):
+        with fixture.FakeHTTP([fixture.spoken('First known reply.'),fixture.spoken('Latest known reply.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();child=self.active_child_without_planner('playing')
+            handoff=loop.handoff_returned_owner_feedback;loop.handoff_returned_owner_feedback=lambda output=None:False
+            first=self.submit('Earlier completed owner message.');loop.service_owner_goal()
+            latest=self.submit('Latest completed owner message.');loop.service_owner_goal()
+            self.rpc.goal['feedback']=dict(id=first['requestId'],sequence=str(first['sequence']))
+            goal=copy.deepcopy(self.rpc.goal);self.host_lock.close()
+            second=self.loop(http);self.rpc.goal=goal
+            self.assertIsNone(second.owner_goal_turn)
+            self.assertTrue(second.service_owner_goal())
+            self.assertEqual(self.rpc.goal['feedback']['id'],latest['requestId'])
+            self.assertEqual(self.rpc.goal['feedback']['sequence'],str(latest['sequence']))
+            self.assertEqual(self.rpc.goal['child'],child)
+            self.assertEqual(len(http.requests),2)
+            before=len(self.rpc.commands);self.assertFalse(second.handoff_returned_owner_feedback(self.rpc.goal))
+            self.assertEqual(len(self.rpc.commands),before)
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+    def test_idle_no_planner_handoff_never_revives_completing_or_canceled_goal(self):
+        with fixture.FakeHTTP([fixture.spoken('Known reply before completion or stop.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();self.active_child_without_planner('playing')
+            loop.handoff_returned_owner_feedback=lambda output=None:False
+            self.submit('Original known returned owner input.');loop.service_owner_goal()
+            del loop.handoff_returned_owner_feedback
+            self.rpc.goal['phase']='completing'
+            before=len(self.rpc.commands);self.assertFalse(loop.service_owner_goal())
+            self.assertEqual(len(self.rpc.commands),before)
+            self.rpc.goal['phase']='playing'
+            converse.write_json(self.path,dict(self.spec,status='cancelled'))
+            self.assertTrue(loop.service_owner_goal())
+            self.assertEqual(self.rpc.commands[-1]['value']['task'],'goal_stop')
+            self.assertFalse(any(row['value']['task']=='goal_feedback' for row in self.rpc.commands))
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action']);self.assertEqual(len(http.requests),1)
     def test_explicit_cancel_cannot_be_revived_by_feedback(self):
         with fixture.FakeHTTP([]) as http:
             loop=self.loop(http);loop.service_owner_goal();self.submit('New feedback must not revive a canceled purpose.')
