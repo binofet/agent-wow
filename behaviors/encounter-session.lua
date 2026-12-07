@@ -42,6 +42,8 @@ local shot_proposal
 local pack_proposal
 local task_support_action
 local optional_buff_action, idle_recovery_action
+local patrol_clearances
+local patrol_clearance_projection, patrol_monitor_projection
 local unmounted_combat_actions={approach_target=true,melee_start=true,offense=true,cast_spell=true,
     heal=true,cleanse=true,interrupt=true,resurrect=true,sap=true,polymorph=true}
 local spell_presses={cast_spell=true,cancel_spell=true,heal=true,offense=true,buff=true,cleanse=true,
@@ -597,17 +599,7 @@ local function decide_encounter(frame)
     -- Qualify observed roaming threats through the existing patrol tracker.
     if patrol_policy and intent.patrol and frame.input.kind=="encounter" and
        frame.input.observationSequence==state.sequence and host_can_decide(obs) and type(frame.clock)=="table" then
-        local clearances={}
-        if encounter_movement_points then
-            for _,member in ipairs(group.members or {}) do
-                local view={}
-                for k,v in pairs(obs) do view[k]=v end
-                view.selfGuid=member.guid
-                for id,radius in pairs(encounter_movement_points.creature_clearances(view,{})) do
-                    clearances[id]=math.max(clearances[id] or 0,radius)
-                end
-            end
-        end
+        local clearances=patrol_clearances(obs)
         local patrol=patrol_policy.decide({observation=observation,specification=intent.patrol,
             nowMs=frame.clock.monotonicMs,sequence=state.sequence,memory=state.patrol,
             workingArea=commands and commands.patrol_area and commands.patrol_area(obs),motionMemory=state.patrolMotion,
@@ -1218,7 +1210,9 @@ local function movement_points(frame)
     return input
 end
 
-local function patrol_clearances(obs)
+patrol_clearances=function(obs)
+    local known=patrol_clearance_projection[obs]
+    if known then return known end
     local clearances={}
     if not encounter_movement_points then return clearances end
     for _,member in ipairs(((obs.party or {}).group or {}).members or {}) do
@@ -1228,13 +1222,18 @@ local function patrol_clearances(obs)
             clearances[id]=math.max(clearances[id] or 0,radius)
         end
     end
+    patrol_clearance_projection[obs]=clearances
     return clearances
 end
 local function patrol_monitor(frame,current)
     if not patrol_policy or not patrol_policy.monitor or not current then return end
-    return patrol_policy.monitor({observation=current,specification=intent.patrol,
+    local known=patrol_monitor_projection[current]
+    if known then return known end
+    local result=patrol_policy.monitor({observation=current,specification=intent.patrol,
         nowMs=(frame.clock or {}).monotonicMs,sequence=state.sequence,memory=state.patrolMotion,
         engaged=state.engaged,clearances=patrol_clearances(current)})
+    patrol_monitor_projection[current]=result
+    return result
 end
 local function patrol_response(frame,current,out)
     local monitor=patrol_monitor(frame,current)
@@ -1306,6 +1305,10 @@ local function pending_for_current_goals(frame)
 end
 
 local function decide(frame)
+    -- Planning, defense and spatial response consume the same immutable
+    -- observation in this callback. Project every entity once for each view;
+    -- the next callback always recomputes with its new clock and facts.
+    patrol_clearance_projection,patrol_monitor_projection={},{}
     frame=pending_for_current_goals(frame)
     if observation and (observation.interaction or {}).owner=="recovery" then
         return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
