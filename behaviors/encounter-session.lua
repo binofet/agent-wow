@@ -803,7 +803,7 @@ local function decide_encounter(frame)
     if commands then command_action, command_status = commands.control_action(obs, frame, first_focus or out.focusGuid, control ~= nil and control ~= false,
         function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
     out.controlStatus = command_status
-    if command_action then out.action = command_action; return out end
+    if command_action then out.action,out.actionRequestId=command_action,command_action.requestId;return out end
     local function planned_control_action()
         if control and control.casterGuid == obs.selfGuid then
             for _, row in ipairs(plan.controls or {}) do
@@ -1510,6 +1510,7 @@ local function decide_core(frame)
         commands.objective_status(frame,current,out,task_view and (task_view.task or task_view.hold) or
             spell_invocation and spell_invocation.pending() or flightpoint and flightpoint.active(),prior_intent)
     end
+    if movement and movement.commit_cloud then out.actionRequestId=movement.commit_cloud(out.action) or out.actionRequestId end
     return out
 end
 

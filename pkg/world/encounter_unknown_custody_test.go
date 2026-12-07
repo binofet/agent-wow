@@ -214,3 +214,21 @@ func TestPullBackKnownCheckpointContinuesAimWithoutCasting(t *testing.T) {
 		t.Fatal("checkpoint froze aim or authorized a shot", next.Output)
 	}
 }
+
+func TestNewControlDoesNotInheritUnrelatedApproachUnknown(t *testing.T) {
+	p, o, id := pendingApproachFixture(t, behavior.ActionUnknown)
+	target := fallbackGUID(fallbackNPC + 1)
+	waitTaskCommand(t, p, map[string]any{"task": "engage", "id": "old-approach-owner", "enabled": false})
+	addFallbackTarget(o, fallbackNPC+2, fallbackSelf, 100)
+	o.Spells["118"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, Capability: "polymorph", Rank: 1, MaxRange: 30}
+	waitTaskCommand(t, p, map[string]any{"task": "control", "id": "new-independent-control", "technique": "polymorph", "targetGuid": target})
+	d := p.decide(p.observe(o))
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "approach_target" || a["targetGuid"] != target || a["requestId"] == nil {
+		t.Fatal("new control inherited another producer's UNKNOWN", d.Output)
+	}
+	rows := p.host.Outstanding()
+	if len(rows) != 1 || rows[0].ActionID != id || rows[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("new control erased original movement", rows)
+	}
+}

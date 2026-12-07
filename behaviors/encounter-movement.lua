@@ -270,19 +270,34 @@ function M.commit_follow_mount(action)
     proposed_mount=nil
 end
 
-local water_probe
+local water_probe,cloud_step,proposed_cloud
 function M.export_state()
-    return {memory=formation_memory,identity=formation_identity,waterProbe=water_probe,mountPreparation=mount_preparation,followGoal=follow_goal}
+    return {memory=formation_memory,identity=formation_identity,waterProbe=water_probe,mountPreparation=mount_preparation,followGoal=follow_goal,cloudStep=cloud_step}
 end
 function M.import_state(saved)
     if type(saved) ~= "table" then return false end
     if saved.mountPreparation~=nil and type(saved.mountPreparation)~="string" then return false end
+    local cloud=saved.cloudStep
+    if cloud~=nil and (type(cloud)~="table" or type(cloud.sessionId)~="string" or #cloud.sessionId==0 or
+       not portal_revision(cloud.selfGuid) or not portal_revision(cloud.visitId) or not portal_revision(cloud.sequence) or
+       type(cloud.requestId)~="string" or #cloud.requestId==0 or #cloud.requestId>128 or not portal_uint32(cloud.mapId) or
+       type(cloud.from)~="table" or type(cloud.point)~="table" or
+       cloud.unknown~=nil and type(cloud.unknown)~="boolean" or cloud.actionId~=nil and not portal_revision(cloud.actionId)) then return false end
+    if cloud then
+        for _,p in ipairs({cloud.from,cloud.point}) do
+            for _,axis in ipairs({"x","y","z"}) do
+                local v=p[axis]
+                if type(v)~="number" or v~=v or v<=-math.huge or v>=math.huge then return false end
+            end
+        end
+    end
     local goal=saved.followGoal
     if goal~=nil and (type(goal)~="table" or goal.kind~="follow" or not portal_revision(goal.targetGuid) or
        not portal_revision(goal.selfGuid) or
        goal.lastKnownOnline~=nil and type(goal.lastKnownOnline)~="boolean") then return false end
     formation_memory, formation_identity, water_probe, mount_preparation = saved.memory, saved.identity, saved.waterProbe, saved.mountPreparation
     follow_goal=goal
+    cloud_step=cloud
     return true
 end
 
@@ -301,6 +316,13 @@ function M.on_event(event)
     if not receipt then return true end
     local payload = receipt.payload or {}
     local capability, target = payload.capability, payload.target_guid
+    if cloud_step and capability=="move_body" and
+       (payload.policy_request_id==cloud_step.requestId or
+        payload.sequence_id==cloud_step.sequence and payload.self_guid==cloud_step.selfGuid and payload.visit_id==cloud_step.visitId or
+        cloud_step.actionId and receipt.action_id==cloud_step.actionId) then
+        cloud_step.actionId=receipt.action_id
+        cloud_step.unknown=receipt.outcome=="unknown" or payload.reconciliationRequired==true
+    end
     if capability == "move_body" and water_probe and payload.sequence_id == water_probe.sequence then
         water_probe.refused = receipt.outcome == "not_dispatched" and payload.phase == "local_physics_refused"
         water_probe.uncertain = payload.reconciliationRequired == true or receipt.outcome == "unknown"
@@ -393,18 +415,8 @@ function M.anchor_step(obs,sequence,anchor,ownHold)
 end
 
 function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHold)
+    proposed_cloud=nil
     if type(points)~="table" or #frame.pending~=0 then return false end
-    for _,row in ipairs(frame.retainedUnknownActions or {}) do
-        local a=row.action or {}
-        if a.capability=="move_body" and a.visitId==obs.visitId then
-            -- This automatic geometry producer cannot repeat its uncertain
-            -- sidestep. Independent casts/heals retain the selected action.
-            local cap=out.action and out.action.capability
-            if cap=="move_body" or cap=="approach_target" then out.action=nil;out.actionRequestId=nil end
-            out.cloudAdjustment={phase="waiting_for_owned_movement_receipt",actionId=row.action_id}
-            return false
-        end
-    end
     local self=(obs.players or {})[obs.selfGuid]
     local nav=obs.navigation or {}
     local owns=type(ownHold)=="table" and type(ownHold.token)=="string" and #ownHold.token>0 and
@@ -466,6 +478,14 @@ function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHol
         end
     end
     if not hit then return false end
+    local prior=cloud_step
+    if prior and prior.unknown and prior.sessionId==obs.sessionId and prior.selfGuid==obs.selfGuid and prior.visitId==obs.visitId and prior.mapId==(obs.mapId or 0) and
+       prior.from.x==self.x and prior.from.y==self.y and prior.from.z==self.z and
+       prior.point.x==contributor.x and prior.point.y==contributor.y and prior.point.z==contributor.z then
+        if cap=="approach_target" then out.action=nil;out.actionRequestId=nil end
+        out.cloudAdjustment={phase="waiting_for_owned_movement_receipt",actionId=prior.actionId}
+        return false
+    end
     -- Inside overlapping circles a useful exit may initially approach one
     -- redundant point. Do not veto every improving escape per historical point.
     if rx*rx+ry*ry<.000001 then rx,ry=nx,ny end
@@ -497,11 +517,22 @@ function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHol
     end
     out.action={capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
         observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,durationMs=200,jump=false,
-        respectCreatureClearances=(obs.navigation or {}).creatureClearancesSupported==true or nil}
+        respectCreatureClearances=(obs.navigation or {}).creatureClearancesSupported==true or nil,requestId="cloud:"..sequence}
+    proposed_cloud={action=out.action,record={sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        mapId=obs.mapId or 0,requestId=out.action.requestId,sequence=sequence,from={x=self.x,y=self.y,z=self.z},point=contributor}}
     out.followFormation=nil;out.portalCatchup=nil
     out.cloudAdjustment={phase="local_point_repulsion",effectVerified=false,referencePoseEstimated=self.positionEstimated==true,
         point=contributor,distanceYards=math.sqrt(nearest),clearanceYards=math.sqrt(nearest)-5,existingRoleWriter=owns==true}
     return true
+end
+
+function M.commit_cloud(chosen)
+    if proposed_cloud and proposed_cloud.action==chosen then
+        cloud_step=proposed_cloud.record
+        proposed_cloud=nil
+        return cloud_step.requestId
+    end
+    proposed_cloud=nil
 end
 
 local rejected_route = {follow_navigation_unavailable=true,follow_navigation_invalid_step=true,
