@@ -6691,7 +6691,11 @@ class Conversation:
                 continue
             channel=message.get('channel')
             if channel=='WHISPER' and self.development_peer_name(sender,fresh=True) is not None:
-                return True
+                try:text=plain_text(message.get('text'))
+                except ConversationError:continue
+                # Replies are observations in tick(), not another request.
+                # Keep that distinction while an existing turn is entered.
+                if not text.startswith(DEVELOPMENT_REPLY_PREFIX):return True
             # Unsolicited peer chat never interrupts a useful gameplay review.
             # It remains in the chat ring for the ordinary Lua admission path.
         return False

@@ -32,6 +32,7 @@ class CaptainBrain(converse.DirectBrain):
     def __init__(self):self.states=[];self.histories=[];self.authority=[];self.during=None;self.reply_action="NONE"
     def generate(self,history,control_state=None,**kwargs):
         self.states.append(copy.deepcopy(control_state));self.histories.append(copy.deepcopy(history))
+        self.generation_cancelled=kwargs.get('cancelled')
         check=self._generation_context.get('ownerAllowed')
         self.authority.append(check() if check else False)
         if self.during:self.during()
@@ -168,6 +169,23 @@ class DelegatedCaptainTests(unittest.TestCase):
                 loop.tick()
                 actions=[action for action,_ in controls.executed if action!='NONE']
                 self.assertEqual(actions,[] if expected is None else [expected])
+
+
+    def test_reply_marker_does_not_interrupt_but_new_peer_request_does(self):
+        for text,sender,want in (('[dev-reply] Ready with my Lua.',93,False),
+                                 ('Evilarlen, use the new route.',91,True),
+                                 ('Stop here.',3,True)):
+            with self.subTest(text=text):
+                loop,rpc,brain,_=self.make_loop()
+                outcomes=[]
+                def incoming():
+                    rpc.add(text,sender=sender)
+                    outcomes.append(brain.generation_cancelled())
+                brain.during=incoming
+                rpc.add('Evilarlen, inspect your current Lua.')
+                loop.tick()
+                self.assertEqual(outcomes,[want])
+                self.assertEqual(len(brain.states),1)
 
 
 if __name__=='__main__':unittest.main()
