@@ -28,7 +28,7 @@ func (s *Service) inspectGameObjectGroundLocked(ctx context.Context, r *actionsv
 	}
 	r = proto.Clone(r).(*actionsv1.GameObjectGroundRequest)
 	idle := &actionsv1.IdleInteractionRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, VisitId: r.VisitId, Owner: "exploration", Token: r.Token}
-	if reason := s.idleInteractionGuardLocked(idle, s.now()); reason != "" {
+	if reason := s.idleInteractionGuardLocked(ctx, idle, s.now()); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	stop, err := modcb.ReadSettledBodySource(ctx, s.session, r.SessionId, r.SelfGuid)
@@ -94,7 +94,7 @@ func (s *Service) inspectGameObjectGroundLocked(ctx context.Context, r *actionsv
 	if current != pos || !sameGameObjectGroundFacts(obj, object) || !proto.Equal(scope, source) || flightpathWorldPacketCount(final) == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "object or body changed during sight check")
 	}
-	if reason := s.idleInteractionGuardLocked(idle, s.now()); reason != "" {
+	if reason := s.idleInteractionGuardLocked(ctx, idle, s.now()); reason != "" {
 		return nil, status.Error(codes.FailedPrecondition, reason)
 	}
 	return &actionsv1.GameObjectGroundResponse{SourceScope: proto.Clone(source).(*modv1.TransportScope), Object: proto.Clone(object).(*worldv1.GameObjectState), WorldPacketCount: flightpathWorldPacketCount(final)}, nil

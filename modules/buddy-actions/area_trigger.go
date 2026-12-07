@@ -104,12 +104,12 @@ func (s *Service) AreaTriggerObservation(ctx context.Context, _ *emptypb.Empty) 
 	return s.areaTriggerObservationLocked(), nil
 }
 
-func (s *Service) areaTriggerIdleCurrentLocked(r *actionsv1.NotifyAreaTriggerRequest, now time.Time) bool {
+func (s *Service) areaTriggerIdleCurrentLocked(ctx context.Context, r *actionsv1.NotifyAreaTriggerRequest, now time.Time) bool {
 	b := s.idleInteraction
 	return !s.followPortal.notified && !s.flightpath.operation.GetPending() && !s.flightpathActivation.operation.GetPending() &&
 		s.ownsExploration(r.Token) && s.interactionUntil.Sub(now) >= time.Second &&
 		b.sessionID == r.SessionId && b.selfGUID == r.SelfGuid && b.visit == r.VisitId && b.token == r.Token &&
-		s.idleInteractionGuardLocked(&actionsv1.IdleInteractionRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, VisitId: r.VisitId, Owner: "exploration", Token: r.Token}, now) == ""
+		s.idleInteractionGuardLocked(ctx, &actionsv1.IdleInteractionRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, VisitId: r.VisitId, Owner: "exploration", Token: r.Token}, now) == ""
 }
 
 func (s *Service) NotifyAreaTrigger(ctx context.Context, request *actionsv1.NotifyAreaTriggerRequest) (*actionsv1.AreaTriggerOperation, error) {
@@ -154,7 +154,7 @@ func (s *Service) NotifyAreaTrigger(ctx context.Context, request *actionsv1.Noti
 	if f.revision == math.MaxUint64 {
 		return nil, status.Error(codes.ResourceExhausted, "area trigger operation revision exhausted")
 	}
-	if !s.areaTriggerIdleCurrentLocked(r, s.now()) {
+	if !s.areaTriggerIdleCurrentLocked(ctx, r, s.now()) {
 		return nil, status.Error(codes.FailedPrecondition, "current bound idle exploration custody required")
 	}
 	// Reserve before every dependency, STOP and trigger. A lost unary reply
@@ -182,7 +182,7 @@ func (s *Service) NotifyAreaTrigger(ctx context.Context, request *actionsv1.Noti
 	p := s.areaTriggerProposalLocked(w)
 	current := areaTriggerAdmission(func(w *worldv1.SnapshotResponse, revision uint64, now time.Time) bool {
 		return f.current == record && f.operation == op && f.revision == op.Revision && record.request == r &&
-			p.clientRevision == r.ExpectedPositionRevision && p.visit == r.VisitId && s.areaTriggerIdleCurrentLocked(r, now) &&
+			p.clientRevision == r.ExpectedPositionRevision && p.visit == r.VisitId && s.areaTriggerIdleCurrentLocked(ctx, r, now) &&
 			s.areaTriggerPoseCurrentLocked(ctx, p, w, revision, now) && volume.Contains(p.mapID, float64(p.pose.x), float64(p.pose.y), float64(p.pose.z), .03)
 	})
 	report, err := s.prepareAreaTriggerLocked(ctx, w, p, current, nil)
