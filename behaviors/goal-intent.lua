@@ -155,7 +155,7 @@ function M.on_event(event,child_kind)
         -- A new explicit continuation consumes the prior notice, not the child
         -- or its unresolved operation. A still-blocked child may request one
         -- fresh plan on its next observed view.
-        g.child.plannerNotice=nil;g.child.partyReadinessNotice=nil
+        g.child.plannerNotice=nil
         g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="playing";return true
     end
     if not p or v.plannerRequestId~=p.id or type(c)~="table" or not text(c.task,80) or not text(c.id,80) or
@@ -193,6 +193,12 @@ function M.decorate(frame,o,out,child_retained)
                 local child=child_view(g,out)
                 if child and child.id==g.child.id and (g.child.kind~="engage" or child.commandSequence==g.child.commandSequence) then
                     g.phase="playing";g.child.observedPhase=child.phase
+                    local readiness=g.child.kind=="objective" and child.partyReadiness
+                    -- Continuing the same child is not a new party incident.
+                    -- Rearm only after positive current context recovery.
+                    if readiness and readiness.scopeKnown==true and readiness.requiresPlanner==false then
+                        g.child.partyReadinessNotice=nil
+                    end
                     if child.phase=="complete" or child.phase=="observed_guardians_defeated_pylon_unverified" or
                        g.child.kind=="spell" and (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed") then
                         request(g,"child_finished_mission_unverified")

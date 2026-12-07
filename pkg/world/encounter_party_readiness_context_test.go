@@ -274,3 +274,30 @@ func TestOwnerGoalPartyRecoveryContinuesSameChildAndNewLossNotifiesAgain(t *test
 		t.Fatal("a new witnessed loss was silenced or replaced the old child", out)
 	}
 }
+
+func TestOwnerGoalPartyContextContinuationDoesNotRepeatSameNotice(t *testing.T) {
+	p, o, _ := partyContextFixture(t)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	goal := out["goalIntent"].(map[string]any)
+	request := goal["plannerRequest"].(map[string]any)["id"]
+	child := goal["child"].(map[string]any)
+	plan := ownerGoalCommand("goal_plan")
+	plan["selfGuid"] = "91"
+	plan["plannerRequestId"] = request
+	plan["continueChild"] = true
+	waitTaskCommand(t, p, plan)
+	for i := 0; i < 3; i++ {
+		out = p.decide(observeSparseEncounter(t, p, o)).Output
+		goal = out["goalIntent"].(map[string]any)
+		if goal["plannerRequest"] != nil || goal["phase"] != "playing" || goal["child"].(map[string]any)["id"] != child["id"] || out["action"] != nil {
+			t.Fatal("unchanged missing context repeatedly woke captain after continuation", out)
+		}
+	}
+	member := restorePartyMember(o)
+	member.MapId = proto.Uint32(1)
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	goal = out["goalIntent"].(map[string]any)
+	if goal["plannerRequest"] == nil || goal["plannerRequest"].(map[string]any)["id"] == request || partyContext(out)["members"].(map[string]any)["92"].(map[string]any)["reason"] != "member_on_different_map" {
+		t.Fatal("meaningfully changed party context was hidden", out)
+	}
+}
