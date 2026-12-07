@@ -401,9 +401,9 @@ func handleViewerRequest(world *worldWire, op uint32, body []byte) (bool, error)
 		return false, world.liveNameQuery(body)
 	case opcode.CMSGLogoutRequest:
 		if world.keepOpen {
-			// The stock request is also sent by the idle timer. Reason 2
-			// declines logout without ending the local playback stream.
-			return false, world.write(opcode.SMSGLogoutResponse, []byte{2, 0, 0, 0, 0})
+			// Idle logout requests must not interrupt local playback. A
+			// refusal response makes the stock client repeat the request.
+			return false, nil
 		}
 		if err := world.write(opcode.SMSGLogoutResponse, []byte{0, 0, 0, 0, 1}); err != nil {
 			return true, err

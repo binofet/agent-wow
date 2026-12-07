@@ -122,31 +122,48 @@ func TestLocalReplayWithWrathProtocolClient(t *testing.T) {
 	read(opcode.SMSGLogoutComplete)
 }
 
-func TestKeepOpenViewerDeclinesLogoutAndContinuesHandlingTraffic(t *testing.T) {
+func TestKeepOpenViewerConsumesRepeatedLogoutAndContinuesHandlingTraffic(t *testing.T) {
 	server, client := net.Pipe()
-	defer server.Close()
-	defer client.Close()
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+		workers.Wait()
+	})
 	if err := client.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	stream := worldconn.New(client)
-	go func() {
+	workers.Go(func() {
 		defer server.Close()
 		_ = receiveViewer(&worldWire{Conn: server, keepOpen: true})
-	}()
-	if _, err := stream.WritePacket(opcode.CMSGLogoutRequest, nil); err != nil {
+	})
+	written := make(chan error, 1)
+	workers.Go(func() {
+		for sequence := uint32(4); sequence < 6; sequence++ {
+			for range 32 {
+				if _, err := stream.WritePacket(opcode.CMSGLogoutRequest, nil); err != nil {
+					written <- err
+					return
+				}
+			}
+			ping := binary.LittleEndian.AppendUint32(nil, sequence)
+			ping = binary.LittleEndian.AppendUint32(ping, 0)
+			if _, err := stream.WritePacket(opcode.CMSGPing, ping); err != nil {
+				written <- err
+				return
+			}
+		}
+		written <- nil
+	})
+	for sequence := uint32(4); sequence < 6; sequence++ {
+		if op, body, err := stream.ReadPacket(); err != nil || op != opcode.SMSGPong ||
+			!bytes.Equal(body, binary.LittleEndian.AppendUint32(nil, sequence)) {
+			t.Fatalf("first response after repeated logout must be pong, without logout response or completion: opcode %x body %x err %v", op, body, err)
+		}
+	}
+	if err := <-written; err != nil {
 		t.Fatal(err)
-	}
-	if op, body, err := stream.ReadPacket(); err != nil || op != opcode.SMSGLogoutResponse ||
-		!bytes.Equal(body, []byte{2, 0, 0, 0, 0}) {
-		t.Fatalf("keep-open logout response: opcode %x body %x err %v", op, body, err)
-	}
-	if _, err := stream.WritePacket(opcode.CMSGPing, []byte{4, 0, 0, 0, 0, 0, 0, 0}); err != nil {
-		t.Fatal(err)
-	}
-	if op, body, err := stream.ReadPacket(); err != nil || op != opcode.SMSGPong ||
-		!bytes.Equal(body, []byte{4, 0, 0, 0}) {
-		t.Fatalf("after logout refusal: opcode %x body %x err %v", op, body, err)
 	}
 }
 
