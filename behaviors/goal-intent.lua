@@ -131,6 +131,10 @@ function M.on_event(event)
     end
     local p,c=g.plannerRequest,v.command
     if p and v.plannerRequestId==p.id and v.continueChild==true and g.child then
+        -- A new explicit continuation consumes the prior notice, not the child
+        -- or its unresolved operation. A still-blocked child may request one
+        -- fresh plan on its next observed view.
+        g.child.plannerNotice=nil
         g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="playing";return true
     end
     if not p or v.plannerRequestId~=p.id or type(c)~="table" or not text(c.task,80) or not text(c.id,80) or
