@@ -1,121 +1,123 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Qwen · Party captain</title>
-  <style nonce="__CONSOLE_NONCE__">
-    :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,sans-serif;background:#111518;color:#e8eeee}
-    *{box-sizing:border-box}body{margin:0;height:100dvh}button,textarea{font:inherit}button{cursor:pointer}
-    .app{height:100%;max-width:1440px;margin:auto;display:grid;grid-template-rows:auto 1fr}
-    header{display:flex;align-items:center;justify-content:space-between;padding:23px 30px;border-bottom:1px solid #2a3438;gap:20px}
-    .brand{display:flex;align-items:center;gap:13px}.mark{width:36px;height:36px;display:grid;place-items:center;border:1px solid #49665d;border-radius:12px;color:#a5dfc4;background:#1a3029;font-weight:750}
-    h1{font-size:17px;letter-spacing:-.25px;margin:0 0 3px}.subtitle{color:#96a7ac;font-size:12px}.status{display:flex;align-items:center;gap:8px;color:#b4c3c5;font-size:12px;white-space:nowrap}.dot{width:7px;height:7px;border-radius:50%;background:#778286}.dot.live{background:#9ee8bd;box-shadow:0 0 0 4px #9ee8bd12}
-    main{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 300px}.chat{min-height:0;display:grid;grid-template-rows:1fr auto}
-    .messages{overflow:auto;padding:32px max(25px,calc((100% - 760px)/2));scroll-behavior:smooth}.empty{margin:14vh auto 0;max-width:460px;text-align:center}.empty h2{font-size:25px;letter-spacing:-.7px;margin:0 0 12px}.empty p{color:#9cabad;font-size:14px;line-height:1.7;margin:0}
-    .message{margin:0 0 27px;max-width:760px}.message.user{margin-left:8%;padding:17px 20px;border-radius:15px;background:#202b30}.message.assistant{padding:0 3px}.sender{font-size:11px;font-weight:650;letter-spacing:.5px;color:#a5d7c2;margin-bottom:9px}.user .sender{color:#bdcbd0}.text{font-size:14px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere}.meta{margin-top:9px;display:flex;gap:10px;font-size:10px;color:#8c9da3}.message.system{font-size:12px;color:#c7c0a2;padding-left:12px;border-left:2px solid #6e6542}
-    .composer-wrap{padding:13px 26px 22px}.composer{max-width:760px;margin:auto;background:#1b2429;border:1px solid #3b4a50;border-radius:15px;padding:14px 15px 10px;box-shadow:0 8px 24px #0002}.composer:focus-within{border-color:#779b8b}textarea{width:100%;resize:none;min-height:64px;max-height:230px;line-height:1.6;border:0;outline:0;background:transparent;color:#edf3f3;font-size:14px}textarea::placeholder{color:#83969b}.composer-bottom{display:flex;align-items:center;justify-content:space-between;gap:14px}.hint{font-size:10px;color:#81969c}#send{border:0;background:#b0e4c7;color:#14221b;font-weight:650;border-radius:8px;padding:8px 19px;font-size:12px}#send:disabled{opacity:.35;cursor:default}.notice{max-width:760px;min-height:18px;margin:7px auto 0;color:#d4ba83;font-size:11px}
-    aside{border-left:1px solid #2a3438;background:#141b1e;padding:26px 21px;overflow:auto}.eyebrow{font-size:10px;letter-spacing:1.3px;color:#81989d;font-weight:650;text-transform:uppercase}.activity-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}.live-label{font-size:9px;color:#9dddb9;border:1px solid #345944;padding:3px 5px;border-radius:4px}.goal{font-size:12px;line-height:1.7;color:#becbcd;margin:13px 0 28px}.activity-item{padding:11px 0 11px 15px;border-left:1px solid #35474a;position:relative}.activity-item::before{content:"";position:absolute;left:-3px;top:17px;width:5px;height:5px;border-radius:50%;background:#809e92}.tool{font-size:12px;color:#c4d5d8;overflow-wrap:anywhere}.tool-detail{font-size:10px;color:#7f979e;margin-top:5px}.activity-empty{color:#81969a;font-size:12px;line-height:1.7;margin-top:15px}.error{color:#e4af9d;font-size:12px;line-height:1.7}.connection{font-size:10px;line-height:1.7;color:#6f8991;margin-top:30px;overflow-wrap:anywhere}
-    @media(max-width:850px){main{grid-template-columns:minmax(0,1fr) 230px}header{padding:18px 22px}.messages{padding:25px 22px}aside{padding:23px 16px}}
-    @media(max-width:640px){main{display:block}.chat{height:100%}aside{display:none}header{padding:15px 18px}.messages{padding:24px 18px}.composer-wrap{padding:8px 13px 15px}.subtitle{font-size:10px}.status{font-size:10px}.hint{font-size:9px}}
-  </style>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Captain · Qwen</title>
+<style nonce="__CONSOLE_NONCE__">
+:root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,sans-serif;background:#0d1013;color:#e5e9ed;font-size:14px;--muted:#8d99a5;--line:#29313a;--panel:#151a20;--accent:#afdcc3}*{box-sizing:border-box}body{margin:0;height:100dvh}button,textarea{font:inherit}button{cursor:pointer}button:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}button:disabled{opacity:.45;cursor:default}button{border:1px solid var(--line);background:#1c232b;color:#e5e9ed;border-radius:7px;padding:7px 11px}header{height:73px;display:flex;align-items:center;justify-content:space-between;padding:0 28px;border-bottom:1px solid var(--line);gap:16px}.brand{display:flex;align-items:center;gap:12px}.logo{width:34px;height:34px;border:1px solid #476459;background:#1c3028;color:#c0e5ce;border-radius:10px;display:grid;place-items:center;font-weight:750}.brand h1{font-size:16px;margin:0 0 3px;font-weight:650;letter-spacing:-.3px}.caption{font-size:11px;color:var(--muted)}.header-right{display:flex;align-items:center;gap:16px}.connection-state{font-size:12px;color:#acb7c1;display:flex;align-items:center;gap:8px}.dot{width:7px;height:7px;border-radius:50%;background:#68737c}.dot.live{background:#a9dbba;box-shadow:0 0 0 4px #a9dbba0b}.app{height:100%;max-width:1800px;margin:auto}.layout{height:calc(100% - 73px);display:grid;grid-template-columns:minmax(0,1fr) 315px}.conversation{display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-width:0;min-height:0}.toolbar{padding:14px 28px 0;display:flex;align-items:center;justify-content:space-between;gap:15px}.tabs{display:flex;gap:6px}.tab{border:0;background:transparent;color:var(--muted);padding:7px 11px;font-size:12px}.tab.active{background:#202830;color:#f0f3f5}.run-label{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:43%}.messages{overflow:auto;padding:27px max(28px,calc((100% - 820px)/2));scroll-behavior:auto}.empty{max-width:440px;margin:16vh auto 0;text-align:center}.empty h2{font-size:27px;font-weight:550;letter-spacing:-.8px;margin:0 0 12px}.empty p{line-height:1.8;color:var(--muted)}.message{margin-bottom:28px;overflow-wrap:anywhere}.message.user{margin-left:9%;padding:16px 20px;background:#202830;border:1px solid #2b3540;border-radius:13px}.sender{font-size:10px;letter-spacing:1px;color:#c1dcca;font-weight:700;margin-bottom:9px}.user .sender{color:#9facbb}.body{line-height:1.75;overflow-wrap:anywhere}.body p{margin:0 0 10px}.body p:last-child{margin-bottom:0}.body h2,.body h3,.body h4{font-size:16px;margin:17px 0 7px;font-weight:650}.body ul,.body ol{padding-left:22px;margin:8px 0 12px}.body a{color:#b7d7ed;text-decoration:underline;text-underline-offset:3px}.body code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;background:#28323c;padding:2px 5px;border-radius:4px}.body pre{margin:11px 0;background:#0a0e12;border:1px solid var(--line);padding:13px;border-radius:8px;overflow:auto;white-space:pre-wrap}.body pre code{background:none;padding:0}.meta{display:flex;gap:10px;margin-top:9px;font-size:10px;color:#7e8e9c}.event{margin:0 0 17px;border:1px solid var(--line);border-radius:10px;background:#12181e;overflow:hidden}.event summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;padding:12px 14px;font-size:12px}.event summary::before{content:'›';color:#8d9eac;font-size:17px;line-height:12px}.event[open] summary::before{transform:rotate(90deg)}.event-name{font-weight:550;flex:1}.event-state{font-size:10px;color:#8eaa9b}.event-detail{padding:0 15px 14px}.reasoning{border-color:#2a3736;background:#121b1b}.reasoning summary{color:#b7d5c7}.reasoning .body{font-size:12px;color:#b8c4c8;max-height:310px;overflow:auto}.event-note{font-size:10px;color:var(--muted);margin:0 0 9px}.shell-command{display:flex;gap:10px;align-items:flex-start;margin:0 0 9px}.shell-command code{display:block;flex:1;font:12px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;color:#e5eddf;white-space:pre-wrap;overflow-wrap:anywhere}.copy{font-size:10px;padding:4px 7px}.output-label{font-size:9px;letter-spacing:.8px;color:#8fa0ae;margin:11px 0 6px}.output{font:11px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow:auto;color:#b5c2ce;margin:0;padding:10px;background:#0b1015;border-radius:6px}.output.stderr{color:#d7b2a4}.event-data{font:11px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;max-height:320px;overflow:auto;white-space:pre-wrap;color:#a6b8c5;margin:0}.quiet-event{display:flex;gap:9px;color:#7f929e;font-size:11px;margin:0 0 13px;padding-left:3px}.quiet-event::before{content:'·';color:#9bbca9}.warning{font-size:11px;line-height:1.6;color:#c9b88a;border-left:2px solid #6f6040;padding-left:11px;margin:0 0 18px}.composer-wrap{padding:12px 26px 20px;background:linear-gradient(0deg,#0d1013 75%,transparent)}.composer{max-width:820px;margin:auto;background:#192128;border:1px solid #3b4854;border-radius:13px;padding:12px 14px 10px}.composer:focus-within{border-color:#789e8c}textarea{font:inherit;line-height:1.65;display:block;width:100%;min-height:55px;max-height:200px;resize:vertical;color:#e5edf2;background:none;border:0;outline:none}textarea::placeholder{color:#788c9b}.composer-bottom{display:flex;justify-content:space-between;align-items:center;gap:13px;margin-top:7px}.hint{font-size:10px;color:#7e919f}.send{background:#bedfc9;color:#14241a;font-size:12px;font-weight:650;border:0;padding:8px 18px}.notice{min-height:17px;max-width:820px;margin:7px auto 0;font-size:11px;color:#d3bc8a}.sidebar{border-left:1px solid var(--line);background:#11171c;padding:25px 21px;overflow:auto}.section{margin-bottom:27px}.section-title{font-size:10px;letter-spacing:1.1px;text-transform:uppercase;color:#8396a4;font-weight:650;margin:0 0 13px}.purpose{font-size:12px;line-height:1.75;color:#c5ced5;white-space:pre-wrap;overflow-wrap:anywhere}.pill{font-size:10px;background:#24332b;color:#badbc7;border:1px solid #3a5245;border-radius:5px;padding:3px 7px}.model{font-size:12px;color:#d0d9df;margin:12px 0 5px;overflow-wrap:anywhere}.usage{display:grid;grid-template-columns:1fr 1fr;gap:9px}.metric{border:1px solid #29333d;background:#151e25;border-radius:8px;padding:11px 12px}.metric span{display:block;font-size:10px;color:#8fa3b2;margin-bottom:7px}.metric strong{font-size:17px;font-weight:550;letter-spacing:-.3px}.small-metrics{font-size:11px;color:#92a7b7;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-top:10px}.budget-line{display:flex;justify-content:space-between;gap:9px;font-size:11px;margin-bottom:9px}.track{height:5px;border-radius:3px;background:#26303a;overflow:hidden}.fill{height:100%;width:0;background:#accab7}.explanation{font-size:10px;color:#7e94a4;line-height:1.65;margin-top:9px}.context-button{width:100%;margin-top:12px;font-size:11px;background:transparent}.tool-list{display:grid;gap:7px;font-size:11px;color:#b1c0cb}.tool-list div{padding:8px 10px;border:1px solid #26323b;border-radius:6px;overflow-wrap:anywhere}.binding{font:10px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;color:#718b9e;overflow-wrap:anywhere}.error{font-size:11px;line-height:1.65;color:#e2ad9a;margin-top:10px}.mobile-toggle{display:none}dialog{color:#d9e2e8;background:#141c23;border:1px solid #435564;border-radius:12px;width:min(1000px,92vw);max-height:88dvh;padding:0;box-shadow:0 20px 100px #0009}dialog::backdrop{background:#05080bd4}.dialog-head{display:flex;justify-content:space-between;gap:15px;padding:18px 21px;border-bottom:1px solid var(--line)}.dialog-head h2{margin:0;font-size:15px}.context-meta{font-size:11px;color:#8ba3b6;line-height:1.7;padding:13px 21px 0}.context-body{font:11px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:58dvh;padding:18px 21px;margin:0}.dialog-foot{padding:12px 21px 18px;display:flex;gap:12px;align-items:center;font-size:11px;color:#8fa4b6}
+@media(max-width:1050px){.layout{grid-template-columns:minmax(0,1fr) 270px}.sidebar{padding:23px 16px}.messages{padding:25px}.toolbar{padding:12px 25px 0}}
+@media(max-width:730px){header{height:65px;padding:0 17px}.brand .caption{font-size:10px}.layout{height:calc(100% - 65px);display:block}.conversation{height:100%}.mobile-toggle{display:block;font-size:10px}.header-right{gap:9px}.connection-state{font-size:10px}.sidebar{display:none;position:fixed;top:65px;right:0;bottom:0;width:min(330px,92vw);z-index:5;box-shadow:-20px 0 70px #0008}.sidebar-open .sidebar{display:block}.messages{padding:23px 17px}.toolbar{padding:11px 15px 0}.composer-wrap{padding:10px 13px 12px}.hint{font-size:9px}.run-label{max-width:35%}.message.user{margin-left:4%}}
+</style>
 </head>
 <body>
 <div class="app">
-  <header>
-    <div class="brand"><div class="mark">Q</div><div><h1>Qwen · Party captain</h1><div class="subtitle">Direct conversation with the running companion</div></div></div>
-    <div class="status"><span class="dot" id="status-dot"></span><span id="status-label">Connecting…</span></div>
-  </header>
-  <main>
-    <section class="chat" aria-label="Conversation">
-      <div class="messages" id="messages" role="log" aria-live="polite"><div class="empty"><h2>Talk to your captain.</h2><p>Your feedback goes straight to Qwen.<br>Follow its activity here while it works with the party.</p></div></div>
-      <div class="composer-wrap"><form class="composer" id="composer"><textarea id="prompt" aria-label="Message Qwen" placeholder="Message Qwen…" rows="3"></textarea><div class="composer-bottom"><span class="hint">Enter to send · Shift + Enter for a new line</span><button id="send" type="submit" disabled>Send</button></div></form><div class="notice" id="notice" role="status"></div></div>
-    </section>
-    <aside aria-label="Live captain activity">
-      <div class="activity-title"><span class="eyebrow">Captain activity</span><span class="live-label">LIVE</span></div>
-      <div class="eyebrow">Current purpose</div><div class="goal" id="goal">Connecting to the running mission…</div>
-      <div class="eyebrow">Latest tools</div><div id="activity"><p class="activity-empty">Activity will appear as Qwen works.</p></div>
-      <div id="activity-error" class="error"></div><div class="connection" id="connection"></div>
-    </aside>
-  </main>
+<header><div class="brand"><div class="logo">Q</div><div><h1>Party captain</h1><div class="caption">Qwen · Direct conversation and live work</div></div></div><div class="header-right"><div class="connection-state"><span class="dot" id="status-dot"></span><span id="status-label">Connecting…</span></div><button class="mobile-toggle" id="details-toggle" aria-expanded="false">Run details</button></div></header>
+<main class="layout">
+<section class="conversation" aria-label="Captain conversation">
+<div class="toolbar"><div class="tabs" role="tablist" aria-label="Conversation view"><button class="tab active" id="chat-tab" role="tab" aria-selected="true">Conversation</button><button class="tab" id="run-tab" role="tab" aria-selected="false">Run log</button></div><div class="run-label" id="run-label">No run reported</div></div>
+<div class="messages" id="messages" role="log" aria-live="polite"><div class="empty"><h2>Talk to your captain.</h2><p>Your messages reach the same running Qwen.<br>Follow its reasoning, commands and results here.</p></div></div>
+<div class="composer-wrap"><form class="composer" id="composer"><textarea id="prompt" aria-label="Message Qwen" placeholder="Message Qwen…" rows="2"></textarea><div class="composer-bottom"><span class="hint">Enter to send · Shift + Enter for a new line</span><button class="send" id="send" type="submit" disabled>Send</button></div></form><div class="notice" id="notice" role="status"></div></div>
+</section>
+<aside class="sidebar" id="sidebar" aria-label="Run details">
+<section class="section"><h2 class="section-title">Current run</h2><span class="pill" id="run-phase">Not reported</span><div class="model" id="model">Model not reported</div><div class="purpose" id="purpose">The captain’s purpose will appear when reported.</div></section>
+<section class="section"><h2 class="section-title">Latest model request</h2><div class="usage"><div class="metric"><span>Input tokens</span><strong id="input-tokens">—</strong></div><div class="metric"><span>Output tokens</span><strong id="output-tokens">—</strong></div></div><div class="small-metrics"><span id="cached-tokens">Cached: unknown</span><span id="reasoning-tokens">Reasoning: unknown</span></div><div class="explanation" id="turn-usage">Turn usage not reported.</div></section>
+<section class="section"><h2 class="section-title">Input context budget</h2><div class="budget-line"><span id="context-tokens">Not measured</span><span id="context-percent">—</span></div><div class="track" role="meter" aria-label="Configured input context utilization" id="context-meter"><div class="fill" id="context-fill"></div></div><div class="explanation" id="context-info">Actual counts appear when supplied. Unknown values are not estimated.</div><button class="context-button" id="inspect-context" disabled>Inspect prepared context</button></section>
+<section class="section"><h2 class="section-title">Latest tools</h2><div class="tool-list" id="tools"></div><div class="error" id="activity-error"></div></section><div class="binding" id="connection"></div>
+</aside>
+</main>
 </div>
+<dialog id="context-dialog" aria-labelledby="context-title"><div class="dialog-head"><div><h2 id="context-title">Prepared input context</h2><div class="caption">The captain’s captured input, with reported redactions and omissions.</div></div><button id="context-close" aria-label="Close context inspector">Close</button></div><div class="context-meta" id="context-meta"></div><pre class="context-body" id="context-body"></pre><div class="dialog-foot"><button id="context-more" hidden>Load more</button><span id="context-page-status"></span></div></dialog>
 <script nonce="__CONSOLE_NONCE__">
-  const token=__CONSOLE_TOKEN_JSON__;
-  const el=id=>document.getElementById(id);
-  let binding=null,busy=false,lastMessages='',lastActivity='',pending=null;
-  const title=value=>String(value||'').replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());
-  const time=stamp=>stamp?new Date(stamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'';
-  async function request(path,options={}){
-    const response=await fetch(path,{...options,headers:{'X-Companion-Console-Token':token,...(options.headers||{})},cache:'no-store'});
-    let value;
-    try{value=await response.json()}catch{throw new Error('The console returned an unreadable response. Your draft is kept.')}
-    if(!response.ok)throw new Error(value.error||'The request was not accepted.');
-    return value;
+'use strict';
+const token=__CONSOLE_TOKEN_JSON__,el=id=>document.getElementById(id);
+let binding=null,busy=false,pending=null,lastState=null,view='chat',lastTimeline='',selectedContext=null;
+const openDetails=new Map();
+const title=value=>String(value||'').replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());
+const known=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0;
+const count=value=>known(value)?new Intl.NumberFormat().format(value):'—';
+const clock=value=>known(value)?new Date(value).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'';
+const node=(tag,className,text)=>{const item=document.createElement(tag);if(className)item.className=className;if(text!==undefined)item.textContent=String(text);return item};
+function inline(parent,text){
+  const pattern=/(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;let cursor=0;
+  for(const match of text.matchAll(pattern)){parent.append(document.createTextNode(text.slice(cursor,match.index)));const part=match[0];
+    if(part.startsWith('`'))parent.append(node('code','',part.slice(1,-1)));
+    else if(part.startsWith('**'))parent.append(node('strong','',part.slice(2,-2)));
+    else{const pieces=/^\[([^\]]+)\]\(([^)]+)\)$/.exec(part);const link=node('a','',pieces[1]);link.href=pieces[2];link.target='_blank';link.rel='noopener noreferrer';parent.append(link)}
+    cursor=match.index+part.length;
+  }parent.append(document.createTextNode(text.slice(cursor)));
+}
+function markdown(text){
+  const box=node('div','body');const lines=String(text||'').split('\n');let index=0;
+  while(index<lines.length){const line=lines[index];
+    if(line.startsWith('```')){const content=[];index++;while(index<lines.length&&!lines[index].startsWith('```'))content.push(lines[index++]);if(index<lines.length)index++;const pre=node('pre');pre.append(node('code','',content.join('\n')));box.append(pre);continue}
+    const heading=/^(#{1,3})\s+(.+)$/.exec(line);if(heading){const h=node('h'+(heading[1].length+1));inline(h,heading[2]);box.append(h);index++;continue}
+    if(/^\s*[-*]\s+/.test(line)||/^\s*\d+\.\s+/.test(line)){const ordered=/^\s*\d+\./.test(line);const list=node(ordered?'ol':'ul');const expression=ordered?/^\s*\d+\.\s+/:/^\s*[-*]\s+/;while(index<lines.length&&expression.test(lines[index])){const li=node('li');inline(li,lines[index++].replace(expression,''));list.append(li)}box.append(list);continue}
+    if(!line.trim()){index++;continue}const p=node('p');const parts=[line];index++;while(index<lines.length&&lines[index].trim()&&!/^(#{1,3}\s|```|\s*[-*]\s|\s*\d+\.\s)/.test(lines[index]))parts.push(lines[index++]);parts.forEach((part,n)=>{if(n)p.append(document.createElement('br'));inline(p,part)});box.append(p);
+  }return box;
+}
+async function request(path,options={}){const response=await fetch(path,{...options,headers:{'X-Companion-Console-Token':token,...(options.headers||{})},cache:'no-store'});let value;try{value=await response.json()}catch{throw new Error('The console returned an unreadable response. Your draft is kept.')}if(!response.ok)throw new Error(value.error||'The request was not accepted.');return value}
+function details(key,label,state,kind=''){const box=node('details','event '+kind);box.dataset.detailKey=key;box.open=openDetails.has(key)?openDetails.get(key):true;box.addEventListener('toggle',()=>openDetails.set(key,box.open));const summary=node('summary');summary.append(node('span','event-name',label),node('span','event-state',state||''));box.append(summary);const body=node('div','event-detail');box.append(body);return {box,body}}
+function messageItem(message){const role=['user','assistant','system'].includes(message.role)?message.role:'system';const box=node('article','message '+role);box.append(node('div','sender',role==='user'?'YOU':role==='assistant'?'QWEN':'STATUS'),markdown(message.text));const meta=node('div','meta');meta.append(node('span','',title(message.status||'')),node('span','',clock(message.createdAtUnixMs)));box.append(meta);return box}
+function eventItem(event){
+  const key='event:'+event.runId+':'+event.id,kind=event.kind||'event';
+  if(kind==='provider_reasoning'){const item=details(key,'Qwen reasoning',event.chunks?event.chunks+' chunks':'Model stream','reasoning');item.body.append(node('p','event-note','Provided by Qwen · '+clock(event.atUnixMs)),markdown(event.text));return item.box}
+  if(kind==='provider_text'){const item=details(key,'Streaming reply','Qwen');item.body.append(markdown(event.text));return item.box}
+  if(kind==='run_start'||kind==='run_end')return node('div','quiet-event',kind==='run_start'?'Run started · '+clock(event.atUnixMs):'Run '+title(event.outcome||'ended')+' · '+clock(event.atUnixMs));
+  if(view==='chat'&&['provider_request','provider_usage','provider_context','provider_complete'].includes(kind))return null;
+  const item=details(key,title(kind),clock(event.atUnixMs));item.body.append(node('pre','event-data',JSON.stringify(event,null,2)));return item.box;
+}
+function toolItem(group){
+  const rows=group.rows,start=rows.find(row=>row.kind==='shell_start')||rows.find(row=>row.kind==='tool_start')||rows[0];const end=[...rows].reverse().find(row=>['shell_exit','tool_end','tool_error','shell_receipt'].includes(row.kind));const shell=rows.some(row=>String(row.kind).startsWith('shell_'));const name=shell?'Shell':title(start.name||'Tool');
+  const status=end?(known(end.exitStatus)||typeof end.exitStatus==='number'?'Exit '+end.exitStatus:title(end.status||end.outcome||end.kind)):title(start.status||'running');
+  const item=details('tool:'+group.key,name,status);const command=start.command||rows.find(row=>row.command)?.command;
+  if(command){const line=node('div','shell-command');line.append(node('code','',command));const copy=node('button','copy','Copy');copy.type='button';copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(command);copy.textContent='Copied'}catch{copy.textContent='Unavailable'}});line.append(copy);item.body.append(line)}
+  if(start.cwd)item.body.append(node('p','event-note',start.cwd));
+  for(const stream of ['stdout','stderr']){const output=rows.filter(row=>row.kind==='shell_output'&&row.stream===stream).map(row=>row.text||'').join('');if(output){item.body.append(node('div','output-label',stream),node('pre','output '+stream,output))}}
+  const argumentsRow=rows.find(row=>row.arguments!==undefined);if(argumentsRow){item.body.append(node('div','output-label','Arguments'),node('pre','event-data',JSON.stringify(argumentsRow.arguments,null,2)))}
+  const resultRow=[...rows].reverse().find(row=>row.result!==undefined);if(resultRow){item.body.append(node('div','output-label','Result'),node('pre','event-data',JSON.stringify(resultRow.result,null,2)))}
+  if(end?.outcome==='unknown')item.body.append(node('p','warning','Outcome remains unknown. This original operation is not automatically replayed.'));
+  const changes=rows.reduce((sum,row)=>sum+(Array.isArray(row.omissions)?row.omissions.length:0)+(typeof row.omissions==='number'?row.omissions:0),0);if(changes)item.body.append(node('p','event-note','Some detail was omitted from the public view.'));
+  if(!command&&!argumentsRow&&!resultRow&&!rows.some(row=>row.text))item.body.append(node('p','event-note',clock(start.atUnixMs)+' · Observed '+title(start.kind)));
+  return item.box;
+}
+function renderTimeline(state){
+  const key=JSON.stringify([view,state.messages,state.run?.timeline,state.run?.phase,state.run?.omittedEvents]);if(key===lastTimeline)return;lastTimeline=key;
+  const box=el('messages'),nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<140,scrollTop=box.scrollTop;
+  box.querySelectorAll('details[data-detail-key]').forEach(item=>openDetails.set(item.dataset.detailKey,item.open));
+  const entries=[],groups=new Map(),run=state.run||{};let order=0;
+  if(view==='chat')for(const message of state.messages||[])entries.push({at:known(message.createdAtUnixMs)?message.createdAtUnixMs:0,order:order++,make:()=>messageItem(message)});
+  for(const event of run.timeline||[]){
+    if(view==='chat'&&event.kind==='provider_text'&&run.phase!=='running'&&(state.messages||[]).some(message=>message.role==='assistant'&&String(message.text||'')===String(event.text||'')))continue;
+    const groupId=event.operationId||event.toolId;
+    if(groupId&&(String(event.kind).startsWith('shell_')||String(event.kind).startsWith('tool_'))){const id=String(event.runId||'')+':'+groupId;if(!groups.has(id)){const group={key:id,rows:[]};groups.set(id,group);entries.push({at:event.atUnixMs||0,order:order++,make:()=>toolItem(group)})}groups.get(id).rows.push(event)}
+    else entries.push({at:event.atUnixMs||0,order:order++,make:()=>eventItem(event)});
   }
-  function renderMessages(messages){
-    const key=JSON.stringify(messages);
-    if(key===lastMessages)return;
-    lastMessages=key;
-    const box=el('messages'),nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<140;
-    if(!messages.length)return;
-    box.replaceChildren();
-    for(const message of messages){
-      const article=document.createElement('article');
-      const role=['user','assistant','system'].includes(message.role)?message.role:'system';
-      article.className='message '+role;
-      const sender=document.createElement('div');sender.className='sender';sender.textContent=role==='user'?'YOU':role==='assistant'?'QWEN':'STATUS';
-      const text=document.createElement('div');text.className='text';text.textContent=String(message.text||'');
-      const meta=document.createElement('div');meta.className='meta';
-      const status=document.createElement('span');status.textContent=message.status?title(message.status):'';
-      const clock=document.createElement('span');clock.textContent=time(message.createdAtUnixMs);
-      meta.append(status,clock);article.append(sender,text,meta);box.append(article);
-    }
-    if(nearBottom)box.scrollTop=box.scrollHeight;
-  }
-  function renderActivity(activity){
-    const key=JSON.stringify(activity);
-    if(key===lastActivity)return;
-    lastActivity=key;
-    const box=el('activity');box.replaceChildren();
-    const tools=(activity.tools||[]).slice(-14).reverse();
-    for(const item of tools){
-      const name=typeof item==='string'?item:item.name;
-      const row=document.createElement('div');row.className='activity-item';
-      const label=document.createElement('div');label.className='tool';label.textContent=title(name);
-      const detail=document.createElement('div');detail.className='tool-detail';detail.textContent=typeof item==='string'?'Observed tool call':title(item.status||'');
-      row.append(label,detail);box.append(row);
-    }
-    if(!tools.length){const p=document.createElement('p');p.className='activity-empty';p.textContent=activity.phase?title(activity.phase):'Waiting for the captain.';box.append(p)}
-    el('activity-error').textContent=activity.error?String(activity.error):'';
-  }
-  async function refresh(){
-    try{
-      const state=await request('/api/state');binding=state.binding;
-      const running=state.status?.running===true;
-      el('status-label').textContent=running?title(state.activity?.phase||state.status.phase||'Connected'):'Captain offline';
-      el('status-dot').classList.toggle('live',running);
-      el('send').disabled=busy||!running||!binding?.sessionId;
-      renderMessages(state.messages||[]);renderActivity(state.activity||{});
-      el('goal').textContent=state.activity?.purpose||'The captain keeps its current mission and your conversation together.';
-      el('connection').textContent=binding?`Companion ${binding.selfGuid} · ${binding.sessionId}`:'';
-      if(pending&&(state.messages||[]).some(m=>m.id===pending.requestId)){if(el('prompt').value===pending.text)el('prompt').value='';pending=null;el('notice').textContent='Delivered to the captain inbox.'}
-    }catch(error){el('status-label').textContent='Connection unavailable';el('status-dot').classList.remove('live');el('send').disabled=true;el('notice').textContent=error.message}
-  }
-  el('composer').addEventListener('submit',async event=>{
-    event.preventDefault();
-    const text=el('prompt').value;
-    if(!text.trim()||busy||!binding?.sessionId)return;
-    busy=true;el('send').disabled=true;el('notice').textContent='Sending directly to Qwen…';
-    if(!pending||pending.text!==text||pending.sessionId!==binding.sessionId)pending={text,requestId:crypto.randomUUID(),sessionId:binding.sessionId};
-    try{
-      await request('/api/prompts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pending)});
-      if(el('prompt').value===text)el('prompt').value='';
-      pending=null;el('notice').textContent='Queued for Qwen.';
-    }catch(error){el('notice').textContent=error.message+' Your draft is kept; retry uses the same request ID.'}
-    finally{busy=false;await refresh();el('prompt').focus()}
-  });
-  el('prompt').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();el('composer').requestSubmit()}});
-  (async()=>{for(;;){await refresh();await new Promise(resolve=>setTimeout(resolve,750))}})();
+  entries.sort((a,b)=>a.at-b.at||a.order-b.order);const fragment=document.createDocumentFragment();
+  if(run.hasEarlier||run.omittedEvents)fragment.append(node('p','warning',count(run.omittedEvents)+' earlier events are outside this bounded view.'));
+  for(const entry of entries){const item=entry.make();if(item)fragment.append(item)}
+  if(!entries.length){const empty=node('div','empty');empty.append(node('h2','',view==='chat'?'Talk to your captain.':'No run events yet.'),node('p','',view==='chat'?'Your messages reach the same running Qwen. Its reasoning, commands and results appear here.':'Events appear when the captain reports actual work.'));fragment.append(empty)}
+  box.replaceChildren(fragment);box.scrollTop=nearBottom?box.scrollHeight:scrollTop;
+}
+function renderRun(state){const run=state.run||{},context=run.context||{},usage=run.usage||{},last=usage.lastRequest||{},budget=usage.context||{},model=context.model||{};
+  el('run-label').textContent=run.id?'Run '+run.id:'No run reported';el('run-label').title=run.id||'';el('run-phase').textContent=title(run.phase||'not reported');el('purpose').textContent=context.purpose||'The captain’s purpose has not been reported.';el('model').textContent=model.reportedModel||model.identifier||'Model not reported';
+  el('input-tokens').textContent=count(last.inputTokens);el('output-tokens').textContent=count(last.outputTokens);el('cached-tokens').textContent='Cached: '+(known(last.cachedInputTokens)?count(last.cachedInputTokens):'unknown');el('reasoning-tokens').textContent='Reasoning: '+(known(last.reasoningOutputTokens)?count(last.reasoningOutputTokens):'unknown');
+  const total=usage.turnTotals||{};el('turn-usage').textContent=known(total.totalTokens)?'Turn total: '+count(total.totalTokens)+' tokens'+(total.complete===false?' · partial reporting':''):'Turn total not reported.';
+  const measured=budget.tokenCountKnown!==false&&known(budget.tokens),limit=budget.configuredInputLimit;const ratio=measured&&known(limit)&&limit>0?budget.tokens/limit:null;
+  el('context-tokens').textContent=measured?count(budget.tokens)+(known(limit)?' / '+count(limit):' tokens'):'Not measured';el('context-percent').textContent=ratio!==null?(ratio*100).toFixed(1)+'%':'—';el('context-fill').style.width=ratio!==null?Math.min(100,Math.max(0,ratio*100))+'%':'0%';
+  const meter=el('context-meter');if(ratio!==null){meter.setAttribute('aria-valuemin','0');meter.setAttribute('aria-valuemax',String(limit));meter.setAttribute('aria-valuenow',String(budget.tokens))}else meter.removeAttribute('aria-valuenow');
+  el('context-info').textContent=(measured?'Measured prepared input. ':'No input count supplied. ')+(known(budget.actualModelCapacity)?'Model window: '+count(budget.actualModelCapacity)+' tokens.':'Model window not reported.')+(known(limit)?' The bar uses the configured input budget.':'');
+  el('inspect-context').disabled=!run.id||context.snapshot?.available!==true;const tools=el('tools');tools.replaceChildren();for(const tool of (state.activity?.tools||[]).slice(-8).reverse())tools.append(node('div','',typeof tool==='string'?title(tool):title(tool.name)));if(!tools.childNodes.length)tools.append(node('p','explanation','No current tool reported.'));el('activity-error').textContent=state.activity?.error||'';
+  el('connection').textContent=state.binding?`Companion ${state.binding.selfGuid} · ${state.binding.sessionId}`:'';
+}
+async function refresh(){try{const state=await request('/api/state');lastState=state;binding=state.binding;const running=state.status?.running===true;el('status-label').textContent=running?title(state.activity?.phase||state.status.phase||'connected'):'Captain offline';el('status-dot').classList.toggle('live',running);el('send').disabled=busy||!running||!binding?.sessionId;renderTimeline(state);renderRun(state);if(pending&&(state.messages||[]).some(message=>message.id===pending.requestId)){if(el('prompt').value===pending.text)el('prompt').value='';pending=null;el('notice').textContent='Delivered to the captain inbox.'}}catch(error){el('status-label').textContent='Connection unavailable';el('status-dot').classList.remove('live');el('send').disabled=true;el('notice').textContent=error.message}}
+el('composer').addEventListener('submit',async event=>{event.preventDefault();const text=el('prompt').value;if(!text.trim()||busy||!binding?.sessionId)return;busy=true;el('send').disabled=true;el('notice').textContent='Sending directly to Qwen…';if(!pending||pending.text!==text||pending.sessionId!==binding.sessionId)pending={text,requestId:crypto.randomUUID(),sessionId:binding.sessionId};try{await request('/api/prompts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pending)});if(el('prompt').value===text)el('prompt').value='';pending=null;el('notice').textContent='Queued for Qwen.'}catch(error){el('notice').textContent=error.message+' Your draft is kept; retry uses the same request ID.'}finally{busy=false;await refresh();el('prompt').focus()}});
+el('prompt').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();el('composer').requestSubmit()}});
+for(const [id,tab]of [['chat-tab','chat'],['run-tab','run']])el(id).addEventListener('click',()=>{view=tab;for(const name of ['chat','run']){el(name+'-tab').classList.toggle('active',name===tab);el(name+'-tab').setAttribute('aria-selected',String(name===tab))}lastTimeline='';if(lastState)renderTimeline(lastState)});
+el('details-toggle').addEventListener('click',()=>{const opened=document.body.classList.toggle('sidebar-open');el('details-toggle').setAttribute('aria-expanded',String(opened))});
+async function loadContext(){if(!selectedContext||selectedContext.loading)return;const selection=selectedContext;selection.loading=true;el('context-more').disabled=true;try{const page=await request('/api/context?'+new URLSearchParams({runId:selection.runId,offset:String(selection.offset),limit:'16384'}));if(selectedContext!==selection)return;if(page.runId!==selection.runId)throw new Error('The context run changed. Reopen the inspector.');el('context-body').textContent+=page.text||'';selection.offset=page.nextOffset;el('context-meta').textContent='Captured '+clock(page.capturedAtUnixMs)+' · '+count(page.snapshotBytes)+' bytes · '+(Array.isArray(page.redactions)?page.redactions.length:count(page.redactions))+' redactions · '+(Array.isArray(page.omissions)?page.omissions.length:count(page.omissions))+' omissions';el('context-more').hidden=!page.hasMore;el('context-page-status').textContent=count(page.nextOffset)+' / '+count(page.totalChars)+' characters'}catch(error){if(selectedContext===selection)el('context-page-status').textContent=error.message}finally{selection.loading=false;if(selectedContext===selection)el('context-more').disabled=false}}
+el('inspect-context').addEventListener('click',()=>{const run=lastState?.run;if(!run?.id)return;selectedContext={runId:run.id,offset:0};el('context-title').textContent='Prepared input · '+run.id;el('context-body').textContent='';el('context-meta').textContent='Loading the captured input…';el('context-page-status').textContent='';el('context-more').hidden=true;el('context-dialog').showModal();loadContext()});
+el('context-dialog').addEventListener('close',()=>{selectedContext=null});el('context-more').addEventListener('click',loadContext);el('context-close').addEventListener('click',()=>{selectedContext=null;el('context-dialog').close()});document.addEventListener('keydown',event=>{if(event.key==='Escape'){document.body.classList.remove('sidebar-open');el('details-toggle').setAttribute('aria-expanded','false')}});
+(async()=>{for(;;){await refresh();await new Promise(resolve=>setTimeout(resolve,750))}})();
 </script>
 </body>
 </html>
