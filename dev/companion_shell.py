@@ -88,6 +88,7 @@ class CompanionShell:
 
     @staticmethod
     def _stop(process):
+        if process.poll() is not None:return
         try: os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError: pass
         try: process.wait(timeout=2)
@@ -140,5 +141,13 @@ class CompanionShell:
                 if process is not None:self._stop(process)
                 record.update(outcome='unknown',interrupted=True,errorType=type(error).__name__,completedAt=time.time())
                 if process is not None:record['exitStatus']=process.returncode
+                for label in ('stdout','stderr'):
+                    output=self.folder/(key+'.'+label)
+                    if output.exists():
+                        with output.open('rb') as stream:value=stream.read(self.OUTPUT_BYTES)
+                        size=output.stat().st_size
+                        record[label]=value.decode('utf-8',errors='replace')
+                        record[label+'Bytes']=size
+                        record[label+'Truncated']=size>len(value)
                 save(receipt,record)
                 raise ShellUnknown(record) from error
