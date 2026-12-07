@@ -540,7 +540,9 @@ class _ChatStream:
             if 'role' in delta and delta['role']!='assistant':raise ModelError('provider_stream_invalid_role')
             for key in ('content','reasoning','reasoning_content'):
                 text=delta.get(key)
-                if text is not None and not isinstance(text,str):raise ModelError('provider_stream_invalid_text')
+                if text is not None and not isinstance(text,str):
+                    if key=='content':raise ModelError('provider_stream_invalid_text')
+                    continue  # Unknown diagnostic metadata cannot veto the response.
                 if text:
                     self.message[key]=self.message.get(key,'')+text
                     events.append(dict(kind='provider_text' if key=='content' else 'provider_reasoning',text=text,field=key,source='provider'))

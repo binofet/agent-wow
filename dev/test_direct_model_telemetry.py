@@ -73,6 +73,15 @@ class TelemetryTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_PROMPT_NOT_FOR_TELEMETRY',json.dumps(seen))
         self.assertEqual([x['sequence'] for x in seen],list(range(1,len(seen)+1)))
 
+    def test_unknown_reasoning_metadata_does_not_veto_valid_provider_text(self):
+        seen=[]
+        stream=[event(dict(reasoning={'unsupported':'metadata'},content='Actual text.')),
+                event({},'stop'),b'data: [DONE]\n\n']
+        with StreamServer([stream]) as server:
+            client=DirectModel('local','fixture',server.url)
+            self.assertEqual(self.generate(client,telemetry=seen.append)['text'],'Actual text.')
+        self.assertEqual([x for x in seen if x['kind']=='provider_reasoning'],[])
+
     def test_truncated_tool_stream_never_dispatches_or_retries(self):
         stream=[event(dict(tool_calls=[dict(index=0,id='partial',type='function',function=dict(name='observe',arguments='{"what":"self"}'))])),event({},'tool_calls')]
         calls=[]
