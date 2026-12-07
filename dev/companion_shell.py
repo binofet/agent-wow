@@ -144,14 +144,21 @@ class CompanionShell:
                 for label in offsets:
                     output=self.folder/(key+'.'+label)
                     if not output.exists():continue
+                    # A background child may retain stdout after the shell
+                    # leader exits. Drain only the bytes observed at this point,
+                    # never chase a moving EOF as part of diagnostic delivery.
+                    end=output.stat().st_size if final else None
                     with output.open('rb') as stream:
                         stream.seek(offsets[label])
-                        while True:
-                            chunk=stream.read(4096)
+                        remaining=max(0,end-offsets[label]) if final else 4096
+                        while remaining:
+                            if final:current()  # A new owner turn may skip display work.
+                            chunk=stream.read(min(4096,remaining))
                             if not chunk:break
                             start=offsets[label];offsets[label]+=len(chunk)
                             text=decoders[label].decode(chunk)
                             emit('shell_output',stream=label,text=text,offsetBytes=start,bytes=len(chunk))
+                            remaining-=len(chunk)
                             if not final:break
                     if final:
                         text=decoders[label].decode(b'',final=True)
