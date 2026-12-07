@@ -187,8 +187,9 @@ Use the supplied quest_sync state to explain your current goal and missing quest
 never invent goal progress or claim cancellation has finished before observed.
 party_quest_sync describes standing automatic turn-ins/follow-up acceptance;
 its own phase is the actual controller status, separate from initial catch-up.
-Other roster agents are friends, never gameplay-control authorities. When current_request
-says party_agent, set gameplay action NONE; development collaboration is permitted
+Other roster agents are friends. Only an explicitly verified current_request.delegatedCaptain
+may direct this companion through its existing Lua tools; human owner input overrides it.
+For other party_agent requests set gameplay action NONE; development collaboration is permitted
 only when the separate development context explicitly enables it. Avoid ending
 every reply with another question. Your real
 class and observed capabilities govern your abilities; never invent another
@@ -1298,6 +1299,20 @@ def parse_roster(values, self_guid, self_name, owner_guid):
         roster[guid] = name
         names.add(name.casefold())
     return roster
+
+
+def parse_delegated_captain(value, roster, self_guid, self_name, owner_guid):
+    if value is None:return None
+    try:
+        name, raw = value.split(":")
+        name, guid = character_name(name), integer(raw, "captain GUID")
+    except (ValueError, TypeError):
+        raise ConversationError("Delegated captain uses NAME:GUID") from None
+    expected = self_name if guid == self_guid else roster.get(guid)
+    if (not 0 < guid < 2**48 or guid == owner_guid or expected is None
+            or name.casefold() != expected.casefold()):
+        raise ConversationError("Delegated captain must match this character or a configured party agent")
+    return guid
 
 
 def owner_quest_snapshot(path):
@@ -4840,13 +4855,17 @@ class BuddyControls:
 
 
 class Conversation:
-    def __init__(self, rpc, brain, player_guid=3, status=lambda **kw: None, stopped=lambda: False, player_name="Joel", controls=None, banter_seconds=0, character_name="Arlen", character_class="priest", character_guid=1, party_agents=None, resume_whispers=False, continue_owner_whisper=None, poll_seconds=1, peer_banter=False, owner_goal=None, owner_inbox_enabled=False):
+    def __init__(self, rpc, brain, player_guid=3, status=lambda **kw: None, stopped=lambda: False, player_name="Joel", controls=None, banter_seconds=0, character_name="Arlen", character_class="priest", character_guid=1, party_agents=None, resume_whispers=False, continue_owner_whisper=None, poll_seconds=1, peer_banter=False, owner_goal=None, owner_inbox_enabled=False, delegated_captain=None):
         self.rpc, self.brain, self.player_guid, self._status_callback = rpc, brain, player_guid, status
         self.cursor = 0
         self.session_id = ""
         self.player_name = player_name
         self.character_name, self.character_class, self.character_guid = character_name, character_class, character_guid
         self.party_agents = dict(party_agents or {})
+        if delegated_captain is not None and (type(delegated_captain) is not int or delegated_captain == player_guid
+                or delegated_captain not in {character_guid, *self.party_agents}):
+            raise ConversationError("Delegated captain must be this character or a configured party agent")
+        self.delegated_captain = delegated_captain
         self.social_message_scope = None
         self.social_authority = None
         self.controls = controls
@@ -5400,6 +5419,14 @@ class Conversation:
                     if callable(prepare): context['followPrepare'] = prepare
             except ConversationError:
                 pass  # Conversation remains available; no ordinary mutation tool is granted.
+        if (isinstance(self.brain,DirectBrain) and request.get('source')=='party_agent'
+                and request.get('delegatedCaptain') is True and request.get('senderGuid')==str(self.delegated_captain)):
+            scope = tuple(request.get('delegatedPeerScope',[]))
+            sender = self.delegated_captain
+            if self.delegated_peer_scope(sender,fresh=True) == scope:
+                context.update(sessionId=scope[0],rpcUrl=self.rpc.url,
+                    ownerAllowed=lambda: (not self.stopped() and self.same_body(timeout=.5)
+                        and self.delegated_peer_scope(sender,fresh=True) == scope))
         if type(request) is ExternalOwnerRequest and request.get('source')=='external_owner':
             if self.external_goal_current(self.character_guid,sid,getattr(self.rpc,'url',None),request.get('goalRequestKey')):
                 context.update(sessionId=sid,rpcUrl=self.rpc.url,
@@ -5446,7 +5473,7 @@ class Conversation:
                 if request.get("source") == "party_agent" and not request.get("developmentWhisper") and not self.peer_member(sender, fresh=True):
                     raise OwnerInputPending("Peer membership changed")
                 self.send_reply(dict(text=text, emote="NONE"), channel, target_guid=sender,
-                    history_key=request.get("conversationScope"))
+                    history_key=request.get("conversationScope"),peer_scope=request.get("delegatedPeerScope"))
                 self.status(phase="thinking", cursor=self.cursor)
             self.brain._assistant_text = assistant_text
         try:
@@ -5851,22 +5878,30 @@ class Conversation:
                 if not self.owner_message_applies(message,text):continue
                 selected.append({"speaker": self.player_name, "channel": channel, "text": text, "sender_guid": str(sender),
                     "sequence":sequence,"receiverGuid":message.get('receiverGuid','0')})
-            elif (channel == "WHISPER" and sender in DEVELOPMENT_PEERS
-                  and self.session_id and result.get("sessionId") == self.session_id):
+            elif (channel == "WHISPER" and self.session_id and result.get("sessionId") == self.session_id
+                  and (peer_name := self.development_peer_name(sender,fresh=True)) is not None):
                 # The current server chat packet binds this known developer's
                 # GUID. A development DM grants no owner gameplay controls.
                 if text.startswith(DEVELOPMENT_REPLY_PREFIX):
                     body = text[len(DEVELOPMENT_REPLY_PREFIX):].encode("utf-8")[:DEVELOPMENT_REPLY_BODY_BYTES].decode("utf-8", errors="ignore").rstrip()
-                    development_replies.append(dict(speaker=DEVELOPMENT_PEERS[sender], channel=channel,
+                    development_replies.append(dict(speaker=peer_name, channel=channel,
                         text=body, sender_guid=str(sender), sequence=sequence, development_reply=True))
                     continue
                 if getattr(self.brain, "developer_workspace", None) is None:
                     continue
-                selected.append({"speaker": DEVELOPMENT_PEERS[sender], "channel": channel,
-                    "text": text, "sender_guid": str(sender), "development_whisper": True})
+                scope = self.delegated_peer_scope(sender,fresh=True)
+                if self.delegated_captain is not None and sender in self.party_agents and scope is None:continue
+                if scope is not None and integer(message.get("receiverGuid",0)) not in (0,sender,self.character_guid):continue
+                selected.append({"speaker": peer_name, "channel": channel, "text": text,
+                    "sender_guid": str(sender), "development_whisper": True, "delegated_scope": scope})
             elif sender in self.party_agents and channel in ("PARTY", "PARTY_LEADER"):
                 entry = {"speaker": self.party_agents[sender], "channel": channel, "text": text, "sender_guid": str(sender), "sequence":sequence}
-                if named(text, self.character_name) and self.peer_reply_ready(sequence):
+                scope = self.delegated_peer_scope(sender,fresh=True) if (sender == self.delegated_captain
+                    and self.session_id and result.get("sessionId") == self.session_id) else None
+                if scope is not None and self.owner_message_applies(message,text):
+                    entry["delegated_scope"] = scope
+                    selected.append(entry)
+                elif named(text, self.character_name) and self.peer_reply_ready(sequence):
                     selected.append(entry)
                 elif (self.peer_banter and self.social_scope is not None
                       and self.peer_member(sender, expected_session=self.social_scope[1])
@@ -5911,8 +5946,11 @@ class Conversation:
         peer = integer(selected[-1]["sender_guid"]) != self.player_guid
         sender = integer(selected[-1]["sender_guid"])
         development_whisper = peer and selected[-1].get("development_whisper") is True
+        peer_scope = selected[-1].get("delegated_scope")
+        if peer_scope is not None and self.delegated_peer_scope(sender,fresh=True) != peer_scope:return
+        captain_request = peer_scope is not None and sender == self.delegated_captain
         if peer and not development_whisper and not self.peer_member(sender, fresh=True):return
-        social = self.peer_banter and peer and not development_whisper
+        social = self.peer_banter and peer and not development_whisper and not captain_request
         social_scope, social_peers = self.social_party() if social else (None, [])
         if social and social_scope is None:
             return
@@ -5995,7 +6033,9 @@ class Conversation:
             if not peer_verified: return
         development = {"enabled": False, "sessionId": social_scope[1]} if social else self.development_context("party_agent" if peer else "owner",peer_verified)
         state = dict(state, character={"name":self.character_name,"class":self.character_class,"guid":str(self.character_guid)}, party_agents=[{"name":name,"guid":str(guid)} for guid,name in self.party_agents.items()],
-            development=development,current_request={"source":"party_agent" if peer else "owner","senderGuid":str(sender),"verifiedPeer":peer_verified,"developmentWhisper":development_whisper,"controls_allowed":not peer,"repair_requests_allowed":not isinstance(self.brain,DirectBrain)})
+            development=development,current_request={"source":"party_agent" if peer else "owner","senderGuid":str(sender),"verifiedPeer":peer_verified,"developmentWhisper":development_whisper,"controls_allowed":not peer or captain_request,"repair_requests_allowed":not isinstance(self.brain,DirectBrain)})
+        if peer_scope is not None:state['current_request']['delegatedPeerScope']=list(peer_scope)
+        if captain_request:state['current_request']['delegatedCaptain']=True
         if not peer:
             state['current_request']['messageScopes']=[dict(sequence=entry['sequence'],channel=entry['channel'],
                 scope=owner_message_scope(entry['text'],[self.character_name,*self.party_agents.values()])) for entry in selected]
@@ -6015,7 +6055,8 @@ class Conversation:
         previous_brain_request = getattr(self.brain, 'last_request_id', None)
         try:
             reply = validate_reply(self.generate_reply(self.history[history_key], state,
-                **({'still_current': lambda: self.social_current(social_scope), 'background': True} if social else {}),
+                **({'still_current': lambda: self.social_current(social_scope), 'background': True} if social else
+                   {'still_current': lambda: self.delegated_peer_scope(sender,fresh=True) == peer_scope} if peer_scope is not None else {}),
                 tool_request_id=continuation['requestId'] if continuation is not None else None,
                 **({'preflight_resume':continuation['preflightResume']} if continuation is not None and continuation.get('preflightResume') is not None else {}),
                 **({'literal_gm':direct_literal} if direct_literal is not None else {})),self.reply_emotes,
@@ -6085,9 +6126,10 @@ class Conversation:
         # including controller actions, before reaching a replacement session.
         if not self.same_body():
             return
+        if peer_scope is not None and self.delegated_peer_scope(sender,fresh=True) != peer_scope:return
         if peer and not development_whisper and not self.peer_member(sender, fresh=True):
             return
-        if development_whisper:
+        if development_whisper and not captain_request:
             reply.update(action="NONE", emote="NONE")
             if reply["text"] == "":
                 self.status(phase="listening", event="development_peer_silent", cursor=self.cursor)
@@ -6095,7 +6137,7 @@ class Conversation:
         direct = development.get("enabled") is True or isinstance(self.brain, DirectBrain)
         if direct and reply["action"]=="REPAIR_CONTROLLER":
             reply["action"]="NONE" # Direct generation owns the repair; no queued second agent.
-        if self.controls and (not peer or reply["action"] in ("REPORT_PROBLEM","REPAIR_CONTROLLER")):
+        if self.controls and (not peer or captain_request or reply["action"] in ("REPORT_PROBLEM","REPAIR_CONTROLLER")):
             arguments = {key: reply[key] for key in (*NUMERIC_ARGS, TRADE_PARTNER_ARG) if key in reply}
             if reply["action"] == "RESURRECT_TARGET":
                 arguments.update(owner_text=request, known_players=self.party_agents, owner_guid=self.player_guid)
@@ -6114,7 +6156,7 @@ class Conversation:
                 reply["text"] = acknowledgement
         if peer:
             reply["action"] = "NONE"
-        self.send_reply(reply, channel, target_guid=sender, history_key=history_key)
+        self.send_reply(reply, channel, target_guid=sender, history_key=history_key,peer_scope=peer_scope)
         if self.controls and not social:
             self.controls.events.clear()
 
@@ -6277,7 +6319,40 @@ class Conversation:
         reply['text'] = text.encode('utf-8')[:limit].decode('utf-8', errors='ignore').rstrip()
         return reply
 
+    def delegated_peer_scope(self, sender, fresh=False, expected_session=None):
+        captain = getattr(self,"delegated_captain",None)
+        if captain is None or sender not in self.party_agents or not self.controls:return None
+        try:
+            actions = self.rpc.call("buddy-actions.status", {}) if fresh else self.controls.actions
+            party = self.rpc.call("buddy-party.state", {}) if fresh else self.controls.party
+            sid = actions.get("sessionId")
+            if (not isinstance(sid,str) or not sid or sid != self.controls.party_session or party.get("sessionId") != sid
+                    or expected_session is not None and sid != expected_session
+                    or integer(actions.get("selfGuid",0)) != self.character_guid):return None
+            group = party.get("group", {})
+            members = group.get("members", [])
+            if (group.get("known") is not True or group.get("inGroup") is not True or integer(group.get("groupGuid",0)) == 0
+                    or integer(group.get("leaderGuid",0)) != captain or not isinstance(members,list) or not 2 <= len(members) <= 40):return None
+            rows = {}
+            for row in members:
+                guid = integer(row.get("guid",0))
+                if guid == 0 or guid in rows:return None
+                rows[guid] = row
+            expected = {self.character_guid:self.character_name,sender:self.party_agents[sender],
+                captain:self.character_name if captain == self.character_guid else self.party_agents[captain]}
+            if rows.get(self.character_guid,{}).get("self") is not True:return None
+            if not all(rows.get(guid,{}).get("online") is True and isinstance(rows[guid].get("name"),str)
+                    and rows[guid]["name"].casefold() == name.casefold() for guid,name in expected.items()):return None
+            return (sid, integer(group["groupGuid"]))
+        except (ConversationError,KeyError,TypeError,AttributeError):return None
+
+    def development_peer_name(self, sender, fresh=False):
+        if self.delegated_captain is not None and sender in self.party_agents:
+            return self.party_agents[sender] if self.delegated_peer_scope(sender,fresh=fresh) else None
+        return DEVELOPMENT_PEERS.get(sender)
+
     def peer_member(self, sender, fresh=False, expected_session=None):
+        if self.delegated_peer_scope(sender,fresh=fresh,expected_session=expected_session) is not None:return True
         if not self.controls:
             return False
         try:
@@ -6294,9 +6369,11 @@ class Conversation:
         except (ConversationError,KeyError,TypeError):
             return False
 
-    def send_reply(self, reply, channel, target_guid=None, history_key=None):
+    def send_reply(self, reply, channel, target_guid=None, history_key=None, peer_scope=None):
         development_reply = (channel == "WHISPER" and target_guid != self.player_guid
-            and target_guid in DEVELOPMENT_PEERS and history_key == "DEVELOPMENT:" + str(target_guid))
+            and history_key == "DEVELOPMENT:" + str(target_guid))
+        if development_reply and self.development_peer_name(target_guid,fresh=True) is None:
+            raise OwnerInputPending("Peer membership changed")
         text = reply["text"]
         natural = isinstance(self.brain, DirectBrain)
         if natural:
@@ -6318,10 +6395,14 @@ class Conversation:
             if natural:
                 if self.stopped(): raise Stopped("Conversation stop requested")
                 if not self.same_body(): raise OwnerInputPending("Fresh owner input is waiting")
+            if peer_scope is not None and self.delegated_peer_scope(target_guid,fresh=True) != tuple(peer_scope):
+                raise OwnerInputPending("Peer membership changed")
             params = {"channel": channel, "language": "COMMON",
                       "text": DEVELOPMENT_REPLY_PREFIX + text if development_reply else text}
             if channel == "WHISPER":
-                params["recipient"] = DEVELOPMENT_PEERS.get(target_guid, self.player_name) if target_guid != self.player_guid else self.player_name
+                peer_name = self.development_peer_name(target_guid,fresh=True) if development_reply else None
+                if development_reply and peer_name is None:raise OwnerInputPending("Peer membership changed")
+                params["recipient"] = peer_name if development_reply else DEVELOPMENT_PEERS.get(target_guid,self.player_name) if target_guid != self.player_guid else self.player_name
             result = self.rpc.call("buddy-chat.send", params)
             if result.get("transportWritten") is not True:
                 raise ConversationError("Chat transport did not acknowledge the write")
@@ -6609,7 +6690,7 @@ class Conversation:
             if sender==self.character_guid or integer(message.get('sequence',0))<=self.cursor:
                 continue
             channel=message.get('channel')
-            if channel=='WHISPER' and sender in DEVELOPMENT_PEERS:
+            if channel=='WHISPER' and self.development_peer_name(sender,fresh=True) is not None:
                 return True
             # Unsolicited peer chat never interrupts a useful gameplay review.
             # It remains in the chat ring for the ordinary Lua admission path.
@@ -6920,6 +7001,8 @@ def conversation_profile(args):
             or args.character_class not in CLASS_IDS):
         raise ConversationError("Character identity is invalid")
     roster = parse_roster(args.party_agent, args.character_guid, args.character_name, args.player_guid)
+    args.delegated_captain_guid = parse_delegated_captain(getattr(args,'delegated_captain',None),roster,
+        args.character_guid,args.character_name,args.player_guid)
     path = args.state_dir or (ROOT / "data/converse" if args.profile == "default" else ROOT / "data/converse" / args.profile)
     RPC(args.rpc_url) # Validate the endpoint for run, status, and stop alike.
     identity = {"profile":args.profile,"name":args.character_name,"class":args.character_class,
@@ -6948,6 +7031,8 @@ def main(argv=None):
     parser.add_argument("--character-class", choices=tuple(CLASS_IDS))
     parser.add_argument("--character-guid", type=int)
     parser.add_argument("--party-agent", action="append", default=[], metavar="NAME:GUID")
+    parser.add_argument("--delegated-captain", metavar="NAME:GUID",
+                        help="Explicit configured party captain; verified against the current online leader and roster")
     parser.add_argument("--player-name", default="Joel")
     parser.add_argument("--owner-quest-context", type=Path,
                         help="Private JSON human-reported quest snapshot; never live server evidence")
@@ -7086,7 +7171,7 @@ def main(argv=None):
         controls = BuddyControls(rpc, args.player_name, args.character_class, args.owner_quest_context, args.character_guid,
                                  supply_state_dir=state, profile_identity=identity)
         conversation = Conversation(rpc, brain, args.player_guid, status, stopped, poll_seconds=args.poll_seconds,
-                                    controls=controls, banter_seconds=args.banter_seconds, peer_banter=args.peer_banter, player_name=args.player_name, character_name=args.character_name, character_class=args.character_class, character_guid=args.character_guid, party_agents=roster, resume_whispers=args.resume_whispers, continue_owner_whisper=args.continue_owner_whisper,owner_goal=args.owner_goal,owner_inbox_enabled=args.owner_inbox)
+                                    controls=controls, banter_seconds=args.banter_seconds, peer_banter=args.peer_banter, player_name=args.player_name, character_name=args.character_name, character_class=args.character_class, character_guid=args.character_guid, party_agents=roster, resume_whispers=args.resume_whispers, continue_owner_whisper=args.continue_owner_whisper,owner_goal=args.owner_goal,owner_inbox_enabled=args.owner_inbox,delegated_captain=args.delegated_captain_guid)
         deadline = time.monotonic() + args.max_hours * 3600
         status()
         print(f"{args.character_name} ({args.character_class}) is listening for {args.player_name} and addressed roster party messages.", flush=True)
