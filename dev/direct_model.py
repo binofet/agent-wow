@@ -1225,9 +1225,10 @@ class DirectModel:
         if isinstance(self.local_token_counter, LMStudioPromptCounter):
             audit['meter'] = copy.deepcopy(self.local_token_counter.last_measurement)
         self.last_receipt["promptBudget"] = copy.deepcopy(audit)
-        self._emit('provider_context',requestIndex=self.last_receipt['httpRequests']+1,source='sdk_tool_aware_template' if isinstance(self.local_token_counter,LMStudioPromptCounter) else 'configured_token_counter',
-                   contextUsedTokens=tokens,configuredLimitTokens=self.local_prompt_token_limit,contextWindowTokens=None,
-                   tokenCountKnown=tokens is not None,payloadBytes=size,payloadSHA256=audit['exactPayloadSHA256'])
+        if callable(getattr(self,'_telemetry_callback',None)):
+            self._emit('provider_context',requestIndex=self.last_receipt.get('httpRequests',0)+1,source='sdk_tool_aware_template' if isinstance(self.local_token_counter,LMStudioPromptCounter) else 'configured_token_counter',
+                       contextUsedTokens=tokens,configuredLimitTokens=self.local_prompt_token_limit,contextWindowTokens=None,
+                       tokenCountKnown=tokens is not None,payloadBytes=size,payloadSHA256=audit['exactPayloadSHA256'])
         if not fits(size, tokens):
             raise ModelError("local_prompt_protected_floor_exceeds_budget")
         return payload(), audit
