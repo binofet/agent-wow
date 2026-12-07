@@ -5569,8 +5569,12 @@ class Conversation:
             state=read_json(path);state.update(phase='body_changed');write_json(path,state)
             self.status(ownerGoalPhase='body_changed');return False
         identity=dict(sessionId=goal['sessionId'],characterGuid=goal['selfGuid'])
-        view=self.rpc.call('session.policy_state',identity,timeout=.5)
-        if view.get('sessionId')!=goal['sessionId'] or str(view.get('characterGuid'))!=goal['selfGuid']:
+        feedback=owner_inbox.pending(self.brain.state_dir,self.inbox_binding()) if phase=='active' and self.owner_inbox_enabled and self.owner_inbox_initialized else []
+        try:view=self.rpc.call('session.policy_state',identity,timeout=.5)
+        except ConversationError:
+            if not feedback:raise
+            view=None  # A failed Lua observation is not a replacement actor.
+        if view is not None and (view.get('sessionId')!=goal['sessionId'] or str(view.get('characterGuid'))!=goal['selfGuid']):
             raise ConversationError('External goal policy body changed')
         if phase=='cancellation_requested':
             observed=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent') or {}
@@ -5581,40 +5585,44 @@ class Conversation:
                 self.status(ownerGoalPhase='cancelled',ownerGoalChildCleanupUnverified=True)
             else:self.status(ownerGoalPhase='cancellation_unconfirmed',ownerGoalObservedPhase=observed.get('phase') if matched else None)
             return True
-        publication=((view.get('checkpoint') or {}).get('data') or {}).get('goalIntent')
-        if not isinstance(publication,dict) or publication.get('version')!=1:
-            self.status(ownerGoalPhase='goal_handler_unavailable');return False
-        output=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent')
-        if not isinstance(output,dict):
-            self.status(ownerGoalPhase='waiting_for_goal_observation');return False
-        successor=(output.get('phase') in ('complete','cancelled','body_changed') and output.get('id')!=goal['id'])
-        if output.get('phase')=='uncommissioned' or successor:
-            if not successor and (output.get('sessionId')!=goal['sessionId'] or output.get('selfGuid')!=goal['selfGuid'] or not str(output.get('visitId','')).isdecimal() or int(output['visitId'])<=0):
-                self.status(ownerGoalPhase='waiting_for_bound_goal_observation');return False
-            value=dict(goal_identity(goal),task='goal_intent');value.pop('version',None)
-            self.status(ownerGoalPhase='delivering',ownerGoalDelivery=self.owner_goal_event(value,request_key(goal,'initial')))
-            return True
-        if (output.get('id')!=goal['id'] or output.get('sessionId')!=goal['sessionId'] or
-                output.get('selfGuid')!=goal['selfGuid'] or output.get('originalRequestRef')!=goal['originalRequestRef'] or output.get('originalRequestSHA256')!=goal['originalRequestSHA256']):
-            raise ConversationError('Lua goal acknowledgement differs from original commission')
-        self.status(ownerGoalPhase=output.get('phase'),ownerGoalId=goal['id'])
-        if output.get('phase') in ('complete','cancelled','body_changed'):
-            state=read_json(path);state.update(phase=output['phase'],criterionObserved=output.get('missionCompletionVerified') is True);write_json(path,state);return False
-        feedback=[]
-        if self.owner_inbox_enabled and self.owner_inbox_initialized:
-            feedback=owner_inbox.pending(self.brain.state_dir,self.inbox_binding())
-            if feedback:
-                latest=feedback[-1]
-                acknowledged=output.get('feedback') or {}
-                if acknowledged.get('id')!=latest['requestId'] or acknowledged.get('sequence')!=str(latest['sequence']):
-                    value=dict(task='goal_feedback',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
-                        sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],feedbackId=latest['requestId'],feedbackSequence=str(latest['sequence']))
-                    delivery=self.owner_goal_event(value,request_key(goal,'feedback:'+latest['requestId']))
-                    self.status(ownerFeedbackPhase='waiting_for_lua_acknowledgement',ownerFeedbackDelivery=delivery)
-                    return True
-                self.owner_feedback_through=latest['sequence']
-        planner=output.get('plannerRequest')
-        if not isinstance(planner,dict) or not isinstance(planner.get('id'),str) or not isinstance(planner.get('reason'),str):return False
+        output=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent') if view is not None else None
+        if feedback:
+            # Console conversation belongs to the real owner, independently of
+            # whether a held/faulted Lua policy currently publishes a planner.
+            if isinstance(output,dict) and output.get('phase')!='uncommissioned':
+                expected=dict(id=goal['id'],sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],
+                    originalRequestRef=goal['originalRequestRef'],originalRequestSHA256=goal['originalRequestSHA256'])
+                if any(isinstance(output.get(k),str) and output[k] and output[k]!=v for k,v in expected.items()):
+                    raise ConversationError('Lua goal acknowledgement differs from original commission')
+                matched=all(output.get(k)==v for k,v in expected.items())
+                if matched and output.get('phase') in owner_inbox.NON_CONSUMING_GOAL_PHASES:
+                    self.status(ownerGoalPhase=output['phase'])
+                    if output['phase'] in ('complete','cancelled','body_changed'):
+                        state=read_json(path);state['phase']=output['phase'];write_json(path,state)
+                    return False
+            self.owner_feedback_through=feedback[-1]['sequence']
+            planner=dict(id='owner-inbox:'+feedback[-1]['requestId'],reason='direct_owner_console',source='owner_inbox')
+        else:
+            publication=((view.get('checkpoint') or {}).get('data') or {}).get('goalIntent')
+            if not isinstance(publication,dict) or publication.get('version')!=1:
+                self.status(ownerGoalPhase='goal_handler_unavailable');return False
+            if not isinstance(output,dict):
+                self.status(ownerGoalPhase='waiting_for_goal_observation');return False
+            successor=(output.get('phase') in ('complete','cancelled','body_changed') and output.get('id')!=goal['id'])
+            if output.get('phase')=='uncommissioned' or successor:
+                if not successor and (output.get('sessionId')!=goal['sessionId'] or output.get('selfGuid')!=goal['selfGuid'] or not str(output.get('visitId','')).isdecimal() or int(output['visitId'])<=0):
+                    self.status(ownerGoalPhase='waiting_for_bound_goal_observation');return False
+                value=dict(goal_identity(goal),task='goal_intent');value.pop('version',None)
+                self.status(ownerGoalPhase='delivering',ownerGoalDelivery=self.owner_goal_event(value,request_key(goal,'initial')))
+                return True
+            if (output.get('id')!=goal['id'] or output.get('sessionId')!=goal['sessionId'] or
+                    output.get('selfGuid')!=goal['selfGuid'] or output.get('originalRequestRef')!=goal['originalRequestRef'] or output.get('originalRequestSHA256')!=goal['originalRequestSHA256']):
+                raise ConversationError('Lua goal acknowledgement differs from original commission')
+            self.status(ownerGoalPhase=output.get('phase'),ownerGoalId=goal['id'])
+            if output.get('phase') in ('complete','cancelled','body_changed'):
+                state=read_json(path);state.update(phase=output['phase'],criterionObserved=output.get('missionCompletionVerified') is True);write_json(path,state);return False
+            planner=output.get('plannerRequest')
+            if not isinstance(planner,dict) or not isinstance(planner.get('id'),str) or not isinstance(planner.get('reason'),str):return False
         key=request_key(goal,planner['id']);folder=Path(self.brain.state_dir)/'external-goal-turns'
         self.owner_goal_turn=key
         current_turn=lambda:self.external_goal_current(self.character_guid,goal['sessionId'],self.rpc.url,key)
@@ -5637,13 +5645,20 @@ class Conversation:
                     originalRequestRef=goal['originalRequestRef'],goalRequestKey=key,controls_allowed=True,
                     owned_goal_check=self.external_goal_current,repair_requests_allowed=False))
             cue=dict(speaker='External owner commission (Codex; not game chat)',text=goal['purpose'])
-            cue['text']+=('\nOriginal human request reference: '+goal['originalRequestRef']+
-                '\nContinue this high-level purpose through your SAME canonical Lua. Lua plays continuously; choose purpose/next existing task, not manual pull-by-pull piloting. '+
-                'Read current policy/observations, then use policy_input with {task:"goal_plan",goalId:"'+goal['id']+'",originalRequestRef:<unchanged>,sessionId:<bound>,selfGuid:<bound>,plannerRequestId:"'+planner['id']+'",command:<one existing structured Lua task with unique id>}. '+
-                'The goal_plan atomically hands that command to the existing Lua stack. After repairing a blocked child, goal_plan with continueChild:true instead of command keeps that exact existing child. Keep every original pending/UNKNOWN receipt; never replay it. '+
-                'Missing behavior may be repaired with the existing owned policy CAS tools. Child completion requests another plan and does not prove a dungeon clear. '+
-                'Only the owner-supplied completion facts can finish this goal. If absent, report completion as unverified and preserve the purpose. '+
-                'Do not fabricate an in-game whisper, sender GUID, chat/emote, GM permission, or observed effect. No text-only tactical promise. This is internal planning; empty final text is permitted.')
+            if feedback:
+                cue['text']+=('\nThis is a direct owner conversation through the captain console, not an in-game whisper or a Lua planner acknowledgement. '
+                    'Answer the owner naturally using these verbatim messages. You may inspect and repair your same owned policy/workspace even while Lua is held or its goal output is unavailable. '
+                    'Keep all existing native/GM tasks, action reservations and UNKNOWN results intact; inspect original work before starting anything new. '
+                    'The owner-inbox request ID is a host conversation identity, NEVER a Lua planner ID. For gameplay handoff, read the actual current goalIntent/plannerRequest and use only its real binding and ID. '
+                    'Do not invent acknowledgement, completion, a sender GUID or observed effects. A missing Lua planner does not prevent conversation.')
+            else:
+                cue['text']+=('\nOriginal human request reference: '+goal['originalRequestRef']+
+                    '\nContinue this high-level purpose through your SAME canonical Lua. Lua plays continuously; choose purpose/next existing task, not manual pull-by-pull piloting. '+
+                    'Read current policy/observations, then use policy_input with {task:"goal_plan",goalId:"'+goal['id']+'",originalRequestRef:<unchanged>,sessionId:<bound>,selfGuid:<bound>,plannerRequestId:"'+planner['id']+'",command:<one existing structured Lua task with unique id>}. '+
+                    'The goal_plan atomically hands that command to the existing Lua stack. After repairing a blocked child, goal_plan with continueChild:true instead of command keeps that exact existing child. Keep every original pending/UNKNOWN receipt; never replay it. '+
+                    'Missing behavior may be repaired with the existing owned policy CAS tools. Child completion requests another plan and does not prove a dungeon clear. '+
+                    'Only the owner-supplied completion facts can finish this goal. If absent, report completion as unverified and preserve the purpose. '+
+                    'Do not fabricate an in-game whisper, sender GUID, chat/emote, GM permission, or observed effect. No text-only tactical promise. This is internal planning; empty final text is permitted.')
             started=True
             self.status(phase='thinking',ownerGoalPlannerPhase='entered',ownerGoalPlannerRequest=planner['id'])
             incoming=[cue,*[dict(speaker='Owner (captain console; not game chat)',text=row['text']) for row in feedback]]
@@ -5656,7 +5671,7 @@ class Conversation:
             if not current_turn():raise OwnerInputPending('External goal was interrupted by newer owner input or scope')
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'model_returned')
             run_outcome='completed'
-            if current_turn():
+            if not feedback and current_turn():
                 value=dict(task='goal_planner_result',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
                     sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],plannerRequestId=planner['id'],outcome='returned')
                 self.owner_goal_event(value,request_key(goal,'returned:'+planner['id']))
