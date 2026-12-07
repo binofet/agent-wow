@@ -30,7 +30,7 @@ func objectiveRetainsAction(value any, id uint64, outcome string) bool {
 }
 
 func TestObjectiveUnwrittenExpiredMovementRequestsFreshStep(t *testing.T) {
-	for _, kind := range []string{"known_no_write", "unknown", "wrong_visit", "wrong_band"} {
+	for _, kind := range []string{"known_no_write", "unknown", "transport_outcome_unknown", "ambiguous", "wrong_visit", "wrong_band"} {
 		t.Run(kind, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			obs.MeleeKnown, obs.Spells = true, nil
@@ -45,10 +45,17 @@ func TestObjectiveUnwrittenExpiredMovementRequestsFreshStep(t *testing.T) {
 			if kind == "unknown" {
 				outcome, phase = behavior.ActionUnknown, "transport_unconfirmed_no_retry"
 			}
+			payload := map[string]any{"capability": "approach_target", "target_guid": target,
+				"policy_request_id": first.Output["actionRequestId"], "transport_written": false, "phase": phase}
+			if kind == "transport_outcome_unknown" {
+				payload["transport_outcome_unknown"] = true
+			}
+			if kind == "ambiguous" {
+				payload["correlation_ambiguous"] = true
+			}
 			_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
 				SessionID: fallbackSession, ActionID: id, Outcome: outcome,
-				Payload: map[string]any{"capability": "approach_target", "target_guid": target,
-					"policy_request_id": first.Output["actionRequestId"], "transport_written": false, "phase": phase},
+				Payload: payload,
 			}})
 			if err != nil {
 				t.Fatal(err)

@@ -180,6 +180,38 @@ func TestObjectiveKnownRejectionDoesNotUndoCancelOrVisitReplacement(t *testing.T
 	}
 }
 
+func TestObjectiveCorrectiveRejectionKeepsOriginalFailedPair(t *testing.T) {
+	p, obs, target, shot := objectiveRejectedShotFixture(t)
+	failed := rejectedObjectiveShotReceipt(t, p, shot, target)
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &failed}); err != nil {
+		t.Fatal(err)
+	}
+	correction := p.decide(observeRanged(t, p, obs, true))
+	id, err := p.host.ReserveAction(correction)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionNotDispatched,
+		Payload: map[string]any{"capability": "approach_target", "policy_request_id": correction.Output["actionRequestId"],
+			"target_guid": target, "transport_written": false, "phase": "positioning_route_unavailable"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The unchanged ready35 view must not erase the stronger realm rejection.
+	d := p.decide(observeRanged(t, p, obs, true))
+	a, _ := d.Output["action"].(map[string]any)
+	maximum, _ := a["rangeYards"].(float64)
+	if a["capability"] != "approach_target" || maximum <= 8 || maximum >= 29 || a["targetGuid"] != target {
+		t.Fatal("movement refusal erased the cast's failed pair and authorized its old aim/shot", d.Output)
+	}
+	state, err := p.host.State(context.Background())
+	if err != nil || !objectiveCheckpointRetainsRejectedPress(state.Checkpoint, failed) || !objectiveRetainsAction(state.Checkpoint, id, "not_dispatched") {
+		t.Fatal("cast or corrective movement refusal lost its separate outcome", err)
+	}
+}
+
 func TestObjectiveUnknownRangedPullRemainsHeldAcrossReload(t *testing.T) {
 	p, obs, target, shot := objectiveRejectedShotFixture(t)
 	id, err := p.host.ReserveAction(shot)

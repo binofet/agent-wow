@@ -212,6 +212,14 @@ local function definite_pull_refusal(receipt)
         p.phase~="transport_unconfirmed_no_retry" and p.phase~="outcome_unconfirmed_no_retry"
 end
 
+local function known_unwritten_position_check(receipt)
+    local p=type(receipt)=="table" and receipt.payload
+    return type(p)=="table" and receipt.outcome=="settled_unverified" and
+        p.phase=="dispatch_unconfirmed_no_retry" and p.transport_written==false and
+        p.transport_outcome_unknown~=true and p.correlation_ambiguous~=true and
+        p.reconciliationRequired~=true and not p.grpc_status
+end
+
 local function continue_refused_pull(o,op,receipt)
     if not definite_pull_refusal(receipt) then return false end
     local active=not o.ended or o.ended=="pull_refused"
@@ -219,8 +227,10 @@ local function continue_refused_pull(o,op,receipt)
     local aim=o.rangedAim
     -- Keep the original result independently of subsequent movement/cast
     -- receipts. Reopening the goal creates new operations, never a replay.
-    o.lastRejectedPull={receipt=receipt,request=op and op.id,kind=op and op.kind or p.capability,
+    local refusal={receipt=receipt,request=op and op.id,kind=op and op.kind or p.capability,
         target=p.target_guid,spell=p.spell_id,from=op and op.from or aim and aim.from,to=op and op.to or aim and aim.to}
+    if p.capability=="approach_target" then o.lastRejectedMovement=refusal
+    else o.lastRejectedPull=refusal end
     o.operation=nil
     if not active then return true end -- cancellation/replaced scope remains authoritative
     if o.positionCheck then o.lastPositionCheck=o.positionCheck end
@@ -235,10 +245,8 @@ local function current_position_check(o,obs)
     if check and not check.superseded and check.target==o.selected and check.swing==(swing and swing.action_id) then
         if changed_pose(check.bodyPose,(obs.players or {})[o.selfGuid],o.mapId) or
            changed_pose(check.targetPose,(obs.targets or {})[o.selected],o.mapId) then return nil,true end
-        local receipt,p=check.receipt,check.receipt.payload or {}
         local view=obs.targetMovement or {}
-        if receipt.outcome=="settled_unverified" and p.phase=="dispatch_unconfirmed_no_retry" and
-           p.transport_written==false and not p.grpc_status and p.reconciliationRequired~=true and
+        if known_unwritten_position_check(check.receipt) and check.rangeUnavailable~=true and
            view.phase=="awaiting_movement_decision" and movement and movement.matches_target_request and
            movement.matches_target_request(view,o.visitId,o.selected,check.request) and
            later_revision(state.sequence,check.request.observationSequence) then
@@ -579,7 +587,7 @@ local function on_event(event,current)
             if o.pullSpellId and op.kind=="approach_target" and not payload.grpc_status and not payload.reconciliationRequired and
                outcome=="settled_unverified" and
                (payload.phase=="transport_written" and payload.transport_written==true or
-                payload.phase=="dispatch_unconfirmed_no_retry" and payload.transport_written==false) then
+                known_unwritten_position_check(event.receipt)) then
                 o.rangedAim={from=op.from,to=op.to}
             end
             if terminal[outcome] and not payload.reconciliationRequired and not
@@ -596,8 +604,7 @@ local function on_event(event,current)
                         o.positionedSwing=nil
                     end
                     o.operation=nil
-                elseif op.kind=="approach_target" and type(op.approach)=="table" and outcome=="settled_unverified" and payload.transport_written==false and
-                       payload.phase=="dispatch_unconfirmed_no_retry" then
+                elseif op.kind=="approach_target" and type(op.approach)=="table" and known_unwritten_position_check(event.receipt) then
                     -- A no-packet native range/LOS check has no later effect receipt.
                     -- Keep its outcome; only fresh exact readiness may authorize a different action.
                     o.positionCheck={target=o.selected,request=op.approach,receipt=event.receipt,swing=o.meleeStart and o.meleeStart.action_id,
@@ -1259,6 +1266,7 @@ local function valid_saved_objective(o,seen)
         (o.firstMeleeStart==nil or type(o.firstMeleeStart)=="table" and guid(o.firstMeleeStart.action_id)) and
         (o.positionedSwing==nil or o.meleeStart and o.positionedSwing==o.meleeStart.action_id) and
         (o.lastRejectedPull==nil or type(o.lastRejectedPull)=="table" and definite_pull_refusal(o.lastRejectedPull.receipt)) and
+        (o.lastRejectedMovement==nil or type(o.lastRejectedMovement)=="table" and definite_pull_refusal(o.lastRejectedMovement.receipt)) and
         (o.lastPositionCheck==nil or type(o.lastPositionCheck)=="table" and type(o.lastPositionCheck.receipt)=="table") and
         (o.openingStarted==nil or type(o.openingStarted)=="boolean") and
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
