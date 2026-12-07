@@ -2939,6 +2939,11 @@ class DirectBrain(AgentBrain):
         interrupted.entered = entered
         interrupted.waiting = getattr(cancelled, "waiting", None)
         private_context = getattr(self, '_generation_context', None) or {}
+        telemetry=getattr(self,'_generation_telemetry',None)
+        def debug_event(value):
+            if callable(telemetry):
+                try:telemetry(dict(value,atUnixMs=value.get('atUnixMs',int(time.time()*1000))))
+                except Exception:pass
         literal_command=private_context.get('literalGMCommand')
         if literal_command is not None:
             if not valid_gm_command(literal_command):raise ConversationError('One exact native GM command required')
@@ -2959,6 +2964,7 @@ class DirectBrain(AgentBrain):
                     "outcome", "reason", "httpRequests", "httpStatus", "toolCalls", "transportErrorType",
                     "initialRequestBytes", "lastRequestBytes", "requestIndex", "requestPreparedAtUnixMs", "requestPhase")
             result = {key: raw[key] for key in keys if key in raw}
+            if isinstance(raw.get('usage'),dict):result['usage']=copy.deepcopy(raw['usage'])
             if isinstance(raw.get("providerError"), dict): result["providerError"] = raw["providerError"]
             for key in ('contextOverflowRecovery','promptMeterFailure'):
                 if isinstance(raw.get(key),dict): result[key]=copy.deepcopy(raw[key])
@@ -3033,7 +3039,7 @@ class DirectBrain(AgentBrain):
                 cancelled=interrupted, request_id=self._generation['toolCustodyRequestId'], context=full_context,
                 gm_allowed=gm_authorised, chat_session_id=self._generation.get("chatSessionId"),
                 chat_cursor=str(self._generation["cursor"]) if self._generation.get("cursor") is not None else None,
-                owner_allowed=owner_authorised, receipt_root=self.state_dir,
+                owner_allowed=owner_authorised, receipt_root=self.state_dir,shell_telemetry=debug_event if callable(telemetry) else None,
                 follow_prepare=private_context.get('followPrepare'),
                 gm_owner_request=(dict(request=json.loads(encode(state['current_request'])),
                     continuationReport=json.loads(encode(private_context.get('continuationReport'))))
@@ -3103,6 +3109,7 @@ class DirectBrain(AgentBrain):
                 record["tools"].pop(0); record["omittedTools"] += 1
             record.update(childPhase="tool.dispatch", lastTool=row, actionOutcome="unknown")
             publish()  # Retain an entered/unknown operation before the callback.
+            debug_event(dict(kind='tool_start',operationId=identity,name=name,arguments=arguments))
             try:
                 if tools is not None:
                     result = tools.dispatch(name, arguments, operation_id=identity)
@@ -3125,11 +3132,13 @@ class DirectBrain(AgentBrain):
                         and (type(receipt[key]) in (bool, int) or isinstance(receipt[key], str)
                              and len(receipt[key]) <= 512)}
                 record["counts"]["failedTools"] += 1
+                debug_event(dict(kind='tool_error',operationId=identity,name=name,errorType=type(error).__name__,outcome=receipt.get('outcome','error') if isinstance(receipt,dict) else 'error'))
                 publish()
                 raise
             row["status"] = "returned"
             record["pendingTools"].remove(identity)
             record["counts"]["completedTools"] += 1
+            debug_event(dict(kind='tool_end',operationId=identity,name=name,result=result,status='returned'))
             publish()
             return result
         self._generation["stage"] = "api_request"
@@ -3157,6 +3166,7 @@ class DirectBrain(AgentBrain):
                     or not isinstance(row.get("text"), str) for row in incoming):
                 raise ConversationError("Current conversation input is invalid")
             messages = [{"role":"user", "content":row["text"]} for row in incoming]
+            debug_event(dict(kind='context_snapshot',value=dict(observations=prompt_state,publicInstructions=(self.developer_persona if developer else self.persona),ownerConsoleMessages=messages)))
             generation = self._generation
             binding = dict(provider=self.client.provider, model=self.model, baseURL=self.client.base_url,
                 sessionId=generation.get("sessionId"),
@@ -3177,6 +3187,7 @@ class DirectBrain(AgentBrain):
                 cancelled=interrupted, request_id=(private_context.get('preflightResume') or {}).get('requestId',self.last_request_id), progress=api_progress,
                 natural=True, allow_empty=allow_silent, transcript_path=transcript_path, conversation_key=conversation_key,
                 assistant_text=getattr(self, "_assistant_text", None),
+                **(dict(telemetry=debug_event) if callable(telemetry) else {}),
                 **({'preflight_resume':private_context['preflightResume']} if private_context.get('preflightResume') is not None else {}),
                 **(dict(archive_read=archive_read) if self.client.provider=='local' and
                     (self.client.local_prompt_budget_bytes is not None or self.client.local_prompt_token_limit is not None) else {}),
@@ -4874,6 +4885,7 @@ class Conversation:
         self.owner_feedback_requests=[]
         self.owner_reply_serial=0
         self.owner_reply_last=None
+        self.owner_run=None
         if self.owner_goal_path is not None:
             if not isinstance(brain,DirectBrain):raise ConversationError('External owner goals require DirectBrain')
             try:self.owner_goal=parse_goal(read_json(self.owner_goal_path),self.character_guid)
@@ -4916,6 +4928,17 @@ class Conversation:
             queued=owner_inbox.pending(self.brain.state_dir,self.inbox_binding())
             if queued:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),[r['requestId'] for r in queued],
                 'undelivered','goal_not_consuming:'+fields['ownerGoalPhase'])
+
+    def owner_debug(self,event):
+        # Diagnostic publication must never alter action custody or dispatch.
+        if not self.owner_inbox_initialized or not self.owner_goal_turn:return
+        if self.status_identity().get('coreSessionId')!=self.owner_goal['sessionId']:return
+        try:
+            if self.owner_run is None:self.owner_run=owner_inbox.RunPublisher(self.brain.state_dir,self.inbox_binding())
+            self.owner_run.emit(event)
+        except Exception:
+            try:self._status_callback(ownerRunError='diagnostic_publication_unavailable',**self.status_identity())
+            except Exception:pass
 
     def owner_feedback_waiting(self):
         if not self.owner_inbox_enabled or not self.owner_inbox_initialized:return False
@@ -5238,6 +5261,9 @@ class Conversation:
         summary={key:receipt.get(key) for key in ('requestId','sessionId','chatSessionId','selfGuid','cursor',
             'reason','childPhase','childPid','processExitCode','streamComplete','receiptStored','actionOutcome',
             'outcome','threadId','turnId','lastTool','childStarted','childReaped')}
+        api=receipt.get('api') if isinstance(receipt.get('api'),dict) else {}
+        summary['api']={key:copy.deepcopy(api[key]) for key in ('requestId','provider','requestedModel','providerReportedModel','requestIndex','usage') if key in api}
+        summary['promptMetrics']=copy.deepcopy(receipt.get('promptMetrics',{}))
         summary.update(counts=dict(receipt.get('counts',{})),
             pendingToolCount=len(receipt.get('pendingTools',[]))+receipt.get('omittedPendingTools',0),
             errorObserved=bool(receipt.get('errorEvents')),
@@ -5388,11 +5414,22 @@ class Conversation:
         previous_context=getattr(self.brain,'_generation_context',None)
         previous_progress=getattr(self.brain,'_generation_progress',None)
         previous_assistant_text=getattr(self.brain,'_assistant_text',None)
+        previous_telemetry=getattr(self.brain,'_generation_telemetry',None)
         if isinstance(self.brain,AgentBrain):
             self.brain._generation_context=context
             self.brain._generation_progress=lambda receipt:self.publish_brain_evidence(context,previous_request,receipt,'brainProgress')
         if isinstance(self.brain, DirectBrain):
             request = state.get("current_request", {})
+            if self.owner_inbox_enabled and request.get('source')=='external_owner' and self.owner_goal_turn:
+                try:
+                    if self.owner_run is None:self.owner_run=owner_inbox.RunPublisher(self.brain.state_dir,self.inbox_binding())
+                    selected=self.brain.model_selection()
+                    self.owner_run.start(self.owner_goal_turn,dict(purpose=self.owner_goal['purpose'],originalRequestRef=self.owner_goal['originalRequestRef'],
+                        model=dict(provider=selected.get('provider'),identifier=selected.get('requestedModel'),reportedModel=selected.get('providerReportedModel')),
+                        limits=dict(promptTokenLimit=self.brain.local_prompt_limits.get('local_prompt_token_limit'),outputTokenLimit=self.brain.local_prompt_limits.get('local_output_token_limit'),contextCapacityTokens=None)))
+                    self.brain._generation_telemetry=self.owner_debug
+                    self.status(ownerRunId=self.owner_goal_turn)
+                except Exception:self.owner_debug(dict(kind='diagnostic_error',errorType='publication_unavailable'))
             def assistant_text(text):
                 if self.stopped(): raise Stopped("Conversation stop requested")
                 if cancelled() or not self.same_body(): raise OwnerInputPending("Fresh owner input is waiting")
@@ -5431,6 +5468,7 @@ class Conversation:
                 self.brain._generation_context=previous_context
                 self.brain._generation_progress=previous_progress
                 self.brain._assistant_text=previous_assistant_text
+                self.brain._generation_telemetry=previous_telemetry
 
     def same_body(self, *, timeout=None):
         if not self.session_id:
@@ -5587,6 +5625,7 @@ class Conversation:
             self.owner_goal_turn=None
             self.status(ownerGoalPlannerPhase='original_turn_retained',ownerGoalPlannerRequest=planner['id']);return False
         started=False
+        run_outcome='not_started'
         feedback_ids=[row['requestId'] for row in feedback]
         self.owner_feedback_requests=feedback_ids;self.owner_reply_serial=0;self.owner_reply_last=None
         try:
@@ -5616,6 +5655,7 @@ class Conversation:
             if response['text'] and owner_inbox.natural_text(response['text'])!=self.owner_reply_last:self.owner_reply(response['text'])
             if not current_turn():raise OwnerInputPending('External goal was interrupted by newer owner input or scope')
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'model_returned')
+            run_outcome='completed'
             if current_turn():
                 value=dict(task='goal_planner_result',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
                     sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],plannerRequestId=planner['id'],outcome='returned')
@@ -5623,14 +5663,17 @@ class Conversation:
             if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'processed',key)
             self.status(phase='listening',ownerGoalPlannerPhase='returned',ownerGoalPlannerRequest=planner['id'])
         except (Stopped,OwnerInputPending):
+            run_outcome='interrupted' if started else 'not_started'
             if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'interrupted' if started else 'unknown',key)
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
             raise
         except Exception:
+            run_outcome='unknown' if started else 'not_started'
             if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'unknown',key)
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
             raise
         finally:
+            self.owner_debug(dict(kind='run_end',outcome=run_outcome))
             self.owner_goal_turn=None;self.owner_feedback_requests=[]
         return True
 

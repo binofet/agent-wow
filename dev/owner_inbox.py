@@ -295,7 +295,202 @@ def public_view(state_dir):
             reason = failure.get('reason')
             if isinstance(reason, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', reason):
                 activity['error'] = reason
+            run={}
+            if (folder/'run.json').exists():
+                observed=_json(folder/'run.json')
+                if observed.get('binding')==_binding(folder):run={k:v for k,v in observed.items() if k!='binding'}
             return dict(binding=binding, messages=list(messages.values()), activity=activity,
-                status=dict(running=running, phase=phase))
+                status=dict(running=running, phase=phase),run=run)
     except InboxError as error:
         return dict(empty, activity=dict(phase='unavailable', tools=[], error=str(error)))
+
+# Read-only run diagnostics share the existing private captain directory. They
+# never reserve, authorize, replay or settle a model/game operation.
+RUN_TIMELINE_BYTES = 256 * 1024
+RUN_TIMELINE_EVENTS = 200
+RUN_TEXT_CHARS = 32768
+_PRIVATE_KEYS = re.compile(r'password|passwd|secret|credential|authorization|apikey|accesstoken|refreshtoken|cookie|privatechat|whisper|chathistory|recentchat|rawpayload|processenv|privateprovider', re.I)
+
+
+def _safe_text(value):
+    if re.search(r'(?i)[\"\'](?:senderGuid|chatType|channel)[\"\']\s*:',value) and re.search(r'[\"\']text[\"\']\s*:',value):return '[redacted private game chat]'
+    value=re.sub(r'(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+',r'\1[redacted]',value)
+    value=re.sub(r'(?i)(["\']?(?:password|passwd|api[_-]?key|access[_-]?token|secret|authorization)["\']?\s*[:=]\s*)["\']?[^\s,"\'\n}]+',r'\1[redacted]',value)
+    value=re.sub(r'\b(?:sk-[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]{12,})\b','[redacted]',value)
+    return re.sub(r'(?im)^.*\b(?:WHISPER|CHAT_MSG_[A-Z_]+)\b.*$','[redacted private game chat]',value)
+
+
+def _display_value(value, *, budget=65536, string_limit=RUN_TEXT_CHARS):
+    remaining=[budget];redactions=[];omissions=[]
+    def visit(item,path,depth=0):
+        if depth>10 or remaining[0]<=0:
+            if len(omissions)<64:omissions.append(path)
+            return '[omitted: display bound]'
+        if item is None or type(item) in (bool,int,float):return item
+        if isinstance(item,str):
+            safe=_safe_text(item)
+            if safe!=item and len(redactions)<64:redactions.append(path)
+            keep=min(string_limit,max(0,remaining[0]));remaining[0]-=min(len(safe),keep)
+            if len(safe)>keep:
+                if len(omissions)<64:omissions.append(path)
+                return safe[:keep]+'\n[omitted: display bound]'
+            return safe
+        if isinstance(item,list):
+            result=[visit(v,path+'['+str(n)+']',depth+1) for n,v in enumerate(item[:256])]
+            if len(item)>256:
+                result.append('[omitted: display bound]')
+                if len(omissions)<64:omissions.append(path)
+            return result
+        if isinstance(item,dict):
+            keys={re.sub('[^a-z0-9]','',str(k).lower()) for k in item}
+            if 'text' in keys and ('senderguid' in keys or 'chattype' in keys or 'channel' in keys):
+                if len(redactions)<64:redactions.append(path)
+                return '[redacted private game chat]'
+            result={}
+            for n,(key,v) in enumerate(item.items()):
+                if n>=256:
+                    result['displayOmitted']='remaining fields'
+                    if len(omissions)<64:omissions.append(path)
+                    break
+                if not isinstance(key,str):continue
+                normal=re.sub('[^a-z0-9]','',key.lower())
+                if _PRIVATE_KEYS.search(normal) or normal in ('chat','headers','environment','env','rawclient','clienthandle','rpcclient'):
+                    result[key]='[redacted]'
+                    if len(redactions)<64:redactions.append(path+'.'+key)
+                else:result[key]=visit(v,path+'.'+key,depth+1)
+            return result
+        if len(omissions)<64:omissions.append(path)
+        return '[omitted: non-JSON value]'
+    return visit(value,'$'),redactions,omissions
+
+
+def _write_run_json(folder,name,value):
+    import tempfile
+    fd,temp=tempfile.mkstemp(prefix='.run-',dir=folder)
+    try:
+        with os.fdopen(fd,'w') as stream:
+            json.dump(value,stream,ensure_ascii=False,separators=(',',':'));stream.write('\n')
+            stream.flush();os.fsync(stream.fileno())
+        target=folder/name
+        if target.is_symlink():raise InboxError('private_inbox_file_required')
+        os.replace(temp,target)
+        directory=os.open(folder,os.O_RDONLY|os.O_DIRECTORY)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+    finally:
+        if os.path.exists(temp):os.unlink(temp)
+
+
+def _context_name(run_id):
+    import hashlib
+    if not isinstance(run_id,str) or not 1<=len(run_id)<=256:raise InboxError('run_identity_required')
+    return 'context-'+hashlib.sha256(run_id.encode()).hexdigest()+'.json'
+
+
+class RunPublisher:
+    """Single captain's diagnostic writer; streamed updates coalesce at 250ms."""
+    def __init__(self,state_dir,binding):
+        if not _valid_binding(binding):raise InboxError('exact_captain_binding_required')
+        self.state_dir=state_dir;self.binding=dict(binding);self.last_flush=0;self.sequence=0
+        self.data=dict(id=None,phase='unavailable',context={},usage={},timeline=[],omittedEvents=0)
+        with _store(state_dir) as (_,folder):
+            if (folder/'run.json').exists():
+                prior=_json(folder/'run.json')
+                if prior.get('binding')==binding and isinstance(prior.get('timeline'),list):
+                    self.data=prior;self.sequence=prior.get('newestSequence',0)
+        self.requests={};self.stream_text={};self.protected_operations=set()
+    def start(self,run_id,context):
+        _context_name(run_id)
+        self.data.update(id=run_id,phase='running',context=_display_value(context)[0],usage={})
+        self.requests={};self.stream_text={};self.protected_operations=set()
+        self.emit(dict(kind='run_start',atUnixMs=int(time.time()*1000)))
+    def context_snapshot(self,value):
+        safe,redactions,omissions=_display_value(value,budget=1024*1024,string_limit=65536)
+        text=json.dumps(safe,ensure_ascii=False,indent=2)
+        record=dict(binding=self.binding,runId=self.data['id'],source='captain_prepared_input',text=text,
+            redactions=redactions,omissions=omissions,snapshotBytes=len(text.encode()))
+        with _store(self.state_dir) as (_,folder):_write_run_json(folder,_context_name(self.data['id']),record)
+        self.data['context']['snapshot']=dict(runId=self.data['id'],available=True,bytes=record['snapshotBytes'],chars=len(text),
+            redactionCount=len(redactions),omissionCount=len(omissions))
+        self.flush()
+    def emit(self,event):
+        if not isinstance(event,dict) or not isinstance(event.get('kind'),str):return
+        if event['kind']=='context_snapshot':self.context_snapshot(event.get('value'));return
+        allowed=('kind','atUnixMs','requestId','requestIndex','operationId','name','arguments','result','command','cwd','pid',
+            'stream','text','offsetBytes','outcome','exitStatus','exitCode','status','source','usage','rawUsage','tokens',
+            'configuredInputLimit','actualModelCapacity','contextUsedTokens','configuredLimitTokens','contextWindowTokens','tokenCountKnown','payloadBytes','payloadSHA256','turnTokens','usageReports','httpRequests','inputTokens','outputTokens','totalTokens','finishReason','model','bytes','errorType')
+        row={k:event[k] for k in allowed if k in event}
+        operation=event.get('operationId')
+        if isinstance(operation,str):row['toolId']=operation
+        if event['kind']=='tool_start':
+            args=event.get('arguments') if isinstance(event.get('arguments'),dict) else {}
+            command=args.get('command','')
+            if event.get('name')=='chat_read' or isinstance(command,str) and re.search(r'(?i)(?:\.ssh/|\.aws/|\.gnupg/|credentials|private[-_]?chat|buddy-chat|/proc/[^ ]*/environ|os\.environ|\bprintenv\b)',command):
+                self.protected_operations.add(operation)
+        if operation in self.protected_operations:
+            for key in ('arguments','result','command','stdout','stderr','text'):
+                if key in row:row[key]='[redacted protected tool payload]'
+            row['redacted']=True
+        row,redactions,omissions=_display_value(row,budget=65536)
+        row.update(runId=self.data['id'],atUnixMs=event.get('atUnixMs') if type(event.get('atUnixMs')) is int else int(time.time()*1000))
+        if redactions:row['redactions']=redactions
+        if omissions:row['omissions']=omissions
+        stream=row['kind'] in ('provider_reasoning','provider_text','shell_output')
+        previous=self.data['timeline'][-1] if self.data['timeline'] else None
+        same=stream and previous and all(previous.get(k)==row.get(k) for k in ('kind','runId','requestId','requestIndex','operationId','stream'))
+        if same and len(previous.get('text',''))+len(row.get('text',''))<=RUN_TEXT_CHARS:
+            raw=self.stream_text.get(previous['id'],previous.get('text',''))+(row.get('text','') if operation in self.protected_operations else event.get('text',''))
+            self.stream_text[previous['id']]=raw[:RUN_TEXT_CHARS]
+            previous['text']=_safe_text(self.stream_text[previous['id']]);previous['lastAtUnixMs']=row['atUnixMs']
+            previous['chunks']=previous.get('chunks',1)+1
+        else:
+            self.sequence+=1;row.update(id=str(self.sequence),sequence=self.sequence)
+            self.data['timeline'].append(row)
+            if stream:self.stream_text[row['id']]=(row.get('text','') if operation in self.protected_operations else event.get('text',''))[:RUN_TEXT_CHARS]
+        if row['kind']=='provider_request':
+            index=str(row.get('requestIndex',row.get('requestId','unknown')))
+            self.requests.setdefault(index,{})
+            self.data['usage']['lastRequest']=dict(inputTokens=None,outputTokens=None,totalTokens=None,requestIndex=row.get('requestIndex'),source='provider',status='pending')
+        if row['kind']=='provider_usage':
+            usage=row.get('tokens') if isinstance(row.get('tokens'),dict) else row.get('usage') if isinstance(row.get('usage'),dict) else {}
+            for key in ('inputTokens','outputTokens','totalTokens'):
+                if type(row.get(key)) is int:usage[key]=row[key]
+            usage={k:v for k,v in usage.items() if k in ('inputTokens','outputTokens','totalTokens','cachedInputTokens','reasoningOutputTokens') and type(v) is int and v>=0}
+            index=str(row.get('requestIndex',row.get('requestId','unknown')))
+            self.requests[index]=usage
+            totals={k:sum(r[k] for r in self.requests.values() if k in r) if any(k in r for r in self.requests.values()) else None for k in ('inputTokens','outputTokens','totalTokens')}
+            latest={key:usage.get(key) if type(usage.get(key)) is int and usage[key]>=0 else None for key in ('inputTokens','outputTokens','totalTokens','cachedInputTokens','reasoningOutputTokens')}
+            self.data['usage'].update(lastRequest=dict(latest,requestIndex=row.get('requestIndex'),source=row.get('source','provider')),
+                turnTotals=dict(totals,coveredRequests=len(self.requests),complete=all({'inputTokens','outputTokens','totalTokens'}<=set(r) for r in self.requests.values())))
+        if self.requests:
+            totals={k:sum(r[k] for r in self.requests.values() if k in r) if any(k in r for r in self.requests.values()) else None for k in ('inputTokens','outputTokens','totalTokens')}
+            self.data['usage']['turnTotals']=dict(totals,coveredRequests=sum(bool(r) for r in self.requests.values()),observedRequests=len(self.requests),complete=all({'inputTokens','outputTokens','totalTokens'}<=set(r) for r in self.requests.values()))
+        if row['kind']=='provider_usage' and isinstance(row.get('turnTokens'),dict):
+            self.data['usage']['turnTotals']=dict({k:v if type(v) is int and v>=0 else None for k,v in row['turnTokens'].items() if k in ('inputTokens','outputTokens','totalTokens','cachedInputTokens','reasoningOutputTokens')},source='provider_reported',coveredRequests=row.get('usageReports'),observedRequests=row.get('httpRequests'),complete=type(row.get('usageReports')) is int and row.get('usageReports')==row.get('httpRequests') and all(type(row['turnTokens'].get(k)) is int for k in ('inputTokens','outputTokens','totalTokens')))
+        if row['kind']=='provider_context':
+            tokens=row.get('contextUsedTokens',row.get('tokens'));limit=row.get('configuredLimitTokens',row.get('configuredInputLimit'));capacity=row.get('contextWindowTokens',row.get('actualModelCapacity'))
+            self.data['usage']['context']=dict(tokens=tokens,configuredInputLimit=limit,actualModelCapacity=capacity,source=row.get('source'),tokenCountKnown=row.get('tokenCountKnown',type(tokens) is int),payloadBytes=row.get('payloadBytes'))
+            self.data['usage']['context']['fill']=tokens/limit if type(tokens) is int and type(limit) is int and limit>0 else None
+        if row['kind']=='run_end':self.data['phase']=row.get('outcome','unknown')
+        while len(self.data['timeline'])>RUN_TIMELINE_EVENTS or len(json.dumps(self.data['timeline'],ensure_ascii=False).encode())>RUN_TIMELINE_BYTES:
+            removed=self.data['timeline'].pop(0);self.stream_text.pop(removed['id'],None);self.data['omittedEvents']+=1
+        if not stream or time.monotonic()-self.last_flush>=.25:self.flush()
+    def flush(self):
+        self.data.update(binding=self.binding,newestSequence=self.sequence,
+            oldestSequence=self.data['timeline'][0]['sequence'] if self.data['timeline'] else self.sequence,
+            hasEarlier=self.data['omittedEvents']>0)
+        with _store(self.state_dir) as (_,folder):_write_run_json(folder,'run.json',self.data)
+        self.last_flush=time.monotonic()
+
+
+def public_context(state_dir,run_id,offset=0,limit=16384):
+    if type(offset) is not int or offset<0 or type(limit) is not int or not 1<=limit<=65536:
+        raise InboxError('invalid_context_page')
+    with _store(state_dir) as (_,folder):
+        record=_json(folder/_context_name(run_id))
+        if record.get('binding')!=_binding(folder) or record.get('runId')!=run_id:raise InboxError('context_binding_changed')
+        text=record.get('text')
+        if not isinstance(text,str):raise InboxError('invalid_context_snapshot')
+        end=min(offset+limit,len(text))
+        return dict(runId=run_id,source='captain_prepared_input',offset=offset,nextOffset=end,totalChars=len(text),
+            snapshotBytes=record['snapshotBytes'],text=text[offset:end],hasMore=end<len(text),redactions=record['redactions'],omissions=record['omissions'])

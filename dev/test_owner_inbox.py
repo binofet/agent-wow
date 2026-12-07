@@ -102,6 +102,75 @@ class OwnerInboxTests(unittest.TestCase):
         self.publish(ownerGoalPhase='completing')
         with self.assertRaisesRegex(inbox.InboxError,'not_accepting'):self.submit()
         self.assertEqual(inbox.pending(self.state,self.binding),[])
+    def test_run_timeline_usage_and_lazy_actual_context_are_safely_projected(self):
+        publisher=inbox.RunPublisher(self.state,self.binding)
+        publisher.start('run-one',dict(purpose='Actual purpose',model=dict(identifier='actual-model')))
+        publisher.emit(dict(kind='context_snapshot',value=dict(mission='Actual purpose',actor=dict(guid='91',health=2557),
+            privateChat=[dict(senderGuid='3',text='PRIVATE_GAME_CHAT')],authorization='Bearer SECRET_TOKEN',
+            ownerConsoleMessages=[dict(role='user',text='Owner question')],publicInstructions='Actual instruction')))
+        publisher.emit(dict(kind='tool_start',operationId='original-operation',name='shell_execute',arguments=dict(command='printf hello')))
+        publisher.emit(dict(kind='shell_output',operationId='original-operation',stream='stdout',text='hello'))
+        publisher.emit(dict(kind='provider_usage',requestIndex=1,source='provider',usage=dict(inputTokens=123,outputTokens=7,totalTokens=130)))
+        publisher.emit(dict(kind='provider_context',tokens=123,configuredInputLimit=1000,actualModelCapacity=None,source='exact_prompt_meter'))
+        publisher.emit(dict(kind='run_end',outcome='completed'))
+        run=inbox.public_view(self.state)['run']
+        self.assertEqual([r['kind'] for r in run['timeline']],['run_start','tool_start','shell_output','provider_usage','provider_context','run_end'])
+        self.assertEqual(run['usage']['lastRequest']['inputTokens'],123)
+        self.assertEqual(run['usage']['context']['fill'],.123)
+        self.assertIsNone(run['usage']['context']['actualModelCapacity'])
+        page=inbox.public_context(self.state,'run-one',0,64)
+        self.assertTrue(page['hasMore']);self.assertEqual(len(page['text']),64)
+        full=inbox.public_context(self.state,'run-one',0,65536)
+        self.assertIn('2557',full['text']);self.assertIn('Owner question',full['text'])
+        self.assertNotIn('PRIVATE_GAME_CHAT',full['text']);self.assertNotIn('SECRET_TOKEN',full['text'])
+        self.assertGreater(len(full['redactions']),0)
+    def test_run_debug_absence_is_unknown_and_stream_updates_are_coalesced(self):
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('run-two',{})
+        self.assertEqual(inbox.public_view(self.state)['run']['usage'],{})
+        for word in ('provider ', 'supplied ', 'reasoning'):
+            publisher.emit(dict(kind='provider_reasoning',requestId='real-provider-turn',source='provider',text=word))
+        publisher.emit(dict(kind='shell_exit',operationId='original-shell',exitStatus=0,outcome='completed'))
+        run=inbox.public_view(self.state)['run'];thought=[r for r in run['timeline'] if r['kind']=='provider_reasoning']
+        self.assertEqual(len(thought),1);self.assertEqual(thought[0]['text'],'provider supplied reasoning')
+        self.assertEqual(thought[0]['chunks'],3)
+        self.assertEqual(run['phase'],'running')
+        with self.assertRaises(inbox.InboxError):inbox.public_context(self.state,'run-two',-1,100)
+    def test_run_protected_payloads_and_split_secrets_never_enter_public_timeline(self):
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('protected-run',{})
+        publisher.emit(dict(kind='tool_start',operationId='chat-op',name='chat_read',arguments={}))
+        publisher.emit(dict(kind='tool_end',operationId='chat-op',result=dict(text='PRIVATE_CHAT_BODY')))
+        publisher.emit(dict(kind='tool_start',operationId='private-shell',name='shell_execute',arguments=dict(command='cat .ssh/id_test')))
+        publisher.emit(dict(kind='shell_output',operationId='private-shell',stream='stdout',text='PRIVATE_CREDENTIAL_BODY'))
+        publisher.emit(dict(kind='provider_reasoning',requestId='provider',source='provider',text='Authorization: Bearer first'))
+        publisher.emit(dict(kind='provider_reasoning',requestId='provider',source='provider',text='secondthird'))
+        publisher.flush()
+        public=json.dumps(inbox.public_view(self.state)['run'])
+        for secret in ('PRIVATE_CHAT_BODY','PRIVATE_CREDENTIAL_BODY','firstsecondthird'):self.assertNotIn(secret,public)
+        self.assertIn('redacted',public)
+    def test_provider_usage_missing_reports_remain_unknown_not_zero(self):
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('usage-run',{})
+        publisher.emit(dict(kind='provider_request',requestIndex=1))
+        publisher.emit(dict(kind='provider_usage',requestIndex=1,tokens=dict(inputTokens=7,outputTokens=2,totalTokens=9),
+            turnTokens=dict(inputTokens=7,outputTokens=2,totalTokens=9,cachedInputTokens=None,reasoningOutputTokens=None),usageReports=1,httpRequests=1))
+        first=inbox.public_view(self.state)['run']['usage']
+        self.assertEqual(first['turnTotals']['inputTokens'],7);self.assertTrue(first['turnTotals']['complete'])
+        self.assertIsNone(first['turnTotals']['cachedInputTokens'])
+        publisher.emit(dict(kind='provider_request',requestIndex=2))
+        pending=inbox.public_view(self.state)['run']['usage']
+        self.assertIsNone(pending['lastRequest']['inputTokens']);self.assertFalse(pending['turnTotals']['complete'])
+        publisher.emit(dict(kind='provider_usage',requestIndex=2,tokens=dict(inputTokens=None,outputTokens=None,totalTokens=None),
+            turnTokens=dict(inputTokens=None,outputTokens=None,totalTokens=None),usageReports=1,httpRequests=2))
+        self.assertIsNone(inbox.public_view(self.state)['run']['usage']['turnTotals']['inputTokens'])
+    def test_run_total_display_budget_is_explicit_and_context_cannot_cross_binding(self):
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('bounded-run',{})
+        publisher.context_snapshot(dict(actor={'guid':'91'},publicInstructions='x'*70000))
+        for index in range(30):publisher.emit(dict(kind='tool_end',operationId=str(index),result='y'*32768))
+        run=inbox.public_view(self.state)['run']
+        self.assertLessEqual(len(json.dumps(run['timeline'],ensure_ascii=False).encode()),inbox.RUN_TIMELINE_BYTES)
+        self.assertTrue(run['hasEarlier']);self.assertGreater(run['omittedEvents'],0)
+        self.assertTrue(inbox.public_context(self.state,'bounded-run')['omissions'])
+        inbox.initialize(self.state,dict(self.binding,sessionId='aw-replacement'))
+        with self.assertRaisesRegex(inbox.InboxError,'binding_changed'):inbox.public_context(self.state,'bounded-run')
     def test_invalid_prompt_and_request_are_not_journaled(self):
         for text in ('','   ','x'*32769):
             with self.assertRaises(inbox.InboxError):self.submit(text)
