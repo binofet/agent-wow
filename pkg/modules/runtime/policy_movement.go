@@ -42,6 +42,7 @@ type policyMovement struct {
 	detail         string
 	approachBound  bool
 	approachReady  bool
+	approachMoving bool
 	reconciliation bool
 }
 
@@ -235,6 +236,7 @@ func (op *policySpell) observeApproachResult(req proto.Message, state *actionsv1
 	}
 	op.movement.approachBound = true
 	op.movement.approachReady = v.Ready
+	op.movement.approachMoving = state.Moving
 	op.movement.phase = v.Phase
 	op.movement.reconciliation = state.MotionUnconfirmed
 }
@@ -248,6 +250,15 @@ func (op *policySpell) approachRefusedBeforeWrite() bool {
 		return true
 	}
 	return false
+}
+
+// A complete native reply can observe a prior stride between checkpoints.
+// Nothing entered this dispatch's packet callback, so its lack of a new write
+// is known. It neither retires another action nor confirms physical arrival.
+func (op *policySpell) approachCheckpointWithoutWrite() bool {
+	m := op.movement
+	return m != nil && m.approachBound && m.approachMoving && !m.approachReady && m.phase == "approaching" &&
+		!op.attempted && !op.written && !m.unknown && !m.reconciliation
 }
 
 func routeScopeBound(scope *modv1.TransportScope) bool {
