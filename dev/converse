@@ -5527,7 +5527,7 @@ class Conversation:
             return True
         except (ConversationError,GoalError):return False
 
-    def owner_goal_event(self,value,key):
+    def owner_goal_event(self,value,key,timeout=None):
         # Reuse the maintained fsync-before-entry once journal. A lost send
         # acknowledgement never licenses replay of this original delivery.
         goal=self.owner_goal;folder=Path(self.brain.state_dir)/'external-goal-deliveries'
@@ -5539,7 +5539,7 @@ class Conversation:
             methods=[*native.get('methods',[]),*native.get('hostMethods',[])]
             if not any(row.get('name')=='session.send_event' and row.get('effect')=='mutation' for row in methods):
                 finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'not_started');return 'policy_input_unavailable'
-            result=self.rpc.call('session.send_event',dict(sessionId=goal['sessionId'],characterGuid=goal['selfGuid'],kind='command',value=value))
+            result=self.rpc.call('session.send_event',dict(sessionId=goal['sessionId'],characterGuid=goal['selfGuid'],kind='command',value=value),**(dict(timeout=timeout) if timeout is not None else {}))
             if (result.get('status')!='queued' or result.get('sessionId')!=goal['sessionId'] or
                     str(result.get('characterGuid'))!=goal['selfGuid'] or integer(result.get('sequence',0))<=0):
                 raise ConversationError('External goal input acknowledgement is unconfirmed')
@@ -5548,6 +5548,49 @@ class Conversation:
         except Exception:
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown')
             raise
+
+    def handoff_returned_owner_feedback(self,output=None):
+        # A known completed owner conversation is a new factual purpose input,
+        # never a returned result for an earlier UNKNOWN Lua planner turn.
+        try:
+            goal=self.owner_goal
+            if not self.owner_inbox_enabled or not self.owner_inbox_initialized or not self.owner_goal_turn:return False
+            if not self.external_goal_current(self.character_guid,goal['sessionId'],self.rpc.url,self.owner_goal_turn):return False
+            if output is None:
+                view=self.rpc.call('session.policy_state',dict(sessionId=goal['sessionId'],characterGuid=goal['selfGuid']),timeout=.5)
+                if view.get('sessionId')!=goal['sessionId'] or str(view.get('characterGuid'))!=goal['selfGuid']:return False
+                output=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent')
+            expected=dict(id=goal['id'],sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],originalRequestRef=goal['originalRequestRef'],originalRequestSHA256=goal['originalRequestSHA256'])
+            if not isinstance(output,dict) or any(output.get(k)!=v for k,v in expected.items()) or output.get('phase')!='planning':return False
+            planner=output.get('plannerRequest')
+            if not isinstance(planner,dict) or not isinstance(planner.get('id'),str):return False
+            claims=mission_fault_attempts(Path(self.brain.state_dir)/'external-goal-turns',self.character_guid,self.rpc.url)
+            if not any(row['key']==request_key(goal,planner['id']) for row in claims):return False
+            prompts={};states={}
+            with owner_inbox._store(self.brain.state_dir) as (_,folder):
+                for row in owner_inbox._events(folder):
+                    if row['binding']!=self.inbox_binding():continue
+                    if row['kind']=='prompt':prompts[row['requestId']]=dict(id=row['requestId'],sequence=row['sequence'])
+                    elif row['kind']=='prompt_state':states[row['requestId']]=row
+            returned=[]
+            for request_id,meta in prompts.items():
+                state=states.get(request_id,{})
+                key=request_key(goal,'owner-inbox:'+request_id)
+                if state.get('status')=='processed' and state.get('turnKey')==key and any(r['key']==key and r.get('outcome')=='model_returned' for r in claims):returned.append(meta)
+            if not returned:return False
+            latest=max(returned,key=lambda row:row['sequence']);observed=output.get('feedback') or {}
+            sequence=observed.get('sequence')
+            if isinstance(sequence,str) and sequence.isdecimal() and int(sequence)>=latest['sequence']:return False
+            value=dict(task='goal_feedback',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],feedbackId=latest['id'],feedbackSequence=str(latest['sequence']))
+            outcome=self.owner_goal_event(value,request_key(goal,'feedback-returned:'+latest['id']),timeout=.5)
+            self.status(ownerFeedbackHandoff=outcome,ownerFeedbackHandoffId=latest['id'])
+            return outcome=='queued'
+        except Exception:
+            # Metadata visibility/delivery cannot undo a known conversation or
+            # authorize replay of either the old model turn or this delivery.
+            try:self.status(ownerFeedbackHandoff='unconfirmed')
+            except Exception:pass
+            return False
 
     def stop_owner_goal(self,reason):
         if self.owner_goal is None:return
@@ -5636,8 +5679,9 @@ class Conversation:
         if not self.same_body(timeout=.5):self.stop_owner_goal('newer_owner_input_or_chat_boundary');return False
         if reserve_mission_fault(folder,self.character_guid,self.rpc.url,key)!='reserved':
             if feedback:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),[r['requestId'] for r in feedback],'unknown',key)
+            handed_off=not feedback and self.handoff_returned_owner_feedback(output)
             self.owner_goal_turn=None
-            self.status(ownerGoalPlannerPhase='original_turn_retained',ownerGoalPlannerRequest=planner['id']);return False
+            self.status(ownerGoalPlannerPhase='original_turn_retained',ownerGoalPlannerRequest=planner['id']);return handed_off
         started=False
         run_outcome='not_started'
         feedback_ids=[row['requestId'] for row in feedback]
@@ -5681,7 +5725,9 @@ class Conversation:
                 value=dict(task='goal_planner_result',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
                     sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],plannerRequestId=planner['id'],outcome='returned')
                 self.owner_goal_event(value,request_key(goal,'returned:'+planner['id']))
-            if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'processed',key)
+            if feedback_ids:
+                owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'processed',key)
+                self.handoff_returned_owner_feedback()
             self.status(phase='listening',ownerGoalPlannerPhase='returned',ownerGoalPlannerRequest=planner['id'])
         except (Stopped,OwnerInputPending):
             run_outcome='interrupted' if started else 'not_started'

@@ -197,6 +197,66 @@ class OwnerInboxConversationTests(unittest.TestCase):
             claims=[r for file in folder.rglob('*.json') for r in converse.read_json(file).get('claims',[])]
             self.assertEqual(next(r for r in claims if r['key']==original_key)['outcome'],'not_started')
             self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+    def retained_planner(self,loop):
+        key=converse.request_key(loop.owner_goal,'goal:dm-purpose:1')
+        folder=self.state/'external-goal-turns'
+        self.assertEqual(converse.reserve_mission_fault(folder,4,self.rpc.url,key),'reserved')
+        converse.finish_mission_fault(folder,4,self.rpc.url,key,'unknown')
+        return key
+    def test_known_returned_owner_feedback_advances_fresh_lua_planner_without_replaying_unknown(self):
+        with fixture.FakeHTTP([fixture.spoken('Known owner reply.'),fixture.chat(('next-plan','policy_input',dict(value=self.plan(2,'fresh-child')))),fixture.spoken('Fresh continuation.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();old=self.retained_planner(loop)
+            receipt=self.submit('Continue the same purpose after answering.')
+            loop.service_owner_goal()
+            self.assertEqual(self.rpc.goal['plannerRequest']['id'],'goal:dm-purpose:2')
+            self.assertEqual(self.rpc.goal['feedback']['id'],receipt['requestId'])
+            self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'processed')
+            loop.service_owner_goal();self.assertEqual(self.rpc.goal['child']['id'],'fresh-child')
+            rows=converse.mission_fault_attempts(self.state/'external-goal-turns',4,self.rpc.url)
+            self.assertEqual(next(r for r in rows if r['key']==old)['outcome'],'unknown')
+            self.assertEqual(len(http.requests),3);self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+    def test_already_returned_f29_prompt_reconciles_one_metadata_handoff(self):
+        with fixture.FakeHTTP([fixture.spoken('Already returned owner reply.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();old=self.retained_planner(loop)
+            receipt=self.submit('Original completed owner input.')
+            handoff=loop.handoff_returned_owner_feedback;loop.handoff_returned_owner_feedback=lambda output=None:False
+            loop.service_owner_goal();self.assertEqual(self.rpc.goal['plannerRequest']['id'],'goal:dm-purpose:1')
+            loop.handoff_returned_owner_feedback=handoff
+            self.assertTrue(loop.service_owner_goal())
+            self.assertEqual(self.rpc.goal['plannerRequest']['id'],'goal:dm-purpose:2')
+            before=len(self.rpc.commands)
+            self.assertFalse(handoff(self.rpc.goal));self.assertEqual(len(self.rpc.commands),before)
+            key=converse.request_key(loop.owner_goal,'feedback-returned:'+receipt['requestId'])
+            deliveries=converse.mission_fault_attempts(self.state/'external-goal-deliveries',4,self.rpc.url)
+            self.assertEqual(next(r for r in deliveries if r['key']==key)['outcome'],'model_returned')
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+    def test_unknown_metadata_delivery_never_undoes_known_reply_or_replays_after_recreation(self):
+        with fixture.FakeHTTP([fixture.spoken('A known returned conversation.')]) as http:
+            loop=self.loop(http);loop.service_owner_goal();self.retained_planner(loop)
+            receipt=self.submit('Keep this known conversation result.')
+            original=self.rpc.call;attempts=[]
+            def lost(method,params,timeout=None):
+                if method=='session.send_event' and params['value']['task']=='goal_feedback':
+                    attempts.append(copy.deepcopy(params));raise converse.ConversationError('fixture lost metadata reply')
+                return original(method,params,timeout=timeout)
+            self.rpc.call=lost;loop.service_owner_goal()
+            self.assertEqual(len(attempts),1);self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'processed')
+            returned_key=converse.request_key(loop.owner_goal,'owner-inbox:'+receipt['requestId'])
+            rows=converse.mission_fault_attempts(self.state/'external-goal-turns',4,self.rpc.url)
+            self.assertEqual(next(r for r in rows if r['key']==returned_key)['outcome'],'model_returned')
+            goal=copy.deepcopy(self.rpc.goal);self.host_lock.close();second=self.loop(http);self.rpc.goal=goal
+            self.assertFalse(second.service_owner_goal());self.assertEqual(len(http.requests),1)
+            self.assertEqual(self.rpc.commands,[])
+            self.assertEqual(len(attempts),1);self.assertEqual(inbox.public_view(self.state)['messages'][0]['status'],'processed')
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
+    def test_processed_prompt_without_matching_known_model_return_cannot_create_handoff(self):
+        with fixture.FakeHTTP([]) as http:
+            loop=self.loop(http);loop.service_owner_goal();self.retained_planner(loop)
+            receipt=self.submit('Only journal metadata is insufficient.')
+            inbox.mark(self.state,loop.inbox_binding(),[receipt['requestId']],'processed','unproven-turn')
+            before=len(self.rpc.commands)
+            self.assertFalse(loop.service_owner_goal());self.assertEqual(len(self.rpc.commands),before)
+            self.assertEqual(http.requests,[])
     def test_explicit_cancel_cannot_be_revived_by_feedback(self):
         with fixture.FakeHTTP([]) as http:
             loop=self.loop(http);loop.service_owner_goal();self.submit('New feedback must not revive a canceled purpose.')
