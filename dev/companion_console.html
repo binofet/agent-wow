@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Qwen · Party captain</title>
+  <style nonce="__CONSOLE_NONCE__">
+    :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,sans-serif;background:#111518;color:#e8eeee}
+    *{box-sizing:border-box}body{margin:0;height:100dvh}button,textarea{font:inherit}button{cursor:pointer}
+    .app{height:100%;max-width:1440px;margin:auto;display:grid;grid-template-rows:auto 1fr}
+    header{display:flex;align-items:center;justify-content:space-between;padding:23px 30px;border-bottom:1px solid #2a3438;gap:20px}
+    .brand{display:flex;align-items:center;gap:13px}.mark{width:36px;height:36px;display:grid;place-items:center;border:1px solid #49665d;border-radius:12px;color:#a5dfc4;background:#1a3029;font-weight:750}
+    h1{font-size:17px;letter-spacing:-.25px;margin:0 0 3px}.subtitle{color:#96a7ac;font-size:12px}.status{display:flex;align-items:center;gap:8px;color:#b4c3c5;font-size:12px;white-space:nowrap}.dot{width:7px;height:7px;border-radius:50%;background:#778286}.dot.live{background:#9ee8bd;box-shadow:0 0 0 4px #9ee8bd12}
+    main{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 300px}.chat{min-height:0;display:grid;grid-template-rows:1fr auto}
+    .messages{overflow:auto;padding:32px max(25px,calc((100% - 760px)/2));scroll-behavior:smooth}.empty{margin:14vh auto 0;max-width:460px;text-align:center}.empty h2{font-size:25px;letter-spacing:-.7px;margin:0 0 12px}.empty p{color:#9cabad;font-size:14px;line-height:1.7;margin:0}
+    .message{margin:0 0 27px;max-width:760px}.message.user{margin-left:8%;padding:17px 20px;border-radius:15px;background:#202b30}.message.assistant{padding:0 3px}.sender{font-size:11px;font-weight:650;letter-spacing:.5px;color:#a5d7c2;margin-bottom:9px}.user .sender{color:#bdcbd0}.text{font-size:14px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere}.meta{margin-top:9px;display:flex;gap:10px;font-size:10px;color:#8c9da3}.message.system{font-size:12px;color:#c7c0a2;padding-left:12px;border-left:2px solid #6e6542}
+    .composer-wrap{padding:13px 26px 22px}.composer{max-width:760px;margin:auto;background:#1b2429;border:1px solid #3b4a50;border-radius:15px;padding:14px 15px 10px;box-shadow:0 8px 24px #0002}.composer:focus-within{border-color:#779b8b}textarea{width:100%;resize:none;min-height:64px;max-height:230px;line-height:1.6;border:0;outline:0;background:transparent;color:#edf3f3;font-size:14px}textarea::placeholder{color:#83969b}.composer-bottom{display:flex;align-items:center;justify-content:space-between;gap:14px}.hint{font-size:10px;color:#81969c}#send{border:0;background:#b0e4c7;color:#14221b;font-weight:650;border-radius:8px;padding:8px 19px;font-size:12px}#send:disabled{opacity:.35;cursor:default}.notice{max-width:760px;min-height:18px;margin:7px auto 0;color:#d4ba83;font-size:11px}
+    aside{border-left:1px solid #2a3438;background:#141b1e;padding:26px 21px;overflow:auto}.eyebrow{font-size:10px;letter-spacing:1.3px;color:#81989d;font-weight:650;text-transform:uppercase}.activity-title{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}.live-label{font-size:9px;color:#9dddb9;border:1px solid #345944;padding:3px 5px;border-radius:4px}.goal{font-size:12px;line-height:1.7;color:#becbcd;margin:13px 0 28px}.activity-item{padding:11px 0 11px 15px;border-left:1px solid #35474a;position:relative}.activity-item::before{content:"";position:absolute;left:-3px;top:17px;width:5px;height:5px;border-radius:50%;background:#809e92}.tool{font-size:12px;color:#c4d5d8;overflow-wrap:anywhere}.tool-detail{font-size:10px;color:#7f979e;margin-top:5px}.activity-empty{color:#81969a;font-size:12px;line-height:1.7;margin-top:15px}.error{color:#e4af9d;font-size:12px;line-height:1.7}.connection{font-size:10px;line-height:1.7;color:#6f8991;margin-top:30px;overflow-wrap:anywhere}
+    @media(max-width:850px){main{grid-template-columns:minmax(0,1fr) 230px}header{padding:18px 22px}.messages{padding:25px 22px}aside{padding:23px 16px}}
+    @media(max-width:640px){main{display:block}.chat{height:100%}aside{display:none}header{padding:15px 18px}.messages{padding:24px 18px}.composer-wrap{padding:8px 13px 15px}.subtitle{font-size:10px}.status{font-size:10px}.hint{font-size:9px}}
+  </style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand"><div class="mark">Q</div><div><h1>Qwen · Party captain</h1><div class="subtitle">Direct conversation with the running companion</div></div></div>
+    <div class="status"><span class="dot" id="status-dot"></span><span id="status-label">Connecting…</span></div>
+  </header>
+  <main>
+    <section class="chat" aria-label="Conversation">
+      <div class="messages" id="messages" role="log" aria-live="polite"><div class="empty"><h2>Talk to your captain.</h2><p>Your feedback goes straight to Qwen.<br>Follow its activity here while it works with the party.</p></div></div>
+      <div class="composer-wrap"><form class="composer" id="composer"><textarea id="prompt" aria-label="Message Qwen" placeholder="Message Qwen…" rows="3"></textarea><div class="composer-bottom"><span class="hint">Enter to send · Shift + Enter for a new line</span><button id="send" type="submit" disabled>Send</button></div></form><div class="notice" id="notice" role="status"></div></div>
+    </section>
+    <aside aria-label="Live captain activity">
+      <div class="activity-title"><span class="eyebrow">Captain activity</span><span class="live-label">LIVE</span></div>
+      <div class="eyebrow">Current purpose</div><div class="goal" id="goal">Connecting to the running mission…</div>
+      <div class="eyebrow">Latest tools</div><div id="activity"><p class="activity-empty">Activity will appear as Qwen works.</p></div>
+      <div id="activity-error" class="error"></div><div class="connection" id="connection"></div>
+    </aside>
+  </main>
+</div>
+<script nonce="__CONSOLE_NONCE__">
+  const token=__CONSOLE_TOKEN_JSON__;
+  const el=id=>document.getElementById(id);
+  let binding=null,busy=false,lastMessages='',lastActivity='',pending=null;
+  const title=value=>String(value||'').replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());
+  const time=stamp=>stamp?new Date(stamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'';
+  async function request(path,options={}){
+    const response=await fetch(path,{...options,headers:{'X-Companion-Console-Token':token,...(options.headers||{})},cache:'no-store'});
+    let value;
+    try{value=await response.json()}catch{throw new Error('The console returned an unreadable response. Your draft is kept.')}
+    if(!response.ok)throw new Error(value.error||'The request was not accepted.');
+    return value;
+  }
+  function renderMessages(messages){
+    const key=JSON.stringify(messages);
+    if(key===lastMessages)return;
+    lastMessages=key;
+    const box=el('messages'),nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<140;
+    if(!messages.length)return;
+    box.replaceChildren();
+    for(const message of messages){
+      const article=document.createElement('article');
+      const role=['user','assistant','system'].includes(message.role)?message.role:'system';
+      article.className='message '+role;
+      const sender=document.createElement('div');sender.className='sender';sender.textContent=role==='user'?'YOU':role==='assistant'?'QWEN':'STATUS';
+      const text=document.createElement('div');text.className='text';text.textContent=String(message.text||'');
+      const meta=document.createElement('div');meta.className='meta';
+      const status=document.createElement('span');status.textContent=message.status?title(message.status):'';
+      const clock=document.createElement('span');clock.textContent=time(message.createdAtUnixMs);
+      meta.append(status,clock);article.append(sender,text,meta);box.append(article);
+    }
+    if(nearBottom)box.scrollTop=box.scrollHeight;
+  }
+  function renderActivity(activity){
+    const key=JSON.stringify(activity);
+    if(key===lastActivity)return;
+    lastActivity=key;
+    const box=el('activity');box.replaceChildren();
+    const tools=(activity.tools||[]).slice(-14).reverse();
+    for(const item of tools){
+      const name=typeof item==='string'?item:item.name;
+      const row=document.createElement('div');row.className='activity-item';
+      const label=document.createElement('div');label.className='tool';label.textContent=title(name);
+      const detail=document.createElement('div');detail.className='tool-detail';detail.textContent=typeof item==='string'?'Observed tool call':title(item.status||'');
+      row.append(label,detail);box.append(row);
+    }
+    if(!tools.length){const p=document.createElement('p');p.className='activity-empty';p.textContent=activity.phase?title(activity.phase):'Waiting for the captain.';box.append(p)}
+    el('activity-error').textContent=activity.error?String(activity.error):'';
+  }
+  async function refresh(){
+    try{
+      const state=await request('/api/state');binding=state.binding;
+      const running=state.status?.running===true;
+      el('status-label').textContent=running?title(state.activity?.phase||state.status.phase||'Connected'):'Captain offline';
+      el('status-dot').classList.toggle('live',running);
+      el('send').disabled=busy||!running||!binding?.sessionId;
+      renderMessages(state.messages||[]);renderActivity(state.activity||{});
+      el('goal').textContent=state.activity?.purpose||'The captain keeps its current mission and your conversation together.';
+      el('connection').textContent=binding?`Companion ${binding.selfGuid} · ${binding.sessionId}`:'';
+      if(pending&&(state.messages||[]).some(m=>m.id===pending.requestId)){if(el('prompt').value===pending.text)el('prompt').value='';pending=null;el('notice').textContent='Delivered to the captain inbox.'}
+    }catch(error){el('status-label').textContent='Connection unavailable';el('status-dot').classList.remove('live');el('send').disabled=true;el('notice').textContent=error.message}
+  }
+  el('composer').addEventListener('submit',async event=>{
+    event.preventDefault();
+    const text=el('prompt').value;
+    if(!text.trim()||busy||!binding?.sessionId)return;
+    busy=true;el('send').disabled=true;el('notice').textContent='Sending directly to Qwen…';
+    if(!pending||pending.text!==text||pending.sessionId!==binding.sessionId)pending={text,requestId:crypto.randomUUID(),sessionId:binding.sessionId};
+    try{
+      await request('/api/prompts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(pending)});
+      if(el('prompt').value===text)el('prompt').value='';
+      pending=null;el('notice').textContent='Queued for Qwen.';
+    }catch(error){el('notice').textContent=error.message+' Your draft is kept; retry uses the same request ID.'}
+    finally{busy=false;await refresh();el('prompt').focus()}
+  });
+  el('prompt').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();el('composer').requestSubmit()}});
+  (async()=>{for(;;){await refresh();await new Promise(resolve=>setTimeout(resolve,750))}})();
+</script>
+</body>
+</html>
