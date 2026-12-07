@@ -75,10 +75,8 @@ end
 local function on_event(event)
     if goal_intent then
         local handled,child=goal_intent.on_event(event)
-        if handled then
-            if child then return on_event(child) end
-            return true
-        end
+        if child and not on_event(child) then return false end
+        if handled then return true end
     end
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end

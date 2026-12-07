@@ -90,7 +90,8 @@ class OwnerGoalTests(unittest.TestCase):
                 else:loop.stop_owner_goal(source)
                 self.assertEqual(self.rpc.commands[-1]['value']['task'],'goal_stop')
                 before=len(self.rpc.commands);loop.stop_owner_goal(source);self.assertEqual(len(self.rpc.commands),before)
-                self.assertFalse(loop.service_owner_goal() if source!='external' else False)
+                loop.service_owner_goal()
+                self.assertEqual(converse.read_json(self.state/'external-owner-goal.json')['phase'],'cancelled')
                 self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
                 # Each case is a separate owned host/state, as in production.
                 converse.write_json(self.path,self.spec)
@@ -111,6 +112,31 @@ class OwnerGoalTests(unittest.TestCase):
             self.assertEqual(self.rpc.commands[-1]['value']['task'],'goal_stop')
             self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
             self.assertEqual(self.rpc.replies,[])
+    def test_unknown_stop_delivery_remains_unconfirmed_and_is_not_replayed_after_restart(self):
+        with fixture.FakeHTTP([]) as http:
+            loop=self.loop(http);loop.service_owner_goal()
+            original=self.rpc.call
+            def lost(method,params,timeout=None):
+                if method=='session.send_event' and params['value']['task']=='goal_stop':raise converse.ConversationError('fixture lost cancel acknowledgement')
+                return original(method,params,timeout=timeout)
+            self.rpc.call=lost
+            with self.assertRaises(converse.ConversationError):loop.stop_owner_goal('explicit_stop')
+            self.assertEqual(converse.read_json(self.state/'external-owner-goal.json')['phase'],'cancellation_requested')
+            second=self.loop(http);self.assertTrue(second.service_owner_goal())
+            self.assertEqual(self.statuses[-1]['ownerGoalPhase'],'cancellation_unconfirmed')
+            self.assertEqual(len(self.rpc.commands),1)
+    def test_explicit_successor_is_delivered_after_terminal_lua_goal_only(self):
+        with fixture.FakeHTTP([]) as http:
+            self.rpc.goal=dict(id='previous-purpose',phase='cancelled',sessionId=self.rpc.core,selfGuid=self.rpc.guid,
+                originalRequestRef='codex:previous-commission')
+            loop=self.loop(http);self.assertTrue(loop.service_owner_goal())
+            self.assertEqual(self.rpc.commands[-1]['value']['id'],'dm-purpose')
+            self.assertEqual(self.rpc.commands[-1]['value']['originalRequestRef'],self.spec['originalRequestRef'])
+            before=len(self.rpc.commands)
+            self.rpc.goal=dict(id='other-active-purpose',phase='playing',sessionId=self.rpc.core,selfGuid=self.rpc.guid)
+            with self.assertRaisesRegex(converse.ConversationError,'acknowledgement differs'):loop.service_owner_goal()
+            self.assertEqual(len(self.rpc.commands),before)
+            self.assertEqual(self.rpc.pending,['original-UNKNOWN-action'])
     def test_plain_model_json_cannot_forge_external_owner_authority(self):
         with fixture.FakeHTTP([]) as http:
             loop=self.loop(http)

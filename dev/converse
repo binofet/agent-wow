@@ -5466,12 +5466,12 @@ class Conversation:
         if self.owner_goal is None:return
         path=Path(self.brain.state_dir)/'external-owner-goal.json';state=read_json(path)
         if state.get('phase')!='active':return
-        state.update(phase='cancelled',reason=reason);write_json(path,state)
+        state.update(phase='cancellation_requested',reason=reason);write_json(path,state)
         goal=self.owner_goal
         value=dict(task='goal_stop',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
             sessionId=goal['sessionId'],selfGuid=goal['selfGuid'])
         outcome=self.owner_goal_event(value,request_key(goal,'cancel'))
-        self.status(ownerGoalPhase='cancelled',ownerGoalCancellationDelivery=outcome)
+        self.status(ownerGoalPhase='cancellation_requested',ownerGoalCancellationDelivery=outcome)
 
     def service_owner_goal(self):
         if self.owner_goal is None or not self.session_id:return False
@@ -5479,8 +5479,9 @@ class Conversation:
         try:current=parse_goal(read_json(self.owner_goal_path),self.character_guid)
         except GoalError as error:raise ConversationError(str(error)) from None
         if goal_identity(current)!=goal_identity(goal):raise ConversationError('External goal identity changed; no prior authority reused')
-        if current['status']=='cancelled':self.stop_owner_goal('external_owner_cancel');return True
-        if read_json(path).get('phase')!='active':return False
+        phase=read_json(path).get('phase')
+        if current['status']=='cancelled' and phase=='active':self.stop_owner_goal('external_owner_cancel');return True
+        if phase not in ('active','cancellation_requested'):return False
         development=self.development_context('external_owner')
         if not development.get('enabled'):return False
         if development['sessionId']!=goal['sessionId']:
@@ -5490,14 +5491,24 @@ class Conversation:
         view=self.rpc.call('session.policy_state',identity,timeout=.5)
         if view.get('sessionId')!=goal['sessionId'] or str(view.get('characterGuid'))!=goal['selfGuid']:
             raise ConversationError('External goal policy body changed')
+        if phase=='cancellation_requested':
+            observed=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent') or {}
+            matched=(observed.get('id')==goal['id'] and observed.get('sessionId')==goal['sessionId'] and
+                observed.get('selfGuid')==goal['selfGuid'] and observed.get('originalRequestRef')==goal['originalRequestRef'])
+            if matched and observed.get('phase')=='cancelled':
+                state=read_json(path);state.update(phase='cancelled',cancellationObserved=True);write_json(path,state)
+                self.status(ownerGoalPhase='cancelled',ownerGoalChildCleanupUnverified=True)
+            else:self.status(ownerGoalPhase='cancellation_unconfirmed',ownerGoalObservedPhase=observed.get('phase') if matched else None)
+            return True
         publication=((view.get('checkpoint') or {}).get('data') or {}).get('goalIntent')
         if not isinstance(publication,dict) or publication.get('version')!=1:
             self.status(ownerGoalPhase='goal_handler_unavailable');return False
         output=((view.get('latestDecision') or {}).get('output') or {}).get('goalIntent')
         if not isinstance(output,dict):
             self.status(ownerGoalPhase='waiting_for_goal_observation');return False
-        if output.get('phase')=='uncommissioned':
-            if output.get('sessionId')!=goal['sessionId'] or output.get('selfGuid')!=goal['selfGuid'] or not str(output.get('visitId','')).isdecimal() or int(output['visitId'])<=0:
+        successor=(output.get('phase') in ('complete','cancelled','body_changed') and output.get('id')!=goal['id'])
+        if output.get('phase')=='uncommissioned' or successor:
+            if not successor and (output.get('sessionId')!=goal['sessionId'] or output.get('selfGuid')!=goal['selfGuid'] or not str(output.get('visitId','')).isdecimal() or int(output['visitId'])<=0):
                 self.status(ownerGoalPhase='waiting_for_bound_goal_observation');return False
             value=dict(goal_identity(goal),task='goal_intent');value.pop('version',None)
             self.status(ownerGoalPhase='delivering',ownerGoalDelivery=self.owner_goal_event(value,request_key(goal,'initial')))
