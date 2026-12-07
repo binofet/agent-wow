@@ -31,7 +31,7 @@
 'use strict';
 const token=__CONSOLE_TOKEN_JSON__,el=id=>document.getElementById(id);
 let binding=null,busy=false,pending=null,lastState=null,view='chat',lastTimeline='',selectedContext=null;
-const openDetails=new Map();
+const openDetails=new Map(),detailCache=new Map(),visibleDetails=new Set();
 const title=value=>String(value||'').replaceAll('_',' ').replace(/\b\w/g,c=>c.toUpperCase());
 const known=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0;
 const count=value=>known(value)?new Intl.NumberFormat().format(value):'—';
@@ -56,7 +56,18 @@ function markdown(text){
   }return box;
 }
 async function request(path,options={}){const response=await fetch(path,{...options,headers:{'X-Companion-Console-Token':token,...(options.headers||{})},cache:'no-store'});let value;try{value=await response.json()}catch{throw new Error('The console returned an unreadable response. Your draft is kept.')}if(!response.ok)throw new Error(value.error||'The request was not accepted.');return value}
-function details(key,label,state,kind=''){const box=node('details','event '+kind);box.dataset.detailKey=key;box.open=openDetails.has(key)?openDetails.get(key):true;box.addEventListener('toggle',()=>openDetails.set(key,box.open));const summary=node('summary');summary.append(node('span','event-name',label),node('span','event-state',state||''));box.append(summary);const body=node('div','event-detail');box.append(body);return {box,body}}
+function details(key,label,state,kind='',defaultOpen=true){
+  const box=node('details','event '+kind);box.dataset.detailKey=key;box.open=openDetails.has(key)?openDetails.get(key):defaultOpen;
+  const summary=node('summary');summary.append(node('span','event-name',label),node('span','event-state',state||''));box.append(summary);const body=node('div','event-detail');box.append(body);
+  let populate=null,populated=false;const reveal=()=>{if(box.open&&populate&&!populated){populate();populated=true}};
+  box.addEventListener('toggle',()=>{openDetails.set(key,box.open);reveal()});
+  return {box,body,populate:fill=>{populate=fill;reveal()}};
+}
+function cachedDetail(key,value,make){
+  visibleDetails.add(key);const signature=JSON.stringify(value),previous=detailCache.get(key);
+  if(previous?.signature===signature)return previous.item;
+  const item=make();detailCache.set(key,{signature,item});return item;
+}
 function messageItem(message){const role=['user','assistant','system'].includes(message.role)?message.role:'system';const box=node('article','message '+role);box.append(node('div','sender',role==='user'?'YOU':role==='assistant'?'QWEN':'STATUS'),markdown(message.text));const meta=node('div','meta');meta.append(node('span','',title(message.status||'')),node('span','',clock(message.createdAtUnixMs)));box.append(meta);return box}
 function eventItem(event){
   const key='event:'+event.runId+':'+event.id,kind=event.kind||'event';
@@ -64,12 +75,15 @@ function eventItem(event){
   if(kind==='provider_text'){const item=details(key,'Streaming reply','Qwen');item.body.append(markdown(event.text));return item.box}
   if(kind==='run_start'||kind==='run_end')return node('div','quiet-event',kind==='run_start'?'Run started · '+clock(event.atUnixMs):'Run '+title(event.outcome||'ended')+' · '+clock(event.atUnixMs));
   if(view==='chat'&&['provider_request','provider_usage','provider_context','provider_complete'].includes(kind))return null;
-  const item=details(key,title(kind),clock(event.atUnixMs));item.body.append(node('pre','event-data',JSON.stringify(event,null,2)));return item.box;
+  const collapsed=kind==='provider_request'||kind==='provider_usage';
+  const make=()=>{const item=details(key,title(kind),clock(event.atUnixMs),'',!collapsed);item.populate(()=>item.body.append(node('pre','event-data',JSON.stringify(event,null,2))));return item.box};
+  return collapsed?cachedDetail(key,event,make):make();
 }
 function toolItem(group){
   const rows=group.rows,start=rows.find(row=>row.kind==='shell_start')||rows.find(row=>row.kind==='tool_start')||rows[0];const end=[...rows].reverse().find(row=>['shell_exit','tool_end','tool_error','shell_receipt'].includes(row.kind));const shell=rows.some(row=>String(row.kind).startsWith('shell_'));const name=shell?'Shell':title(start.name||'Tool');
   const status=end?(known(end.exitStatus)||typeof end.exitStatus==='number'?'Exit '+end.exitStatus:title(end.status||end.outcome||end.kind)):title(start.status||'running');
-  const item=details('tool:'+group.key,name,status);const command=start.command||rows.find(row=>row.command)?.command;
+  const key='tool:'+group.key,collapsed=!shell&&start.name==='read_observation';
+  const make=()=>{const item=details(key,name,status,'',!collapsed);item.populate(()=>{const command=start.command||rows.find(row=>row.command)?.command;
   if(command){const line=node('div','shell-command');line.append(node('code','',command));const copy=node('button','copy','Copy');copy.type='button';copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(command);copy.textContent='Copied'}catch{copy.textContent='Unavailable'}});line.append(copy);item.body.append(line)}
   if(start.cwd)item.body.append(node('p','event-note',start.cwd));
   for(const stream of ['stdout','stderr']){const output=rows.filter(row=>row.kind==='shell_output'&&row.stream===stream).map(row=>row.text||'').join('');if(output){item.body.append(node('div','output-label',stream),node('pre','output '+stream,output))}}
@@ -78,12 +92,14 @@ function toolItem(group){
   if(end?.outcome==='unknown')item.body.append(node('p','warning','Outcome remains unknown. This original operation is not automatically replayed.'));
   const changes=rows.reduce((sum,row)=>sum+(Array.isArray(row.omissions)?row.omissions.length:0)+(typeof row.omissions==='number'?row.omissions:0),0);if(changes)item.body.append(node('p','event-note','Some detail was omitted from the public view.'));
   if(!command&&!argumentsRow&&!resultRow&&!rows.some(row=>row.text))item.body.append(node('p','event-note',clock(start.atUnixMs)+' · Observed '+title(start.kind)));
-  return item.box;
+  });return item.box};
+  return collapsed?cachedDetail(key,rows,make):make();
 }
 function renderTimeline(state){
   const key=JSON.stringify([view,state.messages,state.run?.timeline,state.run?.phase,state.run?.omittedEvents]);if(key===lastTimeline)return;lastTimeline=key;
   const box=el('messages'),nearBottom=box.scrollHeight-box.scrollTop-box.clientHeight<140,scrollTop=box.scrollTop;
   box.querySelectorAll('details[data-detail-key]').forEach(item=>openDetails.set(item.dataset.detailKey,item.open));
+  visibleDetails.clear();
   const entries=[],groups=new Map(),run=state.run||{};let order=0;
   if(view==='chat')for(const message of state.messages||[])entries.push({at:known(message.createdAtUnixMs)?message.createdAtUnixMs:0,order:order++,make:()=>messageItem(message)});
   for(const event of run.timeline||[]){
@@ -95,6 +111,7 @@ function renderTimeline(state){
   entries.sort((a,b)=>a.at-b.at||a.order-b.order);const fragment=document.createDocumentFragment();
   if(run.hasEarlier||run.omittedEvents)fragment.append(node('p','warning',count(run.omittedEvents)+' earlier events are outside this bounded view.'));
   for(const entry of entries){const item=entry.make();if(item)fragment.append(item)}
+  for(const key of detailCache.keys())if(!visibleDetails.has(key))detailCache.delete(key);
   if(!entries.length){const empty=node('div','empty');empty.append(node('h2','',view==='chat'?'Talk to your captain.':'No run events yet.'),node('p','',view==='chat'?'Your messages reach the same running Qwen. Its reasoning, commands and results appear here.':'Events appear when the captain reports actual work.'));fragment.append(empty)}
   box.replaceChildren(fragment);box.scrollTop=nearBottom?box.scrollHeight:scrollTop;
 }
