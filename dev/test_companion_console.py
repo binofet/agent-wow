@@ -142,7 +142,9 @@ const state={binding:{sessionId:'fixture-aw',selfGuid:'91'},status:{running:true
 state.run.timeline.push({id:'5',runId:'run-fixture',kind:'provider_request',atUnixMs:6,requestIndex:1},
 {id:'6',runId:'run-fixture',kind:'provider_usage',atUnixMs:7,tokens:{inputTokens:120}},
 {id:'7',runId:'run-fixture',kind:'tool_start',operationId:'observation',name:'read_observation',atUnixMs:8,arguments:{module:'buddy-world'}},
-{id:'8',runId:'run-fixture',kind:'tool_end',operationId:'observation',name:'read_observation',atUnixMs:9,result:{scene:'large observation '.repeat(10000)}});
+{id:'8',runId:'run-fixture',kind:'tool_end',operationId:'observation',name:'read_observation',atUnixMs:9,result:{scene:'large observation '.repeat(10000)}},
+{id:'9',runId:'run-fixture',kind:'tool_start',operationId:'policy',name:'policy_input',atUnixMs:10,arguments:{task:'fixture-task'}},
+{id:'10',runId:'run-fixture',kind:'tool_end',operationId:'policy',name:'policy_input',atUnixMs:11,result:{queued:true}});
 const calls=[],posts=[],pretty=[];let uuid=0;const text='x'.repeat(20000),trackedJSON=Object.create(JSON);
 trackedJSON.stringify=(value,replacer,space)=>{if(space===2)pretty.push(value);return JSON.stringify(value,replacer,space)};
 const fetch=async(path,options)=>{calls.push(path);if(path==='/api/state')return{ok:true,json:async()=>state};if(path.startsWith('/api/context')){let q=new URLSearchParams(path.split('?')[1]),offset=+q.get('offset'),limit=+q.get('limit'),end=Math.min(offset+limit,text.length);return{ok:true,json:async()=>({runId:q.get('runId'),text:text.slice(offset,end),nextOffset:end,totalChars:text.length,hasMore:end<text.length,snapshotBytes:text.length,redactions:[],omissions:[]})}}if(path==='/api/prompts'){posts.push(JSON.parse(options.body));if(posts.length===1)throw Error('fixture lost reply');return{ok:true,json:async()=>({status:'queued'})}}throw Error(path)};
@@ -153,17 +155,20 @@ const settle=async()=>{for(let i=0;i<6;i++)await new Promise(setImmediate)};
 let tags=[];function collect(e){tags.push(e.tagName);for(let c of e.children)collect(c)}collect(ids.get('messages'));assert(!tags.includes('img'));assert(!tags.includes('script'));
 const detail=key=>ids.get('messages').querySelectorAll().find(e=>e.dataset.detailKey===key);
 const observation=detail('tool:run-fixture:observation');assert.strictEqual(observation.open,false,'Read Observation starts closed');assert.equal(observation.children[1].childNodes.length,0,'Closed observation has no materialized body');
-assert.equal(pretty.length,0,'Closed observation arguments/result were not pretty-serialized');
+const policy=detail('tool:run-fixture:policy');assert.strictEqual(policy.open,false,'Policy Input starts closed');assert.equal(policy.children[1].childNodes.length,0,'Closed policy input has no materialized body');
+assert.equal(pretty.length,0,'Closed observation and policy arguments/result were not pretty-serialized');
 assert.strictEqual(detail('tool:run-fixture:op').open,true,'Other tool defaults stay open');
 ids.get('run-tab').listeners.click();const provider=detail('event:run-fixture:5'),usage=detail('event:run-fixture:6');
 assert.strictEqual(provider.open,false,'Provider Request starts closed');assert.strictEqual(usage.open,false,'Provider Usage starts closed');
 assert.equal(provider.children[1].childNodes.length,0);assert.equal(usage.children[1].childNodes.length,0);
 const currentObservation=detail('tool:run-fixture:observation');currentObservation.open=true;currentObservation.listeners.toggle();
-assert(currentObservation.textContent.includes('large observation'));const rendered=pretty.length;
+assert(currentObservation.textContent.includes('large observation'));policy.open=true;policy.listeners.toggle();assert(policy.textContent.includes('fixture-task'),'Policy Input expands normally');const rendered=pretty.length;
 state.run.timeline[0].text+=' another streamed chunk';await vm.runInContext('refresh()',context);
 assert.strictEqual(detail('tool:run-fixture:observation'),currentObservation,'Unrelated poll preserves the expanded observation DOM');assert.equal(pretty.length,rendered,'Unchanged expanded payload is not rematerialized');
-currentObservation.open=false;currentObservation.listeners.toggle();state.run.timeline[0].text+=' next chunk';await vm.runInContext('refresh()',context);
+assert.strictEqual(detail('tool:run-fixture:policy'),policy,'Unrelated poll preserves expanded Policy Input DOM');
+currentObservation.open=false;currentObservation.listeners.toggle();policy.open=false;policy.listeners.toggle();state.run.timeline[0].text+=' next chunk';await vm.runInContext('refresh()',context);
 assert.strictEqual(detail('tool:run-fixture:observation'),currentObservation);assert.strictEqual(currentObservation.open,false,'Polling preserves user collapse');
+assert.strictEqual(detail('tool:run-fixture:policy'),policy);assert.strictEqual(policy.open,false,'Polling preserves Policy Input collapse');
 provider.open=true;provider.listeners.toggle();usage.open=true;usage.listeners.toggle();assert(provider.textContent.includes('provider_request'));assert(usage.textContent.includes('inputTokens'));
 state.run.timeline[7].result={scene:'updated observation'};await vm.runInContext('refresh()',context);
 const changed=detail('tool:run-fixture:observation');assert.strictEqual(changed.open,false);changed.open=true;changed.listeners.toggle();assert(changed.textContent.includes('updated observation'),'Changed payload is rendered when expanded');
