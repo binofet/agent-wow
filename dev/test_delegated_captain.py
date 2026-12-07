@@ -99,13 +99,14 @@ class DelegatedCaptainTests(unittest.TestCase):
                 self.assertEqual(rpc.sent,[])
 
     def test_group_or_leader_change_during_generation_prevents_old_reply_and_authority(self):
-        for case in ('group','leader','body'):
+        for case in ('group','leader','body','chat'):
             with self.subTest(case=case):
                 loop,rpc,brain,_=self.make_loop()
                 authority=[]
                 def change():
                     if case=='group':rpc.group['groupGuid']='701'
                     elif case=='leader':rpc.group['leaderGuid']='93'
+                    elif case=='chat':loop.session_id=rpc.chat='replacement-chat'
                     else:rpc.sid='replacement-body'
                     authority.append(brain._generation_context['ownerAllowed']())
                 brain.during=change

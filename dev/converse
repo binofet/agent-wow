@@ -6321,7 +6321,7 @@ class Conversation:
 
     def delegated_peer_scope(self, sender, fresh=False, expected_session=None):
         captain = getattr(self,"delegated_captain",None)
-        if captain is None or sender not in self.party_agents or not self.controls:return None
+        if captain is None or sender not in self.party_agents or not self.controls or not self.session_id:return None
         try:
             actions = self.rpc.call("buddy-actions.status", {}) if fresh else self.controls.actions
             party = self.rpc.call("buddy-party.state", {}) if fresh else self.controls.party
@@ -6343,7 +6343,7 @@ class Conversation:
             if rows.get(self.character_guid,{}).get("self") is not True:return None
             if not all(rows.get(guid,{}).get("online") is True and isinstance(rows[guid].get("name"),str)
                     and rows[guid]["name"].casefold() == name.casefold() for guid,name in expected.items()):return None
-            return (sid, integer(group["groupGuid"]))
+            return (sid, integer(group["groupGuid"]), self.session_id)
         except (ConversationError,KeyError,TypeError,AttributeError):return None
 
     def development_peer_name(self, sender, fresh=False):
