@@ -304,3 +304,74 @@ func TestOwnerGoalFulfilledAfterIgnoredChildDoesNotWaitForever(t *testing.T) {
 		t.Fatal("fulfilled purpose waited for a child absent from actual canonical custody", out)
 	}
 }
+
+func TestOwnerGoalCompletedChildDoesNotWaitForUnrelatedHealUnknown(t *testing.T) {
+	p, o, _ := ownerGoalPolicy(t)
+	v := ownerGoalCommand("goal_intent")
+	v["purpose"] = "Keep unrelated action custody while completing this child"
+	v["completion"] = map[string]any{"kind": "observed_deaths", "targetGuids": []any{fallbackGUID(fallbackNPC)}}
+	waitTaskCommand(t, p, v)
+	addFallbackTarget(o, fallbackNPC, 0, 500)
+	g := p.decide(observeSparseEncounter(t, p, o)).Output["goalIntent"].(map[string]any)
+	plan := ownerGoalCommand("goal_plan")
+	plan["plannerRequestId"] = g["plannerRequest"].(map[string]any)["id"]
+	plan["command"] = map[string]any{"task": "wait_for_pull", "id": "goal-child"}
+	waitTaskCommand(t, p, plan)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "task:goal-child", "goal-token")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:goal-child", RemainingMs: 3000}
+	h := positionedHealObservation()
+	h.Navigation = o.Navigation
+	h.Targets = o.Targets
+	h.Players["3"] = o.Players["3"]
+	d = p.decide(observeSparseEncounter(t, p, h))
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "heal" {
+		t.Fatal("fixture did not choose an independent heal", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{"capability": "heal", "spell_id": 6063, "target_guid": "8"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Targets[fallbackGUID(fallbackNPC)].Alive = proto.Bool(false)
+	// Current native status positively observes the child's finite lease gone.
+	// The old heal's outcome remains UNKNOWN and belongs to another capability.
+	h.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+	out := p.decide(observeSparseEncounter(t, p, h)).Output
+	if out["task"].(map[string]any)["phase"] != "complete" {
+		t.Fatal("fixture child did not finish canonical cleanup", out)
+	}
+	if out["goalIntent"].(map[string]any)["phase"] != "complete" || p.host.Status().Pending != 1 {
+		t.Fatal("unrelated heal UNKNOWN stalled parent or was discarded", out, p.host.Status())
+	}
+	view, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.Pending) != 1 || view.Pending[0].ActionID != id || view.Pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("original heal identity/outcome was changed", view.Pending)
+	}
+	// The same unrelated UNKNOWN cannot prevent a fresh higher-level purpose
+	// from observing that its structurally invalid child was not admitted.
+	next := ownerGoalCommand("goal_intent")
+	next["id"] = "next-purpose"
+	next["originalRequestRef"] = "codex:next-purpose"
+	next["purpose"] = "Continue with a new child"
+	waitTaskCommand(t, p, next)
+	g = p.decide(observeSparseEncounter(t, p, h)).Output["goalIntent"].(map[string]any)
+	plan = ownerGoalCommand("goal_plan")
+	plan["goalId"] = "next-purpose"
+	plan["originalRequestRef"] = "codex:next-purpose"
+	plan["plannerRequestId"] = g["plannerRequest"].(map[string]any)["id"]
+	plan["command"] = map[string]any{"task": "lead_objective", "id": "ignored-child"}
+	waitTaskCommand(t, p, plan)
+	out = p.decide(observeSparseEncounter(t, p, h)).Output
+	g = out["goalIntent"].(map[string]any)
+	if g["phase"] != "planning" || g["plannerRequest"].(map[string]any)["reason"] != "child_intent_not_observed" || p.host.Status().Pending != 1 {
+		t.Fatal("unrelated UNKNOWN prevented child admission handback", out)
+	}
+}

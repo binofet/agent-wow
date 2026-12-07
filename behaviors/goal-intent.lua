@@ -151,15 +151,15 @@ function M.decorate(frame,o,out,child_retained)
                     if child.phase=="complete" or child.phase=="observed_guardians_defeated_pylon_unverified" or
                        g.child.kind=="spell" and (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed") then
                         request(g,"child_finished_mission_unverified")
-                    elseif #frame.pending==0 and (child.goalStatus=="blocked" or child.phase=="blocked") and g.child.plannerNotice~=child.phase then
+                    elseif (child.goalStatus=="blocked" or child.phase=="blocked") and g.child.plannerNotice~=child.phase then
                         g.child.plannerNotice=child.phase;request(g,"child_navigation_blocked")
-                    elseif #frame.pending==0 and g.child.kind=="objective" and g.child.plannerNotice~=child.phase and
+                    elseif g.child.kind=="objective" and g.child.plannerNotice~=child.phase and
                        (child.phase=="waiting_for_observed_pull_geometry" or child.phase=="waiting_for_alternative_pull_geometry" or
                         child.phase=="waiting_for_ranged_lane_change" or child.phase=="scope_changed" or
                         child.phase=="canceled" or child.phase=="superseded") then
                         g.child.plannerNotice=child.phase;request(g,"child_context_or_geometry_needs_plan")
                     end
-                elseif #frame.pending==0 then request(g,"child_intent_not_observed")
+                else request(g,"child_intent_not_observed")
                 end
             end
         end
@@ -171,7 +171,7 @@ function M.decorate(frame,o,out,child_retained)
             local terminal_view=child and child.id==g.child.id and
                 (child.phase=="complete" or child.phase=="canceled" or g.child.kind=="spell" and
                  (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed"))
-            if #frame.pending==0 and not ownLease and retained~=true and (terminal_view or retained==false) then
+            if not ownLease and retained~=true and (terminal_view or retained==false) then
                 g.child.observedPhase=terminal_view and child.phase or "canonical_child_absence_observed";g.phase="complete"
             end
         end
