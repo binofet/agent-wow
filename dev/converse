@@ -2961,7 +2961,7 @@ class DirectBrain(AgentBrain):
             if literal_command is not None:return dict(execution='literal_owner_command',httpRequests=0)
             raw = self.client.last_receipt or {}
             keys = ("requestId", "execution", "provider", "requestedModel", "providerReportedModel",
-                    "outcome", "reason", "httpRequests", "httpStatus", "toolCalls", "transportErrorType",
+                    "outcome", "reason", "httpRequests", "httpStatus", "toolCalls", "transportErrorType", "providerStream",
                     "initialRequestBytes", "lastRequestBytes", "requestIndex", "requestPreparedAtUnixMs", "requestPhase")
             result = {key: raw[key] for key in keys if key in raw}
             if isinstance(raw.get('usage'),dict):result['usage']=copy.deepcopy(raw['usage'])

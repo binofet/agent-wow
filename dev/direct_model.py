@@ -515,18 +515,38 @@ def _schema(value, schema, depth=0):
 
 class _ChatStream:
     """Assemble one OpenAI-compatible SSE response before any tool dispatch."""
-    def __init__(self):
+    def __init__(self, limit=1024*1024):
         self.data=[]; self.done=False; self.model=None; self.usage=None
         self.message=dict(role='assistant',content=''); self.tools={}; self.finish=None
+        self.limit=limit; self.data_bytes=0; self.payload_bytes=0
+
+    def _value(self):
+        message=dict(self.message)
+        if self.tools:message['tool_calls']=[self.tools[n] for n in sorted(self.tools)]
+        value=dict(choices=[dict(message=message,finish_reason=self.finish)])
+        if self.model is not None:value['model']=self.model
+        if self.usage is not None:value['usage']=self.usage
+        return value
+
+    def _check_payload(self):
+        try:self.payload_bytes=len(_packed(self._value(),self.limit))
+        except ModelError as error:
+            if error.reason=='json_value_bound':raise ModelError('provider_response_bound') from None
+            raise
 
     def line(self, raw):
-        line=raw.decode('utf-8').rstrip('\r\n')
+        try:line=raw.decode('utf-8').rstrip('\r\n')
+        except UnicodeError:raise ModelError('provider_stream_invalid_encoding') from None
         if line.startswith('data:'):
-            self.data.append(line[5:].lstrip(' ')); return []
+            part=line[5:].lstrip(' ')
+            self.data_bytes+=len(part.encode())+bool(self.data)
+            if self.data_bytes>self.limit:raise ModelError('provider_stream_event_bound')
+            self.data.append(part); return []
         if line or not self.data:return []
-        data='\n'.join(self.data);self.data=[]
+        data='\n'.join(self.data);self.data=[];self.data_bytes=0
         if data=='[DONE]':self.done=True;return []
-        value=_decode(data.encode())
+        try:value=_decode(data.encode())
+        except (ValueError,UnicodeError,RecursionError):raise ModelError('provider_stream_invalid_json') from None
         if not isinstance(value,dict) or value.get('error'):raise ModelError('provider_stream_error')
         if isinstance(value.get('model'),str):self.model=value['model']
         if isinstance(value.get('usage'),dict):self.usage=value['usage']
@@ -568,21 +588,19 @@ class _ChatStream:
             if finish is not None:
                 if self.finish is not None and finish!=self.finish:raise ModelError('provider_stream_changed_finish')
                 self.finish=finish
+        self._check_payload()
         return events
 
     def result(self):
         if not self.done or self.finish not in ('tool_calls','stop') or self.data:
             raise ModelError('provider_incomplete_stream')
-        if self.tools:self.message['tool_calls']=[self.tools[n] for n in sorted(self.tools)]
-        result=dict(choices=[dict(message=self.message,finish_reason=self.finish)])
-        if self.model is not None:result['model']=self.model
-        if self.usage is not None:result['usage']=self.usage
-        return result
+        return self._value()
 
 
 class DirectModel:
     def __init__(self, provider, model, base_url, api_key_env=None, timeout=None, *,
                  max_tool_rounds=None, max_request_bytes=8*1024*1024, max_response_bytes=1024*1024,
+                 max_stream_bytes=8*1024*1024,
                  max_output_tokens=8192, local_prompt_budget_bytes=None,
                  local_prompt_token_limit=None, local_token_counter=None, local_max_output_tokens=None,
                  local_sdk_url=None, local_prompt_meter_timeout=None, local_prompt_meter_sdk_timeout=None):
@@ -610,12 +628,13 @@ class DirectModel:
         if timeout is not None and (type(timeout) not in (int,float) or not math.isfinite(timeout) or timeout <= 0):
             raise ModelError("invalid_timeout")
         if (max_tool_rounds is not None and (type(max_tool_rounds) is not int or max_tool_rounds <= 0)
-                or any(type(v) is not int or v <= 0 for v in (max_request_bytes,max_response_bytes,max_output_tokens))):
+                or any(type(v) is not int or v <= 0 for v in (max_request_bytes,max_response_bytes,max_stream_bytes,max_output_tokens))):
             raise ModelError("positive_limits_required")
         self.provider, self.model, self.base_url, self.api_key_env = provider, model, base_url.rstrip("/"), api_key_env
         self.timeout, self.max_tool_rounds = timeout, max_tool_rounds if max_tool_rounds is not None else 16
         self.natural_tool_rounds, self._conversations = max_tool_rounds, {}
         self.max_request_bytes, self.max_response_bytes = max_request_bytes, max_response_bytes
+        self.max_stream_bytes=max_stream_bytes
         self.max_output_tokens, self.last_receipt = max_output_tokens, None
         if local_prompt_budget_bytes is not None and (provider != "local" or
                 type(local_prompt_budget_bytes) is not int or local_prompt_budget_bytes <= 0):
@@ -687,6 +706,8 @@ class DirectModel:
         target = urllib.parse.urlsplit(self.base_url + suffix)
         body = _packed(payload, self.max_request_bytes)
         index = self.last_receipt["httpRequests"] + 1
+        for field in ('httpStatus','providerError','transportErrorType','providerStream'):
+            self.last_receipt.pop(field,None)
         self.last_receipt.update(lastRequestBytes=len(body), requestIndex=index,
             requestPreparedAtUnixMs=int(time.time()*1000), requestPhase="prepared")
         if index == 1:
@@ -709,20 +730,31 @@ class DirectModel:
                     return
                 connection.request("POST", target.path or "/", body=body, headers=headers)
                 response = connection.getresponse()
+                holder['httpStatus']=response.status
                 if payload.get('stream') is True and 200<=response.status<300 and 'text/event-stream' in response.getheader('Content-Type','').lower():
-                    parser=_ChatStream();received=0
+                    # The retained message budget is unchanged. SSE framing has
+                    # its own finite wire bound; repeated envelopes are not text.
+                    parser=_ChatStream(self.max_response_bytes)
+                    stream=holder['stream']=dict(wireBytes=0,assembledBytes=0,
+                        wireLimitBytes=self.max_stream_bytes,eventLimitBytes=self.max_response_bytes,
+                        lineLimitBytes=self.max_response_bytes+8,assembledLimitBytes=self.max_response_bytes)
                     while not parser.done and not aborted.is_set():
-                        line=response.readline(self.max_response_bytes-received+1)
+                        line=response.readline(min(stream['lineLimitBytes'],self.max_stream_bytes-stream['wireBytes'])+1)
                         if not line:break
-                        received+=len(line)
-                        if received>self.max_response_bytes:raise ModelError('provider_response_bound')
+                        stream['wireBytes']+=len(line)
+                        if stream['wireBytes']>self.max_stream_bytes:raise ModelError('provider_stream_wire_bound')
+                        if len(line)>stream['lineLimitBytes']:raise ModelError('provider_stream_line_bound')
                         for event in parser.line(line):chunks.put(event)
+                        stream['assembledBytes']=parser.payload_bytes
                     raw=_packed(parser.result(),self.max_response_bytes)
+                    stream['assembledBytes']=len(raw)
                     holder['streamed']=True
                 else:raw = response.read(self.max_response_bytes+1)
                 result.put((response.status, raw, None))
+            except ModelError as error:
+                result.put((holder.get('httpStatus'),None,error))
             except Exception as error:
-                result.put((None, None, type(error).__name__))
+                result.put((holder.get('httpStatus'), None, type(error).__name__))
             finally:
                 connection.close()
         self.last_receipt["httpRequests"] += 1
@@ -753,6 +785,9 @@ class DirectModel:
                 except OSError: pass
             connection.close()
             raise
+        if status is not None:self.last_receipt['httpStatus']=status
+        if 'stream' in holder:self.last_receipt['providerStream']=dict(holder['stream'])
+        if isinstance(error,ModelError):raise error
         if error:
             self.last_receipt["transportErrorType"] = error
             raise ModelError("provider_transport_unconfirmed")

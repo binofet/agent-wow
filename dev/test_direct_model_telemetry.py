@@ -1,5 +1,6 @@
 """Provider telemetry fixtures: no actual model, native client or game calls."""
 import copy
+import io
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -8,6 +9,7 @@ import threading
 import tempfile
 import time
 import unittest
+from unittest import mock
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from direct_model import DirectModel,ModelError,Cancelled
 from test_direct_model import TOOLS,MESSAGES,SCHEMA
@@ -117,6 +119,135 @@ class TelemetryTests(unittest.TestCase):
             def broken(_):raise RuntimeError('display-only failure')
             self.assertEqual(self.generate(client,telemetry=broken)['text'],'Done.')
             self.assertGreater(client.last_receipt['telemetryErrors'],0)
+
+
+class StreamBoundaryTests(unittest.TestCase):
+    def run_stream(self, stream, client=None, dispatch=None, **options):
+        requests=[]; replies=list(stream) if isinstance(stream,list) else [stream]
+        class Response:
+            status=200
+            def __init__(self,body):self.body=io.BytesIO(body)
+            def getheader(self,*_):return 'text/event-stream'
+            def readline(self,n):return self.body.readline(n)
+        class Connection:
+            sock=None
+            def __init__(self,*_,**__):pass
+            def connect(self):pass
+            def request(self,*args,**kw):requests.append(json.loads(kw['body']))
+            def getresponse(self):
+                reply=replies.pop(0)
+                if isinstance(reply,Exception):raise reply
+                return Response(reply)
+            def close(self):pass
+        client=client or DirectModel('local','fixture','http://127.0.0.1:1/v1')
+        with mock.patch('direct_model.http.client.HTTPConnection',Connection):
+            # The fixture uses the real HTTP worker, queues, parser and generate
+            # custody; no socket, provider, model or game connection is opened.
+            result=client.generate('fixture',copy.deepcopy(MESSAGES),copy.deepcopy(SCHEMA),
+                copy.deepcopy(TOOLS),dispatch or (lambda *_:{}),natural=True,
+                telemetry=lambda _:None,**options)
+        return result,requests
+
+    def test_valid_stream_framing_is_separate_from_assembled_payload_bound(self):
+        def framed(delta,finish=None):
+            value=dict(id='chatcmpl-'+'a'*32,object='chat.completion.chunk',created=1796637302,
+                model='qwen/qwen4-35b-a3b',system_fingerprint='local-fixture',
+                choices=[dict(index=0,delta=delta,finish_reason=finish)])
+            return b'data: '+json.dumps(value).encode()+b'\n\n'
+        stream=framed(dict(reasoning_content='step'))*4096+framed(dict(content='Observed.'),'stop')+b'data: [DONE]\n\n'
+        self.assertGreater(len(stream),1024*1024)
+        client=DirectModel('local','fixture','http://127.0.0.1:1/v1')
+        result,requests=self.run_stream(stream,client)
+        self.assertEqual(result['text'],'Observed.')
+        self.assertEqual(len(requests),1)
+        self.assertLess(len(('step'*4096).encode()),client.max_response_bytes)
+        self.assertEqual(client.last_receipt['providerStream']['wireBytes'],len(stream))
+        self.assertLess(client.last_receipt['providerStream']['assembledBytes'],client.max_response_bytes)
+
+    def test_known_parser_reason_is_not_reported_as_transport_failure(self):
+        stream=b'data: {"error":{"message":"SYNTHETIC_PRIVATE_PROVIDER_BODY"}}\n\n'
+        client=DirectModel('local','fixture','http://127.0.0.1:1/v1');calls=[]
+        with self.assertRaises(ModelError) as caught:
+            self.run_stream(stream,client,lambda *a:calls.append(a))
+        self.assertEqual(caught.exception.reason,'provider_stream_error')
+        self.assertEqual(calls,[])
+        self.assertEqual(client.last_receipt['httpRequests'],1)
+        self.assertEqual(client.last_receipt['httpStatus'],200)
+        self.assertNotIn('transportErrorType',client.last_receipt)
+        self.assertNotIn('SYNTHETIC_PRIVATE_PROVIDER_BODY',json.dumps(client.last_receipt))
+
+    def test_assembled_bound_includes_all_retained_fields_and_encoding(self):
+        cases=[dict(content='x'*260),dict(reasoning_content='x'*260),
+            dict(content='\"'*160),dict(content='猫'*100),
+            dict(tool_calls=[dict(index=0,id='x'*260,function=dict(name='observe',arguments='{}'))]),
+            dict(tool_calls=[dict(index=0,id='t',function=dict(name='x'*260,arguments='{}'))]),
+            dict(tool_calls=[dict(index=0,id='t',function=dict(name='observe',arguments='x'*260))])]
+        streams=[event(delta)*2+event({},'stop')+b'data: [DONE]\n\n' for delta in cases]
+        streams.extend([b'data: '+json.dumps(dict(model='x'*550,choices=[])).encode()+b'\n\n',
+            event(dict(content='x'*250))+event(usage=dict(detail='x'*260))])
+        for stream in streams:
+            with self.subTest(streamBytes=len(stream)):
+                client=DirectModel('local','fixture','http://127.0.0.1:1/v1',max_response_bytes=600)
+                # Two fragments are each legal events but cannot assemble into
+                # a legal retained response. This exercises the body boundary.
+                self.assertLessEqual(max(map(len,stream.splitlines())),608)
+                calls=[]
+                with self.assertRaises(ModelError) as caught:self.run_stream(stream,client,lambda *a:calls.append(a))
+                self.assertEqual(caught.exception.reason,'provider_response_bound')
+                self.assertEqual(calls,[]);self.assertEqual(client.last_receipt['httpRequests'],1)
+
+    def test_wire_line_and_multiline_event_bounds_remain_finite(self):
+        cases=[(b': heartbeat\n\n'*100,128,500,'provider_stream_wire_bound'),
+            (b'data: '+b' '*700,128,5000,'provider_stream_line_bound'),
+            ((b'data: '+b' '*2+b'1'*80+b'\n')*3+b'\n',128,5000,'provider_stream_event_bound')]
+        for stream,limit,wire,reason in cases:
+            with self.subTest(reason=reason):
+                client=DirectModel('local','fixture','http://127.0.0.1:1/v1',
+                    max_response_bytes=limit,max_stream_bytes=wire)
+                with self.assertRaises(ModelError) as caught:self.run_stream(stream,client)
+                self.assertEqual(caught.exception.reason,reason)
+                self.assertEqual(client.last_receipt['httpRequests'],1)
+
+    def test_malformed_or_incomplete_stream_never_dispatches_partial_tools(self):
+        cases=[(b'data: {bad}\n\n','provider_stream_invalid_json'),
+            (b'data: \xff\n\n','provider_stream_invalid_encoding'),
+            (event(dict(tool_calls=[dict(index=0,id='t',function=dict(name='observe',arguments='{}'))]))+
+                event({},'tool_calls'),'provider_incomplete_stream')]
+        for stream,reason in cases:
+            with self.subTest(reason=reason):
+                client=DirectModel('local','fixture','http://127.0.0.1:1/v1');calls=[]
+                with self.assertRaises(ModelError) as caught:self.run_stream(stream,client,lambda *a:calls.append(a))
+                self.assertEqual(caught.exception.reason,reason);self.assertEqual(calls,[])
+                self.assertEqual(client.last_receipt['httpRequests'],1)
+
+    def test_failed_later_response_keeps_returned_tools_and_allows_distinct_turn(self):
+        tools=event(dict(tool_calls=[dict(index=0,id='original-tool',
+            function=dict(name='observe',arguments='{"what":"self"}'))]))+event({},'tool_calls')+b'data: [DONE]\n\n'
+        failures=[(ConnectionResetError('SYNTHETIC_PRIVATE_SOCKET_DETAIL'),'provider_transport_unconfirmed'),
+            (b'data: {"error":{"message":"SYNTHETIC_PRIVATE_PROVIDER_DETAIL"}}\n\n','provider_stream_error')]
+        for failure,reason in failures:
+            with self.subTest(reason=reason),tempfile.TemporaryDirectory() as directory:
+                path=Path(directory)/'conversation.json';client=DirectModel('local','fixture','http://127.0.0.1:1/v1');calls=[]
+                options=dict(transcript_path=path,conversation_key='same-body',request_id='original-failed')
+                with self.assertRaises(ModelError) as caught:
+                    self.run_stream([tools,failure],client,lambda *a:calls.append(a) or dict(actual='returned'),**options)
+                self.assertEqual(caught.exception.reason,reason)
+                self.assertEqual(client.last_receipt['httpRequests'],2)
+                before=json.loads(path.read_text());self.assertIsNone(before['pending']);self.assertEqual(before['unknown'],{})
+                if isinstance(failure,Exception):
+                    self.assertNotIn('httpStatus',client.last_receipt)
+                    self.assertNotIn('providerStream',client.last_receipt)
+                    self.assertEqual(client.last_receipt['transportErrorType'],'ConnectionResetError')
+                self.assertNotIn('SYNTHETIC_PRIVATE_',json.dumps(client.last_receipt))
+                final=event(dict(content='Fresh observation turn.'),'stop')+b'data: [DONE]\n\n'
+                options['request_id']='distinct-new-turn'
+                result,requests=self.run_stream(final,client,lambda *a:calls.append(a),**options)
+                self.assertEqual(result['text'],'Fresh observation turn.')
+                self.assertEqual(len(requests),1);self.assertEqual(len(calls),1)
+                after=json.loads(path.read_text())
+                self.assertEqual(before['seen']['original-failed'],after['seen']['original-failed'])
+                self.assertEqual(after['seen']['distinct-new-turn'],{})
+                self.assertEqual(before['unknown'],after['unknown']);self.assertIsNone(after['pending'])
 
 
 if __name__=='__main__':unittest.main()

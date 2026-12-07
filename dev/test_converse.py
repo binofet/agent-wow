@@ -5041,6 +5041,23 @@ class RetainedOwnerContinuationTests(unittest.TestCase):
         return converse.Conversation(self.rpc,self.brain,character_name='Lotharen',character_class='paladin',
             character_guid=87,controls=self.controls,status=lambda **v:self.events.append(v),**kw)
 
+    def test_stream_failure_keeps_measured_bounds_in_real_brain_failure_receipt(self):
+        from direct_model import ModelError
+        measured=dict(wireBytes=1025,wireLimitBytes=1024,assembledBytes=120,assembledLimitBytes=600)
+        def failed(*_,**__):
+            self.brain.client.last_receipt=dict(reason='provider_stream_wire_bound',httpRequests=1,
+                httpStatus=200,providerStream=measured)
+            raise ModelError('provider_stream_wire_bound',self.brain.client.last_receipt)
+        self.brain.client.generate=failed
+        original=self.receipt_path.read_bytes()
+        try:self.loop(continue_owner_whisper=self.binding).tick()
+        except converse.ConversationError:pass
+        record=self.brain.last_development_result
+        self.assertEqual(record['api']['providerStream'],measured)
+        self.assertEqual(record['reason'],'provider_stream_wire_bound')
+        self.assertEqual(self.receipt_path.read_bytes(),original)
+        self.assertEqual(self.controls.executed,[])
+
     def test_exact_retained_request_after_ack_enters_real_direct_brain_without_rewinding_or_rewriting(self):
         identity=dict(characterGuid='87',ownerGuid='3',rpcUrl=self.rpc.url)
         converse.owner_acknowledgement(self.folder,identity,'chat-current',109)
