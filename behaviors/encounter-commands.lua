@@ -453,6 +453,30 @@ local function patrol_first(frame,obs,id)
     end
     return true
 end
+-- Empty means no observed living matching body in this authored area. A
+-- protected/unattackable survivor is still a body, and missing geometry or
+-- a disappeared witnessed survivor cannot establish an empty observation.
+local function objective_observation_empty(o,obs)
+    local unknown=false
+    for id,entry in pairs(o.observed) do
+        local npc=(obs.targets or {})[id]
+        if not o.defeated[id] and (not npc or npc.guid~=id or npc.entry~=entry) then unknown=true end
+    end
+    for id,npc in pairs(obs.targets or {}) do
+        local matching=false
+        for _,entry in ipairs(o.entries) do if npc.entry==entry then matching=true;break end end
+        if matching and not o.defeated[id] then
+            if npc.guid~=id or npc.present~=true or npc.aliveKnown~=true then unknown=true
+            elseif npc.alive then
+                if npc.mapKnown~=true or npc.mapId==o.mapId and
+                   (npc.positionKnown~=true or npc.positionInferred==true) then unknown=true
+                elseif inside_objective(o,npc) then return false end
+            end
+        end
+    end
+    return not unknown
+end
+
 local function objective_status(frame,obs,out,busy,directive)
     local o=state.leadObjective
     if not o or not obs then return end
@@ -484,7 +508,8 @@ local function objective_status(frame,obs,out,busy,directive)
                     observed=observed+1
                     if not o.defeated[id] then remaining=remaining+1 end
                 end
-                if observed>0 and remaining==0 then o.ended="observed_guardians_defeated_pylon_unverified";reason=o.ended end
+                if observed>0 and remaining==0 then o.ended="observed_guardians_defeated_pylon_unverified";reason=o.ended
+                elseif objective_observation_empty(o,obs) then reason="waiting_for_objective_candidates" end
             end
         end
     end
@@ -521,7 +546,9 @@ local function objective_status(frame,obs,out,busy,directive)
         end
     end
     out.leadObjective={id=o.id,phase=o.ended or (o.operation and "waiting_for_action_receipt") or reason or
-        (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated}
+        (o.issued and "waiting_for_engagement" or "guardian_selected"),selectedGuid=o.selected,defeated=o.defeated,
+        goalStatus=reason=="waiting_for_objective_candidates" and "blocked" or nil,
+        reason=reason=="waiting_for_objective_candidates" and "no_observed_living_targets_in_objective_area" or nil}
 end
 
 local function body_input(frame,obs,out,other_task,task_active)
