@@ -2656,7 +2656,8 @@ class DeveloperBrainTests(unittest.TestCase):
             self.assertIn('public owned-client APIs',rows[0]['prompt']);self.assertIn('aw-current',rows[0]['prompt'])
             self.assertIn('Wait here for me to pull the next target to you.',rows[0]['prompt'])
             self.assertIn('Joel does not need to separately request development or approve',rows[0]['prompt'])
-            self.assertIn('/private/tmp/warcraft-buddy-tools/go/bin/go',rows[0]['prompt'])
+            self.assertIn('Locate Go and build tools through the inherited tool environment',rows[0]['prompt'])
+            self.assertNotIn('/private/tmp/warcraft-buddy-tools',rows[0]['prompt'])
             self.assertIn('you have no tools',rows[1]['prompt'])
             self.assertEqual(len(rows),9) # Each explicit generation ran once, without a queued coding generation.
 
@@ -3365,9 +3366,12 @@ class SharedRoleConfigurationTests(unittest.TestCase):
             states=[json.loads(row['prompt'].split('Current observations and control state JSON:\n',1)[1].split('\nConversation JSON:\n',1)[0]) for row in rows]
             self.assertTrue(all('server_admin' not in state for state in states))
             for row in (rows[0],rows[1],rows[3]):
-                self.assertIn('realm is on joelmax',row['prompt'])
+                self.assertIn('current host-supplied team bindings',row['prompt'])
+                self.assertNotIn('realm is on joelmax',row['prompt'])
                 self.assertIn('development.rpcUrl',row['prompt'])
-                self.assertIn('development.gmTasks',row['prompt'])
+                self.assertIn('acting model body distinct from the configured GM',row['prompt'])
+                self.assertIn('shell_execute',row['prompt'])
+                self.assertNotIn('GM commands use Lotharen (GUID87)',row['prompt'])
                 self.assertNotIn('General server access is available',row['prompt'])
                 self.assertNotIn('obsolete-console',row['prompt'])
             self.assertEqual(states[0]['shared_development']['self']['development'],['mission_acceptance'])

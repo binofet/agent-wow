@@ -1,4 +1,4 @@
-"""Actor-bound tools for a direct model API; no general command execution.
+"""Actor-bound tools for a direct model API, with an opt-in workspace terminal.
 
 The conversation host supplies authority and request identity. Gameplay remains
 in the accepted Lua source, native game actions and the existing GM task host.
@@ -559,9 +559,37 @@ class DirectTools:
         self.max_bytes, self.execution_ms = max_bytes, execution_ms
         self.last_receipt = None
         self.unknown_receipt = None
+        self.shell = None
+        self.shell_origin = self.workspace
+        self.shell_enabled = os.environ.get("BUDDY_COMPANION_SHELL") == "1"
         require(context is None or isinstance(context, dict), "captured_context_object_required")
         self.context = copy.deepcopy(context)
         require(context is None or len(packed(context)) <= max_bytes, "captured_context_size_bound")
+
+    def _shell(self):
+        self._authorise()
+        require(self.shell_enabled and self.shell_origin is not None, "shell_opt_in_and_workspace_required")
+        if self.shell is None:
+            from companion_shell import CompanionShell
+            self.shell = CompanionShell(self.shell_origin, self.receipt_root, self.session_id, self.self_guid)
+            # Shell and existing workspace/CAS tools use the same actual files.
+        return self.shell
+
+    def _shell_execute(self, args, operation_id):
+        from companion_shell import ShellUnknown
+        shell = self._shell()
+        def current():
+            self._authorise()
+            # The host's cancellation callback checks the live body/owner input.
+            # Do not create a second poller or an independent game controller.
+        self._catalog()
+        try:
+            return shell.execute(args["command"], args.get("cwd", "."), self.request_id,
+                                 operation_id or uuid.uuid4().hex, current)
+        except ShellUnknown as error:
+            self.unknown_receipt = copy.deepcopy(error.receipt)
+            self.last_receipt = self.unknown_receipt
+            raise ToolOutcomeUnknown(error.receipt) from error
 
     def _project(self, value, args, *, force=False, metadata=None, force_keys=()):
         if not force and not {"path", "offset", "limit"} & args.keys() and len(packed(dict(ok=True, result=value))) <= _PAGE_BYTES:
@@ -2129,6 +2157,8 @@ end}
         return dict(taskId=task_id, result=result, gameEffectClaimed=False)
 
     def tool_schemas(self):
+        if self.shell_enabled and self.shell_origin is not None and self.allowed() is True and not self.cancelled():
+            self._shell()
         string = {"type": "string"}
         obj = {"type": "object"}
         paging = _page_properties()
@@ -2147,6 +2177,11 @@ end}
             ("spell_inspect", "Exact spell_id returns complete raw learned mechanics. spell_id=0 lists the book with bounded JSON path/offset/limit paging; classification is not cast availability.", {"spell_id": {"type": "integer", "minimum": 0}, **paging}, []),
             ("workspace_read", "Read owned Lua/JSON text and full SHA256; literal find/start_line locates a section. Large windows page content by character offset/limit; nextOffset continues without losing a long source line.", {"path": string, "start_line": {"type": "integer", "minimum": 1}, "max_lines": {"type": "integer", "minimum": 1, "maximum": 1000}, "find": string, "offset": paging["offset"], "limit": paging["limit"]}, ["path"]),
         ]
+        if self.shell_enabled and self.workspace is not None and self.allowed() is True:
+            specs += [
+                ("shell_workspace", "Show the actual developer workspace and actor/session provenance used by shell and workspace tools. This is an ordinary host shell, not a sandbox. File edits do not themselves reload the live controller; use the existing policy CAS workflow.", {}, []),
+                ("shell_execute", "Run bash, Python, Git, build tools or existing team runtime helpers directly in the actual developer workspace with the inherited host tool environment and network. New files persist and workspace tools see the same edits. cwd is a working directory, not confinement; relative paths start at the developer workspace. No sandbox or per-command approval relay. Returns bounded stdout/stderr and actual exit status, not proof of game effects. Owner input interrupts the process group. Entered/UNKNOWN commands are retained and never automatically replayed. No implicit execution deadline. Use only the current user commission; do not copy/export credentials. Use existing CAS tools to reload Lua.", {"command":string,"cwd":string}, ["command"]),
+            ]
         if self.workspace is None:
             specs = [row for row in specs if row[0] not in ('policy_show','workspace_read')
                      and (row[0] != 'spell_inspect' or self.owner_allowed() is True)]
@@ -2282,7 +2317,11 @@ end}
                 required.discard("steps")
             require(not set(args) - fields and required <= set(args), "tool_argument_fields_invalid")
             self._catalog()
-            if name == "context_read":
+            if name == "shell_workspace":
+                result = self._shell().view()
+            elif name == "shell_execute":
+                result = self._shell_execute(args, operation_id)
+            elif name == "context_read":
                 result = context_page(self.context, args.get("path"), args.get("offset", 0), args.get("limit", _CONTEXT_DEFAULT_LIMIT))
                 result.update(sessionId=self.session_id, characterGuid=self.self_guid)
                 self._catalog()

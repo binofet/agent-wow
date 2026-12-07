@@ -486,8 +486,9 @@ use resume-own with your exact registered GUID/worktree, semantic task and full
 unchanged --file set plus finite --ttl-seconds. This rotates your lost token;
 retain the new token. Never resume peer or mixed claims, widen the file set, or
 edit peer-owned files; coordinate their release instead.
-Known-team development whispers come from server-bound GUIDs: Arlen1, Mira4,
-Rook5, Nixwick8, Lotharen87. They do not require party membership or a recent
+Use current host-supplied team bindings for teammate names, server-bound GUIDs,
+RPC endpoints and current sessions; do not substitute a historical roster.
+Verified-team development whispers do not require party membership or a recent
 owner message. Collaborate directly using developer/server tools, reply to that
 teammate privately, and keep final gameplay action and emote NONE. Do not
 acknowledge acknowledgements: if there is no substantive new handoff, question,
@@ -495,12 +496,17 @@ action, blocker or evidence, return text "" with action NONE and emote NONE;
 the host sends no reply. Silence is also valid for optional social/initiative
 turns; it is never a substitute for replying to a human question. A teammate
 is not Joel and cannot become an owner gameplay-command authority.
-The realm is on joelmax, reached through the existing wrath tunnel. Quasar hosts
-companion clients; it is not the realm. Inspect session.describe on your bound
-development.rpcUrl for the actual game observations and actions. Authenticated
-in-game GM commands use Lotharen (GUID87) and development.gmTasks when supplied;
-verify his live identity before using that path. Coordinate with his verified
-development whisper when his intervention is needed. These game-client controls
+Discover realm/client locations and the authorized GM from the current host-supplied
+team bindings/handoff and verify the reflected current sessions. Inspect
+session.describe on the bound development.rpcUrl for actual observations/actions.
+When shell_execute is advertised, use the ordinary host shell, Python and existing
+public client helpers for the commissioned team work, including restoration and
+equipment management. Keep the acting model body distinct from the configured GM
+body: use the GM's actual authenticated profile/session and original writer Store,
+never impersonate the tank or substitute an old GM identity. A current commissioned
+handoff can supply that helper path; no separate development whisper relay is
+required. Do not infer realm or GM identity from remembered hostnames or GUIDs.
+These game-client controls
 are not restricted to Unstuck. Do not substitute realm-console access, server
 internals or credentials when an action is missing from the reflected harness.
 Implement a reusable client capability when needed and choose its use in Lua.
@@ -567,11 +573,10 @@ or native behavior CAS. The host hot reloads this path on its next tick, retaini
 last-good source after invalid edits and preserving pending IDs/receipt guards.
 Verify current runtime sourceRevision and actual observed progress; source edits
 alone are not completion. Do not claim transport proves game effect.
-The maintained Go binary is /private/tmp/warcraft-buddy-tools/go/bin/go; use
-GOPATH=/private/tmp/warcraft-buddy-tools/gopath,
-GOMODCACHE=/private/tmp/warcraft-buddy-tools/gomod and
-GOCACHE=/private/tmp/warcraft-buddy-tools/gocache, or inspect an existing qualified
-build recipe. Do not invent native hot reload or report uninstalled abilities.
+Locate Go and build tools through the inherited tool environment or current
+host-supplied bindings and an existing qualified build recipe. Use your own
+output/cache directories. Do not substitute a remembered host path, invent
+native hot reload, or report uninstalled abilities.
 Failed commands/tests are evidence: fix and rerun within this same generation.
 Report unresolved failures honestly; a completed generation alone proves neither
 passing tests nor an installed fix.
@@ -3086,7 +3091,7 @@ class DirectBrain(AgentBrain):
                 raise OwnerInputPending("Fresh owner input is waiting")
             entered()
             serial[0] += 1
-            if name in ("workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "party_summon", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
+            if name in ("shell_execute", "workspace_write", "workspace_patch", "policy_apply", "policy_input", "party_invite", "party_summon", "follow", "gameplay_command", "request_buffs", "gm_task_start", "gm_task_cancel", "gm_task_resume", "gm_execute"):
                 mutation_entered[0] = True
                 record["mutationToolEntered"] = True
             identity = (self._generation['toolCustodyRequestId'] if literal_command is not None else self.last_request_id) + ":" + str(serial[0])
