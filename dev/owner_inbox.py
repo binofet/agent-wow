@@ -424,11 +424,11 @@ class RunPublisher:
                 prior=_json(folder/'run.json')
                 if prior.get('binding')==binding and isinstance(prior.get('timeline'),list):
                     self.data=prior;self.sequence=prior.get('newestSequence',0)
-        self.requests={};self.stream_text={};self.protected_operations=set()
+        self.requests={};self.stream_text={};self.protected_operations=set();self.format_scans=OrderedDict()
     def start(self,run_id,context):
         _context_name(run_id)
         self.data.update(id=run_id,phase='running',context=_display_value(context)[0],usage={})
-        self.requests={};self.stream_text={};self.protected_operations=set()
+        self.requests={};self.stream_text={};self.protected_operations=set();self.format_scans=OrderedDict()
         self.emit(dict(kind='run_start',atUnixMs=int(time.time()*1000)))
     def context_snapshot(self,value):
         safe,redactions,omissions=_display_value(value,budget=1024*1024,string_limit=65536)
@@ -450,6 +450,20 @@ class RunPublisher:
         row={k:event[k] for k in allowed if k in event}
         operation=event.get('operationId')
         if isinstance(operation,str):row['toolId']=operation
+        if event['kind']=='shell_output' and isinstance(operation,str) and operation not in self.protected_operations:
+            key=(operation,event.get('stream'))
+            scanned=(self.format_scans.get(key,'')+event.get('text',''))[-4096:]
+            self.format_scans[key]=scanned;self.format_scans.move_to_end(key)
+            while len(self.format_scans)>RUN_TIMELINE_EVENTS*2:self.format_scans.popitem(last=False)
+            if _safe_text(scanned)!=scanned:
+                self.protected_operations.add(operation)
+                # Privacy belongs to this original operation, not adjacency of
+                # stdout/stderr chunks in the rendered timeline.
+                for prior in self.data['timeline']:
+                    if prior.get('operationId')==operation:
+                        for field in ('arguments','result','command','stdout','stderr','text'):
+                            if field in prior:prior[field]='[redacted protected tool payload]'
+                        prior['redacted']=True;self.stream_text.pop(prior['id'],None)
         if event['kind']=='tool_start':
             args=event.get('arguments') if isinstance(event.get('arguments'),dict) else {}
             command=args.get('command','')

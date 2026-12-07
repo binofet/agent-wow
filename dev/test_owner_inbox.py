@@ -208,6 +208,14 @@ class OwnerInboxTests(unittest.TestCase):
         start=time.monotonic();view=inbox.public_view(self.state)
         self.assertLess(time.monotonic()-start,.5)
         self.assertEqual(view['binding'],self.binding);self.assertTrue(view['status']['running'])
+    def test_private_format_latches_original_operation_across_interleaved_streams(self):
+        publisher=inbox.RunPublisher(self.state,self.binding);publisher.start('interleaved-run',{})
+        publisher.emit(dict(kind='tool_start',operationId='original-shell',name='shell_execute',arguments=dict(command='python3 analysis.py')))
+        for stream,text in (('stdout','-----BEGIN '),('stderr','diagnostic\n'),('stdout','PRIVATE KEY-----\n'),('stderr','different diagnostic\n'),('stdout','interleaved-fixture-key-body\n')):
+            publisher.emit(dict(kind='shell_output',operationId='original-shell',stream=stream,text=text))
+        publisher.flush();stored=(self.state/'owner-inbox'/'run.json').read_text()
+        self.assertNotIn('interleaved-fixture-key-body',stored);self.assertNotIn('BEGIN PRIVATE KEY',stored)
+        self.assertIn('redacted protected tool payload',stored)
     def test_invalid_prompt_and_request_are_not_journaled(self):
         for text in ('','   ','x'*32769):
             with self.assertRaises(inbox.InboxError):self.submit(text)
