@@ -1,6 +1,7 @@
 -- One shared editable death lifecycle: release, own-corpse query, ghost route,
 -- reclaim timing and continuation. Go supplies facts and exact physical inputs.
 local M={tuning={release_delay_ms=0,resurrection_wait_ms=60000,route_retry_ms=1000,reclaim_range=35,
+    route_refusal_limit=3,route_unavailable_retry_ms=30000,
     unknown_reclaim_delay_ms=120000,deadline_ms=0,offer_max_age_ms=60000,offer_scope='party',trusted_offer_casters={}}}
 local state={}
 local function valid_id(v)return type(v)=='string' and v~='' and v~='0' end
@@ -59,9 +60,31 @@ function M.on_event(event)
         -- A known no-write may be reconsidered. Uncertain release/query/reclaim
         -- reservations survive reload until actual observations settle them.
         if p.capability=='release_spirit' or p.capability=='query_corpse' or p.capability=='reclaim_corpse' or p.capability=='enter_corpse_instance' then state[p.capability]=nil end
-        if p.capability=='approach_corpse' then state.retryAt=(state.now or 0)+M.tuning.route_retry_ms end
+        if p.capability=='approach_corpse' then
+            -- A repeated identical refusal is a fact for the planner, not normal
+            -- progress. Keep retrying (geometry or the pose may change) but
+            -- slower, and report the blocked route with its native reason.
+            state.routeRefusals=(tonumber(state.routeRefusals) or 0)+1
+            local why=p.grpc_message or p.phase
+            if type(why)=='string' and why~='' and #why<=240 then state.routeReason=why end
+            local blocked=state.routeRefusals>=M.tuning.route_refusal_limit
+            state.retryAt=(state.now or 0)+(blocked and M.tuning.route_unavailable_retry_ms or M.tuning.route_retry_ms)
+        end
+    end
+    if state.session and p.self_guid==state.self and p.death_epoch==state.epoch and p.capability=='approach_corpse' and
+       receipt.outcome~='not_dispatched' then
+        state.routeRefusals=nil;state.routeReason=nil
     end
     return true
+end
+local function route_wait(r,epoch)
+    local refusals=tonumber(state.routeRefusals) or 0
+    if refusals>=M.tuning.route_refusal_limit then
+        local reason=type(r.reason)=='string' and r.phase=='route_unavailable' and r.reason or state.routeReason
+        return {phase='corpse_route_unavailable',deathEpoch=epoch,refusals=refusals,
+            reason=type(reason)=='string' and #reason<=240 and reason or 'corpse route refused',retryAt=state.retryAt}
+    end
+    return {phase='route_retry_delay'}
 end
 function M.decide(frame,obs,sequence)
     if type(obs)~='table' or frame.input.observationSequence~=sequence or obs.sessionId~=frame.session_id then return {} end
@@ -174,14 +197,14 @@ function M.decide(frame,obs,sequence)
         end
         if not chosen then return {phase='corpse_dungeon_entrance_reference_unavailable'} end
         if not valid_id(r.corpseQueryRevision) then return {phase='waiting_for_query_revision'} end
-        if state.retryAt and (not now or now<state.retryAt) then return {phase='route_retry_delay'} end
+        if state.retryAt and (not now or now<state.retryAt) then return route_wait(r,r.deathEpoch) end
         local a=action('approach_corpse');a.corpseQueryRevision=r.corpseQueryRevision;a.rangeYards=.25;a.triggerId=chosen.triggerId
         if distance(self,chosen)<=.25 then a.capability='enter_corpse_instance' end
         return {phase=a.capability=='enter_corpse_instance' and 'entering_queried_corpse_dungeon' or 'approaching_queried_dungeon_entrance',action=a}
     end
     local d=distance(self,location)
     if d>M.tuning.reclaim_range then
-        if state.retryAt and (not now or now<state.retryAt) then return {phase='route_retry_delay'} end
+        if state.retryAt and (not now or now<state.retryAt) then return route_wait(r,r.deathEpoch) end
         if not valid_id(r.corpseQueryRevision) then return {phase='waiting_for_query_revision'} end
         local a=action('approach_corpse');a.corpseQueryRevision=r.corpseQueryRevision;a.rangeYards=M.tuning.reclaim_range
         return {phase='approaching_own_corpse',action=a}

@@ -50,7 +50,7 @@ function on_event(event)
     return true
 end
 function decide(frame)
-    local out={task=child,leadObjective=child,forwardCount=forwards,lastForward=last_forward}
+    local out={task=child,leadObjective=child,forwardCount=forwards,lastForward=last_forward,deathRecovery=observed and observed.fixtureDeathRecovery}
     goal.decorate(frame,observed,out)
     if (frame.input or {}).fixtureOriginalAction then
         out.action={capability="go_to",requestId="original-motion",sessionId="notice-session",selfGuid="91",visitId="7"}
@@ -95,9 +95,12 @@ func (r *goalNoticeRig) observe(child map[string]any) map[string]any {
 
 func (r *goalNoticeRig) observeBody(child map[string]any, sid string) map[string]any {
 	r.t.Helper()
-	sequence, err := r.vm.Enqueue(behavior.Event{Kind: "encounter_observation", Value: map[string]any{
-		"sessionId": sid, "selfGuid": "91", "visitId": "7", "mapId": 429, "child": child,
-	}})
+	return r.observeFull(map[string]any{"sessionId": sid, "selfGuid": "91", "visitId": "7", "mapId": 429, "child": child})
+}
+
+func (r *goalNoticeRig) observeFull(value map[string]any) map[string]any {
+	r.t.Helper()
+	sequence, err := r.vm.Enqueue(behavior.Event{Kind: "encounter_observation", Value: value})
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -303,5 +306,42 @@ func TestGoalFeedbackOrdersNativeEventsAndKeepsExactDuplicatesIdempotent(t *test
 	r.command(map[string]any{"task": "goal_feedback", "feedbackId": "later-distinct-input", "feedbackSequence": "1"})
 	if later := r.observe(child); noticePlanner(later) != "goal:purpose:22" || later["forwardCount"] != float64(1) {
 		t.Fatal("a distinct later native input was blocked by caller counter order", later)
+	}
+}
+
+// A ghost whose corpse route is repeatedly refused wakes the captain's planner
+// once per death, without replaying or replacing the retained child.
+func TestGoalIntentCorpseRouteUnavailableWakesPlannerOncePerDeath(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	p := noticePlanner(r.observe(nil))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "go_to", "id": "original-child", "mapId": 429, "x": 1, "y": 2, "z": 3}})
+	child := map[string]any{"id": "original-child", "kind": "go_to", "phase": "traveling_verified_destination_leg"}
+	if out := r.observe(child); noticePlanner(out) != "" {
+		t.Fatal("ordinary play requested planning", out)
+	}
+	dead := func(epoch string) map[string]any {
+		return r.observeFull(map[string]any{"sessionId": "notice-session", "selfGuid": "91", "visitId": "7", "mapId": 429, "child": child,
+			"fixtureDeathRecovery": map[string]any{"phase": "corpse_route_unavailable", "deathEpoch": epoch, "refusals": 3, "reason": "verified corpse route unavailable"}})
+	}
+	out := dead("4")
+	first := noticePlanner(out)
+	plan, _ := noticeGoal(out)["plannerRequest"].(map[string]any)
+	if first == "" || plan["reason"] != "self_corpse_route_unavailable" || out["forwardCount"] != float64(1) {
+		t.Fatal("blocked corpse route did not wake the planner", out)
+	}
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": first, "continueChild": true})
+	if again := dead("4"); noticePlanner(again) != "" {
+		t.Fatal("same death minted another planning request", again)
+	}
+	// The notice survives an export/import reload of the same goal.
+	if _, err := r.vm.Reload(context.Background(), r.source, r.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	if again := dead("4"); noticePlanner(again) != "" {
+		t.Fatal("reload re-armed the same death", again)
+	}
+	if next := dead("5"); noticePlanner(next) == "" || next["forwardCount"] != float64(1) {
+		t.Fatal("new death did not notify or replayed the child", next)
 	}
 }

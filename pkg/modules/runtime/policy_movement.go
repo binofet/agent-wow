@@ -246,7 +246,10 @@ func (op *policySpell) approachRefusedBeforeWrite() bool {
 		return false
 	}
 	switch op.movement.phase {
-	case "creature_clearance_route_unavailable", "range_band_route_unavailable", "positioning_route_unavailable", "rear_route_blocked_by_creature_clearance":
+	case "creature_clearance_route_unavailable", "range_band_route_unavailable", "positioning_route_unavailable", "rear_route_blocked_by_creature_clearance",
+		// A navmesh/speed refusal measured before this dispatch entered any
+		// packet callback. Its cleanup STOP, if any, sets attempted above.
+		"follow_navigation_unavailable", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown":
 		return true
 	}
 	return false
@@ -258,6 +261,15 @@ func (op *policySpell) approachRefusedBeforeWrite() bool {
 func (op *policySpell) approachCheckpointWithoutWrite() bool {
 	m := op.movement
 	return m != nil && m.approachBound && m.approachMoving && !m.approachReady && m.phase == "approaching" &&
+		!op.attempted && !op.written && !m.unknown && !m.reconciliation
+}
+
+// A complete native reply that the body is already within the requested band,
+// stationary, with no packet entered by this dispatch, is a known no-write.
+// Ready-while-moving may still write a cleanup STOP and stays uncertain.
+func (op *policySpell) approachReadyStationaryWithoutWrite() bool {
+	m := op.movement
+	return m != nil && m.approachBound && m.approachReady && !m.approachMoving &&
 		!op.attempted && !op.written && !m.unknown && !m.reconciliation
 }
 

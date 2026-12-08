@@ -18,6 +18,14 @@ import (
 // This is the native response from a route refused before any movement packet.
 // Returning an RPC successfully is not an unknown transport attempt.
 func TestPolicyApproachKnownRouteRefusalIsNotUnknown(t *testing.T) {
+	// follow_navigation_unavailable piled 830 UNKNOWN presses into Eviljoel's
+	// ledger in Dire Maul when an unreachable target was pressed repeatedly.
+	for _, phase := range []string{"creature_clearance_route_unavailable", "follow_navigation_unavailable", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown"} {
+		t.Run(phase, func(t *testing.T) { approachKnownRouteRefusal(t, phase) })
+	}
+}
+
+func approachKnownRouteRefusal(t *testing.T, phase string) {
 	x := newInstanceEntryFixture(t)
 	x.handle = func(_ context.Context, method string, request, result proto.Message) error {
 		r := &actionsv1.ApproachTargetRequest{}
@@ -33,13 +41,13 @@ func TestPolicyApproachKnownRouteRefusalIsNotUnknown(t *testing.T) {
 		}
 		proto.Merge(result, &actionsv1.State{SessionId: r.SessionId, SelfGuid: r.SelfGuid,
 			TargetMovement: &actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId,
-				RangeYards: r.RangeYards, RequireLos: r.RequireLos, Phase: "creature_clearance_route_unavailable"}})
+				RangeYards: r.RangeYards, RequireLos: r.RequireLos, Phase: phase}})
 		return nil
 	}
 	a := instanceEntryAction("approach_target")
 	a["targetGuid"], a["rangeYards"], a["requireLos"] = "123", float64(3.5), true
 	r := x.step(t, a)
-	if r.Outcome != behavior.ActionNotDispatched || r.Payload["phase"] != "creature_clearance_route_unavailable" ||
+	if r.Outcome != behavior.ActionNotDispatched || r.Payload["phase"] != phase ||
 		r.Payload["transport_written"] != false || r.Payload["effect_observed"] != false ||
 		r.Payload["self_guid"] != "22" || r.Payload["target_guid"] != "123" || r.Payload["visit_id"] != "1" || len(x.callback.writes) != 0 {
 		t.Fatal("known native route refusal became ambiguous or lost its identity", r, x.callback.writes)

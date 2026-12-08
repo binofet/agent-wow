@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 _loader = importlib.machinery.SourceFileLoader('gm_task_runtime', str(ROOT/'dev/task-runtime'))
@@ -90,6 +91,9 @@ INSTRUCTIONS = '''You can directly execute ordered GM tasks with development.gmT
 For recovery/regroup requests, preserve the whole requested outcome, including destination,
 full health/resources and original roster. Write a goal JSON, inspect/edit the shared Lua
 policy, run the same task host available to Lothar, then inspect its observed completion.
+For a dead or scattered party, gmTasks.reviveParty is one call: it builds the goal from
+the live party roster and member RPCs, regroups on a living member (leader first) or an
+explicit --destination MAP,X,Y,Z, creates a private task folder and starts the task.
 Use gmTasks.inspect for current GM and per-binding public party/vitals observations.
 Use gmTasks.execute for a direct native GM command. It accepts any native command
 string; the realm decides permissions. For a command acting on the selected unit,
@@ -134,6 +138,7 @@ def tools(root, guid, rpc_url, *, gm_guid=DEFAULT_GM_GUID):
             '--transport',str(profile/'gm-transport.json')],
         run=command+['run','--rpc-url',rpc_url,'--goal','<GOAL.json>','--state-dir','<STATE_DIR>',
             '--transport',str(profile/'gm-transport.json')],
+        reviveParty=command+['revive-party','--rpc-url',rpc_url,'--party-rpc','<captain or any member RPC>'],
         bindings=command+['bindings'],source=command+['source'],
         execute=command+['execute','--rpc-url',rpc_url,
             '--transport',str(profile/'gm-transport.json'),
@@ -1140,13 +1145,93 @@ def public_status(data):
     return dict({k:data.get(k) for k in ('version','goal','phase','done','success','error','memory','last','lastObservations','restoreErrors','updatedAt','resumable','cancelled','cleanupComplete')},**{k:data[k] for k in ('outcome','admission') if k in data},heldMembers=[dict(guid=g,heldRevision=r.get('heldRevision'),restored=r.get('restored',False),followPaused=r.get('followPaused',False)) for g,r in data.get('holds',{}).items()])
 
 
+PARTY_RPC_PORTS=range(8600,8640)
+
+
+def _probe(url,method,timeout=.75):
+    raw=json.dumps(dict(jsonrpc='2.0',id=1,method=method,params={})).encode()
+    request=urllib.request.Request(url,raw,{'Content-Type':'application/json'})
+    with urllib.request.urlopen(request,timeout=timeout) as reply:
+        body=json.loads(reply.read(RPC_BYTES))
+    if body.get('error') or not isinstance(body.get('result'),dict):raise ValueError('rpc_error')
+    return body['result']
+
+
+def discover_member_rpcs(candidates):
+    """Map character GUID -> public RPC URL from each body's own reflection."""
+    found={}
+    for url in candidates:
+        try:described=_probe(url,'session.describe')
+        except (OSError,ValueError):continue
+        guid=str(described.get('characterGuid') or '')
+        if re.fullmatch(r'[1-9][0-9]{0,14}',guid) and guid not in found:found[guid]=url
+    return found
+
+
+def party_revive_goal(captain_rpc,rpcs,*,anchor_guid=None,destination=None,now=None):
+    """Build the ordinary recovery goal from the captain's current observed party.
+
+    Roster, names and RPC bindings come from live public observations; the
+    anchor is a currently observed living member (leader first) unless an
+    explicit destination is supplied. The shared Lua policy still re-verifies
+    everything before each dependent command."""
+    view=_probe(captain_rpc,'buddy-actions.encounter_observation',timeout=5)
+    self_guid=str(view.get('selfGuid') or '')
+    group=(view.get('party') or {}).get('group') or {}
+    if group.get('known') is not True or group.get('inGroup') is not True:raise ValueError('captain_party_not_observed')
+    names={str(m.get('guid')):m.get('name') for m in group.get('members') or [] if isinstance(m,dict)}
+    players=view.get('players') or {}
+    if self_guid not in names:names[self_guid]=(players.get(self_guid) or {}).get('name')
+    members=[]
+    for guid,name in sorted(names.items(),key=lambda kv:(kv[0]!=str(group.get('leaderGuid')),int(kv[0]))):
+        if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z]{2,12}',name):raise ValueError('party_member_name_unobserved:'+guid)
+        row=dict(guid=guid,name=name)
+        if guid in rpcs:row['rpcUrl']=rpcs[guid]
+        members.append(row)
+    if not any('rpcUrl' in m for m in members):raise ValueError('no_party_member_rpc_discovered')
+    goal=dict(id='revive-party-'+str(int(now if now is not None else time.time())),members=members,
+        clearanceYards=20,effectTimeoutSeconds=45,
+        provenance=dict(kind='captain_party_revive',captainGuid=self_guid,groupGuid=str(group.get('groupGuid')),
+            leaderGuid=str(group.get('leaderGuid')),observedVia=captain_rpc))
+    if destination is not None:
+        map_id,x,y,z=destination
+        goal['destination']=dict(mapId=int(map_id),x=float(x),y=float(y),z=float(z),tolerance=20,label='explicit_party_revive_destination',
+            provenance='explicit destination supplied to gm-task revive-party')
+        return goal
+    def alive(guid):
+        url=rpcs.get(guid)
+        if not url:return False
+        try:own=(_probe(url,'buddy-actions.encounter_observation',timeout=5).get('players') or {}).get(guid) or {}
+        except (OSError,ValueError):return False
+        return own.get('present') is True and own.get('aliveKnown') is True and own.get('alive') is True and own.get('positionKnown') is True
+    order=[anchor_guid] if anchor_guid else [m['guid'] for m in members]
+    for guid in order:
+        if str(guid) in names and alive(str(guid)):
+            goal['player']=dict(guid=str(guid),name=names[str(guid)],tolerance=20)
+            return goal
+    raise ValueError('no_living_party_anchor_observed; pass --destination MAP,X,Y,Z')
+
+
+def private_task_folder(root,gm_guid,task_id):
+    base=actor_folder(root,gm_guid)/'gm-tasks'
+    base.mkdir(mode=0o700,parents=True,exist_ok=True)
+    os.chmod(base,0o700)
+    folder=base/task_id
+    folder.mkdir(mode=0o700)
+    return folder
+
+
 def main(argv=None):
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('inspect','bindings','source','execute','select','start','run','status','cancel','resume'))
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('command',choices=('inspect','bindings','source','execute','select','start','run','status','cancel','resume','revive-party'))
     parser.add_argument('--state-dir',type=Path);parser.add_argument('--goal',type=Path);parser.add_argument('--transport',type=Path)
     parser.add_argument('--rpc-url');parser.add_argument('--policy',type=Path,default=ROOT/'behaviors/gm-recovery.lua')
     parser.add_argument('--policy-binary',type=Path,default=ROOT/'data/bin/luapolicy')
     parser.add_argument('--gm-command');parser.add_argument('--select-guid');parser.add_argument('--session-id')
-    parser.add_argument('--gm-guid',type=actor_guid,help='explicit authenticated issuing GM player GUID (default: 87)')
+    parser.add_argument('--gm-guid',type=actor_guid,help='explicit authenticated issuing GM player GUID (default: the --rpc-url body, else the transport gmGuid)')
+    parser.add_argument('--party-rpc',help='revive-party: any living or dead party member RPC, normally the captain')
+    parser.add_argument('--member-rpc',action='append',default=[],help='revive-party: member RPC URL (repeatable); default probes local ports 8600-8639')
+    parser.add_argument('--anchor-guid',help='revive-party: living member to regroup on (default: leader, then any living member)')
+    parser.add_argument('--destination',help='revive-party: MAP,X,Y,Z instead of a living anchor')
     args=parser.parse_args(argv)
     if args.command in ('execute','select'):
         if not args.rpc_url or not args.transport or not args.session_id:
@@ -1158,9 +1243,37 @@ def main(argv=None):
         result=execute_command(task_rpc(args.rpc_url),config,args.gm_command,
             select_guid=args.select_guid,expected_session=args.session_id)
         print(json.dumps(result));return 0
+    if args.command in ('inspect','revive-party') and args.rpc_url and args.gm_guid is None:
+        # The GM is the authenticated body behind --rpc-url, not a fixed GUID.
+        try:args.gm_guid=actor_guid(task_rpc(args.rpc_url).call('session.describe',{}).get('characterGuid'))
+        except ValueError:pass
     if args.command=='inspect':
         if not args.rpc_url:parser.error('inspect requires --rpc-url')
         print(json.dumps(inspect_clients(args.rpc_url,**actor_options(args.gm_guid or DEFAULT_GM_GUID))));return 0
+    if args.command=='revive-party':
+        if not args.rpc_url or not args.party_rpc:parser.error('revive-party requires --rpc-url (GM body) and --party-rpc (captain)')
+        gm_guid=args.gm_guid or DEFAULT_GM_GUID
+        if args.transport is None:args.transport=actor_folder(ROOT,gm_guid)/'gm-transport.json'
+        config=actor_config(json.loads(args.transport.read_text()),gm_guid)
+        candidates=args.member_rpc or ['http://127.0.0.1:%d/rpc'%port for port in PARTY_RPC_PORTS]
+        rpcs={g:u for g,u in discover_member_rpcs([args.party_rpc]+candidates).items() if g!=config['gmGuid']}
+        destination=None
+        if args.destination:
+            parts=args.destination.split(',')
+            if len(parts)!=4:parser.error('--destination must be MAP,X,Y,Z')
+            destination=(int(parts[0]),*map(float,parts[1:]))
+        goal=party_revive_goal(args.party_rpc,rpcs,anchor_guid=args.anchor_guid,destination=destination)
+        folder=private_task_folder(ROOT,config['gmGuid'],goal['id'])
+        args.goal=folder.parent/(goal['id']+'.goal.json')
+        fd=os.open(args.goal,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'w') as out:json.dump(goal,out,indent=2)
+        args.gm_guid=config['gmGuid']
+        with task_store(folder.absolute()) as store:
+            invocation=invocation_from_args(args)
+        started=launch_task(store,invocation)
+        print(json.dumps(dict(started,goal=goal,goalFile=str(args.goal),
+            status=[sys.executable,'-B',str(ROOT/'dev/gm-task'),'status','--state-dir',str(folder)],
+            cancel=[sys.executable,'-B',str(ROOT/'dev/gm-task'),'cancel','--state-dir',str(folder)])));return 0
     if args.command=='bindings':print(json.dumps(dict(bindings=bindings())));return 0
     if args.command=='source':print(json.dumps(dict(source=str(args.policy),sha256=hashlib.sha256(args.policy.read_bytes()).hexdigest())));return 0
     if args.state_dir is None:parser.error('this command requires --state-dir')

@@ -66,6 +66,18 @@ func PlanRecoveryLegRangeContext(ctx context.Context, dataDir string, mapID uint
 	return planLegRangeContext(ctx, dataDir, mapID, start, destination, true, arrival)
 }
 
+// PlanRecoveryLegProgressContext is the long-route fallback for a ghost whose
+// complete corridor to the corpse or entrance cannot be found within the
+// bounded search. It returns one physically verified short leg toward the
+// closest reachable corridor polygon together with *PartialGuidance. Callers
+// must require measurable progress toward the destination before moving.
+func PlanRecoveryLegProgressContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point, arrival float64) ([]Point, error) {
+	if math.IsNaN(arrival) || math.IsInf(arrival, 0) || arrival <= 0 || arrival > RecoveryMaxTargetDistance {
+		return nil, errors.New("finite physical arrival radius required")
+	}
+	return planLegRangeModeContext(ctx, dataDir, mapID, start, destination, true, arrival, true)
+}
+
 func planLegContext(ctx context.Context, dataDir string, mapID uint32, start, destination Point, reclaimDetour bool) ([]Point, error) {
 	return planLegRangeContext(ctx, dataDir, mapID, start, destination, reclaimDetour, reclaimDetourMaxDistance)
 }

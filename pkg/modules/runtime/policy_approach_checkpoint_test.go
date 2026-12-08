@@ -66,7 +66,7 @@ func TestPolicyApproachBetweenCheckpointsDoesNotInventUnknown(t *testing.T) {
 }
 
 func TestPolicyApproachCheckpointPreservesPriorUnknownAndRequiresExactProof(t *testing.T) {
-	for _, mode := range []string{"ongoing", "not_moving", "motion_unknown", "wrong_session", "wrong_body", "wrong_target", "wrong_visit", "wrong_range", "ready", "rpc_error", "entered_unknown"} {
+	for _, mode := range []string{"ongoing", "not_moving", "motion_unknown", "wrong_session", "wrong_body", "wrong_target", "wrong_visit", "wrong_range", "ready", "ready_stationary", "ready_stationary_motion_unknown", "rpc_error", "entered_unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			x := newInstanceEntryFixture(t)
 			d, err := x.p.vm.Decide(context.Background(), map[string]any{"request": map[string]any{"capability": "travel_to", "requestId": "retained-trip"}})
@@ -116,6 +116,10 @@ func TestPolicyApproachCheckpointPreservesPriorUnknownAndRequiresExactProof(t *t
 					state.TargetMovement.RangeYards++
 				case "ready":
 					state.TargetMovement.Ready = true
+				case "ready_stationary":
+					state.TargetMovement.Ready, state.Moving, state.TargetMovement.Phase = true, false, "in_position"
+				case "ready_stationary_motion_unknown":
+					state.TargetMovement.Ready, state.Moving, state.TargetMovement.Phase, state.MotionUnconfirmed = true, false, "in_position", true
 				case "entered_unknown":
 					_, _ = x.callback.SendPacket(ctx, &modv1.SendPacketRequest{Opcode: opcode.MSGMoveStartForward, Payload: policyMovementPacket(22)})
 				}
@@ -134,6 +138,12 @@ func TestPolicyApproachCheckpointPreservesPriorUnknownAndRequiresExactProof(t *t
 			if mode == "ongoing" {
 				if r.Outcome != behavior.ActionSettledUnverified || r.Payload["phase"] != "movement_checkpoint_pending" || physical != 0 || !reflect.DeepEqual(before, x.p.vm.Outstanding()) {
 					t.Fatal("known checkpoint changed prior UNKNOWN custody", r, physical, before, x.p.vm.Outstanding())
+				}
+			} else if mode == "ready_stationary" {
+				// Healers press approach on targets already in range every tick.
+				// That known no-write must not grow the UNKNOWN ledger.
+				if r.Outcome != behavior.ActionSettledUnverified || r.Payload["phase"] != "approach_ready_no_write" || r.Payload["transport_written"] != false || physical != 0 || !reflect.DeepEqual(before, x.p.vm.Outstanding()) {
+					t.Fatal("stationary ready approach not settled as a known no-write", r, physical)
 				}
 			} else if r.Outcome != behavior.ActionUnknown || r.Payload["phase"] == "movement_checkpoint_pending" {
 				t.Fatal("uncertain/unbound reply was presented as known checkpoint", r)
