@@ -345,3 +345,61 @@ func TestGoalIntentCorpseRouteUnavailableWakesPlannerOncePerDeath(t *testing.T) 
 		t.Fatal("new death did not notify or replayed the child", next)
 	}
 }
+
+func wipeObservation(child map[string]any, epoch string, leaderAlive, memberAlive bool, x, y float64) map[string]any {
+	body := func(guid string, alive bool) map[string]any {
+		return map[string]any{"guid": guid, "present": true, "aliveKnown": true, "alive": alive, "mapKnown": true, "mapId": 429,
+			"positionKnown": true, "x": x, "y": y, "z": -5.0, "combatKnown": true}
+	}
+	v := map[string]any{"sessionId": "notice-session", "selfGuid": "91", "visitId": "7", "mapId": 429, "child": child,
+		"players": map[string]any{"91": body("91", leaderAlive), "92": body("92", memberAlive)},
+		"party": map[string]any{"group": map[string]any{"known": true, "inGroup": true, "leaderGuid": "91",
+			"members": []any{map[string]any{"guid": "91", "online": true}, map[string]any{"guid": "92", "online": true}}}}}
+	if epoch != "" {
+		v["recovery"] = map[string]any{"deathEpoch": epoch, "active": !leaderAlive}
+	}
+	return v
+}
+
+func TestGoalWalksBackToTheLastClearedPointAfterAWipe(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	// Out of combat at the frontier: remembered. An older, already-recovered
+	// death seen for the first time has no earlier point to return to.
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	out := r.observeFull(wipeObservation(nil, "1", true, true, 102, 551))
+	if noticeGoal(out)["phase"] != "planning" || out["forwardCount"] != float64(0) {
+		t.Fatal("living play must not start a return", out)
+	}
+	// The wipe, then the party stands again at the entrance one by one.
+	r.observeFull(wipeObservation(nil, "2", false, false, 102, 551))
+	out = r.observeFull(wipeObservation(nil, "2", true, false, 0, 0))
+	if out["forwardCount"] != float64(0) {
+		t.Fatal("the leader must not walk back alone while a member is still dead", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- same goal after a reload", r.vm.Status().Revision); err != nil {
+		t.Fatal("pending return must survive a reload", err)
+	}
+	out = r.observeFull(wipeObservation(nil, "2", true, true, 0, 0))
+	g := noticeGoal(out)
+	forward, _ := out["lastForward"].(map[string]any)
+	if out["forwardCount"] != float64(1) || forward["task"] != "go_to" || forward["id"] != "wipe-return-2-1" ||
+		forward["x"] != float64(102) || forward["y"] != float64(551) || forward["mapId"] != float64(429) ||
+		g["phase"] != "awaiting_child_observation" || g["plannerRequest"] != nil {
+		t.Fatal("recovered party must walk back to the last cleared point", out)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "travelling"}, "2", true, true, 50, 300))
+	if noticeGoal(out)["phase"] != "playing" || out["forwardCount"] != float64(1) {
+		t.Fatal("the return is one child, and the walk is not progress to remember", out)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "complete"}, "2", true, true, 101, 550))
+	p, _ := noticeGoal(out)["plannerRequest"].(map[string]any)
+	if p["reason"] != "wipe_return_arrived" {
+		t.Fatal("arrival asks for the next plan from the frontier", out)
+	}
+	// A death revived where it happened needs no walk.
+	r.observeFull(wipeObservation(nil, "3", false, true, 101, 550))
+	out = r.observeFull(wipeObservation(nil, "3", true, true, 104, 552))
+	if out["forwardCount"] != float64(1) {
+		t.Fatal("a nearby revival must not start a return", out)
+	}
+}
