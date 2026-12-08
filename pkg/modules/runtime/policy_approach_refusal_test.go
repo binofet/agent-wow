@@ -39,7 +39,7 @@ func approachKnownRouteRefusal(t *testing.T, phase string) {
 		if method != actionsv1.BuddyActions_ApproachTarget_FullMethodName || r.TargetGuid != 123 {
 			t.Fatal("wrong installed route or target", method, r)
 		}
-		proto.Merge(result, &actionsv1.State{SessionId: r.SessionId, SelfGuid: r.SelfGuid,
+		proto.Merge(result, &actionsv1.State{SessionId: r.SessionId, SelfGuid: r.SelfGuid, NavReason: approachRefusalNavReason,
 			TargetMovement: &actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId,
 				RangeYards: r.RangeYards, RequireLos: r.RequireLos, Phase: phase}})
 		return nil
@@ -52,7 +52,19 @@ func approachKnownRouteRefusal(t *testing.T, phase string) {
 		r.Payload["self_guid"] != "22" || r.Payload["target_guid"] != "123" || r.Payload["visit_id"] != "1" || len(x.callback.writes) != 0 {
 		t.Fatal("known native route refusal became ambiguous or lost its identity", r, x.callback.writes)
 	}
+	// Lua needs the same reply's navmesh reason to tell a floor-less
+	// destination from a clearance or distance refusal. Other phases keep
+	// their own (empty) detail rather than a stale navigation string.
+	want := ""
+	if strings.HasPrefix(phase, "follow_navigation_") {
+		want = approachRefusalNavReason
+	}
+	if r.Payload["detail"] != want {
+		t.Fatalf("approach refusal detail = %q, want %q", r.Payload["detail"], want)
+	}
 }
+
+const approachRefusalNavReason = "client navmesh planner: find navigation path: destination: no nearby ground polygon"
 
 func TestPolicyApproachRefusalKeepsCleanupAndOriginalUnknownSeparate(t *testing.T) {
 	for _, mode := range []string{"known_cleanup_refusal", "unknown_cleanup", "written_prefix_unknown_cleanup"} {

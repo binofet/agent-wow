@@ -121,3 +121,44 @@ func TestObservedCorpseApproachContinuesAcrossLongRoute(t *testing.T) {
 		})
 	}
 }
+
+// A ranged band, minimum range or rear request is still an approach. A target
+// beyond one ordinary route is reached by verified long legs first; the band
+// is solved once one route reaches it. "Too far" is never a refusal.
+func TestConstrainedApproachToFarTargetAdvancesByLongLeg(t *testing.T) {
+	for _, mode := range []string{"min_range_band", "behind"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, request, ctx, _ := targetMovementFixture(t)
+			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: 400}
+			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
+			request.TargetGuid, request.RangeYards = corpse.Guid, 30
+			if mode == "behind" {
+				request.RangeYards, request.Behind = 3, true
+			} else {
+				request.MinRangeYards = 8
+			}
+			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				if len(path) > 241 {
+					return nil, errors.New("navigation route exceeds 240 yards")
+				}
+				return path, nil
+			}
+			legs := 0
+			s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				legs++
+				if distance(goal, position{x: corpse.X, y: corpse.Y}) > float64(request.RangeYards) {
+					t.Fatalf("transit leg aimed away from the observed target: %+v", goal)
+				}
+				path := followDetour(from, goal, 0)
+				return path[:min(len(path), 151)], nil
+			}
+			first, err := s.ApproachTarget(ctx, request)
+			if err != nil || !first.GetMoving() || first.GetTargetMovement().GetReady() || legs != 1 ||
+				countPackets(f, opcode.MSGMoveStartForward) != 1 || !s.targetMovement.nav.intermediateLeg {
+				t.Fatalf("far constrained approach refused instead of travelling: %v, phase %s, nav %s, legs %d",
+					err, first.GetTargetMovement().GetPhase(), first.GetNavReason(), legs)
+			}
+		})
+	}
+}

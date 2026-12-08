@@ -239,6 +239,19 @@ func (op *policySpell) observeApproachResult(req proto.Message, state *actionsv1
 	op.movement.approachMoving = state.Moving
 	op.movement.phase = v.Phase
 	op.movement.reconciliation = state.MotionUnconfirmed
+	if !v.Ready && strings.HasPrefix(v.Phase, "follow_navigation_") {
+		// The same reply's navmesh diagnostic says why, for example a
+		// destination with no nearby ground polygon. It is a fact for Lua,
+		// never a retry or a gameplay veto.
+		op.movement.detail = approachNavigationDetail(state.NavReason)
+	}
+}
+
+func approachNavigationDetail(reason string) string {
+	if r := []rune(reason); len(r) > 240 {
+		return string(r[:240])
+	}
+	return reason
 }
 
 func (op *policySpell) approachRefusedBeforeWrite() bool {

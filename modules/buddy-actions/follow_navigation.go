@@ -346,7 +346,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
 	var anchor position
 	var anchored bool
-	plainApproach := s.targetMovementExecuting && request != nil && !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0
+	transit, _ := ctx.Value(approachTransitKey{}).(bool)
+	plainApproach := s.targetMovementExecuting && request != nil &&
+		(transit || !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0)
 	if len(ownerFallback) == 1 {
 		anchor, anchored = ownerFallback[0], finite(ownerFallback[0])
 	} else if plainApproach {
