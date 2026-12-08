@@ -1,0 +1,149 @@
+package behavior
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// A fresh (never imported) VM overruns on a "slow" event, modelling a
+// transient stall. A recovered VM has imported the committed checkpoint and
+// applies the same event normally unless the event says it always overruns.
+const eventBudgetSource = `local transcript, imported = "", false
+return {
+    decide = function(frame)
+        return {action={target="wolf-a"}, transcript=transcript}
+    end,
+    on_event = function(event)
+        if event.kind == "slow" and (not imported or event.value.always) then while true do end end
+        if event.kind == "broken" then error("genuine on_event fault") end
+        local receipt = event.receipt
+        local label = receipt and (receipt.outcome .. ":" .. receipt.action_id) or event.value.label
+        transcript = transcript .. "/" .. event.sequence .. ":" .. label
+        return true
+    end,
+    export_state = function() return {version=1, data={transcript=transcript}} end,
+    import_state = function(snapshot) transcript = snapshot.data.transcript; imported = true; return true end,
+}`
+
+func eventBudgetFaulted(t *testing.T, kind string, value map[string]any) (*Session, SessionState) {
+	t.Helper()
+	s := newTestSessionWithPolicy(t, eventBudgetSource)
+	sessionEnqueue(t, s, 1, sessionObservation("before"))
+	id := sessionReserve(t, s, sessionDecide(t, s))
+	sessionEnqueue(t, s, 2, sessionReceipt(id, ActionUnknown))
+	if _, err := s.Decide(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionEnqueue(t, s, 3, Event{Kind: kind, Value: value})
+	sessionEnqueue(t, s, 4, sessionObservation("after"))
+	_, err = s.Decide(context.Background(), nil)
+	if !errors.Is(err, ErrSessionFault) {
+		t.Fatal("fixture did not fault", err)
+	}
+	if kind == "slow" && !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal("fixture fault is not the event execution budget", err)
+	}
+	failed := s.Status()
+	if failed.Cursor != before.Status.Cursor || failed.Buffered != 2 || failed.Pending != 1 || !strings.Contains(failed.Fault, "event 3") {
+		t.Fatal("event fault committed or dropped the failed event", failed)
+	}
+	if s.RecoverableDecision() || s.RecoverableWatchdog() {
+		t.Fatal("event fault classified as a decision fault", failed)
+	}
+	return s, before
+}
+
+func TestSessionEventBudgetRecoveryAppliesEventOnceAndKeepsUnknown(t *testing.T) {
+	s, before := eventBudgetFaulted(t, "slow", map[string]any{"label": "slow"})
+	if !s.RecoverableEventBudget() {
+		t.Fatal("event budget fault not recoverable", s.Status())
+	}
+	if _, err := s.RecoverEventBudget(context.Background(), eventBudgetSource+"\n-- unaccepted", before.Status.Revision, nil); !errors.Is(err, ErrRevisionConflict) || s.Status().Epoch != before.Status.Epoch {
+		t.Fatal("adopted unaccepted source", err)
+	}
+	history := s.Status().LastExecutionFault
+	rev, err := s.RecoverEventBudget(context.Background(), eventBudgetSource, before.Status.Revision, nil)
+	if err != nil || rev != before.Status.Revision {
+		t.Fatal("recovery failed", rev, err)
+	}
+	after := s.Status()
+	if after.Fault != "" || after.Epoch != before.Status.Epoch+1 || after.Cursor != 4 || after.Buffered != 0 || after.Pending != 1 {
+		t.Fatal("wrong recovered boundary", after)
+	}
+	if after.LastExecutionFault == nil || !reflect.DeepEqual(after.LastExecutionFault, history) || !strings.Contains(after.LastExecutionFault.Error, "on_event: Lua execution budget exhausted") {
+		t.Fatal("recovery hid the original health record", after.LastExecutionFault)
+	}
+	if s.RecoverableEventBudget() {
+		t.Fatal("recovered session still eligible")
+	}
+	if _, err = s.RecoverEventBudget(context.Background(), eventBudgetSource, after.Revision, nil); !errors.Is(err, ErrSessionFault) || s.Status().Epoch != after.Epoch {
+		t.Fatal("healthy session reloaded again", err)
+	}
+	decision, err := s.Decide(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := decision.Output["transcript"]; got != "/1:before/2:unknown:1/3:slow/4:after" {
+		t.Fatal("event not applied exactly once in order", got)
+	}
+	pending := s.Outstanding()
+	if len(pending) != 1 || pending[0].ActionID != 1 || pending[0].Outcome != ActionUnknown {
+		t.Fatal("lost UNKNOWN custody", pending)
+	}
+	if _, err = s.Enqueue(sessionReceipt(1, ActionUnknown)); !errors.Is(err, ErrInvalidReceipt) {
+		t.Fatal("UNKNOWN receipt replayed", err)
+	}
+}
+
+func TestSessionEventBudgetRecoveryRepeatedOverrunStaysFenced(t *testing.T) {
+	s, before := eventBudgetFaulted(t, "slow", map[string]any{"label": "slow", "always": true})
+	failed, _ := s.State(context.Background())
+	_, err := s.RecoverEventBudget(context.Background(), eventBudgetSource, before.Status.Revision, nil)
+	if !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal("repeated overrun not reported", err)
+	}
+	after, _ := s.State(context.Background())
+	if !strings.Contains(after.Status.Fault, "event budget recovery:") || !strings.Contains(after.Status.Fault, "event 3") || s.RecoverableEventBudget() {
+		t.Fatal("repeated overrun not a closed fault", after.Status)
+	}
+	if after.Status.Cursor != failed.Status.Cursor || after.Status.Buffered != 2 ||
+		!reflect.DeepEqual(failed.Checkpoint, after.Checkpoint) || !reflect.DeepEqual(failed.Pending, after.Pending) ||
+		!reflect.DeepEqual(failed.Status.LastExecutionFault, after.Status.LastExecutionFault) {
+		t.Fatal("failed candidate changed custody, queue or history", failed.Status, after.Status)
+	}
+	if _, err = s.RecoverEventBudget(context.Background(), eventBudgetSource, after.Status.Revision, nil); !errors.Is(err, ErrSessionFault) || s.Status().Epoch != after.Status.Epoch {
+		t.Fatal("retried a failed recovery", err)
+	}
+	if err = s.Drain(context.Background()); !errors.Is(err, ErrSessionFault) {
+		t.Fatal("fenced session drained", err)
+	}
+	// An explicit reload remains the operator's path; it keeps the event.
+	if _, err = s.Reload(context.Background(), eventBudgetSource, after.Status.Revision); !errors.Is(err, ErrExecutionBudget) || s.Status().Buffered != 2 {
+		t.Fatal("explicit reload skipped the overrunning event", err, s.Status())
+	}
+}
+
+func TestSessionEventBudgetRecoveryExcludesLuaErrorsAndClosedSessions(t *testing.T) {
+	s, before := eventBudgetFaulted(t, "broken", map[string]any{"label": "broken"})
+	if s.RecoverableEventBudget() {
+		t.Fatal("genuine on_event error is auto-recoverable")
+	}
+	if _, err := s.RecoverEventBudget(context.Background(), eventBudgetSource, before.Status.Revision, nil); !errors.Is(err, ErrSessionFault) || s.Status().Epoch != before.Status.Epoch {
+		t.Fatal("genuine on_event error recovered", err)
+	}
+	s, before = eventBudgetFaulted(t, "slow", map[string]any{"label": "slow"})
+	s.Close()
+	if s.RecoverableEventBudget() {
+		t.Fatal("closed session eligible")
+	}
+	if _, err := s.RecoverEventBudget(context.Background(), eventBudgetSource, before.Status.Revision, nil); !errors.Is(err, ErrSessionFault) || !s.Status().Closed {
+		t.Fatal("closed session reopened", err)
+	}
+}
