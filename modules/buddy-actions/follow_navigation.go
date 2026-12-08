@@ -346,9 +346,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
 	var anchor position
 	var anchored bool
-	transit, _ := ctx.Value(approachTransitKey{}).(bool)
+	transit, _ := ctx.Value(approachTransitKey{}).(*approachTransit)
 	plainApproach := s.targetMovementExecuting && request != nil &&
-		(transit || !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0)
+		(transit != nil || !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0)
 	if len(ownerFallback) == 1 {
 		anchor, anchored = ownerFallback[0], finite(ownerFallback[0])
 	} else if plainApproach {
@@ -435,6 +435,8 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 			if err == nil {
 				if _, valid := validRouteLeg(path, s.pos, target); !valid {
 					err = errors.New("follow planner returned invalid physical leg")
+				} else if !transit.clear(path) {
+					err = errors.New("transit leg enters a requested creature clearance")
 				} else {
 					arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false
 					intermediate = !followAtTarget(arrival, target, stopDistance)
@@ -451,7 +453,13 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 				f.Reset()
 				return true
 			}
-			return fail("follow_navigation_unavailable", err)
+			reason := "follow_navigation_unavailable"
+			if s.targetMovementExecuting && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+				// A planner that ran out of time measured no geometry. Lua
+				// can retry it rather than treat the target as unreachable.
+				reason = "follow_navigation_timeout"
+			}
+			return fail(reason, err)
 		}
 		f.path = append([]position(nil), path...)
 		f.pointDetour, f.pointEscape = false, false

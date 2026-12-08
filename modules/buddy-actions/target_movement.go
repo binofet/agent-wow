@@ -29,6 +29,7 @@ type targetMovementIntent struct {
 	nav              followNavigation
 	constraintTarget position
 	strideRequest    *actionsv1.ApproachTargetRequest
+	transitProbe     approachTransitProbe
 }
 
 func (s *Service) targetMovementSnapshotLocked() *actionsv1.TargetMovementState {
@@ -160,12 +161,14 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	// A target beyond one ordinary route is first reached by the same verified
 	// long legs as a plain approach, however far it is. Band, rear and
 	// clearance geometry are solved once one route reaches the target.
-	if s.approachTransitLocked(ctx, target) {
-		ctx = context.WithValue(ctx, approachTransitKey{}, true)
+	var transit *approachTransit
+	if s.approachTransitLocked(ctx, r, target) {
+		// The requested clearances still bind every transit leg.
+		transit = &approachTransit{hazards: hazards, clearance: float64(r.ClearanceYards)}
+		ctx = context.WithValue(ctx, approachTransitKey{}, transit)
 		constrained = false
 	}
-	transit, _ := ctx.Value(approachTransitKey{}).(bool)
-	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind && !transit, los)
+	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind && transit == nil, los)
 	regions := s.routeClearances(ctx, w)
 	clearanceBlocked := false
 	plan := func(from, to position) []position {
@@ -202,7 +205,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	}
 	// Solve the caller's geometric constraints using the existing physical
 	// route/LoS primitives. This chooses no target, spell or cast timing.
-	if !constrained && !transit && (r.Behind || r.RequireLos && !los || len(regions) > 0) {
+	if !constrained && transit == nil && (r.Behind || r.RequireLos && !los || len(regions) > 0) {
 		path := movement.nav.path
 		valid := len(path) > 0 && movement.nav.selfRevision == s.positionRevision && movement.nav.mapID == s.posMap &&
 			distance(movement.constraintTarget, target) <= 1.5 &&
@@ -388,18 +391,59 @@ func targetMovementPosition(w *worldv1.SnapshotResponse, guid uint64, mapID uint
 	return position{}, false
 }
 
-// approachTransitKey marks an approach whose target lies beyond one ordinary
-// navigation route. It travels by verified long legs toward the observed target.
+// approachTransitKey carries an approach whose target lies beyond one
+// ordinary navigation route. It travels by verified long legs toward the
+// observed target while keeping the request's own clearances.
 type approachTransitKey struct{}
+
+type approachTransit struct {
+	hazards   []position
+	clearance float64
+}
+
+// clear reports whether every segment of a leg keeps the requested distance
+// from every requested hazard.
+func (t *approachTransit) clear(path []position) bool {
+	if t == nil || len(t.hazards) == 0 || t.clearance <= 0 {
+		return true
+	}
+	for i := 1; i < len(path); i++ {
+		for _, h := range t.hazards {
+			if segmentDistance(path[i-1], path[i], h) < t.clearance {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // approachTransitYards is the straight-line distance beyond which a target may
 // be out of reach of one ordinary route. Closer targets never pay the probe.
 const approachTransitYards = 60
 
-func (s *Service) approachTransitLocked(ctx context.Context, target position) bool {
+// A route-length verdict is reused briefly so repeated dispatches do not each
+// run a full navmesh search while holding the service lock.
+const approachTransitProbeInterval = 2 * time.Second
+
+type approachTransitProbe struct {
+	target  uint64
+	visit   uint64
+	from    position
+	to      position
+	at      time.Time
+	transit bool
+}
+
+func (s *Service) approachTransitLocked(ctx context.Context, r *actionsv1.ApproachTargetRequest, target position) bool {
 	if s.planLegPath == nil || distance(s.pos, target) <= approachTransitYards {
 		return false
 	}
+	p, now := &s.targetMovement.transitProbe, s.now()
+	if p.target == r.TargetGuid && p.visit == r.VisitId && now.Sub(p.at) < approachTransitProbeInterval &&
+		distance(p.from, s.pos) <= 5 && distance(p.to, target) <= 5 {
+		return p.transit
+	}
 	_, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, s.pos, target)
-	return followRouteLengthExceeded(err)
+	*p = approachTransitProbe{target: r.TargetGuid, visit: r.VisitId, from: s.pos, to: target, at: now, transit: followRouteLengthExceeded(err)}
+	return p.transit
 }

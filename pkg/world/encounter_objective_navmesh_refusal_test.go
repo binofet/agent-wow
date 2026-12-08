@@ -36,3 +36,19 @@ func TestOwnerGoalObjectiveNavmeshRefusalRequestsOnePlan(t *testing.T) {
 		})
 	}
 }
+
+// A planner timeout measured no geometry. It is not reported as an
+// unreachable target and does not block the objective on the planner.
+func TestOwnerGoalObjectiveNavmeshTimeoutIsNotARouteRefusal(t *testing.T) {
+	const phase = "follow_navigation_timeout"
+	p, o, _, _ := objectiveRouteRefusalFixture(t, false, false, func(r *behavior.ActionReceipt) {
+		r.Payload["phase"], r.Payload["native_movement_phase"] = phase, phase
+	})
+	o.TargetMovement.Phase = phase
+	p.decide(observeRanged(t, p, o, true))
+	out := p.decide(observeRanged(t, p, o, true)).Output
+	obj := out["leadObjective"].(map[string]any)
+	if obj["phase"] == "waiting_for_route_alternative" || obj["goalStatus"] == "blocked" {
+		t.Fatal("planner timeout became a route refusal", obj)
+	}
+}

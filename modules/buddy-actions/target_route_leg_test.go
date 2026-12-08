@@ -128,7 +128,7 @@ func TestObservedCorpseApproachContinuesAcrossLongRoute(t *testing.T) {
 func TestConstrainedApproachToFarTargetAdvancesByLongLeg(t *testing.T) {
 	for _, mode := range []string{"min_range_band", "behind"} {
 		t.Run(mode, func(t *testing.T) {
-			s, f, request, ctx, _ := targetMovementFixture(t)
+			s, f, request, ctx, advance := targetMovementFixture(t)
 			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: 400}
 			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
 			request.TargetGuid, request.RangeYards = corpse.Guid, 30
@@ -158,6 +158,65 @@ func TestConstrainedApproachToFarTargetAdvancesByLongLeg(t *testing.T) {
 				countPackets(f, opcode.MSGMoveStartForward) != 1 || !s.targetMovement.nav.intermediateLeg {
 				t.Fatalf("far constrained approach refused instead of travelling: %v, phase %s, nav %s, legs %d",
 					err, first.GetTargetMovement().GetPhase(), first.GetNavReason(), legs)
+			}
+			// Once one route reaches the target, the original constraints
+			// are solved again: no melee walk-in, no frontal sap position.
+			end := position{x: corpse.X, y: corpse.Y, z: corpse.Z}
+			for range 600 {
+				advance(200 * time.Millisecond)
+				if _, err := s.RenewPolicyEncounterLease(ctx, wrapperspb.UInt64(request.VisitId)); err != nil {
+					t.Fatal(err)
+				}
+				result, err := s.ApproachTarget(ctx, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.GetTargetMovement().GetReady() {
+					d := distance(s.pos, end)
+					if d > float64(request.RangeYards) || d < float64(request.MinRangeYards) || request.Behind && !targetMovementBehind(s.pos, end) {
+						t.Fatalf("transit ended without the requested constraints: %.2f yd, pos %+v", d, s.pos)
+					}
+					return
+				}
+			}
+			t.Fatalf("far constrained approach never reached its band: %+v, %+v", s.pos, s.targetMovementSnapshotLocked())
+		})
+	}
+}
+
+// Transit legs keep the request's own clearances, and a timed-out planner is
+// reported as a timeout rather than as missing geometry.
+func TestFarApproachTransitKeepsClearanceAndReportsTimeout(t *testing.T) {
+	for _, mode := range []string{"hazard_on_leg", "planner_timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, request, ctx, _ := targetMovementFixture(t)
+			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: 400}
+			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
+			request.TargetGuid, request.RangeYards = corpse.Guid, 30
+			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				if len(path) > 241 {
+					return nil, errors.New("navigation route exceeds 240 yards")
+				}
+				return path, nil
+			}
+			s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				if mode == "planner_timeout" {
+					return nil, context.DeadlineExceeded
+				}
+				path := followDetour(from, goal, 0)
+				return path[:min(len(path), 151)], nil
+			}
+			if mode == "hazard_on_leg" {
+				hazard := &worldv1.CorpseState{Guid: 0xf101000000000002, OwnerGuid: 6, Present: true, MapKnown: true, PositionKnown: true, X: 60}
+				f.world.PlayerCorpses = append(f.world.PlayerCorpses, hazard)
+				request.ClearanceTargetGuids, request.ClearanceYards, request.MinRangeYards = []uint64{hazard.Guid}, 10, 8
+			}
+			got, err := s.ApproachTarget(ctx, request)
+			want := map[string]string{"hazard_on_leg": "follow_navigation_unavailable", "planner_timeout": "follow_navigation_timeout"}[mode]
+			if err != nil || got.GetMoving() || countPackets(f, opcode.MSGMoveStartForward) != 0 || got.GetTargetMovement().GetPhase() != want {
+				t.Fatalf("transit leg ignored its constraint or misreported the planner: %v, phase %s, nav %s",
+					err, got.GetTargetMovement().GetPhase(), got.GetNavReason())
 			}
 		})
 	}

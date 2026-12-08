@@ -20,7 +20,7 @@ import (
 func TestPolicyApproachKnownRouteRefusalIsNotUnknown(t *testing.T) {
 	// follow_navigation_unavailable piled 830 UNKNOWN presses into Eviljoel's
 	// ledger in Dire Maul when an unreachable target was pressed repeatedly.
-	for _, phase := range []string{"creature_clearance_route_unavailable", "follow_navigation_unavailable", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown"} {
+	for _, phase := range []string{"creature_clearance_route_unavailable", "follow_navigation_unavailable", "follow_navigation_timeout", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown"} {
 		t.Run(phase, func(t *testing.T) { approachKnownRouteRefusal(t, phase) })
 	}
 }
