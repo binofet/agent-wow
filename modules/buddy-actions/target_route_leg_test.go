@@ -246,7 +246,8 @@ func TestTransitNeverWalksAPlainRoutePastConstraints(t *testing.T) {
 				request.ClearanceTargetGuids, request.ClearanceYards, request.MinRangeYards = []uint64{h.Guid}, 10, 8
 			}
 			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
-				path := followDetour(from, goal, 0)
+				// Straight corridors: a route can pass beside the hazard.
+				path := denseRouteLeg(from, goal)
 				if len(path) > 241 || mode == "behind" && distance(goal, position{x: x}) < .5 {
 					return nil, errors.New("navigation route exceeds 240 yards")
 				}
@@ -256,18 +257,29 @@ func TestTransitNeverWalksAPlainRoutePastConstraints(t *testing.T) {
 				path := followDetour(from, goal, 0)
 				return path[:min(len(path), 151)], nil
 			}
-			end := position{x: x}
+			end := position{x: x, o: 3.14159}
+			start := s.pos
 			for range 400 {
-				if _, err := s.ApproachTarget(ctx, request); err != nil {
+				result, err := s.ApproachTarget(ctx, request)
+				if err != nil {
 					t.Fatal(err)
+				}
+				if result.GetTargetMovement().GetReady() {
+					d := distance(s.pos, end)
+					if d > float64(request.RangeYards) || d < float64(request.MinRangeYards) || request.Behind && !targetMovementBehind(s.pos, end) {
+						t.Fatalf("arrived outside the requested constraints: %.2f yd, %+v", d, s.pos)
+					}
+					return
 				}
 				if mode == "clearance" && distance(s.pos, hazard) < 10 {
 					t.Fatalf("walked inside the requested clearance: %+v", s.pos)
 				}
-				if mode == "behind" && distance(s.pos, end) < 3.5 && !targetMovementBehind(s.pos, end) {
+				// The target faces -x: its front half is x < end.x.
+				if mode == "behind" && distance(s.pos, end) < 3.5 && s.pos.x < end.x-.5 {
 					t.Fatalf("walked into the target's front: %+v", s.pos)
 				}
-				if nav := s.targetMovement.nav; s.targetMovement.transitActive && len(nav.path) > 0 && !nav.intermediateLeg {
+				if nav := s.targetMovement.nav; s.targetMovement.transitActive && len(nav.path) > 0 && !nav.intermediateLeg &&
+					distance(nav.arrival, end) < approachTransitYards-.5 {
 					t.Fatalf("transit adopted a complete plain route: %+v", nav.arrival)
 				}
 				advance(200 * time.Millisecond)
@@ -275,6 +287,9 @@ func TestTransitNeverWalksAPlainRoutePastConstraints(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// "Too far" is never the end state: it must have reached its band.
+			t.Fatalf("never reached the requested position: moved %.2f yd, at %+v, phase %s",
+				distance(start, s.pos), s.pos, s.targetMovement.view.Phase)
 		})
 	}
 }

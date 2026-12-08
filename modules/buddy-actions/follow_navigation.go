@@ -396,7 +396,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		f.nextPlanAt = now.Add(750 * time.Millisecond)
 		planCtx, cancel := context.WithTimeout(ctx, s.followPlanBudget(s.followPortal.movementInProgress))
 		path, arrival, arrivalStop, ownerArrival, err := s.formationNavigationPath(planCtx, target, stopDistance, ownerFallback...)
-		if transit != nil && err == nil {
+		if transit != nil && transit.prefix && err == nil && !transit.clear(path) {
+			err = errors.New("approach prefix route enters a requested creature clearance")
+		} else if transit != nil && !transit.prefix && err == nil {
 			// A complete ordinary route would skip the band, rear and
 			// clearance solver. Never walk it as a transit leg.
 			err = errTransitEnded
@@ -442,7 +444,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 					err = errors.New("follow planner returned invalid physical leg")
 				} else if !transit.clear(path) {
 					err = errors.New("transit leg enters a requested creature clearance")
-				} else if arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false; transit != nil && followAtTarget(arrival, target, stopDistance) {
+				} else if arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false; transit != nil && !transit.prefix && followAtTarget(arrival, target, stopDistance) {
 					// Only intermediate legs are transit; the last one is the
 					// constrained solver's.
 					err = errTransitEnded
