@@ -150,7 +150,9 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	// A paired mount update changes pace, but does not change the measured
 	// point. Previous movement attempts and impulse tracking retain the barrier.
 	mount := objectUpdate && result == modcb.BodyUpdateMountState
-	living := objectUpdate && result == modcb.BodyUpdateLivingState
+	// A stationary death and a later revival are each non-displacing life
+	// transitions. Both belong only to the stationary rate-ACK coverage.
+	living := objectUpdate && (result == modcb.BodyUpdateLivingState || result == modcb.BodyUpdateDeathState)
 	if !sameBodyScope(u.rateCoverage.scope, scope) {
 		u.rateMountRevision = 0
 		u.rateLivingRevision = 0
@@ -162,7 +164,7 @@ func (s *Session) recordBodyUpdateProduced(scope *modv1.TransportScope, result s
 	if result == modcb.BodyUpdateMountState {
 		result = modcb.BodyUpdateSelfField
 	}
-	if result == modcb.BodyUpdateLivingState {
+	if result == modcb.BodyUpdateLivingState || result == modcb.BodyUpdateDeathState {
 		// Life transitions continue to revoke every gameplay/impulse proof.
 		// Only stationary rate-ACK coverage receives the separate positive fact.
 		result = modcb.BodyUpdateSelfField
