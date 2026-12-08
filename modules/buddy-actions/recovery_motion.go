@@ -126,7 +126,9 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 	}
 	r.state.Phase = "following_verified_ghost_route"
 	index := r.index
-	if !s.navigationStepAtSpeedLocked(call, r.path, &r.index, finite, float64(w.Self.RunSpeed)) {
+	// A late press advances at most the shared bounded checkpoint instead of
+	// stopping at the leg's start; Lua's press cadence is not a movement bound.
+	if ok, _ := s.navigationStepResultLocked(call, r.path, &r.index, finite, float64(w.Self.RunSpeed), true); !ok {
 		r.index = index
 		r.state.MovementUnconfirmed = s.state.MotionUnconfirmed
 		r.state.Reason = "route_step_not_completed"
