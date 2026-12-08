@@ -535,7 +535,9 @@ func TestBodyProofDistinguishesEqualLengthPacketsAndStandingChanges(t *testing.T
 	// These two synthetic 27-byte frames have independently fixed contents.
 	for _, row := range []struct{ hex, reason string }{
 		{"1800000078016364000246716620c9046282003f100300026a002e", modcb.BodyUpdateHarmless},
-		{"14000000780163640002c6644620c90c626a3331300000067b0097", modcb.BodyUpdateSelfField},
+		// Health 100->0 with power: a stationary death, restricted for gameplay
+		// and credited only as a rate-ACK position proof.
+		{"14000000780163640002c6644620c90c626a3331300000067b0097", modcb.BodyUpdateDeathState},
 	} {
 		wire, err := hex.DecodeString(row.hex)
 		if err != nil || len(wire) != 27 {
