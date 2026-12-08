@@ -63,7 +63,8 @@ func TestLivingPositionCompleteBatchPoisonSurvivesEitherOrder(t *testing.T) {
 				case "unchanged_control":
 					extra = deltaFixture(91, map[int]uint32{unitFlags: 8})
 				case "unknown_field":
-					extra = deltaFixture(91, map[int]uint32{0x100: 0})
+					// First index beyond the decoded build-12340 player layout.
+					extra = deltaFixture(91, map[int]uint32{0x52e: 0})
 				case "unknown_subject":
 					extra = deltaFixture(0, map[int]uint32{unitPower1: 0})
 				case "self_create":
@@ -192,5 +193,25 @@ func TestLivingPositionGhostAnimationPreservesUncertainAndAdverseBatches(t *test
 				t.Fatal("unpaired or adverse animation acquired life position proof", got, s.livingPosition)
 			}
 		})
+	}
+}
+
+// AzerothCore ResurrectPlayer(_, true) applies Resurrection Sickness (15007)
+// in the revival tick. Its derived stat/armor/attack-power/player combat
+// fields are ordinary values, even with an unknown prior; maxHealth drops.
+func TestLivingPositionAcceptsSameBatchResurrectionSickness(t *testing.T) {
+	s := livingPositionFixture(t)
+	s = livingPositionBatch(t, s, livingPositionRevival(), deltaFixture(91, map[int]uint32{
+		unitMaxHealth: 85, 0x54: 12, 0x55: 9, 0x56: 30, 0x57: 41, 0x58: 38, 0x63: 210, 0x7b: 4, 0x400: 7}))
+	if got := s.livingPositionClass(); got != modcb.BodyUpdateLivingState {
+		t.Fatal("sickness stat fields poisoned the revival proof", got, s.bodyInputFields)
+	}
+	for _, constraint := range []int{0x3b, 0x3c, 0x41, 0x43, 0x45, unitShapeshiftBytes, unitChannelSpell} {
+		s := livingPositionFixture(t)
+		s.players[0].known[constraint], s.players[0].fields[constraint] = true, 0
+		s = livingPositionBatch(t, s, livingPositionRevival(), deltaFixture(91, map[int]uint32{0x54: 12, constraint: 0}))
+		if got := s.livingPositionClass(); got != "" {
+			t.Fatalf("unchanged movement constraint 0x%x gained revival credit", constraint)
+		}
 	}
 }
