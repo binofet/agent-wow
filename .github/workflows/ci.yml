@@ -76,6 +76,7 @@ jobs:
           python3 -B dev/test_owner_inbox.py
           python3 -B dev/test_owner_inbox_converse.py
           python3 -B dev/test_direct_model_telemetry.py
+          python3 -B dev/test_provider_stream_error.py
           python3 -B dev/test_companion_shell_telemetry.py
           python3 -B dev/test_companion_console.py
 

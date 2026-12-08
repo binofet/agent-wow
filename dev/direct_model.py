@@ -212,6 +212,62 @@ def _provider_error(value):
     return result or dict(reason="empty_error_object" if nested == {} else "provider_error_without_detail")
 
 
+def context_overflow_diagnostic(diagnostic):
+    if not isinstance(diagnostic, dict): return False
+    code = str(diagnostic.get("code", "")).lower()
+    message = str(diagnostic.get("message", "")).lower()
+    return (code in ("context_length_exceeded", "context_size_exceeded") or
+        re.search(r"\bcontext (?:size |length |window )?(?:has been )?exceeded\b", message) is not None)
+
+
+_CONTENTION = re.compile(r"\b(?:server (?:is )?busy|overloaded|no (?:free|available|idle) slots?|"
+    r"slots? (?:are |is )?(?:busy|unavailable|full)|temporarily unavailable|try again later|"
+    r"(?:model|server) is (?:still )?loading)\b")
+RETRYABLE_PROVIDER_REASONS = frozenset(("provider_stream_error", "provider_http_error",
+    "local_context_overflow_no_safe_reduction"))
+
+
+def retryable_provider_failure(reason, api):
+    """Classify a failed direct API request whose provider itself refused work.
+
+    Only provider-side capacity refusals qualify: context/KV overflow (shared
+    local KV is contended by every host) or explicit contention. A caller must
+    still prove separately that the failed request produced no tool calls.
+    """
+    if reason not in RETRYABLE_PROVIDER_REASONS or not isinstance(api, dict): return None
+    diagnostic = api.get("providerError")
+    if context_overflow_diagnostic(diagnostic): return "context_overflow"
+    if reason == "provider_http_error" and api.get("httpStatus") in (429, 503): return "provider_unavailable"
+    if isinstance(diagnostic, dict) and _CONTENTION.search(str(diagnostic.get("message", "")).lower()):
+        return "provider_contention"
+    return None
+
+
+def _stream_provider_error(value):
+    """Bounded diagnostic for an in-band SSE error event.
+
+    Stream error text may echo model/prompt content, so only a recognised
+    provider capacity diagnostic (context/KV overflow, contention) is retained
+    verbatim; any other message is kept as a digest and byte count only.
+    """
+    if not isinstance(value, dict): return dict(reason="non_object_stream_event")
+    nested = value.get("error")
+    full = _provider_error(value)
+    result = {key: full[key] for key in ("type", "code", "status") if key in full}
+    message = full.get("message")
+    if isinstance(message, str) and (context_overflow_diagnostic(dict(message=message))
+            or _CONTENTION.search(message.lower())):
+        result["message"] = message
+    else:
+        raw = (nested.get("message") if isinstance(nested, dict) else nested if isinstance(nested, str)
+            else value.get("message"))
+        if isinstance(raw, str) and raw:
+            encoded = raw.encode("utf-8", "replace")
+            result.update(messageSHA256=hashlib.sha256(encoded).hexdigest(), messageBytes=len(encoded))
+    return result or dict(reason=full.get("reason") if full.get("reason") in
+        ("empty_error_object", "provider_error_without_detail") else "provider_error_without_detail")
+
+
 def _read_custody(value):
     """Explicit unresolved action evidence must remain in the active window."""
     if isinstance(value, list): return any(_read_custody(row) for row in value)
@@ -547,7 +603,10 @@ class _ChatStream:
         if data=='[DONE]':self.done=True;return []
         try:value=_decode(data.encode())
         except (ValueError,UnicodeError,RecursionError):raise ModelError('provider_stream_invalid_json') from None
-        if not isinstance(value,dict) or value.get('error'):raise ModelError('provider_stream_error')
+        if not isinstance(value,dict) or value.get('error'):
+            # Keep the provider's own bounded diagnostic (e.g. a local KV/context
+            # overflow); the assembled partial response is discarded unparsed.
+            raise ModelError('provider_stream_error',receipt=dict(providerError=_stream_provider_error(value)))
         if isinstance(value.get('model'),str):self.model=value['model']
         if isinstance(value.get('usage'),dict):self.usage=value['usage']
         choices=value.get('choices',[])
@@ -787,7 +846,10 @@ class DirectModel:
             raise
         if status is not None:self.last_receipt['httpStatus']=status
         if 'stream' in holder:self.last_receipt['providerStream']=dict(holder['stream'])
-        if isinstance(error,ModelError):raise error
+        if isinstance(error,ModelError):
+            if isinstance(error.receipt.get('providerError'),dict):
+                self.last_receipt['providerError']=copy.deepcopy(error.receipt['providerError'])
+            raise error
         if error:
             self.last_receipt["transportErrorType"] = error
             raise ModelError("provider_transport_unconfirmed")
@@ -1269,14 +1331,13 @@ class DirectModel:
         return payload(), audit
 
     def _local_context_overflow(self, error):
-        if (self.provider != "local" or error.reason != "provider_http_error" or
-                self.last_receipt.get("httpStatus") not in (400, 413)):
+        # An HTTP 400/413 rejection, or an in-band SSE error event on an HTTP 200
+        # stream (LM Studio reports KV/context overflow this way). Neither
+        # produced parsed tool calls, so neither has anything to dispatch.
+        if self.provider != "local" or not (error.reason == "provider_http_error" and
+                self.last_receipt.get("httpStatus") in (400, 413) or error.reason == "provider_stream_error"):
             return False
-        diagnostic = self.last_receipt.get("providerError", {})
-        code = str(diagnostic.get("code", "")).lower()
-        message = str(diagnostic.get("message", "")).lower()
-        return (code in ("context_length_exceeded", "context_size_exceeded") or
-            re.search(r"\bcontext (?:size |length |window )?(?:has been )?exceeded\b", message) is not None)
+        return context_overflow_diagnostic(self.last_receipt.get("providerError"))
 
     def _generate_natural(self, system, messages, reply_schema, tools, dispatch, *, cancelled,
                           request_id, progress, transcript_path, conversation_key, assistant_text, read_only_tools, archive_read,
