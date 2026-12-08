@@ -17,23 +17,25 @@ import (
 // The 3.3.5 client has 144 action-bar slots. Each packed value carries the
 // action ID in its low 24 bits and the button type in the high byte.
 const (
-	actionBarSlots     = 144
-	actionBarSpell     = 0
-	actionBarMacro     = 0x40
-	actionBarItem      = 0x80
-	actionBarActionMax = 1<<24 - 1
-	maxActionBarWrites = actionBarSlots
+	actionBarSlots      = 144
+	actionBarSpell      = 0
+	actionBarEquipSet   = 0x20
+	actionBarMacro      = 0x40
+	actionBarClickMacro = 0x41
+	actionBarItem       = 0x80
+	actionBarActionMax  = 1<<24 - 1
+	maxActionBarWrites  = actionBarSlots
+	// maxActionBarLog bounds the write log kept between realm tables.
+	maxActionBarLog = 4 * actionBarSlots
 )
 
-// actionBarObservation is the realm's login table plus this session's own
-// writes. AzerothCore applies a valid CMSG_SET_ACTION_BUTTON silently, so a
-// written slot is reported with its send outcome rather than as confirmed.
+// actionBarObservation is the realm's last table plus every write this session
+// sent since. AzerothCore applies a valid CMSG_SET_ACTION_BUTTON silently and
+// drops an invalid one silently, so a write is never reported as placed.
 type actionBarObservation struct {
 	observed bool
 	slots    [actionBarSlots]uint32
-	// written holds every slot this session wrote; writes is the last batch.
-	written map[uint32]uint32
-	writes  []*actionsv1.ActionBarWrite
+	writes   []*actionsv1.ActionBarWrite
 }
 
 var errMalformedActionButtons = errors.New("malformed action buttons")
@@ -64,8 +66,8 @@ func (s *Service) observeActionButtonsLocked(p []byte) bool {
 	if err != nil {
 		return false
 	}
-	// A fresh realm table supersedes this session's earlier writes.
-	s.actionBar = actionBarObservation{observed: true, slots: slots, writes: s.actionBar.writes}
+	// A fresh realm table is the outcome of every earlier write.
+	s.actionBar = actionBarObservation{observed: true, slots: slots}
 	return true
 }
 
@@ -76,7 +78,7 @@ func validActionBarButton(b *actionsv1.ActionBarButton) bool {
 	switch b.Type {
 	case actionBarSpell:
 		return true // action 0 clears the slot
-	case actionBarMacro, actionBarItem:
+	case actionBarEquipSet, actionBarMacro, actionBarClickMacro, actionBarItem:
 		return b.Action != 0
 	}
 	return false
@@ -84,11 +86,7 @@ func validActionBarButton(b *actionsv1.ActionBarButton) bool {
 
 func (s *Service) actionBarStateLocked() *actionsv1.ActionBarState {
 	out := &actionsv1.ActionBarState{SessionId: s.sessionID, SelfGuid: s.selfGUID, Observed: s.actionBar.observed}
-	slots := s.actionBar.slots
-	for slot, packed := range s.actionBar.written {
-		slots[slot] = packed
-	}
-	for slot, packed := range slots {
+	for slot, packed := range s.actionBar.slots {
 		if packed != 0 {
 			out.Buttons = append(out.Buttons, &actionsv1.ActionBarButton{Slot: uint32(slot), Action: packed & actionBarActionMax, Type: packed >> 24})
 		}
@@ -138,10 +136,6 @@ func (s *Service) SetActionButtons(ctx context.Context, r *actionsv1.SetActionBu
 	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
 		return nil, status.Error(codes.FailedPrecondition, "current connected body required")
 	}
-	s.actionBar.writes = nil
-	if s.actionBar.written == nil {
-		s.actionBar.written = make(map[uint32]uint32)
-	}
 	for _, b := range buttons {
 		payload := append([]byte{byte(b.Slot)}, binary.LittleEndian.AppendUint32(nil, b.Type<<24|b.Action)...)
 		w := &actionsv1.ActionBarWrite{Slot: b.Slot, Action: b.Action, Type: b.Type, Outcome: "written"}
@@ -151,11 +145,28 @@ func (s *Service) SetActionButtons(ctx context.Context, r *actionsv1.SetActionBu
 				w.Outcome = "not_dispatched"
 			}
 		}
-		s.actionBar.writes = append(s.actionBar.writes, w)
+		s.recordActionBarWriteLocked(w)
 		if w.Outcome != "written" {
 			break
 		}
-		s.actionBar.written[b.Slot] = b.Type<<24 | b.Action
 	}
 	return s.actionBarStateLocked(), nil
+}
+
+// recordActionBarWriteLocked appends to the log kept until the next realm
+// table. When the log is full, the oldest sent write is dropped first; an
+// uncertain write is kept as long as possible.
+func (s *Service) recordActionBarWriteLocked(w *actionsv1.ActionBarWrite) {
+	log := append(s.actionBar.writes, w)
+	if len(log) > maxActionBarLog {
+		drop := 0
+		for i, row := range log {
+			if row.Outcome == "written" {
+				drop = i
+				break
+			}
+		}
+		log = append(log[:drop], log[drop+1:]...)
+	}
+	s.actionBar.writes = log
 }

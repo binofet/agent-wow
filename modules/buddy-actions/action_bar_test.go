@@ -87,14 +87,18 @@ func TestSetActionButtonsWritesOrdinarySlotsInOrder(t *testing.T) {
 			t.Fatal("not the ordinary action-button write", i, p)
 		}
 	}
-	if len(v.Writes) != 3 || v.Writes[0].Outcome != "written" || len(v.Buttons) != 2 || v.Buttons[0].Slot != 2 || v.Buttons[1].Action != 2457 {
-		t.Fatal("written slots not reported", v)
+	if len(v.Writes) != 3 || v.Writes[0].Outcome != "written" || v.Writes[0].Slot != 2 || v.Writes[1].Action != 2457 || len(v.Buttons) != 0 {
+		t.Fatal("sent writes must be reported apart from the unacknowledged realm table", v)
 	}
 	if _, err := s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGActionButtons, Payload: actionButtonsPacket(1, map[int]uint32{0: 6603})}); err != nil {
 		t.Fatal(err)
 	}
-	if v := readActionBar(t, s); len(v.Buttons) != 1 || v.Buttons[0].Action != 6603 {
+	if v := readActionBar(t, s); len(v.Buttons) != 1 || v.Buttons[0].Action != 6603 || len(v.Writes) != 0 {
 		t.Fatal("a fresh realm table must supersede earlier writes", v)
+	}
+	if v, err := s.SetActionButtons(context.Background(), &actionsv1.SetActionButtonsRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID,
+		Buttons: []*actionsv1.ActionBarButton{{Slot: 3, Action: 1, Type: actionBarEquipSet}, {Slot: 4, Action: 2, Type: actionBarClickMacro}}}); err != nil || len(v.Writes) != 2 {
+		t.Fatal("equipment-set and click-macro buttons are realm-valid", v, err)
 	}
 }
 
@@ -105,6 +109,19 @@ func TestSetActionButtonsNeverReplaysAnUnknownWrite(t *testing.T) {
 		Buttons: []*actionsv1.ActionBarButton{{Slot: 1, Action: 78}, {Slot: 2, Action: 772}}})
 	if err != nil || len(f.packets) != 1 || len(v.Writes) != 1 || v.Writes[0].Outcome != "unknown" || len(v.Buttons) != 0 {
 		t.Fatal("unknown write continued or was reported placed", v, err, f.packets)
+	}
+	f.failSend = false
+	v, err = s.SetActionButtons(context.Background(), &actionsv1.SetActionButtonsRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID,
+		Buttons: []*actionsv1.ActionBarButton{{Slot: 9, Action: 133}}})
+	if err != nil || len(v.Writes) != 2 || v.Writes[0].Outcome != "unknown" || v.Writes[0].Slot != 1 || v.Writes[1].Outcome != "written" {
+		t.Fatal("a later batch erased the earlier uncertain write", v, err)
+	}
+	for range maxActionBarLog {
+		s.SetActionButtons(context.Background(), &actionsv1.SetActionButtonsRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID,
+			Buttons: []*actionsv1.ActionBarButton{{Slot: 9, Action: 133}}})
+	}
+	if v := readActionBar(t, s); len(v.Writes) != maxActionBarLog || v.Writes[0].Outcome != "unknown" {
+		t.Fatal("the bounded log must drop sent writes before the uncertain one", len(v.Writes))
 	}
 }
 

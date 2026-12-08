@@ -12032,9 +12032,10 @@ func (x *SetActionButtonsRequest) GetButtons() []*ActionBarButton {
 	return nil
 }
 
-// observed reports a received SMSG_ACTION_BUTTONS for this body. buttons is that
-// server table with this session's written slots applied; the realm sends no
-// acknowledgement, so writes stays the separate evidence of what was sent.
+// observed reports a received SMSG_ACTION_BUTTONS for this body; buttons is
+// exactly that realm table. writes lists every write sent since that table,
+// oldest first, with its transport outcome. The realm acknowledges neither a
+// valid nor an invalid write, so a written row is not proof the slot changed.
 type ActionBarState struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`

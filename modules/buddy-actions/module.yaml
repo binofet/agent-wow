@@ -176,8 +176,8 @@ script_api:
   assist: {effect: mutation, description: Legacy starter intent only; ordinary combat and defense are always selected by the attached Lua policy}
   engage_npc: {effect: mutation, description: Queue explicit target intent in the current attached Lua policy; false cancels only that request and never disables defense}
   resurrect_once: {effect: mutation, description: Cast a learned resurrection spell once on an explicitly selected observed dead same-faction player or their corpse}
-  action_bar: {effect: read, description: 'Read the action-bar slots the realm sent at login, with this session''s written slots applied and their send outcomes'}
-  set_action_buttons: {effect: mutation, description: 'Place or clear caller-selected normal action-bar slots (spell, macro or item) with one ordinary client write each; the realm validates and sends no acknowledgement, and an unknown write is never replayed'}
+  action_bar: {effect: read, description: 'Read the action-bar table the realm last sent, plus every slot write sent since then with its transport outcome'}
+  set_action_buttons: {effect: mutation, description: 'Place or clear caller-selected action-bar slots (spell, macro, click macro, item or equipment set) with one ordinary client write each; the realm validates and sends no acknowledgement, and an unknown write is never replayed'}
   accept_resurrection: {effect: mutation, description: Accept a genuine pending resurrection offer from the explicitly selected caster}
   pick_lock: {effect: mutation, description: Use learned Pick Lock on an observed locked chest and report the server loot window}
   create_item: {effect: mutation, description: Cast one exact learned direct item creation spell on self and report inventory confirmation}

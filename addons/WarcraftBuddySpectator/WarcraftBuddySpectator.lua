@@ -30,7 +30,7 @@ local function showSpectatorActionBars()
         return
     end
     SHOW_MULTI_ACTIONBAR_1, SHOW_MULTI_ACTIONBAR_2, SHOW_MULTI_ACTIONBAR_3 = 1, 1, 1
-    SetActionBarToggles(1, 1, 1, SHOW_MULTI_ACTIONBAR_4, ALWAYS_SHOW_MULTI_ACTIONBAR)
+    SetActionBarToggles(1, 1, 1, SHOW_MULTI_ACTIONBAR_4, ALWAYS_SHOW_MULTIBARS)
     if type(MultiActionBar_Update) == "function" then
         MultiActionBar_Update()
     end
@@ -40,6 +40,8 @@ local function showSpectatorActionBars()
 end
 startup:RegisterEvent("PLAYER_LOGIN")
 startup:RegisterEvent("PLAYER_ENTERING_WORLD")
+-- The client mirrors the stored bar toggles after the first world entry.
+startup:RegisterEvent("VARIABLES_LOADED")
 startup:SetScript("OnEvent", function(_, event)
     local realm = GetRealmName()
     local partyChat = realm == "Buddy Live (Party Chat)"
@@ -48,7 +50,7 @@ startup:SetScript("OnEvent", function(_, event)
         return
     end
 
-    if event == "PLAYER_REGEN_ENABLED" then
+    if event == "PLAYER_REGEN_ENABLED" or event == "VARIABLES_LOADED" then
         restoreCameraBindings()
         if live then
             showSpectatorActionBars()

@@ -162,10 +162,16 @@ combat = true
 enter()
 assert(#barToggles == 0 and frames[1].events.PLAYER_REGEN_ENABLED, "protected bars wait for combat to end")
 combat = false
+SHOW_MULTI_ACTIONBAR_4, ALWAYS_SHOW_MULTIBARS = "1", "1"
 event("PLAYER_REGEN_ENABLED")
 local t = barToggles[1]
 assert(#barToggles == 1 and t[1] == 1 and t[2] == 1 and t[3] == 1 and barUpdates == 1)
+assert(t[4] == "1" and t[5] == "1", "right bar 2 and always-show keep their stored values")
 assert(SHOW_MULTI_ACTIONBAR_1 == 1 and SHOW_MULTI_ACTIONBAR_2 == 1 and SHOW_MULTI_ACTIONBAR_3 == 1)
+-- The stored toggles arrive after world entry and would hide the bars again.
+SHOW_MULTI_ACTIONBAR_1, SHOW_MULTI_ACTIONBAR_2, SHOW_MULTI_ACTIONBAR_3 = nil, nil, nil
+event("VARIABLES_LOADED")
+assert(#barToggles == 2 and SHOW_MULTI_ACTIONBAR_1 == 1 and SHOW_MULTI_ACTIONBAR_3 == 1)
 ''')
 
     def test_real_realm_keeps_its_own_action_bars(self):
@@ -174,6 +180,7 @@ realm = "A Regular Realm"
 WarcraftBuddyRecorderCamera = nil
 ''', '''
 enter(); settle()
+event("VARIABLES_LOADED")
 assert(#barToggles == 0 and barUpdates == 0 and SHOW_MULTI_ACTIONBAR_1 == nil)
 ''')
 

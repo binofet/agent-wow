@@ -1280,9 +1280,10 @@ message ActionBarButton { uint32 slot = 1; uint32 action = 2; uint32 type = 3; }
 message ActionBarWrite { uint32 slot = 1; uint32 action = 2; uint32 type = 3; string outcome = 4; string detail = 5; }
 message ActionBarRequest { string session_id = 1; uint64 self_guid = 2; }
 message SetActionButtonsRequest { string session_id = 1; uint64 self_guid = 2; repeated ActionBarButton buttons = 3; }
-// observed reports a received SMSG_ACTION_BUTTONS for this body. buttons is that
-// server table with this session's written slots applied; the realm sends no
-// acknowledgement, so writes stays the separate evidence of what was sent.
+// observed reports a received SMSG_ACTION_BUTTONS for this body; buttons is
+// exactly that realm table. writes lists every write sent since that table,
+// oldest first, with its transport outcome. The realm acknowledges neither a
+// valid nor an invalid write, so a written row is not proof the slot changed.
 message ActionBarState {
   string session_id = 1;
   uint64 self_guid = 2;
