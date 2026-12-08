@@ -221,3 +221,60 @@ func TestFarApproachTransitKeepsClearanceAndReportsTimeout(t *testing.T) {
 		})
 	}
 }
+
+// Independent review reproduction: the route to the target exceeds one
+// ordinary route, but the route to the plain goal does not. Transit must not
+// walk that complete plain route past a hazard or to the target's front.
+func TestTransitNeverWalksAPlainRoutePastConstraints(t *testing.T) {
+	for _, mode := range []string{"clearance", "behind"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, request, ctx, advance := targetMovementFixture(t)
+			x := float32(250)
+			if mode == "behind" {
+				x = 200
+			}
+			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: x, Orientation: 3.14159}
+			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
+			request.TargetGuid, request.RangeYards = corpse.Guid, 30
+			var hazard position
+			if mode == "behind" {
+				request.RangeYards, request.Behind = 3, true
+			} else {
+				h := &worldv1.CorpseState{Guid: 0xf101000000000002, OwnerGuid: 6, Present: true, MapKnown: true, PositionKnown: true, X: 225}
+				f.world.PlayerCorpses = append(f.world.PlayerCorpses, h)
+				hazard = position{x: h.X}
+				request.ClearanceTargetGuids, request.ClearanceYards, request.MinRangeYards = []uint64{h.Guid}, 10, 8
+			}
+			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				if len(path) > 241 || mode == "behind" && distance(goal, position{x: x}) < .5 {
+					return nil, errors.New("navigation route exceeds 240 yards")
+				}
+				return path, nil
+			}
+			s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				return path[:min(len(path), 151)], nil
+			}
+			end := position{x: x}
+			for range 400 {
+				if _, err := s.ApproachTarget(ctx, request); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "clearance" && distance(s.pos, hazard) < 10 {
+					t.Fatalf("walked inside the requested clearance: %+v", s.pos)
+				}
+				if mode == "behind" && distance(s.pos, end) < 3.5 && !targetMovementBehind(s.pos, end) {
+					t.Fatalf("walked into the target's front: %+v", s.pos)
+				}
+				if nav := s.targetMovement.nav; s.targetMovement.transitActive && len(nav.path) > 0 && !nav.intermediateLeg {
+					t.Fatalf("transit adopted a complete plain route: %+v", nav.arrival)
+				}
+				advance(200 * time.Millisecond)
+				if _, err := s.RenewPolicyEncounterLease(ctx, wrapperspb.UInt64(request.VisitId)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}

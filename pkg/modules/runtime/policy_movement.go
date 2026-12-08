@@ -262,7 +262,7 @@ func (op *policySpell) approachRefusedBeforeWrite() bool {
 	case "creature_clearance_route_unavailable", "range_band_route_unavailable", "positioning_route_unavailable", "rear_route_blocked_by_creature_clearance",
 		// A navmesh/speed refusal measured before this dispatch entered any
 		// packet callback. Its cleanup STOP, if any, sets attempted above.
-		"follow_navigation_unavailable", "follow_navigation_timeout", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown":
+		"follow_navigation_unavailable", "follow_navigation_timeout", "transit_route_changed", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown":
 		return true
 	}
 	return false

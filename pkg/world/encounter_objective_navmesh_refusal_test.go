@@ -48,7 +48,9 @@ func TestOwnerGoalObjectiveNavmeshTimeoutIsNotARouteRefusal(t *testing.T) {
 	p.decide(observeRanged(t, p, o, true))
 	out := p.decide(observeRanged(t, p, o, true)).Output
 	obj := out["leadObjective"].(map[string]any)
-	if obj["phase"] == "waiting_for_route_alternative" || obj["goalStatus"] == "blocked" {
-		t.Fatal("planner timeout became a route refusal", obj)
+
+	g := out["goalIntent"].(map[string]any)
+	if obj["phase"] == "waiting_for_route_alternative" || obj["goalStatus"] == "blocked" || g["plannerRequest"] != nil {
+		t.Fatal("planner timeout became a route refusal", obj, g)
 	}
 }

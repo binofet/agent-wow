@@ -30,6 +30,7 @@ type targetMovementIntent struct {
 	constraintTarget position
 	strideRequest    *actionsv1.ApproachTargetRequest
 	transitProbe     approachTransitProbe
+	transitActive    bool
 }
 
 func (s *Service) targetMovementSnapshotLocked() *actionsv1.TargetMovementState {
@@ -161,12 +162,18 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	// A target beyond one ordinary route is first reached by the same verified
 	// long legs as a plain approach, however far it is. Band, rear and
 	// clearance geometry are solved once one route reaches the target.
+	// The probe measures the same plain goal a transit leg is routed to.
 	var transit *approachTransit
-	if s.approachTransitLocked(ctx, r, target) {
+	if plainGoal := targetMovementGoal(s.pos, target, float64(r.RangeYards), false, los); s.approachTransitLocked(ctx, r, plainGoal) {
 		// The requested clearances still bind every transit leg.
 		transit = &approachTransit{hazards: hazards, clearance: float64(r.ClearanceYards)}
 		ctx = context.WithValue(ctx, approachTransitKey{}, transit)
 		constrained = false
+	}
+	if (transit != nil) != movement.transitActive {
+		// A transit leg is never a solved band/flank route, and vice versa.
+		movement.nav.Reset()
+		movement.transitActive = transit != nil
 	}
 	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind && transit == nil, los)
 	regions := s.routeClearances(ctx, w)
@@ -305,6 +312,28 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 			return fresh, true
 		}))
 	}
+	if transit != nil && len(r.ClearanceTargetGuids) != 0 {
+		// Re-observe the requested hazards before every transit write; a
+		// hazard that moved onto the remaining leg stops it.
+		prior, _ := ctx.Value(movementPrewriteGuardKey{}).(movementPrewriteGuard)
+		ctx = context.WithValue(ctx, movementPrewriteGuardKey{}, movementPrewriteGuard(func(call context.Context, current *worldv1.SnapshotResponse) (*worldv1.SnapshotResponse, bool) {
+			if prior != nil {
+				var allowed bool
+				current, allowed = prior(call, current)
+				if !allowed {
+					return current, false
+				}
+			}
+			fresh, err := s.snapshot(call, r.TargetGuid)
+			freshHazards, complete := targetClearancePositions(fresh, r.ClearanceTargetGuids, s.posMap)
+			route := append([]position{s.pos}, s.followNav.path[min(s.followNav.index, len(s.followNav.path)):]...)
+			if err != nil || !complete || !(&approachTransit{hazards: freshHazards, clearance: transit.clearance}).clear(route) {
+				s.state.Reason = "transit_clearance_changed_before_write"
+				return fresh, false
+			}
+			return fresh, true
+		}))
+	}
 	// Use the same complete navmesh route and speed-limited movement transport
 	// as travel, with a separate cache so formation cannot corrupt this route.
 	// A finite owner suppresses the normal follow ticks. Finish the first
@@ -334,6 +363,11 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	movement.view.Phase = "approaching"
 	if !ok {
 		movement.view.Phase = s.state.Reason
+	}
+	if transit != nil && movement.view.Phase == "transit_route_changed" {
+		// One route reached the goal: the next dispatch at this body
+		// revision uses the constrained solver instead of probing again.
+		movement.transitProbe.transit = false
 	}
 	if stride.ctx != nil {
 		if err := s.finishOwnedTargetStrideLocked(&stride); err != nil {
@@ -421,29 +455,39 @@ func (t *approachTransit) clear(path []position) bool {
 // be out of reach of one ordinary route. Closer targets never pay the probe.
 const approachTransitYards = 60
 
-// A route-length verdict is reused briefly so repeated dispatches do not each
-// run a full navmesh search while holding the service lock.
+// A route-length verdict is reused only for the same body revision and goal,
+// so a repeated dispatch without movement does not search again.
 const approachTransitProbeInterval = 2 * time.Second
 
 type approachTransitProbe struct {
-	target  uint64
-	visit   uint64
-	from    position
-	to      position
-	at      time.Time
-	transit bool
+	target   uint64
+	visit    uint64
+	revision uint64
+	from     position
+	to       position
+	at       time.Time
+	transit  bool
 }
 
-func (s *Service) approachTransitLocked(ctx context.Context, r *actionsv1.ApproachTargetRequest, target position) bool {
-	if s.planLegPath == nil || distance(s.pos, target) <= approachTransitYards {
+// Plain approaches already continue by legs inside the follow step; only a
+// band, rear or clearance request needs this separate probe.
+func (s *Service) approachTransitLocked(ctx context.Context, r *actionsv1.ApproachTargetRequest, goal position) bool {
+	if s.planLegPath == nil || !r.Behind && r.MinRangeYards == 0 && len(r.ClearanceTargetGuids) == 0 ||
+		distance(s.pos, goal) <= approachTransitYards {
 		return false
 	}
 	p, now := &s.targetMovement.transitProbe, s.now()
-	if p.target == r.TargetGuid && p.visit == r.VisitId && now.Sub(p.at) < approachTransitProbeInterval &&
-		distance(p.from, s.pos) <= 5 && distance(p.to, target) <= 5 {
+	if p.target == r.TargetGuid && p.visit == r.VisitId && p.revision == s.positionRevision && now.Sub(p.at) < approachTransitProbeInterval &&
+		distance(p.from, s.pos) <= .05 && distance(p.to, goal) <= .05 {
 		return p.transit
 	}
-	_, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, s.pos, target)
-	*p = approachTransitProbe{target: r.TargetGuid, visit: r.VisitId, from: s.pos, to: target, at: now, transit: followRouteLengthExceeded(err)}
+	probeCtx, cancel := context.WithTimeout(ctx, s.followPlanBudget(false))
+	defer cancel()
+	_, err := s.mapNavigationPath(probeCtx, s.navDataDir, s.posMap, s.pos, goal)
+	*p = approachTransitProbe{target: r.TargetGuid, visit: r.VisitId, revision: s.positionRevision, from: s.pos, to: goal, at: now, transit: followRouteLengthExceeded(err)}
 	return p.transit
 }
+
+// errTransitEnded means one ordinary route now reaches a transit approach's
+// goal. The band, rear or clearance solver plans it on the next dispatch.
+var errTransitEnded = errors.New("one route now reaches the target; constrained approach replans")

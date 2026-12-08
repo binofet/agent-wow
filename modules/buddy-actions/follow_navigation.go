@@ -396,6 +396,11 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		f.nextPlanAt = now.Add(750 * time.Millisecond)
 		planCtx, cancel := context.WithTimeout(ctx, s.followPlanBudget(s.followPortal.movementInProgress))
 		path, arrival, arrivalStop, ownerArrival, err := s.formationNavigationPath(planCtx, target, stopDistance, ownerFallback...)
+		if transit != nil && err == nil {
+			// A complete ordinary route would skip the band, rear and
+			// clearance solver. Never walk it as a transit leg.
+			err = errTransitEnded
+		}
 		if err != nil && len(ownerFallback) == 1 && ownerFallback[0].z < s.pos.z && followRouteLengthExceeded(err) && waterMovementAllowed(s.lastWorld) {
 			// Try a complete lower route before following a prefix of a long
 			// ground detour that may lead away from the actual destination.
@@ -437,8 +442,11 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 					err = errors.New("follow planner returned invalid physical leg")
 				} else if !transit.clear(path) {
 					err = errors.New("transit leg enters a requested creature clearance")
+				} else if arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false; transit != nil && followAtTarget(arrival, target, stopDistance) {
+					// Only intermediate legs are transit; the last one is the
+					// constrained solver's.
+					err = errTransitEnded
 				} else {
-					arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false
 					intermediate = !followAtTarget(arrival, target, stopDistance)
 					legVisit = s.lastWorld.GetVisitRevision()
 				}
@@ -454,7 +462,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 				return true
 			}
 			reason := "follow_navigation_unavailable"
-			if s.targetMovementExecuting && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			if errors.Is(err, errTransitEnded) {
+				reason = "transit_route_changed"
+			} else if s.targetMovementExecuting && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 				// A planner that ran out of time measured no geometry. Lua
 				// can retry it rather than treat the target as unreachable.
 				reason = "follow_navigation_timeout"
@@ -546,7 +556,8 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		remaining := append([]position{s.pos}, f.path[f.index:]...)
 		// A strict flank or range band was already solved with both sets of
 		// constraints. On new risk, let that same solver choose its next leg.
-		replan := !request.GetBehind() && request.GetMinRangeYards() == 0 && len(request.GetClearanceTargetGuids()) == 0
+		// A transit leg is a plain long leg and may reroute like one.
+		replan := transit != nil || !request.GetBehind() && request.GetMinRangeYards() == 0 && len(request.GetClearanceTargetGuids()) == 0
 		route, err := routeAroundCreatures(ctx, s.navDataDir, s.posMap, remaining, regions, replan)
 		if err != nil {
 			return fail("creature_clearance_route_unavailable", err)
