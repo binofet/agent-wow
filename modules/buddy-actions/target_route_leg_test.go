@@ -121,3 +121,175 @@ func TestObservedCorpseApproachContinuesAcrossLongRoute(t *testing.T) {
 		})
 	}
 }
+
+// A ranged band, minimum range or rear request is still an approach. A target
+// beyond one ordinary route is reached by verified long legs first; the band
+// is solved once one route reaches it. "Too far" is never a refusal.
+func TestConstrainedApproachToFarTargetAdvancesByLongLeg(t *testing.T) {
+	for _, mode := range []string{"min_range_band", "behind"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, request, ctx, advance := targetMovementFixture(t)
+			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: 400}
+			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
+			request.TargetGuid, request.RangeYards = corpse.Guid, 30
+			if mode == "behind" {
+				request.RangeYards, request.Behind = 3, true
+			} else {
+				request.MinRangeYards = 8
+			}
+			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				if len(path) > 241 {
+					return nil, errors.New("navigation route exceeds 240 yards")
+				}
+				return path, nil
+			}
+			legs := 0
+			s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				legs++
+				if distance(goal, position{x: corpse.X, y: corpse.Y}) > float64(request.RangeYards) {
+					t.Fatalf("transit leg aimed away from the observed target: %+v", goal)
+				}
+				path := followDetour(from, goal, 0)
+				return path[:min(len(path), 151)], nil
+			}
+			first, err := s.ApproachTarget(ctx, request)
+			if err != nil || !first.GetMoving() || first.GetTargetMovement().GetReady() || legs != 1 ||
+				countPackets(f, opcode.MSGMoveStartForward) != 1 || !s.targetMovement.nav.intermediateLeg {
+				t.Fatalf("far constrained approach refused instead of travelling: %v, phase %s, nav %s, legs %d",
+					err, first.GetTargetMovement().GetPhase(), first.GetNavReason(), legs)
+			}
+			// Once one route reaches the target, the original constraints
+			// are solved again: no melee walk-in, no frontal sap position.
+			end := position{x: corpse.X, y: corpse.Y, z: corpse.Z}
+			for range 600 {
+				advance(200 * time.Millisecond)
+				if _, err := s.RenewPolicyEncounterLease(ctx, wrapperspb.UInt64(request.VisitId)); err != nil {
+					t.Fatal(err)
+				}
+				result, err := s.ApproachTarget(ctx, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.GetTargetMovement().GetReady() {
+					d := distance(s.pos, end)
+					if d > float64(request.RangeYards) || d < float64(request.MinRangeYards) || request.Behind && !targetMovementBehind(s.pos, end) {
+						t.Fatalf("transit ended without the requested constraints: %.2f yd, pos %+v", d, s.pos)
+					}
+					return
+				}
+			}
+			t.Fatalf("far constrained approach never reached its band: %+v, %+v", s.pos, s.targetMovementSnapshotLocked())
+		})
+	}
+}
+
+// Transit legs keep the request's own clearances, and a timed-out planner is
+// reported as a timeout rather than as missing geometry.
+func TestFarApproachTransitKeepsClearanceAndReportsTimeout(t *testing.T) {
+	for _, mode := range []string{"hazard_on_leg", "planner_timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, request, ctx, _ := targetMovementFixture(t)
+			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: 400}
+			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
+			request.TargetGuid, request.RangeYards = corpse.Guid, 30
+			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				if len(path) > 241 {
+					return nil, errors.New("navigation route exceeds 240 yards")
+				}
+				return path, nil
+			}
+			s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				if mode == "planner_timeout" {
+					return nil, context.DeadlineExceeded
+				}
+				path := followDetour(from, goal, 0)
+				return path[:min(len(path), 151)], nil
+			}
+			if mode == "hazard_on_leg" {
+				hazard := &worldv1.CorpseState{Guid: 0xf101000000000002, OwnerGuid: 6, Present: true, MapKnown: true, PositionKnown: true, X: 60}
+				f.world.PlayerCorpses = append(f.world.PlayerCorpses, hazard)
+				request.ClearanceTargetGuids, request.ClearanceYards, request.MinRangeYards = []uint64{hazard.Guid}, 10, 8
+			}
+			got, err := s.ApproachTarget(ctx, request)
+			want := map[string]string{"hazard_on_leg": "follow_navigation_unavailable", "planner_timeout": "follow_navigation_timeout"}[mode]
+			if err != nil || got.GetMoving() || countPackets(f, opcode.MSGMoveStartForward) != 0 || got.GetTargetMovement().GetPhase() != want {
+				t.Fatalf("transit leg ignored its constraint or misreported the planner: %v, phase %s, nav %s",
+					err, got.GetTargetMovement().GetPhase(), got.GetNavReason())
+			}
+		})
+	}
+}
+
+// Independent review reproduction: the route to the target exceeds one
+// ordinary route, but the route to the plain goal does not. Transit must not
+// walk that complete plain route past a hazard or to the target's front.
+func TestTransitNeverWalksAPlainRoutePastConstraints(t *testing.T) {
+	for _, mode := range []string{"clearance", "behind"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, request, ctx, advance := targetMovementFixture(t)
+			x := float32(250)
+			if mode == "behind" {
+				x = 200
+			}
+			corpse := &worldv1.CorpseState{Guid: 0xf101000000000001, OwnerGuid: 5, Present: true, MapKnown: true, PositionKnown: true, X: x, Orientation: 3.14159}
+			f.world.PlayerCorpses = []*worldv1.CorpseState{corpse}
+			request.TargetGuid, request.RangeYards = corpse.Guid, 30
+			var hazard position
+			if mode == "behind" {
+				request.RangeYards, request.Behind = 3, true
+			} else {
+				h := &worldv1.CorpseState{Guid: 0xf101000000000002, OwnerGuid: 6, Present: true, MapKnown: true, PositionKnown: true, X: 225}
+				f.world.PlayerCorpses = append(f.world.PlayerCorpses, h)
+				hazard = position{x: h.X}
+				request.ClearanceTargetGuids, request.ClearanceYards, request.MinRangeYards = []uint64{h.Guid}, 10, 8
+			}
+			s.planMapPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				// Straight corridors: a route can pass beside the hazard.
+				path := denseRouteLeg(from, goal)
+				if len(path) > 241 || mode == "behind" && distance(goal, position{x: x}) < .5 {
+					return nil, errors.New("navigation route exceeds 240 yards")
+				}
+				return path, nil
+			}
+			s.planLegPath = func(_ context.Context, _ string, _ uint32, from, goal position) ([]position, error) {
+				path := followDetour(from, goal, 0)
+				return path[:min(len(path), 151)], nil
+			}
+			end := position{x: x, o: 3.14159}
+			start := s.pos
+			for range 400 {
+				result, err := s.ApproachTarget(ctx, request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.GetTargetMovement().GetReady() {
+					d := distance(s.pos, end)
+					if d > float64(request.RangeYards) || d < float64(request.MinRangeYards) || request.Behind && !targetMovementBehind(s.pos, end) {
+						t.Fatalf("arrived outside the requested constraints: %.2f yd, %+v", d, s.pos)
+					}
+					return
+				}
+				if mode == "clearance" && distance(s.pos, hazard) < 10 {
+					t.Fatalf("walked inside the requested clearance: %+v", s.pos)
+				}
+				// The target faces -x: its front half is x < end.x.
+				if mode == "behind" && distance(s.pos, end) < 3.5 && s.pos.x < end.x-.5 {
+					t.Fatalf("walked into the target's front: %+v", s.pos)
+				}
+				if nav := s.targetMovement.nav; s.targetMovement.transitActive && len(nav.path) > 0 && !nav.intermediateLeg &&
+					distance(nav.arrival, end) < approachTransitYards-.5 {
+					t.Fatalf("transit adopted a complete plain route: %+v", nav.arrival)
+				}
+				advance(200 * time.Millisecond)
+				if _, err := s.RenewPolicyEncounterLease(ctx, wrapperspb.UInt64(request.VisitId)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// "Too far" is never the end state: it must have reached its band.
+			t.Fatalf("never reached the requested position: moved %.2f yd, at %+v, phase %s",
+				distance(start, s.pos), s.pos, s.targetMovement.view.Phase)
+		})
+	}
+}

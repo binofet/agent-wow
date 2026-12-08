@@ -885,7 +885,7 @@ class _MissionFaultRequest(dict):
 ATTACHED_POLICY_OBSERVE_SECONDS = 10
 ATTACHED_MOVEMENT_FAILURES = frozenset((
     'target_position_unavailable', 'movement_stop_unconfirmed', 'facing_unconfirmed',
-    'follow_navigation_invalid_target', 'follow_navigation_unavailable',
+    'follow_navigation_invalid_target', 'follow_navigation_unavailable', 'follow_navigation_timeout',
     'follow_navigation_invalid_step', 'follow_speed_unknown',
     'motion_unconfirmed_explicit_stop_required'))
 # Wrath SpellCastResult values, not a list of unsupported abilities. These

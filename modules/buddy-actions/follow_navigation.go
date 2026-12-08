@@ -346,7 +346,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	request, _ := ctx.Value(routeTargetKey{}).(*actionsv1.ApproachTargetRequest)
 	var anchor position
 	var anchored bool
-	plainApproach := s.targetMovementExecuting && request != nil && !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0
+	transit, _ := ctx.Value(approachTransitKey{}).(*approachTransit)
+	plainApproach := s.targetMovementExecuting && request != nil &&
+		(transit != nil || !request.Behind && request.MinRangeYards == 0 && len(request.ClearanceTargetGuids) == 0)
 	if len(ownerFallback) == 1 {
 		anchor, anchored = ownerFallback[0], finite(ownerFallback[0])
 	} else if plainApproach {
@@ -394,6 +396,13 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		f.nextPlanAt = now.Add(750 * time.Millisecond)
 		planCtx, cancel := context.WithTimeout(ctx, s.followPlanBudget(s.followPortal.movementInProgress))
 		path, arrival, arrivalStop, ownerArrival, err := s.formationNavigationPath(planCtx, target, stopDistance, ownerFallback...)
+		if transit != nil && transit.prefix && err == nil && !transit.clear(path) {
+			err = errors.New("approach prefix route enters a requested creature clearance")
+		} else if transit != nil && !transit.prefix && err == nil {
+			// A complete ordinary route would skip the band, rear and
+			// clearance solver. Never walk it as a transit leg.
+			err = errTransitEnded
+		}
 		if err != nil && len(ownerFallback) == 1 && ownerFallback[0].z < s.pos.z && followRouteLengthExceeded(err) && waterMovementAllowed(s.lastWorld) {
 			// Try a complete lower route before following a prefix of a long
 			// ground detour that may lead away from the actual destination.
@@ -433,8 +442,13 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 			if err == nil {
 				if _, valid := validRouteLeg(path, s.pos, target); !valid {
 					err = errors.New("follow planner returned invalid physical leg")
+				} else if !transit.clear(path) {
+					err = errors.New("transit leg enters a requested creature clearance")
+				} else if arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false; transit != nil && !transit.prefix && followAtTarget(arrival, target, stopDistance) {
+					// Only intermediate legs are transit; the last one is the
+					// constrained solver's.
+					err = errTransitEnded
 				} else {
-					arrival, arrivalStop, ownerArrival = path[len(path)-1], .25, false
 					intermediate = !followAtTarget(arrival, target, stopDistance)
 					legVisit = s.lastWorld.GetVisitRevision()
 				}
@@ -449,7 +463,15 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 				f.Reset()
 				return true
 			}
-			return fail("follow_navigation_unavailable", err)
+			reason := "follow_navigation_unavailable"
+			if errors.Is(err, errTransitEnded) {
+				reason = "transit_route_changed"
+			} else if s.targetMovementExecuting && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+				// A planner that ran out of time measured no geometry. Lua
+				// can retry it rather than treat the target as unreachable.
+				reason = "follow_navigation_timeout"
+			}
+			return fail(reason, err)
 		}
 		f.path = append([]position(nil), path...)
 		f.pointDetour, f.pointEscape = false, false
@@ -536,7 +558,8 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		remaining := append([]position{s.pos}, f.path[f.index:]...)
 		// A strict flank or range band was already solved with both sets of
 		// constraints. On new risk, let that same solver choose its next leg.
-		replan := !request.GetBehind() && request.GetMinRangeYards() == 0 && len(request.GetClearanceTargetGuids()) == 0
+		// A transit leg is a plain long leg and may reroute like one.
+		replan := transit != nil || !request.GetBehind() && request.GetMinRangeYards() == 0 && len(request.GetClearanceTargetGuids()) == 0
 		route, err := routeAroundCreatures(ctx, s.navDataDir, s.posMap, remaining, regions, replan)
 		if err != nil {
 			return fail("creature_clearance_route_unavailable", err)

@@ -535,7 +535,7 @@ function M.commit_cloud(chosen)
     proposed_cloud=nil
 end
 
-local rejected_route = {follow_navigation_unavailable=true,follow_navigation_invalid_step=true,
+local rejected_route = {follow_navigation_unavailable=true,follow_navigation_timeout=true,follow_navigation_invalid_step=true,
     follow_navigation_invalid_target=true}
 local function recovery_probe(obs,sequence,key,phase,goal,rear)
     local nav = obs.navigation or {}

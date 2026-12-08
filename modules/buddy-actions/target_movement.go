@@ -29,6 +29,8 @@ type targetMovementIntent struct {
 	nav              followNavigation
 	constraintTarget position
 	strideRequest    *actionsv1.ApproachTargetRequest
+	transitProbe     approachTransitProbe
+	transitActive    bool
 }
 
 func (s *Service) targetMovementSnapshotLocked() *actionsv1.TargetMovementState {
@@ -157,7 +159,33 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		movement.view.Ready = true
 		return s.stateLocked(), nil
 	}
-	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind, los)
+	// A target beyond one ordinary route is first reached by the same verified
+	// long legs as a plain approach, however far it is. Band, rear and
+	// clearance geometry are solved once one route reaches the target.
+	// The probe measures the same plain goal a transit leg is routed to.
+	var transit *approachTransit
+	plainGoal := targetMovementGoal(s.pos, target, float64(r.RangeYards), false, los)
+	far, probeTimedOut := s.approachTransitLocked(ctx, r, plainGoal)
+	if probeTimedOut {
+		// An unfinished search measured no geometry; never report it as a
+		// route refusal or treat the target as within one route.
+		movement.nav.Reset()
+		movement.view.Phase = "follow_navigation_timeout"
+		s.stopLocked(ctx)
+		return s.stateLocked(), nil
+	}
+	if far {
+		// The requested clearances still bind every transit leg.
+		transit = &approachTransit{hazards: hazards, clearance: float64(r.ClearanceYards)}
+		ctx = context.WithValue(ctx, approachTransitKey{}, transit)
+		constrained = false
+	}
+	if (transit != nil) != movement.transitActive {
+		// A transit leg is never a solved band/flank route, and vice versa.
+		movement.nav.Reset()
+		movement.transitActive = transit != nil
+	}
+	goal := targetMovementGoal(s.pos, target, float64(r.RangeYards), r.Behind && transit == nil, los)
 	regions := s.routeClearances(ctx, w)
 	clearanceBlocked := false
 	plan := func(from, to position) []position {
@@ -180,6 +208,11 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 		if !valid {
 			path := s.targetBandPathLocked(ctx, target, float64(r.MinRangeYards), float64(r.RangeYards), r.RequireLos, hazards, float64(r.ClearanceYards), plan)
 			if len(path) < 2 {
+				if prefix := s.approachPrefixLocked(target, plainGoal, hazards, float64(r.ClearanceYards), plan); prefix != nil {
+					ctx, transit, goal = s.startApproachPrefixLocked(ctx, prefix, hazards, float64(r.ClearanceYards))
+					constrained = false
+					goto move
+				}
 				movement.nav.Reset()
 				movement.view.Phase = "range_band_route_unavailable"
 				s.stopLocked(ctx)
@@ -194,7 +227,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	}
 	// Solve the caller's geometric constraints using the existing physical
 	// route/LoS primitives. This chooses no target, spell or cast timing.
-	if !constrained && (r.Behind || r.RequireLos && !los || len(regions) > 0) {
+	if !constrained && transit == nil && (r.Behind || r.RequireLos && !los || len(regions) > 0) {
 		path := movement.nav.path
 		valid := len(path) > 0 && movement.nav.selfRevision == s.positionRevision && movement.nav.mapID == s.posMap &&
 			distance(movement.constraintTarget, target) <= 1.5 &&
@@ -219,6 +252,9 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 				movement.nav = followNavigation{path: path, target: goal, expected: s.pos, selfRevision: s.positionRevision, mapID: s.posMap,
 					arrival: goal, arrivalStop: .25, arrivalKnown: true}
 				movement.constraintTarget = target
+			} else if prefix := s.approachPrefixLocked(target, plainGoal, hazards, float64(r.ClearanceYards), plan); r.Behind && prefix != nil {
+				// Every flank point lies beyond one route: close in first.
+				ctx, transit, goal = s.startApproachPrefixLocked(ctx, prefix, hazards, float64(r.ClearanceYards))
 			} else if r.Behind {
 				// Never cut through the body when the requested rear route
 				// cannot be proved. A ranged LoS request can still advance
@@ -238,6 +274,7 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 			}
 		}
 	}
+move:
 	if constrained {
 		fresh, err := s.snapshot(ctx, r.TargetGuid)
 		freshTarget, known := targetMovementPosition(fresh, r.TargetGuid, s.posMap)
@@ -294,6 +331,28 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 			return fresh, true
 		}))
 	}
+	if transit != nil && len(r.ClearanceTargetGuids) != 0 {
+		// Re-observe the requested hazards before every transit write; a
+		// hazard that moved onto the remaining leg stops it.
+		prior, _ := ctx.Value(movementPrewriteGuardKey{}).(movementPrewriteGuard)
+		ctx = context.WithValue(ctx, movementPrewriteGuardKey{}, movementPrewriteGuard(func(call context.Context, current *worldv1.SnapshotResponse) (*worldv1.SnapshotResponse, bool) {
+			if prior != nil {
+				var allowed bool
+				current, allowed = prior(call, current)
+				if !allowed {
+					return current, false
+				}
+			}
+			fresh, err := s.snapshot(call, r.TargetGuid)
+			freshHazards, complete := targetClearancePositions(fresh, r.ClearanceTargetGuids, s.posMap)
+			route := append([]position{s.pos}, s.followNav.path[min(s.followNav.index, len(s.followNav.path)):]...)
+			if err != nil || !complete || !(&approachTransit{hazards: freshHazards, clearance: transit.clearance}).clear(route) {
+				s.state.Reason = "transit_clearance_changed_before_write"
+				return fresh, false
+			}
+			return fresh, true
+		}))
+	}
 	// Use the same complete navmesh route and speed-limited movement transport
 	// as travel, with a separate cache so formation cannot corrupt this route.
 	// A finite owner suppresses the normal follow ticks. Finish the first
@@ -323,6 +382,11 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	movement.view.Phase = "approaching"
 	if !ok {
 		movement.view.Phase = s.state.Reason
+	}
+	if transit != nil && movement.view.Phase == "transit_route_changed" {
+		// One route reached the goal: the next dispatch at this body
+		// revision uses the constrained solver instead of probing again.
+		movement.transitProbe.transit = false
 	}
 	if stride.ctx != nil {
 		if err := s.finishOwnedTargetStrideLocked(&stride); err != nil {
@@ -379,3 +443,111 @@ func targetMovementPosition(w *worldv1.SnapshotResponse, guid uint64, mapID uint
 	}
 	return position{}, false
 }
+
+// approachTransitKey carries an approach whose target lies beyond one
+// ordinary navigation route. It travels by verified long legs toward the
+// observed target while keeping the request's own clearances.
+type approachTransitKey struct{}
+
+type approachTransit struct {
+	hazards   []position
+	clearance float64
+	// prefix marks an ordinary route that stops approachTransitYards short
+	// of the target, used when every constrained point lies beyond one route.
+	prefix bool
+}
+
+// approachPrefixLocked returns the part of the plain route that keeps at least
+// approachTransitYards from the target and clear of every requested hazard,
+// or nil when it would make no progress.
+func (s *Service) approachPrefixLocked(target, plainGoal position, hazards []position, clearance float64, plan func(from, to position) []position) []position {
+	if distance(s.pos, target) <= approachTransitYards {
+		return nil
+	}
+	path := plan(s.pos, plainGoal)
+	last := 0
+	for i, p := range path {
+		if distance(p, target) < approachTransitYards {
+			break
+		}
+		last = i
+	}
+	if last == 0 || distance(path[last], s.pos) < 1 {
+		return nil
+	}
+	prefix := append([]position(nil), path[:last+1]...)
+	if !(&approachTransit{hazards: hazards, clearance: clearance}).clear(prefix) {
+		return nil
+	}
+	return prefix
+}
+
+func (s *Service) startApproachPrefixLocked(ctx context.Context, prefix, hazards []position, clearance float64) (context.Context, *approachTransit, position) {
+	transit := &approachTransit{hazards: hazards, clearance: clearance, prefix: true}
+	end := prefix[len(prefix)-1]
+	m := &s.targetMovement
+	m.nav = followNavigation{path: prefix, target: end, expected: s.pos, selfRevision: s.positionRevision, mapID: s.posMap,
+		arrival: end, arrivalStop: .25, arrivalKnown: true}
+	m.transitActive = true
+	return context.WithValue(ctx, approachTransitKey{}, transit), transit, end
+}
+
+// clear reports whether every segment of a leg keeps the requested distance
+// from every requested hazard.
+func (t *approachTransit) clear(path []position) bool {
+	if t == nil || len(t.hazards) == 0 || t.clearance <= 0 {
+		return true
+	}
+	for i := 1; i < len(path); i++ {
+		for _, h := range t.hazards {
+			if segmentDistance(path[i-1], path[i], h) < t.clearance {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// approachTransitYards is the straight-line distance beyond which a target may
+// be out of reach of one ordinary route. Closer targets never pay the probe.
+const approachTransitYards = 60
+
+// A route-length verdict is reused only for the same body revision and goal,
+// so a repeated dispatch without movement does not search again.
+const approachTransitProbeInterval = 2 * time.Second
+
+type approachTransitProbe struct {
+	target   uint64
+	visit    uint64
+	revision uint64
+	from     position
+	to       position
+	at       time.Time
+	transit  bool
+}
+
+// Plain approaches already continue by legs inside the follow step; only a
+// band, rear or clearance request needs this separate probe.
+func (s *Service) approachTransitLocked(ctx context.Context, r *actionsv1.ApproachTargetRequest, goal position) (far, timedOut bool) {
+	if s.planLegPath == nil || !r.Behind && r.MinRangeYards == 0 && len(r.ClearanceTargetGuids) == 0 ||
+		distance(s.pos, goal) <= approachTransitYards {
+		return false, false
+	}
+	p, now := &s.targetMovement.transitProbe, s.now()
+	if p.target == r.TargetGuid && p.visit == r.VisitId && p.revision == s.positionRevision && now.Sub(p.at) < approachTransitProbeInterval &&
+		distance(p.from, s.pos) <= .05 && distance(p.to, goal) <= .05 {
+		return p.transit, false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, s.followPlanBudget(false))
+	defer cancel()
+	_, err := s.mapNavigationPath(probeCtx, s.navDataDir, s.posMap, s.pos, goal)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || probeCtx.Err() != nil && !followRouteLengthExceeded(err) {
+		return false, true
+	}
+	*p = approachTransitProbe{target: r.TargetGuid, visit: r.VisitId, revision: s.positionRevision, from: s.pos, to: goal, at: now, transit: followRouteLengthExceeded(err)}
+	return p.transit, false
+}
+
+// errTransitEnded means one ordinary route now reaches a transit approach's
+// goal. The band, rear or clearance solver plans it on the next dispatch.
+var errTransitEnded = errors.New("one route now reaches the target; constrained approach replans")

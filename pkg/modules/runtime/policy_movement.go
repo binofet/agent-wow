@@ -239,6 +239,19 @@ func (op *policySpell) observeApproachResult(req proto.Message, state *actionsv1
 	op.movement.approachMoving = state.Moving
 	op.movement.phase = v.Phase
 	op.movement.reconciliation = state.MotionUnconfirmed
+	if !v.Ready && strings.HasPrefix(v.Phase, "follow_navigation_") {
+		// The same reply's navmesh diagnostic says why, for example a
+		// destination with no nearby ground polygon. It is a fact for Lua,
+		// never a retry or a gameplay veto.
+		op.movement.detail = approachNavigationDetail(state.NavReason)
+	}
+}
+
+func approachNavigationDetail(reason string) string {
+	if r := []rune(reason); len(r) > 240 {
+		return string(r[:240])
+	}
+	return reason
 }
 
 func (op *policySpell) approachRefusedBeforeWrite() bool {
@@ -249,7 +262,7 @@ func (op *policySpell) approachRefusedBeforeWrite() bool {
 	case "creature_clearance_route_unavailable", "range_band_route_unavailable", "positioning_route_unavailable", "rear_route_blocked_by_creature_clearance",
 		// A navmesh/speed refusal measured before this dispatch entered any
 		// packet callback. Its cleanup STOP, if any, sets attempted above.
-		"follow_navigation_unavailable", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown":
+		"follow_navigation_unavailable", "follow_navigation_timeout", "transit_route_changed", "follow_navigation_invalid_target", "follow_navigation_invalid_step", "follow_speed_unknown":
 		return true
 	}
 	return false

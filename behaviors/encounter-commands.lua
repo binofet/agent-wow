@@ -289,11 +289,19 @@ local function current_position_check(o,obs)
     end
 end
 
+-- Native approach refusals measured before any packet. A navmesh refusal
+-- (for example a creature hovering above the walkable floor) is as definite
+-- as a clearance refusal: report it to the planner instead of re-selecting
+-- the same unreachable target forever. A planner timeout
+-- (follow_navigation_timeout) measured no geometry and is retried instead.
+local objective_route_refusals={creature_clearance_route_unavailable=true,range_band_route_unavailable=true,
+    positioning_route_unavailable=true,rear_route_blocked_by_creature_clearance=true,
+    follow_navigation_unavailable=true,follow_navigation_invalid_target=true}
+
 local function objective_route_refusal(o,obs)
     local view=obs.targetMovement or {}
     local phase=view.phase
-    if view.ready==true or (phase~="creature_clearance_route_unavailable" and phase~="range_band_route_unavailable" and
-       phase~="positioning_route_unavailable" and phase~="rear_route_blocked_by_creature_clearance") or
+    if view.ready==true or not objective_route_refusals[phase] or
        not movement or not movement.matches_target_request then return end
     local check=current_position_check(o,obs)
     if check and known_unwritten_position_check(check.receipt) and
