@@ -230,6 +230,12 @@ function M.on_event(event,child_kind)
     g.child={id=c.id,kind=kind,commandSequence=event.sequence}
     return true,forwarded(event,c),prior
 end
+-- A child holding an UNKNOWN write waits in reconcile_<capability>.
+local unknown_result={}
+for _,cap in ipairs({"travel_to","plan_route_leg","move_body","stop_movement","melee_stop","acquire_idle_interaction",
+    "release_interaction","instance_entry_status","notify_area_trigger","area_trigger_observation"}) do
+    unknown_result["reconcile_"..cap]=true
+end
 function M.decorate(frame,o,out,child_retained)
     local g=state.goal
     if not g then
@@ -271,6 +277,10 @@ function M.decorate(frame,o,out,child_retained)
                         request(g,"child_party_context_needs_plan")
                     elseif (child.goalStatus=="blocked" or child.phase=="blocked") and g.child.plannerNotice~=child.phase then
                         g.child.plannerNotice=child.phase;request(g,"child_navigation_blocked")
+                    elseif child.uncertain==true and unknown_result[child.phase] and g.child.plannerNotice~=child.phase then
+                        -- The child keeps its UNKNOWN write and never replays it.
+                        -- The planner decides on a distinct next press.
+                        g.child.plannerNotice=child.phase;request(g,"child_result_unknown")
                     elseif g.child.kind=="objective" and g.child.plannerNotice~=child.phase and
                        (child.phase=="waiting_for_observed_pull_geometry" or child.phase=="waiting_for_alternative_pull_geometry" or
                         child.phase=="waiting_for_ranged_lane_change" or child.phase=="scope_changed" or

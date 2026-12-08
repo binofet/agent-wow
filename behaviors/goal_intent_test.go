@@ -403,3 +403,24 @@ func TestGoalWalksBackToTheLastClearedPointAfterAWipe(t *testing.T) {
 		t.Fatal("a nearby revival must not start a return", out)
 	}
 }
+
+func TestGoalWakesThePlannerOnceForAnUnknownChildResult(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	p := noticePlanner(r.observe(nil))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "go_to", "id": "probe", "mapId": 429, "x": -40, "y": 286, "z": -6.94}})
+	if noticeGoal(r.observe(map[string]any{"id": "probe", "kind": "go_to", "phase": "travelling"}))["phase"] != "playing" {
+		t.Fatal("child not observed")
+	}
+	// The travel reply is UNKNOWN. The child keeps it and never replays it;
+	// the planner is told once so the party is not left standing.
+	unknown := map[string]any{"id": "probe", "kind": "go_to", "phase": "reconcile_travel_to", "uncertain": true}
+	out := r.observe(unknown)
+	first, _ := noticeGoal(out)["plannerRequest"].(map[string]any)
+	if first["reason"] != "child_result_unknown" || out["forwardCount"] != float64(1) {
+		t.Fatal("an unknown child result must wake the planner without a replay", out)
+	}
+	if again := noticePlanner(r.observe(unknown)); again != first["id"] {
+		t.Fatal("the same unknown result is reported once", again)
+	}
+}
