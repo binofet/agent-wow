@@ -42,7 +42,7 @@ func (p *planner) groundAccessRoute(ctx context.Context, w mapWindow, name strin
 	}
 	to, toRef, err := p.groundAccessPoint(dest)
 	if err != nil {
-		return nil, fmt.Errorf("ground access at destination: %w", err)
+		return nil, destinationGroundError{"ground access at destination: ", err}
 	}
 	var route []Point
 	if fromRef == toRef && from.X == to.X && from.Y == to.Y && (start != from || dest != to) {
