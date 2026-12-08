@@ -463,6 +463,16 @@ func TestWarriorPackGeometryAndProtection(t *testing.T) {
 		{"second outside clap", tank, func(s sample) { s.second.X = 9 }, swing, cleave},
 		{"second on another floor", tank, func(s sample) { s.second.Z = 20 }, swing, swing},
 		{"idle third", tank, func(s sample) { s.bystander.X = 5 }, swing, swing},
+		{"observed non-hostile critter", tank, func(s sample) {
+			s.bystander.X, s.bystander.FactionTemplateHostileToSelf = 5, proto.Bool(false)
+		}, clap, cleave},
+		{"engaged attacker still charging", tank, func(s sample) {
+			s.second.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 3}
+		}, clap, cleave},
+		{"one attacker loose on the healer", tank, func(s sample) {
+			delete(s.Targets, fallbackGUID(s.second.Guid))
+			s.Targets[fallbackGUID(fallbackNPC)].AttackObservation = s.second.AttackObservation
+		}, clap, swing},
 		{"uncertain bystander position", tank, func(s sample) { s.bystander.PositionKnown = false }, swing, swing},
 		{"moving bystander", tank, func(s sample) {
 			s.bystander.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 3}
@@ -483,7 +493,7 @@ func TestWarriorPackGeometryAndProtection(t *testing.T) {
 		{"unconfirmed motion", tank, func(s sample) { s.Navigation = &actionsv1.NavigationObservation{MotionUnconfirmed: true} }, swing, swing},
 		{"damage role", `{spec="protection",role="damage"}`, nil, swing, swing},
 		{"cleave reserve boundary", tank, func(s sample) { s.Players["4"].Power = 500 }, clap, cleave},
-		{"one below reserve", tank, func(s sample) { s.Players["4"].Power = 499 }, clap, swing},
+		{"cleave needs no heroic strike reserve", tank, func(s sample) { s.Players["4"].Power = 499 }, clap, cleave},
 		{"unavailable rank", tank, func(s sample) { s.Spells["8205"].Available, s.Spells["11608"].Available = false, false }, swing, swing},
 		{"no usable mainhand", tank, func(s sample) { s.MeleeKnown = false }, 0, 0},
 	}
@@ -544,5 +554,35 @@ func TestCreepingSludgeHonorsAssignedTankAndExplicitRangedOrder(t *testing.T) {
 				t.Fatal(out)
 			}
 		})
+	}
+}
+
+// Joel: the tank has an instant rage generator. With no rage at the start of a
+// pull he must press Bloodrage so Thunder Clap/Cleave/Revenge can follow.
+func TestWarriorTankOpensWithBloodrageWhenOutOfRage(t *testing.T) {
+	bloodrage := func(p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) any {
+		a, _ := p.decide(p.observe(obs)).Output["action"].(map[string]any)
+		return a["spellId"]
+	}
+	setup := func() (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+		p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 2)
+		obs.Spells["2687"] = warriorRank(2687, 1, 160)
+		obs.Spells["2687"].PowerType, obs.Spells["2687"].GlobalCooldownMs, obs.Spells["2687"].MaxRange = -2, 0, 0
+		obs.Players["4"].Power = 0
+		return p, obs
+	}
+	p, obs := setup()
+	if got := bloodrage(p, obs); got != float64(2687) {
+		t.Fatalf("out of rage: want Bloodrage, got %v", got)
+	}
+	p, obs = setup()
+	obs.Players["4"].Health = 40
+	if got := bloodrage(p, obs); got == float64(2687) {
+		t.Fatal("Bloodrage below its health floor")
+	}
+	p, obs = setup()
+	obs.Players["4"].Power = 500
+	if got := bloodrage(p, obs); got != float64(8205) {
+		t.Fatalf("with rage the tank should Thunder Clap, got %v", got)
 	}
 }
