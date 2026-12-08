@@ -28,6 +28,8 @@ type header struct {
 	Revision  string              `json:"revision,omitempty"`
 	SessionID string              `json:"sessionId,omitempty"`
 	StartedAt *time.Time          `json:"startedAt,omitempty"`
+	// Segment numbers a live continuation file. The first file omits it.
+	Segment int `json:"segment,omitempty"`
 }
 
 type packet struct {
@@ -37,6 +39,15 @@ type packet struct {
 	Payload   []byte `json:"payload"`
 	Sequence  uint64 `json:"sequence,omitempty"`
 	AtUS      *int64 `json:"atUs,omitempty"`
+	// rotate is a writer instruction, never an encoded row.
+	rotate *segmentStart
+}
+
+// segmentStart asks the disk worker to continue a live capture in a new file.
+type segmentStart struct {
+	segment  int
+	path     string
+	preamble []byte
 }
 
 // Recorder accepts packets from a single session owner. Packet handling never
@@ -53,6 +64,14 @@ type Recorder struct {
 	liveDone  chan struct{}
 	guid      uint64
 	sequence  uint64
+	// Live segment state, owned by the session goroutine.
+	path         string
+	metadata     header
+	limits       LiveLimits
+	segment      int
+	retired      int64     // Budgeted bytes of finished segments.
+	segmentStart time.Time // Wall time recorded in the current segment header.
+	segmentMono  time.Time // Monotonic reading taken with segmentStart.
 }
 
 func Create(path string, guid uint64, name string) (*Recorder, error) {
@@ -60,15 +79,50 @@ func Create(path string, guid uint64, name string) (*Recorder, error) {
 }
 
 func create(path string, metadata header) (*Recorder, error) {
+	return createWithLimits(path, metadata, LiveLimits{})
+}
+
+func createWithLimits(path string, metadata header, limits LiveLimits) (*Recorder, error) {
 	preamble, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, err
 	}
+	live := metadata.Format == LiveFormat
+	file, err := openCaptureFile(path, preamble, live)
+	if err != nil {
+		return nil, err
+	}
+	r := &Recorder{
+		started: time.Now(), packets: make(chan packet, 256), result: make(chan error, 1),
+		synthetic: metadata.Format == SyntheticFormat, live: live, guid: metadata.Character.GUID,
+	}
+	if r.synthetic {
+		r.bytes = len(preamble) + 1 + len("{\"complete\":true}\n")
+	}
+	if r.live {
+		r.bytes = len(preamble) + 1 + liveTerminalReserve
+		r.liveDone = make(chan struct{})
+		r.path, r.metadata, r.limits = path, metadata, limits
+		r.segmentStart, r.segmentMono = *metadata.StartedAt, r.started
+	}
+	go func() {
+		err := r.write(file)
+		if r.liveDone != nil {
+			close(r.liveDone)
+		}
+		r.result <- err
+	}()
+	return r, nil
+}
+
+// openCaptureFile creates a new private capture file and writes its header.
+// A live file holds its writer lock from creation until the writer closes it.
+func openCaptureFile(path string, preamble []byte, live bool) (*os.File, error) {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if metadata.Format == LiveFormat {
+	if live {
 		if err := holdLiveFile(file); err != nil {
 			return nil, errors.Join(err, file.Close())
 		}
@@ -76,25 +130,7 @@ func create(path string, metadata header) (*Recorder, error) {
 	if _, err := file.Write(append(preamble, '\n')); err != nil {
 		return nil, errors.Join(err, file.Close())
 	}
-	r := &Recorder{
-		started: time.Now(), packets: make(chan packet, 256), result: make(chan error, 1),
-		synthetic: metadata.Format == SyntheticFormat, live: metadata.Format == LiveFormat, guid: metadata.Character.GUID,
-	}
-	if r.synthetic {
-		r.bytes = len(preamble) + 1 + len("{\"complete\":true}\n")
-	}
-	if r.live {
-		r.bytes = len(preamble) + 1 + len("{\"complete\":false}\n")
-		r.liveDone = make(chan struct{})
-	}
-	go func() {
-		err := errors.Join(r.write(file), file.Close())
-		if r.liveDone != nil {
-			close(r.liveDone)
-		}
-		r.result <- err
-	}()
-	return r, nil
+	return file, nil
 }
 
 func (r *Recorder) Server(op uint16, body []byte) {
@@ -173,8 +209,18 @@ func (r *Recorder) record(direction string, op uint32, body []byte) {
 	if r.synthetic || r.live {
 		size += 50 // Sequence and microsecond timestamp.
 	}
-	if r.bytes+size > maxCaptureBytes {
+	if r.live && r.sequence != 0 &&
+		(r.bytes+size > r.limits.segmentBytes() || time.Since(r.started) > maxLiveSegmentDuration) {
+		if !r.rotate(size) {
+			return
+		}
+	}
+	if !r.live && r.bytes+size > maxCaptureBytes {
 		r.fail(errors.New("spectator capture reached its 64 MiB limit"))
+		return
+	}
+	if r.live && (r.bytes+size > r.limits.segmentBytes() || r.retired+int64(r.bytes+size) > r.limits.totalBytes()) {
+		r.fail(r.limitError())
 		return
 	}
 	if len(r.packets) == cap(r.packets) {
@@ -232,7 +278,8 @@ func (r *Recorder) Finish(complete bool) error {
 	return errors.Join(r.failure, <-r.result)
 }
 
-func (r *Recorder) write(file *os.File) error {
+func (r *Recorder) write(file *os.File) (err error) {
+	defer func() { err = errors.Join(err, file.Close()) }()
 	buf := bufio.NewWriterSize(file, 64<<10)
 	enc := json.NewEncoder(buf)
 	var flush <-chan time.Time
@@ -244,6 +291,19 @@ func (r *Recorder) write(file *os.File) error {
 	for {
 		select {
 		case packet, ok := <-r.packets:
+			if ok && packet.rotate != nil {
+				next, err := r.continueSegment(enc, buf, packet.rotate)
+				if err != nil {
+					return err
+				}
+				if err := file.Close(); err != nil {
+					_ = next.Close()
+					return err
+				}
+				file = next
+				buf.Reset(file)
+				continue
+			}
 			if !ok {
 				if r.complete || r.live {
 					if err := enc.Encode(map[string]bool{"complete": r.complete}); err != nil {

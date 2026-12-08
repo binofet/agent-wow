@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/agent-wow/agent-wow/internal/config"
+	"github.com/agent-wow/agent-wow/internal/observercapture"
 	"github.com/agent-wow/agent-wow/pkg/auth"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/char"
@@ -59,6 +60,7 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyValueBytes, policySourceBytes int
 	var policyContext []string
 	var observerCapture, observerLiveCapture string
+	var observerLiveMaxBytes int64
 	command := &cobra.Command{
 		Use: "play <name|guid>", Short: "Enter the world and serve a local gameplay RPC API",
 		Long: `Enter the world as the selected character. This creates a persistent connection with the world server and exposes a
@@ -84,6 +86,18 @@ local RPC API for gameplay actions.`,
 			}
 			if observerCapture != "" && observerLivePath != "" {
 				return errors.New("legacy and live spectator captures are mutually exclusive")
+			}
+			if !cmd.Flags().Changed("observer-live-capture-max-bytes") {
+				if value := os.Getenv("AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES"); value != "" {
+					parsed, err := strconv.ParseInt(value, 10, 64)
+					if err != nil {
+						return fmt.Errorf("AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES: %w", err)
+					}
+					observerLiveMaxBytes = parsed
+				}
+			}
+			if observerLiveMaxBytes < 0 {
+				return errors.New("--observer-live-capture-max-bytes must not be negative")
 			}
 			policy := config.Get().Policy
 			if cmd.Flags().Changed("policy-file") {
@@ -155,7 +169,7 @@ local RPC API for gameplay actions.`,
 			runtime := modrt.New(registry, nil, logger)
 			session, err := deps.play(playCtx, realm, saved, args[0], logger, world.Options{
 				Modules: runtime, ModuleTimeout: moduleTimeout, EntryTimeout: *timeout, ObserverCapturePath: observerCapture,
-				ObserverLiveCapturePath: observerLivePath,
+				ObserverLiveCapturePath: observerLivePath, ObserverLiveCaptureLimits: observercapture.LiveLimits{TotalBytes: observerLiveMaxBytes},
 			})
 			if err != nil {
 				return errors.Join(err, runtime.Close())
@@ -179,6 +193,8 @@ local RPC API for gameplay actions.`,
 	command.Flags().StringSliceVar(&policyContext, "policy-context", nil, "Additional reflected reads for the same Lua decision, as phase=module.alias")
 	command.Flags().StringVar(&observerCapture, "observer-capture", "", "Record world packets and own movement to a new private file for local spectator playback")
 	command.Flags().StringVar(&observerLiveCapture, "observer-live-capture", "", "Stream world frames and own movement to a new private local file (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE)")
+	command.Flags().Int64Var(&observerLiveMaxBytes, "observer-live-capture-max-bytes", 0,
+		"Total bytes across all 64 MiB segments of the live capture (path, path.1, path.2, ...); 0 uses 1 GiB (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES)")
 	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
 }
