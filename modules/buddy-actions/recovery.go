@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -24,7 +25,37 @@ const ghostFlag = uint32(0x10)
 const ghostWaterWalking = uint32(0x10000000)
 
 func planRecoveryNavigation(ctx context.Context, root string, mapID uint32, from, corpse position, arrival float64) ([]position, error) {
-	points, err := buddynav.PlanRecoveryLegRangeContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: corpse.x, Y: corpse.y, Z: corpse.z}, arrival)
+	return recoveryLegWithProgress(ctx, buddynav.PlanRecoveryLegRangeContext, buddynav.PlanRecoveryLegProgressContext, root, mapID, from, corpse, arrival)
+}
+
+type recoveryLegPlanner func(context.Context, string, uint32, buddynav.Point, buddynav.Point, float64) ([]buddynav.Point, error)
+
+// recoveryPartialMinProgress is the least straight-line gain toward the
+// destination that a partial leg must prove before the ghost may walk it.
+const recoveryPartialMinProgress = 5
+
+// A complete corridor is preferred. When the bounded search cannot reach the
+// destination (long outdoor graveyard-to-entrance runs), walk one verified
+// partial leg that strictly approaches it. Each call replans from the actual
+// new pose, so a dead end stops making progress and is reported unavailable
+// instead of looping.
+func recoveryLegWithProgress(ctx context.Context, complete, progress recoveryLegPlanner, root string, mapID uint32, from, corpse position, arrival float64) ([]position, error) {
+	a, b := buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: corpse.x, Y: corpse.y, Z: corpse.z}
+	points, err := complete(ctx, root, mapID, a, b, arrival)
+	if err != nil && ctx.Err() == nil && progress != nil {
+		partial, partialErr := progress(ctx, root, mapID, a, b, arrival)
+		var incomplete *buddynav.PartialGuidance
+		if (partialErr == nil || errors.As(partialErr, &incomplete)) && len(partial) >= 2 {
+			end := partial[len(partial)-1]
+			if distance(position{x: end.X, y: end.Y, z: end.Z}, corpse) <= distance(from, corpse)-recoveryPartialMinProgress {
+				points, err = partial, nil
+			} else {
+				err = fmt.Errorf("%w; partial leg made no progress toward destination", err)
+			}
+		} else if partialErr != nil {
+			err = fmt.Errorf("%w; partial leg: %v", err, partialErr)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

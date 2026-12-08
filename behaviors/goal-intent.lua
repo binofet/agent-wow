@@ -187,7 +187,14 @@ function M.decorate(frame,o,out,child_retained)
         return
     end
     if bound(g,o) and frame.input.kind=="encounter" and frame.session_id==g.sessionId and frame.input.observationSequence==state.sequence then
-        if g.phase=="playing" or g.phase=="awaiting_child_observation" then
+        local dead=out.deathRecovery
+        if (g.phase=="playing" or g.phase=="awaiting_child_observation") and type(dead)=="table" and
+           dead.phase=="corpse_route_unavailable" and guid(dead.deathEpoch) and g.corpseRouteNotice~=dead.deathEpoch then
+            -- Wake the planner once per death: the ghost cannot route to its
+            -- corpse/entrance. The planner chooses GM recovery or another plan.
+            g.corpseRouteNotice=dead.deathEpoch
+            request(g,"self_corpse_route_unavailable")
+        elseif g.phase=="playing" or g.phase=="awaiting_child_observation" then
             if g.visitId~=o.visitId then g.visitId=o.visitId;request(g,"visit_changed")
             else
                 local child=child_view(g,out)
@@ -246,7 +253,7 @@ function M.import_state(saved)
        not digest(g.originalRequestSHA256) or not text(g.purpose,4096) or not text(g.sessionId,128) or not guid(g.selfGuid) or
        not guid(g.visitId) or type(g.serial)~="number" or g.serial<1 or g.serial>9007199254740991 or g.serial%1~=0 or not completion(g.completion) or
        g.observedDeaths~=nil and type(g.observedDeaths)~="table" or g.observedCreatureEntries~=nil and type(g.observedCreatureEntries)~="table" or
-       g.seenBodies~=nil and type(g.seenBodies)~="table" or
+       g.seenBodies~=nil and type(g.seenBodies)~="table" or g.corpseRouteNotice~=nil and not guid(g.corpseRouteNotice) or
        (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil or g.phase=="planning" and g.plannerRequest==nil or
        (g.phase~="planning" and g.phase~="playing" and g.phase~="awaiting_child_observation" and g.phase~="completing" and g.phase~="cancelled" and g.phase~="complete" and g.phase~="body_changed") or
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
