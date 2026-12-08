@@ -1076,6 +1076,11 @@ def mission_fault_attempts(folder,guid,url):
     with store:return [dict(row) for row in validate_mission_claims(store.load(),identity)['claims']]
 
 
+# Bounded re-attempts of one still-open Lua planner request after the local
+# provider refused it for capacity (shared KV/context overflow or contention).
+OWNER_PLANNER_RETRY_DELAYS = (15, 30, 60, 120, 240)
+
+
 def reserve_mission_fault(folder, guid, url, key, reserve=True):
     if not isinstance(key,str) or not re.fullmatch('[a-f0-9]{64}',key):
         raise ConversationError('Invalid mission repair fault key')
@@ -2752,6 +2757,11 @@ class AgentBrain:
                     record['pendingTools'].pop();record['omittedPendingTools']+=1
                 elif record.get('errorEvents'):
                     record['errorEvents'].pop(0);record['omittedErrorEvents']+=1
+                elif ((record.get('api') or {}).get('promptBudget') or {}).get('archivedAssistantReasoning'):
+                    # Digest list of archived reasoning; the provider's own error
+                    # and request/tool custody evidence take precedence.
+                    budget=record['api']['promptBudget'];budget['archivedAssistantReasoning'].pop(0)
+                    budget['omittedArchivedAssistantReasoning']=budget.get('omittedArchivedAssistantReasoning',0)+1
                 else:raise ConversationError('Failure receipt exceeds private limit')
             write_json(folder/(record['requestId']+'.json'),record)
             stored=True
@@ -5632,6 +5642,76 @@ class Conversation:
         outcome=self.owner_goal_event(value,request_key(goal,'cancel'))
         self.status(ownerGoalPhase='cancellation_requested',ownerGoalCancellationDelivery=outcome)
 
+    def owner_planner_retry_path(self):
+        return Path(self.brain.state_dir)/'external-goal-planner-retry.json'
+
+    def owner_planner_retry_record(self,goal,planner,base):
+        path=self.owner_planner_retry_path()
+        try:record=read_json(path) if path.exists() else None
+        except (ConversationError,OSError,ValueError):return None
+        if (not isinstance(record,dict) or record.get('version')!=1 or record.get('goalId')!=goal['id']
+                or record.get('baseKey')!=base or record.get('plannerRequestId')!=planner['id']
+                or type(record.get('attempts')) is not int or not 0<record['attempts']<=len(OWNER_PLANNER_RETRY_DELAYS)):
+            return None  # A different/newer Lua planner request owns this tick.
+        return record
+
+    @staticmethod
+    def owner_planner_retry_summary(record):
+        return {k:record.get(k) for k in ('phase','plannerRequestId','attempts','maxAttempts','nextAtUnixMs','lastReason','lastClassification','notRetriedBecause')}
+
+    def owner_planner_attempt(self,goal,planner,base):
+        """Return the custody key for this planner turn, or None while backing off.
+
+        The original key stays reserved with its own outcome. A re-attempt of the
+        same still-open request gets its own reserved key; nothing is replayed.
+        """
+        record=self.owner_planner_retry_record(goal,planner,base)
+        if record is None or record.get('phase')!='scheduled':return base
+        if int(time.time()*1000)<record.get('nextAtUnixMs',0):
+            self.status(ownerGoalPlannerPhase='retry_backoff',ownerGoalPlannerRequest=planner['id'],
+                ownerGoalPlannerRetry=self.owner_planner_retry_summary(record))
+            return None
+        return request_key(goal,['provider_retry',planner['id'],record['attempts']])
+
+    def owner_planner_failed(self,goal,planner,base,key):
+        from direct_model import retryable_provider_failure
+        receipt=getattr(self.brain,'last_failure_receipt',None)
+        receipt=receipt if isinstance(receipt,dict) else {}
+        api=receipt.get('api') if isinstance(receipt.get('api'),dict) else {}
+        counts=receipt.get('counts') if isinstance(receipt.get('counts'),dict) else {}
+        # The failed request must be this attempt and prove it produced no tool
+        # call at all: then there is no action, pending or UNKNOWN to replay.
+        bound=receipt.get('toolCustodyRequestId')==key
+        no_tools=(bound and api.get('toolCalls')==0 and counts.get('completedTools')==0 and counts.get('failedTools')==0
+            and not receipt.get('tools') and not receipt.get('pendingTools')
+            and not receipt.get('omittedTools') and not receipt.get('omittedPendingTools'))
+        classification=retryable_provider_failure(receipt.get('reason'),api) if bound else None
+        prior=self.owner_planner_retry_record(goal,planner,base)
+        attempts=prior['attempts'] if prior is not None else 0
+        now=int(time.time()*1000)
+        history=list(prior.get('history',[]))[-7:] if prior is not None else []
+        history.append(dict(attemptKey=key,atUnixMs=now,reason=receipt['reason'][:128] if isinstance(receipt.get('reason'),str) else None,
+            classification=classification,httpStatus=api.get('httpStatus'),toolCalls=api.get('toolCalls'),
+            providerError=copy.deepcopy(api.get('providerError')) if isinstance(api.get('providerError'),dict) else None))
+        record=dict(version=1,goalId=goal['id'],baseKey=base,plannerRequestId=planner['id'],
+            maxAttempts=len(OWNER_PLANNER_RETRY_DELAYS),lastReason=history[-1]['reason'],lastClassification=classification,
+            history=history,updatedAtUnixMs=now)
+        if classification is not None and no_tools and attempts<len(OWNER_PLANNER_RETRY_DELAYS):
+            record.update(phase='scheduled',attempts=attempts+1,nextAtUnixMs=now+OWNER_PLANNER_RETRY_DELAYS[attempts]*1000)
+        else:
+            record.update(phase='retained',attempts=max(attempts,1),nextAtUnixMs=None,notRetriedBecause=
+                'not_bound_to_attempt' if not bound else 'not_retryable_provider_failure' if classification is None
+                else 'tool_activity_observed' if not no_tools else 'attempts_exhausted')
+        write_json(self.owner_planner_retry_path(),record)
+        self.status(ownerGoalPlannerPhase='retry_scheduled' if record['phase']=='scheduled' else 'original_turn_retained',
+            ownerGoalPlannerRequest=planner['id'],ownerGoalPlannerRetry=self.owner_planner_retry_summary(record))
+
+    def owner_planner_retry_finished(self,goal,planner,base,key):
+        record=self.owner_planner_retry_record(goal,planner,base)
+        if record is None:return
+        record.update(phase='recovered',recoveredAttemptKey=key,nextAtUnixMs=None,updatedAtUnixMs=int(time.time()*1000))
+        write_json(self.owner_planner_retry_path(),record)
+
     def service_owner_goal(self):
         if self.owner_goal is None or not self.session_id:return False
         goal=self.owner_goal;path=Path(self.brain.state_dir)/'external-owner-goal.json'
@@ -5704,7 +5784,12 @@ class Conversation:
             if self.handoff_returned_owner_feedback(output):return True
             planner=output.get('plannerRequest')
             if not isinstance(planner,dict) or not isinstance(planner.get('id'),str) or not isinstance(planner.get('reason'),str):return False
-        key=request_key(goal,planner['id']);folder=Path(self.brain.state_dir)/'external-goal-turns'
+        base=key=request_key(goal,planner['id']);folder=Path(self.brain.state_dir)/'external-goal-turns'
+        if not feedback:
+            # The planner ID was just read fresh from goalIntent.plannerRequest;
+            # a scheduled re-attempt binds to exactly that open request.
+            key=self.owner_planner_attempt(goal,planner,base)
+            if key is None:return False
         self.owner_goal_turn=key
         current_turn=lambda:self.external_goal_current(self.character_guid,goal['sessionId'],self.rpc.url,key)
         if not current_turn():return False
@@ -5752,6 +5837,7 @@ class Conversation:
             if not current_turn():raise OwnerInputPending('External goal was interrupted by newer owner input or scope')
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'model_returned')
             run_outcome='completed'
+            if key!=base:self.owner_planner_retry_finished(goal,planner,base,key)
             if not feedback and current_turn():
                 value=dict(task='goal_planner_result',goalId=goal['id'],originalRequestRef=goal['originalRequestRef'],
                     sessionId=goal['sessionId'],selfGuid=goal['selfGuid'],plannerRequestId=planner['id'],outcome='returned')
@@ -5769,6 +5855,9 @@ class Conversation:
             run_outcome='unknown' if started else 'not_started'
             if feedback_ids:owner_inbox.mark(self.brain.state_dir,self.inbox_binding(),feedback_ids,'unknown',key)
             finish_mission_fault(folder,self.character_guid,self.rpc.url,key,'unknown' if started else 'not_started')
+            if started and not feedback:
+                try:self.owner_planner_failed(goal,planner,base,key)
+                except Exception:self.status(ownerGoalPlannerRetryError='retry_record_unavailable')
             raise
         finally:
             self.owner_debug(dict(kind='run_end',outcome=run_outcome))
