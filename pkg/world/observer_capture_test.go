@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -254,5 +255,200 @@ func TestObserverLiveCaptureMarksUnconfirmedDisconnect(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || !bytes.HasSuffix(data, []byte("{\"complete\":false}\n")) {
 		t.Fatalf("disconnect did not close the capture as incomplete (%v)", err)
+	}
+}
+
+type liveSegmentRows struct {
+	header struct {
+		SessionID string    `json:"sessionId"`
+		StartedAt time.Time `json:"startedAt"`
+		Segment   int       `json:"segment"`
+		Character struct {
+			GUID uint64 `json:"guid,string"`
+		} `json:"character"`
+	}
+	rows     []liveSegmentRow
+	terminal string
+}
+
+type liveSegmentRow struct {
+	Sequence uint64 `json:"sequence"`
+	Opcode   uint32 `json:"opcode"`
+	Payload  []byte `json:"payload"`
+}
+
+// readLiveSegments walks a live capture from path through its continuation
+// links and returns each segment's header, packet rows and terminal row.
+func readLiveSegments(t *testing.T, path string) []liveSegmentRows {
+	t.Helper()
+	var segments []liveSegmentRows
+	for segment := 0; ; segment++ {
+		data, err := os.ReadFile(observercapture.LiveSegmentPath(path, segment))
+		if err != nil {
+			t.Fatalf("segment %d: %v", segment, err)
+		}
+		info, err := os.Stat(observercapture.LiveSegmentPath(path, segment))
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("segment %d is not private: %v (%v)", segment, info, err)
+		}
+		lines := bytes.Split(bytes.TrimSpace(data), []byte{'\n'})
+		var got liveSegmentRows
+		if err := json.Unmarshal(lines[0], &got.header); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range lines[1 : len(lines)-1] {
+			var row liveSegmentRow
+			if err := json.Unmarshal(line, &row); err != nil {
+				t.Fatal(err)
+			}
+			got.rows = append(got.rows, row)
+		}
+		got.terminal = string(lines[len(lines)-1])
+		segments = append(segments, got)
+		if got.terminal != fmt.Sprintf(`{"complete":false,"continuation":%d}`, segment+1) {
+			return segments
+		}
+	}
+}
+
+func TestObserverLiveCaptureRotatesIntoLinkedSegments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live.ndjson")
+	heals := make([][]byte, 12)
+	conn := peerConnection(t, func(p *testPeer) {
+		p.expect(opcode.CMSGPlayerLogin)
+		p.send(opcode.SMSGLoginVerifyWorld, positionBody(1, 1, 2, 3, .5))
+		for i := range heals {
+			heals[i] = bytes.Repeat([]byte{byte(i + 1)}, 200)
+			p.send(opcode.SMSGSpellheallog, heals[i])
+		}
+		p.sync(5)
+		p.expect(opcode.CMSGLogoutRequest)
+		p.send(opcode.SMSGLogoutResponse, []byte{0, 0, 0, 0, 0})
+		p.send(opcode.SMSGLogoutComplete, nil)
+		p.closed()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s, err := enter(ctx, conn, Realm{1, "Test"}, Character{99, "Mira"}, nil, quietTimings(), Options{
+		ObserverLiveCapturePath:   path,
+		ObserverLiveCaptureLimits: observercapture.LiveLimits{SegmentBytes: 1500, TotalBytes: 1 << 20},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("rotated live capture did not finish cleanly: %v", err)
+	}
+	segments := readLiveSegments(t, path)
+	if len(segments) < 3 || segments[len(segments)-1].terminal != `{"complete":true}` {
+		t.Fatalf("expected a completed chain of several segments, got %d ending %q", len(segments), segments[len(segments)-1].terminal)
+	}
+	var sequence uint64
+	var payloads [][]byte
+	for index, segment := range segments {
+		if segment.header.SessionID != segments[0].header.SessionID || segment.header.Segment != index ||
+			segment.header.Character.GUID != 99 || segment.header.StartedAt.Before(segments[0].header.StartedAt) {
+			t.Fatalf("segment %d header does not continue the session: %+v", index, segment.header)
+		}
+		if info, err := os.Stat(observercapture.LiveSegmentPath(path, index)); err != nil || info.Size() > 1500 {
+			t.Fatalf("segment %d exceeds its 1500 byte bound: %v (%v)", index, info, err)
+		}
+		for _, row := range segment.rows {
+			if sequence++; row.Sequence != sequence {
+				t.Fatalf("segment %d row sequence %d, want %d", index, row.Sequence, sequence)
+			}
+			if row.Opcode == opcode.SMSGSpellheallog {
+				payloads = append(payloads, row.Payload)
+			}
+		}
+	}
+	if len(payloads) != len(heals) {
+		t.Fatalf("got %d heal rows across segments, want %d", len(payloads), len(heals))
+	}
+	for i := range heals {
+		if !bytes.Equal(payloads[i], heals[i]) {
+			t.Fatalf("heal %d changed across rotation", i)
+		}
+	}
+	if _, err := os.Stat(observercapture.LiveSegmentPath(path, len(segments))); !os.IsNotExist(err) {
+		t.Fatalf("unexpected segment after the completed one: %v", err)
+	}
+}
+
+func TestObserverLiveCaptureTotalLimitEndsIncompleteWithoutStoppingSession(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "live.ndjson")
+	release := make(chan struct{})
+	conn := peerConnection(t, func(p *testPeer) {
+		p.expect(opcode.CMSGPlayerLogin)
+		p.send(opcode.SMSGLoginVerifyWorld, positionBody(1, 1, 2, 3, .5))
+		for i := 0; i < 20; i++ {
+			p.send(opcode.SMSGSpellheallog, bytes.Repeat([]byte{byte(i)}, 200))
+		}
+		p.sync(5)
+		<-release
+		p.expect(opcode.CMSGLogoutRequest)
+		p.send(opcode.SMSGLogoutResponse, []byte{0, 0, 0, 0, 0})
+		p.send(opcode.SMSGLogoutComplete, nil)
+		p.closed()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	s, err := enter(ctx, conn, Realm{1, "Test"}, Character{99, "Mira"}, nil, quietTimings(), Options{
+		ObserverLiveCapturePath:   path,
+		ObserverLiveCaptureLimits: observercapture.LiveLimits{SegmentBytes: 1500, TotalBytes: 3500},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	var segments []liveSegmentRows
+	for {
+		data, _ := os.ReadFile(path)
+		if bytes.Contains(data, []byte(`"continuation":1`)) {
+			if last, _ := os.ReadFile(observercapture.LiveSegmentPath(path, 2)); bytes.HasSuffix(last, []byte("{\"complete\":false}\n")) {
+				segments = readLiveSegments(t, path)
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("total limit did not end the live capture while the session stayed open")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if len(segments) != 3 || segments[2].terminal != `{"complete":false}` {
+		t.Fatalf("expected the total bound to end the third segment as incomplete: %d segments", len(segments))
+	}
+	var total int64
+	for index := range segments {
+		info, err := os.Stat(observercapture.LiveSegmentPath(path, index))
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += info.Size()
+	}
+	if total > 3500 {
+		t.Fatalf("live capture used %d bytes, over its 3500 byte total bound", total)
+	}
+	if s.Snapshot().Status != InWorld {
+		t.Fatalf("capture limit changed the session: %v", s.Snapshot().Status)
+	}
+	close(release)
+	if err := s.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The capture failure is a logged warning; the world session closes cleanly.
+	if err := s.Close(); err != nil {
+		t.Fatalf("capture limit leaked into the session result: %v", err)
+	}
+	if data, _ := os.ReadFile(observercapture.LiveSegmentPath(path, 2)); !bytes.HasSuffix(data, []byte("{\"complete\":false}\n")) {
+		t.Fatal("logout rewrote the bounded capture's terminal row")
+	}
+	if _, err := os.Stat(observercapture.LiveSegmentPath(path, 3)); !os.IsNotExist(err) {
+		t.Fatalf("capture continued past its total bound: %v", err)
 	}
 }

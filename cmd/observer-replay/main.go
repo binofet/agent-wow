@@ -97,7 +97,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		defer feed.file.Close()
+		defer func() { _ = feed.close() }()
 		realmName := "Buddy Live"
 		if *partyChat {
 			feed.party, err = bindLiveBuddy(ctx, *buddyPort, feed.character)
