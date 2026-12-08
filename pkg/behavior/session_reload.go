@@ -39,8 +39,24 @@ func (s *Session) RecoverWatchdog(ctx context.Context, source, expectedRevision 
 // its accepted source. It does not replay the failed input, drop an ingress
 // event, retire an UNKNOWN action or reopen an explicitly closed session.
 func (s *Session) RecoverDecision(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
+	return s.recoverCommitted(ctx, source, expectedRevision, current, "decision recovery", func() bool { return s.decisionFault })
+}
+
+// RecoverEventBudget replaces a VM whose on_event (or its checkpoint export)
+// exhausted the execution budget, using exactly the accepted source. The
+// failed event was never committed: the candidate imports the last committed
+// checkpoint and replays the retained queue from that event, so it is applied
+// once, never skipped. Reservations, including UNKNOWN actions, stay in the Go
+// ledger and are neither retired nor replayed. If the event overruns again the
+// candidate is discarded and the session stays fenced with a new closed fault;
+// there is no automatic retry of that failure.
+func (s *Session) RecoverEventBudget(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
+	return s.recoverCommitted(ctx, source, expectedRevision, current, "event budget recovery", func() bool { return s.eventBudget })
+}
+
+func (s *Session) recoverCommitted(ctx context.Context, source, expectedRevision string, current func() (release func(), err error), label string, kind func() bool) (string, error) {
 	s.mu.Lock()
-	eligible := !s.closed && s.fault != nil && s.decisionFault
+	eligible := !s.closed && s.fault != nil && kind()
 	old := s.vm
 	rev := s.rev
 	s.mu.Unlock()
@@ -55,10 +71,11 @@ func (s *Session) RecoverDecision(ctx context.Context, source, expectedRevision 
 		s.mu.Lock()
 		// A concurrent explicit replacement may have already recovered it.
 		// Never fault that successor because this candidate failed.
-		if !s.closed && s.vm == old && s.decisionFault {
-			s.fault = fmt.Errorf("decision recovery: %w", err)
+		if !s.closed && s.vm == old && kind() {
+			s.fault = fmt.Errorf("%s: %w", label, err)
 			s.decisionFault = false
 			s.decideWatchdog = false
+			s.eventBudget = false
 			s.admissible = 0
 		}
 		s.mu.Unlock()
@@ -199,6 +216,7 @@ func (s *Session) reloadGuarded(ctx context.Context, source, expectedRevision st
 			s.vm, s.state, s.rev, s.fault = candidate, state, version, nil
 			s.decisionFault = false
 			s.decideWatchdog = false
+			s.eventBudget = false
 			lastSessionChunk.Store(candidate.compiled)
 			s.latest = nil // the replacement has not made a decision yet
 			s.commitEvents(consumed)

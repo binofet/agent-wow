@@ -386,8 +386,12 @@ func (p *SessionPolicy) Reload(ctx context.Context, source, expectedRevision str
 // A new host step may replace a decision-fenced VM. Never rerun
 // the failed input: Reload imports the last committed checkpoint, preserves the
 // Go reservation ledger and replays retained events before this step decides.
+// An on_event execution-budget fault takes the same same-source path, but its
+// uncommitted event is still first in the queue and is replayed exactly once.
+// Genuine on_event Lua errors stay fenced until an explicit reload.
 func (p *SessionPolicy) recoverDecisionLocked(ctx context.Context) error {
-	if !p.vm.RecoverableDecision() {
+	decision, event := p.vm.RecoverableDecision(), p.vm.RecoverableEventBudget()
+	if !decision && !event {
 		return nil
 	}
 	state := p.vm.Status()
@@ -425,6 +429,15 @@ func (p *SessionPolicy) recoverDecisionLocked(ctx context.Context) error {
 	defer stop()
 	// Same-source VM recovery has no host reload side effects: keep existing
 	// movement-point intent, and never call a game method or clear geometry.
+	if event {
+		_, err = p.vm.RecoverEventBudget(ctx, p.source, state.Revision, current)
+		if err != nil {
+			p.manager.logger.Warn("Lua event budget recovery failed; policy stays faulted", "error", err, "fault", state.Fault)
+		} else {
+			p.manager.logger.Warn("Lua event budget fault recovered from committed checkpoint", "fault", state.Fault, "revision", state.Revision)
+		}
+		return err
+	}
 	_, err = p.vm.RecoverDecision(ctx, p.source, state.Revision, current)
 	return err
 }
