@@ -11,6 +11,7 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // The 3.3.5 client has 144 action-bar slots. Each packed value carries the
@@ -93,8 +94,7 @@ func (s *Service) actionBarStateLocked() *actionsv1.ActionBarState {
 		}
 	}
 	for _, w := range s.actionBar.writes {
-		row := *w
-		out.Writes = append(out.Writes, &row)
+		out.Writes = append(out.Writes, proto.Clone(w).(*actionsv1.ActionBarWrite))
 	}
 	return out
 }
