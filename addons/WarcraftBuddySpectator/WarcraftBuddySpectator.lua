@@ -38,6 +38,43 @@ local function showSpectatorActionBars()
         UIParent_ManageFramePositions()
     end
 end
+-- The 3.3.5 client's combat log can stall after the replayed login burst.
+-- Damage keeps arriving and UNIT_COMBAT still fires, but
+-- COMBAT_LOG_EVENT_UNFILTERED stops, so Recount records nothing. Clearing the
+-- client's combat-log entries restarts it. Clear once the burst has passed,
+-- then again whenever unit combat is not followed by a combat-log event.
+local combatLogWatch
+local function watchCombatLog()
+    if combatLogWatch or type(CombatLogClearEntries) ~= "function" then
+        if combatLogWatch then
+            combatLogWatch.clearAt = GetTime() + 3
+        end
+        return
+    end
+    local watch = CreateFrame("Frame")
+    combatLogWatch = watch
+    watch.clearAt, watch.checkAt, watch.lastEvent = GetTime() + 3, nil, 0
+    watch:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    watch:RegisterEvent("UNIT_COMBAT")
+    watch:SetScript("OnEvent", function(self, event)
+        if event == "COMBAT_LOG_EVENT_UNFILTERED" then
+            self.lastEvent = GetTime()
+        elseif not self.checkAt then
+            self.checkAt = GetTime() + 1
+        end
+    end)
+    watch:SetScript("OnUpdate", function(self)
+        local now = GetTime()
+        local stalled = self.checkAt and now >= self.checkAt and self.lastEvent < self.checkAt - 1
+        if self.checkAt and now >= self.checkAt then
+            self.checkAt = nil
+        end
+        if stalled or self.clearAt and now >= self.clearAt then
+            self.clearAt = nil
+            CombatLogClearEntries()
+        end
+    end)
+end
 startup:RegisterEvent("PLAYER_LOGIN")
 startup:RegisterEvent("PLAYER_ENTERING_WORLD")
 -- The client mirrors the stored bar toggles after the first world entry.
@@ -59,6 +96,7 @@ startup:SetScript("OnEvent", function(_, event)
     end
     if event == "PLAYER_ENTERING_WORLD" then
         restoreCameraBindings()
+        watchCombatLog()
         if live then
             showSpectatorActionBars()
         end
