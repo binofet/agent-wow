@@ -294,9 +294,26 @@ func (s *Service) recoveryTickLocked(ctx context.Context) bool {
 	// deadline. No fresh Lua input means physical travel must stop.
 	if !s.now().Before(s.interactionUntil) {
 		s.refreshPositionLocked(w)
+		s.advanceRecoveryLegLocked(ctx, w)
 		return !s.finishRecoveryMotionLocked(ctx, "movement_lease_expired", "fresh_Lua_input_required")
 	}
+	s.advanceRecoveryLegLocked(ctx, w)
 	return true
+}
+
+// Lua pressed this exact verified leg and its finite lease is still owned.
+// Keep the actual walked pose current between presses so a later checkpoint
+// or the lease-expiry STOP reports where the ghost is, rather than the leg's
+// start. It never chooses a new leg, retries, or extends the lease.
+func (s *Service) advanceRecoveryLegLocked(ctx context.Context, w *worldv1.SnapshotResponse) {
+	r := &s.recovery
+	if r.path == nil || !s.state.Moving || s.state.MotionUnconfirmed || !s.posKnown || !ghostSelf(w, s.selfGUID) ||
+		w.Self.MapId != r.mapID || w.Self.PositionRevision != r.revision || distance(s.pos, r.expected) > .05 {
+		return
+	}
+	if ok, _ := s.navigationStepResultLocked(ctx, r.path, &r.index, finite, float64(w.Self.RunSpeed), true); ok || !s.state.MotionUnconfirmed {
+		r.expected = s.pos
+	}
 }
 
 func sameRecoveryCorpse(a, b *worldv1.CorpseState) bool {

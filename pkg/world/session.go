@@ -78,6 +78,9 @@ type Options struct {
 	// ObserverLiveCapturePath starts a followable capture before world login.
 	ObserverLiveCapturePath      string
 	ObserverLiveCaptureSelection *observercapture.SyntheticSelection
+	// ObserverLiveCaptureLimits bounds the live capture's segments and total
+	// disk use. Zero values select observercapture's defaults.
+	ObserverLiveCaptureLimits observercapture.LiveLimits
 }
 type writeRequest struct {
 	ctx            context.Context
@@ -219,7 +222,8 @@ func (s *Session) startLiveCapture(ctx context.Context, character Character, opt
 	if json.Unmarshal(body, &identity) != nil || identity.SessionID == "" || identity.CharacterGUID != strconv.FormatUint(character.GUID, 10) {
 		return nil, errors.New("ready session identity does not match the selected character")
 	}
-	return observercapture.CreateLive(opts.ObserverLiveCapturePath, character.GUID, character.Name, identity.SessionID, opts.ObserverLiveCaptureSelection)
+	return observercapture.CreateLiveWithLimits(opts.ObserverLiveCapturePath, character.GUID, character.Name, identity.SessionID,
+		opts.ObserverLiveCaptureSelection, opts.ObserverLiveCaptureLimits)
 }
 
 func (s *Session) entryError() error {

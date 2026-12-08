@@ -9,7 +9,10 @@ import modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 type receivedBodyCoverage struct {
 	scope                   *modv1.TransportScope
 	object, socket, barrier uint64
-	intervals               []bodyRevisionInterval
+	// The barrier that preceded the latest one, so that only the latest
+	// barrier can later be replaced by an exact positive proof.
+	priorBarrier uint64
+	intervals    []bodyRevisionInterval
 }
 type bodyRevisionInterval struct{ after, through uint64 }
 
@@ -27,10 +30,29 @@ func (c *receivedBodyCoverage) observe(scope *modv1.TransportScope, object, harm
 	}
 	*cursor = revision
 	if !harmless {
-		c.barrier = max(c.barrier, revision)
+		if revision > c.barrier {
+			c.priorBarrier, c.barrier = c.barrier, revision
+		}
 		return true
 	}
-	next := bodyRevisionInterval{revision - 1, revision}
+	c.insert(bodyRevisionInterval{revision - 1, revision})
+	return true
+}
+
+// A later exact proof shows that the latest barrier revision and the
+// following revisions through 'through' did not displace the body. Any older
+// barrier, or any barrier after the proven revision, remains in force.
+func (c *receivedBodyCoverage) prove(scope *modv1.TransportScope, revision, through uint64) bool {
+	if !sameBodyScope(c.scope, scope) || revision == 0 || through < revision || c.barrier != revision ||
+		c.socket > through || c.object > through {
+		return false
+	}
+	c.barrier = c.priorBarrier
+	c.insert(bodyRevisionInterval{revision - 1, through})
+	return true
+}
+
+func (c *receivedBodyCoverage) insert(next bodyRevisionInterval) {
 	i := 0
 	for i < len(c.intervals) && c.intervals[i].through < next.after {
 		i++
@@ -55,7 +77,6 @@ func (c *receivedBodyCoverage) observe(scope *modv1.TransportScope, object, harm
 	if len(c.intervals) > maxFragments {
 		c.intervals = append([]bodyRevisionInterval(nil), c.intervals[len(c.intervals)-maxFragments:]...)
 	}
-	return true
 }
 func (c *receivedBodyCoverage) covers(before, current *modv1.TransportScope) bool {
 	if !sameBodyScope(c.scope, current) || !sameBodyScope(before, current) || before.GetMotionRevision() < c.barrier {

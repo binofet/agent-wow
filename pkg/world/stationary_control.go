@@ -69,5 +69,11 @@ func (e *engine) rootControlWritten(op uint16, incoming *modv1.TransportScope, i
 	}
 	u.rootPosition += 2 // exact received order and the successfully written ACK
 	u.rootPositionRevision = incoming.MotionRevision
+	// The same exact non-displacing receipt keeps this STOP a stationary
+	// rate-ACK source, but only while it is still the newest measured pose.
+	if p := e.s.parsedOwnPose; e.lastWrittenPose.packet == source &&
+		(!sameBodyScope(p.GetTransportScope(), current) || p.TransportScope.MotionRevision < source.TransportScope.MotionRevision) {
+		u.livingRateCoverage.prove(current, incoming.MotionRevision, current.MotionRevision)
+	}
 	u.signal()
 }

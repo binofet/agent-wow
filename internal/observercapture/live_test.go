@@ -63,7 +63,8 @@ func TestLiveRecorderBudgetFailurePublishesTerminalWhileOpen(t *testing.T) {
 	entry[0] = 7 // queued bytes belong to the recorder
 	r.ClientMovement(opcode.MSGMoveHeartbeat, []byte{1, 42, 0})
 	r.ClientMovement(opcode.MSGMoveHeartbeat, []byte{1, 99, 0})
-	r.bytes = maxCaptureBytes
+	// A full segment cannot rotate once the whole capture budget is spent.
+	r.bytes, r.retired = maxCaptureBytes, DefaultLiveTotalBytes
 	r.Server(opcode.SMSGEmote, []byte{1})
 	r.Server(opcode.SMSGEmote, []byte{2})
 

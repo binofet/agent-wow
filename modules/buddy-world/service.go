@@ -385,6 +385,8 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 				reason = state
 			} else if state := next.livingPositionClass(); state != "" {
 				reason = state
+			} else if state := next.deathPositionClass(); state != "" {
+				reason = state
 			}
 			if !scopeMatchesSelf(packet.TransportScope, current, next.visitRevision) || !current.positionKnown && s.knockback == nil {
 				reason = modcb.BodyUpdateUnbound

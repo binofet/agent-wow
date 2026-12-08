@@ -90,6 +90,7 @@ type Session struct {
 	fault              error
 	decisionFault      bool // failed decision transaction; never replay its input
 	decideWatchdog     bool // retained classification for the original narrow watchdog API
+	eventBudget        bool // on_event/export callback watchdog; its retained event stays queued
 	lastExecutionFault *SessionExecutionFault
 
 	queue          []queuedEvent
@@ -208,7 +209,8 @@ func (s *Session) statusLocked() SessionStatus {
 
 // RecoverableWatchdog reports only a failed decide callback's own watchdog.
 // This keeps the original narrow classification; RecoverableDecision describes
-// the larger decision-transaction rollback contract. Event faults stay fenced.
+// the larger decision-transaction rollback contract. Event faults stay fenced
+// here; RecoverableEventBudget describes the separate event watchdog path.
 func (s *Session) RecoverableWatchdog() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,6 +225,15 @@ func (s *Session) RecoverableDecision() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return !s.closed && s.fault != nil && s.decisionFault
+}
+
+// RecoverableEventBudget reports an event callback that exhausted its own
+// execution budget. Genuine Lua errors stay fenced. The failed event was never
+// committed and remains first in the queue; recovery replays it, never skips it.
+func (s *Session) RecoverableEventBudget() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.fault != nil && s.eventBudget
 }
 
 // Outstanding provides the committed lifecycle status of each unretired
@@ -485,7 +496,9 @@ func (s *Session) drainWindow(ctx, window context.Context, through uint64, bound
 		s.mu.Unlock()
 		state, err := applyEvent(ctx, s.vm, row)
 		if err != nil {
-			return s.fail(err, false, false)
+			// Classify under the same lock that records the fault, so a
+			// concurrent Reload can never leave a stale budget flag behind.
+			return s.failClassified(err, false, false, errors.Is(err, ErrExecutionBudget))
 		}
 		s.mu.Lock()
 		s.state = state
@@ -503,10 +516,15 @@ func applyEvent(ctx context.Context, vm *sessionVM, row queuedEvent) (map[string
 }
 
 func (s *Session) fail(err error, recoverable, watchdog bool) error {
+	return s.failClassified(err, recoverable, watchdog, false)
+}
+
+func (s *Session) failClassified(err error, recoverable, watchdog, eventBudget bool) error {
 	s.mu.Lock()
 	s.fault = err
 	s.decisionFault = recoverable
 	s.decideWatchdog = watchdog
+	s.eventBudget = eventBudget
 	now := s.clockNow()
 	s.lastExecutionFault = &SessionExecutionFault{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
 		Cursor: strconv.FormatUint(s.cursor, 10), Error: err.Error(),

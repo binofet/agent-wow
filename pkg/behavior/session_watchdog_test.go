@@ -46,6 +46,9 @@ func TestSessionWatchdogEligibilityIsChildDecideOnly(t *testing.T) {
 			if s.RecoverableWatchdog() != (phase == "decide") {
 				t.Fatal("incorrect eligibility", phase, err, s.Status())
 			}
+			if s.RecoverableEventBudget() != (phase == "event") {
+				t.Fatal("event budget eligibility", phase, s.Status())
+			}
 			if s.RecoverableDecision() != (phase != "event") {
 				t.Fatal("decision rollback eligibility", phase, s.Status())
 			}

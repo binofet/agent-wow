@@ -27,13 +27,20 @@ var (
 	errObservedIncomplete         = errors.New("observed source session ended with an incomplete packet prefix")
 	errObservedWriterGone         = errors.New("observed source session ended without a terminal packet record")
 	errObservedViewerDisconnected = errors.New("observed local viewer disconnected")
+	errObservedSegment            = errors.New("observed capture continuation does not extend the same Core session")
 )
 
 // followCapture holds one open file for one Core session. Following a file
 // never opens an upstream game transport or substitutes a scene snapshot.
 type followCapture struct {
-	file      *os.File
-	reader    *bufio.Reader
+	path   string
+	file   *os.File
+	reader *bufio.Reader
+	// segment numbers the open file; offsetUS rebases its local timeline onto
+	// the first segment's, and lastUS stays segment-local.
+	segment   int
+	offsetUS  int64
+	globalUS  int64
 	character ViewCharacter
 	pose      ViewPose
 	startedAt time.Time
@@ -53,20 +60,10 @@ func openFollowCapture(ctx context.Context, path string, expected ViewCharacter,
 	}
 	var file *os.File
 	for {
-		info, err := os.Stat(path)
+		var err error
+		file, err = openPrivateCapture(path)
 		if err == nil {
-			if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > captureBytes {
-				return nil, errors.New("observed capture must be a private regular file of at most 64 MiB")
-			}
-			file, err = os.Open(path)
-			if err == nil {
-				if opened, statErr := file.Stat(); statErr != nil || !os.SameFile(info, opened) ||
-					!opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 || opened.Size() > captureBytes {
-					_ = file.Close()
-					return nil, errors.New("observed capture changed while opening")
-				}
-				break
-			}
+			break
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -75,12 +72,78 @@ func openFollowCapture(ctx context.Context, path string, expected ViewCharacter,
 			return nil, err
 		}
 	}
-	feed := &followCapture{file: file, reader: bufio.NewReader(file)}
+	feed := &followCapture{path: path, file: file, reader: bufio.NewReader(file)}
 	if err := feed.readBootstrap(ctx, expected, expectedSession); err != nil {
 		_ = file.Close()
 		return nil, err
 	}
 	return feed, nil
+}
+
+// openPrivateCapture opens one existing capture segment written by this user.
+func openPrivateCapture(path string) (*os.File, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > captureBytes {
+		return nil, errors.New("observed capture must be a private regular file of at most 64 MiB")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if opened, statErr := file.Stat(); statErr != nil || !os.SameFile(info, opened) ||
+		!opened.Mode().IsRegular() || opened.Mode().Perm()&0077 != 0 || opened.Size() > captureBytes {
+		_ = file.Close()
+		return nil, errors.New("observed capture changed while opening")
+	}
+	return file, nil
+}
+
+func (f *followCapture) close() error { return f.file.Close() }
+
+// continueSegment switches to the continuation the writer created before it
+// linked the current segment. Its header must name the same Core session and
+// character, the next segment number and a start no earlier than the last row.
+func (f *followCapture) continueSegment(ctx context.Context, segment int) error {
+	if segment != f.segment+1 {
+		return errObservedSegment
+	}
+	file, err := openPrivateCapture(observercapture.LiveSegmentPath(f.path, segment))
+	if err != nil {
+		return fmt.Errorf("observed capture segment %d: %w", segment, err)
+	}
+	previous := f.file
+	f.file, f.reader, f.readBytes = file, bufio.NewReader(file), 0
+	_ = previous.Close()
+	line, err := f.readLine(ctx)
+	if err != nil {
+		return err
+	}
+	var header struct {
+		Format    string                              `json:"format"`
+		Source    string                              `json:"source"`
+		StartedAt time.Time                           `json:"startedAt"`
+		SessionID string                              `json:"sessionId"`
+		Segment   int                                 `json:"segment"`
+		Selection *observercapture.SyntheticSelection `json:"selection"`
+		Character struct {
+			GUID uint64 `json:"guid,string"`
+			Name string `json:"name"`
+		} `json:"character"`
+	}
+	if err := decodeCaptureLine(line, &header); err != nil {
+		return fmt.Errorf("observed capture segment %d header: %w", segment, err)
+	}
+	offset := header.StartedAt.Sub(f.startedAt).Microseconds()
+	if header.Format != observercapture.LiveFormat || header.Source != observercapture.LiveSource ||
+		header.Character.GUID != f.character.GUID || header.Character.Name != f.character.Name ||
+		header.SessionID != f.session || header.Segment != segment || header.StartedAt.IsZero() || offset < f.globalUS {
+		return errObservedSegment
+	}
+	f.segment, f.offsetUS, f.lastUS = segment, offset, 0
+	return nil
 }
 
 func (f *followCapture) readBootstrap(ctx context.Context, expected ViewCharacter, expectedSession string) error {
@@ -183,7 +246,8 @@ func (f *followCapture) next(ctx context.Context) (capturePacket, error) {
 	}
 	var row struct {
 		capturePacket
-		Complete *bool `json:"complete"`
+		Complete     *bool `json:"complete"`
+		Continuation *int  `json:"continuation"`
 	}
 	if err := decodeCaptureLine(line, &row); err != nil {
 		return capturePacket{}, fmt.Errorf("observed capture record %d: %w", f.sequence+1, err)
@@ -191,12 +255,23 @@ func (f *followCapture) next(ctx context.Context) (capturePacket, error) {
 	p := row.capturePacket
 	if row.Complete != nil && p.AtMS == nil && p.AtUS == nil && p.Sequence == 0 &&
 		p.Direction == "" && p.Opcode == 0 && p.Payload == nil {
+		if row.Continuation != nil {
+			// A follower must start at segment 0 with its bootstrap; only the
+			// incomplete end of a segment may name a continuation.
+			if *row.Complete || f.session == "" || f.sequence == 0 {
+				return capturePacket{}, errObservedSegment
+			}
+			if err := f.continueSegment(ctx, *row.Continuation); err != nil {
+				return capturePacket{}, err
+			}
+			return f.next(ctx)
+		}
 		if *row.Complete {
 			return capturePacket{}, errObservedEnded
 		}
 		return capturePacket{}, errObservedIncomplete
 	}
-	if row.Complete != nil || p.AtMS == nil || p.AtUS == nil || *p.AtUS < f.lastUS ||
+	if row.Complete != nil || row.Continuation != nil || p.AtMS == nil || p.AtUS == nil || *p.AtUS < f.lastUS ||
 		*p.AtMS != *p.AtUS/1000 || *p.AtMS > maxTimelineMS || p.Sequence != f.sequence+1 ||
 		len(p.Payload) > worldconn.MaxPacketSize-2 ||
 		(f.sequence == 0) != (p.Direction == "server" && p.Opcode == opcode.SMSGLoginVerifyWorld) {
@@ -218,6 +293,10 @@ func (f *followCapture) next(ctx context.Context) (capturePacket, error) {
 		return capturePacket{}, fmt.Errorf("invalid observed record direction at %d", p.Sequence)
 	}
 	f.sequence, f.lastUS = p.Sequence, *p.AtUS
+	// Present one continuous timeline to the relay and its gait model.
+	globalUS := f.offsetUS + *p.AtUS
+	globalMS := globalUS / 1000
+	p.AtUS, p.AtMS, f.globalUS = &globalUS, &globalMS, globalUS
 	return p, nil
 }
 
@@ -251,7 +330,7 @@ func (f *followCapture) send(ctx context.Context, world *worldWire) (retErr erro
 	if !f.claimed.CompareAndSwap(false, true) {
 		return errors.New("this packet-follow session has already been consumed")
 	}
-	defer f.file.Close()
+	defer func() { _ = f.close() }()
 	defer func() {
 		if errors.Is(retErr, context.Canceled) {
 			if cause := followCancellationCause(ctx); cause != nil {
