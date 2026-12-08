@@ -42,7 +42,6 @@ function CreateFrame(kind, _, parent)
 end
 function GetRealmName() return realm end
 function UnitName() return "Observed" end
-function InCombatLockdown() return false end
 function GetBindingAction(key) return bindings[key] or "" end
 function SetBinding(key, value) bindings[key] = value end
 function CameraZoomOut(amount) zooms[#zooms + 1] = amount end
@@ -52,6 +51,10 @@ function MoveViewLeftStop() stops[#stops + 1] = "left" end
 function MoveViewRightStart() starts[#starts + 1] = "right" end
 function MoveViewRightStop() stops[#stops + 1] = "right" end
 function Screenshot() screenshots = screenshots + 1 end
+local barToggles, barUpdates, combat = {}, 0, false
+function InCombatLockdown() return combat end
+function SetActionBarToggles(...) barToggles[#barToggles + 1] = {...} end
+function MultiActionBar_Update() barUpdates = barUpdates + 1 end
 
 local saved, window = 0, frame(UIParent)
 window:SetSize(310, 220)
@@ -148,6 +151,30 @@ assert(#frames == 1 and #titles == 0 and #buttons == 0)
 assert(#starts == 0 and #stops == 0 and #zooms == 0 and screenshots == 0)
 assert(saved == 0 and window.point[1] == "CENTER")
 assert(next(bindings) == nil and Recount.untouchedHistory.damage == 123)
+''')
+
+    def test_live_viewer_shows_bottom_and_right_action_bars_after_combat(self):
+        self.run_addon('''
+realm = "Buddy Live (Party Chat)"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
+''', '''
+combat = true
+enter()
+assert(#barToggles == 0 and frames[1].events.PLAYER_REGEN_ENABLED, "protected bars wait for combat to end")
+combat = false
+event("PLAYER_REGEN_ENABLED")
+local t = barToggles[1]
+assert(#barToggles == 1 and t[1] == 1 and t[2] == 1 and t[3] == 1 and barUpdates == 1)
+assert(SHOW_MULTI_ACTIONBAR_1 == 1 and SHOW_MULTI_ACTIONBAR_2 == 1 and SHOW_MULTI_ACTIONBAR_3 == 1)
+''')
+
+    def test_real_realm_keeps_its_own_action_bars(self):
+        self.run_addon('''
+realm = "A Regular Realm"
+WarcraftBuddyRecorderCamera = nil
+''', '''
+enter(); settle()
+assert(#barToggles == 0 and barUpdates == 0 and SHOW_MULTI_ACTIONBAR_1 == nil)
 ''')
 
     def test_missing_recount_and_optional_save_method_are_safe(self):

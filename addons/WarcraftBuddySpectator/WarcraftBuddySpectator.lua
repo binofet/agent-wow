@@ -19,6 +19,25 @@ local function restoreCameraBindings()
         end
     end
 end
+-- A watched companion's whole action bar is in its realm table. Show the
+-- bottom and right bars so every placed spell, cooldown and press is visible.
+local function showSpectatorActionBars()
+    if InCombatLockdown() then
+        startup:RegisterEvent("PLAYER_REGEN_ENABLED")
+        return
+    end
+    if type(SetActionBarToggles) ~= "function" then
+        return
+    end
+    SHOW_MULTI_ACTIONBAR_1, SHOW_MULTI_ACTIONBAR_2, SHOW_MULTI_ACTIONBAR_3 = 1, 1, 1
+    SetActionBarToggles(1, 1, 1, SHOW_MULTI_ACTIONBAR_4, ALWAYS_SHOW_MULTI_ACTIONBAR)
+    if type(MultiActionBar_Update) == "function" then
+        MultiActionBar_Update()
+    end
+    if type(UIParent_ManageFramePositions) == "function" then
+        UIParent_ManageFramePositions()
+    end
+end
 startup:RegisterEvent("PLAYER_LOGIN")
 startup:RegisterEvent("PLAYER_ENTERING_WORLD")
 startup:SetScript("OnEvent", function(_, event)
@@ -31,10 +50,16 @@ startup:SetScript("OnEvent", function(_, event)
 
     if event == "PLAYER_REGEN_ENABLED" then
         restoreCameraBindings()
+        if live then
+            showSpectatorActionBars()
+        end
         return
     end
     if event == "PLAYER_ENTERING_WORLD" then
         restoreCameraBindings()
+        if live then
+            showSpectatorActionBars()
+        end
         if partyChat and ChatFrame1 then
             if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY") then
                 ChatFrame_AddMessageGroup(ChatFrame1, "PARTY")
