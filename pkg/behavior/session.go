@@ -496,13 +496,9 @@ func (s *Session) drainWindow(ctx, window context.Context, through uint64, bound
 		s.mu.Unlock()
 		state, err := applyEvent(ctx, s.vm, row)
 		if err != nil {
-			err = s.fail(err, false, false)
-			if errors.Is(err, ErrExecutionBudget) {
-				s.mu.Lock()
-				s.eventBudget = true
-				s.mu.Unlock()
-			}
-			return err
+			// Classify under the same lock that records the fault, so a
+			// concurrent Reload can never leave a stale budget flag behind.
+			return s.failClassified(err, false, false, errors.Is(err, ErrExecutionBudget))
 		}
 		s.mu.Lock()
 		s.state = state
@@ -520,11 +516,15 @@ func applyEvent(ctx context.Context, vm *sessionVM, row queuedEvent) (map[string
 }
 
 func (s *Session) fail(err error, recoverable, watchdog bool) error {
+	return s.failClassified(err, recoverable, watchdog, false)
+}
+
+func (s *Session) failClassified(err error, recoverable, watchdog, eventBudget bool) error {
 	s.mu.Lock()
 	s.fault = err
 	s.decisionFault = recoverable
 	s.decideWatchdog = watchdog
-	s.eventBudget = false
+	s.eventBudget = eventBudget
 	now := s.clockNow()
 	s.lastExecutionFault = &SessionExecutionFault{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
 		Cursor: strconv.FormatUint(s.cursor, 10), Error: err.Error(),

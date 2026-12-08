@@ -229,7 +229,12 @@ func (r *Recorder) record(direction string, op uint32, body []byte) {
 	}
 	elapsed := time.Since(r.started)
 	if r.live && r.sequence == 0 {
+		// Segment 0 rows count from the first packet. Later segment headers
+		// are segmentStart+(now-segmentMono), so re-anchor the monotonic side
+		// too; otherwise the follower's timeline jumps once at the first
+		// rotation by the world-login time.
 		r.started, elapsed = time.Now(), 0
+		r.segmentMono = r.started
 	}
 	if r.synthetic && elapsed > maxSyntheticDuration {
 		r.failure = errors.New("synthetic spectator capture reached its 24 hour limit")
