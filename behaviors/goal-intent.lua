@@ -211,10 +211,19 @@ function M.on_event(event,child_kind)
         g.child.plannerNotice=nil
         g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="playing";return true
     end
-    if not p or v.plannerRequestId~=p.id or type(c)~="table" or not text(c.task,80) or not text(c.id,80) or
-       c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback" or
-       c.sessionId~=nil and c.sessionId~=g.sessionId or c.selfGuid~=nil and c.selfGuid~=g.selfGuid or
-       c.visitId~=nil and c.visitId~=observation.visitId then return true end
+    if not p or v.plannerRequestId~=p.id then return true end
+    local refused=(type(c)~="table" or not text(c.task,80) or not text(c.id,80)) and "malformed_command" or
+       (c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback") and "nested_goal_command" or
+       c.sessionId~=nil and c.sessionId~=g.sessionId and "session_mismatch" or c.selfGuid~=nil and c.selfGuid~=g.selfGuid and "self_mismatch" or
+       c.visitId~=nil and c.visitId~=(observation or {}).visitId and "visit_mismatch" or nil
+    if refused then
+        -- The planner is told why its answer was not used, with the current
+        -- visit, instead of the request staying open with no reply.
+        g.lastPlannerRequest=p
+        g.lastRejectedChild={id=text(type(c)=="table" and c.id,80) and c.id or "invalid",task=text(type(c)=="table" and c.task,80) and c.task or "invalid",
+            commandSequence=event.sequence,reason=refused,currentVisitId=guid((observation or {}).visitId) and observation.visitId or nil}
+        request(g,"goal_plan_refused_"..refused);return true
+    end
     -- Standalone callers historically supply their own child views/handlers.
     -- Keep that interface; the canonical session passes its actual resolver
     -- so unsupported commands cannot partly execute in that composition.
@@ -327,7 +336,9 @@ function M.import_state(saved)
        g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence) or
            g.feedback.commandSequence~=nil and not guid(g.feedback.commandSequence)) or
        g.lastRejectedChild~=nil and (type(g.lastRejectedChild)~="table" or not text(g.lastRejectedChild.id,80) or
-           not text(g.lastRejectedChild.task,80) or not guid(g.lastRejectedChild.commandSequence)) or
+           not text(g.lastRejectedChild.task,80) or not guid(g.lastRejectedChild.commandSequence) or
+           g.lastRejectedChild.reason~=nil and not text(g.lastRejectedChild.reason,80) or
+           g.lastRejectedChild.currentVisitId~=nil and not guid(g.lastRejectedChild.currentVisitId)) or
        g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or
            (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell" and g.child.kind~="engage") or
            g.child.kind=="engage" and not guid(g.child.commandSequence) or

@@ -424,3 +424,21 @@ func TestGoalWakesThePlannerOnceForAnUnknownChildResult(t *testing.T) {
 		t.Fatal("the same unknown result is reported once", again)
 	}
 }
+
+func TestGoalPlanWithAStaleVisitIsRefusedWithItsReason(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	p := noticePlanner(r.observe(nil))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "lead_objective", "id": "court", "visitId": "1", "mapId": 429}})
+	out := r.observe(nil)
+	g := noticeGoal(out)
+	request, _ := g["plannerRequest"].(map[string]any)
+	rejected, _ := g["lastRejectedChild"].(map[string]any)
+	if request["reason"] != "goal_plan_refused_visit_mismatch" || request["id"] == p || out["forwardCount"] != float64(0) ||
+		rejected["id"] != "court" || rejected["reason"] != "visit_mismatch" || rejected["currentVisitId"] != "7" {
+		t.Fatal("a refused plan must be reported with its reason and the current visit", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- reload", r.vm.Status().Revision); err != nil {
+		t.Fatal("the refusal must survive a reload", err)
+	}
+}
