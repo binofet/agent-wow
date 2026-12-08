@@ -1996,6 +1996,9 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		}
 	case opcode.SMSGSpellStart, opcode.SMSGSpellGo:
 		guid, count, spell, offset, err := castEvent(p)
+		if err == nil && packet.Opcode == opcode.SMSGSpellGo && guid == s.selfGUID {
+			s.observeOwnSpellGoCooldownLocked(p, spell)
+		}
 		if err != nil {
 			malformed = true
 		} else if s.state.CastPending && guid == s.selfGUID && spell == s.pendingSpell && count == s.castCount {
