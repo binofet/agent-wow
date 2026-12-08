@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"testing"
@@ -293,4 +294,43 @@ func TestRouteLegRecordedLongEntryReturnsExplicitStaticPartialProgress(t *testin
 		t.Fatal("no static headway", out)
 	}
 	t.Logf("read-only static capability: points=%d start=%s endpoint=%s fullGoalReached=%v guidance=%s", out.PointCount, out.Start, out.Endpoint, out.GoalReached, out.GuidanceStatus)
+}
+
+func TestRouteLegNamesFloorHeightsWhenDestinationHasNoGround(t *testing.T) {
+	s, f, req := routeLegRig(t)
+	defer func(old func(error) bool) { destinationWithoutGround = old }(destinationWithoutGround)
+	groundless := errors.New("complete recovery corridor: destination: no nearby ground polygon")
+	destinationWithoutGround = func(err error) bool { return errors.Is(err, groundless) }
+	s.planLegPath = func(context.Context, string, uint32, position, position) ([]position, error) { return nil, groundless }
+	var asked position
+	layers := []float32{-23.2}
+	s.groundLayersAt = func(_ context.Context, _ string, _ uint32, _ position, at position) ([]float32, error) {
+		asked = at
+		return layers, nil
+	}
+	req.X, req.Y = req.X-290, req.Y+20 // 10yd north, 20yd west of the rig start.
+	at := fmt.Sprintf("x=%.2f y=%.2f", req.X, req.Y)
+	_, err := s.PlanRouteLeg(context.Background(), req)
+	want := fmt.Sprintf("complete recovery corridor: destination: no nearby ground polygon; walkable floor at %s: z=-23.20 (requested z=%.2f)", at, req.Z)
+	if status.Code(err) != codes.FailedPrecondition || status.Convert(err).Message() != want || asked != (position{x: req.X, y: req.Y, z: req.Z}) || len(f.packets) != 0 {
+		t.Fatal(err, asked)
+	}
+	layers = nil
+	_, err = s.PlanRouteLeg(context.Background(), req)
+	if want := fmt.Sprintf("complete recovery corridor: destination: no nearby ground polygon; no walkable floor at %s within 60yd of z=%.2f", at, req.Z); status.Convert(err).Message() != want {
+		t.Fatal(err)
+	}
+	// Other planner failures and failed layer lookups keep the plain diagnostic.
+	s.groundLayersAt = func(context.Context, string, uint32, position, position) ([]float32, error) {
+		return nil, errors.New("tiles")
+	}
+	if _, err = s.PlanRouteLeg(context.Background(), req); status.Convert(err).Message() != "complete recovery corridor: destination: no nearby ground polygon" {
+		t.Fatal(err)
+	}
+	s.planLegPath = func(context.Context, string, uint32, position, position) ([]position, error) {
+		return nil, errors.New("start: no nearby ground polygon")
+	}
+	if _, err = s.PlanRouteLeg(context.Background(), req); status.Convert(err).Message() != "start: no nearby ground polygon" {
+		t.Fatal(err)
+	}
 }

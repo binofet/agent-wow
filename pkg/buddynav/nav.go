@@ -471,7 +471,7 @@ func (p *planner) findPath(a, b Point) (*pathfinding.PathResult, error) {
 	}
 	end, _, err := p.groundRef(b)
 	if err != nil {
-		return nil, fmt.Errorf("destination: %w", err)
+		return nil, destinationGroundError{"destination: ", err}
 	}
 	return p.findPathBetween(a, b, start, end)
 }
@@ -537,7 +537,7 @@ func (p *planner) findGuidancePath(a, b Point) (*pathfinding.PathResult, error) 
 	}
 	end, _, err := p.groundRef(b)
 	if err != nil {
-		return nil, fmt.Errorf("destination: %w", err)
+		return nil, destinationGroundError{"destination: ", err}
 	}
 	x, y := recast(a), recast(b)
 	var polys [512]detour.DtPolyRef

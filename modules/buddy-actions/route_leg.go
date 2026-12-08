@@ -3,7 +3,10 @@ package buddyactions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"strconv"
+	"strings"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
@@ -22,6 +25,35 @@ func planLegNavigation(ctx context.Context, root string, mapID uint32, from, to 
 		path[i] = position{x: p.X, y: p.Y, z: p.Z}
 	}
 	return path, err
+}
+
+// destinationWithoutGround is a variable only so tests can exercise the
+// diagnostic without installed client navigation assets.
+var destinationWithoutGround = buddynav.IsDestinationWithoutGround
+
+func groundLayersNavigation(ctx context.Context, root string, mapID uint32, from, at position) ([]float32, error) {
+	return buddynav.GroundLayersContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: at.x, Y: at.y, Z: at.z})
+}
+
+// groundLayersDiagnostic names the walkable floor heights at the requested XY
+// when the destination height had no nearby ground. It is observation only:
+// the caller chooses whether and where to route.
+func groundLayersDiagnostic(ctx context.Context, layers func(context.Context, string, uint32, position, position) ([]float32, error), root string, mapID uint32, from, goal position) string {
+	if layers == nil {
+		return ""
+	}
+	heights, err := layers(ctx, root, mapID, from, goal)
+	if err != nil {
+		return ""
+	}
+	if len(heights) == 0 {
+		return fmt.Sprintf("; no walkable floor at x=%.2f y=%.2f within %dyd of z=%.2f", goal.x, goal.y, buddynav.GroundLayerSearchYards, goal.z)
+	}
+	parts := make([]string, len(heights))
+	for i, h := range heights {
+		parts[i] = strconv.FormatFloat(float64(h), 'f', 2, 32)
+	}
+	return fmt.Sprintf("; walkable floor at x=%.2f y=%.2f: z=%s (requested z=%.2f)", goal.x, goal.y, strings.Join(parts, ", "), goal.z)
 }
 
 // PlanRouteLeg is observational only: no lease, controller, cast, packet or
@@ -52,7 +84,7 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 		s.mu.Unlock()
 		return nil, status.Error(codes.InvalidArgument, "route destination exceeds 1200yd budget")
 	}
-	planner, root := s.planLegPath, s.navDataDir
+	planner, layers, root := s.planLegPath, s.groundLayersAt, s.navDataDir
 	s.mu.Unlock()
 	if planner == nil {
 		return nil, status.Error(codes.FailedPrecondition, "route planner unavailable")
@@ -63,7 +95,11 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	}
 	var incomplete *buddynav.PartialGuidance
 	if err != nil && !errors.As(err, &incomplete) {
-		return nil, status.Error(codes.FailedPrecondition, navigationDiagnostic(err, root))
+		message := navigationDiagnostic(err, root)
+		if destinationWithoutGround(err) {
+			message += groundLayersDiagnostic(ctx, layers, root, mapID, from, goal)
+		}
+		return nil, status.Error(codes.FailedPrecondition, message)
 	}
 	guidance := "complete_corridor"
 	if incomplete != nil {
