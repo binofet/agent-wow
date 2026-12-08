@@ -880,3 +880,22 @@ func TestGoToArchivedTravelReceiptKeepsAReadableSummary(t *testing.T) {
 		t.Fatal("archived travel receipt lost its identity or kept the whole status", receipt)
 	}
 }
+
+// A route refusal keeps the planner's own diagnostic, so the caller can see
+// why the destination was refused, e.g. a visible clearance region.
+func TestGoToNavigationRefusalReportsTheRoutePlannersReason(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	p.dispatch("plan_route_leg")
+	action := p.action("travel_to")
+	id := p.reserve()
+	result := p.native(action).(*actionsv1.State)
+	result.Moving, result.Traveling, result.MotionUnconfirmed = false, false, false
+	result.Reason, result.NavReason = "exploration_navigation_unavailable", "ground route enters a visible clearance region"
+	p.receipt(id, action, result, false)
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	task := p.step()["task"].(map[string]any)
+	if task["phase"] != "blocked" || task["reason"] != result.Reason || task["navReason"] != result.NavReason {
+		t.Fatal("the route planner's reason was not reported", task)
+	}
+}

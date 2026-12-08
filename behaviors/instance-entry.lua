@@ -408,7 +408,11 @@ function on_event(task,event)
                pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and
                point(start) and later_revision(pos.revision,start.revision) and point(pos) and distance2(pos,start)>0 then
                 task.stoppedLeaseProgress=true
-            else task.error=r.reason or "travel_refused";task.blocked=true end
+            else
+                task.error=r.reason or "travel_refused";task.blocked=true
+                -- The route planner's own words say why, e.g. a visible clearance region.
+                task.navReason=type(r.navReason)=="string" and r.navReason~="" and #r.navReason<=512 and r.navReason or nil
+            end
         end
         task.route=nil;task.actions=r;task.stage="refresh";task.afterRefresh="prepare"
     elseif op.capability=="move_body" then
@@ -447,7 +451,7 @@ local function view(task,phase,action)
         goalStatus=task.blocked and "blocked" or nil,guidanceStatus=task.route and task.route.guidanceStatus,
         destinationMapId=task.destinationMapId or (task.kind=="go_to" and task.mapId or nil),
         destination=task.kind=="go_to" and task.routeGoal or nil,triggerId=task.volume and task.volume.triggerId,
-        clientRequestId=task.notifyId,delivery=task.native,uncertain=task.uncertain~=nil}}
+        clientRequestId=task.notifyId,delivery=task.native,uncertain=task.uncertain~=nil,navReason=task.navReason}}
 end
 local function request(task,obs,cap) return base(task,obs,cap) end
 local function release(task,obs)
@@ -530,7 +534,7 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
             task.finishing=task.finishing or task.error or "travel_refused"
             local phase=arrival and "complete" or "blocked"
             if task.finishing=="canceled" or task.finishing=="superseded" then phase=task.finishing end
-            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,position=arrival}}
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,navReason=task.navReason,position=arrival}}
         end
         local expired=task.stoppedLeaseProgress
         task.stoppedLeaseProgress=nil;task.stage="status";task.route=nil;task.actions=nil
