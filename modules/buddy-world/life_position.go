@@ -67,14 +67,27 @@ func (s *observations) recordLivingPositionField(p *observed, field int, value u
 			}
 		}
 	default:
-		// Public resource values do not move the body. Everything else,
-		// including unchanged geometry/control and unknown fields, poisons
-		// the whole batch rather than disappearing from diagnostics.
+		// Public resource values do not move the body. AzerothCore
+		// Player::ResurrectPlayer(_, true) also applies Resurrection Sickness
+		// (15007) in the same tick, so the revival batch carries the derived
+		// stats, armor, attack power and player combat fields. Those are
+		// ordinary values that raise no movement barrier on their own, even
+		// with an unknown prior. Every movement constraint (geometry, control,
+		// identity, display, mount, form, channel), even unchanged, and any
+		// field outside the decoded layout poisons the whole batch.
 		resource := field >= unitPower1 && field < unitPower1+7 || field >= unitMaxPower1 && field < unitMaxPower1+7
-		if !resource || !p.known[field] {
+		if resource && !p.known[field] || !resource && !bodyInputOrdinaryField(field) {
 			u.revivalPoisoned = true
 		}
 	}
+}
+
+// unobservedBody knows no field, so bodyInputValueUnchanged accepts a field
+// only when it imposes no movement constraint at all.
+var unobservedBody observed
+
+func bodyInputOrdinaryField(field int) bool {
+	return bodyInputValueUnchanged(&unobservedBody, field, 0)
 }
 
 func (s *observations) livingPositionClass() string {
