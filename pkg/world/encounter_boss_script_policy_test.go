@@ -3,6 +3,8 @@ package world
 import (
 	"testing"
 
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
@@ -41,6 +43,8 @@ func TestBossScriptPullsIllyannaOnlyAtTheApexWithAReadyParty(t *testing.T) {
 		t.Fatal("pulled with a hurt party", out["action"])
 	}
 	self.Health = 1000
+	// A member who is not observed (another map, out of sight) is unknown, not unready.
+	obs.Party = &actionsv1.EncounterParty{Group: fallbackRoster(true)}
 	phase("pulled")
 	out := phase("pulled") // the ordinary engage acts on the next frame
 	if engage, _ := out["engageIntent"].(map[string]any); engage["id"] != "illyanna-test" || engage["ownershipKnown"] != true {

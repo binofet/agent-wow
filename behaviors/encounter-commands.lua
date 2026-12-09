@@ -1005,14 +1005,14 @@ local function on_event(event,current)
             end
         elseif id and boss_scripts[value.script] and guid(state.visitId) then
             state.bossScript={id=id,script=value.script,visitId=state.visitId,commandSequence=event.sequence,active=true,phase="waiting_for_boss_observation"}
-        else
+        elseif not (state.bossScript and state.bossScript.active) then
             state.bossScript={id=id or "invalid",active=false,phase="invalid_boss_script"}
         end
     elseif value.task == "engage" then
         if value.enabled==false or value.cancel==true then retire_pull("canceled")
         elseif guid(value.targetGuid) then
             retire_pull("superseded")
-            state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true,
+            state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true,force=value.force==true or nil,
                 id=type(value.id)=="string" and #value.id>0 and #value.id<=80 and value.id or nil,
                 commandSequence=event.sequence,sessionId=state.session,selfGuid=state.selfGuid}
         end
@@ -1199,7 +1199,8 @@ local function pull_unready(obs)
         local p=(obs.players or {})[m.guid]
         local why
         if m.online==false then why=nil
-        elseif not p or p.present~=true then why=m.guid~=obs.selfGuid and "member_observation_missing" or nil
+        -- Unobserved members and members elsewhere are unknown, not unready.
+        elseif not p or p.present~=true or m.guid~=obs.selfGuid and p.mapKnown==true and p.mapId~=obs.mapId then why=nil
         elseif p.aliveKnown==true and p.alive~=true then why="member_dead"
         elseif p.combatKnown==true and p.inCombat==true then why="member_in_combat"
         elseif p.healthKnown==true and (p.maxHealth or 0)>0 and (p.health or 0)*100<p.maxHealth*pull_ready_health then why="member_low_health"
@@ -1271,7 +1272,7 @@ local function queue_intent(obs,frame,in_combat)
         if pull.visitId~=obs.visitId or npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then
             retire_pull(pull.visitId~=obs.visitId and "body_or_visit_changed" or "complete")
         elseif alive(npc) and npc.mapKnown==true and npc.mapId==obs.mapId then
-            local unready=not in_combat and npc.engaged~=true and pull_unready(obs)
+            local unready=not in_combat and npc.engaged~=true and pull.force~=true and pull_unready(obs)
             if unready then out.pullHeldForReadiness=unready
             else
                 out.pullGuid=pull.targetGuid
