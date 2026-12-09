@@ -38,7 +38,7 @@ local boss_scripts={
     -- loop). Wait at the ramp and pull at the east apex nearest it, so the fight
     -- happens at the ramp instead of chasing her across the courtyard.
     dmw_illyanna={mapId=429,entry=11488,apex={x=80,y=546.5},triggerYards=10,maxPositionAgeMs=2500,
-        waitAnchor={x=90,y=500,z=28.6}},
+        waitAnchor={x=90,y=500,z=28.6},anchorYards=12},
 }
 local function retire_pull(phase)
     if state.pull then
@@ -1219,6 +1219,23 @@ local function boss_script_status(bs)
         distanceToApex=bs.distanceToApex,waitAnchor=bs.script and boss_scripts[bs.script] and boss_scripts[bs.script].waitAnchor,
         unready=bs.unready}
 end
+local function anchor_absent(obs,def)
+    local a=def.waitAnchor
+    if not a then return end
+    local r=def.anchorYards or 8
+    local function away(p)
+        return type(p.x)~="number" or type(p.y)~="number" or type(p.z)~="number" or
+            (p.x-a.x)^2+(p.y-a.y)^2>r*r or math.abs(p.z-a.z)>(def.anchorFloorYards or 6)
+    end
+    local self=(obs.players or {})[obs.selfGuid]
+    if not self or away(self) then return obs.selfGuid or "self" end
+    local group=(obs.party or {}).group or {}
+    for _,m in ipairs(group.inGroup==true and group.members or {}) do
+        local p=m.online~=false and m.guid~=obs.selfGuid and (obs.players or {})[m.guid]
+        -- Unobserved members are unknown; an observed member elsewhere is away.
+        if p and p.present==true and (p.mapKnown~=true or p.mapId==obs.mapId) and away(p) then return m.guid end
+    end
+end
 local function boss_script_step(obs,in_combat)
     local bs=state.bossScript
     if not bs or bs.active~=true then return end
@@ -1246,6 +1263,11 @@ local function boss_script_step(obs,in_combat)
     if npc.positionKnown==false or type(npc.x)~="number" or type(npc.y)~="number" or not age or age>def.maxPositionAgeMs then
         bs.phase="waiting_for_fresh_position";return
     end
+    -- The pull is only safe from the wait anchor: the tank and every observed
+    -- member must be standing there, or the party chases the boss into packs.
+    local away=anchor_absent(obs,def)
+    if away then bs.phase,bs.awayGuid=("waiting_at_anchor"),away;return end
+    bs.awayGuid=nil
     local dx,dy=npc.x-def.apex.x,npc.y-def.apex.y
     bs.distanceToApex=math.floor(math.sqrt(dx*dx+dy*dy)+.5)
     if dx*dx+dy*dy>def.triggerYards*def.triggerYards then bs.phase="waiting_for_patrol_apex";return end

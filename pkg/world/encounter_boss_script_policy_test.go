@@ -34,6 +34,14 @@ func TestBossScriptPullsIllyannaOnlyAtTheApexWithAReadyParty(t *testing.T) {
 		}
 		return out
 	}
+	// Far from the wait anchor (the 1ff30193 wipe): never pull, whatever the boss does.
+	self.X, self.Y, self.Z = 99, 372, 28.6
+	boss.X, boss.Y = 78, 546
+	if out := phase("waiting_at_anchor"); out["action"] != nil {
+		t.Fatal("pulled away from the wait anchor", out["action"])
+	}
+	self.X, self.Y, self.Z = 90, 500, 28.6
+	boss.X, boss.Y = -40, 547
 	if out := phase("waiting_for_patrol_apex"); out["action"] != nil {
 		t.Fatal("pulled away from the apex", out["action"])
 	}
