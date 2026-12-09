@@ -31,6 +31,15 @@ local function observed_dead(target)
     return target and target.present==true and target.aliveKnown==true and target.alive==false
 end
 
+
+local boss_scripts={
+    -- Dire Maul West: Illyanna Ravenoak (11488) and Ferra (14308) walk an
+    -- east-west line along y~547 between x~-53 and x~86 (about 2.5 minutes a
+    -- loop). Wait at the ramp and pull at the east apex nearest it, so the fight
+    -- happens at the ramp instead of chasing her across the courtyard.
+    dmw_illyanna={mapId=429,entry=11488,apex={x=80,y=546.5},triggerYards=10,maxPositionAgeMs=2500,
+        waitAnchor={x=90,y=500,z=28.6}},
+}
 local function retire_pull(phase)
     if state.pull then
         state.pull.phase=phase
@@ -986,11 +995,24 @@ local function on_event(event,current)
             if same then for _,key in ipairs(fields) do if state.rangedOnly[key]~=next[key] then same=false end end end
             if not same then state.rangedPending=next end
         end
+    elseif value.task == "boss_script" then
+        local id=type(value.id)=="string" and #value.id>0 and #value.id<=80 and value.id or nil
+        if value.cancel==true or value.enabled==false then
+            local bs=state.bossScript
+            if bs and bs.id==id and bs.active then
+                bs.active,bs.phase=false,"cancelled"
+                if state.pull and state.pull.id==id then retire_pull("canceled") end
+            end
+        elseif id and boss_scripts[value.script] and guid(state.visitId) then
+            state.bossScript={id=id,script=value.script,visitId=state.visitId,commandSequence=event.sequence,active=true,phase="waiting_for_boss_observation"}
+        elseif not (state.bossScript and state.bossScript.active) then
+            state.bossScript={id=id or "invalid",active=false,phase="invalid_boss_script"}
+        end
     elseif value.task == "engage" then
         if value.enabled==false or value.cancel==true then retire_pull("canceled")
         elseif guid(value.targetGuid) then
             retire_pull("superseded")
-            state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true,
+            state.pull={targetGuid=value.targetGuid,visitId=state.visitId,pull=value.pull==true,force=value.force==true or nil,
                 id=type(value.id)=="string" and #value.id>0 and #value.id<=80 and value.id or nil,
                 commandSequence=event.sequence,sessionId=state.session,selfGuid=state.selfGuid}
         end
@@ -1164,6 +1186,76 @@ local function refresh(obs)
     state.requests = requests
 end
 
+
+-- Joel: never start a new pull while the party is hurt, drinking or dead.
+-- A requested pull of a creature that has not engaged the party waits until
+-- every group member is present, alive, out of combat and topped up.
+local pull_ready_health,pull_ready_mana=90,90
+local function pull_unready(obs)
+    local group=(obs.party or {}).group or {}
+    local members=group.known==true and group.inGroup==true and group.members or {{guid=obs.selfGuid}}
+    local waiting={}
+    for _,m in ipairs(members) do
+        local p=(obs.players or {})[m.guid]
+        local why
+        if m.online==false then why=nil
+        -- Unobserved members and members elsewhere are unknown, not unready.
+        elseif not p or p.present~=true or m.guid~=obs.selfGuid and p.mapKnown==true and p.mapId~=obs.mapId then why=nil
+        elseif p.aliveKnown==true and p.alive~=true then why="member_dead"
+        elseif p.combatKnown==true and p.inCombat==true then why="member_in_combat"
+        elseif p.healthKnown==true and (p.maxHealth or 0)>0 and (p.health or 0)*100<p.maxHealth*pull_ready_health then why="member_low_health"
+        elseif p.powerKnown==true and (p.powerType or 0)==0 and (p.maxPower or 0)>0 and (p.power or 0)*100<p.maxPower*pull_ready_mana then why="member_low_mana" end
+        if why then waiting[m.guid]=why end
+    end
+    if next(waiting) then return {reason="party_not_ready",members=waiting} end
+end
+
+-- Boss pull scripts: named, data-only encounter plans that a captain loads on
+-- demand with {task="boss_script",id=...,script=...}. Lua watches the boss's
+-- observed position and issues the ordinary engage only at the scripted moment
+-- and only when the whole party is ready. Add further bosses as entries.
+local function boss_script_status(bs)
+    return bs and {id=bs.id,script=bs.script,phase=bs.phase,active=bs.active==true,bossGuid=bs.bossGuid,
+        distanceToApex=bs.distanceToApex,waitAnchor=bs.script and boss_scripts[bs.script] and boss_scripts[bs.script].waitAnchor,
+        unready=bs.unready}
+end
+local function boss_script_step(obs,in_combat)
+    local bs=state.bossScript
+    if not bs or bs.active~=true then return end
+    local def=boss_scripts[bs.script]
+    if not def or bs.visitId~=obs.visitId or obs.mapId~=def.mapId then
+        bs.active,bs.phase=false,"body_or_visit_changed";return
+    end
+    if bs.phase=="pulled" then
+        if not state.pull or state.pull.id~=bs.id then
+            bs.active=false
+            bs.phase=state.lastEngage and state.lastEngage.id==bs.id and state.lastEngage.phase or "pull_ended"
+        end
+        return
+    end
+    local found
+    for id,npc in pairs(obs.targets or {}) do
+        if npc.entry==def.entry and alive(npc) then found=id end
+    end
+    local npc=found and obs.targets[found]
+    bs.unready=nil
+    if not npc then bs.phase="waiting_for_boss_observation";return end
+    bs.bossGuid=found
+    if npc.engaged==true then bs.active,bs.phase=false,"boss_engaged_outside_script";return end
+    local age=tonumber(npc.positionAgeMs)
+    if npc.positionKnown==false or type(npc.x)~="number" or type(npc.y)~="number" or not age or age>def.maxPositionAgeMs then
+        bs.phase="waiting_for_fresh_position";return
+    end
+    local dx,dy=npc.x-def.apex.x,npc.y-def.apex.y
+    bs.distanceToApex=math.floor(math.sqrt(dx*dx+dy*dy)+.5)
+    if dx*dx+dy*dy>def.triggerYards*def.triggerYards then bs.phase="waiting_for_patrol_apex";return end
+    local unready=in_combat and {reason="party_in_combat"} or pull_unready(obs)
+    if unready then bs.phase,bs.unready="party_not_ready",unready;return end
+    retire_pull("superseded")
+    state.pull={targetGuid=found,visitId=obs.visitId,pull=true,id=bs.id,commandSequence=bs.commandSequence,
+        sessionId=state.session,selfGuid=state.selfGuid}
+    bs.phase="pulled"
+end
 local function queue_intent(obs,frame,in_combat)
     refresh(obs)
     local out = {killOrder={}, controlTargets={}}
@@ -1171,6 +1263,8 @@ local function queue_intent(obs,frame,in_combat)
         local resolved = guid(target) or marked_target(obs, target)
         if resolved then out.killOrder[#out.killOrder+1] = resolved end
     end
+    boss_script_step(obs,in_combat)
+    out.bossScript=boss_script_status(state.bossScript)
     if state.pull then
         local pull=state.pull
         pull.visitId=pull.visitId or obs.visitId
@@ -1178,8 +1272,12 @@ local function queue_intent(obs,frame,in_combat)
         if pull.visitId~=obs.visitId or npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then
             retire_pull(pull.visitId~=obs.visitId and "body_or_visit_changed" or "complete")
         elseif alive(npc) and npc.mapKnown==true and npc.mapId==obs.mapId then
-            out.pullGuid=pull.targetGuid
-            if pull.pull==true then out.explicitPullGuid=pull.targetGuid end
+            local unready=not in_combat and npc.engaged~=true and pull.force~=true and pull_unready(obs)
+            if unready then out.pullHeldForReadiness=unready
+            else
+                out.pullGuid=pull.targetGuid
+                if pull.pull==true then out.explicitPullGuid=pull.targetGuid end
+            end
         end
     end
     out.focusGuid = out.pullGuid or resolve(obs, state.focus)
@@ -1552,6 +1650,9 @@ local function import_state(saved)
        not guid(banish.target) or not spell_id(banish.spell) or banish.actionId and not guid(banish.actionId) or
        banish.slot~=nil and (type(banish.slot)~="number" or banish.slot<0 or banish.slot>255 or banish.slot%1~=0 or
            not guid(banish.revision))) then return false end
+    local bs=saved.data.bossScript
+    if bs~=nil and (type(bs)~="table" or type(bs.id)~="string" or type(bs.phase)~="string" or type(bs.active)~="boolean" or
+       bs.active and (not boss_scripts[bs.script] or not guid(bs.visitId) or not guid(bs.commandSequence))) then return false end
     if saved.data.focus ~= nil and not selector(saved.data.focus) then return false end
     for _,row in pairs({pull=saved.data.pull,lastEngage=saved.data.lastEngage}) do
         if type(row)~="table" or not guid(row.targetGuid) or row.visitId~=nil and not guid(row.visitId) or
@@ -2494,5 +2595,6 @@ end
 
 return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,patrol_first=patrol_first,patrol_area=patrol_area,
         engage_status=engage_status,
+        boss_script_status=function() return boss_script_status(state.bossScript) end,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}
