@@ -97,6 +97,7 @@ type Service struct {
 	spellOperationEpoch                        uint64
 	spellOperationEntropy                      io.Reader
 	talents                                    talentObservation
+	actionBar                                  actionBarObservation
 	protectedCastCancelAttempted               bool
 	lastWorld                                  *worldv1.SnapshotResponse
 	posMap                                     uint32
@@ -1876,6 +1877,8 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		return &emptypb.Empty{}, nil
 	}
 	switch packet.Opcode {
+	case opcode.SMSGActionButtons:
+		malformed = !s.observeActionButtonsLocked(p)
 	case opcode.SMSGTalentsInfo:
 		if err := s.observePlayerTalentsLocked(p); err != nil {
 			s.state.MalformedPackets++

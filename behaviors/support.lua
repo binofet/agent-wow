@@ -79,6 +79,18 @@ local function occupied_friendly_spot(obs,here,patient,movement)
   return false
 end
 
+-- A released ghost leaves the caster's player view, but its level does not
+-- change on death. Remember each party member's last observed level so a
+-- missing row does not turn every hostile into a 45-yard worst-case hazard.
+local remembered_levels={}
+local function remember_levels(obs)
+  for id,p in pairs(obs.players or {}) do
+    if guid(id) and id~=obs.selfGuid and p.levelKnown==true and type(p.level)=="number" and p.level>0 then
+      remembered_levels[tostring(obs.sessionId)..":"..id]=p.level
+    end
+  end
+end
+
 -- The realm offers the caster's position to the patient. A caster can be
 -- immune to aggro even while a normal player would be attacked at that spot.
 local function resurrection_position(obs,option,movement,aggro)
@@ -113,9 +125,14 @@ local function resurrection_position(obs,option,movement,aggro)
         return nil,false,"threat_position_unavailable"
       end
       local radius=45
-      if patient and patient.levelKnown==true and (patient.level or 0)>0 and npc.levelKnown==true and (npc.level or 0)>0 then
-        local modifier=math.max(0,patient.detectedRangeAuraBaseYards or 0)+math.max(0,npc.detectRangeAuraBaseYards or 0)
-        radius=math.max(5,math.min(45,(aggro and aggro.detection_yards or 20)-math.max(-25,patient.level-npc.level)+modifier))
+      -- Prefer the patient's observed level, then its last observed level,
+      -- then the caster's own level (same party, same landing spot).
+      local level=patient and patient.levelKnown==true and (patient.level or 0)>0 and patient.level or
+        remembered_levels[tostring(obs.sessionId)..":"..option.patientGuid] or
+        own.levelKnown==true and (own.level or 0)>0 and own.level or nil
+      if level and npc.levelKnown==true and (npc.level or 0)>0 then
+        local modifier=math.max(0,patient and patient.detectedRangeAuraBaseYards or 0)+math.max(0,npc.detectRangeAuraBaseYards or 0)
+        radius=math.max(5,math.min(45,(aggro and aggro.detection_yards or 20)-math.max(-25,level-npc.level)+modifier))
       end
       clearance=math.max(clearance,radius*(aggro and aggro.realm_rate or 1))
       local i=#hazards+1
@@ -152,6 +169,7 @@ local function resurrection_position(obs,option,movement,aggro)
 end
 
 local function resurrect(obs,frame,requested_only,movement,aggro)
+  if type(obs)=="table" then remember_levels(obs) end
   if resurrection_tuning.enabled==false then landing_check=nil;return nil,{phase="policy_paused"} end
   if not current(obs) or obs.support.casterInCombat == true then
     landing_check=nil

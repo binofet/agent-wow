@@ -18,6 +18,7 @@ func TestDeathRecoveryGivesAnObservedRescuerTime(t *testing.T) {
 	source := "local r=(function()\n" + string(module) + `
 end)()
 r.tuning.trusted_offer_casters={["87"]=true}
+r.tuning.resurrection_wait_ms=60000 -- opt-in limit
 return {on_event=r.on_event,export_state=r.export_state,import_state=r.import_state,decide=function(f)
     f.clock={monotonicMs=f.input.now}
     return r.decide(f,f.input.obs,"1")
@@ -94,4 +95,67 @@ end}`
 	step(30600, "waiting_for_actual_ghost", "")
 	recovery["ghostObserved"] = true
 	step(30700, "query_corpse", "query_corpse")
+}
+
+// Joel's rule: with a living healer in the party, a dead companion stays dead
+// until the healer or leader instructs a release; there is no default timer.
+func TestDeathRecoveryReleasesOnlyOnHealerOrLeaderInstruction(t *testing.T) {
+	module, err := os.ReadFile(filepath.Join("..", "..", "behaviors", "death-recovery.lua"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "local r=(function()\n" + string(module) + `
+end)()
+return {on_event=r.on_event,export_state=r.export_state,import_state=r.import_state,decide=function(f)
+    f.clock={monotonicMs=f.input.now}
+    return r.decide(f,f.input.obs,"1")
+end}`
+	ctx := context.Background()
+	host, err := behavior.NewSessionWithOptions(ctx, "rescue", withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	self := map[string]any{"guid": "1", "present": true, "mapKnown": true, "mapId": 429, "aliveKnown": true, "alive": false, "healthKnown": true, "health": 0}
+	priest := map[string]any{"guid": "9", "present": true, "mapKnown": true, "mapId": 429, "aliveKnown": true, "alive": true, "classKnown": true, "classId": 5}
+	mage := map[string]any{"guid": "7", "present": true, "mapKnown": true, "mapId": 429, "aliveKnown": true, "alive": true, "classKnown": true, "classId": 8}
+	players := map[string]any{"1": self, "9": priest, "7": mage}
+	recovery := map[string]any{"deathEpoch": "1"}
+	group := map[string]any{"known": true, "inGroup": true, "leaderGuid": "3", "members": []any{
+		map[string]any{"guid": "9", "online": true}, map[string]any{"guid": "7", "online": true}, map[string]any{"guid": "3", "online": true}}}
+	obs := map[string]any{"sessionId": "rescue", "selfGuid": "1", "players": players, "recovery": recovery, "party": map[string]any{"group": group}}
+	step := func(now int, phase, capability string) {
+		t.Helper()
+		d, err := host.Decide(ctx, map[string]any{"now": now, "obs": obs, "observationSequence": "1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		action, _ := d.Output["action"].(map[string]any)
+		if d.Output["phase"] != phase || (capability == "" && action != nil) || (capability != "" && action["capability"] != capability) {
+			t.Fatalf("at %d expected %s/%s, got %v", now, phase, capability, d.Output)
+		}
+	}
+	request := func(by string) {
+		t.Helper()
+		if _, err := host.Enqueue(behavior.Event{Kind: "release_spirit_request", Value: map[string]any{"requestedBy": by}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const wait = "waiting_for_resurrection_offer"
+	step(100, wait, "")
+	step(10_000_000, wait, "") // no default timer while the healer lives
+	request("7")               // a non-healer, non-leader member cannot order it
+	step(10_000_100, wait, "")
+	request("9") // the healer can
+	step(10_000_200, "release_spirit", "release_spirit")
+
+	recovery["deathEpoch"] = "2" // a new death forgets the old instruction
+	step(10_000_300, wait, "")
+	request("3") // the leader can
+	step(10_000_400, "release_spirit", "release_spirit")
+
+	recovery["deathEpoch"] = "3"
+	step(10_000_500, wait, "")
+	priest["alive"] = false // no living resurrector left: release normally
+	step(10_000_600, "release_spirit", "release_spirit")
 }

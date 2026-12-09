@@ -192,6 +192,15 @@ func TestWarriorTauntsWitnessedSecondAttackerWithoutSwitchingKillTarget(t *testi
 				}
 				return
 			}
+			if mode == "out_of_range" {
+				// Joel: a tank rounds up an add it cannot taunt by walking to it.
+				threat, _ := d.Output["tankThreatFocus"].(map[string]any)
+				if d.Output["focusGuid"] != fallbackGUID(attacker) || threat["targetGuid"] != fallbackGUID(attacker) ||
+					threat["killFocusGuid"] != fallbackGUID(fallbackNPC) || action["spellId"] == float64(355) {
+					t.Fatal("tank did not go after the add loose on a teammate beyond Taunt range", d.Output)
+				}
+				return
+			}
 			if d.Output["focusGuid"] != fallbackGUID(fallbackNPC) {
 				t.Fatal("kill focus changed", d.Output)
 			}
@@ -463,11 +472,27 @@ func TestWarriorPackGeometryAndProtection(t *testing.T) {
 		{"second outside clap", tank, func(s sample) { s.second.X = 9 }, swing, cleave},
 		{"second on another floor", tank, func(s sample) { s.second.Z = 20 }, swing, swing},
 		{"idle third", tank, func(s sample) { s.bystander.X = 5 }, swing, swing},
+		{"observed non-hostile critter", tank, func(s sample) {
+			s.bystander.X, s.bystander.FactionTemplateHostileToSelf = 5, proto.Bool(false)
+		}, clap, cleave},
+		{"engaged attacker still charging", tank, func(s sample) {
+			s.second.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 3}
+		}, clap, cleave},
+		{"one attacker loose on the healer", tank, func(s sample) {
+			delete(s.Targets, fallbackGUID(s.second.Guid))
+			s.Targets[fallbackGUID(fallbackNPC)].AttackObservation = s.second.AttackObservation
+		}, clap, swing},
 		{"uncertain bystander position", tank, func(s sample) { s.bystander.PositionKnown = false }, swing, swing},
 		{"moving bystander", tank, func(s sample) {
 			s.bystander.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 3}
 		}, swing, swing},
 		{"unknown bystander hitbox", tank, func(s sample) { s.bystander.CombatReach = nil }, swing, swing},
+		// Joel: a patrol or wanderer far across the room must not cancel AoE.
+		{"distant moving patrol", tank, func(s sample) {
+			s.bystander.X = 50
+			s.bystander.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 48}
+		}, clap, cleave},
+		{"distant unknown hitbox", tank, func(s sample) { s.bystander.X, s.bystander.CombatReach = 50, nil }, clap, cleave},
 		{"large idle hitbox", tank, func(s sample) { s.bystander.X, s.bystander.CombatReach = 14, proto.Float32(5) }, swing, swing},
 		{"glyph and leeway margin", tank, func(s sample) { s.bystander.X = 13 }, swing, cleave},
 		{"observed control aura", tank, func(s sample) {
@@ -483,7 +508,7 @@ func TestWarriorPackGeometryAndProtection(t *testing.T) {
 		{"unconfirmed motion", tank, func(s sample) { s.Navigation = &actionsv1.NavigationObservation{MotionUnconfirmed: true} }, swing, swing},
 		{"damage role", `{spec="protection",role="damage"}`, nil, swing, swing},
 		{"cleave reserve boundary", tank, func(s sample) { s.Players["4"].Power = 500 }, clap, cleave},
-		{"one below reserve", tank, func(s sample) { s.Players["4"].Power = 499 }, clap, swing},
+		{"cleave needs no heroic strike reserve", tank, func(s sample) { s.Players["4"].Power = 499 }, clap, cleave},
 		{"unavailable rank", tank, func(s sample) { s.Spells["8205"].Available, s.Spells["11608"].Available = false, false }, swing, swing},
 		{"no usable mainhand", tank, func(s sample) { s.MeleeKnown = false }, 0, 0},
 	}
@@ -544,5 +569,58 @@ func TestCreepingSludgeHonorsAssignedTankAndExplicitRangedOrder(t *testing.T) {
 				t.Fatal(out)
 			}
 		})
+	}
+}
+
+// Joel: the tank has an instant rage generator. With no rage at the start of a
+// pull he must press Bloodrage so Thunder Clap/Cleave/Revenge can follow.
+func TestWarriorTankOpensWithBloodrageWhenOutOfRage(t *testing.T) {
+	bloodrage := func(p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) any {
+		a, _ := p.decide(p.observe(obs)).Output["action"].(map[string]any)
+		return a["spellId"]
+	}
+	setup := func() (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+		p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 2)
+		obs.Spells["2687"] = warriorRank(2687, 1, 160)
+		obs.Spells["2687"].PowerType, obs.Spells["2687"].GlobalCooldownMs, obs.Spells["2687"].MaxRange = -2, 0, 0
+		// Live rows: the native resource check compares health cost with rage, so
+		// Bloodrage is never reported ready/available. Lua owns this press.
+		obs.Spells["2687"].Ready, obs.Spells["2687"].Available = false, false
+		obs.Players["4"].Power = 0
+		return p, obs
+	}
+	p, obs := setup()
+	if got := bloodrage(p, obs); got != float64(2687) {
+		t.Fatalf("out of rage: want Bloodrage, got %v", got)
+	}
+	p, obs = setup()
+	obs.Players["4"].Health = 40
+	if got := bloodrage(p, obs); got == float64(2687) {
+		t.Fatal("Bloodrage below its health floor")
+	}
+	p, obs = setup()
+	obs.Players["4"].Power = 500
+	if got := bloodrage(p, obs); got != float64(8205) {
+		t.Fatalf("with rage the tank should Thunder Clap, got %v", got)
+	}
+}
+
+// Joel: with two enemies on the tank, Thunder Clap holds both even when the
+// kill-order target (a ranged boss) is standing outside the clap.
+func TestWarriorTankClapsTwoAttackersWhileKillTargetIsAway(t *testing.T) {
+	p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 3)
+	obs.Spells["8205"].Ready = true
+	obs.Spells["78"] = warriorRank(78, 1, 150)
+	focus := obs.Targets[fallbackGUID(fallbackNPC)]
+	focus.X = 20
+	third := obs.Targets[fallbackGUID(fallbackNPC+2)]
+	third.AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: fallbackSelf}
+	out := p.decide(p.observe(obs)).Output
+	if out["focusGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("fixture kill focus", out)
+	}
+	a, _ := out["action"].(map[string]any)
+	if a["spellId"] != float64(8205) || a["targetGuid"] != "4" {
+		t.Fatal("tank did not clap the two attackers around it", out)
 	}
 }

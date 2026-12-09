@@ -268,6 +268,24 @@ def _stream_provider_error(value):
         ("empty_error_object", "provider_error_without_detail") else "provider_error_without_detail")
 
 
+
+def _scalar_outcome(value, limit=40):
+    """Top-level (and nested result-level) scalar fields of a completed action.
+
+    Strings are copied verbatim up to 240 characters, never paraphrased.
+    """
+    out = {}
+    def take(row, prefix=""):
+        for key, item in row.items():
+            if len(out) >= limit: return
+            if isinstance(item, (bool, int, float)) or item is None:
+                out[prefix+key] = item
+            elif isinstance(item, str) and len(item) <= 240:
+                out[prefix+key] = item
+    take(value)
+    if isinstance(value.get("result"), dict): take(value["result"], "result.")
+    return out
+
 def _read_custody(value):
     """Explicit unresolved action evidence must remain in the active window."""
     if isinstance(value, list): return any(_read_custody(row) for row in value)
@@ -1310,9 +1328,51 @@ class DirectModel:
                     projected[index]["content"] = replacement
                     lookup_count += 1
             if lookup_count: size, tokens = measure()
+        # A long turn keeps issuing actions. Their full bodies would grow the
+        # protected floor without bound, so once paging reads is not enough,
+        # each older completed action keeps its exact call, its outcome fields
+        # and an archive reference. The newest two batches, pending writes and
+        # UNKNOWN results stay verbatim: custody is preserved, size is bounded.
+        compacted_actions = []
+        if not pending and not fits(size, tokens):
+            for group in groups[:-2]:
+                results = group["results"]
+                if (len(results) != len(group["calls"]) or
+                        {m.get("tool_call_id") for _, m in results} != set(group["calls"])):
+                    continue
+                for index, message in results:
+                    if index not in protected: continue
+                    call_id = message.get("tool_call_id")
+                    function = group["calls"][call_id].get("function", {})
+                    name, original = function.get("name"), message.get("content")
+                    if not isinstance(original, str): continue
+                    try:
+                        args = _decode(function["arguments"])
+                        if hashlib.sha256(_packed([name, args], self.max_request_bytes)).hexdigest() in unknown: continue
+                        full = canonical[index]["content"]
+                        result = _decode(full)
+                    except (KeyError, TypeError, ValueError, RecursionError, UnicodeError): continue
+                    if not isinstance(result, dict) or _read_custody(result): continue
+                    if any(result.get(key) is True for key in ("outcomeUnknown", "uncertain", "pending")): continue
+                    raw = full.encode()
+                    reference = dict(transcriptMessage=positions[index], toolCallId=call_id,
+                        resultSHA256=hashlib.sha256(raw).hexdigest(), resultBytes=len(raw))
+                    marker = dict(hostCompactedActionResult=reference, tool=name,
+                        outcome=_scalar_outcome(result),
+                        note="Completed action from earlier in this turn. Its exact call and full result remain in the "
+                            "durable transcript; outcome fields are copied verbatim. Not a current fact.")
+                    if archive_read is not None:
+                        marker["contextPath"] = ["conversationArchive", str(positions[index]), "content"]
+                    replacement = _packed(marker, self.max_request_bytes*8).decode()
+                    if len(replacement.encode()) >= len(original.encode()): continue
+                    if archive_read is not None:
+                        archive_read(copy.deepcopy(reference), full)
+                    projected[index]["content"] = replacement
+                    compacted_actions.append(reference)
+            if compacted_actions: size, tokens = measure()
         audit = dict(reason="context_overflow" if aggressive else "configured_budget",
             canonicalMessagesUnchanged=True, archivedReadResults=changed, archivedSelectionSnapshotCount=archived_selections,
-            pagedItemLookupCount=lookup_count,
+            pagedItemLookupCount=lookup_count, compactedActionResults=compacted_actions,
             archivedAssistantReasoning=auxiliary,
             beforeBytes=before_bytes, afterBytes=size, byteLimit=self.local_prompt_budget_bytes,
             beforeTokens=before_tokens, afterTokens=tokens, tokenLimit=self.local_prompt_token_limit,

@@ -31,6 +31,10 @@ function M.choose(frame,obs,...)
  local p=M.for_player((obs.players or {})[obs.selfGuid])
  if p and p.choose then return p.choose(frame,obs,...) end
 end
+function M.threat_focus(frame,obs,...)
+ local p=M.for_player((obs.players or {})[obs.selfGuid])
+ if p and p.threat_focus then return p.threat_focus(frame,obs,...) end
+end
 function M.yields_to_reposition(action,obs)
  local p=M.for_player((obs.players or {})[obs.selfGuid])
  return p and p.yields_to_reposition and p.yields_to_reposition(action) or false
