@@ -43,6 +43,9 @@ func TestRangedPullAmbushWaitsForThePatrolInRangeAndAwayFromItsCompanions(t *tes
 	phase("waiting_for_patrol_position")
 	patrol.Present = true
 	patrol.PositionAgeMs, pair.PositionAgeMs = proto.Uint64(400), proto.Uint64(400)
+	self.HealthKnown, self.Health, self.MaxHealth = true, 500, 1000
+	phase("waiting_for_party_ready") // Never fire for a party that is still recovering.
+	self.Health = 1000
 	phase("waiting_for_patrol_in_range")
 	patrol.X = 30 // 16 yards out, but its companion is 6 yards from the firing point.
 	phase("waiting_for_patrol_separation")

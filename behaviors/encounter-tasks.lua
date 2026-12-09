@@ -1,6 +1,6 @@
 -- Temporary script tasks. The host transports structured intent and finite
 -- movement ownership; this module owns the task's conditions and lifecycle.
-local M = {tuning={lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000}}
+local M = {tuning={lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
 local state = {retired={}}
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
@@ -426,6 +426,22 @@ local function fresh_position(npc,map,max_age)
     if not age or age>max_age then return end
     return position(npc,map)
 end
+-- The ambush fires only for a rested party: every observed, present member
+-- alive, out of combat and topped up. Unobserved members stay unknown.
+local function ambush_unready(obs)
+    local group=(obs.party or {}).group or {}
+    local members=group.known==true and group.inGroup==true and group.members or {{guid=obs.selfGuid}}
+    for _,m in ipairs(members) do
+        local p=m.online~=false and (obs.players or {})[m.guid]
+        if p and p.present==true and (m.guid==obs.selfGuid or p.mapKnown~=true or p.mapId==obs.mapId) then
+            if p.aliveKnown==true and p.alive~=true or p.combatKnown==true and p.inCombat==true or
+               p.healthKnown==true and (p.maxHealth or 0)>0 and (p.health or 0)*100<p.maxHealth*M.tuning.ambush_ready_health or
+               p.powerKnown==true and (p.powerType or 0)==0 and (p.maxPower or 0)>0 and (p.power or 0)*100<p.maxPower*M.tuning.ambush_ready_mana then
+                return m.guid
+            end
+        end
+    end
+end
 local function ambush_wait(task,obs,in_combat)
     local a=task.ambush
     if in_combat then finish(task,"combat_before_ambush");return end
@@ -442,6 +458,8 @@ local function ambush_wait(task,obs,in_combat)
     if not p then a.distance=nil;return waiting("waiting_for_patrol_position") end
     local d=math.sqrt((p.x-from.x)^2+(p.y-from.y)^2+(p.z-from.z)^2)
     a.distance=math.floor(d+.5)
+    a.unready=ambush_unready(obs)
+    if a.unready then return waiting("waiting_for_party_ready") end
     if d>a.triggerYards then return waiting("waiting_for_patrol_in_range") end
     for _,g in ipairs(a.avoidGuids) do
         local other=(obs.targets or {})[g]
