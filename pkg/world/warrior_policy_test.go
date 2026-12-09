@@ -568,6 +568,9 @@ func TestWarriorTankOpensWithBloodrageWhenOutOfRage(t *testing.T) {
 		p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 2)
 		obs.Spells["2687"] = warriorRank(2687, 1, 160)
 		obs.Spells["2687"].PowerType, obs.Spells["2687"].GlobalCooldownMs, obs.Spells["2687"].MaxRange = -2, 0, 0
+		// Live rows: the native resource check compares health cost with rage, so
+		// Bloodrage is never reported ready/available. Lua owns this press.
+		obs.Spells["2687"].Ready, obs.Spells["2687"].Available = false, false
 		obs.Players["4"].Power = 0
 		return p, obs
 	}

@@ -47,7 +47,7 @@ local function rank(obs,family,now)
  for key,r in pairs(obs.spells or {}) do
   local id=number(key)
   if id and id>0 and id<=4294967295 and id%1==0 and r.known==true and r.metadataKnown==true and r.familyId==family and
-    r.ready==true and r.available==true and r.castTimeMs==0 and (family==2687 or r.powerType==1) and
+    (family==2687 or r.ready==true and r.available==true) and r.castTimeMs==0 and (family==2687 or r.powerType==1) and
     now>=(state.cooldowns[tostring(family)] or 0) then
    if not best or (r.rank or 0)>(best.row.rank or 0) or r.rank==best.row.rank and id<best.id then best={id=id,row=r} end
   end
