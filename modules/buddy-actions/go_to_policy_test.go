@@ -850,3 +850,52 @@ func TestGoToLeaseProgressWithUnsettledReceiptDoesNotReacquire(t *testing.T) {
 		})
 	}
 }
+
+// An unconfirmed travel receipt is archived with the task. Its result can be
+// the whole actions status, so the archive keeps only the fields read later
+// and the checkpoint stays inside its value budget.
+func TestGoToArchivedTravelReceiptKeepsAReadableSummary(t *testing.T) {
+	p := prepareGoToWith(t, 5, nil)
+	p.dispatch("plan_route_leg")
+	a := p.action("travel_to")
+	state := p.native(a).(*actionsv1.State)
+	state.Moving = true
+	p.receipt(p.reserve(), a, state, false)
+	if phase := p.step()["task"].(map[string]any)["phase"]; phase != "reconcile_travel_to" {
+		t.Fatal(phase)
+	}
+	task := p.taskState()["current"].(map[string]any)
+	var last any
+	switch history := task["history"].(type) {
+	case []any:
+		last = history[len(history)-1]
+	case map[string]any:
+		last = history[strconv.Itoa(len(history))]
+	}
+	receipt := last.(map[string]any)["receipt"].(map[string]any)
+	payload := receipt["payload"].(map[string]any)
+	result := payload["result"].(map[string]any)
+	if task["uncertain"] == nil || payload["reconciliationRequired"] != true || result["slimmed"] != true ||
+		result["moving"] != true || result["position"] != nil || receipt["action_id"] == nil {
+		t.Fatal("archived travel receipt lost its identity or kept the whole status", receipt)
+	}
+}
+
+// A route refusal keeps the planner's own diagnostic, so the caller can see
+// why the destination was refused, e.g. a visible clearance region.
+func TestGoToNavigationRefusalReportsTheRoutePlannersReason(t *testing.T) {
+	p := prepareGoTo(t, 16)
+	p.dispatch("plan_route_leg")
+	action := p.action("travel_to")
+	id := p.reserve()
+	result := p.native(action).(*actionsv1.State)
+	result.Moving, result.Traveling, result.MotionUnconfirmed = false, false, false
+	result.Reason, result.NavReason = "exploration_navigation_unavailable", "ground route enters a visible clearance region"
+	p.receipt(id, action, result, false)
+	p.dispatch("instance_entry_status")
+	p.dispatch("release_interaction")
+	task := p.step()["task"].(map[string]any)
+	if task["phase"] != "blocked" || task["reason"] != result.Reason || task["navReason"] != result.NavReason {
+		t.Fatal("the route planner's reason was not reported", task)
+	}
+}
