@@ -1,6 +1,6 @@
 -- One shared editable death lifecycle: release, own-corpse query, ghost route,
 -- reclaim timing and continuation. Go supplies facts and exact physical inputs.
-local M={tuning={release_delay_ms=0,resurrection_wait_ms=60000,route_retry_ms=1000,reclaim_range=35,
+local M={tuning={release_delay_ms=0,resurrection_wait_ms=0,route_retry_ms=1000,reclaim_range=35,
     route_refusal_limit=3,route_unavailable_retry_ms=30000,
     unknown_reclaim_delay_ms=120000,deadline_ms=0,offer_max_age_ms=60000,offer_scope='party',trusted_offer_casters={}}}
 local state={}
@@ -29,6 +29,19 @@ local function observed_rescuer(obs,self)
         end
     end
 end
+-- A release instruction counts only from the current party leader or a party
+-- member whose class can resurrect (the healer), and only for this death.
+local function release_instructed(obs)
+    local by=state.releaseRequestedBy
+    if not valid_id(by) then return false end
+    local group=(obs.party or {}).group or {}
+    if group.leaderGuid==by then return true end
+    for _,member in ipairs(group.members or {}) do
+        local ally=(obs.players or {})[by]
+        if member.guid==by and ally and classes.for_player(ally) and classes.for_player(ally).can_resurrect==true then return true end
+    end
+    return false
+end
 local function distance(a,b)
     if not a or not b then return end
     local dx,dy,dz=(a.x or 0)-(b.x or 0),(a.y or 0)-(b.y or 0),(a.z or 0)-(b.z or 0)
@@ -36,6 +49,12 @@ local function distance(a,b)
 end
 function M.on_event(event)
     if event.kind=='death_recovery_request' then state.ensureRequested=true end
+    -- Joel's rule: while a living party resurrector can still help, release
+    -- only when the healer or the party leader says so. Authority is checked
+    -- against the current observation before the release is proposed.
+    if event.kind=='release_spirit_request' and state.epoch and type(event.value)=='table' and valid_id(event.value.requestedBy) then
+        state.releaseRequestedBy=event.value.requestedBy
+    end
     local receipt=event.receipt
     local p=receipt and receipt.payload or {}
     if state.session and p.self_guid==state.self and p.death_epoch==state.epoch and p.capability=='accept_resurrection' then
@@ -154,11 +173,15 @@ function M.decide(frame,obs,sequence)
         if r.releaseAttempted==true or state.release_spirit then return {phase='waiting_for_actual_ghost'} end
         if self.health~=0 then return {phase='waiting_for_zero_health'} end
         if M.tuning.release_delay_ms>0 and (not now or not state.observedAt or now-state.observedAt<M.tuning.release_delay_ms) then return {phase='release_delay'} end
-        if now and state.deathAt then
-            local remaining=(tonumber(M.tuning.resurrection_wait_ms) or 0)-(now-state.deathAt)
-            if remaining>0 then
-                local guid=observed_rescuer(obs,self)
-                if guid then return {phase='waiting_for_resurrection_offer',rescuerGuid=guid,remainingMs=remaining} end
+        local rescuer=observed_rescuer(obs,self)
+        if rescuer and not release_instructed(obs) then
+            -- resurrection_wait_ms<=0 (default): wait for the living healer for
+            -- as long as one is present. A positive value is an opt-in limit.
+            local limit=tonumber(M.tuning.resurrection_wait_ms) or 0
+            local remaining=limit>0 and now and state.deathAt and limit-(now-state.deathAt) or nil
+            if limit<=0 or not remaining or remaining>0 then
+                return {phase='waiting_for_resurrection_offer',rescuerGuid=rescuer,remainingMs=remaining,
+                    releaseRequiresInstructionFrom='healer_or_leader'}
             end
         end
         return {phase='release_spirit',action=action('release_spirit')}

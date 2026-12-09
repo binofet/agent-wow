@@ -239,3 +239,36 @@ func TestLuaSupportResumesFromEmptyBusyObservationWithoutModeToggle(t *testing.T
 	obs.Players[fallbackGUID(fallbackSelf)].Alive = proto.Bool(false)
 	policy.expectNoAction(policy.observe(obs))
 }
+
+// A released ghost leaves the caster's player view. Its landing hazards must
+// use its remembered (or the caster's) level, not the 45-yard worst case that
+// excluded every reachable standing spot in Dire Maul.
+func TestEncounterResurrectionKeepsLevelClearanceForAReleasedPatient(t *testing.T) {
+	p := newFallbackPolicyTest(t, "")
+	obs := supportResObservation()
+	const corpse = uint64(0xf101000000000035)
+	obs.Support.Resurrections[0].CastTargetGuid = corpse
+	obs.Support.Resurrections[0].Ready = false
+	own, patient := obs.Players[fallbackGUID(fallbackSelf)], obs.Players[fallbackGUID(fallbackLeader)]
+	own.PositionKnown, own.PositionRevision, own.MovementKnown, own.FactionTemplate = true, 7, true, 35
+	own.LevelKnown, own.Level, patient.LevelKnown, patient.Level, patient.FactionTemplate = true, 56, true, 54, 1
+	addFallbackTarget(obs, fallbackNPC, 0, 100)
+	mob := obs.Targets[fallbackGUID(fallbackNPC)]
+	mob.X, mob.UnitFlagsKnown, mob.LevelKnown, mob.Level, mob.FactionTemplate = 3, true, true, proto.Uint32(54), 54
+	clearance := func() any {
+		t.Helper()
+		d := p.decide(p.observe(obs))
+		a, _ := d.Output["action"].(map[string]any)
+		if a["capability"] != "approach_target" {
+			t.Fatalf("expected the corpse approach: %v", d.Output)
+		}
+		return a["clearanceYards"]
+	}
+	if got := clearance(); got != float64(20) {
+		t.Fatalf("visible patient clearance = %v", got)
+	}
+	delete(obs.Players, fallbackGUID(fallbackLeader)) // released: no row
+	if got := clearance(); got != float64(20) {
+		t.Fatalf("released patient lost its remembered level: clearance %v", got)
+	}
+}
