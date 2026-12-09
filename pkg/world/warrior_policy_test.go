@@ -192,6 +192,15 @@ func TestWarriorTauntsWitnessedSecondAttackerWithoutSwitchingKillTarget(t *testi
 				}
 				return
 			}
+			if mode == "out_of_range" {
+				// Joel: a tank rounds up an add it cannot taunt by walking to it.
+				threat, _ := d.Output["tankThreatFocus"].(map[string]any)
+				if d.Output["focusGuid"] != fallbackGUID(attacker) || threat["targetGuid"] != fallbackGUID(attacker) ||
+					threat["killFocusGuid"] != fallbackGUID(fallbackNPC) || action["spellId"] == float64(355) {
+					t.Fatal("tank did not go after the add loose on a teammate beyond Taunt range", d.Output)
+				}
+				return
+			}
 			if d.Output["focusGuid"] != fallbackGUID(fallbackNPC) {
 				t.Fatal("kill focus changed", d.Output)
 			}
@@ -593,5 +602,25 @@ func TestWarriorTankOpensWithBloodrageWhenOutOfRage(t *testing.T) {
 	obs.Players["4"].Power = 500
 	if got := bloodrage(p, obs); got != float64(8205) {
 		t.Fatalf("with rage the tank should Thunder Clap, got %v", got)
+	}
+}
+
+// Joel: with two enemies on the tank, Thunder Clap holds both even when the
+// kill-order target (a ranged boss) is standing outside the clap.
+func TestWarriorTankClapsTwoAttackersWhileKillTargetIsAway(t *testing.T) {
+	p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 3)
+	obs.Spells["8205"].Ready = true
+	obs.Spells["78"] = warriorRank(78, 1, 150)
+	focus := obs.Targets[fallbackGUID(fallbackNPC)]
+	focus.X = 20
+	third := obs.Targets[fallbackGUID(fallbackNPC+2)]
+	third.AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: fallbackSelf}
+	out := p.decide(p.observe(obs)).Output
+	if out["focusGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("fixture kill focus", out)
+	}
+	a, _ := out["action"].(map[string]any)
+	if a["spellId"] != float64(8205) || a["targetGuid"] != "4" {
+		t.Fatal("tank did not clap the two attackers around it", out)
 	}
 }

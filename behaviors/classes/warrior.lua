@@ -154,7 +154,9 @@ local function pack_choices(obs, self, focus, targets, current_pose)
   end
  end
  -- Clap a pack, or any engaged attacker that is loose on an ally.
- return clap_safe and (focus_in_clap and clap_count>=2 or loose_in_clap),cleave_safe and cleave_secondary,travel
+ -- Any two engaged enemies inside the clap are worth it, whether or not the
+ -- kill-order target is one of them: that is how a tank holds a second add.
+ return clap_safe and (clap_count>=2 or loose_in_clap),cleave_safe and cleave_secondary,travel
 end
 local function cast_slot(family)
  if family==845 or family==78 then return 'swing' end
@@ -196,6 +198,46 @@ function M.on_event(e)
   end
  end
  return true
+end
+M.tuning.threat_walk_yards=10
+M.tuning.threat_floor_yards=8
+M.tuning.taunt_settle_ms=4000
+-- Round up adds: when an engaged enemy is attacking an ally beyond Cleave's
+-- reach and Taunt cannot peel it now, the tank's own focus goes to the nearest one so it walks over,
+-- swings and taunts. Once the add is within clap range the shared focus returns
+-- and Thunder Clap (any two engaged enemies, or one loose on an ally) and
+-- Taunt hold it from where the tank stands. Returns nil to keep the focus.
+function M.threat_focus(frame,obs,focus_guid,queue,current_pose)
+ local self=(obs.players or {})[obs.selfGuid]
+ if not self or not current_pose then return end
+ local origin=current_pose(self)
+ if not origin then return end
+ local group=(obs.party or {}).group or {}
+ local online={}
+ for _,m in ipairs(group.members or {}) do if m.online==true then online[m.guid]=true end end
+ local best,best_d
+ for _,row in ipairs(queue or {}) do
+  local npc=row.engaged and not row.protected and (obs.targets or {})[row.targetGuid]
+  if npc and npc.present==true and npc.aliveKnown==true and npc.alive==true and npc.attackable==true then
+   local victim=((obs.engagement or {})[row.targetGuid] or {}).victimGuid
+   local ally=victim and victim~=obs.selfGuid and online[victim] and (obs.players or {})[victim]
+   local pose=current_pose(npc)
+   -- Another floor is not a walk; leave it to the healer's own escape.
+   if ally and ally.aliveKnown==true and ally.alive==true and pose and math.abs(pose.z-origin.z)<=M.tuning.threat_floor_yards then
+    local d=(pose.x-origin.x)^2+(pose.y-origin.y)^2+(pose.z-origin.z)^2
+    if not best_d or d<best_d then best,best_d=row.targetGuid,d end
+   end
+  end
+ end
+ if not best or best_d<=M.tuning.threat_walk_yards^2 then return end
+ -- A ready Taunt peels it from here without breaking the current swing.
+ local now=frame and frame.clock and number(frame.clock.monotonicMs)
+ -- A Taunt just sent is already bringing it over.
+ if now and state.lastTauntAt and now-state.lastTauntAt<M.tuning.taunt_settle_ms then return end
+ local taunt=now and rank(obs,355,now)
+ local npc=obs.targets[best]
+ if taunt and range(self,npc,taunt.row,npc,0) then return end
+ return best
 end
 function M.export_state() return {version=1,data=state} end
 function M.import_state(c)
@@ -325,6 +367,7 @@ function M.commit(action)
   -- Do not overwrite an existing Rend on every global cooldown when its
   -- observation arrives late; this is policy refresh timing, not effect proof.
   if p.family==772 then delay=math.max(delay,15000) end
+  if p.family==355 then state.lastTauntAt=p.now end
   state.cooldowns[tostring(p.family)]=p.now+delay
   state.gcdUntil=math.max(state.gcdUntil or 0,p.now+(number(p.row.globalCooldownMs) or 0))
  end
