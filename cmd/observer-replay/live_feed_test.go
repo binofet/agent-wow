@@ -162,13 +162,13 @@ func TestEventFeedRendersChatAndEveryLootEventFromTheTail(t *testing.T) {
 	for _, want := range []string{
 		"|Hplayer:Player 95|h[Player 95]|h whispers Eviljoel: come here ",
 		"All your items repaired.",
-		"Loot roll started: |cff0070dd|Hitem:18352:0:0:0:0:0:0:0:0|h[Petrified Bark Shield]|h|r (Pass/Need/Greed, 60s)",
+		"Loot roll started: |cff0070dd|Hitem:18352:0:0:0:0:0:0:0:0:0|h[Petrified Bark Shield]|h|r (Pass/Need/Greed, 60s)",
 		"[Evilarlen]|h has selected Need for: ",
 		"[Evilrook]|h passed on: ",
 		"Need Roll - 57 for |cff0070dd|Hitem:18352",
-		"[Evilarlen]|h won: |cff0070dd|Hitem:18352:0:0:0:0:0:0:0:0|h[Petrified Bark Shield]|h|r (Need 57)",
+		"[Evilarlen]|h won: |cff0070dd|Hitem:18352:0:0:0:0:0:0:0:0:0|h[Petrified Bark Shield]|h|r (Need 57)",
 		"Everyone passed on: ",
-		"You receive loot: |cff0070dd|Hitem:18352:0:0:0:0:0:0:0:0|h[Petrified Bark Shield]|h|rx2.",
+		"You receive loot: |cff0070dd|Hitem:18352:0:0:0:0:0:0:0:0:0|h[Petrified Bark Shield]|h|rx2.",
 		"Your share of the loot is 1 Gold, 23 Silver, 45 Copper.",
 	} {
 		if !strings.Contains(all, want) {
@@ -230,7 +230,7 @@ func TestEventFeedFallsBackToOlderRollAndLootObservations(t *testing.T) {
 	<-done
 	all := strings.Join(lines, "\n")
 	for _, want := range []string{
-		"Loot roll started: |cff1eff00|Hitem:17414:0:0:0:0:0:0:0:0|h[Gloves]|h|r (Pass/Need/Greed, 59s)",
+		"Loot roll started: |cff1eff00|Hitem:17414:0:0:0:0:0:0:0:0:0|h[Gloves]|h|r (Pass/Need/Greed, 59s)",
 		"Eviljoel has selected Greed for: ",
 		"Everyone passed on: |cff1eff00|Hitem:17414",
 		"You loot 2 Silver, 50 Copper",

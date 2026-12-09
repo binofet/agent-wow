@@ -344,7 +344,7 @@ func (f *eventFeed) item(entry, count uint32, name string, quality uint32) strin
 	} else if int(quality) < len(itemQualityColors) {
 		color = itemQualityColors[quality]
 	}
-	link := "|c" + color + "|Hitem:" + strconv.FormatUint(uint64(entry), 10) + ":0:0:0:0:0:0:0:0|h[" + plainChat(name) + "]|h|r"
+	link := "|c" + color + "|Hitem:" + strconv.FormatUint(uint64(entry), 10) + ":0:0:0:0:0:0:0:0:0|h[" + plainChat(name) + "]|h|r"
 	if count > 1 {
 		link += "x" + strconv.FormatUint(uint64(count), 10)
 	}
