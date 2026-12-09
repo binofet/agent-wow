@@ -17,7 +17,7 @@ M.profiles={
  fury={23881,5308,78},
  leveling={6572,5308,772,78},
 }
-M.tuning={shield_block_health_fraction=0.60,heroic_strike_reserve=300}
+M.tuning={shield_block_health_fraction=0.60,heroic_strike_reserve=300,bloodrage_below_rage=200,bloodrage_min_health_fraction=0.5}
 local state={cooldowns={}}
 local proposed
 local inventory
@@ -47,7 +47,7 @@ local function rank(obs,family,now)
  for key,r in pairs(obs.spells or {}) do
   local id=number(key)
   if id and id>0 and id<=4294967295 and id%1==0 and r.known==true and r.metadataKnown==true and r.familyId==family and
-    r.ready==true and r.available==true and r.castTimeMs==0 and r.powerType==1 and
+    (family==2687 or r.ready==true and r.available==true) and r.castTimeMs==0 and (family==2687 or r.powerType==1) and
     now>=(state.cooldowns[tostring(family)] or 0) then
    if not best or (r.rank or 0)>(best.row.rank or 0) or r.rank==best.row.rank and id<best.id then best={id=id,row=r} end
   end
@@ -113,14 +113,24 @@ local function pack_choices(obs, self, focus, targets, current_pose)
   travel=speed*(age+250)/1000
  end
  local clap_radius,cleave_radius=8,10
+ local aoe_ignore_yards=30
  local clap_count,cleave_secondary=0,false
- local clap_safe,cleave_safe,focus_in_clap=true,true,false
+ local clap_safe,cleave_safe,focus_in_clap,loose_in_clap=true,true,false,false
  local facing_x,facing_y=math.cos(origin.o),math.sin(origin.o)
  for guid,npc in pairs(obs.targets) do
-  if npc.present==true and not (npc.aliveKnown==true and npc.alive==false) then
-   local row=targets[guid]
-   local admitted=row and row.engaged==true and not row.protected and npc.attackable==true and npc.aliveKnown==true and npc.alive==true
-   local pose=settled_pose(npc,current_pose)
+  local row=targets[guid]
+  local admitted=npc.present==true and row and row.engaged==true and not row.protected and npc.attackable==true and npc.aliveKnown==true and npc.alive==true
+  -- A non-admitted creature whose last observed position is far from the
+  -- tank cannot be reached by a clap or cleave, whether or not it is moving.
+  local fx,fy,fz=number(npc.x),number(npc.y),number(npc.z)
+  local far=not admitted and guid~=focus.guid and fx and fy and fz and
+   (fx-origin.x)^2+(fy-origin.y)^2+(fz-origin.z)^2>(aoe_ignore_yards+travel)^2
+  if npc.present==true and not far and not (npc.aliveKnown==true and npc.alive==false) then
+   -- An engaged attacker still charging (e.g. at the healer) counts at its
+   -- current estimate instead of cancelling every AoE choice.
+   local pose=settled_pose(npc,current_pose) or admitted and current_pose(npc)
+   local hostile=npc.factionTemplateHostileToSelf~=false
+   local victim=admitted and ((obs.engagement or {})[guid] or {}).victimGuid
    if pose then
     local dx,dy,dz=pose.x-origin.x,pose.y-origin.y,pose.z-origin.z
     local d=math.sqrt(dx*dx+dy*dy+dz*dz)
@@ -128,9 +138,10 @@ local function pack_choices(obs, self, focus, targets, current_pose)
      if d+travel<=clap_radius then
       clap_count=clap_count+1
       focus_in_clap=focus_in_clap or guid==focus.guid
+      loose_in_clap=loose_in_clap or (victim~=nil and victim~=obs.selfGuid)
      end
      if guid~=focus.guid and d+travel<=cleave_radius and dx*facing_x+dy*facing_y>=travel then cleave_secondary=true end
-    else
+    elseif hostile then -- observed non-hostile critters/NPCs cannot be pulled by the clap
      local reach=number(npc.combatReach)
      if not reach or reach<0 then return end
      if d<=clap_radius+2+2.66+reach+travel then clap_safe=false end
@@ -139,10 +150,13 @@ local function pack_choices(obs, self, focus, targets, current_pose)
      -- field while moving. A stationary swing still needs both sides clear.
      if self.moving==true or d<=cleave_radius+reach then cleave_safe=false end
     end
-   elseif not admitted or guid==focus.guid then return end
+   elseif not admitted and hostile or guid==focus.guid then return end
   end
  end
- return clap_safe and focus_in_clap and clap_count>=2,cleave_safe and cleave_secondary,travel
+ -- Clap a pack, or any engaged attacker that is loose on an ally.
+ -- Any two engaged enemies inside the clap are worth it, whether or not the
+ -- kill-order target is one of them: that is how a tank holds a second add.
+ return clap_safe and (clap_count>=2 or loose_in_clap),cleave_safe and cleave_secondary,travel
 end
 local function cast_slot(family)
  if family==845 or family==78 then return 'swing' end
@@ -185,6 +199,46 @@ function M.on_event(e)
  end
  return true
 end
+M.tuning.threat_walk_yards=10
+M.tuning.threat_floor_yards=8
+M.tuning.taunt_settle_ms=4000
+-- Round up adds: when an engaged enemy is attacking an ally beyond Cleave's
+-- reach and Taunt cannot peel it now, the tank's own focus goes to the nearest one so it walks over,
+-- swings and taunts. Once the add is within clap range the shared focus returns
+-- and Thunder Clap (any two engaged enemies, or one loose on an ally) and
+-- Taunt hold it from where the tank stands. Returns nil to keep the focus.
+function M.threat_focus(frame,obs,focus_guid,queue,current_pose)
+ local self=(obs.players or {})[obs.selfGuid]
+ if not self or not current_pose then return end
+ local origin=current_pose(self)
+ if not origin then return end
+ local group=(obs.party or {}).group or {}
+ local online={}
+ for _,m in ipairs(group.members or {}) do if m.online==true then online[m.guid]=true end end
+ local best,best_d
+ for _,row in ipairs(queue or {}) do
+  local npc=row.engaged and not row.protected and (obs.targets or {})[row.targetGuid]
+  if npc and npc.present==true and npc.aliveKnown==true and npc.alive==true and npc.attackable==true then
+   local victim=((obs.engagement or {})[row.targetGuid] or {}).victimGuid
+   local ally=victim and victim~=obs.selfGuid and online[victim] and (obs.players or {})[victim]
+   local pose=current_pose(npc)
+   -- Another floor is not a walk; leave it to the healer's own escape.
+   if ally and ally.aliveKnown==true and ally.alive==true and pose and math.abs(pose.z-origin.z)<=M.tuning.threat_floor_yards then
+    local d=(pose.x-origin.x)^2+(pose.y-origin.y)^2+(pose.z-origin.z)^2
+    if not best_d or d<best_d then best,best_d=row.targetGuid,d end
+   end
+  end
+ end
+ if not best or best_d<=M.tuning.threat_walk_yards^2 then return end
+ -- A ready Taunt peels it from here without breaking the current swing.
+ local now=frame and frame.clock and number(frame.clock.monotonicMs)
+ -- A Taunt just sent is already bringing it over.
+ if now and state.lastTauntAt and now-state.lastTauntAt<M.tuning.taunt_settle_ms then return end
+ local taunt=now and rank(obs,355,now)
+ local npc=obs.targets[best]
+ if taunt and range(self,npc,taunt.row,npc,0) then return end
+ return best
+end
 function M.export_state() return {version=1,data=state} end
 function M.import_state(c)
  if c.version~=1 or type(c.data)~='table' or type(c.data.cooldowns)~='table' then return false end
@@ -212,7 +266,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  intent=intent or {}
  local function action(family,self_only,margin)
   -- Cleave queues the next weapon swing and has no global cooldown.
-  if now<(state.gcdUntil or 0) and family~=845 then return end
+  if now<(state.gcdUntil or 0) and family~=845 and family~=2687 then return end
   local slot=cast_slot(family)
   if slot and state.uncertainCasts and state.uncertainCasts[slot]==obs.visitId then return end
   local selected=rank(obs,family,now)
@@ -231,7 +285,9 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
    point=settled_pose(target,current_pose)
   end
   margin=margin or 0
-  if (number(self.power) or 0)<(number(row.cost) or math.huge) or not self_only and (not point or not range(self,target,row,point,margin)) then return end
+  if family==2687 and not (self.healthKnown==true and (self.maxHealth or 0)>0 and
+     self.health/self.maxHealth>=M.tuning.bloodrage_min_health_fraction) then return end
+  if family~=2687 and (number(self.power) or 0)<(number(row.cost) or math.huge) or not self_only and (not point or not range(self,target,row,point,margin)) then return end
   if not self_only and family~=355 then
    local orientation=number(self.orientation or 0)
    if not orientation or ((point.x or 0)-(self.x or 0))*math.cos(orientation)+((point.y or 0)-(self.y or 0))*math.sin(orientation)<margin then return end
@@ -240,7 +296,9 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   end
   if (family==23922 or family==20243 or family==2565) and not shield(obs) then return end
   if family==5308 and (target.healthKnown~=true or (target.maxHealth or 0)<=0 or target.health>(target.maxHealth*0.20)) then return end
-  if (family==78 or family==845) and (obs.meleeKnown~=true or
+  -- The rage reserve protects Shield Slam/Revenge from Heroic Strike. Cleave is
+  -- only chosen for a pack, where its threat on the second target matters.
+  if (family==78 or family==845) and (obs.meleeKnown~=true or family==78 and
      (number(self.power) or 0)-(number(row.cost) or 0)<M.tuning.heroic_strike_reserve) then return end
   if family==772 then for _,f in ipairs(target.ownDamageFamilies or {}) do if f==772 then return end end end
   local result={capability='cast_spell',sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
@@ -254,6 +312,11 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  victim=victim and victim.victimGuid
  if tank then
   local a=action(355);if a then return a end
+  -- Bloodrage: instant rage (no GCD) so the tank can open with Thunder Clap,
+  -- Cleave and Revenge instead of waiting for swings to build rage.
+  if (number(self.power) or 0)<M.tuning.bloodrage_below_rage then
+   local b=action(2687,true);if b then return b end
+  end
  end
  if not active_melee then return end -- begin ordinary autoswing first
  if tank and victim==obs.selfGuid and self.healthKnown==true and (self.maxHealth or 0)>0 and self.health/self.maxHealth<=M.tuning.shield_block_health_fraction then
@@ -286,7 +349,7 @@ end
 -- Block and Battle Shout ahead of spatial adjustment. Nothing is committed
 -- for an attack replaced by movement.
 function M.yields_to_reposition(action)
- return proposed and proposed.action==action and proposed.family~=355 and proposed.family~=2565 and proposed.family~=6673
+ return proposed and proposed.action==action and proposed.family~=355 and proposed.family~=2687 and proposed.family~=2565 and proposed.family~=6673
 end
 function M.commit(action)
  local request
@@ -304,6 +367,7 @@ function M.commit(action)
   -- Do not overwrite an existing Rend on every global cooldown when its
   -- observation arrives late; this is policy refresh timing, not effect proof.
   if p.family==772 then delay=math.max(delay,15000) end
+  if p.family==355 then state.lastTauntAt=p.now end
   state.cooldowns[tostring(p.family)]=p.now+delay
   state.gcdUntil=math.max(state.gcdUntil or 0,p.now+(number(p.row.globalCooldownMs) or 0))
  end
