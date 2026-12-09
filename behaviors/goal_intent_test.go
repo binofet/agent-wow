@@ -483,3 +483,24 @@ func TestGoalResumesTheInterruptedPullAfterAWipeReturn(t *testing.T) {
 		t.Fatal("resumed pull not tracked as the child", out)
 	}
 }
+
+// A tank that dies alone and is revived where it fell is not a wipe: the
+// party must not be walked back or the finished pull re-issued.
+func TestGoalLoneDeathRevivedAwayFromTheAnchorIsNotAWipe(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	r.observeFull(wipeObservation(nil, "1", true, true, 102, 551))
+	// The leader dies 40 yards into the room; the member lives.
+	r.observeFull(wipeObservation(nil, "2", false, true, 140, 560))
+	out := r.observeFull(wipeObservation(nil, "2", true, true, 140, 560))
+	for i := 0; i < 3; i++ {
+		out = r.observeFull(wipeObservation(nil, "2", true, true, 140, 560))
+	}
+	if out["forwardCount"] != float64(0) {
+		t.Fatal("a lone death revived in place started a wipe return", out)
+	}
+	g := noticeGoal(out)
+	if g["wipeReturn"] != nil || g["wipePending"] != nil || g["wipeResume"] != nil {
+		t.Fatal("lone death left wipe state behind", g)
+	}
+}

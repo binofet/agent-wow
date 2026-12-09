@@ -81,16 +81,38 @@ local function party_standing(o)
     end
     return true
 end
+-- Every online member observed dead: a wipe, not one fallen member.
+local function party_dead(o,self_guid)
+    local group=(o.party or {}).group
+    if type(group)~="table" or group.known~=true then return false end
+    local members=group.inGroup==true and group.members or {{guid=self_guid}}
+    for _,member in ipairs(members) do
+        local p=(o.players or {})[member.guid]
+        if member.online~=false and not (p and p.aliveKnown==true and p.alive==false) then return false end
+    end
+    return true
+end
 local function wipe_return(event,g,o)
     if not bound(g,o) or not finite(o.mapId) then return end
     local recovery=o.recovery or {}
     if guid(recovery.deathEpoch) and recovery.deathEpoch~=g.deathEpoch then
-        -- A death this goal has not handled: keep the point from before it.
-        g.deathEpoch=recovery.deathEpoch;g.wipeReturn=g.progress
-        -- The pull this death interrupted resumes by itself after the return.
+        -- A death this goal has not handled: keep the point from before it
+        -- and the pull it interrupted until the rest of the party is seen.
+        g.deathEpoch=recovery.deathEpoch
         local pull=g.pullCommand
-        g.wipeResume=pull and g.child and g.child.id==pull.id and pull or g.wipeResume
+        g.wipePending={progress=g.progress,pull=pull and g.child and g.child.id==pull.id and pull or nil}
         g.resumeDue=nil
+    end
+    if g.wipePending then
+        if party_dead(o,g.selfGuid) then
+            -- A wipe: walk back, then the interrupted pull resumes by itself.
+            g.wipeReturn=g.wipePending.progress
+            g.wipeResume=g.wipePending.pull or g.wipeResume
+            g.wipePending=nil
+        elseif standing(o,g.selfGuid) then
+            -- Revived where it fell while the party lived: no wipe, no return.
+            g.wipePending=nil
+        end
     end
     local self=standing(o,g.selfGuid)
     local placed=self and recovery.active~=true and self.positionKnown==true and self.positionInferred~=true and
@@ -359,6 +381,8 @@ function M.import_state(saved)
        g.seenBodies~=nil and type(g.seenBodies)~="table" or g.corpseRouteNotice~=nil and not guid(g.corpseRouteNotice) or
        g.progress~=nil and not point(g.progress) or g.wipeReturn~=nil and not point(g.wipeReturn) or
        g.deathEpoch~=nil and not guid(g.deathEpoch) or
+       g.wipePending~=nil and (type(g.wipePending)~="table" or g.wipePending.progress~=nil and not point(g.wipePending.progress) or
+           g.wipePending.pull~=nil and (type(g.wipePending.pull)~="table" or not text(g.wipePending.pull.task,80) or not text(g.wipePending.pull.id,80))) or
        g.pullCommand~=nil and (type(g.pullCommand)~="table" or not text(g.pullCommand.task,80) or not text(g.pullCommand.id,80)) or
        g.wipeResume~=nil and (type(g.wipeResume)~="table" or not text(g.wipeResume.task,80) or not text(g.wipeResume.id,80)) or
        g.resumeDue~=nil and g.resumeDue~=true or g.resumeKind~=nil and g.resumeKind~="engage" and g.resumeKind~="objective" or g.wipeSerial~=nil and (not finite(g.wipeSerial) or g.wipeSerial<1 or g.wipeSerial%1~=0) or
