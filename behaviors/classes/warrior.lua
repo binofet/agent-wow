@@ -113,13 +113,19 @@ local function pack_choices(obs, self, focus, targets, current_pose)
   travel=speed*(age+250)/1000
  end
  local clap_radius,cleave_radius=8,10
+ local aoe_ignore_yards=30
  local clap_count,cleave_secondary=0,false
  local clap_safe,cleave_safe,focus_in_clap,loose_in_clap=true,true,false,false
  local facing_x,facing_y=math.cos(origin.o),math.sin(origin.o)
  for guid,npc in pairs(obs.targets) do
-  if npc.present==true and not (npc.aliveKnown==true and npc.alive==false) then
-   local row=targets[guid]
-   local admitted=row and row.engaged==true and not row.protected and npc.attackable==true and npc.aliveKnown==true and npc.alive==true
+  local row=targets[guid]
+  local admitted=npc.present==true and row and row.engaged==true and not row.protected and npc.attackable==true and npc.aliveKnown==true and npc.alive==true
+  -- A non-admitted creature whose last observed position is far from the
+  -- tank cannot be reached by a clap or cleave, whether or not it is moving.
+  local fx,fy,fz=number(npc.x),number(npc.y),number(npc.z)
+  local far=not admitted and guid~=focus.guid and fx and fy and fz and
+   (fx-origin.x)^2+(fy-origin.y)^2+(fz-origin.z)^2>(aoe_ignore_yards+travel)^2
+  if npc.present==true and not far and not (npc.aliveKnown==true and npc.alive==false) then
    -- An engaged attacker still charging (e.g. at the healer) counts at its
    -- current estimate instead of cancelling every AoE choice.
    local pose=settled_pose(npc,current_pose) or admitted and current_pose(npc)

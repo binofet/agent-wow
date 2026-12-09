@@ -478,6 +478,12 @@ func TestWarriorPackGeometryAndProtection(t *testing.T) {
 			s.bystander.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 3}
 		}, swing, swing},
 		{"unknown bystander hitbox", tank, func(s sample) { s.bystander.CombatReach = nil }, swing, swing},
+		// Joel: a patrol or wanderer far across the room must not cancel AoE.
+		{"distant moving patrol", tank, func(s sample) {
+			s.bystander.X = 50
+			s.bystander.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: 2000, DestinationKnown: true, DestinationX: 48}
+		}, clap, cleave},
+		{"distant unknown hitbox", tank, func(s sample) { s.bystander.X, s.bystander.CombatReach = 50, nil }, clap, cleave},
 		{"large idle hitbox", tank, func(s sample) { s.bystander.X, s.bystander.CombatReach = 14, proto.Float32(5) }, swing, swing},
 		{"glyph and leeway margin", tank, func(s sample) { s.bystander.X = 13 }, swing, cleave},
 		{"observed control aura", tank, func(s sample) {
