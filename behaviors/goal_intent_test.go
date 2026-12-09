@@ -442,3 +442,39 @@ func TestGoalPlanWithAStaleVisitIsRefusedWithItsReason(t *testing.T) {
 		t.Fatal("the refusal must survive a reload", err)
 	}
 }
+
+// Joel: after a wipe the party walks back and resumes the pull it was doing,
+// automatically, instead of waiting at the frontier for a new plan.
+func TestGoalResumesTheInterruptedPullAfterAWipeReturn(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	p := noticePlanner(r.observeFull(wipeObservation(nil, "1", true, true, 102, 551)))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "lead_objective", "id": "pull-guardians", "targetGuid": "17379391154675516065", "visitId": "7"}})
+	pull := map[string]any{"id": "pull-guardians", "phase": "engaging"}
+	if out := r.observeFull(wipeObservation(pull, "1", true, true, 102, 551)); noticeGoal(out)["phase"] != "playing" {
+		t.Fatal("pull not observed", out)
+	}
+	// The pull wipes the party; they revive at the entrance and walk back.
+	r.observeFull(wipeObservation(pull, "2", false, false, 110, 560))
+	out := r.observeFull(wipeObservation(nil, "2", true, true, 0, 0))
+	if fwd, _ := out["lastForward"].(map[string]any); fwd["task"] != "go_to" || fwd["id"] != "wipe-return-2-1" {
+		t.Fatal("return walk not started", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- reload mid-return", r.vm.Status().Revision); err != nil {
+		t.Fatal("pending resume must survive a reload", err)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "complete"}, "2", true, true, 102, 551))
+	if noticePlanner(out) != "" {
+		t.Fatal("arrival with an interrupted pull must not wait for the planner", out)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "complete"}, "2", true, true, 102, 551))
+	fwd, _ := out["lastForward"].(map[string]any)
+	if fwd["task"] != "lead_objective" || fwd["id"] != "resume-2-2" || fwd["targetGuid"] != "17379391154675516065" ||
+		fwd["visitId"] != "7" || noticePlanner(out) != "" {
+		t.Fatal("the interrupted pull must resume by itself", out)
+	}
+	if out = r.observeFull(wipeObservation(map[string]any{"id": "resume-2-2", "phase": "engaging"}, "2", true, true, 102, 551)); noticeGoal(out)["phase"] != "playing" {
+		t.Fatal("resumed pull not tracked as the child", out)
+	}
+}

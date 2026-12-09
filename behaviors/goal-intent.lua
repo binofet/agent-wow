@@ -87,16 +87,43 @@ local function wipe_return(event,g,o)
     if guid(recovery.deathEpoch) and recovery.deathEpoch~=g.deathEpoch then
         -- A death this goal has not handled: keep the point from before it.
         g.deathEpoch=recovery.deathEpoch;g.wipeReturn=g.progress
+        -- The pull this death interrupted resumes by itself after the return.
+        local pull=g.pullCommand
+        g.wipeResume=pull and g.child and g.child.id==pull.id and pull or g.wipeResume
+        g.resumeDue=nil
     end
     local self=standing(o,g.selfGuid)
     local placed=self and recovery.active~=true and self.positionKnown==true and self.positionInferred~=true and
         finite(self.x) and finite(self.y) and finite(self.z) and self.combatKnown==true and self.inCombat~=true
     local r=g.wipeReturn
+    local function resume()
+        local c=g.wipeResume
+        g.wipeResume,g.resumeDue=nil,nil
+        if type(c)~="table" or not guid(o.visitId) then return end
+        local again={}
+        for k,v in pairs(c) do again[k]=v end
+        g.wipeSerial=(g.wipeSerial or 0)+1
+        again.id="resume-"..g.deathEpoch.."-"..g.wipeSerial
+        again.visitId=o.visitId
+        local prior=g.child and cleanup(event,g) or nil
+        g.lastPlannerRequest=g.plannerRequest or g.lastPlannerRequest
+        g.plannerRequest=nil;g.phase="awaiting_child_observation";g.visitId=o.visitId
+        g.child={id=again.id,kind=g.resumeKind or "engage",commandSequence=event.sequence,resumed=true}
+        g.pullCommand=again
+        return forwarded(event,again),prior
+    end
+    if not r and g.resumeDue and g.wipeResume then
+        if not placed or not party_standing(o) then return end
+        return resume()
+    end
     if r then
         if not placed or o.mapId~=r.mapId or not party_standing(o) then return end
         g.wipeReturn=nil
         local dx,dy,dz=self.x-r.x,self.y-r.y,self.z-r.z
-        if dx*dx+dy*dy+dz*dz<=wipe_return_yards*wipe_return_yards then return end
+        if dx*dx+dy*dy+dz*dz<=wipe_return_yards*wipe_return_yards then
+            if g.wipeResume then return resume() end
+            return
+        end
         g.wipeSerial=(g.wipeSerial or 0)+1
         local id="wipe-return-"..g.deathEpoch.."-"..g.wipeSerial
         local prior=g.child and cleanup(event,g) or nil
@@ -237,6 +264,7 @@ function M.on_event(event,child_kind)
     local prior=g.child and g.child.kind=="engage" and cleanup(event,g) or nil
     g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="awaiting_child_observation"
     g.child={id=c.id,kind=kind,commandSequence=event.sequence}
+    if kind=="engage" or kind=="objective" then g.pullCommand=c;g.resumeKind=kind end
     return true,forwarded(event,c),prior
 end
 -- A child holding an UNKNOWN write waits in reconcile_<capability>.
@@ -276,7 +304,8 @@ function M.decorate(frame,o,out,child_retained)
                     end
                     if child.phase=="complete" or child.phase=="observed_guardians_defeated_pylon_unverified" or
                        g.child.kind=="spell" and (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed") then
-                        request(g,g.child.wipeReturn and "wipe_return_arrived" or "child_finished_mission_unverified")
+                        if g.child.wipeReturn and g.wipeResume then g.resumeDue=true
+                        else request(g,g.child.wipeReturn and "wipe_return_arrived" or "child_finished_mission_unverified") end
                     elseif g.child.kind=="engage" and child.active==false then
                         request(g,"child_intent_retired")
                     elseif g.child.kind=="objective" and (child.partyReadiness or {}).requiresPlanner==true and
@@ -296,7 +325,7 @@ function M.decorate(frame,o,out,child_retained)
                         child.phase=="canceled" or child.phase=="superseded") then
                         g.child.plannerNotice=child.phase;request(g,"child_context_or_geometry_needs_plan")
                     end
-                elseif not (g.child.wipeReturn and g.phase=="awaiting_child_observation" and g.child.commandSequence==state.sequence) then
+                elseif not ((g.child.wipeReturn or g.child.resumed) and g.phase=="awaiting_child_observation" and g.child.commandSequence==state.sequence) then
                     -- A return started on this very observation is seen on the next one.
                     request(g,"child_intent_not_observed")
                 end
@@ -329,7 +358,10 @@ function M.import_state(saved)
        g.observedDeaths~=nil and type(g.observedDeaths)~="table" or g.observedCreatureEntries~=nil and type(g.observedCreatureEntries)~="table" or
        g.seenBodies~=nil and type(g.seenBodies)~="table" or g.corpseRouteNotice~=nil and not guid(g.corpseRouteNotice) or
        g.progress~=nil and not point(g.progress) or g.wipeReturn~=nil and not point(g.wipeReturn) or
-       g.deathEpoch~=nil and not guid(g.deathEpoch) or g.wipeSerial~=nil and (not finite(g.wipeSerial) or g.wipeSerial<1 or g.wipeSerial%1~=0) or
+       g.deathEpoch~=nil and not guid(g.deathEpoch) or
+       g.pullCommand~=nil and (type(g.pullCommand)~="table" or not text(g.pullCommand.task,80) or not text(g.pullCommand.id,80)) or
+       g.wipeResume~=nil and (type(g.wipeResume)~="table" or not text(g.wipeResume.task,80) or not text(g.wipeResume.id,80)) or
+       g.resumeDue~=nil and g.resumeDue~=true or g.resumeKind~=nil and g.resumeKind~="engage" and g.resumeKind~="objective" or g.wipeSerial~=nil and (not finite(g.wipeSerial) or g.wipeSerial<1 or g.wipeSerial%1~=0) or
        (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil or g.phase=="planning" and g.plannerRequest==nil or
        (g.phase~="planning" and g.phase~="playing" and g.phase~="awaiting_child_observation" and g.phase~="completing" and g.phase~="cancelled" and g.phase~="complete" and g.phase~="body_changed") or
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
@@ -342,7 +374,8 @@ function M.import_state(saved)
        g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or
            (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell" and g.child.kind~="engage") or
            g.child.kind=="engage" and not guid(g.child.commandSequence) or
-           g.child.wipeReturn~=nil and (g.child.wipeReturn~=true or g.child.kind~="task"))) then return false end
+           g.child.wipeReturn~=nil and (g.child.wipeReturn~=true or g.child.kind~="task") or
+           g.child.resumed~=nil and g.child.resumed~=true)) then return false end
     if g then
         local entries,targets={},{}
         for _,entry in ipairs((g.completion or {}).creatureEntries or {}) do entries[tostring(entry)]=true end
