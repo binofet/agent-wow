@@ -246,11 +246,11 @@ local function slim_receipt(receipt)
     local p=type(receipt)=="table" and receipt.payload
     local r=type(p)=="table" and p.result
     if type(r)~="table" or r.slimmed==true then return receipt end
+    -- Slim in place: the archived receipt keeps its own identity for custody.
     local kept={slimmed=true}
     for _,key in ipairs(slim_result_keys) do kept[key]=r[key] end
-    local payload={};for key,value in pairs(p) do payload[key]=value end;payload.result=kept
-    local copy={};for key,value in pairs(receipt) do copy[key]=value end;copy.payload=payload
-    return copy
+    p.result=kept
+    return receipt
 end
 local function slim_task(task)
     if type(task)~="table" then return end
