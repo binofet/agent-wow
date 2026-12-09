@@ -504,3 +504,24 @@ func TestGoalLoneDeathRevivedAwayFromTheAnchorIsNotAWipe(t *testing.T) {
 		t.Fatal("lone death left wipe state behind", g)
 	}
 }
+
+// Joel's usual wipe: the healer dies first and releases to the graveyard
+// outside, leaving the observation, before the leader dies.
+func TestGoalWipeCountsMembersWhoReleasedOutOfView(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	r.observeFull(wipeObservation(nil, "1", true, true, 102, 551))
+	r.observeFull(wipeObservation(nil, "1", true, false, 110, 555)) // the member falls
+	gone := wipeObservation(nil, "1", true, false, 110, 555)
+	delete(gone["players"].(map[string]any), "92") // released: no longer in view
+	r.observeFull(gone)
+	dead := wipeObservation(nil, "2", false, false, 110, 555)
+	delete(dead["players"].(map[string]any), "92")
+	r.observeFull(dead)
+	// Everyone revived at the entrance: the party walks back.
+	out := r.observeFull(wipeObservation(nil, "2", true, true, 0, 0))
+	forward, _ := out["lastForward"].(map[string]any)
+	if out["forwardCount"] != float64(1) || forward["id"] != "wipe-return-2-1" {
+		t.Fatal("a wipe whose member released out of view was not recognized", out)
+	}
+}

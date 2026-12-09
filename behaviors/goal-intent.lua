@@ -81,20 +81,35 @@ local function party_standing(o)
     end
     return true
 end
--- Every online member observed dead: a wipe, not one fallen member.
-local function party_dead(o,self_guid)
+-- Every online member dead: a wipe, not one fallen member. A member seen dead
+-- who then leaves the observation (released to the graveyard outside) still
+-- counts; one seen standing again does not.
+local function party_members(o,self_guid)
     local group=(o.party or {}).group
-    if type(group)~="table" or group.known~=true then return false end
-    local members=group.inGroup==true and group.members or {{guid=self_guid}}
+    if type(group)~="table" or group.known~=true then return end
+    return group.inGroup==true and group.members or {{guid=self_guid}}
+end
+local function note_dead(g,o)
+    g.deadSeen=type(g.deadSeen)=="table" and g.deadSeen or {}
+    for id,p in pairs(o.players or {}) do
+        if guid(id) and p.present==true and p.aliveKnown==true then g.deadSeen[id]=p.alive==false or nil end
+    end
+end
+local function party_dead(g,o)
+    local members=party_members(o,g.selfGuid)
+    if not members then return false end
     for _,member in ipairs(members) do
         local p=(o.players or {})[member.guid]
-        if member.online~=false and not (p and p.aliveKnown==true and p.alive==false) then return false end
+        local dead=p and p.present==true and p.aliveKnown==true and p.alive==false or
+            not (p and p.present==true) and (g.deadSeen or {})[member.guid]==true
+        if member.online~=false and not dead then return false end
     end
     return true
 end
 local function wipe_return(event,g,o)
     if not bound(g,o) or not finite(o.mapId) then return end
     local recovery=o.recovery or {}
+    note_dead(g,o)
     if guid(recovery.deathEpoch) and recovery.deathEpoch~=g.deathEpoch then
         -- A death this goal has not handled: keep the point from before it
         -- and the pull it interrupted until the rest of the party is seen.
@@ -104,7 +119,7 @@ local function wipe_return(event,g,o)
         g.resumeDue=nil
     end
     if g.wipePending then
-        if party_dead(o,g.selfGuid) then
+        if party_dead(g,o) then
             -- A wipe: walk back, then the interrupted pull resumes by itself.
             g.wipeReturn=g.wipePending.progress
             g.wipeResume=g.wipePending.pull or g.wipeResume
@@ -381,6 +396,7 @@ function M.import_state(saved)
        g.seenBodies~=nil and type(g.seenBodies)~="table" or g.corpseRouteNotice~=nil and not guid(g.corpseRouteNotice) or
        g.progress~=nil and not point(g.progress) or g.wipeReturn~=nil and not point(g.wipeReturn) or
        g.deathEpoch~=nil and not guid(g.deathEpoch) or
+       g.deadSeen~=nil and type(g.deadSeen)~="table" or
        g.wipePending~=nil and (type(g.wipePending)~="table" or g.wipePending.progress~=nil and not point(g.wipePending.progress) or
            g.wipePending.pull~=nil and (type(g.wipePending.pull)~="table" or not text(g.wipePending.pull.task,80) or not text(g.wipePending.pull.id,80))) or
        g.pullCommand~=nil and (type(g.pullCommand)~="table" or not text(g.pullCommand.task,80) or not text(g.pullCommand.id,80)) or
