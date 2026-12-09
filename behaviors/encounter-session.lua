@@ -1543,6 +1543,7 @@ local function decide(frame)
     local out=decide_core(frame)
     out.retainedUnknownActions=frame.retainedUnknownActions
     if commands and commands.engage_status then out.engageIntent=commands.engage_status(policy_observation or observation) end
+    if commands and commands.boss_script_status then out.bossScript=commands.boss_script_status() end
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     return out
 end
