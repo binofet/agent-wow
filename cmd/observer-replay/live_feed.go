@@ -23,6 +23,10 @@ import (
 
 const eventFeedInterval = 500 * time.Millisecond
 
+// The viewer is still loading the world when the feed attaches; one plain
+// line after it settles shows the feed is reaching the chat frame.
+var eventFeedGreeting = 15 * time.Second
+
 const (
 	chatSystem        = 0
 	chatParty         = 2
@@ -169,15 +173,22 @@ func (b *liveBuddy) sendEventFeed(ctx context.Context, world *worldWire, skipPar
 	log.Printf("Event feed attached to %s", b.character.Name)
 	tick := time.NewTicker(eventFeedInterval)
 	defer tick.Stop()
+	greetAt := time.Now().Add(eventFeedGreeting)
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
 		}
-		lines := feed.pollChat(ctx)
+		var lines []string
+		if !greetAt.IsZero() && time.Now().After(greetAt) {
+			greetAt = time.Time{}
+			lines = append(lines, "Event feed: party chat, loot rolls and loot for "+b.character.Name+" appear here.")
+		}
+		lines = append(lines, feed.pollChat(ctx)...)
 		lines = append(lines, feed.pollLoot(ctx)...)
 		for _, line := range lines {
+			log.Printf("Event feed line: %q", line)
 			if err := world.write(opcode.SMSGMessagechat, systemChat(line)); err != nil {
 				return err
 			}
@@ -344,7 +355,7 @@ func (f *eventFeed) item(entry, count uint32, name string, quality uint32) strin
 	} else if int(quality) < len(itemQualityColors) {
 		color = itemQualityColors[quality]
 	}
-	link := "|c" + color + "|Hitem:" + strconv.FormatUint(uint64(entry), 10) + ":0:0:0:0:0:0:0:0:0|h[" + plainChat(name) + "]|h|r"
+	link := "|c" + color + "|Hitem:" + strconv.FormatUint(uint64(entry), 10) + ":0:0:0:0:0:0:0:0|h[" + plainChat(name) + "]|h|r"
 	if count > 1 {
 		link += "x" + strconv.FormatUint(uint64(count), 10)
 	}

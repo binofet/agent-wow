@@ -59,6 +59,14 @@ function InCombatLockdown() return combat end
 function SetActionBarToggles(...) barToggles[#barToggles + 1] = {...} end
 function MultiActionBar_Update() barUpdates = barUpdates + 1 end
 
+local chatGroups = {}
+ChatFrame1 = frame(UIParent)
+function ChatFrame1:IsEventRegistered(name) return self.events[name] == true end
+function ChatFrame_AddMessageGroup(chat, group)
+    chatGroups[#chatGroups + 1] = group
+    chat.events["CHAT_MSG_" .. group] = true
+end
+
 local saved, window = 0, frame(UIParent)
 window:SetSize(310, 220)
 window:SetScale(0.8)
@@ -175,6 +183,30 @@ assert(SHOW_MULTI_ACTIONBAR_1 == 1 and SHOW_MULTI_ACTIONBAR_2 == 1 and SHOW_MULT
 SHOW_MULTI_ACTIONBAR_1, SHOW_MULTI_ACTIONBAR_2, SHOW_MULTI_ACTIONBAR_3 = nil, nil, nil
 event("VARIABLES_LOADED")
 assert(#barToggles == 2 and SHOW_MULTI_ACTIONBAR_1 == 1 and SHOW_MULTI_ACTIONBAR_3 == 1)
+''')
+
+    def test_live_chat_frame_gains_system_and_opted_in_party_groups(self):
+        for realm, expected in (("Buddy Live", "SYSTEM"), ("Buddy Live (Party Chat)", "PARTY PARTY_LEADER SYSTEM")):
+            with self.subTest(realm=realm):
+                self.run_addon('''
+realm = "%s"
+WarcraftBuddyRecorderCamera = { hideControls = true, zoomOut = 0, orbit = "none", captureScreenshot = false }
+ChatFrame1.events.CHAT_MSG_SAY = true
+''' % realm, '''
+enter()
+table.sort(chatGroups)
+assert(table.concat(chatGroups, " ") == "%s", table.concat(chatGroups, " "))
+event("PLAYER_ENTERING_WORLD")
+assert(#chatGroups == %d, "registered groups are not added twice")
+''' % (expected, len(expected.split())))
+
+    def test_real_realm_chat_frame_is_untouched(self):
+        self.run_addon('''
+realm = "A Regular Realm"
+WarcraftBuddyRecorderCamera = nil
+''', '''
+enter(); settle()
+assert(#chatGroups == 0)
 ''')
 
     def test_real_realm_keeps_its_own_action_bars(self):
