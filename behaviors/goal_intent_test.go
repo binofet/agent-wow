@@ -345,3 +345,183 @@ func TestGoalIntentCorpseRouteUnavailableWakesPlannerOncePerDeath(t *testing.T) 
 		t.Fatal("new death did not notify or replayed the child", next)
 	}
 }
+
+func wipeObservation(child map[string]any, epoch string, leaderAlive, memberAlive bool, x, y float64) map[string]any {
+	body := func(guid string, alive bool) map[string]any {
+		return map[string]any{"guid": guid, "present": true, "aliveKnown": true, "alive": alive, "mapKnown": true, "mapId": 429,
+			"positionKnown": true, "x": x, "y": y, "z": -5.0, "combatKnown": true}
+	}
+	v := map[string]any{"sessionId": "notice-session", "selfGuid": "91", "visitId": "7", "mapId": 429, "child": child,
+		"players": map[string]any{"91": body("91", leaderAlive), "92": body("92", memberAlive)},
+		"party": map[string]any{"group": map[string]any{"known": true, "inGroup": true, "leaderGuid": "91",
+			"members": []any{map[string]any{"guid": "91", "online": true}, map[string]any{"guid": "92", "online": true}}}}}
+	if epoch != "" {
+		v["recovery"] = map[string]any{"deathEpoch": epoch, "active": !leaderAlive}
+	}
+	return v
+}
+
+func TestGoalWalksBackToTheLastClearedPointAfterAWipe(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	// Out of combat at the frontier: remembered. An older, already-recovered
+	// death seen for the first time has no earlier point to return to.
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	out := r.observeFull(wipeObservation(nil, "1", true, true, 102, 551))
+	if noticeGoal(out)["phase"] != "planning" || out["forwardCount"] != float64(0) {
+		t.Fatal("living play must not start a return", out)
+	}
+	// The wipe, then the party stands again at the entrance one by one.
+	r.observeFull(wipeObservation(nil, "2", false, false, 102, 551))
+	out = r.observeFull(wipeObservation(nil, "2", true, false, 0, 0))
+	if out["forwardCount"] != float64(0) {
+		t.Fatal("the leader must not walk back alone while a member is still dead", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- same goal after a reload", r.vm.Status().Revision); err != nil {
+		t.Fatal("pending return must survive a reload", err)
+	}
+	out = r.observeFull(wipeObservation(nil, "2", true, true, 0, 0))
+	g := noticeGoal(out)
+	forward, _ := out["lastForward"].(map[string]any)
+	if out["forwardCount"] != float64(1) || forward["task"] != "go_to" || forward["id"] != "wipe-return-2-1" ||
+		forward["x"] != float64(102) || forward["y"] != float64(551) || forward["mapId"] != float64(429) ||
+		g["phase"] != "awaiting_child_observation" || g["plannerRequest"] != nil {
+		t.Fatal("recovered party must walk back to the last cleared point", out)
+	}
+	// The go_to task accepts arrival radii of 0.5-3 yards; anything larger is
+	// rejected as invalid_go_to_intent and the party never walks back.
+	if d, ok := forward["arrivalDistance"].(float64); !ok || d < 0.5 || d > 3 {
+		t.Fatal("wipe return must request an arrival radius the go_to task accepts", forward)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "travelling"}, "2", true, true, 50, 300))
+	if noticeGoal(out)["phase"] != "playing" || out["forwardCount"] != float64(1) {
+		t.Fatal("the return is one child, and the walk is not progress to remember", out)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "complete"}, "2", true, true, 101, 550))
+	p, _ := noticeGoal(out)["plannerRequest"].(map[string]any)
+	if p["reason"] != "wipe_return_arrived" {
+		t.Fatal("arrival asks for the next plan from the frontier", out)
+	}
+	// A death revived where it happened needs no walk.
+	r.observeFull(wipeObservation(nil, "3", false, true, 101, 550))
+	out = r.observeFull(wipeObservation(nil, "3", true, true, 104, 552))
+	if out["forwardCount"] != float64(1) {
+		t.Fatal("a nearby revival must not start a return", out)
+	}
+}
+
+func TestGoalWakesThePlannerOnceForAnUnknownChildResult(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	p := noticePlanner(r.observe(nil))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "go_to", "id": "probe", "mapId": 429, "x": -40, "y": 286, "z": -6.94}})
+	if noticeGoal(r.observe(map[string]any{"id": "probe", "kind": "go_to", "phase": "travelling"}))["phase"] != "playing" {
+		t.Fatal("child not observed")
+	}
+	// The travel reply is UNKNOWN. The child keeps it and never replays it;
+	// the planner is told once so the party is not left standing.
+	unknown := map[string]any{"id": "probe", "kind": "go_to", "phase": "reconcile_travel_to", "uncertain": true}
+	out := r.observe(unknown)
+	first, _ := noticeGoal(out)["plannerRequest"].(map[string]any)
+	if first["reason"] != "child_result_unknown" || out["forwardCount"] != float64(1) {
+		t.Fatal("an unknown child result must wake the planner without a replay", out)
+	}
+	if again := noticePlanner(r.observe(unknown)); again != first["id"] {
+		t.Fatal("the same unknown result is reported once", again)
+	}
+}
+
+func TestGoalPlanWithAStaleVisitIsRefusedWithItsReason(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	p := noticePlanner(r.observe(nil))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "lead_objective", "id": "court", "visitId": "1", "mapId": 429}})
+	out := r.observe(nil)
+	g := noticeGoal(out)
+	request, _ := g["plannerRequest"].(map[string]any)
+	rejected, _ := g["lastRejectedChild"].(map[string]any)
+	if request["reason"] != "goal_plan_refused_visit_mismatch" || request["id"] == p || out["forwardCount"] != float64(0) ||
+		rejected["id"] != "court" || rejected["reason"] != "visit_mismatch" || rejected["currentVisitId"] != "7" {
+		t.Fatal("a refused plan must be reported with its reason and the current visit", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- reload", r.vm.Status().Revision); err != nil {
+		t.Fatal("the refusal must survive a reload", err)
+	}
+}
+
+// Joel: after a wipe the party walks back and resumes the pull it was doing,
+// automatically, instead of waiting at the frontier for a new plan.
+func TestGoalResumesTheInterruptedPullAfterAWipeReturn(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	p := noticePlanner(r.observeFull(wipeObservation(nil, "1", true, true, 102, 551)))
+	r.command(map[string]any{"task": "goal_plan", "plannerRequestId": p,
+		"command": map[string]any{"task": "lead_objective", "id": "pull-guardians", "targetGuid": "17379391154675516065", "visitId": "7"}})
+	pull := map[string]any{"id": "pull-guardians", "phase": "engaging"}
+	if out := r.observeFull(wipeObservation(pull, "1", true, true, 102, 551)); noticeGoal(out)["phase"] != "playing" {
+		t.Fatal("pull not observed", out)
+	}
+	// The pull wipes the party; they revive at the entrance and walk back.
+	r.observeFull(wipeObservation(pull, "2", false, false, 110, 560))
+	out := r.observeFull(wipeObservation(nil, "2", true, true, 0, 0))
+	if fwd, _ := out["lastForward"].(map[string]any); fwd["task"] != "go_to" || fwd["id"] != "wipe-return-2-1" {
+		t.Fatal("return walk not started", out)
+	}
+	if _, err := r.vm.Reload(context.Background(), r.source+"\n-- reload mid-return", r.vm.Status().Revision); err != nil {
+		t.Fatal("pending resume must survive a reload", err)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "complete"}, "2", true, true, 102, 551))
+	if noticePlanner(out) != "" {
+		t.Fatal("arrival with an interrupted pull must not wait for the planner", out)
+	}
+	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "complete"}, "2", true, true, 102, 551))
+	fwd, _ := out["lastForward"].(map[string]any)
+	if fwd["task"] != "lead_objective" || fwd["id"] != "resume-2-2" || fwd["targetGuid"] != "17379391154675516065" ||
+		fwd["visitId"] != "7" || noticePlanner(out) != "" {
+		t.Fatal("the interrupted pull must resume by itself", out)
+	}
+	if out = r.observeFull(wipeObservation(map[string]any{"id": "resume-2-2", "phase": "engaging"}, "2", true, true, 102, 551)); noticeGoal(out)["phase"] != "playing" {
+		t.Fatal("resumed pull not tracked as the child", out)
+	}
+}
+
+// A tank that dies alone and is revived where it fell is not a wipe: the
+// party must not be walked back or the finished pull re-issued.
+func TestGoalLoneDeathRevivedAwayFromTheAnchorIsNotAWipe(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	r.observeFull(wipeObservation(nil, "1", true, true, 102, 551))
+	// The leader dies 40 yards into the room; the member lives.
+	r.observeFull(wipeObservation(nil, "2", false, true, 140, 560))
+	out := r.observeFull(wipeObservation(nil, "2", true, true, 140, 560))
+	for i := 0; i < 3; i++ {
+		out = r.observeFull(wipeObservation(nil, "2", true, true, 140, 560))
+	}
+	if out["forwardCount"] != float64(0) {
+		t.Fatal("a lone death revived in place started a wipe return", out)
+	}
+	g := noticeGoal(out)
+	if g["wipeReturn"] != nil || g["wipePending"] != nil || g["wipeResume"] != nil {
+		t.Fatal("lone death left wipe state behind", g)
+	}
+}
+
+// Joel's usual wipe: the healer dies first and releases to the graveyard
+// outside, leaving the observation, before the leader dies.
+func TestGoalWipeCountsMembersWhoReleasedOutOfView(t *testing.T) {
+	r := newGoalNoticeRig(t)
+	r.observeFull(wipeObservation(nil, "1", true, true, 100, 550))
+	r.observeFull(wipeObservation(nil, "1", true, true, 102, 551))
+	r.observeFull(wipeObservation(nil, "1", true, false, 110, 555)) // the member falls
+	gone := wipeObservation(nil, "1", true, false, 110, 555)
+	delete(gone["players"].(map[string]any), "92") // released: no longer in view
+	r.observeFull(gone)
+	dead := wipeObservation(nil, "2", false, false, 110, 555)
+	delete(dead["players"].(map[string]any), "92")
+	r.observeFull(dead)
+	// Everyone revived at the entrance: the party walks back.
+	out := r.observeFull(wipeObservation(nil, "2", true, true, 0, 0))
+	forward, _ := out["lastForward"].(map[string]any)
+	if out["forwardCount"] != float64(1) || forward["id"] != "wipe-return-2-1" {
+		t.Fatal("a wipe whose member released out of view was not recognized", out)
+	}
+}

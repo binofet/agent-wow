@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
- í
+«ô
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2374,7 +2374,33 @@ targetGuid
 EncounterControlCapability
 guid (Rguid
 	technique (	R	technique
-ready (Rready"¸
+ready (Rready"Q
+ActionBarButton
+slot (Rslot
+action (Raction
+type (Rtype"‚
+ActionBarWrite
+slot (Rslot
+action (Raction
+type (Rtype
+outcome (	Routcome
+detail (	Rdetail"N
+ActionBarRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid"š
+SetActionButtonsRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuidC
+buttons (2).warcraftbuddy.actions.v1.ActionBarButtonRbuttons"ï
+ActionBarState
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+observed (RobservedC
+buttons (2).warcraftbuddy.actions.v1.ActionBarButtonRbuttons@
+writes (2(.warcraftbuddy.actions.v1.ActionBarWriteRwrites"¸
 ResurrectOnceRequest
 
 session_id (	R	sessionId
@@ -2788,7 +2814,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2À7
+z (Rz2”9
 BuddyActions~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`
@@ -2844,7 +2870,9 @@ last_phase (	R	lastPhase9
 ReclaimCorpse..warcraftbuddy.actions.v1.ReclaimCorpseRequest.warcraftbuddy.actions.v1.StateC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.Empty>
 BeforeLogout.google.protobuf.Empty.google.protobuf.Empty`
-ResurrectOnce..warcraftbuddy.actions.v1.ResurrectOnceRequest.warcraftbuddy.actions.v1.Statej
+ResurrectOnce..warcraftbuddy.actions.v1.ResurrectOnceRequest.warcraftbuddy.actions.v1.Statea
+	ActionBar*.warcraftbuddy.actions.v1.ActionBarRequest(.warcraftbuddy.actions.v1.ActionBarStateo
+SetActionButtons1.warcraftbuddy.actions.v1.SetActionButtonsRequest(.warcraftbuddy.actions.v1.ActionBarStatej
 AcceptResurrection3.warcraftbuddy.actions.v1.AcceptResurrectionRequest.warcraftbuddy.actions.v1.StateV
 PickLock).warcraftbuddy.actions.v1.PickLockRequest.warcraftbuddy.actions.v1.StateZ
 

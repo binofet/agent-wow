@@ -59,6 +59,119 @@ local function cleanup(event,g)
         cancel=engage or nil,expectedCommandSequence=g.child.commandSequence,
         sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=g.visitId})
 end
+-- A wipe sends the party back to the instance entrance. Remember where the
+-- leader last stood alive and out of combat on this map. After the death is
+-- recovered and every online member stands alive again, walk back there with
+-- the ordinary go_to task before asking for a new plan, so ground the party
+-- already cleared is not replanned from the entrance.
+local wipe_return_yards=25
+local function finite(n) return type(n)=="number" and n==n and n-n==0 end
+local function point(v)
+    return type(v)=="table" and finite(v.mapId) and v.mapId%1==0 and v.mapId>=0 and finite(v.x) and finite(v.y) and finite(v.z)
+end
+local function standing(o,id)
+    local p=(o.players or {})[id]
+    if p and p.present==true and p.aliveKnown==true and p.alive==true and p.mapKnown==true and p.mapId==o.mapId then return p end
+end
+local function party_standing(o)
+    local group=(o.party or {}).group
+    if type(group)~="table" or group.known~=true then return false end
+    for _,member in ipairs(group.inGroup==true and group.members or {}) do
+        if member.online~=false and not standing(o,member.guid) then return false end
+    end
+    return true
+end
+-- Every online member dead: a wipe, not one fallen member. A member seen dead
+-- who then leaves the observation (released to the graveyard outside) still
+-- counts; one seen standing again does not.
+local function party_members(o,self_guid)
+    local group=(o.party or {}).group
+    if type(group)~="table" or group.known~=true then return end
+    return group.inGroup==true and group.members or {{guid=self_guid}}
+end
+local function note_dead(g,o)
+    g.deadSeen=type(g.deadSeen)=="table" and g.deadSeen or {}
+    for id,p in pairs(o.players or {}) do
+        if guid(id) and p.present==true and p.aliveKnown==true then g.deadSeen[id]=p.alive==false or nil end
+    end
+end
+local function party_dead(g,o)
+    local members=party_members(o,g.selfGuid)
+    if not members then return false end
+    for _,member in ipairs(members) do
+        local p=(o.players or {})[member.guid]
+        local dead=p and p.present==true and p.aliveKnown==true and p.alive==false or
+            not (p and p.present==true) and (g.deadSeen or {})[member.guid]==true
+        if member.online~=false and not dead then return false end
+    end
+    return true
+end
+local function wipe_return(event,g,o)
+    if not bound(g,o) or not finite(o.mapId) then return end
+    local recovery=o.recovery or {}
+    note_dead(g,o)
+    if guid(recovery.deathEpoch) and recovery.deathEpoch~=g.deathEpoch then
+        -- A death this goal has not handled: keep the point from before it
+        -- and the pull it interrupted until the rest of the party is seen.
+        g.deathEpoch=recovery.deathEpoch
+        local pull=g.pullCommand
+        g.wipePending={progress=g.progress,pull=pull and g.child and g.child.id==pull.id and pull or nil}
+        g.resumeDue=nil
+    end
+    if g.wipePending then
+        if party_dead(g,o) then
+            -- A wipe: walk back, then the interrupted pull resumes by itself.
+            g.wipeReturn=g.wipePending.progress
+            g.wipeResume=g.wipePending.pull or g.wipeResume
+            g.wipePending=nil
+        elseif standing(o,g.selfGuid) then
+            -- Revived where it fell while the party lived: no wipe, no return.
+            g.wipePending=nil
+        end
+    end
+    local self=standing(o,g.selfGuid)
+    local placed=self and recovery.active~=true and self.positionKnown==true and self.positionInferred~=true and
+        finite(self.x) and finite(self.y) and finite(self.z) and self.combatKnown==true and self.inCombat~=true
+    local r=g.wipeReturn
+    local function resume()
+        local c=g.wipeResume
+        g.wipeResume,g.resumeDue=nil,nil
+        if type(c)~="table" or not guid(o.visitId) then return end
+        local again={}
+        for k,v in pairs(c) do again[k]=v end
+        g.wipeSerial=(g.wipeSerial or 0)+1
+        again.id="resume-"..g.deathEpoch.."-"..g.wipeSerial
+        again.visitId=o.visitId
+        local prior=g.child and cleanup(event,g) or nil
+        g.lastPlannerRequest=g.plannerRequest or g.lastPlannerRequest
+        g.plannerRequest=nil;g.phase="awaiting_child_observation";g.visitId=o.visitId
+        g.child={id=again.id,kind=g.resumeKind or "engage",commandSequence=event.sequence,resumed=true}
+        g.pullCommand=again
+        return forwarded(event,again),prior
+    end
+    if not r and g.resumeDue and g.wipeResume then
+        if not placed or not party_standing(o) then return end
+        return resume()
+    end
+    if r then
+        if not placed or o.mapId~=r.mapId or not party_standing(o) then return end
+        g.wipeReturn=nil
+        local dx,dy,dz=self.x-r.x,self.y-r.y,self.z-r.z
+        if dx*dx+dy*dy+dz*dz<=wipe_return_yards*wipe_return_yards then
+            if g.wipeResume then return resume() end
+            return
+        end
+        g.wipeSerial=(g.wipeSerial or 0)+1
+        local id="wipe-return-"..g.deathEpoch.."-"..g.wipeSerial
+        local prior=g.child and cleanup(event,g) or nil
+        g.lastPlannerRequest=g.plannerRequest or g.lastPlannerRequest
+        g.plannerRequest=nil;g.phase="awaiting_child_observation";g.visitId=o.visitId
+        g.child={id=id,kind="task",commandSequence=event.sequence,wipeReturn=true}
+        return forwarded(event,{task="go_to",id=id,sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=o.visitId,
+            mapId=r.mapId,x=r.x,y=r.y,z=r.z,arrivalDistance=3}),prior
+    end
+    if placed then g.progress={mapId=o.mapId,x=self.x,y=self.y,z=self.z} end
+end
 local function observed_completion(g,o)
     if not g.completion or terminal(g) or g.completionObserved or not bound(g,o) then return false end
     if g.completionVisit~=o.visitId then
@@ -96,6 +209,10 @@ function M.on_event(event,child_kind)
         if g and observation and (text(observation.sessionId,128) and observation.sessionId~=g.sessionId or
            guid(observation.selfGuid) and observation.selfGuid~=g.selfGuid) then g.phase="body_changed";g.plannerRequest=nil end
         if g and observed_completion(g,observation) then return false,cleanup(event,g) end
+        if g and not terminal(g) and g.phase~="completing" then
+            local child,prior=wipe_return(event,g,observation)
+            if child then return false,child,prior end
+        end
         return false
     end
     local v=event.kind=="command" and event.value
@@ -158,10 +275,19 @@ function M.on_event(event,child_kind)
         g.child.plannerNotice=nil
         g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="playing";return true
     end
-    if not p or v.plannerRequestId~=p.id or type(c)~="table" or not text(c.task,80) or not text(c.id,80) or
-       c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback" or
-       c.sessionId~=nil and c.sessionId~=g.sessionId or c.selfGuid~=nil and c.selfGuid~=g.selfGuid or
-       c.visitId~=nil and c.visitId~=observation.visitId then return true end
+    if not p or v.plannerRequestId~=p.id then return true end
+    local refused=(type(c)~="table" or not text(c.task,80) or not text(c.id,80)) and "malformed_command" or
+       (c.task=="goal_plan" or c.task=="goal_intent" or c.task=="goal_stop" or c.task=="goal_handoff" or c.task=="goal_planner_result" or c.task=="goal_feedback") and "nested_goal_command" or
+       c.sessionId~=nil and c.sessionId~=g.sessionId and "session_mismatch" or c.selfGuid~=nil and c.selfGuid~=g.selfGuid and "self_mismatch" or
+       c.visitId~=nil and c.visitId~=(observation or {}).visitId and "visit_mismatch" or nil
+    if refused then
+        -- The planner is told why its answer was not used, with the current
+        -- visit, instead of the request staying open with no reply.
+        g.lastPlannerRequest=p
+        g.lastRejectedChild={id=text(type(c)=="table" and c.id,80) and c.id or "invalid",task=text(type(c)=="table" and c.task,80) and c.task or "invalid",
+            commandSequence=event.sequence,reason=refused,currentVisitId=guid((observation or {}).visitId) and observation.visitId or nil}
+        request(g,"goal_plan_refused_"..refused);return true
+    end
     -- Standalone callers historically supply their own child views/handlers.
     -- Keep that interface; the canonical session passes its actual resolver
     -- so unsupported commands cannot partly execute in that composition.
@@ -175,7 +301,14 @@ function M.on_event(event,child_kind)
     local prior=g.child and g.child.kind=="engage" and cleanup(event,g) or nil
     g.lastPlannerRequest=p;g.plannerRequest=nil;g.phase="awaiting_child_observation"
     g.child={id=c.id,kind=kind,commandSequence=event.sequence}
+    if kind=="engage" or kind=="objective" then g.pullCommand=c;g.resumeKind=kind end
     return true,forwarded(event,c),prior
+end
+-- A child holding an UNKNOWN write waits in reconcile_<capability>.
+local unknown_result={}
+for _,cap in ipairs({"travel_to","plan_route_leg","move_body","stop_movement","melee_stop","acquire_idle_interaction",
+    "release_interaction","instance_entry_status","notify_area_trigger","area_trigger_observation"}) do
+    unknown_result["reconcile_"..cap]=true
 end
 function M.decorate(frame,o,out,child_retained)
     local g=state.goal
@@ -208,7 +341,8 @@ function M.decorate(frame,o,out,child_retained)
                     end
                     if child.phase=="complete" or child.phase=="observed_guardians_defeated_pylon_unverified" or
                        g.child.kind=="spell" and (child.phase=="cast_receipt" or child.phase=="canceled_before_dispatch" or child.phase=="body_or_visit_changed") then
-                        request(g,"child_finished_mission_unverified")
+                        if g.child.wipeReturn and g.wipeResume then g.resumeDue=true
+                        else request(g,g.child.wipeReturn and "wipe_return_arrived" or "child_finished_mission_unverified") end
                     elseif g.child.kind=="engage" and child.active==false then
                         request(g,"child_intent_retired")
                     elseif g.child.kind=="objective" and (child.partyReadiness or {}).requiresPlanner==true and
@@ -218,13 +352,19 @@ function M.decorate(frame,o,out,child_retained)
                         request(g,"child_party_context_needs_plan")
                     elseif (child.goalStatus=="blocked" or child.phase=="blocked") and g.child.plannerNotice~=child.phase then
                         g.child.plannerNotice=child.phase;request(g,"child_navigation_blocked")
+                    elseif child.uncertain==true and unknown_result[child.phase] and g.child.plannerNotice~=child.phase then
+                        -- The child keeps its UNKNOWN write and never replays it.
+                        -- The planner decides on a distinct next press.
+                        g.child.plannerNotice=child.phase;request(g,"child_result_unknown")
                     elseif g.child.kind=="objective" and g.child.plannerNotice~=child.phase and
                        (child.phase=="waiting_for_observed_pull_geometry" or child.phase=="waiting_for_alternative_pull_geometry" or
                         child.phase=="waiting_for_ranged_lane_change" or child.phase=="scope_changed" or
                         child.phase=="canceled" or child.phase=="superseded") then
                         g.child.plannerNotice=child.phase;request(g,"child_context_or_geometry_needs_plan")
                     end
-                else request(g,"child_intent_not_observed")
+                elseif not ((g.child.wipeReturn or g.child.resumed) and g.phase=="awaiting_child_observation" and g.child.commandSequence==state.sequence) then
+                    -- A return started on this very observation is seen on the next one.
+                    request(g,"child_intent_not_observed")
                 end
             end
         end
@@ -254,16 +394,28 @@ function M.import_state(saved)
        not guid(g.visitId) or type(g.serial)~="number" or g.serial<1 or g.serial>9007199254740991 or g.serial%1~=0 or not completion(g.completion) or
        g.observedDeaths~=nil and type(g.observedDeaths)~="table" or g.observedCreatureEntries~=nil and type(g.observedCreatureEntries)~="table" or
        g.seenBodies~=nil and type(g.seenBodies)~="table" or g.corpseRouteNotice~=nil and not guid(g.corpseRouteNotice) or
+       g.progress~=nil and not point(g.progress) or g.wipeReturn~=nil and not point(g.wipeReturn) or
+       g.deathEpoch~=nil and not guid(g.deathEpoch) or
+       g.deadSeen~=nil and type(g.deadSeen)~="table" or
+       g.wipePending~=nil and (type(g.wipePending)~="table" or g.wipePending.progress~=nil and not point(g.wipePending.progress) or
+           g.wipePending.pull~=nil and (type(g.wipePending.pull)~="table" or not text(g.wipePending.pull.task,80) or not text(g.wipePending.pull.id,80))) or
+       g.pullCommand~=nil and (type(g.pullCommand)~="table" or not text(g.pullCommand.task,80) or not text(g.pullCommand.id,80)) or
+       g.wipeResume~=nil and (type(g.wipeResume)~="table" or not text(g.wipeResume.task,80) or not text(g.wipeResume.id,80)) or
+       g.resumeDue~=nil and g.resumeDue~=true or g.resumeKind~=nil and g.resumeKind~="engage" and g.resumeKind~="objective" or g.wipeSerial~=nil and (not finite(g.wipeSerial) or g.wipeSerial<1 or g.wipeSerial%1~=0) or
        (g.phase=="playing" or g.phase=="awaiting_child_observation") and g.child==nil or g.phase=="planning" and g.plannerRequest==nil or
        (g.phase~="planning" and g.phase~="playing" and g.phase~="awaiting_child_observation" and g.phase~="completing" and g.phase~="cancelled" and g.phase~="complete" and g.phase~="body_changed") or
        g.plannerRequest~=nil and (type(g.plannerRequest)~="table" or g.plannerRequest.id~="goal:"..g.id..":"..g.serial or not text(g.plannerRequest.reason,256)) or
        g.feedback~=nil and (type(g.feedback)~="table" or not text(g.feedback.id,80) or not guid(g.feedback.sequence) or
            g.feedback.commandSequence~=nil and not guid(g.feedback.commandSequence)) or
        g.lastRejectedChild~=nil and (type(g.lastRejectedChild)~="table" or not text(g.lastRejectedChild.id,80) or
-           not text(g.lastRejectedChild.task,80) or not guid(g.lastRejectedChild.commandSequence)) or
+           not text(g.lastRejectedChild.task,80) or not guid(g.lastRejectedChild.commandSequence) or
+           g.lastRejectedChild.reason~=nil and not text(g.lastRejectedChild.reason,80) or
+           g.lastRejectedChild.currentVisitId~=nil and not guid(g.lastRejectedChild.currentVisitId)) or
        g.child~=nil and (type(g.child)~="table" or not text(g.child.id,80) or
            (g.child.kind~="objective" and g.child.kind~="task" and g.child.kind~="spell" and g.child.kind~="engage") or
-           g.child.kind=="engage" and not guid(g.child.commandSequence))) then return false end
+           g.child.kind=="engage" and not guid(g.child.commandSequence) or
+           g.child.wipeReturn~=nil and (g.child.wipeReturn~=true or g.child.kind~="task") or
+           g.child.resumed~=nil and g.child.resumed~=true)) then return false end
     if g then
         local entries,targets={},{}
         for _,entry in ipairs((g.completion or {}).creatureEntries or {}) do entries[tostring(entry)]=true end

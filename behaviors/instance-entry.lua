@@ -238,7 +238,32 @@ local function observe_operation(task,r)
     elseif r.pending==true and not ended_source(r,task.visitId) then task.error="another_trigger_attempt_pending";task.blocked=true
     else task.stage="prepare" end
 end
-function M.on_event(task,event)
+-- A travel receipt's result can carry the whole actions status. Archived
+-- receipts keep their identity and outcome, plus the few result fields read
+-- later, so the checkpoint stays inside its value budget.
+local slim_result_keys={"reason","phase","moving","traveling","motionUnconfirmed","sessionId","selfGuid","visitId","mapId","token"}
+local function slim_receipt(receipt)
+    local p=type(receipt)=="table" and receipt.payload
+    local r=type(p)=="table" and p.result
+    if type(r)~="table" or r.slimmed==true then return receipt end
+    -- Slim in place: the archived receipt keeps its own identity for custody.
+    local kept={slimmed=true}
+    for _,key in ipairs(slim_result_keys) do kept[key]=r[key] end
+    p.result=kept
+    return receipt
+end
+local function slim_task(task)
+    if type(task)~="table" then return end
+    for _,row in ipairs(type(task.history)=="table" and task.history or {}) do
+        if type(row)=="table" then row.receipt=slim_receipt(row.receipt) end
+    end
+    if type(task.lastTravelInterruption)=="table" then
+        task.lastTravelInterruption.receipt=slim_receipt(task.lastTravelInterruption.receipt)
+    end
+    if type(task.travelCleanup)=="table" then slim_task(task.travelCleanup.original) end
+end
+local on_event
+function on_event(task,event)
     local receipt=event.receipt;local op=task.operation
     if task.kind=="go_to" and event.kind=="encounter_observation" then
         local self=destination_self(task,event.value)
@@ -383,7 +408,11 @@ function M.on_event(task,event)
                pos.estimated==true and pos.mapKnown==true and pos.mapId==task.mapId and
                point(start) and later_revision(pos.revision,start.revision) and point(pos) and distance2(pos,start)>0 then
                 task.stoppedLeaseProgress=true
-            else task.error=r.reason or "travel_refused";task.blocked=true end
+            else
+                task.error=r.reason or "travel_refused";task.blocked=true
+                -- The route planner's own words say why, e.g. a visible clearance region.
+                task.navReason=type(r.navReason)=="string" and r.navReason~="" and #r.navReason<=512 and r.navReason or nil
+            end
         end
         task.route=nil;task.actions=r;task.stage="refresh";task.afterRefresh="prepare"
     elseif op.capability=="move_body" then
@@ -396,6 +425,9 @@ function M.on_event(task,event)
         else task.recoveryDone=true end
         task.stage="refresh";task.afterRefresh="prepare"
     end
+end
+function M.on_event(task,event)
+    local a,b,c=on_event(task,event);slim_task(task);return a,b,c
 end
 function M.commit(task,chosen)
     if not chosen then return end
@@ -419,7 +451,7 @@ local function view(task,phase,action)
         goalStatus=task.blocked and "blocked" or nil,guidanceStatus=task.route and task.route.guidanceStatus,
         destinationMapId=task.destinationMapId or (task.kind=="go_to" and task.mapId or nil),
         destination=task.kind=="go_to" and task.routeGoal or nil,triggerId=task.volume and task.volume.triggerId,
-        clientRequestId=task.notifyId,delivery=task.native,uncertain=task.uncertain~=nil}}
+        clientRequestId=task.notifyId,delivery=task.native,uncertain=task.uncertain~=nil,navReason=task.navReason}}
 end
 local function request(task,obs,cap) return base(task,obs,cap) end
 local function release(task,obs)
@@ -502,7 +534,7 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
             task.finishing=task.finishing or task.error or "travel_refused"
             local phase=arrival and "complete" or "blocked"
             if task.finishing=="canceled" or task.finishing=="superseded" then phase=task.finishing end
-            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,position=arrival}}
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,navReason=task.navReason,position=arrival}}
         end
         local expired=task.stoppedLeaseProgress
         task.stoppedLeaseProgress=nil;task.stage="status";task.route=nil;task.actions=nil
@@ -568,6 +600,7 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
     return propose("planning_verified_destination_leg",a)
 end
 function M.step(task,obs,frame,sequence,in_combat,can_act)
+    slim_task(task)
     local function propose(phase,a) return view(task,phase,can_act and a or nil) end
     if obs.sessionId~=task.sessionId or obs.selfGuid~=task.selfGuid then
         task.finishing="body_changed";return view(task,"body_changed_custody_retained")
