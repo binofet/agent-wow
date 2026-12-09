@@ -93,7 +93,8 @@ local function ambush_valid(a,target)
        type(a.avoidGuids)~="table" or #a.avoidGuids>8 or
        #a.avoidGuids>0 and (not number(a.avoidYards) or a.avoidYards<=0 or a.avoidYards>80) or
        a.fired~=nil and type(a.fired)~="boolean" or a.closing~=nil and type(a.closing)~="boolean" or
-       a.lastDistance~=nil and (not number(a.lastDistance) or a.lastDistance<0) then return false end
+       a.lastDistance~=nil and (not number(a.lastDistance) or a.lastDistance<0) or
+       a.approaching~=nil and type(a.approaching)~="boolean" then return false end
     for i,g in ipairs(a.avoidGuids) do if not guid(g) or g==target then return false end end
     return true
 end
@@ -452,20 +453,26 @@ local function ambush_wait(task,obs,in_combat)
     -- observed unattackable target ends the ambush.
     if npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then finish(task,"pull_target_dead");return end
     if alive(npc) and (npc.attackable~=true or npc.protected==true) then finish(task,"pull_target_unavailable");return end
-    if not alive(npc) then a.distance,a.lastDistance=nil,nil;return waiting("waiting_for_patrol_position") end
+    if not alive(npc) then a.distance,a.lastDistance,a.approaching=nil,nil,nil;return waiting("waiting_for_patrol_position") end
     if npc.engaged==true then finish(task,"ambush_target_already_engaged");return end
     local from=task.firingPoint or task.returnAnchor
     local p=fresh_position(npc,obs.mapId,a.maxPositionAgeMs)
-    if not p then a.distance,a.lastDistance=nil,nil;return waiting("waiting_for_patrol_position") end
+    if not p then a.distance=nil;return waiting("waiting_for_patrol_position") end
     local d=math.sqrt((p.x-from.x)^2+(p.y-from.y)^2+(p.z-from.z)^2)
     -- A patroller already walking away leaves range while the tank walks out:
-    -- with closing=true only a fresh reading nearer than the last one fires.
+    -- with closing=true only a patroller whose last changed reading was nearer
+    -- fires. Repeated or briefly stale readings keep the observed direction;
+    -- losing sight of it forgets the direction.
     local prev=a.lastDistance
-    a.distance,a.lastDistance=math.floor(d+.5),d
+    if prev==nil or math.abs(d-prev)>=.25 then
+        a.approaching=prev~=nil and d<prev or nil
+        a.lastDistance=d
+    end
+    a.distance=math.floor(d+.5)
     a.unready=ambush_unready(obs)
     if a.unready then return waiting("waiting_for_party_ready") end
     if d>a.triggerYards then return waiting("waiting_for_patrol_in_range") end
-    if a.closing==true and not (prev and d<prev-.25) then return waiting("waiting_for_patrol_closing") end
+    if a.closing==true and a.approaching~=true then return waiting("waiting_for_patrol_closing") end
     for _,g in ipairs(a.avoidGuids) do
         local other=(obs.targets or {})[g]
         if alive(other) then

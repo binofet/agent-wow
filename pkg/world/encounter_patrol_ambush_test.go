@@ -39,7 +39,7 @@ func TestRangedPullAmbushWaitsForThePatrolInRangeAndAwayFromItsCompanions(t *tes
 		}
 	}
 	phase("waiting_for_patrol_position") // No fresh position is not "in range".
-	patrol.Present = false                // Out of view on its loop: keep waiting.
+	patrol.Present = false               // Out of view on its loop: keep waiting.
 	phase("waiting_for_patrol_position")
 	patrol.Present = true
 	patrol.PositionAgeMs, pair.PositionAgeMs = proto.Uint64(400), proto.Uint64(400)
@@ -93,6 +93,40 @@ func TestRangedPullClosingAmbushFiresOnlyWhileThePatrolApproaches(t *testing.T) 
 	phase("waiting_for_patrol_closing") // One reading has no direction.
 	patrol.X = 33
 	phase("waiting_for_patrol_closing") // In range but walking away.
+	phase("waiting_for_patrol_closing") // A repeated reading is not an approach.
+	patrol.PositionAgeMs = proto.Uint64(9000)
+	phase("waiting_for_patrol_position") // Sparse updates leave gaps between readings...
+	patrol.X, patrol.PositionAgeMs = 31, proto.Uint64(400)
+	d := pullAction(t, p, o, "movement_owner") // ...but the next nearer reading is an approach.
+	if ambush := d.Output["task"].(map[string]any)["ambush"].(map[string]any); ambush["fired"] != true {
+		t.Fatal("approaching patrol did not fire after a stale reading", d.Output)
+	}
+}
+
+func TestRangedPullClosingAmbushForgetsDirectionOutOfView(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
+	self := o.Players["4"]
+	self.ClassKnown, self.ClassId = true, 1
+	self.PositionRevision = 11
+	self.GroundRunSpeed = proto.Float32(7)
+	o.Navigation.BodyMovementSupported, o.Navigation.CreatureClearancesSupported = true, true
+	o.Spells["355"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, MaxRange: 30}
+	patrol := o.Targets[fallbackGUID(fallbackNPC)]
+	patrol.X, patrol.PositionAgeMs = 33, proto.Uint64(400)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "ranged_pull", "id": "ambush", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 355,
+		"anchor":      map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10},
+		"firingPoint": map[string]any{"x": 14, "y": 10, "z": 10},
+		"ambush":      map[string]any{"triggerYards": 25, "closing": true}})
+	phase := func(want string) {
+		t.Helper()
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		task, _ := out["task"].(map[string]any)
+		if task["phase"] != want || out["action"] != nil {
+			t.Fatal("ambush phase", want, out)
+		}
+	}
+	phase("waiting_for_patrol_closing")
 	patrol.Present = false
 	phase("waiting_for_patrol_position")
 	patrol.Present, patrol.X = true, 31
@@ -108,7 +142,7 @@ func TestRangedPullAmbushRejectsMalformedRequests(t *testing.T) {
 	for _, ambush := range []map[string]any{
 		{"triggerYards": 0},
 		{"triggerYards": 25, "avoidGuids": []any{fallbackGUID(fallbackNPC)}, "avoidYards": 30}, // Avoiding the target itself.
-		{"triggerYards": 25, "avoidGuids": []any{"9001"}},                                     // No avoid distance.
+		{"triggerYards": 25, "avoidGuids": []any{"9001"}},                                      // No avoid distance.
 		{"triggerYards": 25, "closing": "yes"},
 	} {
 		p, o := newRangedRoutePolicy(t, ""), pullBackObservation()
