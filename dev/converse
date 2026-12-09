@@ -6372,12 +6372,18 @@ class Conversation:
                 if guid == 0 or guid in rows or not isinstance(member.get('name'), str):
                     return None, []
                 rows[guid] = member
-            for guid, name in ((self.character_guid, self.character_name), (self.player_guid, self.player_name)):
+            # Joel may watch an all-companion party from elsewhere; his row is
+            # verified when he is a member but is not required for peers to talk.
+            required = [(self.character_guid, self.character_name)]
+            if self.player_guid in rows:
+                required.append((self.player_guid, self.player_name))
+            for guid, name in required:
                 row = rows.get(guid, {})
                 if row.get('online') is not True or row.get('name', '').casefold() != name.casefold():
                     return None, []
+            owner_row = rows.get(self.player_guid, rows[self.character_guid])
             if (rows[self.character_guid].get('self') is not True
-                    or integer(rows[self.character_guid].get('subgroup', 0)) != integer(rows[self.player_guid].get('subgroup', 0))):
+                    or integer(rows[self.character_guid].get('subgroup', 0)) != integer(owner_row.get('subgroup', 0))):
                 return None, []
             peers = [dict(guid=str(guid), name=name) for guid, name in sorted(self.party_agents.items())
                 if rows.get(guid, {}).get('online') is True and rows[guid]['name'].casefold() == name.casefold()
@@ -6963,9 +6969,12 @@ class Conversation:
         in_party = group.get("known") is True and group.get("inGroup") is True
         online_in_party = in_party and any(isinstance(member, dict) and member.get("online") is True
                                           and integer(member.get("guid", "0")) == self.player_guid for member in members)
-        if not nearby and not online_in_party:
+        # Peer banter speaks to the companions' own party; Joel may watch from
+        # elsewhere (a stream or another character), so his presence is not
+        # required for them to talk to each other.
+        if not nearby and not online_in_party and not self.peer_banter:
             return
-        if owner.get("aliveKnown") is True and owner.get("alive") is not True:
+        if not self.peer_banter and owner.get("aliveKnown") is True and owner.get("alive") is not True:
             return
         social_scope, social_peers = self.social_party() if self.peer_banter else (None, [])
         if self.peer_banter and (social_scope is None or not self.social_current(social_scope)):
