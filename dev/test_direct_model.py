@@ -994,6 +994,27 @@ class LocalPromptBudgetTests(unittest.TestCase):
         self.assertTrue(client.last_receipt['contextOverflowRecovery']['retryStarted'])
         self.assertFalse(client.last_receipt['contextOverflowRecovery']['recovered'])
 
+    def test_long_action_turn_compacts_older_completed_writes_to_fit(self):
+        # Joel: companions must keep playing indefinitely. A turn that keeps
+        # acting must not grow its protected floor until no request fits.
+        rounds = [chat((f'w{n}', 'mutate', dict(key=f'press-{n}'))) for n in range(10)]
+        client = self.Transport(rounds + [ActiveContextTests.text()], local_prompt_budget_bytes=12000)
+        writes = []
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'canonical.json'
+            self.exchange(client, lambda name, args: writes.append(args['key']) or dict(
+                outcomeUnknown=False, commandWritten=True, operationId='op-'+args['key'],
+                phase='server_cast_go', observation='x'*2500), path)
+            self.assertEqual(writes, [f'press-{n}' for n in range(10)])
+            self.assertEqual(len(client.sent), 11)
+            last = json.dumps(client.sent[-1])
+            for n in range(10): self.assertIn(f'op-press-{n}', last)
+            self.assertIn('hostCompactedActionResult', last)
+            self.assertLessEqual(len(json.dumps(client.sent[-1]).encode()), 12000*2)
+            # The durable transcript keeps every full result.
+            state = json.loads(path.read_text())
+            self.assertEqual(sum('x'*2500 in str(m.get('content')) for m in state['messages']), 10)
+
     def test_protected_floor_after_write_fails_without_retry_or_lost_receipt(self):
         client = self.Transport([chat(('write', 'mutate', dict(key='once')))], local_prompt_budget_bytes=4000)
         writes = []
