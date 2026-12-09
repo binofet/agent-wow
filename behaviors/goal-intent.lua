@@ -131,7 +131,7 @@ local function wipe_return(event,g,o)
         g.plannerRequest=nil;g.phase="awaiting_child_observation";g.visitId=o.visitId
         g.child={id=id,kind="task",commandSequence=event.sequence,wipeReturn=true}
         return forwarded(event,{task="go_to",id=id,sessionId=g.sessionId,selfGuid=g.selfGuid,visitId=o.visitId,
-            mapId=r.mapId,x=r.x,y=r.y,z=r.z,arrivalDistance=5}),prior
+            mapId=r.mapId,x=r.x,y=r.y,z=r.z,arrivalDistance=3}),prior
     end
     if placed then g.progress={mapId=o.mapId,x=self.x,y=self.y,z=self.z} end
 end

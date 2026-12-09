@@ -387,6 +387,11 @@ func TestGoalWalksBackToTheLastClearedPointAfterAWipe(t *testing.T) {
 		g["phase"] != "awaiting_child_observation" || g["plannerRequest"] != nil {
 		t.Fatal("recovered party must walk back to the last cleared point", out)
 	}
+	// The go_to task accepts arrival radii of 0.5-3 yards; anything larger is
+	// rejected as invalid_go_to_intent and the party never walks back.
+	if d, ok := forward["arrivalDistance"].(float64); !ok || d < 0.5 || d > 3 {
+		t.Fatal("wipe return must request an arrival radius the go_to task accepts", forward)
+	}
 	out = r.observeFull(wipeObservation(map[string]any{"id": "wipe-return-2-1", "phase": "travelling"}, "2", true, true, 50, 300))
 	if noticeGoal(out)["phase"] != "playing" || out["forwardCount"] != float64(1) {
 		t.Fatal("the return is one child, and the walk is not progress to remember", out)
