@@ -639,6 +639,16 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         task.canceledApproach={observedVisit=obs.visitId,operation=task.operation,uncertain=task.uncertain}
         task.operation,task.uncertain=nil,nil
     end
+    -- A read issued on a visit that has since ended, with nothing pending at
+    -- the host, can never be answered. It has no game effect: record it and
+    -- read again on the current visit instead of holding the task forever.
+    local read=task.operation
+    if read and (read.capability=="area_trigger_observation" or read.capability=="instance_entry_status" or
+       read.capability=="area_trigger_reference") and not read.cleanup and ident(read.visitId) and later_revision(obs.visitId,read.visitId) and
+       type(frame.pending)=="table" and next(frame.pending)==nil then
+        task.history[#task.history+1]={operation=read,abandoned="read_visit_ended_without_reply",observedVisit=obs.visitId}
+        task.operation=nil
+    end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
     if task.kind=="go_to" then return coordinate_step(task,obs,self,sequence,in_combat,can_act) end
