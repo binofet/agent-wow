@@ -39,6 +39,9 @@ func TestRangedPullAmbushWaitsForThePatrolInRangeAndAwayFromItsCompanions(t *tes
 		}
 	}
 	phase("waiting_for_patrol_position") // No fresh position is not "in range".
+	patrol.Present = false                // Out of view on its loop: keep waiting.
+	phase("waiting_for_patrol_position")
+	patrol.Present = true
 	patrol.PositionAgeMs, pair.PositionAgeMs = proto.Uint64(400), proto.Uint64(400)
 	phase("waiting_for_patrol_in_range")
 	patrol.X = 30 // 16 yards out, but its companion is 6 yards from the firing point.

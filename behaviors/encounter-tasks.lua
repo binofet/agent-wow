@@ -430,9 +430,13 @@ local function ambush_wait(task,obs,in_combat)
     local a=task.ambush
     if in_combat then finish(task,"combat_before_ambush");return end
     local npc=(obs.targets or {})[task.targetGuid]
-    if not alive(npc) or npc.attackable~=true or npc.protected==true then finish(task,"pull_target_unavailable");return end
-    if npc.engaged==true then finish(task,"ambush_target_already_engaged");return end
     local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
+    -- A patroller walks out of view and back; only an observed death or an
+    -- observed unattackable target ends the ambush.
+    if npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then finish(task,"pull_target_dead");return end
+    if alive(npc) and (npc.attackable~=true or npc.protected==true) then finish(task,"pull_target_unavailable");return end
+    if not alive(npc) then a.distance=nil;return waiting("waiting_for_patrol_position") end
+    if npc.engaged==true then finish(task,"ambush_target_already_engaged");return end
     local from=task.firingPoint or task.returnAnchor
     local p=fresh_position(npc,obs.mapId,a.maxPositionAgeMs)
     if not p then a.distance=nil;return waiting("waiting_for_patrol_position") end
