@@ -624,3 +624,36 @@ func TestWarriorTankClapsTwoAttackersWhileKillTargetIsAway(t *testing.T) {
 		t.Fatal("tank did not clap the two attackers around it", out)
 	}
 }
+
+func TestWarriorTankChallengingShoutsTwoAddsOnAlliesWithoutTaunt(t *testing.T) {
+	p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 3)
+	for id, row := range obs.Spells {
+		if row.FamilyId == 355 {
+			delete(obs.Spells, id)
+		}
+	}
+	obs.Spells["1161"] = warriorRank(1161, 1, 50)
+	obs.Spells["1161"].MaxRange = 0
+	obs.Spells["1160"] = warriorRank(1160, 1, 100)
+	obs.Spells["1160"].MaxRange = 0
+	second := obs.Targets[fallbackGUID(fallbackNPC+1)]
+	second.AttackObservation = &actionsv1.EncounterAttackObservation{VictimKnown: true, VictimGuid: fallbackLeader}
+	out := p.decide(p.observe(obs)).Output
+	a, _ := out["action"].(map[string]any)
+	if a["spellId"] != float64(1161) || a["targetGuid"] != "4" {
+		t.Fatal("tank did not Challenging Shout two adds on the mage", out)
+	}
+}
+
+func TestWarriorTankShieldBashesTheFocusCast(t *testing.T) {
+	p, obs := warriorPack(t, `{spec="protection",role="tank"}`, 1)
+	warriorShield(t, p)
+	obs.Spells["72"] = warriorRank(72, 1, 100)
+	focus := obs.Targets[fallbackGUID(fallbackNPC)]
+	focus.ActiveCast = &worldv1.CreatureCast{SpellId: 9672, RemainingMs: 1800}
+	out := p.decide(p.observe(obs)).Output
+	a, _ := out["action"].(map[string]any)
+	if a["spellId"] != float64(72) || a["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("tank did not Shield Bash the observed cast", out)
+	}
+}
