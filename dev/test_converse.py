@@ -5658,6 +5658,18 @@ class PeerBanterTests(unittest.TestCase):
             clock[0]=181;loop.tick()
             self.assertEqual(len(brain.histories),2) # A later elected interval may initiate, not another immediate reply.
 
+    def test_peer_banter_starts_without_the_owner_in_party_or_nearby(self):
+        # Joel watches the companions' party on a stream from another character.
+        clock=[0]
+        with patch.object(converse.time,'monotonic',side_effect=lambda:clock[0]):
+            loop,rpc,brain,controls=self.setup_social(reply=dict(text='Quiet halls tonight.',emote='NONE',action='NONE'))
+            controls.context=lambda:dict(party=rpc.group,observations=dict(owner=dict(present=False)))
+            rpc.group['members']=[m for m in rpc.group['members'] if m['guid']!='3']
+            loop.conversation_admission=lambda *a,**k:True # this class's fake RPC has no policy_source
+            clock[0]=400;loop.tick()
+            self.assertEqual(len(brain.histories),1)
+            self.assertEqual([m['channel'] for m in rpc.sent],['PARTY'])
+
     def test_default_disabled_and_initialization_require_real_party(self):
         for case in ('disabled','missing group','wrong core','wrong body','wrong chat','unknown group','offline peer','wrong self'):
             with self.subTest(case=case):

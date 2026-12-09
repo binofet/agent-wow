@@ -76,6 +76,8 @@ const (
 	BuddyActions_OnPacket_FullMethodName                = "/warcraftbuddy.actions.v1.BuddyActions/OnPacket"
 	BuddyActions_BeforeLogout_FullMethodName            = "/warcraftbuddy.actions.v1.BuddyActions/BeforeLogout"
 	BuddyActions_ResurrectOnce_FullMethodName           = "/warcraftbuddy.actions.v1.BuddyActions/ResurrectOnce"
+	BuddyActions_ActionBar_FullMethodName               = "/warcraftbuddy.actions.v1.BuddyActions/ActionBar"
+	BuddyActions_SetActionButtons_FullMethodName        = "/warcraftbuddy.actions.v1.BuddyActions/SetActionButtons"
 	BuddyActions_AcceptResurrection_FullMethodName      = "/warcraftbuddy.actions.v1.BuddyActions/AcceptResurrection"
 	BuddyActions_PickLock_FullMethodName                = "/warcraftbuddy.actions.v1.BuddyActions/PickLock"
 	BuddyActions_CreateItem_FullMethodName              = "/warcraftbuddy.actions.v1.BuddyActions/CreateItem"
@@ -156,6 +158,8 @@ type BuddyActionsClient interface {
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	BeforeLogout(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	ResurrectOnce(ctx context.Context, in *ResurrectOnceRequest, opts ...grpc.CallOption) (*State, error)
+	ActionBar(ctx context.Context, in *ActionBarRequest, opts ...grpc.CallOption) (*ActionBarState, error)
+	SetActionButtons(ctx context.Context, in *SetActionButtonsRequest, opts ...grpc.CallOption) (*ActionBarState, error)
 	AcceptResurrection(ctx context.Context, in *AcceptResurrectionRequest, opts ...grpc.CallOption) (*State, error)
 	PickLock(ctx context.Context, in *PickLockRequest, opts ...grpc.CallOption) (*State, error)
 	CreateItem(ctx context.Context, in *CreateItemRequest, opts ...grpc.CallOption) (*State, error)
@@ -733,6 +737,26 @@ func (c *buddyActionsClient) ResurrectOnce(ctx context.Context, in *ResurrectOnc
 	return out, nil
 }
 
+func (c *buddyActionsClient) ActionBar(ctx context.Context, in *ActionBarRequest, opts ...grpc.CallOption) (*ActionBarState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ActionBarState)
+	err := c.cc.Invoke(ctx, BuddyActions_ActionBar_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyActionsClient) SetActionButtons(ctx context.Context, in *SetActionButtonsRequest, opts ...grpc.CallOption) (*ActionBarState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ActionBarState)
+	err := c.cc.Invoke(ctx, BuddyActions_SetActionButtons_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyActionsClient) AcceptResurrection(ctx context.Context, in *AcceptResurrectionRequest, opts ...grpc.CallOption) (*State, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(State)
@@ -964,6 +988,8 @@ type BuddyActionsServer interface {
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	BeforeLogout(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	ResurrectOnce(context.Context, *ResurrectOnceRequest) (*State, error)
+	ActionBar(context.Context, *ActionBarRequest) (*ActionBarState, error)
+	SetActionButtons(context.Context, *SetActionButtonsRequest) (*ActionBarState, error)
 	AcceptResurrection(context.Context, *AcceptResurrectionRequest) (*State, error)
 	PickLock(context.Context, *PickLockRequest) (*State, error)
 	CreateItem(context.Context, *CreateItemRequest) (*State, error)
@@ -1155,6 +1181,12 @@ func (UnimplementedBuddyActionsServer) BeforeLogout(context.Context, *emptypb.Em
 }
 func (UnimplementedBuddyActionsServer) ResurrectOnce(context.Context, *ResurrectOnceRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ResurrectOnce not implemented")
+}
+func (UnimplementedBuddyActionsServer) ActionBar(context.Context, *ActionBarRequest) (*ActionBarState, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ActionBar not implemented")
+}
+func (UnimplementedBuddyActionsServer) SetActionButtons(context.Context, *SetActionButtonsRequest) (*ActionBarState, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetActionButtons not implemented")
 }
 func (UnimplementedBuddyActionsServer) AcceptResurrection(context.Context, *AcceptResurrectionRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AcceptResurrection not implemented")
@@ -2218,6 +2250,42 @@ func _BuddyActions_ResurrectOnce_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyActions_ActionBar_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ActionBarRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).ActionBar(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_ActionBar_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).ActionBar(ctx, req.(*ActionBarRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyActions_SetActionButtons_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetActionButtonsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).SetActionButtons(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_SetActionButtons_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).SetActionButtons(ctx, req.(*SetActionButtonsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyActions_AcceptResurrection_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(AcceptResurrectionRequest)
 	if err := dec(in); err != nil {
@@ -2750,6 +2818,14 @@ var BuddyActions_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ResurrectOnce",
 			Handler:    _BuddyActions_ResurrectOnce_Handler,
+		},
+		{
+			MethodName: "ActionBar",
+			Handler:    _BuddyActions_ActionBar_Handler,
+		},
+		{
+			MethodName: "SetActionButtons",
+			Handler:    _BuddyActions_SetActionButtons_Handler,
 		},
 		{
 			MethodName: "AcceptResurrection",
