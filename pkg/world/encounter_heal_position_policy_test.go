@@ -198,9 +198,8 @@ func TestUnknownRangeHealUsesCurrentNeedsAfterUnwrittenBusyResult(t *testing.T) 
 	if len(p.host.Outstanding()) != 0 {
 		t.Fatal("definite unsent result remained pending", p.host.Outstanding())
 	}
+	// A busy caster report is an observation, not a veto: the heal is pressed.
 	obs.Healing.Caster.Ready, obs.Spells["6063"].Ready, obs.Healing.Reason = false, false, "healing_caster_busy"
-	p.expectNoAction(observeSparseEncounter(t, p, obs))
-	obs.Healing.Caster.Ready, obs.Spells["6063"].Ready, obs.Healing.Reason = true, true, ""
 	heal()
 }
 

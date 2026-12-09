@@ -242,7 +242,10 @@ end
 local function usable_spell(obs, spell, capability)
     local observed = type(spell) == "number" and spell > 0 and spell <= 4294967295 and spell % 1 == 0 and
         (obs.spells or {})[tostring(spell)]
-    return observed and observed.known == true and observed.ready == true and
+    -- A heal's readiness flag folds in caster movement/cast bookkeeping; it is
+    -- an observation, not permission. Known and available is enough to press.
+    return observed and observed.known == true and
+        (observed.ready == true or capability == "heal" and observed.available == true) and
         (not obs.worldObservationRevision or observed.capability == capability)
 end
 

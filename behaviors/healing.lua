@@ -223,7 +223,9 @@ return {
     local view = observation
     observation, sequence = nil, nil
     if #frame.pending ~= 0 then return {} end
-    local target, rank = choose_cast(view, request_pending, false, input.stationary)
+    -- Caster readiness (movement, a pending cast) is an observation, never
+    -- permission to let a teammate die.
+    local target, rank = choose_cast(view, request_pending, true, input.stationary)
     if view.caster and view.caster.ready == true then request_pending = false end
     if not target then return {} end
     -- Proposal metadata is not an outcome ledger. The session retains every

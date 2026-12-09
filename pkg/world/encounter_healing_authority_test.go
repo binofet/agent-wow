@@ -11,7 +11,7 @@ import (
 )
 
 func TestEncounterLuaHealingSelfSoloAndObservedNonpartyAlly(t *testing.T) {
-	for _, mode := range []string{"solo_self", "nonparty", "dead_owner", "control_recovers", "disabled_legacy_healing"} {
+	for _, mode := range []string{"solo_self", "nonparty", "dead_owner", "busy_caster", "disabled_legacy_healing"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := newFallbackPolicyTest(t, ""), positionedHealObservation()
 			obs.Healing.HostOwned = false
@@ -30,10 +30,10 @@ func TestEncounterLuaHealingSelfSoloAndObservedNonpartyAlly(t *testing.T) {
 				owner := fallbackPlayer(fallbackLeader)
 				owner.Alive = proto.Bool(false)
 				obs.Players[fallbackGUID(fallbackLeader)] = owner
-			case "control_recovers":
-				obs.Healing.Caster.Ready = false
-				p.expectNoAction(observeSparseEncounter(t, p, obs))
-				obs.Healing.Caster.Ready = true
+			case "busy_caster":
+				// Movement/cast bookkeeping is an observation, never permission
+				// to leave an injured teammate unhealed.
+				obs.Healing.Caster.Ready, obs.Healing.Reason = false, "healing_caster_busy"
 			}
 			action, _ := p.decide(observeSparseEncounter(t, p, obs)).Output["action"].(map[string]any)
 			if action["capability"] != "heal" || action["targetGuid"] != want {
