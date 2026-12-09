@@ -1,0 +1,78 @@
+package world
+
+import (
+	"context"
+	"testing"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"google.golang.org/protobuf/proto"
+)
+
+// The Dire Maul entrance tactic: hold in the cubby until one chosen patrol
+// member walks into range of the firing point while its companions are far
+// away, then run the ordinary ranged pull back to the cubby anchor.
+func TestRangedPullAmbushWaitsForThePatrolInRangeAndAwayFromItsCompanions(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
+	self := o.Players["4"]
+	self.ClassKnown, self.ClassId = true, 1
+	self.PositionRevision = 11
+	self.GroundRunSpeed = proto.Float32(7)
+	o.Navigation.BodyMovementSupported, o.Navigation.CreatureClearancesSupported = true, true
+	o.Spells["355"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, MaxRange: 30}
+	patrol := o.Targets[fallbackGUID(fallbackNPC)]
+	patrol.X = 50 // 36 yards from the firing point at (14,10,10)
+	const companion = 9001
+	addFallbackTarget(o, companion, 0, 1000)
+	pair := o.Targets[fallbackGUID(companion)]
+	pair.X, pair.Y, pair.Z = 20, 10, 10
+	p.decide(observeSparseEncounter(t, p, o)) // Own stopped anchor witness.
+	waitTaskCommand(t, p, map[string]any{"task": "ranged_pull", "id": "ambush", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 355,
+		"anchor":      map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10},
+		"firingPoint": map[string]any{"x": 14, "y": 10, "z": 10},
+		"ambush":      map[string]any{"triggerYards": 25, "avoidGuids": []any{fallbackGUID(companion)}, "avoidYards": 30}})
+	phase := func(want string) {
+		t.Helper()
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		task, _ := out["task"].(map[string]any)
+		if task["phase"] != want || out["action"] != nil {
+			t.Fatal("ambush phase", want, out)
+		}
+	}
+	phase("waiting_for_patrol_position") // No fresh position is not "in range".
+	patrol.PositionAgeMs, pair.PositionAgeMs = proto.Uint64(400), proto.Uint64(400)
+	phase("waiting_for_patrol_in_range")
+	patrol.X = 30 // 16 yards out, but its companion is 6 yards from the firing point.
+	phase("waiting_for_patrol_separation")
+	// The held ambush survives a policy reload with its own state.
+	if _, err := p.host.Reload(context.Background(), rangedRouteSource(t, "local encounter_intent={role='tank'}\n")+"\n-- ambush reload", p.host.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	phase("waiting_for_patrol_separation")
+	pair.X = 80
+	d := pullAction(t, p, o, "movement_owner")
+	if a := d.Output["action"].(map[string]any); a["owner"] != "task:ambush" || a["mode"] != "acquire" {
+		t.Fatal("fired ambush did not start the ordinary outbound pull", d.Output)
+	}
+	if ambush := d.Output["task"].(map[string]any)["ambush"].(map[string]any); ambush["fired"] != true {
+		t.Fatal("ambush did not record its firing", d.Output)
+	}
+}
+
+func TestRangedPullAmbushRejectsMalformedRequests(t *testing.T) {
+	for _, ambush := range []map[string]any{
+		{"triggerYards": 0},
+		{"triggerYards": 25, "avoidGuids": []any{fallbackGUID(fallbackNPC)}, "avoidYards": 30}, // Avoiding the target itself.
+		{"triggerYards": 25, "avoidGuids": []any{"9001"}},                                     // No avoid distance.
+	} {
+		p, o := newRangedRoutePolicy(t, ""), pullBackObservation()
+		o.Players["4"].PositionRevision = 11
+		o.Navigation.BodyMovementSupported = true
+		p.decide(observeSparseEncounter(t, p, o))
+		waitTaskCommand(t, p, map[string]any{"task": "ranged_pull", "id": "ambush", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 355,
+			"anchor": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10},
+			"ambush": ambush})
+		if task, _ := p.decide(observeSparseEncounter(t, p, o)).Output["task"].(map[string]any); task != nil && task["id"] == "ambush" && task["phase"] != "rejected" {
+			t.Fatal("accepted malformed ambush", ambush, task)
+		}
+	}
+}
