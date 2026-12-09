@@ -652,6 +652,16 @@ local function decide_encounter(frame)
         out.phase = targets[queue.focusGuid] and targets[queue.focusGuid].engaged==true and
             (fallback and "engaged_defense" or "engaged_focus") or "future_pull_focus"
     end
+    -- A tank may redirect only its own swing and approach to an engaged enemy
+    -- that is attacking an ally. The shared queue and kill order are unchanged.
+    if out.focusGuid and intent.role=="tank" and classes and classes.threat_focus then
+        local loose=classes.threat_focus(frame,obs,out.focusGuid,queue.queue,movement and movement.current_pose)
+        local row=loose and targets[loose]
+        if loose~=out.focusGuid and row and row.engaged==true and not row.protected then
+            out.tankThreatFocus={targetGuid=loose,killFocusGuid=out.focusGuid}
+            out.focusGuid=loose
+        end
+    end
     local control = not fallback and leader_alive and marked.phase == "apply_control" and marked.control
 
     local self = players[obs.selfGuid]
