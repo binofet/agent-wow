@@ -146,14 +146,14 @@ type eventFeed struct {
 	lootAfter   uint64
 	lootReady   bool
 
-	legacyOffers   map[uint64]bool
-	legacyVotes    map[string]bool
-	legacyResults  map[uint64]bool
-	legacyMoney    uint64
-	legacyItems    []string
-	legacyReady    bool
-	legacyNextRoll time.Time
-	itemNames      map[uint32]feedItem
+	legacyOffers  map[uint64]bool
+	legacyEntries map[uint64]uint32
+	legacyVotes   map[string]bool
+	legacyResults map[uint64]bool
+	legacyMoney   uint64
+	legacyItems   []string
+	legacyReady   bool
+	itemNames     map[uint32]feedItem
 
 	names     map[uint64]string
 	namesRead time.Time
@@ -487,10 +487,19 @@ func (f *eventFeed) pollLegacyLoot(ctx context.Context) []string {
 	first := !f.legacyReady
 	if first {
 		f.legacyOffers, f.legacyVotes, f.legacyResults = map[uint64]bool{}, map[string]bool{}, map[uint64]bool{}
+		f.legacyEntries = map[uint64]uint32{}
 	}
-	// rolls also reads world and equipment facts. Poll it less often.
-	if time.Now().After(f.legacyNextRoll) {
-		f.legacyNextRoll = time.Now().Add(1500 * time.Millisecond)
+	// Companions often vote within a second, so read offers on every tick.
+	var results feedRollResults
+	resultsOK := f.b.read(ctx, "buddy-inventory.roll_results", &results) == nil
+	if resultsOK {
+		for _, r := range results.Results {
+			if len(f.legacyEntries) < 4096 {
+				f.legacyEntries[r.RollGUID] = r.ItemEntry
+			}
+		}
+	}
+	{
 		var rolls feedRollState
 		if f.b.read(ctx, "buddy-inventory.rolls", &rolls) == nil {
 			for _, m := range rolls.Metadata {
@@ -498,9 +507,10 @@ func (f *eventFeed) pollLegacyLoot(ctx context.Context) []string {
 					f.itemNames[m.ItemID] = feedItem{m.Name, m.Quality}
 				}
 			}
-			offers := map[uint64]uint32{}
 			for _, o := range rolls.Offers {
-				offers[o.RollGUID] = o.ItemEntry
+				if len(f.legacyEntries) < 4096 {
+					f.legacyEntries[o.RollGUID] = o.ItemEntry
+				}
 				if !f.legacyOffers[o.RollGUID] {
 					f.legacyOffers[o.RollGUID] = true
 					if !first {
@@ -518,15 +528,14 @@ func (f *eventFeed) pollLegacyLoot(ctx context.Context) []string {
 					continue
 				}
 				item := "an item"
-				if entry, ok := offers[r.RollGUID]; ok {
+				if entry, ok := f.legacyEntries[r.RollGUID]; ok {
 					item = f.item(entry, 1, "", 0)
 				}
 				lines = append(lines, colored(feedColorRoll, f.b.character.Name+" has selected "+choiceLabel(r.Choice)+" for: "+item))
 			}
 		}
 	}
-	var results feedRollResults
-	if f.b.read(ctx, "buddy-inventory.roll_results", &results) == nil {
+	if resultsOK {
 		f.refreshNames(ctx)
 		for _, r := range results.Results {
 			if f.legacyResults[r.RollGUID] {
