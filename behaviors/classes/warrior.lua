@@ -158,6 +158,23 @@ local function pack_choices(obs, self, focus, targets, current_pose)
  -- kill-order target is one of them: that is how a tank holds a second add.
  return clap_safe and (clap_count>=2 or loose_in_clap),cleave_safe and cleave_secondary,travel
 end
+-- Engaged enemies within the shouts' 10 yards that are on an ally, not on the tank.
+local function loose_near(obs,self,current_pose)
+ local origin=current_pose and current_pose(self) or self
+ local ox,oy,oz=number(origin and origin.x),number(origin and origin.y),number(origin and origin.z)
+ if not ox or not oy or not oz then return 0 end
+ local n=0
+ for guid,e in pairs(obs.engagement or {}) do
+  local npc=(obs.targets or {})[guid]
+  local v=type(e)=='table' and e.victimGuid
+  if npc and npc.present==true and npc.alive==true and v and v~=obs.selfGuid and (obs.players or {})[v] then
+   local p=current_pose and current_pose(npc) or npc
+   local x,y,z=number(p and p.x),number(p and p.y),number(p and p.z)
+   if x and y and z and (x-ox)^2+(y-oy)^2+(z-oz)^2<=100 then n=n+1 end
+  end
+ end
+ return n
+end
 local function cast_slot(family)
  if family==845 or family==78 then return 'swing' end
  if family==6343 then return 'clap' end
@@ -202,6 +219,9 @@ end
 M.tuning.threat_walk_yards=10
 M.tuning.threat_floor_yards=8
 M.tuning.taunt_settle_ms=4000
+M.tuning.challenging_shout_loose=2
+M.tuning.demoralizing_refresh_ms=25000
+M.tuning.interrupt_min_remaining_ms=300
 -- Round up adds: when an engaged enemy is attacking an ally beyond Cleave's
 -- reach and Taunt cannot peel it now, the tank's own focus goes to the nearest one so it walks over,
 -- swings and taunts. Once the add is within clap range the shared focus returns
@@ -294,7 +314,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
    -- Yield to the existing approach/face actuator instead of repeatedly
    -- sending an in-range weapon ability while turned away.
   end
-  if (family==23922 or family==20243 or family==2565) and not shield(obs) then return end
+  if (family==23922 or family==20243 or family==2565 or family==72) and not shield(obs) then return end
   if family==5308 and (target.healthKnown~=true or (target.maxHealth or 0)<=0 or target.health>(target.maxHealth*0.20)) then return end
   -- The rage reserve protects Shield Slam/Revenge from Heroic Strike. Cleave is
   -- only chosen for a pack, where its threat on the second target matters.
@@ -338,7 +358,21 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  local clap,cleave,travel
  if tank then
   clap,cleave,travel=pack_choices(obs,self,focus,targets,current_pose)
-  if clap then local a=action(6343,true);if a then return a end end
+  -- Shield Bash the focus's observed cast while it still has time to run.
+  local cast=focus.activeCast
+  if type(cast)=='table' and (number(cast.remainingMs) or 0)>=M.tuning.interrupt_min_remaining_ms then
+   local a=action(72);if a then return a end
+  end
+  if clap then
+   -- Two or more enemies around the tank are on allies and Taunt cannot
+   -- answer now: Challenging Shout takes them all for its duration.
+   if loose_near(obs,self,current_pose)>=M.tuning.challenging_shout_loose and not rank(obs,355,now) then
+    local a=action(1161,true);if a then return a end
+   end
+   local a=action(6343,true);if a then return a end
+   -- Demoralizing Shout puts threat on every enemy around the tank.
+   a=action(1160,true);if a then return a end
+  end
  end
  for _,family in ipairs(M.profiles[spec]) do
   if family==78 and cleave then local a=action(845,false,travel);if a then return a end end
@@ -367,6 +401,7 @@ function M.commit(action)
   -- Do not overwrite an existing Rend on every global cooldown when its
   -- observation arrives late; this is policy refresh timing, not effect proof.
   if p.family==772 then delay=math.max(delay,15000) end
+  if p.family==1160 then delay=math.max(delay,M.tuning.demoralizing_refresh_ms) end
   if p.family==355 then state.lastTauntAt=p.now end
   state.cooldowns[tostring(p.family)]=p.now+delay
   state.gcdUntil=math.max(state.gcdUntil or 0,p.now+(number(p.row.globalCooldownMs) or 0))
