@@ -354,3 +354,25 @@ func TestEncounterFreshHealKeepsOlderUnknownAndRejectsLateReceiptRebinding(t *te
 		t.Fatal("retired original result was accepted for a newer heal", err)
 	}
 }
+
+// Arlen let the tank die while one unconfirmed approach stayed pending: no
+// earlier pending or UNKNOWN action may fence a new heal press.
+func TestPendingUnconfirmedApproachNeverBlocksAHeal(t *testing.T) {
+	p, obs := newFallbackPolicyTest(t, ""), positionedHealObservation()
+	obs.Healing.Patients[0].Distance = proto.Float64(45)
+	approach := p.decide(observeSparseEncounter(t, p, obs))
+	if a, _ := approach.Output["action"].(map[string]any); a["capability"] != "approach_target" {
+		t.Fatal("out-of-range patient did not start an approach", approach.Output)
+	}
+	if _, err := p.host.ReserveAction(approach); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.host.Outstanding()) != 1 {
+		t.Fatal("approach is not pending", p.host.Outstanding())
+	}
+	obs.Healing.Patients[0].Distance = proto.Float64(10) // Outcome never confirmed.
+	action, _ := p.decide(observeSparseEncounter(t, p, obs)).Output["action"].(map[string]any)
+	if action["capability"] != "heal" || action["targetGuid"] != "8" {
+		t.Fatal("pending approach blocked the heal", action)
+	}
+}

@@ -222,7 +222,7 @@ return {
     -- A transport or effect receipt cannot make a consumed snapshot fresh.
     local view = observation
     observation, sequence = nil, nil
-    if #frame.pending ~= 0 then return {} end
+    -- No earlier pending or UNKNOWN action may block a new heal press.
     -- Caster readiness (movement, a pending cast) is an observation, never
     -- permission to let a teammate die.
     local target, rank = choose_cast(view, request_pending, true, input.stationary)
