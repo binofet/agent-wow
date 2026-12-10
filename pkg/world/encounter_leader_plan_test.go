@@ -155,7 +155,8 @@ func TestLeaderPlanFiringPointAvoidsEveryObservedAggroRange(t *testing.T) {
 		t.Fatalf("want a ranged_pull from a firing point: %+v", out)
 	}
 	x, y := fp["x"].(float64), fp["y"].(float64)
-	if d := math.Hypot(x-55, y-10); d < 23 || d > 29.5 {
+	// Shoot's 30 yd plus both default 1.5 yd combat reaches, less a 0.5 yd margin.
+	if d := math.Hypot(x-55, y-10); d < 23 || d > 32.5 {
 		t.Fatalf("firing point %v,%v is %.1f yd from the target", x, y, d)
 	}
 	for i := 0; i <= 40; i++ {
@@ -285,5 +286,32 @@ func TestLeaderPlanCancelSendsAbort(t *testing.T) {
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if plan := planOf(t, out); plan["result"] != "canceled" {
 		t.Fatalf("want the plan cancelled: %+v", out)
+	}
+}
+
+// A target on a ledge 25 yd above is out of aggro range of the floor below but
+// in shot range of it; a dry run reports the floor firing point and stops.
+func TestLeaderPlanDryRunFindsAFloorFiringPointForALedgeTarget(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "ledge", "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 45, 10, 35
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["action"] != nil {
+		t.Fatalf("a dry run pressed something: %+v", out)
+	}
+	plan := planOf(t, out)
+	history, _ := plan["history"].([]any)
+	if plan["result"] != "dry_run" || len(history) == 0 {
+		t.Fatalf("want a finished dry run: %+v", out)
+	}
+	report := history[len(history)-1].(map[string]any)
+	points, _ := report["firingPoints"].([]any)
+	if len(points) == 0 {
+		t.Fatalf("no firing point for a ledge target in range of the floor: %+v", report)
+	}
+	fp := points[0].(map[string]any)
+	x, y, z := fp["x"].(float64), fp["y"].(float64), fp["z"].(float64)
+	if z != 10 || math.Sqrt((x-45)*(x-45)+(y-10)*(y-10)+25*25) > 32.5 || math.Hypot(x-10, y-10) > 29 {
+		t.Fatalf("firing point %v,%v,%v is out of shot range or off the anchor's floor", x, y, z)
 	}
 }

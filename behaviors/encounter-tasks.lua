@@ -1303,10 +1303,17 @@ end
 -- that cannot be made sends abort|id. Signals are distinct presses; a lost
 -- receipt is recorded, never replayed. The plan never moves the anchor: a new
 -- plan names a new one.
-M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_max=29.5,lane_yards=29,
-    shot_dz=4,floor_dz=8,aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,max_attempts=2,
-    mark_icon=8,response_yards=30,area_yards=40,max_pulls=40,history=12}
+M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,max_attempts=2,
+    mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
+local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
+-- A sphere of radius r around p cut by the horizontal plane at height z.
+local function floor_radius(p,r,z)
+    local dz=math.abs(p.z-z)
+    if dz>=r then return end
+    return math.sqrt(r*r-dz*dz)
+end
 local function plan_aggro(npc,level)
     local l=npc.levelKnown==true and number(npc.level) and npc.level or level
     return math.min(45,math.max(5,M.plan_tuning.aggro_base+(l-level)))+M.plan_tuning.aggro_margin
@@ -1319,7 +1326,7 @@ function plan_request(v)
     local p={id=v.id,kind=v.task,spellId=v.spellId,stage="gather",serial=0,pulls=0,attempts={},skipped={},history={},
         sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,anchor={x=a.x,y=a.y,z=a.z},
         icon=v.markIcon==nil and T.mark_icon or v.markIcon,responseYards=v.responseYards or T.response_yards,exclude={},
-        settleMs=v.settleMs==nil and T.settle_ms or v.settleMs}
+        settleMs=v.settleMs==nil and T.settle_ms or v.settleMs,dryRun=v.dryRun==true or nil}
     if p.icon~=0 and not (uint32(p.icon) and p.icon<=8) or not number(p.responseYards) or p.responseYards<=0 or p.responseYards>40 or
        not number(p.settleMs) or p.settleMs<0 or p.settleMs>10000 then return end
     if v.excludeEntries~=nil then
@@ -1386,8 +1393,8 @@ local function choose_target(plan,obs)
     for g,npc in pairs(obs.targets or {}) do
         local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
             npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
-        if p and math.abs(p.z-plan.anchor.z)<=T.shot_dz then
-            local d=flat(p,plan.anchor)
+        if p then
+            local d=dist3(p,plan.anchor)
             if d<=plan.areaYards and (not bestd or d<bestd) then best,bestd=g,d end
         end
     end
@@ -1395,41 +1402,52 @@ local function choose_target(plan,obs)
     return best
 end
 -- Firing points: the anchor itself when the target is in shot range, else ring
--- points inside shot range and outside the target's aggro, whose straight walk
--- from the anchor avoids every observed creature's aggro circle. Pack members
--- (near the target) get at least the target's radius. The navmesh route is
--- checked by ranged_pull against the same circles.
+-- points on the anchor's floor inside shot range and outside the target's
+-- aggro range, whose straight walk from the anchor avoids every observed
+-- creature's aggro range. Shot range and aggro are 3D: a creature on a ledge
+-- above is cut by the floor plane into a smaller circle, or none. Shot range
+-- adds both combat reaches, as the realm does. Pack members (near the target)
+-- get at least the target's radius. ranged_pull checks the navmesh route
+-- against the same circles.
 local function firing_points(plan,obs,target)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
-    local npc=obs.targets[target];local tp=position(npc,obs.mapId)
-    if math.abs(tp.z-plan.anchor.z)>T.shot_dz then return nil,"target_on_another_floor" end
+    local npc=obs.targets[target];local tp=position(npc,obs.mapId);local z=plan.anchor.z
+    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
+    local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
+    local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
+    local lane=(M.tuning.ranged_pull_lane_yards or T.lane_yards+1)-1
     local rt=plan_aggro(npc,level)
     local zones={}
     for g,other in pairs(obs.targets or {}) do
         local p=g~=target and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
-        if p and math.abs(p.z-tp.z)<=T.floor_dz then
+        if p then
             local r=plan_aggro(other,level)
-            if flat(p,tp)<=T.pack_yards then r=math.max(r,rt) end
-            if flat(p,plan.anchor)>=r then zones[#zones+1]={x=p.x,y=p.y,r=r-.5} end
+            if dist3(p,tp)<=T.pack_yards then r=math.max(r,rt) end
+            local fr=floor_radius(p,r,z)
+            if fr and flat(p,plan.anchor)>=fr then zones[#zones+1]={x=p.x,y=p.y,r=fr-.5} end
         end
     end
-    local all={{x=tp.x,y=tp.y,r=rt-.5}}
-    for _,z in ipairs(zones) do all[#all+1]=z end
+    local all={}
+    local trf=floor_radius(tp,rt,z)
+    if trf then all[1]={x=tp.x,y=tp.y,r=trf-.5} end
+    for _,q in ipairs(zones) do all[#all+1]=q end
     local out={}
-    if flat(tp,plan.anchor)<=T.shot_max then out[1]={anchor=true,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z} end
-    if rt>T.shot_max-.5 then
-        if #out==0 then return nil,"target_aggro_exceeds_shot_range" end
+    if dist3(tp,plan.anchor)<=shot then out[1]={anchor=true,x=plan.anchor.x,y=plan.anchor.y,z=z} end
+    local hmax=floor_radius(tp,shot,z)
+    local hmin=(trf or 0)+.5
+    if not hmax or hmax-.5<hmin then
+        if #out==0 then return nil,"no_floor_point_in_shot_range_outside_aggro" end
         return out,nil,all
     end
     local ring={}
     for step=0,35 do
         local ang=step*3.141592653589793/18
-        for _,r in ipairs({rt+.5,(rt+T.shot_max)/2,T.shot_max-.5}) do
-            local q={x=tp.x+r*math.cos(ang),y=tp.y+r*math.sin(ang),z=plan.anchor.z}
-            if flat(q,plan.anchor)<=T.lane_yards and not avoid_hit(plan.anchor,q,all) then
-                ring[#ring+1]={x=q.x,y=q.y,z=q.z,d=flat(q,plan.anchor)};break
+        for _,r in ipairs({hmax-.5,(hmin+hmax)/2,hmin}) do
+            local q={x=tp.x+r*math.cos(ang),y=tp.y+r*math.sin(ang),z=z}
+            if flat(q,plan.anchor)<=lane and not avoid_hit(plan.anchor,q,all) then
+                ring[#ring+1]={x=q.x,y=q.y,z=z,d=flat(q,plan.anchor)};break
             end
         end
     end
@@ -1551,7 +1569,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         plan.unready=who and {guid=who,reason=why} or nil
-        if who then return wait("waiting_for_party_ready") end
+        if who and not plan.dryRun then return wait("waiting_for_party_ready") end
         local target,reason=choose_target(plan,obs)
         if not target then plan_end(plan,reason);return end
         local points,why2,zones=firing_points(plan,obs,target)
@@ -1562,6 +1580,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
             if plan.targetGuid then plan.endReason=why2;plan.stage="end" end
             return wait(why2)
+        end
+        if plan.dryRun then
+            plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})
+            plan.current=nil;plan_end(plan,"dry_run");return
         end
         plan_note(plan,{event="pull_planned",targetGuid=target,points=#points})
         if plan.icon~=0 then next_signal(plan,"announce","set_raid_mark",{icon=plan.icon,targetGuid=target})
