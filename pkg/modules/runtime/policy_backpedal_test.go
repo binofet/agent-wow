@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"encoding/binary"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -29,7 +30,16 @@ func TestPolicyBackpedalStepMapsLandingAndAdmitsOnlyItsBackwardStart(t *testing.
 				}
 				in := instanceEntryIncoming(ctx)
 				w := x.m.modulePacketWriter(friendlyEncounterSession, actionsModule)
-				err := w(in, opcode.MSGMoveStartBackward, policyMovementPacket(22))
+				// The actuator's real backward packets carry MOVEMENTFLAG_BACKWARD (0x2).
+				backward := func(guid uint64, flags uint32) []byte {
+					b := policyMovementPacket(guid)
+					binary.LittleEndian.PutUint32(b[2:], flags)
+					return b
+				}
+				if err := w(in, opcode.MSGMoveStartBackward, backward(22, 0x3)); !modcb.PacketWasNotDispatched(err) {
+					t.Fatal("backward and forward flags together", err)
+				}
+				err := w(in, opcode.MSGMoveStartBackward, backward(22, 0x2))
 				if mode == "backpedal" && err != nil {
 					t.Fatal("backpedal START_BACKWARD refused", err)
 				}
@@ -38,6 +48,13 @@ func TestPolicyBackpedalStepMapsLandingAndAdmitsOnlyItsBackwardStart(t *testing.
 				}
 				if err := w(in, opcode.MSGMoveStartBackward, policyMovementPacket(23)); !modcb.PacketWasNotDispatched(err) {
 					t.Fatal("another body's START_BACKWARD", err)
+				}
+				if mode == "backpedal" {
+					if err := w(in, opcode.MSGMoveHeartbeat, backward(22, 0x2)); err != nil {
+						t.Fatal("moving backpedal heartbeat refused", err)
+					}
+				} else if err := w(in, opcode.MSGMoveHeartbeat, backward(22, 0x2)); !modcb.PacketWasNotDispatched(err) {
+					t.Fatal("ordinary body step wrote a backward heartbeat", err)
 				}
 				if err := w(in, opcode.MSGMoveStop, policyMovementPacket(22)); err != nil {
 					t.Fatal("own STOP", err)
