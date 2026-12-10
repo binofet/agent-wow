@@ -97,7 +97,7 @@ func TestPartyMessagesReachObservationOnlyFromCurrentMembersAndExpire(t *testing
 	members := s.onlineHealingGroup(f.party.Group)
 	got := s.partyMessagesLocked(members, s.now())
 	s.mu.Unlock()
-	if len(got) != 1 || got[0].SenderGuid != 3 || got[0].Body != "pull|p1|hold" || got[0].Sequence != 1 {
+	if len(got) != 1 || got[0].SenderGuid != 3 || got[0].Body != "pull|p1|hold" || got[0].Sequence != 1 || len(got[0].Fields) != 3 || got[0].Fields[2] != "hold" {
 		t.Fatalf("observed messages %+v", got)
 	}
 	advance(partyMessageMaxAge + time.Second)

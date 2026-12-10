@@ -1520,9 +1520,11 @@ type PartyAddonMessage struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	SenderGuid uint64                 `protobuf:"varint,1,opt,name=sender_guid,json=senderGuid,proto3" json:"sender_guid,omitempty"`
 	// Local receive order within this module epoch.
-	Sequence      uint64 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
-	Body          string `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
-	AgeMs         uint32 `protobuf:"varint,4,opt,name=age_ms,json=ageMs,proto3" json:"age_ms,omitempty"`
+	Sequence uint64 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	Body     string `protobuf:"bytes,3,opt,name=body,proto3" json:"body,omitempty"`
+	AgeMs    uint32 `protobuf:"varint,4,opt,name=age_ms,json=ageMs,proto3" json:"age_ms,omitempty"`
+	// The body split on '|' (the sandboxed policy has no string slicing).
+	Fields        []string `protobuf:"bytes,5,rep,name=fields,proto3" json:"fields,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1583,6 +1585,13 @@ func (x *PartyAddonMessage) GetAgeMs() uint32 {
 		return x.AgeMs
 	}
 	return 0
+}
+
+func (x *PartyAddonMessage) GetFields() []string {
+	if x != nil {
+		return x.Fields
+	}
+	return nil
 }
 
 // Normal client UI selection only; does not change the Lua combat queue.
@@ -16404,13 +16413,14 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\tself_guid\x18\x02 \x01(\x04R\bselfGuid\x12\x19\n" +
 	"\bvisit_id\x18\x03 \x01(\x04R\avisitId\x12+\n" +
 	"\x11transport_written\x18\x04 \x01(\bR\x10transportWritten\x12\x14\n" +
-	"\x05phase\x18\x05 \x01(\tR\x05phase\"{\n" +
+	"\x05phase\x18\x05 \x01(\tR\x05phase\"\x93\x01\n" +
 	"\x11PartyAddonMessage\x12\x1f\n" +
 	"\vsender_guid\x18\x01 \x01(\x04R\n" +
 	"senderGuid\x12\x1a\n" +
 	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12\x12\n" +
 	"\x04body\x18\x03 \x01(\tR\x04body\x12\x15\n" +
-	"\x06age_ms\x18\x04 \x01(\rR\x05ageMs\"\xbd\x01\n" +
+	"\x06age_ms\x18\x04 \x01(\rR\x05ageMs\x12\x16\n" +
+	"\x06fields\x18\x05 \x03(\tR\x06fields\"\xbd\x01\n" +
 	"\x13SelectTargetRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +

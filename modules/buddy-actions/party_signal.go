@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"strings"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -109,7 +110,7 @@ func (s *Service) partyMessagesLocked(members map[uint64]bool, now time.Time) []
 		if _, member := members[m.sender]; !member {
 			continue
 		}
-		out = append(out, &actionsv1.PartyAddonMessage{SenderGuid: m.sender, Sequence: m.sequence, Body: m.body, AgeMs: uint32(age.Milliseconds())})
+		out = append(out, &actionsv1.PartyAddonMessage{SenderGuid: m.sender, Sequence: m.sequence, Body: m.body, AgeMs: uint32(age.Milliseconds()), Fields: strings.Split(m.body, "|")})
 	}
 	return out
 }

@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-è¸
+®¸
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -1123,13 +1123,14 @@ session_id (	R	sessionId
 	self_guid (RselfGuid
 visit_id (RvisitId+
 transport_written (RtransportWritten
-phase (	Rphase"{
+phase (	Rphase"ì
 PartyAddonMessage
 sender_guid (R
 senderGuid
 sequence (Rsequence
 body (	Rbody
-age_ms (RageMs"Ω
+age_ms (RageMs
+fields (	Rfields"Ω
 SelectTargetRequest
 
 session_id (	R	sessionId
