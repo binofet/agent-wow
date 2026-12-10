@@ -113,7 +113,9 @@ class SpellInvocationPolicyTests(unittest.TestCase):
         obs=self.support_obs('far_heal')
         waiting=self.run_policy([self.encounter_event(obs),self.spell_request()],
             pending=[dict(action_id='71',outcome='unknown')],composed=True)
-        self.assertNotIn('action',waiting['output'])
+        # A pending UNKNOWN press no longer fences the automatic heal (#618); the owner's
+        # spell stays retained and is not issued until the native cast settles.
+        self.assertNotEqual((waiting['output'].get('action') or {}).get('capability'),'cast_spell')
         task=waiting['checkpoint']['data']['spellInvocation']['data']['current']
         self.assertFalse(task.get('issued',False))
         settled=dict(kind='action_result',sequence='4',receipt=dict(action_id='71',outcome='settled_unverified',
@@ -126,7 +128,8 @@ class SpellInvocationPolicyTests(unittest.TestCase):
             payload=dict(capability='cast_spell',spell_id=21084,policy_request_id='spell:cast:owner-seal')))
         held=self.run_policy([unknown,self.encounter_event(obs,'7')],checkpoint=chosen['checkpoint'],
             pending=[dict(action_id='72',outcome='unknown')],composed=True,sequence='7')
-        self.assertNotIn('action',held['output'])
+        # The UNKNOWN owner spell is never replayed; an automatic heal may still press (#618).
+        self.assertNotEqual((held['output'].get('action') or {}).get('capability'),'cast_spell')
         current=held['checkpoint']['data']['spellInvocation']['data']['current']
         self.assertTrue(current['issued']);self.assertEqual(current['phase'],'outcome_unknown')
 
