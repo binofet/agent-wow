@@ -118,7 +118,7 @@ func TestEncounterTemporaryWaitAllowsHealingRouteRecovery(t *testing.T) {
 }
 
 func TestEncounterTemporaryWaitReleasesOnArrivalAndNeverReplaysRetiredIntent(t *testing.T) {
-	for _, reason := range []string{"pull_arrived", "canceled", "visit_changed", "dead"} {
+	for _, reason := range []string{"pull_arrived", "owner_rooted_join", "canceled", "visit_changed", "dead"} {
 		t.Run(reason, func(t *testing.T) {
 			p, obs := beginWaitTask(t)
 			switch reason {
@@ -127,6 +127,14 @@ func TestEncounterTemporaryWaitReleasesOnArrivalAndNeverReplaysRetiredIntent(t *
 				npc := obs.Targets[fallbackGUID(fallbackNPC)]
 				npc.X, npc.Y, npc.Z = 15, 10, 10
 				obs.ObservedOwnerFocus = fallbackNPC
+			case "owner_rooted_join":
+				// The owner is rooted (Entangling Roots 28858, undispellable)
+				// far short of the anchor while his pull is engaged on him.
+				addFallbackTarget(obs, fallbackNPC, 3, 500)
+				npc := obs.Targets[fallbackGUID(fallbackNPC)]
+				npc.X, npc.Y, npc.Z = 60, 10, 10
+				obs.Support = &actionsv1.EncounterSupport{PlayerAuras: []*actionsv1.PlayerAuras{{TargetGuid: 3, Complete: true,
+					Auras: []*actionsv1.ObservedAura{{Slot: 8, SpellId: 28858, Negative: true, MetadataKnown: true, Revision: 1, AuraTypes: []uint32{26, 3}}}}}}
 			case "canceled":
 				waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "pull-1"})
 			case "visit_changed":
@@ -151,6 +159,20 @@ func TestEncounterTemporaryWaitReleasesOnArrivalAndNeverReplaysRetiredIntent(t *
 				t.Fatal("late old intent reactivated a completed task", out)
 			}
 		})
+	}
+}
+
+func TestEncounterTemporaryWaitHoldsForFarPullWithoutOwnerRoot(t *testing.T) {
+	p, obs := beginWaitTask(t)
+	addFallbackTarget(obs, fallbackNPC, 3, 500)
+	npc := obs.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 60, 10, 10
+	// A harmless or positive aura on the owner is not a root.
+	obs.Support = &actionsv1.EncounterSupport{PlayerAuras: []*actionsv1.PlayerAuras{{TargetGuid: 3, Complete: true,
+		Auras: []*actionsv1.ObservedAura{{Slot: 1, SpellId: 5302, Positive: true, MetadataKnown: true, Revision: 1, AuraTypes: []uint32{26}}}}}}
+	out := p.decide(observeSparseEncounter(t, p, obs)).Output
+	if out["action"] != nil || out["task"].(map[string]any)["phase"] != "waiting_for_owner_pull" {
+		t.Fatal("unrooted owner pull released the hold", out)
 	}
 }
 
