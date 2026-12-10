@@ -16,10 +16,14 @@ _loader=importlib.machinery.SourceFileLoader('party_mana_runtime',str(ROOT/'dev/
 _spec=importlib.util.spec_from_loader(_loader.name,_loader)
 runtime=importlib.util.module_from_spec(_spec)
 _loader.exec_module(runtime)
-MIRA=8087
-MIRA_GUID=4
-OWNER_GUID=3
-RECIPIENTS={8086:1,8402:8}
+import os as _os
+# Party wiring comes from the environment so the worker runs for any party;
+# the defaults are the original realm's party.
+MIRA=int(_os.environ.get('MANA_SUPPLY_MAGE_PORT','8087'))
+MIRA_GUID=int(_os.environ.get('MANA_SUPPLY_MAGE_GUID','4'))
+OWNER_GUID=int(_os.environ.get('MANA_SUPPLY_OWNER_GUID','3'))
+RECIPIENTS={int(a):int(b) for a,b in (r.split(':') for r in
+    _os.environ.get('MANA_SUPPLY_RECIPIENTS','8086:1,8402:8').split(','))}
 VALUE_BYTES=8*1024*1024
 
 

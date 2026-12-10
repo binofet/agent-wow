@@ -3596,7 +3596,7 @@ class BuddyControls:
     def load_water_supply(self, supply):
         identity = self.supply_profile_identity
         if (self.supply_state_dir is None or not isinstance(identity, dict)
-                or identity.get("guid") != self.character_guid or identity.get("owner_guid") != supply.OWNER_GUID
+                or identity.get("guid") != self.character_guid
                 or identity.get("rpc_url") != getattr(self.rpc, "url", None)
                 or identity.get("rpc_url") != f"http://127.0.0.1:{supply.MIRA}/rpc"):
             raise ConversationError("Durable current-profile water supply state required")
@@ -3628,7 +3628,7 @@ class BuddyControls:
 
     def maintain_water_supply(self, *, still_current):
         """Drive one accepted Lua turn; native RPCs execute its exact choice."""
-        if self.character_guid != 4:
+        if self.character_guid != mana_supply_module().MIRA_GUID:
             return
         yield_reason = None
         self.water_supply_observation = {}
@@ -5884,7 +5884,7 @@ class Conversation:
         return True
 
     def service_water_supply(self, *, during_model_wait=False):
-        if not self.session_id or self.character_guid != 4 or not isinstance(self.controls, BuddyControls):
+        if not self.session_id or self.character_guid != mana_supply_module().MIRA_GUID or not isinstance(self.controls, BuddyControls):
             return False
         if during_model_wait and time.monotonic() < self.next_water_poll:
             return False
