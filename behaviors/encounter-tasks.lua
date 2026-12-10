@@ -1,6 +1,6 @@
 -- Temporary script tasks. The host transports structured intent and finite
 -- movement ownership; this module owns the task's conditions and lifecycle.
-local M = {tuning={lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000}}
+local M = {tuning={lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
 local state = {retired={}}
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
@@ -83,6 +83,30 @@ local function pop(task,status)
     else state.retired[task.id]=task.finishing end
     state.current=nil
 end
+-- Patrol ambush: the tank holds at its cubby anchor until the named patrol
+-- member is observed within triggerYards of the firing point (or the anchor)
+-- and every named companion patroller is at least avoidYards away from it.
+-- Only then does the ordinary ranged pull walk out, cast and return.
+local function ambush_valid(a,target)
+    if type(a)~="table" or not number(a.triggerYards) or a.triggerYards<1 or a.triggerYards>45 or
+       not number(a.maxPositionAgeMs) or a.maxPositionAgeMs<100 or a.maxPositionAgeMs>10000 or
+       type(a.avoidGuids)~="table" or #a.avoidGuids>8 or
+       #a.avoidGuids>0 and (not number(a.avoidYards) or a.avoidYards<=0 or a.avoidYards>80) or
+       a.fired~=nil and type(a.fired)~="boolean" or a.closing~=nil and type(a.closing)~="boolean" or
+       a.lastDistance~=nil and (not number(a.lastDistance) or a.lastDistance<0) or
+       a.approaching~=nil and type(a.approaching)~="boolean" then return false end
+    for i,g in ipairs(a.avoidGuids) do if not guid(g) or g==target then return false end end
+    return true
+end
+local function ambush_request(v,target)
+    if type(v)~="table" then return end
+    local a={triggerYards=v.triggerYards,avoidYards=v.avoidYards,maxPositionAgeMs=v.maxPositionAgeMs or 2500,closing=v.closing,avoidGuids={}}
+    if v.avoidGuids~=nil then
+        if type(v.avoidGuids)~="table" then return end
+        for i,g in ipairs(v.avoidGuids) do a.avoidGuids[i]=g end
+    end
+    if ambush_valid(a,target) then return a end
+end
 local function request(v)
     if not id(v.id) or v.ownerGuid~=nil and not guid(v.ownerGuid) or
        v.responseYards~=nil and (not number(v.responseYards) or v.responseYards<=0) or
@@ -108,12 +132,14 @@ local function request(v)
            v.arrivalYards~=nil and (not number(v.arrivalYards) or v.arrivalYards<.5 or v.arrivalYards>3) then return end
         local a=state.observed.anchor
         if not same_anchor(a,v.anchor) then return end
+        local ambush=v.ambush~=nil and ambush_request(v.ambush,v.targetGuid)
+        if v.ambush~=nil and not ambush then return end
         local f=v.firingPoint
         if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
            not near(a,f,30) or math.abs(a.z-f.z)>1) then return end
         return {id=v.id,kind=v.task,targetGuid=v.targetGuid,spellId=v.spellId,childId="ranged:"..v.id,
             sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,returnAnchor=a,
-            firingPoint=f and {x=f.x,y=f.y,z=f.z} or nil,outbound=f~=nil,
+            firingPoint=f and {x=f.x,y=f.y,z=f.z} or nil,outbound=f~=nil,ambush=ambush or nil,
             arrivalYards=v.arrivalYards or 1.5,deadline=v.deadlineMonotonicMs}
     end
     if v.task=="rally_to" then
@@ -392,10 +418,72 @@ local function status(task,phase)
             guideGuid=task.guideGuid,destinationGuid=task.destinationGuid,
             targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
             anchor=task.returnAnchor or task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
-            firingPoint=task.firingPoint,deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival,
+            firingPoint=task.firingPoint,ambush=task.ambush,deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival,
             routeError=task.routeError,route=task.route and {pointIndex=task.route.index,pointCount=task.route.leg.pointCount,
                 plannedNextPoint=task.route.leg.plannedPoints[task.route.index],rawPositionRevision=task.route.rawRevision,
                 clientPositionRevision=task.route.clientRevision,visitId=task.route.leg.visitId}}
+end
+local function fresh_position(npc,map,max_age)
+    local age=npc and tonumber(npc.positionAgeMs)
+    if not age or age>max_age then return end
+    return position(npc,map)
+end
+-- The ambush fires only for a rested party: every observed, present member
+-- alive, out of combat and topped up. Unobserved members stay unknown.
+local function ambush_unready(obs)
+    local group=(obs.party or {}).group or {}
+    local members=group.known==true and group.inGroup==true and group.members or {{guid=obs.selfGuid}}
+    for _,m in ipairs(members) do
+        local p=m.online~=false and (obs.players or {})[m.guid]
+        if p and p.present==true and (m.guid==obs.selfGuid or p.mapKnown~=true or p.mapId==obs.mapId) then
+            if p.aliveKnown==true and p.alive~=true or p.combatKnown==true and p.inCombat==true or
+               p.healthKnown==true and (p.maxHealth or 0)>0 and (p.health or 0)*100<p.maxHealth*M.tuning.ambush_ready_health or
+               p.powerKnown==true and (p.powerType or 0)==0 and (p.maxPower or 0)>0 and (p.power or 0)*100<p.maxPower*M.tuning.ambush_ready_mana then
+                return m.guid
+            end
+        end
+    end
+end
+local function ambush_wait(task,obs,in_combat)
+    local a=task.ambush
+    if in_combat then finish(task,"combat_before_ambush");return end
+    local npc=(obs.targets or {})[task.targetGuid]
+    local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
+    -- A patroller walks out of view and back; only an observed death or an
+    -- observed unattackable target ends the ambush.
+    if npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then finish(task,"pull_target_dead");return end
+    if alive(npc) and (npc.attackable~=true or npc.protected==true) then finish(task,"pull_target_unavailable");return end
+    if not alive(npc) then a.distance,a.lastDistance,a.approaching=nil,nil,nil;return waiting("waiting_for_patrol_position") end
+    if npc.engaged==true then finish(task,"ambush_target_already_engaged");return end
+    local from=task.firingPoint or task.returnAnchor
+    local p=fresh_position(npc,obs.mapId,a.maxPositionAgeMs)
+    if not p then a.distance=nil;return waiting("waiting_for_patrol_position") end
+    local d=math.sqrt((p.x-from.x)^2+(p.y-from.y)^2+(p.z-from.z)^2)
+    -- A patroller already walking away leaves range while the tank walks out:
+    -- with closing=true only a patroller whose last changed reading was nearer
+    -- fires. Repeated or briefly stale readings keep the observed direction;
+    -- losing sight of it forgets the direction.
+    local prev=a.lastDistance
+    if prev==nil or math.abs(d-prev)>=.25 then
+        a.approaching=prev~=nil and d<prev or nil
+        a.lastDistance=d
+    end
+    a.distance=math.floor(d+.5)
+    a.unready=ambush_unready(obs)
+    if a.unready then return waiting("waiting_for_party_ready") end
+    if d>a.triggerYards then return waiting("waiting_for_patrol_in_range") end
+    if a.closing==true and a.approaching~=true then return waiting("waiting_for_patrol_closing") end
+    for _,g in ipairs(a.avoidGuids) do
+        local other=(obs.targets or {})[g]
+        if alive(other) then
+            local q=fresh_position(other,obs.mapId,a.maxPositionAgeMs)
+            -- A visible companion with no fresh position is unknown, not clear.
+            if not q or (q.x-from.x)^2+(q.y-from.y)^2+(q.z-from.z)^2<a.avoidYards^2 then
+                a.blockedBy=g;return waiting("waiting_for_patrol_separation")
+            end
+        end
+    end
+    a.blockedBy=nil;a.fired=true
 end
 
 -- Generic learned shot, once. GO starts withdrawal; contact/effect are separate
@@ -863,6 +951,10 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         local view=pull_step(task,obs,frame,sequence,can_act)
         if view then return view end
     end
+    if task.kind=="ranged_pull" and task.ambush and task.ambush.fired~=true and not task.finishing then
+        local view=ambush_wait(task,obs,in_combat)
+        if view then return view end
+    end
     if task.kind=="ranged_pull" and not task.finishing then
         local view=ranged_pull_step(task,obs,frame,can_act)
         if view then return view end
@@ -1295,6 +1387,7 @@ function M.import_state(checkpoint)
             valid_route_checkpoint(task) and
             (task.childQueued==nil or type(task.childQueued)=="boolean") and
             (task.outbound==nil or type(task.outbound)=="boolean") and
+            (task.ambush==nil or ambush_valid(task.ambush,task.targetGuid)) and
             (task.firingPoint==nil or type(task.firingPoint)=="table" and number(task.firingPoint.x) and number(task.firingPoint.y) and
                 number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,30) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=1) and
             (task.returnPending==nil or type(task.returnPending)=="table" and id(task.returnPending.id) and

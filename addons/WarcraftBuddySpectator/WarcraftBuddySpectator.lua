@@ -100,12 +100,19 @@ startup:SetScript("OnEvent", function(_, event)
         if live then
             showSpectatorActionBars()
         end
-        if partyChat and ChatFrame1 then
-            if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY") then
-                ChatFrame_AddMessageGroup(ChatFrame1, "PARTY")
+        if ChatFrame1 then
+            -- The playback realm stores no chat settings, so the frame can
+            -- start without these groups. The live event feed is written as
+            -- system lines.
+            local groups = { SYSTEM = "CHAT_MSG_SYSTEM" }
+            if partyChat then
+                groups.PARTY = "CHAT_MSG_PARTY"
+                groups.PARTY_LEADER = "CHAT_MSG_PARTY_LEADER"
             end
-            if not ChatFrame1:IsEventRegistered("CHAT_MSG_PARTY_LEADER") then
-                ChatFrame_AddMessageGroup(ChatFrame1, "PARTY_LEADER")
+            for group, chatEvent in pairs(groups) do
+                if not ChatFrame1:IsEventRegistered(chatEvent) then
+                    ChatFrame_AddMessageGroup(ChatFrame1, group)
+                end
             end
         end
         if startRecorderCamera then

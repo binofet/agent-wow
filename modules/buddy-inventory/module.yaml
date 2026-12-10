@@ -10,6 +10,7 @@ grpc:
 rpc:
   rolls: /warcraftbuddy.inventory.v1.BuddyInventory/Rolls
   roll_results: /warcraftbuddy.inventory.v1.BuddyInventory/RollResults
+  loot_events: /warcraftbuddy.inventory.v1.BuddyInventory/LootEvents
   roll: /warcraftbuddy.inventory.v1.BuddyInventory/Roll
   state: /warcraftbuddy.inventory.v1.BuddyInventory/GetState
   raw_gear_facts: /warcraftbuddy.inventory.v1.BuddyInventory/RawGearFacts
@@ -28,6 +29,7 @@ script_api:
   select_ammo: {effect: mutation, description: 'Select an ammo entry after verifying an exact carried compatible source stack and observed ranged weapon; current body/skill/revisions and newer private ammo-field evidence required'}
   rolls: {effect: read, description: "Observe current group roll offers, item and equipment facts, and exact vote receipts"}
   roll_results: {effect: read, description: "Read observed realm winners and all-passed outcomes for known group rolls in this session"}
+  loot_events: {effect: read, description: "Cursor-read observed group loot rolls (start, every member's selection and roll, winner, all passed), item receipts and money notifications"}
   roll: {effect: mutation, description: Submit one explicitly chosen vote for the exact current roll offer}
   state: {effect: read, description: 'Current owned inventory, raw gear destinations and template facts, current Lua gear comparisons, item-use metadata and observed consumable effects'}
   raw_gear_facts: {effect: read, description: 'Cached owned inventory, equipment, physical gear destinations and template facts only; no dependency reads, refresh or Lua comparison; consumers must verify body and revisions against current observations'}
@@ -41,6 +43,8 @@ packets:
   SMSG_LOOT_ROLL: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
   SMSG_LOOT_ROLL_WON: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
   SMSG_LOOT_ALL_PASSED: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
+  SMSG_ITEM_PUSH_RESULT: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
+  SMSG_LOOT_MONEY_NOTIFY: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
   SMSG_LOGIN_VERIFY_WORLD: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
   SMSG_TRANSFER_PENDING: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket
   SMSG_NEW_WORLD: /warcraftbuddy.inventory.v1.BuddyInventory/OnPacket

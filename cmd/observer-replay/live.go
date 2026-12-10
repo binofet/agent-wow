@@ -32,6 +32,7 @@ type liveBuddy struct {
 	initial         liveFrame
 	presentation    viewPresentation
 	partyChat       bool
+	eventFeed       bool
 	wireCapturePath string
 }
 
@@ -294,6 +295,15 @@ func (b *liveBuddy) send(ctx context.Context, world *worldWire) error {
 		return err
 	}
 	log.Printf("Viewer attached live to %s in %s", b.character.Name, maps.MapName(previous.pose.MapID))
+	if b.eventFeed {
+		feedCtx, stopFeed := context.WithCancel(ctx)
+		defer stopFeed()
+		go func() {
+			if err := b.sendEventFeed(feedCtx, world, b.partyChat); err != nil && feedCtx.Err() == nil {
+				log.Printf("Event feed stopped: %v", err)
+			}
+		}()
+	}
 
 	tick := time.NewTicker(snapshotInterval)
 	defer tick.Stop()

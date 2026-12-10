@@ -90,6 +90,7 @@ type Service struct {
 	rollRequests                  map[string]*rollAttempt
 	rollItemTemplates             map[uint32]*tradev1.ItemDetails
 	rollRevision                  uint64
+	lootEvents                    lootEventRing
 	rollVisitID                   uint64
 	rollVisitMap                  uint32
 	rollVisitBound, rollSaturated bool
@@ -941,6 +942,10 @@ func (s *Service) OnPacket(ctx context.Context, p *modv1.WorldPacket) (*emptypb.
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.observeLootEventLocked(p.Opcode, p.Payload)
+	if p.Opcode == opcode.SMSGItemPushResult || p.Opcode == opcode.SMSGLootMoneyNotify {
+		return &emptypb.Empty{}, nil // Subscribed only for the read-only loot event feed.
+	}
 	s.observeEnhancementBoundaryLocked(p.Opcode)
 	s.observeSocketBoundaryLocked(p.Opcode)
 	if op := s.last; op.displacesContentsOrOffhand() && (op.receipt.Status == "REQUESTED" || op.receipt.Status == "OUTCOME_UNCONFIRMED") {

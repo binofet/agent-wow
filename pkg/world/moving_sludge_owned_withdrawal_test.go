@@ -67,7 +67,8 @@ func TestOwnedSludgeLeaseWithdrawsBeforeReadyHealing(t *testing.T) {
 				}
 				out := p.decide(observeRanged(t, p, o, false)).Output
 				a, _ := out["action"].(map[string]any)
-				if geometry == "far" || geometry == "movement_unsupported" {
+				// A pending/UNKNOWN action never fences a heal press.
+				if geometry == "far" || geometry == "movement_unsupported" || geometry == "pending" {
 					if a["capability"] != "heal" {
 						t.Fatal("safe stationary care lost", out)
 					}
