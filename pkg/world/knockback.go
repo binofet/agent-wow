@@ -82,6 +82,9 @@ type knockbackMotion struct {
 	rooted         bool
 	lastAge        time.Duration
 	landed         *modv1.WorldPacket
+	// Recovery for a flight that can no longer land by itself.
+	recoverAt   <-chan time.Time
+	rootOrdered bool
 }
 
 // All fields are protected by the Session mutex. A new received order
@@ -352,7 +355,8 @@ func (e *engine) knockbackOrder(body []byte, receivedAt time.Time) error {
 	}
 	scope := e.transport.snapshot()
 	order := &modv1.WorldPacket{Opcode: opcode.SMSGMoveKnockBack, Payload: append([]byte(nil), body...), TransportScope: scope}
-	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, receivedAt: receivedAt, lastScope: scope, rooted: launch.Flags&0x800 != 0}
+	e.impulse = &knockbackMotion{source: order, launch: launch, start: start, ackAt: e.bodyWrittenAt, receivedAt: receivedAt, lastScope: scope, rooted: launch.Flags&0x800 != 0, rootOrdered: launch.Flags&0x800 != 0}
+	e.armKnockbackRecovery(e.impulse)
 	e.s.mu.Lock()
 	e.s.knockbackReports = knockbackReports{order: order, ack: &modv1.WorldPacket{Opcode: opcode.CMSGMoveKnockBackAck, Payload: ack, TransportScope: scope}}
 	e.s.mu.Unlock()
@@ -416,6 +420,9 @@ func (e *engine) startKnockbackPlan() {
 	k.horizontalStop = candidate.horizontalStop
 	k.impact = candidate.impact
 	k.next = time.After(0)
+	if k == e.impulse {
+		e.armKnockbackRecovery(k)
+	}
 }
 
 func (e *engine) advanceKnockback() error {

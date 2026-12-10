@@ -13,6 +13,7 @@ import (
 func (e *engine) handlePacket(p packet) (bool, error) {
 	op, body := p.opcode, p.body
 	rootImpulse := e.knockbackRootSource(op, body, p.receivedAt)
+	e.observeKnockbackRecoveryFacts(op, body)
 	beforeBody := e.transport.scope.GetMotionRevision()
 	if err := e.receiveWaterWalk(op, body); err != nil {
 		return false, err
