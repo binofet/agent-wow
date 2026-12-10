@@ -232,6 +232,18 @@ class SpectatorPackageTest(unittest.TestCase):
         self.assertNotIn("--follow-capture", base)
         self.assertEqual(base[base.index("--buddy-rpc-port") + 1], "27841")
 
+    def test_packet_follow_event_feed_passes_the_rpc_port(self):
+        path = self.root / "observed.ndjson"
+        command = self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(path),
+                                    "--event-feed", session="fixture-session")["observer_command"]()
+        self.assertIn("--event-feed", command)
+        self.assertNotIn("--party-chat", command)
+        self.assertEqual(command[command.index("--buddy-session") + 1], "fixture-session")
+        self.assertEqual(command[command.index("--buddy-rpc-port") + 1], "27841")
+        live = self.run_launcher("Mira", "127.0.0.42", "--event-feed", session="fixture-session")["observer_command"]()
+        self.assertIn("--event-feed", live)
+        self.assertEqual(live.count("--buddy-rpc-port"), 1)
+
     def test_packet_follow_without_party_chat_requires_an_exact_session(self):
         with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as raised:
             self.run_launcher("Mira", "127.0.0.42", "--observed-packets", str(self.root / "source.ndjson"),

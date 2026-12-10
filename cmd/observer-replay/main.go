@@ -40,6 +40,7 @@ func main() {
 	enchants := flag.String("enchants", "normal", "live viewer presentation only: normal observed enchantments or hide")
 	presentationPath := flag.String("presentation", "", "live viewer-only JSON version 1: players keyed by GUID with gear/enchants modes and slots keyed 0..18 with entryId/packedEnchantment overrides")
 	partyChat := flag.Bool("party-chat", false, "show newly observed messages from the watched character's current party")
+	eventFeed := flag.Bool("event-feed", false, "show the watched character's chat, whispers, system messages, loot rolls, loot and money in the viewer chat frame")
 	navigation := registerNavigationFlags()
 	flag.Parse()
 	presentation, err := loadPresentation(*gear, *enchants, *presentationPath)
@@ -51,6 +52,9 @@ func main() {
 	}
 	if *partyChat && *buddyPort == 0 {
 		log.Fatal("--party-chat requires a live buddy viewer")
+	}
+	if *eventFeed && *buddyPort == 0 {
+		log.Fatal("--event-feed requires --buddy-rpc-port")
 	}
 	if *wireCapturePath != "" && (*buddyPort == 0 || *capturePath != "") {
 		log.Fatal("--capture-viewer-wire requires a live buddy viewer")
@@ -73,10 +77,10 @@ func main() {
 		}
 		return
 	}
-	if *follow && (*capturePath == "" || (*buddyPort != 0) != *partyChat) {
-		log.Fatal("--follow-capture requires --capture; supply --buddy-rpc-port only with --party-chat")
+	if *follow && (*capturePath == "" || (*buddyPort != 0) != (*partyChat || *eventFeed)) {
+		log.Fatal("--follow-capture requires --capture; supply --buddy-rpc-port only with --party-chat or --event-feed")
 	}
-	if *follow && !*partyChat && *buddySessionID == "" {
+	if *follow && !*partyChat && !*eventFeed && *buddySessionID == "" {
 		log.Fatal("--follow-capture requires --buddy-session or a scoped --party-chat binding")
 	}
 	if !*follow && ((*capturePath == "") == (*buddyPort == 0) || *buddySessionID != "" && *buddyPort == 0) || flag.NArg() != 0 {
@@ -99,28 +103,30 @@ func main() {
 		}
 		defer func() { _ = feed.close() }()
 		realmName := "Buddy Live"
-		if *partyChat {
+		if *partyChat || *eventFeed {
 			feed.party, err = bindLiveBuddy(ctx, *buddyPort, feed.character)
 			if err != nil {
 				log.Fatal(err)
 			}
 			if feed.party.session != feed.session {
-				log.Fatal("party chat Core session does not match the observed packet capture")
+				log.Fatal("live buddy Core session does not match the observed packet capture")
 			}
-			feed.party.partyChat = true
-			realmName = "Buddy Live (Party Chat)"
+			feed.party.partyChat, feed.party.eventFeed = *partyChat, *eventFeed
+			if *partyChat {
+				realmName = "Buddy Live (Party Chat)"
+			}
 		}
 		if err := serveFollowCapture(ctx, feed, realmName, *listenIP, *authPort, *worldPort, *trace, *keepOpen); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
-	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *wireCapturePath); err != nil {
+	if err := run(ctx, *capturePath, *buddyPort, *buddySessionID, profile, *listenIP, *authPort, *worldPort, *trace, *keepOpen, presentation, *partyChat, *eventFeed, *wireCapturePath); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat bool, wireCapturePath string) error {
+func run(ctx context.Context, path string, buddyPort int, expectedSessionID string, profile ViewCharacter, listenIP string, authPort, worldPort int, trace, keepOpen bool, presentation viewPresentation, partyChat, eventFeed bool, wireCapturePath string) error {
 	var scene observerScene
 	realmName := "Buddy Playback"
 	if buddyPort != 0 {
@@ -133,6 +139,7 @@ func run(ctx context.Context, path string, buddyPort int, expectedSessionID stri
 		}
 		buddy.presentation = presentation
 		buddy.partyChat = partyChat
+		buddy.eventFeed = eventFeed
 		buddy.wireCapturePath = wireCapturePath
 		scene, realmName = buddy, "Buddy Live"
 		if partyChat {

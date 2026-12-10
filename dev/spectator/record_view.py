@@ -89,6 +89,8 @@ parser.add_argument("--record-desktop", action="store_true",
 parser.add_argument("--detach", action="store_true",
                     help="start a private recorder in the background with a retained launcher log")
 parser.add_argument("--party-chat", action="store_true", help="enable scoped observed party text and the matching copied viewer addon")
+parser.add_argument("--event-feed", action="store_true",
+                    help="show the watched Buddy's whispers, system lines, loot rolls, loot and money in the viewer chat frame")
 packet_mode = parser.add_mutually_exclusive_group()
 packet_mode.add_argument("--capture-viewer-wire", type=Path,
                          help="save replayable public synthetic scene frames to a new local NDJSON file")
@@ -689,11 +691,13 @@ def observer_command():
     command = [VIEWER, "-trace", "--keep-open", "--listen-ip", ADDRESS, "--buddy-name", NAME, "--buddy-guid", GUID]
     if args.party_chat:
         command.append("--party-chat")
+    if args.event_feed:
+        command.append("--event-feed")
     if args.observed_packets is not None:
         command.extend(["--capture", args.observed_packets, "--follow-capture"])
         if SESSION != "auto":
             command.extend(["--buddy-session", SESSION])
-        if args.party_chat:
+        if args.party_chat or args.event_feed:
             command.extend(["--buddy-rpc-port", PORT])
     else:
         command.extend(["--buddy-session", SESSION, "--buddy-rpc-port", PORT,

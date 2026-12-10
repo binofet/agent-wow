@@ -351,11 +351,26 @@ func (f *followCapture) send(ctx context.Context, world *worldWire) (retErr erro
 			defer close(stopped)
 			select {
 			case <-ctx.Done():
+				return
 			case <-ready:
+			}
+			done := make(chan struct{})
+			if f.party.eventFeed {
+				go func() {
+					defer close(done)
+					if err := f.party.sendEventFeed(ctx, world, f.party.partyChat); err != nil && ctx.Err() == nil {
+						stopParty(err)
+					}
+				}()
+			} else {
+				close(done)
+			}
+			if f.party.partyChat {
 				if err := f.party.sendFollowParty(ctx, world); err != nil {
 					stopParty(err)
 				}
 			}
+			<-done
 		}()
 		defer func() {
 			stopParty(nil)
