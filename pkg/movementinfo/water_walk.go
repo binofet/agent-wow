@@ -50,3 +50,15 @@ func ReadWaterWalkAcknowledgement(body []byte, self uint64) (Info, bool) {
 	i, k, e := DecodePrefix(body[n+4:])
 	return i, e == nil && i.AllFinite() && n+4+k+4 == len(body) && binary.LittleEndian.Uint32(body[n+4+k:]) == 0
 }
+
+// ReadRootAcknowledgement reads CMSG_FORCE_MOVE_ROOT_ACK/UNROOT_ACK: packed
+// mover GUID, the server order counter and the complete movement frame, which
+// AzerothCore's HandleMoveRootAck applies through ProcessMovementInfo.
+func ReadRootAcknowledgement(body []byte, self uint64) (Info, bool) {
+	g, n := CanonicalMover(body)
+	if g != self || n == 0 || len(body) < n+4 {
+		return Info{}, false
+	}
+	i, k, e := DecodePrefix(body[n+4:])
+	return i, e == nil && i.AllFinite() && n+4+k == len(body)
+}

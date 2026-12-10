@@ -183,9 +183,14 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 	// Actual airborne modes remain excluded by JumpPresent and the flags below.
 	i, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
 	if source == e.rates.modePose {
-		// Both HandleMoveFlagChangeOpcode ACKs carry the complete movement
-		// frame after the mover/counter, followed by a zero uint32.
-		i, ok = movementinfo.ReadWaterWalkAcknowledgement(source.Payload, current.SelfGuid)
+		if source.Opcode == opcode.CMSGForceMoveUnrootAck {
+			// HandleMoveRootAck reads mover/counter and the movement frame.
+			i, ok = movementinfo.ReadRootAcknowledgement(source.Payload, current.SelfGuid)
+		} else {
+			// Both HandleMoveFlagChangeOpcode ACKs carry the complete movement
+			// frame after the mover/counter, followed by a zero uint32.
+			i, ok = movementinfo.ReadWaterWalkAcknowledgement(source.Payload, current.SelfGuid)
+		}
 	}
 	if !ok {
 		return nil, movementinfo.Info{}, "own_frame_parse_failed"
