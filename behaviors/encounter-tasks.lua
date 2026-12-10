@@ -1,6 +1,6 @@
 -- Temporary script tasks. The host transports structured intent and finite
 -- movement ownership; this module owns the task's conditions and lifecycle.
-local M = {tuning={lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
+local M = {tuning={rooted_owner_aura_types={[26]=true},lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
 local state = {retired={}}
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
@@ -580,6 +580,30 @@ local function ranged_pull_step(task,obs,frame,can_act)
     task.childQueued=true;task.cast=child
     return waiting("waiting_for_pull_cast_custody")
 end
+-- An Ironbark-style root (Entangling Roots 28858: dispel type none) strands the
+-- tank short of the anchor; nobody can remove it. When the owner carries a
+-- harmful root aura while an engaged enemy is alive, the hold ends and the
+-- party resumes ordinary following/combat at the rooted owner.
+local function owner_rooted_in_combat(obs,task,targets)
+    local owner=task.ownerGuid or (obs.navigation or {}).ownerGuid
+    if not guid(owner) then return end
+    local rooted
+    for _,set in ipairs((obs.support or {}).playerAuras or {}) do
+        if set.targetGuid==owner then
+            for _,aura in ipairs(set.auras or {}) do
+                if aura.negative==true then
+                    for _,kind in ipairs(aura.auraTypes or {}) do
+                        if M.tuning.rooted_owner_aura_types[kind] then rooted=true end
+                    end
+                end
+            end
+        end
+    end
+    if not rooted then return end
+    for target,npc in pairs(targets or {}) do
+        if npc.engaged==true and alive(npc) then return target end
+    end
+end
 local function pulled_to_anchor(obs,task,targets)
     for target,npc in pairs(targets or {}) do
         local attack=(obs.engagement or {})[target]
@@ -945,7 +969,8 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not here and task.anchor and not task.finishing then
         local current=position(self,obs.mapId)
         if current and not near(task.anchor,current,M.tuning.anchor_yards) then finish(task,"anchor_abandoned")
-        elseif pulled_to_anchor(obs,task,targets) then finish(task,"pull_arrived") end
+        elseif pulled_to_anchor(obs,task,targets) then finish(task,"pull_arrived")
+        elseif task.kind=="wait_for_pull" and owner_rooted_in_combat(obs,task,targets) then finish(task,"owner_rooted_join") end
     end
     if task.kind=="pull_back" and not task.finishing then
         local view=pull_step(task,obs,frame,sequence,can_act)
