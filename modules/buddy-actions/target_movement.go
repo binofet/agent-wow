@@ -11,6 +11,7 @@ import (
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -29,7 +30,10 @@ type targetMovementIntent struct {
 	nav              followNavigation
 	constraintTarget position
 	strideRequest    *actionsv1.ApproachTargetRequest
-	transitProbe     approachTransitProbe
+	// openRevision is the written pose of an ownerless approach whose forward
+	// input this call left running. Only that exact pose may expire natively.
+	openRevision uint64
+	transitProbe approachTransitProbe
 	transitActive    bool
 }
 
@@ -393,7 +397,53 @@ move:
 			return nil, err
 		}
 	}
+	movement.openRevision = 0
+	if s.state.Moving && !s.state.MotionUnconfirmed && !s.bodyMoving {
+		movement.openRevision = s.posRevision
+	}
 	return s.stateLocked(), nil
+}
+
+// targetStrideExpiry ends a Lua approach's forward input that no later Lua call
+// continued. It stays inside the ground stride horizon so the STOP and any
+// server knockback order in the meantime use a measured position.
+const targetStrideExpiry = 400 * time.Millisecond
+
+// expireOpenTargetStrideLocked is the native expiry of one Lua approach START or
+// heartbeat. It never authors a new route step: it writes the STOP that Lua's
+// next decision would otherwise owe, at the point reached on the same verified
+// segment. A newer write by any controller leaves the motion to that owner.
+func (s *Service) expireOpenTargetStrideLocked(ctx context.Context) {
+	m := &s.targetMovement
+	if m.openRevision == 0 {
+		return
+	}
+	if m.openRevision != s.posRevision || !s.state.Moving || s.state.MotionUnconfirmed || s.bodyMoving || !s.posKnown {
+		m.openRevision = 0
+		return
+	}
+	elapsed := s.now().Sub(s.posAt)
+	if elapsed < targetStrideExpiry {
+		return
+	}
+	m.openRevision = 0
+	p := s.pos
+	speed := observedRunSpeed(s.lastWorld.GetSelf())
+	if speed > 0 && elapsed <= movementinfo.GroundStrideHorizon {
+		travel := speed * elapsed.Seconds()
+		if q, _, _, ok := followStride(s.pos, m.nav.path, m.nav.index, travel, 2); ok && math.Abs(float64(q.z-s.pos.z)) <= 2 && distance(s.pos, q) <= travel+.01 {
+			p = q
+			ctx = context.WithValue(ctx, navigationSpeedProofKey{}, &navigationSpeedProof{from: s.pos, speed: speed, elapsed: elapsed.Seconds()})
+		}
+	}
+	s.state.Moving = false
+	if !s.movementLocked(ctx, opcode.MSGMoveStop, p, false) && !s.state.MotionUnconfirmed {
+		// Nothing was dispatched: the forward input still owes the ordinary STOP.
+		s.state.Moving = true
+		return
+	}
+	m.view.Phase = "stride_expired_awaiting_movement_decision"
+	s.state.Reason = "target_stride_native_expiry"
 }
 
 func targetMovementBehind(self, target position) bool {
