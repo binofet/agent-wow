@@ -284,6 +284,13 @@ local function pulse_radius(obs,target)
         encounter_priors.pulse_radius(obs,target)
 end
 
+-- Whether this body walks toward the shared focus to reach it for damage.
+-- Authored intent may set offenseApproach; a healer holds by default.
+local function offense_approach()
+    if intent.offenseApproach~=nil then return intent.offenseApproach==true end
+    return intent.role~="healer"
+end
+
 local function damage_spell(obs, target, options)
     if encounter_priors and target then
         local allowed=encounter_priors.admission(obs,tostring(target.guid),prior_intent and prior_intent.explicitPullGuid)
@@ -925,7 +932,21 @@ local function decide_encounter(frame)
     local planned_control=planned_control_action()
     if planned_control then out.action=planned_control;return out end
     local focus = out.focusGuid and obs.targets[out.focusGuid]
-    if focus and focus.positionKnown == true then
+    if focus and focus.positionKnown == true and not offense_approach() then
+        -- A healer's damage is opportunistic. It presses a ready damage rank
+        -- from where it already stands and never walks toward the enemy: a
+        -- tank pulling back to an anchor must not drag its healer out to the
+        -- pull point. Stop only this body's own approach to that enemy.
+        out.rangedOffenseEligible=not (task_view and task_view.hold)
+        out.offenseApproach="held_for_role"
+        local chase=obs.targetMovement or {}
+        if movement and chase.visitId==obs.visitId and chase.targetGuid==out.focusGuid and chase.phase=="approaching" then
+            out.action=movement.stop(obs,state.sequence,out.focusGuid)
+            return out
+        end
+        local spell=damage_spell(obs,focus)
+        if spell then out.action=proposal(obs,"offense",out.focusGuid,spell) end
+    elseif focus and focus.positionKnown == true then
         out.rangedOffenseEligible=not (task_view and task_view.hold)
         local available = damage_spell(obs, focus, {require_ready=false})
         local rank = available and (obs.spells or {})[tostring(available)]
