@@ -467,6 +467,16 @@ func (op *policySpell) matchesMovementPacket(code uint32, body []byte) bool {
 	if op.movement.body {
 		allowedFlags |= 0x1000
 	}
+	// A backpedal step moves only backward: it carries MOVEMENTFLAG_BACKWARD and
+	// never the forward flag.
+	if op.movement.body && op.movement.backpedal {
+		if flags&1 != 0 {
+			return false
+		}
+		allowedFlags = allowedFlags&^1 | 0x2
+	} else if code == opcode.MSGMoveStartBackward {
+		return false
+	}
 	if guid != op.movement.self || flags & ^allowedFlags != 0 ||
 		!falling && len(body) != n+30 || falling && len(body) != n+46 ||
 		code == opcode.MSGMoveJump && !falling || code == opcode.MSGMoveFallLand && falling {
