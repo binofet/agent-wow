@@ -286,6 +286,12 @@ local function party_signal(o)
     local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
     if not guid(leader) or leader==o.selfGuid or type(party.messages)~="table" then return end
     local seen=state.signals or {};state.signals=seen
+    -- Sequences are local to the module epoch. If every received sequence is
+    -- below the cursor, the module restarted: start counting again. The age
+    -- limit still keeps an old message from being acted on.
+    local newest=0
+    for _,m in ipairs(party.messages) do newest=math.max(newest,tonumber(m.sequence) or 0) end
+    if newest>0 and newest<(seen[leader] or 0) then seen[leader]=0 end
     local pick
     for _,m in ipairs(party.messages) do
         local sequence=tonumber(m.sequence)

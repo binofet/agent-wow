@@ -45,10 +45,11 @@ func TestLeaderPullMessageStartsAndEndsTheFollowersOwnHold(t *testing.T) {
 	// Seeing the same message again does not restart anything.
 	p.decide(observeSparseEncounter(t, p, obs))
 
-	obs.Party.Messages = append(obs.Party.Messages, &actionsv1.PartyAddonMessage{SenderGuid: fallbackLeader, Sequence: 4, Body: "done|p1"})
+	// The module restarted: its sequence numbers begin again below the cursor.
+	obs.Party.Messages = []*actionsv1.PartyAddonMessage{{SenderGuid: fallbackLeader, Sequence: 1, Body: "done|p1"}}
 	a = signalAction(t, p, obs)
 	if a == nil || a["capability"] != "movement_owner" || a["mode"] != "release" || a["owner"] != "task:sig:p1" {
-		t.Fatalf("leader done did not release the hold: %+v", a)
+		t.Fatalf("leader done after a module restart did not release the hold: %+v", a)
 	}
 }
 
