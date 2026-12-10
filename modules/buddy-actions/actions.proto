@@ -836,6 +836,8 @@ message BodyMovementRequest {
   // Empty preserves short ground steps/hops. ground_or_water permits the
   // first safe solid or deep-water contact. follow_water requires a verified
   // crossing toward the currently observed lower follow destination.
+  // backpedal is a short ground step along the bearing taken backward: the body
+  // keeps facing the opposite way and moves at its observed run-back rate.
   string landing = 9;
   // An ordinary Lua route-recovery input can constrain its physical trajectory.
   bool respect_creature_clearances = 10;

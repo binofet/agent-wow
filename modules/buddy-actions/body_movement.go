@@ -37,7 +37,13 @@ func (s *Service) bodyIdleLeaseCurrentLocked(r *actionsv1.BodyMovementRequest, n
 // MoveBody executes one caller-selected input. It neither chooses a direction
 // nor retries a failed route. Local physical proof does not call FindPath.
 func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest) (*actionsv1.State, error) {
-	if r.GetLanding() == "" {
+	// backpedal is an ordinary short ground step taken backward: the body keeps
+	// facing opposite its travel bearing and moves at its observed run-back rate.
+	backpedal := r.GetLanding() == "backpedal"
+	if backpedal && r.GetJump() {
+		return nil, status.Error(codes.InvalidArgument, "a backpedal step cannot jump")
+	}
+	if r.GetLanding() == "" || backpedal {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -51,6 +57,9 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		return nil, status.Error(codes.InvalidArgument, "current body, visit, sequence and bounded relative input required")
 	}
 	r = proto.Clone(r).(*actionsv1.BodyMovementRequest)
+	if backpedal {
+		r.Landing = ""
+	}
 	token, supplied := modcb.IncomingPolicySpell(ctx)
 	var decoded [32]byte
 	if n, err := hex.Decode(decoded[:], []byte(token)); !supplied || err != nil || n != len(decoded) || hex.EncodeToString(decoded[:]) != token {
@@ -81,6 +90,9 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		return s.stateLocked(), nil
 	}
 	speed := pace.run
+	if backpedal {
+		speed = observedRunBackSpeed(w.GetSelf())
+	}
 	if speed == 0 {
 		return nil, status.Error(codes.FailedPrecondition, "observed normal movement speed required")
 	}
@@ -288,6 +300,9 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		ctx = context.WithValue(ctx, bodyRouteClearanceKey{}, true)
 	}
 	ctx = modcb.ForwardPolicySpell(ctx)
+	if backpedal {
+		ctx = context.WithValue(ctx, bodyBackpedalKey{}, true)
+	}
 	if s.executeBodyTrajectoryLocked(ctx, from, points, bearing, speed, r.Jump, r.Landing != "", w.Self.MovementFlags&movementflags.PassiveModifiers, view, motion, check) && r.Landing == "follow_water" && !s.swimming {
 		s.state.Reason = "follow_water_approach_written"
 	}
@@ -299,6 +314,12 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position, points []buddynav.BodyMotionSample, bearing, speed float64, jump, landing bool, passive uint32, view *actionsv1.BodyMovementState, motion *idleMotionScope, check func(bool, bool, bool, *movingSurfaceBody) (*worldv1.SnapshotResponse, bool)) bool {
 	settling := points[0].Settling
 	airborne := jump || settling
+	backward := ctx.Value(bodyBackpedalKey{}) == true && !settling && !jump
+	start := uint32(opcode.MSGMoveStartForward)
+	facing := bearing
+	if backward {
+		start, facing = opcode.MSGMoveStartBackward, bearing+math.Pi
+	}
 	horizontalSpeed, verticalSpeed := speed, float64(buddynav.BodyJumpVelocity)
 	if !jump {
 		verticalSpeed = 0
@@ -350,7 +371,7 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 		if ctx.Value(bodyRouteClearanceKey{}) == true && !ownFalling && code != opcode.MSGMoveStop {
 			if regions := s.routeClearances(ctx, w); len(regions) > 0 {
 				path := []buddynav.Point{surfacePoint(s.pos), surfacePoint(p)}
-				if code == opcode.MSGMoveSetFacing || code == opcode.MSGMoveStartForward || code == opcode.MSGMoveJump {
+				if code == opcode.MSGMoveSetFacing || code == start || code == opcode.MSGMoveJump {
 					path = make([]buddynav.Point, len(points))
 					for i, sample := range points {
 						path[i] = sample.Point
@@ -381,7 +402,7 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 			}
 			return false
 		}
-		p.o = float32(math.Remainder(bearing, 2*math.Pi))
+		p.o = float32(math.Remainder(facing, 2*math.Pi))
 		stamp := clock.ClientTimeMs
 		if elapsed > 0 {
 			stamp = motionClock + uint32(elapsed/time.Millisecond)
@@ -397,6 +418,11 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 			packetTime = 0
 		}
 		packet := bodyMovementPacket(s.selfGUID, stamp, p, passive, packetTime, bearing, horizontalSpeed, verticalSpeed, falling, moving)
+		if backward && moving && !falling {
+			// MOVEMENTFLAG_BACKWARD replaces MOVEMENTFLAG_FORWARD for the same ground input.
+			n := len(packedGUID(s.selfGUID))
+			binary.LittleEndian.PutUint32(packet[n:], binary.LittleEndian.Uint32(packet[n:])&^0x1|0x2)
+		}
 		wetWrite := inWater && !groundStop
 		if wetWrite {
 			flags := passive | swimMovementFlag
@@ -433,7 +459,7 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 		if f := s.destinationFlight; f != nil && falling {
 			f.airborne = true
 		}
-		if code == opcode.MSGMoveStartForward || code == opcode.MSGMoveJump || falling && elapsed == 0 {
+		if code == start || code == opcode.MSGMoveJump || falling && elapsed == 0 {
 			motionClock = stamp
 		}
 		view.X, view.Y, view.Z = p.x, p.y, p.z
@@ -448,7 +474,7 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 			return false
 		}
 	} else {
-		if !write(opcode.MSGMoveSetFacing, from, 0, false, false) || !write(opcode.MSGMoveStartForward, from, 0, false, true) {
+		if !write(opcode.MSGMoveSetFacing, from, 0, false, false) || !write(start, from, 0, false, true) {
 			return false
 		}
 		if jump && !write(opcode.MSGMoveJump, from, 0, true, true) {
@@ -532,6 +558,20 @@ func (s *Service) waitBodyMotion(ctx context.Context, duration time.Duration) er
 	case <-timer.C:
 		return nil
 	}
+}
+
+type bodyBackpedalKey struct{}
+
+// observedRunBackSpeed is the body's own observed UnitMoveType 2 rate.
+func observedRunBackSpeed(p *worldv1.PlayerState) float64 {
+	for _, rate := range p.GetMovementRates() {
+		if rate.GetMoveType() == 2 {
+			if v := float64(rate.GetRate()); !math.IsNaN(v) && v >= 0.1 && v <= 14 {
+				return v
+			}
+		}
+	}
+	return 0
 }
 
 func bodyMovementPacket(guid uint64, clock uint32, p position, passive uint32, elapsed time.Duration, bearing, speed, verticalSpeed float64, falling, moving bool) []byte {
