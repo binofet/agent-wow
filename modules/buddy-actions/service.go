@@ -1495,6 +1495,7 @@ func (s *Service) tickLocked(ctx context.Context) {
 	if s.bodyMoving {
 		return
 	}
+	s.expireOpenTargetStrideLocked(ctx)
 	if s.dungeonTraceEnabled() {
 		defer s.sampleDungeonTraceLocked(ctx)
 	}
