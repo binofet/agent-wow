@@ -192,7 +192,8 @@ func TestTransportScopeRequiresEveryCurrentFieldAndExactCompletionImage(t *testi
 	if err := r.reserve(opcode.CMSGMoveSplineDone, wire, nil); !modcb.PacketWasNotDispatched(err) {
 		t.Fatal("unscoped completion was admitted", err)
 	}
-	if err := r.reserve(opcode.CMSGMessagechat, []byte{1}, r.snapshot()); !modcb.PacketWasNotDispatched(err) {
+	// Party chat is now a scoped Lua signal; WHO still has no scoped meaning.
+	if err := r.reserve(opcode.CMSGWho, []byte{1}, r.snapshot()); !modcb.PacketWasNotDispatched(err) {
 		t.Fatal("scope silently applied to an unsupported opcode", err)
 	}
 	if err := r.reserve(opcode.CMSGMessagechat, []byte{1}, nil); err != nil {
