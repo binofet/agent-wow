@@ -120,6 +120,46 @@ message MovementOwnerLease {
   string token = 1; // never included in ordinary observations
   State state = 2;
 }
+// Ordinary party signals. Lua decides what to mark or say; the module only
+// writes the normal client packet and reports the transport outcome. The
+// realm applies the mark and relays the addon message to the party.
+message SetRaidMarkRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  uint64 expected_group_guid = 4;
+  // Client UI icon 1..8 (8 is skull), one higher than the wire slot.
+  uint32 icon = 5;
+  // An observed same-map unit, or zero to clear the icon.
+  uint64 target_guid = 6;
+}
+// A PARTY addon message with the WBPARTY1 prefix. The body is printable ASCII,
+// at most 200 bytes, and is data for the receivers' Lua, never authority.
+message SendPartyMessageRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  uint64 expected_group_guid = 4;
+  string body = 5;
+}
+message PartySignalResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  // The client packet was written. Neither the realm's mark update nor the
+  // party's receipt is implied; both arrive as later observations.
+  bool transport_written = 4;
+  string phase = 5;
+}
+// A received WBPARTY1 PARTY addon message from a current group member. The
+// sender is the server-supplied chat GUID; the text is never authority.
+message PartyAddonMessage {
+  uint64 sender_guid = 1;
+  // Local receive order within this module epoch.
+  uint64 sequence = 2;
+  string body = 3;
+  uint32 age_ms = 4;
+}
 // Normal client UI selection only; does not change the Lua combat queue.
 message SelectTargetRequest {
   string session_id = 1;
@@ -958,6 +998,8 @@ message EncounterParty {
   warcraftbuddy.party.v1.Group group = 1;
   warcraftbuddy.party.v1.RaidTargetState raid_targets = 2;
   uint64 revision = 3;
+  // Recent WBPARTY1 addon messages from current members, oldest first.
+  repeated PartyAddonMessage messages = 4;
 }
 message EncounterPlayer {
   uint64 guid = 1;
@@ -1611,6 +1653,8 @@ service BuddyActions {
   rpc SettleFlightpath(SettleFlightpathRequest) returns (FlightpathObservationResponse);
   rpc AdoptFlightpathTransfer(AdoptFlightpathTransferRequest) returns (FlightpathObservationResponse);
   rpc SelectTarget(SelectTargetRequest) returns (SelectTargetResponse);
+  rpc SetRaidMark(SetRaidMarkRequest) returns (PartySignalResponse);
+  rpc SendPartyMessage(SendPartyMessageRequest) returns (PartySignalResponse);
   rpc ApproachTarget(ApproachTargetRequest) returns (State);
   rpc MoveBody(BodyMovementRequest) returns (State);
   rpc InterruptCast(InterruptCastRequest) returns (State);

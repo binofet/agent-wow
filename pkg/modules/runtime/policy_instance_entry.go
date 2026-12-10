@@ -262,10 +262,10 @@ func (p *SessionPolicy) prepareObservedAction(capability, sid, self string, guid
 		callErr := p.manager.invoke(call, publicCall, "lua", actionsModule, inst, md, request, result)
 		registry.mu.Lock()
 		attempted, written := op.attempted, op.written
-		unknown := op.instanceEntry != nil && op.instanceEntry.unknown || op.movement != nil && op.movement.unknown || op.summoning != nil && op.summoning.unknown
+		unknown := op.instanceEntry != nil && op.instanceEntry.unknown || op.movement != nil && op.movement.unknown || op.summoning != nil && op.summoning.unknown || op.partySignal != nil && op.partySignal.unknown
 		registry.mu.Unlock()
 		payload["transport_written"] = written
-		mutation := capability == "notify_area_trigger" || capability == "travel_to" || op.summoning != nil || op.flightpath != nil
+		mutation := capability == "notify_area_trigger" || capability == "travel_to" || op.summoning != nil || op.flightpath != nil || op.partySignal != nil
 		if callErr != nil {
 			payload["error"], payload["phase"] = callErr.Error(), "rpc_failed"
 			if !mutation || !attempted && instanceEntryKnownRefusal(callErr) {
@@ -282,6 +282,9 @@ func (p *SessionPolicy) prepareObservedAction(capability, sid, self string, guid
 				r.GetSessionId() == sid && r.SelfGuid == guid && r.VisitId == visit && r.Mode == q.Mode && r.NpcGuid == q.NpcGuid &&
 				value.Revision == q.ExpectedRevision+1 && r.Revision == value.Revision
 			unknown = unknown || r.GetTransportUnknown()
+		case *actionsv1.PartySignalResponse:
+			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.VisitId == visit
+			unknown = unknown || !value.TransportWritten
 		case *actionsv1.SelectTargetResponse:
 			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.TargetGuid == request.(*actionsv1.SelectTargetRequest).TargetGuid
 			unknown = unknown || !value.TransportWritten

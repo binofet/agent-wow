@@ -28,6 +28,8 @@ rpc:
   settle_flightpath: /warcraftbuddy.actions.v1.BuddyActions/SettleFlightpath
   adopt_flightpath_transfer: /warcraftbuddy.actions.v1.BuddyActions/AdoptFlightpathTransfer
   select_target: /warcraftbuddy.actions.v1.BuddyActions/SelectTarget
+  set_raid_mark: /warcraftbuddy.actions.v1.BuddyActions/SetRaidMark
+  send_party_message: /warcraftbuddy.actions.v1.BuddyActions/SendPartyMessage
   approach_target: /warcraftbuddy.actions.v1.BuddyActions/ApproachTarget
   move_body: /warcraftbuddy.actions.v1.BuddyActions/MoveBody
   interrupt_cast: /warcraftbuddy.actions.v1.BuddyActions/InterruptCast
@@ -84,6 +86,7 @@ rpc:
   reclaim_corpse: /warcraftbuddy.actions.v1.BuddyActions/ReclaimCorpse
 packets:
   SMSG_GOSSIP_MESSAGE: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
+  SMSG_MESSAGECHAT: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_GOSSIP_COMPLETE: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_QUESTGIVER_QUEST_LIST: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_QUESTGIVER_QUEST_DETAILS: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
