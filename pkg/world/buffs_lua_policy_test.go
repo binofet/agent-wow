@@ -508,9 +508,11 @@ func TestEncounterBuffPolicyYieldsToHealingAndApproachesSelectedAlly(t *testing.
 	if _, err = p.host.Enqueue(behavior.Event{Kind: "buff_request", Value: map[string]any{"source": "buffs"}}); err != nil {
 		t.Fatal(err)
 	}
+	// The outstanding heal keeps the buff fenced; a still-injured ally gets a
+	// new heal press rather than waiting on the earlier one.
 	out = p.decide(observeSparseEncounter(t, p, obs)).Output
-	if out["action"] != nil || p.host.Status().Pending != 1 {
-		t.Fatal("ensure request bypassed pending healing custody", out, p.host.Status())
+	if a, _ := out["action"].(map[string]any); a["capability"] != "heal" || p.host.Status().Pending != 1 {
+		t.Fatal("ensure request bypassed pending healing custody or the heal was fenced", out, p.host.Status())
 	}
 	if _, err = p.host.Reload(context.Background(), withClassModules(readEncounterBundle(t)+"\n-- same-session buff request"), p.host.Status().Revision); err != nil {
 		t.Fatal(err)

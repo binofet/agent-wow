@@ -54,7 +54,8 @@ func TestMovingSludgePriorKeepsStationaryCareAndTracksNearHazard(t *testing.T) {
 				}
 				out := p.decide(observeRanged(t, p, o, modern)).Output
 				a, _ := out["action"].(map[string]any)
-				if kind == "distant_unrelated_combat" || kind == "distant_party_fight" {
+				// A pending/UNKNOWN action never fences a heal press.
+				if kind == "distant_unrelated_combat" || kind == "distant_party_fight" || kind == "pending" {
 					if a["capability"] != "heal" || a["targetGuid"] != "8" {
 						t.Fatal("stationary current care acquired unrelated range hold", out)
 					}

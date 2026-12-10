@@ -242,7 +242,10 @@ end
 local function usable_spell(obs, spell, capability)
     local observed = type(spell) == "number" and spell > 0 and spell <= 4294967295 and spell % 1 == 0 and
         (obs.spells or {})[tostring(spell)]
-    return observed and observed.known == true and observed.ready == true and
+    -- A heal's readiness flag folds in caster movement/cast bookkeeping; it is
+    -- an observation, not permission. Known and available is enough to press.
+    return observed and observed.known == true and
+        (observed.ready == true or capability == "heal" and observed.available == true) and
         (not obs.worldObservationRevision or observed.capability == capability)
 end
 
@@ -698,9 +701,12 @@ local function decide_encounter(frame)
     end
     if not host_can_decide(obs) or fallback and obs.hostOwned ~= true or
        frame.input.observationSequence ~= state.sequence or state.settledAt == state.sequence or
-       #frame.pending ~= 0 or not alive(self) or not same_map(self, obs.mapId) then
+       not alive(self) or not same_map(self, obs.mapId) then
         return out
     end
+    -- An earlier pending or UNKNOWN action (an unconfirmed approach, a buff)
+    -- keeps every other new action fenced, but never stops a heal press.
+    local pending_custody = #frame.pending ~= 0
     local function position_for(target, spell, options)
         if not movement or not obs.worldObservationRevision then return end
         local rank = spell and (obs.spells or {})[tostring(spell)]
@@ -728,7 +734,7 @@ local function decide_encounter(frame)
     -- A queued owner request gets one available turn before automatic help.
     -- Pending/native uncertainty above remains fenced; final outer arbitration
     -- alone commits the winner, so a close/release/roll cannot lose this task.
-    if spell_invocation then
+    if spell_invocation and not pending_custody then
         local requested,status=spell_invocation.propose(frame,obs,state.sequence,{movement=movement,ranged=ranged_config and function(current,target,options)
             return commands and commands.ranged_options and commands.ranged_options(current,ranged_config,target,options)
         end})
@@ -738,9 +744,9 @@ local function decide_encounter(frame)
         end
         if requested then prior_requested_spell=requested;out.action=requested;return out end
     end
-    local breaking = control_recovery and control_recovery.decide(frame,obs)
+    local breaking = not pending_custody and control_recovery and control_recovery.decide(frame,obs)
     if breaking then breaking.observationSequence=state.sequence;out.action=breaking;task_support_action=true;return out end
-    local interrupt = support_policy and support_policy.interrupt(obs)
+    local interrupt = not pending_custody and support_policy and support_policy.interrupt(obs)
     if interrupt then
         task_support_action=true
         interrupt.observationSequence = state.sequence
@@ -762,7 +768,9 @@ local function decide_encounter(frame)
        alive(players[support.targetGuid]) and same_map(players[support.targetGuid], obs.mapId) and
        usable_spell(obs, support.spellId, "heal") then
         task_support_action=true
-        if active_melee then
+        if pending_custody then
+            out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
+        elseif active_melee then
             out.action = proposal(obs, "melee_stop", active_melee)
         else
             local needs_position = support.targetGuid ~= obs.selfGuid and
@@ -773,6 +781,7 @@ local function decide_encounter(frame)
         end
         return out
     end
+    if pending_custody then return out end
     -- Triage remains ahead of cleansing. Patient, harmful aura and learned
     -- dispel priority are all selected by the same editable Lua support policy.
     local cleanse = support_policy and support_policy.cleanse and support_policy.cleanse(obs)
