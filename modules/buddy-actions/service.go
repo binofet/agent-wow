@@ -1841,6 +1841,13 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		return &emptypb.Empty{}, nil
 	}
 	malformed := false
+	// Mirror our own cooldown from every self GO before a press, support,
+	// buff or recovery handler consumes the GO it is bound to.
+	if packet.Opcode == opcode.SMSGSpellGo {
+		if guid, _, spell, _, err := castEvent(p); err == nil && guid == s.selfGUID {
+			s.observeOwnSpellGoCooldownLocked(p, spell)
+		}
+	}
 	if handled, err := s.castPressPacketLocked(packet.Opcode, p); handled {
 		if err != nil {
 			s.state.MalformedPackets++
@@ -2001,9 +2008,6 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		}
 	case opcode.SMSGSpellStart, opcode.SMSGSpellGo:
 		guid, count, spell, offset, err := castEvent(p)
-		if err == nil && packet.Opcode == opcode.SMSGSpellGo && guid == s.selfGUID {
-			s.observeOwnSpellGoCooldownLocked(p, spell)
-		}
 		if err != nil {
 			malformed = true
 		} else if s.state.CastPending && guid == s.selfGUID && spell == s.pendingSpell && count == s.castCount {
