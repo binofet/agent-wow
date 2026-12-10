@@ -168,3 +168,43 @@ func TestCanceledEntryRetiresOnlyItsOwnObsoleteLease(t *testing.T) {
 		})
 	}
 }
+
+// A trigger-observation read issued on the source visit can lose its reply
+// across the transfer. With nothing pending at the host it must not hold the
+// task forever; with the read still pending it must keep waiting.
+func TestEntryReadFromAnEndedVisitIsReissuedOnTheCurrentVisit(t *testing.T) {
+	session := entryTaskSession(t, `
+    local op={capability="area_trigger_observation",sessionId="s",selfGuid="1",visitId="9"}
+    local task={id="front",kind="enter_instance",sessionId="s",selfGuid="1",ownerGuid="3",
+        visitId="9",mapId=0,destinationMapId=70,allowedTriggerIds={286},stage="observe_trigger",serial=0,
+        notifyId="front:1",native={phase="written_waiting_destination",pending=true,transportWritten=true,visitId="9"},
+        operation=op,history={}}
+    local self={guid="1",present=true,mapKnown=true,mapId=70}
+    local obs={sessionId="s",selfGuid="1",visitId="10",mapId=70,players={["1"]=self}}
+    local frame={pending={}}
+    if input.case=="pending" then frame.pending={42} end
+    if input.case=="same visit" then obs.visitId="9";obs.mapId=0;self.mapId=0 end
+    assert(tasks.import_state({version=1,data={current=task,retired={}}}))
+    local v=tasks.step(obs,frame,1,{},false,true)
+    local cur=tasks.export_state().data.current
+    return {phase=v.status and v.status.phase,read=v.action and v.action.capability,readVisit=v.action and v.action.visitId,
+        abandoned=cur and cur.history[1] and cur.history[1].abandoned,kept=cur and cur.operation~=nil}
+`)
+	for scenario, want := range map[string]map[string]any{
+		"ended":      {"read": "area_trigger_observation", "readVisit": "10", "abandoned": "read_visit_ended_without_reply"},
+		"pending":    {"phase": "waiting_for_area_trigger_observation", "kept": true},
+		"same visit": {"phase": "waiting_for_area_trigger_observation", "kept": true},
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			decision, err := session.Decide(context.Background(), map[string]any{"case": scenario})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range want {
+				if decision.Output[k] != v {
+					t.Fatalf("%s: want %v, output %v", k, v, decision.Output)
+				}
+			}
+		})
+	}
+}
