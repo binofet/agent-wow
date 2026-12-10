@@ -277,11 +277,15 @@ func TestHealingOnlyProposesFromCurrentUnconsumedObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireHeal(t, decideHealing(t, session, current), "", 0)
-	blocked := enqueueHealing(t, session, healingObservation(false, 30, patients, spells))
-	requireHeal(t, decideHealing(t, session, blocked), "", 0)
-	disabled := healingObservation(true, 30, patients, spells)
-	disabled["standing"] = false
-	requireHeal(t, decideHealing(t, session, enqueueHealing(t, session, disabled)), "", 0)
+	// Caster readiness is an observation, not a veto (#618): a fresh, unconsumed
+	// observation still proposes the heal and the realm resolves it.
+	notReady := enqueueHealing(t, session, healingObservation(false, 30, patients, spells))
+	requireHeal(t, decideHealing(t, session, notReady), "3", 2050)
+	// Legacy standing=false cannot disable the shared policy, and an earlier pending
+	// press no longer fences a new one (#618): the fresh observation still heals.
+	legacy := healingObservation(true, 30, patients, spells)
+	legacy["standing"] = false
+	requireHeal(t, decideHealing(t, session, enqueueHealing(t, session, legacy)), "3", 2050)
 
 	revision := session.Status().Revision
 	newRevision, err := session.Reload(ctx, source+"\n-- reloaded", revision)
