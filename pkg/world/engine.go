@@ -21,6 +21,8 @@ var defaultTimings = timings{30 * time.Second, 90 * time.Second, 30 * time.Secon
 
 // engine is private to the owner loop; none of its fields require locks.
 type engine struct {
+	// Self client control as last ordered by the realm (stalled-flight recovery).
+	selfControlDisabled   bool
 	s                     *Session
 	timing                timings
 	ready                 chan struct{}
@@ -292,9 +294,10 @@ func (e *engine) loop(packets <-chan packet) error {
 				return err
 			}
 		}
-		var knockbackDue <-chan time.Time
+		var knockbackDue, knockbackRecovery <-chan time.Time
 		if e.impulse != nil {
 			knockbackDue = e.impulse.next
+			knockbackRecovery = e.impulse.recoverAt
 		}
 		var creatureDue <-chan time.Time
 		if delay, pending := e.spectatorCreatureDelay(time.Now()); pending {
@@ -321,6 +324,13 @@ func (e *engine) loop(packets <-chan packet) error {
 		case <-knockbackDue:
 			e.beforeScopedWrite = drain
 			err := e.advanceKnockback()
+			e.beforeScopedWrite = nil
+			if err != nil {
+				return err
+			}
+		case <-knockbackRecovery:
+			e.beforeScopedWrite = drain
+			err := e.recoverStalledKnockback()
 			e.beforeScopedWrite = nil
 			if err != nil {
 				return err
