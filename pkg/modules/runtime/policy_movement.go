@@ -31,6 +31,7 @@ type policyMovement struct {
 	body           bool
 	jump           bool
 	landing        bool
+	backpedal      bool
 	followsOwner   bool
 	airborne       bool
 	idleBound      bool
@@ -68,7 +69,7 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 		"visit_id": protoreflect.ValueOfUint64(visitID), "sequence_id": protoreflect.ValueOfUint64(sequenceID),
 		"bearing_radians": protoreflect.ValueOfFloat32(float32(bearing)), "duration_ms": protoreflect.ValueOfUint32(uint32(duration)), "jump": protoreflect.ValueOfBool(jump),
 	}
-	landing := false
+	landing, backpedalStep := false, false
 	if raw, supplied := action["respectCreatureClearances"]; supplied {
 		enabled, ok := raw.(bool)
 		if !ok {
@@ -78,7 +79,9 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 	}
 	if raw, supplied := action["landing"]; supplied {
 		mode, ok := raw.(string)
-		if !ok || mode != "ground_or_water" && mode != "follow_water" || mode == "follow_water" && (jump || action["idleToken"] != nil) {
+		backpedal := ok && mode == "backpedal"
+		if !ok || mode != "ground_or_water" && mode != "follow_water" && !backpedal ||
+			(mode == "follow_water" || backpedal) && (jump || action["idleToken"] != nil) {
 			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "unsupported body landing mode")
 		}
 		_, method, err := p.manager.lookup(actionsModule, "move_body", true)
@@ -90,7 +93,9 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 			return PolicyDispatch{}, status.Error(codes.FailedPrecondition, "installed body input lacks measured landings")
 		}
 		values["landing"] = protoreflect.ValueOfString(mode)
-		landing = true
+		// A backpedal step is an ordinary short ground step taken backward, so it keeps
+		// the ordinary step's settling rather than measured-landing custody.
+		landing, backpedalStep = !backpedal, backpedal
 	}
 	if raw, supplied := action["idleToken"]; supplied {
 		token, ok := raw.(string)
@@ -112,7 +117,7 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 		values["idle_token"] = protoreflect.ValueOfString(token)
 	}
 	op := &policySpell{vm: p.vm, capability: "move_body", encounterVisit: visitID,
-		movement: &policyMovement{self: selfID, body: true, jump: jump, landing: landing, followsOwner: action["landing"] == "follow_water", sequence: sequenceID, durationMs: uint32(duration)}}
+		movement: &policyMovement{self: selfID, body: true, jump: jump, landing: landing, backpedal: backpedalStep, followsOwner: action["landing"] == "follow_water", sequence: sequenceID, durationMs: uint32(duration)}}
 	_, op.movement.idleBound = action["idleToken"]
 	dispatch, err := p.preparePolicyDispatch("move_body", values, op)
 	if err == nil {
@@ -406,6 +411,10 @@ func (op *policySpell) matchesMovementPacket(code uint32, body []byte) bool {
 	}
 	switch code {
 	case opcode.MSGMoveStartForward, opcode.MSGMoveHeartbeat, opcode.MSGMoveStop, opcode.MSGMoveSetFacing:
+	case opcode.MSGMoveStartBackward:
+		if !op.movement.body || !op.movement.backpedal {
+			return false
+		}
 	case opcode.MSGMoveJump:
 		if !op.movement.body || !op.movement.jump {
 			return false
