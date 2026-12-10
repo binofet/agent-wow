@@ -70,3 +70,23 @@ func TestOwnerlessTargetApproachContinuedByLuaIsNotStopped(t *testing.T) {
 		t.Fatalf("continuous Lua approach was interrupted: stops=%d starts=%d", countPackets(f, opcode.MSGMoveStop), countPackets(f, opcode.MSGMoveStartForward))
 	}
 }
+
+// A STOP refused before dispatch keeps the open stride for the next tick.
+func TestOwnerlessTargetApproachExpiryRetriesUndispatchedStop(t *testing.T) {
+	s, f, r, ctx, advance := targetMovementFixture(t)
+	if _, err := s.ApproachTarget(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	advance(450 * time.Millisecond)
+	f.world.Self.PositionKnown = false
+	s.Tick(context.Background())
+	if countPackets(f, opcode.MSGMoveStop) != 0 || !s.state.Moving || s.targetMovement.openRevision == 0 {
+		t.Fatalf("refused STOP dropped the open stride: stops=%d moving=%v open=%d", countPackets(f, opcode.MSGMoveStop), s.state.Moving, s.targetMovement.openRevision)
+	}
+	f.world.Self.PositionKnown = true
+	advance(100 * time.Millisecond)
+	s.Tick(context.Background())
+	if countPackets(f, opcode.MSGMoveStop) != 1 || s.state.Moving {
+		t.Fatal("open stride was not stopped on retry")
+	}
+}

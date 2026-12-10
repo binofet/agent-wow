@@ -426,6 +426,7 @@ func (s *Service) expireOpenTargetStrideLocked(ctx context.Context) {
 	if elapsed < targetStrideExpiry {
 		return
 	}
+	open := m.openRevision
 	m.openRevision = 0
 	p := s.pos
 	speed := observedRunSpeed(s.lastWorld.GetSelf())
@@ -438,8 +439,13 @@ func (s *Service) expireOpenTargetStrideLocked(ctx context.Context) {
 	}
 	s.state.Moving = false
 	if !s.movementLocked(ctx, opcode.MSGMoveStop, p, false) && !s.state.MotionUnconfirmed {
-		// Nothing was dispatched: the forward input still owes the ordinary STOP.
+		// Nothing was dispatched: the forward input still owes this STOP. Keep
+		// the exact pose so the next tick retries it (a late STOP past the
+		// stride horizon writes the last measured position, like other controllers).
 		s.state.Moving = true
+		if s.posRevision == open {
+			m.openRevision = open
+		}
 		return
 	}
 	m.view.Phase = "stride_expired_awaiting_movement_decision"
