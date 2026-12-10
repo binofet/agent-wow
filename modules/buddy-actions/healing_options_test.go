@@ -180,8 +180,15 @@ func TestMissingCasterPoseDoesNotOverrideHealCustody(t *testing.T) {
 				f.world.Owner.RaceKnown, f.world.Owner.RaceId = true, 2
 			}
 			action := luaHealingAction(t, s, healingVM(t, s, ""), false)
-			if action != nil {
-				t.Fatal("Lua choice unexpectedly changed", action)
+			// Caster readiness (control, movement custody, a pending cast, silence or a channel)
+			// is an observation, not a veto: Lua still presses the heal and the realm resolves it.
+			// A stun or an opposing-faction patient still yields no heal choice.
+			if mode == "stunned" || mode == "opposing faction" {
+				if action != nil {
+					t.Fatal("Lua chose a heal it cannot use", action)
+				}
+			} else if action == nil || action["capability"] != "heal" || action["spellId"] != float64(2050) && action["spellId"] != 2050 {
+				t.Fatal("caster readiness vetoed the Lua heal press", action)
 			}
 			request := &actionsv1.CastHealRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, TargetGuid: ownerGUID, SpellId: 2050}
 			assertTypedPressAndServerRejection(t, s, f, request.SpellId, func() (*actionsv1.State, error) { return s.CastHeal(context.Background(), request) })
