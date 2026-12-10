@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-«ô
+¨ü
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1100,7 +1100,37 @@ session_id (	R	sessionId
 revision (Rrevision"a
 MovementOwnerLease
 token (	Rtoken5
-state (2.warcraftbuddy.actions.v1.StateRstate"½
+state (2.warcraftbuddy.actions.v1.StateRstate"Ð
+SetRaidMarkRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+visit_id (RvisitId.
+expected_group_guid (RexpectedGroupGuid
+icon (Ricon
+target_guid (R
+targetGuid"´
+SendPartyMessageRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+visit_id (RvisitId.
+expected_group_guid (RexpectedGroupGuid
+body (	Rbody"¯
+PartySignalResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+visit_id (RvisitId+
+transport_written (RtransportWritten
+phase (	Rphase"“
+PartyAddonMessage
+sender_guid (R
+senderGuid
+sequence (Rsequence
+body (	Rbody
+age_ms (RageMs
+fields (	Rfields"½
 SelectTargetRequest
 
 session_id (	R	sessionId
@@ -2016,11 +2046,12 @@ owner_guid (R	ownerGuid'
 start (2(.warcraftbuddy.actions.v1.ClientPositionRstartE
 
 candidates (2%.warcraftbuddy.actions.v1.PortalPointR
-candidates"­
+candidates"ö
 EncounterParty3
 group (2.warcraftbuddy.party.v1.GroupRgroupJ
 raid_targets (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets
-revision (Rrevision"Ñ
+revision (RrevisionG
+messages (2+.warcraftbuddy.actions.v1.PartyAddonMessageRmessages"Ñ
 EncounterPlayer
 guid (Rguid
 present (Rpresent
@@ -2814,7 +2845,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2”9
+z (Rz2ö:
 BuddyActions~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`
@@ -2830,7 +2861,9 @@ last_phase (	R	lastPhase9
 ActivateFlightpath5.warcraftbuddy.actions.v1.FlightpathActivationRequest7.warcraftbuddy.actions.v1.FlightpathObservationResponse~
 SettleFlightpath1.warcraftbuddy.actions.v1.SettleFlightpathRequest7.warcraftbuddy.actions.v1.FlightpathObservationResponseŒ
 AdoptFlightpathTransfer8.warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest7.warcraftbuddy.actions.v1.FlightpathObservationResponsem
-SelectTarget-.warcraftbuddy.actions.v1.SelectTargetRequest..warcraftbuddy.actions.v1.SelectTargetResponseb
+SelectTarget-.warcraftbuddy.actions.v1.SelectTargetRequest..warcraftbuddy.actions.v1.SelectTargetResponsej
+SetRaidMark,.warcraftbuddy.actions.v1.SetRaidMarkRequest-.warcraftbuddy.actions.v1.PartySignalResponset
+SendPartyMessage1.warcraftbuddy.actions.v1.SendPartyMessageRequest-.warcraftbuddy.actions.v1.PartySignalResponseb
 ApproachTarget/.warcraftbuddy.actions.v1.ApproachTargetRequest.warcraftbuddy.actions.v1.StateZ
 MoveBody-.warcraftbuddy.actions.v1.BodyMovementRequest.warcraftbuddy.actions.v1.State`
 InterruptCast..warcraftbuddy.actions.v1.InterruptCastRequest.warcraftbuddy.actions.v1.State^

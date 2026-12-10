@@ -56,6 +56,7 @@ type policySpell struct {
 	gather          *policyGather
 	instanceEntry   *policyInstanceEntry
 	summoning       *policySummoning
+	partySignal     *policyPartySignal
 	flightpath      *actionsv1.FlightpathQueryRequest
 	genericRequest  *actionsv1.CastSpellRequest
 	cancelRequest   *actionsv1.CancelSpellRequest
@@ -78,6 +79,8 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 		return p.resolveOwnedItemObject(action, capability)
 	case "query_creature_template":
 		return p.resolveCreatureTemplateQuery(action)
+	case "set_raid_mark", "send_party_message":
+		return p.resolvePartySignal(action, capability)
 	case "select_target", "use_summoning_object", "respond_to_summon":
 		return p.resolveSummoning(action, capability)
 	case "area_trigger_reference", "area_trigger_observation", "notify_area_trigger", "instance_entry_status", "plan_route_leg", "travel_to", "query_flightpath":

@@ -273,12 +273,56 @@ local function ranged_read_event(task,event)
     end
 end
 
+-- Party pull signals. The leader's Lua announces a pull with a WBPARTY1
+-- addon message; each follower turns it into its own ordinary wait_for_pull
+-- (or a cancel) through the same command path. A signal never replaces a task
+-- the owner gave directly, and an old message is never acted on.
+M.signal_tuning={max_age_ms=10000,response_yards=30}
+local function signal_task(t)
+    local i=t and t.id
+    return type(i)=="string" and #i>4 and byte_at(i,1)==115 and byte_at(i,2)==105 and byte_at(i,3)==103 and byte_at(i,4)==58 -- "sig:"
+end
+local function party_signal(o)
+    local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
+    if not guid(leader) or leader==o.selfGuid or type(party.messages)~="table" then return end
+    local seen=state.signals or {};state.signals=seen
+    -- Sequences are local to the module epoch. If every received sequence is
+    -- below the cursor, the module restarted: start counting again. The age
+    -- limit still keeps an old message from being acted on.
+    local newest=0
+    for _,m in ipairs(party.messages) do newest=math.max(newest,tonumber(m.sequence) or 0) end
+    if newest>0 and newest<(seen[leader] or 0) then seen[leader]=0 end
+    local pick
+    for _,m in ipairs(party.messages) do
+        local sequence=tonumber(m.sequence)
+        if m.senderGuid==leader and sequence and sequence>(seen[leader] or 0) then
+            seen[leader]=sequence
+            if (tonumber(m.ageMs) or 0)<=M.signal_tuning.max_age_ms then pick=m end
+        end
+    end
+    if not pick or type(pick.fields)~="table" then return end
+    local f=pick.fields
+    if not key_task_id(f[2] or "") or #f[2]>40 then return end
+    local sid="sig:"..f[2]
+    local busy=state.current and not signal_task(state.current) or state.next and not signal_task(state.next)
+    if f[1]=="pull" and #f>=3 and guid(f[3]) then
+        if busy then state.signalIgnored={id=sid,reason="owner_task_active"};return end
+        local yards=tonumber(f[4] or "") or M.signal_tuning.response_yards
+        if yards<=0 or yards>40 then yards=M.signal_tuning.response_yards end
+        return {task="wait_for_pull",id=sid,ownerGuid=leader,responseYards=yards}
+    elseif f[1]=="done" or f[1]=="abort" then
+        return {task="cancel_task",id=sid}
+    end
+end
+
 function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
+        local signal=party_signal(o)
+        if signal then M.on_event({kind="command",value=signal}) end
     end
     local task=state.current
     if task and (task.parentId or task.holdId and task.arrivalPending) and event.kind=="encounter_observation" and

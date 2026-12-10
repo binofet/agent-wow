@@ -166,6 +166,9 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	var online map[uint64]bool
 	if state.GetSessionId() == s.sessionID {
 		out.Party, online = s.encounterParty(state)
+		if out.Party != nil && online != nil {
+			out.Party.Messages = s.partyMessagesLocked(online, s.now())
+		}
 	}
 	w = s.surfaceMovementWorldLocked(ctx, w)
 	s.supportSnapshotLocked(w)

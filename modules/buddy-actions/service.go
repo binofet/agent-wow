@@ -57,6 +57,7 @@ type Service struct {
 
 	taxiBodyReleased *actionsv1.FlightpathActivationOperation
 	summoning        summoningState
+	partySignals     partySignals
 	ordinaryMovement *ordinaryMovementAttempt
 	movementPoints   movementPointInput
 
@@ -1777,6 +1778,12 @@ func (s *Service) tickLocked(ctx context.Context) {
 }
 
 func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
+	if packet.GetOpcode() == opcode.SMSGMessagechat {
+		s.mu.Lock()
+		s.observePartyMessageLocked(packet.GetPayload(), s.now())
+		s.mu.Unlock()
+		return &emptypb.Empty{}, nil
+	}
 	if packet.GetOpcode() == opcode.SMSGMoveKnockBack || packet.GetOpcode() == opcode.MSGMoveTeleportAck {
 		s.measureKnockback(ctx, packet)
 		return &emptypb.Empty{}, nil

@@ -36,6 +36,8 @@ const (
 	BuddyActions_SettleFlightpath_FullMethodName        = "/warcraftbuddy.actions.v1.BuddyActions/SettleFlightpath"
 	BuddyActions_AdoptFlightpathTransfer_FullMethodName = "/warcraftbuddy.actions.v1.BuddyActions/AdoptFlightpathTransfer"
 	BuddyActions_SelectTarget_FullMethodName            = "/warcraftbuddy.actions.v1.BuddyActions/SelectTarget"
+	BuddyActions_SetRaidMark_FullMethodName             = "/warcraftbuddy.actions.v1.BuddyActions/SetRaidMark"
+	BuddyActions_SendPartyMessage_FullMethodName        = "/warcraftbuddy.actions.v1.BuddyActions/SendPartyMessage"
 	BuddyActions_ApproachTarget_FullMethodName          = "/warcraftbuddy.actions.v1.BuddyActions/ApproachTarget"
 	BuddyActions_MoveBody_FullMethodName                = "/warcraftbuddy.actions.v1.BuddyActions/MoveBody"
 	BuddyActions_InterruptCast_FullMethodName           = "/warcraftbuddy.actions.v1.BuddyActions/InterruptCast"
@@ -116,6 +118,8 @@ type BuddyActionsClient interface {
 	SettleFlightpath(ctx context.Context, in *SettleFlightpathRequest, opts ...grpc.CallOption) (*FlightpathObservationResponse, error)
 	AdoptFlightpathTransfer(ctx context.Context, in *AdoptFlightpathTransferRequest, opts ...grpc.CallOption) (*FlightpathObservationResponse, error)
 	SelectTarget(ctx context.Context, in *SelectTargetRequest, opts ...grpc.CallOption) (*SelectTargetResponse, error)
+	SetRaidMark(ctx context.Context, in *SetRaidMarkRequest, opts ...grpc.CallOption) (*PartySignalResponse, error)
+	SendPartyMessage(ctx context.Context, in *SendPartyMessageRequest, opts ...grpc.CallOption) (*PartySignalResponse, error)
 	ApproachTarget(ctx context.Context, in *ApproachTargetRequest, opts ...grpc.CallOption) (*State, error)
 	MoveBody(ctx context.Context, in *BodyMovementRequest, opts ...grpc.CallOption) (*State, error)
 	InterruptCast(ctx context.Context, in *InterruptCastRequest, opts ...grpc.CallOption) (*State, error)
@@ -331,6 +335,26 @@ func (c *buddyActionsClient) SelectTarget(ctx context.Context, in *SelectTargetR
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SelectTargetResponse)
 	err := c.cc.Invoke(ctx, BuddyActions_SelectTarget_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyActionsClient) SetRaidMark(ctx context.Context, in *SetRaidMarkRequest, opts ...grpc.CallOption) (*PartySignalResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PartySignalResponse)
+	err := c.cc.Invoke(ctx, BuddyActions_SetRaidMark_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyActionsClient) SendPartyMessage(ctx context.Context, in *SendPartyMessageRequest, opts ...grpc.CallOption) (*PartySignalResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PartySignalResponse)
+	err := c.cc.Invoke(ctx, BuddyActions_SendPartyMessage_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -946,6 +970,8 @@ type BuddyActionsServer interface {
 	SettleFlightpath(context.Context, *SettleFlightpathRequest) (*FlightpathObservationResponse, error)
 	AdoptFlightpathTransfer(context.Context, *AdoptFlightpathTransferRequest) (*FlightpathObservationResponse, error)
 	SelectTarget(context.Context, *SelectTargetRequest) (*SelectTargetResponse, error)
+	SetRaidMark(context.Context, *SetRaidMarkRequest) (*PartySignalResponse, error)
+	SendPartyMessage(context.Context, *SendPartyMessageRequest) (*PartySignalResponse, error)
 	ApproachTarget(context.Context, *ApproachTargetRequest) (*State, error)
 	MoveBody(context.Context, *BodyMovementRequest) (*State, error)
 	InterruptCast(context.Context, *InterruptCastRequest) (*State, error)
@@ -1061,6 +1087,12 @@ func (UnimplementedBuddyActionsServer) AdoptFlightpathTransfer(context.Context, 
 }
 func (UnimplementedBuddyActionsServer) SelectTarget(context.Context, *SelectTargetRequest) (*SelectTargetResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SelectTarget not implemented")
+}
+func (UnimplementedBuddyActionsServer) SetRaidMark(context.Context, *SetRaidMarkRequest) (*PartySignalResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetRaidMark not implemented")
+}
+func (UnimplementedBuddyActionsServer) SendPartyMessage(context.Context, *SendPartyMessageRequest) (*PartySignalResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SendPartyMessage not implemented")
 }
 func (UnimplementedBuddyActionsServer) ApproachTarget(context.Context, *ApproachTargetRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ApproachTarget not implemented")
@@ -1526,6 +1558,42 @@ func _BuddyActions_SelectTarget_Handler(srv interface{}, ctx context.Context, de
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BuddyActionsServer).SelectTarget(ctx, req.(*SelectTargetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyActions_SetRaidMark_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetRaidMarkRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).SetRaidMark(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_SetRaidMark_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).SetRaidMark(ctx, req.(*SetRaidMarkRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyActions_SendPartyMessage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SendPartyMessageRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).SendPartyMessage(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_SendPartyMessage_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).SendPartyMessage(ctx, req.(*SendPartyMessageRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2658,6 +2726,14 @@ var BuddyActions_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SelectTarget",
 			Handler:    _BuddyActions_SelectTarget_Handler,
+		},
+		{
+			MethodName: "SetRaidMark",
+			Handler:    _BuddyActions_SetRaidMark_Handler,
+		},
+		{
+			MethodName: "SendPartyMessage",
+			Handler:    _BuddyActions_SendPartyMessage_Handler,
 		},
 		{
 			MethodName: "ApproachTarget",
