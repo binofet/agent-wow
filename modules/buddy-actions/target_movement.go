@@ -32,9 +32,9 @@ type targetMovementIntent struct {
 	strideRequest    *actionsv1.ApproachTargetRequest
 	// openRevision is the written pose of an ownerless approach whose forward
 	// input this call left running. Only that exact pose may expire natively.
-	openRevision uint64
-	transitProbe approachTransitProbe
-	transitActive    bool
+	openRevision  uint64
+	transitProbe  approachTransitProbe
+	transitActive bool
 }
 
 func (s *Service) targetMovementSnapshotLocked() *actionsv1.TargetMovementState {
