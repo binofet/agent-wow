@@ -121,11 +121,15 @@ local function avoid_zones(list)
     end
     return out
 end
+-- Exact closest approach of the segment a-b to each circle centre: this runs
+-- for every candidate walk, so it must not sample along the line.
 local function avoid_hit(a,b,zones)
-    local n=math.max(1,math.ceil(math.sqrt((b.x-a.x)^2+(b.y-a.y)^2)))
-    for i=0,n do
-        local x,y=a.x+(b.x-a.x)*i/n,a.y+(b.y-a.y)*i/n
-        for _,z in ipairs(zones) do if (x-z.x)^2+(y-z.y)^2<z.r*z.r then return true end end
+    local dx,dy=b.x-a.x,b.y-a.y;local len2=dx*dx+dy*dy
+    for _,z in ipairs(zones) do
+        local t=len2>0 and ((z.x-a.x)*dx+(z.y-a.y)*dy)/len2 or 0
+        if t<0 then t=0 elseif t>1 then t=1 end
+        local ex,ey=a.x+t*dx-z.x,a.y+t*dy-z.y
+        if ex*ex+ey*ey<z.r*z.r then return true end
     end
 end
 local function request(v)
@@ -1338,7 +1342,7 @@ function plan_request(v)
         p.targetGuid=v.targetGuid;p.maxPulls=1
     else
         p.areaYards=v.areaYards or T.area_yards;p.maxPulls=v.maxPulls or T.max_pulls
-        if not number(p.areaYards) or p.areaYards<=0 or p.areaYards>80 or not uint32(p.maxPulls) then return end
+        if not number(p.areaYards) or p.areaYards<=0 or p.areaYards>150 or not uint32(p.maxPulls) then return end
     end
     return p
 end
@@ -1426,7 +1430,10 @@ local function firing_points(plan,obs,target)
             local r=plan_aggro(other,level)
             if dist3(p,tp)<=T.pack_yards then r=math.max(r,rt) end
             local fr=floor_radius(p,r,z)
-            if fr and flat(p,plan.anchor)>=fr then zones[#zones+1]={x=p.x,y=p.y,r=fr-.5} end
+            local d=fr and flat(p,plan.anchor)
+            -- A circle around the anchor is already behind us; one beyond the
+            -- lane cannot touch any walk inside it.
+            if fr and d>=fr and d<=lane+fr then zones[#zones+1]={x=p.x,y=p.y,r=fr-.5} end
         end
     end
     local all={}

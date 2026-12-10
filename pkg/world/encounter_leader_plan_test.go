@@ -315,3 +315,24 @@ func TestLeaderPlanDryRunFindsAFloorFiringPointForALedgeTarget(t *testing.T) {
 		t.Fatalf("firing point %v,%v,%v is out of shot range or off the anchor's floor", x, y, z)
 	}
 }
+
+// A dungeon observation holds well over a hundred creatures; choosing firing
+// points among them must fit the ordinary decision budget.
+func TestLeaderPlanFiringPointSearchFitsTheDecisionBudget(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "busy", "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y = 55, 10
+	for i := 1; i <= 160; i++ {
+		g := fallbackNPC + uint64(i)
+		addFallbackTarget(o, g, 0, 1000)
+		c := o.Targets[fallbackGUID(g)]
+		c.X, c.Y, c.Z = float32(-60+(i%16)*9), float32(-70+(i/16)*13), float32(10+(i%3)*15)
+		c.FactionTemplateHostileToSelf = proto.Bool(true)
+		c.LevelKnown, c.Level = true, proto.Uint32(60)
+	}
+	// The session's ordinary 50 ms budget applies: an overrun fails decide.
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if plan := planOf(t, out); plan["result"] != "dry_run" && plan["phase"] != "no_safe_firing_point" {
+		t.Fatalf("want the firing point search to finish inside one decision: %+v", plan)
+	}
+}
