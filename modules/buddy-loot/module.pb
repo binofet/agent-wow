@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-®¸
+ñÅ
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -1271,7 +1271,24 @@ pointCount!
 planned_points
  (2'.warcraftbuddy.actions.v1.RouteLegPointRplannedPoints
 visit_id (RvisitId'
-guidance_status (	RguidanceStatus"(
+guidance_status (	RguidanceStatus"©
+GroundLayersRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId?
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"Ç
+GroundLayerColumn=
+point (2'.warcraftbuddy.actions.v1.RouteLegPointRpoint
+heights (Rheights
+error (	Rerror"À
+GroundLayersResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+visit_id (RvisitIdE
+columns (2+.warcraftbuddy.actions.v1.GroundLayerColumnRcolumns"(
 ExitCryptRequest
 token (	Rtoken"_
 InteractionLease
@@ -2845,7 +2862,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2ˆ:
+z (Rz2Â;
 BuddyActions~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`
@@ -2892,7 +2909,8 @@ last_phase (	R	lastPhase9
 TravelTrainer..warcraftbuddy.actions.v1.ApproachQuestRequest.warcraftbuddy.actions.v1.State_
 TravelVendor..warcraftbuddy.actions.v1.ApproachQuestRequest.warcraftbuddy.actions.v1.StateV
 TravelTo).warcraftbuddy.actions.v1.TravelToRequest.warcraftbuddy.actions.v1.Statea
-PlanRouteLeg-.warcraftbuddy.actions.v1.PlanRouteLegRequest".warcraftbuddy.actions.v1.RouteLegX
+PlanRouteLeg-.warcraftbuddy.actions.v1.PlanRouteLegRequest".warcraftbuddy.actions.v1.RouteLegm
+GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponseX
 	ExitCrypt*.warcraftbuddy.actions.v1.ExitCryptRequest.warcraftbuddy.actions.v1.StateT
 Practice'.warcraftbuddy.actions.v1.ToggleRequest.warcraftbuddy.actions.v1.Statej
 FargodeepEncounter3.warcraftbuddy.actions.v1.FargodeepEncounterRequest.warcraftbuddy.actions.v1.StateT
