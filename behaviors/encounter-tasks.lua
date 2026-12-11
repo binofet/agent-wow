@@ -1312,7 +1312,7 @@ end
 -- receipt is recorded, never replayed. The plan never moves the anchor: a new
 -- plan names a new one.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,max_attempts=2,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
@@ -1498,6 +1498,11 @@ local function floor_points(plan,obs,target,points,columns,limits)
                    (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
             end
             local f=best and {x=q.x,y=q.y,z=best}
+            -- A floor overhead, above the shooter and no higher than the
+            -- target's feet, is a slab the shot would pass through.
+            for _,h in ipairs(f and col.heights or {}) do
+                if number(h) and h>best+T.overhead_yards and h<=limits.target.z+.5 then f=nil;break end
+            end
             if f and dist3(f,limits.target)<=limits.shot and dist3(f,limits.target)>=limits.aggro then
                 local safe=true
                 for g,other in pairs(obs.targets or {}) do

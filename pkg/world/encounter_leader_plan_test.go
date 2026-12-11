@@ -478,3 +478,18 @@ func TestLeaderPlanClearSkipsOneTargetPerDecision(t *testing.T) {
 		t.Fatalf("want exactly one target skipped in the first decision: %+v", plan)
 	}
 }
+
+// Under an overhang the floor the target stands on is between the shooter and
+// the target: such a column is never a firing point.
+func TestLeaderPlanNeverShootsUpThroughTheTargetsFloor(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "slab", "targetGuid": fallbackGUID(fallbackNPC)})
+	o.Players["3"].X = 12
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 45, 10, 35
+	d := p.decide(observeSparseEncounter(t, p, o))
+	settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(10), float64(34.8)} })
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["action"] != nil || planOf(t, out)["result"] != "no_floor_firing_point" {
+		t.Fatalf("want no firing point under the target's own floor: %+v", out)
+	}
+}
