@@ -84,7 +84,8 @@ func settleSurvey(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, floo
 	var columns []any
 	for _, raw := range a["points"].([]any) {
 		q := raw.(map[string]any)
-		columns = append(columns, map[string]any{"point": q, "heights": floor(q["x"].(float64), q["y"].(float64))})
+		// As the runtime's typed receipt: every field present, no error is "".
+		columns = append(columns, map[string]any{"point": q, "heights": floor(q["x"].(float64), q["y"].(float64)), "error": ""})
 	}
 	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
 		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "ground_layers", "policy_request_id": d.Output["actionRequestId"],
@@ -451,5 +452,29 @@ func TestLeaderPlanSkipsWhenTheFloorSurveyFails(t *testing.T) {
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if out["action"] != nil || planOf(t, out)["result"] != "floor_survey_failed" {
 		t.Fatalf("want an explicit skip without signals: %+v", out)
+	}
+}
+
+// Skipping a target ends that decision: a clear with many targets that have no
+// firing point searches one per decision, never the whole list at once.
+func TestLeaderPlanClearSkipsOneTargetPerDecision(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "many", "areaYards": 150})
+	o.Players["3"].X = 12
+	for i := 0; i < 4; i++ {
+		g := fallbackNPC + uint64(i)
+		if i > 0 {
+			addFallbackTarget(o, g, 0, 1000)
+		}
+		c := o.Targets[fallbackGUID(g)]
+		// Far beyond any lane: no firing point exists.
+		c.X, c.Y, c.Z = float32(120+i*5), 10, 10
+		c.FactionTemplateHostileToSelf = proto.Bool(true)
+		c.Attackable = true
+	}
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	plan := planOf(t, out)
+	history, _ := plan["history"].([]any)
+	if len(history) != 1 || plan["result"] != nil {
+		t.Fatalf("want exactly one target skipped in the first decision: %+v", plan)
 	}
 }

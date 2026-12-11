@@ -1491,7 +1491,9 @@ local function floor_points(plan,obs,target,points,columns,limits)
             c=c+1
             local col=type(columns)=="table" and columns[c]
             local best
-            for _,h in ipairs(type(col)=="table" and col.error==nil and type(col.heights)=="table" and col.heights or {}) do
+            -- The typed receipt carries every field: no error is "".
+            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
+            for _,h in ipairs(ok and col.heights or {}) do
                 if number(h) and math.abs(h-plan.anchor.z)<=floor_yards() and
                    (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
             end
@@ -1644,8 +1646,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not points then
             why2=why2 or "no_safe_firing_point"
             plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
-            if plan.targetGuid then plan.endReason=why2;plan.stage="end" else plan.stage="gather" end
-            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            if plan.targetGuid then plan.endReason=why2;plan.stage="end";return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
+            -- One firing point search per decision: the next target waits for
+            -- the next decision so a long skip list cannot exhaust the budget.
+            plan.stage="gather";return wait(why2)
         end
         if plan.dryRun then
             plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})
