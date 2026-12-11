@@ -1437,13 +1437,15 @@ end
 -- that cannot be made sends abort|id. Signals are distinct presses; a lost
 -- receipt is recorded, never replayed. A clear_area with maxAdvances > 0 may
 -- move its anchor when nothing in its area can be pulled: toward the nearest
--- observed hostile on the anchor's floor, along a straight lane that stays
--- outside every observed creature's aggro range plus advance_clear_yards, to
--- surveyed floor. The party follows the tank there natively.
+-- observed hostile on the anchor's floor, along the navmesh route the walk
+-- would actually take, to the farthest route point reached without any route
+-- point entering an observed creature's aggro range plus advance_clear_yards.
+-- A straight lane is not used: walls make it unwalkable, and the real route
+-- can detour past other packs. The party follows the tank there natively.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
+    advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1565,27 +1567,29 @@ local function advance_clear(obs,level,q)
     end
     return true
 end
-local function advance_candidates(plan,obs,tp)
+-- The farthest point along a validated route leg toward the frontier whose
+-- walk from the anchor stays outside every observed creature's aggro range plus
+-- advance_clear_yards, within advance_yards of path, at least min_advance_yards
+-- along it and off every blocked anchor. Route points are navmesh floor.
+local function advance_along_route(plan,obs,points)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
-    local a=plan.anchor;local D=flat(a,tp)
-    if D<=0 then return end
-    local ux,uy=(tp.x-a.x)/D,(tp.y-a.y)/D
-    local reach=0
-    local d=T.advance_sample_yards
-    while d<=math.min(T.advance_yards,D) do
-        if not advance_clear(obs,level,{x=a.x+ux*d,y=a.y+uy*d,z=a.z}) then break end
-        reach=d;d=d+T.advance_sample_yards
+    local to,walked,prev,stop=nil,0,nil,nil
+    for i,q in ipairs(points) do
+        if prev then walked=walked+dist3(prev,q) end
+        if walked>T.advance_yards then stop="advance_yards";break end
+        -- The start is where the tank already stands.
+        if i>1 and not advance_clear(obs,level,q) then stop="aggro_range";break end
+        local blocked=false
+        for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
+        for _,b in ipairs(state.blockedAnchors or {}) do
+            if b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards then blocked=true end
+        end
+        if i>1 and walked>=T.min_advance_yards and not blocked then to={x=q.x,y=q.y,z=q.z,walked=walked} end
+        prev=q
     end
-    if reach<T.min_advance_yards then return end
-    local out={}
-    local step=math.max(1,(reach-T.min_advance_yards)/(T.advance_columns-1))
-    d=reach
-    while d>=T.min_advance_yards-1e-6 and #out<T.advance_columns do
-        out[#out+1]={x=a.x+ux*d,y=a.y+uy*d,z=a.z};d=d-step
-    end
-    return out,level
+    return to,stop
 end
 
 -- Firing points: the anchor itself when the target is in shot range, else ring
@@ -1709,7 +1713,7 @@ end
 local function plan_signal(plan,obs,capability,fields)
     local group=(obs.party or {}).group or {}
     local a={capability=capability,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid}
-    if capability=="ground_layers" or capability=="line_of_sight" then a.expectedGroupGuid=nil end
+    if capability=="ground_layers" or capability=="line_of_sight" or capability=="instance_entry_status" or capability=="plan_route_leg" then a.expectedGroupGuid=nil end
     for k,v in pairs(fields) do a[k]=v end
     return a
 end
@@ -1782,9 +1786,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if ps then
         if not can_act then return wait("waiting_to_signal") end
         local group=(obs.party or {}).group or {}
-        if ps.capability~="ground_layers" and ps.capability~="line_of_sight" and not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
+        if ps.capability~="ground_layers" and ps.capability~="line_of_sight" and ps.capability~="instance_entry_status" and ps.capability~="plan_route_leg" and not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
         else
-            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or ps.capability=="ground_layers" and "surveying_floor" or ps.capability=="line_of_sight" and "checking_sight" or "signaling_party")
+            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or ps.capability=="ground_layers" and "surveying_floor" or ps.capability=="line_of_sight" and "checking_sight" or
+                ps.capability=="instance_entry_status" and "reading_route_start" or ps.capability=="plan_route_leg" and "planning_advance_route" or "signaling_party")
             v.action=plan_signal(plan,obs,ps.capability,ps.fields);v.planSignal=ps
             return v
         end
@@ -1892,15 +1897,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp=plan_frontier(plan,obs)
             if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
-            local cands=advance_candidates(plan,obs,tp)
-            if not cands then
-                plan.frontierSkipped[toward]=true
-                plan_note(plan,{event="advance_skipped",towards=toward,reason="no_clear_lane"})
-                return wait("no_clear_lane")
-            end
-            plan.current={advance=true,targetGuid=toward,points=cands}
+            -- Read the body's current position first: a route leg binds to
+            -- its exact revision.
+            plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z}}
             plan.advanceToward=toward
-            next_signal(plan,"advance_survey","ground_layers",{mapId=plan.mapId,points=cands})
+            next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if not target then plan_end(plan,reason);return end
@@ -1916,31 +1917,43 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         plan.stage="planned"
     end
-    if plan.stage=="advance_survey" then
-        local to
-        local self_=(obs.players or {})[obs.selfGuid] or {}
-        local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
-        for i,q in ipairs(cur.columns and cur.points or {}) do
-            local col=cur.columns[i]
-            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
-            local best
-            for _,h in ipairs(ok and col.heights or {}) do
-                if number(h) and math.abs(h-plan.anchor.z)<=T.advance_floor_yards and (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
-            end
-            for _,b in ipairs(plan.blockedAnchors or {}) do
-                if best and flat(b,q)<T.blocked_anchor_yards then best=nil end
-            end
-            for _,b in ipairs(state.blockedAnchors or {}) do
-                if best and b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards then best=nil end
-            end
-            if best and advance_clear(obs,level,{x=q.x,y=q.y,z=best}) then to={x=q.x,y=q.y,z=best};break end
+    local function advance_skipped(reason)
+        plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
+        if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
+        plan.advanceToward=nil;plan.current=nil;plan.stage="gather"
+        return wait(reason)
+    end
+    if plan.stage=="advance_status" then
+        local st=cur.status;cur.status=nil
+        local q=type(st)=="table" and st.position
+        if cur.routeError then return advance_skipped("route_start_"..tostring(cur.routeError)) end
+        if type(st)~="table" or st.sessionId~=plan.sessionId or st.selfGuid~=plan.selfGuid or type(q)~="table" or
+           q.known~=true or q.mapKnown~=true or q.mapId~=plan.mapId or not guid(q.revision) or
+           st.motionUnconfirmed==true or st.moving==true or st.traveling==true then
+            return advance_skipped("route_start_unavailable")
         end
-        plan_note(plan,{event="advance_survey",towards=cur.targetGuid,columns=cur.columns and #cur.columns or nil,error=cur.surveyError,to=to})
+        cur.from={x=q.x or 0,y=q.y or 0,z=q.z or 0,revision=q.revision}
+        next_signal(plan,"advance_route","plan_route_leg",
+            {expectedPositionRevision=q.revision,mapId=plan.mapId,x=cur.goal.x,y=cur.goal.y,z=cur.goal.z})
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    end
+    if plan.stage=="advance_route" then
+        local leg,why=nil,cur.routeError and ("route_"..tostring(cur.routeError)) or nil
+        if not why then
+            if not instance_entry or not instance_entry.route_leg then why="route_waypoint_mechanic_unavailable"
+            else
+                leg,why=instance_entry.route_leg({kind="clear_area",sessionId=plan.sessionId,selfGuid=plan.selfGuid,
+                    visitId=plan.visitId,mapId=plan.mapId},{expectedPositionRevision=cur.from.revision},cur.route,true)
+            end
+        end
+        if not leg then return advance_skipped(why or "route_unavailable") end
+        if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
+        local to,stop=advance_along_route(plan,obs,leg.plannedPoints)
+        plan_note(plan,{event="advance_route",towards=cur.targetGuid,pathLength=leg.pathLength,points=#leg.plannedPoints,
+            walked=to and to.walked,stop=stop,to=to and {x=to.x,y=to.y,z=to.z}})
+        if not to then return advance_skipped("no_clear_route") end
+        to.walked=nil
         plan.current=nil
-        if not to then
-            plan.frontierSkipped[plan.advanceToward]=true;plan.advanceToward=nil
-            plan.stage="gather";return wait("no_floor_to_advance_to")
-        end
         plan.stage="gather";plan.advanceTo=to
         plan.serial=plan.serial+1;plan.child=plan.id.."-a"..plan.serial;plan.childKind="advance"
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=to.x,y=to.y,z=to.z,arrivalDistance=2}})
@@ -2063,6 +2076,18 @@ function plan_receipt(event)
             if cur then
                 if type(res)=="table" and #res==op.pairs then cur.sight=res
                 else cur.sightError=p.error or ("sight_"..tostring(r.outcome)) end
+            end
+        end
+        return
+    end
+    if op.capability=="instance_entry_status" or op.capability=="plan_route_leg" then
+        if r.outcome=="unknown" or r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" then
+            op.settled=true
+            local cur=plan.current
+            if cur then
+                if r.outcome=="confirmed" and type(p.result)=="table" then
+                    if op.capability=="instance_entry_status" then cur.status=p.result else cur.route=p.result end
+                else cur.routeError=p.error or tostring(r.outcome) end
             end
         end
         return
