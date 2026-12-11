@@ -1445,7 +1445,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1}
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1767,6 +1767,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         else
             local reason=report.reason
+            -- The plan's own watchdog cancel is not an owner cancel.
+            if plan.childTimedOut and reason=="canceled" then reason="pull_child_timed_out" end
+            plan.childTimedOut=nil
             plan_note(plan,{event="pull_child_ended",targetGuid=cur and cur.targetGuid,reason=reason,
                 firingPoint=report.firingPoint,routeRefused=report.routeRefused,shotRefused=report.shotRefused,
                 contact=report.contact and true or nil,go=report.cast and report.cast.receipt and report.cast.receipt.serverCastGo})
@@ -1783,6 +1786,17 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
     end
     if plan.signal and not plan.signal.settled then return wait("waiting_for_signal_receipt") end
+    -- A pull child that never finishes (a confirmed shot whose target never
+    -- comes, a return that never settles) is canceled after pull_child_ms;
+    -- the plan then fights what came or tries its next firing point.
+    if plan.child and plan.childKind=="ranged_pull" and number(now) then
+        plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
+        if not plan.childTimedOut and now-plan.childSince.at>=T.pull_child_ms then
+            plan.childTimedOut=true
+            plan_note(plan,{event="pull_child_watchdog",child=plan.child})
+            M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+        end
+    end
     if plan.child then return end
     -- Pending signal presses.
     local ps=plan.pendingSignal
