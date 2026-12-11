@@ -361,6 +361,44 @@ function M.decorate(frame,o,out,child_retained)
                         child.phase=="waiting_for_ranged_lane_change" or child.phase=="scope_changed" or
                         child.phase=="canceled" or child.phase=="superseded") then
                         g.child.plannerNotice=child.phase;request(g,"child_context_or_geometry_needs_plan")
+                    elseif g.child.kind=="engage" and child.phase=="waiting_for_target_observation" then
+                        -- An engage child whose target is absent from this visit's
+                        -- current observation cannot progress. After a bounded wait
+                        -- the goal raises a fresh plan instead of waiting forever.
+                        local clock=frame.clock or {}
+                        local now=clock.monotonicMs or clock.unixMs
+                        if type(now)=="number" then
+                            g.child.absentSince=g.child.absentSince or now
+                            if now-g.child.absentSince>=15000 and g.child.plannerNotice~="engage_target_absent" then
+                                g.child.plannerNotice="engage_target_absent"
+                                request(g,"child_engage_target_absent")
+                            end
+                        end
+                    elseif g.child.kind=="engage" and child.phase=="engage_requested" then
+                        -- A native approach that never dispatches (for example a
+                        -- creature-clearance route refusal) leaves the child in
+                        -- engage_requested forever. Far approaches legitimately take
+                        -- longer than any fixed bound, so the timer advances only
+                        -- while the body is idle; a moving approach never trips it.
+                        -- After a bounded idle wait the goal raises a fresh plan so
+                        -- the captain can retarget.
+                        local clock=frame.clock or {}
+                        local now=clock.monotonicMs or clock.unixMs
+                        local body=(o.players or {})[g.selfGuid]
+                        local moving=body and body.moving==true or false
+                        if type(now)=="number" and not moving then
+                            g.child.requestedSince=g.child.requestedSince or now
+                            if now-g.child.requestedSince>=20000 and g.child.plannerNotice~="engage_route_refused" then
+                                g.child.plannerNotice="engage_route_refused"
+                                request(g,"engage_route_refused")
+                            end
+                        else
+                            g.child.requestedSince=now
+                        end
+                    else
+                        g.child.absentSince=nil
+                        g.child.requestedSince=nil
+                        g.child.plannerNotice=nil
                     end
                 elseif not ((g.child.wipeReturn or g.child.resumed) and g.phase=="awaiting_child_observation" and g.child.commandSequence==state.sequence) then
                     -- A return started on this very observation is seen on the next one.

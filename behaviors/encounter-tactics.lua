@@ -89,7 +89,12 @@ local function combat_queue(input)
     local ids=target_ids(input.targets)
     for key, npc in pairs(input.targets or {}) do
         local target = ids[key]
-        if target and type(npc) == "table" and alive(npc) and npc.attackable == true then
+        -- A creature whose observed faction is not hostile to us (e.g. the
+        -- neutral Shen'dralar Wisps, faction 1354) is never chosen on its own:
+        -- it enters the queue once it is fighting the party or an owner/leader
+        -- explicitly asked for it. No level/entry/faction-number filtering.
+        if target and type(npc) == "table" and alive(npc) and npc.attackable == true and
+           (npc.engaged == true or npc.pullRequested == true or npc.factionTemplateHostileToSelf ~= false) then
             local seconds = npc.killSeconds
             if not positive_number(seconds) and positive_number(npc.health) then
                 -- With no party damage estimate, compare the remaining work in HP.

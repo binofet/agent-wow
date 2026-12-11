@@ -188,12 +188,22 @@ local function request(v)
         local f=v.firingPoint
         if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
            not near(a,f,lane_yards()) or math.abs(a.z-f.z)>floor_yards()) then return end
+        -- Optional explicit return point (the safe spot) when firing from a post the tank already holds.
+        local r=v.returnPoint
+        if r~=nil and (type(r)~="table" or not number(r.x) or not number(r.y) or not number(r.z) or
+           not near(a,r,lane_yards()) or math.abs(a.z-r.z)>floor_yards()) then return end
+        local back=a
+        if r then back={};for k,val in pairs(a) do back[k]=val end;back.x,back.y,back.z=r.x,r.y,r.z end
         local avoid=v.avoid~=nil and avoid_zones(v.avoid)
         if v.avoid~=nil and (not avoid or f==nil) then return end
         return {id=v.id,kind=v.task,targetGuid=v.targetGuid,spellId=v.spellId,childId="ranged:"..v.id,
-            sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,returnAnchor=a,
+            sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,returnAnchor=back,
             firingPoint=f and {x=f.x,y=f.y,z=f.z} or nil,outbound=f~=nil,ambush=ambush or nil,avoid=avoid or nil,
-            arrivalYards=v.arrivalYards or 1.5,deadline=v.deadlineMonotonicMs}
+            arrivalYards=v.arrivalYards or 1.5,deadline=v.deadlineMonotonicMs,
+            -- Patrol pulls: wait at the firing point until the target walks into this range.
+            awaitRange=number(v.awaitRangeYards) and v.awaitRangeYards>=5 and v.awaitRangeYards<=35 and v.awaitRangeYards or nil,
+            awaitMs=number(v.awaitMs) and v.awaitMs>0 and v.awaitMs or 120000,
+            backpedal=v.backpedal==true or nil}
     end
     if v.task=="rally_to" then
         if not guid(v.guideGuid) or not v.deadlineMonotonicMs or
@@ -679,9 +689,25 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
             if near(route.leg.start,p,.05) and not task.routeArrivalReady then finish(task,"route_leg_no_progress") end
             view.status.phase="replanning_route_leg";return view
         end
+        local aim=points[route.index]
+        -- A backpedal return whose remaining planned corners all lie on the straight line to the
+        -- anchor steps at the anchor itself: full-length steps instead of one per dense corner.
+        if not task.outbound and task.backpedal and destination then
+            local sx,sy=destination.x-p.x,destination.y-p.y
+            local len2=sx*sx+sy*sy
+            local straight=len2>0
+            for i=route.index,#points do
+                local q=points[i]
+                local t=len2>0 and math.max(0,math.min(1,((q.x-p.x)*sx+(q.y-p.y)*sy)/len2)) or 0
+                local ex,ey=p.x+t*sx-q.x,p.y+t*sy-q.y
+                if ex*ex+ey*ey>1 or math.abs(q.z-(p.z+t*(destination.z-p.z)))>1 then straight=false;break end
+            end
+            if straight then aim=destination;view.status.phase="backpedal_straight_to_anchor" end
+        end
         if can_act then
-            view.action=encounter_movement.anchor_step(obs,sequence,points[route.index],
-                {token=task.token,owner="task:"..task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId})
+            view.action=encounter_movement.anchor_step(obs,sequence,aim,
+                {token=task.token,owner="task:"..task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId},
+                not task.outbound and {maxMs=M.tuning.ranged_return_step_ms or 200,backpedal=task.backpedal} or nil)
             view.from,view.positionRevision,view.clientRevision=p,self.positionRevision,route.clientRevision
             if not view.action then view.status.phase="route_corner_ground_step_unavailable" end
         end
@@ -709,6 +735,19 @@ end
 
 local function ranged_pull_step(task,obs,frame,can_act)
     local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
+    -- A return that stops closing on the anchor in combat (rooted, stunned, blocked) must not hold
+    -- the tank idle: release it to fight where it stands.
+    if task.returning then
+        local now=frame.clock and tonumber(frame.clock.monotonicMs)
+        local me=(obs.players or {})[obs.selfGuid];local here=position(me,obs.mapId)
+        if now and here and me.inCombat==true then
+            local d=math.sqrt((here.x-task.returnAnchor.x)^2+(here.y-task.returnAnchor.y)^2)
+            if not task.returnBest or d<task.returnBest-1 then task.returnBest,task.returnBestAt=d,now
+            elseif now-task.returnBestAt>(M.tuning.ranged_return_stall_ms or 6000) then
+                finish(task,"return_stalled_in_combat");return
+            end
+        end
+    end
     if not spell_request then finish(task,"pull_spell_mechanic_unavailable");return end
     if task.outbound or task.routeRefused then return end
     if task.childQueued then
@@ -730,6 +769,15 @@ local function ranged_pull_step(task,obs,frame,can_act)
         end
         if not task.returning then clear_ranged_route(task);task.routeRequired=nil;task.returning=true end
         return
+    end
+    if task.awaitRange then
+        local now=frame.clock and tonumber(frame.clock.monotonicMs)
+        task.awaitStart=task.awaitStart or now
+        if now and task.awaitStart and now-task.awaitStart>task.awaitMs then finish(task,"await_target_timeout");return end
+        local unit=(obs.targets or {})[task.targetGuid]
+        if unit and unit.present==true and unit.aliveKnown==true and unit.alive==false then finish(task,"pull_target_unavailable");return end
+        local me=position((obs.players or {})[obs.selfGuid],obs.mapId);local there=position(unit,obs.mapId)
+        if not (me and there and near(me,there,task.awaitRange)) then return waiting("waiting_for_target_in_range") end
     end
     local self=(obs.players or {})[obs.selfGuid];local npc=(obs.targets or {})[task.targetGuid]
     local rank=(obs.spells or {})[tostring(task.spellId)];local nav=obs.navigation or {}
@@ -775,9 +823,14 @@ local function owner_rooted_in_combat(obs,task,targets)
 end
 local function pulled_to_anchor(obs,task,targets)
     for target,npc in pairs(targets or {}) do
-        local attack=(obs.engagement or {})[target]
+        -- Raw task observations carry the attack on each target, not the
+        -- encounter's derived engagement table; read either.
+        local raw=(obs.targets or {})[target]
+        local attack=(obs.engagement or {})[target] or
+            (raw and type(raw.attackObservation)=="table" and raw.attackObservation.victimKnown==true and raw.attackObservation)
+        -- Any engaged attacker reaching the anchor ends the wait, whoever it is
+        -- attacking: a pulled enemy on the healer is still the owner's pull.
         if npc.engaged==true and alive(npc) and attack and
-           (attack.victimGuid==task.ownerGuid or target==obs.observedOwnerFocus) and
            near(task.anchor,position((obs.targets or {})[target],obs.mapId),task.responseYards) then return target end
     end
 end
@@ -1076,6 +1129,19 @@ end
 
 -- Called once per current observation. Proposals do not reserve an operation:
 -- commit() is called only if the encounter scheduler actually selects it.
+-- A return step cut short by the realm (a root, stun or knockback) can leave the harness with
+-- unconfirmed motion. That is a fact for Lua, not a reason to stand idle: press a distinct explicit
+-- STOP against the pull target, at most once a second, so the tank can fight. Nothing is replayed.
+local function ranged_unsettled_stop(task,obs,frame,sequence,can_act)
+    local nav=obs.navigation or {}
+    local now=frame.clock and tonumber(frame.clock.monotonicMs)
+    if task.kind~="ranged_pull" or not can_act or nav.motionUnconfirmed~=true or not now or
+       type(frame.pending)~="table" or #frame.pending~=0 or not guid(task.targetGuid) or
+       task.unsettledStopAt and now-task.unsettledStopAt<(M.tuning.ranged_unsettled_stop_ms or 1000) then return end
+    task.unsettledStopAt=now;task.unsettledStops=(task.unsettledStops or 0)+1
+    return {capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+        observationSequence=sequence,targetGuid=task.targetGuid,rangeYards=0}
+end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
@@ -1123,7 +1189,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     end
     if task.parentId and (task.uncertain or task.operation) then
         local phase=task.uncertain and "reconciling_movement_ownership" or "waiting_for_movement_ownership"
-        return {status=status(task,phase),hold=true,task=task}
+        return {status=status(task,phase),hold=true,task=task,action=ranged_unsettled_stop(task,obs,frame,sequence,can_act)}
     end
     if bound and (bound.sessionId~=obs.sessionId or bound.selfGuid~=obs.selfGuid) then
         finish(task,"body_changed");pop(task)
@@ -1158,7 +1224,8 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if now<task.uncertainUntil or owner.active==true or (here or ritual) and
            (type(frame.pending)~="table" or #frame.pending~=0 or nav.motionUnconfirmed==true or
             not self or self.movementKnown~=true or self.moving==true) then
-            return {status=status(task,"reconciling_movement_ownership"),hold=not ritual or ritual.hold,task=task}
+            return {status=status(task,"reconciling_movement_ownership"),hold=not ritual or ritual.hold,task=task,
+                action=ranged_unsettled_stop(task,obs,frame,sequence,can_act)}
         end
         task.uncertain,task.uncertainUntil,task.token,task.granted=nil,nil,nil,nil
     end
@@ -1254,7 +1321,16 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         end
         if task.kind=="ranged_pull" and task.returnPending and not task.returnPending.settled and
            not (task.returnPending.receipt and return_step_settled(task.returnPending)) and not task.returnPending.refused then
-            return {status=status(task,"finishing_with_return_step_unsettled"),task=task,hold=true}
+            -- A missing receipt must not hold the tank forever: once the harness reports the body
+            -- confirmed and at rest, the step is reconciled by observation (nothing is replayed).
+            local me=(obs.players or {})[obs.selfGuid] or {}
+            -- An explicit UNKNOWN receipt keeps its custody; only an absent receipt is reconciled.
+            if not task.returnPending.receipt and (obs.navigation or {}).motionUnconfirmed~=true and me.movementKnown==true then
+                task.returnPending.settled=true;task.returnPending.reconciled="body_observed_at_rest"
+            else
+                return {status=status(task,"finishing_with_return_step_unsettled"),task=task,hold=true,
+                    action=ranged_unsettled_stop(task,obs,frame,sequence,can_act)}
+            end
         end
         if task.token and owner.active==true and owner.owner=="task:"..task.id then
             if task.parentId and (bound.visitId~=obs.visitId or bound.mapId~=obs.mapId or task.holdReleaseRefused) then
@@ -1377,6 +1453,45 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         elseif (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
             view.action=can_act and action(obs,task,"renew") or nil
         else
+            -- Fight while backing in: an engaged enemy in melee reach gets the tick for the encounter
+            -- policy (start the swing at once, then Sunder/Heroic Strike/Taunt each global cooldown);
+            -- otherwise keep stepping. Steps and presses stay distinct; nothing is replayed.
+            local now=frame.clock and tonumber(frame.clock.monotonicMs)
+            if not task.outbound and now and in_combat then
+                for g,npc in pairs(obs.targets or {}) do
+                    if M.engaged_npc(obs,g,npc) and alive(npc) and near(position(npc,obs.mapId),p,5) then
+                        -- The encounter's own melee start waits for 3.5 yd and facing, and the hold
+                        -- blocks its approach, so the task presses these itself while backing in:
+                        -- the swing first, then Sunder each global cooldown while rage allows.
+                        local swinging=obs.activeMeleeTargetGuid==g
+                        local function press(kind,spell)
+                            return {capability=kind,sessionId=obs.sessionId,selfGuid=obs.selfGuid,targetGuid=g,
+                                spellId=spell,visitId=obs.visitId,observationSequence=sequence}
+                        end
+                        if can_act and not swinging and (not task.swingPressAt or now-task.swingPressAt>=400) then
+                            task.swingPressAt=now;task.fightYields=(task.fightYields or 0)+1
+                            view.status.phase="swing_while_withdrawing";view.action=press("melee_start")
+                            return view
+                        end
+                        if can_act and swinging and (not task.fightYieldAt or now-task.fightYieldAt>=(M.tuning.ranged_return_fight_ms or 1500)) then
+                            local me=(obs.players or {})[obs.selfGuid] or {}
+                            local sunder
+                            for id,row in pairs(obs.spells or {}) do
+                                if type(row)=="table" and row.known==true and row.familyId==7386 then
+                                    local n=tonumber(id)
+                                    if n and (not sunder or n>sunder) then sunder=n end
+                                end
+                            end
+                            if sunder and (tonumber(me.power) or 0)>=150 then
+                                task.fightYieldAt=now;task.fightYields=(task.fightYields or 0)+1
+                                view.status.phase="sunder_while_withdrawing";view.action=press("offense",sunder)
+                                return view
+                            end
+                        end
+                        break
+                    end
+                end
+            end
             return ranged_route_step(task,obs,sequence,destination,p,can_act)
         end
         return view
@@ -2033,7 +2148,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not a or not near(a,plan.anchor,T.home_yards) then return wait("waiting_for_stopped_anchor") end
         if not can_act then return wait("starting_pull") end
         plan.serial=plan.serial+1;plan.child=cur.pullId.."-"..cur.index;plan.childKind="ranged_pull"
-        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a}
+        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true}
         if not point.anchor then
             v.firingPoint={x=point.x,y=point.y,z=point.z}
             if #cur.zones>0 then v.avoid=cur.zones end
@@ -2191,6 +2306,15 @@ function M.commit(view,chosen)
     end
 end
 
+-- An enemy is engaged when the realm shows it attacking someone (engagement or the
+-- target's own attack observation). Target rows carry no separate engaged field.
+local function engaged_npc(obs,g,npc)
+    if not npc or npc.protected==true then return false end
+    if npc.engaged==true or (obs.engagement or {})[g] then return true end
+    local a=npc.attackObservation
+    return type(a)=="table" and a.victimKnown==true and guid(a.victimGuid) or false
+end
+M.engaged_npc=engaged_npc
 -- Healing and actual attacks on a player at the anchor remain ordinary
 -- encounter decisions. A distant pull is allowed to come to the held area.
 function M.allow(view,obs,proposed)
@@ -2210,7 +2334,11 @@ function M.allow(view,obs,proposed)
         if cap=="approach_target" or cap=="move_body" or cap=="movement_points_step" or cap=="travel_to" or cap=="cast_spell" then return false end
         if cap=="offense" or cap=="melee_start" then
             local npc=(obs.targets or {})[proposed.targetGuid]
-            return npc and npc.engaged==true and npc.protected~=true and
+            -- Taunt (355) carries its own range check; it peels an engaged enemy off an ally mid-return.
+            if cap=="offense" and tonumber(proposed.spellId)==355 then
+                return engaged_npc(obs,proposed.targetGuid,npc)
+            end
+            return engaged_npc(obs,proposed.targetGuid,npc) and
                 near(position(npc,obs.mapId),position((obs.players or {})[obs.selfGuid],obs.mapId),5) or false
         end
         return true
