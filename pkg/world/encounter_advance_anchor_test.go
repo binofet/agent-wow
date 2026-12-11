@@ -127,4 +127,19 @@ func TestLeaderPlanRevertsAnAdvanceAMemberCannotReach(t *testing.T) {
 	if plan["phase"] != "returning_for_straggler" || anchor["x"].(float64) != 10 {
 		t.Fatalf("want the anchor back at the start for the straggler: %+v", plan)
 	}
+	// A later plan never advances back onto the blocked spot.
+	o.Players["4"].X, o.Players["4"].PositionRevision = 10, 13
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "adv"})
+	for i := 0; i < 6; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv9", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if again, _ := plan["advanceTo"].(map[string]any); again != nil && again["x"].(float64)-to["x"].(float64) < 5 && to["x"].(float64)-again["x"].(float64) < 5 {
+		t.Fatalf("advanced onto the blocked spot again: %+v", plan)
+	}
 }

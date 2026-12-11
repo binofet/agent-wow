@@ -153,6 +153,13 @@ local function request(v)
        v.deadlineMonotonicMs~=nil and (not number(v.deadlineMonotonicMs) or v.deadlineMonotonicMs<0) then return end
     if v.task=="regain_floor" then
         if not state.observed then return end
+        if v.toward~=nil then
+            -- Straight walk: bounded observed steps toward a point, for a
+            -- short hop the route verifier refuses (a step it calls a ledge).
+            local w=v.toward
+            if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z}}
+        end
         return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0}
     end
     if v.task=="use_owned_key" then
@@ -208,6 +215,9 @@ end
 -- take one bounded body step onto it, observe, and survey again. At most
 -- max_floor_steps steps; every end names its reason. No step is replayed.
 M.tuning.max_floor_steps=3
+M.tuning.max_straight_steps=60
+M.tuning.straight_arrival_yards=2
+M.tuning.straight_progress_yards=.3
 local floor_rings={1,2,3}
 local function floor_event(task,event)
     local op=task and task.floorPending;local r=event.receipt
@@ -990,8 +1000,21 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local received=self.positionEstimated~=true and guid(op.positionRevision) and newer_revision(self.positionRevision,op.positionRevision)
         if sequence==op.sequence or not written and not received then view.status=status(task,"waiting_for_floor_step_evidence");return view end
         task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
+        if task.toward then
+            local w=task.toward
+            local d=math.sqrt((p.x-w.x)^2+(p.y-w.y)^2)
+            if d<=M.tuning.straight_arrival_yards then finish(task,"arrived");return view end
+            if task.straightBest and d>task.straightBest-M.tuning.straight_progress_yards then
+                task.straightStalls=(task.straightStalls or 0)+1
+                if task.straightStalls>=3 then finish(task,"no_progress");return view end
+            else task.straightStalls=0 end
+            task.straightBest=math.min(task.straightBest or d,d)
+            if task.floorSteps>=M.tuning.max_straight_steps then finish(task,"steps_exhausted");return view end
+            task.floorStage="step"
+        else
         if task.floorSteps>=M.tuning.max_floor_steps then finish(task,"floor_not_reached");return view end
         task.floorStage="survey"
+        end
     end
     if not can_act or type(frame.pending)~="table" or #frame.pending~=0 then return view end
     local a
@@ -1003,7 +1026,12 @@ local function floor_step(task,obs,sequence,frame,can_act)
         a={capability="ground_layers",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,mapId=obs.mapId,points=pts}
         view.floorOp={capability="ground_layers",from=p,points=#pts}
     else
-        a=encounter_movement.anchor_step(obs,sequence,task.floorTarget,nil)
+        local goal=task.floorTarget
+        -- The straight walk's height check is per step: a step down or up a
+        -- short rise is the server's to resolve, so the goal height is the
+        -- body's own, nudged toward the point by at most a yard.
+        if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
+        a=encounter_movement.anchor_step(obs,sequence,goal,nil)
         if not a then finish(task,"floor_step_unavailable");return view end
         view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
     end
@@ -1791,12 +1819,32 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if not state.next or state.next.id~=plan.child then plan.child=nil
             else return wait("regaining_floor") end
         end
+        -- Routes refused even after regaining floor, and the anchor is a short
+        -- clear lane away: walk straight to it in observed steps.
+        if (plan.homeFailed or 0)>0 and plan.floorTried and not plan.straightTried then
+            local self_=(obs.players or {})[obs.selfGuid] or {}
+            local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
+            local clear=flat(p,plan.anchor)<=T.advance_yards
+            local d=T.advance_sample_yards;local D=flat(p,plan.anchor)
+            while clear and d<D do
+                local f=d/D
+                if not advance_clear(obs,level,{x=p.x+(plan.anchor.x-p.x)*f,y=p.y+(plan.anchor.y-p.y)*f,z=p.z+(plan.anchor.z-p.z)*f}) then clear=false end
+                d=d+T.advance_sample_yards
+            end
+            if clear then
+                plan.straightTried=true
+                plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="regain_floor"
+                M.on_event({kind="command",value={task="regain_floor",id=plan.child,toward=plan.anchor}})
+                if not state.next or state.next.id~=plan.child then plan.child=nil
+                else return wait("walking_straight_to_anchor") end
+            end
+        end
         plan.serial=plan.serial+1;plan.child=plan.id.."-h"..plan.serial;plan.childKind="go_to"
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
         if not state.next or state.next.id~=plan.child then plan.child=nil;plan_end(plan,"return_home_not_admitted");return end
         return wait("returning_to_anchor")
     end
-    plan.homeFailed=nil;plan.floorTried=nil
+    plan.homeFailed=nil;plan.floorTried=nil;plan.straightTried=nil
     if plan.stage=="end" then plan_end(plan,ended);return end
     if plan.stage=="gather" then
         local who,why=plan_unready(plan,obs)
@@ -1819,6 +1867,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan_note(plan,{event="straggler_revert",guid=who,from=plan.anchor,to=back,towards=plan.advancedToward})
                 plan.blockedAnchors=plan.blockedAnchors or {}
                 plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                -- Later plans on this map avoid it too.
+                state.blockedAnchors=state.blockedAnchors or {}
+                local list=state.blockedAnchors;list[#list+1]={mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                if #list>16 then local kept={};for i=#list-15,#list do kept[#kept+1]=list[i] end;state.blockedAnchors=kept end
                 if plan.advancedToward then plan.frontierSkipped[plan.advancedToward]=true end
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
                 return wait("returning_for_straggler")
@@ -1866,6 +1918,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             for _,b in ipairs(plan.blockedAnchors or {}) do
                 if best and flat(b,q)<T.blocked_anchor_yards then best=nil end
+            end
+            for _,b in ipairs(state.blockedAnchors or {}) do
+                if best and b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards then best=nil end
             end
             if best and advance_clear(obs,level,{x=q.x,y=q.y,z=best}) then to={x=q.x,y=q.y,z=best};break end
         end
