@@ -10,7 +10,7 @@ local function destination_task(kind) return kind=="enter_instance" or kind=="go
 function M.supports(kind)
     return kind=="wait_here" or kind=="wait_for_pull" or destination_task(kind) or kind=="rally_to" or
         kind=="party_summon" or kind=="pull_back" or kind=="ranged_pull" or kind=="use_owned_key" or
-        kind=="party_pull" or kind=="clear_area" or kind=="cancel_plan"
+        kind=="party_pull" or kind=="clear_area" or kind=="cancel_plan" or kind=="regain_floor"
 end
 local function number(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function id(s) return type(s)=="string" and #s>0 and #s<=80 end
@@ -151,6 +151,10 @@ local function request(v)
     if not id(v.id) or v.ownerGuid~=nil and not guid(v.ownerGuid) or
        v.responseYards~=nil and (not number(v.responseYards) or v.responseYards<=0) or
        v.deadlineMonotonicMs~=nil and (not number(v.deadlineMonotonicMs) or v.deadlineMonotonicMs<0) then return end
+    if v.task=="regain_floor" then
+        if not state.observed then return end
+        return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0}
+    end
     if v.task=="use_owned_key" then
         if not state.observed or not key_task_id(v.id) or not guid(v.keyGuid) or not guid(v.objectGuid) or
            not uint32(v.keyEntry) or not uint32(v.objectEntry) or not uint32(v.spellId) then return end
@@ -196,6 +200,43 @@ local function request(v)
     end
     return {id=v.id,kind="wait_for_pull",ownerGuid=v.ownerGuid,responseYards=v.responseYards,
             deadline=v.deadlineMonotonicMs,stage="requested"}
+end
+
+-- Regain walkable floor: the route planner refuses a start with no navmesh
+-- floor under it (a body nudged into a mesh gap by a step or a fight). Survey
+-- the floor around the body; if none is under it but some is within reach,
+-- take one bounded body step onto it, observe, and survey again. At most
+-- max_floor_steps steps; every end names its reason. No step is replayed.
+M.tuning.max_floor_steps=3
+local floor_rings={1,2,3}
+local function floor_event(task,event)
+    local op=task and task.floorPending;local r=event.receipt
+    if not op or not r then return end
+    local p=r.payload or {}
+    if p.policy_request_id~=op.id or p.capability~=op.capability then return end
+    task.floorReceipt=r
+    if r.outcome=="unknown" or p.reconciliationRequired==true then task.floorUnknown=true;return end
+    task.floorPending=nil
+    if r.outcome=="not_dispatched" or r.outcome=="failed" then finish(task,"floor_"..op.capability.."_refused");return end
+    if op.capability=="ground_layers" then
+        local cols=r.outcome=="confirmed" and type(p.result)=="table" and p.result.columns
+        if type(cols)~="table" or #cols~=op.points then finish(task,"floor_survey_unreadable");return end
+        local from=op.from;local best,bestd
+        for i,col in ipairs(cols) do
+            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table" and type(col.point)=="table"
+            for _,h in ipairs(ok and col.heights or {}) do
+                if number(h) and math.abs(h-from.z)<=1 then
+                    if i==1 then finish(task,"on_floor");return end
+                    local d=math.sqrt((col.point.x-from.x)^2+(col.point.y-from.y)^2)
+                    if not bestd or d<bestd then best,bestd={x=col.point.x,y=col.point.y,z=h},d end
+                end
+            end
+        end
+        if not best then finish(task,"no_floor_nearby");return end
+        task.floorTarget=best;task.floorStage="step"
+    elseif p.transport_written==true and not p.grpc_status then
+        task.floorStage="observe";task.floorStepFrom=op
+    else finish(task,"floor_step_not_written") end
 end
 
 -- Explicit owned-key use shares the existing task slot and action ledger.
@@ -384,6 +425,7 @@ function M.on_event(event)
         finish(task,arrival_slot_problem(task,event.value))
     end
     if task and task.kind=="use_owned_key" then key_event(task,event) end
+    if task and task.kind=="regain_floor" then floor_event(task,event) end
     if summoning then summoning.on_event(task and task.kind=="party_summon" and task or nil,event) end
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     if task and task.kind=="ranged_pull" then ranged_read_event(task,event) end
@@ -925,6 +967,50 @@ local function pull_step(task,obs,frame,sequence,can_act)
     return waiting("arming_one_pull_cast")
 end
 
+local function floor_step(task,obs,sequence,frame,can_act)
+    local bound=task.requested or obs
+    task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
+    local view={task=task,hold=true,stationary=true,status=status(task,task.floorUnknown and "floor_outcome_unknown" or "regaining_floor_"..task.floorStage)}
+    local self=(obs.players or {})[obs.selfGuid]
+    if task.sessionId~=obs.sessionId or task.selfGuid~=obs.selfGuid or task.visitId~=obs.visitId or task.mapId~=obs.mapId then
+        finish(task,"body_or_visit_changed")
+    elseif self and self.aliveKnown==true and self.alive==false then finish(task,"dead") end
+    if task.floorUnknown and not task.finishing then finish(task,"floor_outcome_unknown") end
+    if task.floorPending then return view end
+    if task.finishing then
+        pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
+        return {status=state.last}
+    end
+    local p=position(self,obs.mapId)
+    if not p or self.positionInferred==true or self.moving==true then view.status=status(task,"waiting_for_stopped_body");return view end
+    if task.floorStage=="observe" then
+        local op=task.floorStepFrom
+        local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
+            newer_revision(self.writtenPositionRevision,op.clientRevision)
+        local received=self.positionEstimated~=true and guid(op.positionRevision) and newer_revision(self.positionRevision,op.positionRevision)
+        if sequence==op.sequence or not written and not received then view.status=status(task,"waiting_for_floor_step_evidence");return view end
+        task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
+        if task.floorSteps>=M.tuning.max_floor_steps then finish(task,"floor_not_reached");return view end
+        task.floorStage="survey"
+    end
+    if not can_act or type(frame.pending)~="table" or #frame.pending~=0 then return view end
+    local a
+    if task.floorStage=="survey" then
+        local pts={{x=p.x,y=p.y,z=p.z}}
+        for _,r in ipairs(floor_rings) do
+            for k=0,7 do local ang=k*3.141592653589793/4;pts[#pts+1]={x=p.x+r*math.cos(ang),y=p.y+r*math.sin(ang),z=p.z} end
+        end
+        a={capability="ground_layers",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,mapId=obs.mapId,points=pts}
+        view.floorOp={capability="ground_layers",from=p,points=#pts}
+    else
+        a=encounter_movement.anchor_step(obs,sequence,task.floorTarget,nil)
+        if not a then finish(task,"floor_step_unavailable");return view end
+        view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
+    end
+    view.action=a
+    return view
+end
+
 local function key_step(task,obs,frame,can_act)
     local bound=task.requested or obs
     task.sessionId,task.selfGuid,task.visitId,task.mapId=task.sessionId or bound.sessionId,task.selfGuid or bound.selfGuid,task.visitId or bound.visitId,task.mapId or bound.mapId
@@ -990,6 +1076,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         return view
     end
     if task.kind=="use_owned_key" then return key_step(task,obs,frame,can_act) end
+    if task.kind=="regain_floor" then return floor_step(task,obs,sequence,frame,can_act) end
     local players=obs.players or {}
     local self=players[obs.selfGuid]
     local bound=task.sessionId and task or task.requested
@@ -1558,7 +1645,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.child and not (state.current and state.current.id==plan.child) and not (state.next and state.next.id==plan.child) then
         local child=plan.child;local report=state.last and state.last.id==child and state.last or {reason=state.retired[child]}
         plan.child=nil
-        if plan.childKind=="go_to" then
+        if plan.childKind=="regain_floor" then
+            plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
+        elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
             if not p or not near(p,plan.anchor,T.home_yards) then
                 plan_note(plan,{event="return_home_failed",reason=report.reason,phase=report.phase})
@@ -1595,7 +1684,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             return v
         end
     end
-    if plan.stage=="end" then plan_end(plan,plan.abortReason or plan.endReason or "complete");return end
+    local ended=plan.abortReason or plan.endReason or "complete"
+    local home=position(self,obs.mapId)
+    -- A finished plan first walks back to its anchor (below), unless it cannot.
+    if plan.stage=="end" and (not home or near(home,plan.anchor,T.home_yards)) then plan_end(plan,ended);return end
     if plan.stage=="fight" then
         if party_fighting(obs) or in_combat then cur.engaged=true;return wait("fighting_at_anchor") end
         if not cur.engaged and number(now) and number(cur.shotAt) and now-cur.shotAt<T.engage_wait_ms then return wait("waiting_for_pulled_enemy") end
@@ -1622,14 +1714,24 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local p=position(self,obs.mapId)
     if not p then return wait("waiting_for_body_observation") end
     if not near(p,plan.anchor,T.home_yards) then
-        if (plan.homeFailed or 0)>=3 then plan_end(plan,"anchor_unreachable");return end
+        if (plan.homeFailed or 0)>=3 then plan_end(plan,plan.stage=="end" and ended or "anchor_unreachable");return end
         if not can_act then return wait("returning_to_anchor") end
+        -- A refused walk home may mean the body stands in a navmesh gap:
+        -- regain floor once before the next attempt.
+        if (plan.homeFailed or 0)>0 and not plan.floorTried then
+            plan.floorTried=true
+            plan.serial=plan.serial+1;plan.child=plan.id.."-f"..plan.serial;plan.childKind="regain_floor"
+            M.on_event({kind="command",value={task="regain_floor",id=plan.child}})
+            if not state.next or state.next.id~=plan.child then plan.child=nil
+            else return wait("regaining_floor") end
+        end
         plan.serial=plan.serial+1;plan.child=plan.id.."-h"..plan.serial;plan.childKind="go_to"
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
         if not state.next or state.next.id~=plan.child then plan.child=nil;plan_end(plan,"return_home_not_admitted");return end
         return wait("returning_to_anchor")
     end
-    plan.homeFailed=nil
+    plan.homeFailed=nil;plan.floorTried=nil
+    if plan.stage=="end" then plan_end(plan,ended);return end
     if plan.stage=="gather" then
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
@@ -1806,6 +1908,12 @@ function M.commit(view,chosen)
         local request="return:"..task.id..":"..task.returnSerial
         task.returnPending={id=request,sequence=task.observationSequence,positionRevision=view.positionRevision,clientRevision=view.clientRevision,from=view.from}
         return request
+    end
+    if view and view.task and view.task.kind=="regain_floor" and view.floorOp and chosen and chosen==view.action then
+        local task=view.task;task.floorSerial=(task.floorSerial or 0)+1
+        local op=view.floorOp;op.id="floor:"..task.id..":"..task.floorSerial
+        task.floorPending=op
+        return op.id
     end
     if view and view.task and view.task.kind=="use_owned_key" and chosen and chosen==view.action then
         local task=view.task;task.keySerial=(task.keySerial or 0)+1
@@ -2004,7 +2112,9 @@ function M.import_state(checkpoint)
                 type(task.returnPending.from)=="table" and number(task.returnPending.from.x) and number(task.returnPending.from.y) and number(task.returnPending.from.z))
         local key=type(task)=="table" and task.kind=="use_owned_key" and key_task_id(task.id) and guid(task.keyGuid) and guid(task.objectGuid) and uint32(task.keyEntry) and uint32(task.objectEntry) and uint32(task.spellId)
         local summon=summoning and summoning.validate(task)
-        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not ranged and not summon and not key and (not instance_entry or not instance_entry.validate(task))) or
+        local floor=type(task)=="table" and task.kind=="regain_floor" and id(task.id) and
+            (task.floorStage=="survey" or task.floorStage=="step" or task.floorStage=="observe") and number(task.floorSteps)
+        if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not ranged and not summon and not key and not floor and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
            task.assist~=nil and (task.kind~="wait_here" or type(task.assist)~="boolean") or
            task.holdId~=nil and (task.kind~="go_to" or not id(task.holdId) or task.holdId==task.id) or
