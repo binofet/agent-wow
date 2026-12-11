@@ -71,8 +71,37 @@ func TestLeaderPlanDropsFiringPointsWithoutSight(t *testing.T) {
 			continue
 		}
 		points, _ := report["firingPoints"].([]any)
-		if plan["result"] != "dry_run" || len(points) != len(pairs)-1 {
+		want := len(pairs) - 1
+		if want > 5 {
+			want = 5
+		}
+		if plan["result"] != "dry_run" || len(points) != want {
 			t.Fatalf("want the blocked point dropped (%d asked): %+v", len(pairs), report)
 		}
+	}
+}
+
+// Line of sight is checked on every surveyed floor point before the nearest
+// max_firing_points are kept, so a wall in front of the nearest spots does
+// not hide clear spots further out.
+func TestLeaderPlanFindsSightBeyondTheNearestFiringPoints(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "far", "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 50, 10, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	pairs := settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(i int) bool { return i < 5 })
+	if len(pairs) <= 5 {
+		t.Fatalf("want more than five points checked for sight, got %d", len(pairs))
+	}
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	history, _ := plan["history"].([]any)
+	report, _ := history[len(history)-1].(map[string]any)
+	points, _ := report["firingPoints"].([]any)
+	want := len(pairs) - 5
+	if want > 5 {
+		want = 5
+	}
+	if plan["result"] != "dry_run" || len(points) != want {
+		t.Fatalf("want %d clear points kept from %d checked: %+v", want, len(pairs), report)
 	}
 }
