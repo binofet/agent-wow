@@ -214,6 +214,7 @@ type Service struct {
 	buffAuraRevision, buffSequence       uint64
 	buffOp                               *buffAttempt
 	transportSequence                    uint64
+	knownMotionStop                      knownMotionStop
 	lastTransportError                   error
 	gossip                               gossipTracker
 	flightpath                           flightpathTracker
@@ -1611,10 +1612,17 @@ func (s *Service) tickLocked(ctx context.Context) {
 			}
 		}
 	}
+	if s.state.MotionUnconfirmed && s.knownMotionStopCurrentLocked() {
+		s.settleKnownMotionStopLocked(ctx)
+	}
 	if s.state.MotionUnconfirmed {
 		// Uncertain motion pauses physical writes, not the Lua encounter or
 		// standing intents. A fresh stopped pose above resumes the same plan.
 		s.state.Reason = "motion_unconfirmed_waiting_for_fresh_pose"
+		if s.knownMotionStopCurrentLocked() {
+			// The owed STOP itself was refused before the socket; retry it.
+			s.state.Reason = "unsent_body_frame_stop_not_dispatched"
+		}
 		return
 	}
 	if s.state.AutoAttackUnconfirmed {

@@ -46,6 +46,8 @@ type fakeSession struct {
 	onOwnMovementReport               func(*modv1.WorldPacket)
 	failMovementObservation           bool
 	movementObservations              []*worldv1.ClientMovementRequest
+	// refuseSend returns a typed pre-write refusal before the packet is recorded.
+	refuseSend func(*modv1.SendPacketRequest) error
 }
 
 func (f *fakeSession) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
@@ -53,6 +55,11 @@ func (f *fakeSession) SendPacket(ctx context.Context, r *modv1.SendPacketRequest
 	defer f.mu.Unlock()
 	if err := f.validateSyntheticPortalScope(r); err != nil {
 		return nil, err
+	}
+	if f.refuseSend != nil {
+		if err := f.refuseSend(r); err != nil {
+			return nil, err
+		}
 	}
 	f.packets = append(f.packets, proto.Clone(r).(*modv1.SendPacketRequest))
 	if f.failSend && (f.failSendOpcode == 0 || r.Opcode == f.failSendOpcode) {
