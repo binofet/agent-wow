@@ -68,6 +68,7 @@ const (
 	BuddyActions_TravelTo_FullMethodName                = "/warcraftbuddy.actions.v1.BuddyActions/TravelTo"
 	BuddyActions_PlanRouteLeg_FullMethodName            = "/warcraftbuddy.actions.v1.BuddyActions/PlanRouteLeg"
 	BuddyActions_GroundLayers_FullMethodName            = "/warcraftbuddy.actions.v1.BuddyActions/GroundLayers"
+	BuddyActions_LineOfSight_FullMethodName             = "/warcraftbuddy.actions.v1.BuddyActions/LineOfSight"
 	BuddyActions_ExitCrypt_FullMethodName               = "/warcraftbuddy.actions.v1.BuddyActions/ExitCrypt"
 	BuddyActions_Practice_FullMethodName                = "/warcraftbuddy.actions.v1.BuddyActions/Practice"
 	BuddyActions_FargodeepEncounter_FullMethodName      = "/warcraftbuddy.actions.v1.BuddyActions/FargodeepEncounter"
@@ -152,6 +153,7 @@ type BuddyActionsClient interface {
 	TravelTo(ctx context.Context, in *TravelToRequest, opts ...grpc.CallOption) (*State, error)
 	PlanRouteLeg(ctx context.Context, in *PlanRouteLegRequest, opts ...grpc.CallOption) (*RouteLeg, error)
 	GroundLayers(ctx context.Context, in *GroundLayersRequest, opts ...grpc.CallOption) (*GroundLayersResponse, error)
+	LineOfSight(ctx context.Context, in *LineOfSightRequest, opts ...grpc.CallOption) (*LineOfSightResponse, error)
 	ExitCrypt(ctx context.Context, in *ExitCryptRequest, opts ...grpc.CallOption) (*State, error)
 	Practice(ctx context.Context, in *ToggleRequest, opts ...grpc.CallOption) (*State, error)
 	FargodeepEncounter(ctx context.Context, in *FargodeepEncounterRequest, opts ...grpc.CallOption) (*State, error)
@@ -663,6 +665,16 @@ func (c *buddyActionsClient) GroundLayers(ctx context.Context, in *GroundLayersR
 	return out, nil
 }
 
+func (c *buddyActionsClient) LineOfSight(ctx context.Context, in *LineOfSightRequest, opts ...grpc.CallOption) (*LineOfSightResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LineOfSightResponse)
+	err := c.cc.Invoke(ctx, BuddyActions_LineOfSight_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyActionsClient) ExitCrypt(ctx context.Context, in *ExitCryptRequest, opts ...grpc.CallOption) (*State, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(State)
@@ -1015,6 +1027,7 @@ type BuddyActionsServer interface {
 	TravelTo(context.Context, *TravelToRequest) (*State, error)
 	PlanRouteLeg(context.Context, *PlanRouteLegRequest) (*RouteLeg, error)
 	GroundLayers(context.Context, *GroundLayersRequest) (*GroundLayersResponse, error)
+	LineOfSight(context.Context, *LineOfSightRequest) (*LineOfSightResponse, error)
 	ExitCrypt(context.Context, *ExitCryptRequest) (*State, error)
 	Practice(context.Context, *ToggleRequest) (*State, error)
 	FargodeepEncounter(context.Context, *FargodeepEncounterRequest) (*State, error)
@@ -1196,6 +1209,9 @@ func (UnimplementedBuddyActionsServer) PlanRouteLeg(context.Context, *PlanRouteL
 }
 func (UnimplementedBuddyActionsServer) GroundLayers(context.Context, *GroundLayersRequest) (*GroundLayersResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GroundLayers not implemented")
+}
+func (UnimplementedBuddyActionsServer) LineOfSight(context.Context, *LineOfSightRequest) (*LineOfSightResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method LineOfSight not implemented")
 }
 func (UnimplementedBuddyActionsServer) ExitCrypt(context.Context, *ExitCryptRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ExitCrypt not implemented")
@@ -2154,6 +2170,24 @@ func _BuddyActions_GroundLayers_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyActions_LineOfSight_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LineOfSightRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).LineOfSight(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_LineOfSight_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).LineOfSight(ctx, req.(*LineOfSightRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyActions_ExitCrypt_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ExitCryptRequest)
 	if err := dec(in); err != nil {
@@ -2888,6 +2922,10 @@ var BuddyActions_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GroundLayers",
 			Handler:    _BuddyActions_GroundLayers_Handler,
+		},
+		{
+			MethodName: "LineOfSight",
+			Handler:    _BuddyActions_LineOfSight_Handler,
 		},
 		{
 			MethodName: "ExitCrypt",

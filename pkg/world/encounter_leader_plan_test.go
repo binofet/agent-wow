@@ -96,6 +96,39 @@ func settleSurvey(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, floo
 
 func anchorFloor(float64, float64) []any { return []any{float64(10)} }
 
+// settleSight answers the plan's line_of_sight read; blocked(i) marks pair i
+// blocked. It returns the pairs that were asked.
+func settleSight(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, blocked func(int) bool) []any {
+	t.Helper()
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "line_of_sight" || a["expectedGroupGuid"] != nil {
+		t.Fatalf("want an unbound line of sight read: %+v", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairs := a["pairs"].([]any)
+	var results []any
+	for i, pair := range pairs {
+		results = append(results, map[string]any{"pair": pair, "clear": !blocked(i), "error": ""})
+	}
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "line_of_sight", "policy_request_id": d.Output["actionRequestId"],
+			"result": map[string]any{"results": results}}}}); err != nil {
+		t.Fatal(err)
+	}
+	return pairs
+}
+
+func allClear(int) bool { return false }
+
+// clearSight decides once and answers its line of sight read as all clear.
+func clearSight(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), allClear)
+}
+
 // The leader marks and announces only once every member stands at the anchor;
 // then it runs the ordinary ranged_pull child from that anchor.
 func TestLeaderPlanSignalsOnlyWhenThePartyIsGatheredThenPulls(t *testing.T) {
@@ -181,6 +214,7 @@ func TestLeaderPlanFiringPointAvoidsEveryObservedAggroRange(t *testing.T) {
 	other.LevelKnown, other.Level = true, proto.Uint32(60)
 	d := p.decide(observeSparseEncounter(t, p, o))
 	settleSurvey(t, p, d, anchorFloor)
+	clearSight(t, p, o)
 	d = p.decide(observeSparseEncounter(t, p, o))
 	settleSignal(t, p, d, behavior.ActionSettledUnverified)
 	p.decide(observeSparseEncounter(t, p, o))
@@ -333,6 +367,7 @@ func TestLeaderPlanDryRunFindsAFloorFiringPointForALedgeTarget(t *testing.T) {
 	npc.X, npc.Y, npc.Z = 45, 10, 35
 	// A dry run reads the floor (a read changes nothing) but presses no signal.
 	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	clearSight(t, p, o)
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if out["action"] != nil {
 		t.Fatalf("a dry run pressed something: %+v", out)
@@ -427,6 +462,7 @@ func TestLeaderPlanFiresFromTheSurveyedFloorHeight(t *testing.T) {
 	npc.X, npc.Y = 55, 10
 	d := p.decide(observeSparseEncounter(t, p, o))
 	settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(-5), float64(10.6)} })
+	clearSight(t, p, o)
 	d = p.decide(observeSparseEncounter(t, p, o))
 	settleSignal(t, p, d, behavior.ActionSettledUnverified)
 	p.decide(observeSparseEncounter(t, p, o))
