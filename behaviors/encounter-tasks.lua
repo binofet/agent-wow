@@ -1441,7 +1441,7 @@ end
 -- outside every observed creature's aggro range plus advance_clear_yards, to
 -- surveyed floor. The party follows the tank there natively.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12,
     advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
@@ -1608,9 +1608,20 @@ local function firing_points(plan,obs,target)
     local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
     local lane=lane_yards()-1
     local rt=plan_aggro(npc,level)
-    local zones={}
+    -- The target's pack: creatures within pack_yards of it (3D, so another
+    -- floor is not counted). A pack of at most max_pack comes with the pull
+    -- anyway, so its members' aggro ranges do not block a firing point or the
+    -- walk to it; they are fought together at the anchor. A larger pack keeps
+    -- every range, as before.
+    local pack,mates={},0
     for g,other in pairs(obs.targets or {}) do
         local p=g~=target and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+        if p and dist3(p,tp)<=T.pack_yards then pack[g]=true;mates=mates+1 end
+    end
+    if mates+1>T.max_pack then pack={} end
+    local zones={}
+    for g,other in pairs(obs.targets or {}) do
+        local p=g~=target and not pack[g] and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
         if p then
             local r=plan_aggro(other,level)
             if dist3(p,tp)<=T.pack_yards then r=math.max(r,rt) end
@@ -1631,7 +1642,7 @@ local function firing_points(plan,obs,target)
     local hmin=(trf or 0)+.5
     if not hmax or hmax-.5<hmin then
         if #out==0 then return nil,"no_floor_point_in_shot_range_outside_aggro" end
-        return out,nil,all
+        return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1}
     end
     local ring={}
     for step=0,35 do
@@ -1653,7 +1664,7 @@ local function firing_points(plan,obs,target)
         out[#out+1]={x=q.x,y=q.y,z=q.z,column=true}
     end
     if #out==0 then return nil,"no_safe_firing_point" end
-    return out,nil,all,{shot=shot,aggro=rt,target=tp}
+    return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1}
 end
 -- Keep the anchor and each surveyed column with real floor near the anchor's
 -- height, rechecked in 3D at that floor, nearest first, at most
@@ -1685,7 +1696,7 @@ local function floor_points(plan,obs,target,points,columns,limits)
             if f and dist3(f,limits.target)<=limits.shot and dist3(f,limits.target)>=limits.aggro then
                 local safe=true
                 for g,other in pairs(obs.targets or {}) do
-                    local p=g~=target and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+                    local p=g~=target and not (limits.pack or {})[g] and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
                     if p and dist3(p,f)<plan_aggro(other,level) then safe=false;break end
                 end
                 if safe then out[#out+1]=f end
@@ -1960,7 +1971,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})
             plan.current=nil;plan_end(plan,"dry_run");return
         end
-        plan_note(plan,{event="pull_planned",targetGuid=target,points=#points})
+        plan_note(plan,{event="pull_planned",targetGuid=target,points=#points,pack=cur.limits and cur.limits.packSize or nil})
         if plan.icon~=0 then next_signal(plan,"announce","set_raid_mark",{icon=plan.icon,targetGuid=target})
         else plan.stage="announce" end
         return plan_step(plan,obs,frame,sequence,in_combat,can_act)
