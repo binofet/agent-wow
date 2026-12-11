@@ -440,6 +440,17 @@ func (s *Service) executeBodyTrajectoryLocked(ctx context.Context, from position
 				view.Phase, view.Detail = "body_scope_not_dispatched", boundedPolicyDiagnostic(sendErr.Error(), 240)
 				return false
 			}
+			if motion == nil && view.TransportWritten && !s.state.MotionUnconfirmed && modcb.PacketWasNotDispatched(sendErr) {
+				// The core refused this frame before the socket, e.g. a self update
+				// advanced its motion revision. Every earlier frame was written and
+				// this one was not: the realm holds the last written pose, which the
+				// server never echoes back. Never replay the refused frame; only one
+				// fresh, fully validated STOP at that written pose is owed.
+				view.Phase, view.Detail = "body_frame_not_dispatched_stop_owed", boundedPolicyDiagnostic(sendErr.Error(), 240)
+				s.state.MotionUnconfirmed = true
+				s.markKnownMotionStopLocked()
+				return false
+			}
 			view.Phase, s.state.MotionUnconfirmed = "transport_unconfirmed_no_retry", true
 			if motion != nil {
 				view.Phase = "body_scope_unconfirmed_no_retry"
