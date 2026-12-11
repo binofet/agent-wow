@@ -60,7 +60,8 @@ func settleReservedSignal(t *testing.T, p *fallbackPolicyTest, d behavior.Decisi
 	t.Helper()
 	a := d.Output["action"].(map[string]any)
 	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome,
-		Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "transport_written": outcome == behavior.ActionConfirmed}}}); err != nil {
+		Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"],
+			"transport_written": outcome == behavior.ActionConfirmed || outcome == behavior.ActionSettledUnverified}}}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -80,7 +81,7 @@ func TestLeaderPlanSignalsOnlyWhenThePartyIsGatheredThenPulls(t *testing.T) {
 		a["expectedGroupGuid"] != fallbackGUID(fallbackGroup) || a["visitId"] != "1" || d.Output["actionRequestId"] == nil {
 		t.Fatalf("want the skull on the target: %+v", d.Output)
 	}
-	settleSignal(t, p, d, behavior.ActionConfirmed)
+	settleSignal(t, p, d, behavior.ActionSettledUnverified)
 	d = p.decide(observeSparseEncounter(t, p, o))
 	a, _ = d.Output["action"].(map[string]any)
 	if a == nil || a["capability"] != "send_party_message" || a["body"] != "pull|clear1-1|"+fallbackGUID(fallbackNPC)+"|30" {
@@ -94,7 +95,8 @@ func TestLeaderPlanSignalsOnlyWhenThePartyIsGatheredThenPulls(t *testing.T) {
 	if again := p.decide(observeSparseEncounter(t, p, o)).Output; again["action"] != nil {
 		t.Fatalf("announcement replayed before its receipt: %+v", again)
 	}
-	settleReservedSignal(t, p, d, id, behavior.ActionConfirmed)
+	// The runtime reports every written mutation as settled_unverified.
+	settleReservedSignal(t, p, d, id, behavior.ActionSettledUnverified)
 	p.decide(observeSparseEncounter(t, p, o)) // settle
 	out = p.decide(observeSparseEncounter(t, p, o)).Output
 	task, _ := out["task"].(map[string]any)

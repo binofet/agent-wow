@@ -1654,8 +1654,12 @@ function plan_receipt(event)
     if r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" or op.uncertain then
         op.settled=true
         plan_note(plan,{event="signal",capability=op.capability,body=op.body,outcome=r.outcome,error=p.error})
-        -- Without a written hold message the party would follow the tank out.
-        if op.capability=="send_party_message" and op.announce and r.outcome~="confirmed" then
+        -- A signal is a mutation: a written one settles unverified with its
+        -- transport write, never "confirmed". Without a written hold message
+        -- the party would follow the tank out.
+        op.written=(r.outcome=="confirmed" or r.outcome=="settled_unverified") and p.transport_written==true and
+            p.reconciliationRequired~=true or nil
+        if op.capability=="send_party_message" and op.announce and not op.written then
             plan.abortReason="pull_announcement_not_confirmed";plan.stage="end"
             if r.outcome~="not_dispatched" then plan.pendingSignal={capability="send_party_message",fields={body="abort|"..op.pullId}} end
         end
