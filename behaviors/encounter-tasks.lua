@@ -1415,7 +1415,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
+    advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1704,6 +1704,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceTo=nil
             if p and to and near(p,to,T.home_yards) then
                 plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward})
+                plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped={};plan.frontierSkipped={};plan.attempts={}
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
@@ -1801,6 +1802,28 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         plan.unready=who and {guid=who,reason=why} or nil
+        -- A member who cannot reach an advanced anchor (a ledge the route
+        -- planner refuses, say) is not waited for forever: after
+        -- straggler_ms, go back to the anchor everyone reached and never
+        -- advance to this spot again.
+        local back=who and why=="away_from_anchor" and plan.prevAnchor
+        if not back and who and why=="away_from_anchor" and (plan.advances or 0)>0 then
+            for i=#plan.history,1,-1 do
+                local h=plan.history[i]
+                if h.event=="anchor_advanced" then back=h.from;plan.advancedToward=plan.advancedToward or h.towards;break end
+            end
+        end
+        if back and number(now) then
+            if not plan.stragglerSince or plan.stragglerSince.guid~=who then plan.stragglerSince={guid=who,at=now} end
+            if now-plan.stragglerSince.at>=T.straggler_ms then
+                plan_note(plan,{event="straggler_revert",guid=who,from=plan.anchor,to=back,towards=plan.advancedToward})
+                plan.blockedAnchors=plan.blockedAnchors or {}
+                plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                if plan.advancedToward then plan.frontierSkipped[plan.advancedToward]=true end
+                plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
+                return wait("returning_for_straggler")
+            end
+        elseif not who then plan.stragglerSince=nil end
         if who and not plan.dryRun then return wait("waiting_for_party_ready") end
         local target,reason=choose_target(plan,obs)
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
@@ -1840,6 +1863,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             local best
             for _,h in ipairs(ok and col.heights or {}) do
                 if number(h) and math.abs(h-plan.anchor.z)<=T.advance_floor_yards and (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
+            end
+            for _,b in ipairs(plan.blockedAnchors or {}) do
+                if best and flat(b,q)<T.blocked_anchor_yards then best=nil end
             end
             if best and advance_clear(obs,level,{x=q.x,y=q.y,z=best}) then to={x=q.x,y=q.y,z=best};break end
         end

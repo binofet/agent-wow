@@ -1,6 +1,10 @@
 package world
 
 import (
+	"context"
+	"strings"
+
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -85,5 +89,42 @@ func TestLeaderPlanDoesNotAdvanceUnlessAsked(t *testing.T) {
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if plan := planOf(t, out); out["action"] != nil || plan["result"] != "no_observed_target_in_area" {
 		t.Fatalf("advanced without maxAdvances: %+v", out)
+	}
+}
+
+// A member who cannot reach the advanced anchor: after straggler_ms the plan
+// goes back to the anchor everyone reached and blocks that spot.
+func TestLeaderPlanRevertsAnAdvanceAMemberCannotReach(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "straggler_ms=45000", "straggler_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 2})
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil {
+		t.Fatalf("want an advance: %+v", plan)
+	}
+	// The tank arrives; the walk ends. Member 3 stays behind.
+	o.Players["4"].X, o.Players["4"].PositionRevision = float32(to["x"].(float64)), 12
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "adv-a2"})
+	var out map[string]any
+	for i := 0; i < 4; i++ {
+		out = p.decide(observeSparseEncounter(t, p, o)).Output
+		if t2, _ := out["task"].(map[string]any); t2 != nil && t2["phase"] == "returning_for_straggler" {
+			break
+		}
+	}
+	plan = planOf(t, out)
+	anchor, _ := plan["anchor"].(map[string]any)
+	if plan["phase"] != "returning_for_straggler" || anchor["x"].(float64) != 10 {
+		t.Fatalf("want the anchor back at the start for the straggler: %+v", plan)
 	}
 }
