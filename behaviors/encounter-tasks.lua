@@ -8,7 +8,8 @@ local spell_request = encounter_spell_invocation
 local function destination_task(kind) return kind=="enter_instance" or kind=="go_to" end
 function M.supports(kind)
     return kind=="wait_here" or kind=="wait_for_pull" or destination_task(kind) or kind=="rally_to" or
-        kind=="party_summon" or kind=="pull_back" or kind=="ranged_pull" or kind=="use_owned_key"
+        kind=="party_summon" or kind=="pull_back" or kind=="ranged_pull" or kind=="use_owned_key" or
+        kind=="party_pull" or kind=="clear_area" or kind=="cancel_plan"
 end
 local function number(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function id(s) return type(s)=="string" and #s>0 and #s<=80 end
@@ -62,6 +63,7 @@ local function witness_anchor(o,sequence)
     if ranged_anchor(p) then return p end
 end
 local function finish(task,reason) task.finishing=task.finishing or reason end
+local plan_request,plan_receipt -- leader pull plan, defined with the plan below
 -- The authored slot stays fixed across the exploration release and the fresh
 -- movement lease. Accept a current own written pose and reject inferred splines.
 local function arrival_slot_problem(task,obs)
@@ -78,7 +80,8 @@ end
 local function pop(task,status)
     state.last=status or {id=task.id,kind=task.kind,phase="complete",reason=task.finishing,
         targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
-        anchor=task.returnAnchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival}
+        anchor=task.returnAnchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,parentId=task.parentId,arrival=task.arrival,
+        firingPoint=task.firingPoint,routeRefused=task.routeRefused,shotRefused=task.shotRefused}
     if task.kind=="enter_instance" or task.kind=="go_to" and task.travelCleanup or task.kind=="party_summon" and task.pending then state.retired[task.id]={reason=task.finishing,task=task}
     else state.retired[task.id]=task.finishing end
     state.current=nil
@@ -106,6 +109,28 @@ local function ambush_request(v,target)
         for i,g in ipairs(v.avoidGuids) do a.avoidGuids[i]=g end
     end
     if ambush_valid(a,target) then return a end
+end
+-- Optional no-go circles (x, y, radius) for the outbound walk only: a planned
+-- corner or the straight line between corners inside one turns the pull back.
+local function avoid_zones(list)
+    if type(list)~="table" or #list>32 then return end
+    local out={}
+    for i,z in ipairs(list) do
+        if type(z)~="table" or not number(z.x) or not number(z.y) or not number(z.r) or z.r<=0 or z.r>60 then return end
+        out[i]={x=z.x,y=z.y,r=z.r}
+    end
+    return out
+end
+-- Exact closest approach of the segment a-b to each circle centre: this runs
+-- for every candidate walk, so it must not sample along the line.
+local function avoid_hit(a,b,zones)
+    local dx,dy=b.x-a.x,b.y-a.y;local len2=dx*dx+dy*dy
+    for _,z in ipairs(zones) do
+        local t=len2>0 and ((z.x-a.x)*dx+(z.y-a.y)*dy)/len2 or 0
+        if t<0 then t=0 elseif t>1 then t=1 end
+        local ex,ey=a.x+t*dx-z.x,a.y+t*dy-z.y
+        if ex*ex+ey*ey<z.r*z.r then return true end
+    end
 end
 local function request(v)
     if not id(v.id) or v.ownerGuid~=nil and not guid(v.ownerGuid) or
@@ -137,9 +162,11 @@ local function request(v)
         local f=v.firingPoint
         if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
            not near(a,f,30) or math.abs(a.z-f.z)>1) then return end
+        local avoid=v.avoid~=nil and avoid_zones(v.avoid)
+        if v.avoid~=nil and (not avoid or f==nil) then return end
         return {id=v.id,kind=v.task,targetGuid=v.targetGuid,spellId=v.spellId,childId="ranged:"..v.id,
             sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,returnAnchor=a,
-            firingPoint=f and {x=f.x,y=f.y,z=f.z} or nil,outbound=f~=nil,ambush=ambush or nil,
+            firingPoint=f and {x=f.x,y=f.y,z=f.z} or nil,outbound=f~=nil,ambush=ambush or nil,avoid=avoid or nil,
             arrivalYards=v.arrivalYards or 1.5,deadline=v.deadlineMonotonicMs}
     end
     if v.task=="rally_to" then
@@ -222,6 +249,13 @@ local function clear_ranged_route(task)
     task.route,task.routeStatus,task.routeArrivalReady=nil,nil,nil
     if task.routeRead then task.routeRead.superseded=true end
 end
+-- A refused outbound walk never strands the body away from its anchor: it
+-- walks back the way it came and ends there with the refusal as its reason.
+local function turn_back(task,from,reason)
+    if task.outbound and not near(from,task.returnAnchor,task.arrivalYards) then
+        task.outbound,task.handoffToShot,task.routeRefused=nil,nil,reason;clear_ranged_route(task)
+    else finish(task,reason) end
+end
 local function ranged_read_event(task,event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value;local p=(o.players or {})[o.selfGuid]
@@ -263,10 +297,15 @@ local function ranged_read_event(task,event)
         if not leg or leg.serverPositionRevision~=op.rawRevision or not near(leg.start,op.from,.05) then
             task.routeError=reason;finish(task,reason or "route_reply_unbound");return
         end
+        local previous=op.from
         for _,point in ipairs(leg.plannedPoints) do
             if not near(point,task.returnAnchor,30) or math.abs(point.z-task.returnAnchor.z)>1 then
-                finish(task,"route_leaves_local_pull_lane");return
+                turn_back(task,op.from,"route_leaves_local_pull_lane");return
             end
+            if task.outbound and task.avoid and avoid_hit(previous,point,task.avoid) then
+                turn_back(task,op.from,"route_enters_avoid_zone");return
+            end
+            previous=point
         end
         task.route={leg=leg,index=1,clientRevision=leg.start.revision,rawRevision=leg.serverPositionRevision,
             expected={x=leg.start.x,y=leg.start.y,z=leg.start.z},sequence=op.sequence,goal=op.goal}
@@ -334,6 +373,7 @@ function M.on_event(event)
     if task and destination_task(task.kind) and instance_entry then instance_entry.on_event(task,event) end
     if task and task.kind=="ranged_pull" then ranged_read_event(task,event) end
     local receipt=event.receipt
+    if receipt and state.plan then plan_receipt(event) end
     if task and task.kind=="ranged_pull" and task.returnPending and receipt then
         local p=receipt.payload or {};local op=task.returnPending
         if p.policy_request_id==op.id and p.capability=="move_body" and
@@ -427,6 +467,21 @@ function M.on_event(event)
         if state.next and (v.id==nil or v.id==state.next.id) then
             state.retired[state.next.id]="canceled";state.next=nil
         end
+    elseif v.task=="party_pull" or v.task=="clear_area" then
+        if state.plan then state.inputError="plan_already_active"
+        else
+            local plan,err=plan_request(v)
+            if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
+        end
+    elseif v.task=="cancel_plan" then
+        local plan=state.plan
+        if plan and (v.id==nil or v.id==plan.id) then
+            plan.abortReason="canceled";plan.stage="end"
+            if plan.current and plan.current.announced then
+                plan.pendingSignal={capability="send_party_message",fields={body="abort|"..plan.current.pullId}}
+            end
+            if plan.child then M.on_event({kind="command",value={task="cancel_task",id=plan.child}}) end
+        end
     elseif M.supports(v.task) then
         local next_task
         if v.task=="party_summon" then next_task=summoning and summoning.request(v)
@@ -462,7 +517,8 @@ local function status(task,phase)
             guideGuid=task.guideGuid,destinationGuid=task.destinationGuid,
             targetGuid=task.targetGuid,tankGuid=task.tankGuid,spellId=task.spellId,contact=task.contact,cast=task.cast,
             anchor=task.returnAnchor or task.anchor or task.pullAnchor,maxOutwardYards=task.maxOutwardYards,responseYards=task.responseYards,reason=task.finishing,
-            firingPoint=task.firingPoint,ambush=task.ambush,deadlineMonotonicMs=task.deadline,error=task.refusal,parentId=task.parentId,arrival=task.arrival,
+            firingPoint=task.firingPoint,ambush=task.ambush,deadlineMonotonicMs=task.deadline,
+            routeRefused=task.routeRefused,shotRefused=task.shotRefused,error=task.refusal,parentId=task.parentId,arrival=task.arrival,
             routeError=task.routeError,route=task.route and {pointIndex=task.route.index,pointCount=task.route.leg.pointCount,
                 plannedNextPoint=task.route.leg.plannedPoints[task.route.index],rawPositionRevision=task.route.rawRevision,
                 clientPositionRevision=task.route.clientRevision,visitId=task.route.leg.visitId}}
@@ -588,7 +644,7 @@ end
 local function ranged_pull_step(task,obs,frame,can_act)
     local function waiting(phase) return {task=task,hold=true,status=status(task,phase)} end
     if not spell_request then finish(task,"pull_spell_mechanic_unavailable");return end
-    if task.outbound then return end
+    if task.outbound or task.routeRefused then return end
     if task.childQueued then
         task.cast=spell_request.request_status(task.childId) or task.cast
         local c=task.cast;local r=c and c.receipt
@@ -602,7 +658,10 @@ local function ranged_pull_step(task,obs,frame,can_act)
         if c and (c.current or c.pendingCleanup) or #frame.pending~=0 then
             return waiting(c and c.phase=="outcome_unknown" and "pull_cast_outcome_unknown" or "waiting_for_pull_cast_custody")
         end
-        if not r or r.serverCastGo~=true then finish(task,"pull_cast_without_observed_go");return end
+        if not r or r.serverCastGo~=true then
+            if not task.firingPoint then finish(task,"pull_cast_without_observed_go");return end
+            task.shotRefused=task.shotRefused or {outcome=r and r.outcome,phase=r and r.phase,error=r and r.error}
+        end
         if not task.returning then clear_ranged_route(task);task.routeRequired=nil;task.returning=true end
         return
     end
@@ -1182,7 +1241,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         elseif not task.outbound and near(p,destination,task.arrivalYards) and (not task.routeRequired or task.routeArrivalReady) then
             task.arrival={position=p,positionRevision=self.positionRevision,observationSequence=sequence,
                 positionSource=self.positionEstimated==true and "client_written" or "received",realmArrivalConfirmed=false}
-            finish(task,"anchor_arrival_observed")
+            finish(task,task.routeRefused or task.shotRefused and "pull_cast_without_observed_go" or "anchor_arrival_observed")
             view.status=status(task,"releasing_movement_ownership")
             view.action=can_act and action(obs,task,"release") or nil
         elseif (tonumber(owner.remainingMs) or 0)<=M.tuning.renew_below_ms then
@@ -1239,15 +1298,391 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     return {status=reported,task=task,hold=true,action=can_act and renew and action(obs,task,"renew") or nil}
 end
 
+-- Leader pull plan. The tank's own Lua runs the whole pull cycle at a cleared
+-- anchor: wait until the party is gathered there and rested, choose the target
+-- (named, or the nearest observed hostile in the area), choose firing points
+-- whose straight walk stays outside every observed creature's aggro range,
+-- mark the target, tell the party to hold (pull|id|target|yards), run the
+-- ordinary ranged_pull child, fight at the anchor, then send done|id. A pull
+-- that cannot be made sends abort|id. Signals are distinct presses; a lost
+-- receipt is recorded, never replayed. The plan never moves the anchor: a new
+-- plan names a new one.
+M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,max_attempts=2,
+    mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12}
+local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
+local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
+-- A sphere of radius r around p cut by the horizontal plane at height z.
+local function floor_radius(p,r,z)
+    local dz=math.abs(p.z-z)
+    if dz>=r then return end
+    return math.sqrt(r*r-dz*dz)
+end
+local function plan_aggro(npc,level)
+    local l=npc.levelKnown==true and number(npc.level) and npc.level or level
+    return math.min(45,math.max(5,M.plan_tuning.aggro_base+(l-level)))+M.plan_tuning.aggro_margin
+end
+function plan_request(v)
+    local T=M.plan_tuning
+    if not key_task_id(v.id) or #v.id>32 or not uint32(v.spellId) or not state.observed then return end
+    local a=state.observed.anchor
+    if not a then return nil,"anchor_not_witnessed" end
+    local p={id=v.id,kind=v.task,spellId=v.spellId,stage="gather",serial=0,pulls=0,attempts={},skipped={},history={},
+        sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,anchor={x=a.x,y=a.y,z=a.z},
+        icon=v.markIcon==nil and T.mark_icon or v.markIcon,responseYards=v.responseYards or T.response_yards,exclude={},
+        settleMs=v.settleMs==nil and T.settle_ms or v.settleMs,dryRun=v.dryRun==true or nil}
+    if p.icon~=0 and not (uint32(p.icon) and p.icon<=8) or not number(p.responseYards) or p.responseYards<=0 or p.responseYards>40 or
+       not number(p.settleMs) or p.settleMs<0 or p.settleMs>10000 then return end
+    if v.excludeEntries~=nil then
+        if type(v.excludeEntries)~="table" or #v.excludeEntries>32 then return end
+        for _,e in ipairs(v.excludeEntries) do if not uint32(e) then return end;p.exclude[#p.exclude+1]=e end
+    end
+    if v.task=="party_pull" then
+        if not guid(v.targetGuid) or v.targetGuid==a.selfGuid then return end
+        p.targetGuid=v.targetGuid;p.maxPulls=1
+    else
+        p.areaYards=v.areaYards or T.area_yards;p.maxPulls=v.maxPulls or T.max_pulls
+        if not number(p.areaYards) or p.areaYards<=0 or p.areaYards>150 or not uint32(p.maxPulls) then return end
+    end
+    return p
+end
+local function plan_note(plan,entry)
+    entry.pull=plan.pulls
+    local h=plan.history;h[#h+1]=entry
+    if #h>M.plan_tuning.history then
+        local kept={}
+        for i=#h-M.plan_tuning.history+1,#h do kept[#kept+1]=h[i] end
+        plan.history=kept
+    end
+end
+local function plan_end(plan,reason)
+    plan.result=reason;plan.stage="ended";state.lastPlan=plan;state.plan=nil
+end
+local function excluded(plan,npc)
+    for _,e in ipairs(plan.exclude) do if npc.entry==e or npc.templateEntry==e then return true end end
+end
+local function party_fighting(obs)
+    if (obs.players or {})[obs.selfGuid] and obs.players[obs.selfGuid].inCombat==true then return true end
+    for _,npc in pairs(obs.targets or {}) do if npc.engaged==true and alive(npc) then return true end end
+    local group=(obs.party or {}).group or {}
+    for _,m in ipairs(group.inGroup==true and group.members or {}) do
+        local q=(obs.players or {})[m.guid]
+        if q and q.present==true and q.combatKnown==true and q.inCombat==true then return true end
+    end
+end
+-- Who is not ready: away from the anchor, dead, fighting or not rested.
+local function plan_unready(plan,obs)
+    local group=(obs.party or {}).group or {}
+    if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid then return "not_party_leader" end
+    for _,m in ipairs(group.members or {}) do
+        local q=m.online~=false and (obs.players or {})[m.guid]
+        if m.online~=false and (not q or q.present~=true) then return m.guid,"unobserved" end
+        local p=q and position(q,obs.mapId)
+        if q and q.present==true then
+            if not p or not near(p,plan.anchor,M.plan_tuning.gather_yards) then return m.guid,"away_from_anchor" end
+        end
+    end
+    local who=ambush_unready(obs)
+    if who then return who,"not_rested" end
+end
+local function choose_target(plan,obs)
+    local T=M.plan_tuning
+    if plan.targetGuid then
+        local npc=(obs.targets or {})[plan.targetGuid]
+        if npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then return nil,"target_dead" end
+        if not alive(npc) or not position(npc,obs.mapId) then return nil,"target_not_observed" end
+        return plan.targetGuid
+    end
+    local best,bestd
+    for g,npc in pairs(obs.targets or {}) do
+        local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+            npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
+        if p then
+            local d=dist3(p,plan.anchor)
+            if d<=plan.areaYards and (not bestd or d<bestd) then best,bestd=g,d end
+        end
+    end
+    if not best then return nil,"no_observed_target_in_area" end
+    return best
+end
+-- Firing points: the anchor itself when the target is in shot range, else ring
+-- points on the anchor's floor inside shot range and outside the target's
+-- aggro range, whose straight walk from the anchor avoids every observed
+-- creature's aggro range. Shot range and aggro are 3D: a creature on a ledge
+-- above is cut by the floor plane into a smaller circle, or none. Shot range
+-- adds both combat reaches, as the realm does. Pack members (near the target)
+-- get at least the target's radius. ranged_pull checks the navmesh route
+-- against the same circles.
+local function firing_points(plan,obs,target)
+    local T=M.plan_tuning
+    local self=(obs.players or {})[obs.selfGuid] or {}
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local npc=obs.targets[target];local tp=position(npc,obs.mapId);local z=plan.anchor.z
+    local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
+    local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
+    local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
+    local lane=(M.tuning.ranged_pull_lane_yards or T.lane_yards+1)-1
+    local rt=plan_aggro(npc,level)
+    local zones={}
+    for g,other in pairs(obs.targets or {}) do
+        local p=g~=target and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+        if p then
+            local r=plan_aggro(other,level)
+            if dist3(p,tp)<=T.pack_yards then r=math.max(r,rt) end
+            local fr=floor_radius(p,r,z)
+            local d=fr and flat(p,plan.anchor)
+            -- A circle around the anchor is already behind us; one beyond the
+            -- lane cannot touch any walk inside it.
+            if fr and d>=fr and d<=lane+fr then zones[#zones+1]={x=p.x,y=p.y,r=fr-.5} end
+        end
+    end
+    local all={}
+    local trf=floor_radius(tp,rt,z)
+    if trf then all[1]={x=tp.x,y=tp.y,r=trf-.5} end
+    for _,q in ipairs(zones) do all[#all+1]=q end
+    local out={}
+    if dist3(tp,plan.anchor)<=shot then out[1]={anchor=true,x=plan.anchor.x,y=plan.anchor.y,z=z} end
+    local hmax=floor_radius(tp,shot,z)
+    local hmin=(trf or 0)+.5
+    if not hmax or hmax-.5<hmin then
+        if #out==0 then return nil,"no_floor_point_in_shot_range_outside_aggro" end
+        return out,nil,all
+    end
+    local ring={}
+    for step=0,35 do
+        local ang=step*3.141592653589793/18
+        for _,r in ipairs({hmax-.5,(hmin+hmax)/2,hmin}) do
+            local q={x=tp.x+r*math.cos(ang),y=tp.y+r*math.sin(ang),z=z}
+            if flat(q,plan.anchor)<=lane and not avoid_hit(plan.anchor,q,all) then
+                ring[#ring+1]={x=q.x,y=q.y,z=z,d=flat(q,plan.anchor)};break
+            end
+        end
+    end
+    for i=2,#ring do -- insertion sort: the sandbox has no table library
+        local q,j=ring[i],i-1
+        while j>=1 and ring[j].d>q.d do ring[j+1]=ring[j];j=j-1 end
+        ring[j+1]=q
+    end
+    for _,q in ipairs(ring) do
+        if #out>=T.max_firing_points then break end
+        out[#out+1]={x=q.x,y=q.y,z=q.z}
+    end
+    if #out==0 then return nil,"no_safe_firing_point" end
+    return out,nil,all
+end
+local function plan_signal(plan,obs,capability,fields)
+    local group=(obs.party or {}).group or {}
+    local a={capability=capability,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid}
+    for k,v in pairs(fields) do a[k]=v end
+    return a
+end
+local function plan_status(plan)
+    return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
+        pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
+        unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor}
+end
+local function next_signal(plan,stage,capability,fields,extra)
+    plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
+    for k,v in pairs(extra or {}) do plan.pendingSignal[k]=v end
+end
+-- One decision for the plan while no ordinary task owns the slot.
+local plan_step
+function plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    local T=M.plan_tuning
+    local self=(obs.players or {})[obs.selfGuid]
+    local now=frame.clock and frame.clock.monotonicMs
+    local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
+    if obs.sessionId~=plan.sessionId or obs.selfGuid~=plan.selfGuid then plan_end(plan,"body_changed");return end
+    if obs.visitId~=plan.visitId or obs.mapId~=plan.mapId then plan_end(plan,"visit_changed");return end
+    if self and self.aliveKnown==true and self.alive==false then plan_end(plan,"dead");return end
+    local cur=plan.current
+    -- A finished child: read its own report, then decide.
+    if plan.child and not (state.current and state.current.id==plan.child) and not (state.next and state.next.id==plan.child) then
+        local child=plan.child;local report=state.last and state.last.id==child and state.last or {reason=state.retired[child]}
+        plan.child=nil
+        if plan.childKind=="go_to" then
+            local p=position(self,obs.mapId)
+            if not p or not near(p,plan.anchor,T.home_yards) then
+                plan_note(plan,{event="return_home_failed",reason=report.reason,phase=report.phase})
+                plan.homeFailed=(plan.homeFailed or 0)+1
+            end
+        else
+            local reason=report.reason
+            plan_note(plan,{event="pull_child_ended",targetGuid=cur and cur.targetGuid,reason=reason,
+                firingPoint=report.firingPoint,routeRefused=report.routeRefused,shotRefused=report.shotRefused,
+                contact=report.contact and true or nil,go=report.cast and report.cast.receipt and report.cast.receipt.serverCastGo})
+            local go=report.contact or report.cast and report.cast.receipt and report.cast.receipt.serverCastGo==true
+            if reason=="dead" or reason=="body_changed" or reason=="visit_changed" or reason=="canceled" or reason=="superseded" then
+                plan.abortReason="pull_"..tostring(reason)
+                if reason=="dead" or reason=="body_changed" or reason=="visit_changed" then plan_end(plan,plan.abortReason);return end
+                next_signal(plan,"end","send_party_message",{body="abort|"..cur.pullId})
+            elseif go or in_combat then
+                cur.shotAt=now;plan.stage="fight"
+            else
+                cur.index=cur.index+1;plan.stage="pull"
+            end
+        end
+    end
+    if plan.signal and not plan.signal.settled then return wait("waiting_for_signal_receipt") end
+    if plan.child then return end
+    -- Pending signal presses.
+    local ps=plan.pendingSignal
+    if ps then
+        if not can_act then return wait("waiting_to_signal") end
+        local group=(obs.party or {}).group or {}
+        if not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
+        else
+            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or "signaling_party")
+            v.action=plan_signal(plan,obs,ps.capability,ps.fields);v.planSignal=ps
+            return v
+        end
+    end
+    if plan.stage=="end" then plan_end(plan,plan.abortReason or plan.endReason or "complete");return end
+    if plan.stage=="fight" then
+        if party_fighting(obs) or in_combat then cur.engaged=true;return wait("fighting_at_anchor") end
+        if not cur.engaged and number(now) and number(cur.shotAt) and now-cur.shotAt<T.engage_wait_ms then return wait("waiting_for_pulled_enemy") end
+        local npc=(obs.targets or {})[cur.targetGuid]
+        local dead=npc and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        plan_note(plan,{event="pull_done",targetGuid=cur.targetGuid,engaged=cur.engaged,targetDead=dead or nil})
+        if not cur.engaged and not dead then
+            plan.attempts[cur.targetGuid]=(plan.attempts[cur.targetGuid] or 0)+1
+            if plan.attempts[cur.targetGuid]>=T.max_attempts then plan.skipped[cur.targetGuid]="never_engaged" end
+        end
+        plan.pulls=plan.pulls+1
+        local finished=plan.targetGuid and (dead or plan.skipped[cur.targetGuid]) or plan.pulls>=plan.maxPulls
+        if finished then plan.endReason=plan.targetGuid and (dead and "target_dead" or "target_skipped") or "max_pulls" end
+        next_signal(plan,finished and "end" or "gather","send_party_message",{body="done|"..cur.pullId})
+        plan.current=nil
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    end
+    if in_combat or party_fighting(obs) then
+        if cur and cur.announced then cur.shotAt,cur.engaged=now,true;plan.stage="fight";return wait("fighting_at_anchor") end
+        return wait("waiting_for_combat_to_end")
+    end
+    if state.current or state.next then return wait("waiting_for_owner_task") end
+    -- Back to the anchor before anything else.
+    local p=position(self,obs.mapId)
+    if not p then return wait("waiting_for_body_observation") end
+    if not near(p,plan.anchor,T.home_yards) then
+        if (plan.homeFailed or 0)>=3 then plan_end(plan,"anchor_unreachable");return end
+        if not can_act then return wait("returning_to_anchor") end
+        plan.serial=plan.serial+1;plan.child=plan.id.."-h"..plan.serial;plan.childKind="go_to"
+        M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
+        if not state.next or state.next.id~=plan.child then plan.child=nil;plan_end(plan,"return_home_not_admitted");return end
+        return wait("returning_to_anchor")
+    end
+    plan.homeFailed=nil
+    if plan.stage=="gather" then
+        local who,why=plan_unready(plan,obs)
+        if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
+        plan.unready=who and {guid=who,reason=why} or nil
+        if who and not plan.dryRun then return wait("waiting_for_party_ready") end
+        local target,reason=choose_target(plan,obs)
+        if not target then plan_end(plan,reason);return end
+        local points,why2,zones=firing_points(plan,obs,target)
+        plan.pullSerial=(plan.pullSerial or 0)+1
+        cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=points,zones=zones,index=1}
+        plan.current=cur
+        if not points then
+            plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
+            if plan.targetGuid then plan.endReason=why2;plan.stage="end" end
+            return wait(why2)
+        end
+        if plan.dryRun then
+            plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})
+            plan.current=nil;plan_end(plan,"dry_run");return
+        end
+        plan_note(plan,{event="pull_planned",targetGuid=target,points=#points})
+        if plan.icon~=0 then next_signal(plan,"announce","set_raid_mark",{icon=plan.icon,targetGuid=target})
+        else plan.stage="announce" end
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    end
+    if plan.stage=="announce" then
+        cur.announced=true
+        next_signal(plan,"settle","send_party_message",{body="pull|"..cur.pullId.."|"..cur.targetGuid.."|"..math.floor(plan.responseYards)},
+            {announce=true,pullId=cur.pullId})
+        return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+    end
+    if plan.stage=="settle" then
+        if not number(now) then return wait("task_clock_unavailable") end
+        cur.settleFrom=cur.settleFrom or now
+        if now-cur.settleFrom<plan.settleMs then return wait("waiting_for_party_hold") end
+        plan.stage="pull"
+    end
+    if plan.stage=="pull" then
+        local npc=(obs.targets or {})[cur.targetGuid]
+        if not alive(npc) or npc.attackable~=true then
+            plan_note(plan,{event="target_gone",targetGuid=cur.targetGuid})
+            next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
+            if plan.targetGuid then plan.endReason="target_gone" end
+            plan.current=nil;return wait("target_gone")
+        end
+        local point=cur.points[cur.index]
+        if not point then
+            plan.skipped[cur.targetGuid]="no_firing_point_worked"
+            plan_note(plan,{event="target_skipped",targetGuid=cur.targetGuid,reason="no_firing_point_worked"})
+            if plan.targetGuid then plan.endReason="no_firing_point_worked" end
+            next_signal(plan,plan.targetGuid and "end" or "gather","send_party_message",{body="abort|"..cur.pullId})
+            plan.current=nil;return wait("no_firing_point_worked")
+        end
+        local a=state.observed and state.observed.anchor
+        if not a or not near(a,plan.anchor,T.home_yards) then return wait("waiting_for_stopped_anchor") end
+        if not can_act then return wait("starting_pull") end
+        plan.serial=plan.serial+1;plan.child=cur.pullId.."-"..cur.index;plan.childKind="ranged_pull"
+        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a}
+        if not point.anchor then
+            v.firingPoint={x=point.x,y=point.y,z=a.z}
+            if #cur.zones>0 then v.avoid=cur.zones end
+        end
+        M.on_event({kind="command",value=v})
+        if not state.next or state.next.id~=plan.child then
+            plan_note(plan,{event="pull_not_admitted",targetGuid=cur.targetGuid,index=cur.index,error=state.inputError})
+            plan.child=nil;cur.index=cur.index+1;return wait("pull_not_admitted")
+        end
+        return wait("pulling")
+    end
+    return wait(plan.stage)
+end
+function plan_receipt(event)
+    local plan=state.plan;local r=event.receipt
+    local op=plan and plan.signal
+    if not op or op.settled or not r then return end
+    local p=r.payload or {}
+    if p.policy_request_id~=op.requestId or p.capability~=op.capability then return end
+    op.outcome=r.outcome;op.phase=p.phase;op.error=p.error
+    if r.outcome=="unknown" or p.reconciliationRequired==true then op.uncertain=true end
+    if r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" or op.uncertain then
+        op.settled=true
+        plan_note(plan,{event="signal",capability=op.capability,body=op.body,outcome=r.outcome,error=p.error})
+        -- Without a written hold message the party would follow the tank out.
+        if op.capability=="send_party_message" and op.announce and r.outcome~="confirmed" then
+            plan.abortReason="pull_announcement_not_confirmed";plan.stage="end"
+            if r.outcome~="not_dispatched" then plan.pendingSignal={capability="send_party_message",fields={body="abort|"..op.pullId}} end
+        end
+    end
+end
+
 function M.withholds_assistance()
     local current,queued=state.current,state.next
     return current and current.kind=="wait_here" and current.assist==false or
            queued and queued.kind=="wait_here" and queued.assist==false or false
 end
 
-function M.step(...)
-    local view=step(...)
-    view.active=state.current~=nil or state.next~=nil
+local function with_plan(s,plan)
+    local out={}
+    for k,v in pairs(type(s)=="table" and s or {}) do out[k]=v end
+    out.plan=plan_status(plan)
+    return out
+end
+function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    local plan=state.plan
+    if plan and not state.current and not state.next then
+        local planned=plan_step(plan,obs,frame,sequence,in_combat,can_act and not view.action)
+        if planned then view=planned
+        elseif not state.plan and state.lastPlan then view.status=with_plan(view.status,state.lastPlan) end
+    elseif plan then view.status=with_plan(view.status,plan) end
+    view.active=state.current~=nil or state.next~=nil or state.plan~=nil
     if state.current and state.current.kind=="wait_here" then
         view.stationary,view.hold,view.task=true,true,state.current
     end
@@ -1256,6 +1691,14 @@ function M.step(...)
 end
 
 function M.commit(view,chosen)
+    if view and view.planSignal and chosen and chosen==view.action and state.plan and state.plan.pendingSignal==view.planSignal then
+        local plan,ps=state.plan,view.planSignal
+        plan.serial=plan.serial+1
+        plan.signal={requestId="plan:"..plan.id..":"..plan.serial,capability=ps.capability,body=ps.fields.body,
+            icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId}
+        plan.pendingSignal=nil
+        return plan.signal.requestId
+    end
     if view and view.task and view.task.kind=="ranged_pull" and view.routeQuery and chosen and chosen==view.action then
         local task=view.task;task.routeSerial=(task.routeSerial or 0)+1
         local op=view.routeQuery;op.id="route:"..task.id..":"..task.routeSerial
@@ -1479,6 +1922,9 @@ function M.import_state(checkpoint)
            task.token~=nil and (type(task.token)~="string" or #task.token==0) or
            task.deadline~=nil and (not number(task.deadline) or task.deadline<0) then return false end
     end
+    local plan=checkpoint.data.plan
+    if plan~=nil and (type(plan)~="table" or not key_task_id(plan.id) or type(plan.anchor)~="table" or
+       not number(plan.anchor.x) or not number(plan.anchor.y) or not number(plan.anchor.z) or not uint32(plan.spellId)) then return false end
     state=checkpoint.data
     return true
 end
