@@ -22,6 +22,7 @@ func packDryRun(t *testing.T, mates int) map[string]any {
 	d := p.decide(observeSparseEncounter(t, p, o))
 	if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "ground_layers" {
 		settleSurvey(t, p, d, anchorFloor)
+		clearSight(t, p, o)
 		return planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
 	}
 	return planOf(t, d.Output)
@@ -43,5 +44,35 @@ func TestLeaderPlanDoesNotPullALargePack(t *testing.T) {
 	plan := packDryRun(t, 4)
 	if plan["result"] == "dry_run" {
 		t.Fatalf("planned a pull of a five-creature pack: %+v", plan)
+	}
+}
+
+// A firing point the static collision blocks is dropped; with none left the
+// target is skipped as no_sight_firing_point and no signal is pressed.
+func TestLeaderPlanDropsFiringPointsWithoutSight(t *testing.T) {
+	for _, everyPoint := range []bool{false, true} {
+		p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "sight", "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
+		npc := o.Targets[fallbackGUID(fallbackNPC)]
+		npc.X, npc.Y, npc.Z = 50, 10, 10
+		settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+		pairs := settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(i int) bool { return everyPoint || i == 0 })
+		first := pairs[0].(map[string]any)
+		if from, to := first["from"].(map[string]any), first["to"].(map[string]any); from["z"].(float64) != 11.6 || to["z"].(float64) != 11.5 {
+			t.Fatalf("want eye and target heights: %+v", first)
+		}
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		plan := planOf(t, out)
+		history, _ := plan["history"].([]any)
+		report, _ := history[len(history)-1].(map[string]any)
+		if everyPoint {
+			if out["action"] != nil || plan["result"] != "no_sight_firing_point" {
+				t.Fatalf("want no_sight_firing_point: %+v", plan)
+			}
+			continue
+		}
+		points, _ := report["firingPoints"].([]any)
+		if plan["result"] != "dry_run" || len(points) != len(pairs)-1 {
+			t.Fatalf("want the blocked point dropped (%d asked): %+v", len(pairs), report)
+		}
 	}
 }

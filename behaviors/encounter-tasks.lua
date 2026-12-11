@@ -1442,7 +1442,7 @@ end
 -- surveyed floor. The party follows the tank there natively.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
-    mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12,
+    mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
     advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
@@ -1709,7 +1709,7 @@ end
 local function plan_signal(plan,obs,capability,fields)
     local group=(obs.party or {}).group or {}
     local a={capability=capability,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid}
-    if capability=="ground_layers" then a.expectedGroupGuid=nil end
+    if capability=="ground_layers" or capability=="line_of_sight" then a.expectedGroupGuid=nil end
     for k,v in pairs(fields) do a[k]=v end
     return a
 end
@@ -1782,9 +1782,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if ps then
         if not can_act then return wait("waiting_to_signal") end
         local group=(obs.party or {}).group or {}
-        if ps.capability~="ground_layers" and not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
+        if ps.capability~="ground_layers" and ps.capability~="line_of_sight" and not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
         else
-            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or ps.capability=="ground_layers" and "surveying_floor" or "signaling_party")
+            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or ps.capability=="ground_layers" and "surveying_floor" or ps.capability=="line_of_sight" and "checking_sight" or "signaling_party")
             v.action=plan_signal(plan,obs,ps.capability,ps.fields);v.planSignal=ps
             return v
         end
@@ -1956,6 +1956,31 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         plan_note(plan,{event="floor_survey",targetGuid=target,columns=cur.columns and #cur.columns or nil,
             points=cur.points and #cur.points or 0,error=cur.surveyError})
         cur.columns=nil;plan.stage="planned"
+        -- Line of sight from each firing point (eye height) to the target:
+        -- the realm refuses a shot it cannot see (SPELL_FAILED_LINE_OF_SIGHT).
+        local tp=cur.limits and cur.limits.target
+        if cur.points and #cur.points>0 and tp then
+            local pairs_={}
+            for _,q in ipairs(cur.points) do
+                pairs_[#pairs_+1]={from={x=q.x,y=q.y,z=q.z+T.eye_yards},to={x=tp.x,y=tp.y,z=tp.z+T.target_sight_yards}}
+            end
+            next_signal(plan,"sight","line_of_sight",{mapId=plan.mapId,pairs=pairs_})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
+    end
+    if plan.stage=="sight" then
+        -- Keep the points static collision does not block. A query that could
+        -- not run keeps them all: the server still decides each shot.
+        local kept,blocked={},0
+        for i,q in ipairs(cur.points or {}) do
+            local r=cur.sight and cur.sight[i]
+            local tested=type(r)=="table" and (r.error==nil or r.error=="")
+            if cur.sight and tested and r.clear~=true then blocked=blocked+1 else kept[#kept+1]=q end
+        end
+        plan_note(plan,{event="sight_check",targetGuid=cur.targetGuid,points=#kept,blocked=blocked,error=cur.sightError})
+        cur.points=#kept>0 and kept or nil
+        if not cur.points then cur.why="no_sight_firing_point" end
+        cur.sight,cur.sightError=nil,nil;plan.stage="planned"
     end
     if plan.stage=="planned" then
         local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
@@ -2030,6 +2055,18 @@ function plan_receipt(event)
     if p.policy_request_id~=op.requestId or p.capability~=op.capability then return end
     op.outcome=r.outcome;op.phase=p.phase;op.error=p.error
     if r.outcome=="unknown" or p.reconciliationRequired==true then op.uncertain=true end
+    if op.capability=="line_of_sight" then
+        if r.outcome=="unknown" or r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" then
+            op.settled=true
+            local cur=plan.current
+            local res=r.outcome=="confirmed" and type(p.result)=="table" and p.result.results
+            if cur then
+                if type(res)=="table" and #res==op.pairs then cur.sight=res
+                else cur.sightError=p.error or ("sight_"..tostring(r.outcome)) end
+            end
+        end
+        return
+    end
     if op.capability=="ground_layers" then
         if r.outcome=="unknown" or r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" then
             op.settled=true
@@ -2091,7 +2128,7 @@ function M.commit(view,chosen)
         plan.serial=plan.serial+1
         plan.signal={requestId="plan:"..plan.id..":"..plan.serial,capability=ps.capability,body=ps.fields.body,
             icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId,
-            columns=ps.fields.points and #ps.fields.points or nil}
+            columns=ps.fields.points and #ps.fields.points or nil,pairs=ps.fields.pairs and #ps.fields.pairs or nil}
         plan.pendingSignal=nil
         return plan.signal.requestId
     end

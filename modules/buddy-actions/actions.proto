@@ -358,6 +358,34 @@ message GroundLayersResponse {
   uint64 visit_id = 4;
   repeated GroundLayerColumn columns = 5;
 }
+message SightPair {
+  // World points at the heights the caller wants tested (eye, chest).
+  RouteLegPoint from = 1;
+  RouteLegPoint to = 2;
+}
+message LineOfSightRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  // At most 32 pairs on the current map.
+  repeated SightPair pairs = 4;
+}
+message SightResult {
+  // The requested pair, unchanged.
+  SightPair pair = 1;
+  // True when the client map's static collision does not block the segment.
+  // Dynamic objects and doors are not modelled; the server still decides.
+  bool clear = 2;
+  // Set when this pair could not be tested; clear is then unknown.
+  string error = 3;
+}
+message LineOfSightResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  uint64 visit_id = 4;
+  repeated SightResult results = 5;
+}
 // An owned quests lease permits only the fixed, measured crypt exit route.
 message ExitCryptRequest { string token = 1; }
 message InteractionLease { string token = 1; State state = 2; }
@@ -1715,6 +1743,7 @@ service BuddyActions {
   rpc TravelTo(TravelToRequest) returns (State);
   rpc PlanRouteLeg(PlanRouteLegRequest) returns (RouteLeg);
   rpc GroundLayers(GroundLayersRequest) returns (GroundLayersResponse);
+  rpc LineOfSight(LineOfSightRequest) returns (LineOfSightResponse);
   rpc ExitCrypt(ExitCryptRequest) returns (State);
   rpc Practice(ToggleRequest) returns (State);
   rpc FargodeepEncounter(FargodeepEncounterRequest) returns (State);

@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-ñÅ
+ÊÜ
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -1288,7 +1288,27 @@ session_id (	R	sessionId
 	self_guid (RselfGuid
 map_id (RmapId
 visit_id (RvisitIdE
-columns (2+.warcraftbuddy.actions.v1.GroundLayerColumnRcolumns"(
+columns (2+.warcraftbuddy.actions.v1.GroundLayerColumnRcolumns"Å
+	SightPair;
+from (2'.warcraftbuddy.actions.v1.RouteLegPointRfrom7
+to (2'.warcraftbuddy.actions.v1.RouteLegPointRto"¢
+LineOfSightRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId9
+pairs (2#.warcraftbuddy.actions.v1.SightPairRpairs"r
+SightResult7
+pair (2#.warcraftbuddy.actions.v1.SightPairRpair
+clear (Rclear
+error (	Rerror"ƒ
+LineOfSightResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+visit_id (RvisitId?
+results (2%.warcraftbuddy.actions.v1.SightResultRresults"(
 ExitCryptRequest
 token (	Rtoken"_
 InteractionLease
@@ -2862,7 +2882,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2Â;
+z (Rz2—<
 BuddyActions~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`
@@ -2910,7 +2930,8 @@ last_phase (	R	lastPhase9
 TravelVendor..warcraftbuddy.actions.v1.ApproachQuestRequest.warcraftbuddy.actions.v1.StateV
 TravelTo).warcraftbuddy.actions.v1.TravelToRequest.warcraftbuddy.actions.v1.Statea
 PlanRouteLeg-.warcraftbuddy.actions.v1.PlanRouteLegRequest".warcraftbuddy.actions.v1.RouteLegm
-GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponseX
+GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponsej
+LineOfSight,.warcraftbuddy.actions.v1.LineOfSightRequest-.warcraftbuddy.actions.v1.LineOfSightResponseX
 	ExitCrypt*.warcraftbuddy.actions.v1.ExitCryptRequest.warcraftbuddy.actions.v1.StateT
 Practice'.warcraftbuddy.actions.v1.ToggleRequest.warcraftbuddy.actions.v1.Statej
 FargodeepEncounter3.warcraftbuddy.actions.v1.FargodeepEncounterRequest.warcraftbuddy.actions.v1.StateT

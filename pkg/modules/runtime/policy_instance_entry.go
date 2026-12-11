@@ -140,6 +140,31 @@ func (p *SessionPolicy) resolveInstanceEntry(action map[string]any, capability s
 				}
 			}
 		}
+	case "line_of_sight":
+		method, path = capability, actionsv1.BuddyActions_LineOfSight_FullMethodName
+		request, response = &actionsv1.LineOfSightRequest{}, &actionsv1.LineOfSightResponse{}
+		add("sessionId", "selfGuid", "mapId", "pairs")
+		pairs, ok := action["pairs"].([]any)
+		if !ok || len(pairs) == 0 || len(pairs) > 32 {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "1..32 explicit line of sight pairs required")
+		}
+		for _, raw := range pairs {
+			pair, ok := raw.(map[string]any)
+			if !ok || len(pair) != 2 {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "line of sight pair must be exactly from and to")
+			}
+			for _, end := range []string{"from", "to"} {
+				point, ok := pair[end].(map[string]any)
+				if !ok || len(point) != 3 {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "line of sight point must be exactly x, y and z")
+				}
+				for _, key := range []string{"x", "y", "z"} {
+					if _, ok := instanceEntryNumber(point[key], math.MaxFloat32); !ok {
+						return PolicyDispatch{}, status.Error(codes.InvalidArgument, "explicit finite line of sight coordinate required")
+					}
+				}
+			}
+		}
 	case "travel_to":
 		method, path = capability, actionsv1.BuddyActions_TravelTo_FullMethodName
 		request, response = &actionsv1.TravelToRequest{}, &actionsv1.State{}
