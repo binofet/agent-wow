@@ -1339,21 +1339,34 @@ local function patrol_response(frame,current,out)
     end
 end
 
+local spell_press_capabilities={heal=true,cast_self=true,cast_spell=true,cast_heal=true,offense=true,buff=true,dispel=true}
+local stale_press_ms=5000
 local function pending_for_current_goals(frame)
     local obs=observation
     if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
        frame.input.observationSequence~=state.sequence then return frame end
     local pending,retained={},{}
+    local now=frame.clock and frame.clock.monotonicMs
+    local seen,kept=state.pendingSeenAt or {},{}
     for _,row in ipairs(frame.pending or {}) do
         local action=row.action or {}
+        local id=row.action_id~=nil and tostring(row.action_id) or nil
+        if id and type(now)=="number" then kept[id]=seen[id] or now end
         -- A historical UNKNOWN is custody, not a global admission lock. Each
         -- task's own operation/issued/preparation state still owns that exact
         -- command. New goals, defense and distinct presses use current facts;
         -- the original Go reservation is neither removed nor replayed here.
-        local own=row.outcome=="unknown" and action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid
-        if own and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
+        local own=action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid
+        -- A written spell press whose server result never arrived (repeated
+        -- presses of one spell on one target cannot all be correlated) is
+        -- the same: after any cast could have finished it stops locking
+        -- following, healing and new presses, and stays retained.
+        local stale_press=row.outcome=="transport_accepted" and spell_press_capabilities[action.capability] and
+            id and type(now)=="number" and now-kept[id]>=stale_press_ms
+        if own and (row.outcome=="unknown" or stale_press) and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
         else pending[#pending+1]=row end
     end
+    state.pendingSeenAt=kept
     if #pending==#frame.pending then return frame end
     local current={}
     for key,value in pairs(frame) do current[key]=value end
