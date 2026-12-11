@@ -1,7 +1,9 @@
 package world
 
 import (
+	"context"
 	"math"
+	"os"
 	"strings"
 	"testing"
 
@@ -317,16 +319,40 @@ func TestLeaderPlanDryRunFindsAFloorFiringPointForALedgeTarget(t *testing.T) {
 }
 
 // A dungeon observation holds well over a hundred creatures; choosing firing
-// points among them must fit the ordinary decision budget.
+// points among them must fit the 50 ms decision budget by itself. Exercise the
+// task module alone so the measurement is the plan's own search.
 func TestLeaderPlanFiringPointSearchFitsTheDecisionBudget(t *testing.T) {
-	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "busy", "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
+	module, err := os.ReadFile("../../behaviors/encounter-tasks.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := `local encounter_spell_invocation={pending=function()return true end}
+local tasks=(function()
+` + string(module) + `
+end)()
+tasks.tuning.ranged_pull_lane_yards=90 -- the live tank's wide lane under a ledge
+local current
+return {on_event=function(e)if e.kind=='encounter_observation' then current=e.value end;return tasks.on_event(e)end,
+decide=function(f)local v=tasks.step(current,f,'99',{},false,true);return {task=v.status}end,
+export_state=tasks.export_state,import_state=tasks.import_state}`
+	h, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	p := &fallbackPolicyTest{t: t, host: h}
+	o := leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "party_pull", "id": "busy", "spellId": 3018, "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
 	npc := o.Targets[fallbackGUID(fallbackNPC)]
 	npc.X, npc.Y = 55, 10
 	for i := 1; i <= 160; i++ {
 		g := fallbackNPC + uint64(i)
 		addFallbackTarget(o, g, 0, 1000)
 		c := o.Targets[fallbackGUID(g)]
-		c.X, c.Y, c.Z = float32(-60+(i%16)*9), float32(-70+(i/16)*13), float32(10+(i%3)*15)
+		// A grid on the anchor's floor beyond aggro of the anchor: every one is
+		// a circle the walks must be checked against.
+		c.X, c.Y, c.Z = float32(40+(i%16)*7), float32(-60+(i/16)*14), 10
 		c.FactionTemplateHostileToSelf = proto.Bool(true)
 		c.LevelKnown, c.Level = true, proto.Uint32(60)
 	}
