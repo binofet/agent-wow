@@ -112,6 +112,10 @@ local function ambush_request(v,target)
 end
 -- Optional no-go circles (x, y, radius) for the outbound walk only: a planned
 -- corner or the straight line between corners inside one turns the pull back.
+-- The local pull lane: how far a ranged pull may walk from its anchor, and how
+-- far its floor may differ in height. Tuning, not a Go permission.
+local function lane_yards() return number(M.tuning.ranged_pull_lane_yards) and M.tuning.ranged_pull_lane_yards or 30 end
+local function floor_yards() return number(M.tuning.ranged_pull_floor_yards) and M.tuning.ranged_pull_floor_yards or 1 end
 local function avoid_zones(list)
     if type(list)~="table" or #list>32 then return end
     local out={}
@@ -161,7 +165,7 @@ local function request(v)
         if v.ambush~=nil and not ambush then return end
         local f=v.firingPoint
         if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
-           not near(a,f,30) or math.abs(a.z-f.z)>1) then return end
+           not near(a,f,lane_yards()) or math.abs(a.z-f.z)>floor_yards()) then return end
         local avoid=v.avoid~=nil and avoid_zones(v.avoid)
         if v.avoid~=nil and (not avoid or f==nil) then return end
         return {id=v.id,kind=v.task,targetGuid=v.targetGuid,spellId=v.spellId,childId="ranged:"..v.id,
@@ -299,7 +303,7 @@ local function ranged_read_event(task,event)
         end
         local previous=op.from
         for _,point in ipairs(leg.plannedPoints) do
-            if not near(point,task.returnAnchor,30) or math.abs(point.z-task.returnAnchor.z)>1 then
+            if not near(point,task.returnAnchor,lane_yards()) or math.abs(point.z-task.returnAnchor.z)>floor_yards() then
                 turn_back(task,op.from,"route_leaves_local_pull_lane");return
             end
             if task.outbound and task.avoid and avoid_hit(previous,point,task.avoid) then
@@ -670,7 +674,7 @@ local function ranged_pull_step(task,obs,frame,can_act)
     if not alive(npc) or npc.attackable~=true or npc.protected==true then finish(task,"pull_target_unavailable");return end
     if not alive(self) or not position(self,obs.mapId) or self.positionInferred==true or
        self.movementKnown~=true or nav.motionUnconfirmed==true then return waiting("waiting_for_pull_body_witness") end
-    if not near(position(self,obs.mapId),task.returnAnchor,30) then finish(task,"return_anchor_outside_local_lane");return end
+    if not near(position(self,obs.mapId),task.returnAnchor,lane_yards()) then finish(task,"return_anchor_outside_local_lane");return end
     if not rank or rank.known~=true or rank.metadataKnown~=true or rank.ready~=true or rank.available~=true then
         return waiting("waiting_for_learned_pull_spell")
     end
@@ -1308,7 +1312,7 @@ end
 -- receipt is recorded, never replayed. The plan never moves the anchor: a new
 -- plan names a new one.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,max_attempts=2,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
@@ -1412,7 +1416,9 @@ end
 -- above is cut by the floor plane into a smaller circle, or none. Shot range
 -- adds both combat reaches, as the realm does. Pack members (near the target)
 -- get at least the target's radius. ranged_pull checks the navmesh route
--- against the same circles.
+-- against the same circles. Candidates are XY columns: the anchor's floor
+-- plane is only a guess, so floor_points keeps a column only where the navmesh
+-- has walkable floor within the lane's floor tolerance of the anchor.
 local function firing_points(plan,obs,target)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
@@ -1421,7 +1427,7 @@ local function firing_points(plan,obs,target)
     local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
     local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
     local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
-    local lane=(M.tuning.ranged_pull_lane_yards or T.lane_yards+1)-1
+    local lane=lane_yards()-1
     local rt=plan_aggro(npc,level)
     local zones={}
     for g,other in pairs(obs.targets or {}) do
@@ -1464,15 +1470,49 @@ local function firing_points(plan,obs,target)
         ring[j+1]=q
     end
     for _,q in ipairs(ring) do
-        if #out>=T.max_firing_points then break end
-        out[#out+1]={x=q.x,y=q.y,z=q.z}
+        if #out>=T.survey_columns then break end
+        out[#out+1]={x=q.x,y=q.y,z=q.z,column=true}
     end
     if #out==0 then return nil,"no_safe_firing_point" end
-    return out,nil,all
+    return out,nil,all,{shot=shot,aggro=rt,target=tp}
+end
+-- Keep the anchor and each surveyed column with real floor near the anchor's
+-- height, rechecked in 3D at that floor, nearest first, at most
+-- max_firing_points. A column the survey could not read is dropped.
+local function floor_points(plan,obs,target,points,columns,limits)
+    local T=M.plan_tuning
+    local self=(obs.players or {})[obs.selfGuid] or {}
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local out,c={},0
+    for _,q in ipairs(points) do
+        if #out>=T.max_firing_points then break end
+        if not q.column then out[#out+1]=q
+        else
+            c=c+1
+            local col=type(columns)=="table" and columns[c]
+            local best
+            for _,h in ipairs(type(col)=="table" and col.error==nil and type(col.heights)=="table" and col.heights or {}) do
+                if number(h) and math.abs(h-plan.anchor.z)<=floor_yards() and
+                   (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
+            end
+            local f=best and {x=q.x,y=q.y,z=best}
+            if f and dist3(f,limits.target)<=limits.shot and dist3(f,limits.target)>=limits.aggro then
+                local safe=true
+                for g,other in pairs(obs.targets or {}) do
+                    local p=g~=target and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+                    if p and dist3(p,f)<plan_aggro(other,level) then safe=false;break end
+                end
+                if safe then out[#out+1]=f end
+            end
+        end
+    end
+    if #out==0 then return nil,"no_floor_firing_point" end
+    return out
 end
 local function plan_signal(plan,obs,capability,fields)
     local group=(obs.party or {}).group or {}
     local a={capability=capability,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid}
+    if capability=="ground_layers" then a.expectedGroupGuid=nil end
     for k,v in pairs(fields) do a[k]=v end
     return a
 end
@@ -1530,9 +1570,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if ps then
         if not can_act then return wait("waiting_to_signal") end
         local group=(obs.party or {}).group or {}
-        if not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
+        if ps.capability~="ground_layers" and not guid(group.groupGuid) then plan.pendingSignal=nil;plan_note(plan,{event="signal_skipped",capability=ps.capability,reason="no_group"})
         else
-            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or "signaling_party")
+            local v=wait(ps.capability=="set_raid_mark" and "marking_target" or ps.capability=="ground_layers" and "surveying_floor" or "signaling_party")
             v.action=plan_signal(plan,obs,ps.capability,ps.fields);v.planSignal=ps
             return v
         end
@@ -1579,14 +1619,33 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if who and not plan.dryRun then return wait("waiting_for_party_ready") end
         local target,reason=choose_target(plan,obs)
         if not target then plan_end(plan,reason);return end
-        local points,why2,zones=firing_points(plan,obs,target)
+        local points,why2,zones,limits=firing_points(plan,obs,target)
         plan.pullSerial=(plan.pullSerial or 0)+1
-        cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=points,zones=zones,index=1}
+        cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=points,zones=zones,limits=limits,why=why2,index=1}
         plan.current=cur
+        local cols={}
+        for _,q in ipairs(points or {}) do if q.column then cols[#cols+1]={x=q.x,y=q.y,z=q.z} end end
+        if #cols>0 then
+            next_signal(plan,"survey","ground_layers",{mapId=plan.mapId,points=cols})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
+        plan.stage="planned"
+    end
+    if plan.stage=="survey" then
+        local target=cur.targetGuid
+        if cur.surveyError then cur.points,cur.why=nil,"floor_survey_failed"
+        else cur.points,cur.why=floor_points(plan,obs,target,cur.points,cur.columns,cur.limits) end
+        plan_note(plan,{event="floor_survey",targetGuid=target,columns=cur.columns and #cur.columns or nil,
+            points=cur.points and #cur.points or 0,error=cur.surveyError})
+        cur.columns=nil;plan.stage="planned"
+    end
+    if plan.stage=="planned" then
+        local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
         if not points then
+            why2=why2 or "no_safe_firing_point"
             plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
-            if plan.targetGuid then plan.endReason=why2;plan.stage="end" end
-            return wait(why2)
+            if plan.targetGuid then plan.endReason=why2;plan.stage="end" else plan.stage="gather" end
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if plan.dryRun then
             plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})
@@ -1631,7 +1690,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         plan.serial=plan.serial+1;plan.child=cur.pullId.."-"..cur.index;plan.childKind="ranged_pull"
         local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a}
         if not point.anchor then
-            v.firingPoint={x=point.x,y=point.y,z=a.z}
+            v.firingPoint={x=point.x,y=point.y,z=point.z}
             if #cur.zones>0 then v.avoid=cur.zones end
         end
         M.on_event({kind="command",value=v})
@@ -1651,6 +1710,18 @@ function plan_receipt(event)
     if p.policy_request_id~=op.requestId or p.capability~=op.capability then return end
     op.outcome=r.outcome;op.phase=p.phase;op.error=p.error
     if r.outcome=="unknown" or p.reconciliationRequired==true then op.uncertain=true end
+    if op.capability=="ground_layers" then
+        if r.outcome=="unknown" or r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" then
+            op.settled=true
+            local cur=plan.current
+            local cols=r.outcome=="confirmed" and type(p.result)=="table" and p.result.columns
+            if cur then
+                if type(cols)=="table" and #cols==op.columns then cur.columns=cols
+                else cur.surveyError=p.error or ("survey_"..tostring(r.outcome)) end
+            end
+        end
+        return
+    end
     if r.outcome=="confirmed" or r.outcome=="failed" or r.outcome=="not_dispatched" or r.outcome=="settled_unverified" or op.uncertain then
         op.settled=true
         plan_note(plan,{event="signal",capability=op.capability,body=op.body,outcome=r.outcome,error=p.error})
@@ -1699,7 +1770,8 @@ function M.commit(view,chosen)
         local plan,ps=state.plan,view.planSignal
         plan.serial=plan.serial+1
         plan.signal={requestId="plan:"..plan.id..":"..plan.serial,capability=ps.capability,body=ps.fields.body,
-            icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId}
+            icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId,
+            columns=ps.fields.points and #ps.fields.points or nil}
         plan.pendingSignal=nil
         return plan.signal.requestId
     end
@@ -1905,7 +1977,7 @@ function M.import_state(checkpoint)
             (task.outbound==nil or type(task.outbound)=="boolean") and
             (task.ambush==nil or ambush_valid(task.ambush,task.targetGuid)) and
             (task.firingPoint==nil or type(task.firingPoint)=="table" and number(task.firingPoint.x) and number(task.firingPoint.y) and
-                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,30) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=1) and
+                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,lane_yards()) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=floor_yards()) and
             (task.returnPending==nil or type(task.returnPending)=="table" and id(task.returnPending.id) and
                 guid(task.returnPending.sequence) and guid(task.returnPending.positionRevision) and
                 (task.returnPending.clientRevision==nil or guid(task.returnPending.clientRevision)) and

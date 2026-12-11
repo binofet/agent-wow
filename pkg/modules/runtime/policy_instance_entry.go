@@ -121,6 +121,25 @@ func (p *SessionPolicy) resolveInstanceEntry(action map[string]any, capability s
 		method, path = capability, actionsv1.BuddyActions_PlanRouteLeg_FullMethodName
 		request, response = &actionsv1.PlanRouteLegRequest{}, &actionsv1.RouteLeg{}
 		add("sessionId", "selfGuid", "expectedPositionRevision", "mapId", "x", "y", "z")
+	case "ground_layers":
+		method, path = capability, actionsv1.BuddyActions_GroundLayers_FullMethodName
+		request, response = &actionsv1.GroundLayersRequest{}, &actionsv1.GroundLayersResponse{}
+		add("sessionId", "selfGuid", "mapId", "points")
+		points, ok := action["points"].([]any)
+		if !ok || len(points) == 0 || len(points) > 32 {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "1..32 explicit ground layer points required")
+		}
+		for _, raw := range points {
+			point, ok := raw.(map[string]any)
+			if !ok || len(point) != 3 {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "ground layer point must be exactly x, y and z")
+			}
+			for _, key := range []string{"x", "y", "z"} {
+				if _, ok := instanceEntryNumber(point[key], math.MaxFloat32); !ok {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "explicit finite ground layer coordinate required")
+				}
+			}
+		}
 	case "travel_to":
 		method, path = capability, actionsv1.BuddyActions_TravelTo_FullMethodName
 		request, response = &actionsv1.TravelToRequest{}, &actionsv1.State{}
@@ -317,6 +336,9 @@ func (p *SessionPolicy) prepareObservedAction(capability, sid, self string, guid
 				// uncertainty. It does not complete the travel task.
 				unknown = unknown || value.MotionUnconfirmed || value.Moving || value.Traveling
 			}
+		case *actionsv1.GroundLayersResponse:
+			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.MapId == request.(*actionsv1.GroundLayersRequest).MapId &&
+				value.VisitId == visit && len(value.Columns) == len(request.(*actionsv1.GroundLayersRequest).Points)
 		case *actionsv1.RouteLeg:
 			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.MapId == request.(*actionsv1.PlanRouteLegRequest).MapId && value.VisitId == visit
 		}

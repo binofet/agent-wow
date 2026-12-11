@@ -66,6 +66,35 @@ func settleReservedSignal(t *testing.T, p *fallbackPolicyTest, d behavior.Decisi
 	}
 }
 
+// settleSurvey answers the plan's ground_layers read with the floor heights
+// floor returns for each requested column, as the module's typed reply does.
+func settleSurvey(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, floor func(x, y float64) []any) {
+	t.Helper()
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "ground_layers" {
+		t.Fatalf("want a floor survey read: %+v", d.Output)
+	}
+	if a["expectedGroupGuid"] != nil {
+		t.Fatalf("a read must not carry a group binding: %+v", a)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var columns []any
+	for _, raw := range a["points"].([]any) {
+		q := raw.(map[string]any)
+		columns = append(columns, map[string]any{"point": q, "heights": floor(q["x"].(float64), q["y"].(float64))})
+	}
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "ground_layers", "policy_request_id": d.Output["actionRequestId"],
+			"result": map[string]any{"columns": columns}}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func anchorFloor(float64, float64) []any { return []any{float64(10)} }
+
 // The leader marks and announces only once every member stands at the anchor;
 // then it runs the ordinary ranged_pull child from that anchor.
 func TestLeaderPlanSignalsOnlyWhenThePartyIsGatheredThenPulls(t *testing.T) {
@@ -150,7 +179,9 @@ func TestLeaderPlanFiringPointAvoidsEveryObservedAggroRange(t *testing.T) {
 	other.FactionTemplateHostileToSelf = proto.Bool(true)
 	other.LevelKnown, other.Level = true, proto.Uint32(60)
 	d := p.decide(observeSparseEncounter(t, p, o))
-	settleSignal(t, p, d, behavior.ActionConfirmed)
+	settleSurvey(t, p, d, anchorFloor)
+	d = p.decide(observeSparseEncounter(t, p, o))
+	settleSignal(t, p, d, behavior.ActionSettledUnverified)
 	p.decide(observeSparseEncounter(t, p, o))
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	task, _ := out["task"].(map[string]any)
@@ -299,6 +330,8 @@ func TestLeaderPlanDryRunFindsAFloorFiringPointForALedgeTarget(t *testing.T) {
 	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "ledge", "targetGuid": fallbackGUID(fallbackNPC), "dryRun": true})
 	npc := o.Targets[fallbackGUID(fallbackNPC)]
 	npc.X, npc.Y, npc.Z = 45, 10, 35
+	// A dry run reads the floor (a read changes nothing) but presses no signal.
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if out["action"] != nil {
 		t.Fatalf("a dry run pressed something: %+v", out)
@@ -360,7 +393,63 @@ export_state=tasks.export_state,import_state=tasks.import_state}`
 	}
 	// The session's ordinary 50 ms budget applies: an overrun fails decide.
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
-	if plan := planOf(t, out); plan["result"] != "dry_run" && plan["phase"] != "no_safe_firing_point" {
+	if plan := planOf(t, out); plan["result"] != "dry_run" && plan["result"] != "no_safe_firing_point" && plan["phase"] != "surveying_floor" {
 		t.Fatalf("want the firing point search to finish inside one decision: %+v", plan)
+	}
+}
+
+// Under a raised floor the anchor's plane is rock: a column with no walkable
+// floor near the anchor's height is never a firing point, and a target with
+// none is skipped before anything is marked, announced or walked.
+func TestLeaderPlanSkipsATargetWithNoRealFloorInRange(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "rock", "targetGuid": fallbackGUID(fallbackNPC)})
+	o.Players["3"].X = 12
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 45, 10, 35
+	d := p.decide(observeSparseEncounter(t, p, o))
+	settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(-20), float64(33.5)} })
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["action"] != nil {
+		t.Fatalf("signalled for a target with no floor firing point: %+v", out)
+	}
+	plan := planOf(t, out)
+	if plan["result"] != "no_floor_firing_point" {
+		t.Fatalf("want the target skipped for want of floor: %+v", plan)
+	}
+}
+
+// The survey's real floor height is the firing point's height.
+func TestLeaderPlanFiresFromTheSurveyedFloorHeight(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "slope", "targetGuid": fallbackGUID(fallbackNPC), "markIcon": 0})
+	o.Players["3"].X = 12
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y = 55, 10
+	d := p.decide(observeSparseEncounter(t, p, o))
+	settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(-5), float64(10.6)} })
+	d = p.decide(observeSparseEncounter(t, p, o))
+	settleSignal(t, p, d, behavior.ActionSettledUnverified)
+	p.decide(observeSparseEncounter(t, p, o))
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	task, _ := out["task"].(map[string]any)
+	fp, _ := task["firingPoint"].(map[string]any)
+	if task["kind"] != "ranged_pull" || fp == nil || fp["z"] != 10.6 {
+		t.Fatalf("want a pull from the surveyed floor at z 10.6: %+v", out)
+	}
+}
+
+// A survey that cannot be read is an explicit skip, never a guessed floor.
+func TestLeaderPlanSkipsWhenTheFloorSurveyFails(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "party_pull", "id": "blind", "targetGuid": fallbackGUID(fallbackNPC)})
+	o.Players["3"].X = 12
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y = 55, 10
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "ground_layers" {
+		t.Fatalf("want a survey first: %+v", d.Output)
+	}
+	settleSignal(t, p, d, behavior.ActionNotDispatched)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["action"] != nil || planOf(t, out)["result"] != "floor_survey_failed" {
+		t.Fatalf("want an explicit skip without signals: %+v", out)
 	}
 }

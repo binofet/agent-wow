@@ -331,6 +331,33 @@ message RouteLeg {
   // Partial guidance never establishes GoalReached or physical arrival.
   string guidance_status = 12;
 }
+// Read-only navmesh floor heights at caller-chosen points on the current map.
+// Geometry only: a floor here never proves a route, line of sight, safety or
+// movement authority; the caller still plans and travels under normal custody.
+message GroundLayersRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  // At most 32 points; each column is searched within 60 yd of its z.
+  repeated RouteLegPoint points = 4;
+}
+message GroundLayerColumn {
+  // The requested point, unchanged.
+  RouteLegPoint point = 1;
+  // Walkable floor heights whose polygons contain the point's XY, ascending.
+  // Empty with no error means no floor was found in the searched band.
+  repeated float heights = 2;
+  // Set when this column could not be searched; heights are then unknown.
+  string error = 3;
+}
+message GroundLayersResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 map_id = 3;
+  // Actual World observation visit; zero remains unknown for direct readers.
+  uint64 visit_id = 4;
+  repeated GroundLayerColumn columns = 5;
+}
 // An owned quests lease permits only the fixed, measured crypt exit route.
 message ExitCryptRequest { string token = 1; }
 message InteractionLease { string token = 1; State state = 2; }
@@ -1687,6 +1714,7 @@ service BuddyActions {
   rpc TravelVendor(ApproachQuestRequest) returns (State);
   rpc TravelTo(TravelToRequest) returns (State);
   rpc PlanRouteLeg(PlanRouteLegRequest) returns (RouteLeg);
+  rpc GroundLayers(GroundLayersRequest) returns (GroundLayersResponse);
   rpc ExitCrypt(ExitCryptRequest) returns (State);
   rpc Practice(ToggleRequest) returns (State);
   rpc FargodeepEncounter(FargodeepEncounterRequest) returns (State);
