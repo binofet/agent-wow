@@ -337,3 +337,41 @@ func TestRangedPullRetainsAll256ValidatedPlannedPointsAcrossReload(t *testing.T)
 		t.Fatal("checkpoint lost actual corners")
 	}
 }
+
+// A step can land the body on a later corner of its route than the one it
+// aimed at (live: a straight backpedal reached the anchor, the route's last
+// corner). Corners behind an actually reached corner are passed; the walk must
+// continue from there, never turn back to them.
+func TestRangedPullReachingALaterCornerPassesTheCornersBeforeIt(t *testing.T) {
+	p, o := outboundRoutedPull(t)
+	outbound := [][3]float32{{10, 10, 10}, {10, 12, 10}, {12, 12, 10}, {14, 12, 10}, {14, 10, 10}}
+	prepareRangedRoute(t, p, o, outbound)
+	d := pullAction(t, p, o, "move_body")
+	advanceRangedPose(t, o, d, false)
+	self := o.Players["4"]
+	self.X, self.Y = 14, 12 // the fourth corner, two corners further on
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	for tick := 0; tick < 5; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		if a == nil {
+			continue
+		}
+		if a["capability"] != "move_body" {
+			t.Fatalf("want a step on along the route: %+v", d.Output)
+		}
+		heading := float64(self.Orientation) + a["bearingRadians"].(float64)
+		for heading > math.Pi {
+			heading -= 2 * math.Pi
+		}
+		for heading < -math.Pi {
+			heading += 2 * math.Pi
+		}
+		// On to (14, 10): due south. Back to (10, 12) would be due west.
+		if math.Abs(heading+math.Pi/2) > .05 {
+			t.Fatalf("turned back to a passed corner: heading %.2f", heading)
+		}
+		return
+	}
+	t.Fatal("no step after reaching a later corner", d.Output)
+}

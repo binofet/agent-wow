@@ -605,11 +605,12 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
         local points=route.leg.plannedPoints
         -- Consume only corners actually reached by this body. Dense/duplicate
         -- geometry may share a point; no endpoint lookahead cuts a corner.
-        while route.index<=#points do
-            local q=points[route.index]
+        -- A body standing on a later corner (another step, such as a straight
+        -- backpedal, landed there) has passed every corner before it.
+        for j=#points,route.index,-1 do
+            local q=points[j]
             local dx,dy=p.x-q.x,p.y-q.y
-            if dx*dx+dy*dy>.05*.05 or math.abs(p.z-q.z)>1 then break end
-            route.index=route.index+1
+            if dx*dx+dy*dy<=.05*.05 and math.abs(p.z-q.z)<=1 then route.index=j+1;break end
         end
         if route.index>#points then
             clear_ranged_route(task)
