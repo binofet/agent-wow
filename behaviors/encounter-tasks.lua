@@ -153,6 +153,13 @@ local function request(v)
        v.deadlineMonotonicMs~=nil and (not number(v.deadlineMonotonicMs) or v.deadlineMonotonicMs<0) then return end
     if v.task=="regain_floor" then
         if not state.observed then return end
+        if v.toward~=nil then
+            -- Straight walk: bounded observed steps toward a point, for a
+            -- short hop the route verifier refuses (a step it calls a ledge).
+            local w=v.toward
+            if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z}}
+        end
         return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0}
     end
     if v.task=="use_owned_key" then
@@ -208,6 +215,9 @@ end
 -- take one bounded body step onto it, observe, and survey again. At most
 -- max_floor_steps steps; every end names its reason. No step is replayed.
 M.tuning.max_floor_steps=3
+M.tuning.max_straight_steps=60
+M.tuning.straight_arrival_yards=2
+M.tuning.straight_progress_yards=.3
 local floor_rings={1,2,3}
 local function floor_event(task,event)
     local op=task and task.floorPending;local r=event.receipt
@@ -990,8 +1000,21 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local received=self.positionEstimated~=true and guid(op.positionRevision) and newer_revision(self.positionRevision,op.positionRevision)
         if sequence==op.sequence or not written and not received then view.status=status(task,"waiting_for_floor_step_evidence");return view end
         task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
+        if task.toward then
+            local w=task.toward
+            local d=math.sqrt((p.x-w.x)^2+(p.y-w.y)^2)
+            if d<=M.tuning.straight_arrival_yards then finish(task,"arrived");return view end
+            if task.straightBest and d>task.straightBest-M.tuning.straight_progress_yards then
+                task.straightStalls=(task.straightStalls or 0)+1
+                if task.straightStalls>=3 then finish(task,"no_progress");return view end
+            else task.straightStalls=0 end
+            task.straightBest=math.min(task.straightBest or d,d)
+            if task.floorSteps>=M.tuning.max_straight_steps then finish(task,"steps_exhausted");return view end
+            task.floorStage="step"
+        else
         if task.floorSteps>=M.tuning.max_floor_steps then finish(task,"floor_not_reached");return view end
         task.floorStage="survey"
+        end
     end
     if not can_act or type(frame.pending)~="table" or #frame.pending~=0 then return view end
     local a
@@ -1003,7 +1026,12 @@ local function floor_step(task,obs,sequence,frame,can_act)
         a={capability="ground_layers",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,mapId=obs.mapId,points=pts}
         view.floorOp={capability="ground_layers",from=p,points=#pts}
     else
-        a=encounter_movement.anchor_step(obs,sequence,task.floorTarget,nil)
+        local goal=task.floorTarget
+        -- The straight walk's height check is per step: a step down or up a
+        -- short rise is the server's to resolve, so the goal height is the
+        -- body's own, nudged toward the point by at most a yard.
+        if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
+        a=encounter_movement.anchor_step(obs,sequence,goal,nil)
         if not a then finish(task,"floor_step_unavailable");return view end
         view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
     end
@@ -1407,11 +1435,15 @@ end
 -- mark the target, tell the party to hold (pull|id|target|yards), run the
 -- ordinary ranged_pull child, fight at the anchor, then send done|id. A pull
 -- that cannot be made sends abort|id. Signals are distinct presses; a lost
--- receipt is recorded, never replayed. The plan never moves the anchor: a new
--- plan names a new one.
+-- receipt is recorded, never replayed. A clear_area with maxAdvances > 0 may
+-- move its anchor when nothing in its area can be pulled: toward the nearest
+-- observed hostile on the anchor's floor, along a straight lane that stays
+-- outside every observed creature's aggro range plus advance_clear_yards, to
+-- surveyed floor. The party follows the tank there natively.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
-    mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12}
+    mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12,
+    advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1444,7 +1476,9 @@ function plan_request(v)
         p.targetGuid=v.targetGuid;p.maxPulls=1
     else
         p.areaYards=v.areaYards or T.area_yards;p.maxPulls=v.maxPulls or T.max_pulls
-        if not number(p.areaYards) or p.areaYards<=0 or p.areaYards>150 or not uint32(p.maxPulls) then return end
+        p.maxAdvances=v.maxAdvances or 0;p.advances=0;p.frontierSkipped={}
+        if not number(p.areaYards) or p.areaYards<=0 or p.areaYards>150 or not uint32(p.maxPulls) or
+           not number(p.maxAdvances) or p.maxAdvances<0 or p.maxAdvances%1~=0 or p.maxAdvances>20 then return end
     end
     return p
 end
@@ -1507,6 +1541,53 @@ local function choose_target(plan,obs)
     if not best then return nil,"no_observed_target_in_area" end
     return best
 end
+-- Advance: the nearest observed hostile on the anchor's floor, then the longest
+-- straight lane toward it whose every sample stays outside each observed
+-- creature's aggro range plus advance_clear_yards. Candidates along that lane,
+-- farthest first, go to a floor survey; nothing here moves the body.
+local function plan_frontier(plan,obs)
+    local T=M.plan_tuning;local best,bestd,bp
+    for g,npc in pairs(obs.targets or {}) do
+        local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+            npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
+        if p and math.abs(p.z-plan.anchor.z)<=T.advance_floor_yards then
+            local d=flat(p,plan.anchor)
+            if not bestd or d<bestd then best,bestd,bp=g,d,p end
+        end
+    end
+    return best,bp
+end
+local function advance_clear(obs,level,q)
+    for _,other in pairs(obs.targets or {}) do
+        local p=alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+        local r=p and floor_radius(p,plan_aggro(other,level)+M.plan_tuning.advance_clear_yards,q.z)
+        if r and flat(p,q)<r then return false end
+    end
+    return true
+end
+local function advance_candidates(plan,obs,tp)
+    local T=M.plan_tuning
+    local self=(obs.players or {})[obs.selfGuid] or {}
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local a=plan.anchor;local D=flat(a,tp)
+    if D<=0 then return end
+    local ux,uy=(tp.x-a.x)/D,(tp.y-a.y)/D
+    local reach=0
+    local d=T.advance_sample_yards
+    while d<=math.min(T.advance_yards,D) do
+        if not advance_clear(obs,level,{x=a.x+ux*d,y=a.y+uy*d,z=a.z}) then break end
+        reach=d;d=d+T.advance_sample_yards
+    end
+    if reach<T.min_advance_yards then return end
+    local out={}
+    local step=math.max(1,(reach-T.min_advance_yards)/(T.advance_columns-1))
+    d=reach
+    while d>=T.min_advance_yards-1e-6 and #out<T.advance_columns do
+        out[#out+1]={x=a.x+ux*d,y=a.y+uy*d,z=a.z};d=d-step
+    end
+    return out,level
+end
+
 -- Firing points: the anchor itself when the target is in shot range, else ring
 -- points on the anchor's floor inside shot range and outside the target's
 -- aggro range, whose straight walk from the anchor avoids every observed
@@ -1624,7 +1705,8 @@ end
 local function plan_status(plan)
     return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
-        unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor}
+        unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
+        advances=plan.advances,advanceTo=plan.advanceTo}
 end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
@@ -1645,7 +1727,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.child and not (state.current and state.current.id==plan.child) and not (state.next and state.next.id==plan.child) then
         local child=plan.child;local report=state.last and state.last.id==child and state.last or {reason=state.retired[child]}
         plan.child=nil
-        if plan.childKind=="regain_floor" then
+        if plan.childKind=="advance" then
+            local p=position(self,obs.mapId);local to=plan.advanceTo
+            plan.advanceTo=nil
+            if p and to and near(p,to,T.home_yards) then
+                plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward})
+                plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
+                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped={};plan.frontierSkipped={};plan.attempts={}
+            else
+                plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
+                if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
+            end
+            plan.advanceToward=nil
+        elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
         elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
@@ -1725,19 +1819,79 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if not state.next or state.next.id~=plan.child then plan.child=nil
             else return wait("regaining_floor") end
         end
+        -- Routes refused even after regaining floor, and the anchor is a short
+        -- clear lane away: walk straight to it in observed steps.
+        if (plan.homeFailed or 0)>0 and plan.floorTried and not plan.straightTried then
+            local self_=(obs.players or {})[obs.selfGuid] or {}
+            local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
+            local clear=flat(p,plan.anchor)<=T.advance_yards
+            local d=T.advance_sample_yards;local D=flat(p,plan.anchor)
+            while clear and d<D do
+                local f=d/D
+                if not advance_clear(obs,level,{x=p.x+(plan.anchor.x-p.x)*f,y=p.y+(plan.anchor.y-p.y)*f,z=p.z+(plan.anchor.z-p.z)*f}) then clear=false end
+                d=d+T.advance_sample_yards
+            end
+            if clear then
+                plan.straightTried=true
+                plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="regain_floor"
+                M.on_event({kind="command",value={task="regain_floor",id=plan.child,toward=plan.anchor}})
+                if not state.next or state.next.id~=plan.child then plan.child=nil
+                else return wait("walking_straight_to_anchor") end
+            end
+        end
         plan.serial=plan.serial+1;plan.child=plan.id.."-h"..plan.serial;plan.childKind="go_to"
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
         if not state.next or state.next.id~=plan.child then plan.child=nil;plan_end(plan,"return_home_not_admitted");return end
         return wait("returning_to_anchor")
     end
-    plan.homeFailed=nil;plan.floorTried=nil
+    plan.homeFailed=nil;plan.floorTried=nil;plan.straightTried=nil
     if plan.stage=="end" then plan_end(plan,ended);return end
     if plan.stage=="gather" then
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         plan.unready=who and {guid=who,reason=why} or nil
+        -- A member who cannot reach an advanced anchor (a ledge the route
+        -- planner refuses, say) is not waited for forever: after
+        -- straggler_ms, go back to the anchor everyone reached and never
+        -- advance to this spot again.
+        local back=who and why=="away_from_anchor" and plan.prevAnchor
+        if not back and who and why=="away_from_anchor" and (plan.advances or 0)>0 then
+            for i=#plan.history,1,-1 do
+                local h=plan.history[i]
+                if h.event=="anchor_advanced" then back=h.from;plan.advancedToward=plan.advancedToward or h.towards;break end
+            end
+        end
+        if back and number(now) then
+            if not plan.stragglerSince or plan.stragglerSince.guid~=who then plan.stragglerSince={guid=who,at=now} end
+            if now-plan.stragglerSince.at>=T.straggler_ms then
+                plan_note(plan,{event="straggler_revert",guid=who,from=plan.anchor,to=back,towards=plan.advancedToward})
+                plan.blockedAnchors=plan.blockedAnchors or {}
+                plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                -- Later plans on this map avoid it too.
+                state.blockedAnchors=state.blockedAnchors or {}
+                local list=state.blockedAnchors;list[#list+1]={mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                if #list>16 then local kept={};for i=#list-15,#list do kept[#kept+1]=list[i] end;state.blockedAnchors=kept end
+                if plan.advancedToward then plan.frontierSkipped[plan.advancedToward]=true end
+                plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
+                return wait("returning_for_straggler")
+            end
+        elseif not who then plan.stragglerSince=nil end
         if who and not plan.dryRun then return wait("waiting_for_party_ready") end
         local target,reason=choose_target(plan,obs)
+        if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
+            local toward,tp=plan_frontier(plan,obs)
+            if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
+            local cands=advance_candidates(plan,obs,tp)
+            if not cands then
+                plan.frontierSkipped[toward]=true
+                plan_note(plan,{event="advance_skipped",towards=toward,reason="no_clear_lane"})
+                return wait("no_clear_lane")
+            end
+            plan.current={advance=true,targetGuid=toward,points=cands}
+            plan.advanceToward=toward
+            next_signal(plan,"advance_survey","ground_layers",{mapId=plan.mapId,points=cands})
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         if not target then plan_end(plan,reason);return end
         local points,why2,zones,limits=firing_points(plan,obs,target)
         plan.pullSerial=(plan.pullSerial or 0)+1
@@ -1750,6 +1904,39 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         plan.stage="planned"
+    end
+    if plan.stage=="advance_survey" then
+        local to
+        local self_=(obs.players or {})[obs.selfGuid] or {}
+        local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
+        for i,q in ipairs(cur.columns and cur.points or {}) do
+            local col=cur.columns[i]
+            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
+            local best
+            for _,h in ipairs(ok and col.heights or {}) do
+                if number(h) and math.abs(h-plan.anchor.z)<=T.advance_floor_yards and (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
+            end
+            for _,b in ipairs(plan.blockedAnchors or {}) do
+                if best and flat(b,q)<T.blocked_anchor_yards then best=nil end
+            end
+            for _,b in ipairs(state.blockedAnchors or {}) do
+                if best and b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards then best=nil end
+            end
+            if best and advance_clear(obs,level,{x=q.x,y=q.y,z=best}) then to={x=q.x,y=q.y,z=best};break end
+        end
+        plan_note(plan,{event="advance_survey",towards=cur.targetGuid,columns=cur.columns and #cur.columns or nil,error=cur.surveyError,to=to})
+        plan.current=nil
+        if not to then
+            plan.frontierSkipped[plan.advanceToward]=true;plan.advanceToward=nil
+            plan.stage="gather";return wait("no_floor_to_advance_to")
+        end
+        plan.stage="gather";plan.advanceTo=to
+        plan.serial=plan.serial+1;plan.child=plan.id.."-a"..plan.serial;plan.childKind="advance"
+        M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=to.x,y=to.y,z=to.z,arrivalDistance=2}})
+        if not state.next or state.next.id~=plan.child then
+            plan.child=nil;plan.advanceTo=nil;plan_end(plan,"advance_not_admitted");return
+        end
+        return wait("advancing_anchor")
     end
     if plan.stage=="survey" then
         local target=cur.targetGuid

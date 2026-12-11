@@ -114,3 +114,37 @@ func TestLeaderPlanWalksHomeBeforeEnding(t *testing.T) {
 		t.Fatalf("want a walk home before the plan ends: %+v", plan)
 	}
 }
+
+// toward: bounded straight steps to a point, each observed, ending on
+// arrival; a body that stops getting closer ends no_progress.
+func TestRegainFloorWalksStraightTowardAPoint(t *testing.T) {
+	for _, stuck := range []bool{false, true} {
+		p, o := regainFloorPolicy(t)
+		self := o.Players["4"]
+		waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "walk1",
+			"toward": map[string]any{"x": float64(self.X) + 5, "y": float64(self.Y), "z": float64(self.Z) - 1.5}})
+		var out map[string]any
+		for i := 0; i < 20; i++ {
+			d := p.decide(observeSparseEncounter(t, p, o))
+			out = d.Output
+			if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
+				settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				if !stuck {
+					self.X += 1.5
+				}
+				self.PositionRevision++
+				continue
+			}
+			if task, _ := out["task"].(map[string]any); task != nil && task["phase"] == "complete" {
+				break
+			}
+		}
+		want := "arrived"
+		if stuck {
+			want = "no_progress"
+		}
+		if last := lastTask(t, out); last["reason"] != want {
+			t.Fatalf("stuck=%v: want %s: %+v", stuck, want, last)
+		}
+	}
+}
