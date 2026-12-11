@@ -1786,17 +1786,6 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
     end
     if plan.signal and not plan.signal.settled then return wait("waiting_for_signal_receipt") end
-    -- A pull child that never finishes (a confirmed shot whose target never
-    -- comes, a return that never settles) is canceled after pull_child_ms;
-    -- the plan then fights what came or tries its next firing point.
-    if plan.child and plan.childKind=="ranged_pull" and number(now) then
-        plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
-        if not plan.childTimedOut and now-plan.childSince.at>=T.pull_child_ms then
-            plan.childTimedOut=true
-            plan_note(plan,{event="pull_child_watchdog",child=plan.child})
-            M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
-        end
-    end
     if plan.child then return end
     -- Pending signal presses.
     local ps=plan.pendingSignal
@@ -2149,7 +2138,21 @@ local function with_plan(s,plan)
     out.plan=plan_status(plan)
     return out
 end
+-- A plan's pull child that never finishes (a confirmed shot whose target never
+-- comes, a return that never settles) is canceled after pull_child_ms; the
+-- plan then fights what came or tries its next firing point.
+local function plan_child_watchdog(plan,frame)
+    local now=frame.clock and frame.clock.monotonicMs
+    if not plan or not plan.child or plan.childKind~="ranged_pull" or not number(now) then return end
+    plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
+    if not plan.childTimedOut and now-plan.childSince.at>=M.plan_tuning.pull_child_ms then
+        plan.childTimedOut=true
+        plan_note(plan,{event="pull_child_watchdog",child=plan.child})
+        M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+    end
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    plan_child_watchdog(state.plan,frame)
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local plan=state.plan
     if plan and not state.current and not state.next then
