@@ -1,6 +1,7 @@
 -- Temporary script tasks. The host transports structured intent and finite
 -- movement ownership; this module owns the task's conditions and lifecycle.
 local M = {tuning={rooted_owner_aura_types={[26]=true},lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
+local return_step_settled
 local state = {retired={}}
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
@@ -112,6 +113,16 @@ local function ambush_request(v,target)
 end
 -- Optional no-go circles (x, y, radius) for the outbound walk only: a planned
 -- corner or the straight line between corners inside one turns the pull back.
+-- A written step is over, whether written in full or ended early by the
+-- module (body, lease or authoritative position changed mid-step); the
+-- observed pose decides its progress. UNKNOWN or reconciliation stays pending.
+-- Also applied to a receipt already held, so a reload settles it.
+return_step_settled=function(op)
+    local r=op.receipt;local p=r and r.payload or {}
+    if r and (r.outcome=="confirmed" or r.outcome=="settled_unverified") and p.transport_written==true and
+       not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+    return op.settled
+end
 -- The local pull lane: how far a ranged pull may walk from its anchor, and how
 -- far its floor may differ in height. Tuning, not a Go permission.
 local function lane_yards() return number(M.tuning.ranged_pull_lane_yards) and M.tuning.ranged_pull_lane_yards or 30 end
@@ -386,9 +397,7 @@ function M.on_event(event)
             op.receipt=receipt
             if not p.reconciliationRequired and (receipt.outcome=="failed" or receipt.outcome=="not_dispatched") then
                 op.refused=true;finish(task,"return_step_refused")
-            elseif (receipt.outcome=="confirmed" or receipt.outcome=="settled_unverified") and
-                   p.transport_written==true and (p.phase=="body_input_written" or p.phase=="body_settled_written") and
-                   not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+            else return_step_settled(op) end
         end
     end
     if task and task.aimRequest and receipt then
@@ -1129,7 +1138,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             return {status=status(task,"finishing_with_route_read_unsettled"),task=task,hold=true}
         end
         if task.kind=="ranged_pull" and task.returnPending and not task.returnPending.settled and
-           not task.returnPending.refused then
+           not (task.returnPending.receipt and return_step_settled(task.returnPending)) and not task.returnPending.refused then
             return {status=status(task,"finishing_with_return_step_unsettled"),task=task,hold=true}
         end
         if task.token and owner.active==true and owner.owner=="task:"..task.id then
@@ -1220,6 +1229,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             view.status.phase="waiting_for_return_position";return view
         end
         local op=task.returnPending
+        if op and not op.settled and op.receipt then return_step_settled(op) end
         if op then
             local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and
                 guid(op.clientRevision) and newer_revision(self.writtenPositionRevision,op.clientRevision)
