@@ -1,6 +1,7 @@
 -- Temporary script tasks. The host transports structured intent and finite
 -- movement ownership; this module owns the task's conditions and lifecycle.
 local M = {tuning={rooted_owner_aura_types={[26]=true},lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
+local return_step_settled
 local state = {retired={}}
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
@@ -112,6 +113,16 @@ local function ambush_request(v,target)
 end
 -- Optional no-go circles (x, y, radius) for the outbound walk only: a planned
 -- corner or the straight line between corners inside one turns the pull back.
+-- A written step is over, whether written in full or ended early by the
+-- module (body, lease or authoritative position changed mid-step); the
+-- observed pose decides its progress. UNKNOWN or reconciliation stays pending.
+-- Also applied to a receipt already held, so a reload settles it.
+return_step_settled=function(op)
+    local r=op.receipt;local p=r and r.payload or {}
+    if r and (r.outcome=="confirmed" or r.outcome=="settled_unverified") and p.transport_written==true and
+       not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+    return op.settled
+end
 -- The local pull lane: how far a ranged pull may walk from its anchor, and how
 -- far its floor may differ in height. Tuning, not a Go permission.
 local function lane_yards() return number(M.tuning.ranged_pull_lane_yards) and M.tuning.ranged_pull_lane_yards or 30 end
@@ -386,9 +397,7 @@ function M.on_event(event)
             op.receipt=receipt
             if not p.reconciliationRequired and (receipt.outcome=="failed" or receipt.outcome=="not_dispatched") then
                 op.refused=true;finish(task,"return_step_refused")
-            elseif (receipt.outcome=="confirmed" or receipt.outcome=="settled_unverified") and
-                   p.transport_written==true and (p.phase=="body_input_written" or p.phase=="body_settled_written") and
-                   not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+            else return_step_settled(op) end
         end
     end
     if task and task.aimRequest and receipt then
@@ -605,11 +614,12 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
         local points=route.leg.plannedPoints
         -- Consume only corners actually reached by this body. Dense/duplicate
         -- geometry may share a point; no endpoint lookahead cuts a corner.
-        while route.index<=#points do
-            local q=points[route.index]
+        -- A body standing on a later corner (another step, such as a straight
+        -- backpedal, landed there) has passed every corner before it.
+        for j=#points,route.index,-1 do
+            local q=points[j]
             local dx,dy=p.x-q.x,p.y-q.y
-            if dx*dx+dy*dy>.05*.05 or math.abs(p.z-q.z)>1 then break end
-            route.index=route.index+1
+            if dx*dx+dy*dy<=.05*.05 and math.abs(p.z-q.z)<=1 then route.index=j+1;break end
         end
         if route.index>#points then
             clear_ranged_route(task)
@@ -1128,7 +1138,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             return {status=status(task,"finishing_with_route_read_unsettled"),task=task,hold=true}
         end
         if task.kind=="ranged_pull" and task.returnPending and not task.returnPending.settled and
-           not task.returnPending.refused then
+           not (task.returnPending.receipt and return_step_settled(task.returnPending)) and not task.returnPending.refused then
             return {status=status(task,"finishing_with_return_step_unsettled"),task=task,hold=true}
         end
         if task.token and owner.active==true and owner.owner=="task:"..task.id then
@@ -1219,6 +1229,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             view.status.phase="waiting_for_return_position";return view
         end
         local op=task.returnPending
+        if op and not op.settled and op.receipt then return_step_settled(op) end
         if op then
             local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and
                 guid(op.clientRevision) and newer_revision(self.writtenPositionRevision,op.clientRevision)
@@ -1312,7 +1323,7 @@ end
 -- receipt is recorded, never replayed. The plan never moves the anchor: a new
 -- plan names a new one.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,max_attempts=2,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,max_pulls=40,history=12}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
@@ -1491,11 +1502,18 @@ local function floor_points(plan,obs,target,points,columns,limits)
             c=c+1
             local col=type(columns)=="table" and columns[c]
             local best
-            for _,h in ipairs(type(col)=="table" and col.error==nil and type(col.heights)=="table" and col.heights or {}) do
+            -- The typed receipt carries every field: no error is "".
+            local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
+            for _,h in ipairs(ok and col.heights or {}) do
                 if number(h) and math.abs(h-plan.anchor.z)<=floor_yards() and
                    (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
             end
             local f=best and {x=q.x,y=q.y,z=best}
+            -- A floor overhead, above the shooter and no higher than the
+            -- target's feet, is a slab the shot would pass through.
+            for _,h in ipairs(f and col.heights or {}) do
+                if number(h) and h>best+T.overhead_yards and h<=limits.target.z+.5 then f=nil;break end
+            end
             if f and dist3(f,limits.target)<=limits.shot and dist3(f,limits.target)>=limits.aggro then
                 local safe=true
                 for g,other in pairs(obs.targets or {}) do
@@ -1644,8 +1662,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not points then
             why2=why2 or "no_safe_firing_point"
             plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
-            if plan.targetGuid then plan.endReason=why2;plan.stage="end" else plan.stage="gather" end
-            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            if plan.targetGuid then plan.endReason=why2;plan.stage="end";return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
+            -- One firing point search per decision: the next target waits for
+            -- the next decision so a long skip list cannot exhaust the budget.
+            plan.stage="gather";return wait(why2)
         end
         if plan.dryRun then
             plan_note(plan,{event="dry_run",targetGuid=target,firingPoints=points,zones=#zones,unready=plan.unready})

@@ -337,3 +337,92 @@ func TestRangedPullRetainsAll256ValidatedPlannedPointsAcrossReload(t *testing.T)
 		t.Fatal("checkpoint lost actual corners")
 	}
 }
+
+// A step can land the body on a later corner of its route than the one it
+// aimed at (live: a straight backpedal reached the anchor, the route's last
+// corner). Corners behind an actually reached corner are passed; the walk must
+// continue from there, never turn back to them.
+func TestRangedPullReachingALaterCornerPassesTheCornersBeforeIt(t *testing.T) {
+	p, o := outboundRoutedPull(t)
+	outbound := [][3]float32{{10, 10, 10}, {10, 12, 10}, {12, 12, 10}, {14, 12, 10}, {14, 10, 10}}
+	prepareRangedRoute(t, p, o, outbound)
+	d := pullAction(t, p, o, "move_body")
+	advanceRangedPose(t, o, d, false)
+	self := o.Players["4"]
+	self.X, self.Y = 14, 12 // the fourth corner, two corners further on
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	for tick := 0; tick < 5; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		if a == nil {
+			continue
+		}
+		if a["capability"] != "move_body" {
+			t.Fatalf("want a step on along the route: %+v", d.Output)
+		}
+		heading := float64(self.Orientation) + a["bearingRadians"].(float64)
+		for heading > math.Pi {
+			heading -= 2 * math.Pi
+		}
+		for heading < -math.Pi {
+			heading += 2 * math.Pi
+		}
+		// On to (14, 10): due south. Back to (10, 12) would be due west.
+		if math.Abs(heading+math.Pi/2) > .05 {
+			t.Fatalf("turned back to a passed corner: heading %.2f", heading)
+		}
+		return
+	}
+	t.Fatal("no step after reaching a later corner", d.Output)
+}
+
+func settleRangedBodyPhase(t *testing.T, p *fallbackPolicyTest, d behavior.Decision, phase string) {
+	t.Helper()
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := d.Output["action"].(map[string]any)
+	_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "self_guid": "4", "visit_id": "1",
+			"sequence_id": a["sequenceId"], "phase": phase, "transport_written": true, "effect_observed": false}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The module ends a step early when the body, lease or authoritative position
+// changes mid-step. That step is over: the observed pose decides its progress,
+// and the walk goes on. Live, such a step stayed pending and the tank stood
+// 14 yd from its anchor for minutes.
+func TestRangedPullStepEndedEarlyIsSettledByObservedProgress(t *testing.T) {
+	p, o := outboundRoutedPull(t)
+	prepareRangedRoute(t, p, o, straightRangedRoute(o, 14))
+	d := pullAction(t, p, o, "move_body")
+	advanceRangedPose(t, o, d, false)
+	settleRangedBodyPhase(t, p, d, "body_or_authoritative_position_changed")
+	for tick := 0; tick < 6; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
+			return
+		}
+	}
+	t.Fatal("the walk never continued after a step that ended early", d.Output)
+}
+
+// One that made no progress ends the pull with its reason, never waits.
+func TestRangedPullStepEndedEarlyWithoutProgressEndsThePull(t *testing.T) {
+	p, o := outboundRoutedPull(t)
+	prepareRangedRoute(t, p, o, straightRangedRoute(o, 14))
+	d := pullAction(t, p, o, "move_body")
+	self := o.Players["4"]
+	self.PositionEstimated, self.WrittenPositionRevision = true, rangedClientRevision(o)+2 // a newer written pose, same place
+	settleRangedBodyPhase(t, p, d, "body_or_authoritative_position_changed")
+	for tick := 0; tick < 6; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task != nil && task["reason"] == "route_step_no_progress" {
+			return
+		}
+	}
+	t.Fatal("a step that ended early without progress left the pull waiting", d.Output)
+}
