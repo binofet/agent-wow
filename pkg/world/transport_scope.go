@@ -352,6 +352,15 @@ func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv
 		}
 		return nil
 	}
+	if requested != nil && (op == opcode.CMSGMessagechat || op == opcode.MSGRaidTargetUpdate) {
+		// A Lua party signal: one PARTY addon message or one raid mark. It
+		// carries no body motion; the module checked its group and target, and
+		// the socket owns the final connection/body/visit boundary.
+		if t.exhausted || !sameTransferVisit(t.scope, requested) {
+			return modcb.PacketNotDispatchedError("the signalling character's visit changed")
+		}
+		return nil
+	}
 	if requested != nil && (op == opcode.CMSGSetSelection || op == opcode.CMSGGameobjUse) {
 		if t.exhausted || !sameTransferVisit(t.scope, requested) {
 			return modcb.PacketNotDispatchedError("the selected character visit changed")
