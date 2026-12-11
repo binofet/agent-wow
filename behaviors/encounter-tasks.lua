@@ -1651,10 +1651,12 @@ local function firing_points(plan,obs,target)
     local ring={}
     for step=0,35 do
         local ang=step*3.141592653589793/18
+        -- Every radius: walls hide some of them from the target, and sight
+        -- is checked only after the floor survey.
         for _,r in ipairs({hmax-.5,(hmin+hmax)/2,hmin}) do
             local q={x=tp.x+r*math.cos(ang),y=tp.y+r*math.sin(ang),z=z}
             if flat(q,plan.anchor)<=lane and not avoid_hit(plan.anchor,q,all) then
-                ring[#ring+1]={x=q.x,y=q.y,z=z,d=flat(q,plan.anchor)};break
+                ring[#ring+1]={x=q.x,y=q.y,z=z,d=flat(q,plan.anchor)}
             end
         end
     end
@@ -1672,14 +1674,15 @@ local function firing_points(plan,obs,target)
 end
 -- Keep the anchor and each surveyed column with real floor near the anchor's
 -- height, rechecked in 3D at that floor, nearest first, at most
--- max_firing_points. A column the survey could not read is dropped.
+-- survey_columns; the sight check keeps the nearest max_firing_points that
+-- can see the target. A column the survey could not read is dropped.
 local function floor_points(plan,obs,target,points,columns,limits)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local out,c={},0
     for _,q in ipairs(points) do
-        if #out>=T.max_firing_points then break end
+        if #out>=T.survey_columns then break end
         if not q.column then out[#out+1]=q
         else
             c=c+1
@@ -1988,7 +1991,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         for i,q in ipairs(cur.points or {}) do
             local r=cur.sight and cur.sight[i]
             local tested=type(r)=="table" and (r.error==nil or r.error=="")
-            if cur.sight and tested and r.clear~=true then blocked=blocked+1 else kept[#kept+1]=q end
+            if cur.sight and tested and r.clear~=true then blocked=blocked+1
+            elseif #kept<M.plan_tuning.max_firing_points then kept[#kept+1]=q end
         end
         plan_note(plan,{event="sight_check",targetGuid=cur.targetGuid,points=#kept,blocked=blocked,error=cur.sightError})
         cur.points=#kept>0 and kept or nil
