@@ -251,6 +251,9 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 			return errors.New("encounter observation did not identify the current visit")
 		}
 	}
+	if primary.method == encounterObservationMethod {
+		p.beginTick(sid, visit)
+	}
 	sequences := make(map[string]any, len(feeds))
 	for i, feed := range feeds {
 		sequence, err := p.enqueueCapturedObservation(ctx, events[i])
@@ -261,6 +264,10 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 	}
 	if primary.method == encounterObservationMethod {
 		ctx = context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: sequences[phase].(string)})
+	}
+	if p.recording != nil && primary.method == encounterObservationMethod {
+		ctx = context.WithValue(ctx, policyTickKey{}, &policyTick{cycle: p.observationCycle.Load(), sessionID: sid, visit: visit,
+			observation: observations[len(observations)-1], sequences: sequences})
 	}
 	_, _, err := p.step(ctx, map[string]any{
 		"kind": phase, "observationSequence": sequences[phase], "observationSequences": sequences,

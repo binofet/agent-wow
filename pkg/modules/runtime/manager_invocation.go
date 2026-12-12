@@ -108,6 +108,10 @@ func (m *Manager) invokeJSON(ctx context.Context, full string, params json.RawMe
 	// Native action expiry can occur without any inbound world packet. Read
 	// feeds carry the same correlated terminal receipt trailers as OnPacket.
 	m.recordSpellEffect(name, trailers)
+	if !emitDefaults {
+		// Not the policy's own observation read: a call from another actor.
+		m.recordHostCall(full, inst.definition.Manifest().ScriptAPI[alias].Effect, params, invokeErr)
+	}
 	if invokeErr != nil {
 		return fault(-32000, invokeErr)
 	}
