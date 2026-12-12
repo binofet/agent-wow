@@ -827,7 +827,7 @@ local function decide_encounter(frame)
     end
     local command_action, command_status
     if commands then command_action, command_status = commands.control_action(obs, frame, first_focus or out.focusGuid, control ~= nil and control ~= false,
-        function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
+        function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed,commands.explicit_control and commands.explicit_control(proposed)) end) end
     out.controlStatus = command_status
     if command_action then out.action,out.actionRequestId=command_action,command_action.requestId;return out end
     local function planned_control_action()
@@ -1119,7 +1119,8 @@ local function decide_policy(frame,out)
            not stationary_instant_buff(policy_observation,optional_buff_action)) then out.action=nil end
     end
     if transient_tasks and (not task_support_action or task_view and task_view.stationary) and
-       not transient_tasks.allow(task_view,policy_observation or observation or {},out.action) then out.action=nil end
+       not transient_tasks.allow(task_view,policy_observation or observation or {},out.action,
+           commands and commands.explicit_control and commands.explicit_control(out.action)) then out.action=nil end
     if loot_roll and not out.action and #frame.pending == 0 then
         local expected = frame.input.kind == "loot_roll" and frame.input.observationSequence or
             (frame.input.observationSequences or {}).loot_roll

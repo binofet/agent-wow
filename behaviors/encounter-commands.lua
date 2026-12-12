@@ -13,6 +13,9 @@ local banish_policy=classes.control("banish")
 local banish_ranks=banish_policy and banish_policy.aura_ranks or {}
 local proposed_objective
 local proposed_banish
+-- The approach or cast this decision proposes for an explicitly ordered
+-- (not automatic) control: a party hold lets that one action leave its area.
+local explicit_control_proposal
 
 local function guid(value)
     if type(value) ~= "string" or #value == 0 or #value > 20 or byte_at(value,1) == 48 then return end
@@ -1414,6 +1417,7 @@ end
 local function control_action(obs, frame, focusGuid, planned_control, allow_action)
     ranged_control_proposal=nil
     proposed_banish=nil
+    explicit_control_proposal=nil
     refresh(obs)
     local function owned_approach(request)
         local target,visit,requestId=request.boundGuid or request.targetGuid,request.visitId,request.approachRequestId
@@ -1437,6 +1441,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
             request.approachScope={sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,targetGuid=request.boundGuid}
             request.approachUnknown,request.approachActionId=nil,nil
         end
+        if proposal and not request.auto then explicit_control_proposal=proposal end
         return proposal
     end
     local stop=state.stopping
@@ -1597,6 +1602,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
                         sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,before=target.visibleAuras and guid(target.visibleAuras.revision)}
                     return cast,status
                 end
+                if not request.auto then explicit_control_proposal=cast end
                 if allow_action and not allow_action(cast) then status.phase="waiting_for_task_area";return nil,status end
                 if state.rangedOnly then ranged_control_proposal={request=request,key="controlPending",prior=request.controlPending,action=cast} end
                 request.controlPending = spell.id
@@ -2618,5 +2624,6 @@ end
 return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,patrol_first=patrol_first,patrol_area=patrol_area,
         engage_status=engage_status,
         boss_script_status=function() return boss_script_status(state.bossScript) end,
+        explicit_control=function(proposed) return proposed~=nil and proposed==explicit_control_proposal end,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}

@@ -591,3 +591,27 @@ func TestTemporaryTaskCallerDeadlineAndBodyReplacement(t *testing.T) {
 		})
 	}
 }
+
+// Live at Illyanna, Mira held for the tank's pull and never walked into
+// Polymorph range of Ferra, so the ordered sheep was never cast. A control the
+// owner orders by name may leave the wait area; nothing else may.
+func TestWaitForPullLetsAnOrderedControlApproachItsTarget(t *testing.T) {
+	p, obs := beginWaitTask(t)
+	obs.Spells["118"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Capability: "polymorph", Rank: 1, MaxRange: 30}
+	addFallbackTarget(obs, fallbackNPC, 0, 800)
+	npc := obs.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 90, 10, 10 // far outside the 10 yd response area
+	npc.UnitFlagsKnown = true
+	if out := p.decide(observeSparseEncounter(t, p, obs)).Output; out["action"] != nil {
+		t.Fatal("the hold moved without an order", out)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "control", "id": "sheep-ferra", "technique": "polymorph", "targetGuid": fallbackGUID(fallbackNPC)})
+	out := p.decide(observeSparseEncounter(t, p, obs)).Output
+	a, _ := out["action"].(map[string]any)
+	if a == nil || a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("the ordered control did not approach from the hold", out)
+	}
+	if task, _ := out["task"].(map[string]any); task == nil || task["kind"] != "wait_for_pull" {
+		t.Fatal("the ordered control ended the hold", out)
+	}
+}

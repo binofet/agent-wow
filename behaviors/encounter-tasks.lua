@@ -2271,7 +2271,7 @@ end
 
 -- Healing and actual attacks on a player at the anchor remain ordinary
 -- encounter decisions. A distant pull is allowed to come to the held area.
-function M.allow(view,obs,proposed)
+function M.allow(view,obs,proposed,ordered_control)
     if not proposed or not view or not view.hold then return true end
     local cap=proposed.capability
     if view.task and view.task.kind=="ranged_pull" then
@@ -2314,6 +2314,10 @@ function M.allow(view,obs,proposed)
     if cap=="movement_owner" or cap=="heal" or cap=="cleanse" or cap=="cast_self" or cap=="resurrect" or cap=="interrupt" or
        cap=="melee_stop" or cap=="stop_movement" then return true end
     local task=view.task
+    -- A wait-for-pull hold keeps voluntary movement at the anchor, but a
+    -- control the owner or leader ordered by name is part of the pull plan:
+    -- its approach and cast may leave the response area.
+    if ordered_control==true and task and task.kind=="wait_for_pull" then return true end
     local anchor=task and (task.anchor or position((obs.players or {})[obs.selfGuid],obs.mapId))
     local patient=(obs.players or {})[proposed.targetGuid]
     if cap=="approach_target" and patient and (patient.alive==false or
