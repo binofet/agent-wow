@@ -34,8 +34,18 @@ def validate_video(video, args):
         raise ValueError("offscreen currently requires --render-fps 30 --background-fps 30 --record-fps 30")
     if video.record_width not in (None, video.width):
         raise ValueError("offscreen records its native viewport; scaling with --record-width is unsupported")
-    if args.render_backend != "dxvk" or args.render_device not in (None, DEVICE):
-        raise ValueError(f"offscreen requires --render-backend dxvk and the qualified {DEVICE} device")
+    if args.render_backend != "dxvk":
+        raise ValueError("offscreen requires --render-backend dxvk")
+    render_device(args)
+
+
+def render_device(args):
+    """The exact Vulkan device name for this stream; the RTX 4090 unless another is named."""
+    name = DEVICE if args.render_device is None else args.render_device
+    if (not isinstance(name, str) or name != name.strip() or not name.startswith("NVIDIA ")
+            or not re.fullmatch(r"[A-Za-z0-9 ._()/+-]{8,128}", name)):
+        raise ValueError(f"offscreen requires an exact NVIDIA Vulkan device name such as {DEVICE}")
+    return name
 
 
 def copy_asset(source, destination):
@@ -67,10 +77,68 @@ def copy_asset(source, destination):
         os.close(source_fd)
 
 
-def copy_game_data(template, work, address):
+def shared_game_data(template, shared):
+    """Make one read-only copy of the client's MPQ assets that every stream links to.
+
+    The copy is built once under an exclusive lock and reused while the prepared
+    client's assets keep the same names, sizes and modification times. Streams get
+    symbolic links to these 0444 files, so the prepared client itself is never
+    exposed and no stream holds its own 17 GB of assets.
+    """
+    source, shared = (template / "Data").resolve(strict=True), Path(shared)
+    shared.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if shared.is_symlink() or shared.stat().st_uid != os.getuid():
+        raise ValueError("the shared game data directory must be an owned regular directory")
+    directories = [(source, Path("."))]
+    directories += [(path, Path(path.name)) for path in sorted(source.iterdir())
+                    if path.is_dir() and re.fullmatch(r"[a-z]{2}[A-Z]{2}", path.name)]
+    wanted = {}
+    for original, relative in directories:
+        for path in sorted(original.iterdir()):
+            if path.is_file() and path.suffix.lower() == ".mpq":
+                info = path.stat()
+                wanted[(relative / path.name).as_posix()] = [info.st_size, info.st_mtime_ns]
+    if not wanted:
+        raise ValueError("the prepared client has no MPQ assets to copy")
+    marker, data = shared / "complete.json", shared / "Data"
+    lock = os.open(shared / ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            ready = json.loads(marker.read_text()) == {"source": str(source), "assets": wanted}
+        except (OSError, ValueError):
+            ready = False
+        if not ready:
+            if marker.exists() or data.exists():
+                raise ValueError("the shared game data belongs to different client assets; choose a new directory")
+            building = shared / "Data.building"
+            if building.exists():
+                shutil.rmtree(building)  # Only an interrupted build of this same directory.
+            for original, relative in directories:
+                (building / relative).mkdir(mode=0o700, parents=True, exist_ok=True)
+            for relative in wanted:
+                copy_asset(source / relative, building / relative)
+            building.rename(data)
+            marker.write_text(json.dumps({"source": str(source), "assets": wanted}))
+    finally:
+        os.close(lock)
+    return data, sorted(wanted)
+
+
+def copy_game_data(template, work, address, shared=None):
     source = template / "Data"
     target = work / "Data"
     target.mkdir()
+    if shared is not None:
+        data, assets = shared_game_data(template, shared)
+        for relative in assets:
+            link = target / relative
+            link.parent.mkdir(exist_ok=True)
+            link.symlink_to(data / relative)
+        for directory in {(target / relative).parent for relative in assets} | {target}:
+            (directory / "realmlist.wtf").write_text(f'SET realmlist "{address}"\nSET patchlist "{address}"\n')
+        (work / "realmlist.wtf").write_text(f'SET realmlist "{address}"\nSET patchlist "{address}"\n')
+        return
     directories = [(source, target)]
     directories += [(path, target / path.name) for path in source.iterdir()
                     if path.is_dir() and re.fullmatch(r"[a-z]{2}[A-Z]{2}", path.name)]
@@ -108,13 +176,16 @@ def verify_runtime(manifest, proton, wineserver):
         raise ValueError("offscreen requires the installed Proton default prefix")
 
 
-def prepare_prefix(work, proton):
-    prefix = work / ".proton/pfx"
+def _installed_prefix(proton):
     runtime = proton.parent.resolve(strict=True)
     source = runtime / "files/share/default_pfx"
     if source.is_symlink() or not source.is_dir():
         raise ValueError("the installed default prefix must be a regular directory")
+    return runtime, source
 
+
+def _copy_installed_prefix(runtime, source, destination):
+    """Copy the installed default prefix as private bytes, without its drive mappings."""
     def runtime_file(path):
         try:
             target = path.resolve(strict=True)
@@ -127,7 +198,7 @@ def prepare_prefix(work, proton):
     # Installed DLL links leave default_pfx for the adjacent runtime library
     # directories. Validate the closure before copying; their relative links
     # cannot be retained in an unrelated run directory. Drive mappings are made
-    # afresh below, so never traverse a template Z: or copy its other mappings.
+    # afresh for each stream, so never traverse a template Z: or copy its other mappings.
     for directory, names, files in os.walk(source, followlinks=False):
         if Path(directory) == source:
             names[:] = [name for name in names if name != "dosdevices"]
@@ -137,12 +208,83 @@ def prepare_prefix(work, proton):
         for name in files:
             runtime_file(Path(directory) / name)
 
-    def copy_file(original, destination):
-        return shutil.copy2(runtime_file(Path(original)), destination)
+    def copy_file(original, target):
+        return shutil.copy2(runtime_file(Path(original)), target)
 
-    update_timestamp = str(int(runtime_file(runtime / "files/share/wine/wine.inf").stat().st_mtime))
-    shutil.copytree(source, prefix, symlinks=False, copy_function=copy_file,
+    shutil.copytree(source, destination, symlinks=False, copy_function=copy_file,
                     ignore=lambda directory, _: ["dosdevices"] if Path(directory) == source else [])
+    return str(int(runtime_file(runtime / "files/share/wine/wine.inf").stat().st_mtime))
+
+
+# Wine writes a stream's registry, drive mappings and user folder (shader cache,
+# cookies); a rendering stream was observed to write nothing else in its prefix.
+PREFIX_USER_DIRECTORY = "users"
+
+
+def shared_prefix(proton, shared):
+    """Make one read-only copy of the installed prefix that every stream links to.
+
+    Built once under an exclusive lock and reused while the installed runtime and
+    its Wine recipe are unchanged; a changed runtime is refused rather than mixed.
+    """
+    runtime, source = _installed_prefix(proton)
+    shared = Path(shared)
+    shared.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if shared.is_symlink() or shared.stat().st_uid != os.getuid():
+        raise ValueError("the shared prefix directory must be an owned regular directory")
+    recipe = (runtime / "files/share/wine/wine.inf").stat()
+    identity = {"runtime": str(runtime), "wineInf": [recipe.st_size, recipe.st_mtime_ns]}
+    marker, prefix = shared / "complete.json", shared / "pfx"
+    lock = os.open(shared / ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            saved = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            saved = None
+        if saved is None or {key: saved.get(key) for key in identity} != identity:
+            if marker.exists() or prefix.exists():
+                raise ValueError("the shared prefix belongs to a different Proton runtime; choose a new directory")
+            building = shared / "pfx.building"
+            if building.exists():
+                shutil.rmtree(building)  # Only an interrupted build of this same directory.
+            timestamp = _copy_installed_prefix(runtime, source, building)
+            for directory, _, files in os.walk(building):
+                for name in files:
+                    os.chmod(Path(directory) / name, 0o444)
+            building.rename(prefix)
+            saved = {**identity, "updateTimestamp": timestamp}
+            marker.write_text(json.dumps(saved))
+    finally:
+        os.close(lock)
+    return prefix, saved["updateTimestamp"]
+
+
+def prepare_prefix(work, proton, shared=None):
+    prefix = work / ".proton/pfx"
+    if shared is None:
+        runtime, source = _installed_prefix(proton)
+        update_timestamp = _copy_installed_prefix(runtime, source, prefix)
+    else:
+        # The stream owns its registry and user folder; the Windows system tree,
+        # nearly all of the prefix, is linked from the shared read-only copy.
+        common, update_timestamp = shared_prefix(proton, shared)
+        prefix.mkdir()
+        for item in common.iterdir():
+            if item.name == "drive_c":
+                (prefix / "drive_c").mkdir()
+                for child in item.iterdir():
+                    if child.name == PREFIX_USER_DIRECTORY or not child.is_dir():
+                        (shutil.copytree if child.is_dir() else shutil.copy2)(child, prefix / "drive_c" / child.name)
+                    else:
+                        (prefix / "drive_c" / child.name).symlink_to(child, target_is_directory=True)
+            elif item.is_dir():
+                shutil.copytree(item, prefix / item.name)
+            else:
+                shutil.copy2(item, prefix / item.name)
+        for directory, _, files in os.walk(prefix, followlinks=False):
+            for name in files:
+                os.chmod(Path(directory) / name, 0o600)
     # Match Proton copy_pfx: prevent Wine from updating this fresh prefix at
     # client startup merely because the installed template stamp is stale.
     (prefix / ".update-timestamp").write_text(update_timestamp)
@@ -177,9 +319,11 @@ def copied_profile_is_private(work):
 
 
 class GpuCapture:
-    def __init__(self, work, package, name, ffmpeg):
-        self.work, self.package, self.ffmpeg = work, package, ffmpeg
-        self.output = work / (name.lower() + "-view-video.mkv")
+    def __init__(self, work, package, name, ffmpeg, device=DEVICE, spool=None, shared_prefix=None):
+        self.work, self.package, self.ffmpeg, self.device = work, package, ffmpeg, device
+        self.shared_prefix = shared_prefix
+        # A spool is a transient feed for a live tap, which frees what it has read.
+        self.output = (work if spool is None else spool) / (name.lower() + "-view-video.mkv")
         self.log = work / "proton.log"
         self.stop_file = work / ".gpu-stop"
         self.offset, self.partial = 0, ""
@@ -195,14 +339,15 @@ class GpuCapture:
             target = self.work / name if name in ("d3d9.dll", "wb-scoped-input.exe") else layer / name
             shutil.copyfile(self.package / "gpu" / name, target)
         copy_asset(proton.parent / "files/lib/wine/dxvk/i386-windows/d3d9.dll", self.work / "wb-dxvk-d3d9.dll")
-        prepare_prefix(self.work, proton)
+        prepare_prefix(self.work, proton, self.shared_prefix)
         copied_profile_is_private(self.work)
 
     def renderer_environment(self, env, video):
         result = env.copy()
         result.update(PROTON_USE_WOW64="1", DXVK_NO_VR="1", WINEDEBUG="-all",
                       WINEDLLOVERRIDES="winemenubuilder.exe=d;wineopenxr=d;d3d9=n",
-                      DXVK_FILTER_DEVICE_NAME=DEVICE, DXVK_LOG_PATH=str(self.work), DXVK_LOG_LEVEL="info",
+                      DXVK_FILTER_DEVICE_NAME=self.device, WB_GPU_CAPTURE_DEVICE=self.device,
+                      DXVK_LOG_PATH=str(self.work), DXVK_LOG_LEVEL="info",
                       DXVK_CONFIG="dxvk.enableDebugUtils = True; d3d9.enumerateByDisplays = False", DXVK_DEBUG="markers",
                       VK_LAYER_PATH=str(self.work / ".gpu"), VK_INSTANCE_LAYERS="VK_LAYER_WB_gpu_capture",
                       WB_GPU_CAPTURE_OUTPUT=str(self.output), WB_GPU_CAPTURE_FORMAT="matroska",

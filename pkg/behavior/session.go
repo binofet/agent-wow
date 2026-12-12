@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -64,6 +65,8 @@ type SessionExecutionFault struct {
 // scoped to the Session and its current writer epoch.
 type Decision struct {
 	Output map[string]any
+	// Clock is the reading this decision's frame received.
+	Clock  ClockReading
 	owner  *Session
 	epoch  uint64
 	serial uint64
@@ -102,6 +105,22 @@ type Session struct {
 	consumedSerial uint64
 	clockStart     time.Time
 	clockNow       func() time.Time
+	ingress        atomic.Pointer[IngressObserver]
+}
+
+// IngressObserver sees every admitted event in sequence order: its kind, its
+// sequence, the exact JSON body queued for the policy, and its receipt if any.
+// It is called with the session's ingress lock held and must not block or
+// call back into the Session. It cannot alter or refuse the event.
+type IngressObserver func(kind string, sequence uint64, body []byte, receipt *ActionReceipt)
+
+// SetIngressObserver installs or (with nil) removes the passive observer.
+func (s *Session) SetIngressObserver(observer IngressObserver) {
+	if observer == nil {
+		s.ingress.Store(nil)
+		return
+	}
+	s.ingress.Store(&observer)
 }
 
 // NewSession loads a Lua bundle with decide, on_event, export_state and
@@ -346,7 +365,7 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	s.state = state
 	s.latest = &DecisionSnapshot{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
 		Cursor: strconv.FormatUint(s.cursor, 10), Clock: clock, Output: latestOutput}
-	out := Decision{Output: output}
+	out := Decision{Output: output, Clock: clock}
 	if hasAction {
 		if s.serial == ^uint64(0) {
 			return Decision{}, errors.New("behavior decision sequence exhausted")
