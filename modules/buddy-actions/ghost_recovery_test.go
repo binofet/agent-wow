@@ -177,7 +177,7 @@ func TestGhostRecoveryTypedNoWriteAndFiniteMotionLeasePreserveStandingIntents(t 
 	if countOpcode(f, opcode.MSGMoveStartForward) != 1 || !s.state.Moving || !s.recoveryOwnsLocked() {
 		t.Fatal("fresh Lua retry did not use exact route", s.stateLocked(), f.packets)
 	}
-	advance(2 * time.Second)
+	advance(recoveryLeaseDuration + time.Second)
 	s.Tick(context.Background())
 	if s.state.Moving || s.recovery.state.Active || s.state.InteractionOwner != "" || countOpcode(f, opcode.MSGMoveStop) != 1 || !s.state.Following || !s.state.Assisting {
 		t.Fatal("finite physical lease disabled support or kept moving", s.stateLocked(), f.packets)

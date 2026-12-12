@@ -143,7 +143,7 @@ class ManaDriverTests(unittest.TestCase):
     def assert_actual_policy_bounds(self):
         self.assertTrue(self.bridge_calls)
         for bounds in self.bridge_calls:
-            self.assertEqual(bounds["value_bytes"], 8 * 1024 * 1024)
+            self.assertEqual(bounds["value_bytes"], self.supply.VALUE_BYTES)
             self.assertEqual(bounds["execution_ms"], 1000)
 
     def restore_actual_refresh(self):
@@ -583,7 +583,10 @@ class ManaDriverTests(unittest.TestCase):
         self.loop.tick()  # New listener's real chat baseline.
         self.loop.tick()
         self.assertEqual(self.controls.water_supply_phase, "conjure_outcome_unconfirmed")
-        self.assertEqual(self.controls.lua_water_supply["memory"]["pending"], reservation)
+        # The reservation is unchanged apart from the clock Lua starts on it.
+        kept = dict(self.controls.lua_water_supply["memory"]["pending"])
+        self.assertIsInstance(kept.pop("sinceMs"), (int, float))
+        self.assertEqual(kept, reservation)
         self.assertEqual(self.controls.lua_water_supply["last"]["outcome"], "transport_unconfirmed")
         self.assertEqual(len(self.fixture.calls), 1)
         self.assert_actual_policy_bounds()

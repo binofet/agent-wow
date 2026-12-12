@@ -2,15 +2,17 @@ package world
 
 import (
 	"context"
+	"math"
 	"strings"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 )
 
-func advancePlan(t *testing.T, npcX float32, extra map[string]any) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, map[string]any) {
+func advancePlan(t *testing.T, npcX float32, extra map[string]any) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, behavior.Decision) {
 	t.Helper()
 	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
 	o.Targets[fallbackGUID(fallbackNPC)].X = npcX
@@ -21,57 +23,118 @@ func advancePlan(t *testing.T, npcX float32, extra map[string]any) (*fallbackPol
 		v[k] = x
 	}
 	waitTaskCommand(t, p, v)
-	d := p.decide(observeSparseEncounter(t, p, o))
-	a, _ := d.Output["action"].(map[string]any)
-	return p, o, a
+	return p, o, p.decide(observeSparseEncounter(t, p, o))
 }
 
-// Nothing in the area: survey a lane toward the nearest hostile that stays
-// outside its aggro range plus the clearance, farthest candidate first.
-func TestLeaderPlanAdvancesTheAnchorAlongAClearLane(t *testing.T) {
-	p, o, a := advancePlan(t, 110, nil)
-	if a == nil || a["capability"] != "ground_layers" {
-		t.Fatalf("want an advance survey: %+v", a)
-	}
-	pts := a["points"].([]any)
-	first, last := pts[0].(map[string]any), pts[len(pts)-1].(map[string]any)
-	if first["x"].(float64) != 50 || last["x"].(float64) < 14.99 || last["x"].(float64) > 15.01 {
-		t.Fatalf("want candidates from 40 yd out down to 5 yd: %+v", pts)
-	}
-	for _, q := range pts {
-		if x := q.(map[string]any)["x"].(float64); 110-x < 31 {
-			t.Fatalf("candidate inside the target's aggro plus clearance: %+v", q)
+// routePoints densifies a polyline into navmesh-style points at most 2 yd apart.
+func routePoints(corners ...[3]float64) ([]any, float64) {
+	pts := []any{map[string]any{"x": corners[0][0], "y": corners[0][1], "z": corners[0][2]}}
+	length := 0.0
+	for i := 1; i < len(corners); i++ {
+		a, b := corners[i-1], corners[i]
+		d := math.Sqrt((b[0]-a[0])*(b[0]-a[0]) + (b[1]-a[1])*(b[1]-a[1]))
+		n := int(math.Ceil(d / 1.5))
+		for k := 1; k <= n; k++ {
+			f := float64(k) / float64(n)
+			q := [3]float64{a[0] + (b[0]-a[0])*f, a[1] + (b[1]-a[1])*f, a[2] + (b[2]-a[2])*f}
+			prev := pts[len(pts)-1].(map[string]any)
+			length += math.Sqrt((q[0]-prev["x"].(float64))*(q[0]-prev["x"].(float64)) + (q[1]-prev["y"].(float64))*(q[1]-prev["y"].(float64)) + (q[2]-prev["z"].(float64))*(q[2]-prev["z"].(float64)))
+			pts = append(pts, map[string]any{"x": q[0], "y": q[1], "z": q[2]})
 		}
 	}
-	_, _ = p, o
+	return pts, length
 }
 
-func TestLeaderPlanWalksToTheSurveyedAdvance(t *testing.T) {
+// settleAdvanceRoute answers the plan's two advance reads: the body's current
+// position, then the navmesh route leg along corners, as the runtime does.
+func settleAdvanceRoute(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, d behavior.Decision, corners ...[3]float64) map[string]any {
+	t.Helper()
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "instance_entry_status" || a["expectedGroupGuid"] != nil {
+		t.Fatalf("want a position read without a group binding: %+v", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := map[string]any{"known": true, "mapKnown": true, "mapId": a["mapId"], "revision": "77", "x": corners[0][0], "y": corners[0][1], "z": corners[0][2]}
+	if start["mapId"] == nil {
+		start["mapId"] = float64(0)
+	}
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "instance_entry_status", "policy_request_id": d.Output["actionRequestId"],
+			"result": map[string]any{"sessionId": a["sessionId"], "selfGuid": a["selfGuid"], "position": start}}}}); err != nil {
+		t.Fatal(err)
+	}
+	d = p.decide(observeSparseEncounter(t, p, o))
+	a, _ = d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "plan_route_leg" || a["expectedPositionRevision"] != "77" || a["expectedGroupGuid"] != nil {
+		t.Fatalf("want a route read bound to the position revision: %+v", d.Output)
+	}
+	id, err = p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pts, length := routePoints(corners...)
+	last := pts[len(pts)-1].(map[string]any)
+	end := map[string]any{"known": true, "mapKnown": true, "mapId": start["mapId"], "x": last["x"], "y": last["y"], "z": last["z"]}
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "plan_route_leg", "policy_request_id": d.Output["actionRequestId"],
+			"result": map[string]any{"sessionId": a["sessionId"], "selfGuid": a["selfGuid"], "mapId": start["mapId"], "visitId": a["visitId"],
+				"start": start, "endpoint": end, "pathLength": length, "pointCount": float64(len(pts)), "goalReached": true,
+				"serverPositionRevision": "12", "plannedPoints": pts, "guidanceStatus": "complete_corridor"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	return planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+}
+
+// Nothing in the area: walk the actual route toward the nearest hostile, as far
+// as advance_yards of path while staying outside its aggro plus clearance.
+func TestLeaderPlanAdvancesTheAnchorAlongTheWalkedRoute(t *testing.T) {
+	p, o, d := advancePlan(t, 110, nil)
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) < 48 || to["x"].(float64) > 50.01 || to["z"].(float64) != 10 {
+		t.Fatalf("want a walk 40 yd along the route: %+v", plan)
+	}
+}
+
+// The route detours (a wall between the anchor and the target): the advance
+// follows the walk and stops before the route enters another pack's range,
+// even though the straight lane to the target stays clear of it.
+func TestLeaderPlanAdvanceStopsBeforeAPackOnTheRoute(t *testing.T) {
 	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
-	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Targets[fallbackGUID(fallbackNPC)].X = 75 // 65 yd east of the anchor at (10,10)
 	o.Players["3"].X = 12
+	other := uint64(0xf130002c37000002)
+	addFallbackTarget(o, other, 0, 1000)
+	pack := o.Targets[fallbackGUID(other)]
+	// 68 yd north: farther than the target, so the target stays the frontier,
+	// and nowhere near the straight lane east.
+	pack.X, pack.Y, pack.Z = 10, 78, 10
+	pack.FactionTemplateHostileToSelf = proto.Bool(true)
+	pack.LevelKnown, pack.Level = true, proto.Uint32(60)
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
-	// Floor only nearer than 30 yd from the anchor: the 40 yd candidate is skipped.
-	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), func(x, _ float64) []any {
-		if x > 40 {
-			return []any{}
-		}
-		return []any{float64(10.5)}
-	})
-	out := p.decide(observeSparseEncounter(t, p, o)).Output
-	plan := planOf(t, out)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	// A wall east: the walk goes north toward the pack, then east, then south.
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 60, 10}, [3]float64{75, 60, 10}, [3]float64{75, 40, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
-	if plan["phase"] != "advancing_anchor" || to == nil || to["x"].(float64) > 40 || to["x"].(float64) < 35 || to["z"].(float64) != 10.5 {
-		t.Fatalf("want a walk to the farthest surveyed floor: %+v", plan)
+	if to == nil || plan["phase"] != "advancing_anchor" {
+		t.Fatalf("want an advance along the route: %+v", plan)
+	}
+	// Pack aggro 20+3 plus the 8 yd clearance: the walk stops by y 47.
+	if to["x"].(float64) != 10 || to["y"].(float64) > 47 || to["y"].(float64) < 44 {
+		t.Fatalf("want the advance to stop on the route before the pack: %+v", to)
 	}
 }
 
-// No lane clears the target's aggro range: skip it, and end when nothing is left.
-func TestLeaderPlanEndsWhenNoLaneIsClear(t *testing.T) {
-	p, o, a := advancePlan(t, 45, nil)
-	if a != nil {
-		t.Fatalf("want no survey without a clear lane: %+v", a)
+// No route point clears the target's aggro range: skip it, and end when nothing is left.
+func TestLeaderPlanEndsWhenNoRouteIsClear(t *testing.T) {
+	p, o, d := advancePlan(t, 45, nil)
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{45, 10, 10})
+	if plan["advanceTo"] != nil {
+		t.Fatalf("want no advance without a clear route: %+v", plan)
 	}
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	if plan := planOf(t, out); plan["result"] != "nothing_left_to_advance_toward" {
@@ -106,15 +169,14 @@ func TestLeaderPlanRevertsAnAdvanceAMemberCannotReach(t *testing.T) {
 	o.Players["3"].X = 12
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 2})
-	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
-	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
 	if to == nil {
 		t.Fatalf("want an advance: %+v", plan)
 	}
 	// The tank arrives; the walk ends. Member 3 stays behind.
 	o.Players["4"].X, o.Players["4"].PositionRevision = float32(to["x"].(float64)), 12
-	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "adv-a2"})
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "adv-a3"})
 	var out map[string]any
 	for i := 0; i < 4; i++ {
 		out = p.decide(observeSparseEncounter(t, p, o)).Output
@@ -137,9 +199,26 @@ func TestLeaderPlanRevertsAnAdvanceAMemberCannotReach(t *testing.T) {
 		}
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv9", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
-	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
-	plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
-	if again, _ := plan["advanceTo"].(map[string]any); again != nil && again["x"].(float64)-to["x"].(float64) < 5 && to["x"].(float64)-again["x"].(float64) < 5 {
+	plan = settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	if again, _ := plan["advanceTo"].(map[string]any); again != nil && math.Abs(again["x"].(float64)-to["x"].(float64)) < 5 {
 		t.Fatalf("advanced onto the blocked spot again: %+v", plan)
+	}
+}
+
+// Dire Maul West has four floors joined by ramps. When this floor is clear,
+// the plan advances down the navmesh route toward the nearest hostile on
+// another floor instead of ending.
+func TestLeaderPlanAdvancesTowardAnotherFloorWhenThisOneIsClear(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Z = 110, -15 // 25 yd below the anchor's floor
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{60, 10, -15}, [3]float64{110, 10, -15})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if plan["phase"] != "advancing_anchor" || to == nil || to["z"].(float64) >= 10 {
+		t.Fatalf("want an advance down the ramp: %+v", plan)
 	}
 }

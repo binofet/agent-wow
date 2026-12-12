@@ -380,7 +380,8 @@ M.current_pose=pose
 -- the same writer/physics checks and leaves the normal follow intent enabled.
 -- A short anchor-directed ground input reuses the combat body writer. Cleared
 -- space and the choice to move belong to encounter-patrol, never this actuator.
-function M.anchor_step(obs,sequence,anchor,ownHold)
+function M.anchor_step(obs,sequence,anchor,ownHold,opts)
+    opts=type(opts)=="table" and opts or {}
     local self=(obs.players or {})[obs.selfGuid]
     local nav=obs.navigation or {}
     local owns=type(ownHold)=="table" and type(ownHold.token)=="string" and #ownHold.token>0 and
@@ -407,11 +408,18 @@ function M.anchor_step(obs,sequence,anchor,ownHold)
     local bearing=heading-(self.orientation or 0)
     while bearing>3.141592653589793 do bearing=bearing-6.283185307179586 end
     while bearing< -3.141592653589793 do bearing=bearing+6.283185307179586 end
-    local duration=math.min(200,math.floor(d/self.groundRunSpeed*1000))
+    -- opts.maxMs: longer bounded steps (move_body allows 500 ms) for a fast retreat.
+    -- opts.backpedal: travel toward the point while keeping the opposite facing
+    -- (the run-back rate is ~0.64 of the run rate on this realm).
+    local speed=self.groundRunSpeed*(opts.backpedal and .642857 or 1)
+    local cap=number(opts.maxMs) and opts.maxMs>=1 and opts.maxMs<=500 and opts.maxMs or 200
+    local duration=math.min(cap,math.floor(d/speed*1000))
     if duration<1 then return end
-    return {capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+    local step={capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
         observationSequence=sequence,sequenceId=sequence,bearingRadians=bearing,durationMs=duration,
         jump=false,respectCreatureClearances=true}
+    if opts.backpedal then step.landing="backpedal" end
+    return step
 end
 
 function M.adjust_cloud_points(frame,obs,sequence,out,points,passivePrior,ownHold)

@@ -358,7 +358,7 @@ local function cleanse(obs)
       for _,aura in ipairs(set.auras or {}) do
         local slot=aura.slot or 0
         local dtype=aura.dispelType
-        if aura.negative==true and aura.metadataKnown==true and guid(aura.revision) and
+        if (aura.negative==true or aura.positive==false) and aura.metadataKnown==true and guid(aura.revision) and
            number(aura.spellId) and number(slot) and slot>=0 and slot<255 and
            number(dtype) and dtype>=1 and dtype<=4 and
            (aura.durationKnown~=true or number(aura.remainingMs) and aura.remainingMs>0) and

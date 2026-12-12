@@ -78,6 +78,12 @@ func PlanRegionContext(ctx context.Context, dataDir string, mapID uint32, region
 	return planWithReroutes(ctx, p, start, dest)
 }
 
+// MaxWalkOffDrop is the tallest vertical lip a route may step down. It stays
+// under the navmesh generator's own climb limit, so both sides are polygons
+// the mesh already joins, and far under any fall-damage height. A route never
+// steps up more than a yard.
+const MaxWalkOffDrop = 1.6
+
 type physicalDiscontinuity struct {
 	from, to           Point
 	floorFrom, floorTo Point
@@ -308,7 +314,7 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 			}
 			return fmt.Errorf("navigation physical floor at %+v mesh=%g terrain=%g: %w", q, h, terrain, err)
 		}
-		if !finite(floor) || floor < h-2 || floor > h+.5 {
+		if !finite(floor) || floor < h-2 || floor > h+floorMeshAbove {
 			return errors.New("navigation physical floor differs from verified mesh layer")
 		}
 		if water && (h-floor < -.01 || float64(h-floor) > MaxWadingDepth+.0001) {
@@ -327,6 +333,14 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 				return nil
 			}
 			if math.Abs(float64(q.Z-prev.Z)) > 1.0 {
+				// A body can always walk off a short vertical lip the navmesh
+				// itself connects; it cannot walk up one. Finer samples have
+				// already shown this is a lip, not a stair.
+				if depth >= 4 && prev.Z-q.Z > 1.0 && prev.Z-q.Z <= MaxWalkOffDrop {
+					out = append(out, q)
+					previousMesh = meshPoint
+					return nil
+				}
 				if depth >= 4 {
 					return &physicalDiscontinuity{from: previousMesh, to: meshPoint, floorFrom: prev, floorTo: q}
 				}

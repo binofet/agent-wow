@@ -96,6 +96,17 @@ function M.on_event(event)
     end
     return true
 end
+-- Sphere or oriented box, shrunk by a margin on every side.
+local function inside_volume(p,v,margin)
+    local dx,dy,dz=(p.x or 0)-(v.x or 0),(p.y or 0)-(v.y or 0),(p.z or 0)-(v.z or 0)
+    local radius=tonumber(v.radius) or 0
+    if radius>0 then local r=radius-margin;return r>0 and dx*dx+dy*dy+dz*dz<=r*r end
+    local l,w,h=(tonumber(v.length) or 0)/2-margin,(tonumber(v.width) or 0)/2-margin,(tonumber(v.height) or 0)/2-margin
+    if l<=0 or w<=0 or h<=0 then return false end
+    local o=tonumber(v.orientation) or 0
+    local c,s=math.cos(o),math.sin(o)
+    return math.abs(dx*c+dy*s)<=l and math.abs(-dx*s+dy*c)<=w and math.abs(dz)<=h
+end
 local function route_wait(r,epoch)
     local refusals=tonumber(state.routeRefusals) or 0
     if refusals>=M.tuning.route_refusal_limit then
@@ -222,7 +233,10 @@ function M.decide(frame,obs,sequence)
         if not valid_id(r.corpseQueryRevision) then return {phase='waiting_for_query_revision'} end
         if state.retryAt and (not now or now<state.retryAt) then return route_wait(r,r.deathEpoch) end
         local a=action('approach_corpse');a.corpseQueryRevision=r.corpseQueryRevision;a.rangeYards=.25;a.triggerId=chosen.triggerId
-        if distance(self,chosen)<=.25 then a.capability='enter_corpse_instance' end
+        -- The server admits the entry anywhere inside the volume. Its centre
+        -- usually lies past the walkable floor, so waiting to stand on it
+        -- left the ghost wedged at the doorway.
+        if distance(self,chosen)<=.25 or inside_volume(self,chosen,.3) then a.capability='enter_corpse_instance' end
         return {phase=a.capability=='enter_corpse_instance' and 'entering_queried_corpse_dungeon' or 'approaching_queried_dungeon_entrance',action=a}
     end
     local d=distance(self,location)

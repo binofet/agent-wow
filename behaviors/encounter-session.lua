@@ -682,7 +682,7 @@ local function decide_encounter(frame)
     if transient_tasks then
         local current=host_can_decide(obs) and obs.hostOwned==true and frame.input.observationSequence==state.sequence and
             state.settledAt~=state.sequence
-        local available=current and #frame.pending==0
+        local available=current
         local travel_safe=commands.ranged_travel_safe(obs,ranged_config,in_combat)
         task_view=transient_tasks.step(obs,frame,state.sequence,targets,in_combat,available,
             ranged_config and ranged_config.origin=="learned_prior" and not travel_safe)
@@ -827,7 +827,7 @@ local function decide_encounter(frame)
     end
     local command_action, command_status
     if commands then command_action, command_status = commands.control_action(obs, frame, first_focus or out.focusGuid, control ~= nil and control ~= false,
-        function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed) end) end
+        function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed,commands.explicit_control and commands.explicit_control(proposed)) end) end
     out.controlStatus = command_status
     if command_action then out.action,out.actionRequestId=command_action,command_action.requestId;return out end
     local function planned_control_action()
@@ -1119,7 +1119,8 @@ local function decide_policy(frame,out)
            not stationary_instant_buff(policy_observation,optional_buff_action)) then out.action=nil end
     end
     if transient_tasks and (not task_support_action or task_view and task_view.stationary) and
-       not transient_tasks.allow(task_view,policy_observation or observation or {},out.action) then out.action=nil end
+       not transient_tasks.allow(task_view,policy_observation or observation or {},out.action,
+           commands and commands.explicit_control and commands.explicit_control(out.action)) then out.action=nil end
     if loot_roll and not out.action and #frame.pending == 0 then
         local expected = frame.input.kind == "loot_roll" and frame.input.observationSequence or
             (frame.input.observationSequences or {}).loot_roll
@@ -1245,6 +1246,9 @@ local function movement_points(frame)
             end
             for _,aura in ipairs(current.protectedAuras or {}) do engaged[aura.targetGuid]=false end
             input.creatureClearances=encounter_movement_points.creature_clearances(current,engaged)
+            if prior_intent and prior_intent.explicitPullForced and guid(prior_intent.explicitPullGuid) then
+                encounter_movement_points.release_pull_pack(input.creatureClearances,current,prior_intent.explicitPullGuid)
+            end
         end
         for _,p in ipairs(authored and pulse_points(frame,current) or {}) do
             -- Native ordinary points are level disks. Project the pulse's
@@ -1339,21 +1343,34 @@ local function patrol_response(frame,current,out)
     end
 end
 
+local spell_press_capabilities={heal=true,cast_self=true,cast_spell=true,cast_heal=true,offense=true,buff=true,dispel=true}
+local stale_press_ms=5000
 local function pending_for_current_goals(frame)
     local obs=observation
     if not obs or obs.sessionId~=frame.session_id or not current_visit(obs) or
        frame.input.observationSequence~=state.sequence then return frame end
     local pending,retained={},{}
+    local now=frame.clock and frame.clock.monotonicMs
+    local seen,kept=state.pendingSeenAt or {},{}
     for _,row in ipairs(frame.pending or {}) do
         local action=row.action or {}
+        local id=row.action_id~=nil and tostring(row.action_id) or nil
+        if id and type(now)=="number" then kept[id]=seen[id] or now end
         -- A historical UNKNOWN is custody, not a global admission lock. Each
         -- task's own operation/issued/preparation state still owns that exact
         -- command. New goals, defense and distinct presses use current facts;
         -- the original Go reservation is neither removed nor replayed here.
-        local own=row.outcome=="unknown" and action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid
-        if own and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
+        local own=action.sessionId==obs.sessionId and action.selfGuid==obs.selfGuid
+        -- A written spell press whose server result never arrived (repeated
+        -- presses of one spell on one target cannot all be correlated) is
+        -- the same: after any cast could have finished it stops locking
+        -- following, healing and new presses, and stays retained.
+        local stale_press=row.outcome=="transport_accepted" and spell_press_capabilities[action.capability] and
+            id and type(now)=="number" and now-kept[id]>=stale_press_ms
+        if own and (row.outcome=="unknown" or stale_press) and type(action.capability)=="string" and #action.capability>0 then retained[#retained+1]=row
         else pending[#pending+1]=row end
     end
+    state.pendingSeenAt=kept
     if #pending==#frame.pending then return frame end
     local current={}
     for key,value in pairs(frame) do current[key]=value end
@@ -1368,7 +1385,24 @@ local function decide_core(frame)
     -- the next callback always recomputes with its new clock and facts.
     patrol_clearance_projection,patrol_monitor_projection={},{}
     if observation and (observation.interaction or {}).owner=="recovery" then
-        return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
+        local out={phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
+        -- Alive, standing, motion unconfirmed for seconds: the custody is only
+        -- waiting for a stop. Press it; everything else stays yielded.
+        local stop=transient_tasks and transient_tasks.stale_motion_stop and observation.sessionId==frame.session_id and
+            frame.input.observationSequence==state.sequence and transient_tasks.stale_motion_stop(observation,frame,state.sequence)
+        if stop then out.action=stop.action;out.task=stop.status;transient_tasks.commit(stop,stop.action) end
+        -- A ghost's corpse run holds this same custody for its own movement.
+        -- Yielding here silenced the death policy until each movement lease
+        -- ran out, so the ghost stopped every few seconds to be pressed on.
+        -- The dead body's own recovery keeps deciding under its own custody.
+        local self=(observation.players or {})[observation.selfGuid]
+        if not out.action and death_recovery and self and self.aliveKnown==true and self.alive~=true and
+           observation.sessionId==frame.session_id and frame.input.observationSequence==state.sequence then
+            local recovery=death_recovery.decide(frame,observation,state.sequence)
+            out.deathRecovery=recovery
+            if recovery.action then out.action=recovery.action end
+        end
+        return out
     end
     if frame.input.kind=="movement_points" then
         local data=movement_points(frame)

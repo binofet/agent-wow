@@ -325,7 +325,9 @@ func validRecoveryLeg(path []Point, w mapWindow, start, goal, corpse Point) bool
 		}
 		if i > 0 {
 			step := distance(path[i-1], q)
-			if step > 2 || math.Abs(float64(path[i-1].Z-q.Z)) > 1 {
+			// A step up of more than a yard is a ledge; a walk-off drop the
+			// sampler already accepted is not.
+			if step > 2 || q.Z-path[i-1].Z > 1 || path[i-1].Z-q.Z > MaxWalkOffDrop {
 				return false
 			}
 			length += step

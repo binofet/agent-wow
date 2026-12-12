@@ -208,3 +208,45 @@ func TestEntryReadFromAnEndedVisitIsReissuedOnTheCurrentVisit(t *testing.T) {
 		})
 	}
 }
+
+// Live in Dire Maul West, entries left over from an earlier wipe recovery
+// stayed current after the body was teleported again: a refused or cancelled
+// entry on an ended visit, and an arrived entry whose destination visit had
+// ended. Each kept the slot forever, so the next enter_instance never started.
+func TestEntryOnAnEndedVisitRetiresInsteadOfHoldingTheSlot(t *testing.T) {
+	session := entryTaskSession(t, `
+    local task={id="front",kind="enter_instance",sessionId="s",selfGuid="1",ownerGuid="3",
+        visitId="9",mapId=1,destinationMapId=429,allowedTriggerIds={3186},stage="prepare",serial=0,history={}}
+    local self={guid="1",present=true,mapKnown=true,mapId=1,aliveKnown=true,alive=true}
+    local obs={sessionId="s",selfGuid="1",visitId="11",mapId=1,players={["1"]=self}}
+    local frame={pending={}}
+    if input.case=="refused" then task.blocked=true;task.error="area_trigger_not_sent" end
+    if input.case=="canceled" then task.finishing="canceled" end
+    if input.case=="arrived" then task.destinationVisit="10";task.stage="regroup" end
+    if input.case=="running" then end
+    if input.case=="pending" then task.finishing="canceled";frame.pending={42} end
+    assert(tasks.import_state({version=1,data={current=task,retired={}}}))
+    local v=tasks.step(obs,frame,1,{},false,true)
+    local d=tasks.export_state().data
+    return {phase=v.status and v.status.phase,reason=v.status and v.status.reason,current=d.current~=nil}
+`)
+	for scenario, want := range map[string]map[string]any{
+		"refused":  {"phase": "blocked", "reason": "area_trigger_not_sent", "current": false},
+		"canceled": {"phase": "complete", "reason": "canceled", "current": false},
+		"arrived":  {"phase": "complete", "reason": "destination_visit_ended", "current": false},
+		"running":  {"phase": "unlinked_visit_change_custody_retained", "current": true},
+		"pending":  {"phase": "unlinked_visit_change_custody_retained", "current": true},
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			decision, err := session.Decide(context.Background(), map[string]any{"case": scenario})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range want {
+				if decision.Output[k] != v {
+					t.Fatalf("%s: want %v, output %v", k, v, decision.Output)
+				}
+			}
+		})
+	}
+}

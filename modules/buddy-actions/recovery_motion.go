@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -13,6 +14,19 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// recoveryLeaseDuration bounds how far a ghost walks its verified route with
+// no further Lua press. A ghost cannot be attacked, so the bound only limits
+// travel after the Lua worker disappears.
+const recoveryLeaseDuration = 3 * time.Second
+
+// recoveryEntranceYards is how close the ghost must be before it aims for the
+// near inside of an entrance volume; the same reach a living entry uses.
+const recoveryEntranceYards = 12
+
+// recoveryChainYards is how much of the current leg may remain when the next
+// one is verified and joined on: about two seconds of ghost travel.
+const recoveryChainYards = 20
 
 // ApproachCorpse executes one verified physical route step toward this death's
 // exact server-queried corpse location. Lua chooses range, continuation, retry,
@@ -53,6 +67,7 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 		return nil, status.Error(codes.FailedPrecondition, "actual ghost on the server query marker map and exact current query required")
 	}
 	var to position
+	entranceInside := false
 	if !q.Stop {
 		to = position{x: r.state.CorpseLocation.X, y: r.state.CorpseLocation.Y, z: r.state.CorpseLocation.Z}
 		if q.TriggerId != 0 || q.EnterInstance {
@@ -61,6 +76,24 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 				return nil, status.Error(codes.FailedPrecondition, "exact public entrance for the queried corpse dungeon required")
 			}
 			to = position{x: float32(volume.X), y: float32(volume.Y), z: float32(volume.Z)}
+			// The centre of a portal volume usually lies past the walkable
+			// floor, so a route to it does not exist and the ghost wedged a
+			// few yards short. Aim for the near inside of the volume, the
+			// same point a living entry walks to, but only near the doorway: from farther off or from the side the
+			// near-inside point can lie in the portal's wall, while the route
+			// toward the centre still brings the ghost to the doorway.
+			near := position{}
+			if x, y, ok := volume.InteriorApproach(float64(s.pos.x), float64(s.pos.y), volume.Z); ok {
+				near = position{x: float32(x), y: float32(y), z: float32(volume.Z)}
+			}
+			if r := &s.recovery; r.path != nil && r.pathTarget != to && distance(r.pathTarget, near) <= 2 {
+				// That point slides along the edge as the ghost moves; keep
+				// the one this route was planned to.
+				to = r.pathTarget
+			} else if near != (position{}) && distance(s.pos, near) <= recoveryEntranceYards {
+				to = near
+			}
+			entranceInside = volume.Contains(w.Self.MapId, float64(s.pos.x), float64(s.pos.y), float64(s.pos.z), .3)
 		} else if w.Self.MapId != r.state.CorpseMapId {
 			return nil, status.Error(codes.FailedPrecondition, "cross-map corpse navigation requires an explicit qualified entrance")
 		}
@@ -72,8 +105,10 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 	}
 	r.state.Active = true
 	// A short execution lease prevents movement continuing without another Lua
-	// input. This is the same physical writer horizon used by encounter actions.
-	s.interactionUntil = s.now().Add(encounterLeaseDuration)
+	// input. It must outlast the gap between two Lua presses: at the one
+	// second encounter horizon every press arrived just after expiry, so a
+	// ghost stopped and started again about once a second all the way back.
+	s.interactionUntil = s.now().Add(recoveryLeaseDuration)
 	call := modcb.ForwardPolicySpell(ctx)
 	if q.Stop {
 		s.finishRecoveryMotionLocked(call, "stopped", "explicit_Lua_corpse_route_stop")
@@ -83,7 +118,7 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 		volume, _ := areaTriggerReference(q.TriggerId) // Validated before acquiring ownership.
 		return s.enterCorpseInstanceLocked(ctx, q, w, volume)
 	}
-	if distance(s.pos, to) <= float64(q.RangeYards) {
+	if entranceInside || distance(s.pos, to) <= float64(q.RangeYards) {
 		s.finishRecoveryMotionLocked(call, "within_requested_range", "observed_pose_within_requested_range")
 		return s.stateLocked(), nil
 	}
@@ -94,15 +129,39 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 		}
 		r.path = nil
 	}
+	plan := func(from position) ([]position, error) {
+		if s.planRecoveryPath != nil {
+			return s.planRecoveryPath(ctx, s.navDataDir, w.Self.MapId, from, to, float64(q.RangeYards))
+		}
+		return s.mapNavigationPath(ctx, s.navDataDir, w.Self.MapId, from, to)
+	}
+	// A long run is walked as short verified legs. Stopping at the end of
+	// each one to plan the next made the ghost halt every few seconds. While
+	// it is still walking, verify the next leg from this leg's end and join
+	// it on, so the walk continues without a stop.
+	if r.path != nil && s.state.Moving && len(r.path) >= 2 {
+		end := r.path[len(r.path)-1]
+		if distance(end, to) > float64(q.RangeYards) && routeRemaining(s.pos, r.path, r.index) <= recoveryChainYards {
+			revision := s.positionRevision
+			next, err := plan(end)
+			fresh, e := s.snapshot(ctx)
+			if err == nil && e == nil && len(next) >= 2 && distance(next[0], end) <= .5 && validMapNavigationPath(next, end, next[len(next)-1]) &&
+				ghostSelf(fresh, s.selfGUID) && fresh.Self.MapId == r.mapID && fresh.Self.PositionRevision == revision &&
+				r.state.DeathEpoch == q.DeathEpoch && r.state.CorpseQueryRevision == q.CorpseQueryRevision {
+				joined := append(append([]position(nil), r.path[r.index:]...), next[1:]...)
+				r.path, r.index = joined, 0
+				r.state.VerifiedLegs++
+				r.state.Reason = "next_verified_leg_joined"
+			} else if err != nil {
+				r.state.Reason = "next_leg_not_joined: " + err.Error()
+			} else {
+				r.state.Reason = "next_leg_not_joined: start, bounds or pose changed"
+			}
+		}
+	}
 	if r.path == nil {
 		from, revision := s.pos, s.positionRevision
-		var path []position
-		var planErr error
-		if s.planRecoveryPath != nil {
-			path, planErr = s.planRecoveryPath(ctx, s.navDataDir, w.Self.MapId, from, to, float64(q.RangeYards))
-		} else {
-			path, planErr = s.mapNavigationPath(ctx, s.navDataDir, w.Self.MapId, from, to)
-		}
+		path, planErr := plan(from)
 		if planErr == nil && (len(path) < 2 || !validMapNavigationPath(path, from, path[len(path)-1])) {
 			planErr = errors.New("corpse route failed finite geometry/endpoint validation")
 		}

@@ -21,6 +21,14 @@ const floorCacheBytes = 32 << 20
 const floorModelBytes = 8 << 20
 const vmapMid = float32(32 * 533.33333333)
 
+// The navmesh is a voxel approximation: over thin layered floors (a slab with
+// a sub-floor a yard under it, as in Dire Maul West) its height can sit a
+// little over half a yard below the surface a body stands on. A probe that
+// starts only .5 yd above the mesh starts under that surface and misses it,
+// or lands on the layer beneath and reports a false ledge. Nothing walkable
+// has a roof within a yard of its floor, so a yard is still the same layer.
+const floorMeshAbove = float32(1)
+
 var errNoPhysicalFloor = errors.New("no physical floor near verified ground layer")
 
 type floorSpawn struct {
@@ -127,14 +135,14 @@ func newFloorReaderRegion(dir string, region Region) *floorReader {
 }
 
 func (p *planner) floor(ctx context.Context, q Point, mesh, terrain float32) (float32, error) {
-	h, ok, err := p.floors.heightContext(ctx, q, mesh, .5, 2.5)
+	h, ok, err := p.floors.heightContext(ctx, q, mesh, floorMeshAbove, floorMeshAbove+2)
 	if err != nil {
 		return 0, err
 	}
 	return selectPhysicalFloor(mesh, terrain, h, ok)
 }
 func selectPhysicalFloor(mesh, terrain, collision float32, collisionKnown bool) (float32, error) {
-	valid := func(h float32) bool { return finite(h) && h >= mesh-2 && h <= mesh+.5 }
+	valid := func(h float32) bool { return finite(h) && h >= mesh-2 && h <= mesh+floorMeshAbove }
 	known := valid(terrain)
 	h := terrain
 	if collisionKnown && valid(collision) && (!known || collision > h) {
@@ -150,7 +158,7 @@ func selectPhysicalFloor(mesh, terrain, collision float32, collisionKnown bool) 
 // Called only under the planner gate. The fixed region loads at most nine
 // spawn tiles; decoded model geometry uses a strict 32MiB LRU, 8MiB/model cap.
 func (f *floorReader) height(q Point, mesh float32) (float32, bool, error) {
-	return f.heightRange(q, mesh, .5, 2.5)
+	return f.heightRange(q, mesh, floorMeshAbove, floorMeshAbove+2)
 }
 func (f *floorReader) heightRange(q Point, mesh, above, depth float32) (float32, bool, error) {
 	return f.heightContext(context.Background(), q, mesh, above, depth)
@@ -180,7 +188,7 @@ func (f *floorReader) heightContext(ctx context.Context, q Point, mesh, above, d
 		return 0, false, err
 	}
 	// Start close to the verified navigation layer. Terrain/collision more
-	// than 2yd below it or .5yd above it cannot substitute a roof/floor.
+	// than 2yd below it or floorMeshAbove above it cannot substitute a roof/floor.
 	origin := Point{vmapMid - q.X, vmapMid - q.Y, mesh + above}
 	best := depth
 	hit := false
