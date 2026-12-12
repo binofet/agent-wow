@@ -76,8 +76,8 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 			// floor, so a route to it does not exist and the ghost wedged a
 			// few yards short. Aim for the near inside of the volume, the
 			// same point a living entry walks to.
-			if x, y, ok := volume.InteriorApproach(float64(s.pos.x), float64(s.pos.y), float64(s.pos.z)); ok {
-				to = position{x: float32(x), y: float32(y), z: s.pos.z}
+			if x, y, ok := volume.InteriorApproach(float64(s.pos.x), float64(s.pos.y), volume.Z); ok {
+				to = position{x: float32(x), y: float32(y), z: float32(volume.Z)}
 				// That point slides along the edge as the ghost moves; keep
 				// the one this route was planned to.
 				if r := &s.recovery; r.path != nil && distance(r.pathTarget, to) <= 2 {
@@ -142,6 +142,11 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 				joined := append(append([]position(nil), r.path[r.index:]...), next[1:]...)
 				r.path, r.index = joined, 0
 				r.state.VerifiedLegs++
+				r.state.Reason = "next_verified_leg_joined"
+			} else if err != nil {
+				r.state.Reason = "next_leg_not_joined: " + err.Error()
+			} else {
+				r.state.Reason = "next_leg_not_joined: start, bounds or pose changed"
 			}
 		}
 	}
