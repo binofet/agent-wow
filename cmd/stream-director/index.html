@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Stream director</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 16px; background: #14161a; color: #e6e6e6; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  #summary { color: #9aa3ad; margin-bottom: 12px; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; }
+  .card { background: #1e2127; border: 1px solid #2c313a; border-radius: 6px; padding: 8px; }
+  .card.rec { border-color: #d9534f; }
+  .card.off { opacity: .55; }
+  .head { display: flex; justify-content: space-between; align-items: baseline; }
+  .name { font-weight: 600; }
+  .horde { color: #e06c5a; } .alliance { color: #6aa7e8; }
+  .why { color: #9aa3ad; min-height: 2.6em; margin: 4px 0; }
+  video { width: 100%; aspect-ratio: 16/9; background: #000; border-radius: 4px; }
+  button { background: #2c313a; color: inherit; border: 1px solid #3c424d; border-radius: 4px; padding: 3px 8px; cursor: pointer; }
+  button:hover { background: #3a404b; }
+  .badge { color: #d9534f; font-weight: 600; }
+</style>
+<h1>Stream director</h1>
+<div id="summary">loading</div>
+<div id="grid"></div>
+<script>
+const cards = new Map(), players = new Map();
+function element(tag, attributes, text) {
+  const node = Object.assign(document.createElement(tag), attributes || {});
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+async function control(action, name) {
+  const reply = await fetch('/api/control', { method: 'POST', body: JSON.stringify({ action, name }) });
+  const body = await reply.json();
+  document.getElementById('summary').textContent = body.message || body.error;
+  setTimeout(refresh, 300);
+}
+// The live buffer is fragmented MP4, which Media Source Extensions play as it
+// stands: append the init segment, then each new segment as the playlist lists it.
+const MIME = 'video/mp4; codecs="avc1.640028, mp4a.40.2"', VIDEO_ONLY = 'video/mp4; codecs="avc1.640028"';
+const sleep = ms => new Promise(done => setTimeout(done, ms));
+function unwatch(name, video) {
+  players.get(name).stopped = true; players.delete(name);
+  video.removeAttribute('src'); video.load();
+}
+function watch(name, video) {
+  if (players.has(name)) return unwatch(name, video);
+  const base = '/live/' + encodeURIComponent(name) + '/', state = { stopped: false };
+  players.set(name, state);
+  video.muted = true;
+  if (!window.MediaSource) { video.src = base + 'index.m3u8'; video.play().catch(() => {}); return; }  // native HLS
+  const media = new MediaSource();
+  video.src = URL.createObjectURL(media);
+  media.addEventListener('sourceopen', async () => {
+    let buffer = null, init = null, started = false;
+    const seen = new Set();
+    const settle = () => new Promise(done => buffer.addEventListener('updateend', done, { once: true }));
+    const bytes = async file => (await fetch(base + file)).arrayBuffer();
+    try {
+      while (!state.stopped) {
+        const text = await (await fetch(base + 'index.m3u8', { cache: 'no-store' })).text();
+        const map = (/#EXT-X-MAP:URI="([^"]+)"/.exec(text) || [])[1];
+        const segments = text.split('\n').map(line => line.trim()).filter(line => line.endsWith('.m4s'));
+        if (map && init && map !== init) break;                       // the live muxer restarted: reopen below
+        if (map && !init) {
+          const data = await bytes(map);
+          const hasAudio = new TextDecoder('latin1').decode(data).includes('mp4a');
+          buffer = media.addSourceBuffer(hasAudio ? MIME : VIDEO_ONLY);
+          buffer.appendBuffer(data); await settle(); init = map;
+          segments.slice(0, -3).forEach(file => seen.add(file));       // begin near the live edge
+        }
+        for (const file of init ? segments : []) {
+          if (seen.has(file) || state.stopped) continue;
+          seen.add(file);
+          buffer.appendBuffer(await bytes(file)); await settle();
+          const ranges = buffer.buffered;
+          if (!ranges.length) continue;
+          const edge = ranges.end(ranges.length - 1);
+          if (!started || edge - video.currentTime > 12) { video.currentTime = Math.max(ranges.start(0), edge - 4); started = true; }
+          video.play().catch(() => {});
+          if (video.currentTime - ranges.start(0) > 40) { buffer.remove(ranges.start(0), video.currentTime - 15); await settle(); }
+        }
+        await sleep(1000);
+      }
+    } catch (error) { console.warn(name, error); }
+    if (!state.stopped) { unwatch(name, video); setTimeout(() => watch(name, video), 2000); }
+  }, { once: true });
+}
+function card(stream) {
+  const root = element('div', { className: 'card' });
+  const head = element('div', { className: 'head' });
+  const name = element('span', { className: 'name ' + stream.faction }, stream.name + ' · ' + stream.class);
+  const state = element('span');
+  head.append(name, state);
+  const video = element('video', { controls: true, playsInline: true });
+  const why = element('div', { className: 'why' });
+  const buttons = element('div');
+  for (const [label, action] of [['Watch', null], ['Record', 'start'], ['Stop', 'stop'], ['Pin', 'pin'], ['Auto', 'auto']])
+    buttons.append(element('button', { onclick: () => action ? control(action, stream.name) : watch(stream.name, video) }, label), ' ');
+  root.append(head, video, why, buttons);
+  return { root, state, why };
+}
+async function refresh() {
+  const status = await (await fetch('/api/status')).json();
+  document.getElementById('summary').textContent =
+    `${status.live} live · ${status.recording} recording (always ${status.settings.Baseline}, up to ${status.settings.Extra} more) · ` +
+    `${(status.bytesPerHour / 2 ** 30).toFixed(2)} GB/h` + (status.rulesError ? ' · rules error: ' + status.rulesError : '');
+  const grid = document.getElementById('grid');
+  for (const stream of status.streams) {
+    if (!cards.has(stream.name)) { cards.set(stream.name, card(stream)); grid.append(cards.get(stream.name).root); }
+    const view = cards.get(stream.name);
+    view.root.className = 'card' + (stream.recording ? ' rec' : '') + (stream.live ? '' : ' off');
+    view.state.textContent = (stream.live ? 'live' : stream.tap.state) + ' · ' + Math.round(stream.score);
+    if (stream.recording) view.state.append(' ', element('span', { className: 'badge' }, '● REC' + (stream.mode === 'pinned' ? ' pinned' : '')));
+    view.why.textContent = stream.recording ? `${stream.trigger} · ${Math.round(stream.clipSeconds)} s` : (stream.reason || stream.tap.detail || '');
+  }
+}
+refresh(); setInterval(refresh, 2000);
+</script>

@@ -34,8 +34,18 @@ def validate_video(video, args):
         raise ValueError("offscreen currently requires --render-fps 30 --background-fps 30 --record-fps 30")
     if video.record_width not in (None, video.width):
         raise ValueError("offscreen records its native viewport; scaling with --record-width is unsupported")
-    if args.render_backend != "dxvk" or args.render_device not in (None, DEVICE):
-        raise ValueError(f"offscreen requires --render-backend dxvk and the qualified {DEVICE} device")
+    if args.render_backend != "dxvk":
+        raise ValueError("offscreen requires --render-backend dxvk")
+    render_device(args)
+
+
+def render_device(args):
+    """The exact Vulkan device name for this stream; the RTX 4090 unless another is named."""
+    name = DEVICE if args.render_device is None else args.render_device
+    if (not isinstance(name, str) or name != name.strip() or not name.startswith("NVIDIA ")
+            or not re.fullmatch(r"[A-Za-z0-9 ._()/+-]{8,128}", name)):
+        raise ValueError(f"offscreen requires an exact NVIDIA Vulkan device name such as {DEVICE}")
+    return name
 
 
 def copy_asset(source, destination):
@@ -67,10 +77,68 @@ def copy_asset(source, destination):
         os.close(source_fd)
 
 
-def copy_game_data(template, work, address):
+def shared_game_data(template, shared):
+    """Make one read-only copy of the client's MPQ assets that every stream links to.
+
+    The copy is built once under an exclusive lock and reused while the prepared
+    client's assets keep the same names, sizes and modification times. Streams get
+    symbolic links to these 0444 files, so the prepared client itself is never
+    exposed and no stream holds its own 17 GB of assets.
+    """
+    source, shared = (template / "Data").resolve(strict=True), Path(shared)
+    shared.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if shared.is_symlink() or shared.stat().st_uid != os.getuid():
+        raise ValueError("the shared game data directory must be an owned regular directory")
+    directories = [(source, Path("."))]
+    directories += [(path, Path(path.name)) for path in sorted(source.iterdir())
+                    if path.is_dir() and re.fullmatch(r"[a-z]{2}[A-Z]{2}", path.name)]
+    wanted = {}
+    for original, relative in directories:
+        for path in sorted(original.iterdir()):
+            if path.is_file() and path.suffix.lower() == ".mpq":
+                info = path.stat()
+                wanted[(relative / path.name).as_posix()] = [info.st_size, info.st_mtime_ns]
+    if not wanted:
+        raise ValueError("the prepared client has no MPQ assets to copy")
+    marker, data = shared / "complete.json", shared / "Data"
+    lock = os.open(shared / ".lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            ready = json.loads(marker.read_text()) == {"source": str(source), "assets": wanted}
+        except (OSError, ValueError):
+            ready = False
+        if not ready:
+            if marker.exists() or data.exists():
+                raise ValueError("the shared game data belongs to different client assets; choose a new directory")
+            building = shared / "Data.building"
+            if building.exists():
+                shutil.rmtree(building)  # Only an interrupted build of this same directory.
+            for original, relative in directories:
+                (building / relative).mkdir(mode=0o700, parents=True, exist_ok=True)
+            for relative in wanted:
+                copy_asset(source / relative, building / relative)
+            building.rename(data)
+            marker.write_text(json.dumps({"source": str(source), "assets": wanted}))
+    finally:
+        os.close(lock)
+    return data, sorted(wanted)
+
+
+def copy_game_data(template, work, address, shared=None):
     source = template / "Data"
     target = work / "Data"
     target.mkdir()
+    if shared is not None:
+        data, assets = shared_game_data(template, shared)
+        for relative in assets:
+            link = target / relative
+            link.parent.mkdir(exist_ok=True)
+            link.symlink_to(data / relative)
+        for directory in {(target / relative).parent for relative in assets} | {target}:
+            (directory / "realmlist.wtf").write_text(f'SET realmlist "{address}"\nSET patchlist "{address}"\n')
+        (work / "realmlist.wtf").write_text(f'SET realmlist "{address}"\nSET patchlist "{address}"\n')
+        return
     directories = [(source, target)]
     directories += [(path, target / path.name) for path in source.iterdir()
                     if path.is_dir() and re.fullmatch(r"[a-z]{2}[A-Z]{2}", path.name)]
@@ -177,9 +245,10 @@ def copied_profile_is_private(work):
 
 
 class GpuCapture:
-    def __init__(self, work, package, name, ffmpeg):
-        self.work, self.package, self.ffmpeg = work, package, ffmpeg
-        self.output = work / (name.lower() + "-view-video.mkv")
+    def __init__(self, work, package, name, ffmpeg, device=DEVICE, spool=None):
+        self.work, self.package, self.ffmpeg, self.device = work, package, ffmpeg, device
+        # A spool is a transient feed for a live tap, which frees what it has read.
+        self.output = (work if spool is None else spool) / (name.lower() + "-view-video.mkv")
         self.log = work / "proton.log"
         self.stop_file = work / ".gpu-stop"
         self.offset, self.partial = 0, ""
@@ -202,7 +271,8 @@ class GpuCapture:
         result = env.copy()
         result.update(PROTON_USE_WOW64="1", DXVK_NO_VR="1", WINEDEBUG="-all",
                       WINEDLLOVERRIDES="winemenubuilder.exe=d;wineopenxr=d;d3d9=n",
-                      DXVK_FILTER_DEVICE_NAME=DEVICE, DXVK_LOG_PATH=str(self.work), DXVK_LOG_LEVEL="info",
+                      DXVK_FILTER_DEVICE_NAME=self.device, WB_GPU_CAPTURE_DEVICE=self.device,
+                      DXVK_LOG_PATH=str(self.work), DXVK_LOG_LEVEL="info",
                       DXVK_CONFIG="dxvk.enableDebugUtils = True; d3d9.enumerateByDisplays = False", DXVK_DEBUG="markers",
                       VK_LAYER_PATH=str(self.work / ".gpu"), VK_INSTANCE_LAYERS="VK_LAYER_WB_gpu_capture",
                       WB_GPU_CAPTURE_OUTPUT=str(self.output), WB_GPU_CAPTURE_FORMAT="matroska",

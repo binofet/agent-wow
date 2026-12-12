@@ -92,6 +92,45 @@ class OffscreenRecorderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_video(self.video, SimpleNamespace(render_backend="software", render_device=None))
 
+    def test_a_stream_names_its_own_nvidia_device_and_spool(self):
+        other = "NVIDIA RTX PRO 5000 72GB Blackwell"
+        validate_video(self.video, SimpleNamespace(render_backend="dxvk", render_device=other))
+        validate_video(self.video, SimpleNamespace(render_backend="dxvk", render_device=None))
+        for name in ("", "RTX 4090", "NVIDIA", " NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4090;x=1"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_video(self.video, SimpleNamespace(render_backend="dxvk", render_device=name))
+        spool = self.root / "spool"
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg", other, spool)
+        env = gpu.renderer_environment({}, self.video)
+        self.assertEqual((env["DXVK_FILTER_DEVICE_NAME"], env["WB_GPU_CAPTURE_DEVICE"]), (other, other))
+        self.assertEqual(env["WB_GPU_CAPTURE_OUTPUT"], str(spool / "nvenc-view-video.mkv"))
+        self.assertEqual(env["WB_GPU_CAPTURE_STOP_FILE"], str(self.root / ".gpu-stop"))
+
+    def test_streams_link_one_shared_read_only_asset_copy(self):
+        template, shared = self.root / "template", self.root / "shared"
+        (template / "Data/enUS").mkdir(parents=True)
+        (template / "Data/common.MPQ").write_bytes(b"common")
+        original = template / "Data/enUS/locale.MPQ"
+        original.write_bytes(b"locale")
+        works = [self.root / "one", self.root / "two"]
+        for index, work in enumerate(works):
+            work.mkdir()
+            copy_game_data(template, work, f"127.0.0.{60 + index}", shared)
+        first, second = (work / "Data/enUS/locale.MPQ" for work in works)
+        self.assertTrue(first.is_symlink() and second.is_symlink())
+        self.assertEqual(first.stat().st_ino, second.stat().st_ino)
+        self.assertNotEqual(first.stat().st_ino, original.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o444)
+        self.assertEqual((works[0] / "Data/common.MPQ").read_bytes(), b"common")
+        self.assertIn("127.0.0.60", (works[0] / "Data/enUS/realmlist.wtf").read_text())
+        self.assertIn("127.0.0.61", (works[1] / "Data/realmlist.wtf").read_text())
+        self.assertFalse((works[1] / "Data/enUS/realmlist.wtf").is_symlink())
+        original.write_bytes(b"changed locale")
+        third = self.root / "three"
+        third.mkdir()
+        with self.assertRaisesRegex(ValueError, "different client assets"):
+            copy_game_data(template, third, "127.0.0.62", shared)
+
     def test_gpu_package_and_runtime_are_exact_and_legacy_package_is_not_sufficient(self):
         build, runtime = self.root / "build", self.root / "proton"
         build.mkdir()
@@ -363,7 +402,8 @@ class OffscreenRecorderTest(unittest.TestCase):
             "wait_for": wait, "check_stop": Mock(side_effect=[None, source["RecordingEnded"]("stop_marker")]),
             "cleanup": Mock(side_effect=lambda *_: events.append("renderer_and_graph_cleanup") or {}),
             "finalize_gpu_media": Mock(side_effect=lambda *_: events.append("mux"))}
-        modules = {"gpu_capture": SimpleNamespace(GpuCapture=Mock(return_value=gpu), synthetic_input=Mock(), validate_video=Mock()),
+        modules = {"gpu_capture": SimpleNamespace(GpuCapture=Mock(return_value=gpu), synthetic_input=Mock(), validate_video=Mock(),
+                                                   render_device=Mock(return_value=DEVICE)),
                    "gpu_audio": SimpleNamespace(TimestampedGameAudio=Mock(return_value=audio)),
                    "video_settings": SimpleNamespace(apply_video_settings=Mock(return_value=self.video))}
         with patch.dict(sys.modules, modules), patch.dict(record.__globals__, overrides), \
