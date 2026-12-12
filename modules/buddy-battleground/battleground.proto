@@ -1,0 +1,188 @@
+syntax = "proto3";
+
+package warcraftbuddy.battleground.v1;
+option go_package = "github.com/agent-wow/agent-wow/modules/buddy-battleground/api;battlegroundv1";
+
+import "api/module/v1/session.proto";
+import "google/protobuf/empty.proto";
+
+// Server status of one queue slot, as last sent in SMSG_BATTLEFIELD_STATUS.
+enum SlotStatus {
+  NONE = 0;
+  // Waiting in the queue.
+  WAIT_QUEUE = 1;
+  // Invited; the invitation expires after invite_expires_ms.
+  WAIT_JOIN = 2;
+  // Inside the battleground. A finished match is still IN_PROGRESS, with a
+  // non-zero auto_leave_ms.
+  IN_PROGRESS = 3;
+  WAIT_LEAVE = 4;
+}
+
+message QueueSlot {
+  uint32 queue_slot = 1;
+  SlotStatus status = 2;
+  // Raw status value; equals status unless the server sent an unknown one.
+  uint32 wire_status = 3;
+  uint32 arena_type = 4;
+  uint32 bg_type_id = 5;
+  uint32 min_level = 6;
+  uint32 max_level = 7;
+  uint32 client_instance_id = 8;
+  bool rated = 9;
+  // WAIT_QUEUE only.
+  uint32 average_wait_ms = 10;
+  uint32 time_in_queue_ms = 11;
+  // WAIT_JOIN and IN_PROGRESS.
+  uint32 map_id = 12;
+  // WAIT_JOIN only: time left to accept, as the server stated it.
+  uint32 invite_expires_ms = 13;
+  // IN_PROGRESS only. Zero while the match runs; non-zero once it has ended.
+  uint32 auto_leave_ms = 14;
+  uint32 elapsed_ms = 15;
+  bool alliance_team = 16;
+  // Milliseconds since this row was received, measured locally.
+  uint64 age_ms = 17;
+  uint64 observed_revision = 18;
+}
+
+// SMSG_GROUP_JOINED_BATTLEGROUND. A positive result is the joined battleground
+// type; a negative one is the server's refusal code.
+message JoinResult {
+  bool known = 1;
+  sint32 result = 2;
+  uint64 age_ms = 3;
+  uint64 observed_revision = 4;
+}
+
+message PlayerScore {
+  uint64 guid = 1;
+  uint32 killing_blows = 2;
+  uint32 honorable_kills = 3;
+  uint32 deaths = 4;
+  uint32 bonus_honor = 5;
+  uint32 damage_done = 6;
+  uint32 healing_done = 7;
+  // Battleground-specific values in server order. Warsong Gulch: flag
+  // captures, flag returns.
+  repeated uint32 objectives = 8;
+}
+
+// MSG_PVP_LOG_DATA for a battleground (arena variants are not decoded).
+message Scoreboard {
+  bool known = 1;
+  bool ended = 2;
+  // Only meaningful when ended: 0 Horde, 1 Alliance, 2 none.
+  uint32 winner = 3;
+  repeated PlayerScore players = 4;
+  uint64 age_ms = 5;
+  uint64 observed_revision = 6;
+}
+
+// SMSG_INIT_WORLD_STATES replaces values; SMSG_UPDATE_WORLD_STATE sets one.
+message WorldStates {
+  bool known = 1;
+  uint32 map_id = 2;
+  uint32 zone_id = 3;
+  uint32 area_id = 4;
+  map<uint32, sint32> values = 5;
+  uint64 observed_revision = 6;
+}
+
+// SMSG_AREA_SPIRIT_HEALER_TIME.
+message SpiritHealerTime {
+  bool known = 1;
+  uint64 guide_guid = 2;
+  uint32 next_resurrect_ms = 3;
+  uint64 age_ms = 4;
+  uint64 observed_revision = 5;
+}
+
+// SMSG_PVP_CREDIT.
+message HonorCredit {
+  uint64 sequence = 1;
+  uint32 honor = 2;
+  uint64 victim_guid = 3;
+  uint32 victim_rank = 4;
+}
+
+// One outbound press. A new press never replaces or retries an earlier one.
+message Attempt {
+  uint64 sequence = 1;
+  string operation_id = 2;
+  uint32 opcode = 3;
+  // WRITTEN: the session accepted the packet. UNKNOWN: the callback failed and
+  // the packet may or may not have been sent. PENDING: still in the callback.
+  string transport = 4;
+  string error = 5;
+}
+
+message StateResponse {
+  string session_id = 1;
+  uint64 revision = 2;
+  repeated QueueSlot slots = 3;
+  JoinResult last_join_result = 4;
+  Scoreboard scoreboard = 5;
+  WorldStates world_states = 6;
+  SpiritHealerTime spirit_healer = 7;
+  // Most recent first is not guaranteed; ordered by sequence, at most 32.
+  repeated HonorCredit honor_credits = 8;
+  uint64 honor_total = 9;
+  repeated Attempt attempts = 10;
+  uint64 malformed_packets = 11;
+  uint64 ignored_packets = 12;
+}
+
+message QueueJoinRequest {
+  string session_id = 1;
+  string operation_id = 2;
+  uint32 bg_type_id = 3;
+  // Zero asks for the first available instance.
+  uint32 instance_id = 4;
+  bool as_group = 5;
+  // Optional battlemaster GUID. Zero sends the character's own GUID, as the
+  // stock client's battleground panel does.
+  uint64 battlemaster_guid = 6;
+}
+
+message PortRequest {
+  string session_id = 1;
+  string operation_id = 2;
+  uint32 bg_type_id = 3;
+  uint32 arena_type = 4;
+  // True enters the battleground; false leaves the queue.
+  bool enter = 5;
+}
+
+message LeaveRequest {
+  string session_id = 1;
+  string operation_id = 2;
+  uint32 bg_type_id = 3;
+}
+
+message ScoreboardRequest {
+  string session_id = 1;
+  string operation_id = 2;
+}
+
+message SpiritHealerRequest {
+  string session_id = 1;
+  string operation_id = 2;
+  uint64 guide_guid = 3;
+}
+
+message ActionResponse {
+  bool transport_written = 1;
+  uint64 attempt_sequence = 2;
+}
+
+service BuddyBattleground {
+  rpc State(google.protobuf.Empty) returns (StateResponse);
+  rpc QueueJoin(QueueJoinRequest) returns (ActionResponse);
+  rpc Port(PortRequest) returns (ActionResponse);
+  rpc Leave(LeaveRequest) returns (ActionResponse);
+  rpc RequestScoreboard(ScoreboardRequest) returns (ActionResponse);
+  rpc SpiritHealerQueue(SpiritHealerRequest) returns (ActionResponse);
+  rpc SpiritHealerQuery(SpiritHealerRequest) returns (ActionResponse);
+  rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
+}

@@ -34,6 +34,7 @@ type Manager struct {
 	runner                                modrunner.Runner
 	logger                                *slog.Logger
 	policyRecord                          *policyrecord.Options // guarded by mu
+	policyAct                             *PolicyActOptions     // guarded by mu
 	mu                                    sync.Mutex
 	instances                             map[string]*instance
 	session                               modsession.Session

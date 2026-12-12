@@ -123,3 +123,19 @@ func (s *SpellSlots) Snapshot(tick uint64) []SlotRecord {
 	}
 	return out
 }
+
+// GUID returns the unit a live slot holds.
+func (u *UnitSlots) GUID(slot int) (uint64, bool) {
+	if slot < 0 || slot >= len(u.guids) || u.guids[slot] == 0 {
+		return 0, false
+	}
+	return u.guids[slot], true
+}
+
+// ID returns the spell a slot was assigned to.
+func (s *SpellSlots) ID(slot int) (uint32, bool) {
+	if slot < 0 || slot >= len(s.ids) {
+		return 0, false
+	}
+	return s.ids[slot], true
+}

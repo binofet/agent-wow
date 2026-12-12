@@ -250,6 +250,25 @@ type Row struct {
 	// previous row. Such a row's action is not the whole cause of what the
 	// body did next.
 	HostCalls []string `json:"host_calls,omitempty"`
+	// Dropped names parts of a network's action the harness could not carry
+	// out this tick (for example a movement intent beside a button).
+	Dropped []string `json:"dropped,omitempty"`
+}
+
+// Shadow is the action of the policy that did not act on a tick: a network
+// running in shadow beside Lua, or Lua's own decision when a network was in
+// control. It joins its row by Tick.
+type Shadow struct {
+	T      string  `json:"t"`
+	Tick   uint64  `json:"tick"`
+	Source string  `json:"source"`
+	Act    *Action `json:"act,omitempty"`
+	// Status: answered | abstained | timeout | late | invalid | unmappable | superseded.
+	Status    string          `json:"status"`
+	Error     string          `json:"error,omitempty"`
+	Dropped   []string        `json:"dropped,omitempty"`
+	LatencyMs *int64          `json:"latency_ms,omitempty"`
+	State     json.RawMessage `json:"state,omitempty"`
 }
 
 // HostCall is one module call made on the body by something other than the

@@ -106,7 +106,7 @@ in front of it.
 |---|---|---|
 | Lua | `on_event` receives the raw observation; `decide` returns `{action=…}`. The harness converts both to this schema at the recording point. | today |
 | Scripted bot | Same as Lua. A scripted bot is a Lua policy; its source is `lua:<revision>`. | today |
-| Network, out of process | One request per tick on a local socket: the canonical observation (section 4) in, the canonical action (section 5) back, deadline one tick. A late or missing reply is recorded as a gap and the Lua fallback acts. | proposed |
+| Network, out of process | One request per tick on a local socket: the canonical observation (section 4) in, the canonical action (section 5) back, within a deadline. A late, missing or unusable reply is recorded and the Lua decision acts. Section 9.2. | built: shadow, and control behind a switch |
 
 The harness converts between today's Lua shapes and the canonical schema in one
 place (`pkg/policyrecord`). Lua policies do not change. A network sees only the
@@ -517,6 +517,7 @@ this join.
 | `row` | section 8.1. Also `seqs` (observation sequence per feed), `clock`, and under raw capture `output` (the full decision output). |
 | `outcome` | section 8.1 |
 | `advisory` | the second, geometry-only decision inside a tick (section 5.4): `tick`, `kind`, `keys`, `output` |
+| `shadow` | the action of the policy that did not act on a tick (section 9.2): `tick`, `source`, `status`, `act`, `latency_ms`, `error`, `dropped` |
 | `host` | a mutating module call by another actor (section 9.1): `tick`, `source`, `method`, `params`, `error` |
 | `signal` | a result event: `tick`, `kind` (`death`, `revive`, `kill`, `world_state`), `slot`, `id`, `value` |
 | `gap` | rows or events lost: `from_tick`, `to_tick`, `reason`, `dropped` |
@@ -636,6 +637,89 @@ observation and the response is the policy's own action.
 
 Encounter-specific Go (`thermaplugg_policy.go`, `fargodeep.go`) also acts
 outside the hook and is not recorded at all (open decision 10).
+
+### 9.2 The policy socket (`policy-act-v1`)
+
+An out-of-process policy attaches at the same hook. The harness is the client
+and dials a Unix or loopback TCP socket, one connection per body, so one policy
+process can serve many bodies and be restarted without touching a character
+session. Lines are JSON, one message each:
+
+```
+harness → policy  {"t":"hello","protocol":"policy-act-v1","schema_version":1,
+                   "game":"wow-wotlk-12340","body_guid":"92","mode":"shadow",
+                   "tick_ms":250,"deadline_ms":100}
+policy  → harness {"t":"ready","source":"nn:<checkpoint>"}
+harness → policy  {"t":"obs","episode":"…","tick":812,"obs":{…section 4…}}
+policy  → harness {"t":"act","tick":812,"act":{…section 5…},"state":…}
+```
+
+`act: null` abstains. A spell button may name its slot, its spell ID or both.
+The observation is the same object the tick's row records.
+
+Switches on `char play` (all off by default; the socket needs
+`--policy-record`, so a policy that sees or moves a body is always recorded):
+
+- `--policy-act <unix:/path|host:port>` attaches a policy.
+- `--policy-act-mode shadow` (default) or `control`.
+- `--policy-act-deadline-ms` (default 100, at most 200).
+
+**Shadow.** Lua decides and acts exactly as without the socket. After the row
+is written the observation is sent without waiting; the reply is written when
+it arrives as a `shadow` record joined to its row by `tick`. A policy that is
+absent, slow or wrong costs the tick nothing.
+
+**Control.** Lua decides first, as always, so its state and its fallback are
+current. The harness then asks the policy and waits up to the deadline. The
+answer replaces Lua's action for that tick only if all of these hold: it
+arrived in time, it is a well-formed action, and it can be lowered to an action
+object the harness already dispatches. The lowering is the inverse of the
+tables in section 5:
+
+| Canonical | Lowered to |
+|---|---|
+| `spell` on `unit(slot)` / `self` | `cast_spell {spellId, targets}` |
+| `attack` on `unit(slot)` | `melee_start {targetGuid}` |
+| `stop_attack` | `melee_stop` |
+| `move.intent` `to_unit` / `hold` / `step` | `approach_target` / `stop_movement` / `move_body` |
+| `none` with `keep` | no action this tick |
+
+The lowered action then takes the same resolve, admission, reservation and send
+path as a Lua action; nothing is added to or removed from that path. In every
+other case the Lua decision stands untouched. Each tick's row names the policy
+that acted in `source`, and a `shadow` record keeps the other one:
+
+| `shadow.status` | Meaning | Who acted |
+|---|---|---|
+| `superseded` | Lua's action, replaced by the network's | network |
+| `abstained` | the network answered `null` | Lua |
+| `timeout`, `disconnected` | no answer inside the deadline | Lua |
+| `late` | the answer that arrived after its deadline; never sent | Lua |
+| `invalid` | the answer was not an action | Lua |
+| `unmappable` | the action names a free slot or something with no actuator | Lua |
+| `answered` | shadow mode: the network's action, never sent | Lua |
+
+Limits of control today, each visible in the record and none silent:
+
+- One action object per decision, so a button wins over a movement intent in
+  the same answer; the row lists what was left out in `dropped`.
+- `move.keys`, ground-targeted spells, items, `to_point` and a bare target
+  change have no lowering yet. Keys wait on decision 1.
+- When the network's action is a movement, Lua's `followFormation` and
+  `portalCatchup` outputs are not renewed that tick, so two movers do not
+  fight. When it is not, they stand.
+- Lua still runs every tick and receives the outcome of actions it did not
+  choose. A Lua policy that tracks its own presses will see presses it did
+  not make.
+- An owner's stop, logout or pause applies as before. The switch is per
+  process: restarting without `--policy-act-mode control` returns the body to
+  Lua.
+
+`go run ./cmd/policyrec act-serve --listen <address> --policy idle|repeat-last`
+is a reference server, and `policyrec act-eval --rows <dir> --policy-act
+<address>` replays recorded rows to any server and prints how often its action
+equals the recorded one. The validator reports shadow records by source and
+status, agreement with the acting policy, and reply latency.
 
 ## 10. Reconstructing a human's play (**recorded in v1**)
 
@@ -843,17 +927,18 @@ sight per unit, free chat, or moving the encounter-specific Go.
   rows in one format. Training, feature choice and architecture live outside
   this repository and change without touching Go; a new input goes under
   `ext` first.
-- **Shadow.** An out-of-process policy attaches at the existing hook: the
-  harness sends it the tick's observation and reads back a canonical action
-  within a deadline. In shadow mode the Lua policy still acts; the network's
-  action is stored on the same row (`shadow`), and agreement is measured with
-  no effect on play. **Proposed**; this is the first piece of new Go.
-- **Control with Lua fallback.** The network's action is executed by mapping it
-  back through the tables of section 5 to today's capabilities. If it does not
-  answer in time, abstains, or is switched off, the Lua decision for the same
-  tick is used, and `source` says which one acted. Control is handed over one
-  part at a time: target choice, then buttons, then movement intents, then
-  keys once the key actuator exists (decision 1).
+- **Shadow** (built, section 9.2). An out-of-process policy attaches at the
+  existing hook and is sent each tick's observation. Lua still acts; the
+  network's action is kept as a `shadow` record and agreement is measured with
+  no effect on play.
+- **Control with Lua fallback** (built behind `--policy-act-mode control`,
+  section 9.2). The network's action is lowered through the tables of section
+  5 to today's capabilities. If it does not answer in time, abstains, or
+  cannot be carried out, the Lua decision for the same tick is used, and
+  `source` says which one acted. Handing over one part at a time (target
+  choice, then buttons, then movement intents, then keys once the key actuator
+  exists, decision 1) is the policy's choice: it abstains on ticks it does not
+  want.
 - **Owner authority is unchanged.** Stop, logout and pause apply to a network
   as they do to Lua.
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,6 +21,8 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/char"
 	"github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	"github.com/agent-wow/agent-wow/pkg/modules/runtime"
+	"github.com/agent-wow/agent-wow/pkg/policyact"
+	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"github.com/agent-wow/agent-wow/pkg/world"
 	"github.com/agent-wow/agent-wow/pkg/worldrpc"
 	"github.com/spf13/cobra"
@@ -66,6 +67,8 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyRecordMaxBytes int64
 	var policyRecordRaw bool
 	var policyRecordFull string
+	var policyActAddress, policyActMode string
+	var policyActDeadlineMs int
 	command := &cobra.Command{
 		Use: "play <name|guid>", Short: "Enter the world and serve a local gameplay RPC API",
 		Long: `Enter the world as the selected character. This creates a persistent connection with the world server and exposes a
@@ -104,24 +107,15 @@ local RPC API for gameplay actions.`,
 			if observerLiveMaxBytes < 0 {
 				return errors.New("--observer-live-capture-max-bytes must not be negative")
 			}
-			recordRoot := policyRecordRoot
-			if !cmd.Flags().Changed("policy-record") {
-				recordRoot = os.Getenv("AGENT_WOW_POLICY_RECORD")
+			record, err := policyRecordOptions(policyRecordRoot, policyRecordMaxBytes, policyRecordRaw, policyRecordFull,
+				cmd.Flags().Changed("policy-record"), cmd.Flags().Changed("policy-record-max-bytes"), os.Getenv)
+			if err != nil {
+				return err
 			}
-			if !cmd.Flags().Changed("policy-record-max-bytes") {
-				if value := os.Getenv("AGENT_WOW_POLICY_RECORD_MAX_BYTES"); value != "" {
-					parsed, err := strconv.ParseInt(value, 10, 64)
-					if err != nil {
-						return fmt.Errorf("AGENT_WOW_POLICY_RECORD_MAX_BYTES: %w", err)
-					}
-					policyRecordMaxBytes = parsed
-				}
-			}
-			if policyRecordFull != "stop" && policyRecordFull != "drop-oldest" {
-				return errors.New("--policy-record-full must be stop or drop-oldest")
-			}
-			if policyRecordMaxBytes < 0 {
-				return errors.New("--policy-record-max-bytes must not be negative")
+			act, err := policyActOptions(policyActAddress, policyActMode, policyActDeadlineMs, record != nil,
+				cmd.Flags().Changed("policy-act"), cmd.Flags().Changed("policy-act-mode"), os.Getenv)
+			if err != nil {
+				return err
 			}
 			policy := config.Get().Policy
 			if cmd.Flags().Changed("policy-file") {
@@ -201,8 +195,11 @@ local RPC API for gameplay actions.`,
 			cancelPlay() // Startup cancellation cannot affect the transferred connection.
 			defer func() { result = errors.Join(result, session.Close()) }()
 			if policy.File != "" {
-				if recordRoot != "" {
-					runtime.SetPolicyRecord(policyrecord.Options{Root: recordRoot, MaxBytes: policyRecordMaxBytes, Raw: policyRecordRaw, DropOldest: policyRecordFull == "drop-oldest"})
+				if record != nil {
+					runtime.SetPolicyRecord(*record)
+				}
+				if act != nil {
+					runtime.SetPolicyAct(*act)
 				}
 				if err := runtime.StartObservedPolicyWithOptions(ctx, source, policy.Observation, behavior.SessionOptions{ExecutionLimit: policy.ExecutionLimit, ValueBytes: policy.ValueBytes, SourceBytes: policy.SourceBytes}, policy.Context...); err != nil {
 					return err
@@ -227,6 +224,9 @@ local RPC API for gameplay actions.`,
 		"Compressed byte budget for this character's recordings; no new episode starts once it is reached; 0 uses 2 GiB (env: AGENT_WOW_POLICY_RECORD_MAX_BYTES)")
 	command.Flags().BoolVar(&policyRecordRaw, "policy-record-raw", true, "Also record every raw policy event, which exact replay needs")
 	command.Flags().StringVar(&policyRecordFull, "policy-record-full", "stop", "At the byte budget: stop (finish the open episode, start no new one) or drop-oldest (delete the oldest whole episodes to make room)")
+	command.Flags().StringVar(&policyActAddress, "policy-act", "", "Attach an out-of-process policy at unix:/path or host:port; needs --policy-record; off when empty (env: AGENT_WOW_POLICY_ACT)")
+	command.Flags().StringVar(&policyActMode, "policy-act-mode", "shadow", "shadow: record the attached policy's actions and never send them; control: send them, with the Lua decision as fallback (env: AGENT_WOW_POLICY_ACT_MODE)")
+	command.Flags().IntVar(&policyActDeadlineMs, "policy-act-deadline-ms", 100, "In control mode, how long a tick waits for the attached policy before the Lua decision is used")
 	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
 }
@@ -288,4 +288,60 @@ func servePlay(ctx context.Context, listener net.Listener, session playSession, 
 		result = errors.Join(result, fmt.Errorf("drain RPC responses: %w", err))
 	}
 	return result
+}
+
+// policyRecordOptions resolves the recording flags and their environment
+// fallbacks. It returns nil when recording is off.
+func policyRecordOptions(root string, maxBytes int64, raw bool, full string, rootSet, maxSet bool, env func(string) string) (*policyrecord.Options, error) {
+	if !rootSet {
+		root = env("AGENT_WOW_POLICY_RECORD")
+	}
+	if !maxSet {
+		if value := env("AGENT_WOW_POLICY_RECORD_MAX_BYTES"); value != "" {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("AGENT_WOW_POLICY_RECORD_MAX_BYTES: %w", err)
+			}
+			maxBytes = parsed
+		}
+	}
+	if full != "stop" && full != "drop-oldest" {
+		return nil, errors.New("--policy-record-full must be stop or drop-oldest")
+	}
+	if maxBytes < 0 {
+		return nil, errors.New("--policy-record-max-bytes must not be negative")
+	}
+	if root == "" {
+		return nil, nil
+	}
+	return &policyrecord.Options{Root: root, MaxBytes: maxBytes, Raw: raw, DropOldest: full == "drop-oldest"}, nil
+}
+
+// policyActOptions resolves the policy socket flags. It returns nil when no
+// policy is attached. Control is never the default: it must be asked for.
+func policyActOptions(address, mode string, deadlineMs int, recording, addressSet, modeSet bool, env func(string) string) (*modrt.PolicyActOptions, error) {
+	if !addressSet {
+		address = env("AGENT_WOW_POLICY_ACT")
+	}
+	if !modeSet {
+		if value := env("AGENT_WOW_POLICY_ACT_MODE"); value != "" {
+			mode = value
+		}
+	}
+	if mode != policyact.ModeShadow && mode != policyact.ModeControl {
+		return nil, errors.New("--policy-act-mode must be shadow or control")
+	}
+	if deadlineMs <= 0 || deadlineMs > 200 {
+		return nil, errors.New("--policy-act-deadline-ms must be between 1 and 200")
+	}
+	if address == "" {
+		return nil, nil
+	}
+	if _, _, err := policyact.SplitAddress(address); err != nil {
+		return nil, err
+	}
+	if !recording {
+		return nil, errors.New("--policy-act requires --policy-record: an attached policy is always recorded")
+	}
+	return &modrt.PolicyActOptions{Address: address, Mode: mode, Deadline: time.Duration(deadlineMs) * time.Millisecond}, nil
 }

@@ -43,6 +43,7 @@ type SessionPolicy struct {
 	observationHealth   atomic.Pointer[policyObservationHealth]
 	retainedCompletions atomic.Pointer[policyRetainedCompletions]
 	recording           *policyRecording // nil unless enabled; set before the first step
+	acting              *policyActing    // nil unless a policy socket is attached
 }
 
 // StartPolicy binds a runtime owned by the local host. The reflected attach
@@ -79,15 +80,17 @@ func (m *Manager) StartPolicyWithOptions(ctx context.Context, source string, opt
 	}
 	m.policyObserver = host.observe
 	m.policy = host
-	record := m.policyRecord
+	record, act := m.policyRecord, m.policyAct
 	m.mu.Unlock()
 	host.startRecording(record)
+	host.startActing(act)
 	context.AfterFunc(m.ctx, host.close)
 	return host, nil
 }
 
 func (p *SessionPolicy) close() {
 	defer p.stopRecording()
+	defer p.stopActing()
 	// A dispatch registers under advance. Once lifetime is canceled, no
 	// further Step can register after this barrier.
 	p.advance.Lock()
@@ -217,6 +220,7 @@ func (p *SessionPolicy) step(ctx context.Context, input map[string]any, resolve 
 		p.advance.Unlock()
 		return nil, nil, err
 	}
+	p.consultNetwork(ctx, &decision)
 	action, ok := decision.Output["action"].(map[string]any)
 	if !ok {
 		p.recordTick(ctx, decision, "", nil)

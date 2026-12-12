@@ -32,6 +32,12 @@ type policyTick struct {
 	visit       uint64
 	observation map[string]any // primary encounter observation
 	sequences   map[string]any
+
+	// Set once per tick by prepareTick.
+	canonical *policyrecord.Observation
+	tMs       int64
+	// Set by consultNetwork when a network was asked for this tick's action.
+	net *networkAnswer
 }
 
 type policyRecording struct {
@@ -51,6 +57,9 @@ type policyRecording struct {
 	ownFrame  string   // the body's last written movement packet seen
 	ownFacing *float64
 	alive     *bool
+	// ownReport reads the body's last written movement packet. It is fixed
+	// for the session and captured once, outside the tick's locks.
+	ownReport func() *modv1.WorldPacket
 }
 
 const hostCallParamBytes = 4 << 10
@@ -176,7 +185,10 @@ func (p *SessionPolicy) startRecording(options *policyrecord.Options) {
 		p.manager.logger.Warn("policy record disabled", "error", err)
 		return
 	}
-	recording := &policyRecording{opts: opts, recorder: recorder, body: p.body}
+	p.manager.mu.Lock()
+	report := p.manager.session.OwnMovementReport
+	p.manager.mu.Unlock()
+	recording := &policyRecording{opts: opts, recorder: recorder, body: p.body, ownReport: report}
 	p.recording = recording
 	p.vm.SetIngressObserver(recording.ingress)
 	p.manager.logger.Info("policy record enabled", "root", opts.Root, "body", p.body, "raw", opts.Raw)
@@ -261,27 +273,29 @@ func (p *SessionPolicy) beginTick(sessionID string, visit uint64) {
 		StartedUnixMs: unix, Source: "lua:" + status.Revision, Producer: "agent-wow/modrt", UnitSlots: policyrecord.DefaultUnitSlots})
 }
 
-// recordTick writes one tick's row. rejection is set when the action was never
-// written; actionID is empty when the decision carried no action.
-func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decision, actionID string, rejection map[string]any) {
+// prepareTick builds the tick's canonical observation once, so a network
+// asked for this tick's action and the row written for it see the same one.
+// It returns nil when nothing is being recorded. Callers hold advance.
+func (p *SessionPolicy) prepareTick(tick *policyTick, decision behavior.Decision) *policyrecord.Observation {
 	r := p.recording
-	tick, _ := ctx.Value(policyTickKey{}).(*policyTick)
 	if r == nil || tick == nil || tick.observation == nil || r.recorder.Stopped() {
-		return
+		return nil
+	}
+	if tick.canonical != nil {
+		return tick.canonical
 	}
 	status := p.vm.Status()
 	source := p.source // guarded by advance, held by every caller
-	p.manager.mu.Lock()
-	report := p.manager.session.OwnMovementReport
-	p.manager.mu.Unlock()
+	// No manager lock here: the caller holds advance, and the report function
+	// was captured when recording started.
 	var frame *modv1.WorldPacket
-	if report != nil {
-		frame = report()
+	if r.ownReport != nil {
+		frame = r.ownReport()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.episode == "" {
-		return
+		return nil
 	}
 	if status.Revision != r.revision {
 		r.revision = status.Revision
@@ -290,6 +304,9 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 	r.tick = tick.cycle
 	tMs := decision.Clock.MonotonicMs - r.startMs
 	observation, slots := r.encoder.Observe(tick.cycle, tMs, tick.observation)
+	for _, slot := range slots {
+		r.recorder.Write(slot)
+	}
 	observation.Last = r.last
 	// The keys held as the tick starts. The keys a decision leads to are the
 	// next row's: act.move.keys of tick t is obs.self.keys of tick t+1.
@@ -311,9 +328,29 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 		}
 		observation.Orders.Command = r.command
 	}
+	tick.canonical, tick.tMs = observation, tMs
+	return observation
+}
+
+// recordTick writes one tick's row. rejection is set when the action was never
+// written; actionID is empty when the decision carried no action.
+func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decision, actionID string, rejection map[string]any) {
+	r := p.recording
+	tick, _ := ctx.Value(policyTickKey{}).(*policyTick)
+	observation := p.prepareTick(tick, decision)
+	if observation == nil {
+		return
+	}
+	status := p.vm.Status()
+	tMs := tick.tMs
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.episode == "" {
+		return
+	}
 	action, _ := decision.Output["action"].(map[string]any)
 	canonical, spellSlots := r.encoder.Action(tick.cycle, action, observation.Self.Pos)
-	for _, slot := range append(slots, spellSlots...) {
+	for _, slot := range spellSlots {
 		r.recorder.Write(slot)
 	}
 	// Movement the decision asks for beside its one action.
@@ -328,6 +365,11 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 	row := &policyrecord.Row{T: "row", Tick: tick.cycle, TMs: tMs, UnixMs: decision.Clock.UnixMs, Source: "lua:" + status.Revision,
 		Obs: observation, Act: canonical, ActionID: actionID, Seqs: tick.sequences, Clock: decision.Clock, HostCalls: r.hostCalls}
 	r.hostCalls = nil
+	if tick.net != nil && tick.net.used {
+		// A network chose this tick's action; Lua's own is kept as a shadow.
+		row.Source, row.Dropped = tick.net.source, tick.net.dropped
+	}
+	defer p.recordShadow(r, tick, observation, "lua:"+status.Revision)
 	if state, ok := decision.Output["internalState"]; ok {
 		if encoded, err := json.Marshal(state); err == nil && len(encoded) <= policyrecord.MaxStateBytes {
 			row.State = encoded
