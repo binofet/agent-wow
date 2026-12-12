@@ -217,6 +217,10 @@ type Intent struct {
 type Move struct {
 	Intent *Intent `json:"intent,omitempty"`
 	Keys   *Keys   `json:"keys,omitempty"`
+	// Standing names the movement outputs the decision renewed beside its
+	// action (follow_formation, portal_catchup, movement_points), so a row
+	// never reads as "no movement" while a policy output moves the body.
+	Standing []string `json:"standing,omitempty"`
 }
 
 type Action struct {
@@ -239,6 +243,35 @@ type Row struct {
 	Clock    any             `json:"clock,omitempty"`
 	State    json.RawMessage `json:"state,omitempty"`
 	Output   json.RawMessage `json:"output,omitempty"`
+	// Estimated names action fields that are inferred, not observed (for a
+	// reconstructed row, act.button: "none" means no accepted press).
+	Estimated []string `json:"estimated,omitempty"`
+	// HostCalls lists action RPCs other callers made on this body since the
+	// previous row. Such a row's action is not the whole cause of what the
+	// body did next.
+	HostCalls []string `json:"host_calls,omitempty"`
+}
+
+// HostCall is one module call made on the body by something other than the
+// recorded policy (a Python host, a person's tool).
+type HostCall struct {
+	T      string          `json:"t"`
+	Tick   uint64          `json:"tick"`
+	Source string          `json:"source"` // host:<caller>
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Error  string          `json:"error,omitempty"`
+}
+
+// Signal is a result fact for later reward design: a death, a kill, a world
+// state (battleground score, flag state). It is never an input to the policy.
+type Signal struct {
+	T     string `json:"t"`
+	Tick  uint64 `json:"tick"`
+	Kind  string `json:"kind"` // death | revive | kill | world_state
+	Slot  *int   `json:"slot,omitempty"`
+	ID    uint32 `json:"id,omitempty"`
+	Value int64  `json:"value,omitempty"`
 }
 
 // Outcome is one report about an earlier press, joined to its row by ActionID.
@@ -266,6 +299,8 @@ type End struct {
 	Reason   string `json:"reason"`
 	Rows     uint64 `json:"rows"`
 	Complete bool   `json:"complete"`
+	// Result summarises the episode's signals by kind.
+	Result map[string]uint64 `json:"result,omitempty"`
 }
 
 // CanonicalStatus maps a harness action outcome to the row status.

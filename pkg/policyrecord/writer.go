@@ -30,8 +30,12 @@ type Options struct {
 	SegmentBytes int64  // compressed bytes per segment
 	Raw          bool   // also record raw policy events (needed for replay)
 	Block        bool   // offline producers wait for the writer instead of dropping
-	Queue        int
-	Logf         func(format string, args ...any)
+	// DropOldest makes room at the budget by deleting the oldest whole
+	// episodes of this body. Part of an episode is never deleted. Without
+	// it, recording stops when the budget is reached.
+	DropOldest bool
+	Queue      int
+	Logf       func(format string, args ...any)
 }
 
 // RawEvent is one event exactly as delivered to the policy. Body is the JSON
@@ -170,6 +174,7 @@ type writer struct {
 	buf       *bufio.Writer
 	rows      uint64
 	unflushed int64
+	signals   map[string]uint64
 	last      uint64 // last row tick written
 	gap       uint64 // dropped records not yet reported
 	units     map[int]SlotRecord
@@ -250,6 +255,8 @@ func (w *writer) handle(item any) error {
 		w.last = row.Tick
 	}
 	switch record := item.(type) {
+	case Signal:
+		w.signals[record.Kind]++
 	case SlotRecord:
 		w.trackSlot(record)
 	case RawEvent:
@@ -265,7 +272,9 @@ func (w *writer) handle(item any) error {
 	if err := w.emit(item); err != nil {
 		return err
 	}
-	if w.used+w.count.n >= w.r.opts.MaxBytes {
+	// At the budget no new episode starts. The open one may run on to its own
+	// end within a quarter of the budget more, so episodes end whole.
+	if w.used+w.count.n >= w.r.opts.MaxBytes+w.r.opts.MaxBytes/4 && !w.makeRoom() {
 		w.finishEpisode("budget")
 		return errBudget
 	}
@@ -360,13 +369,56 @@ func (w *writer) beginEpisode(h Header) error {
 	if err := os.MkdirAll(w.episode, 0o700); err != nil {
 		return err
 	}
-	w.header, w.rows, w.last, w.gap = &h, 0, 0, 0
+	w.header, w.rows, w.last, w.gap, w.signals = &h, 0, 0, 0, map[string]uint64{}
 	w.units, w.spells, w.sources = map[int]SlotRecord{}, nil, map[string]bool{}
 	return w.openSegment()
 }
 
+// makeRoom deletes the oldest finished episodes until the directory is under
+// 90% of the budget. It reports false when nothing may be deleted.
+func (w *writer) makeRoom() bool {
+	if !w.r.opts.DropOldest {
+		return false
+	}
+	entries, err := os.ReadDir(w.r.dir)
+	if err != nil {
+		return false
+	}
+	type old struct {
+		path  string
+		at    time.Time
+		bytes int64
+	}
+	var episodes []old
+	for _, entry := range entries {
+		path := filepath.Join(w.r.dir, entry.Name())
+		info, err := entry.Info()
+		if err != nil || !entry.IsDir() || path == w.episode {
+			continue
+		}
+		size, _ := dirBytes(path)
+		episodes = append(episodes, old{path, info.ModTime(), size})
+	}
+	sort.Slice(episodes, func(i, j int) bool { return episodes[i].at.Before(episodes[j].at) })
+	open := int64(0)
+	if w.count != nil {
+		open = w.count.n
+	}
+	for _, episode := range episodes {
+		if w.used+open < w.r.opts.MaxBytes*9/10 {
+			break
+		}
+		if os.RemoveAll(episode.path) != nil {
+			return false
+		}
+		w.used -= episode.bytes
+		w.r.opts.Logf("policy record budget: deleted oldest episode %s", filepath.Base(episode.path))
+	}
+	return w.used+open < w.r.opts.MaxBytes
+}
+
 func (w *writer) openSegment() error {
-	if w.used >= w.r.opts.MaxBytes {
+	if w.header.Segment == 0 && w.used >= w.r.opts.MaxBytes && !w.makeRoom() {
 		w.header = nil
 		return errBudget
 	}
@@ -432,7 +484,7 @@ func (w *writer) finishEpisode(reason string) {
 	if w.gap != 0 {
 		_ = w.emit(Gap{T: "gap", FromTick: w.last, ToTick: w.last, Reason: "queue_full", Dropped: w.gap})
 	}
-	_ = w.emit(End{T: "end", Reason: reason, Rows: w.rows, Complete: reason != "budget" && w.gap == 0})
+	_ = w.emit(End{T: "end", Reason: reason, Rows: w.rows, Complete: reason != "budget" && w.gap == 0, Result: w.signals})
 	w.closeSegment()
 	w.header = nil
 }

@@ -65,6 +65,7 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyRecordRoot string
 	var policyRecordMaxBytes int64
 	var policyRecordRaw bool
+	var policyRecordFull string
 	command := &cobra.Command{
 		Use: "play <name|guid>", Short: "Enter the world and serve a local gameplay RPC API",
 		Long: `Enter the world as the selected character. This creates a persistent connection with the world server and exposes a
@@ -115,6 +116,9 @@ local RPC API for gameplay actions.`,
 					}
 					policyRecordMaxBytes = parsed
 				}
+			}
+			if policyRecordFull != "stop" && policyRecordFull != "drop-oldest" {
+				return errors.New("--policy-record-full must be stop or drop-oldest")
 			}
 			if policyRecordMaxBytes < 0 {
 				return errors.New("--policy-record-max-bytes must not be negative")
@@ -198,7 +202,7 @@ local RPC API for gameplay actions.`,
 			defer func() { result = errors.Join(result, session.Close()) }()
 			if policy.File != "" {
 				if recordRoot != "" {
-					runtime.SetPolicyRecord(policyrecord.Options{Root: recordRoot, MaxBytes: policyRecordMaxBytes, Raw: policyRecordRaw})
+					runtime.SetPolicyRecord(policyrecord.Options{Root: recordRoot, MaxBytes: policyRecordMaxBytes, Raw: policyRecordRaw, DropOldest: policyRecordFull == "drop-oldest"})
 				}
 				if err := runtime.StartObservedPolicyWithOptions(ctx, source, policy.Observation, behavior.SessionOptions{ExecutionLimit: policy.ExecutionLimit, ValueBytes: policy.ValueBytes, SourceBytes: policy.SourceBytes}, policy.Context...); err != nil {
 					return err
@@ -220,8 +224,9 @@ local RPC API for gameplay actions.`,
 		"Total bytes across all 64 MiB segments of the live capture (path, path.1, path.2, ...); 0 uses 1 GiB (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES)")
 	command.Flags().StringVar(&policyRecordRoot, "policy-record", "", "Record policy training rows (observation, action, outcome) under this private directory; off when empty (env: AGENT_WOW_POLICY_RECORD)")
 	command.Flags().Int64Var(&policyRecordMaxBytes, "policy-record-max-bytes", 0,
-		"Compressed byte budget for this character's recordings; recording stops when reached; 0 uses 2 GiB (env: AGENT_WOW_POLICY_RECORD_MAX_BYTES)")
+		"Compressed byte budget for this character's recordings; no new episode starts once it is reached; 0 uses 2 GiB (env: AGENT_WOW_POLICY_RECORD_MAX_BYTES)")
 	command.Flags().BoolVar(&policyRecordRaw, "policy-record-raw", true, "Also record every raw policy event, which exact replay needs")
+	command.Flags().StringVar(&policyRecordFull, "policy-record-full", "stop", "At the byte budget: stop (finish the open episode, start no new one) or drop-oldest (delete the oldest whole episodes to make room)")
 	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
 }

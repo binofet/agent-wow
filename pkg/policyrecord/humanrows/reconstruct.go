@@ -2,6 +2,7 @@ package humanrows
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -150,6 +151,8 @@ type rebuild struct {
 	selfPos     *[3]float64 // observer's own pose from its written movement
 	settleLater map[string]deferred
 	omitted     int // units seen this tick with no free slot
+	held        *heldRow
+	alive       *bool
 }
 
 // Reconstruct replays the capture through the world decoder and writes one
@@ -236,7 +239,7 @@ func (r *rebuild) begin(header captureHeader, at time.Time) {
 	r.episode, r.start, r.next, r.tickIndex = snapshot.GetVisitRevision(), at, at.Add(r.tick), 0
 	r.units, r.spellSlot = policyrecord.NewUnitSlots(policyrecord.DefaultUnitSlots), policyrecord.NewSpellSlots()
 	r.queue, r.pending, r.last, r.issued = nil, map[uint32]string{}, nil, map[string]policyrecord.Last{}
-	r.prevFace, r.prevTgt, r.jumped = nil, 0, false
+	r.prevFace, r.prevTgt, r.jumped, r.held, r.alive = nil, 0, false, nil, nil
 	r.auras, r.casts = map[uint64]map[uint8]auraSlot{}, map[uint64]casting{}
 	r.result.Episodes++
 	subject := strconv.FormatUint(r.opts.Subject, 10)
@@ -355,6 +358,17 @@ func (r *rebuild) observe(p capturePacket) {
 			} else {
 				r.auras[target][slot.Index] = auraSlot{slot: slot, at: r.now}
 			}
+		}
+	case opcode.SMSGPartykilllog:
+		if event := buddyworld.DecodeCombatEvent(p.Opcode, p.Payload, r.observer); event != nil && !event.GetMalformed() &&
+			event.GetSourceGuid() == subject && r.episode != 0 {
+			r.recorder.Write(policyrecord.Signal{T: "signal", Tick: r.tickIndex, Kind: "kill", Slot: r.lookup(event.GetTargetGuid())})
+		}
+	case opcode.SMSGUpdateWorldState:
+		// Battleground scores and flag states arrive as world states.
+		if len(p.Payload) >= 8 && r.episode != 0 {
+			r.recorder.Write(policyrecord.Signal{T: "signal", Tick: r.tickIndex, Kind: "world_state",
+				ID: binary.LittleEndian.Uint32(p.Payload), Value: int64(binary.LittleEndian.Uint32(p.Payload[4:]))})
 		}
 	case opcode.MSGMoveJump:
 		if guid, _ := movementinfo.CanonicalMover(p.Payload); guid == subject {
@@ -566,7 +580,8 @@ func (r *rebuild) emit(header captureHeader) {
 		}
 		r.hidden++
 		r.result.HiddenTicks++
-		r.queue, r.jumped, r.prevFace = nil, false, nil
+		// The open row cannot be completed: what the subject did is unseen.
+		r.queue, r.jumped, r.prevFace, r.held = nil, false, nil, nil
 		r.settleLater = map[string]deferred{}
 		return
 	}
@@ -621,6 +636,8 @@ func (r *rebuild) emit(header captureHeader) {
 
 	o.Self = r.player(0, subject, nil, at)
 	origin := o.Self.Pos
+	// The keys held, and the turn made, during the interval that just ended.
+	var interval *policyrecord.Keys
 	if subject.GetMovementFlagsKnown() {
 		flags := subject.GetMovementFlags()
 		keys := &policyrecord.Keys{Jump: r.jumped}
@@ -637,9 +654,21 @@ func (r *rebuild) emit(header captureHeader) {
 		if r.prevFace != nil && o.Self.Facing != nil {
 			keys.Turn = round(math.Remainder(*o.Self.Facing-*r.prevFace, 2*math.Pi))
 		}
-		o.Self.Keys = keys
+		interval = keys
 	}
+	// What the body is holding as this tick starts is an input to it.
+	o.Self.Keys = interval
 	r.prevFace, r.jumped = o.Self.Facing, false
+	if alive := o.Self.Alive; alive != nil {
+		if r.alive != nil && *r.alive != *alive {
+			kind := "death"
+			if *alive {
+				kind = "revive"
+			}
+			r.recorder.Write(policyrecord.Signal{T: "signal", Tick: r.tickIndex, Kind: kind, Slot: ptr(0)})
+		}
+		r.alive = alive
+	}
 	if observer.GetPresent() {
 		if slot := r.lookup(observer.GetGuid()); slot != nil {
 			u := r.player(*slot, observer, origin, at)
@@ -681,10 +710,37 @@ func (r *rebuild) emit(header captureHeader) {
 	}
 	o.Last = r.last
 	o.Known = policyrecord.Known{UnitsComplete: ptr(false), Spellbook: "partial", Zones: ptr(snapshot.GetGroundEffectsSupported() && !snapshot.GetGroundEffectsOverflow()),
-		UnitsOmitted: r.omitted, Estimated: []string{"act.button"}, Viewpoint: "observer", ObserverDist: o.Known.ObserverDist}
+		UnitsOmitted: r.omitted, Viewpoint: "observer", ObserverDist: o.Known.ObserverDist}
 
-	action := policyrecord.Action{Button: policyrecord.Button{Kind: "none"}, Target: policyrecord.Target{Kind: "keep"}, Move: policyrecord.Move{Keys: o.Self.Keys}}
-	row := &policyrecord.Row{T: "row", Tick: r.tickIndex, TMs: tMs, UnixMs: at.UnixMilli(), Source: r.opts.Source, Obs: o}
+	for _, slot := range append(r.units.Drain(), r.spellSlot.Drain()...) {
+		r.recorder.Write(slot)
+	}
+	// Ordering rule: a row's observation is the world at the start of its
+	// tick, and its action is what the subject was seen to do during the tick.
+	// So the observation built now completes the previous row and opens the
+	// next; no effect of a press can appear in the observation it is paired
+	// with.
+	if held := r.held; held != nil {
+		r.finish(held, interval, subject)
+	}
+	r.held = &heldRow{obs: o, unixMs: at.UnixMilli()}
+	if subject.GetTargetKnown() {
+		r.held.target, r.held.targetKnown = subject.GetTargetGuid(), true
+	}
+}
+
+type heldRow struct {
+	obs         *policyrecord.Observation
+	unixMs      int64
+	target      uint64
+	targetKnown bool
+}
+
+// finish writes the row whose tick has just ended.
+func (r *rebuild) finish(held *heldRow, keys *policyrecord.Keys, subject *worldv1.PlayerState) {
+	action := policyrecord.Action{Button: policyrecord.Button{Kind: "none"}, Target: policyrecord.Target{Kind: "keep"}, Move: policyrecord.Move{Keys: keys}}
+	row := &policyrecord.Row{T: "row", Tick: held.obs.Tick, TMs: held.obs.TMs, UnixMs: held.unixMs, Source: r.opts.Source, Obs: held.obs,
+		Estimated: []string{"act.button"}}
 	var settle *deferred
 	if len(r.queue) != 0 {
 		next := r.queue[0]
@@ -696,24 +752,17 @@ func (r *rebuild) emit(header captureHeader) {
 		case next.target != 0:
 			action.Target = policyrecord.Target{Kind: "unit", Slot: r.lookup(next.target)}
 		}
-		label := next.button.Kind
-		r.issued[next.id] = policyrecord.Last{Tick: r.tickIndex, ActionID: next.id, Button: label}
+		r.issued[next.id] = policyrecord.Last{Tick: row.Tick, ActionID: next.id, Button: next.button.Kind}
 		r.result.Presses++
 		if later, ok := r.settleLater[next.id]; ok {
 			settle = &later
 			delete(r.settleLater, next.id)
 		}
-	} else if target := subject.GetTargetGuid(); subject.GetTargetKnown() && target != r.prevTgt && target != 0 {
+	} else if target := subject.GetTargetGuid(); subject.GetTargetKnown() && held.targetKnown && target != held.target && target != 0 {
 		// A selection change with no press this tick.
 		action.Target = policyrecord.Target{Kind: "unit", Slot: r.lookup(target)}
 	}
-	if subject.GetTargetKnown() {
-		r.prevTgt = subject.GetTargetGuid()
-	}
 	row.Act = action
-	for _, slot := range append(r.units.Drain(), r.spellSlot.Drain()...) {
-		r.recorder.Write(slot)
-	}
 	r.recorder.Write(row)
 	r.result.Rows++
 	if settle != nil {

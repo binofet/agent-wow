@@ -68,17 +68,21 @@ func TestReconstructReplaysARealCaptureIntoRows(t *testing.T) {
 	// Rows say whose eyes they come through, and a spell press names both its
 	// episode slot and its spell ID.
 	episodes, _ := policyrecord.Episodes(root)
-	var press, moving map[string]any
+	var press, moving, after map[string]any
 	for _, episode := range episodes {
 		if _, err := policyrecord.ReadEpisode(episode, func(_ int, record map[string]any) error {
 			if record["t"] != "row" {
 				return nil
 			}
+			if moving != nil && after == nil {
+				after = record
+			}
 			act := record["act"].(map[string]any)
 			if button := act["button"].(map[string]any); button["kind"] == "spell" && press == nil {
 				press = record
 			}
-			if keys, _ := act["move"].(map[string]any)["keys"].(map[string]any); keys != nil && keys["fwd"] == float64(1) && moving == nil {
+			held, _ := record["obs"].(map[string]any)["self"].(map[string]any)["keys"].(map[string]any)
+			if keys, _ := act["move"].(map[string]any)["keys"].(map[string]any); keys != nil && keys["fwd"] == float64(1) && held["fwd"] == float64(0) && moving == nil {
 				moving = record
 			}
 			return nil
@@ -86,7 +90,7 @@ func TestReconstructReplaysARealCaptureIntoRows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if press == nil || moving == nil {
+	if press == nil || moving == nil || after == nil {
 		t.Fatal("no spell press or forward-key row in the slice")
 	}
 	observation := press["obs"].(map[string]any)
@@ -96,8 +100,16 @@ func TestReconstructReplaysARealCaptureIntoRows(t *testing.T) {
 		button["slot"] == nil || button["id"] == float64(0) || press["action_id"] == nil || press["source"] != "human" {
 		t.Fatalf("press row %v", press)
 	}
-	if self := moving["obs"].(map[string]any)["self"].(map[string]any); self["moving"] != true {
-		t.Fatalf("forward key without movement %v", self)
+	// Ordering: the row in which the forward key goes down still observes a
+	// standing body; the movement appears in the next row's observation. An
+	// action's effect never sits in the observation it is paired with.
+	before, next := moving["obs"].(map[string]any)["self"].(map[string]any), after["obs"].(map[string]any)["self"].(map[string]any)
+	if before["moving"] != false || next["moving"] != true || next["keys"].(map[string]any)["fwd"] != float64(1) ||
+		after["tick"].(float64) != moving["tick"].(float64)+1 {
+		t.Fatalf("key press row %v then %v", before, next)
+	}
+	if estimated, _ := press["estimated"].([]any); len(estimated) != 1 || estimated[0] != "act.button" {
+		t.Fatalf("row-level estimate marker %v", press["estimated"])
 	}
 }
 

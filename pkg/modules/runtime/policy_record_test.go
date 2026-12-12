@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +11,9 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -35,13 +39,13 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 	}
 	defer m.cancel()
 	const creature = uint64(17379391032182243329)
-	alive := true
+	alive, selfAlive := true, true
 	conn, err := grpc.NewClient("passthrough:///record", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
 		if method == actionsv1.BuddyActions_EncounterObservation_FullMethodName {
 			mergeLivenessReply(reply, &actionsv1.EncounterObservationResponse{SessionId: "record", SelfGuid: 4, VisitId: 7, HostRequested: proto.Bool(true),
 				MapId: proto.Uint32(429), SpellbookKnown: true, NearbyCreaturesComplete: true,
 				Players: map[string]*actionsv1.EncounterPlayer{
-					"4": {Guid: 4, Present: true, HealthKnown: true, Health: 900, MaxHealth: 1000, PositionKnown: true, X: 10, Y: 20, Z: 3, ClassKnown: true, ClassId: 8},
+					"4": {Guid: 4, Present: true, AliveKnown: true, Alive: proto.Bool(selfAlive), HealthKnown: true, Health: 900, MaxHealth: 1000, PositionKnown: true, X: 10, Y: 20, Z: 3, ClassKnown: true, ClassId: 8},
 					"3": {Guid: 3, Present: true, PositionKnown: true, X: 13, Y: 24, Z: 3},
 				},
 				Targets: map[string]*actionsv1.EncounterCreature{
@@ -60,6 +64,14 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 	for _, inst := range m.instances {
 		inst.conn = conn
 	}
+	// The body's own last written movement packet: running forward.
+	moving, err := movementinfo.MoverFrame(4, movementinfo.Info{Flags: 1, X: 10, Y: 20, Z: 3, Orientation: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.session.OwnMovementReport = func() *modv1.WorldPacket {
+		return &modv1.WorldPacket{Opcode: uint32(opcode.MSGMoveStartForward), Payload: moving}
+	}
 	root := t.TempDir()
 	m.SetPolicyRecord(policyrecord.Options{Root: root, Raw: true})
 	p, err := m.StartPolicy(ctx, `local s={n=0};return {
@@ -70,6 +82,7 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
      targets={mask=2,objectGuid="17379391032182243329"}},internalState={phase="opening"}} end
   if s.n==3 then return {action={capability="approach_target",sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,targetGuid="17379391032182243329",rangeYards=28}} end
   if s.n==4 then return {action={capability="not_a_capability"}} end
+  if s.n==5 then return {followFormation={leaderGuid="3"}} end
   return {} end,
  export_state=function()return {version=1,data=s}end,import_state=function(c)s=c.data;return true end}`)
 	if err != nil {
@@ -79,6 +92,18 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		// A refused or failed action still completes its tick.
 		_ = p.stepObservation(ctx, "record", feeds)
+		if i == 0 {
+			// Another actor on the RPC port moves the body and reads its status.
+			if _, err = m.InvokeJSON(ctx, "buddy-actions.follow", json.RawMessage(`{"enabled":true}`)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = m.InvokeJSON(ctx, "buddy-actions.status", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 2 {
+			selfAlive = false // the body is seen dead from the fourth tick
+		}
 	}
 	p.close()
 
@@ -106,6 +131,13 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 		t.Fatalf("coverage=%v events=%v", report.Coverage, report.Events)
 	}
 
+	// Exact own movement keys on every row, the other actor's mutation (not
+	// its read), the standing follow output and the body's death.
+	if report.Coverage["self.keys"] != 5 || len(report.HostCalls) != 1 || report.HostCalls["buddy-actions.follow"] != 1 ||
+		report.Intents["follow"] != 1 || report.Intents["standing:follow_formation"] != 1 || report.Signals["death"] != 1 {
+		t.Fatalf("keys=%d host=%v intents=%v signals=%v", report.Coverage["self.keys"], report.HostCalls, report.Intents, report.Signals)
+	}
+
 	// The spell press row carries the slot of spell 133, the creature's unit
 	// slot, the policy's internal-state blob and the exact Lua action.
 	episodes, _ := policyrecord.Episodes(root)
@@ -114,6 +146,11 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 	if _, err = policyrecord.ReadEpisode(episodes[0], func(_ int, record map[string]any) error {
 		if record["t"] == "row" && record["action_id"] != nil && press == nil {
 			press = record
+			keys := record["obs"].(map[string]any)["self"].(map[string]any)["keys"].(map[string]any)
+			calls, _ := record["host_calls"].([]any)
+			if keys["fwd"] != float64(1) || len(calls) != 1 || calls[0] != "buddy-actions.follow" {
+				t.Fatalf("second row keys %v host calls %v", keys, calls)
+			}
 		}
 		if record["t"] == "event" && record["kind"] == "encounter_observation" {
 			raw, _ = record["value"].(map[string]any)

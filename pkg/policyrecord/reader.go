@@ -133,6 +133,9 @@ type Report struct {
 	Coverage     map[string]uint64 // field -> rows (or unit entries) where known
 	UnitEntries  uint64
 	Events       map[string]uint64
+	Signals      map[string]uint64
+	HostCalls    map[string]uint64
+	HostRows     uint64 // rows with a host call since the previous row
 	Gaps         uint64
 	Dropped      uint64
 	Truncated    int
@@ -164,7 +167,7 @@ func Validate(root string) (*Report, error) {
 	}
 	r := &Report{BySource: map[string]uint64{}, Buttons: map[string]uint64{}, Targets: map[string]uint64{}, Intents: map[string]uint64{},
 		Outcomes: map[string]uint64{}, NotSent: map[string]uint64{}, Failures: map[string]uint64{}, Coverage: map[string]uint64{},
-		Events: map[string]uint64{}, Ends: map[string]uint64{}}
+		Events: map[string]uint64{}, Ends: map[string]uint64{}, Signals: map[string]uint64{}, HostCalls: map[string]uint64{}}
 	var deltas []int64
 	for _, dir := range episodes {
 		r.Episodes++
@@ -216,6 +219,12 @@ func Validate(root string) (*Report, error) {
 				if record["delta_unresolved"] == true {
 					r.problem("%s event %v has an unresolvable delta", filepath.Base(dir), record["seq"])
 				}
+			case "signal":
+				kind, _ := record["kind"].(string)
+				r.Signals[kind]++
+			case "host":
+				method, _ := record["method"].(string)
+				r.HostCalls[method]++
 			case "gap":
 				r.Gaps++
 				dropped, _ := num(record["dropped"])
@@ -363,6 +372,12 @@ func (r *Report) row(episode string, record map[string]any, units, spells map[in
 	if move["keys"] != nil {
 		r.KeysKnown++
 	}
+	for _, standing := range list(move["standing"]) {
+		r.Intents["standing:"+fmt.Sprint(standing)]++
+	}
+	if len(list(record["host_calls"])) != 0 {
+		r.HostRows++
+	}
 	if id, _ := record["action_id"].(string); id != "" {
 		r.Presses++
 		if capability, _ := obj(action["raw"])["capability"].(string); capability != "" {
@@ -433,6 +448,11 @@ func (r *Report) Print(w io.Writer) {
 			fmt.Fprintf(w, "  %-34s %8d  %5.1f%%\n", "self."+field, 0, 0.0)
 		}
 	}
+	section("result signals", r.Signals, 0)
+	if len(r.HostCalls) != 0 {
+		fmt.Fprintf(w, "\nrows preceded by a call from another actor %d  %.1f%%\n", r.HostRows, pct(r.HostRows, r.Rows))
+	}
+	section("calls from other actors, by method", r.HostCalls, 0)
 	section("raw events", r.Events, 0)
 	section("episode ends", r.Ends, 0)
 	fmt.Fprintf(w, "\ngaps %d (ticks or records lost %d)  episodes without a clean end %d\n", r.Gaps, r.Dropped, r.Truncated)

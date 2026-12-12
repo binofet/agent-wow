@@ -78,6 +78,7 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 			return errors.New("movement points advisory output contains gameplay or unrelated fields")
 		}
 	}
+	p.recordAdvisory(decision)
 	visitText, _ := observed["visitId"].(string)
 	visit, parseErr := strconv.ParseUint(visitText, 10, 64)
 	if parseErr != nil || visit == 0 || strconv.FormatUint(visit, 10) != visitText {

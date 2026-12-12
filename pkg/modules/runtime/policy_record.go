@@ -4,11 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
+	"github.com/agent-wow/agent-wow/pkg/movementinfo"
+	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 )
 
@@ -29,18 +35,126 @@ type policyTick struct {
 }
 
 type policyRecording struct {
-	mu       sync.Mutex
-	opts     policyrecord.Options
-	recorder *policyrecord.Recorder
-	body     string
-	encoder  *policyrecord.Encounter
-	episode  string
-	revision string
-	tick     uint64
-	startMs  int64
-	issued   map[string]policyrecord.Last // action id -> tick and button
-	last     *policyrecord.Last
-	command  *policyrecord.Order
+	mu        sync.Mutex
+	opts      policyrecord.Options
+	recorder  *policyrecord.Recorder
+	body      string
+	encoder   *policyrecord.Encounter
+	episode   string
+	revision  string
+	tick      uint64
+	startMs   int64
+	issued    map[string]policyrecord.Last // action id -> tick and button
+	last      *policyrecord.Last
+	command   *policyrecord.Order
+	hostCalls []string // methods other callers invoked since the previous row
+	ownFrame  string   // the body's last written movement packet seen
+	ownFacing *float64
+	alive     *bool
+}
+
+const hostCallParamBytes = 4 << 10
+
+// recordHostCall notes a module call made by something other than the
+// recorded policy (a Python host or a tool on the JSON-RPC port). Those calls
+// act on the body without passing through the policy's decision, so the rows
+// around them must say so. The module manifest says which methods only read
+// or query; every other call is kept, including one with no declared effect.
+func (m *Manager) recordHostCall(method, effect string, params []byte, callErr error) {
+	if effect == moddisc.EffectRead || effect == moddisc.EffectQuery {
+		return
+	}
+	m.mu.Lock()
+	host := m.policy
+	m.mu.Unlock()
+	if host == nil || host.recording == nil || host.recording.recorder.Stopped() {
+		return
+	}
+	r := host.recording
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.episode == "" {
+		return
+	}
+	call := policyrecord.HostCall{T: "host", Tick: r.tick, Source: "host:jsonrpc", Method: method}
+	if len(params) <= hostCallParamBytes && json.Valid(params) {
+		call.Params = append(json.RawMessage(nil), params...)
+	}
+	if callErr != nil {
+		call.Error = callErr.Error()
+		if len(call.Error) > 512 {
+			call.Error = call.Error[:512]
+		}
+	}
+	r.recorder.Write(call)
+	for _, seen := range r.hostCalls {
+		if seen == method {
+			return
+		}
+	}
+	if len(r.hostCalls) < 32 {
+		r.hostCalls = append(r.hostCalls, method)
+	}
+}
+
+// recordAdvisory keeps the second, between-tick decision the movement-points
+// pass makes while a dispatch is in flight. Its output can only carry standing
+// geometry, never an action.
+func (p *SessionPolicy) recordAdvisory(decision behavior.Decision) {
+	r := p.recording
+	if r == nil || r.recorder.Stopped() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.episode == "" {
+		return
+	}
+	record := map[string]any{"t": "advisory", "tick": r.tick, "kind": "movement_points", "clock": decision.Clock}
+	standing := []string{}
+	for key := range decision.Output {
+		standing = append(standing, key)
+	}
+	sort.Strings(standing)
+	record["keys"] = standing
+	if r.opts.Raw {
+		if encoded, err := json.Marshal(decision.Output); err == nil {
+			record["output"] = json.RawMessage(encoded)
+		}
+	}
+	r.recorder.Write(record)
+}
+
+// ownKeys reads the body's own last written movement packet: the exact
+// movement keys it is holding, as a human client's packets would show them.
+func (p *SessionPolicy) ownKeys(r *policyRecording, frame *modv1.WorldPacket) *policyrecord.Keys {
+	self, _ := strconv.ParseUint(p.body, 10, 64)
+	if frame == nil {
+		return nil
+	}
+	info, ok := movementinfo.OwnFrame(frame.GetPayload(), self)
+	if !ok {
+		return nil
+	}
+	keys := &policyrecord.Keys{}
+	if info.Flags&0x1 != 0 {
+		keys.Fwd = 1
+	} else if info.Flags&0x2 != 0 {
+		keys.Fwd = -1
+	}
+	if info.Flags&0x4 != 0 {
+		keys.Strafe = -1
+	} else if info.Flags&0x8 != 0 {
+		keys.Strafe = 1
+	}
+	facing := float64(info.Orientation)
+	if r.ownFacing != nil {
+		keys.Turn = math.Round(math.Remainder(facing-*r.ownFacing, 2*math.Pi)*1000) / 1000
+	}
+	identity := strconv.FormatUint(uint64(frame.GetOpcode()), 10) + ":" + string(frame.GetPayload())
+	keys.Jump = frame.GetOpcode() == opcode.MSGMoveJump && identity != r.ownFrame
+	r.ownFacing, r.ownFrame = &facing, identity
+	return keys
 }
 
 // SetPolicyRecord enables recording for the policy started afterwards. It is
@@ -157,6 +271,13 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 	}
 	status := p.vm.Status()
 	source := p.source // guarded by advance, held by every caller
+	p.manager.mu.Lock()
+	report := p.manager.session.OwnMovementReport
+	p.manager.mu.Unlock()
+	var frame *modv1.WorldPacket
+	if report != nil {
+		frame = report()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.episode == "" {
@@ -170,6 +291,20 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 	tMs := decision.Clock.MonotonicMs - r.startMs
 	observation, slots := r.encoder.Observe(tick.cycle, tMs, tick.observation)
 	observation.Last = r.last
+	// The keys held as the tick starts. The keys a decision leads to are the
+	// next row's: act.move.keys of tick t is obs.self.keys of tick t+1.
+	observation.Self.Keys = p.ownKeys(r, frame)
+	// The body's own death and revival, for the result summary.
+	if alive := observation.Self.Alive; alive != nil {
+		if r.alive != nil && *r.alive != *alive {
+			kind := "death"
+			if *alive {
+				kind = "revive"
+			}
+			r.recorder.Write(policyrecord.Signal{T: "signal", Tick: tick.cycle, Kind: kind, Slot: new(int)})
+		}
+		r.alive = alive
+	}
 	if r.command != nil {
 		if observation.Orders == nil {
 			observation.Orders = &policyrecord.Orders{}
@@ -181,8 +316,18 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 	for _, slot := range append(slots, spellSlots...) {
 		r.recorder.Write(slot)
 	}
+	// Movement the decision asks for beside its one action.
+	for _, standing := range [][2]string{{"followFormation", "follow_formation"}, {"portalCatchup", "portal_catchup"}, {"movementPoints", "movement_points"}} {
+		if _, ok := decision.Output[standing[0]].(map[string]any); ok {
+			canonical.Move.Standing = append(canonical.Move.Standing, standing[1])
+		}
+	}
+	if canonical.Move.Intent != nil && canonical.Move.Intent.Kind == "keep" && len(canonical.Move.Standing) != 0 && canonical.Move.Standing[0] != "movement_points" {
+		canonical.Move.Intent = &policyrecord.Intent{Kind: "follow"}
+	}
 	row := &policyrecord.Row{T: "row", Tick: tick.cycle, TMs: tMs, UnixMs: decision.Clock.UnixMs, Source: "lua:" + status.Revision,
-		Obs: observation, Act: canonical, ActionID: actionID, Seqs: tick.sequences, Clock: decision.Clock}
+		Obs: observation, Act: canonical, ActionID: actionID, Seqs: tick.sequences, Clock: decision.Clock, HostCalls: r.hostCalls}
+	r.hostCalls = nil
 	if state, ok := decision.Output["internalState"]; ok {
 		if encoded, err := json.Marshal(state); err == nil && len(encoded) <= policyrecord.MaxStateBytes {
 			row.State = encoded

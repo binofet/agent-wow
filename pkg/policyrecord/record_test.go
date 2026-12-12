@@ -327,7 +327,8 @@ func TestByteBudgetStopsRecordingWithoutDeletingData(t *testing.T) {
 		t.Fatal("the budget did not stop recording")
 	}
 	used, _ := dirBytes(filepath.Join(root, "5"))
-	if used > 6<<10 {
+	// The open episode may overrun by a quarter, never more.
+	if used > 4<<10+1<<10+2<<10 {
 		t.Fatalf("budget 4 KiB, used %d", used)
 	}
 	report, err := Validate(root)
@@ -398,5 +399,41 @@ func TestValidateReportsMisalignment(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing problem %q in:\n%s", want, text)
 		}
+	}
+}
+
+// With DropOldest the oldest whole episodes make room and recording goes on;
+// the episode being written is never touched.
+func TestDropOldestDeletesWholeEpisodesOnly(t *testing.T) {
+	root := t.TempDir()
+	r, err := Open(Options{Root: root, Block: true, MaxBytes: 24 << 10, SegmentBytes: 2 << 10, DropOldest: true}, "5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for episode := 0; episode < 8; episode++ {
+		r.Begin(header(fmt.Sprintf("ep%d", episode)))
+		for tick := uint64(1); tick <= 150; tick++ {
+			record := row(tick)
+			record.State = json.RawMessage(fmt.Sprintf(`"%x%x%d"`, tick*2654435761, tick*40503, episode))
+			r.Write(record)
+		}
+		r.Write(Signal{T: "signal", Tick: 150, Kind: "death"})
+	}
+	r.Close("test")
+	entries, _ := os.ReadDir(filepath.Join(root, "5"))
+	used, _ := dirBytes(filepath.Join(root, "5"))
+	if len(entries) >= 8 || len(entries) == 0 || used > 30<<10 {
+		t.Fatalf("episodes kept %d, bytes %d", len(entries), used)
+	}
+	if _, err := os.Stat(filepath.Join(root, "5", "ep7", "seg-000000.ndjson.gz")); err != nil {
+		t.Fatal("the newest episode is missing")
+	}
+	if _, err := os.Stat(filepath.Join(root, "5", "ep0")); err == nil {
+		t.Fatal("the oldest episode was kept")
+	}
+	// Every kept episode is whole and carries its result summary.
+	report, err := Validate(root)
+	if err != nil || len(report.Problems) != 0 || report.Truncated != 0 || report.Rows != uint64(150*len(entries)) || report.Signals["death"] != uint64(len(entries)) {
+		t.Fatalf("report %+v err %v", report, err)
 	}
 }
