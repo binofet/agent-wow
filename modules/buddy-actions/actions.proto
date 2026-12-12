@@ -1699,7 +1699,27 @@ message AreaTriggerOperation {
   agentwow.module.v1.TransportScope source_scope = 17;
 }
 
+// One press on one game object by exact GUID (a flag, a lever, a chest). The
+// harness writes one CMSG_GAMEOBJ_USE and reports the transport outcome. It
+// judges neither range nor state: Lua chose the press and the realm resolves it.
+message UseGameObjectRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 object_guid = 3;
+  // Caller's own identity for this press; repeated presses use distinct ids.
+  string request_id = 4;
+}
+message UseGameObjectResponse {
+  string request_id = 1;
+  uint64 object_guid = 2;
+  // WRITTEN: the packet reached the transport. UNKNOWN: the write outcome is
+  // not established and is never replayed by the harness.
+  string transport = 3;
+  string error = 4;
+  uint64 transport_writes = 5;
+}
 service BuddyActions {
+  rpc UseGameObject(UseGameObjectRequest) returns (UseGameObjectResponse);
   rpc AreaTriggerReference(AreaTriggerReferenceRequest) returns (AreaTriggerReferences);
   rpc NotifyAreaTrigger(NotifyAreaTriggerRequest) returns (AreaTriggerOperation);
   rpc AreaTriggerObservation(google.protobuf.Empty) returns (AreaTriggerOperation);
