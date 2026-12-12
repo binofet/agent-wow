@@ -272,6 +272,7 @@ func (s *Service) navigationStepResultLocked(ctx context.Context, path []positio
 			continue
 		}
 		step := math.Min(remaining, d)
+		from := p
 		p.o = float32(math.Atan2(float64(target.y-p.y), float64(target.x-p.x)))
 		fraction := float32(step / d)
 		p.x += (target.x - p.x) * fraction
@@ -288,7 +289,7 @@ func (s *Service) navigationStepResultLocked(ctx context.Context, path []positio
 			// checkpoint (about 4.8 yd/s on yard-spaced samples), well under
 			// the speed observers extrapolate, so the body lurched ahead and
 			// snapped back on every heartbeat.
-			if *index >= len(path) || !straightThrough(p, target, path[*index]) {
+			if *index >= len(path) || !straightThrough(from, target, path[*index]) {
 				break
 			}
 		}
