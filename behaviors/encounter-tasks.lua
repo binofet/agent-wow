@@ -1441,7 +1441,7 @@ end
 -- outside every observed creature's aggro range plus advance_clear_yards, to
 -- surveyed floor. The party follows the tank there natively.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,sight_candidates=32,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
     advance_yards=40,min_advance_yards=5,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_columns=8}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
@@ -1675,7 +1675,7 @@ local function floor_points(plan,obs,target,points,columns,limits)
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local out,c={},0
     for _,q in ipairs(points) do
-        if #out>=T.max_firing_points then break end
+        if #out>=T.sight_candidates then break end
         if not q.column then out[#out+1]=q
         else
             c=c+1
@@ -1975,7 +1975,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         for i,q in ipairs(cur.points or {}) do
             local r=cur.sight and cur.sight[i]
             local tested=type(r)=="table" and (r.error==nil or r.error=="")
-            if cur.sight and tested and r.clear~=true then blocked=blocked+1 else kept[#kept+1]=q end
+            if cur.sight and tested and r.clear~=true then blocked=blocked+1
+            elseif #kept<T.max_firing_points then kept[#kept+1]=q end
         end
         plan_note(plan,{event="sight_check",targetGuid=cur.targetGuid,points=#kept,blocked=blocked,error=cur.sightError})
         cur.points=#kept>0 and kept or nil
