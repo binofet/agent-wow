@@ -218,6 +218,52 @@ class OffscreenRecorderTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             prepare_prefix(work, runtime / "proton")
 
+    def test_streams_link_one_shared_prefix_and_keep_their_own_registry_and_user_folder(self):
+        runtime, shared = self.root / "proton", self.root / "shared-prefix"
+        wine_inf = self.runtime_wine_inf(runtime)
+        source = runtime / "files/share/default_pfx"
+        (source / "drive_c/windows/system32").mkdir(parents=True)
+        (source / "drive_c/users/steamuser").mkdir(parents=True)
+        (source / "drive_c/users/steamuser/profile.ini").write_text("template profile")
+        library = runtime / "files/lib/wine/x86_64-windows/kernel32.dll"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"synthetic runtime DLL")
+        (source / "drive_c/windows/system32/kernel32.dll").symlink_to("../../../../../lib/wine/x86_64-windows/kernel32.dll")
+        (source / "user.reg").write_text("WINE REGISTRY Version 2\n")
+        (source / "system.reg").write_text("WINE REGISTRY Version 2\n")
+        prefixes = []
+        for name in ("one", "two"):
+            (self.root / name / ".proton").mkdir(parents=True)
+            prepare_prefix(self.root / name, runtime / "proton", shared)
+            prefixes.append(self.root / name / ".proton/pfx")
+        first, second = prefixes
+        common = shared / "pfx/drive_c/windows/system32/kernel32.dll"
+        # The system tree is one read-only copy, distinct from the installed runtime.
+        self.assertTrue((first / "drive_c/windows").is_symlink())
+        self.assertEqual((first / "drive_c/windows/system32/kernel32.dll").stat().st_ino, common.stat().st_ino)
+        self.assertEqual((second / "drive_c/windows/system32/kernel32.dll").stat().st_ino, common.stat().st_ino)
+        self.assertNotEqual(common.stat().st_ino, library.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(common.stat().st_mode), 0o444)
+        # What Wine writes stays private and writable per stream.
+        for prefix in prefixes:
+            for private in ("user.reg", "system.reg", "drive_c/users/steamuser/profile.ini"):
+                path = prefix / private
+                self.assertFalse(path.is_symlink() or (prefix / "drive_c/users").is_symlink())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertIn('"Graphics"="null"', (prefix / "user.reg").read_text())
+            self.assertEqual((prefix / "dosdevices/c:").resolve(), prefix / "drive_c")
+            self.assertEqual((prefix / ".update-timestamp").read_text(), str(int(wine_inf.stat().st_mtime)))
+        (first / "user.reg").write_text("changed by one stream")
+        (first / "drive_c/users/steamuser/shader.cache").write_text("one stream's cache")
+        self.assertIn("Graphics", (second / "user.reg").read_text())
+        self.assertFalse((second / "drive_c/users/steamuser/shader.cache").exists())
+        self.assertNotIn("null", (shared / "pfx/user.reg").read_text())
+        # A changed runtime must not be mixed with the existing shared copy.
+        os.utime(wine_inf, ns=(1, 1))
+        (self.root / "three/.proton").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "different Proton runtime"):
+            prepare_prefix(self.root / "three", runtime / "proton", shared)
+
     def test_copied_prefix_timestamp_matches_runtime_recipe_not_stale_template(self):
         runtime, work = self.root / "proton", self.root / "work"
         wine_inf = self.runtime_wine_inf(runtime)

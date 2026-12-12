@@ -116,6 +116,9 @@ parser.add_argument("--render-device", help="select a Vulkan device by name subs
                                              "offscreen needs the exact NVIDIA device name and defaults to the RTX 4090")
 parser.add_argument("--shared-data", type=Path, metavar="DIR",
                     help="offscreen only: link game assets from one shared read-only copy instead of copying them per stream")
+parser.add_argument("--shared-prefix", type=Path, metavar="DIR",
+                    help="offscreen only: link the Wine prefix's Windows system files from one shared read-only copy; "
+                         "the stream keeps its own registry, drive mappings and user folder")
 parser.add_argument("--spool-dir", type=Path, metavar="NEW_DIR",
                     help="offscreen only: write the encoded video and audio here as a transient feed for a live tap "
                          "(dev/stream-director); nothing is finalized into the output root")
@@ -143,8 +146,8 @@ if args.camera_zoom_out is None:
     args.camera_zoom_out = 0 if DESKTOP else 10
 if args.render_device is not None and (args.render_backend != "dxvk" or not args.render_device.strip()):
     parser.error("--render-device requires --render-backend dxvk and a nonempty device name")
-if not OFFSCREEN and (args.shared_data is not None or args.spool_dir is not None):
-    parser.error("--shared-data and --spool-dir apply only to offscreen GPU recording")
+if not OFFSCREEN and (args.shared_data is not None or args.shared_prefix is not None or args.spool_dir is not None):
+    parser.error("--shared-data, --shared-prefix and --spool-dir apply only to offscreen GPU recording")
 if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
@@ -839,7 +842,8 @@ def record_gpu(env):
         active["video"].update(captureBackend="gpu", renderBackend="dxvk", renderDeviceFilter=device,
                                captureMode="unlimited_until_owned_stop", presentationSurface=False, rawCpuPixelTransfer=False)
         prepare(env, video)
-        gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG, device, spool)
+        gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG, device, spool,
+                         args.shared_prefix.resolve() if args.shared_prefix else None)
         gpu.stage(PROTON)
         renderer_env = gpu.renderer_environment(env, video)
 
