@@ -418,8 +418,10 @@ local function party_signal(o)
     elseif f[1]=="cc" and #f>=4 and guid(f[3]) and key_task_id(f[4]) and #f[4]<=24 then
         -- The leader orders a crowd control before a boss pull. Whoever's
         -- class has that technique takes it as an ordinary explicit control
-        -- request (the commands module ignores a technique the class lacks).
-        if encounter_commands then
+        -- request. The class registry knows every class's techniques, so
+        -- check this body's own class; nobody else walks at the add.
+        local own=encounter_classes and encounter_classes.for_player((o.players or {})[o.selfGuid])
+        if encounter_commands and own and type(own.controls)=="table" and own.controls[f[4]] then
             encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
                 value={task="control",id=sid,technique=f[4],targetGuid=f[3],maintain=true}},o)
             state.signalControl=sid
@@ -1831,7 +1833,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
     if obs.sessionId~=plan.sessionId or obs.selfGuid~=plan.selfGuid then plan_end(plan,"body_changed");return end
     if obs.visitId~=plan.visitId or obs.mapId~=plan.mapId then plan_end(plan,"visit_changed");return end
-    if self and self.aliveKnown==true and self.alive==false then plan_end(plan,"dead");return end
+    if self and self.aliveKnown==true and self.alive==false then
+        -- A dead leader's boss pull is over: once resurrected in place he
+        -- must not walk back at the boss on the old forced order.
+        if plan.kind=="boss_pull" and plan.current and plan.current.engagedAt and encounter_commands then
+            encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+                value={task="engage",id=plan.id,cancel=true}},obs)
+        end
+        plan_end(plan,"dead");return
+    end
     local cur=plan.current
     -- A finished child: read its own report, then decide.
     if plan.child and not (state.current and state.current.id==plan.child) and not (state.next and state.next.id==plan.child) then
@@ -2354,9 +2364,11 @@ local function stale_motion_stop(obs,frame,sequence,can_act)
     local now=frame.clock and frame.clock.monotonicMs
     local key=tostring(obs.sessionId)..":"..tostring(obs.selfGuid)..":"..tostring(obs.visitId)
     if nav.motionUnconfirmed~=true or not number(now) or not alive(self) or self.movementKnown~=true or self.moving==true or
-       type(frame.pending)~="table" or #frame.pending~=0 or not guid(obs.selfGuid) or not guid(obs.visitId) then
+       not guid(obs.selfGuid) or not guid(obs.visitId) then
         motion_watch={};return
     end
+    -- A press of its own still pending is the same episode, not a new one.
+    if type(frame.pending)~="table" or #frame.pending~=0 then return end
     if motion_watch.key~=key then motion_watch={key=key,since=now,count=0} end
     local w=motion_watch
     if not can_act or w.count>=M.tuning.motion_stop_max or now-w.since<M.tuning.motion_stop_after_ms or

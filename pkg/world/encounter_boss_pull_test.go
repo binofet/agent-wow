@@ -46,7 +46,16 @@ func TestBossPullOrdersControlThenEngages(t *testing.T) {
 // A follower whose class has the ordered technique takes the leader's order as
 // an explicit control request; the leader's done message withdraws it.
 func TestFollowerTakesTheLeadersControlOrder(t *testing.T) {
+	// A priest hears the same order and does not walk at the add.
+	priest, heard := newFallbackPolicyTest(t, ""), waitTaskObservation()
+	heard.Players["4"].ClassKnown, heard.Players["4"].ClassId = true, 5
+	heard.Party.Messages = []*actionsv1.PartyAddonMessage{{SenderGuid: fallbackLeader, Sequence: 1, Body: "cc|bp|" + fallbackGUID(fallbackNPC) + "|polymorph"}}
+	withFields(heard)
+	if c, _ := priest.decide(observeSparseEncounter(t, priest, heard)).Output["controlStatus"].(map[string]any); c != nil && c["requestId"] == "sig:bp" {
+		t.Fatalf("a class without the technique took the order: %+v", c)
+	}
 	p, obs := newFallbackPolicyTest(t, ""), waitTaskObservation()
+	obs.Players["4"].ClassKnown, obs.Players["4"].ClassId = true, 8
 	obs.Party.Messages = []*actionsv1.PartyAddonMessage{{SenderGuid: fallbackLeader, Sequence: 1, Body: "cc|bp|" + fallbackGUID(fallbackNPC) + "|polymorph"}}
 	withFields(obs)
 	out := p.decide(observeSparseEncounter(t, p, obs)).Output
@@ -107,5 +116,24 @@ export_state=function()return {version=1,data={}} end,import_state=function()ret
 	kept, _ := p.decide(observeSparseEncounter(t, p, leaderPlanObservation())).Output["kept"].(map[string]any)
 	if len(kept) != 2 || kept["other"] != float64(19) || kept["above"] != float64(19) {
 		t.Fatalf("want the boss and its mate released and the others kept: %+v", kept)
+	}
+}
+
+// A leader who dies in the boss fight and is resurrected in place must not
+// walk back at the boss on the old forced order.
+func TestBossPullEndsItsEngageWhenTheLeaderDies(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 11488
+	boss.X = o.Players["4"].X + 25
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "boss_pull", "id": "bp", "entry": 11488})
+	p.decide(observeSparseEncounter(t, p, o))
+	o.Players["4"].Alive = proto.Bool(false)
+	p.decide(observeSparseEncounter(t, p, o))
+	o.Players["4"].Alive = proto.Bool(true)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if e, _ := out["engageIntent"].(map[string]any); e != nil && e["active"] == true {
+		t.Fatalf("the engage order outlived the leader's death: %+v", e)
 	}
 }
