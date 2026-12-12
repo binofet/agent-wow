@@ -541,7 +541,7 @@ function M.on_event(event)
     elseif v.task=="cancel_plan" then
         local plan=state.plan
         if plan and (v.id==nil or v.id==plan.id) then
-            plan.abortReason="canceled";plan.stage="end"
+            plan.abortReason="canceled";plan.stage="end";plan.ownerEnded="canceled"
             if plan.current and plan.current.announced then
                 plan.pendingSignal={capability="send_party_message",fields={body="abort|"..plan.current.pullId}}
             end
@@ -567,6 +567,16 @@ function M.on_event(event)
             if state.next then state.retired[state.next.id]="superseded_before_start" end
             next_task.requested=state.observed
             state.next=next_task;state.inputError=nil
+            -- An owner's own travel order (not this plan's child) replaces the
+            -- plan: it ends where the owner sends the body, never back at its
+            -- old anchor, and still releases an announced party hold.
+            local plan=state.plan
+            if plan and destination_task(v.task) and plan.child~=next_task.id and not plan.ownerEnded then
+                plan.abortReason="superseded_by_owner_task";plan.stage="end";plan.ownerEnded=plan.abortReason
+                if plan.current and plan.current.announced then
+                    plan.pendingSignal={capability="send_party_message",fields={body="abort|"..plan.current.pullId}}
+                end
+            end
         end
     elseif task and (v.supersedes==task.id or task.parentId and v.supersedes==task.parentId) then finish(task,"superseded") end
     return true
@@ -1774,7 +1784,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 firingPoint=report.firingPoint,routeRefused=report.routeRefused,shotRefused=report.shotRefused,
                 contact=report.contact and true or nil,go=report.cast and report.cast.receipt and report.cast.receipt.serverCastGo})
             local go=report.contact or report.cast and report.cast.receipt and report.cast.receipt.serverCastGo==true
-            if reason=="dead" or reason=="body_changed" or reason=="visit_changed" or reason=="canceled" or reason=="superseded" then
+            if plan.ownerEnded then plan.stage="end"
+            elseif reason=="dead" or reason=="body_changed" or reason=="visit_changed" or reason=="canceled" or reason=="superseded" then
                 plan.abortReason="pull_"..tostring(reason)
                 if reason=="dead" or reason=="body_changed" or reason=="visit_changed" then plan_end(plan,plan.abortReason);return end
                 next_signal(plan,"end","send_party_message",{body="abort|"..cur.pullId})
@@ -1803,7 +1814,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local ended=plan.abortReason or plan.endReason or "complete"
     local home=position(self,obs.mapId)
     -- A finished plan first walks back to its anchor (below), unless it cannot.
-    if plan.stage=="end" and (not home or near(home,plan.anchor,T.home_yards)) then plan_end(plan,ended);return end
+    -- An owner-ended plan (cancel, or the owner's own travel order) ends where
+    -- the body stands.
+    if plan.stage=="end" and (plan.ownerEnded or not home or near(home,plan.anchor,T.home_yards)) then plan_end(plan,ended);return end
     if plan.stage=="fight" then
         if party_fighting(obs) or in_combat then cur.engaged=true;return wait("fighting_at_anchor") end
         if not cur.engaged and number(now) and number(cur.shotAt) and now-cur.shotAt<T.engage_wait_ms then return wait("waiting_for_pulled_enemy") end
@@ -2159,6 +2172,13 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         local planned=plan_step(plan,obs,frame,sequence,in_combat,can_act and not view.action)
         if planned then view=planned
         elseif not state.plan and state.lastPlan then view.status=with_plan(view.status,state.lastPlan) end
+    elseif plan and plan.ownerEnded and not (plan.child and (state.current and state.current.id==plan.child or state.next and state.next.id==plan.child)) then
+        -- The owner's task keeps the slot; the ended plan only sends its abort
+        -- on a decision that task leaves free, then is gone.
+        local planned=plan_step(plan,obs,frame,sequence,in_combat,can_act and not view.action)
+        if planned and planned.action then view=planned
+        elseif state.plan then view.status=with_plan(view.status,plan)
+        elseif state.lastPlan then view.status=with_plan(view.status,state.lastPlan) end
     elseif plan then view.status=with_plan(view.status,plan) end
     view.active=state.current~=nil or state.next~=nil or state.plan~=nil
     if state.current and state.current.kind=="wait_here" then

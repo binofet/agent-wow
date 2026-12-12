@@ -88,8 +88,8 @@ func lastTask(t *testing.T, out map[string]any) map[string]any {
 	return nil
 }
 
-// A plan that ends away from its anchor walks back before it ends.
-func TestLeaderPlanWalksHomeBeforeEnding(t *testing.T) {
+// A running plan whose body is away from its anchor walks back first.
+func TestLeaderPlanWalksBackToItsAnchor(t *testing.T) {
 	// The bundle with the instance-entry module, which runs go_to.
 	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
 	p.decide(observeSparseEncounter(t, p, o))
@@ -102,16 +102,10 @@ func TestLeaderPlanWalksHomeBeforeEnding(t *testing.T) {
 	settleSignal(t, p, d, behavior.ActionSettledUnverified)
 	p.decide(observeSparseEncounter(t, p, o))
 	o.Players["4"].X = 30 // somewhere else when the plan ends
-	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "away"})
-	d = p.decide(observeSparseEncounter(t, p, o))
-	if a, _ := d.Output["action"].(map[string]any); a == nil || a["body"] != "abort|away-1" {
-		t.Fatalf("want abort: %+v", d.Output)
-	}
-	settleSignal(t, p, d, behavior.ActionSettledUnverified)
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	plan := planOf(t, out)
 	if plan["result"] != nil || plan["phase"] != "returning_to_anchor" {
-		t.Fatalf("want a walk home before the plan ends: %+v", plan)
+		t.Fatalf("want a walk back to the anchor: %+v", plan)
 	}
 }
 
