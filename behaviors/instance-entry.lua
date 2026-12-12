@@ -154,7 +154,7 @@ function M.route_leg(task,op,r,waypoints)
     for i,row in ipairs(rows) do
         if type(row)~="table" then return nil,"route_waypoints_malformed" end
         local q={x=row.x==nil and 0 or row.x,y=row.y==nil and 0 or row.y,z=row.z==nil and 0 or row.z}
-        if not bounded_point(q) or i>1 and (distance2(q,points[i-1])>4.00001 or math.abs(q.z-points[i-1].z)>1.00001) then
+        if not bounded_point(q) or i>1 and (distance2(q,points[i-1])>4.00001 or q.z-points[i-1].z>1.00001 or points[i-1].z-q.z>1.60001) then
             return nil,"route_waypoints_malformed"
         end
         if i>1 then length=length+math.sqrt(distance2(q,points[i-1])) end

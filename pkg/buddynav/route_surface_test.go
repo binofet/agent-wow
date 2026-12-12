@@ -150,7 +150,7 @@ func TestLayerBoundResamplingStillRequiresPhysicalFloorRaysAndShallowWater(t *te
 			case "cliff":
 				backend.floorFn = func(q Point, h float32) (float32, error) {
 					if q.X > -8890 {
-						return h - 1.5, nil
+						return h - 1.9, nil
 					}
 					return h, nil
 				}
