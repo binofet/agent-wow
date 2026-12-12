@@ -328,6 +328,9 @@ func (r *Report) row(episode string, record map[string]any, units, spells map[in
 	if known["units_complete"] == true {
 		r.Coverage["known.units_complete"]++
 	}
+	if omitted, _ := num(known["units_omitted"]); omitted > 0 {
+		r.Coverage["known.units_omitted (rows)"]++
+	}
 	if known["spellbook"] == "full" {
 		r.Coverage["known.spellbook_full"]++
 	}
@@ -387,7 +390,8 @@ func sortedCounts(m map[string]uint64) []string {
 func (r *Report) Print(w io.Writer) {
 	fmt.Fprintf(w, "episodes %d  segments %d  compressed bytes %d  rows %d\n", r.Episodes, r.Segments, r.Bytes, r.Rows)
 	if r.Rows != 0 {
-		fmt.Fprintf(w, "bytes per row %d  tick interval ms: median %d, max %d\n", r.Bytes/int64(r.Rows), r.TickMsMedian, r.TickMsMax)
+		fmt.Fprintf(w, "bytes per row %d  unit entries per row %.1f  row interval ms: median %d, max %d\n",
+			r.Bytes/int64(r.Rows), float64(r.UnitEntries)/float64(r.Rows), r.TickMsMedian, r.TickMsMax)
 	}
 	section := func(title string, m map[string]uint64, total uint64) {
 		if len(m) == 0 {
@@ -431,7 +435,7 @@ func (r *Report) Print(w io.Writer) {
 	}
 	section("raw events", r.Events, 0)
 	section("episode ends", r.Ends, 0)
-	fmt.Fprintf(w, "\ngaps %d (records dropped %d)  episodes without a clean end %d\n", r.Gaps, r.Dropped, r.Truncated)
+	fmt.Fprintf(w, "\ngaps %d (ticks or records lost %d)  episodes without a clean end %d\n", r.Gaps, r.Dropped, r.Truncated)
 	if len(r.Problems) == 0 {
 		fmt.Fprintln(w, "alignment checks: ok")
 		return

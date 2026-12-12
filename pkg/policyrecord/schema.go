@@ -11,7 +11,7 @@ const (
 	SchemaVersion = 1
 	GameWotLK     = "wow-wotlk-12340"
 	// DefaultUnitSlots bounds the episode unit table, including slot 0.
-	DefaultUnitSlots = 64
+	DefaultUnitSlots = 128
 	// SlotReleaseMs is how long a unit stays absent before its slot is freed.
 	SlotReleaseMs = 30_000
 	// MaxStateBytes bounds the optional per-tick internal-state blob.
@@ -153,7 +153,9 @@ type Last struct {
 }
 
 type Known struct {
-	UnitsComplete *bool    `json:"units_complete,omitempty"`
+	UnitsComplete *bool `json:"units_complete,omitempty"`
+	// UnitsOmitted counts units seen this tick that got no slot (table full).
+	UnitsOmitted  int      `json:"units_omitted,omitempty"`
 	Spellbook     string   `json:"spellbook"` // full | partial | none
 	Zones         *bool    `json:"zones,omitempty"`
 	MarksComplete *bool    `json:"marks_complete,omitempty"`

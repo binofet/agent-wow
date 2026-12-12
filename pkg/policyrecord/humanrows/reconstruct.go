@@ -145,6 +145,7 @@ type rebuild struct {
 	casts       map[uint64]casting
 	selfPos     *[3]float64 // observer's own pose from its written movement
 	settleLater map[string]deferred
+	omitted     int // units seen this tick with no free slot
 }
 
 // Reconstruct replays the capture through the world decoder and writes one
@@ -395,6 +396,7 @@ func (r *rebuild) slot(guid uint64, tMs int64) *int {
 	if slot, ok := r.units.Assign(r.tickIndex, guid, tMs); ok {
 		return &slot
 	}
+	r.omitted++
 	return nil
 }
 
@@ -558,6 +560,7 @@ func (r *rebuild) emit(header captureHeader) {
 		return
 	}
 	r.flushHidden()
+	r.omitted = 0
 	tMs := at.Sub(r.start).Milliseconds()
 	o := &policyrecord.Observation{Tick: r.tickIndex, TMs: tMs, Units: []policyrecord.Unit{}, Spells: []policyrecord.Spell{}, Zones: []policyrecord.Zone{}}
 	if subject.GetMapKnown() {
@@ -657,7 +660,7 @@ func (r *rebuild) emit(header captureHeader) {
 	}
 	o.Last = r.last
 	o.Known = policyrecord.Known{UnitsComplete: ptr(false), Spellbook: "partial", Zones: ptr(snapshot.GetGroundEffectsSupported() && !snapshot.GetGroundEffectsOverflow()),
-		Estimated: []string{"act.button"}, Viewpoint: "observer", ObserverDist: o.Known.ObserverDist}
+		UnitsOmitted: r.omitted, Estimated: []string{"act.button"}, Viewpoint: "observer", ObserverDist: o.Known.ObserverDist}
 
 	action := policyrecord.Action{Button: policyrecord.Button{Kind: "none"}, Target: policyrecord.Target{Kind: "keep"}, Move: policyrecord.Move{Keys: o.Self.Keys}}
 	row := &policyrecord.Row{T: "row", Tick: r.tickIndex, TMs: tMs, UnixMs: at.UnixMilli(), Source: r.opts.Source, Obs: o}

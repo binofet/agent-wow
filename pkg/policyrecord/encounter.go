@@ -240,6 +240,7 @@ func (e *Encounter) Observe(tick uint64, tMs int64, raw map[string]any) (*Observ
 	for _, guid := range order {
 		if _, ok := e.Units.Assign(tick, guid, tMs); !ok {
 			complete = false
+			o.Known.UnitsOmitted++
 		}
 	}
 	e.Units.Sweep(tick, tMs)

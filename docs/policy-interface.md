@@ -245,6 +245,7 @@ Set-level knowledge that nulls cannot carry:
 | Field | Meaning | Source |
 |---|---|---|
 | `units_complete` | every unit the body's client had in view is listed | `nearbyCreaturesComplete` |
+| `units_omitted` | units seen this tick that got no slot | slot table full |
 | `spellbook` | `full`, `partial` (only abilities seen used), or `none` | `spellbookKnown`; `partial` for human rows |
 | `zones` | ground effects are tracked at all, and none were dropped | `groundEffectsSupported && !groundEffectsOverflow` |
 | `marks_complete` | absent marks are really absent | `party.raidTargets.complete` |
@@ -380,8 +381,10 @@ abilities are addressed by small integers that are stable for one episode.
 - A slot is released when its unit has been absent from the observation for
   30 s, or was observed dead and then absent. A released slot is reused only
   after every lower-numbered free slot.
-- Capacity is 64 unit slots. A unit seen when the table is full gets no slot,
-  is omitted from `units[]`, and `known.units_complete` is false for that tick.
+- Capacity is 128 unit slots (`unit_slots` in the header). A unit seen when the
+  table is full gets no slot and is omitted from `units[]`;
+  `known.units_complete` is false and `known.units_omitted` counts them for
+  that tick.
 - Every assignment and release is written as a `slot` record before the row
   that first depends on it. Replaying the `slot` records in file order gives the
   exact slot ↔ GUID map at every tick.
@@ -655,10 +658,13 @@ gameplay decision is involved.
    roughly 9 MB per body-hour; real play changes more fields per tick, so
    expect a small multiple of that.
 
-4. **Unit slot capacity and release.** Recommendation: **64 slots, release
-   after 30 s absent.** Five-player dungeons use under 40; a 10 v 10
-   battleground with pets needs about 30 players plus pets. Raise to 128 for
-   40-player raids when needed; it is a header value, not a schema change.
+4. **Unit slot capacity and release.** Recommendation: **128 slots, release
+   after 30 s absent.** A three-hour dungeon capture averaged 57 units in view
+   per tick, because the client is told about creatures several rooms away, so
+   64 was too few. Most of those are idle and far. A distance or relevance
+   filter would cut row size by more than half but is a judgement about what
+   matters, so v1 records them all. Capacity is a header value, not a schema
+   change.
 
 5. **Spell identity for networks.** Recommendation: **episode spell slots plus
    the spell ID as a feature.** A fixed global table per class would be simpler
