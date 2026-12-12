@@ -29,6 +29,7 @@ type Options struct {
 	MaxBytes     int64  // compressed byte budget for this body's directory
 	SegmentBytes int64  // compressed bytes per segment
 	Raw          bool   // also record raw policy events (needed for replay)
+	Block        bool   // offline producers wait for the writer instead of dropping
 	Queue        int
 	Logf         func(format string, args ...any)
 }
@@ -121,6 +122,14 @@ func (r *Recorder) Write(record any) bool {
 	if r.stopped.Load() {
 		return false
 	}
+	if r.opts.Block {
+		select {
+		case r.queue <- record:
+			return true
+		case <-r.done:
+			return false
+		}
+	}
 	select {
 	case r.queue <- record:
 		return true
@@ -151,21 +160,22 @@ func (r *Recorder) Close(reason string) {
 }
 
 type writer struct {
-	r       *Recorder
-	used    int64 // compressed bytes in the body directory, including open segment
-	header  *Header
-	episode string // directory
-	file    *os.File
-	count   *countingWriter
-	gz      *gzip.Writer
-	buf     *bufio.Writer
-	rows    uint64
-	last    uint64 // last row tick written
-	gap     uint64 // dropped records not yet reported
-	units   map[int]SlotRecord
-	spells  []SlotRecord
-	prev    map[string]map[string]string
-	sources map[string]bool
+	r         *Recorder
+	used      int64 // compressed bytes in the body directory, including open segment
+	header    *Header
+	episode   string // directory
+	file      *os.File
+	count     *countingWriter
+	gz        *gzip.Writer
+	buf       *bufio.Writer
+	rows      uint64
+	unflushed int64
+	last      uint64 // last row tick written
+	gap       uint64 // dropped records not yet reported
+	units     map[int]SlotRecord
+	spells    []SlotRecord
+	prev      map[string]map[string]string
+	sources   map[string]bool
 }
 
 type countingWriter struct {
@@ -328,6 +338,15 @@ func (w *writer) emit(record any) error {
 	}
 	if _, err = w.buf.Write(encoded); err == nil {
 		err = w.buf.WriteByte('\n')
+	}
+	// The compressed size is only known after a flush. Flush often enough
+	// that the segment and budget limits see it.
+	w.unflushed += int64(len(encoded)) + 1
+	if err == nil && w.unflushed >= min(256<<10, w.r.opts.SegmentBytes) {
+		w.unflushed = 0
+		if err = w.buf.Flush(); err == nil {
+			err = w.gz.Flush()
+		}
 	}
 	return err
 }
