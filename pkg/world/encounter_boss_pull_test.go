@@ -1,6 +1,8 @@
 package world
 
 import (
+	"context"
+	"os"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -77,5 +79,33 @@ func TestBossPullCancelWithdrawsItsEngage(t *testing.T) {
 	out = p.decide(observeSparseEncounter(t, p, o)).Output
 	if e, _ := out["engageIntent"].(map[string]any); e != nil && e["active"] == true {
 		t.Fatalf("the engage order outlived the cancelled plan: %+v", e)
+	}
+}
+
+// A forced pull walks the tank to its target; the target's own pack must not
+// make that approach impossible, while every other pack keeps its region.
+func TestForcedPullReleasesOnlyTheTargetsOwnPackFromClearance(t *testing.T) {
+	module, err := os.ReadFile("../../behaviors/movement-points.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := `local points=(function()
+` + string(module) + `
+end)()
+return {on_event=function()return true end,
+decide=function()
+    local obs={targets={boss={x=0,y=0,z=0},mate={x=10,y=5,z=0},other={x=40,y=0,z=0},above={x=0,y=0,z=20}}}
+    return {kept=points.release_pull_pack({boss=19,mate=19,other=19,above=19},obs,"boss")}
+end,
+export_state=function()return {version=1,data={}} end,import_state=function()return true end}`
+	h, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	p := &fallbackPolicyTest{t: t, host: h}
+	kept, _ := p.decide(observeSparseEncounter(t, p, leaderPlanObservation())).Output["kept"].(map[string]any)
+	if len(kept) != 2 || kept["other"] != float64(19) || kept["above"] != float64(19) {
+		t.Fatalf("want the boss and its mate released and the others kept: %+v", kept)
 	}
 }
