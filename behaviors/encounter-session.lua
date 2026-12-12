@@ -1391,6 +1391,17 @@ local function decide_core(frame)
         local stop=transient_tasks and transient_tasks.stale_motion_stop and observation.sessionId==frame.session_id and
             frame.input.observationSequence==state.sequence and transient_tasks.stale_motion_stop(observation,frame,state.sequence)
         if stop then out.action=stop.action;out.task=stop.status;transient_tasks.commit(stop,stop.action) end
+        -- A ghost's corpse run holds this same custody for its own movement.
+        -- Yielding here silenced the death policy until each movement lease
+        -- ran out, so the ghost stopped every few seconds to be pressed on.
+        -- The dead body's own recovery keeps deciding under its own custody.
+        local self=(observation.players or {})[observation.selfGuid]
+        if not out.action and death_recovery and self and self.aliveKnown==true and self.alive~=true and
+           observation.sessionId==frame.session_id and frame.input.observationSequence==state.sequence then
+            local recovery=death_recovery.decide(frame,observation,state.sequence)
+            out.deathRecovery=recovery
+            if recovery.action then out.action=recovery.action end
+        end
         return out
     end
     if frame.input.kind=="movement_points" then

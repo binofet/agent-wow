@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -680,5 +681,38 @@ func TestStaleMotionStopStillFiresUnderRecoveryCustody(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
 		t.Fatal("stopped a ghost", out)
+	}
+}
+
+// A ghost's corpse run holds the native recovery custody for its own
+// movement. The session used to yield every decision under that custody, so
+// the death policy pressed again only after each lease ran out and the ghost
+// stopped every few seconds. A dead body's recovery keeps deciding.
+func TestDeadBodyKeepsDecidingItsRecoveryUnderItsOwnCustody(t *testing.T) {
+	module, err := os.ReadFile("../../behaviors/death-recovery.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "local encounter_death_recovery=(function()\n" + string(module) + "\nend)()\n" + readEncounterBundle(t)
+	session := func() *fallbackPolicyTest {
+		host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(host.Close)
+		return &fallbackPolicyTest{t: t, host: host}
+	}
+	p, o := session(), leaderPlanObservation()
+	o.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+	o.Players["4"].Alive = proto.Bool(false)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["phase"] != "operator_recovery_hold" || out["deathRecovery"] == nil {
+		t.Fatal("the dead body's recovery was silenced under its own custody", out)
+	}
+	// A living body under that custody still yields.
+	q, alive := session(), leaderPlanObservation()
+	alive.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+	if out := q.decide(observeSparseEncounter(t, q, alive)).Output; out["deathRecovery"] != nil {
+		t.Fatal("a living body ran death recovery under an operator hold", out)
 	}
 }
