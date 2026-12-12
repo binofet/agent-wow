@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
@@ -13,6 +14,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+// recoveryLeaseDuration bounds how far a ghost walks its verified route with
+// no further Lua press. A ghost cannot be attacked, so the bound only limits
+// travel after the Lua worker disappears.
+const recoveryLeaseDuration = 3 * time.Second
 
 // ApproachCorpse executes one verified physical route step toward this death's
 // exact server-queried corpse location. Lua chooses range, continuation, retry,
@@ -72,8 +78,10 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 	}
 	r.state.Active = true
 	// A short execution lease prevents movement continuing without another Lua
-	// input. This is the same physical writer horizon used by encounter actions.
-	s.interactionUntil = s.now().Add(encounterLeaseDuration)
+	// input. It must outlast the gap between two Lua presses: at the one
+	// second encounter horizon every press arrived just after expiry, so a
+	// ghost stopped and started again about once a second all the way back.
+	s.interactionUntil = s.now().Add(recoveryLeaseDuration)
 	call := modcb.ForwardPolicySpell(ctx)
 	if q.Stop {
 		s.finishRecoveryMotionLocked(call, "stopped", "explicit_Lua_corpse_route_stop")
