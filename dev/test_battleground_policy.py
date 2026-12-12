@@ -57,9 +57,11 @@ class Endpoint:
 
 @unittest.skipUnless(BINARY, 'set BUDDY_LUAPOLICY_TEST_BINARY to the compiled local bridge')
 class BattlegroundLifecycleTests(unittest.TestCase):
+    endpoint = Endpoint
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name); self.rpc = Endpoint(); self.clock = 1700000000.
+        self.root = Path(temporary.name); self.rpc = self.endpoint(); self.clock = 1700000000.
         self.bridge = host.Bridge(BINARY, ROOT/'modules')
         self.source = ROOT/'behaviors/battleground.lua'
 
@@ -73,7 +75,9 @@ class BattlegroundLifecycleTests(unittest.TestCase):
 
     def tick(self, runner, seconds=1):
         self.clock += seconds
-        with patch.object(host.time, 'time', return_value=self.clock): return runner.tick()
+        with patch.object(host.time, 'time', return_value=self.clock):
+            try: return runner.tick()
+            except host.Error: raise AssertionError(runner.data.get('policyError'))
 
     def test_full_cycle_then_queues_again(self):
         runner = self.runner()
@@ -131,6 +135,148 @@ class BattlegroundLifecycleTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
         self.assertEqual(self.tick(runner)['phase'], 'in_queue')
         self.assertEqual(len(self.rpc.presses('queue_join')), 1)
+
+
+
+MATCH_ALLOW = ALLOW + ['buddy-actions.encounter_observation', 'buddy-world.snapshot', 'buddy-actions.cast_spell',
+                       'buddy-actions.use_game_object', 'buddy-actions.release_spirit',
+                       'buddy-battleground.spirit_healer_queue', 'buddy-actions.acquire_interaction',
+                       'buddy-actions.travel_to', 'buddy-actions.release_interaction']
+FLAG, GUIDE = str(0xf110 << 48 | 179831 << 24 | 9), str(0xf130 << 48 | 13117 << 24 | 4)
+
+
+def body(guid, x=0., health=1000, **more):
+    return dict(guid=str(guid), present=True, alive=True, aliveKnown=True, healthKnown=True, health=health,
+                maxHealth=1000, positionKnown=True, x=x, y=0., z=0., **more)
+
+
+class MatchEndpoint(Endpoint):
+    """Adds the fight a body observes. Presses change nothing unless a test changes it."""
+    def __init__(self):
+        super().__init__()
+        self.players, self.hostile, self.auras, self.recovery = {'97': body(97)}, {}, [], {}
+        self.objects, self.creatures, self.fail = {}, [], ''
+        self.spells = {'133': dict(known=True, ready=True, maxRange=30.), '2050': dict(known=True, ready=True, maxRange=40.)}
+        self.set_slot('IN_PROGRESS')
+
+    def call(self, method, params, timeout=5):
+        if method == 'buddy-actions.encounter_observation':
+            out = dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=489, players=copy.deepcopy(self.players),
+                       spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras)), recovery=dict(self.recovery))
+            if self.hostile: out['hostilePlayers'] = copy.deepcopy(self.hostile)
+            return out
+        if method == 'buddy-world.snapshot':
+            if params.get('creatureEntry'): return dict(requestedCreatures=copy.deepcopy(self.creatures))
+            return dict(requestedGameObjects=copy.deepcopy(self.objects.get(params.get('gameObjectEntry'), [])))
+        if method in ('buddy-actions.status', 'buddy-battleground.state'): return super().call(method, params, timeout)
+        self.calls.append((method, copy.deepcopy(params)))
+        if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
+        if method == 'buddy-actions.acquire_interaction': return dict(token='lease-%d' % len(self.calls))
+        if method == 'buddy-actions.travel_to':
+            self.players['97'].update(x=params.get('x', 0.), y=params.get('y', 0.))
+            return dict(reason='exploration_within_distance')
+        return dict(transportWritten=True)
+
+    def did(self, method):
+        return [p for m, p in self.calls if m.endswith('.' + method)]
+
+
+@unittest.skipUnless(BINARY, 'set BUDDY_LUAPOLICY_TEST_BINARY to the compiled local bridge')
+class BattlegroundMatchTests(unittest.TestCase):
+    setUp, tick, endpoint = BattlegroundLifecycleTests.setUp, BattlegroundLifecycleTests.tick, MatchEndpoint
+
+    def runner(self, **params):
+        def world(**q): return dict(method='buddy-world.snapshot', params=q, select=['requestedGameObjects', 'requestedCreatures'])
+        goal = dict(id='wsg-match', kind='battleground_cycle', allow=MATCH_ALLOW,
+                    params=dict(bgTypeId=2, offenseSpells=[133], healSpells=[2050], **params),
+                    observations=dict(
+                        bg=dict(method='buddy-battleground.state', params={},
+                                select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer']),
+                        enc=dict(method='buddy-actions.encounter_observation', params={},
+                                 select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
+                                         'support.playerAuras', 'recovery']),
+                        enemyFlagStand=world(gameObjectEntry=179831), enemyFlagDropped=world(gameObjectEntry=179786),
+                        ownFlagDropped=world(gameObjectEntry=179785), spiritGuide=world(creatureEntry=13117)))
+        store = host.Store(self.root/'state'); store.__enter__(); self.addCleanup(store.__exit__, None, None, None)
+        return host.Runner(store, self.bridge, self.rpc, int(self.rpc.guid), self.rpc.sid, goal, self.source,
+                           ROOT/'behaviors/task-stack.lua', rpc_timeout=5)
+
+    def test_attacks_the_flag_carrier_before_a_weaker_enemy(self):
+        self.rpc.hostile = {'201': body(201, x=20., health=200), '202': body(202, x=25.), '203': body(203, x=90., health=10)}
+        self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_flag_carrier')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets'], cast['visitId']), (133, dict(mask=2, objectGuid='202'), '5'))
+        # Every tick is a new press with its own identity; nothing is held back for a cooldown.
+        self.tick(runner); self.tick(runner)
+        self.assertEqual(len(self.rpc.did('cast_spell')), 3)
+        del self.rpc.hostile['202']
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['targets']['objectGuid'], '201')
+
+    def test_heals_the_ally_enemies_have_selected_before_attacking(self):
+        self.rpc.players.update({'98': body(98, x=10., health=800), '99': body(99, x=12., health=700)})
+        self.rpc.hostile = {'201': body(201, x=20., selectedTargetGuid='98')}
+        runner = self.runner()
+        # 98 is above the ordinary threshold but is being focused; 99 is not hurt enough.
+        self.assertEqual(self.tick(runner)['phase'], 'healing_focused_ally')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
+        self.rpc.players['98']['health'] = 1000
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.rpc.players['99']['health'] = 300
+        self.assertEqual(self.tick(runner)['phase'], 'healing_ally')
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 2050)
+
+    def test_death_releases_once_then_asks_the_spirit_guide(self):
+        self.rpc.players['97'].update(alive=False, health=0); self.rpc.recovery = dict(deathEpoch='3')
+        runner = self.runner(pressAgainSeconds=5, guideAgainSeconds=10)
+        self.assertEqual(self.tick(runner)['phase'], 'releasing_spirit')
+        self.assertEqual(self.rpc.did('release_spirit'), [dict(sessionId=self.rpc.sid, selfGuid='97', deathEpoch='3')])
+        self.tick(runner); self.assertEqual(len(self.rpc.did('release_spirit')), 1)
+        self.rpc.players['97'].update(playerFlags=16, health=1)
+        self.assertEqual(self.tick(runner)['phase'], 'ghost_no_spirit_guide_observed')
+        self.rpc.creatures = [dict(guid=GUIDE, present=True)]
+        self.assertEqual(self.tick(runner)['phase'], 'asking_spirit_guide')
+        self.assertEqual(self.rpc.did('spirit_healer_queue')[0]['guideGuid'], GUIDE)
+        for _ in range(9): self.assertEqual(self.tick(runner)['phase'], 'waiting_for_spirit_guide_resurrection')
+        self.tick(runner); self.assertEqual(len(self.rpc.did('spirit_healer_queue')), 2)
+        self.rpc.players['97'] = body(97)
+        self.assertEqual(self.tick(runner)['phase'], 'in_match')
+
+    def test_walks_in_hops_to_the_enemy_flag_and_presses_it(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        runner = self.runner(hopYards=40)
+        phases = [self.tick(runner)['phase'] for _ in range(5)]
+        self.assertEqual(phases, ['taking_enemy_flag', 'taking_enemy_flag', 'taking_enemy_flag',
+                                  'releasing_movement_for_use', 'taking_enemy_flag'])
+        self.assertEqual([round(p['x']) for p in self.rpc.did('travel_to')], [40, 70])
+        self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
+        self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
+
+    def test_flag_carrier_walks_home_and_reports_the_missing_capture_press(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        runner = self.runner(capturePoint=dict(x=-30., y=0., z=0.))
+        self.assertEqual([self.tick(runner)['phase'] for _ in range(2)], ['carrying_flag_home'] * 2)
+        self.assertEqual(round(self.rpc.did('travel_to')[0]['x']), -30)
+        self.assertEqual(self.tick(runner)['phase'], 'at_capture_point_area_trigger_press_unavailable')
+        self.assertEqual(self.rpc.did('use_game_object'), [])
+        self.rpc.players['97']['inCombat'] = True; self.rpc.players['97']['x'] = 0.
+        self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
+
+    def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
+        self.rpc.hostile = {'201': body(201, x=20.)}
+        self.rpc.fail = 'buddy-actions.cast_spell'
+        runner = self.runner()
+        self.tick(runner)
+        self.assertEqual(self.tick(runner)['phase'], 'observed_pending_resolution')
+        self.rpc.fail = ''
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
+        attempts = [a for a in runner.data['attempts'] if a['method'] == 'buddy-actions.cast_spell']
+        self.assertEqual(len({a['id'] for a in attempts}), 2)
+        self.assertIn('FailedPrecondition', attempts[0]['error'])
 
 
 if __name__ == '__main__':
