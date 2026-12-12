@@ -1,0 +1,33 @@
+api_version: 1
+enabled: true
+description: Battleground queue, invitation, scoreboard, world states and spirit guide as observations and plain presses; no automatic joins
+compose:
+  file: compose.yaml
+  service: module
+grpc:
+  descriptor_set: module.pb
+rpc:
+  state: /warcraftbuddy.battleground.v1.BuddyBattleground/State
+  queue_join: /warcraftbuddy.battleground.v1.BuddyBattleground/QueueJoin
+  port: /warcraftbuddy.battleground.v1.BuddyBattleground/Port
+  leave: /warcraftbuddy.battleground.v1.BuddyBattleground/Leave
+  request_scoreboard: /warcraftbuddy.battleground.v1.BuddyBattleground/RequestScoreboard
+  spirit_healer_queue: /warcraftbuddy.battleground.v1.BuddyBattleground/SpiritHealerQueue
+  spirit_healer_query: /warcraftbuddy.battleground.v1.BuddyBattleground/SpiritHealerQuery
+packets:
+  SMSG_BATTLEFIELD_STATUS: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+  SMSG_GROUP_JOINED_BATTLEGROUND: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+  MSG_PVP_LOG_DATA: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+  SMSG_INIT_WORLD_STATES: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+  SMSG_UPDATE_WORLD_STATE: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+  SMSG_AREA_SPIRIT_HEALER_TIME: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+  SMSG_PVP_CREDIT: /warcraftbuddy.battleground.v1.BuddyBattleground/OnPacket
+
+script_api:
+  state: {effect: read}
+  queue_join: {effect: mutation, description: "Queue for a battleground type (Warsong Gulch is 2). Sends the character's own GUID unless battlemasterGuid is given. A written packet is not a queue slot; read state.slots and state.lastJoinResult."}
+  port: {effect: mutation, description: "Answer a battleground invitation: enter true enters, false leaves the queue. The server decides; read state.slots afterwards."}
+  leave: {effect: mutation, description: "Leave the current battleground. Leaving a running match can apply the realm's Deserter debuff."}
+  request_scoreboard: {effect: query, description: "Ask the server for the current battleground scoreboard; the reply appears in state.scoreboard."}
+  spirit_healer_queue: {effect: mutation, description: "As a ghost, join the resurrection queue of one observed spirit guide by GUID. The server requires the ghost to be near the guide."}
+  spirit_healer_query: {effect: query, description: "Ask one spirit guide for the time until its next resurrection; the reply appears in state.spiritHealer."}
