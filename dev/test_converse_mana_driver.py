@@ -143,7 +143,7 @@ class ManaDriverTests(unittest.TestCase):
     def assert_actual_policy_bounds(self):
         self.assertTrue(self.bridge_calls)
         for bounds in self.bridge_calls:
-            self.assertEqual(bounds["value_bytes"], 8 * 1024 * 1024)
+            self.assertEqual(bounds["value_bytes"], self.supply.VALUE_BYTES)
             self.assertEqual(bounds["execution_ms"], 1000)
 
     def restore_actual_refresh(self):
