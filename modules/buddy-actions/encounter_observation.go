@@ -173,6 +173,7 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	w = s.surfaceMovementWorldLocked(ctx, w)
 	s.supportSnapshotLocked(w)
 	s.encounterPlayers(w, online, out)
+	s.encounterHostilePlayers(w, out)
 	out.TargetMovement = s.targetMovementSnapshotLocked()
 	out.Navigation = &actionsv1.NavigationObservation{Independent: s.independent, MovementPointsSupported: true, CreatureClearancesSupported: true, MovementPoints: s.movementPointsStateLocked(), FollowRevision: s.followRevision, GroundNavigationConfigured: s.navDataDir != "", FollowFormationSupported: true, OwnerArrival: s.followNav.ownerArrival, FollowOwner: encounterFollowOwner(w.GetOwner()), BodyMovementSupported: true, BodyLandingSupported: true, Following: s.state.Following,
 		MovementOwner: s.movementOwnerStateLocked(), OwnerGuid: w.GetOwner().GetGuid(), Phase: s.state.Reason, Detail: s.state.NavReason, RouteAvailable: s.state.NavAvailable,
@@ -256,19 +257,7 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 		}
 	}
 	for guid, p := range players {
-		view := &actionsv1.EncounterPlayer{
-			Guid: guid, Present: p.Present, MapKnown: p.MapKnown, MapId: proto.Uint32(p.MapId),
-			AliveKnown: p.AliveKnown, HealthKnown: p.HealthKnown, Health: p.Health, MaxHealth: p.MaxHealth,
-			FactionTemplate: p.FactionTemplate, PlayerFlags: p.PlayerFlags,
-			CombatReachKnown: p.CombatReachKnown, CombatReach: p.CombatReach,
-			PositionKnown: p.PositionKnown && finite(playerPosition(p)),
-			PositionAgeMs: p.PositionAgeMs, PositionAgeKnown: p.PositionKnown, PositionInferred: p.PositionInferred,
-			ClassKnown: p.ClassKnown, ClassId: p.ClassId, RaceKnown: p.RaceKnown, RaceId: p.RaceId,
-			LevelKnown: p.LevelKnown, Level: p.Level,
-			PowerKnown: p.PowerKnown, PowerType: p.PowerType, Power: p.Power, MaxPower: p.MaxPower,
-			MovementKnown: p.MovementFlagsKnown, Moving: p.MovementFlags&0xff != 0, Swimming: p.MovementFlagsKnown && p.MovementFlags&swimMovementFlag != 0,
-			CombatKnown: p.UnitFlagsKnown, InCombat: p.UnitFlags&0x80000 != 0,
-		}
+		view := encounterPlayerFacts(guid, p)
 		if view.PositionKnown {
 			view.X, view.Y, view.Z, view.Orientation, view.PositionRevision = p.X, p.Y, p.Z, p.Orientation, p.PositionRevision
 		}
@@ -306,6 +295,52 @@ func (s *Service) encounterPlayers(w *worldv1.SnapshotResponse, online map[uint6
 		out.ObservedOwnerFocus = leader.TargetGuid
 	}
 	return players
+}
+
+// encounterPlayerFacts copies one observed player body. It grants nothing.
+func encounterPlayerFacts(guid uint64, p *worldv1.PlayerState) *actionsv1.EncounterPlayer {
+	return &actionsv1.EncounterPlayer{
+		Guid: guid, Present: p.Present, MapKnown: p.MapKnown, MapId: proto.Uint32(p.MapId),
+		AliveKnown: p.AliveKnown, HealthKnown: p.HealthKnown, Health: p.Health, MaxHealth: p.MaxHealth,
+		FactionTemplate: p.FactionTemplate, PlayerFlags: p.PlayerFlags,
+		CombatReachKnown: p.CombatReachKnown, CombatReach: p.CombatReach,
+		PositionKnown: p.PositionKnown && finite(playerPosition(p)),
+		PositionAgeMs: p.PositionAgeMs, PositionAgeKnown: p.PositionKnown, PositionInferred: p.PositionInferred,
+		ClassKnown: p.ClassKnown, ClassId: p.ClassId, RaceKnown: p.RaceKnown, RaceId: p.RaceId,
+		LevelKnown: p.LevelKnown, Level: p.Level,
+		PowerKnown: p.PowerKnown, PowerType: p.PowerType, Power: p.Power, MaxPower: p.MaxPower,
+		MovementKnown: p.MovementFlagsKnown, Moving: p.MovementFlags&0xff != 0, Swimming: p.MovementFlagsKnown && p.MovementFlags&swimMovementFlag != 0,
+		CombatKnown: p.UnitFlagsKnown, InCombat: p.UnitFlags&0x80000 != 0,
+	}
+}
+
+// encounterHostilePlayers lists present same-map players of the other team.
+// Team comes from the observed race alone; the realm decides what a press does.
+func (s *Service) encounterHostilePlayers(w *worldv1.SnapshotResponse, out *actionsv1.EncounterObservationResponse) {
+	own := observedPlayerTeam(w.GetSelf())
+	if own == 0 {
+		return
+	}
+	for _, p := range w.NearbyPlayers {
+		team := observedPlayerTeam(p)
+		if p == nil || p.Guid == s.selfGUID || team == 0 || team == own || !p.MapKnown || p.MapId != w.Self.MapId {
+			continue
+		}
+		view := encounterPlayerFacts(p.Guid, p)
+		if view.PositionKnown {
+			view.X, view.Y, view.Z, view.Orientation, view.PositionRevision = p.X, p.Y, p.Z, p.Orientation, p.PositionRevision
+		}
+		if p.AliveKnown {
+			view.Alive = proto.Bool(p.Alive)
+		}
+		if p.TargetKnown {
+			view.SelectedTargetGuid = proto.Uint64(p.TargetGuid)
+		}
+		if out.HostilePlayers == nil {
+			out.HostilePlayers = map[string]*actionsv1.EncounterPlayer{}
+		}
+		out.HostilePlayers[encounterGUID(p.Guid)] = view
+	}
 }
 
 func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1.EncounterObservationResponse) {

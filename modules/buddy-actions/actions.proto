@@ -916,6 +916,11 @@ message EncounterObservationResponse {
   FlightpathObservationResponse flightpath = 35;
   // Decimal NPC entry keys. Only received public tooltip replies for current targets.
   map<string, EncounterCreatureTemplate> creature_templates = 36;
+  // Present same-map players whose observed race belongs to the other team.
+  // Facts only: no ranking, no attackability claim. The realm stays
+  // authoritative for sanctuaries, duels and battleground rules. Never part
+  // of `players`, which lists bodies this observer may heal.
+  map<string, EncounterPlayer> hostile_players = 37;
 }
 message BodyMovementRequest {
   string session_id = 1;
