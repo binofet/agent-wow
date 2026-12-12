@@ -24,8 +24,9 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	if r.ExpectedStartRevision != 0 && !r.Stop {
 		return nil, status.Error(codes.InvalidArgument, "an original START revision applies only to a STOP")
 	}
-	if kind := target >> 48; !r.Stop && (target&0xffffff == 0 || kind != 0xf130 && kind != 0xf150) {
-		return nil, status.Error(codes.InvalidArgument, "melee start requires an exact creature GUID")
+	if kind := target >> 48; !r.Stop && target == r.GetSelfGuid() ||
+		!r.Stop && kind != 0 && (target&0xffffff == 0 || kind != 0xf130 && kind != 0xf150) {
+		return nil, status.Error(codes.InvalidArgument, "melee start requires an exact creature or other player GUID")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
@@ -144,7 +145,19 @@ func (s *Service) exactMeleeStartAvailableLocked(target uint64) bool {
 // whether damage actually landed.
 func (s *Service) exactMeleeStartObservedLocked(w *worldv1.SnapshotResponse, target uint64) bool {
 	return s.exactMeleeCasterObservedLocked(w) && s.exactMeleeStartAvailableLocked(target) &&
-		exactOffenseTarget(w, w.RequestedCreature, target, nil)
+		(exactOffenseTarget(w, w.RequestedCreature, target, nil) || exactOffensePlayer(w, target))
+}
+
+// exactOffensePlayer finds one observed living other player on this map. Who
+// to fight is Lua's decision and whether the swing is legal (faction, duel,
+// sanctuary, battleground rules) is the realm's.
+func exactOffensePlayer(w *worldv1.SnapshotResponse, target uint64) bool {
+	if target == 0 || target>>48 != 0 || target == w.GetSelf().GetGuid() {
+		return false
+	}
+	p := observedHealingPlayer(w, target)
+	return p != nil && p.Guid == target && p.Present && p.MapKnown && p.MapId == w.Self.MapId &&
+		p.AliveKnown && p.Alive && p.HealthKnown && p.Health != 0
 }
 
 func (s *Service) exactMeleeCasterObservedLocked(w *worldv1.SnapshotResponse) bool {
