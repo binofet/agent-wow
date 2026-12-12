@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-æ†
+Éˆ
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1885,7 +1885,7 @@ session_id (	R	sessionId
 threat (2(.warcraftbuddy.actions.v1.SelfManaThreatRthreat?
 spells (2'.warcraftbuddy.actions.v1.SelfManaSpellRspells
 
-host_owned (R	hostOwned"Ô
+host_owned (R	hostOwned"·
 EncounterObservationResponse
 
 session_id (	R	sessionId
@@ -1932,7 +1932,8 @@ navigation`
 
 flightpath# (27.warcraftbuddy.actions.v1.FlightpathObservationResponseR
 flightpath|
-creature_templates$ (2M.warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntryRcreatureTemplatese
+creature_templates$ (2M.warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntryRcreatureTemplatess
+hostile_players% (2J.warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntryRhostilePlayerse
 PlayersEntry
 key (	Rkey?
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8g
@@ -1947,7 +1948,10 @@ flightpath|
 value (2(.warcraftbuddy.actions.v1.EncounterSpellRvalue:8y
 CreatureTemplatesEntry
 key (	RkeyI
-value (23.warcraftbuddy.actions.v1.EncounterCreatureTemplateRvalue:8B	
+value (23.warcraftbuddy.actions.v1.EncounterCreatureTemplateRvalue:8l
+HostilePlayersEntry
+key (	Rkey?
+value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8B	
 _map_idB
 _host_ownedB
 _host_requested"ä
