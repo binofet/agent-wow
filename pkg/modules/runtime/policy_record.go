@@ -51,6 +51,9 @@ type policyRecording struct {
 	ownFrame  string   // the body's last written movement packet seen
 	ownFacing *float64
 	alive     *bool
+	// ownReport reads the body's last written movement packet. It is fixed
+	// for the session and captured once, outside the tick's locks.
+	ownReport func() *modv1.WorldPacket
 }
 
 const hostCallParamBytes = 4 << 10
@@ -176,7 +179,10 @@ func (p *SessionPolicy) startRecording(options *policyrecord.Options) {
 		p.manager.logger.Warn("policy record disabled", "error", err)
 		return
 	}
-	recording := &policyRecording{opts: opts, recorder: recorder, body: p.body}
+	p.manager.mu.Lock()
+	report := p.manager.session.OwnMovementReport
+	p.manager.mu.Unlock()
+	recording := &policyRecording{opts: opts, recorder: recorder, body: p.body, ownReport: report}
 	p.recording = recording
 	p.vm.SetIngressObserver(recording.ingress)
 	p.manager.logger.Info("policy record enabled", "root", opts.Root, "body", p.body, "raw", opts.Raw)
@@ -271,12 +277,11 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 	}
 	status := p.vm.Status()
 	source := p.source // guarded by advance, held by every caller
-	p.manager.mu.Lock()
-	report := p.manager.session.OwnMovementReport
-	p.manager.mu.Unlock()
+	// No manager lock here: the caller holds advance, and the report function
+	// was captured when recording started.
 	var frame *modv1.WorldPacket
-	if report != nil {
-		frame = report()
+	if r.ownReport != nil {
+		frame = r.ownReport()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
