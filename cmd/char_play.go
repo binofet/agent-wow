@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"net"
 	"net/http"
@@ -61,6 +62,9 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyContext []string
 	var observerCapture, observerLiveCapture string
 	var observerLiveMaxBytes int64
+	var policyRecordRoot string
+	var policyRecordMaxBytes int64
+	var policyRecordRaw bool
 	command := &cobra.Command{
 		Use: "play <name|guid>", Short: "Enter the world and serve a local gameplay RPC API",
 		Long: `Enter the world as the selected character. This creates a persistent connection with the world server and exposes a
@@ -98,6 +102,22 @@ local RPC API for gameplay actions.`,
 			}
 			if observerLiveMaxBytes < 0 {
 				return errors.New("--observer-live-capture-max-bytes must not be negative")
+			}
+			recordRoot := policyRecordRoot
+			if !cmd.Flags().Changed("policy-record") {
+				recordRoot = os.Getenv("AGENT_WOW_POLICY_RECORD")
+			}
+			if !cmd.Flags().Changed("policy-record-max-bytes") {
+				if value := os.Getenv("AGENT_WOW_POLICY_RECORD_MAX_BYTES"); value != "" {
+					parsed, err := strconv.ParseInt(value, 10, 64)
+					if err != nil {
+						return fmt.Errorf("AGENT_WOW_POLICY_RECORD_MAX_BYTES: %w", err)
+					}
+					policyRecordMaxBytes = parsed
+				}
+			}
+			if policyRecordMaxBytes < 0 {
+				return errors.New("--policy-record-max-bytes must not be negative")
 			}
 			policy := config.Get().Policy
 			if cmd.Flags().Changed("policy-file") {
@@ -177,6 +197,9 @@ local RPC API for gameplay actions.`,
 			cancelPlay() // Startup cancellation cannot affect the transferred connection.
 			defer func() { result = errors.Join(result, session.Close()) }()
 			if policy.File != "" {
+				if recordRoot != "" {
+					runtime.SetPolicyRecord(policyrecord.Options{Root: recordRoot, MaxBytes: policyRecordMaxBytes, Raw: policyRecordRaw})
+				}
 				if err := runtime.StartObservedPolicyWithOptions(ctx, source, policy.Observation, behavior.SessionOptions{ExecutionLimit: policy.ExecutionLimit, ValueBytes: policy.ValueBytes, SourceBytes: policy.SourceBytes}, policy.Context...); err != nil {
 					return err
 				}
@@ -195,6 +218,10 @@ local RPC API for gameplay actions.`,
 	command.Flags().StringVar(&observerLiveCapture, "observer-live-capture", "", "Stream world frames and own movement to a new private local file (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE)")
 	command.Flags().Int64Var(&observerLiveMaxBytes, "observer-live-capture-max-bytes", 0,
 		"Total bytes across all 64 MiB segments of the live capture (path, path.1, path.2, ...); 0 uses 1 GiB (env: AGENT_WOW_OBSERVER_LIVE_CAPTURE_MAX_BYTES)")
+	command.Flags().StringVar(&policyRecordRoot, "policy-record", "", "Record policy training rows (observation, action, outcome) under this private directory; off when empty (env: AGENT_WOW_POLICY_RECORD)")
+	command.Flags().Int64Var(&policyRecordMaxBytes, "policy-record-max-bytes", 0,
+		"Compressed byte budget for this character's recordings; recording stops when reached; 0 uses 2 GiB (env: AGENT_WOW_POLICY_RECORD_MAX_BYTES)")
+	command.Flags().BoolVar(&policyRecordRaw, "policy-record-raw", true, "Also record every raw policy event, which exact replay needs")
 	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
 }

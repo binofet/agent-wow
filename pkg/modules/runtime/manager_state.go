@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"sync"
 	"time"
@@ -32,6 +33,7 @@ type Manager struct {
 	order                                 []string
 	runner                                modrunner.Runner
 	logger                                *slog.Logger
+	policyRecord                          *policyrecord.Options // guarded by mu
 	mu                                    sync.Mutex
 	instances                             map[string]*instance
 	session                               modsession.Session

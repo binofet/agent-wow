@@ -203,6 +203,12 @@ func (s *Session) Enqueue(event Event) (uint64, error) {
 	row.body["sequence"] = strconv.FormatUint(row.sequence, 10)
 	s.queue = append(s.queue, row)
 	s.queueBytes += row.bytes
+	if observer := s.ingress.Load(); observer != nil {
+		// Encoded here, before Lua can consume the queued body.
+		if encoded, err := json.Marshal(row.body); err == nil {
+			(*observer)(event.Kind, row.sequence, encoded, event.Receipt)
+		}
+	}
 	if event.Receipt != nil {
 		op := s.pending[row.actionID]
 		op.queued = row.outcome
