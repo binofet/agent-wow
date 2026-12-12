@@ -21,6 +21,7 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	BuddyActions_UseGameObject_FullMethodName           = "/warcraftbuddy.actions.v1.BuddyActions/UseGameObject"
 	BuddyActions_AreaTriggerReference_FullMethodName    = "/warcraftbuddy.actions.v1.BuddyActions/AreaTriggerReference"
 	BuddyActions_NotifyAreaTrigger_FullMethodName       = "/warcraftbuddy.actions.v1.BuddyActions/NotifyAreaTrigger"
 	BuddyActions_AreaTriggerObservation_FullMethodName  = "/warcraftbuddy.actions.v1.BuddyActions/AreaTriggerObservation"
@@ -105,6 +106,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type BuddyActionsClient interface {
+	UseGameObject(ctx context.Context, in *UseGameObjectRequest, opts ...grpc.CallOption) (*UseGameObjectResponse, error)
 	AreaTriggerReference(ctx context.Context, in *AreaTriggerReferenceRequest, opts ...grpc.CallOption) (*AreaTriggerReferences, error)
 	NotifyAreaTrigger(ctx context.Context, in *NotifyAreaTriggerRequest, opts ...grpc.CallOption) (*AreaTriggerOperation, error)
 	AreaTriggerObservation(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*AreaTriggerOperation, error)
@@ -193,6 +195,16 @@ type buddyActionsClient struct {
 
 func NewBuddyActionsClient(cc grpc.ClientConnInterface) BuddyActionsClient {
 	return &buddyActionsClient{cc}
+}
+
+func (c *buddyActionsClient) UseGameObject(ctx context.Context, in *UseGameObjectRequest, opts ...grpc.CallOption) (*UseGameObjectResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UseGameObjectResponse)
+	err := c.cc.Invoke(ctx, BuddyActions_UseGameObject_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *buddyActionsClient) AreaTriggerReference(ctx context.Context, in *AreaTriggerReferenceRequest, opts ...grpc.CallOption) (*AreaTriggerReferences, error) {
@@ -979,6 +991,7 @@ func (c *buddyActionsClient) RespondToSummon(ctx context.Context, in *RespondToS
 // All implementations must embed UnimplementedBuddyActionsServer
 // for forward compatibility.
 type BuddyActionsServer interface {
+	UseGameObject(context.Context, *UseGameObjectRequest) (*UseGameObjectResponse, error)
 	AreaTriggerReference(context.Context, *AreaTriggerReferenceRequest) (*AreaTriggerReferences, error)
 	NotifyAreaTrigger(context.Context, *NotifyAreaTriggerRequest) (*AreaTriggerOperation, error)
 	AreaTriggerObservation(context.Context, *emptypb.Empty) (*AreaTriggerOperation, error)
@@ -1069,6 +1082,9 @@ type BuddyActionsServer interface {
 // pointer dereference when methods are called.
 type UnimplementedBuddyActionsServer struct{}
 
+func (UnimplementedBuddyActionsServer) UseGameObject(context.Context, *UseGameObjectRequest) (*UseGameObjectResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method UseGameObject not implemented")
+}
 func (UnimplementedBuddyActionsServer) AreaTriggerReference(context.Context, *AreaTriggerReferenceRequest) (*AreaTriggerReferences, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AreaTriggerReference not implemented")
 }
@@ -1322,6 +1338,24 @@ func RegisterBuddyActionsServer(s grpc.ServiceRegistrar, srv BuddyActionsServer)
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&BuddyActions_ServiceDesc, srv)
+}
+
+func _BuddyActions_UseGameObject_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UseGameObjectRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).UseGameObject(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_UseGameObject_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).UseGameObject(ctx, req.(*UseGameObjectRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _BuddyActions_AreaTriggerReference_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -2735,6 +2769,10 @@ var BuddyActions_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "warcraftbuddy.actions.v1.BuddyActions",
 	HandlerType: (*BuddyActionsServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "UseGameObject",
+			Handler:    _BuddyActions_UseGameObject_Handler,
+		},
 		{
 			MethodName: "AreaTriggerReference",
 			Handler:    _BuddyActions_AreaTriggerReference_Handler,
