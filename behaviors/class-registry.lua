@@ -35,6 +35,15 @@ function M.threat_focus(frame,obs,...)
  local p=M.for_player((obs.players or {})[obs.selfGuid])
  if p and p.threat_focus then return p.threat_focus(frame,obs,...) end
 end
+-- Class upkeep with no kill target (for example a warlock's demon).
+function M.idle(frame,obs,...)
+ local p=M.for_player((obs.players or {})[obs.selfGuid])
+ if p and p.idle then return p.idle(frame,obs,...) end
+end
+function M.status(obs)
+ local p=M.for_player((obs.players or {})[obs.selfGuid])
+ if p and p.status then return p.status() end
+end
 function M.yields_to_reposition(action,obs)
  local p=M.for_player((obs.players or {})[obs.selfGuid])
  return p and p.yields_to_reposition and p.yields_to_reposition(action) or false

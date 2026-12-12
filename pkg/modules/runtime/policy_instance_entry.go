@@ -306,10 +306,10 @@ func (p *SessionPolicy) prepareObservedAction(capability, sid, self string, guid
 		callErr := p.manager.invoke(call, publicCall, "lua", actionsModule, inst, md, request, result)
 		registry.mu.Lock()
 		attempted, written := op.attempted, op.written
-		unknown := op.instanceEntry != nil && op.instanceEntry.unknown || op.movement != nil && op.movement.unknown || op.summoning != nil && op.summoning.unknown || op.partySignal != nil && op.partySignal.unknown
+		unknown := op.instanceEntry != nil && op.instanceEntry.unknown || op.movement != nil && op.movement.unknown || op.summoning != nil && op.summoning.unknown || op.partySignal != nil && op.partySignal.unknown || op.petAction != nil && op.petAction.unknown
 		registry.mu.Unlock()
 		payload["transport_written"] = written
-		mutation := capability == "notify_area_trigger" || capability == "travel_to" || op.summoning != nil || op.flightpath != nil || op.partySignal != nil
+		mutation := capability == "notify_area_trigger" || capability == "travel_to" || op.summoning != nil || op.flightpath != nil || op.partySignal != nil || op.petAction != nil
 		if callErr != nil {
 			payload["error"], payload["phase"] = callErr.Error(), "rpc_failed"
 			if !mutation || !attempted && instanceEntryKnownRefusal(callErr) {
@@ -328,6 +328,11 @@ func (p *SessionPolicy) prepareObservedAction(capability, sid, self string, guid
 			unknown = unknown || r.GetTransportUnknown()
 		case *actionsv1.PartySignalResponse:
 			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.VisitId == visit
+			unknown = unknown || !value.TransportWritten
+		case *actionsv1.PetActionResponse:
+			r := request.(*actionsv1.PetActionRequest)
+			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.VisitId == visit && value.PetGuid == r.PetGuid &&
+				value.Kind == r.Kind && value.Value == r.Value && value.TargetGuid == r.TargetGuid && value.Enabled == r.Enabled
 			unknown = unknown || !value.TransportWritten
 		case *actionsv1.SelectTargetResponse:
 			bound = bound && value.SessionId == sid && value.SelfGuid == guid && value.TargetGuid == request.(*actionsv1.SelectTargetRequest).TargetGuid

@@ -58,6 +58,7 @@ type Service struct {
 	taxiBodyReleased *actionsv1.FlightpathActivationOperation
 	summoning        summoningState
 	partySignals     partySignals
+	pet              petState
 	ordinaryMovement *ordinaryMovementAttempt
 	movementPoints   movementPointInput
 
@@ -1803,6 +1804,13 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		s.mu.Unlock()
 		return &emptypb.Empty{}, nil
 	}
+	switch packet.GetOpcode() {
+	case opcode.SMSGPetSpells, opcode.SMSGPetCastFailed, opcode.SMSGPetActionFeedback:
+		s.mu.Lock()
+		s.observePetPacketLocked(packet.GetOpcode(), packet.GetPayload(), s.now())
+		s.mu.Unlock()
+		return &emptypb.Empty{}, nil
+	}
 	if packet.GetOpcode() == opcode.SMSGMoveKnockBack || packet.GetOpcode() == opcode.MSGMoveTeleportAck {
 		s.measureKnockback(ctx, packet)
 		return &emptypb.Empty{}, nil
@@ -1844,6 +1852,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	if (packet.Opcode == opcode.SMSGLoginVerifyWorld || packet.Opcode == opcode.SMSGNewWorld) && validEncounterWorldEntry(p) {
 		s.summoning.visitScope = clonePortalScope(packet.TransportScope)
 		s.summoning.selectionAttempted = false
+		s.resetPetLocked()
 	}
 	if packet.Opcode == opcode.SMSGSummonRequest || packet.Opcode == opcode.SMSGSummonCancel {
 		s.observeSummonLocked(packet)

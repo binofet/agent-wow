@@ -30,6 +30,7 @@ rpc:
   settle_flightpath: /warcraftbuddy.actions.v1.BuddyActions/SettleFlightpath
   adopt_flightpath_transfer: /warcraftbuddy.actions.v1.BuddyActions/AdoptFlightpathTransfer
   select_target: /warcraftbuddy.actions.v1.BuddyActions/SelectTarget
+  pet_action: /warcraftbuddy.actions.v1.BuddyActions/PetAction
   set_raid_mark: /warcraftbuddy.actions.v1.BuddyActions/SetRaidMark
   send_party_message: /warcraftbuddy.actions.v1.BuddyActions/SendPartyMessage
   approach_target: /warcraftbuddy.actions.v1.BuddyActions/ApproachTarget
@@ -141,6 +142,9 @@ packets:
   SMSG_ATTACKSTOP: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_ITEM_QUERY_SINGLE_RESPONSE: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
   SMSG_PARTYKILLLOG: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
+  SMSG_PET_SPELLS: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
+  SMSG_PET_CAST_FAILED: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
+  SMSG_PET_ACTION_FEEDBACK: /warcraftbuddy.actions.v1.BuddyActions/OnPacket
 lifecycle:
   before_logout: /warcraftbuddy.actions.v1.BuddyActions/BeforeLogout
 
@@ -163,6 +167,7 @@ script_api:
   adopt_flightpath_transfer: {effect: mutation, description: Bind one observed adjacent segment to the existing known accepted booking through native World supersession; preserves original acceptance and unknown history and sends no booking}
   acquire_movement: {effect: mutation, description: Acquire or renew finite idle and follow movement custody while preserving healing defense casting and explicit actor movement}
   release_movement: {effect: mutation, description: Release the exact session body and owner movement token without changing standing follow intent}
+  pet_action: {effect: mutation, description: 'Press one normal pet-bar button for the observed pet: a command (stay follow attack), react state, pet spell on an optional unit target, or autocast toggle; the realm decides the outcome'}
   select_target: {effect: mutation, description: Set or clear normal client UI selection for an observed local target or explicitly bound online group member}
   approach_target: {effect: mutation, description: Move one physical navigation step toward the exact observed target and caller-selected range}
   move_body: {effect: mutation, description: Execute one body-relative step or hop at observed speed. Use ground_or_water for measured forward input or follow_water for a verified crossing to the observed lower owner or backpedal for a step along the bearing that keeps the opposite facing at the observed run-back rate}

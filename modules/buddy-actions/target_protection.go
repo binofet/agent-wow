@@ -77,7 +77,7 @@ func (p *targetProtection) snapshot(out *actionsv1.State, now time.Time) {
 		out.ProtectedTargets = append(out.ProtectedTargets, &actionsv1.ProtectedTarget{
 			TargetGuid: key.target, CasterGuid: aura.caster, SpellId: aura.spell, Slot: uint32(key.slot),
 			DurationKnown: aura.durationKnown, RemainingMs: remaining, Revision: aura.revision,
-			Capability: string(spell.Capability().Kind),
+			Capability: protectedCapability(aura.spell, spell),
 		})
 	}
 	sort.Slice(out.ProtectedTargets, func(i, j int) bool {
@@ -102,11 +102,13 @@ func (s *Service) observeTargetProtectionLocked(target uint64, updates []auraDel
 			delete(p.auras, key) // A same-slot replacement/removal is evidence.
 			changed = true
 		}
-		if !aura.negative || aura.caster == 0 || aura.caster>>48 != 0 || aura.durationKnown && aura.duration == 0 {
+		// The owner's own succubus Seduction is a pet-cast break-on-damage control.
+		petControl := aura.spell == petSeduction && s.pet.guid != 0 && aura.caster == s.pet.guid
+		if !aura.negative || aura.caster == 0 || aura.caster>>48 != 0 && !petControl || aura.durationKnown && aura.duration == 0 {
 			continue
 		}
 		spell, ok := spellcatalog.Default().Lookup(aura.spell)
-		if !ok || !spell.Capability().Kind.BreaksOnDamage() {
+		if !petControl && (!ok || !spell.Capability().Kind.BreaksOnDamage()) {
 			continue
 		}
 		if len(p.auras) >= maxProtectedAuras {
@@ -157,4 +159,11 @@ func (s *Service) blockProtectedOffenseLocked(ctx context.Context, target uint64
 		}
 	}
 	return true
+}
+
+func protectedCapability(id uint32, spell spellcatalog.Spell) string {
+	if id == petSeduction {
+		return "seduction"
+	}
+	return string(spell.Capability().Kind)
 }

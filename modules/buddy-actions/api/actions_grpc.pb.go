@@ -40,6 +40,7 @@ const (
 	BuddyActions_SelectTarget_FullMethodName            = "/warcraftbuddy.actions.v1.BuddyActions/SelectTarget"
 	BuddyActions_SetRaidMark_FullMethodName             = "/warcraftbuddy.actions.v1.BuddyActions/SetRaidMark"
 	BuddyActions_SendPartyMessage_FullMethodName        = "/warcraftbuddy.actions.v1.BuddyActions/SendPartyMessage"
+	BuddyActions_PetAction_FullMethodName               = "/warcraftbuddy.actions.v1.BuddyActions/PetAction"
 	BuddyActions_ApproachTarget_FullMethodName          = "/warcraftbuddy.actions.v1.BuddyActions/ApproachTarget"
 	BuddyActions_MoveBody_FullMethodName                = "/warcraftbuddy.actions.v1.BuddyActions/MoveBody"
 	BuddyActions_InterruptCast_FullMethodName           = "/warcraftbuddy.actions.v1.BuddyActions/InterruptCast"
@@ -126,6 +127,7 @@ type BuddyActionsClient interface {
 	SelectTarget(ctx context.Context, in *SelectTargetRequest, opts ...grpc.CallOption) (*SelectTargetResponse, error)
 	SetRaidMark(ctx context.Context, in *SetRaidMarkRequest, opts ...grpc.CallOption) (*PartySignalResponse, error)
 	SendPartyMessage(ctx context.Context, in *SendPartyMessageRequest, opts ...grpc.CallOption) (*PartySignalResponse, error)
+	PetAction(ctx context.Context, in *PetActionRequest, opts ...grpc.CallOption) (*PetActionResponse, error)
 	ApproachTarget(ctx context.Context, in *ApproachTargetRequest, opts ...grpc.CallOption) (*State, error)
 	MoveBody(ctx context.Context, in *BodyMovementRequest, opts ...grpc.CallOption) (*State, error)
 	InterruptCast(ctx context.Context, in *InterruptCastRequest, opts ...grpc.CallOption) (*State, error)
@@ -383,6 +385,16 @@ func (c *buddyActionsClient) SendPartyMessage(ctx context.Context, in *SendParty
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PartySignalResponse)
 	err := c.cc.Invoke(ctx, BuddyActions_SendPartyMessage_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyActionsClient) PetAction(ctx context.Context, in *PetActionRequest, opts ...grpc.CallOption) (*PetActionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PetActionResponse)
+	err := c.cc.Invoke(ctx, BuddyActions_PetAction_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1022,6 +1034,7 @@ type BuddyActionsServer interface {
 	SelectTarget(context.Context, *SelectTargetRequest) (*SelectTargetResponse, error)
 	SetRaidMark(context.Context, *SetRaidMarkRequest) (*PartySignalResponse, error)
 	SendPartyMessage(context.Context, *SendPartyMessageRequest) (*PartySignalResponse, error)
+	PetAction(context.Context, *PetActionRequest) (*PetActionResponse, error)
 	ApproachTarget(context.Context, *ApproachTargetRequest) (*State, error)
 	MoveBody(context.Context, *BodyMovementRequest) (*State, error)
 	InterruptCast(context.Context, *InterruptCastRequest) (*State, error)
@@ -1151,6 +1164,9 @@ func (UnimplementedBuddyActionsServer) SetRaidMark(context.Context, *SetRaidMark
 }
 func (UnimplementedBuddyActionsServer) SendPartyMessage(context.Context, *SendPartyMessageRequest) (*PartySignalResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SendPartyMessage not implemented")
+}
+func (UnimplementedBuddyActionsServer) PetAction(context.Context, *PetActionRequest) (*PetActionResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PetAction not implemented")
 }
 func (UnimplementedBuddyActionsServer) ApproachTarget(context.Context, *ApproachTargetRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ApproachTarget not implemented")
@@ -1694,6 +1710,24 @@ func _BuddyActions_SendPartyMessage_Handler(srv interface{}, ctx context.Context
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BuddyActionsServer).SendPartyMessage(ctx, req.(*SendPartyMessageRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyActions_PetAction_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PetActionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyActionsServer).PetAction(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyActions_PetAction_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyActionsServer).PetAction(ctx, req.(*PetActionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2878,6 +2912,10 @@ var BuddyActions_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SendPartyMessage",
 			Handler:    _BuddyActions_SendPartyMessage_Handler,
+		},
+		{
+			MethodName: "PetAction",
+			Handler:    _BuddyActions_PetAction_Handler,
 		},
 		{
 			MethodName: "ApproachTarget",
