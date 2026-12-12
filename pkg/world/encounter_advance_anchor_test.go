@@ -204,3 +204,21 @@ func TestLeaderPlanRevertsAnAdvanceAMemberCannotReach(t *testing.T) {
 		t.Fatalf("advanced onto the blocked spot again: %+v", plan)
 	}
 }
+
+// Dire Maul West has four floors joined by ramps. When this floor is clear,
+// the plan advances down the navmesh route toward the nearest hostile on
+// another floor instead of ending.
+func TestLeaderPlanAdvancesTowardAnotherFloorWhenThisOneIsClear(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Z = 110, -15 // 25 yd below the anchor's floor
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{60, 10, -15}, [3]float64{110, 10, -15})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if plan["phase"] != "advancing_anchor" || to == nil || to["z"].(float64) >= 10 {
+		t.Fatalf("want an advance down the ramp: %+v", plan)
+	}
+}

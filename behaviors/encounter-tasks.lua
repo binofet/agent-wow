@@ -1453,9 +1453,9 @@ end
 -- A straight lane is not used: walls make it unwalkable, and the real route
 -- can detour past other packs. The party follows the tank there natively.
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
-    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=4,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
+    aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1}
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1567,7 +1567,19 @@ local function plan_frontier(plan,obs)
             if not bestd or d<bestd then best,bestd,bp=g,d,p end
         end
     end
-    return best,bp
+    if best or T.advance_other_floors~=true then return best,bp end
+    -- This floor is clear: the nearest observed hostile on any other floor.
+    -- The navmesh route decides whether a ramp or stair reaches it; an
+    -- unreachable one is skipped like any other refused advance.
+    for g,npc in pairs(obs.targets or {}) do
+        local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+            npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
+        if p then
+            local d=dist3(p,plan.anchor)
+            if not bestd or d<bestd then best,bestd,bp=g,d,p end
+        end
+    end
+    return best,bp,best and true or nil
 end
 local function advance_clear(obs,level,q)
     for _,other in pairs(obs.targets or {}) do
@@ -1914,11 +1926,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if who and not plan.dryRun then return wait("waiting_for_party_ready") end
         local target,reason=choose_target(plan,obs)
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
-            local toward,tp=plan_frontier(plan,obs)
+            local toward,tp,other=plan_frontier(plan,obs)
             if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
             -- Read the body's current position first: a route leg binds to
             -- its exact revision.
-            plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z}}
+            plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}
             plan.advanceToward=toward
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -1968,7 +1980,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not leg then return advance_skipped(why or "route_unavailable") end
         if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
         local to,stop=advance_along_route(plan,obs,leg.plannedPoints)
-        plan_note(plan,{event="advance_route",towards=cur.targetGuid,pathLength=leg.pathLength,points=#leg.plannedPoints,
+        plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,to=to and {x=to.x,y=to.y,z=to.z}})
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
