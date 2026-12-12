@@ -27,6 +27,8 @@ local settings = {
   holdSeconds = 120,
   decayPerSecond = 2,
   pollSeconds = 2,
+  liveGoneSeconds = 10, -- no clip starts on a stream silent this long
+  lostSeconds = 60,     -- an open clip waits this long for a stalled stream
 }
 
 -- Characters that always score high, for example Joel's own.

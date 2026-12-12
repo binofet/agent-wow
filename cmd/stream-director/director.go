@@ -147,6 +147,7 @@ func (d *Director) Tick(ctx context.Context) {
 	for index, stream := range d.streams {
 		stream.observed = agents[index].Encounter != nil || agents[index].Status != nil
 		stream.sel.Live = stream.buffer.Live(now, seconds(settings.LiveGoneSeconds))
+		stream.sel.Lost = !stream.buffer.Live(now, seconds(settings.LostSeconds))
 		d.syncClip(stream)
 		scored := scores[stream.row.Name]
 		stream.sel.Observe(now, elapsed, scored.Score, scored.Reason, settings)

@@ -22,13 +22,14 @@ type Settings struct {
 	HoldSeconds     float64 // a manual stop keeps the director away this long
 	DecayPerSecond  float64 // a score falls at most this fast, so a peak outlives its tick
 	PollSeconds     float64 // how often agents are observed and scored
-	LiveGoneSeconds float64 // a stream with no new segment for this long is not live
+	LiveGoneSeconds float64 // a stream with no new segment for this long is not live: no clip starts on it
+	LostSeconds     float64 // an open clip waits this long for a stalled stream before it is closed
 }
 
 func DefaultSettings() Settings {
 	return Settings{Baseline: 5, Extra: 5, StartScore: 50, StopScore: 30, SwapMargin: 15,
 		LingerSeconds: 20, MinClipSeconds: 30, MaxClipSeconds: 600, PrerollSeconds: 12,
-		ManualSeconds: 60, HoldSeconds: 120, DecayPerSecond: 2, PollSeconds: 2, LiveGoneSeconds: 10}
+		ManualSeconds: 60, HoldSeconds: 120, DecayPerSecond: 2, PollSeconds: 2, LiveGoneSeconds: 10, LostSeconds: 60}
 }
 
 func (s Settings) validate() error {
@@ -45,8 +46,8 @@ func (s Settings) validate() error {
 			return fmt.Errorf("%s must not be negative", name)
 		}
 	}
-	if s.PollSeconds < 0.2 || s.LiveGoneSeconds < 1 {
-		return fmt.Errorf("pollSeconds must be at least 0.2 and liveGoneSeconds at least 1")
+	if s.PollSeconds < 0.2 || s.LiveGoneSeconds < 1 || s.LostSeconds < s.LiveGoneSeconds {
+		return fmt.Errorf("pollSeconds must be at least 0.2, liveGoneSeconds at least 1 and lostSeconds no shorter")
 	}
 	return nil
 }
@@ -63,6 +64,7 @@ const (
 type Stream struct {
 	Name      string
 	Live      bool    // the live buffer is receiving segments
+	Lost      bool    // no segment for LostSeconds: the view is gone, not merely stalled
 	Score     float64 // decayed score
 	Raw       float64 // score from the latest observation
 	Reason    string  // why the decayed score is what it is: the reason of its peak
@@ -117,7 +119,7 @@ func (s *Stream) Observe(now time.Time, elapsed time.Duration, raw float64, reas
 // Decide returns the starts and stops for this tick and applies them to the
 // streams. It does no I/O: the caller opens and closes the clip files.
 //
-// The rules, in order: a stream that lost its live view stops; a pinned stream
+// The rules, in order: a stream whose live view is gone stops; a pinned stream
 // records; a clip that is neither protected (pinned, manual, shorter than the
 // minimum) nor hot stops while more than Baseline quiet streams record; a stream at
 // StartScore starts while fewer than Baseline+Extra record; the best remaining
@@ -148,7 +150,9 @@ func Decide(now time.Time, streams []*Stream, set Settings) []Action {
 
 	count := 0
 	for _, s := range streams {
-		if s.Recording && !s.Live {
+		// A stalled stream keeps its clip, which simply resumes with the next
+		// segment; closing and reopening it would only cut the recording up.
+		if s.Recording && s.Lost {
 			stop(s, "stream_lost")
 		}
 		if !s.Recording && s.Mode == ModePinned && s.eligible(now) {

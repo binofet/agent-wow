@@ -119,7 +119,8 @@ func applySettings(settings *Settings, encoded []byte) error {
 		"minClipSeconds": &settings.MinClipSeconds, "maxClipSeconds": &settings.MaxClipSeconds,
 		"prerollSeconds": &settings.PrerollSeconds, "manualSeconds": &settings.ManualSeconds,
 		"holdSeconds": &settings.HoldSeconds, "decayPerSecond": &settings.DecayPerSecond,
-		"pollSeconds": &settings.PollSeconds, "liveGoneSeconds": &settings.LiveGoneSeconds}
+		"pollSeconds": &settings.PollSeconds, "liveGoneSeconds": &settings.LiveGoneSeconds,
+		"lostSeconds": &settings.LostSeconds}
 	for name, value := range values {
 		switch name {
 		case "baseline":

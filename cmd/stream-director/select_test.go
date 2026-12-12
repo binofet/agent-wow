@@ -243,10 +243,17 @@ func TestLostLiveViewStopsAndIsNotChosen(t *testing.T) {
 	f := newFleet(t, 7)
 	f.tick(2*time.Second, map[string]float64{"A06": 90})
 	lost := f.get("A06")
+	// A stall: the clip stays open and nothing is started in its place.
 	lost.Live = false
+	for range 20 {
+		if actions := f.tick(2*time.Second, nil); len(actions) != 0 || !lost.Recording {
+			t.Fatalf("a stalled stream keeps its clip: %+v", actions)
+		}
+	}
+	lost.Lost = true
 	actions := f.tick(2*time.Second, nil)
 	if len(actions) == 0 || actions[0].Name != "A06" || actions[0].Reason != "stream_lost" {
-		t.Fatalf("a stream without a live view stops: %+v", actions)
+		t.Fatalf("a stream whose live view is gone stops: %+v", actions)
 	}
 	for range 20 {
 		f.tick(2*time.Second, nil)
@@ -256,7 +263,7 @@ func TestLostLiveViewStopsAndIsNotChosen(t *testing.T) {
 	}
 	// With fewer live streams than the baseline, everything live records.
 	for _, s := range f.streams[:4] {
-		s.Live = false
+		s.Live, s.Lost = false, true
 	}
 	f.tick(2*time.Second, nil)
 	if got := f.recording(); len(got) != 2 || !got["A04"] || !got["A05"] {
