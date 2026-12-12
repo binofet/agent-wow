@@ -116,33 +116,42 @@ func expandDelta(record map[string]any, prev map[string]map[string]any) {
 
 // Report is the validator's summary of one or more episodes.
 type Report struct {
-	Episodes     int
-	Segments     int
-	Bytes        int64
-	Rows         uint64
-	BySource     map[string]uint64
-	Buttons      map[string]uint64
-	Targets      map[string]uint64
-	Intents      map[string]uint64
-	KeysKnown    uint64
-	Outcomes     map[string]uint64 // final status per press
-	NotSent      map[string]uint64 // capability of presses never written
-	Failures     map[string]uint64 // server failure code or phase
-	Presses      uint64            // rows with an action id
-	Unsettled    uint64            // presses with no outcome record
-	Coverage     map[string]uint64 // field -> rows (or unit entries) where known
-	UnitEntries  uint64
-	Events       map[string]uint64
-	Signals      map[string]uint64
-	HostCalls    map[string]uint64
-	HostRows     uint64 // rows with a host call since the previous row
-	Gaps         uint64
-	Dropped      uint64
-	Truncated    int
-	Ends         map[string]uint64
-	TickMsMedian int64
-	TickMsMax    int64
-	Problems     []string
+	Episodes    int
+	Segments    int
+	Bytes       int64
+	Rows        uint64
+	BySource    map[string]uint64
+	Buttons     map[string]uint64
+	Targets     map[string]uint64
+	Intents     map[string]uint64
+	KeysKnown   uint64
+	Outcomes    map[string]uint64 // final status per press
+	NotSent     map[string]uint64 // capability of presses never written
+	Failures    map[string]uint64 // server failure code or phase
+	Presses     uint64            // rows with an action id
+	Unsettled   uint64            // presses with no outcome record
+	Coverage    map[string]uint64 // field -> rows (or unit entries) where known
+	UnitEntries uint64
+	Events      map[string]uint64
+	Signals     map[string]uint64
+	HostCalls   map[string]uint64
+	HostRows    uint64 // rows with a host call since the previous row
+	// Shadow counts the records of the policy that did not act, by source and
+	// status. Compared is how many carried an action and joined a row;
+	// AgreeButton and AgreeAction count those equal to the row's action.
+	Shadow            map[string]uint64
+	ShadowCompared    uint64
+	ShadowAgreeButton uint64
+	ShadowAgreeAction uint64
+	ShadowMsMedian    int64
+	ShadowMsMax       int64
+	Gaps              uint64
+	Dropped           uint64
+	Truncated         int
+	Ends              map[string]uint64
+	TickMsMedian      int64
+	TickMsMax         int64
+	Problems          []string
 }
 
 var selfFields = []string{"hp", "power", "pos", "facing", "moving", "in_combat", "alive", "class", "level", "target", "auras", "casting", "gcd_remaining_ms", "keys"}
@@ -167,8 +176,8 @@ func Validate(root string) (*Report, error) {
 	}
 	r := &Report{BySource: map[string]uint64{}, Buttons: map[string]uint64{}, Targets: map[string]uint64{}, Intents: map[string]uint64{},
 		Outcomes: map[string]uint64{}, NotSent: map[string]uint64{}, Failures: map[string]uint64{}, Coverage: map[string]uint64{},
-		Events: map[string]uint64{}, Ends: map[string]uint64{}, Signals: map[string]uint64{}, HostCalls: map[string]uint64{}}
-	var deltas []int64
+		Events: map[string]uint64{}, Ends: map[string]uint64{}, Signals: map[string]uint64{}, HostCalls: map[string]uint64{}, Shadow: map[string]uint64{}}
+	var deltas, latencies []int64
 	for _, dir := range episodes {
 		r.Episodes++
 		name := filepath.Base(dir)
@@ -182,6 +191,7 @@ func Validate(root string) (*Report, error) {
 		units, spells := map[int]bool{}, map[int]bool{}
 		pressed := map[string]string{} // action id -> button label
 		final := map[string]map[string]any{}
+		acted, shadows := map[uint64][2]string{}, map[uint64][2]string{}
 		var lastTick uint64
 		var lastMs int64
 		first, ended, seenSegment := true, false, -1
@@ -225,6 +235,17 @@ func Validate(root string) (*Report, error) {
 			case "host":
 				method, _ := record["method"].(string)
 				r.HostCalls[method]++
+			case "shadow":
+				source, _ := record["source"].(string)
+				status, _ := record["status"].(string)
+				r.Shadow[source+" "+status]++
+				if ms, ok := num(record["latency_ms"]); ok {
+					latencies = append(latencies, int64(ms))
+				}
+				if act := obj(record["act"]); act != nil {
+					tick, _ := num(record["tick"])
+					shadows[uint64(tick)] = ActionKey(act)
+				}
 			case "gap":
 				r.Gaps++
 				dropped, _ := num(record["dropped"])
@@ -253,6 +274,7 @@ func Validate(root string) (*Report, error) {
 				}
 				first, lastTick, lastMs = false, uint64(tick), int64(ms)
 				r.row(name, record, units, spells, pressed)
+				acted[uint64(tick)] = ActionKey(obj(record["act"]))
 			}
 			return nil
 		})
@@ -285,6 +307,19 @@ func Validate(root string) (*Report, error) {
 				}
 			}
 		}
+		for tick, shadow := range shadows {
+			row, ok := acted[tick]
+			if !ok {
+				continue
+			}
+			r.ShadowCompared++
+			if row[0] == shadow[0] {
+				r.ShadowAgreeButton++
+			}
+			if row == shadow {
+				r.ShadowAgreeAction++
+			}
+		}
 		for id := range final {
 			if _, ok := pressed[id]; !ok {
 				r.problem("%s outcome for action %s has no row", name, id)
@@ -295,7 +330,30 @@ func Validate(root string) (*Report, error) {
 	if len(deltas) != 0 {
 		r.TickMsMedian, r.TickMsMax = deltas[len(deltas)/2], deltas[len(deltas)-1]
 	}
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	if len(latencies) != 0 {
+		r.ShadowMsMedian, r.ShadowMsMax = latencies[len(latencies)/2], latencies[len(latencies)-1]
+	}
 	return r, nil
+}
+
+// ActionKey reduces an action to what two policies are compared on: the
+// button (with its spell) and the button together with its target.
+func ActionKey(action map[string]any) [2]string {
+	button, target := obj(action["button"]), obj(action["target"])
+	kind, _ := button["kind"].(string)
+	if kind == "" {
+		kind = "none"
+	}
+	key := kind
+	if kind == "spell" {
+		key += fmt.Sprint(":", button["id"])
+	}
+	targetKind, _ := target["kind"].(string)
+	if targetKind == "" {
+		targetKind = "keep"
+	}
+	return [2]string{key, key + " " + targetKind + fmt.Sprint(":", target["slot"])}
 }
 
 func (r *Report) row(episode string, record map[string]any, units, spells map[int]bool, pressed map[string]string) {
@@ -453,6 +511,11 @@ func (r *Report) Print(w io.Writer) {
 		fmt.Fprintf(w, "\nrows preceded by a call from another actor %d  %.1f%%\n", r.HostRows, pct(r.HostRows, r.Rows))
 	}
 	section("calls from other actors, by method", r.HostCalls, 0)
+	section("shadow records, by source and status", r.Shadow, 0)
+	if r.ShadowCompared != 0 {
+		fmt.Fprintf(w, "\nshadow actions joined to a row %d: same button %.1f%%, same button and target %.1f%%; latency ms median %d, max %d\n",
+			r.ShadowCompared, pct(r.ShadowAgreeButton, r.ShadowCompared), pct(r.ShadowAgreeAction, r.ShadowCompared), r.ShadowMsMedian, r.ShadowMsMax)
+	}
 	section("raw events", r.Events, 0)
 	section("episode ends", r.Ends, 0)
 	fmt.Fprintf(w, "\ngaps %d (ticks or records lost %d)  episodes without a clean end %d\n", r.Gaps, r.Dropped, r.Truncated)
