@@ -104,24 +104,10 @@ local RPC API for gameplay actions.`,
 			if observerLiveMaxBytes < 0 {
 				return errors.New("--observer-live-capture-max-bytes must not be negative")
 			}
-			recordRoot := policyRecordRoot
-			if !cmd.Flags().Changed("policy-record") {
-				recordRoot = os.Getenv("AGENT_WOW_POLICY_RECORD")
-			}
-			if !cmd.Flags().Changed("policy-record-max-bytes") {
-				if value := os.Getenv("AGENT_WOW_POLICY_RECORD_MAX_BYTES"); value != "" {
-					parsed, err := strconv.ParseInt(value, 10, 64)
-					if err != nil {
-						return fmt.Errorf("AGENT_WOW_POLICY_RECORD_MAX_BYTES: %w", err)
-					}
-					policyRecordMaxBytes = parsed
-				}
-			}
-			if policyRecordFull != "stop" && policyRecordFull != "drop-oldest" {
-				return errors.New("--policy-record-full must be stop or drop-oldest")
-			}
-			if policyRecordMaxBytes < 0 {
-				return errors.New("--policy-record-max-bytes must not be negative")
+			record, err := policyRecordOptions(policyRecordRoot, policyRecordMaxBytes, policyRecordRaw, policyRecordFull,
+				cmd.Flags().Changed("policy-record"), cmd.Flags().Changed("policy-record-max-bytes"), os.Getenv)
+			if err != nil {
+				return err
 			}
 			policy := config.Get().Policy
 			if cmd.Flags().Changed("policy-file") {
@@ -201,8 +187,8 @@ local RPC API for gameplay actions.`,
 			cancelPlay() // Startup cancellation cannot affect the transferred connection.
 			defer func() { result = errors.Join(result, session.Close()) }()
 			if policy.File != "" {
-				if recordRoot != "" {
-					runtime.SetPolicyRecord(policyrecord.Options{Root: recordRoot, MaxBytes: policyRecordMaxBytes, Raw: policyRecordRaw, DropOldest: policyRecordFull == "drop-oldest"})
+				if record != nil {
+					runtime.SetPolicyRecord(*record)
 				}
 				if err := runtime.StartObservedPolicyWithOptions(ctx, source, policy.Observation, behavior.SessionOptions{ExecutionLimit: policy.ExecutionLimit, ValueBytes: policy.ValueBytes, SourceBytes: policy.SourceBytes}, policy.Context...); err != nil {
 					return err
@@ -288,4 +274,31 @@ func servePlay(ctx context.Context, listener net.Listener, session playSession, 
 		result = errors.Join(result, fmt.Errorf("drain RPC responses: %w", err))
 	}
 	return result
+}
+
+// policyRecordOptions resolves the recording flags and their environment
+// fallbacks. It returns nil when recording is off.
+func policyRecordOptions(root string, maxBytes int64, raw bool, full string, rootSet, maxSet bool, env func(string) string) (*policyrecord.Options, error) {
+	if !rootSet {
+		root = env("AGENT_WOW_POLICY_RECORD")
+	}
+	if !maxSet {
+		if value := env("AGENT_WOW_POLICY_RECORD_MAX_BYTES"); value != "" {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("AGENT_WOW_POLICY_RECORD_MAX_BYTES: %w", err)
+			}
+			maxBytes = parsed
+		}
+	}
+	if full != "stop" && full != "drop-oldest" {
+		return nil, errors.New("--policy-record-full must be stop or drop-oldest")
+	}
+	if maxBytes < 0 {
+		return nil, errors.New("--policy-record-max-bytes must not be negative")
+	}
+	if root == "" {
+		return nil, nil
+	}
+	return &policyrecord.Options{Root: root, MaxBytes: maxBytes, Raw: raw, DropOldest: full == "drop-oldest"}, nil
 }

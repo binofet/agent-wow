@@ -173,3 +173,47 @@ func TestPolicyRecordWritesAlignedRowsForEveryTick(t *testing.T) {
 		t.Fatalf("expanded raw observation %v", raw)
 	}
 }
+
+// The geometry-only decision made while a dispatch is in flight is a second
+// decide inside one tick. It is kept as an advisory record, never as a row.
+func TestPolicyRecordKeepsAdvisoryDecision(t *testing.T) {
+	r := newMovementPointsRig(t, movementPointsTestSource)
+	root := t.TempDir()
+	r.host.startRecording(&policyrecord.Options{Root: root, Raw: true})
+	r.host.beginTick("points", 1)
+	r.host.dispatchDone = make(chan struct{})
+	r.host.dispatchAwaiting.Store(1)
+	if err := r.host.stepMovementPointsObservation(context.Background(), "points"); err != nil {
+		t.Fatal(err)
+	}
+	r.host.dispatchAwaiting.Store(0)
+	r.host.dispatchDone = nil
+	r.host.stopRecording()
+
+	episodes, err := policyrecord.Episodes(root)
+	if err != nil || len(episodes) != 1 {
+		t.Fatal(episodes, err)
+	}
+	var advisory map[string]any
+	rows := 0
+	if _, err = policyrecord.ReadEpisode(episodes[0], func(_ int, record map[string]any) error {
+		switch record["t"] {
+		case "advisory":
+			advisory = record
+		case "row":
+			rows++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := advisory["keys"].([]any)
+	output, _ := advisory["output"].(map[string]any)
+	if advisory == nil || advisory["kind"] != "movement_points" || len(keys) == 0 || output["movementPoints"] == nil || rows != 0 {
+		t.Fatalf("advisory %v rows %d", advisory, rows)
+	}
+	report, err := policyrecord.Validate(root)
+	if err != nil || len(report.Problems) != 0 {
+		t.Fatal(report, err)
+	}
+}
