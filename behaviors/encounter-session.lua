@@ -1385,7 +1385,13 @@ local function decide_core(frame)
     -- the next callback always recomputes with its new clock and facts.
     patrol_clearance_projection,patrol_monitor_projection={},{}
     if observation and (observation.interaction or {}).owner=="recovery" then
-        return {phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
+        local out={phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
+        -- Alive, standing, motion unconfirmed for seconds: the custody is only
+        -- waiting for a stop. Press it; everything else stays yielded.
+        local stop=transient_tasks and transient_tasks.stale_motion_stop and observation.sessionId==frame.session_id and
+            frame.input.observationSequence==state.sequence and transient_tasks.stale_motion_stop(observation,frame,state.sequence)
+        if stop then out.action=stop.action;out.task=stop.status;transient_tasks.commit(stop,stop.action) end
+        return out
     end
     if frame.input.kind=="movement_points" then
         local data=movement_points(frame)

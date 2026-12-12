@@ -2373,15 +2373,21 @@ local function stale_motion_stop(obs,frame,sequence,can_act)
     local w=motion_watch
     if not can_act or w.count>=M.tuning.motion_stop_max or now-w.since<M.tuning.motion_stop_after_ms or
        w.lastAt and now-w.lastAt<M.tuning.motion_stop_retry_ms then return end
-    return {motionStop=true,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1},
+    return {motionStop=true,now=now,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1},
         action={capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
             observationSequence=sequence,targetGuid=obs.selfGuid,rangeYards=0}}
+end
+-- The session yields every decision while native death-recovery custody is
+-- held. A living body whose recovery only waits for a stop it cannot write
+-- (revived and moved mid corpse run) would stay wedged, so the session asks
+-- for this one press even then.
+function M.stale_motion_stop(obs,frame,sequence)
+    return stale_motion_stop(obs,frame,sequence,true)
 end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_child_watchdog(state.plan,frame)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
     if recovery then
-        recovery.now=frame.clock.monotonicMs
         recovery.active=state.current~=nil or state.next~=nil or state.plan~=nil
         if state.plan then recovery.status=with_plan(recovery.status,state.plan) end
         return recovery

@@ -8,6 +8,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
 )
 
 func waitTaskObservation() *actionsv1.EncounterObservationResponse {
@@ -648,5 +649,36 @@ func TestStaleUnconfirmedMotionGetsOneLuaStop(t *testing.T) {
 	o.Navigation.MotionUnconfirmed = false
 	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
 		t.Fatal("acted after motion settled", out)
+	}
+}
+
+// After a wipe a ghost revived and teleported mid corpse run kept its native
+// recovery custody waiting for a stop, and the session yielded every decision
+// while that custody existed: the client had to be restarted. The living body
+// now presses the one stale-motion stop even under that custody.
+func TestStaleMotionStopStillFiresUnderRecoveryCustody(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "M.tuning.motion_stop_after_ms=5000", "M.tuning.motion_stop_after_ms=20", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Navigation.MotionUnconfirmed = true
+	o.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["phase"] != "operator_recovery_hold" || out["action"] != nil {
+		t.Fatal("want the plain recovery hold before the motion is stale", out)
+	}
+	time.Sleep(40 * time.Millisecond)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	a, _ := out["action"].(map[string]any)
+	if out["phase"] != "operator_recovery_hold" || a == nil || a["capability"] != "stop_movement" || a["targetGuid"] != "4" {
+		t.Fatal("no stop for a living body wedged under recovery custody", out)
+	}
+	// A ghost on its corpse run is never stopped.
+	o.Players["4"].Alive = proto.Bool(false)
+	time.Sleep(40 * time.Millisecond)
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("stopped a ghost", out)
 	}
 }
