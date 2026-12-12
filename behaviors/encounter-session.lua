@@ -1246,6 +1246,9 @@ local function movement_points(frame)
             end
             for _,aura in ipairs(current.protectedAuras or {}) do engaged[aura.targetGuid]=false end
             input.creatureClearances=encounter_movement_points.creature_clearances(current,engaged)
+            if prior_intent and prior_intent.explicitPullForced and guid(prior_intent.explicitPullGuid) then
+                encounter_movement_points.release_pull_pack(input.creatureClearances,current,prior_intent.explicitPullGuid)
+            end
         end
         for _,p in ipairs(authored and pulse_points(frame,current) or {}) do
             -- Native ordinary points are level disks. Project the pulse's

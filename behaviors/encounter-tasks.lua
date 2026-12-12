@@ -560,6 +560,10 @@ function M.on_event(event)
                 plan.pendingSignal={capability="send_party_message",fields={body="abort|"..plan.current.pullId}}
             end
             if plan.child then M.on_event({kind="command",value={task="cancel_task",id=plan.child}}) end
+            if plan.kind=="boss_pull" and plan.current and plan.current.engagedAt and encounter_commands then
+                encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+                    value={task="engage",id=plan.id,cancel=true}})
+            end
         end
     elseif M.supports(v.task) then
         local next_task
@@ -1489,7 +1493,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
     advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
-    boss_stop_yards=5,boss_control_wait_ms=12000,boss_quiet_ms=15000}
+    boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1504,9 +1508,10 @@ local function plan_aggro(npc,level)
 end
 -- A boss pull is a leader plan with its own stages: wait for the boss (and an
 -- optional patrol point) and a rested party, order an optional crowd control
--- on a named add by party message and wait for it to land, then engage the
--- boss and walk to stopYards short of it so the fight comes to the tank.
---   {task="boss_pull",id=...,entry=11488,stopYards=5,
+-- on a named add by party message and wait for it to land, then give the
+-- ordinary forced engage order, whose approach walks the tank to the boss
+-- (keeping clear of other packs but not of the boss's own).
+--   {task="boss_pull",id=...,entry=11488,
 --    control={entry=14308,technique="polymorph"},near={x=80,y=546.5,yards=35}}
 local function boss_request(v)
     local T=M.plan_tuning
@@ -1514,9 +1519,12 @@ local function boss_request(v)
     local a=state.observed.anchor
     if not a then return nil,"anchor_not_witnessed" end
     local p={id=v.id,kind="boss_pull",entry=v.entry,stage="boss_wait",serial=0,pulls=0,attempts={},skipped={},history={},exclude={},
-        sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,anchor={x=a.x,y=a.y,z=a.z},
-        stopYards=v.stopYards==nil and T.boss_stop_yards or v.stopYards}
-    if not number(p.stopYards) or p.stopYards<0 or p.stopYards>40 then return end
+        sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,anchor={x=a.x,y=a.y,z=a.z}}
+    -- Optional exact creature, for an entry several creatures share.
+    if v.targetGuid~=nil then
+        if not guid(v.targetGuid) then return end
+        p.bossGuid=v.targetGuid
+    end
     if v.control~=nil then
         local c=v.control
         if type(c)~="table" or not uint32(c.entry) or c.entry==0 or not key_task_id(c.technique) or #c.technique>24 then return end
@@ -1843,9 +1851,6 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
-        elseif plan.childKind=="boss_walk" then
-            plan_note(plan,{event="boss_walk_ended",reason=report.reason,phase=report.phase})
-            if plan.stage~="end" then plan.stage="boss_fight" end
         elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
             if not p or not near(p,plan.anchor,T.home_yards) then
@@ -1891,12 +1896,25 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local ended=plan.abortReason or plan.endReason or "complete"
     if plan.kind=="boss_pull" then
         if plan.stage=="end" then plan_end(plan,ended);return end
-        local function find(entry)
+        -- The nearest living creature of that entry (trash can share one).
+        local function find(entry,except,from)
+            local here=from or position(self,obs.mapId);local best,bestd
             for g,npc in pairs(obs.targets or {}) do
-                if (npc.entry==entry or npc.templateEntry==entry) and alive(npc) and position(npc,obs.mapId) then return g,npc end
+                local q=g~=except and (npc.entry==entry or npc.templateEntry==entry) and alive(npc) and position(npc,obs.mapId)
+                if q then
+                    local d=here and dist3(here,q) or 0
+                    if not bestd or d<bestd or d==bestd and g<best then best,bestd=g,d end
+                end
             end
+            if best then return best,obs.targets[best] end
         end
         local function finish_with(reason,word)
+            -- A pull that never became a fight must not leave the tank
+            -- chasing the boss after the plan has ended.
+            if word=="abort" and cur and cur.engagedAt and encounter_commands then
+                encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+                    value={task="engage",id=plan.id,cancel=true}},obs)
+            end
             plan.endReason=reason
             if cur and cur.announced then next_signal(plan,"end","send_party_message",{body=word.."|"..plan.id})
             else plan.stage="end" end
@@ -1905,6 +1923,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not number(now) then return wait("task_clock_unavailable") end
         local group=(obs.party or {}).group or {}
         local boss,npc=find(plan.entry)
+        if plan.bossGuid then
+            npc=(obs.targets or {})[plan.bossGuid]
+            boss=npc and (npc.entry==plan.entry or npc.templateEntry==plan.entry) and alive(npc) and position(npc,obs.mapId) and plan.bossGuid or nil
+        end
         if plan.stage=="boss_wait" then
             if group.known==true and group.inGroup==true and group.leaderGuid~=obs.selfGuid then plan_end(plan,"not_party_leader");return end
             if not boss then return wait("waiting_for_boss_observation") end
@@ -1918,7 +1940,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if who then return wait("waiting_for_party_ready") end
             plan.current={pullId=plan.id,targetGuid=boss}
             cur=plan.current
-            local add=plan.control and find(plan.control.entry)
+            -- The add to control is the one standing nearest the boss.
+            local add=plan.control and find(plan.control.entry,boss,position(npc,obs.mapId))
             if plan.control and not add then plan_note(plan,{event="control_target_not_observed",entry=plan.control.entry}) end
             if add and guid(group.groupGuid) then
                 cur.controlGuid=add;cur.announced=true
@@ -1945,18 +1968,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
                     value={task="engage",id=plan.id,targetGuid=boss,pull=true,force=true}},obs)
             end
-            local d=math.sqrt((npc.x-p.x)^2+(npc.y-p.y)^2)
-            plan_note(plan,{event="boss_engaged",targetGuid=boss,yards=math.floor(d+.5)})
+            plan_note(plan,{event="boss_engaged",targetGuid=boss,yards=math.floor(math.sqrt((npc.x-p.x)^2+(npc.y-p.y)^2)+.5)})
             plan.stage="boss_fight";cur.engagedAt=now
-            if d>plan.stopYards+1 then
-                local f=(d-plan.stopYards)/d
-                plan.serial=plan.serial+1;plan.child=plan.id.."-b"..plan.serial;plan.childKind="boss_walk"
-                M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,
-                    x=p.x+(npc.x-p.x)*f,y=p.y+(npc.y-p.y)*f,z=npc.z,arrivalDistance=2}})
-                if not state.next or state.next.id~=plan.child then
-                    plan_note(plan,{event="boss_walk_not_admitted",error=state.inputError});plan.child=nil
-                else return wait("walking_to_boss") end
-            end
         end
         if plan.stage=="boss_fight" then
             local row=(obs.targets or {})[cur.targetGuid]
@@ -1966,7 +1979,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             if in_combat or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
             cur.quietSince=cur.quietSince or now
-            if now-cur.quietSince<T.boss_quiet_ms then return wait(cur.fought and "waiting_for_boss_outcome" or "waiting_for_boss_engagement") end
+            if now-cur.quietSince<(cur.fought and T.boss_quiet_ms or T.boss_engage_wait_ms) then
+                return wait(cur.fought and "waiting_for_boss_outcome" or "waiting_for_boss_engagement")
+            end
             return finish_with(cur.fought and "boss_fight_ended" or "boss_not_engaged",cur.fought and "done" or "abort")
         end
         return wait("boss_pull_stage_unknown")

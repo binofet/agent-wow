@@ -1301,7 +1301,7 @@ local function queue_intent(obs,frame,in_combat)
             if unready then out.pullHeldForReadiness=unready
             else
                 out.pullGuid=pull.targetGuid
-                if pull.pull==true then out.explicitPullGuid=pull.targetGuid end
+                if pull.pull==true then out.explicitPullGuid=pull.targetGuid;out.explicitPullForced=pull.force==true or nil end
             end
         end
     end

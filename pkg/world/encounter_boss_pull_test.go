@@ -1,8 +1,6 @@
 package world
 
 import (
-	"fmt"
-	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -11,10 +9,10 @@ import (
 )
 
 // Illyanna and Ferra in Dire Maul West needed an operator script: sheep the
-// add, wait for it to land, then engage the boss and walk at her. The leader's
+// add, wait for it to land, then engage the boss. The leader's
 // boss_pull plan does that in Lua: it orders the control by party message,
-// waits for the observed aura, then engages and walks.
-func TestBossPullOrdersControlThenEngagesAndWalks(t *testing.T) {
+// waits for the observed aura, then gives the forced engage order.
+func TestBossPullOrdersControlThenEngages(t *testing.T) {
 	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
 	boss := o.Targets[fallbackGUID(fallbackNPC)]
 	boss.Entry = 11488
@@ -24,7 +22,7 @@ func TestBossPullOrdersControlThenEngagesAndWalks(t *testing.T) {
 	addGUID := fallbackGUID(fallbackNPC + 1)
 	o.Targets[addGUID] = add
 	p.decide(observeSparseEncounter(t, p, o))
-	waitTaskCommand(t, p, map[string]any{"task": "boss_pull", "id": "bp", "entry": 11488, "stopYards": 5,
+	waitTaskCommand(t, p, map[string]any{"task": "boss_pull", "id": "bp", "entry": 11488,
 		"control": map[string]any{"entry": 14308, "technique": "polymorph"}})
 	d := p.decide(observeSparseEncounter(t, p, o))
 	a, _ := d.Output["action"].(map[string]any)
@@ -40,15 +38,6 @@ func TestBossPullOrdersControlThenEngagesAndWalks(t *testing.T) {
 	out = p.decide(observeSparseEncounter(t, p, o)).Output
 	if e, _ := out["engageIntent"].(map[string]any); e == nil || e["id"] != "bp" || e["targetGuid"] != fallbackGUID(fallbackNPC) {
 		t.Fatalf("want the boss engaged by the plan: %+v", out)
-	}
-	out = p.decide(observeSparseEncounter(t, p, o)).Output
-	task, _ := out["task"].(map[string]any)
-	if task == nil || task["kind"] != "go_to" || !strings.HasPrefix(fmt.Sprint(task["id"]), "bp-b") {
-		t.Fatalf("want the walk at the boss after control: %+v", out)
-	}
-	dest, _ := task["destination"].(map[string]any)
-	if dest == nil || dest["x"].(float64) < float64(boss.X)-5.5 || dest["x"].(float64) > float64(boss.X)-4.5 {
-		t.Fatalf("want a stop five yards short of the boss: %+v", task)
 	}
 }
 
@@ -68,5 +57,25 @@ func TestFollowerTakesTheLeadersControlOrder(t *testing.T) {
 	out = p.decide(observeSparseEncounter(t, p, obs)).Output
 	if c, _ := out["controlStatus"].(map[string]any); c != nil && c["requestId"] == "sig:bp" {
 		t.Fatalf("the control order outlived the leader's done: %+v", out)
+	}
+}
+
+// Live, a boss pull on a patroller ended unengaged and left the tank chasing
+// it across the instance. Cancelling the plan withdraws its engage order.
+func TestBossPullCancelWithdrawsItsEngage(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 11488
+	boss.X, boss.Y = o.Players["4"].X+25, o.Players["4"].Y
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "boss_pull", "id": "bp", "entry": 11488})
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if e, _ := out["engageIntent"].(map[string]any); e == nil || e["active"] != true {
+		t.Fatalf("want the boss engaged: %+v", out)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "bp"})
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if e, _ := out["engageIntent"].(map[string]any); e != nil && e["active"] == true {
+		t.Fatalf("the engage order outlived the cancelled plan: %+v", e)
 	}
 }
