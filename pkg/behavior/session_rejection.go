@@ -38,3 +38,33 @@ func (s *Session) RejectAction(decision Decision) (uint64, error) {
 	s.pending[s.nextAction] = pendingAction{applied: ActionReserved, queued: ActionReserved, rejected: true}
 	return s.nextAction, nil
 }
+
+// AdmitSubstitute issues the one-use ticket for an action the host took from
+// an attached policy in place of this decision's own output. The decision
+// must be this session's most recent one, and if it proposed an action of its
+// own, that proposal must already have been closed with RejectAction, so Lua
+// is told its proposal was not sent before anything else is reserved. The
+// returned decision carries output as its action-bearing output; the caller
+// reserves and dispatches it exactly as it would a Lua proposal.
+func (s *Session) AdmitSubstitute(decision Decision, output map[string]any) (Decision, error) {
+	if action, ok := output["action"].(map[string]any); !ok || len(action) == 0 {
+		return Decision{}, errors.New("substitute output needs an action object")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return Decision{}, ErrSessionClosed
+	}
+	if s.swapping || s.fault != nil || decision.issuer != s || decision.issued != s.epoch || decision.count != s.decides ||
+		decision.serial != 0 && decision.serial != s.consumedSerial {
+		return Decision{}, ErrFenced
+	}
+	if s.serial == ^uint64(0) {
+		return Decision{}, errors.New("behavior decision sequence exhausted")
+	}
+	s.serial++
+	s.admissible = s.serial
+	decision.Output = output
+	decision.owner, decision.epoch, decision.serial = s, s.epoch, s.serial
+	return decision, nil
+}

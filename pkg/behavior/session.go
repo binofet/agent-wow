@@ -70,6 +70,11 @@ type Decision struct {
 	owner  *Session
 	epoch  uint64
 	serial uint64
+	// issuer, issued and count identify the decision even when it proposed
+	// no action and so holds no ticket.
+	issuer *Session
+	issued uint64
+	count  uint64
 }
 
 // Session owns a persistent Lua policy for one connected character. It is
@@ -102,6 +107,7 @@ type Session struct {
 	nextAction     uint64
 	serial         uint64
 	admissible     uint64
+	decides        uint64
 	consumedSerial uint64
 	clockStart     time.Time
 	clockNow       func() time.Time
@@ -365,7 +371,8 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	s.state = state
 	s.latest = &DecisionSnapshot{Revision: s.rev, Generation: strconv.FormatUint(s.epoch, 10),
 		Cursor: strconv.FormatUint(s.cursor, 10), Clock: clock, Output: latestOutput}
-	out := Decision{Output: output, Clock: clock}
+	s.decides++
+	out := Decision{Output: output, Clock: clock, issuer: s, issued: s.epoch, count: s.decides}
 	if hasAction {
 		if s.serial == ^uint64(0) {
 			return Decision{}, errors.New("behavior decision sequence exhausted")

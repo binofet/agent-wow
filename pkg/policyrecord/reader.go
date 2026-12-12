@@ -192,6 +192,7 @@ func Validate(root string) (*Report, error) {
 		pressed := map[string]string{} // action id -> button label
 		final := map[string]map[string]any{}
 		acted, shadows := map[uint64][2]string{}, map[uint64][2]string{}
+		superseded := map[string]bool{}
 		var lastTick uint64
 		var lastMs int64
 		first, ended, seenSegment := true, false, -1
@@ -241,6 +242,9 @@ func Validate(root string) (*Report, error) {
 				r.Shadow[source+" "+status]++
 				if ms, ok := num(record["latency_ms"]); ok {
 					latencies = append(latencies, int64(ms))
+				}
+				if id, _ := record["action_id"].(string); id != "" {
+					superseded[id] = true
 				}
 				if act := obj(record["act"]); act != nil {
 					tick, _ := num(record["tick"])
@@ -321,7 +325,7 @@ func Validate(root string) (*Report, error) {
 			}
 		}
 		for id := range final {
-			if _, ok := pressed[id]; !ok {
+			if _, ok := pressed[id]; !ok && !superseded[id] {
 				r.problem("%s outcome for action %s has no row", name, id)
 			}
 		}

@@ -3,12 +3,14 @@ package modrt
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	"github.com/agent-wow/agent-wow/pkg/policyact"
@@ -32,6 +34,11 @@ const policyActLua = `local s={n=0};return {
 // policyActRig is a body with one creature in view, recording on, and a
 // policy server attached in the given mode.
 func policyActRig(t *testing.T, mode string, deadline time.Duration, policy policyact.Policy) (*SessionPolicy, string, func()) {
+	t.Helper()
+	return policyActRigSource(t, policyActLua, mode, deadline, policy)
+}
+
+func policyActRigSource(t *testing.T, source, mode string, deadline time.Duration, policy policyact.Policy) (*SessionPolicy, string, func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	registry, err := moddisc.Load(filepath.Join("..", "..", "..", "modules"))
@@ -73,7 +80,7 @@ func policyActRig(t *testing.T, mode string, deadline time.Duration, policy poli
 	root := t.TempDir()
 	m.SetPolicyRecord(policyrecord.Options{Root: root, Raw: true})
 	m.SetPolicyAct(PolicyActOptions{Address: address, Mode: mode, Deadline: deadline})
-	p, err := m.StartPolicy(ctx, policyActLua)
+	p, err := m.StartPolicy(ctx, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,5 +295,129 @@ func TestPolicyActNeedsRecording(t *testing.T) {
 	defer p.close()
 	if p.acting != nil {
 		t.Fatal("a policy socket was attached without recording")
+	}
+}
+
+// What Lua is told when its decision was replaced. Lua's books are the
+// harness's ledger: the pending list in its decision frame and the receipt
+// events it is sent. Both describe the action that was actually sent, so a
+// policy that advances its state from receipts, as the session contract asks,
+// stays correct. A policy that assumes its own proposal was sent does not;
+// that limit is asserted here so it cannot change unnoticed.
+func TestPolicyActControlTellsLuaWhatWasSent(t *testing.T) {
+	creature := 2
+	source := `local s={n=0,receipts={}};return {
+ on_event=function(e)
+  if e.kind=="encounter_observation" then s.obs=e.value end
+  if e.receipt then s.receipts[#s.receipts+1]={id=e.receipt.action_id,outcome=e.receipt.outcome,kind=e.kind,payload=e.receipt.payload} end
+  return true end,
+ decide=function(f) s.n=s.n+1
+  local o=s.obs
+  local out={internalState={n=s.n,receipts=s.receipts,pending=f.pending}}
+  if s.n==1 then out.action={capability="cast_spell",sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,spellId=133,
+     targets={mask=2,objectGuid="17379391032182243329"}} end
+  if s.n==2 then out.action={capability="approach_target",sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,targetGuid="17379391032182243329",rangeYards=28} end
+  return out end,
+ export_state=function()return {version=1,data=s}end,import_state=function(c)s=c.data;return true end}`
+	var asked atomic.Uint64
+	p, root, stop := policyActRigSource(t, source, policyact.ModeControl, 2*time.Second, policyact.Policy{Source: "nn:test", New: func(policyact.Hello) func(policyact.Obs) *policyrecord.Action {
+		return func(policyact.Obs) *policyrecord.Action {
+			switch asked.Add(1) {
+			case 1, 3: // replace Lua's cast; act when Lua proposed nothing
+				return &policyrecord.Action{Button: policyrecord.Button{Kind: "attack"}, Target: policyrecord.Target{Kind: "unit", Slot: &creature}}
+			case 2: // do nothing where Lua wanted to approach
+				return &policyrecord.Action{Button: policyrecord.Button{Kind: "none"}, Target: policyrecord.Target{Kind: "keep"}}
+			}
+			return nil
+		}
+	}})
+	defer stop()
+	var sent []string
+	resolve := func(action map[string]any) (PolicyDispatch, error) {
+		capability, _ := action["capability"].(string)
+		return PolicyDispatch{Module: actionsModule, Send: func(context.Context) (behavior.ActionOutcome, map[string]any) {
+			sent = append(sent, capability)
+			return behavior.ActionConfirmed, map[string]any{"phase": "synthetic_confirmed"}
+		}}, nil
+	}
+	ctx := context.Background()
+	for cycle := uint64(1); cycle <= 5; cycle++ {
+		observed, err := p.manager.readPolicyObservation(ctx, "act", encounterObservationMethod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.beginTick("act", 7)
+		sequence, err := p.Enqueue(behavior.Event{Kind: "encounter_observation", Value: observed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strconv.FormatUint(sequence, 10)
+		tick := context.WithValue(ctx, policyTickKey{}, &policyTick{cycle: cycle, sessionID: "act", visit: 7, observation: observed, sequences: map[string]any{"encounter": text}})
+		tick = context.WithValue(tick, policyEncounterVisitKey{}, policyEncounterObservation{visit: 7, sequence: text})
+		if _, _, err = p.step(tick, map[string]any{"kind": "encounter", "observationSequence": text}, resolve, false); err != nil {
+			t.Fatal(cycle, err)
+		}
+	}
+	p.close()
+	// Only the network's two presses reached Send: Lua's cast and approach
+	// were never written, and the network could act on a tick where Lua
+	// proposed nothing.
+	if len(sent) != 2 || sent[0] != "melee_start" || sent[1] != "melee_start" {
+		t.Fatal("sent", sent)
+	}
+	rows, shadows := rowsAndShadows(t, root)
+	if len(rows) != 5 {
+		t.Fatal("rows", len(rows))
+	}
+	// Lua's own view at its last decision: four receipts, in ledger order.
+	state := rows[4]["state"].(map[string]any)
+	receipts, _ := state["receipts"].([]any)
+	type receipt struct{ outcome, capability, phase string }
+	got := map[string]receipt{}
+	for _, entry := range receipts {
+		r := entry.(map[string]any)
+		payload, _ := r["payload"].(map[string]any)
+		capability, _ := payload["capability"].(string)
+		phase, _ := payload["admissionPhase"].(string)
+		got[r["id"].(string)] = receipt{r["outcome"].(string), capability, phase}
+		if phase != "" && (payload["transport_written"] != false || payload["supersededBy"] != "nn:test") {
+			t.Fatalf("superseded receipt %v", payload)
+		}
+	}
+	want := map[string]receipt{
+		"1": {"not_dispatched", "cast_spell", "superseded_by_attached_policy"},      // Lua's cast: told it was not sent
+		"2": {"confirmed", "", ""},                                                  // the attack sent in its place
+		"3": {"not_dispatched", "approach_target", "superseded_by_attached_policy"}, // Lua's approach, replaced by nothing
+		"4": {"confirmed", "", ""},                                                  // the attack on a tick Lua proposed nothing
+	}
+	if len(got) != len(want) {
+		t.Fatalf("receipts %v", got)
+	}
+	for id, expected := range want {
+		if got[id] != expected {
+			t.Errorf("receipt %s: %+v, want %+v", id, got[id], expected)
+		}
+	}
+	// Nothing stays reserved in Lua's ledger.
+	if pending := p.vm.Status().Pending; pending != 0 {
+		t.Fatal("pending after the run", pending)
+	}
+	// The record: rows carry the sent action's ledger ID, and the superseded
+	// proposal's ID sits on its shadow record so its outcome still joins.
+	if rows[0]["action_id"] != "2" || rows[1]["action_id"] != nil || rows[2]["action_id"] != "4" || button(rows[1]) != "none" {
+		t.Fatalf("row action ids %v %v %v", rows[0]["action_id"], rows[1]["action_id"], rows[2]["action_id"])
+	}
+	superseded := map[any]any{}
+	for _, shadow := range shadows {
+		if shadow["status"] == "superseded" {
+			superseded[shadow["tick"]] = shadow["action_id"]
+		}
+	}
+	if superseded[rows[0]["tick"]] != "1" || superseded[rows[1]["tick"]] != "3" || superseded[rows[2]["tick"]] != nil {
+		t.Fatalf("superseded ids %v", superseded)
+	}
+	report, err := policyrecord.Validate(root)
+	if err != nil || len(report.Problems) != 0 || report.Outcomes["accepted"] != 2 {
+		t.Fatal(report.Problems, report.Outcomes, err)
 	}
 }
