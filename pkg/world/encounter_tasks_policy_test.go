@@ -2,7 +2,9 @@ package world
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -613,5 +615,38 @@ func TestWaitForPullLetsAnOrderedControlApproachItsTarget(t *testing.T) {
 	}
 	if task, _ := out["task"].(map[string]any); task == nil || task["kind"] != "wait_for_pull" {
 		t.Fatal("the ordered control ended the hold", out)
+	}
+}
+
+// Live in Dire Maul West the tank sat with motionUnconfirmed after a fight,
+// standing still, and every travel step was refused until an operator sent a
+// stop. Lua now presses one distinct stop of its own after the stale interval.
+func TestStaleUnconfirmedMotionGetsOneLuaStop(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "M.tuning.motion_stop_after_ms=5000", "M.tuning.motion_stop_after_ms=20", 1)
+	source = strings.Replace(source, "M.tuning.motion_stop_retry_ms=5000", "M.tuning.motion_stop_retry_ms=60000", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Navigation.MotionUnconfirmed = true
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("stopped before the motion was stale", out)
+	}
+	time.Sleep(40 * time.Millisecond)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "stop_movement" || a["targetGuid"] != "4" || a["rangeYards"] != float64(0) {
+		t.Fatal("no Lua stop for stale unconfirmed motion", d.Output)
+	}
+	settleSignal(t, p, d, behavior.ActionSettledUnverified)
+	// Not repeated inside the retry interval, and not at all once it settles.
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("the stop was mashed", out)
+	}
+	o.Navigation.MotionUnconfirmed = false
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("acted after motion settled", out)
 	}
 }

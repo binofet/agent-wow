@@ -2176,8 +2176,42 @@ local function plan_child_watchdog(plan,frame)
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
     end
 end
+-- Stale uncertain motion: the host reports motionUnconfirmed while the body is
+-- observed standing, nothing is pending at the host, and that has lasted
+-- motion_stop_after_ms. Live, the Dire Maul tank sat like this until an
+-- operator sent a stop. Nothing will settle it by itself, and every travel or
+-- pull step is refused meanwhile, so Lua presses one distinct stop of its own
+-- (never a replay of the uncertain write), at most motion_stop_max times per
+-- episode and motion_stop_retry_ms apart.
+M.tuning.motion_stop_after_ms=5000
+M.tuning.motion_stop_retry_ms=5000
+M.tuning.motion_stop_max=3
+local motion_watch={}
+local function stale_motion_stop(obs,frame,sequence,can_act)
+    local nav=obs.navigation or {};local self=(obs.players or {})[obs.selfGuid]
+    local now=frame.clock and frame.clock.monotonicMs
+    local key=tostring(obs.sessionId)..":"..tostring(obs.selfGuid)..":"..tostring(obs.visitId)
+    if nav.motionUnconfirmed~=true or not number(now) or not alive(self) or self.movementKnown~=true or self.moving==true or
+       type(frame.pending)~="table" or #frame.pending~=0 or not guid(obs.selfGuid) or not guid(obs.visitId) then
+        motion_watch={};return
+    end
+    if motion_watch.key~=key then motion_watch={key=key,since=now,count=0} end
+    local w=motion_watch
+    if not can_act or w.count>=M.tuning.motion_stop_max or now-w.since<M.tuning.motion_stop_after_ms or
+       w.lastAt and now-w.lastAt<M.tuning.motion_stop_retry_ms then return end
+    return {motionStop=true,status={phase="stopping_stale_unconfirmed_motion",attempt=w.count+1},
+        action={capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+            observationSequence=sequence,targetGuid=obs.selfGuid,rangeYards=0}}
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_child_watchdog(state.plan,frame)
+    local recovery=stale_motion_stop(obs,frame,sequence,can_act)
+    if recovery then
+        recovery.now=frame.clock.monotonicMs
+        recovery.active=state.current~=nil or state.next~=nil or state.plan~=nil
+        if state.plan then recovery.status=with_plan(recovery.status,state.plan) end
+        return recovery
+    end
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local plan=state.plan
     if plan and not state.current and not state.next then
@@ -2201,6 +2235,10 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
 end
 
 function M.commit(view,chosen)
+    if view and view.motionStop then
+        if chosen and chosen==view.action then motion_watch.count=(motion_watch.count or 0)+1;motion_watch.lastAt=view.now end
+        return
+    end
     if view and view.planSignal and chosen and chosen==view.action and state.plan and state.plan.pendingSignal==view.planSignal then
         local plan,ps=state.plan,view.planSignal
         plan.serial=plan.serial+1
