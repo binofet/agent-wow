@@ -92,6 +92,45 @@ class OffscreenRecorderTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_video(self.video, SimpleNamespace(render_backend="software", render_device=None))
 
+    def test_a_stream_names_its_own_nvidia_device_and_spool(self):
+        other = "NVIDIA RTX PRO 5000 72GB Blackwell"
+        validate_video(self.video, SimpleNamespace(render_backend="dxvk", render_device=other))
+        validate_video(self.video, SimpleNamespace(render_backend="dxvk", render_device=None))
+        for name in ("", "RTX 4090", "NVIDIA", " NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4090;x=1"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                validate_video(self.video, SimpleNamespace(render_backend="dxvk", render_device=name))
+        spool = self.root / "spool"
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg", other, spool)
+        env = gpu.renderer_environment({}, self.video)
+        self.assertEqual((env["DXVK_FILTER_DEVICE_NAME"], env["WB_GPU_CAPTURE_DEVICE"]), (other, other))
+        self.assertEqual(env["WB_GPU_CAPTURE_OUTPUT"], str(spool / "nvenc-view-video.mkv"))
+        self.assertEqual(env["WB_GPU_CAPTURE_STOP_FILE"], str(self.root / ".gpu-stop"))
+
+    def test_streams_link_one_shared_read_only_asset_copy(self):
+        template, shared = self.root / "template", self.root / "shared"
+        (template / "Data/enUS").mkdir(parents=True)
+        (template / "Data/common.MPQ").write_bytes(b"common")
+        original = template / "Data/enUS/locale.MPQ"
+        original.write_bytes(b"locale")
+        works = [self.root / "one", self.root / "two"]
+        for index, work in enumerate(works):
+            work.mkdir()
+            copy_game_data(template, work, f"127.0.0.{60 + index}", shared)
+        first, second = (work / "Data/enUS/locale.MPQ" for work in works)
+        self.assertTrue(first.is_symlink() and second.is_symlink())
+        self.assertEqual(first.stat().st_ino, second.stat().st_ino)
+        self.assertNotEqual(first.stat().st_ino, original.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o444)
+        self.assertEqual((works[0] / "Data/common.MPQ").read_bytes(), b"common")
+        self.assertIn("127.0.0.60", (works[0] / "Data/enUS/realmlist.wtf").read_text())
+        self.assertIn("127.0.0.61", (works[1] / "Data/realmlist.wtf").read_text())
+        self.assertFalse((works[1] / "Data/enUS/realmlist.wtf").is_symlink())
+        original.write_bytes(b"changed locale")
+        third = self.root / "three"
+        third.mkdir()
+        with self.assertRaisesRegex(ValueError, "different client assets"):
+            copy_game_data(template, third, "127.0.0.62", shared)
+
     def test_gpu_package_and_runtime_are_exact_and_legacy_package_is_not_sufficient(self):
         build, runtime = self.root / "build", self.root / "proton"
         build.mkdir()
@@ -178,6 +217,52 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertNotIn("null", (source / "user.reg").read_text())
         with self.assertRaises(FileExistsError):
             prepare_prefix(work, runtime / "proton")
+
+    def test_streams_link_one_shared_prefix_and_keep_their_own_registry_and_user_folder(self):
+        runtime, shared = self.root / "proton", self.root / "shared-prefix"
+        wine_inf = self.runtime_wine_inf(runtime)
+        source = runtime / "files/share/default_pfx"
+        (source / "drive_c/windows/system32").mkdir(parents=True)
+        (source / "drive_c/users/steamuser").mkdir(parents=True)
+        (source / "drive_c/users/steamuser/profile.ini").write_text("template profile")
+        library = runtime / "files/lib/wine/x86_64-windows/kernel32.dll"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(b"synthetic runtime DLL")
+        (source / "drive_c/windows/system32/kernel32.dll").symlink_to("../../../../../lib/wine/x86_64-windows/kernel32.dll")
+        (source / "user.reg").write_text("WINE REGISTRY Version 2\n")
+        (source / "system.reg").write_text("WINE REGISTRY Version 2\n")
+        prefixes = []
+        for name in ("one", "two"):
+            (self.root / name / ".proton").mkdir(parents=True)
+            prepare_prefix(self.root / name, runtime / "proton", shared)
+            prefixes.append(self.root / name / ".proton/pfx")
+        first, second = prefixes
+        common = shared / "pfx/drive_c/windows/system32/kernel32.dll"
+        # The system tree is one read-only copy, distinct from the installed runtime.
+        self.assertTrue((first / "drive_c/windows").is_symlink())
+        self.assertEqual((first / "drive_c/windows/system32/kernel32.dll").stat().st_ino, common.stat().st_ino)
+        self.assertEqual((second / "drive_c/windows/system32/kernel32.dll").stat().st_ino, common.stat().st_ino)
+        self.assertNotEqual(common.stat().st_ino, library.stat().st_ino)
+        self.assertEqual(stat.S_IMODE(common.stat().st_mode), 0o444)
+        # What Wine writes stays private and writable per stream.
+        for prefix in prefixes:
+            for private in ("user.reg", "system.reg", "drive_c/users/steamuser/profile.ini"):
+                path = prefix / private
+                self.assertFalse(path.is_symlink() or (prefix / "drive_c/users").is_symlink())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertIn('"Graphics"="null"', (prefix / "user.reg").read_text())
+            self.assertEqual((prefix / "dosdevices/c:").resolve(), prefix / "drive_c")
+            self.assertEqual((prefix / ".update-timestamp").read_text(), str(int(wine_inf.stat().st_mtime)))
+        (first / "user.reg").write_text("changed by one stream")
+        (first / "drive_c/users/steamuser/shader.cache").write_text("one stream's cache")
+        self.assertIn("Graphics", (second / "user.reg").read_text())
+        self.assertFalse((second / "drive_c/users/steamuser/shader.cache").exists())
+        self.assertNotIn("null", (shared / "pfx/user.reg").read_text())
+        # A changed runtime must not be mixed with the existing shared copy.
+        os.utime(wine_inf, ns=(1, 1))
+        (self.root / "three/.proton").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "different Proton runtime"):
+            prepare_prefix(self.root / "three", runtime / "proton", shared)
 
     def test_copied_prefix_timestamp_matches_runtime_recipe_not_stale_template(self):
         runtime, work = self.root / "proton", self.root / "work"
@@ -363,7 +448,8 @@ class OffscreenRecorderTest(unittest.TestCase):
             "wait_for": wait, "check_stop": Mock(side_effect=[None, source["RecordingEnded"]("stop_marker")]),
             "cleanup": Mock(side_effect=lambda *_: events.append("renderer_and_graph_cleanup") or {}),
             "finalize_gpu_media": Mock(side_effect=lambda *_: events.append("mux"))}
-        modules = {"gpu_capture": SimpleNamespace(GpuCapture=Mock(return_value=gpu), synthetic_input=Mock(), validate_video=Mock()),
+        modules = {"gpu_capture": SimpleNamespace(GpuCapture=Mock(return_value=gpu), synthetic_input=Mock(), validate_video=Mock(),
+                                                   render_device=Mock(return_value=DEVICE)),
                    "gpu_audio": SimpleNamespace(TimestampedGameAudio=Mock(return_value=audio)),
                    "video_settings": SimpleNamespace(apply_video_settings=Mock(return_value=self.video))}
         with patch.dict(sys.modules, modules), patch.dict(record.__globals__, overrides), \

@@ -160,7 +160,12 @@ func parseItemMetadata(data []byte) (itemMetadata, error) {
 		b, _ := read()
 		school, _ := read()
 		minimum, maximum := math.Float32frombits(a), math.Float32frombits(b)
-		if math.IsNaN(float64(minimum)) || math.IsInf(float64(minimum), 0) || math.IsNaN(float64(maximum)) || math.IsInf(float64(maximum), 0) || minimum < 0 || maximum < minimum || school > 6 {
+		if math.IsNaN(float64(minimum)) || math.IsInf(float64(minimum), 0) || math.IsNaN(float64(maximum)) || math.IsInf(float64(maximum), 0) || minimum < 0 || school > 6 {
+			return m, malformed
+		}
+		// A level-scaled weapon (heirloom) carries a 1..0 placeholder range; the
+		// realm derives its damage from the scaling distribution at runtime.
+		if maximum < minimum && m.scalingDistribution == 0 {
 			return m, malformed
 		}
 		m.damages[i] = itemDamage{minimum, maximum, school}

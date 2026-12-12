@@ -42,6 +42,7 @@ type SessionPolicy struct {
 	observationCycle    atomic.Uint64
 	observationHealth   atomic.Pointer[policyObservationHealth]
 	retainedCompletions atomic.Pointer[policyRetainedCompletions]
+	recording           *policyRecording // nil unless enabled; set before the first step
 }
 
 // StartPolicy binds a runtime owned by the local host. The reflected attach
@@ -78,12 +79,15 @@ func (m *Manager) StartPolicyWithOptions(ctx context.Context, source string, opt
 	}
 	m.policyObserver = host.observe
 	m.policy = host
+	record := m.policyRecord
 	m.mu.Unlock()
+	host.startRecording(record)
 	context.AfterFunc(m.ctx, host.close)
 	return host, nil
 }
 
 func (p *SessionPolicy) close() {
+	defer p.stopRecording()
 	// A dispatch registers under advance. Once lifetime is canceled, no
 	// further Step can register after this barrier.
 	p.advance.Lock()
@@ -215,6 +219,7 @@ func (p *SessionPolicy) step(ctx context.Context, input map[string]any, resolve 
 	}
 	action, ok := decision.Output["action"].(map[string]any)
 	if !ok {
+		p.recordTick(ctx, decision, "", nil)
 		err = p.renewEncounterWriter(ctx, decision.Output, nil, PolicyDispatch{}, false)
 		p.advance.Unlock()
 		return decision.Output, nil, err
@@ -225,25 +230,32 @@ func (p *SessionPolicy) step(ctx context.Context, input map[string]any, resolve 
 	dispatch, err := resolve(action)
 	if err != nil || dispatch.Module == "" || dispatch.Send == nil {
 		defer p.advance.Unlock()
-		return p.rejectUnenteredAction(ctx, decision, action, "resolve", errors.Join(err, errors.New("policy action cannot be dispatched")))
+		output, receipt, cause := p.rejectUnenteredAction(ctx, decision, action, "resolve", errors.Join(err, errors.New("policy action cannot be dispatched")))
+		p.recordRejected(ctx, decision, action, receipt, "resolve", cause)
+		return output, receipt, cause
 	}
 	press := spellButtonPress(action)
 	if !press {
 		if err := p.renewEncounterWriter(ctx, decision.Output, action, dispatch, false); err != nil {
 			defer p.advance.Unlock()
-			return p.rejectUnenteredAction(ctx, decision, action, "encounter_admission", err)
+			output, receipt, cause := p.rejectUnenteredAction(ctx, decision, action, "encounter_admission", err)
+			p.recordRejected(ctx, decision, action, receipt, "encounter_admission", cause)
+			return output, receipt, cause
 		}
 	}
 	s := p.vm.Status()
 	id, err := p.reserve(decision, press)
 	if err != nil {
 		defer p.advance.Unlock()
-		return p.rejectUnenteredAction(ctx, decision, action, "reservation", err)
+		output, receipt, cause := p.rejectUnenteredAction(ctx, decision, action, "reservation", err)
+		p.recordRejected(ctx, decision, action, receipt, "reservation", cause)
+		return output, receipt, cause
 	}
 	if p.dispatchDone == nil {
 		p.dispatchDone = make(chan struct{})
 	}
 	p.dispatches++
+	p.recordTick(ctx, decision, strconv.FormatUint(id, 10), nil)
 	p.advance.Unlock()
 	if asynchronous {
 		go func() {
