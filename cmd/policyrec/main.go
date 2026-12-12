@@ -5,6 +5,10 @@
 //	policyrec players <capture.ndjson>           list the players seen in an observer capture
 //	policyrec reconstruct --capture <file> --subject <guid|name> --out <dir> [--source human]
 //	                                             rebuild one player's rows from an observer capture
+//	policyrec act-serve --listen <address> [--policy idle|repeat-last]
+//	                                             run a reference policy server (the policy socket's other end)
+//	policyrec act-eval --rows <dir> --policy-act <address>
+//	                                             replay recorded rows to a policy server and print agreement
 package main
 
 import (
@@ -13,7 +17,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/agent-wow/agent-wow/pkg/policyact"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"github.com/agent-wow/agent-wow/pkg/policyrecord/humanrows"
 )
@@ -27,7 +33,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: policyrec validate|players|reconstruct ...")
+		return fmt.Errorf("usage: policyrec validate|players|reconstruct|act-serve|act-eval ...")
 	}
 	switch args[0] {
 	case "validate":
@@ -59,6 +65,40 @@ func run(args []string) error {
 			}
 			fmt.Printf("%-12d %-16s %5d %7d %6d%s\n", p.GUID, p.Name, p.Class, p.Moves, p.Casts, note)
 		}
+		return nil
+	case "act-serve":
+		flags := flag.NewFlagSet("act-serve", flag.ContinueOnError)
+		listen := flags.String("listen", "", "unix:/path or host:port")
+		name := flags.String("policy", "idle", "reference policy: idle or repeat-last")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		policy, ok := policyact.Named(*name)
+		if !ok {
+			return fmt.Errorf("unknown reference policy %q", *name)
+		}
+		listener, err := policyact.Listen(*listen)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("serving %s on %s\n", policy.Source, *listen)
+		return policyact.Serve(listener, policy)
+	case "act-eval":
+		flags := flag.NewFlagSet("act-eval", flag.ContinueOnError)
+		rows := flags.String("rows", "", "recordings root directory")
+		address := flags.String("policy-act", "", "policy server at unix:/path or host:port")
+		wait := flags.Int("wait-ms", 2000, "how long to wait for each answer")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *rows == "" || *address == "" {
+			return fmt.Errorf("usage: policyrec act-eval --rows <dir> --policy-act <address>")
+		}
+		result, err := policyact.Evaluate(*rows, *address, time.Duration(*wait)*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		result.Print(os.Stdout)
 		return nil
 	case "reconstruct":
 		flags := flag.NewFlagSet("reconstruct", flag.ContinueOnError)
