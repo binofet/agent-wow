@@ -160,7 +160,7 @@ func TestRecoveryDungeonEntranceUnknownTransportNeverReplays(t *testing.T) {
 
 func TestRecoveryDungeonApproachUsesCurrentMapVerifiedRouteToSelectedEntrance(t *testing.T) {
 	s, f, v := corpseEntranceRig(t)
-	f.world.Self.X -= 20
+	f.world.Self.X -= 8 // at the doorway: within reach of the volume's near inside
 	f.world.Self.PositionRevision++
 	s.navDataDir = "synthetic-verified-ghost-route"
 	planned := false

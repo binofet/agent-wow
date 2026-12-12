@@ -20,6 +20,10 @@ import (
 // travel after the Lua worker disappears.
 const recoveryLeaseDuration = 3 * time.Second
 
+// recoveryEntranceYards is how close the ghost must be before it aims for the
+// near inside of an entrance volume; the same reach a living entry uses.
+const recoveryEntranceYards = 12
+
 // recoveryChainYards is how much of the current leg may remain when the next
 // one is verified and joined on: about two seconds of ghost travel.
 const recoveryChainYards = 20
@@ -75,16 +79,21 @@ func (s *Service) ApproachCorpse(ctx context.Context, q *actionsv1.CorpseApproac
 			// The centre of a portal volume usually lies past the walkable
 			// floor, so a route to it does not exist and the ghost wedged a
 			// few yards short. Aim for the near inside of the volume, the
-			// same point a living entry walks to.
+			// same point a living entry walks to, but only near the doorway: from farther off or from the side the
+			// near-inside point can lie in the portal's wall, while the route
+			// toward the centre still brings the ghost to the doorway.
+			near := position{}
 			if x, y, ok := volume.InteriorApproach(float64(s.pos.x), float64(s.pos.y), volume.Z); ok {
-				to = position{x: float32(x), y: float32(y), z: float32(volume.Z)}
+				near = position{x: float32(x), y: float32(y), z: float32(volume.Z)}
+			}
+			if r := &s.recovery; r.path != nil && r.pathTarget != to && distance(r.pathTarget, near) <= 2 {
 				// That point slides along the edge as the ghost moves; keep
 				// the one this route was planned to.
-				if r := &s.recovery; r.path != nil && distance(r.pathTarget, to) <= 2 {
-					to = r.pathTarget
-				}
-				entranceInside = volume.Contains(w.Self.MapId, float64(s.pos.x), float64(s.pos.y), float64(s.pos.z), .3)
+				to = r.pathTarget
+			} else if near != (position{}) && distance(s.pos, near) <= recoveryEntranceYards {
+				to = near
 			}
+			entranceInside = volume.Contains(w.Self.MapId, float64(s.pos.x), float64(s.pos.y), float64(s.pos.z), .3)
 		} else if w.Self.MapId != r.state.CorpseMapId {
 			return nil, status.Error(codes.FailedPrecondition, "cross-map corpse navigation requires an explicit qualified entrance")
 		}
