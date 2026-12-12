@@ -142,3 +142,57 @@ func TestRegainFloorWalksStraightTowardAPoint(t *testing.T) {
 		}
 	}
 }
+
+// Live on the Dire Maul library bridge the tank stood off the navmesh after a
+// chase and every go_to was refused at route planning until a GM teleport. A
+// planner-refused owner go_to now surveys the floor, steps onto it, and sends
+// the same destination once more.
+func TestPlannerRefusedGoToRegainsFloorAndRetriesOnce(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "go_to", "id": "walk", "mapId": float64(o.GetMapId()), "x": 60, "y": 10, "z": 10})
+	d := pullAction(t, p, o, "instance_entry_status")
+	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	d = pullAction(t, p, o, "acquire_idle_interaction")
+	state := rangedStatusReply(o)
+	state["interactionOwner"], state["interactionLeaseRemainingMs"] = "exploration", "30000"
+	rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+	d = pullAction(t, p, o, "plan_route_leg")
+	rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+	d = pullAction(t, p, o, "instance_entry_status") // the go_to reconciles its own lease
+	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	// The refused go_to hands over to a floor survey instead of just ending.
+	self := o.Players["4"]
+	gap := func(x, y float64) []any {
+		if x > float64(self.X)+.5 && x < float64(self.X)+1.5 && y > float64(self.Y)-.1 && y < float64(self.Y)+.1 {
+			return []any{float64(self.Z)}
+		}
+		return []any{}
+	}
+	d = p.decide(observeSparseEncounter(t, p, o))
+	if task := taskStatus(t, d.Output); task == nil || task["id"] != "walk.floor" {
+		t.Fatalf("want the floor survey after the refused go_to: %+v", d.Output)
+	}
+	settleSurvey(t, p, d, gap)
+	d = pullAction(t, p, o, "move_body")
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	self.X += 1
+	self.PositionRevision = 12
+	for tick := 0; tick < 4; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "ground_layers" {
+			settleSurvey(t, p, d, func(float64, float64) []any { return []any{float64(self.Z)} })
+			break
+		}
+	}
+	var task map[string]any
+	for tick := 0; tick < 3; tick++ {
+		if task = taskStatus(t, p.decide(observeSparseEncounter(t, p, o)).Output); task != nil && task["id"] == "walk.retry" {
+			break
+		}
+	}
+	if task == nil || task["id"] != "walk.retry" || task["kind"] != "go_to" {
+		t.Fatalf("want the same destination sent again after regaining floor: %+v", task)
+	}
+}

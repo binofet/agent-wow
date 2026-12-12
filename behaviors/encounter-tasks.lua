@@ -999,6 +999,11 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.floorPending then return view end
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
+        local after=task.after
+        if type(after)=="table" and task.finishing=="on_floor" and (task.floorSteps or 0)>0 and not state.next then
+            M.on_event({kind="command",value=after})
+            if state.next and state.next.id==after.id then state.next.floorRetry=true end
+        end
         return {status=state.last}
     end
     local p=position(self,obs.mapId)
@@ -1103,6 +1108,20 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if not view then return {status={phase="instance_entry_handler_unavailable"},hold=true,task=task} end
         if view.done then
             pop(task,view.status)
+            -- An owner's go_to whose route planner refused may be standing off
+            -- the navmesh (after a chase, on a lip). Once per go_to: survey
+            -- the floor; if that moves the body onto it, send the same
+            -- destination again. A body already on the floor is not retried.
+            if task.kind=="go_to" and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg" and
+               not task.floorRetry and not task.holdId and not state.next and #task.id<=70 and
+               not (state.plan and state.plan.child==task.id) then
+                local g=task.routeGoal
+                M.on_event({kind="command",value={task="regain_floor",id=task.id..".floor"}})
+                if state.next and state.next.id==task.id..".floor" then
+                    state.next.after={task="go_to",id=task.id..".retry",mapId=task.mapId,x=g.x,y=g.y,z=g.z,arrivalDistance=task.arrivalDistance}
+                    return step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+                end
+            end
             if task.holdId and view.status.phase=="complete" and view.status.position and not state.next and
                not state.retired[task.holdId] and not arrival_slot_problem(task,obs) then
                 state.current={kind="wait_here",id=task.holdId,parentId=task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,

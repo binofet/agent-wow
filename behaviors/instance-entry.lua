@@ -340,7 +340,7 @@ function on_event(task,event)
                 retire_absent_lease(task,receipt)
             else task.releaseRefused=true end
             task.cleanupStatus=nil
-        else task.blocked=true end
+        else task.blocked=true;task.blockedBy=op.capability end
         return
     end
     if outcome~="confirmed" and outcome~="settled_unverified" then return end
@@ -534,7 +534,8 @@ local function coordinate_step(task,obs,self,sequence,in_combat,can_act)
             task.finishing=task.finishing or task.error or "travel_refused"
             local phase=arrival and "complete" or "blocked"
             if task.finishing=="canceled" or task.finishing=="superseded" then phase=task.finishing end
-            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,navReason=task.navReason,position=arrival}}
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=phase,reason=task.finishing,navReason=task.navReason,position=arrival,
+                blockedBy=task.blocked and task.blockedBy or nil}}
         end
         local expired=task.stoppedLeaseProgress
         task.stoppedLeaseProgress=nil;task.stage="status";task.route=nil;task.actions=nil
