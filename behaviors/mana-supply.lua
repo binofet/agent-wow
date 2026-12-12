@@ -1,7 +1,7 @@
 -- Public party-mana policy. The existing worker supplies observations and
 -- invokes the selected installed primitive; it does not choose water or peers.
 local M={stock_minimum=5,peer_reorder_threshold=12,poll_ms=4000,trade_yards=10,
-    water_family=5504,recipient_priority={},loot_yards=12,cleanup_cooldown_ms=30000,cleanup_recheck_ms=5000}
+    water_family=5504,conjure_stale_ms=30000,recipient_priority={},loot_yards=12,cleanup_cooldown_ms=30000,cleanup_recheck_ms=5000}
 local function n(v) return tonumber(v) or 0 end
 local function id(v)
     if type(v)=='string' then return v end
@@ -476,6 +476,21 @@ function M.plan(frame,disposal,gear)
             end
             local uncertain=last.id==p.actionId and last.outcome=='transport_unconfirmed'
                 or op.phase=='transport_unconfirmed_no_retry' or op.phase=='outcome_unconfirmed_no_retry'
+            -- A conjure takes seconds. One still unsettled long after is never
+            -- going to settle: a teleport, a death or a later cast replaced the
+            -- operation record it was waiting to read. The party must not run
+            -- dry on that. Keep the original as an unresolved record, never
+            -- replay it, and let the next turn decide from the water actually
+            -- in the bags; any further conjure is a new press of its own.
+            p.sinceMs=p.sinceMs or now
+            if now-p.sinceMs>=M.conjure_stale_ms then
+                m.unresolvedConjures=m.unresolvedConjures or {}
+                if #m.unresolvedConjures>=16 then table.remove(m.unresolvedConjures,1) end
+                m.unresolvedConjures[#m.unresolvedConjures+1]={pending=p,uncertain=uncertain or false,
+                    reason='unsettled_past_conjure_stale_window'}
+                m.pending=nil;m.nextAtMs=now+M.poll_ms
+                return result(m,'conjure_unsettled_retained_deciding_again')
+            end
             return result(m,uncertain and 'conjure_outcome_unconfirmed' or 'conjure_pending')
         end
         if p.stage=='receiver' then
