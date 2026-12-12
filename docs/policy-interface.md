@@ -611,6 +611,10 @@ be scripted.
 - A new episode starts at each world entry of the observer. While the subject
   is not in view no row is written and one `gap` record
   (`reason: subject_not_visible`) covers the stretch.
+- Creatures are listed within 100 yards of the subject (`--view-yards`), plus
+  its current target. An observer is told about creatures several rooms away:
+  unbounded, a dungeon capture averaged 94 units per row and 3 KB per row.
+  Players in view are always listed. `known.units_complete` is false.
 - Selection changes are taken from `UNIT_FIELD_TARGET`. In the sample captures
   available when this was written, no player's selection field ever changed
   after creation, so target-only actions are absent there; cast and attack
@@ -659,12 +663,13 @@ gameplay decision is involved.
    expect a small multiple of that.
 
 4. **Unit slot capacity and release.** Recommendation: **128 slots, release
-   after 30 s absent.** A three-hour dungeon capture averaged 57 units in view
-   per tick, because the client is told about creatures several rooms away, so
-   64 was too few. Most of those are idle and far. A distance or relevance
-   filter would cut row size by more than half but is a judgement about what
-   matters, so v1 records them all. Capacity is a header value, not a schema
-   change.
+   after 30 s absent.** Companion rows list what the encounter observation
+   lists (about 10 to 40 units). An observer capture is different: the client
+   is told about creatures several rooms away, and a three-hour dungeon capture
+   averaged 94 units per tick with no bound. Reconstruction therefore lists
+   creatures within 100 yards of the subject by default, which is a recording
+   bound to confirm, not a tactical filter. Capacity is a header value, not a
+   schema change.
 
 5. **Spell identity for networks.** Recommendation: **episode spell slots plus
    the spell ID as a feature.** A fixed global table per class would be simpler

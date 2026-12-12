@@ -67,6 +67,7 @@ func run(args []string) error {
 		out := flags.String("out", "", "recordings root directory")
 		tick := flags.Int("tick-ms", 250, "tick length in milliseconds")
 		maxBytes := flags.Int64("max-bytes", 0, "compressed byte budget (0 uses 2 GiB)")
+		view := flags.Float64("view-yards", 100, "list creatures within this distance of the subject")
 		source := flags.String("source", "human", "row source label; use lua:<revision> when the subject is a scripted body")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -89,7 +90,7 @@ func run(args []string) error {
 				return fmt.Errorf("no player named %q in the capture; run policyrec players", *subject)
 			}
 		}
-		result, err := humanrows.Reconstruct(*capture, humanrows.Options{Subject: guid, TickMs: *tick, Source: *source,
+		result, err := humanrows.Reconstruct(*capture, humanrows.Options{Subject: guid, TickMs: *tick, Source: *source, ViewYards: *view,
 			Record: policyrecord.Options{Root: *out, MaxBytes: *maxBytes}})
 		fmt.Printf("subject %d  observer %d  packets %d  episodes %d  rows %d  presses %d  ticks out of view %d\n",
 			guid, result.Observer, result.Packets, result.Episodes, result.Rows, result.Presses, result.HiddenTicks)

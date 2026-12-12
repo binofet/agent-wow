@@ -79,6 +79,10 @@ func Players(capture string) ([]PlayerInfo, error) {
 type Options struct {
 	Subject uint64 // player GUID to reconstruct; required
 	TickMs  int    // 0 uses 250
+	// ViewYards bounds the creatures listed around the subject; 0 uses 100.
+	// An observer is told about creatures several rooms away. Players are
+	// always listed. The row says its unit list is not complete.
+	ViewYards float64
 	// Source labels the rows. Empty means "human"; a body known to be driven
 	// by a script is labelled as such (for example "lua:unknown").
 	Source string
@@ -156,6 +160,9 @@ func Reconstruct(capture string, opts Options) (Result, error) {
 	}
 	if opts.TickMs <= 0 {
 		opts.TickMs = 250
+	}
+	if opts.ViewYards <= 0 {
+		opts.ViewYards = 100
 	}
 	if opts.Source == "" {
 		opts.Source = "human"
@@ -256,16 +263,19 @@ func (r *rebuild) outcome(id, status string, reason map[string]any) {
 	if id == "" || r.episode == 0 {
 		return
 	}
-	outcome := policyrecord.Outcome{T: "outcome", Tick: r.tickIndex, ActionID: id, Status: status, Reason: reason}
-	r.recorder.Write(outcome)
-	if issued, ok := r.issued[id]; ok {
-		issued.Status, issued.Reason = status, nil
-		if reason != nil {
-			issued.Reason = reason
-		}
-		r.last = &issued
-		delete(r.issued, id)
+	// A press whose row was never written (the subject left view first) has
+	// nothing to join to.
+	issued, ok := r.issued[id]
+	if !ok {
+		return
 	}
+	r.recorder.Write(policyrecord.Outcome{T: "outcome", Tick: r.tickIndex, ActionID: id, Status: status, Reason: reason})
+	issued.Status, issued.Reason = status, nil
+	if reason != nil {
+		issued.Reason = reason
+	}
+	r.last = &issued
+	delete(r.issued, id)
 }
 
 // observe turns the packets that reveal the subject's inputs into presses
@@ -557,10 +567,10 @@ func (r *rebuild) emit(header captureHeader) {
 		r.hidden++
 		r.result.HiddenTicks++
 		r.queue, r.jumped, r.prevFace = nil, false, nil
+		r.settleLater = map[string]deferred{}
 		return
 	}
 	r.flushHidden()
-	r.omitted = 0
 	tMs := at.Sub(r.start).Milliseconds()
 	o := &policyrecord.Observation{Tick: r.tickIndex, TMs: tMs, Units: []policyrecord.Unit{}, Spells: []policyrecord.Spell{}, Zones: []policyrecord.Zone{}}
 	if subject.GetMapKnown() {
@@ -589,6 +599,17 @@ func (r *rebuild) emit(header captureHeader) {
 		if p.GetPresent() {
 			r.slot(p.GetGuid(), tMs)
 		}
+	}
+	r.omitted = 0
+	if subject.GetPositionKnown() {
+		near := creatures[:0]
+		for _, c := range creatures {
+			dx, dy, dz := float64(c.GetX()-subject.GetX()), float64(c.GetY()-subject.GetY()), float64(c.GetZ()-subject.GetZ())
+			if c.GetGuid() == subject.GetTargetGuid() || c.GetPositionKnown() && math.Sqrt(dx*dx+dy*dy+dz*dz) <= r.opts.ViewYards {
+				near = append(near, c)
+			}
+		}
+		creatures = near
 	}
 	for _, c := range creatures {
 		if c.GetPresent() {
