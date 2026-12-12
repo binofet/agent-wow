@@ -682,7 +682,7 @@ local function decide_encounter(frame)
     if transient_tasks then
         local current=host_can_decide(obs) and obs.hostOwned==true and frame.input.observationSequence==state.sequence and
             state.settledAt~=state.sequence
-        local available=current and #frame.pending==0
+        local available=current
         local travel_safe=commands.ranged_travel_safe(obs,ranged_config,in_combat)
         task_view=transient_tasks.step(obs,frame,state.sequence,targets,in_combat,available,
             ranged_config and ranged_config.origin=="learned_prior" and not travel_safe)
@@ -1245,6 +1245,33 @@ local function movement_points(frame)
             end
             for _,aura in ipairs(current.protectedAuras or {}) do engaged[aura.targetGuid]=false end
             input.creatureClearances=encounter_movement_points.creature_clearances(current,engaged)
+            -- A deliberately pulled target's own pack would otherwise block
+            -- every approach through their clearance zones. Only while this
+            -- body has an active pull focus, treat same-map hostiles standing
+            -- inside the focus target's own clearance radius as engaged for
+            -- clearance projection. Other packs keep their clearances, and
+            -- the focus target itself never gains a clearance row.
+            local focus=state.focusGuid
+            if focus and (current.targets or {})[focus] and not engaged[focus] then
+                local f=(current.targets or {})[focus]
+                local fr=input.creatureClearances[focus]
+                if fr then
+                    for id,radius in pairs(input.creatureClearances) do
+                        if id~=focus then
+                            local other=(current.targets or {})[id]
+                            if other and other.mapKnown==true and other.mapId==current.mapId and
+                               other.positionKnown==true and math.sqrt((other.x-f.x)^2+(other.y-f.y)^2+(other.z-f.z)^2)<=fr then
+                                engaged[id]=true
+                            end
+                        end
+                    end
+                    local relaxed={}
+                    for id,radius in pairs(input.creatureClearances) do
+                        if not engaged[id] then relaxed[id]=radius end
+                    end
+                    input.creatureClearances=relaxed
+                end
+            end
         end
         for _,p in ipairs(authored and pulse_points(frame,current) or {}) do
             -- Native ordinary points are level disks. Project the pulse's

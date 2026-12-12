@@ -153,7 +153,8 @@ local function valid_body_input(v)
         guid(v.selfGuid) and guid(v.visitId) and type(v.bearingRadians)=="number" and
         v.bearingRadians>=-pi and v.bearingRadians<=pi and
         type(v.durationMs)=="number" and v.durationMs>=1 and v.durationMs<=500 and v.durationMs%1==0 and
-        (v.jump==nil or type(v.jump)=="boolean") and (v.landing==nil or v.landing=="ground_or_water")
+        (v.jump==nil or type(v.jump)=="boolean") and
+        (v.landing==nil or v.landing=="ground_or_water" or v.landing=="backpedal" and v.jump~=true)
 end
 
 -- A leader authorizes a bounded area and creature entries. The encounter queue
@@ -705,7 +706,7 @@ local function body_input(frame,obs,out,other_task,task_active)
     local self=(obs.players or {})[r.selfGuid]
     local ground,hold=state.rangedGround,state.rangedHold
     -- Older task callers only supplied a display status.
-    if task_active==nil then task_active=out.task and out.task.id and out.task.phase~="complete" end
+    if task_active==nil then local ph=out.task and out.task.phase; task_active=out.task and out.task.id and ph~="complete" and ph~="blocked" and ph~="canceled" and ph~="superseded" and ph~="travel_refused" end
     if not own or own.visitId~=r.visitId or own.observationSequence~=state.sequence or obs.hostOwned~=true or
        nav.bodyMovementSupported~=true or nav.motionUnconfirmed or (nav.movementOwner or {}).active or
        not self or self.combatKnown~=true or self.inCombat or (obs.recovery or {}).active or
