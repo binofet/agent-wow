@@ -665,6 +665,18 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         end
         return propose("observing_trigger_delivery",request(task,obs,"area_trigger_observation"))
     end
+    local quiet=type(frame.pending)=="table" and next(frame.pending)==nil
+    -- The destination visit itself has ended (a wipe and a teleport out, say)
+    -- with nothing pending: this entry is over. Reconcile its own lease on the
+    -- current visit and report that, instead of waiting for a visit that
+    -- cannot return while a new entry queues behind it.
+    if task.destinationVisit and later_revision(obs.visitId,task.destinationVisit) and quiet and
+       self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId then
+        local a,done=cleanup(task,obs)
+        if not done then return propose("reconciling_old_visit_custody",a) end
+        task.finishing=task.finishing or "destination_visit_ended"
+        return {task=task,done=true,status={id=task.id,kind=task.kind,phase="complete",reason=task.finishing}}
+    end
     if task.destinationVisit or task.canceledApproach then
         if task.destinationVisit and (obs.visitId~=task.destinationVisit or obs.mapId~=task.destinationMapId) or
            task.canceledApproach and not canceled_cleanup_visit(task,obs,self) then return view(task,"waiting_for_destination_observation") end
@@ -677,7 +689,20 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         waiting.hold=false
         return waiting
     end
-    if obs.visitId~=task.visitId or obs.mapId~=task.mapId then return view(task,"unlinked_visit_change_custody_retained") end
+    if obs.visitId~=task.visitId or obs.mapId~=task.mapId then
+        -- A finished, cancelled or refused entry holds no unsettled write
+        -- here (those returned above). After its visit ended it can only
+        -- reconcile its own lease and retire with that reason.
+        if (task.finishing or task.blocked) and later_revision(obs.visitId,task.visitId) and quiet and
+           self and self.present==true and self.mapKnown==true and self.mapId==obs.mapId then
+            local a,done=cleanup(task,obs)
+            if not done then return propose("reconciling_old_visit_custody",a) end
+            task.finishing=task.finishing or task.error or "visit_changed"
+            return {task=task,done=true,status={id=task.id,kind=task.kind,phase=task.blocked and "blocked" or "complete",
+                reason=task.finishing,error=task.error}}
+        end
+        return view(task,"unlinked_visit_change_custody_retained")
+    end
     if task.finishing or in_combat then
         local a,done=cleanup(task,obs)
         if not done then return propose("reconciling_entry_custody",a) end
@@ -687,7 +712,11 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     if task.blocked then
         local a,done=cleanup(task,obs)
         if not done then return propose("reconciling_refused_entry_custody",a) end
-        return view(task,"entry_refused_inspect_before_retry")
+        -- The refusal stays visible for the owner or planner, but it no
+        -- longer holds the body: follow, healing and defense carry on.
+        local refused=view(task,"entry_refused_inspect_before_retry")
+        refused.hold=false
+        return refused
     end
     if task.stage=="status" or task.stage=="refresh" then return propose("reading_current_entry_status",request(task,obs,"instance_entry_status")) end
     if task.stage=="references" then local a=request(task,obs,"area_trigger_reference");a.destinationMapId=task.destinationMapId;return propose("reading_allowed_entry_references",a) end
