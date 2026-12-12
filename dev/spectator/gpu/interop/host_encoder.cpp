@@ -13,6 +13,7 @@ extern "C" {
 #include <array>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -27,7 +28,15 @@ extern "C" {
 
 namespace {
 static_assert(sizeof(void*) == 8, "the interop host must be a 64-bit Linux process");
-constexpr const char* GpuName = "NVIDIA GeForce RTX 4090";
+constexpr const char* DefaultGpuName = "NVIDIA GeForce RTX 4090";
+
+// The exact Vulkan device name this stream must render and encode on. Another
+// NVIDIA adapter can be named with WB_GPU_CAPTURE_DEVICE; the CUDA context is
+// still matched to the producer's adapter by PCI address and UUID below.
+const char* gpu_name() {
+    const char* requested = std::getenv("WB_GPU_CAPTURE_DEVICE");
+    return requested && *requested ? requested : DefaultGpuName;
+}
 constexpr unsigned CudaMemoryDedicated = 0x1; // CUDA_EXTERNAL_MEMORY_DEDICATED
 
 uint32_t capture_frame_limit(const WbHostEncoderInfo& info) {
@@ -138,8 +147,8 @@ struct Cuda {
         props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props.pNext = &identity;
         info.get_physical_device_properties2(info.physical_device, &props);
-        if (props.properties.vendorID != 0x10de || std::strcmp(props.properties.deviceName, GpuName) != 0)
-            throw std::runtime_error("the producer's Vulkan device is not NVIDIA GeForce RTX 4090");
+        if (props.properties.vendorID != 0x10de || std::strcmp(props.properties.deviceName, gpu_name()) != 0)
+            throw std::runtime_error(std::string("the producer's Vulkan device is not ") + gpu_name());
         char bus[32];
         std::snprintf(bus, sizeof(bus), "%04x:%02x:%02x.%x", pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
         check(driver.load<tcuInit>("cuInit")(0), "initialize CUDA");

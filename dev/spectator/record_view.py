@@ -112,7 +112,16 @@ parser.add_argument("--preset", choices=("profile", "low-cost"), default="profil
                     help="use saved rendering settings or choose reduced viewport and frame rates explicitly")
 parser.add_argument("--render-backend", choices=("software", "dxvk"), default="software",
                     help="choose the copied client's software renderer or Proton's Vulkan renderer")
-parser.add_argument("--render-device", help="select a Vulkan device by name substring with --render-backend dxvk")
+parser.add_argument("--render-device", help="select a Vulkan device by name substring with --render-backend dxvk; "
+                                             "offscreen needs the exact NVIDIA device name and defaults to the RTX 4090")
+parser.add_argument("--shared-data", type=Path, metavar="DIR",
+                    help="offscreen only: link game assets from one shared read-only copy instead of copying them per stream")
+parser.add_argument("--shared-prefix", type=Path, metavar="DIR",
+                    help="offscreen only: link the Wine prefix's Windows system files from one shared read-only copy; "
+                         "the stream keeps its own registry, drive mappings and user folder")
+parser.add_argument("--spool-dir", type=Path, metavar="NEW_DIR",
+                    help="offscreen only: write the encoded video and audio here as a transient feed for a live tap "
+                         "(dev/stream-director); nothing is finalized into the output root")
 size = parser.add_mutually_exclusive_group()
 size.add_argument("--viewport", type=lambda value: dimensions(value, "x"), metavar="WIDTHxHEIGHT",
                   help="request an exact copied-client viewport")
@@ -137,6 +146,8 @@ if args.camera_zoom_out is None:
     args.camera_zoom_out = 0 if DESKTOP else 10
 if args.render_device is not None and (args.render_backend != "dxvk" or not args.render_device.strip()):
     parser.error("--render-device requires --render-backend dxvk and a nonempty device name")
+if not OFFSCREEN and (args.shared_data is not None or args.shared_prefix is not None or args.spool_dir is not None):
+    parser.error("--shared-data, --shared-prefix and --spool-dir apply only to offscreen GPU recording")
 if DESKTOP:
     DISPLAY = os.environ.get("DISPLAY", "")
     if not re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", DISPLAY):
@@ -511,7 +522,7 @@ def prepare(env, video):
             shutil.copy2(item, WORK / item.name)
     if OFFSCREEN:
         from gpu_capture import copy_game_data
-        copy_game_data(TEMPLATE, WORK, ADDRESS)
+        copy_game_data(TEMPLATE, WORK, ADDRESS, args.shared_data.resolve() if args.shared_data else None)
     else:
         (WORK / "Data").mkdir()
         for item in (TEMPLATE / "Data").iterdir():
@@ -754,6 +765,17 @@ def run_gpu_mux(active, command, env):
                 signal.signal(kind, handler)
 
 
+def publish_spool(spool, gpu, audio):
+    """Tell a live tap where this stream's tracks are and how their clocks relate."""
+    if spool is None or gpu.origin is None or (spool / "origin.json").exists():
+        return
+    document = {"video": str(gpu.output), "audio": str(audio.output) if audio is not None else None,
+                "work": str(WORK), "launcherPid": os.getpid(), **gpu.origin}
+    temporary = spool / "origin.json.tmp"
+    temporary.write_text(json.dumps(document) + "\n")
+    temporary.replace(spool / "origin.json")
+
+
 def finalize_gpu_media(active, gpu, audio, env):
     output = WORK / (NAME.lower() + "-view.mkv")
     if audio is None:
@@ -796,7 +818,7 @@ def finalize_gpu_media(active, gpu, audio, env):
 
 
 def record_gpu(env):
-    from gpu_capture import GpuCapture, synthetic_input, validate_video
+    from gpu_capture import GpuCapture, render_device, synthetic_input, validate_video
     from video_settings import apply_video_settings
     active = {"source": "observed_packets", "sourceSession": SESSION, "sourceGuid": GUID,
               "audio": {"mode": args.audio}, "parentClockSamples": {"start": gpu_clock_sample()}}
@@ -811,10 +833,17 @@ def record_gpu(env):
         video = apply_video_settings(args, TEMPLATE, False)
         validate_video(video, args)
         active["video"] = video.status(args.preset, True)
-        active["video"].update(captureBackend="gpu", renderBackend="dxvk", renderDeviceFilter="NVIDIA GeForce RTX 4090",
+        device = render_device(args)
+        spool = None
+        if args.spool_dir is not None:
+            spool = args.spool_dir.resolve()
+            spool.mkdir(mode=0o700, parents=True)  # A fresh directory: the encoder never reuses a file.
+            active["spool"] = str(spool)
+        active["video"].update(captureBackend="gpu", renderBackend="dxvk", renderDeviceFilter=device,
                                captureMode="unlimited_until_owned_stop", presentationSurface=False, rawCpuPixelTransfer=False)
         prepare(env, video)
-        gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG)
+        gpu = GpuCapture(WORK, PACKAGE, NAME, FFMPEG, device, spool,
+                         args.shared_prefix.resolve() if args.shared_prefix else None)
         gpu.stage(PROTON)
         renderer_env = gpu.renderer_environment(env, video)
 
@@ -825,12 +854,15 @@ def record_gpu(env):
                     raise RuntimeError(health["error"])
                 if gpu.origin is not None and (gpu.origin["width"], gpu.origin["height"]) != (video.width, video.height):
                     raise RuntimeError("native GPU capture geometry differs from the requested viewport")
+                publish_spool(spool, gpu, audio)
                 return predicate()
             wait_for(checked, seconds, description, logfile)
 
         if args.audio == "game":
             from gpu_audio import TimestampedGameAudio
             audio = TimestampedGameAudio(WORK, env, FFMPEG, FFPROBE, GPU_AUDIO_LIBRARY_PATH)
+            if spool is not None:
+                audio.output = spool / audio.output.name
             capability = subprocess.run([FFMPEG, "-hide_banner", "-h", "demuxer=pulse"], env=audio.capture_env,
                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
             if capability.returncode or "Demuxer pulse" not in capability.stdout + capability.stderr:
@@ -916,7 +948,9 @@ def record_gpu(env):
             active.setdefault("video", {})["captureHealth"] = gpu.poll()
         except Exception as error:
             outcomes["gpu_health"] = {"error": str(error)}
-        if outcomes.get("gpu_finalize", {}).get("outputClosed") and gpu.count:
+        if args.spool_dir is not None:
+            outcomes["final_media"] = {"action": "spool_only", "spool": str(gpu.output.parent)}
+        elif outcomes.get("gpu_finalize", {}).get("outputClosed") and gpu.count:
             try:
                 finalize_gpu_media(active, gpu, audio, audio.capture_env if audio is not None else decode_env)
             except Exception as error:
