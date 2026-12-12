@@ -632,7 +632,12 @@ func (r *rebuild) emit(header captureHeader) {
 		}
 	}
 	r.units.Assign(r.tickIndex, r.opts.Subject, tMs)
+	// The previous row is still held and is written below. It may name any
+	// slot that was live when its tick started, so slots taken now are
+	// written before it and slots released now after it.
+	assigned := r.units.Drain()
 	r.units.Sweep(r.tickIndex, tMs)
+	released := r.units.Drain()
 
 	o.Self = r.player(0, subject, nil, at)
 	origin := o.Self.Pos
@@ -712,7 +717,7 @@ func (r *rebuild) emit(header captureHeader) {
 	o.Known = policyrecord.Known{UnitsComplete: ptr(false), Spellbook: "partial", Zones: ptr(snapshot.GetGroundEffectsSupported() && !snapshot.GetGroundEffectsOverflow()),
 		UnitsOmitted: r.omitted, Viewpoint: "observer", ObserverDist: o.Known.ObserverDist}
 
-	for _, slot := range append(r.units.Drain(), r.spellSlot.Drain()...) {
+	for _, slot := range append(assigned, r.spellSlot.Drain()...) {
 		r.recorder.Write(slot)
 	}
 	// Ordering rule: a row's observation is the world at the start of its
@@ -722,6 +727,9 @@ func (r *rebuild) emit(header captureHeader) {
 	// with.
 	if held := r.held; held != nil {
 		r.finish(held, interval, subject)
+	}
+	for _, slot := range released {
+		r.recorder.Write(slot)
 	}
 	r.held = &heldRow{obs: o, unixMs: at.UnixMilli()}
 	if subject.GetTargetKnown() {
