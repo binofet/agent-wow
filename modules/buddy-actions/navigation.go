@@ -272,6 +272,7 @@ func (s *Service) navigationStepResultLocked(ctx context.Context, path []positio
 			continue
 		}
 		step := math.Min(remaining, d)
+		from := p
 		p.o = float32(math.Atan2(float64(target.y-p.y), float64(target.x-p.x)))
 		fraction := float32(step / d)
 		p.x += (target.x - p.x) * fraction
@@ -281,9 +282,16 @@ func (s *Service) navigationStepResultLocked(ctx context.Context, path []positio
 		if step == d {
 			*index++
 			// A single movement packet must not cut across a navmesh corner.
-			// Stop at this verified sample; the next checkpoint turns along
-			// the next verified segment instead of sending an untested chord.
-			break
+			// Stop at a sample where the route turns; the next checkpoint
+			// turns along the next verified segment instead of sending an
+			// untested chord. A sample on a straight run is not a corner:
+			// stopping at each one capped travel at one sample per
+			// checkpoint (about 4.8 yd/s on yard-spaced samples), well under
+			// the speed observers extrapolate, so the body lurched ahead and
+			// snapped back on every heartbeat.
+			if *index >= len(path) || !straightThrough(from, target, path[*index]) {
+				break
+			}
 		}
 	}
 	if p.o < 0 {
@@ -301,6 +309,22 @@ func (s *Service) navigationStepResultLocked(ctx context.Context, path []positio
 		return true, "checkpoint_delay_bounded"
 	}
 	return ok, reason
+}
+
+// straightThrough reports whether the route continues past b on the line it
+// arrived on from a: the same horizontal heading within about three degrees
+// and no change of slope a packet could cut across.
+func straightThrough(a, b, c position) bool {
+	inX, inY := float64(b.x-a.x), float64(b.y-a.y)
+	outX, outY := float64(c.x-b.x), float64(c.y-b.y)
+	in, out := math.Hypot(inX, inY), math.Hypot(outX, outY)
+	if in < 0.01 || out < 0.01 {
+		return false
+	}
+	if (inX*outX+inY*outY)/(in*out) < 0.9986 { // cos 3 degrees
+		return false
+	}
+	return math.Abs(float64(c.z-b.z)/out-float64(b.z-a.z)/in) < 0.05
 }
 
 func routeRemaining(from position, path []position, index int) float64 {

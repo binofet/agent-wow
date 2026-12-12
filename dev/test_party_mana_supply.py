@@ -557,6 +557,25 @@ class SupplyTest(unittest.TestCase):
             effectObserved=True,inventoryConfirmed=True,itemPushObserved=True)
         self.assertEqual(self.turn(state,now=60000),'conjure_outcome_unconfirmed');self.assertIn('pending',state['memory'])
 
+    def test_unsettled_conjure_stops_blocking_supply_and_is_never_replayed(self):
+        # Live: the mage was teleported mid-conjure and then buffed, so the
+        # operation record the reservation waited on was gone. Supply sat in
+        # conjure_pending for twenty minutes.
+        state={};self.fail_method='buddy-actions.create_item'
+        self.assertEqual(self.turn(state),'water_supply_rpc_unconfirmed');self.assertEqual(len(self.calls),1)
+        self.fail_method=None
+        self.mira['actions']['lastSpellOperation']=dict(capability='buff',spellId=10156,phase='server_rejected_no_replay')
+        self.assertEqual(self.turn(state,now=50000),'conjure_outcome_unconfirmed')
+        self.assertEqual(self.turn(state,now=70000),'conjure_outcome_unconfirmed');self.assertIn('pending',state['memory'])
+        self.assertEqual(self.turn(state,now=80000),'conjure_unsettled_retained_deciding_again')
+        self.assertNotIn('pending',state['memory']);self.assertEqual(len(self.calls),1)
+        kept=state['memory']['unresolvedConjures']
+        self.assertEqual((len(kept),kept[0]['uncertain'],kept[0]['pending']['actionId']),(1,True,'1'))
+        # The next turn decides from the bags and presses a new conjure of its own.
+        self.turn(state,now=90000)
+        self.assertEqual(len(self.calls),2);self.assertEqual(self.calls[-1][1],'buddy-actions.create_item')
+        self.assertNotEqual(state['memory']['pending']['actionId'],'1')
+
     def test_creation_effect_requires_correlated_receipt_and_fresh_matching_inventory_baseline(self):
         state={};self.assertEqual(self.turn(state),'conjure_requested')
         old=dict(capability='create_item',spellId=5506,phase='confirmed_item',createdItemEntry=2136,

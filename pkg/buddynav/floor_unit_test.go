@@ -209,12 +209,40 @@ func TestPhysicalFloorStairsRefineButCliffsFail(t *testing.T) {
 	f = fakeRoute(testStart, testEnd)
 	f.floorFn = func(p Point, h, _ float32) (float32, error) {
 		if p.X >= -8898 {
+			return h - 1.9, nil
+		}
+		return h, nil
+	}
+	if _, err := plan(context.Background(), f, testStart, testEnd); err == nil {
+		t.Fatal("accepted abrupt1.9yd cliff")
+	}
+	// A body can walk off a lip the navmesh joins (at most MaxWalkOffDrop),
+	// but never up one.
+	f = fakeRoute(testStart, testEnd)
+	f.floorFn = func(p Point, h, _ float32) (float32, error) {
+		if p.X >= -8898 {
+			return h - 1.5, nil
+		}
+		return h, nil
+	}
+	out, err = plan(context.Background(), f, testStart, testEnd)
+	if err != nil {
+		t.Fatalf("refused a 1.5yd walk-off drop: %v", err)
+	}
+	for i := 1; i < len(out); i++ {
+		if out[i].Z-out[i-1].Z > 1 || out[i-1].Z-out[i].Z > MaxWalkOffDrop {
+			t.Fatal("step limits exceeded")
+		}
+	}
+	f = fakeRoute(testStart, testEnd)
+	f.floorFn = func(p Point, h, _ float32) (float32, error) {
+		if p.X < -8898 {
 			return h - 1.5, nil
 		}
 		return h, nil
 	}
 	if _, err := plan(context.Background(), f, testStart, testEnd); err == nil {
-		t.Fatal("accepted abrupt1.5yd cliff")
+		t.Fatal("accepted an abrupt 1.5yd climb")
 	}
 }
 func FuzzCollisionAssets(f *testing.F) {

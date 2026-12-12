@@ -70,13 +70,21 @@ func TestLeaderPlanDropsFiringPointsWithoutSight(t *testing.T) {
 			}
 			continue
 		}
+		// Up to survey_columns points are sight-checked; the nearest five
+		// that can see the target are kept.
 		points, _ := report["firingPoints"].([]any)
 		want := len(pairs) - 1
 		if want > 5 {
 			want = 5
 		}
-		if plan["result"] != "dry_run" || len(points) != want {
-			t.Fatalf("want the blocked point dropped (%d asked): %+v", len(pairs), report)
+		blocked := first["from"].(map[string]any)
+		for _, raw := range points {
+			if q := raw.(map[string]any); q["x"] == blocked["x"] && q["y"] == blocked["y"] {
+				t.Fatalf("kept the blocked point: %+v", report)
+			}
+		}
+		if plan["result"] != "dry_run" || len(points) != want || len(pairs) <= 5 {
+			t.Fatalf("want the blocked point dropped and five kept from more than five asked (%d asked): %+v", len(pairs), report)
 		}
 	}
 }

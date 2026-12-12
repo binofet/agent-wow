@@ -117,7 +117,7 @@ func run(args []string, input io.Reader, output io.Writer, plan planner) int {
 		}
 		if i > 0 {
 			step := distance(points[i-1], p)
-			if step > 2 || math.Abs(float64(p.Z-points[i-1].Z)) > 1 {
+			if step > 2 || p.Z-points[i-1].Z > 1 || points[i-1].Z-p.Z > buddynav.MaxWalkOffDrop {
 				return failure(output, "invalid_route", errors.New("planner returned non-dense geometry"))
 			}
 			length += step

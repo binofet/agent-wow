@@ -529,3 +529,40 @@ func TestLeaderPlanNeverShootsUpThroughTheTargetsFloor(t *testing.T) {
 		t.Fatalf("want no firing point under the target's own floor: %+v", out)
 	}
 }
+
+// Live in Dire Maul West a cancelled clear plan walked the tank back to its
+// old anchor through its own go_to child. An owner cancel ends the plan where
+// the body stands.
+func TestLeaderPlanCancelAwayFromTheAnchorEndsInPlace(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "stay", "markIcon": 0})
+	o.Players["4"].X += 40
+	o.Players["4"].PositionRevision++
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "stay"})
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if a, _ := out["action"].(map[string]any); a != nil && (a["capability"] == "travel_to" || a["capability"] == "instance_entry_status") {
+		t.Fatalf("cancelled plan walked home: %+v", out)
+	}
+	task, _ := out["task"].(map[string]any)
+	if plan := planOf(t, out); plan["result"] != "canceled" || task["kind"] == "go_to" {
+		t.Fatalf("want the plan cancelled in place: %+v", out)
+	}
+}
+
+// The owner's own go_to replaces an active plan: the plan ends as superseded
+// and does not return to its anchor afterwards.
+func TestLeaderPlanEndsWhenTheOwnerSendsTheBodyElsewhere(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "moved", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	waitTaskCommand(t, p, map[string]any{"task": "go_to", "id": "owner-walk", "mapId": float64(o.GetMapId()), "x": 60, "y": 10, "z": 10})
+	var plan map[string]any
+	for i := 0; i < 4; i++ {
+		out := p.decide(observeSparseEncounter(t, p, o)).Output
+		if plan = planOf(t, out); plan["result"] != nil {
+			break
+		}
+	}
+	if plan["result"] != "superseded_by_owner_task" {
+		t.Fatalf("want the plan superseded by the owner's travel: %+v", plan)
+	}
+}

@@ -160,14 +160,18 @@ func TestRecoveryDungeonEntranceUnknownTransportNeverReplays(t *testing.T) {
 
 func TestRecoveryDungeonApproachUsesCurrentMapVerifiedRouteToSelectedEntrance(t *testing.T) {
 	s, f, v := corpseEntranceRig(t)
-	f.world.Self.X -= 20
+	f.world.Self.X -= 8 // at the doorway: within reach of the volume's near inside
 	f.world.Self.PositionRevision++
 	s.navDataDir = "synthetic-verified-ghost-route"
 	planned := false
 	s.planRecoveryPath = func(ctx context.Context, root string, mapID uint32, from, to position, arrival float64) ([]position, error) {
 		planned = true
-		if root != s.navDataDir || mapID != v.SourceMap || to != (position{x: float32(v.X), y: float32(v.Y), z: float32(v.Z)}) || arrival != .25 {
-			t.Fatal("route used corpse-map coordinates", mapID, to)
+		// The route ends on the near inside of the entrance volume, not at a
+		// centre that may lie past the walkable floor, and never at the
+		// corpse-map coordinates.
+		if root != s.navDataDir || mapID != v.SourceMap || arrival != .25 || !v.Contains(mapID, float64(to.x), float64(to.y), float64(to.z), .03) ||
+			distance(to, from) >= distance(position{x: float32(v.X), y: float32(v.Y), z: float32(v.Z)}, from) {
+			t.Fatal("route did not end on the near inside of the entrance", mapID, to)
 		}
 		return []position{from, to}, nil
 	}

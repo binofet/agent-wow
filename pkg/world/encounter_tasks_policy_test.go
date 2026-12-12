@@ -2,10 +2,14 @@ package world
 
 import (
 	"context"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
 )
 
 func waitTaskObservation() *actionsv1.EncounterObservationResponse {
@@ -589,5 +593,126 @@ func TestTemporaryTaskCallerDeadlineAndBodyReplacement(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Live at Illyanna, Mira held for the tank's pull and never walked into
+// Polymorph range of Ferra, so the ordered sheep was never cast. A control the
+// owner orders by name may leave the wait area; nothing else may.
+func TestWaitForPullLetsAnOrderedControlApproachItsTarget(t *testing.T) {
+	p, obs := beginWaitTask(t)
+	obs.Spells["118"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Capability: "polymorph", Rank: 1, MaxRange: 30}
+	addFallbackTarget(obs, fallbackNPC, 0, 800)
+	npc := obs.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y, npc.Z = 90, 10, 10 // far outside the 10 yd response area
+	npc.UnitFlagsKnown = true
+	if out := p.decide(observeSparseEncounter(t, p, obs)).Output; out["action"] != nil {
+		t.Fatal("the hold moved without an order", out)
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "control", "id": "sheep-ferra", "technique": "polymorph", "targetGuid": fallbackGUID(fallbackNPC)})
+	out := p.decide(observeSparseEncounter(t, p, obs)).Output
+	a, _ := out["action"].(map[string]any)
+	if a == nil || a["capability"] != "approach_target" || a["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatal("the ordered control did not approach from the hold", out)
+	}
+	if task, _ := out["task"].(map[string]any); task == nil || task["kind"] != "wait_for_pull" {
+		t.Fatal("the ordered control ended the hold", out)
+	}
+}
+
+// Live in Dire Maul West the tank sat with motionUnconfirmed after a fight,
+// standing still, and every travel step was refused until an operator sent a
+// stop. Lua now presses one distinct stop of its own after the stale interval.
+func TestStaleUnconfirmedMotionGetsOneLuaStop(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "M.tuning.motion_stop_after_ms=5000", "M.tuning.motion_stop_after_ms=20", 1)
+	source = strings.Replace(source, "M.tuning.motion_stop_retry_ms=5000", "M.tuning.motion_stop_retry_ms=60000", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Navigation.MotionUnconfirmed = true
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("stopped before the motion was stale", out)
+	}
+	time.Sleep(40 * time.Millisecond)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "stop_movement" || a["targetGuid"] != "4" || a["rangeYards"] != float64(0) {
+		t.Fatal("no Lua stop for stale unconfirmed motion", d.Output)
+	}
+	settleSignal(t, p, d, behavior.ActionSettledUnverified)
+	// Not repeated inside the retry interval, and not at all once it settles.
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("the stop was mashed", out)
+	}
+	o.Navigation.MotionUnconfirmed = false
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("acted after motion settled", out)
+	}
+}
+
+// After a wipe a ghost revived and teleported mid corpse run kept its native
+// recovery custody waiting for a stop, and the session yielded every decision
+// while that custody existed: the client had to be restarted. The living body
+// now presses the one stale-motion stop even under that custody.
+func TestStaleMotionStopStillFiresUnderRecoveryCustody(t *testing.T) {
+	source := strings.Replace(readEncounterBundle(t), "M.tuning.motion_stop_after_ms=5000", "M.tuning.motion_stop_after_ms=20", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, withClassModules(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Navigation.MotionUnconfirmed = true
+	o.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["phase"] != "operator_recovery_hold" || out["action"] != nil {
+		t.Fatal("want the plain recovery hold before the motion is stale", out)
+	}
+	time.Sleep(40 * time.Millisecond)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	a, _ := out["action"].(map[string]any)
+	if out["phase"] != "operator_recovery_hold" || a == nil || a["capability"] != "stop_movement" || a["targetGuid"] != "4" {
+		t.Fatal("no stop for a living body wedged under recovery custody", out)
+	}
+	// A ghost on its corpse run is never stopped.
+	o.Players["4"].Alive = proto.Bool(false)
+	time.Sleep(40 * time.Millisecond)
+	if out := p.decide(observeSparseEncounter(t, p, o)).Output; out["action"] != nil {
+		t.Fatal("stopped a ghost", out)
+	}
+}
+
+// A ghost's corpse run holds the native recovery custody for its own
+// movement. The session used to yield every decision under that custody, so
+// the death policy pressed again only after each lease ran out and the ghost
+// stopped every few seconds. A dead body's recovery keeps deciding.
+func TestDeadBodyKeepsDecidingItsRecoveryUnderItsOwnCustody(t *testing.T) {
+	module, err := os.ReadFile("../../behaviors/death-recovery.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := "local encounter_death_recovery=(function()\n" + string(module) + "\nend)()\n" + readEncounterBundle(t)
+	session := func() *fallbackPolicyTest {
+		host, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, withClassModules(source), behavior.SessionOptions{ExecutionLimit: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(host.Close)
+		return &fallbackPolicyTest{t: t, host: host}
+	}
+	p, o := session(), leaderPlanObservation()
+	o.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+	o.Players["4"].Alive = proto.Bool(false)
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["phase"] != "operator_recovery_hold" || out["deathRecovery"] == nil {
+		t.Fatal("the dead body's recovery was silenced under its own custody", out)
+	}
+	// A living body under that custody still yields.
+	q, alive := session(), leaderPlanObservation()
+	alive.Interaction = &actionsv1.InteractionObservation{Owner: "recovery"}
+	if out := q.decide(observeSparseEncounter(t, q, alive)).Output; out["deathRecovery"] != nil {
+		t.Fatal("a living body ran death recovery under an operator hold", out)
 	}
 }

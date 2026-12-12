@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -165,7 +164,7 @@ func validRouteLeg(path []position, start, goal position) (float64, bool) {
 		}
 		if i > 0 {
 			step := distance(path[i-1], p)
-			if step > 2 || math.Abs(float64(p.z-path[i-1].z)) > 1 {
+			if step > 2 || p.z-path[i-1].z > 1 || path[i-1].z-p.z > buddynav.MaxWalkOffDrop {
 				return 0, false
 			}
 			length += step
