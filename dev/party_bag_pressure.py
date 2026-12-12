@@ -9,7 +9,7 @@ import item_disposal
 from party_mana_supply import ROOT, runtime, _catalog, _identity, _validate_action
 
 PARTY = {8086: 1, 8087: 4, 8088: 5, 8402: 8}
-VALUE_BYTES = 8 * 1024 * 1024
+VALUE_BYTES = 32 * 1024 * 1024
 
 
 def _source(rpc, port, identity):

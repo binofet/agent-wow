@@ -8,6 +8,9 @@ from pathlib import Path
 import signal
 import time
 
+import party_bag_pressure
+import party_mana_drink
+import party_mana_supply
 from party_bag_pressure import maintain_bag_pressure
 from party_mana_drink import maintain_drink
 from party_mana_supply import maintain_supply, runtime
@@ -46,6 +49,42 @@ def rpc(port, method, params=None):
         raise RPCError(str(error)) from error
 
 
+def discover(ports):
+    """Wire the worker from what the connected clients report: who each body
+    is, which one is the mage, who uses mana and who leads. Nobody names a
+    GUID. Returns None until every client answers and a mage is present."""
+    bodies, leader = {}, None
+    for port in ports:
+        try:
+            player = rpc(port, METHODS["world"]).get("self", {})
+            group = rpc(port, METHODS["party"]).get("group", {})
+        except (KeyError, OSError, ValueError, RPCError):
+            return None
+        if not player.get("present") or not player.get("classKnown") or not int(player.get("guid") or 0):
+            return None
+        bodies[port] = player
+        leader = leader or int(group.get("leaderGuid") or 0)
+    mages = [port for port, player in bodies.items() if int(player.get("classId") or 0) == 8]
+    if not mages:
+        return None
+    casters = {port: str(player["guid"]) for port, player in bodies.items()
+               if int(player.get("powerType") or 0) == 0 and int(player.get("maxPower") or 0) > 0}
+    mage = mages[0]
+    return dict(party={port: str(player["guid"]) for port, player in bodies.items()}, casters=casters,
+                mage=mage, owner=leader or int(bodies[mage]["guid"]))
+
+
+def wire(found):
+    CASTERS.clear(); CASTERS.update(found["casters"])
+    PARTY.clear(); PARTY.update(found["party"])
+    party_mana_drink.CASTERS = {port: int(guid) for port, guid in found["casters"].items()}
+    party_bag_pressure.PARTY = {port: int(guid) for port, guid in found["party"].items()}
+    party_mana_supply.MIRA = found["mage"]
+    party_mana_supply.MIRA_GUID = int(found["party"][found["mage"]])
+    party_mana_supply.OWNER_GUID = found["owner"]
+    party_mana_supply.RECIPIENTS = {port: int(guid) for port, guid in found["casters"].items() if port != found["mage"]}
+
+
 def observe(port):
     try:
         world = rpc(port, METHODS["world"])
@@ -72,8 +111,15 @@ def observe(port):
         return None
 
 
-def run(state_dir):
+def run(state_dir, ports=None):
     state_dir.mkdir(parents=True, exist_ok=True)
+    while ports:
+        found = discover(ports)
+        if found:
+            wire(found)
+            (state_dir / "party.json").write_text(json.dumps(found, sort_keys=True) + "\n")
+            break
+        time.sleep(2)
     with (state_dir / "worker.lock").open("a") as lock, runtime.Store(state_dir / "bag-pressure") as bag_store:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         stop = False
@@ -134,4 +180,13 @@ def run(state_dir):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
-    run(parser.parse_args().state_dir)
+    parser.add_argument("--ports", help="client RPC ports of the party, e.g. 8610-8614 or 8610,8611; "
+                        "the mage, the mana users and the leader are read from the clients")
+    args = parser.parse_args()
+    ports = []
+    for part in (args.ports or "").split(","):
+        if "-" in part:
+            low, high = part.split("-"); ports += range(int(low), int(high) + 1)
+        elif part:
+            ports.append(int(part))
+    run(args.state_dir, ports)
