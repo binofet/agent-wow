@@ -83,9 +83,17 @@ in front of it.
   exactly one action. "Do nothing" is an action (`button: none`, `keys` unchanged).
 - The decision tick is **4 Hz (250 ms)**, the existing interval. Section 12
   proposes 10 Hz for the movement part once a key-level actuator exists.
-- Ticks are numbered by the harness. A skipped firing consumes a tick number,
-  and the recording carries a `gap` record, so `tick × tick_ms` stays close to
-  elapsed time and missing ticks are explicit.
+- Ticks are numbered by the harness (its observation-cycle counter) and only
+  ever increase. A firing skipped because the previous decision was still
+  running does not take a number; a cycle whose observation read failed takes
+  one and leaves a hole. Time is `t_ms`, not `tick × tick_ms`. The validator
+  reports the median and maximum interval between rows.
+- **Ordering.** The observation of tick *t* is the state at the instant tick
+  *t* starts. The action of tick *t* is what the body does in the interval
+  from that instant until tick *t*+1 starts. Nothing in `obs` of tick *t* is
+  later than its action. This holds for every source: a companion's decision is
+  taken on that observation and sent after it; a human's presses and keys seen
+  in [*t*, *t*+1) are assigned to tick *t* (section 10.4).
 - Everything that arrived since the previous tick (orders, outcomes) is folded
   into the observation. A policy never needs a second input channel.
 - A policy may keep private state between ticks. It may hand the harness an
@@ -111,9 +119,11 @@ identical in shape.
 removing or changing the meaning of a field increments it. Readers must ignore
 fields they do not know.
 
-**Unknown values.** Any scalar the body could not actually see is `null`, never
-zero. The logical `known` mask for a field is "value is not null". Set-level
-knowledge, which a null cannot express, is in the `known` object (section 4.8).
+**Unknown values.** Any value the body could not actually see is absent
+(equivalently `null`), never zero. A zero in a recording is an observed zero.
+The logical `known` mask for a field is "the key is present and not null".
+Set-level knowledge, which absence cannot express, is in the `known` object
+(section 4.8).
 
 Coordinates: `pos` is absolute `[x, y, z]` in yards on `map`; `rel` is
 `[dx, dy, dz]` from the body to the thing. `facing` is radians. Networks should
@@ -152,7 +162,7 @@ means the recorder writes it now.
 | `casting {spell, remaining_ms, target}` | **missing** for the body itself. Creatures have `activeCast`; the body's own cast is visible only as `State.spell_presses`, which is not in the encounter observation. | null |
 | `gcd_remaining_ms` | **missing.** `spells[id].ready` folds cooldown, GCD and cost into one flag. | null |
 | `control` (feared, stunned, rooted, silenced) | partly: `support.controlRecovery.fleeing`. Other states **missing** as flags; derivable from `auras[].types`. | `fleeing` only |
-| `keys` (movement keys held, section 5.3) | **missing.** The body's own movement flags are not in `EncounterPlayer`. | null |
+| `keys` (movement keys held as the tick starts, section 5.3) | the body's own last written movement packet (`session.OwnMovementReport`): its forward, backward and strafe flags, the facing change since the previous tick, and a jump written since then. Read by the recorder, not yet part of the encounter observation Lua sees. | yes |
 
 ### 4.3 `units[]`
 
@@ -162,7 +172,7 @@ body and is not repeated here.
 | Field | Source | v1 |
 |---|---|---|
 | `slot` | episode slot table (section 6) | yes |
-| `kind` | `party` if in `party.group.members`; `player` for another player; `creature` otherwise | yes (`party`, `creature`) |
+| `kind` | `party` if in `party.group.members`; `player` for another player; `creature` otherwise | yes |
 | `is_owner` | GUID equals `navigation.ownerGuid` | yes |
 | `entry` | `targets[g].entry` (creatures) | yes |
 | `class`, `level` | `players[g].classId/level`; `targets[g].level` | yes |
@@ -220,19 +230,19 @@ Remaining duration is **missing**: the server does not send it and the field
 
 ### 4.7 `orders` and `last`
 
-`orders`: the latest instruction to this body.
-`{seq, from (slot), kind, value, text}`.
+`orders`: the latest instructions to this body, one entry per channel:
+`{command: {seq, value}, party: {seq, from (slot), value}}`.
 
-- Structured orders are `session.send_event` events with `kind: "command"`
-  (`{task: "wait_for_pull", …}`). Recorded in v1 as raw `event` records; the
-  canonical `orders` object carries the most recent one.
-- Party addon messages are `party.messages[]` (`senderGuid`, `fields`). v1 yes.
+- `command`: the most recent `session.send_event` event with
+  `kind: "command"` (`{task: "wait_for_pull", …}`). v1 yes; under raw capture
+  every such event is also kept as an `event` record.
+- `party`: the most recent party addon message, `party.messages[]`
+  (`senderGuid`, `fields`). v1 yes.
 - Free chat text is **missing** from the encounter observation.
 
-`last`: the most recent action this body issued whose outcome is known at this
-tick: `{tick, action_id, button, status, reason}` (section 5.5). Recorded in v1
-by joining `outcome` records to rows in file order, so it is identical for
-every reader.
+`last`: the most recent action this body issued for which an outcome report
+had arrived when the row was built: `{tick, action_id, button, status, reason}`
+(section 5.5). `tick` is the tick that issued it. v1 yes.
 
 ### 4.8 `known`
 
@@ -241,11 +251,12 @@ Set-level knowledge that nulls cannot carry:
 | Field | Meaning | Source |
 |---|---|---|
 | `units_complete` | every unit the body's client had in view is listed | `nearbyCreaturesComplete` |
+| `units_omitted` | units seen this tick that got no slot | slot table full |
 | `spellbook` | `full`, `partial` (only abilities seen used), or `none` | `spellbookKnown`; `partial` for human rows |
 | `zones` | ground effects are tracked at all, and none were dropped | `groundEffectsSupported && !groundEffectsOverflow` |
 | `marks_complete` | absent marks are really absent | `party.raidTargets.complete` |
 | `auras_complete[]` | slots of units whose aura list is a full baseline | `PlayerAuras.complete`, `VisibleCreatureAuras.complete` |
-| `estimated[]` | names of fields that hold an estimate, not an observation (for example `spells.cooldown_remaining_ms` on human rows) | reconstruction |
+| `estimated[]` | names of observation fields that hold an estimate, not an observation (for example `spells.cooldown_remaining_ms` on human rows). Estimated action fields are named on the row instead (`estimated`, section 8.1). | reconstruction |
 | `viewpoint` | `self` when the body's own client produced the observation; `observer` when another body's packet stream did | recorder |
 | `observer_dist` | for `viewpoint: observer`, yards from observer to body. Beyond normal view range the row is unreliable. | reconstruction |
 
@@ -313,23 +324,52 @@ turns the intent into keys.
 `step` is already a key-level command in all but name. It is the bridge
 between the two levels.
 
-Today's Lua emits intents. Its rows carry `intent`, and `keys` is derived
-offline from the pose sequence (displacement relative to facing between
-consecutive ticks) and listed in `known.estimated`. When the harness exposes
-the body's own movement flags in the observation (missing, section 4.2), `keys`
-becomes exact for companions too. Human rows carry exact `keys` and a null
-`intent`.
+Both sources give exact keys, from the same place: the movement packets the
+body's client wrote.
 
-### 5.4 One action per tick
+- `obs.self.keys` of tick *t* is what the body was holding as tick *t* started
+  (the keys of the interval that just ended). It is an input.
+- The keys label of tick *t* is therefore `obs.self.keys` of tick *t*+1.
+  Human rows also carry it in place as `act.move.keys`, because reconstruction
+  completes a row only when the next tick starts. Companion rows are written
+  when the decision returns, before the interval has happened, so they leave
+  `act.move.keys` absent and a reader takes the next row's `obs.self.keys`.
+- Today's Lua emits intents, so companion rows also carry `intent`. Human rows
+  have a null `intent`.
 
-Today a Lua decision carries at most one `action` object, so a tick is either a
-button press, a movement command, or nothing. The canonical action allows a
-button and a movement change in the same tick. Until the harness accepts both
-at once, a policy that returns both has the button sent first and the movement
-on the same tick; this is **proposed**, not built.
+A companion's keys are what navigation wrote for it, at heartbeat resolution:
+a turn made by a facing packet shows as `turn`, and a jump shows only on the
+tick after its packet.
 
-Lua's full action object is kept verbatim in the row (`act.raw`) so no detail
-is lost by the mapping above.
+### 5.4 What one decision can carry today
+
+A Lua decision returns at most one `action` object, so its button and its
+movement command are alternatives: a tick is a button press, a movement
+command, or neither. That part maps to `button`, `target` and `move.intent` by
+the tables above, and Lua's action object is kept verbatim in `act.raw`.
+
+A decision can also move the body without an `action`, through three standing
+outputs the harness reads beside it. They are part of the action and are
+recorded on the same row in `act.move.standing`, so a row never shows "no
+movement" while the policy's output is moving the body:
+
+| Decision output | What the harness does with it | In the row |
+|---|---|---|
+| `followFormation` | sets or refreshes native follow of a leader at an offset (`SetFollowFormation`) | `standing: ["follow_formation"]`; `intent` is `follow` when the action gave no other movement |
+| `portalCatchup` | walks the body through the portal its leader took | `standing: ["portal_catchup"]`; `intent` is `follow` likewise |
+| `movementPoints` | publishes permitted positions; the body moves only when a later `movement_points_step` action says so | `standing: ["movement_points"]`; `intent` unchanged |
+
+The full output is in the row's `output` under raw capture.
+
+**The second decision.** While an action is being sent, the harness may run
+the policy once more on a fresh observation (`movement_points` kind) and accept
+only geometry outputs from it; an `action` there is refused. This is a second
+`decide` inside one tick. It is recorded as an `advisory` record (tick, the
+output keys, and the output under raw capture), not as a row, and exact replay
+must run it at the same point.
+
+The canonical action allows a button and a movement change in the same tick.
+Sending both from one decision is **proposed**, not built.
 
 ### 5.5 Outcome
 
@@ -354,8 +394,10 @@ when `server_failure_known`), else the harness `phase` string
 `not_sent` is not a veto of a press. Spell presses skip encounter admission
 (`spellButtonPress` in `policy_host.go`) and are always written. `not_sent`
 covers an action Go could not encode (wrong session, non-numeric spell ID) and
-non-press housekeeping refused by a lease. The recorder counts `not_sent` by
-capability so a veto reintroduced by mistake is visible in the validator output.
+non-press housekeeping refused by a lease. The validator counts `not_sent` by
+capability so a veto reintroduced by mistake is visible in its output. An
+action refused before it got a ledger ID is recorded with the row-local ID
+`t<tick>` so that it still has an outcome.
 
 Outcomes arrive after the tick that issued the press, sometimes seconds later
 and sometimes more than once (`sent`, then `accepted`). The recording stores
@@ -374,8 +416,10 @@ abilities are addressed by small integers that are stable for one episode.
 - A slot is released when its unit has been absent from the observation for
   30 s, or was observed dead and then absent. A released slot is reused only
   after every lower-numbered free slot.
-- Capacity is 64 unit slots. A unit seen when the table is full gets no slot,
-  is omitted from `units[]`, and `known.units_complete` is false for that tick.
+- Capacity is 128 unit slots (`unit_slots` in the header). A unit seen when the
+  table is full gets no slot and is omitted from `units[]`;
+  `known.units_complete` is false and `known.units_omitted` counts them for
+  that tick.
 - Every assignment and release is written as a `slot` record before the row
   that first depends on it. Replaying the `slot` records in file order gives the
   exact slot ↔ GUID map at every tick.
@@ -406,10 +450,10 @@ The recorder does not coordinate bodies.
 
 **Exact replay.** A recording made with raw capture on holds, in file order:
 
-- every observation event exactly as it was delivered to the policy (the JSON
-  the Lua VM received), with its event sequence number;
-- every other event the policy received (orders, receipts), with sequence;
-- the clock reading given to each decision;
+- every event exactly as it was queued for the policy (the JSON body the Lua VM
+  receives: observations, orders and receipts), with its sequence number and
+  ingress clock;
+- the observation sequence numbers and the clock reading given to each decision;
 - the policy source text for every revision that ran, by its SHA-256;
 - the full decision output.
 
@@ -434,8 +478,15 @@ overflow, disk budget). A replay is exact only between gaps.
         "move":{"intent":{"kind":"keep"},"keys":null},
         "raw":{…the Lua action object…}},
  "action_id":"4411",
+ "estimated":["act.button"],
+ "host_calls":["buddy-actions.travel_to"],
  "state":null}
 ```
+
+`estimated` names action fields that are inferred, not observed. Human rows
+always list `act.button` (section 10.2). `host_calls` lists the mutating module
+calls other actors made on this body since the previous row (section 9.1); when
+it is present, the body's behaviour around this row is not the policy's alone.
 
 `source` is one of:
 
@@ -462,12 +513,25 @@ this join.
 | `header` | first line of every segment: `format`, `schema_version`, `episode`, `body_guid`, `session_id`, `visit_id`, `game`, `tick_ms`, `started_unix_ms`, `segment`, `source`, `producer`, `observer_guid` (human rows) |
 | `policy` | a policy revision started: `revision`, `bytes`, `file` (source text beside the segment) |
 | `slot` | slot assigned or released: `table`, `slot`, `guid` or `id`, `op` |
-| `raw` | raw observation event for a tick: `tick`, `feed`, `seq`, `clock`, `value` or delta (section 8.3) |
-| `event` | any other event delivered to the policy: `seq`, `kind`, `value` |
-| `row` | section 8.1 |
+| `event` | under raw capture, every event queued for the policy: `seq`, `kind`, `clock`, `value`. Observation kinds are stored as a delta (section 8.3). |
+| `row` | section 8.1. Also `seqs` (observation sequence per feed), `clock`, and under raw capture `output` (the full decision output). |
 | `outcome` | section 8.1 |
+| `advisory` | the second, geometry-only decision inside a tick (section 5.4): `tick`, `kind`, `keys`, `output` |
+| `host` | a mutating module call by another actor (section 9.1): `tick`, `source`, `method`, `params`, `error` |
+| `signal` | a result event: `tick`, `kind` (`death`, `revive`, `kill`, `world_state`), `slot`, `id`, `value` |
 | `gap` | rows or events lost: `from_tick`, `to_tick`, `reason`, `dropped` |
-| `end` | last line of an episode: `reason`, `rows`, `complete` |
+| `end` | last line of an episode: `reason`, `rows`, `complete`, `result` (count of each signal kind in the episode) |
+
+**Result signals.** A reward is computed offline from `signal` records, not
+chosen by the recorder. `death` and `revive` are the body's own, from
+`self.alive`. `kill` is a killing blow credited to the body
+(`SMSG_PARTYKILLLOG`) and `world_state` is a server world-state change
+(`SMSG_UPDATE_WORLD_STATE`: battleground scores, flag and node states, by the
+game's own IDs); both are written by reconstruction today and are **missing**
+from companion recording, whose observation does not carry them. Win or loss
+of a battleground is a world state plus the end of the visit; a named
+`win`/`loss` signal is **proposed**. Mode-specific results go under `ext` when
+added.
 
 ### 8.3 On disk
 
@@ -486,24 +550,36 @@ this join.
 - **One directory per body.** No file is shared between bodies, so any number
   of bodies on one machine record at once without locks.
 - **Rolling segments.** A segment closes at 32 MiB compressed or at episode
-  end. Each segment starts with a header and a full `raw` keyframe, and
-  re-states the live slot table, so it is readable alone.
-- **Raw delta.** A `raw` record repeats only the top-level keys of the
-  observation whose JSON changed since the previous tick (`same: [keys…]` lists
-  the rest). The spell table, party and templates are large and rarely change;
-  in a sample observation they are 23 KB of 44 KB.
-- **Bounded disk.** A per-body byte budget (default 2 GiB). When it is reached
-  the recorder writes `end {reason: "budget"}` and stops; it does not delete
-  older data. Contiguous, replayable episodes are worth more than a sliding
-  window. (Open decision 6.)
+  end. Each segment starts with a header, re-states the live slot tables, and
+  its first observation event of each kind is complete, so it is readable
+  alone.
+- **Observation delta.** An observation `event` repeats only the top-level keys
+  whose JSON changed since the previous one of its kind in the segment
+  (`same: [keys…]` lists the rest). The spell table, party and templates are
+  large and rarely change; in a saved live observation they are 23 KB of 44 KB.
+  The reader expands deltas back to complete values.
+- **Bounded disk.** A per-body byte budget (default 2 GiB), applied at
+  episode boundaries so that no episode is ever cut or partly deleted. With
+  `--policy-record-full=stop` (default) no new episode starts once the budget
+  is reached; the open episode runs to its own end. With `drop-oldest` the
+  oldest whole episode directories of that body are deleted until usage is
+  under 90% of the budget, then the new episode starts. In both modes one
+  episode may overrun the budget by a quarter before it is closed with
+  `end {reason: "budget", complete: false}`, which bounds the disk against a
+  single endless visit. (Open decision 6.)
 - **Never in the way.** Records go through a bounded queue to a writer
   goroutine. If the queue is full the record is dropped and a `gap` is written;
   the policy tick never waits for the disk. A write error stops recording and
   is logged; it never stops the policy.
 - **Off by default.** `char play --policy-record <dir>` or
-  `AGENT_WOW_POLICY_RECORD`. `--policy-record-max-bytes` sets the budget.
-  `--policy-record-raw=false` drops `raw` and `event` records (rows only, not
-  replayable).
+  `AGENT_WOW_POLICY_RECORD`. `--policy-record-max-bytes` sets the budget and
+  `--policy-record-full` what happens at it.
+  `--policy-record-raw=false` drops `event` records and the decision output
+  (rows and outcomes only, not replayable).
+- **Reading.** `go run ./cmd/policyrec validate <dir>` checks a recording
+  (known format, increasing ticks, every slot used after its assignment, every
+  outcome joined to a row, deltas resolvable) and prints row counts by source,
+  the action distribution, outcomes and mask coverage.
 
 ### 8.4 Internal-state blob
 
@@ -521,17 +597,45 @@ One place: `SessionPolicy.observeAndStep` and the `step`/`send` calls it makes
 
 | Moment | Hook | Record |
 |---|---|---|
-| observations read and enqueued | `observeAndStep`, after sequences are assigned | `raw` per feed |
-| decision returned | `step`, after `Session.Decide` | `row` (canonical observation and action) |
-| action ID reserved or rejected | `step`, after `reserve` / in `rejectUnenteredAction` | `action_id` on the row; `outcome not_sent` |
-| transport finished | `send`, after `dispatch.Send` | `outcome` |
-| effect settled | every `action_result` receipt admitted to the session | `outcome` |
-| other events | every event admitted to the session | `event` |
-| reload | revision change seen at the next row | `policy` |
+| visit known, before observations are queued | `observeAndStep` → `beginTick` | `header` when the episode changes |
+| any event admitted to the Lua session | `behavior.Session` ingress observer | `event` (raw capture); `outcome` for every `action_result` receipt, which covers transport and effect reports |
+| decision returned, action reserved or refused | `step` → `recordTick` / `recordRejected` | `slot` records, then the `row` with its `action_id`; `outcome not_sent` for a refusal with no receipt |
+| reload | revision change seen at the next row | `policy` and the source file |
+| second decision while a dispatch is in flight | `stepMovementPointsObservation` → `recordAdvisory` | `advisory` |
+| a module call arriving on the JSON-RPC port | `Manager.invokeJSON` → `recordHostCall` | `host`, and the method name in the next row's `host_calls` |
 
 The hook is below the policy kind: it sees the observation the harness built
 and the action that came back. A network attached at the same point is recorded
 by the same code.
+
+### 9.1 Actions that do not pass through the hook
+
+The policy is not the only thing that acts on a companion. The connected model
+host (`dev/converse`) and the Python tools call module methods directly on the
+body's RPC port: `buddy-actions.travel_to`, `follow`, `acquire_interaction` /
+`release_interaction`, `cast_spell`, `travel_trainer`, `travel_quest`,
+`pick_lock`, `create_item` and others. Those calls move the body, press its
+buttons and take leases without any decision of the recorded policy.
+
+They are recorded, but not as rows:
+
+- Every call on the JSON-RPC port whose manifest effect is not `read` or
+  `query` is written as a `host` record with `source: "host:jsonrpc"`, its
+  method, its parameters (up to 4 KiB) and its error if it failed.
+- The next row lists those method names in `host_calls`. The validator reports
+  the share of rows so marked and the calls by method.
+- The caller is not identified beyond the port: the RPC carries no caller
+  name. A `host:<name>` source needs the hosts to send one; **proposed**.
+
+A training set for imitating the policy should drop or down-weight marked rows
+and the rows that follow a movement call until the next policy movement
+action; the recorder does not make that choice. The lasting fix is the one the
+repository rules already ask for: gameplay requests from a host go in as
+structured policy input (`session.send_event`), where they are an order in the
+observation and the response is the policy's own action.
+
+Encounter-specific Go (`thermaplugg_policy.go`, `fargodeep.go`) also acts
+outside the hook and is not recorded at all (open decision 10).
 
 ## 10. Reconstructing a human's play (**recorded in v1**)
 
@@ -565,7 +669,7 @@ tick at 4 Hz).
 
 | Not visible | Why | In the row |
 |---|---|---|
-| presses the server rejected (out of range, on cooldown, no mana, GCD) | `SMSG_CAST_FAILED` goes only to the caster | the tick shows `button: none`. `known.estimated` includes `act.button`: a `none` on a human row means "no accepted press", not "no press". |
+| presses the server rejected (out of range, on cooldown, no mana, GCD) | `SMSG_CAST_FAILED` goes only to the caster | the tick shows `button: none`. The row's `estimated` lists `act.button`: a `none` on a human row means "no accepted press", not "no press". |
 | exact cooldowns and GCD | `SMSG_SPELL_COOLDOWN` is private | `spells[].ready` and `cooldown_remaining_ms` are estimated from the human's cast history and the spell catalog; listed in `known.estimated`. v1 writes `null`. |
 | the spellbook and action bars | private | spell slots are assigned to the spells seen cast in the capture; `known.spellbook: "partial"` |
 | units near the human but out of the observer's view | the observer's client is not told | `known.units_complete: false`; `known.observer_dist` |
@@ -582,9 +686,40 @@ output can be merged by timestamp. This is **proposed** and not required.
 
 ### 10.3 Any player, not only Joel
 
-The reconstruction takes a subject GUID. Every player in the observer's view
-can be reconstructed from the same capture, which is how a battleground with
-human opponents becomes training data for all of them at once.
+The reconstruction takes a subject GUID (`policyrec players <capture>` lists
+the candidates). Every player in the observer's view can be reconstructed from
+the same capture, which is how a battleground with human opponents becomes
+training data for all of them at once. `--source` labels the rows; it is
+`human` by default and should name the controller when the subject is known to
+be scripted.
+
+### 10.4 Rules the reconstruction applies
+
+- **Ordering.** The observation is the decoded world state at the instant
+  tick *t* starts. Presses whose packets arrive in [*t*, *t*+1), and the keys
+  held over that interval, are the action of tick *t*. A row is written when
+  tick *t*+1 starts. The press is dated by the server's packet, so it is late
+  by the human's latency and the server's processing, typically well under one
+  tick; a press near a tick boundary can land one tick late.
+- One press per tick. When two presses are revealed inside one tick (an attack
+  and an instant spell), the second moves to the next tick.
+- `signal` records are written for the subject's death and revival, killing
+  blows credited to it, and every world-state change the observer receives.
+- A cast the server flags as triggered (a proc or periodic tick) is not a
+  press and is skipped.
+- A cast with a cast time fills `self.casting` until its launch or failure is
+  seen, so the human's cast bar is known even though a companion's own is not.
+- A new episode starts at each world entry of the observer. While the subject
+  is not in view no row is written and one `gap` record
+  (`reason: subject_not_visible`) covers the stretch.
+- Creatures are listed within 100 yards of the subject (`--view-yards`), plus
+  its current target. An observer is told about creatures several rooms away:
+  unbounded, a dungeon capture averaged 94 units per row and 3 KB per row.
+  Players in view are always listed. `known.units_complete` is false.
+- Selection changes are taken from `UNIT_FIELD_TARGET`. In the sample captures
+  available when this was written, no player's selection field ever changed
+  after creation, so target-only actions are absent there; cast and attack
+  targets are present. This needs a capture of a real game client to confirm.
 
 ## 11. Fields missing today
 
@@ -595,7 +730,9 @@ gameplay decision is involved.
 |---|---|---|
 | `self.casting` | a policy cannot see its own cast bar | project `State.spell_presses` / the active operation into the encounter observation |
 | `spells[].cooldown_remaining_ms`, `self.gcd_remaining_ms` | `ready` hides how long to wait | `SMSG_SPELL_COOLDOWN`, cast history |
-| `self.keys` and own movement flags | exact key-level labels for companion rows | the body's own written `MovementInfo` flags |
+| `self.keys` in the observation Lua and a network receive | v1 records it but does not hand it to the policy | add the own movement flags to `EncounterPlayer` |
+| result signals for companions (`kill`, `world_state`, win/loss) | reward for battlegrounds and kills | a world-state and kill-log feed beside the encounter observation |
+| caller name on RPC calls | `host:<name>` instead of `host:jsonrpc` | a caller field or header set by each host |
 | players' `casting` | interrupt and avoidance decisions against players (PvP) | `SMSG_SPELL_START` for player casters |
 | `units[].los` | ranged decisions | batch `line_of_sight` for listed units |
 | zone remaining time | when to step back in | spell catalog duration from first observation |
@@ -608,8 +745,8 @@ gameplay decision is involved.
    Recommendation: **keys are canonical; intents stay as an optional macro.**
    Human rows give exact keys and no intent. Record both levels in every row
    (done in this schema). Add a plain "hold these keys" actuator next (the
-   existing `move_body` is close), expose the body's own movement flags, and
-   train the movement head on keys. Keep `to_unit` and `follow` so Lua and
+   existing `move_body` is close) and train the movement head on keys. Both
+   sources already record exact keys from the body's own movement packets. Keep `to_unit` and `follow` so Lua and
    early networks can lean on navigation. Raw OS key and mouse events and
    camera control are out of scope: they need the real game client and vision.
 
@@ -622,20 +759,29 @@ gameplay decision is involved.
 
 3. **Raw observations in every recording?** Recommendation: **yes, on by
    default.** They are what makes replay exact and what lets schema version 2
-   be re-derived from old recordings. Cost is disk (estimate in the recorder PR).
+   be re-derived from old recordings. Cost is disk: about 630 bytes per row
+   with raw events against 340 without, measured by replaying one saved live
+   observation (15 units, 70 spells) with synthetic drift. At 4 Hz that is
+   roughly 9 MB per body-hour; real play changes more fields per tick, so
+   expect a small multiple of that.
 
-4. **Unit slot capacity and release.** Recommendation: **64 slots, release
-   after 30 s absent.** Five-player dungeons use under 40; a 10 v 10
-   battleground with pets needs about 30 players plus pets. Raise to 128 for
-   40-player raids when needed; it is a header value, not a schema change.
+4. **Unit slot capacity and release.** Recommendation: **128 slots, release
+   after 30 s absent.** Companion rows list what the encounter observation
+   lists (about 10 to 40 units). An observer capture is different: the client
+   is told about creatures several rooms away, and a three-hour dungeon capture
+   averaged 94 units per tick with no bound. Reconstruction therefore lists
+   creatures within 100 yards of the subject by default, which is a recording
+   bound to confirm, not a tactical filter. Capacity is a header value, not a
+   schema change.
 
 5. **Spell identity for networks.** Recommendation: **episode spell slots plus
    the spell ID as a feature.** A fixed global table per class would be simpler
    for a first network but breaks on every newly learned rank.
 
-6. **When the disk budget is reached.** Recommendation: **stop and say so.**
-   The alternative, deleting the oldest segments, silently removes the start of
-   long episodes.
+6. **When the disk budget is reached.** Recommendation: **stop at the
+   episode boundary and say so** (the default). `drop-oldest` is built for
+   bodies that should always keep their most recent play; it deletes whole
+   episodes only. Neither mode removes part of an episode.
 
 7. **Where recordings live and who may read them.** Recommendation: one root
    outside the repository per machine (for example
@@ -656,18 +802,89 @@ gameplay decision is involved.
     to Lua when next touched.** The recorder cannot see what they decide.
 
 11. **A new thin harness instead of extending the current one?**
-    Recommendation: **yes, as a small new top layer over the existing protocol
-    libraries; do not rewrite the protocol.** One process per body: packets in,
-    the section 4 observation out; `{keys, button, target}` in, packets out; no
-    intents, leases or admission. It reuses login, packet decoding, world state
-    (`modules/buddy-world`), movement encoding, maps and the spell catalog.
-    Section 10's reconstruction already is its observation half. The current
-    stack keeps running the Lua companions and stays the source of scripted
-    rows. Nothing in sections 4 to 8 depends on which harness produced a row;
-    `producer` in the header names it. The battleground experiment is the
-    natural first user.
+    **Declined for now (Joel, 12 December 2026).** No new harness is built or
+    assumed anywhere in this document. It stays open to a later design with a
+    stated path; section 13 proposes one.
 
-## 13. Versioning
+## 13. Path: finishing the current stack while networks develop
+
+A proposal for Joel, written after decision 11 was declined. Nothing here is
+decided.
+
+### 13.1 "Sufficiently finished" for the current stack
+
+The current stack is finished enough when it is a trustworthy source of rows.
+The smallest list of harness work for that, in order:
+
+1. **One supervised live run with recording on**, to confirm the tick loop is
+   unaffected and to measure real bytes per row. Nothing else needs a restart
+   of live companions.
+2. **A capture that contains a real game client's play**, to confirm human
+   reconstruction on selection changes and latency. The existing captures hold
+   companions only.
+3. **The body's own cast bar and remaining cooldowns** in the observation
+   (`self.casting`, `gcd_remaining_ms`, `spells[].cooldown_remaining_ms`). A
+   network cannot learn timing from a single `ready` flag.
+4. **Gameplay requests from hosts go in as policy input**, not as direct
+   action calls (section 9.1), until the validator shows the marked share of
+   rows is small.
+5. **The replay runner** (section 7): re-run a recorded policy over its
+   recorded events and compare outputs. It proves recordings are complete, and
+   it is the offline bench a network is scored on.
+6. **Result signals for companions** (section 11), needed before any
+   battleground work.
+
+Not needed for this: a 10 Hz tick, the client addon, item slots, line of
+sight per unit, free chat, or moving the encounter-specific Go.
+
+### 13.2 Network development on the current stack meanwhile
+
+- **Data.** Every recorded companion and every reconstructed human produces
+  rows in one format. Training, feature choice and architecture live outside
+  this repository and change without touching Go; a new input goes under
+  `ext` first.
+- **Shadow.** An out-of-process policy attaches at the existing hook: the
+  harness sends it the tick's observation and reads back a canonical action
+  within a deadline. In shadow mode the Lua policy still acts; the network's
+  action is stored on the same row (`shadow`), and agreement is measured with
+  no effect on play. **Proposed**; this is the first piece of new Go.
+- **Control with Lua fallback.** The network's action is executed by mapping it
+  back through the tables of section 5 to today's capabilities. If it does not
+  answer in time, abstains, or is switched off, the Lua decision for the same
+  tick is used, and `source` says which one acted. Control is handed over one
+  part at a time: target choice, then buttons, then movement intents, then
+  keys once the key actuator exists (decision 1).
+- **Owner authority is unchanged.** Stop, logout and pause apply to a network
+  as they do to Lua.
+
+### 13.3 When to revisit a thin harness, and what it would cost
+
+Revisit when a network that already controls a body through the hook is
+measurably limited by the harness and not by its training. Evidence that would
+count:
+
+- key-level movement at the needed rate cannot be had through the current
+  movement ownership and lease code without disabling parts of it;
+- the cost per body (processes, memory, start-up) blocks the number of bodies
+  a battleground or self-play needs;
+- intents hide behaviour the network must learn, and the gap between human
+  rows (keys only) and companion rows (intents) shows up as a measured loss.
+
+A staged migration, each stage stopping if it does not pay:
+
+| Stage | What | Cost and risk |
+|---|---|---|
+| 0 | The schema of sections 4 to 8 is the boundary; `producer` in the header names what made a row. | done |
+| 1 | Observation half alone: the reconstruction path of section 10 run live beside one companion, read-only, and compared row by row with the current observation. | small; no effect on play |
+| 2 | Actuator half for one body outside instances: keys, button, target to packets, reusing login, movement encoding and cast encoding. | medium; own-movement correctness (heartbeats, falling, water, transports) is where the current stack has spent most of its effort, and a mistake is visible to the server |
+| 3 | New bodies for one mode (for example a battleground) run on it; dungeon companions stay where they are. | two harnesses to release and keep in step for as long as both run |
+| 4 | Retire parts of the current stack only where a measured replacement covers them. | navigation is not available to a keys-only policy unless the map library is offered as an observation or a macro |
+
+The alternative that needs no new harness is to add the key actuator and a
+faster movement tick to the current stack (decisions 1 and 2) and see whether
+the evidence above still appears.
+
+## 14. Versioning
 
 - `format` names the file layout (`policy-rows-v1`).
 - `schema_version` names the observation and action meaning (1).
