@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,6 +48,9 @@ func validate(registry *moddisc.Registry, name string, raw json.RawMessage) (jso
 	return protojson.Marshal(message)
 }
 
+// defaultExecutionMSEnv widens the standalone execution limit when no flag sets one.
+const defaultExecutionMSEnv = "AGENT_WOW_LUAPOLICY_DEFAULT_EXECUTION_MS"
+
 func run(args []string, in io.Reader, out io.Writer) error {
 	flags := flag.NewFlagSet("luapolicy", flag.ContinueOnError)
 	modules := flags.String("modules", "modules", "validated module metadata directory")
@@ -67,6 +71,16 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	})
 	if *executionProfile != "standalone" && *executionProfile != "session" {
 		return errors.New("unknown execution profile")
+	}
+	// A slow shared machine (a CI runner) can lose the standalone wall-clock
+	// default on correct Lua. The environment may widen it for callers that
+	// name no limit themselves; an explicit flag or profile always wins.
+	if raw := os.Getenv(defaultExecutionMSEnv); raw != "" && !executionProfileSet && !executionMSSet {
+		ms, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || ms <= 0 {
+			return errors.New(defaultExecutionMSEnv + " must be a positive number of milliseconds")
+		}
+		*executionMS = ms
 	}
 	if executionProfileSet && executionMSSet {
 		return errors.New("choose execution profile or explicit milliseconds")

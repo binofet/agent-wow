@@ -79,3 +79,31 @@ func TestPolicyActOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyRecordCodecDefaultsToGzipAndTakesZstdByFlagOrEnvironment(t *testing.T) {
+	none := func(string) string { return "" }
+	zstd := func(name string) string {
+		if name == "AGENT_WOW_POLICY_RECORD_CODEC" {
+			return "zstd"
+		}
+		return ""
+	}
+	for _, c := range []struct {
+		value string
+		set   bool
+		env   func(string) string
+		want  string
+	}{
+		{"gzip", false, none, "gzip"}, {"gzip", false, zstd, "zstd"}, {"zstd", true, none, "zstd"}, {"gzip", true, zstd, "gzip"},
+	} {
+		if got, err := policyRecordCodec(c.value, c.set, c.env); got != c.want || err != nil {
+			t.Errorf("%+v: %q %v", c, got, err)
+		}
+	}
+	if _, err := policyRecordCodec("lz4", true, none); err == nil {
+		t.Error("an unknown codec was accepted")
+	}
+	if _, err := policyRecordCodec("gzip", false, func(string) string { return "brotli" }); err == nil {
+		t.Error("an unknown codec from the environment was accepted")
+	}
+}
