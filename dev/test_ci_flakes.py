@@ -226,5 +226,42 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn('z' * 101, out)
 
 
+class MissingLogTest(unittest.TestCase):
+    """A log that cannot be fetched is reported, never a silently short table."""
+
+    class _Refusing(FakeAPI):
+        def log(self, job_id):
+            raise flaky.LogUnavailable(job_id, 'refused')
+
+    def _api(self):
+        return self._Refusing([{'id': 1, 'name': flaky.WORKFLOW}], [{'id': 7}],
+                              {7: [job(70, 'Native checks (world)', 'failure')]}, {})
+
+    def test_unfetched_log_is_collected_when_a_list_is_given(self):
+        missing = []
+        self.assertEqual(flaky.analyze(self._api(), 60, missing), [])
+        self.assertEqual([(m[0], m[1]) for m in missing], [(7, 'Native checks (world)')])
+
+    def test_unfetched_log_raises_without_a_list(self):
+        with self.assertRaises(flaky.LogUnavailable):
+            flaky.analyze(self._api(), 60)
+
+
+class PagingTest(unittest.TestCase):
+    def test_jobs_beyond_the_first_page_are_read(self):
+        calls = []
+
+        class Paged:
+            def call(self, path):
+                calls.append(path)
+                page = int(path.split('page=')[-1])
+                return {'jobs': [{'id': n} for n in range(flaky.PAGE)] if page == 1 else [{'id': -1}]}
+
+        got = flaky._paged(Paged(), 'x/jobs?filter=all', flaky._jobs)
+        self.assertEqual(len(got), flaky.PAGE + 1)
+        self.assertIn('per_page=100&page=2', calls[-1])
+        self.assertTrue(calls[0].startswith('x/jobs?filter=all&'))
+
+
 if __name__ == '__main__':
     unittest.main()

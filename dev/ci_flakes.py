@@ -179,6 +179,29 @@ def build_table(runs, jobs_by_run, logs):
     return sorted(agg.values(), key=lambda r: (-r['count'], r['test']))
 
 
+class LogUnavailable(Exception):
+    """A failed job's log could not be fetched, so its tests are unknown."""
+
+    def __init__(self, job_id, reason):
+        super().__init__(f'job {job_id}: {reason}')
+        self.job_id = job_id
+
+
+PAGE = 100  # GitHub's largest page for these list endpoints.
+
+
+def _paged(api, path, unwrap, limit=None):
+    """Read a list endpoint page by page until a short page or ``limit``."""
+    out, page = [], 1
+    sep = '&' if '?' in path else '?'
+    while True:
+        items = unwrap(api.call(f'{path}{sep}per_page={PAGE}&page={page}'))
+        out.extend(items)
+        if len(items) < PAGE or (limit is not None and len(out) >= limit):
+            return out if limit is None else out[:limit]
+        page += 1
+
+
 class API:
     """Thin wrapper over the gh CLI. Injectable so tests need no network."""
 
@@ -188,9 +211,21 @@ class API:
         return json.loads(done.stdout)
 
     def log(self, job_id):
-        done = subprocess.run(['gh', 'api', f'repos/{REPO}/actions/jobs/{job_id}/logs'],
-                              text=True, capture_output=True, timeout=120)
-        return done.stdout if done.returncode == 0 else ''
+        """Return one job's log text, or raise LogUnavailable.
+
+        Newer gh refuses to print a log that contains terminal escape
+        sequences unless told to, and older gh does not know that flag, so
+        try the plain call first and the flagged one second.
+        """
+        path = f'repos/{REPO}/actions/jobs/{job_id}/logs'
+        errors = []
+        for extra in ([], ['--allow-escape-sequences']):
+            done = subprocess.run(['gh', 'api', path] + extra,
+                                  text=True, capture_output=True, timeout=120)
+            if done.returncode == 0:
+                return done.stdout
+            errors.append((done.stderr or '').strip().splitlines()[-1:] or ['exit %d' % done.returncode])
+        raise LogUnavailable(job_id, '; '.join(e[0] for e in errors))
 
 
 def resolve_workflow(api, name=WORKFLOW):
@@ -209,17 +244,28 @@ def _jobs(data):
     return data.get('jobs', []) if isinstance(data, dict) else data
 
 
-def analyze(api, count):
+def analyze(api, count, missing=None):
+    """Build the flake table for the ``count`` most recent runs.
+
+    A failed job whose log cannot be fetched is appended to ``missing`` as
+    ``(run id, job name, reason)``; with no ``missing`` list the error is
+    raised, so a shorter table is never returned silently.
+    """
     wf = resolve_workflow(api)
-    runs = _runs(api.call(f'repos/{REPO}/actions/workflows/{wf}/runs?per_page={count}'))
+    runs = _paged(api, f'repos/{REPO}/actions/workflows/{wf}/runs', _runs, limit=count)
     jobs_by_run, logs = {}, {}
     for run in runs:
         rid = run.get('id')
-        jobs = _jobs(api.call(f'repos/{REPO}/actions/runs/{rid}/jobs?filter=all'))
+        jobs = _paged(api, f'repos/{REPO}/actions/runs/{rid}/jobs?filter=all', _jobs)
         jobs_by_run[rid] = jobs
         for job in jobs:
             if job.get('conclusion') == 'failure' and job.get('name') not in CASCADE_JOBS:
-                logs[job.get('id')] = api.log(job.get('id'))
+                try:
+                    logs[job.get('id')] = api.log(job.get('id'))
+                except LogUnavailable as err:
+                    if missing is None:
+                        raise
+                    missing.append((rid, job.get('name'), str(err)))
     return build_table(runs, jobs_by_run, logs)
 
 
@@ -236,7 +282,14 @@ def main(argv=None):
     parser.add_argument('count', nargs='?', type=int, default=60,
                         help='number of recent CI runs to analyse (default 60)')
     args = parser.parse_args(argv)
-    print(render_table(analyze(API(), args.count)))
+    missing = []
+    print(render_table(analyze(API(), args.count, missing)))
+    for rid, name, reason in missing:
+        print(f'ci_flakes: log not fetched for run {rid} job {name!r}: {reason}', file=sys.stderr)
+    if missing:
+        print(f'ci_flakes: {len(missing)} failed job log(s) missing; the table above is incomplete',
+              file=sys.stderr)
+        return 1
     return 0
 
 
