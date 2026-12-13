@@ -1272,6 +1272,8 @@ def main(argv=None):
     parser.add_argument('--level',type=int,help='add_consumables: level when the player has no RPC')
     parser.add_argument('--dry-run',action='store_true',help='add_consumables: print the chosen kit and send nothing')
     args=parser.parse_args(argv)
+    if args.command!='add_consumables' and (args.dry_run or args.player_name or args.player_rpc or args.class_id is not None or args.level is not None):
+        parser.error('--dry-run, --player-name, --player-rpc, --class-id and --level apply only to add_consumables')
     if args.command=='add_consumables':
         if not args.player_name or args.gm_command or args.select_guid:
             parser.error('add_consumables requires --player-name and no command or selection')

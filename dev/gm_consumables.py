@@ -56,7 +56,11 @@ def give(execute,items,name):
     sent=[]
     for row in items:
         command='.additem %s %d %d'%(name,row['itemId'],row['count'])
-        result=execute(command)
+        try:result=execute(command)
+        except Exception as error:
+            # Keep the record of rows already sent; this row's outcome is unknown, not retried.
+            sent.append(dict(row,command=command,commandTransportWritten=False,completion='unknown',commandError='%s: %s'%(type(error).__name__,error)))
+            break
         written=result.get('commandTransportWritten') is True
         sent.append(dict(row,command=command,commandTransportWritten=written,
             completion=result.get('completion'),commandError=result.get('commandError')))

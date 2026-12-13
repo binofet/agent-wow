@@ -31,6 +31,20 @@ class GiveTests(unittest.TestCase):
         def execute(command):calls.append(command);return dict(commandTransportWritten=False,commandError='stale_session')
         sent=gc.give(execute,self.ITEMS,'Eviljoel')
         self.assertEqual(len(calls),1);self.assertEqual(sent[0]['commandError'],'stale_session')
+    def test_a_raise_part_way_keeps_the_rows_already_sent(self):
+        calls=[]
+        def execute(command):
+            calls.append(command)
+            if len(calls)==2:raise RuntimeError('rpc lost')
+            return dict(commandTransportWritten=True,completion='sent')
+        sent=gc.give(execute,self.ITEMS,'Eviljoel')
+        self.assertEqual([row['commandTransportWritten'] for row in sent],[True,False])
+        self.assertEqual(sent[1]['completion'],'unknown');self.assertIn('rpc lost',sent[1]['commandError'])
+    def test_dry_run_and_player_flags_are_refused_by_other_subcommands(self):
+        import contextlib,io
+        for argv in (['execute','--dry-run','--rpc-url','u','--transport','t','--session-id','s','--gm-command','.gm on'],
+                ['select','--dry-run','--select-guid','3'],['revive-party','--dry-run'],['inspect','--player-name','Eviljoel']):
+            with self.subTest(argv=argv),contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):gm.main(argv)
     def test_a_name_is_required_so_items_cannot_fall_back_to_the_gm(self):
         for name in (None,'','91','Evil joel','.additem'):
             with self.subTest(name=name),self.assertRaises(ValueError):gc.give(lambda c:self.fail('sent'),self.ITEMS,name)
