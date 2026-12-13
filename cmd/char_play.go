@@ -66,7 +66,7 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyRecordRoot string
 	var policyRecordMaxBytes int64
 	var policyRecordRaw bool
-	var policyRecordFull string
+	var policyRecordFull, policyRecordCodecName string
 	var policyActAddress, policyActMode string
 	var policyActDeadlineMs int
 	var profileListen string
@@ -112,6 +112,11 @@ local RPC API for gameplay actions.`,
 				cmd.Flags().Changed("policy-record"), cmd.Flags().Changed("policy-record-max-bytes"), os.Getenv)
 			if err != nil {
 				return err
+			}
+			if record != nil {
+				if record.Codec, err = policyRecordCodec(policyRecordCodecName, cmd.Flags().Changed("policy-record-codec"), os.Getenv); err != nil {
+					return err
+				}
 			}
 			act, err := policyActOptions(policyActAddress, policyActMode, policyActDeadlineMs, record != nil,
 				cmd.Flags().Changed("policy-act"), cmd.Flags().Changed("policy-act-mode"), os.Getenv)
@@ -236,6 +241,7 @@ local RPC API for gameplay actions.`,
 	command.Flags().Int64Var(&policyRecordMaxBytes, "policy-record-max-bytes", 0,
 		"Compressed byte budget for this character's recordings; no new episode starts once it is reached; 0 uses 2 GiB (env: AGENT_WOW_POLICY_RECORD_MAX_BYTES)")
 	command.Flags().BoolVar(&policyRecordRaw, "policy-record-raw", true, "Also record every raw policy event, which exact replay needs")
+	command.Flags().StringVar(&policyRecordCodecName, "policy-record-codec", "gzip", "Compression of recorded segments: gzip or zstd; zstd files are several times smaller (env: AGENT_WOW_POLICY_RECORD_CODEC)")
 	command.Flags().StringVar(&policyRecordFull, "policy-record-full", "stop", "At the byte budget: stop (finish the open episode, start no new one) or drop-oldest (delete the oldest whole episodes to make room)")
 	command.Flags().StringVar(&policyActAddress, "policy-act", "", "Attach an out-of-process policy at unix:/path or host:port; needs --policy-record; off when empty (env: AGENT_WOW_POLICY_ACT)")
 	command.Flags().StringVar(&policyActMode, "policy-act-mode", "shadow", "shadow: record the attached policy's actions and never send them; control: send them, with the Lua decision as fallback (env: AGENT_WOW_POLICY_ACT_MODE)")
@@ -329,6 +335,20 @@ func policyRecordOptions(root string, maxBytes int64, raw bool, full string, roo
 		return nil, nil
 	}
 	return &policyrecord.Options{Root: root, MaxBytes: maxBytes, Raw: raw, DropOldest: full == "drop-oldest"}, nil
+}
+
+// policyRecordCodec resolves the segment compression of a recording. gzip
+// stays the default; zstd has to be asked for.
+func policyRecordCodec(value string, set bool, env func(string) string) (string, error) {
+	if !set {
+		if named := env("AGENT_WOW_POLICY_RECORD_CODEC"); named != "" {
+			value = named
+		}
+	}
+	if value != "gzip" && value != "zstd" {
+		return "", fmt.Errorf("--policy-record-codec must be gzip or zstd, not %q", value)
+	}
+	return value, nil
 }
 
 // policyActOptions resolves the policy socket flags. It returns nil when no
