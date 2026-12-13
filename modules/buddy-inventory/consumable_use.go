@@ -9,7 +9,6 @@ import (
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/channelstate"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementflags"
@@ -30,17 +29,23 @@ type consumableAttempt struct {
 	count              byte
 }
 
+// consumableBodySafe keeps only identity, survival and physical-presence
+// facts. Combat, auto-attack, casting, channeling and movement are deliberately
+// NOT vetoes here: per AGENTS.md those are Lua's decisions and the realm's to
+// resolve. Death stays guarded by the Alive/Health observations.
 func consumableBodySafe(w *worldv1.SnapshotResponse) bool {
 	p := w.GetSelf()
-	const unsafe = uint32(1 | 4 | 0x40000 | 0x80000 | 0x100000 | 0x400000 | 0x800000 | 0x1000000 | 0x2000000 | 0x8000000)
-	return p != nil && p.AliveKnown && p.Alive && p.HealthKnown && p.Health != 0 && p.UnitFlagsKnown && p.UnitFlags&unsafe == 0 &&
-		p.MapKnown && p.PositionKnown && finite(p.X) && finite(p.Y) && finite(p.Z) && p.MovementFlagsKnown && p.MovementFlags&0xff == 0 &&
-		movementflags.GroundCompatible(p.MovementFlags, p.ExtraMovementFlags) && channelstate.Idle(p)
+	return p != nil && p.AliveKnown && p.Alive && p.HealthKnown && p.Health != 0 &&
+		p.MapKnown && p.PositionKnown && finite(p.X) && finite(p.Y) && finite(p.Z) && p.MovementFlagsKnown &&
+		movementflags.GroundCompatible(p.MovementFlags, p.ExtraMovementFlags)
 }
 
+// consumableActionSafe keeps only the body identity binding (plus the practice
+// mode, which is a distinct controller state, not combat). Moving, traveling,
+// unconfirmed motion, casting and auto-attack are no longer refusals: the press
+// is Lua's decision and the realm resolves whether it lands.
 func consumableActionSafe(a *actionsv1.State, sid string, self uint64) bool {
-	return a != nil && a.SessionId == sid && a.SelfGuid == self && !a.Moving && !a.Traveling && !a.MotionUnconfirmed &&
-		!a.CastPending && !a.AutoAttacking && !a.AutoAttackRequested && !a.AutoAttackUnconfirmed && !a.Practicing
+	return a != nil && a.SessionId == sid && a.SelfGuid == self && !a.Practicing
 }
 
 // The server can close the client window while it still expects cleanup. The
@@ -144,19 +149,10 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 	baselineAura := s.state.GetConsumableContext().GetSelfAuras().GetRevision()
 	baselineAurasKnown := s.consumableAurasAvailable
 	s.mu.Unlock()
-	lease := &actionsv1.InteractionLease{}
-	acquired := s.now()
-	if s.invoke(ctx, "buddy-actions", "acquire_interaction", &actionsv1.InteractionRequest{Owner: "trade", LeaseMs: uint32(consumableWriteLimit.Milliseconds())}, lease) != nil || lease.Token == "" {
-		return nil, 0, fail("consumable_interaction_unavailable")
-	}
-	defer func() {
-		cleanup, stop := context.WithTimeout(context.Background(), time.Second)
-		defer stop()
-		_ = s.invoke(cleanup, "buddy-actions", "release_interaction", &actionsv1.InteractionRelease{Owner: "trade", Token: lease.Token}, &actionsv1.State{})
-	}()
-	if !consumableActionSafe(lease.State, sid, self) || lease.State.InteractionOwner != "trade" || lease.State.InteractionLeaseRemainingMs == 0 {
-		return nil, 0, fail("consumable_motion_stop_unconfirmed")
-	}
+	// No movement-owning interaction lease: per AGENTS.md a Lua item press is not
+	// refused for movement, combat, casting or channeling. The realm resolves
+	// whether the press lands. Write serialization comes from consumableBusy,
+	// sendMu and the InteractionOwner=="" admission above; custody is unchanged.
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	if complete := baselineTrade.GetPhase() == "COMPLETE"; complete || consumableAfterTradeCancel(baselineTrade) {
@@ -180,7 +176,7 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 		return nil, 0, fail("consumable_source_slot_or_stack_changed")
 	}
 	s.mu.Lock()
-	if s.closed || ctx.Err() != nil || s.now().Sub(acquired) >= time.Duration(lease.State.InteractionLeaseRemainingMs)*time.Millisecond {
+	if s.closed || ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, 0, fail("consumable_admission_expired_before_write")
 	}

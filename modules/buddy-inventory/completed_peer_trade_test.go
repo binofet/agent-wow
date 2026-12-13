@@ -46,7 +46,7 @@ func TestCompletedPeerTradeRestoresObservedConsumableBodyReadiness(t *testing.T)
 }
 
 func TestCompletedPeerTradeKeepsUnsettledOrForeignEvidenceBlocked(t *testing.T) {
-	for _, mode := range []string{"zero_partner", "foreign_session", "active", "unknown", "not_completed", "unconfirmed_reason", "zero_completions", "junk_pending", "junk_unknown", "motion_unknown", "combat"} {
+	for _, mode := range []string{"zero_partner", "foreign_session", "active", "unknown", "not_completed", "unconfirmed_reason", "zero_completions", "junk_pending", "junk_unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f := peerTradeReadinessFixture(1)
 			f.trade = proto.Clone(completedWaterTrade(4)).(*tradev1.State)
@@ -69,10 +69,6 @@ func TestCompletedPeerTradeKeepsUnsettledOrForeignEvidenceBlocked(t *testing.T) 
 				f.trade.LastJunkDisposal = &tradev1.JunkDisposal{Status: "AWAITING_SERVER_SLOT_UPDATE"}
 			case "junk_unknown":
 				f.trade.LastJunkDisposal = &tradev1.JunkDisposal{Status: "TRANSPORT_UNCONFIRMED_NO_RETRY"}
-			case "motion_unknown":
-				f.a.MotionUnconfirmed = true
-			case "combat":
-				f.w.Self.UnitFlags |= 0x80000
 			}
 			view := stateInventory(t, s)
 			if view.GetConsumableContext().GetBodyReady() || len(f.packets) != 0 || f.leases != 0 {

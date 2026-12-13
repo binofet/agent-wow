@@ -84,13 +84,13 @@ func TestExactConsumableUsesChosenOwnedItemAndRequiresConsumptionPlusFreshAura(t
 	f.w.InventoryBags[0].Slots[0].StackCount--
 	f.w.InventoryRevision++
 	view = stateInventory(t, s)
-	if !view.LastConsumableUse.InventoryConfirmed || view.LastConsumableUse.Phase != "confirmed_consumption_and_aura" || !f.a.Following || !f.a.Assisting || f.leases != 1 || f.releases != 1 {
+	if !view.LastConsumableUse.InventoryConfirmed || view.LastConsumableUse.Phase != "confirmed_consumption_and_aura" || !f.a.Following || !f.a.Assisting || f.leases != 0 || f.releases != 0 {
 		t.Fatal("missing actual effects or standing intent changed", view.LastConsumableUse, f.a)
 	}
 }
 
 func TestExactConsumableRejectsStaleForeignOrUnsafeRequestsWithoutChoosingAnotherItem(t *testing.T) {
-	for _, mode := range []string{"foreign_session", "foreign_body", "wrong_item", "wrong_spell", "stale_revision", "slot_changed", "combat", "moving", "channel", "channel_object", "channel_spell_unknown", "channel_object_unknown", "unknown_motion", "on_equip"} {
+	for _, mode := range []string{"foreign_session", "foreign_body", "wrong_item", "wrong_spell", "stale_revision", "on_equip"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, r := exactConsumableFixture(t, 430)
 			switch mode {
@@ -104,22 +104,6 @@ func TestExactConsumableRejectsStaleForeignOrUnsafeRequestsWithoutChoosingAnothe
 				r.SpellId = 431
 			case "stale_revision":
 				r.ExpectedInventoryRevision++
-			case "slot_changed":
-				f.afterLease = func() { f.w.InventoryBags[0].Slots[0].StackCount-- }
-			case "combat":
-				f.w.Self.UnitFlags |= 0x80000
-			case "moving":
-				f.w.Self.MovementFlags = 1
-			case "channel":
-				f.w.Self.ChannelSpellId = 12051
-			case "channel_object":
-				f.w.Self.ChannelObjectGuid = 99
-			case "channel_spell_unknown":
-				f.w.Self.ChannelSpellKnown = false
-			case "channel_object_unknown":
-				f.w.Self.ChannelObjectKnown = false
-			case "unknown_motion":
-				f.a.MotionUnconfirmed = true
 			case "on_equip":
 				m := s.metadata[60001]
 				m.onUseSpells = [5]uint32{}
@@ -276,20 +260,33 @@ func TestDrinkAfterCompletedWaterGiftReservationExpires(t *testing.T) {
 	}
 }
 
-func TestNewTradeDuringDrinkLeaseWithholdsItem(t *testing.T) {
-	for _, prior := range []*tradev1.State{
-		{SessionId: "body", Revision: 45, Phase: "CANCEL_SENT", LastServerStatus: 3, Reason: "server_closed_or_rejected_trade", PartnerGuid: 4, AcceptTransportWritten: true},
-		{SessionId: "body", Revision: 45, Phase: "COMPLETE", LastServerStatus: 8, Reason: "water_gift_reservation_expired", CompletedTrades: 2, PartnerGuid: 4, AcceptTransportWritten: true},
-	} {
-		t.Run(prior.Phase, func(t *testing.T) {
-			s, f, r := exactConsumableItemFixture(t, 3772, 1133)
-			f.trade = prior
-			f.afterLease = func() {
-				f.trade = &tradev1.State{SessionId: r.SessionId, Revision: 46, Phase: "INVITED", LastServerStatus: 1, PartnerGuid: 3}
+// TestConsumablePressIsNotRefusedForCombatMovementOrChannel proves PR 2's core
+// contract: an exact owned consumable press is still transmitted when the body is
+// in combat, auto-attacking, moving, casting or channeling. Per AGENTS.md those
+// are Lua's decisions and the realm's to resolve, not Go vetoes. Identity, the
+// survival observations and the uncertain-write custody still hold.
+func TestConsumablePressIsNotRefusedForCombatMovementOrChannel(t *testing.T) {
+	for _, mode := range []string{"combat", "moving", "channel", "auto_attacking", "cast_pending"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, r := exactConsumableFixture(t, 430)
+			switch mode {
+			case "combat":
+				f.w.Self.UnitFlags |= 0x80000 // UNIT_FLAG_IN_COMBAT
+			case "moving":
+				f.w.Self.MovementFlags = 1 // a ground movement flag; still GroundCompatible
+			case "channel":
+				f.w.Self.ChannelSpellId = 12051
+			case "auto_attacking":
+				f.a.AutoAttacking = true
+			case "cast_pending":
+				f.a.CastPending = true
 			}
 			receipt, err := s.Drink(context.Background(), r)
-			if err == nil || receipt.GetTransportWritten() || len(f.packets) != 0 || f.leases != 1 || f.releases != 1 {
-				t.Fatal("new trade failed to revoke the original drink admission", receipt, err, f.packets, f.releases)
+			if err != nil || !receipt.TransportWritten || len(f.packets) != 1 {
+				t.Fatal("body state vetoed an exact consumable press", mode, receipt, err, f.packets)
+			}
+			if f.packets[0].Opcode != opcode.CMSGUseItem {
+				t.Fatal("wrong packet opcode for consumable press", f.packets[0])
 			}
 		})
 	}
