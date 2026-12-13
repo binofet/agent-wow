@@ -24,6 +24,12 @@ const BodyMotionHorizon = 1100 * time.Millisecond
 // A regular forward input can change support by this much at a ground sample.
 const bodyGroundStep = .5
 
+// A regular forward input may walk down off a lip this high. The realm's own
+// navmesh treats a one-yard change as walkable, and the floor search below
+// already reaches one yard. Refusing a 0.8 yd courtyard lip left the tank
+// unable to step at all (live, Dire Maul West, 13 Dec).
+const bodyGroundDrop = 1
+
 type BodyMotionSample struct {
 	At       time.Duration
 	Point    Point
@@ -433,7 +439,7 @@ func planBodyInput(ctx context.Context, start Point, bearing, speed float64, dur
 		}
 		landed := jump && BodyJumpVelocity-BodyGravity*seconds < 0 && q.Z <= h+.025
 		if !jump {
-			if math.Abs(float64(h-previous.Z)) > bodyGroundStep {
+			if float64(h-previous.Z) > bodyGroundStep || float64(previous.Z-h) > bodyGroundDrop {
 				return nil, errors.New("body ground probe intersects an unsupported step")
 			}
 			q.Z = h

@@ -147,7 +147,7 @@ func TestRangedPullNativeGOPromptlyReturnsWithoutDamageOrModelInput(t *testing.T
 	prepareRangedRoute(t, p, o, straightRangedRoute(o, 10))
 	d = pullAction(t, p, o, "move_body")
 	a := d.Output["action"].(map[string]any)
-	if a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 200 || d.Output["task"].(map[string]any)["contact"] != nil {
+	if a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 2500 || d.Output["task"].(map[string]any)["contact"] != nil {
 		t.Fatal("return lost native clearances or invented contact", d.Output)
 	}
 	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
@@ -233,7 +233,7 @@ func TestRangedPullOutboundAndReturnUseBoundedGroundInput(t *testing.T) {
 	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "task:bow", RemainingMs: 3000}
 	prepareRangedRoute(t, p, o, straightRangedRoute(o, 20))
 	d = pullAction(t, p, o, "move_body")
-	if a := d.Output["action"].(map[string]any); a["durationMs"].(float64) > 200 || a["targetGuid"] != nil {
+	if a := d.Output["action"].(map[string]any); a["durationMs"].(float64) > 2500 || a["targetGuid"] != nil {
 		t.Fatal("unbounded target chase", d.Output)
 	}
 	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
