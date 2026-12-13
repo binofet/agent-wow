@@ -91,11 +91,18 @@ M.pet_cooldown_ms={seduction=1500,spell_lock=24000,torment=5000,sacrifice=60000,
 -- Autocast the warlock manages. With a tank in the party, taunts and
 -- Seduction stay manual so the pet never steals threat or CCs a kill target;
 -- Phase Shift and Lesser Invisibility would take the pet out of the fight.
+-- A demon's party aura and its ordinary attack are always on: a taught or
+-- freshly summoned demon can arrive with every autocast off, which leaves the
+-- Imp without Blood Pact and Firebolt.
 -- Anything not listed keeps the realm's/player's own setting.
 M.autocast={
- grouped={seduction=false,torment=false,suffering=false,anguish=false,phase_shift=false,lesser_invisibility=false},
- solo={seduction=false,torment=true,suffering=false,anguish=true,phase_shift=false,lesser_invisibility=false},
+ grouped={seduction=false,torment=false,suffering=false,anguish=false,phase_shift=false,lesser_invisibility=false,
+  blood_pact=true,firebolt=true,fel_intelligence=true,shadow_bite=true,lash_of_pain=true,cleave=true},
+ solo={seduction=false,torment=true,suffering=false,anguish=true,phase_shift=false,lesser_invisibility=false,
+  blood_pact=true,firebolt=true,fel_intelligence=true,shadow_bite=true,lash_of_pain=true,cleave=true},
 }
+M.autocast_order={"blood_pact","firebolt","fel_intelligence","shadow_bite","lash_of_pain","cleave",
+ "seduction","torment","suffering","anguish","phase_shift","lesser_invisibility"}
 
 M.tuning={
  life_tap_mana_fraction=0.30, life_tap_min_health_fraction=0.65,
@@ -313,7 +320,7 @@ function M.idle(frame,obs,sequence,intent,following)
   return a
  end
  local desired=party.tank and M.autocast.grouped or M.autocast.solo
- for _,name in ipairs({"seduction","torment","suffering","anguish","phase_shift","lesser_invisibility"}) do
+ for _,name in ipairs(M.autocast_order) do
   local id=pet.spells[name]
   if id and desired[name]~=nil and pet.autocast[name]~=desired[name] then
    local key=press_key(pet,"autocast",id)..":"..tostring(desired[name])
