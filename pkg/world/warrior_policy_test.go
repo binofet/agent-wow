@@ -743,13 +743,24 @@ func TestWarriorTankUsesShieldWallThenLastStandOnLowHealth(t *testing.T) {
 	if got := spell(p, obs); got != float64(871) {
 		t.Fatalf("at 40%% health: want Shield Wall, got %v", got)
 	}
-	// Shield Wall is now on cooldown; deeper still, Last Stand follows.
+	// The server accepted it: the observed row is no longer ready. Deeper still, Last Stand follows.
+	obs.Spells["871"].Ready = false
 	obs.Players["4"].Health = 25
 	if got := spell(p, obs); got != float64(12975) {
 		t.Fatalf("at 25%% health with Shield Wall used: want Last Stand, got %v", got)
 	}
+	obs.Spells["12975"].Ready = false
 	if got := spell(p, obs); got == float64(12975) || got == float64(871) {
 		t.Fatalf("cooldowns pressed again while on cooldown: %v", got)
+	}
+	// A refused press (the row stays ready) is not repeated on the very next
+	// decision, and is not locked out for the spell's full cooldown either.
+	p, obs = setup(40)
+	if got := spell(p, obs); got != float64(871) {
+		t.Fatalf("want Shield Wall, got %v", got)
+	}
+	if got := spell(p, obs); got == float64(871) {
+		t.Fatal("Shield Wall repeated on the very next decision")
 	}
 	// Between the two thresholds only Shield Wall is spent.
 	p, obs = setup(40)

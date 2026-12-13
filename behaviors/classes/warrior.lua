@@ -17,7 +17,7 @@ M.profiles={
  fury={23881,5308,78},
  leveling={6572,5308,772,78},
 }
-M.tuning={shield_wall_health_fraction=0.45,last_stand_health_fraction=0.30,stance_retry_ms=3000,shield_block_health_fraction=0.60,heroic_strike_reserve=300,bloodrage_below_rage=200,bloodrage_min_health_fraction=0.5}
+M.tuning={shield_wall_health_fraction=0.45,last_stand_health_fraction=0.30,stance_retry_ms=3000,survival_retry_ms=3000,shield_block_health_fraction=0.60,heroic_strike_reserve=300,bloodrage_below_rage=200,bloodrage_min_health_fraction=0.5}
 -- Stances and the survival cooldowns are off the global cooldown and are never
 -- replaced by a spatial adjustment.
 M.off_gcd={[71]=true,[2457]=true,[871]=true,[12975]=true}
@@ -441,6 +441,10 @@ function M.commit(action)
   if p.family==355 then state.lastTauntAt=p.now end
   -- A stance press is not repeated every decision while its aura observation arrives.
   if p.family==71 or p.family==2457 then delay=math.max(delay,M.tuning.stance_retry_ms) end
+  -- A refused Shield Wall or Last Stand (stunned, lost packet) must be pressed
+  -- again in seconds, not after its full cooldown: the observed row's own
+  -- ready state carries the real cooldown once the server has accepted it.
+  if p.family==871 or p.family==12975 then delay=M.tuning.survival_retry_ms end
   state.cooldowns[tostring(p.family)]=p.now+delay
   state.gcdUntil=math.max(state.gcdUntil or 0,p.now+(number(p.row.globalCooldownMs) or 0))
  end
