@@ -650,11 +650,10 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_stop_during_trainer_route_releases_exact_token_without_intent_toggles(self):
         self.travel_rig();self.rpc.block_travel=threading.Event()
-        stopped=threading.Event();self.agent.stopped=stopped.is_set
-        timer=threading.Timer(.05,stopped.set);timer.start()
-        try:
-            with self.assertRaises(m.Error):self.tick()
-        finally:timer.join()
+        # Stop once the route call is observed, not after a wall-clock delay:
+        # a 50 ms timer fired before a slow runner had reached the route.
+        self.agent.stopped=lambda:'buddy-actions.travel_trainer' in self.methods()
+        with self.assertRaisesRegex(m.Error,'Class trainer travel stopped'):self.tick()
         self.assertIsNone(self.rpc.token)
         self.assertTrue(self.rpc.block_travel.is_set())
         self.assertNotIn('buddy-training.buy',self.methods())
