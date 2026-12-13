@@ -161,13 +161,15 @@ func (e *engine) reserveGameplayPacket(ctx context.Context, op uint32, body []by
 		return nil
 	}
 	if voluntaryTaxiBodyFrame(op) {
-		if len(e.waterWalk.pending) != 0 {
+		// A latch released by ack_latch.go no longer refuses the body's own
+		// frames: one of them is what finally answers the queued order.
+		if len(e.waterWalk.pending) != 0 && !e.latches.waterWalk.released {
 			return modcb.PacketNotDispatchedError("realm water-walking mode requires its current body acknowledgement")
 		}
-		if len(e.canFly.pending) != 0 {
+		if len(e.canFly.pending) != 0 && !e.latches.canFly.released {
 			return modcb.PacketNotDispatchedError("realm can-fly clear requires its current body acknowledgement")
 		}
-		if len(e.rates.pending) != 0 {
+		if len(e.rates.pending) != 0 && !e.latches.rate.released {
 			return modcb.PacketNotDispatchedError("realm movement rate requires its current body acknowledgement; " + e.rateAckDiagnostic())
 		}
 		if len(e.rates.current) != 0 && op != opcode.MSGMoveStop {

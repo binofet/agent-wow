@@ -30,6 +30,9 @@ type movementRateOrders struct {
 	// An actual measured can-fly or water-walk ACK is a source for the next
 	// protocol acknowledgement only. It never becomes a gameplay STOP.
 	modePose *modv1.WorldPacket
+	// Set only inside flushMovementRates once the head order has been
+	// unanswerable for ackResyncAfter. See ack_latch.go.
+	resync, resynced bool
 }
 
 type rateChange struct {
@@ -228,6 +231,13 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 		livingPosition := (reason == modcb.BodyUpdateSelfField || reason == unobservedBodyUpdate) && i.Flags&0xff == 0 &&
 			s.bodyUpdates.livingRatePositionCovered(source.TransportScope, current)
 		if !completeWritten && !mountPosition && !livingPosition {
+			if e.rates.resync {
+				// Bounded wait elapsed. This is the latest frame the realm
+				// and this client exchanged for the body; a real client
+				// answers from exactly that. Only the protocol ACK uses it.
+				e.rates.resynced = true
+				return source, i, "resynced_" + ratePoseReasonLabel(reason)
+			}
 			return nil, movementinfo.Info{}, "pose_proof_" + ratePoseReasonLabel(reason) + s.bodyProofProducerDiagnosticLocked(proof, source.TransportScope, current, reason)
 		}
 	}
@@ -263,7 +273,7 @@ func (e *engine) reserveRateAck(ctx context.Context, op uint32, body []byte, sco
 // changes which orders or body sources are eligible for acknowledgement.
 func (e *engine) rateAckDiagnostic() string {
 	_, _, reason := e.rateBodySourceReason()
-	return fmt.Sprintf("pending=%d ack_entered=%t source=%s", len(e.rates.pending), e.rates.entered, reason)
+	return fmt.Sprintf("pending=%d ack_entered=%t source=%s%s", len(e.rates.pending), e.rates.entered, reason, e.latches.diagnostic())
 }
 
 // Only the physical owner loop calls this, before selecting its next gameplay
@@ -276,11 +286,16 @@ func (e *engine) flushMovementRates() error {
 		return nil
 	}
 	r := &e.rates
+	e.observeAckLatches()
+	r.resync = e.latches.rate.resyncDue(e.latches.now())
+	defer func() { r.resync = false }()
 	if r.overflow {
 		return fmt.Errorf("too many unacknowledged realm movement rate orders: %s", e.rateAckDiagnostic())
 	}
 	for len(r.pending) != 0 && !r.entered {
+		r.resynced = false
 		pose, info := e.rateBodySource()
+		resynced := r.resynced
 		if pose == nil {
 			return nil
 		}
@@ -303,6 +318,14 @@ func (e *engine) flushMovementRates() error {
 		e.s.recordBodyUpdate(e.transport.scope, modcb.BodyUpdateHarmless, false)
 		r.entered = false
 		r.pending = r.pending[1:]
+		if resynced {
+			e.latches.resyncs++
+			if e.s.logger != nil {
+				e.s.logger.Warn("realm movement rate order answered from the last observed own frame after a bounded wait",
+					"counter", order.Counter, "remaining", len(r.pending))
+			}
+		}
+		e.observeAckLatches()
 		e.publishTransportScope()
 	}
 	return nil
