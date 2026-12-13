@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -66,4 +67,50 @@ func TestStartPolicyDefaultBudgetIsProductionOutsideRealBundleTests(t *testing.T
 	if got := limit(t); got != behavior.DefaultSessionExecutionLimit {
 		t.Fatal("a real-bundle test's allowance outlived it", got)
 	}
+}
+
+// The budget that failed in CI is charged by the stateless evaluator behind a
+// pure-export read, not by the persistent session. A read that takes longer
+// than the production budget fails there without the allowance and is answered
+// with it, so the allowance reaches that evaluator.
+func TestRealBundleAllowanceReachesThePureExportEvaluator(t *testing.T) {
+	const source = `return {on_event=function()return true end,decide=function()return {}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end,
+ follow_formation=function(input)local n=0;for i=1,input.spin do n=n+1 end;return {spun=n}end}`
+	start := func(t *testing.T) *SessionPolicy {
+		m := catalogManager(t, 4, "pure-export-budget")
+		t.Cleanup(m.cancel)
+		host, err := m.StartPolicy(context.Background(), source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(host.close)
+		return host
+	}
+	read := func(host *SessionPolicy, spin float64) error {
+		_, _, _, err := host.followDecision(context.Background(), map[string]any{"spin": spin})
+		return err
+	}
+	// Find a read that outlasts the production budget on this machine.
+	spin, stalled := float64(200_000), false
+	for ; spin < 1e10 && !stalled; spin *= 2 {
+		stalled = errors.Is(read(start(t), spin), behavior.ErrExecutionBudget)
+	}
+	if !stalled {
+		t.Fatal("no read outlasted the production budget")
+	}
+	spin /= 2
+	if got := start(t).followFallback.Load().options.ExecutionLimit; got != behavior.DefaultSessionExecutionLimit {
+		t.Fatal("pure-export evaluator does not run at the production budget by default", got)
+	}
+	t.Run("allowance", func(t *testing.T) {
+		allowRealBundleExecution(t)
+		host := start(t)
+		if got := host.followFallback.Load().options.ExecutionLimit; got != realBundleExecutionLimit {
+			t.Fatal("allowance did not reach the pure-export evaluator", got)
+		}
+		if err := read(host, spin); err != nil {
+			t.Fatal("a read that outlasts the production budget still failed under the allowance", err)
+		}
+	})
 }

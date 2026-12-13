@@ -16,7 +16,9 @@ import (
 )
 
 // policyDefaultOptions is what StartPolicy uses when its caller names no
-// options. It is nil outside tests, which leaves every default as it is.
+// options. It is unexported and nothing outside this package's tests stores
+// to it, so in a built client it is always nil, and nil means the zero
+// SessionOptions StartPolicy has always passed: every production default.
 var policyDefaultOptions atomic.Pointer[behavior.SessionOptions]
 
 // SessionPolicy binds a Lua runtime to one character session. The host owns
