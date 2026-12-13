@@ -13,6 +13,7 @@ local M = {tuning = {
     healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
     directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
     onRouteYards = 8,           -- this near a route point counts as standing on it
+    walkAgainSeconds = 4,       -- pause before asking the planner again for a destination it just refused
     useYards = 4,               -- close enough to press a flag
     guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
 }}
@@ -149,7 +150,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
             d.leaseRefusedAt = now
         end
     elseif kind == "travel" then
-        d.travel = {reason = type(reply) == "table" and reply.reason or "no_reply", at = now}
+        d.travel = {reason = type(reply) == "table" and reply.reason or "no_reply", at = now, to = d.travelTo}
     elseif kind == "unlease" and reply then
         d.lease = nil
     end
@@ -202,8 +203,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 end                                           -- at the last point: straight to the target
             end
         end
+        -- The planner refused this very destination a moment ago, in so many
+        -- words. Asking again every tick changes nothing: ask again after a
+        -- pause, or at once for any other destination. Any other answer, or
+        -- none, is no refusal and the next press goes out as usual.
+        local last = d.travel
+        if last and last.to and last.reason == "exploration_navigation_unavailable"
+            and now - last.at < num(p.walkAgainSeconds, t.walkAgainSeconds)
+            and math.abs(last.to.x - num(to.x, 0)) < 1 and math.abs(last.to.y - num(to.y, 0)) < 1
+            and math.abs(last.to.z - num(to.z, 0)) < 1 then
+            return tasks.await(context, "walk_refused_waiting")
+        end
+        d.travelTo = {x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}
         return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0),
-            x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}, phase)
+            x = d.travelTo.x, y = d.travelTo.y, z = d.travelTo.z}, phase)
     end
 
     -- Dead: release once per death, then ask the graveyard spirit guide.
