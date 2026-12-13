@@ -231,3 +231,68 @@ func TestSessionBudgetLatchExcludesLuaErrors(t *testing.T) {
 		t.Fatal("genuine Lua error recovered as a budget latch", err)
 	}
 }
+
+// After a long latch the queue is full. Recovery replays it one callback at a
+// time, each under its own budget, and publishes a prefix at the catch-up
+// window instead of treating 256 events as one unit of work.
+func TestSessionBudgetLatchRecoversAFullQueuePerCallback(t *testing.T) {
+	const source = `local count, last = 0, 0
+return {
+    decide = function(frame) return {count=count, last=last} end,
+    on_event = function(event)
+        local n = 0
+        for i = 1, event.value.work do n = n + i end
+        local sequence = tonumber(event.sequence)
+        if last ~= 0 and sequence ~= last + 1 then error("event skipped or replayed: " .. last .. " then " .. sequence) end
+        count, last = count + 1, sequence
+        return true
+    end,
+    export_state = function() return {version=1, data={count=count, last=last}} end,
+    import_state = function(snapshot) count, last = snapshot.data.count, snapshot.data.last; return true end,
+}`
+	s := newTestSessionWithPolicy(t, source)
+	if _, err := s.Enqueue(Event{Kind: "heavy", Value: map[string]any{"work": 30000000}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Decide(context.Background(), nil); !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal("fixture did not exhaust the event budget", err)
+	}
+	rev := s.Status().Revision
+	if _, err := s.RecoverEventBudget(context.Background(), source, rev, nil); !errors.Is(err, ErrExecutionBudget) || !s.BudgetLatched() {
+		t.Fatal("fixture did not latch", err)
+	}
+	// Each of these fits the 50ms callback budget; together they far exceed it and the catch-up window.
+	for {
+		_, err := s.Enqueue(Event{Kind: "sample", Value: map[string]any{"work": 200000}})
+		if errors.Is(err, ErrEventBackpressure) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.Status().Buffered != maxSessionEvents {
+		t.Fatal("queue is not full", s.Status())
+	}
+	// CPU returns for the heavy callback only; the per-callback budget stays far below the whole replay.
+	s.options.ExecutionLimit = 10 * time.Second
+	started := time.Now()
+	if _, err := s.RecoverBudgetLatch(context.Background(), source, rev, nil); err != nil {
+		t.Fatal("full queue did not recover", err)
+	}
+	published := s.Status()
+	if published.Fault != "" || published.Buffered == 0 || published.Buffered >= maxSessionEvents {
+		t.Fatal("recovery did not publish a bounded prefix of the full queue", published, time.Since(started))
+	}
+	// The queue has room again at once, before the backlog is finished.
+	if _, err := s.Enqueue(Event{Kind: "sample", Value: map[string]any{"work": 1}}); err != nil {
+		t.Fatal("recovered session still refuses ingress", err)
+	}
+	if err := s.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := s.Decide(context.Background(), nil)
+	if err != nil || decision.Output["count"] != float64(maxSessionEvents+1) || decision.Output["last"] != float64(maxSessionEvents+1) || s.Status().Buffered != 0 {
+		t.Fatal("retained events not each applied once in order", decision.Output, err, s.Status())
+	}
+}
