@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A fresh (never imported) VM overruns on a "slow" event, modelling a
@@ -145,5 +146,88 @@ func TestSessionEventBudgetRecoveryExcludesLuaErrorsAndClosedSessions(t *testing
 	}
 	if _, err := s.RecoverEventBudget(context.Background(), eventBudgetSource, before.Status.Revision, nil); !errors.Is(err, ErrSessionFault) || !s.Status().Closed {
 		t.Fatal("closed session reopened", err)
+	}
+}
+
+// The budget is wall time: a starved machine overruns both the callback and
+// the one automatic recovery. The latched session must still be recoverable
+// by the same guarded reload once the callback fits, with nothing skipped.
+func TestSessionBudgetLatchRecoversOnceTheCallbackFits(t *testing.T) {
+	const source = `local transcript = ""
+return {
+    decide = function(frame) return {action={target="wolf-a"}, transcript=transcript} end,
+    on_event = function(event)
+        if event.kind == "heavy" then local n = 0; for i = 1, event.value.work do n = n + i end end
+        local receipt = event.receipt
+        transcript = transcript .. "/" .. event.sequence .. ":" .. (receipt and (receipt.outcome .. ":" .. receipt.action_id) or event.value.label)
+        return true
+    end,
+    export_state = function() return {version=1, data={transcript=transcript}} end,
+    import_state = function(snapshot) transcript = snapshot.data.transcript; return true end,
+}`
+	s := newTestSessionWithPolicy(t, source)
+	sessionEnqueue(t, s, 1, sessionObservation("before"))
+	id := sessionReserve(t, s, sessionDecide(t, s))
+	sessionEnqueue(t, s, 2, sessionReceipt(id, ActionUnknown))
+	if _, err := s.Decide(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	// Far more work than the configured budget allows, far less than the generous one below.
+	sessionEnqueue(t, s, 3, Event{Kind: "heavy", Value: map[string]any{"label": "heavy", "work": 30000000}})
+	sessionEnqueue(t, s, 4, sessionObservation("after"))
+	if _, err := s.Decide(context.Background(), nil); !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal("fixture did not exhaust the event budget", err)
+	}
+	if s.BudgetLatched() {
+		t.Fatal("first fault is latched before its automatic recovery")
+	}
+	rev := s.Status().Revision
+	if _, err := s.RecoverEventBudget(context.Background(), source, rev, nil); !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal("starved recovery did not overrun", err)
+	}
+	latched, _ := s.State(context.Background())
+	if !s.BudgetLatched() || s.RecoverableEventBudget() || latched.Status.Buffered != 2 || latched.Status.Pending != 1 {
+		t.Fatal("failed recovery is not a budget latch retaining its event", latched.Status)
+	}
+	if _, err := s.RecoverBudgetLatch(context.Background(), source+"\n-- edit", rev, nil); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatal("latch recovery accepted another source", err)
+	}
+	// Still starved: another attempt fails and changes nothing it holds.
+	if _, err := s.RecoverBudgetLatch(context.Background(), source, rev, nil); !errors.Is(err, ErrExecutionBudget) {
+		t.Fatal("starved retry did not overrun", err)
+	}
+	again, _ := s.State(context.Background())
+	if !s.BudgetLatched() || again.Status.Cursor != latched.Status.Cursor || again.Status.Buffered != 2 ||
+		!reflect.DeepEqual(latched.Checkpoint, again.Checkpoint) || !reflect.DeepEqual(latched.Pending, again.Pending) {
+		t.Fatal("failed retry changed custody, queue or checkpoint", latched.Status, again.Status)
+	}
+	// CPU returns: the same callback now fits.
+	s.options.ExecutionLimit = time.Minute
+	if _, err := s.RecoverBudgetLatch(context.Background(), source, rev, nil); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := s.Decide(context.Background(), nil)
+	if err != nil || decision.Output["transcript"] != "/1:before/2:unknown:1/3:heavy/4:after" {
+		t.Fatal("events not applied exactly once in order", decision.Output, err)
+	}
+	after := s.Status()
+	if after.Fault != "" || s.BudgetLatched() || after.Buffered != 0 || after.Pending != 1 || after.Revision != rev {
+		t.Fatal("wrong recovered boundary", after)
+	}
+	if pending := s.Outstanding(); len(pending) != 1 || pending[0].ActionID != id || pending[0].Outcome != ActionUnknown {
+		t.Fatal("lost UNKNOWN custody", pending)
+	}
+	if _, err := s.RecoverBudgetLatch(context.Background(), source, rev, nil); !errors.Is(err, ErrSessionFault) {
+		t.Fatal("healthy session offered latch recovery", err)
+	}
+}
+
+func TestSessionBudgetLatchExcludesLuaErrors(t *testing.T) {
+	s, before := eventBudgetFaulted(t, "broken", nil)
+	if s.BudgetLatched() {
+		t.Fatal("genuine Lua error is a budget latch")
+	}
+	if _, err := s.RecoverBudgetLatch(context.Background(), eventBudgetSource, before.Status.Revision, nil); !errors.Is(err, ErrSessionFault) {
+		t.Fatal("genuine Lua error recovered as a budget latch", err)
 	}
 }
