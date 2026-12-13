@@ -1718,7 +1718,29 @@ message UseGameObjectResponse {
   string error = 4;
   uint64 transport_writes = 5;
 }
+// One caller-chosen area-trigger notice by exact id (a battleground flag
+// capture zone, a doorway). The harness writes one CMSG_AREATRIGGER and reports
+// the transport outcome. Unlike NotifyAreaTrigger it keeps no portal custody
+// and claims no destination: whether the body is inside the trigger and what
+// follows are the realm's answers, read from observations.
+message PressAreaTriggerRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint32 trigger_id = 3;
+  // Caller's own identity for this press; repeated presses use distinct ids.
+  string request_id = 4;
+}
+message PressAreaTriggerResponse {
+  string request_id = 1;
+  uint32 trigger_id = 2;
+  // WRITTEN: the packet reached the transport. UNKNOWN: the write outcome is
+  // not established and is never replayed by the harness.
+  string transport = 3;
+  string error = 4;
+  uint64 transport_writes = 5;
+}
 service BuddyActions {
+  rpc PressAreaTrigger(PressAreaTriggerRequest) returns (PressAreaTriggerResponse);
   rpc UseGameObject(UseGameObjectRequest) returns (UseGameObjectResponse);
   rpc AreaTriggerReference(AreaTriggerReferenceRequest) returns (AreaTriggerReferences);
   rpc NotifyAreaTrigger(NotifyAreaTriggerRequest) returns (AreaTriggerOperation);

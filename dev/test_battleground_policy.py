@@ -139,7 +139,7 @@ class BattlegroundLifecycleTests(unittest.TestCase):
 
 
 MATCH_ALLOW = ALLOW + ['buddy-actions.encounter_observation', 'buddy-world.snapshot', 'buddy-actions.cast_spell',
-                       'buddy-actions.use_game_object', 'buddy-actions.release_spirit',
+                       'buddy-actions.use_game_object', 'buddy-actions.press_area_trigger', 'buddy-actions.release_spirit',
                        'buddy-battleground.spirit_healer_queue', 'buddy-actions.acquire_interaction',
                        'buddy-actions.travel_to', 'buddy-actions.release_interaction']
 FLAG, GUIDE = str(0xf110 << 48 | 179831 << 24 | 9), str(0xf130 << 48 | 13117 << 24 | 4)
@@ -246,21 +246,28 @@ class BattlegroundMatchTests(unittest.TestCase):
 
     def test_walks_in_hops_to_the_enemy_flag_and_presses_it(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
-        runner = self.runner(hopYards=40)
-        phases = [self.tick(runner)['phase'] for _ in range(5)]
-        self.assertEqual(phases, ['taking_enemy_flag', 'taking_enemy_flag', 'taking_enemy_flag',
-                                  'releasing_movement_for_use', 'taking_enemy_flag'])
-        self.assertEqual([round(p['x']) for p in self.rpc.did('travel_to')], [40, 70])
+        # Far targets are walked along the goal's route points, never to an invented point.
+        runner = self.runner(route=[dict(x=x, y=0., z=0.) for x in (0., 30., 60., 90.)])
+        phases = [self.tick(runner)['phase'] for _ in range(6)]
+        self.assertEqual(phases, ['taking_enemy_flag'] * 4 + ['releasing_movement_for_use', 'taking_enemy_flag'])
+        self.assertEqual([round(p.get('x', 0)) for p in self.rpc.did('travel_to')], [30, 60, 70])
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
 
-    def test_flag_carrier_walks_home_and_reports_the_missing_capture_press(self):
+    def test_flag_carrier_walks_home_and_presses_the_capture_trigger(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
         self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
-        runner = self.runner(capturePoint=dict(x=-30., y=0., z=0.))
+        runner = self.runner(capturePoint=dict(x=-30., y=0., z=0.), captureTrigger=3647, pressAgainSeconds=4)
         self.assertEqual([self.tick(runner)['phase'] for _ in range(2)], ['carrying_flag_home'] * 2)
-        self.assertEqual(round(self.rpc.did('travel_to')[0]['x']), -30)
-        self.assertEqual(self.tick(runner)['phase'], 'at_capture_point_area_trigger_press_unavailable')
+        self.assertEqual(round(self.rpc.did('travel_to')[0]['x']), -30)  # no route in this goal: straight to the real point
+        # At the point the walking lease is handed back, then the notice is pressed; the realm decides if it counts.
+        self.assertEqual([self.tick(runner)['phase'] for _ in range(2)], ['releasing_movement_for_capture', 'capturing_flag'])
+        self.assertEqual(self.rpc.did('press_area_trigger'), [dict(sessionId=self.rpc.sid, selfGuid='97', triggerId=3647,
+                                                                   requestId='wsg-match:capture:4')])
+        for _ in range(3): self.assertEqual(self.tick(runner)['phase'], 'capturing_flag')
+        self.assertEqual(len(self.rpc.did('press_area_trigger')), 1)
+        self.tick(runner)
+        self.assertEqual(len(self.rpc.did('press_area_trigger')), 2)
         self.assertEqual(self.rpc.did('use_game_object'), [])
         self.rpc.players['97']['inCombat'] = True; self.rpc.players['97']['x'] = 0.
         self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')

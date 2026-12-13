@@ -11,7 +11,8 @@ local M = {tuning = {
     refusalBackoffSeconds = 20, -- the realm refused the queue (for example Deserter)
     healBelow = 0.6,            -- heal an ally under this health fraction
     healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
-    hopYards = 40,              -- one walk call covers at most this far, then the fight is looked at again
+    directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
+    onRouteYards = 8,           -- this near a route point counts as standing on it
     useYards = 4,               -- close enough to press a flag
     guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
 }}
@@ -33,7 +34,7 @@ end
 -- thresholds come from the goal, so tuning needs no harness change.
 local match_methods = {
     cast = "buddy-actions.cast_spell", use = "buddy-actions.use_game_object",
-    release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
+    capture = "buddy-actions.press_area_trigger", release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
     lease = "buddy-actions.acquire_interaction", travel = "buddy-actions.travel_to",
     unlease = "buddy-actions.release_interaction",
 }
@@ -179,12 +180,30 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if now - d.lease.at > 20 then
             return press("unlease", {owner = "exploration", token = d.lease.token}, "renewing_movement")
         end
-        local hop, k = num(p.hopYards, t.hopYards), 1
-        if distance > hop then k = hop / distance end
+        -- Never invent a point: the planner needs real ground. Far targets are
+        -- reached along goal.route, whose neighbours are known to be walkable
+        -- in both directions; near ones and routeless goals are walked to directly.
+        local to = point
+        local route = type(p.route) == "table" and p.route or {}
+        if #route > 1 and distance > num(p.directYards, t.directYards) then
+            local near, far, nearD, farD
+            for i, r in ipairs(route) do
+                local spot = {positionKnown = true, x = r.x, y = r.y, z = r.z}
+                local dm, dt = range(here, spot), range(point, spot)
+                if dm and (not nearD or dm < nearD) then near, nearD = i, dm end
+                if dt and (not farD or dt < farD) then far, farD = i, dt end
+            end
+            if near and far then
+                local on = nearD <= num(p.onRouteYards, t.onRouteYards)
+                if not on then
+                    to = route[near]                          -- join the route first
+                elseif near ~= far then
+                    to = route[near + (far > near and 1 or -1)] -- one verified step along it
+                end                                           -- at the last point: straight to the target
+            end
+        end
         return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0),
-            x = num(me.x, 0) + (num(point.x, 0) - num(me.x, 0)) * k,
-            y = num(me.y, 0) + (num(point.y, 0) - num(me.y, 0)) * k,
-            z = num(me.z, 0) + (num(point.z, 0) - num(me.z, 0)) * k}, phase)
+            x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}, phase)
     end
 
     -- Dead: release once per death, then ask the graveyard spirit guide.
@@ -251,9 +270,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
     if carrying and type(p.capturePoint) == "table" then
         local point = {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "carrying_flag_home") end
-        -- The capture itself is the realm's answer to an area-trigger notice,
-        -- which this harness cannot yet send for battleground triggers.
-        return tasks.await(context, "at_capture_point_area_trigger_press_unavailable")
+        -- The capture is the realm's answer to an area-trigger notice. Whether
+        -- our own flag is home, and so whether it counts, is the realm's call.
+        if num(p.captureTrigger) == nil then return tasks.await(context, "at_capture_point_no_trigger_in_goal") end
+        if d.captureAt and now - d.captureAt < again then return tasks.await(context, "capturing_flag") end
+        if not d.lease then d.captureAt = now end
+        return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
+            requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
     end
     if nearest then return walk(nearest.unit, "closing_on_enemy") end
     if type(p.rallyPoint) == "table" then
