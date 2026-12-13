@@ -142,10 +142,23 @@ func (p *SessionPolicy) consultNetwork(ctx context.Context, decision *behavior.D
 		return
 	}
 	answer.lua, _ = decision.Output["action"].(map[string]any)
+	if answer.lua != nil && !policyrecord.InActionSpace(answer.lua) {
+		// Lua proposed something the attached policy cannot express, such as
+		// a movement lease, a loot roll or a party message. Control covers
+		// presses and movement only, so that proposal goes ahead and the
+		// network's answer for this tick is recorded but not used.
+		answer.status, answer.lua = "yielded", nil
+		return
+	}
 	output := maps.Clone(decision.Output)
 	if output == nil {
 		output = map[string]any{}
 	}
+	// The request ID names Lua's own proposal. It must not travel with the
+	// substitute, or the substitute's receipts would reach Lua looking like
+	// results of the action Lua asked for.
+	requestID := policyActionRequestID(*decision)
+	delete(output, "actionRequestId")
 	if lowered == nil {
 		delete(output, "action")
 	} else {
@@ -168,11 +181,21 @@ func (p *SessionPolicy) consultNetwork(ctx context.Context, decision *behavior.D
 			answer.status, answer.err = "fenced", err.Error()
 			return
 		}
+		// The receipt has the shape of any other admission rejection, so a
+		// policy that already reconciles those by request ID, owner and mode
+		// reconciles this one the same way.
 		capability, _ := answer.lua["capability"].(string)
+		mode, _ := answer.lua["mode"].(string)
+		owner, _ := answer.lua["owner"].(string)
 		answer.superseded = strconv.FormatUint(id, 10)
-		p.rejectedReceipt = &behavior.ActionReceipt{SessionID: p.vm.Status().SessionID, ActionID: id, Outcome: behavior.ActionNotDispatched, NeverDispatched: true,
-			Payload: map[string]any{"capability": capability, "admissionPhase": "superseded_by_attached_policy", "admissionRejected": true,
-				"transport_written": false, "supersededBy": answer.source}}
+		payload := map[string]any{"capability": capability, "mode": mode, "owner": owner,
+			"error":          "not sent: superseded by attached policy " + answer.source,
+			"admissionPhase": "superseded_by_attached_policy", "admissionRejected": true,
+			"transport_written": false, "supersededBy": answer.source}
+		if requestID != "" {
+			payload["policy_request_id"] = requestID
+		}
+		p.rejectedReceipt = &behavior.ActionReceipt{SessionID: p.vm.Status().SessionID, ActionID: id, Outcome: behavior.ActionNotDispatched, NeverDispatched: true, Payload: payload}
 	}
 	answer.status, answer.used = "answered", true
 	if lowered == nil {

@@ -476,6 +476,21 @@ var spellCapabilities = map[string]bool{
 	"polymorph": true, "sap": true, "cast_self": true, "fear_break": true, "resurrect": true, "create_item": true,
 }
 
+// InActionSpace reports whether a Lua action is one the canonical action can
+// express: a spell press, attack, cancel, target selection or movement. The
+// rest (movement ownership leases, loot rolls, party messages, equipment and
+// so on) are recorded as "aux" buttons, and an attached policy has no way to
+// name them.
+func InActionSpace(action map[string]any) bool {
+	capability, _ := action["capability"].(string)
+	switch capability {
+	case "melee_start", "melee_stop", "cancel_spell", "dismount_ground", "select_target", "approach_target",
+		"stop_movement", "move_body", "travel_to", "movement_points_step", "follow":
+		return true
+	}
+	return spellCapabilities[capability]
+}
+
 // Action maps a Lua action object to the canonical action. A nil action is
 // "no press, no movement change". The original object is kept in Raw.
 // selfPos, when known, turns absolute points into body-relative ones.
