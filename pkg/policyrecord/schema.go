@@ -231,18 +231,22 @@ type Action struct {
 }
 
 type Row struct {
-	T        string          `json:"t"`
-	Tick     uint64          `json:"tick"`
-	TMs      int64           `json:"t_ms"`
-	UnixMs   int64           `json:"unix_ms,omitempty"`
-	Source   string          `json:"source"`
-	Obs      *Observation    `json:"obs"`
-	Act      Action          `json:"act"`
-	ActionID string          `json:"action_id,omitempty"`
-	Seqs     map[string]any  `json:"seqs,omitempty"`
-	Clock    any             `json:"clock,omitempty"`
-	State    json.RawMessage `json:"state,omitempty"`
-	Output   json.RawMessage `json:"output,omitempty"`
+	T        string         `json:"t"`
+	Tick     uint64         `json:"tick"`
+	TMs      int64          `json:"t_ms"`
+	UnixMs   int64          `json:"unix_ms,omitempty"`
+	Source   string         `json:"source"`
+	Obs      *Observation   `json:"obs"`
+	Act      Action         `json:"act"`
+	ActionID string         `json:"action_id,omitempty"`
+	Seqs     map[string]any `json:"seqs,omitempty"`
+	// Carried names context feeds that were not read this tick because the
+	// policy asked for them less often. Their entry in Seqs is the sequence
+	// of the last delivery, not a new observation. Absent when all were read.
+	Carried []string        `json:"carried,omitempty"`
+	Clock   any             `json:"clock,omitempty"`
+	State   json.RawMessage `json:"state,omitempty"`
+	Output  json.RawMessage `json:"output,omitempty"`
 	// Estimated names action fields that are inferred, not observed (for a
 	// reconstructed row, act.button: "none" means no accepted press).
 	Estimated []string `json:"estimated,omitempty"`

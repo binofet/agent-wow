@@ -173,9 +173,16 @@ class MatchEndpoint(Endpoint):
         if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
         if method == 'buddy-actions.acquire_interaction': return dict(token='lease-%d' % len(self.calls))
         if method == 'buddy-actions.travel_to':
+            if self.refuse_walk: return dict(reason='exploration_navigation_unavailable')
+            if self.short_walk:  # accepted, moved part of the way, and says nothing about why it returned
+                self.players['97']['x'] += 5.
+                return dict()
             self.players['97'].update(x=params.get('x', 0.), y=params.get('y', 0.))
             return dict(reason='exploration_within_distance')
         return dict(transportWritten=True)
+
+    refuse_walk = False
+    short_walk = False
 
     def did(self, method):
         return [p for m, p in self.calls if m.endswith('.' + method)]
@@ -253,6 +260,26 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual([round(p.get('x', 0)) for p in self.rpc.did('travel_to')], [30, 60, 70])
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
+
+    def test_a_refused_walk_is_asked_again_after_a_pause_not_every_tick(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.refuse_walk = True
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(11)]
+        self.assertEqual(len(self.rpc.did('travel_to')), 2)
+        self.assertIn('walk_refused_waiting', phases)
+        # The planner accepts again: the next ask goes out and the walk resumes.
+        self.rpc.refuse_walk = False
+        for _ in range(5): self.tick(runner)
+        self.assertEqual(self.rpc.players['97']['x'], 20.)
+
+    def test_an_accepted_walk_to_the_same_point_is_pressed_again_without_a_wait(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=30., y=0., z=0.)]
+        self.rpc.short_walk = True
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(5)]
+        self.assertNotIn('walk_refused_waiting', phases)
+        self.assertEqual([round(p['x']) for p in self.rpc.did('travel_to')], [30, 30, 30, 30])  # lease, then one press a tick
 
     def test_flag_carrier_walks_home_and_presses_the_capture_trigger(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
