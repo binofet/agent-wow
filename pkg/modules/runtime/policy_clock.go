@@ -32,7 +32,7 @@ func (m *Manager) readPolicyClock(ctx context.Context, params json.RawMessage) (
 	if d.Decode(&request) != nil || d.Decode(new(any)) != io.EOF || request.SessionID == "" || request.CharacterGUID == "" {
 		return fault(-32602, status.Error(codes.InvalidArgument, "current session and character identity required"))
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return fault(-32000, err)
 	}

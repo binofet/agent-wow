@@ -93,7 +93,7 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 	if host == nil {
 		return
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil || state.SessionId != catalog.SessionID || strconv.FormatUint(state.SelfGuid, 10) != catalog.CharacterGUID || host.body != catalog.CharacterGUID {
 		return
 	}
@@ -221,7 +221,7 @@ func (m *Manager) resolveLegacyGearComparison(ctx context.Context, inst *instanc
 	if err = m.invoke(ctx, internalCall, "session-policy", "buddy-inventory", inst, method, &emptypb.Empty{}, state); err != nil {
 		return nil, err
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return nil, err
 	}
