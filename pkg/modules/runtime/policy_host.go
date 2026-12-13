@@ -59,6 +59,7 @@ type SessionPolicy struct {
 
 	followFallback      atomic.Pointer[policyFollowFallback]
 	gearEvaluation      atomic.Pointer[policyFollowFallback]
+	gearStateCache      atomic.Pointer[gearStateCacheEntry]
 	disposalEvaluation  atomic.Pointer[policyFollowFallback]
 	starterSpell        atomic.Pointer[policyFollowFallback]
 	tradeConsent        atomic.Pointer[policyFollowFallback]
