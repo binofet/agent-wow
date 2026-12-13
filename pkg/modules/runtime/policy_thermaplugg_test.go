@@ -33,6 +33,7 @@ func newThermapluggPolicyFixture(t *testing.T) *thermapluggPolicyFixture {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	allowRealBundleExecution(t)
 	bundle, err := exec.CommandContext(ctx, "python3", "-B", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal("actual complete encounter bundle did not compose", err)

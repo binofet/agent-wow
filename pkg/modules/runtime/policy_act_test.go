@@ -454,6 +454,7 @@ func TestPolicyActControlTellsLuaWhatWasSent(t *testing.T) {
 // attached policy may act at all. This runs the real bundle through the Lua
 // host: the attached policy attacks on every tick it is asked.
 func TestControlSessionLetsTheAttachedPolicyActAndHoldsItOnOwnerWord(t *testing.T) {
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", "-B", filepath.Join("..", "..", "..", "dev", "encounter-bundle"), "--control").Output()
 	if err != nil {
 		t.Fatal(err)

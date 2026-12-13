@@ -49,6 +49,7 @@ func TestPackagedActionsRoutesPortalCatchupContract(t *testing.T) {
 func TestPolicyPortalCatchupReloadsInTheSameSession(t *testing.T) {
 	const sid, key = "portal-policy-session", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	const witness = uint64(9007199254740993)
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)

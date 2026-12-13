@@ -28,6 +28,7 @@ import (
 
 func followFallbackBundle(t *testing.T) string {
 	t.Helper()
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)

@@ -27,6 +27,7 @@ end}
 
 func acceptedMovementPointsSource(t testing.TB) string {
 	t.Helper()
+	allowRealBundleExecution(t)
 	raw, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)
