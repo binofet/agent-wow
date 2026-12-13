@@ -514,7 +514,7 @@ this join.
 | `policy` | a policy revision started: `revision`, `bytes`, `file` (source text beside the segment) |
 | `slot` | slot assigned or released: `table`, `slot`, `guid` or `id`, `op` |
 | `event` | under raw capture, every event queued for the policy: `seq`, `kind`, `clock`, `value`. Observation kinds are stored as a delta (section 8.3). |
-| `row` | section 8.1. Also `seqs` (observation sequence per feed), `clock`, and under raw capture `output` (the full decision output). |
+| `row` | section 8.1. Also `seqs` (observation sequence per feed), `clock`, and under raw capture `output` (the full decision output). `carried` (optional): context feeds not read on this tick because the policy declared a longer interval; their `seqs` entry is the last delivery, not a new observation. Absent when every feed was read. |
 | `outcome` | section 8.1 |
 | `advisory` | the second, geometry-only decision inside a tick (section 5.4): `tick`, `kind`, `keys`, `output` |
 | `shadow` | the action of the policy that did not act on a tick (section 9.2): `tick`, `source`, `status`, `act`, `latency_ms`, `error`, `dropped` |
