@@ -1,5 +1,7 @@
 """Run with: python3 -B dev/policy_train/test_rows.py"""
 import gzip
+import subprocess
+import shutil
 import json
 import os
 import sys
@@ -71,6 +73,31 @@ class RowsTest(unittest.TestCase):
         self.assertEqual([r["tick"] for r in rows.rows(self.root, sources=["lua:"])], [7])
         self.assertEqual([rows.button_label(r["act"]) for r in got], ["none", "spell:2061", "attack"])
         self.assertEqual([rows.target_slot(r["act"]) for r in got], [None, 1, 0])
+
+    def test_zstd_segments_read_like_gzip_ones(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("no zstd command to write the fixture with")
+        root = tempfile.mkdtemp()
+        episode = os.path.join(root, "92", "92-s-2-1")
+        os.makedirs(episode)
+        lines = [header(), row(1, {"kind": "none"}), row(2, {"kind": "attack"}, {"kind": "self"}, "z1")]
+        text = "".join(json.dumps(line) + "\n" for line in lines)
+        subprocess.run(["zstd", "-q", "-o", os.path.join(episode, "seg-000000.ndjson.zst")], input=text.encode(), check=True)
+        # A second segment cut off mid-record, as a copy of an open recording is.
+        more = (json.dumps(header(1)) + "\n" + json.dumps(row(3, {"kind": "none"})) + "\n" + json.dumps(row(4, {"kind": "none"}))[:40]).encode()
+        packed = subprocess.run(["zstd", "-q", "-c"], input=more, check=True, capture_output=True).stdout
+        with open(os.path.join(episode, "seg-000001.ndjson.zst"), "wb") as out:
+            out.write(packed[:-5])
+        self.assertEqual(rows.episodes(root), [episode])
+        module = rows._zstd
+        for reader in ([module, None] if module is not None else [None]):
+            rows._zstd = reader  # None reads through the zstd command instead
+            try:
+                ticks = [r["tick"] for r in rows.rows(root)]
+            finally:
+                rows._zstd = module
+            self.assertEqual(ticks[:2], [1, 2])
+            self.assertLessEqual(len(ticks), 3)
 
     def test_unknown_format_is_refused(self):
         bad = os.path.join(self.root, "93", "e", "seg-000000.ndjson.gz")

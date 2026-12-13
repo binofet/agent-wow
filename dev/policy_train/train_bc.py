@@ -32,7 +32,6 @@ Rows come from a live recording (char play --policy-record) or from an
 observer capture (go run ./cmd/policyrec reconstruct ...).
 """
 import argparse
-import gzip
 import json
 import os
 import random
@@ -63,15 +62,15 @@ def aura_vocabulary(root, holdout, top):
     """
     seen = []
     for episode in rowfile.episodes(root):
-        for segment in sorted(name for name in os.listdir(episode) if name.endswith(".ndjson.gz")):
+        for segment in rowfile.segments(episode):
             try:
-                with gzip.open(os.path.join(episode, segment), "rb") as lines:
+                with rowfile.open_segment(segment) as lines:
                     for number, line in enumerate(lines):
                         if number % 10 == 0 and line.startswith(b'{"t":"row"'):
                             when = ROW_TIME.search(line)
                             if when:
                                 seen.append((int(when.group(1)), set(AURA.findall(line))))
-            except (EOFError, OSError):
+            except rowfile.CUT_SHORT + (OSError,):
                 continue  # a truncated tail; rows.py tolerates it the same way
     if not seen:
         return []

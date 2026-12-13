@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/klauspost/compress/zstd"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -34,8 +36,13 @@ type Options struct {
 	// episodes of this body. Part of an episode is never deleted. Without
 	// it, recording stops when the budget is reached.
 	DropOldest bool
-	Queue      int
-	Logf       func(format string, args ...any)
+	// Codec compresses segments: "gzip" (the default) or "zstd". zstd looks
+	// back megabytes instead of gzip's 32 KiB, so it sees that one tick's
+	// observation is nearly the previous one; live recordings come out
+	// several times smaller. A reader accepts either.
+	Codec string
+	Queue int
+	Logf  func(format string, args ...any)
 }
 
 // RawEvent is one event exactly as delivered to the policy. Body is the JSON
@@ -45,6 +52,24 @@ type RawEvent struct {
 	Kind string
 	Seq  uint64
 	Body []byte
+}
+
+// compressor is the part of a gzip or zstd stream writer the recorder uses.
+// Flush makes everything written so far readable by a reader of the file.
+type compressor interface {
+	io.Writer
+	Flush() error
+	Close() error
+}
+
+func segmentExtension(codec string) (string, error) {
+	switch codec {
+	case "", "gzip":
+		return ".gz", nil
+	case "zstd":
+		return ".zst", nil
+	}
+	return "", fmt.Errorf("policy record codec %q: want gzip or zstd", codec)
 }
 
 type control struct {
@@ -81,6 +106,9 @@ func Open(opts Options, bodyGUID string) (*Recorder, error) {
 	}
 	if opts.SegmentBytes <= 0 {
 		opts.SegmentBytes = DefaultSegmentBytes
+	}
+	if _, err := segmentExtension(opts.Codec); err != nil {
+		return nil, err
 	}
 	if opts.Queue <= 0 {
 		opts.Queue = defaultQueue
@@ -170,7 +198,7 @@ type writer struct {
 	episode   string // directory
 	file      *os.File
 	count     *countingWriter
-	gz        *gzip.Writer
+	gz        compressor
 	buf       *bufio.Writer
 	rows      uint64
 	unflushed int64
@@ -422,13 +450,22 @@ func (w *writer) openSegment() error {
 		w.header = nil
 		return errBudget
 	}
-	name := filepath.Join(w.episode, fmt.Sprintf("seg-%06d.ndjson.gz", w.header.Segment))
+	extension, _ := segmentExtension(w.r.opts.Codec)
+	name := filepath.Join(w.episode, fmt.Sprintf("seg-%06d.ndjson%s", w.header.Segment, extension))
 	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	w.file, w.count = file, &countingWriter{file: file}
-	w.gz = gzip.NewWriter(w.count)
+	if extension == ".zst" {
+		encoder, err := zstd.NewWriter(w.count, zstd.WithEncoderConcurrency(1))
+		if err != nil {
+			return err
+		}
+		w.gz = encoder
+	} else {
+		w.gz = gzip.NewWriter(w.count)
+	}
 	w.buf = bufio.NewWriterSize(w.gz, 64<<10)
 	w.prev = map[string]map[string]string{}
 	if err := w.emit(w.header); err != nil {
