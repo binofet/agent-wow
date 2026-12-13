@@ -13,6 +13,7 @@ import (
 
 // The environment widens the standalone limit only when the caller names none.
 func TestDefaultExecutionEnvironmentAppliesOnlyWithoutExplicitLimit(t *testing.T) {
+	t.Setenv(defaultExecutionMSEnv, "") // Do not depend on the caller's environment.
 	source := filepath.Join(t.TempDir(), "spin.lua")
 	if err := os.WriteFile(source, []byte("return {decide=function() while true do end end}\n"), 0o600); err != nil {
 		t.Fatal(err)
