@@ -29,8 +29,12 @@ func TestObservedPolicySlowLegalPrefixStillDecidesCapturedFeed(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	start := time.Now()
 	if err := r.host.stepObservation(ctx, "points", []policyFeed{{phase: "encounter", method: encounterObservationMethod}}); err != nil {
 		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed <= 500*time.Millisecond {
+		t.Fatalf("fixture did not cross the scheduling slice: %s", elapsed)
 	}
 	state, err := r.host.vm.State(ctx)
 	if err != nil || state.Status.Fault != "" || state.Status.Cursor != 201 || state.Status.Buffered != 0 || state.LatestDecision == nil {
