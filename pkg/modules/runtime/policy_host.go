@@ -36,6 +36,7 @@ type SessionPolicy struct {
 	budgetRetryDelay    time.Duration // guarded by advance
 	budgetRetryAttempts int           // guarded by advance; failed retries of the current latch
 	faultRecovery       atomic.Pointer[policyFaultRecovery]
+	feedRates           policyFeedRates
 	manager             *Manager
 	body                string
 	source              string // guarded by advance
