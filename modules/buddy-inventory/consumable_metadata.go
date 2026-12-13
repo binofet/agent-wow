@@ -78,6 +78,27 @@ func consumableClassification(m itemMetadata) *inventoryv1.ConsumableMetadata {
 	return view
 }
 
+// consumableUseSpell reports whether spell is an on-use spell of a subclass
+// 1/2/3 consumable (potion, elixir or flask). PR 3's Lua policy presses these
+// through the same exact-item-use path as drinks and buff food; the category
+// observation (ConsumableCategoryFor) tells the policy which kind of consumable
+// it is, and the realm resolves whether the press lands. This is a capability,
+// never a permission: it does not decide that an item should be used.
+func (m itemMetadata) consumableUseSpell(spell uint32) bool {
+	if !m.known || m.class != 0 || spell == 0 {
+		return false
+	}
+	if m.subclass != 1 && m.subclass != 2 && m.subclass != 3 {
+		return false
+	}
+	for _, id := range m.onUseSpells {
+		if id == spell {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) consumableTotalsLocked() {
 	known := s.view.w.GetSelf().GetLevelKnown()
 	var count uint64

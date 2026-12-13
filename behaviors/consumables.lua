@@ -3,7 +3,8 @@
 local M={}
 local tuning={drink_below_percent=95,drink_until_percent=100,drink_reserve=0,
               food_reserve=0,automatic_buff_food=true,food_only_in_dungeons=true,
-              lease_ms=2000,renew_below_ms=1000,retry_ms=5000,stat_weights={}}
+              lease_ms=2000,renew_below_ms=1000,retry_ms=5000,
+              health_potion_below_percent=50,mana_potion_below_percent=50,flask_aura_grace_ms=15000,stat_weights={}}
 local state={}
 local inventory,inventory_sequence,encounter_sequence
 -- Rogues prepare buff food outdoors too; absent class choices retain the default.
@@ -184,6 +185,98 @@ function M.choose_enhancement(view,obs,now)
   end
   return end
 
+-- PR 3: elixirs, flasks and combat potions. The Go item-use path accepts
+-- subclass 1/2/3 consumables through the same exact-item-use route as drinks;
+-- the PR 2 category observation (spell.category) tells this policy what each
+-- carried item is. These selectors decide WHEN to press - at most one press per
+-- decision, spaced, and never a flask stacked with elixirs. Whether a press
+-- lands is the realm's to resolve, never a Go permission check.
+
+-- One carried, usable item whose on-use spell carries the given observed category.
+local function find_by_category(view,category)
+  for _,item in ipairs(view.items or {}) do
+    if item.metadataKnown==true then
+      for _,spell in ipairs((item.consumable or {}).spells or {}) do
+        if spell.category==category then
+          local source=item.item or {}
+          if guid(source.itemGuid) and value(source.stackCount)>0 then
+            return {source={bag=value(source.bag),slot=value(source.slot),itemGuid=source.itemGuid,
+                    entry=value(source.entry),stackCount=value(source.stackCount)},
+                    spellId=spell.spellId,cooldownMs=value(spell.categoryCooldownMs)}
+          end
+        end
+      end
+    end
+  end
+end
+
+local function consume_action(view,obs,now,found,tag)
+  return {capability="consume",sessionId=obs.sessionId,selfGuid=obs.selfGuid,kind="drink",
+    requestId="consume_" .. tostring(obs.selfGuid) .. "_" .. tostring(tag) .. "_" .. tostring(now),
+    source=found.source,spellId=found.spellId,expectedInventoryRevision=view.inventoryRevision}
+end
+
+-- Out of combat before pulls: one flask, or else one battle and one guardian
+-- elixir; never a flask together with elixirs (a flask occupies both elixir
+-- slots). A flask press holds elixirs off until its aura is observed or a grace
+-- window expires, so a delayed flask aura can never be stacked with an elixir.
+function M.choose_elixir_or_flask(view,obs,now)
+  if not view or view.sessionId~=obs.sessionId or view.selfGuid~=obs.selfGuid or view.inventoryKnown~=true then return end
+  if type(view.consumableContext)~="table" then return end
+  if view.active==true then return end
+  if now and state.elixirRetryAt and now<state.elixirRetryAt then return end
+  if not quiet(obs,false,false) then return end
+  local ctx=view.consumableContext
+  if ctx.flaskAuraActive==true then state.flaskPendingUntil=nil; return end
+  if state.flaskPendingUntil and now and now<state.flaskPendingUntil then return end
+  local battle=ctx.battleElixirAuraActive==true
+  local guardian=ctx.guardianElixirAuraActive==true
+  if battle and guardian then return end
+  if not battle and not guardian then
+    local flask=find_by_category(view,"flask")
+    if flask then
+      state.flaskPendingUntil=now+(tuning.flask_aura_grace_ms or 15000)
+      return consume_action(view,obs,now,flask,"flask")
+    end
+  end
+  if not battle then
+    local b=find_by_category(view,"battle_elixir")
+    if b then return consume_action(view,obs,now,b,"battle") end
+  end
+  if not guardian then
+    local g=find_by_category(view,"guardian_elixir")
+    if g then return consume_action(view,obs,now,g,"guardian") end
+  end
+  return end
+
+-- In combat: healing potion at low health (every class), mana potion at low mana
+-- (mana users; class consumables tune the thresholds). Healing and mana potions
+-- share the observed potion cooldown category, so one shared cooldown is tracked.
+function M.choose_combat_potion(view,obs,now)
+  if not view or view.sessionId~=obs.sessionId or view.selfGuid~=obs.selfGuid or view.inventoryKnown~=true then return end
+  if view.active==true then return end
+  local self=(obs.players or {})[obs.selfGuid]
+  if not alive(self) or self.inCombat~=true then return end
+  if now and state.potionCooldownUntil and now<state.potionCooldownUntil then return end
+  local policy=class_consumables(self)
+  if self.healthKnown==true and value(self.maxHealth)>0 then
+    local below=policy.health_potion_below_percent
+    if below==nil then below=tuning.health_potion_below_percent end
+    if value(self.health)*100<value(self.maxHealth)*below then
+      local p=find_by_category(view,"health_restore")
+      if p then return {action=consume_action(view,obs,now,p,"heal"),cooldownMs=p.cooldownMs} end
+    end
+  end
+  if self.powerKnown==true and number(self.powerType) and self.powerType==0 and value(self.maxPower)>0 then
+    local below=policy.mana_potion_below_percent
+    if below==nil then below=tuning.mana_potion_below_percent end
+    if value(self.power)*100<value(self.maxPower)*below then
+      local p=find_by_category(view,"mana_restore")
+      if p then return {action=consume_action(view,obs,now,p,"mana"),cooldownMs=p.cooldownMs} end
+    end
+  end
+  return end
+
 local function custody(frame,obs,mode)
   return {capability="movement_owner",sessionId=frame.session_id,selfGuid=obs.selfGuid,
     owner=state.owner,mode=mode,leaseMs=tuning.lease_ms,token=state.token}
@@ -321,6 +414,16 @@ function M.decide(frame,obs,available,wait_owner)
       if enh then
         state.enhancementRetryAt=now+tuning.retry_ms
         return {phase="applying_item_enhancement",action=enh}
+      end
+      local elixir=M.choose_elixir_or_flask(view,obs,now)
+      if elixir then
+        state.elixirRetryAt=now+tuning.retry_ms
+        return {phase="using_elixir_or_flask",action=elixir}
+      end
+      local potion=M.choose_combat_potion(view,obs,now)
+      if potion then
+        state.potionCooldownUntil=now+(value(potion.cooldownMs)>0 and potion.cooldownMs or tuning.retry_ms)
+        return {phase="using_combat_potion",action=potion.action}
       end
       return {phase=reason or "no_consumable_needed_or_available"}
     end

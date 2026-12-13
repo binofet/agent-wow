@@ -263,6 +263,46 @@ func TestDrinkAfterCompletedWaterGiftReservationExpires(t *testing.T) {
 	}
 }
 
+// TestDrinkAcceptsSubclassPotionElixirFlaskPresses proves PR 3's Go capability:
+// the exact-item-use path (Drink RPC) now accepts subclass 1/2/3 consumable
+// presses (potion, elixir, flask) alongside the existing subclass 5 drinks. The
+// Lua policy selects the item by the observed category; the realm resolves
+// whether the press lands. This test verifies the press is transmitted.
+func TestDrinkAcceptsSubclassPotionElixirFlaskPresses(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		subclass uint32
+		spell    uint32
+	}{
+		{"healing_potion", 1, 439},
+		{"mana_potion", 1, 436},
+		{"battle_elixir", 2, 2367},
+		{"guardian_elixir", 2, 673},
+		{"flask", 3, 17626},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := fixtureInventory()
+			f.a.SessionId, f.a.SelfGuid = "body", 6
+			f.w.Self.LevelKnown, f.w.Self.Level = true, 30
+			f.w.Self.PowerKnown, f.w.Self.Power, f.w.Self.MaxPower = true, 5, 150
+			item := f.w.InventoryBags[0].Slots[0]
+			item.Entry = 60001
+			s.metadata[60001] = itemMetadata{known: true, entry: 60001, class: 0, subclass: tc.subclass, onUseSpells: [5]uint32{tc.spell}}
+			s.queried[60001] = true
+			peer := &consumableTestSession{fakeInventory: f, auras: &actionsv1.PlayerAuras{TargetGuid: 6, Complete: true, Revision: 1}}
+			s.session = peer
+			r := &inventoryv1.DrinkRequest{SessionId: "body", SelfGuid: 6, Source: ref(item), SpellId: tc.spell, ExpectedInventoryRevision: 1, RequestId: "subclass_press"}
+			receipt, err := s.Drink(context.Background(), r)
+			if err != nil || !receipt.TransportWritten || len(f.packets) != 1 {
+				t.Fatal("subclass consumable press not transmitted", tc.name, receipt, err, f.packets)
+			}
+			if f.packets[0].Opcode != opcode.CMSGUseItem {
+				t.Fatal("wrong packet opcode for subclass consumable press", f.packets[0])
+			}
+		})
+	}
+}
+
 // TestConsumablePressIsNotRefusedForCombatMovementOrChannel proves PR 2's core
 // contract: an exact owned consumable press is still transmitted when the body is
 // in combat, auto-attacking, moving, casting or channeling. Per AGENTS.md those
