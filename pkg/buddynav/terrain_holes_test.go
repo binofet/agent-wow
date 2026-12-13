@@ -108,7 +108,7 @@ func TestTerrainHoleOnOrdinaryGroundRequiresMeasuredSupport(t *testing.T) {
 				put(fmt.Sprintf("vmaps/036_%02d_%02d.vmtile", y, x), floorSpawnFixture("actual.wmo", Point{}, 1))
 				put("vmaps/actual.wmo.vmo", floorModelFixture(false))
 			}
-			path, err := PlanMapContext(context.Background(), dir, 36, a, b)
+			path, err := PlanMapContext(WithVerifiedRouteOnly(context.Background()), dir, 36, a, b)
 			if !tc.flat && !tc.floor {
 				if err == nil || len(path) != 0 {
 					t.Fatal("mesh and masked height supplied a floor", path, err)

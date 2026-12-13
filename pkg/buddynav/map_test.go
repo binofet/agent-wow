@@ -117,9 +117,17 @@ func TestCurrentMapCatalogAndAbsentTerrainNeverBecomeInventedFloor(t *testing.T)
 	if err := os.WriteFile(file, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := PlanMapContext(context.Background(), dir, 1, a, b); err == nil {
+	if _, err := PlanMapContext(WithVerifiedRouteOnly(context.Background()), dir, 1, a, b); err == nil {
 		t.Fatal("absent height section invented physical zero floor")
 	}
+	// The navmesh still has a corridor. The default plan follows it at mesh
+	// height and says so.
+	report := &RouteReport{}
+	path, err := PlanMapContext(WithRouteReport(context.Background(), report), dir, 1, a, b)
+	if err != nil || len(path) < 2 || len(report.Kinds()) != 1 || report.Kinds()[0] != FallbackMeshHeight || report.Refused == "" {
+		t.Fatal("navmesh corridor was refused or its fallback went unreported", path, err, report)
+	}
+
 }
 
 func TestCurrentMapVMAPAloneMustActuallyProveMissingTerrainFloor(t *testing.T) {
@@ -186,8 +194,12 @@ func TestCurrentMapUsesActualMapFilesAndEvictsBoundedCache(t *testing.T) {
 	mapFixture(t, dir, 36, a)
 	x, y := mapGrid(a)
 	os.Remove(filepath.Join(dir, fmt.Sprintf("vmaps/036_%02d_%02d.vmtile", y, x)))
-	if _, err := PlanMapContext(context.Background(), dir, 36, a, b); err == nil {
+	if _, err := PlanMapContext(WithVerifiedRouteOnly(context.Background()), dir, 36, a, b); err == nil {
 		t.Fatal("missing collision accepted")
+	}
+	report := &RouteReport{}
+	if path, err := PlanMapContext(WithRouteReport(context.Background(), report), dir, 36, a, b); err != nil || len(path) < 2 || len(report.Fallbacks) == 0 {
+		t.Fatal("navmesh corridor without collision data was refused or unreported", path, err, report)
 	}
 }
 

@@ -3,21 +3,77 @@ package buddynav
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 )
 
 func (p *planner) groundRoute(ctx context.Context, contains func(Point) bool, name string, start, dest Point) ([]Point, error) {
+	if p.effort == nil {
+		p.adjusted = false
+	}
+	path, err := p.verifiedGroundRoute(ctx, contains, name, start, dest)
+	if err == nil || ctx.Value(strictRouteKey{}) != nil || p.effort != nil {
+		return path, err
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil, err
+	}
+	// Verification refused a route. Adjust it instead; see route_effort.go.
+	report := routeReport(ctx)
+	budget, cancel := context.WithTimeout(context.WithoutCancel(ctx), fallbackBudget)
+	defer cancel()
+	attempt := func(effort *routeEffort, plan func() ([]Point, error)) ([]Point, error) {
+		p.effort = effort
+		defer func() { p.effort = nil }()
+		return plan()
+	}
+	accept := func(effort *routeEffort, alternate []Point) []Point {
+		p.adjusted = true
+		if report != nil {
+			report.Refused = err.Error()
+			if len(report.Refused) > 240 {
+				report.Refused = report.Refused[:240]
+			}
+			for _, n := range effort.notes {
+				report.add(n)
+			}
+		}
+		return alternate
+	}
+	var lip *physicalDiscontinuity
+	if errors.As(err, &lip) && lip.floorTo.Z-lip.floorFrom.Z <= HopClearRise {
+		effort := &routeEffort{maxRise: HopClearRise}
+		alternate, hopErr := attempt(effort, func() ([]Point, error) { return p.ordinaryGroundRoute(budget, contains, name, start, dest) })
+		if hopErr == nil && len(effort.notes) != 0 {
+			return accept(effort, alternate), nil
+		}
+	}
+	effort := &routeEffort{maxRise: HopClearRise, mesh: true}
+	alternate, meshErr := attempt(effort, func() ([]Point, error) { return planWithin(budget, p, contains, name, start, dest) })
+	if meshErr == nil {
+		return accept(effort, alternate), nil
+	}
+	var fall *dangerousFall
+	if errors.As(meshErr, &fall) {
+		return nil, fmt.Errorf("%w (%w)", err, meshErr)
+	}
+	return nil, err
+}
+
+func (p *planner) verifiedGroundRoute(ctx context.Context, contains func(Point) bool, name string, start, dest Point) ([]Point, error) {
 	ordinary := func(a, b Point) ([]Point, error) { return p.ordinaryGroundRoute(ctx, contains, name, a, b) }
 	path, err := ordinary(start, dest)
 	var lip *physicalDiscontinuity
 	if !errors.As(err, &lip) || ctx.Err() != nil {
 		return path, err
 	}
+	crossing := RouteFallback{Kind: FallbackNearbyCrossing, At: lip.floorFrom, Detail: lip.Error()}
 	alternate := p.turnAroundEndpointLedge(ctx, start, dest, lip, contains, ordinary)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	if alternate != nil {
+		routeReport(ctx).add(crossing)
 		return alternate, nil
 	}
 	alternate = crossLedgeWhereWalkable(ctx, start, dest, lip, func(q Point) (float32, bool) { return p.floorNear(ctx, q) }, ordinary)
@@ -25,6 +81,7 @@ func (p *planner) groundRoute(ctx context.Context, contains func(Point) bool, na
 		return nil, ctx.Err()
 	}
 	if alternate != nil {
+		routeReport(ctx).add(crossing)
 		return alternate, nil
 	}
 	return nil, err

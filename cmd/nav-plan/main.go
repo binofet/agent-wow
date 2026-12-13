@@ -103,7 +103,8 @@ func run(args []string, input io.Reader, output io.Writer, plan planner) int {
 		return failure(output, "invalid_input", err)
 	}
 	// The planner owns its unchanged one-second budget and all physical checks.
-	points, err := plan(context.Background(), filepath.Clean(*dir), *r.MapID, start, goal)
+	report := &buddynav.RouteReport{}
+	points, err := plan(buddynav.WithRouteReport(context.Background(), report), filepath.Clean(*dir), *r.MapID, start, goal)
 	if err != nil {
 		return failure(output, "route_unavailable", err)
 	}
@@ -117,7 +118,12 @@ func run(args []string, input io.Reader, output io.Writer, plan planner) int {
 		}
 		if i > 0 {
 			step := distance(points[i-1], p)
-			if step > 2 || p.Z-points[i-1].Z > 1 || points[i-1].Z-p.Z > buddynav.MaxWalkOffDrop {
+			if len(report.Fallbacks) != 0 {
+				// A reported fallback is bounded by its own rule, not the one-step rule.
+				if points[i-1].Z-p.Z > buddynav.MaxUnverifiedDrop {
+					return failure(output, "invalid_route", errors.New("planner returned a fall"))
+				}
+			} else if step > 2 || p.Z-points[i-1].Z > 1 || points[i-1].Z-p.Z > buddynav.MaxWalkOffDrop {
 				return failure(output, "invalid_route", errors.New("planner returned non-dense geometry"))
 			}
 			length += step
@@ -131,6 +137,7 @@ func run(args []string, input io.Reader, output io.Writer, plan planner) int {
 		"ok": true, "mapId": *r.MapID, "start": start, "goal": goal,
 		"endpoint": end, "points": points, "pointCount": len(points),
 		"pathLength": length, "goalReached": distance(end, goal) <= 2,
+		"fallbacks": fallbackRows(report), "verificationRefused": report.Refused,
 	})
 	if err != nil {
 		return 1
@@ -139,3 +146,11 @@ func run(args []string, input io.Reader, output io.Writer, plan planner) int {
 }
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, buddynav.PlanLegContext)) }
+
+func fallbackRows(report *buddynav.RouteReport) []string {
+	rows := make([]string, 0, len(report.Fallbacks))
+	for _, f := range report.Fallbacks {
+		rows = append(rows, f.String())
+	}
+	return rows
+}
