@@ -16,6 +16,7 @@ rpc:
   area_trigger_reference: /warcraftbuddy.actions.v1.BuddyActions/AreaTriggerReference
   notify_area_trigger: /warcraftbuddy.actions.v1.BuddyActions/NotifyAreaTrigger
   use_game_object: /warcraftbuddy.actions.v1.BuddyActions/UseGameObject
+  press_area_trigger: /warcraftbuddy.actions.v1.BuddyActions/PressAreaTrigger
   area_trigger_observation: /warcraftbuddy.actions.v1.BuddyActions/AreaTriggerObservation
   talent_state: /warcraftbuddy.actions.v1.BuddyActions/TalentState
   learn_talent: /warcraftbuddy.actions.v1.BuddyActions/LearnTalent
@@ -168,6 +169,7 @@ script_api:
   break_control: {effect: mutation, description: Execute the exact learned or equipped fear break against the selected observed self aura without movement preparation}
   interrupt_cast: {effect: mutation, description: Cast one exact learned interrupt on the selected observed enemy cast revision}
   area_trigger_reference: {effect: read, description: Static current-map trigger volumes for explicit destination intent; no route or realm admission proof}
+  press_area_trigger: {effect: mutation, description: 'One area-trigger notice by exact id. Writes one packet and reports WRITTEN or UNKNOWN; no position or catalog judgement, no portal custody, and no effect is claimed'}
   use_game_object: {effect: mutation, description: 'One press on one game object by exact GUID. Writes one use packet and reports WRITTEN or UNKNOWN; no range or state judgement, and no effect is claimed'}
   notify_area_trigger: {effect: mutation, description: One exact actor-in-volume normal trigger notification under current idle custody and scoped movement authority}
   area_trigger_observation: {effect: read, description: Retained trigger delivery and adjacent observed destination facts; no party-copy or regroup claim}
