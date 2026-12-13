@@ -929,6 +929,81 @@ message EncounterObservationResponse {
   // authoritative for sanctuaries, duels and battleground rules. Never part
   // of `players`, which lists bodies this observer may heal.
   map<string, EncounterPlayer> hostile_players = 37;
+  // The owner's controlled pet as the realm's pet bar reports it.
+  PetObservation pet = 38;
+}
+// The owner's current controlled pet from SMSG_PET_SPELLS. A removed or dead
+// pet arrives as an empty bar (known with pet_guid 0). Lua decides every pet
+// command; nothing here judges whether a command or spell is useful.
+message PetObservation {
+  // False until the realm has sent a pet bar in this module epoch.
+  bool known = 1;
+  uint64 pet_guid = 2;
+  // CreatureFamily.dbc (imp 23, voidwalker 16, succubus 17, felhunter 15, felguard 29).
+  uint32 family = 3;
+  // 0 passive, 1 defensive, 2 aggressive.
+  uint32 react_state = 4;
+  // 0 stay, 1 follow, 2 attack.
+  uint32 command_state = 5;
+  repeated PetSpell spells = 6;
+  // Increments on every received bar, failure or feedback.
+  uint64 revision = 7;
+  // Local receive age of the current bar.
+  uint64 bar_age_ms = 8;
+  PetCastFailure last_cast_failure = 9;
+  // SMSG_PET_ACTION_FEEDBACK: 1 dead, 2 nothing to attack, 3 cannot attack.
+  uint32 last_feedback = 10;
+  uint64 feedback_revision = 11;
+  uint64 feedback_age_ms = 12;
+  // Last exact pet action this body wrote (transport only).
+  PetActionResponse last_action = 13;
+  // This client reads pet bars. With known false or pet_guid 0 there is no
+  // controlled pet since this world entry.
+  bool supported = 14;
+}
+message PetSpell {
+  uint32 spell_id = 1;
+  // The realm's autocast flag for this spell.
+  bool autocast = 2;
+  // Cooldown remaining when the bar was received (not decremented here).
+  uint32 cooldown_ms_at_bar = 3;
+}
+message PetCastFailure {
+  uint32 spell_id = 1;
+  // SpellCastResult.
+  uint32 result = 2;
+  uint64 revision = 3;
+  uint64 age_ms = 4;
+}
+// One normal pet-bar button: a command (stay 0, follow 1, attack 2), a react
+// state (passive 0, defensive 1, aggressive 2), a pet spell on an optional
+// unit target, or an autocast toggle. The realm decides the outcome.
+message PetActionRequest {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  // The currently observed pet; any other GUID is refused as stale identity.
+  uint64 pet_guid = 4;
+  // command, reaction, spell or autocast.
+  string kind = 5;
+  uint32 value = 6;
+  uint64 target_guid = 7;
+  // Autocast only.
+  bool enabled = 8;
+}
+message PetActionResponse {
+  string session_id = 1;
+  uint64 self_guid = 2;
+  uint64 visit_id = 3;
+  uint64 pet_guid = 4;
+  string kind = 5;
+  uint32 value = 6;
+  uint64 target_guid = 7;
+  bool enabled = 8;
+  // The client packet was written. The pet's behavior is a later observation.
+  bool transport_written = 9;
+  string phase = 10;
+  uint64 sequence = 11;
 }
 message BodyMovementRequest {
   string session_id = 1;
@@ -1767,6 +1842,7 @@ service BuddyActions {
   rpc SelectTarget(SelectTargetRequest) returns (SelectTargetResponse);
   rpc SetRaidMark(SetRaidMarkRequest) returns (PartySignalResponse);
   rpc SendPartyMessage(SendPartyMessageRequest) returns (PartySignalResponse);
+  rpc PetAction(PetActionRequest) returns (PetActionResponse);
   rpc ApproachTarget(ApproachTargetRequest) returns (State);
   rpc MoveBody(BodyMovementRequest) returns (State);
   rpc InterruptCast(InterruptCastRequest) returns (State);

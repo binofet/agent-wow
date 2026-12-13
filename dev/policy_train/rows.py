@@ -13,6 +13,14 @@ something.
 """
 import glob
 import gzip
+import subprocess
+
+try:
+    from compression import zstd as _zstd  # Python 3.14 and later
+    CUT_SHORT = (EOFError, _zstd.ZstdError)
+except ImportError:
+    _zstd = None
+    CUT_SHORT = (EOFError,)
 import json
 import os
 
@@ -22,8 +30,40 @@ SCHEMA_VERSION = 1
 
 def episodes(root):
     """Every episode directory under root, in path order."""
-    found = {os.path.dirname(path) for path in glob.glob(os.path.join(root, "**", "seg-*.ndjson.gz"), recursive=True)}
+    found = {os.path.dirname(path) for extension in (".gz", ".zst")
+             for path in glob.glob(os.path.join(root, "**", "seg-*.ndjson" + extension), recursive=True)}
     return sorted(found)
+
+
+def segments(episode):
+    """An episode's segment files in order. A segment is gzip or zstd."""
+    return sorted(path for path in glob.glob(os.path.join(episode, "seg-*.ndjson.*")) if path.endswith((".ndjson.gz", ".ndjson.zst")))
+
+
+class _ZstdPipe:
+    """Lines of a zstd file through the zstd command, for a Python that has
+    no zstd module (the standard library has one from 3.14)."""
+
+    def __init__(self, path):
+        self.process = subprocess.Popen(["zstd", "-dc", "--", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def __enter__(self):
+        return self.process.stdout
+
+    def __exit__(self, *_):
+        self.process.stdout.close()
+        self.process.wait()
+
+
+def open_segment(path):
+    """Open a segment for reading as bytes, one record per line. A stream
+    that ends early (a recording still being written, or cut short) raises
+    one of CUT_SHORT or simply ends; what was read before stands."""
+    if path.endswith(".gz"):
+        return gzip.open(path, "rb")
+    if _zstd is not None:
+        return _zstd.open(path, "rb")
+    return _ZstdPipe(path)
 
 
 def records(episode):
@@ -33,9 +73,9 @@ def records(episode):
     complete line. Raw observation events are yielded as stored, that is as
     deltas; training needs rows, which are always complete.
     """
-    for segment in sorted(glob.glob(os.path.join(episode, "seg-*.ndjson.gz"))):
+    for segment in segments(episode):
         try:
-            with gzip.open(segment, "rt", encoding="utf-8") as lines:
+            with open_segment(segment) as lines:
                 for index, line in enumerate(lines):
                     try:
                         record = json.loads(line)
@@ -47,8 +87,8 @@ def records(episode):
                         if record.get("schema_version") != SCHEMA_VERSION:
                             raise ValueError("%s: unknown schema_version %r" % (segment, record.get("schema_version")))
                     yield record
-        except EOFError:
-            continue  # gzip stream ended early; what was read stands
+        except CUT_SHORT:
+            continue  # the compressed stream ended early; what was read stands
 
 
 def rows(root, sources=None):

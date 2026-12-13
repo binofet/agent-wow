@@ -829,6 +829,7 @@ local function decide_encounter(frame)
     if commands then command_action, command_status = commands.control_action(obs, frame, first_focus or out.focusGuid, control ~= nil and control ~= false,
         function(proposed)return not transient_tasks or transient_tasks.allow(task_view,obs,proposed,commands.explicit_control and commands.explicit_control(proposed)) end) end
     out.controlStatus = command_status
+    out.classStatus = classes.status and classes.status(obs) or nil
     if command_action then out.action,out.actionRequestId=command_action,command_action.requestId;return out end
     local function planned_control_action()
         if control and control.casterGuid == obs.selfGuid then
@@ -1057,6 +1058,9 @@ local function decide_encounter(frame)
         optional_buff_action=out.action
         return out
     end
+    local class_idle = not out.action and not out.focusGuid and not (task_view and task_view.hold) and
+        classes.idle and classes.idle(frame,obs,state.sequence,intent,following)
+    if class_idle then out.action=class_idle;return out end
     if not out.action and not out.focusGuid and movement and movement.idle_recovery and not (task_view and task_view.hold) then
         out.action = movement.idle_recovery(obs, state.sequence).action
         idle_recovery_action=out.action
