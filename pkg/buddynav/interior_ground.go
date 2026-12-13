@@ -20,6 +20,13 @@ func (p *planner) groundRoute(ctx context.Context, contains func(Point) bool, na
 	if alternate != nil {
 		return alternate, nil
 	}
+	alternate = crossLedgeWhereWalkable(ctx, start, dest, lip, func(q Point) (float32, bool) { return p.floorNear(ctx, q) }, ordinary)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if alternate != nil {
+		return alternate, nil
+	}
 	return nil, err
 }
 
