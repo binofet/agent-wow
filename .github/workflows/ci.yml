@@ -196,6 +196,11 @@ jobs:
         env:
           BUDDY_INVENTORY_PACKAGED_BINARY: ${{ runner.temp }}/buddy-inventory
           NATIVE_PARTITION: ${{ matrix.partition }}
+          # pkg/world tests load the whole Lua bundle under the 50 ms wall-clock
+          # session default and lose it at random on a shared runner. They check
+          # what Lua decides, not how fast the runner is. Other partitions keep
+          # the default because they hold the tests that pin it.
+          AGENT_WOW_LUA_SESSION_DEFAULT_EXECUTION_MS: ${{ matrix.partition == 'world' && '2000' || '' }}
         shell: bash
         run: |
           listed=$(go list ./...)
