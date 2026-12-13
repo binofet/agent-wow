@@ -24,7 +24,7 @@ return {on_event=function(e)if e.kind=='sample' then events=events+1 end return 
 func watchdogHost(t *testing.T) (*Manager, *SessionPolicy) {
 	t.Helper()
 	m := catalogManager(t, 4, "aw-4")
-	p, err := m.StartPolicy(context.Background(), watchdogPolicy)
+	p, err := m.StartPolicyWithOptions(context.Background(), watchdogPolicy, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
 	if err != nil {
 		t.Fatal(err)
 	}

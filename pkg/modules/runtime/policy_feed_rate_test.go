@@ -76,7 +76,7 @@ func newFeedRateRig(t *testing.T) *feedRateRig {
 		t.Fatal(err)
 	}
 	r.m.instances[inventoryModule].conn, r.m.instances[actionsModule].conn = conn, conn
-	if r.p, err = r.m.StartPolicy(context.Background(), feedRatePolicy); err != nil {
+	if r.p, err = r.m.StartPolicyWithOptions(context.Background(), feedRatePolicy, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.p.close(); r.m.cancel(); conn.Close() })
