@@ -160,6 +160,9 @@ type policyFeedHealth struct {
 	Method    string `json:"method"`
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
+	// NotDue marks a context feed the policy asked for less often and that
+	// was therefore not read on this cycle; Available then describes nothing.
+	NotDue bool `json:"notDue,omitempty"`
 }
 
 // Progress of the actual observation pump, distinct from the last successful
@@ -171,6 +174,7 @@ type policyObservationHealth struct {
 	Phase         string                `json:"phase"`
 	Clock         behavior.ClockReading `json:"clock"`
 	Feeds         []policyFeedHealth    `json:"feeds"`
+	FeedRates     map[string]any        `json:"feedRates,omitempty"`
 	Error         string                `json:"error,omitempty"`
 }
 
@@ -210,7 +214,23 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 		err      error
 	}
 	results := make(chan readResult, len(feeds))
+	// The decision feed is always read. A context feed is read when the
+	// policy's declared interval has passed, on the first tick of a VM, and,
+	// for the roll feed, whenever a roll press still awaits its receipt.
+	now, epoch := time.Now(), p.vm.Status().Epoch
+	due := make([]bool, len(feeds))
+	reads := 0
 	for i, feed := range feeds {
+		due[i] = i == len(feeds)-1 || p.feedRates.due(feed.phase, epoch, now) ||
+			feed.method == inventoryModule+".rolls" && p.manager.rollCustody(sid)
+		if due[i] {
+			reads++
+		}
+	}
+	for i, feed := range feeds {
+		if !due[i] {
+			continue
+		}
 		go func(i int, feed policyFeed) {
 			// A context read gets one observation interval, not a chain of
 			// thirty-second waits ahead of current combat. Capture on return,
@@ -231,12 +251,16 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 		}(i, feed)
 	}
 	var readError error
-	for range feeds {
+	for ; reads > 0; reads-- {
 		r := <-results
 		observations[r.index], events[r.index] = r.observed, r.event
 		readError = errors.Join(readError, r.err)
 	}
 	for i, feed := range feeds {
+		if !due[i] {
+			finished.Feeds = append(finished.Feeds, policyFeedHealth{Phase: feed.phase, Method: feed.method, NotDue: true})
+			continue
+		}
 		available := observations[i] != nil && observations[i]["available"] != false
 		reason, _ := observations[i]["unavailableReason"].(string)
 		finished.Feeds = append(finished.Feeds, policyFeedHealth{Phase: feed.phase, Method: feed.method, Available: available, Reason: reason})
@@ -266,23 +290,46 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 		p.beginTick(sid, visit)
 	}
 	sequences := make(map[string]any, len(feeds))
+	read, carried := make(map[string]bool, len(feeds)), []string(nil)
 	for i, feed := range feeds {
+		if !due[i] {
+			// Lua still holds the last delivery; name it so its own
+			// "is my copy the current one" checks keep their meaning.
+			if last := p.feedRates.carried(feed.phase); last != "" {
+				sequences[feed.phase] = last
+			}
+			carried = append(carried, feed.phase)
+			continue
+		}
 		sequence, err := p.enqueueCapturedObservation(ctx, events[i])
 		if err != nil {
 			return err
 		}
 		sequences[feed.phase] = strconv.FormatUint(sequence, 10)
+		read[feed.phase] = true
+		if i < len(feeds)-1 {
+			p.feedRates.delivered(feed.phase, sequences[feed.phase].(string), now)
+		}
 	}
+	rates := p.feedRates.view(feeds, read, now)
+	finished.FeedRates = rates
 	if primary.method == encounterObservationMethod {
 		ctx = context.WithValue(ctx, policyEncounterVisitKey{}, policyEncounterObservation{visit: visit, sequence: sequences[phase].(string)})
 	}
 	if p.recording != nil && primary.method == encounterObservationMethod {
 		ctx = context.WithValue(ctx, policyTickKey{}, &policyTick{cycle: p.observationCycle.Load(), sessionID: sid, visit: visit,
-			observation: observations[len(observations)-1], sequences: sequences})
+			observation: observations[len(observations)-1], sequences: sequences, carried: carried})
 	}
-	_, _, err := p.step(ctx, map[string]any{
-		"kind": phase, "observationSequence": sequences[phase], "observationSequences": sequences,
-	}, nil, asynchronous)
+	input := map[string]any{"kind": phase, "observationSequence": sequences[phase], "observationSequences": sequences}
+	if len(feeds) > 1 {
+		// Each context feed's interval, whether it was read for this frame and
+		// its age, plus anything about the last declaration that was adjusted.
+		input["observationFeeds"] = rates
+	}
+	output, _, err := p.step(ctx, input, nil, asynchronous)
+	if err == nil && output != nil {
+		p.feedRates.declare(output, feeds)
+	}
 	return err
 }
 
