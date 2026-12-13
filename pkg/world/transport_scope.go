@@ -462,9 +462,10 @@ func (e *engine) publishTransportScope() {
 		e.s.bodyUpdates.signal()
 	}
 	e.s.transportScopeSnapshot = e.transport.snapshot()
-	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0
-	e.s.bodyUpdates.canFlyPending = len(e.canFly.pending) != 0
-	e.s.bodyUpdates.waterWalkPending = len(e.waterWalk.pending) != 0
+	// A released latch no longer fences gameplay; its order stays queued.
+	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0 && !e.latches.rate.released
+	e.s.bodyUpdates.canFlyPending = len(e.canFly.pending) != 0 && !e.latches.canFly.released
+	e.s.bodyUpdates.waterWalkPending = len(e.waterWalk.pending) != 0 && !e.latches.waterWalk.released
 	if e.s.ownMovementReportSnapshot != e.ownMovementReport {
 		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject, e.s.bodyUpdates.settledChannel = 0, 0, 0
 		e.s.bodyUpdates.settledStun, e.s.bodyUpdates.rootPosition, e.s.bodyUpdates.rootPositionRevision, e.s.bodyUpdates.settledPosture = 0, 0, 0, 0
