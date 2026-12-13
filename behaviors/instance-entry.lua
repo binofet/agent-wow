@@ -1,7 +1,8 @@
 -- An explicit owner destination is intent, never an owner-location witness.
 -- This frame belongs to encounter-tasks' existing checkpoint/action ledger.
 local pi=3.141592653589793
-local M={tuning={lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25}}
+local M={tuning={lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
+    unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2}}
 local function finite(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function uint(n) return finite(n) and n>=0 and n<=4294967295 and n==math.floor(n) end
 local function ident(s,zero)
@@ -461,6 +462,13 @@ local function cleanup(task,obs)
     if not task.token then return nil,true end
     local checked=task.cleanupStatus
     if not checked or checked.visitId~=obs.visitId then
+        -- A cancelled or superseded task whose cleanup read went unanswered
+        -- twice retires with that fact recorded. Its lease is left exactly as
+        -- it is: nothing is released on a guess, and nothing waits forever.
+        if (task.finishing=="canceled" or task.finishing=="superseded") and
+           (task.cleanupUnanswered or 0)>=M.tuning.unanswered_cleanup_reads then
+            task.cleanupUnreconciled="status_read_unanswered";return nil,true
+        end
         task.cleanupRead=true
         return request(task,obs,"instance_entry_status"),false
     end
@@ -650,6 +658,24 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         task.history[#task.history+1]={operation=read,abandoned="read_visit_ended_without_reply",observedVisit=obs.visitId}
         task.operation=nil
     end
+    -- The same holds on the current visit once the host has had nothing
+    -- pending for a bounded time: the reply is not coming. Live 2026-12-13
+    -- 09:41 a cancelled go_to sat in waiting_for_instance_entry_status until
+    -- the client was restarted; cancel could not clear it because the cleanup
+    -- read itself was the unanswered operation.
+    read=task.operation
+    if read and (read.capability=="area_trigger_observation" or read.capability=="instance_entry_status" or
+       read.capability=="area_trigger_reference") and type(frame.pending)=="table" and next(frame.pending)==nil then
+        local now=type(frame.clock)=="table" and tonumber(frame.clock.monotonicMs)
+        read.quietSteps=(read.quietSteps or 0)+1
+        if now and not read.quietSinceMs then read.quietSinceMs=now end
+        if now and read.quietSinceMs and now-read.quietSinceMs>=M.tuning.unanswered_read_ms or
+           not now and read.quietSteps>=M.tuning.unanswered_read_steps then
+            task.history[#task.history+1]={operation=read,abandoned="read_unanswered_with_nothing_pending",observedVisit=obs.visitId}
+            if read.cleanup then task.cleanupUnanswered=(task.cleanupUnanswered or 0)+1 end
+            task.operation=nil
+        end
+    elseif read then read.quietSteps,read.quietSinceMs=nil,nil end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
     if task.kind=="go_to" then return coordinate_step(task,obs,self,sequence,in_combat,can_act) end
