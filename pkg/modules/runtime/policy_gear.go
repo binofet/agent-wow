@@ -1,6 +1,7 @@
 package modrt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strconv"
@@ -24,6 +25,54 @@ func (p *SessionPolicy) gearDecision(ctx context.Context, input map[string]any) 
 	return p.readonlyExportDecision(ctx, current, func() bool { return p.gearEvaluation.Load() == current }, input)
 }
 
+// gearStateCacheEntry retains the last accepted decoration of one undecorated
+// inventory state under one published gear evaluator. It is served again only
+// while the undecorated bytes, the published evaluator and the session binding
+// are unchanged and every read-only fence still holds. Any evaluation error
+// clears it, so a failed export is never replayed as an older success.
+type gearStateCacheEntry struct {
+	sessionID     string
+	characterGUID string
+	evaluator     *policyFollowFallback
+	undecorated   []byte
+	decorated     []byte
+}
+
+// serveGearStateCache refills result from the retained decoration when the
+// undecorated state is byte-for-byte identical and the same evaluator is still
+// published for the same session and body. Callers must have run the identity
+// checks and host.observe first; this re-checks the evaluator publication and
+// the VM, context and lifetime fences the live evaluation path enforces.
+func (p *SessionPolicy) serveGearStateCache(ctx context.Context, catalog SessionCatalog, undecorated []byte, result proto.Message) bool {
+	entry := p.gearStateCache.Load()
+	if entry == nil || entry.evaluator != p.gearEvaluation.Load() {
+		return false
+	}
+	if entry.sessionID != catalog.SessionID || entry.characterGUID != catalog.CharacterGUID {
+		return false
+	}
+	if !bytes.Equal(entry.undecorated, undecorated) {
+		return false
+	}
+	if err := ctx.Err(); err != nil {
+		return false
+	}
+	if p.lifetime != nil && p.lifetime.Err() != nil {
+		return false
+	}
+	if !entry.evaluator.available {
+		return false
+	}
+	vmStatus := p.vm.Status()
+	if vmStatus.Closed || vmStatus.Swapping || vmStatus.Revision != entry.evaluator.revision {
+		return false
+	}
+	if err := proto.Unmarshal(entry.decorated, result); err != nil {
+		return false
+	}
+	return true
+}
+
 // Compatibility projection is the current accepted Lua export, never a Go
 // comparison. An unavailable evaluator leaves raw facts readable and explicit.
 func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result proto.Message) {
@@ -31,7 +80,10 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 		return
 	}
 	state := &inventoryv1.State{}
-	raw, err := proto.Marshal(result)
+	// The cache key must be stable across calls for an equal state, so marshal
+	// deterministically (map entries sorted by key). Plain proto.Marshal
+	// randomizes map order, which would defeat the byte-identity check below.
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(result)
 	if err != nil || proto.Unmarshal(raw, state) != nil || state.GearContext == nil {
 		return
 	}
@@ -41,13 +93,20 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 	if host == nil {
 		return
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil || state.SessionId != catalog.SessionID || strconv.FormatUint(state.SelfGuid, 10) != catalog.CharacterGUID || host.body != catalog.CharacterGUID {
 		return
 	}
 	if _, err = host.observe(ctx, catalog.SessionID, catalog.CharacterGUID); err != nil {
 		return
 	}
+	// A resting companion polls the same unchanged inventory state. Reuse the
+	// accepted decoration only while the undecorated bytes and the published
+	// evaluator are identical; every live fence is re-checked before serving.
+	if host.serveGearStateCache(ctx, catalog, raw, result) {
+		return
+	}
+	evaluator := host.gearEvaluation.Load()
 	encoded, err := protojson.Marshal(state)
 	if err != nil {
 		return
@@ -58,6 +117,8 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 	}
 	available, revision, decision, err := host.gearDecision(ctx, map[string]any{"inventory": input})
 	if !available || err != nil {
+		// A failed export must never be replayed as an older success.
+		host.gearStateCache.Store(nil)
 		state.GearContext.PolicyError = "current_gear_policy_export_unavailable"
 		if err != nil {
 			state.GearContext.PolicyError = err.Error()
@@ -99,6 +160,13 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 	encoded, err = proto.Marshal(state)
 	if err == nil {
 		_ = proto.Unmarshal(encoded, result)
+		// Retain this decoration only while the evaluator that produced it is
+		// still the published one, so a concurrent reload can never key a stale
+		// decision under the replacement.
+		if host.gearEvaluation.Load() == evaluator {
+			host.gearStateCache.Store(&gearStateCacheEntry{sessionID: catalog.SessionID, characterGUID: catalog.CharacterGUID,
+				evaluator: evaluator, undecorated: raw, decorated: encoded})
+		}
 	}
 }
 func sameJSONItemRef(a, b map[string]any) bool {
@@ -153,7 +221,7 @@ func (m *Manager) resolveLegacyGearComparison(ctx context.Context, inst *instanc
 	if err = m.invoke(ctx, internalCall, "session-policy", "buddy-inventory", inst, method, &emptypb.Empty{}, state); err != nil {
 		return nil, err
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return nil, err
 	}

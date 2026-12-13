@@ -47,7 +47,7 @@ func (m *Manager) editPolicy(ctx context.Context, full string, params json.RawMe
 		(request.Source != nil && request.UseBuiltin) {
 		return fault(-32602, status.Error(codes.InvalidArgument, "explicit body identity and, for reload, source and expected revision are required"))
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return fault(-32000, err)
 	}
