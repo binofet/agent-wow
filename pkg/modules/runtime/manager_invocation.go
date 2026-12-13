@@ -173,7 +173,7 @@ func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv
 func (m *Manager) invoke(ctx context.Context, kind callKind, caller, name string, inst *instance, md moddisc.Method, req, result proto.Message, opts ...grpc.CallOption) (err error) {
 	started := time.Now()
 	defer func() {
-		m.logger.Debug("module call", "caller", caller, "module", name, "method", md.Path(), "duration", time.Since(started), "status", status.Code(err).String())
+		m.logCall(caller, name, md.Path(), time.Since(started), err)
 	}()
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
