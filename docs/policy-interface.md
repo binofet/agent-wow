@@ -694,6 +694,7 @@ that acted in `source`, and a `shadow` record keeps the other one:
 | `superseded` | Lua's action, replaced by the network's | network |
 | `abstained` | the network answered `null` | Lua |
 | `timeout`, `disconnected` | no answer inside the deadline | Lua |
+| `fenced` | Lua's proposal could not be closed in the ledger, so nothing was replaced | Lua |
 | `late` | the answer that arrived after its deadline; never sent | Lua |
 | `invalid` | the answer was not an action | Lua |
 | `unmappable` | the action names a free slot or something with no actuator | Lua |
@@ -708,9 +709,16 @@ Limits of control today, each visible in the record and none silent:
 - When the network's action is a movement, Lua's `followFormation` and
   `portalCatchup` outputs are not renewed that tick, so two movers do not
   fight. When it is not, they stand.
-- Lua still runs every tick and receives the outcome of actions it did not
-  choose. A Lua policy that tracks its own presses will see presses it did
-  not make.
+- Lua still runs every tick, and its ledger stays true. When its own
+  proposal is replaced it receives a `not_dispatched` receipt for it
+  (`admissionPhase: superseded_by_attached_policy`, `transport_written:
+  false`) before the network's action is reserved under a ledger ID of its
+  own; the receipts of that action reach Lua like any other. The superseded
+  ID is on the tick's `shadow` record. A Lua policy that advances its state
+  from receipts, as the session contract asks, stays correct. One that assumes
+  a proposal was sent because it proposed it does not, and one that matches
+  receipts to its own request IDs will see receipts for actions it never
+  proposed.
 - An owner's stop, logout or pause applies as before. The switch is per
   process: restarting without `--policy-act-mode control` returns the body to
   Lua.

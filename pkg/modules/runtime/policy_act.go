@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -44,8 +45,10 @@ type networkAnswer struct {
 	dropped []string
 	latency time.Duration
 	used    bool
-	// lua is the Lua decision's own action when the network's replaced it.
-	lua map[string]any
+	// lua is the Lua decision's own action when the network's replaced it,
+	// and superseded the ledger ID under which Lua was told it was not sent.
+	lua        map[string]any
+	superseded string
 }
 
 // SetPolicyAct attaches a policy socket to the policy started afterwards. It
@@ -138,7 +141,6 @@ func (p *SessionPolicy) consultNetwork(ctx context.Context, decision *behavior.D
 		answer.status, answer.err = "unmappable", err.Error()
 		return
 	}
-	answer.status, answer.used = "answered", true
 	answer.lua, _ = decision.Output["action"].(map[string]any)
 	output := maps.Clone(decision.Output)
 	if output == nil {
@@ -156,7 +158,37 @@ func (p *SessionPolicy) consultNetwork(ctx context.Context, decision *behavior.D
 			delete(output, "portalCatchup")
 		}
 	}
-	decision.Output = output
+	// Lua's ledger must stay true. Its own proposal, if it made one, is
+	// closed as not sent before the network's action takes a ticket of its
+	// own; Lua receives that receipt and, later, the receipts of the action
+	// that was sent in its place.
+	if answer.lua != nil {
+		id, err := p.vm.RejectAction(*decision)
+		if err != nil {
+			answer.status, answer.err = "fenced", err.Error()
+			return
+		}
+		capability, _ := answer.lua["capability"].(string)
+		answer.superseded = strconv.FormatUint(id, 10)
+		p.rejectedReceipt = &behavior.ActionReceipt{SessionID: p.vm.Status().SessionID, ActionID: id, Outcome: behavior.ActionNotDispatched, NeverDispatched: true,
+			Payload: map[string]any{"capability": capability, "admissionPhase": "superseded_by_attached_policy", "admissionRejected": true,
+				"transport_written": false, "supersededBy": answer.source}}
+	}
+	answer.status, answer.used = "answered", true
+	if lowered == nil {
+		decision.Output = output
+		return
+	}
+	admitted, err := p.vm.AdmitSubstitute(*decision, output)
+	if err != nil {
+		// Nothing is sent this tick; the row says so.
+		delete(output, "action")
+		decision.Output = output
+		answer.err = "substitute not admitted: " + err.Error()
+		answer.dropped = append(answer.dropped, "action")
+		return
+	}
+	*decision = admitted
 }
 
 // recordShadow writes the action of whichever policy did not act this tick.
@@ -185,7 +217,8 @@ func (p *SessionPolicy) recordShadow(r *policyRecording, tick *policyTick, obser
 		for _, slot := range slots {
 			r.recorder.Write(slot)
 		}
-		shadow = policyrecord.Shadow{T: "shadow", Tick: tick.cycle, Source: lua, Status: "superseded", Act: &canonical, LatencyMs: shadow.LatencyMs}
+		shadow = policyrecord.Shadow{T: "shadow", Tick: tick.cycle, Source: lua, Status: "superseded", Act: &canonical, LatencyMs: shadow.LatencyMs,
+			ActionID: answer.superseded, Error: answer.err}
 	}
 	r.recorder.Write(shadow)
 }
