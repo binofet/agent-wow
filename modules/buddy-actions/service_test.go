@@ -34,6 +34,7 @@ type fakeSession struct {
 	world                             *worldv1.SnapshotResponse
 	party                             *partyv1.StateResponse
 	packets                           []*modv1.SendPacketRequest
+	plainAreaTrigger                  bool
 	clock                             uint32
 	onClock                           func()
 	lookupCreatures                   map[uint64]*worldv1.CreatureState

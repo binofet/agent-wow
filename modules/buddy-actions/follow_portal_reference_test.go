@@ -84,7 +84,8 @@ func (f *fakeSession) validateSyntheticPortalScope(r *modv1.SendPacketRequest) e
 	if r.Opcode == opcode.MSGMoveStop && r.TransportScope != nil && !proto.Equal(r.TransportScope, f.portalCoreScope) {
 		return modcb.PacketNotDispatchedError("synthetic portal STOP scope superseded before transport")
 	}
-	if r.Opcode == opcode.CMSGAreatrigger && (r.TransportScope == nil || f.ownMovementReport == nil ||
+	// The real host admits an unscoped notice; portal tests demand the scope their paths must carry.
+	if r.Opcode == opcode.CMSGAreatrigger && !f.plainAreaTrigger && (r.TransportScope == nil || f.ownMovementReport == nil ||
 		!proto.Equal(r.TransportScope, f.ownMovementReport.TransportScope) || !proto.Equal(r.TransportScope, f.portalCoreScope)) {
 		return modcb.PacketNotDispatchedError("synthetic current portal report scope required")
 	}
