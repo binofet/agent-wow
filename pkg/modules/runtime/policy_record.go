@@ -32,6 +32,7 @@ type policyTick struct {
 	visit       uint64
 	observation map[string]any // primary encounter observation
 	sequences   map[string]any
+	carried     []string // context feeds not read this tick; their sequence is the last delivery
 
 	// Set once per tick by prepareTick.
 	canonical *policyrecord.Observation
@@ -363,7 +364,7 @@ func (p *SessionPolicy) recordTick(ctx context.Context, decision behavior.Decisi
 		canonical.Move.Intent = &policyrecord.Intent{Kind: "follow"}
 	}
 	row := &policyrecord.Row{T: "row", Tick: tick.cycle, TMs: tMs, UnixMs: decision.Clock.UnixMs, Source: "lua:" + status.Revision,
-		Obs: observation, Act: canonical, ActionID: actionID, Seqs: tick.sequences, Clock: decision.Clock, HostCalls: r.hostCalls}
+		Obs: observation, Act: canonical, ActionID: actionID, Seqs: tick.sequences, Carried: tick.carried, Clock: decision.Clock, HostCalls: r.hostCalls}
 	r.hostCalls = nil
 	if tick.net != nil && tick.net.used {
 		// A network chose this tick's action; Lua's own is kept as a shadow.
