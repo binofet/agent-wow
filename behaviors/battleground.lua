@@ -34,7 +34,7 @@ end
 -- thresholds come from the goal, so tuning needs no harness change.
 local match_methods = {
     cast = "buddy-actions.cast_spell", use = "buddy-actions.use_game_object",
-    release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
+    capture = "buddy-actions.press_area_trigger", release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
     lease = "buddy-actions.acquire_interaction", travel = "buddy-actions.travel_to",
     unlease = "buddy-actions.release_interaction",
 }
@@ -270,9 +270,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
     if carrying and type(p.capturePoint) == "table" then
         local point = {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "carrying_flag_home") end
-        -- The capture itself is the realm's answer to an area-trigger notice,
-        -- which this harness cannot yet send for battleground triggers.
-        return tasks.await(context, "at_capture_point_area_trigger_press_unavailable")
+        -- The capture is the realm's answer to an area-trigger notice. Whether
+        -- our own flag is home, and so whether it counts, is the realm's call.
+        if num(p.captureTrigger) == nil then return tasks.await(context, "at_capture_point_no_trigger_in_goal") end
+        if d.captureAt and now - d.captureAt < again then return tasks.await(context, "capturing_flag") end
+        if not d.lease then d.captureAt = now end
+        return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
+            requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
     end
     if nearest then return walk(nearest.unit, "closing_on_enemy") end
     if type(p.rallyPoint) == "table" then
