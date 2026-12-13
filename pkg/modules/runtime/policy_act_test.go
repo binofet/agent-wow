@@ -2,6 +2,7 @@ package modrt
 
 import (
 	"context"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ func policyActRig(t *testing.T, mode string, deadline time.Duration, policy poli
 	return policyActRigSource(t, policyActLua, mode, deadline, policy)
 }
 
-func policyActRigSource(t *testing.T, source, mode string, deadline time.Duration, policy policyact.Policy) (*SessionPolicy, string, func()) {
+func policyActRigSource(t *testing.T, source, mode string, deadline time.Duration, policy policyact.Policy, observe ...func(*actionsv1.EncounterObservationResponse)) (*SessionPolicy, string, func()) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	registry, err := moddisc.Load(filepath.Join("..", "..", "..", "modules"))
@@ -50,7 +51,7 @@ func policyActRigSource(t *testing.T, source, mode string, deadline time.Duratio
 	m.session.Identity = modsession.Identity{CharacterGUID: 4}
 	conn, err := grpc.NewClient("passthrough:///act", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithUnaryInterceptor(func(_ context.Context, method string, _, reply any, _ *grpc.ClientConn, _ grpc.UnaryInvoker, _ ...grpc.CallOption) error {
 		if method == actionsv1.BuddyActions_EncounterObservation_FullMethodName {
-			mergeLivenessReply(reply, &actionsv1.EncounterObservationResponse{SessionId: "act", SelfGuid: 4, VisitId: 7, HostRequested: proto.Bool(true),
+			observed := &actionsv1.EncounterObservationResponse{SessionId: "act", SelfGuid: 4, VisitId: 7, HostRequested: proto.Bool(true),
 				MapId: proto.Uint32(429), SpellbookKnown: true, NearbyCreaturesComplete: true,
 				Players: map[string]*actionsv1.EncounterPlayer{
 					"4": {Guid: 4, Present: true, HealthKnown: true, Health: 900, MaxHealth: 1000, PositionKnown: true, X: 10, Y: 20, Z: 3},
@@ -61,7 +62,11 @@ func policyActRigSource(t *testing.T, source, mode string, deadline time.Duratio
 				},
 				Spells:     map[string]*actionsv1.EncounterSpell{"133": {Known: true, Ready: true}, "116": {Known: true}},
 				Navigation: &actionsv1.NavigationObservation{OwnerGuid: 3},
-			})
+			}
+			for _, change := range observe {
+				change(observed)
+			}
+			mergeLivenessReply(reply, observed)
 		}
 		return nil
 	}))
@@ -440,6 +445,150 @@ func TestPolicyActControlTellsLuaWhatWasSent(t *testing.T) {
 	}
 	report, err := policyrecord.Validate(root)
 	if err != nil || len(report.Problems) != 0 || report.Outcomes["accepted"] != 3 {
+		t.Fatal(report.Problems, report.Outcomes, err)
+	}
+}
+
+// The control-mode Lua session proposes no presses, so the attached policy
+// never replaces one of its proposals; it decides, tick by tick, whether the
+// attached policy may act at all. This runs the real bundle through the Lua
+// host: the attached policy attacks on every tick it is asked.
+func TestControlSessionLetsTheAttachedPolicyActAndHoldsItOnOwnerWord(t *testing.T) {
+	bundle, err := exec.Command("python3", "-B", filepath.Join("..", "..", "..", "dev", "encounter-bundle"), "--control").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	creature := 2
+	var dead, recovering atomic.Bool
+	alive, notAlive := true, false
+	p, root, stop := policyActRigSource(t, string(bundle), policyact.ModeControl, 2*time.Second, policyact.Policy{Source: "nn:test", New: func(policyact.Hello) func(policyact.Obs) *policyrecord.Action {
+		return func(policyact.Obs) *policyrecord.Action {
+			return &policyrecord.Action{Button: policyrecord.Button{Kind: "attack"}, Target: policyrecord.Target{Kind: "unit", Slot: &creature}}
+		}
+	}}, func(observed *actionsv1.EncounterObservationResponse) {
+		self := observed.Players["4"]
+		self.AliveKnown, self.Alive = true, &alive
+		self.MapKnown, self.MapId, self.MovementKnown = true, proto.Uint32(429), true
+		// The owner stands 40 yards off and the body is asked to follow.
+		observed.Navigation = &actionsv1.NavigationObservation{OwnerGuid: 3, Following: true, FollowFormationSupported: true,
+			GroundNavigationConfigured: true, FollowRevision: 1, FollowOwner: &actionsv1.EncounterPlayer{Guid: 3, Present: true,
+				AliveKnown: true, Alive: &alive, PositionKnown: true, X: 10, Y: 60, Z: 3, MapKnown: true, MapId: proto.Uint32(429), MovementKnown: true, PositionRevision: 5}}
+		if dead.Load() {
+			self.Alive = &notAlive
+		}
+		if recovering.Load() {
+			observed.Interaction = &actionsv1.InteractionObservation{Owner: "recovery", Token: "t"}
+		}
+	})
+	defer stop()
+	var sent []string
+	resolve := func(action map[string]any) (PolicyDispatch, error) {
+		capability, _ := action["capability"].(string)
+		return PolicyDispatch{Module: actionsModule, Send: func(context.Context) (behavior.ActionOutcome, map[string]any) {
+			sent = append(sent, capability)
+			return behavior.ActionConfirmed, map[string]any{"phase": "synthetic_confirmed"}
+		}}, nil
+	}
+	ctx := context.Background()
+	cycle := uint64(0)
+	tick := func() {
+		t.Helper()
+		cycle++
+		observed, err := p.manager.readPolicyObservation(ctx, "act", encounterObservationMethod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.beginTick("act", 7)
+		sequence, err := p.Enqueue(behavior.Event{Kind: "encounter_observation", Value: observed})
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := strconv.FormatUint(sequence, 10)
+		at := context.WithValue(ctx, policyTickKey{}, &policyTick{cycle: cycle, sessionID: "act", visit: 7, observation: observed, sequences: map[string]any{"encounter": text}})
+		at = context.WithValue(at, policyEncounterVisitKey{}, policyEncounterObservation{visit: 7, sequence: text})
+		if _, _, err = p.step(at, map[string]any{"kind": "encounter", "observationSequence": text}, resolve, false); err != nil {
+			t.Fatal(cycle, err)
+		}
+	}
+	command := func(mode string) {
+		t.Helper()
+		if _, err := p.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"task": "attached_policy", "mode": mode}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick() // 1 run: the attached policy acts
+	tick() // 2
+	command("hold")
+	tick() // 3 held by the owner
+	command("sideways")
+	tick() // 4 an unknown mode changes nothing: still held
+	command("run")
+	tick() // 5 acts again
+	dead.Store(true)
+	tick() // 6 a dead body is not pressed on
+	dead.Store(false)
+	recovering.Store(true)
+	tick() // 7 an operator recovery hold
+	recovering.Store(false)
+	command("stop")
+	tick() // 8 stopped
+	// A reload keeps the owner's word.
+	state, err := p.vm.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := state.Checkpoint["data"].(map[string]any)
+	if control, _ := data["control"].(map[string]any); control["mode"] != "stop" {
+		t.Fatalf("exported state %v", state.Checkpoint)
+	}
+	p.close()
+
+	if len(sent) != 3 {
+		t.Fatal("sent", sent)
+	}
+	for _, capability := range sent {
+		if capability != "melee_start" {
+			t.Fatal("sent", sent)
+		}
+	}
+	rows, shadows := rowsAndShadows(t, root)
+	if len(rows) != 8 {
+		t.Fatal("rows", len(rows))
+	}
+	status, reason := map[any]string{}, map[any]string{}
+	for _, shadow := range shadows {
+		// A used answer always leaves Lua's side as a "superseded" shadow;
+		// only one with a ledger ID means a Lua proposal was closed unsent.
+		if shadow["action_id"] != nil {
+			t.Fatal("the control session had a proposal replaced", shadow)
+		}
+		status[shadow["tick"]], _ = shadow["status"].(string)
+		reason[shadow["tick"]], _ = shadow["reason"].(string)
+	}
+	want := []struct{ source, status, reason string }{
+		{"nn:", "superseded", ""}, {"nn:", "superseded", ""}, {"lua:", "held", "owner_hold"}, {"lua:", "held", "owner_hold"},
+		{"nn:", "superseded", ""}, {"lua:", "held", "dead"}, {"lua:", "held", "operator_recovery"}, {"lua:", "held", "owner_stop"},
+	}
+	for i, expected := range want {
+		source, _ := rows[i]["source"].(string)
+		if !strings.HasPrefix(source, expected.source) || status[rows[i]["tick"]] != expected.status || reason[rows[i]["tick"]] != expected.reason {
+			t.Errorf("tick %d: source %q shadow %q reason %q, want %+v", i+1, source, status[rows[i]["tick"]], reason[rows[i]["tick"]], expected)
+		}
+	}
+	// Following is this session's: it stands while the attached policy
+	// presses and while the owner holds it, and not for a dead, recovering
+	// or stopped body.
+	for i, row := range rows {
+		act, _ := row["act"].(map[string]any)
+		move, _ := act["move"].(map[string]any)
+		standing, _ := move["standing"].([]any)
+		following := len(standing) == 1 && standing[0] == "follow_formation"
+		if following != (i < 5) {
+			t.Errorf("tick %d: standing %v", i+1, move["standing"])
+		}
+	}
+	// Nothing Lua proposed was ever reported unsent, and nothing is pending.
+	if report, err := policyrecord.Validate(root); err != nil || len(report.Problems) != 0 || report.Outcomes["accepted"] != 3 || report.Outcomes["not_sent"] != 0 {
 		t.Fatal(report.Problems, report.Outcomes, err)
 	}
 }
