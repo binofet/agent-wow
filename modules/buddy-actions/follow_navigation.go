@@ -436,6 +436,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		f.path = nil
 		f.nextPlanAt = now.Add(750 * time.Millisecond)
 		planCtx, cancel := context.WithTimeout(ctx, s.followPlanBudget(s.followPortal.movementInProgress))
+		planCtx, facts := withRouteFacts(planCtx)
 		path, arrival, arrivalStop, ownerArrival, err := s.formationNavigationPath(planCtx, target, stopDistance, ownerFallback...)
 		if transit != nil && transit.prefix && err == nil && !transit.clear(path) {
 			err = errors.New("approach prefix route enters a requested creature clearance")
@@ -469,7 +470,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 			playerPosition(s.lastWorld.Owner) == ownerFallback[0] {
 			// Geometry only: the observed owner, receiving visit, next body revision
 			// and current movement writer are checked again on the ordinary leg below.
-			points, accessErr := buddynav.PlanMapWithGroundAccessContext(planCtx, s.navDataDir, s.posMap, surfacePoint(s.pos), surfacePoint(target))
+			points, accessErr := planWithRouteFacts(planCtx, func(ctx context.Context) ([]buddynav.Point, error) {
+				return buddynav.PlanMapWithGroundAccessContext(ctx, s.navDataDir, s.posMap, surfacePoint(s.pos), surfacePoint(target))
+			})
 			if accessErr != nil {
 				err = errors.Join(err, accessErr)
 			} else if !followAtTarget(surfacePosition(points[len(points)-1], 0), target, stopDistance) {
@@ -489,7 +492,7 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 			// sampled physical leg may enter the normal movement writer.
 			path, err = s.planLegPath(planCtx, s.navDataDir, s.posMap, s.pos, target)
 			if err == nil {
-				if _, valid := validRouteLeg(path, s.pos, target); !valid {
+				if _, valid := validRouteLeg(path, s.pos, target, facts.adjusted()); !valid {
 					err = errors.New("follow planner returned invalid physical leg")
 				} else if !transit.clear(path) {
 					err = errors.New("transit leg enters a requested creature clearance")
@@ -551,9 +554,9 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		}
 		validCached = true
 		s.state.NavAvailable = true
-		s.state.NavReason = "client_ground_navmesh"
+		s.state.NavReason = facts.label("client_ground_navmesh")
 		if groundAccess {
-			s.state.NavReason = "client_ground_navmesh_with_endpoint_access"
+			s.state.NavReason = facts.label("client_ground_navmesh_with_endpoint_access")
 		}
 		f.lastError = ""
 	}

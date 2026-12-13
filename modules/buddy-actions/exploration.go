@@ -222,6 +222,7 @@ func (s *Service) travelToOnce(ctx context.Context, r *actionsv1.TravelToRequest
 	regions := s.routeClearances(call, s.lastWorld)
 	s.mu.Unlock()
 	var mixed *swimFollowRoute
+	call, facts := withRouteFacts(call)
 	path, planErr := s.mapNavigationPath(call, root, mapID, from, to)
 	if planErr == nil {
 		path, planErr = routeAroundCreatures(call, root, mapID, path, regions, true)
@@ -301,7 +302,7 @@ func (s *Service) travelToOnce(ctx context.Context, r *actionsv1.TravelToRequest
 		call = context.WithValue(scoped, idleMotionScopeKey{}, motion)
 		ctx = context.WithValue(ctx, idleMotionScopeKey{}, motion)
 	}
-	s.state.NavAvailable, s.state.NavReason = true, "client_navmesh_route_verified"
+	s.state.NavAvailable, s.state.NavReason = true, facts.label("client_navmesh_route_verified")
 	s.mu.Unlock()
 	expected, index := from, 0
 	for step := 0; step < 150; step++ {

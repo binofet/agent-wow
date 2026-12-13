@@ -127,10 +127,16 @@ func planLegRangeModeContext(ctx context.Context, dataDir string, mapID uint32, 
 	}
 	p.query = guide
 	defer func() { p.query = normal }()
+	// A leg that depends on a reported fallback is checked against the
+	// fallback's own bounds instead of the one-step rule.
+	adjusted := false
+	ctx = context.WithValue(ctx, adjustedLegKey{}, &adjusted)
 	physical := func(goal Point) ([]Point, error) {
 		p.query = normal
 		defer func() { p.query = guide }()
-		return p.groundRoute(ctx, w.contains, fmt.Sprintf("map %d recovery tile window", mapID), start, goal)
+		path, err := p.groundRoute(ctx, w.contains, fmt.Sprintf("map %d recovery tile window", mapID), start, goal)
+		adjusted = adjusted || err == nil && p.adjusted
+		return path, err
 	}
 	points, err = recoveryLegMode(ctx, p, w, start, destination, physical, allowPartial)
 	var ledge *physicalDiscontinuity
@@ -173,7 +179,7 @@ func planRangeDetour(ctx context.Context, w mapWindow, start, corpse Point, arri
 		if ctx.Err() != nil {
 			return nil
 		}
-		if err == nil && validRecoveryLeg(path, w, start, goal, corpse) &&
+		if err == nil && validRecoveryLeg(path, w, start, goal, corpse, legAdjusted(ctx)) &&
 			distance(path[len(path)-1], corpse) <= arrival {
 			return path
 		}
@@ -274,7 +280,7 @@ func recoveryLegMode(ctx context.Context, p *planner, w mapWindow, start, corpse
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err == nil && validRecoveryLeg(path, w, start, goal, corpse) {
+		if err == nil && validRecoveryLeg(path, w, start, goal, corpse, legAdjusted(ctx)) {
 			if partial {
 				return path, &PartialGuidance{}
 			}
@@ -311,7 +317,15 @@ func recoveryCorridorPoint(p *planner, raw []Point, budget float64) (Point, erro
 	return Point{}, errors.New("recovery corridor has no progressing waypoint")
 }
 
-func validRecoveryLeg(path []Point, w mapWindow, start, goal, corpse Point) bool {
+type adjustedLegKey struct{}
+
+func legAdjusted(ctx context.Context) bool {
+	adjusted, _ := ctx.Value(adjustedLegKey{}).(*bool)
+	return adjusted != nil && *adjusted
+}
+
+func validRecoveryLeg(path []Point, w mapWindow, start, goal, corpse Point, adjusted ...bool) bool {
+	relaxed := len(adjusted) != 0 && adjusted[0]
 	if len(path) < 2 || len(path) > MaxPoints || distance(path[0], start) > EndpointTolerance || distance(path[len(path)-1], goal) > EndpointTolerance {
 		return false
 	}
@@ -327,7 +341,11 @@ func validRecoveryLeg(path []Point, w mapWindow, start, goal, corpse Point) bool
 			step := distance(path[i-1], q)
 			// A step up of more than a yard is a ledge; a walk-off drop the
 			// sampler already accepted is not.
-			if step > 2 || q.Z-path[i-1].Z > 1 || path[i-1].Z-q.Z > MaxWalkOffDrop {
+			if relaxed {
+				if path[i-1].Z-q.Z > MaxUnverifiedDrop {
+					return false
+				}
+			} else if step > 2 || q.Z-path[i-1].Z > 1 || path[i-1].Z-q.Z > MaxWalkOffDrop {
 				return false
 			}
 			length += step

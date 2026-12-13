@@ -14,7 +14,9 @@ import (
 )
 
 func planLegNavigation(ctx context.Context, root string, mapID uint32, from, to position) ([]position, error) {
-	points, err := buddynav.PlanLegProgressContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: to.x, Y: to.y, Z: to.z})
+	points, err := planWithRouteFacts(ctx, func(ctx context.Context) ([]buddynav.Point, error) {
+		return buddynav.PlanLegProgressContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: to.x, Y: to.y, Z: to.z})
+	})
 	var incomplete *buddynav.PartialGuidance
 	if err != nil && !errors.As(err, &incomplete) {
 		return nil, err
@@ -88,6 +90,7 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	if planner == nil {
 		return nil, status.Error(codes.FailedPrecondition, "route planner unavailable")
 	}
+	ctx, facts := withRouteFacts(ctx)
 	path, err := planner(ctx, root, mapID, from, goal)
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
@@ -104,7 +107,7 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	if incomplete != nil {
 		guidance = "partial_corridor"
 	}
-	length, valid := validRouteLeg(path, from, goal)
+	length, valid := validRouteLeg(path, from, goal, facts.adjusted())
 	if !valid {
 		return nil, status.Error(codes.FailedPrecondition, "route planner returned invalid physical leg")
 	}
@@ -153,7 +156,11 @@ func (s *Service) routePositionLocked(ctx context.Context, sid string, guid uint
 	return p, world.Self.PositionRevision, world.VisitRevision, nil
 }
 
-func validRouteLeg(path []position, start, goal position) (float64, bool) {
+// A leg that depends on a reported planner fallback (a ledge within hop
+// height, the navmesh corridor at mesh height) is bounded by that fallback's
+// own rule instead of the one-step rule.
+func validRouteLeg(path []position, start, goal position, adjusted ...bool) (float64, bool) {
+	relaxed := len(adjusted) != 0 && adjusted[0]
 	if len(path) < 2 || len(path) > 256 || distance(path[0], start) > 2 {
 		return 0, false
 	}
@@ -164,7 +171,11 @@ func validRouteLeg(path []position, start, goal position) (float64, bool) {
 		}
 		if i > 0 {
 			step := distance(path[i-1], p)
-			if step > 2 || p.z-path[i-1].z > 1 || path[i-1].z-p.z > buddynav.MaxWalkOffDrop {
+			if relaxed {
+				if path[i-1].z-p.z > buddynav.MaxUnverifiedDrop {
+					return 0, false
+				}
+			} else if step > 2 || p.z-path[i-1].z > 1 || path[i-1].z-p.z > buddynav.MaxWalkOffDrop {
 				return 0, false
 			}
 			length += step
