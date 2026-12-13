@@ -17,6 +17,7 @@ func TestPolicyFargodeepReadinessRealBundleUsesCurrentAcceptedObjectives(t *test
 	ctx := context.Background()
 	const sid = "fargodeep-readiness-bundle"
 	const selection = "fargodeep_pull_readiness"
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", "-B", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)

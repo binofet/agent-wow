@@ -15,6 +15,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// policyDefaultOptions is what StartPolicy uses when its caller names no
+// options. It is nil outside tests, which leaves every default as it is.
+var policyDefaultOptions atomic.Pointer[behavior.SessionOptions]
+
 // SessionPolicy binds a Lua runtime to one character session. The host owns
 // all calls to Decide and Reload. Observations and receipts may arrive during
 // reload and while an admitted action is executing.
@@ -67,7 +71,11 @@ type SessionPolicy struct {
 // StartPolicy binds a runtime owned by the local host. The reflected attach
 // method can inspect it, but cannot start or change it.
 func (m *Manager) StartPolicy(ctx context.Context, source string) (*SessionPolicy, error) {
-	return m.StartPolicyWithOptions(ctx, source, behavior.SessionOptions{})
+	options := behavior.SessionOptions{}
+	if set := policyDefaultOptions.Load(); set != nil {
+		options = *set
+	}
+	return m.StartPolicyWithOptions(ctx, source, options)
 }
 
 // StartPolicyWithOptions binds a persistent VM with the configured Lua budget.

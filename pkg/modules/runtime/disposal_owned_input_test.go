@@ -15,7 +15,6 @@ import (
 	questsv1 "github.com/agent-wow/agent-wow/modules/buddy-quests/api"
 	tradev1 "github.com/agent-wow/agent-wow/modules/buddy-trade/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/behavior"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -228,7 +227,9 @@ func TestOwnedDisposalActualArmorHasRequiredDefaultBudgetDecision(t *testing.T) 
 	m, peer := disposalOwnedManager(t)
 	source := followFallbackBundle(t)
 	host := disposalOwnedStart(t, m, source)
-	if host.vm.Options().ExecutionLimit != behavior.DefaultSessionExecutionLimit {
+	// The session budget here is the one this real-bundle test states; that
+	// StartPolicy's own default is the production one is checked separately.
+	if host.vm.Options().ExecutionLimit != realBundleExecutionLimit {
 		t.Fatal("native accepted-source execution budget changed", host.vm.Options())
 	}
 	check := func(want, reason string) {

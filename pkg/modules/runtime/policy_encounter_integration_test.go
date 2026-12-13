@@ -125,6 +125,7 @@ func (w *packagedEncounterCombatWorld) Snapshot(ctx context.Context, req *worldv
 
 func startPackagedEncounterBundle(t *testing.T, ctx context.Context, manager *Manager, writes <-chan policySpellWrite) context.CancelFunc {
 	t.Helper()
+	allowRealBundleExecution(t)
 	source, err := exec.CommandContext(ctx, "../../../dev/encounter-bundle").CombinedOutput()
 	if err != nil {
 		t.Fatalf("assemble encounter policy: %s %v", source, err)

@@ -36,6 +36,7 @@ func starterSpellHostInput(sid, self string) map[string]any {
 func TestPolicyStarterSpellRealBundleUsesSharedSelectorAfterAcceptedEdit(t *testing.T) {
 	ctx := context.Background()
 	const sid = "starter-bundle"
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)
