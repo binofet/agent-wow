@@ -125,6 +125,9 @@ func (p *SessionPolicy) resolveKnownSpell(action map[string]any) (PolicyDispatch
 	if capability == "consume" {
 		return p.resolveConsumable(action)
 	}
+	if capability == "apply_item_enhancement" {
+		return p.resolveItemEnhancement(action)
+	}
 	if capability == "movement_owner" {
 		return p.resolveMovementOwner(action)
 	}

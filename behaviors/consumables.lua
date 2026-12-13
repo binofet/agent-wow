@@ -137,6 +137,53 @@ function M.choose(view,obs,requested,fallback_food)
   return best
 end
 
+-- Weapon enhancements: out of combat, keep a temporary weapon enchantment up.
+-- The native module owns weapon compatibility, the finite interaction lease and
+-- the observed enchantment-replacement proof. This selector only chooses one
+-- exact carried source and one exact equipped target, then spaces retries; it
+-- never presses twice for the same intent and does not loop on refusal.
+-- Native sub-slot 1 is the temporary enchantment; sub-slot 0 is permanent.
+local function temp_enchantment_missing(details)
+  if type(details)~="table" or not number(details.idKnownMask) then return false end
+  if math.floor(details.idKnownMask/2)%2~=1 then return false end
+  for _,row in ipairs(details.enchantments or {}) do
+    if value(row.slot)==1 and value(row.id)>0 then return false end
+  end
+  return true
+end
+
+function M.choose_enhancement(view,obs,now)
+  if not view or view.sessionId~=obs.sessionId or view.selfGuid~=obs.selfGuid or view.inventoryKnown~=true then return end
+  if view.active==true then return end
+  if now and state.enhancementRetryAt and now<state.enhancementRetryAt then return end
+  if not quiet(obs,false,false) then return end
+  local source,spell
+  for _,item in ipairs(view.items or {}) do
+    local use=item.enhancementUse
+    local src=item.item or {}
+    if item.metadataKnown==true and type(use)=="table" and value(use.enchantmentSlot)==1 and value(use.spellId)>0 and
+       guid(src.itemGuid) and value(src.stackCount)>0 then
+      source={bag=value(src.bag),slot=value(src.slot),itemGuid=src.itemGuid,entry=value(src.entry),stackCount=value(src.stackCount)}
+      spell=value(use.spellId)
+      break
+    end
+  end
+  if not source then return end
+  for _,slot in ipairs({15,16}) do
+    for _,eq in ipairs(view.equipment or {}) do
+      if eq.slot==slot and type(eq.itemGuid)=="string" and eq.itemGuid~="0" and value(eq.entry)>0 and
+         temp_enchantment_missing(eq.enhancementDetails) then
+        return {capability="apply_item_enhancement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
+          visitRevision=view.worldVisitRevision,requestId="enhance_"..tostring(obs.selfGuid).."_"..tostring(now),
+          expectedRevision=view.revision,expectedInventoryRevision=view.inventoryRevision,
+          source=source,spellId=spell,expectedEquipmentRevision=view.equipmentRevision,
+          equipmentSlot=slot,equippedItemGuid=eq.itemGuid,equippedEntry=value(eq.entry),
+          expectedEnchantmentId=0}
+      end
+    end
+  end
+  return end
+
 local function custody(frame,obs,mode)
   return {capability="movement_owner",sessionId=frame.session_id,selfGuid=obs.selfGuid,
     owner=state.owner,mode=mode,leaseMs=tuning.lease_ms,token=state.token}
@@ -270,6 +317,11 @@ function M.decide(frame,obs,available,wait_owner)
     local choice,reason=M.choose(view,obs,state.requested)
     if not choice then
       if view.inventoryKnown==true and (view.consumableContext or {}).bodyReady==true then state.requested=nil end
+      local enh=M.choose_enhancement(view,obs,now)
+      if enh then
+        state.enhancementRetryAt=now+tuning.retry_ms
+        return {phase="applying_item_enhancement",action=enh}
+      end
       return {phase=reason or "no_consumable_needed_or_available"}
     end
     choice.id="consume_"..tostring(frame.cursor).."_"..tostring(now)
