@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"github.com/agent-wow/agent-wow/pkg/modules/session"
@@ -17,8 +18,13 @@ import (
 // SessionPolicy binds a Lua runtime to one character session. The host owns
 // all calls to Decide and Reload. Observations and receipts may arrive during
 // reload and while an admitted action is executing.
+// Spacing of same-source retries for a policy latched by the execution budget.
+var policyBudgetRetryFirst, policyBudgetRetryMost = time.Second, 30 * time.Second
+
 type SessionPolicy struct {
 	vm                  *behavior.Session
+	budgetRetryAt       time.Time     // guarded by advance; earliest next retry of a budget-latched session
+	budgetRetryDelay    time.Duration // guarded by advance
 	manager             *Manager
 	body                string
 	source              string // guarded by advance
@@ -407,7 +413,23 @@ func (p *SessionPolicy) Reload(ctx context.Context, source, expectedRevision str
 // Genuine on_event Lua errors stay fenced until an explicit reload.
 func (p *SessionPolicy) recoverDecisionLocked(ctx context.Context) error {
 	decision, event := p.vm.RecoverableDecision(), p.vm.RecoverableEventBudget()
-	if !decision && !event {
+	latched := !decision && !event && p.vm.BudgetLatched()
+	if latched {
+		// The one automatic recovery ran out of wall time, which a starved
+		// machine causes as surely as a slow callback. Try the same guarded
+		// reload again, rarely: a callback that is truly too slow costs one
+		// short attempt per interval, a starved one recovers when CPU returns.
+		if p.budgetRetryDelay == 0 {
+			p.budgetRetryDelay = policyBudgetRetryFirst
+			p.budgetRetryAt = time.Now().Add(p.budgetRetryDelay)
+		}
+		if time.Now().Before(p.budgetRetryAt) {
+			return nil
+		}
+	} else {
+		p.budgetRetryAt, p.budgetRetryDelay = time.Time{}, 0
+	}
+	if !decision && !event && !latched {
 		return nil
 	}
 	state := p.vm.Status()
@@ -445,6 +467,19 @@ func (p *SessionPolicy) recoverDecisionLocked(ctx context.Context) error {
 	defer stop()
 	// Same-source VM recovery has no host reload side effects: keep existing
 	// movement-point intent, and never call a game method or clear geometry.
+	if latched {
+		_, err = p.vm.RecoverBudgetLatch(ctx, p.source, state.Revision, current)
+		if err != nil {
+			// Counted from the end of the attempt, so a slow one cannot follow itself.
+			p.budgetRetryDelay = min(2*p.budgetRetryDelay, policyBudgetRetryMost)
+			p.budgetRetryAt = time.Now().Add(p.budgetRetryDelay)
+			p.manager.logger.Warn("Lua budget-latched policy still faulted; will retry", "error", err, "fault", state.Fault, "retryIn", p.budgetRetryDelay)
+			return nil // the fenced session reports its own fault to this step
+		}
+		p.manager.logger.Warn("Lua budget-latched policy recovered from committed checkpoint", "fault", state.Fault, "revision", state.Revision)
+		p.budgetRetryAt, p.budgetRetryDelay = time.Time{}, 0
+		return nil
+	}
 	if event {
 		_, err = p.vm.RecoverEventBudget(ctx, p.source, state.Revision, current)
 		if err != nil {

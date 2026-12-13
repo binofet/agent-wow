@@ -54,6 +54,33 @@ func (s *Session) RecoverEventBudget(ctx context.Context, source, expectedRevisi
 	return s.recoverCommitted(ctx, source, expectedRevision, current, "event budget recovery", func() bool { return s.eventBudget })
 }
 
+// BudgetLatched reports a fenced session whose automatic recovery was itself
+// stopped by the execution budget. That budget is wall time, so a starved
+// machine fails the single recovery attempt exactly as a truly slow callback
+// does, and the two cannot be told apart at that moment.
+func (s *Session) BudgetLatched() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.fault != nil && !s.decisionFault && !s.decideWatchdog && !s.eventBudget && errors.Is(s.fault, ErrExecutionBudget)
+}
+
+// RecoverBudgetLatch is the operator's same-source reload for a BudgetLatched
+// session, offered to the host so it can be attempted again later at a rate
+// the host bounds. It is the same transaction: the committed checkpoint, the
+// retained queue replayed from its first event, nothing skipped, and no
+// reservation retired or replayed. A failed attempt changes no custody and
+// leaves the session latched.
+func (s *Session) RecoverBudgetLatch(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
+	rev := s.Status().Revision
+	if !s.BudgetLatched() {
+		return rev, ErrSessionFault
+	}
+	if sourceRevision(source) != rev || expectedRevision != rev {
+		return rev, ErrRevisionConflict
+	}
+	return s.reloadGuarded(ctx, source, expectedRevision, nil, current)
+}
+
 func (s *Session) recoverCommitted(ctx context.Context, source, expectedRevision string, current func() (release func(), err error), label string, kind func() bool) (string, error) {
 	s.mu.Lock()
 	eligible := !s.closed && s.fault != nil && kind()

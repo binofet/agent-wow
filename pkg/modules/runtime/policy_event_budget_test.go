@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 )
@@ -121,5 +122,48 @@ func TestPolicyEventBudgetRepeatedOverrunStaysFenced(t *testing.T) {
 	}
 	if view := policyStateView(t, m); !strings.Contains(view["fault"].(string), "event budget recovery:") || view["lastExecutionFault"] == nil {
 		t.Fatal("policy_state hides the fenced event fault", view)
+	}
+}
+
+// A latched policy is offered the same guarded reload again, but only after a
+// growing interval; each attempt keeps the event, the UNKNOWN and one write.
+func TestPolicyBudgetLatchRetriesRarelyWithoutReplayingDispatch(t *testing.T) {
+	first, most := policyBudgetRetryFirst, policyBudgetRetryMost
+	policyBudgetRetryFirst, policyBudgetRetryMost = 200*time.Millisecond, time.Hour
+	t.Cleanup(func() { policyBudgetRetryFirst, policyBudgetRetryMost = first, most })
+	_, p, resolve, writes := eventBudgetHost(t, true)
+	if _, _, err := p.Step(context.Background(), nil, resolve); !errors.Is(err, behavior.ErrExecutionBudget) {
+		t.Fatal("automatic recovery did not overrun", err)
+	}
+	latched := p.vm.Status()
+	if !p.vm.BudgetLatched() {
+		t.Fatal("failed recovery is not a budget latch", latched)
+	}
+	attempts := func() uint64 { return p.vm.Status().Epoch - latched.Epoch }
+	step := func() {
+		t.Helper()
+		if _, _, err := p.Step(context.Background(), nil, resolve); !errors.Is(err, behavior.ErrSessionFault) {
+			t.Fatal("always-overrunning policy stepped", err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		step()
+	}
+	if attempts() != 0 {
+		t.Fatal("retried inside the first interval", attempts())
+	}
+	time.Sleep(250 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		step() // one attempt; the next waits twice as long from its end
+	}
+	if attempts() != 1 {
+		t.Fatal("not exactly one retry after the interval", attempts())
+	}
+	after := p.vm.Status()
+	if !p.vm.BudgetLatched() || after.Buffered != latched.Buffered || after.Pending != 1 || after.Cursor != latched.Cursor || *writes != 1 {
+		t.Fatal("retry changed custody, queue or replayed a dispatch", after, *writes)
+	}
+	if pending := p.vm.Outstanding(); len(pending) != 1 || pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("lost UNKNOWN custody", pending)
 	}
 }
