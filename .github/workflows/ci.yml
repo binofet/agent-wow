@@ -46,6 +46,7 @@ jobs:
           python3 -B dev/test_ci_review.py
           python3 -B dev/test_buddy.py
           python3 -B dev/test_companion_recovery.py
+          python3 -B dev/policy_train/test_rows.py
 
       - name: Build evaluator and test shared quest reward policy
         if: matrix.partition == 'core'

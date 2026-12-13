@@ -1,6 +1,7 @@
 -- Battleground lifecycle for one body: queue, accept the invitation, notice
--- the end of the match, leave, and queue again. Fighting and objectives are
--- separate policies. Every press here is this policy's own decision: the
+-- the end of the match, leave, and queue again. With an `enc` observation in
+-- the goal it also plays the match: healing, attacking, flags and the
+-- graveyard. Every press here is this policy's own decision: the
 -- harness transmits it and the realm answers through buddy-battleground.state.
 -- A written packet is never treated as a queue slot or an entered match.
 local M = {tuning = {
@@ -8,6 +9,11 @@ local M = {tuning = {
     requeue = true,
     pressAgainSeconds = 8,      -- no observed effect yet: press again as a new operation
     refusalBackoffSeconds = 20, -- the realm refused the queue (for example Deserter)
+    healBelow = 0.6,            -- heal an ally under this health fraction
+    healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
+    hopYards = 40,              -- one walk call covers at most this far, then the fight is looked at again
+    useYards = 4,               -- close enough to press a flag
+    guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -20,6 +26,242 @@ local function slot_for(bg, bgTypeId)
             return slot, index - 1
         end
     end
+end
+
+-- Match play. Everything below is this policy's choice of which button to
+-- press; nothing is admitted or refused on its behalf. Spell lists, points and
+-- thresholds come from the goal, so tuning needs no harness change.
+local match_methods = {
+    cast = "buddy-actions.cast_spell", use = "buddy-actions.use_game_object",
+    release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
+    lease = "buddy-actions.acquire_interaction", travel = "buddy-actions.travel_to",
+    unlease = "buddy-actions.release_interaction",
+}
+local FLAG_AURAS = {[23333] = true, [23335] = true}
+
+local function num(v, fallback)
+    local n = tonumber(v)
+    if n and n == n and n - n == 0 then return n end
+    return fallback
+end
+local function fraction(u)
+    local health, max = num(u.health), num(u.maxHealth)
+    if not health or not max or max <= 0 then return nil end
+    return health / max
+end
+local function range(a, b)
+    if a.positionKnown ~= true or b.positionKnown ~= true then return nil end
+    local dx, dy, dz = num(a.x, 0) - num(b.x, 0), num(a.y, 0) - num(b.y, 0), num(a.z, 0) - num(b.z, 0)
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+local function living(u)
+    return type(u) == "table" and u.present == true and u.alive == true and (num(u.health, 0) > 0)
+end
+local function sorted_keys(map)
+    local keys = {}
+    for key in pairs(type(map) == "table" and map or {}) do
+        -- The policy sandbox has no table library: insert in order by hand.
+        local at = #keys + 1
+        while at > 1 and keys[at - 1] > key do keys[at] = keys[at - 1]; at = at - 1 end
+        keys[at] = key
+    end
+    return keys
+end
+-- The first listed spell that is observed ready and reaches this distance.
+local function pick_spell(enc, ids, distance)
+    for _, id in ipairs(type(ids) == "table" and ids or {}) do
+        local row = type(enc.spells) == "table" and enc.spells[tostring(id)]
+        if type(row) == "table" and row.known == true and row.ready == true and
+           distance <= math.max(num(row.maxRange, 0), 5) and distance >= num(row.minRange, 0) then
+            return id
+        end
+    end
+end
+local function flag_carriers(enc)
+    local out = {}
+    for _, row in ipairs(type(enc.support) == "table" and type(enc.support.playerAuras) == "table" and enc.support.playerAuras or {}) do
+        for _, aura in ipairs(type(row.auras) == "table" and row.auras or {}) do
+            if FLAG_AURAS[num(aura.spellId, 0)] then out[tostring(row.targetGuid)] = true end
+        end
+    end
+    return out
+end
+local function first_object(observation)
+    for _, o in ipairs(type(observation) == "table" and type(observation.requestedGameObjects) == "table" and observation.requestedGameObjects or {}) do
+        if type(o) == "table" and o.present == true and o.positionKnown == true and o.guid ~= nil then return o end
+    end
+end
+
+-- Lowest health first; an ally that enemies have selected is healed earlier.
+local function choose_heal(enc, me, p, t)
+    local focus = {}
+    for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+        local target = enc.hostilePlayers[guid].selectedTargetGuid
+        if target ~= nil then focus[tostring(target)] = (focus[tostring(target)] or 0) + 1 end
+    end
+    local best
+    for _, guid in ipairs(sorted_keys(enc.players)) do
+        local ally = enc.players[guid]
+        local health, distance = living(ally) and fraction(ally), living(ally) and range(me, ally)
+        if health and distance then
+            local focused = focus[guid] or 0
+            local limit = focused > 0 and num(p.healFocusedBelow, t.healFocusedBelow) or num(p.healBelow, t.healBelow)
+            local spell = health < limit and pick_spell(enc, p.healSpells, distance)
+            if spell and (not best or health < best.health) then
+                best = {guid = guid, spell = spell, health = health, focused = focused}
+            end
+        end
+    end
+    return best
+end
+
+-- The enemy flag carrier first, then the weakest enemy this body can reach.
+local function choose_enemy(enc, me, p, carriers)
+    local best, nearest
+    for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+        local enemy = enc.hostilePlayers[guid]
+        local distance = living(enemy) and range(me, enemy)
+        if distance then
+            if not nearest or distance < nearest.distance then nearest = {guid = guid, unit = enemy, distance = distance} end
+            local spell = pick_spell(enc, p.offenseSpells, distance)
+            if spell then
+                local score = (carriers[guid] and 0 or 10) + (fraction(enemy) or 1)
+                if not best or score < best.score then
+                    best = {guid = guid, spell = spell, score = score, carrier = carriers[guid] == true}
+                end
+            end
+        end
+    end
+    return best, nearest
+end
+
+local function match(context, frame, d, enc, bg, now, p, t)
+    local reply, kind = d.reply, d.matchPress
+    d.reply, d.matchPress = nil, nil
+    local selfGuid = tostring(enc.selfGuid)
+    local me = type(enc.players) == "table" and enc.players[selfGuid]
+    if type(me) ~= "table" or type(enc.sessionId) ~= "string" then return tasks.await(context, "match_self_unobserved") end
+    if kind == "lease" then
+        if type(reply) == "table" and type(reply.token) == "string" and reply.token ~= "" then
+            d.lease = {token = reply.token, at = now}
+        else
+            d.leaseRefusedAt = now
+        end
+    elseif kind == "travel" then
+        d.travel = {reason = type(reply) == "table" and reply.reason or "no_reply", at = now}
+    elseif kind == "unlease" and reply then
+        d.lease = nil
+    end
+    if d.lease and now - d.lease.at > 30 then d.lease = nil end -- the native lease has expired by itself
+    d.matchPresses = d.matchPresses or 0
+    local again = num(p.pressAgainSeconds, t.pressAgainSeconds)
+
+    local function press(what, params, phase)
+        d.matchPress, d.matchPresses = what, d.matchPresses + 1
+        local _, out = tasks.call(context, frame, match_methods[what], params, phase)
+        return out
+    end
+    -- An exploration lease stops casts, so it is handed back before any other press.
+    local function hands_free(what, params, phase)
+        if d.lease then
+            return press("unlease", {owner = "exploration", token = d.lease.token}, "releasing_movement_for_" .. what)
+        end
+        return press(what, params, phase)
+    end
+    local function walk(point, phase)
+        local here = {positionKnown = me.positionKnown, x = me.x, y = me.y, z = me.z}
+        local distance = range(here, point)
+        if not distance then return tasks.await(context, "own_position_unobserved") end
+        if not d.lease then
+            if d.leaseRefusedAt and now - d.leaseRefusedAt < 2 then return tasks.await(context, "movement_lease_refused") end
+            return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
+        end
+        if now - d.lease.at > 20 then
+            return press("unlease", {owner = "exploration", token = d.lease.token}, "renewing_movement")
+        end
+        local hop, k = num(p.hopYards, t.hopYards), 1
+        if distance > hop then k = hop / distance end
+        return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0),
+            x = num(me.x, 0) + (num(point.x, 0) - num(me.x, 0)) * k,
+            y = num(me.y, 0) + (num(point.y, 0) - num(me.y, 0)) * k,
+            z = num(me.z, 0) + (num(point.z, 0) - num(me.z, 0)) * k}, phase)
+    end
+
+    -- Dead: release once per death, then ask the graveyard spirit guide.
+    local recovery = type(enc.recovery) == "table" and enc.recovery or {}
+    if me.alive == false then
+        local ghost = math.floor(num(me.playerFlags, 0) / 16) % 2 == 1 or recovery.ghostObserved == true
+        if not ghost then
+            if recovery.deathEpoch == nil then return tasks.await(context, "dead_waiting_for_death_epoch") end
+            if d.releasedEpoch == recovery.deathEpoch and now - d.releaseAt < again then
+                return tasks.await(context, "releasing_spirit")
+            end
+            if not d.lease then d.releasedEpoch, d.releaseAt = recovery.deathEpoch, now end
+            return hands_free("release_spirit", {sessionId = enc.sessionId, selfGuid = enc.selfGuid,
+                deathEpoch = recovery.deathEpoch}, "releasing_spirit")
+        end
+        local guide
+        local seen = context.observations.spiritGuide
+        for _, c in ipairs(type(seen) == "table" and type(seen.requestedCreatures) == "table" and seen.requestedCreatures or {}) do
+            if type(c) == "table" and c.present == true and c.guid ~= nil then guide = c break end
+        end
+        if not guide then return tasks.await(context, "ghost_no_spirit_guide_observed") end
+        if d.guideAt and now - d.guideAt < num(p.guideAgainSeconds, t.guideAgainSeconds) then
+            return tasks.await(context, "waiting_for_spirit_guide_resurrection")
+        end
+        if not d.lease then d.guideAt = now end
+        return hands_free("guide", {sessionId = bg.sessionId, guideGuid = guide.guid,
+            operationId = context.state.goal.id .. ":guide:" .. tostring(d.matchPresses + 1)}, "asking_spirit_guide")
+    end
+    d.guideAt = nil
+
+    local function cast(spell, guid, phase)
+        return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, visitId = enc.visitId,
+            spellId = spell, targets = {mask = 2, objectGuid = guid}}, phase)
+    end
+    local heal = choose_heal(enc, me, p, t)
+    if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
+    local carriers = flag_carriers(enc)
+    local enemy, nearest = choose_enemy(enc, me, p, carriers)
+    if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
+
+    -- Objectives. Walking is this policy's own choice to make only out of combat.
+    if me.inCombat == true then return tasks.await(context, "in_combat_nothing_in_reach") end
+    local carrying = carriers[selfGuid] == true
+    local goals = {{"ownFlagDropped", "returning_own_flag"}}
+    if not carrying then
+        goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}
+        goals[#goals + 1] = {"enemyFlagStand", "taking_enemy_flag"}
+    end
+    for _, goal in ipairs(goals) do
+        local object = first_object(context.observations[goal[1]])
+        if object then
+            local distance = range(me, object)
+            if distance and distance <= num(p.useYards, t.useYards) then
+                d.used = d.used or {}
+                local key = tostring(object.guid)
+                if d.used.guid == key and now - d.used.at < again then return tasks.await(context, goal[2]) end
+                if not d.lease then d.used = {guid = key, at = now} end -- only the press itself counts
+                return hands_free("use", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, objectGuid = object.guid,
+                    requestId = context.state.goal.id .. ":use:" .. tostring(d.matchPresses + 1)}, goal[2])
+            end
+            return walk(object, goal[2])
+        end
+    end
+    if carrying and type(p.capturePoint) == "table" then
+        local point = {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
+        if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "carrying_flag_home") end
+        -- The capture itself is the realm's answer to an area-trigger notice,
+        -- which this harness cannot yet send for battleground triggers.
+        return tasks.await(context, "at_capture_point_area_trigger_press_unavailable")
+    end
+    if nearest then return walk(nearest.unit, "closing_on_enemy") end
+    if type(p.rallyPoint) == "table" then
+        local point = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
+        if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "moving_to_rally_point") end
+    end
+    if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "in_match") end
+    return tasks.await(context, "in_match")
 end
 
 local function handler(context, frame)
@@ -47,11 +289,20 @@ local function handler(context, frame)
             elseif d.pressKind == "port" and status == "IN_PROGRESS" then
                 return tasks.resolve(context, frame, "bg", "slots." .. tostring(index) .. ".status", status, "match_entry_observed")
             end
+            local enc = context.observations.enc
+            if d.matchPress and type(enc) == "table" and type(enc.sessionId) == "string" then
+                -- A match press whose reply was an error or never came is not
+                -- replayed. Its record keeps that outcome; the fight goes on
+                -- with new presses of their own identity.
+                d.matchPress = nil
+                return tasks.resolve(context, frame, "enc", "sessionId", enc.sessionId, "outcome_unknown_not_replayed")
+            end
             return tasks.await(context, "blocked_on_ambiguous_call")
         end
         local reply, out = tasks.call(context, frame, frame.waiting.method)
         if out then return out end
         d.lastWritten = reply.transportWritten == true
+        d.reply = reply
     end
 
     local function press(kind, params, phase)
@@ -97,6 +348,9 @@ local function handler(context, frame)
             if d.pressKind == "leave" and waited < again then return tasks.await(context, "leaving_finished_match") end
             d.endedBoard = board.observedRevision
             return press("leave", {bgTypeId = bgTypeId}, "leaving_finished_match")
+        end
+        if type(context.observations.enc) == "table" then
+            return match(context, frame, d, context.observations.enc, bg, now, p, t)
         end
         return tasks.await(context, "in_match")
     end
