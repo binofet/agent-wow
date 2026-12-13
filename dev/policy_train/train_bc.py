@@ -16,6 +16,10 @@ Reading the held-out figures (also written to metrics.json):
                           is printed beside the always-nothing baseline
   press this exact tick   asks for the right quarter second
   press within 2 ticks    the fairer timing figure
+  press at recorded rate  the same two, with the threshold lowered until the
+                          model presses as often as the recording did
+  press spaced            the same, when a press is followed by a short wait
+                          (the rule serve_bc.py uses by default)
   which button / target   take the timing as given and score the choice,
                           each beside a baseline
 
@@ -28,9 +32,11 @@ Rows come from a live recording (char play --policy-record) or from an
 observer capture (go run ./cmd/policyrec reconstruct ...).
 """
 import argparse
+import gzip
 import json
 import os
 import random
+import re
 import sys
 import time
 
@@ -44,10 +50,48 @@ import rows as rowfile  # noqa: E402
 from model import ButtonTarget  # noqa: E402
 
 
-def load(root, sources, cache):
+ROW_TIME = re.compile(rb'"unix_ms":(\d+)')
+AURA = re.compile(rb'"spell":(\d+),"caster"')
+
+
+def aura_vocabulary(root, holdout, top):
+    """The aura spell IDs seen most often early in the recorded time.
+
+    A quick scan of every tenth row. Only rows from well inside the training
+    part count, so nothing about the held-out part decides which auras the
+    model can see.
+    """
+    seen = []
+    for episode in rowfile.episodes(root):
+        for segment in sorted(name for name in os.listdir(episode) if name.endswith(".ndjson.gz")):
+            try:
+                with gzip.open(os.path.join(episode, segment), "rb") as lines:
+                    for number, line in enumerate(lines):
+                        if number % 10 == 0 and line.startswith(b'{"t":"row"'):
+                            when = ROW_TIME.search(line)
+                            if when:
+                                seen.append((int(when.group(1)), set(AURA.findall(line))))
+            except (EOFError, OSError):
+                continue  # a truncated tail; rows.py tolerates it the same way
+    if not seen:
+        return []
+    limit = np.quantile([when for when, _ in seen], max(0.05, 1 - holdout - 0.05))
+    counts = {}
+    for when, spells in seen:
+        if when < limit:
+            for spell in spells:
+                counts[int(spell)] = counts.get(int(spell), 0) + 1
+    return sorted(sorted(counts, key=lambda spell: (-counts[spell], spell))[:top])
+
+
+def load(root, sources, cache, holdout, top):
     if cache and os.path.exists(cache):
         with np.load(cache, allow_pickle=True) as data:
             return {key: data[key] for key in data.files}
+    started = time.time()
+    auras = aura_vocabulary(root, holdout, top)
+    print("  aura features for %d spells (%.0f s)" % (len(auras), time.time() - started), flush=True)
+    history, current = features.History(), None
     own, units, mask, labels, targets, when, tick, episode, lowest = [], [], [], [], [], [], [], [], []
     names = {}
     chunks = {"own": [], "units": [], "mask": []}
@@ -60,9 +104,11 @@ def load(root, sources, cache):
                 chunks[name].append(np.asarray(values, np.float16))
                 values.clear()
 
-    started = time.time()
     for count, row in enumerate(rowfile.rows(root, sources)):
-        example = features.encode(row["obs"])
+        if row["header"]["episode"] != current:
+            current = row["header"]["episode"]
+            history.reset()
+        example = features.encode(row["obs"], auras, history)
         own.append(example["self"])
         units.append(example["units"])
         mask.append(example["mask"])
@@ -87,6 +133,7 @@ def load(root, sources, cache):
         "own": np.concatenate(chunks["own"]), "units": np.concatenate(chunks["units"]), "mask": np.concatenate(chunks["mask"]),
         "labels": np.asarray(labels), "targets": np.asarray(targets, np.int64), "when": np.asarray(when, np.int64),
         "tick": np.asarray(tick, np.int64), "episode": np.asarray(episode, np.int64), "lowest": np.asarray(lowest, np.int64),
+        "auras": np.asarray(auras, np.int64),
     }
     if cache:
         np.savez(cache, **data)
@@ -108,6 +155,23 @@ def within(predicted, true, tick, episode, slack):
     return near(predicted, true), near(true, predicted)
 
 
+def spaced(probability, episode, tick, threshold, wait):
+    """Presses from press probabilities when a press is followed by a wait.
+
+    The model alone says "about now" for several ticks running; a body
+    presses once and is then busy. A tick presses when its probability passes
+    the threshold and no press was made in the previous `wait` ticks of the
+    same episode. serve_bc.py applies the same rule tick by tick.
+    """
+    out = np.zeros(len(probability), bool)
+    last_episode, last_tick = -1, 0
+    for i in np.flatnonzero(probability >= threshold):
+        if episode[i] != last_episode or tick[i] - last_tick > wait:
+            out[i] = True
+            last_episode, last_tick = episode[i], tick[i]
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rows", required=True, help="recordings root (policy-rows-v1)")
@@ -116,6 +180,9 @@ def main():
     parser.add_argument("--holdout", type=float, default=0.2, help="share of recorded time, at the end, never trained on")
     parser.add_argument("--min-presses", type=int, default=20, help="a button needs this many training presses to get its own class")
     parser.add_argument("--none-keep", type=float, default=0.25, help="share of no-press training rows kept (reweighted, so unbiased)")
+    parser.add_argument("--auras", type=int, default=24, help="how many aura spells get per-unit features")
+    parser.add_argument("--hidden", type=int, default=128)
+    parser.add_argument("--press-wait", type=int, default=5, help="ticks after a press in which the spaced press rule does not press again")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=1)
@@ -125,7 +192,9 @@ def main():
     torch.manual_seed(args.seed)
     os.makedirs(args.out, exist_ok=True)
 
-    data = load(args.rows, args.source, os.path.join(args.out, "features.npz"))
+    data = load(args.rows, args.source, os.path.join(args.out, "features.npz"), args.holdout, args.auras)
+    auras = [int(spell) for spell in data["auras"]]
+    unit_names = features.unit_names(auras)
     total = len(data["labels"])
     if total == 0:
         sys.exit("no rows under %s" % args.rows)
@@ -150,7 +219,7 @@ def main():
     y_target = tensor("targets", keep)
     w = torch.from_numpy(weight[keep]).to(device)
 
-    model = ButtonTarget(features.SELF_WIDTH, features.UNIT_WIDTH, len(vocabulary)).to(device)
+    model = ButtonTarget(features.SELF_WIDTH, len(unit_names), len(vocabulary), args.hidden).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     n = len(y_button)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, 3e-3, total_steps=args.epochs * ((n + 2047) // 2048))
@@ -191,8 +260,20 @@ def main():
     train_rows = np.flatnonzero(train)
     train_probability = press_probability(train_rows)
     threshold = float(np.quantile(train_probability, 1 - pressed[train_rows].mean())) if len(train_rows) else 1.0
+    # The spaced rule gets its own threshold the same way: the one at which
+    # it presses as often on the training part as the recording did.
+    low, high = 0.0, 1.0
+    for _ in range(20):
+        middle = (low + high) / 2
+        if spaced(train_probability, data["episode"][train_rows], data["tick"][train_rows], middle, args.press_wait).sum() > pressed[train_rows].sum():
+            low = middle
+        else:
+            high = middle
+    spaced_threshold = float(high)
     rows = np.flatnonzero(test)
-    matched_press = press_probability(rows) >= threshold
+    test_probability = press_probability(rows)
+    matched_press = test_probability >= threshold
+    spaced_press = spaced(test_probability, data["episode"][rows], data["tick"][rows], spaced_threshold, args.press_wait)
     predicted, target_given_true, target_free, press_choice = [], [], [], []
     with torch.no_grad():
         for start in range(0, len(rows), 8192):
@@ -211,6 +292,8 @@ def main():
     true_press, predicted_press = true != 0, predicted != 0
     tp = int((true_press & predicted_press).sum())
     near_predicted, near_true = within(predicted_press, true_press, data["tick"][rows], data["episode"][rows], 2)
+    spaced_tp = int((true_press & spaced_press).sum())
+    spaced_near_predicted, spaced_near_true = within(spaced_press, true_press, data["tick"][rows], data["episode"][rows], 2)
     matched_tp = int((true_press & matched_press).sum())
     matched_near_predicted, matched_near_true = within(matched_press, true_press, data["tick"][rows], data["episode"][rows], 2)
     share = lambda a, b: float(a) / float(b) if b else 0.0  # noqa: E731
@@ -241,6 +324,11 @@ def main():
                 "exact_tick": {"precision": round(share(matched_tp, matched_press.sum()), 4), "recall": round(share(matched_tp, true_press.sum()), 4)},
                 "within_2_ticks": {"precision": round(share(matched_near_predicted, matched_press.sum()), 4), "recall": round(share(matched_near_true, true_press.sum()), 4)},
             },
+            "press_spaced_at_the_recorded_rate": {
+                "wait_ticks": args.press_wait, "threshold": round(spaced_threshold, 5), "predicted_presses": int(spaced_press.sum()),
+                "exact_tick": {"precision": round(share(spaced_tp, spaced_press.sum()), 4), "recall": round(share(spaced_tp, true_press.sum()), 4)},
+                "within_2_ticks": {"precision": round(share(spaced_near_predicted, spaced_press.sum()), 4), "recall": round(share(spaced_near_true, true_press.sum()), 4)},
+            },
             "which_button_given_a_press": {"accuracy": round(share((press_choice[press_rows] == true[press_rows]).sum(), len(press_rows)), 4),
                                            "baseline_most_frequent": round(share((true[press_rows] == majority_button).sum(), len(press_rows)), 4)},
             "which_target_given_the_button": {"rows": int(len(targeted)),
@@ -258,9 +346,14 @@ def main():
             "Presses whose target is not among the candidates (out of the nearest %d units) have no target label and are left out of target accuracy." % features.MAX_UNITS,
         ],
     }
-    checkpoint = {"state": model.state_dict(), "buttons": vocabulary, "self_names": features.SELF_NAMES, "unit_names": features.UNIT_NAMES,
-                  "max_units": features.MAX_UNITS, "press_threshold": threshold, "metrics": metrics}
-    torch.save(checkpoint, os.path.join(args.out, "model.pt"))
+    # The checkpoint is two files: model.pt holds tensors only, so it loads
+    # with weights_only=True, and model.json says how to build and feed it.
+    torch.save(model.state_dict(), os.path.join(args.out, "model.pt"))
+    with open(os.path.join(args.out, "model.json"), "w") as out:
+        json.dump({"format": "policy-train-bc-2", "buttons": vocabulary, "auras": auras, "hidden": args.hidden,
+                   "self_names": features.SELF_NAMES, "unit_names": unit_names, "max_units": features.MAX_UNITS,
+                   "history_ticks": features.HISTORY_TICKS, "press_threshold": threshold,
+                   "press_wait_ticks": args.press_wait, "press_spaced_threshold": spaced_threshold}, out, indent=1)
     with open(os.path.join(args.out, "metrics.json"), "w") as out:
         json.dump(metrics, out, indent=1)
     print(json.dumps(metrics, indent=1))
