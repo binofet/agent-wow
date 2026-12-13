@@ -41,6 +41,9 @@ func TestSessionInitializationHonorsParentAndExecutionDeadlines(t *testing.T) {
 		}
 	})
 	t.Run("nonterminating initialization", func(t *testing.T) {
+		// The subject is the default limit stopping the loop before the
+		// parent's 2 s; a widened environment default would outlast it.
+		t.Setenv(SessionExecutionEnv, "")
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		session, err := NewSession(ctx, "loop", "while true do end")
