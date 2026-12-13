@@ -153,17 +153,20 @@ func TestSessionEventBudgetRecoveryExcludesLuaErrorsAndClosedSessions(t *testing
 // the one automatic recovery. The latched session must still be recoverable
 // by the same guarded reload once the callback fits, with nothing skipped.
 func TestSessionBudgetLatchRecoversOnceTheCallbackFits(t *testing.T) {
-	const source = `local transcript = ""
+	// Nothing here depends on how fast the machine is: the first VM never
+	// returns from the heavy callback, and a starved recovery is one given no
+	// time at all rather than one racing a long loop against the budget.
+	const source = `local transcript, imported = "", false
 return {
     decide = function(frame) return {action={target="wolf-a"}, transcript=transcript} end,
     on_event = function(event)
-        if event.kind == "heavy" then local n = 0; for i = 1, event.value.work do n = n + i end end
+        if event.kind == "heavy" and not imported then while true do end end
         local receipt = event.receipt
         transcript = transcript .. "/" .. event.sequence .. ":" .. (receipt and (receipt.outcome .. ":" .. receipt.action_id) or event.value.label)
         return true
     end,
     export_state = function() return {version=1, data={transcript=transcript}} end,
-    import_state = function(snapshot) transcript = snapshot.data.transcript; return true end,
+    import_state = function(snapshot) transcript = snapshot.data.transcript; imported = true; return true end,
 }`
 	s := newTestSessionWithPolicy(t, source)
 	sessionEnqueue(t, s, 1, sessionObservation("before"))
@@ -172,8 +175,7 @@ return {
 	if _, err := s.Decide(context.Background(), nil); err != nil {
 		t.Fatal(err)
 	}
-	// Far more work than the configured budget allows, far less than the generous one below.
-	sessionEnqueue(t, s, 3, Event{Kind: "heavy", Value: map[string]any{"label": "heavy", "work": 30000000}})
+	sessionEnqueue(t, s, 3, Event{Kind: "heavy", Value: map[string]any{"label": "heavy"}})
 	sessionEnqueue(t, s, 4, sessionObservation("after"))
 	if _, err := s.Decide(context.Background(), nil); !errors.Is(err, ErrExecutionBudget) {
 		t.Fatal("fixture did not exhaust the event budget", err)
@@ -182,6 +184,7 @@ return {
 		t.Fatal("first fault is latched before its automatic recovery")
 	}
 	rev := s.Status().Revision
+	s.options.ExecutionLimit = time.Nanosecond // still starved
 	if _, err := s.RecoverEventBudget(context.Background(), source, rev, nil); !errors.Is(err, ErrExecutionBudget) {
 		t.Fatal("starved recovery did not overrun", err)
 	}
