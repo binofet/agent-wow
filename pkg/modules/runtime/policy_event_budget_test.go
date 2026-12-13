@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 )
@@ -121,5 +122,62 @@ func TestPolicyEventBudgetRepeatedOverrunStaysFenced(t *testing.T) {
 	}
 	if view := policyStateView(t, m); !strings.Contains(view["fault"].(string), "event budget recovery:") || view["lastExecutionFault"] == nil {
 		t.Fatal("policy_state hides the fenced event fault", view)
+	}
+}
+
+// A latched policy is offered the same guarded reload again, but only after a
+// growing interval; each attempt keeps the event, the UNKNOWN and one write.
+func TestPolicyBudgetLatchRetriesRarelyWithoutReplayingDispatch(t *testing.T) {
+	first, most := policyBudgetRetryFirst, policyBudgetRetryMost
+	policyBudgetRetryFirst, policyBudgetRetryMost = 200*time.Millisecond, time.Hour
+	t.Cleanup(func() { policyBudgetRetryFirst, policyBudgetRetryMost = first, most })
+	m, p, resolve, writes := eventBudgetHost(t, true)
+	if _, _, err := p.Step(context.Background(), nil, resolve); !errors.Is(err, behavior.ErrExecutionBudget) {
+		t.Fatal("automatic recovery did not overrun", err)
+	}
+	latched := p.vm.Status()
+	if !p.vm.BudgetLatched() {
+		t.Fatal("failed recovery is not a budget latch", latched)
+	}
+	attempts := func() uint64 { return p.vm.Status().Epoch - latched.Epoch }
+	step := func() {
+		t.Helper()
+		if _, _, err := p.Step(context.Background(), nil, resolve); !errors.Is(err, behavior.ErrSessionFault) {
+			t.Fatal("always-overrunning policy stepped", err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		step()
+	}
+	if attempts() != 0 {
+		t.Fatal("retried inside the first interval", attempts())
+	}
+	// The observation pump reads and queues nothing for the fenced policy.
+	feeds := []policyFeed{{phase: "encounter", method: encounterObservationMethod}}
+	for i := 0; i < 3; i++ {
+		if err := p.stepObservation(context.Background(), "aw-4", feeds); !errors.Is(err, behavior.ErrSessionFault) || !strings.Contains(err.Error(), "event budget recovery:") {
+			t.Fatal("observation step did not report the fenced policy", err)
+		}
+	}
+	if now := p.vm.Status(); now.Buffered != latched.Buffered || attempts() != 0 {
+		t.Fatal("observations queued into a fenced policy, or retried early", now)
+	}
+	time.Sleep(250 * time.Millisecond)
+	for i := 0; i < 3; i++ {
+		step() // one attempt; the next waits twice as long from its end
+	}
+	if attempts() != 1 {
+		t.Fatal("not exactly one retry after the interval", attempts())
+	}
+	recovery, _ := policyStateView(t, m)["faultRecovery"].(map[string]any)
+	if recovery["state"] != "retrying" || recovery["failedAttempts"] != float64(1) || !strings.Contains(recovery["lastError"].(string), "Lua execution budget exhausted") {
+		t.Fatal("policy_state does not show the retry", recovery)
+	}
+	after := p.vm.Status()
+	if !p.vm.BudgetLatched() || after.Buffered != latched.Buffered || after.Pending != 1 || after.Cursor != latched.Cursor || *writes != 1 {
+		t.Fatal("retry changed custody, queue or replayed a dispatch", after, *writes)
+	}
+	if pending := p.vm.Outstanding(); len(pending) != 1 || pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("lost UNKNOWN custody", pending)
 	}
 }

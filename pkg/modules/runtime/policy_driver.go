@@ -190,6 +190,17 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 		}
 		p.observationHealth.Store(&finished)
 	}()
+	// A fenced policy applies nothing. Reading and queueing observations for
+	// it only fills the queue that operator events and its own recovery need.
+	// Offer the recovery it is due, and observe again once it is running.
+	if p.vm.Status().Fault != "" {
+		p.advance.Lock()
+		err := p.recoverDecisionLocked(ctx)
+		p.advance.Unlock()
+		if fault := p.vm.Status().Fault; fault != "" {
+			return errors.Join(err, behavior.ErrSessionFault, errors.New(fault))
+		}
+	}
 	observations := make([]map[string]any, len(feeds))
 	events := make([]behavior.Event, len(feeds))
 	type readResult struct {

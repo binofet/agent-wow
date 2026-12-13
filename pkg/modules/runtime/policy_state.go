@@ -30,6 +30,7 @@ type policyStateResponse struct {
 	Swapping            bool                            `json:"swapping"`
 	Fault               string                          `json:"fault"`
 	LastExecutionFault  *behavior.SessionExecutionFault `json:"lastExecutionFault,omitempty"`
+	FaultRecovery       *policyFaultRecovery            `json:"faultRecovery,omitempty"`
 	Clock               behavior.ClockReading           `json:"clock"`
 	Checkpoint          map[string]any                  `json:"checkpoint"`
 	LatestDecision      *behavior.DecisionSnapshot      `json:"latestDecision"`
@@ -84,6 +85,9 @@ func (m *Manager) readPolicyState(ctx context.Context, params json.RawMessage) (
 		PendingActions: view.Pending, RetainedCompletions: host.retainedCompletionSnapshot(),
 		Fault: view.Status.Fault, LastExecutionFault: view.Status.LastExecutionFault, Clock: view.Clock, Checkpoint: view.Checkpoint, LatestDecision: view.LatestDecision,
 		LastDispatch: host.dispatchSnapshot(view.Status), ObservationHealth: host.observationHealth.Load()}
+	if out.Fault != "" {
+		out.FaultRecovery = host.faultRecovery.Load()
+	}
 	if out.ObservationHealth == nil {
 		out.ObservationHealth = &policyObservationHealth{SessionID: request.SessionID, CharacterGUID: request.CharacterGUID, Phase: "not_observing", Clock: view.Clock, Feeds: []policyFeedHealth{}}
 	}
