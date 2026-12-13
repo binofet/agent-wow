@@ -39,6 +39,37 @@ type followNavigation struct {
 	mapID                               uint32
 	nextPlanAt, checkpointAt            time.Time
 	lastError                           string
+	failed                              followPlanFailure
+}
+
+// A follow plan that failed is the planner's answer for one body position,
+// one target and one follow intent. Asking again for the same three returns
+// the same answer and holds the service's single writer while it searches, so
+// repeats are spaced out. Any of them changing ends the wait at once. This is
+// movement mechanics only: it applies to the follower's own periodic step,
+// never to a Lua approach press, which plans on every press as before.
+type followPlanFailure struct {
+	attempts     int
+	at           time.Time
+	self, follow uint64
+	owner        uint64
+	mapID        uint32
+	target       position
+	timedOut     bool // the planner ran out of time and measured nothing
+}
+
+const followPlanRetryFirst, followPlanRetryMost = 750 * time.Millisecond, 8 * time.Second
+
+func (f *followPlanFailure) same(self, follow, owner uint64, mapID uint32, target position) bool {
+	return f.attempts > 0 && f.self == self && f.follow == follow && f.owner == owner && f.mapID == mapID && distance(f.target, target) <= 1.5
+}
+
+func (f *followPlanFailure) wait() time.Duration {
+	d := followPlanRetryFirst
+	for i := 1; i < f.attempts && d < followPlanRetryMost; i++ {
+		d *= 2
+	}
+	return min(d, followPlanRetryMost)
 }
 
 func (f *followNavigation) Reset() { *f = followNavigation{} }
@@ -391,6 +422,16 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 	}
 	validCached := len(f.path) != 0 && (ownerArrivalValid || continuePrefix) && f.selfRevision == s.positionRevision && f.mapID == s.posMap && distance(f.expected, s.pos) <= 0.05
 	needsPlan := !validCached || !ownerArrivalValid || f.index >= len(f.path) || distance(f.target, target) > 1.5
+	ownerGUID := s.lastWorld.GetOwner().GetGuid()
+	repeat := f.failed.same(s.positionRevision, s.followRevision, ownerGUID, s.posMap, target)
+	if f.failed.attempts > 0 && !repeat {
+		// An end moved or the intent changed: the old answer says nothing
+		// about this request. Plan at the ordinary pace again.
+		if retry := f.failed.at.Add(followPlanRetryFirst); retry.Before(f.nextPlanAt) {
+			f.nextPlanAt = retry
+		}
+		f.failed = followPlanFailure{}
+	}
 	if needsPlan && !now.Before(f.nextPlanAt) {
 		f.path = nil
 		f.nextPlanAt = now.Add(750 * time.Millisecond)
@@ -406,7 +447,15 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 		if err != nil && len(ownerFallback) == 1 && ownerFallback[0].z < s.pos.z && followRouteLengthExceeded(err) && waterMovementAllowed(s.lastWorld) {
 			// Try a complete lower route before following a prefix of a long
 			// ground detour that may lead away from the actual destination.
-			if s.planSwimFollowLocked(ctx, ownerFallback[0], now) {
+			// Its first search for a request keeps the mixed planner's own
+			// allowance; a repeat for the same request gets the plan budget.
+			swimCtx, swimCancel := ctx, context.CancelFunc(func() {})
+			if repeat {
+				swimCtx, swimCancel = context.WithTimeout(context.WithValue(ctx, followRunParentKey{}, nil), s.followPlanBudget(false))
+			}
+			planned := s.planSwimFollowLocked(swimCtx, ownerFallback[0], now)
+			swimCancel()
+			if planned {
 				cancel()
 				f.Reset()
 				return s.swimFollowTickLocked(ctx, ownerFallback[0], now)
@@ -471,8 +520,19 @@ func (s *Service) followFormationStepLocked(ctx context.Context, target position
 				// can retry it rather than treat the target as unreachable.
 				reason = "follow_navigation_timeout"
 			}
+			if !s.targetMovementExecuting && len(ownerFallback) == 1 {
+				attempts := 1
+				if repeat {
+					attempts = f.failed.attempts + 1
+				}
+				f.failed = followPlanFailure{attempts: attempts, at: now, self: s.positionRevision, follow: s.followRevision,
+					owner: ownerGUID, mapID: s.posMap, target: target,
+					timedOut: errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)}
+				f.nextPlanAt = now.Add(f.failed.wait())
+			}
 			return fail(reason, err)
 		}
+		f.failed = followPlanFailure{}
 		f.path = append([]position(nil), path...)
 		f.pointDetour, f.pointEscape = false, false
 		f.index, f.target, f.expected, f.selfRevision, f.mapID = 0, target, s.pos, s.positionRevision, s.posMap
