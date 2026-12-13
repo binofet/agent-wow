@@ -17,7 +17,10 @@ M.profiles={
  fury={23881,5308,78},
  leveling={6572,5308,772,78},
 }
-M.tuning={shield_block_health_fraction=0.60,heroic_strike_reserve=300,bloodrage_below_rage=200,bloodrage_min_health_fraction=0.5}
+M.tuning={shield_wall_health_fraction=0.45,last_stand_health_fraction=0.30,stance_retry_ms=3000,shield_block_health_fraction=0.60,heroic_strike_reserve=300,bloodrage_below_rage=200,bloodrage_min_health_fraction=0.5}
+-- Stances and the survival cooldowns are off the global cooldown and are never
+-- replaced by a spatial adjustment.
+M.off_gcd={[71]=true,[2457]=true,[871]=true,[12975]=true}
 local state={cooldowns={}}
 local proposed
 local inventory
@@ -47,7 +50,7 @@ local function rank(obs,family,now)
  for key,r in pairs(obs.spells or {}) do
   local id=number(key)
   if id and id>0 and id<=4294967295 and id%1==0 and r.known==true and r.metadataKnown==true and r.familyId==family and
-    (family==2687 or r.ready==true and r.available==true) and r.castTimeMs==0 and (family==2687 or r.powerType==1) and
+    (family==2687 or r.ready==true and r.available==true) and r.castTimeMs==0 and (family==2687 or family==12975 or r.powerType==1) and
     now>=(state.cooldowns[tostring(family)] or 0) then
    if not best or (r.rank or 0)>(best.row.rank or 0) or r.rank==best.row.rank and id<best.id then best={id=id,row=r} end
   end
@@ -286,7 +289,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  intent=intent or {}
  local function action(family,self_only,margin)
   -- Cleave queues the next weapon swing and has no global cooldown.
-  if now<(state.gcdUntil or 0) and family~=845 and family~=2687 then return end
+  if now<(state.gcdUntil or 0) and family~=845 and family~=2687 and not M.off_gcd[family] then return end
   local slot=cast_slot(family)
   if slot and state.uncertainCasts and state.uncertainCasts[slot]==obs.visitId then return end
   local selected=rank(obs,family,now)
@@ -314,7 +317,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
    -- Yield to the existing approach/face actuator instead of repeatedly
    -- sending an in-range weapon ability while turned away.
   end
-  if (family==23922 or family==20243 or family==2565 or family==72) and not shield(obs) then return end
+  if (family==23922 or family==20243 or family==2565 or family==72 or family==871) and not shield(obs) then return end
   if family==5308 and (target.healthKnown~=true or (target.maxHealth or 0)<=0 or target.health>(target.maxHealth*0.20)) then return end
   -- The rage reserve protects Shield Slam/Revenge from Heroic Strike. Cleave is
   -- only chosen for a pack, where its threat on the second target matters.
@@ -330,7 +333,40 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
  local tank=intent.role=='tank'
  local victim=(obs.engagement or {})[focus.guid]
  victim=victim and victim.victimGuid
+ -- A warrior with no stance (the server drops it across some deaths and
+ -- revives) is refused Taunt, Revenge, Shield Block and Shield Wall. The
+ -- observed stance aura decides; an unknown aura state presses nothing.
+ local function stance_active(family)
+  for _,r in pairs(obs.spells or {}) do
+   if r.known==true and r.metadataKnown==true and r.familyId==family and r.selfAuraKnown==true and r.selfAuraActive==true then return true end
+  end
+  return false
+ end
+ local function stance_known(family)
+  for _,r in pairs(obs.spells or {}) do
+   if r.known==true and r.metadataKnown==true and r.familyId==family and r.selfAuraKnown==true then return true end
+  end
+  return false
+ end
+ if obs.spellbookKnown==true then
+  if tank and stance_known(71) and not stance_active(71) then
+   local a=action(71,true);if a then return a end
+  elseif not tank and stance_known(2457) and not stance_active(2457) and not stance_active(71) and not stance_active(2458) then
+   local a=action(2457,true);if a then return a end
+  end
+ end
  if tank then
+  -- Survival cooldowns answer observed health, before anything else: Shield
+  -- Wall first while there is health left to protect, Last Stand as the floor.
+  if self.healthKnown==true and (self.maxHealth or 0)>0 then
+   local fraction=self.health/self.maxHealth
+   if fraction<=M.tuning.shield_wall_health_fraction then
+    local a=action(871,true);if a then return a end
+   end
+   if fraction<=M.tuning.last_stand_health_fraction then
+    local a=action(12975,true);if a then return a end
+   end
+  end
   local a=action(355);if a then return a end
   -- Bloodrage: instant rage (no GCD) so the tank can open with Thunder Clap,
   -- Cleave and Revenge instead of waiting for swings to build rage.
@@ -383,7 +419,7 @@ end
 -- Block and Battle Shout ahead of spatial adjustment. Nothing is committed
 -- for an attack replaced by movement.
 function M.yields_to_reposition(action)
- return proposed and proposed.action==action and proposed.family~=355 and proposed.family~=2687 and proposed.family~=2565 and proposed.family~=6673
+ return proposed and proposed.action==action and proposed.family~=355 and proposed.family~=2687 and proposed.family~=2565 and proposed.family~=6673 and not M.off_gcd[proposed.family]
 end
 function M.commit(action)
  local request
@@ -403,6 +439,8 @@ function M.commit(action)
   if p.family==772 then delay=math.max(delay,15000) end
   if p.family==1160 then delay=math.max(delay,M.tuning.demoralizing_refresh_ms) end
   if p.family==355 then state.lastTauntAt=p.now end
+  -- A stance press is not repeated every decision while its aura observation arrives.
+  if p.family==71 or p.family==2457 then delay=math.max(delay,M.tuning.stance_retry_ms) end
   state.cooldowns[tostring(p.family)]=p.now+delay
   state.gcdUntil=math.max(state.gcdUntil or 0,p.now+(number(p.row.globalCooldownMs) or 0))
  end

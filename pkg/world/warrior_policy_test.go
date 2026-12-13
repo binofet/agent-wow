@@ -657,3 +657,113 @@ func TestWarriorTankShieldBashesTheFocusCast(t *testing.T) {
 		t.Fatal("tank did not Shield Bash the observed cast", out)
 	}
 }
+
+func warriorSelfSpell(family uint32, auraActive bool) *actionsv1.EncounterSpell {
+	s := warriorRank(family, 1, 0)
+	s.MaxRange, s.GlobalCooldownMs, s.SelfAuraKnown, s.SelfAuraActive = 0, 0, true, auraActive
+	return s
+}
+
+// Live, Dire Maul West 13 Dec: after repeated revives the tank stood in no
+// stance, so the server refused Taunt, Revenge, Shield Block and Shield Wall
+// for whole boss attempts. The observed stance aura puts it back first.
+func TestWarriorTankRestoresDefensiveStanceBeforeAnythingElse(t *testing.T) {
+	spell := func(p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) any {
+		a, _ := p.decide(p.observe(obs)).Output["action"].(map[string]any)
+		if a["spellId"] == float64(71) && (a["targetGuid"] != "4" || len(a["targets"].(map[string]any)) != 0) {
+			t.Fatalf("stance must be an implicit self cast: %+v", a)
+		}
+		return a["spellId"]
+	}
+	setup := func(active bool) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+		p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
+		warriorShield(t, p)
+		obs.SpellbookKnown = true
+		obs.Spells["71"] = warriorSelfSpell(71, active)
+		obs.Spells["2457"] = warriorSelfSpell(2457, false)
+		obs.Spells["7386"] = warriorRank(7386, 1, 150)
+		return p, obs
+	}
+	p, obs := setup(false)
+	if got := spell(p, obs); got != float64(71) {
+		t.Fatalf("no stance: want Defensive Stance, got %v", got)
+	}
+	// The press is not repeated on the next decision while its aura arrives.
+	if got := spell(p, obs); got == float64(71) {
+		t.Fatal("Defensive Stance pressed again before its aura could be observed")
+	}
+	p, obs = setup(true)
+	if got := spell(p, obs); got != float64(7386) {
+		t.Fatalf("in Defensive Stance the rotation continues, got %v", got)
+	}
+	// An unknown aura state is not evidence of a missing stance.
+	p, obs = setup(false)
+	obs.Spells["71"].SelfAuraKnown = false
+	if got := spell(p, obs); got == float64(71) {
+		t.Fatal("pressed a stance on an unknown aura observation")
+	}
+	// A damage warrior with no stance takes Battle Stance, never Defensive.
+	p, obs = setup(false)
+	p2, obs2 := warriorPolicy(t, `{spec="arms",role="dps"}`)
+	obs2.SpellbookKnown, obs2.Spells["71"], obs2.Spells["2457"] = true, obs.Spells["71"], obs.Spells["2457"]
+	if got := spell(p2, obs2); got != float64(2457) {
+		t.Fatalf("stanceless damage warrior: want Battle Stance, got %v", got)
+	}
+}
+
+// Joel: "This should have been a success if he had used shield wall or last
+// stand". The tank answers its own observed health with both.
+func TestWarriorTankUsesShieldWallThenLastStandOnLowHealth(t *testing.T) {
+	spell := func(p *fallbackPolicyTest, obs *actionsv1.EncounterObservationResponse) any {
+		a, _ := p.decide(p.observe(obs)).Output["action"].(map[string]any)
+		if (a["spellId"] == float64(871) || a["spellId"] == float64(12975)) && a["targetGuid"] != "4" {
+			t.Fatalf("survival cooldown must target self: %+v", a)
+		}
+		return a["spellId"]
+	}
+	setup := func(health uint32) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+		p, obs := warriorPolicy(t, `{spec="protection",role="tank"}`)
+		warriorShield(t, p)
+		obs.SpellbookKnown = true
+		obs.Spells["71"] = warriorSelfSpell(71, true)
+		obs.Spells["871"] = warriorSelfSpell(871, false)
+		obs.Spells["871"].CooldownMs = 300000
+		// Live row: Last Stand reports no power type.
+		obs.Spells["12975"] = warriorSelfSpell(12975, false)
+		obs.Spells["12975"].PowerType, obs.Spells["12975"].CategoryCooldownMs = 0, 180000
+		obs.Spells["7386"] = warriorRank(7386, 1, 150)
+		obs.Players["4"].Health = health
+		return p, obs
+	}
+	p, obs := setup(80)
+	if got := spell(p, obs); got != float64(7386) {
+		t.Fatalf("healthy tank keeps its cooldowns, got %v", got)
+	}
+	p, obs = setup(40)
+	if got := spell(p, obs); got != float64(871) {
+		t.Fatalf("at 40%% health: want Shield Wall, got %v", got)
+	}
+	// Shield Wall is now on cooldown; deeper still, Last Stand follows.
+	obs.Players["4"].Health = 25
+	if got := spell(p, obs); got != float64(12975) {
+		t.Fatalf("at 25%% health with Shield Wall used: want Last Stand, got %v", got)
+	}
+	if got := spell(p, obs); got == float64(12975) || got == float64(871) {
+		t.Fatalf("cooldowns pressed again while on cooldown: %v", got)
+	}
+	// Between the two thresholds only Shield Wall is spent.
+	p, obs = setup(40)
+	obs.Spells["871"].Ready = false
+	if got := spell(p, obs); got == float64(12975) {
+		t.Fatal("Last Stand spent above its own threshold")
+	}
+	// A damage warrior does not spend tank cooldowns.
+	p, obs = setup(25)
+	p2, obs2 := warriorPolicy(t, `{spec="protection",role="dps"}`)
+	warriorShield(t, p2)
+	obs2.Spells, obs2.SpellbookKnown = obs.Spells, true
+	obs2.Players["4"].Health = 25
+	if got := spell(p2, obs2); got == float64(871) || got == float64(12975) {
+		t.Fatalf("non-tank spent a tank cooldown: %v", got)
+	}
+}
