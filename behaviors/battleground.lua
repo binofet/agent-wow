@@ -11,7 +11,8 @@ local M = {tuning = {
     refusalBackoffSeconds = 20, -- the realm refused the queue (for example Deserter)
     healBelow = 0.6,            -- heal an ally under this health fraction
     healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
-    hopYards = 40,              -- one walk call covers at most this far, then the fight is looked at again
+    directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
+    onRouteYards = 8,           -- this near a route point counts as standing on it
     useYards = 4,               -- close enough to press a flag
     guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
 }}
@@ -179,12 +180,30 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if now - d.lease.at > 20 then
             return press("unlease", {owner = "exploration", token = d.lease.token}, "renewing_movement")
         end
-        local hop, k = num(p.hopYards, t.hopYards), 1
-        if distance > hop then k = hop / distance end
+        -- Never invent a point: the planner needs real ground. Far targets are
+        -- reached along goal.route, whose neighbours are known to be walkable
+        -- in both directions; near ones and routeless goals are walked to directly.
+        local to = point
+        local route = type(p.route) == "table" and p.route or {}
+        if #route > 1 and distance > num(p.directYards, t.directYards) then
+            local near, far, nearD, farD
+            for i, r in ipairs(route) do
+                local spot = {positionKnown = true, x = r.x, y = r.y, z = r.z}
+                local dm, dt = range(here, spot), range(point, spot)
+                if dm and (not nearD or dm < nearD) then near, nearD = i, dm end
+                if dt and (not farD or dt < farD) then far, farD = i, dt end
+            end
+            if near and far then
+                local on = nearD <= num(p.onRouteYards, t.onRouteYards)
+                if not on then
+                    to = route[near]                          -- join the route first
+                elseif near ~= far then
+                    to = route[near + (far > near and 1 or -1)] -- one verified step along it
+                end                                           -- at the last point: straight to the target
+            end
+        end
         return press("travel", {token = d.lease.token, mapId = num(enc.mapId, 0),
-            x = num(me.x, 0) + (num(point.x, 0) - num(me.x, 0)) * k,
-            y = num(me.y, 0) + (num(point.y, 0) - num(me.y, 0)) * k,
-            z = num(me.z, 0) + (num(point.z, 0) - num(me.z, 0)) * k}, phase)
+            x = num(to.x, 0), y = num(to.y, 0), z = num(to.z, 0)}, phase)
     end
 
     -- Dead: release once per death, then ask the graveyard spirit guide.

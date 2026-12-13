@@ -246,11 +246,11 @@ class BattlegroundMatchTests(unittest.TestCase):
 
     def test_walks_in_hops_to_the_enemy_flag_and_presses_it(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
-        runner = self.runner(hopYards=40)
-        phases = [self.tick(runner)['phase'] for _ in range(5)]
-        self.assertEqual(phases, ['taking_enemy_flag', 'taking_enemy_flag', 'taking_enemy_flag',
-                                  'releasing_movement_for_use', 'taking_enemy_flag'])
-        self.assertEqual([round(p['x']) for p in self.rpc.did('travel_to')], [40, 70])
+        # Far targets are walked along the goal's route points, never to an invented point.
+        runner = self.runner(route=[dict(x=x, y=0., z=0.) for x in (0., 30., 60., 90.)])
+        phases = [self.tick(runner)['phase'] for _ in range(6)]
+        self.assertEqual(phases, ['taking_enemy_flag'] * 4 + ['releasing_movement_for_use', 'taking_enemy_flag'])
+        self.assertEqual([round(p.get('x', 0)) for p in self.rpc.did('travel_to')], [30, 60, 70])
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
 
@@ -259,7 +259,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
         runner = self.runner(capturePoint=dict(x=-30., y=0., z=0.))
         self.assertEqual([self.tick(runner)['phase'] for _ in range(2)], ['carrying_flag_home'] * 2)
-        self.assertEqual(round(self.rpc.did('travel_to')[0]['x']), -30)
+        self.assertEqual(round(self.rpc.did('travel_to')[0]['x']), -30)  # no route in this goal: straight to the real point
         self.assertEqual(self.tick(runner)['phase'], 'at_capture_point_area_trigger_press_unavailable')
         self.assertEqual(self.rpc.did('use_game_object'), [])
         self.rpc.players['97']['inCombat'] = True; self.rpc.players['97']['x'] = 0.
