@@ -11,9 +11,20 @@ import (
 //
 //	observe = { inventory = { everyMs = 2000 }, loot_roll = { everyMs = 1000 } }
 //
-// from decide. The host only obeys the latest committed declaration; how fresh
-// a feed must be is the policy's decision. Without a declaration every feed is
-// read every tick. The decision feed is never slowed.
+// from decide. The host only obeys; how fresh a feed must be is the policy's
+// decision. The decision feed is never slowed. Two rules decide what is in
+// force:
+//
+//   - A present observe table is the whole declaration. A context feed it does
+//     not mention is read every tick, so observe = {} returns everything to
+//     every tick. A decision without an observe key leaves the previous
+//     declaration as it was.
+//   - A declaration belongs to the policy source that made it. When the
+//     policy revision changes, every feed is read every tick until the new
+//     source declares otherwise. A same-source VM replacement (fault
+//     recovery, reload of the same revision) keeps the declaration.
+//
+// With no declaration every feed is read every tick.
 const policyFeedLongestInterval = 10 * time.Second
 
 type policyFeedRate struct {
@@ -25,6 +36,7 @@ type policyFeedRate struct {
 type policyFeedRates struct {
 	mu       sync.Mutex
 	epoch    uint64 // VM generation the deliveries belong to
+	revision string // policy source the declaration belongs to
 	rates    map[string]*policyFeedRate
 	problems map[string]string // declaration facts from the latest decision
 }
@@ -43,9 +55,16 @@ func (r *policyFeedRates) rate(phase string) *policyFeedRate {
 
 // due reports whether a context feed must be read on this tick. A replaced VM
 // holds none of the earlier deliveries, so its first tick reads every feed.
-func (r *policyFeedRates) due(phase string, epoch uint64, now time.Time) bool {
+func (r *policyFeedRates) due(phase, revision string, epoch uint64, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.revision != revision {
+		// Another source never asked for these intervals.
+		r.revision, r.problems = revision, nil
+		for _, row := range r.rates {
+			row.every = 0
+		}
+	}
 	if r.epoch != epoch {
 		r.epoch = epoch
 		for _, row := range r.rates {
@@ -86,6 +105,9 @@ func (r *policyFeedRates) declare(output map[string]any, feeds []policyFeed) {
 		r.problems[phase] = text
 	}
 	table, ok := declared.(map[string]any)
+	if list, empty := declared.([]any); empty && len(list) == 0 {
+		table, ok = map[string]any{}, true // an empty Lua table has no keys to tell it from a list
+	}
 	if !ok {
 		problem("observe", "ignored: observe must be a table keyed by phase")
 		return
@@ -93,6 +115,7 @@ func (r *policyFeedRates) declare(output map[string]any, feeds []policyFeed) {
 	context := map[string]bool{}
 	for _, feed := range feeds[:len(feeds)-1] {
 		context[feed.phase] = true
+		r.rate(feed.phase).every = 0 // the table is the whole declaration
 	}
 	for phase, value := range table {
 		switch {
@@ -113,10 +136,10 @@ func (r *policyFeedRates) declare(output map[string]any, feeds []policyFeed) {
 		case ms > float64(policyFeedLongestInterval/time.Millisecond):
 			row.every = policyFeedLongestInterval
 			problem(phase, "everyMs clamped to 10000")
-		case time.Duration(ms)*time.Millisecond <= policyObservationInterval:
+		case time.Duration(ms*float64(time.Millisecond)) <= policyObservationInterval:
 			row.every = 0 // no faster than the tick itself
 		default:
-			row.every = time.Duration(ms) * time.Millisecond
+			row.every = time.Duration(ms * float64(time.Millisecond))
 		}
 	}
 }
@@ -128,7 +151,7 @@ func (r *policyFeedRates) view(feeds []policyFeed, read map[string]bool, now tim
 	out := map[string]any{}
 	for _, feed := range feeds[:len(feeds)-1] {
 		row := r.rate(feed.phase)
-		entry := map[string]any{"everyMs": float64(row.every / time.Millisecond), "read": read[feed.phase]}
+		entry := map[string]any{"everyMs": float64(row.every) / float64(time.Millisecond), "read": read[feed.phase]}
 		if !row.read.IsZero() {
 			entry["ageMs"] = float64(now.Sub(row.read) / time.Millisecond)
 		}

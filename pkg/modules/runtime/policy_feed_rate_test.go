@@ -24,6 +24,7 @@ return {
  on_event=function(e)
   if e.kind=="inventory_observation" then s.inventory=e.sequence;s.n=s.n+1 end
   if e.kind=="declare" then s.observe=e.value.observe end
+  if e.kind=="silent" then s.observe=nil end
   if e.kind=="slow" and not s.imported then while true do end end
   return true end,
  decide=function(f)return {observe=s.observe,deliveries=s.n,held=s.inventory,named=f.input.observationSequences.inventory,feeds=f.input.observationFeeds}end,
@@ -251,5 +252,75 @@ func TestPolicyRollFeedStaysOnTheTickWhileARollPressAwaitsItsReceipt(t *testing.
 	r.m.policySpells.mu.Unlock()
 	if _, rolls, _ := r.tick(); rolls != 5 {
 		t.Fatal("declared interval did not resume once the roll settled", rolls)
+	}
+}
+
+func TestPolicyFeedDeclarationIsTheWholeTableAndSilenceKeepsIt(t *testing.T) {
+	r := newFeedRateRig(t)
+	r.tick()
+	r.declare(map[string]any{"inventory": map[string]any{"everyMs": 10000}, "loot_roll": map[string]any{"everyMs": 10000}})
+	r.tick()
+	if inventory, rolls, _ := r.tick(); inventory != 2 || rolls != 2 {
+		t.Fatal("fixture did not slow both feeds", inventory, rolls)
+	}
+	// A decision without an observe key leaves the declaration in force.
+	if _, err := r.p.Enqueue(behavior.Event{Kind: "silent", Value: map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if inventory, rolls, _ := r.tick(); inventory != 2 || rolls != 2 {
+			t.Fatal("a decision without observe changed the declaration", inventory, rolls)
+		}
+	}
+	// A later table that omits loot_roll returns it to every tick.
+	r.declare(map[string]any{"inventory": map[string]any{"everyMs": 10000}})
+	r.tick()
+	if inventory, rolls, _ := r.tick(); inventory != 2 || rolls != 3 {
+		t.Fatal("omitted phase kept its old interval", inventory, rolls)
+	}
+	// An empty table returns everything to every tick.
+	r.declare(map[string]any{})
+	r.tick()
+	for i := 0; i < 2; i++ {
+		if inventory, rolls, _ := r.tick(); inventory != 3+i || rolls != 5+i {
+			t.Fatal("observe = {} did not return every feed to every tick", i, inventory, rolls)
+		}
+	}
+	feeds := r.decision()["feeds"].(map[string]any)
+	if feeds["inventory"].(map[string]any)["everyMs"] != float64(0) || feeds["declarationProblems"] != nil {
+		t.Fatal("empty declaration misreported", feeds)
+	}
+}
+
+func TestPolicyFeedDeclarationDoesNotOutliveItsPolicySource(t *testing.T) {
+	r := newFeedRateRig(t)
+	r.tick()
+	r.declare(map[string]any{"inventory": map[string]any{"everyMs": 10000}, "weather": map[string]any{"everyMs": 1000}})
+	r.tick()
+	if inventory, _, _ := r.tick(); inventory != 2 {
+		t.Fatal("fixture did not slow the feed", inventory)
+	}
+	// Same source, new VM: the declaration is still this policy's.
+	if _, err := r.p.vm.Reload(context.Background(), feedRatePolicy, r.p.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	r.tick() // first tick of the VM reads everything
+	if inventory, _, _ := r.tick(); inventory != 3 {
+		t.Fatal("same-source replacement dropped or ignored the declaration", inventory)
+	}
+	// Another source that declares nothing never asked for an interval.
+	const other = `return {on_event=function()return true end,decide=function(f)return {feeds=f.input.observationFeeds}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`
+	if _, err := r.p.vm.Reload(context.Background(), other, r.p.vm.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	for i := 4; i <= 7; i++ {
+		if inventory, _, _ := r.tick(); inventory != i {
+			t.Fatal("an interval outlived the policy that declared it", i, inventory)
+		}
+	}
+	feeds := r.decision()["feeds"].(map[string]any)
+	if feeds["inventory"].(map[string]any)["everyMs"] != float64(0) || feeds["declarationProblems"] != nil {
+		t.Fatal("the earlier policy's declaration or its problems are still shown", feeds)
 	}
 }

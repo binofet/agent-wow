@@ -217,11 +217,11 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 	// The decision feed is always read. A context feed is read when the
 	// policy's declared interval has passed, on the first tick of a VM, and,
 	// for the roll feed, whenever a roll press still awaits its receipt.
-	now, epoch := time.Now(), p.vm.Status().Epoch
+	now, running := time.Now(), p.vm.Status()
 	due := make([]bool, len(feeds))
 	reads := 0
 	for i, feed := range feeds {
-		due[i] = i == len(feeds)-1 || p.feedRates.due(feed.phase, epoch, now) ||
+		due[i] = i == len(feeds)-1 || p.feedRates.due(feed.phase, running.Revision, running.Epoch, now) ||
 			feed.method == inventoryModule+".rolls" && p.manager.rollCustody(sid)
 		if due[i] {
 			reads++
