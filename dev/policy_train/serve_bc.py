@@ -23,28 +23,50 @@ KEEP = {"button": {"kind": "none"}, "target": {"kind": "keep"}, "move": {"intent
 
 
 class Policy:
-    def __init__(self, path, name, press="recorded-rate"):
-        checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-        if checkpoint["self_names"] != features.SELF_NAMES or checkpoint["unit_names"] != features.UNIT_NAMES or checkpoint["max_units"] != features.MAX_UNITS:
+    """One loaded checkpoint, shared by every connection. It keeps no state
+    of its own between ticks; each connection brings its History."""
+
+    def __init__(self, path, name, press="spaced"):
+        with open(os.path.splitext(path)[0] + ".json") as described:
+            about = json.load(described)
+        self.auras = about["auras"]
+        if (about.get("format") != "policy-train-bc-2" or about["self_names"] != features.SELF_NAMES or about["unit_names"] != features.unit_names(self.auras)
+                or about["max_units"] != features.MAX_UNITS or about["history_ticks"] != features.HISTORY_TICKS):
             raise SystemExit("the checkpoint was trained with different features than this code computes")
-        self.buttons = checkpoint["buttons"]
-        self.model = ButtonTarget(features.SELF_WIDTH, features.UNIT_WIDTH, len(self.buttons))
-        self.model.load_state_dict(checkpoint["state"])
+        self.buttons = about["buttons"]
+        self.model = ButtonTarget(features.SELF_WIDTH, len(about["unit_names"]), len(self.buttons), about["hidden"])
+        # Tensors only: nothing in the file is executed on load.
+        self.model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
         self.model.eval()
         self.source = "nn:" + name
-        # "recorded-rate" presses when the press probability passes the
-        # threshold that made the model press as often as the recording did on
-        # its training rows; "likely" presses only when a press is the single
-        # most likely outcome, which at one press per hundred ticks is rare.
-        self.threshold = checkpoint.get("press_threshold") if press == "recorded-rate" else None
+        # When to press:
+        #   spaced         past the checkpoint's spaced threshold, and not
+        #                  within press_wait_ticks of this connection's last
+        #                  press: a body presses once and is then busy
+        #   recorded-rate  past the threshold at which the model pressed as
+        #                  often as the recording did, every tick on its own
+        #   likely         only when a press is the single most likely
+        #                  outcome, which at one press per hundred ticks is rare
+        self.threshold, self.wait = None, 0
+        if press == "spaced":
+            self.threshold, self.wait = about["press_spaced_threshold"], about["press_wait_ticks"]
+        elif press == "recorded-rate":
+            self.threshold = about["press_threshold"]
 
-    def act(self, observation):
-        example = features.encode(observation)
+    def act(self, observation, history):
+        example = features.encode(observation, self.auras, history)
         with torch.no_grad():
             logits, targets = self.model(torch.tensor([example["self"]]), torch.tensor([example["units"]]), torch.tensor([example["mask"]], dtype=torch.float32))
         choice = int(logits.argmax(-1))
         if self.threshold is not None:
             pressing = float(1 - torch.softmax(logits, -1)[0, 0]) >= self.threshold
+            tick = observation.get("tick", 0)
+            if pressing and self.wait:
+                last = getattr(history, "pressed", None)
+                if last is not None and 0 <= tick - last <= self.wait:
+                    pressing = False
+                else:
+                    history.pressed = tick
             choice = int(logits[0, 1:].argmax(-1)) + 1 if pressing else 0
             if pressing:
                 # The target head is conditioned on the button actually chosen.
@@ -67,6 +89,7 @@ class Policy:
 def handler(policy):
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
+            history = features.History()  # one episode per connection
             for line in self.rfile:
                 message = json.loads(line)
                 if message.get("t") == "hello":
@@ -74,7 +97,7 @@ def handler(policy):
                         return
                     reply = {"t": "ready", "source": policy.source}
                 elif message.get("t") == "obs":
-                    reply = {"t": "act", "tick": message["tick"], "act": policy.act(message["obs"])}
+                    reply = {"t": "act", "tick": message["tick"], "act": policy.act(message["obs"], history)}
                 else:
                     continue
                 self.wfile.write((json.dumps(reply) + "\n").encode())
@@ -94,7 +117,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", required=True)
     parser.add_argument("--listen", required=True, help="unix:/path or host:port (loopback)")
-    parser.add_argument("--press", choices=["recorded-rate", "likely"], default="recorded-rate", help="when to press; see Policy")
+    parser.add_argument("--press", choices=["spaced", "recorded-rate", "likely"], default="spaced", help="when to press; see Policy")
     parser.add_argument("--name", help="checkpoint name for the row source label; default is the model directory's name")
     args = parser.parse_args()
     torch.set_num_threads(1)

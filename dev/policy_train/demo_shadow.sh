@@ -6,7 +6,8 @@
 #
 #   dev/policy_train/demo_shadow.sh <model.pt> <rows dir> [python]
 #
-# The rows should be ones the model was not trained on.
+# The rows should be ones the model was not trained on. SERVE_ARGS passes
+# extra options to the server, such as SERVE_ARGS='--press recorded-rate'.
 set -euo pipefail
 model=${1:?usage: demo_shadow.sh <model.pt> <rows dir> [python]}
 rows=${2:?usage: demo_shadow.sh <model.pt> <rows dir> [python]}
@@ -14,7 +15,7 @@ python=${3:-python3}
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 socket="$work/policy.sock"
-"$python" -B "$here/serve_bc.py" --model "$model" --listen "unix:$socket" &
+"$python" -B "$here/serve_bc.py" --model "$model" --listen "unix:$socket" ${SERVE_ARGS:-} &
 server=$!
 trap 'kill "$server" 2>/dev/null || true; rm -rf "$work"' EXIT
 for _ in $(seq 100); do [ -S "$socket" ] && break; sleep 0.1; done

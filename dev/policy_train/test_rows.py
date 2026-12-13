@@ -83,7 +83,7 @@ class RowsTest(unittest.TestCase):
         example = features.encode(got[1]["obs"])
         self.assertEqual(len(example["self"]), features.SELF_WIDTH)
         self.assertEqual(len(example["units"]), features.MAX_UNITS)
-        self.assertTrue(all(len(unit) == features.UNIT_WIDTH for unit in example["units"]))
+        self.assertTrue(all(len(unit) == len(features.UNIT_NAMES) for unit in example["units"]))
         # Candidate 0 is the body; units follow nearest first; the rest is padding.
         self.assertEqual(example["slots"][:3], [0, 1, 2])
         self.assertEqual(example["mask"][:4], [1, 1, 1, 0])
@@ -95,6 +95,32 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(encoded[features.SELF_NAMES.index("hp_known")], 0.0)
         self.assertEqual(encoded[features.SELF_NAMES.index("hp")], 0.0)
 
+
+    def test_history_gives_changes_and_never_guesses_across_a_gap(self):
+        def tick(number, hp, power):
+            return {"tick": number, "self": {"hp": 100, "hp_max": 100, "power": power, "power_max": 100, "auras": []},
+                    "units": [{"slot": 3, "kind": "party", "hp": hp, "hp_max": 100, "dist": 5,
+                               "auras": [{"spell": 7, "caster": 0, "remaining_ms": 30000}, {"spell": 9, "caster": 2, "positive": False}]}]}
+        names, history, seen = features.unit_names((7, 9)), features.History(), {}
+        for number, hp, power in [(1, 100, 100), (2, 90, 100), (3, 80, 60), (5, 50, 60), (2, 50, 60)]:
+            example = features.encode(tick(number, hp, power), (7, 9), history)
+            self.assertEqual(len(example["units"][1]), len(names))
+            self.assertEqual(len(example["units"][-1]), len(names))  # padding has the same width
+            seen[len(seen)] = (dict(zip(names, example["units"][1])), dict(zip(features.SELF_NAMES, example["self"])))
+        unit, body = seen[0]
+        self.assertEqual((unit["hp_d1_known"], body["power_d1_known"], body["power_drop_seen"]), (0.0, 0.0, 0.0))
+        self.assertEqual((unit["aura_7"], unit["aura_7_mine"], unit["aura_7_remaining"], unit["aura_9"], unit["aura_9_mine"]), (1.0, 1.0, 0.5, 1.0, 0.0))
+        self.assertEqual(unit["harmful_auras"], 0.2)
+        unit, body = seen[1]
+        self.assertAlmostEqual(unit["hp_d1"], -0.1)
+        unit, body = seen[2]  # the body's power fell: it just cast
+        self.assertAlmostEqual(body["power_d1"], -0.4)
+        self.assertEqual(body["power_drop_seen"], 1.0)
+        unit, body = seen[3]  # tick 4 was never seen
+        self.assertEqual((unit["hp_d1_known"], body["power_d1_known"]), (0.0, 0.0))
+        self.assertEqual(body["since_power_drop"], 2 / 40.0)
+        unit, body = seen[4]  # a tick going backwards is a new episode
+        self.assertEqual((unit["hp_d1_known"], body["power_drop_seen"], body["history_ticks"]), (0.0, 0.0, 0.0))
 
 if __name__ == "__main__":
     unittest.main()
