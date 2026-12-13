@@ -203,11 +203,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 end                                           -- at the last point: straight to the target
             end
         end
-        -- The planner refused this very destination a moment ago. Asking again
-        -- every tick changes nothing: ask again after a pause, or at once for
-        -- any other destination.
+        -- The planner refused this very destination a moment ago, in so many
+        -- words. Asking again every tick changes nothing: ask again after a
+        -- pause, or at once for any other destination. Any other answer, or
+        -- none, is no refusal and the next press goes out as usual.
         local last = d.travel
-        if last and last.to and (last.reason == "exploration_navigation_unavailable" or last.reason == "no_reply")
+        if last and last.to and last.reason == "exploration_navigation_unavailable"
             and now - last.at < num(p.walkAgainSeconds, t.walkAgainSeconds)
             and math.abs(last.to.x - num(to.x, 0)) < 1 and math.abs(last.to.y - num(to.y, 0)) < 1
             and math.abs(last.to.z - num(to.z, 0)) < 1 then
