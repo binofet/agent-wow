@@ -259,6 +259,16 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 	// can hide a water polygon, wall, or large vertical discontinuity between
 	// the polygon-crossing waypoints.
 	out := make([]Point, 0, MaxPoints)
+	// See route_effort.go. A nil effort is the unchanged strict sampler.
+	var effort *routeEffort
+	if relaxed, ok := b.(interface{ routeEffort() *routeEffort }); ok {
+		effort = relaxed.routeEffort()
+	}
+	lenient := effort != nil && effort.mesh
+	if effort != nil {
+		// Facts belong to the attempt that produced the returned samples.
+		effort.notes = nil
+	}
 	var previousMesh Point
 	var segmentStart, segmentEnd Point
 	var segmentKnown bool
@@ -278,19 +288,34 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 		if err == nil && !bound {
 			h, err = b.ground(q)
 		}
+		if err != nil && lenient {
+			// The corridor point itself came from the navmesh.
+			effort.note(FallbackMeshHeight, q, "ground sample unavailable: "+err.Error())
+			h, water, bound, err = q.Z, false, true, nil
+		}
 		if err != nil {
 			return fmt.Errorf("navigation ground sample at %.4f,%.4f,%.4f: %w", q.X, q.Y, q.Z, err)
 		}
 		if !finite(h) || !bound && math.Abs(float64(h-q.Z)) > 2 {
-			return errors.New("navigation sample differs from mesh height by more than 2 yards")
+			if !lenient || !finite(q.Z) {
+				return errors.New("navigation sample differs from mesh height by more than 2 yards")
+			}
+			effort.note(FallbackMeshHeight, q, "sample differs from mesh height by more than 2 yards")
+			h, bound = q.Z, true
 		}
 		if !bound {
 			water, err = b.water(q)
+			if err != nil && lenient {
+				water, err = false, nil
+			}
 			if err != nil {
 				return err
 			}
 		}
 		terrain, ok, err := b.terrain(q)
+		if err != nil && lenient {
+			ok, err = false, nil
+		}
 		if err != nil {
 			return err
 		}
@@ -299,13 +324,17 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 			// map backend can prove that floor independently; NaN cannot become
 			// a candidate terrain height in selectPhysicalFloor.
 			collision, supported := b.(interface{ allowsCollisionOnlyFloor(Point) bool })
-			if !supported || !collision.allowsCollisionOnlyFloor(q) {
+			if (!supported || !collision.allowsCollisionOnlyFloor(q)) && !lenient {
 				return errors.New("navigation terrain height is unavailable")
 			}
 			terrain = float32(math.NaN())
 		}
 		meshPoint := Point{q.X, q.Y, h}
 		floor, err := b.floor(ctx, q, h, terrain)
+		if err != nil && lenient && ctx.Err() == nil {
+			effort.note(FallbackMeshHeight, meshPoint, "no measured physical floor: "+err.Error())
+			floor, err = h, nil
+		}
 		if err != nil {
 			// Only a complete physical-floor query with no supporting layer may
 			// guide a conservative detour. Missing or malformed assets fail now.
@@ -315,7 +344,11 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 			return fmt.Errorf("navigation physical floor at %+v mesh=%g terrain=%g: %w", q, h, terrain, err)
 		}
 		if !finite(floor) || floor < h-2 || floor > h+floorMeshAbove {
-			return errors.New("navigation physical floor differs from verified mesh layer")
+			if !lenient {
+				return errors.New("navigation physical floor differs from verified mesh layer")
+			}
+			effort.note(FallbackMeshHeight, meshPoint, "physical floor differs from mesh layer")
+			floor = h
 		}
 		if water && (h-floor < -.01 || float64(h-floor) > MaxWadingDepth+.0001) {
 			return errors.New("navigation water depth exceeds shallow wading limit")
@@ -327,16 +360,41 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 		if len(out) > 0 {
 			prev := out[len(out)-1]
 			if err := b.walkable(previousMesh, meshPoint); err != nil {
-				return fmt.Errorf("navigation segment %.4f,%.4f -> %.4f,%.4f is not ground-walkable: %w", prev.X, prev.Y, q.X, q.Y, err)
+				if !lenient {
+					return fmt.Errorf("navigation segment %.4f,%.4f -> %.4f,%.4f is not ground-walkable: %w", prev.X, prev.Y, q.X, q.Y, err)
+				}
+				effort.note(FallbackMeshHeight, meshPoint, "segment not proven ground-walkable: "+err.Error())
 			}
 			if distance(prev, q) < 0.001 {
 				return nil
+			}
+			if effort != nil && prev.Z-q.Z > MaxUnverifiedDrop {
+				// Adjacent samples are at most a yard apart: this is a cliff.
+				// Check before subdividing, which would smooth it into steps.
+				return &dangerousFall{at: prev, drop: prev.Z - q.Z}
 			}
 			if math.Abs(float64(q.Z-prev.Z)) > 1.0 {
 				// A body can always walk off a short vertical lip the navmesh
 				// itself connects; it cannot walk up one. Finer samples have
 				// already shown this is a lip, not a stair.
 				if depth >= 4 && prev.Z-q.Z > 1.0 && prev.Z-q.Z <= MaxWalkOffDrop {
+					out = append(out, q)
+					previousMesh = meshPoint
+					return nil
+				}
+				if depth >= 4 && effort != nil {
+					rise := q.Z - prev.Z
+					switch {
+					case rise > 0 && rise <= effort.maxRise:
+						effort.note(FallbackHop, prev, fmt.Sprintf("rise %.2f yd (floor %.4f -> %.4f) is within hop height %.1f; route length before the lip %.1f yd (run-up %.1f); the walked route steps up here", rise, prev.Z, q.Z, HopClearRise, groundRouteLength(out), HopRunUpYards))
+					case lenient:
+						effort.note(FallbackMeshHeight, prev, fmt.Sprintf("unsupported vertical ledge (floor %.4f -> %.4f) followed on the navmesh corridor", prev.Z, q.Z))
+					default:
+						return &physicalDiscontinuity{from: previousMesh, to: meshPoint, floorFrom: prev, floorTo: q}
+					}
+					if len(out) >= MaxPoints {
+						return errors.New("navigation sampled path exceeds 256 points")
+					}
 					out = append(out, q)
 					previousMesh = meshPoint
 					return nil
@@ -351,7 +409,7 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 				}
 				return add(meshPoint, depth+1)
 			}
-			if distance(prev, q) > 2 {
+			if distance(prev, q) > 2 && !lenient {
 				return errors.New("navigation physical floor segment exceeds 2 yards")
 			}
 		}
@@ -368,6 +426,10 @@ func planWithin(ctx context.Context, b backend, contains func(Point) bool, name 
 	for i := 1; i < len(points); i++ {
 		a, z := points[i-1], points[i]
 		segmentStart, segmentEnd, segmentKnown = a, z, true
+		if drop := a.Z - z.Z; effort != nil && drop > MaxUnverifiedDrop && math.Hypot(float64(z.X-a.X), float64(z.Y-a.Y)) < float64(drop) {
+			// The corridor itself goes over an edge steeper than 45 degrees.
+			return nil, &dangerousFall{at: a, drop: drop}
+		}
 		n := int(math.Ceil(distance(a, z)))
 		for j := 1; j <= n; j++ {
 			t := float32(j) / float32(n)
@@ -413,6 +475,9 @@ type planner struct {
 	terrainHeaders map[[2]int]terrainTile
 	groundSweeps   map[groundSweep]bool
 	routeSurfaces  []routeSurface
+	effort         *routeEffort
+	// The last groundRoute on this planner depended on a fallback.
+	adjusted bool
 }
 
 type plannerCacheKey struct {

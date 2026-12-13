@@ -40,7 +40,9 @@ func planNavigation(ctx context.Context, root string, from, to position) ([]posi
 // planMapNavigation is the production planner. Legacy planNavigation remains
 // restricted to the explicitly regional practice controllers.
 func planMapNavigation(ctx context.Context, root string, mapID uint32, from, to position) ([]position, error) {
-	points, err := buddynav.PlanMapContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: to.x, Y: to.y, Z: to.z})
+	points, err := planWithRouteFacts(ctx, func(ctx context.Context) ([]buddynav.Point, error) {
+		return buddynav.PlanMapContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: to.x, Y: to.y, Z: to.z})
+	})
 	if err != nil {
 		return nil, err
 	}
