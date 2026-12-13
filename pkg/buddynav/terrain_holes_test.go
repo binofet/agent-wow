@@ -186,6 +186,126 @@ func TestMeasuredGroundStepNeedsClearFeetSidesAndHead(t *testing.T) {
 	}
 }
 
+func TestInteriorGroundLiftsFeetOverMeasuredRiser(t *testing.T) {
+	// The exposed layer's own .35-yd threshold starts at x=.4. A straight
+	// ankle chord meets it wherever the sample spacing leaves it early in a
+	// step; that must not depend on how far beyond the door the goal lies.
+	a, b, dest := Point{}, Point{X: 1, Z: .35}, Point{X: 2, Z: .35}
+	inside := func(Point) bool { return true }
+	for _, obstacle := range []string{"riser", "sidewall", "ceiling"} {
+		t.Run(obstacle, func(t *testing.T) {
+			ray := func(from, to Point) (bool, error) {
+				if from.X < .4 && to.X >= .4 {
+					z := from.Z + (to.Z-from.Z)*(.4-from.X)/(to.X-from.X)
+					if z <= b.Z || obstacle == "sidewall" && z <= 1.3 {
+						return false, nil
+					}
+				}
+				if obstacle == "ceiling" && from.X < .4 && from.Z < 1.85 && to.Z >= 1.85 {
+					return false, nil
+				}
+				return true, nil
+			}
+			p := new(planner)
+			if err := p.clearGroundSweep(context.Background(), groundSweep{a, b, true}, ray); !errors.Is(err, errBodyCollision) {
+				t.Fatal("fixture missed the riser", err)
+			}
+			plans := 0
+			plan := func(from, to Point) ([]Point, error) {
+				plans++
+				return []Point{from, to}, nil
+			}
+			path := []Point{a, b, dest}
+			route, err := p.clearInteriorGround(context.Background(), path, dest, inside, plan, ray)
+			if obstacle == "riser" {
+				if err != nil || len(route) != 3 || route[0] != a || route[1] != b || route[2] != dest || plans != 0 {
+					t.Fatal("measured threshold refused or detoured", route, err, plans)
+				}
+				return
+			}
+			if !errors.Is(err, errBodyCollision) || len(route) != 0 {
+				t.Fatal("walked through an obstruction", route, err)
+			}
+		})
+	}
+}
+
+func TestMeasuredGroundReliefKeepsEachFootOnItsFloor(t *testing.T) {
+	a, b := Point{}, Point{X: 1}
+	for _, tc := range []struct {
+		name    string
+		dais    float32
+		unknown bool
+		clear   bool
+	}{
+		{name: "dais", dais: .3, clear: true},
+		{name: "post", dais: .3},
+		{name: "wall", dais: .3},
+		{name: "ceiling", dais: .3},
+		{name: "tall", dais: .6},
+		{name: "unsupported", dais: .3, unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A low dais lies under the left foot only; both route samples
+			// have the same height, so no single measured step describes it.
+			height := func(q Point) float32 {
+				if q.Y > .1 {
+					return tc.dais
+				}
+				return 0
+			}
+			solid := func(q Point) bool {
+				switch {
+				case q.Z < height(q)+.05:
+					return true
+				case tc.name == "post":
+					return q.X > .45 && q.X < .55 && q.Y > -.05 && q.Y < .05 && q.Z < 1
+				case tc.name == "wall":
+					return q.X > .45 && q.X < .55
+				case tc.name == "ceiling":
+					return q.Z > 1.9
+				}
+				return false
+			}
+			ray := func(from, to Point) (bool, error) {
+				for i := 0; i <= 100; i++ {
+					f := float32(i) / 100
+					if solid(Point{from.X + (to.X-from.X)*f, from.Y + (to.Y-from.Y)*f, from.Z + (to.Z-from.Z)*f}) {
+						return false, nil
+					}
+				}
+				return true, nil
+			}
+			floor := func(q Point) (float32, bool, error) {
+				h := height(q)
+				// The real query cannot see a floor above its search origin.
+				return h, !tc.unknown && h <= q.Z+bodyGroundStep, nil
+			}
+			p := new(planner)
+			if err := p.clearMeasuredGroundStep(context.Background(), a, b, ray); !errors.Is(err, errBodyCollision) {
+				t.Fatal("fixture missed the dais", err)
+			}
+			err := clearMeasuredGroundRelief(context.Background(), a, b, floor, ray)
+			if tc.clear && err != nil || !tc.clear && !errors.Is(err, errBodyCollision) {
+				t.Fatal(err)
+			}
+		})
+	}
+	unavailable := errors.New("unavailable collision model")
+	open := func(Point, Point) (bool, error) { return true, nil }
+	if err := clearMeasuredGroundRelief(context.Background(), a, b, func(Point) (float32, bool, error) { return 0, false, unavailable }, open); !errors.Is(err, unavailable) {
+		t.Fatal(err)
+	}
+	if err := clearMeasuredGroundRelief(context.Background(), a, Point{X: 3}, func(Point) (float32, bool, error) { return 0, true, nil }, open); !errors.Is(err, errBodyCollision) {
+		t.Fatal("unsampled span accepted", err)
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := clearMeasuredGroundRelief(canceled, a, b, func(Point) (float32, bool, error) { return 0, true, nil }, open); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
 func TestCollisionTriangleBlockBoundsPreserveExactHits(t *testing.T) {
 	var group floorGeometry
 	for i := 0; i < 3*floorBlockSize; i++ {
