@@ -48,8 +48,9 @@ func (s *Session) RecoverDecision(ctx context.Context, source, expectedRevision 
 // checkpoint and replays the retained queue from that event, so it is applied
 // once, never skipped. Reservations, including UNKNOWN actions, stay in the Go
 // ledger and are neither retired nor replayed. If the event overruns again the
-// candidate is discarded and the session stays fenced with a new closed fault;
-// there is no automatic retry of that failure.
+// candidate is discarded and the session stays fenced with a new closed fault.
+// This call is never repeated for that failure; the host may offer the latched
+// session RecoverBudgetLatch later, at a rate it bounds.
 func (s *Session) RecoverEventBudget(ctx context.Context, source, expectedRevision string, current func() (release func(), err error)) (string, error) {
 	return s.recoverCommitted(ctx, source, expectedRevision, current, "event budget recovery", func() bool { return s.eventBudget })
 }

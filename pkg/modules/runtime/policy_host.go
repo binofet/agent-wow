@@ -18,6 +18,15 @@ import (
 // SessionPolicy binds a Lua runtime to one character session. The host owns
 // all calls to Decide and Reload. Observations and receipts may arrive during
 // reload and while an admitted action is executing.
+// policyFaultRecovery is what session.policy_state shows while a budget-latched
+// policy is being retried, so a reader sees the cause and not only a full queue.
+type policyFaultRecovery struct {
+	State           string `json:"state"` // "retrying"
+	FailedAttempts  int    `json:"failedAttempts"`
+	NextAttemptUnix int64  `json:"nextAttemptUnixMs"`
+	LastError       string `json:"lastError,omitempty"`
+}
+
 // Spacing of same-source retries for a policy latched by the execution budget.
 var policyBudgetRetryFirst, policyBudgetRetryMost = time.Second, 30 * time.Second
 
@@ -25,6 +34,8 @@ type SessionPolicy struct {
 	vm                  *behavior.Session
 	budgetRetryAt       time.Time     // guarded by advance; earliest next retry of a budget-latched session
 	budgetRetryDelay    time.Duration // guarded by advance
+	budgetRetryAttempts int           // guarded by advance; failed retries of the current latch
+	faultRecovery       atomic.Pointer[policyFaultRecovery]
 	manager             *Manager
 	body                string
 	source              string // guarded by advance
@@ -415,19 +426,27 @@ func (p *SessionPolicy) recoverDecisionLocked(ctx context.Context) error {
 	decision, event := p.vm.RecoverableDecision(), p.vm.RecoverableEventBudget()
 	latched := !decision && !event && p.vm.BudgetLatched()
 	if latched {
-		// The one automatic recovery ran out of wall time, which a starved
-		// machine causes as surely as a slow callback. Try the same guarded
-		// reload again, rarely: a callback that is truly too slow costs one
-		// short attempt per interval, a starved one recovers when CPU returns.
+		// Deliberate change of an earlier decision. The one automatic recovery
+		// used to be final ("no retry loop"), which left a body motionless
+		// until its client was restarted whenever the machine was starved:
+		// the budget is wall time, so starvation fails that attempt exactly
+		// as a slow callback does. A failed attempt must keep the controller
+		// running, so the same guarded reload is tried again, rarely. A
+		// callback that is truly too slow costs one short attempt per
+		// interval; a starved one recovers when CPU returns. The guard below
+		// still refuses a stopped, replaced or logging-out policy, so a retry
+		// never overrides an owner stop or pause.
 		if p.budgetRetryDelay == 0 {
-			p.budgetRetryDelay = policyBudgetRetryFirst
+			p.budgetRetryDelay, p.budgetRetryAttempts = policyBudgetRetryFirst, 0
 			p.budgetRetryAt = time.Now().Add(p.budgetRetryDelay)
+			p.faultRecovery.Store(&policyFaultRecovery{State: "retrying", NextAttemptUnix: p.budgetRetryAt.UnixMilli()})
 		}
 		if time.Now().Before(p.budgetRetryAt) {
 			return nil
 		}
-	} else {
-		p.budgetRetryAt, p.budgetRetryDelay = time.Time{}, 0
+	} else if p.budgetRetryDelay != 0 {
+		p.budgetRetryAt, p.budgetRetryDelay, p.budgetRetryAttempts = time.Time{}, 0, 0
+		p.faultRecovery.Store(nil)
 	}
 	if !decision && !event && !latched {
 		return nil
@@ -473,11 +492,14 @@ func (p *SessionPolicy) recoverDecisionLocked(ctx context.Context) error {
 			// Counted from the end of the attempt, so a slow one cannot follow itself.
 			p.budgetRetryDelay = min(2*p.budgetRetryDelay, policyBudgetRetryMost)
 			p.budgetRetryAt = time.Now().Add(p.budgetRetryDelay)
-			p.manager.logger.Warn("Lua budget-latched policy still faulted; will retry", "error", err, "fault", state.Fault, "retryIn", p.budgetRetryDelay)
+			p.budgetRetryAttempts++
+			p.faultRecovery.Store(&policyFaultRecovery{State: "retrying", FailedAttempts: p.budgetRetryAttempts, NextAttemptUnix: p.budgetRetryAt.UnixMilli(), LastError: err.Error()})
+			p.manager.logger.Warn("Lua budget-latched policy still faulted; will retry", "error", err, "fault", state.Fault, "failedAttempts", p.budgetRetryAttempts, "retryIn", p.budgetRetryDelay)
 			return nil // the fenced session reports its own fault to this step
 		}
 		p.manager.logger.Warn("Lua budget-latched policy recovered from committed checkpoint", "fault", state.Fault, "revision", state.Revision)
-		p.budgetRetryAt, p.budgetRetryDelay = time.Time{}, 0
+		p.budgetRetryAt, p.budgetRetryDelay, p.budgetRetryAttempts = time.Time{}, 0, 0
+		p.faultRecovery.Store(nil)
 		return nil
 	}
 	if event {

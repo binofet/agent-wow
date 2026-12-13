@@ -131,7 +131,7 @@ func TestPolicyBudgetLatchRetriesRarelyWithoutReplayingDispatch(t *testing.T) {
 	first, most := policyBudgetRetryFirst, policyBudgetRetryMost
 	policyBudgetRetryFirst, policyBudgetRetryMost = 200*time.Millisecond, time.Hour
 	t.Cleanup(func() { policyBudgetRetryFirst, policyBudgetRetryMost = first, most })
-	_, p, resolve, writes := eventBudgetHost(t, true)
+	m, p, resolve, writes := eventBudgetHost(t, true)
 	if _, _, err := p.Step(context.Background(), nil, resolve); !errors.Is(err, behavior.ErrExecutionBudget) {
 		t.Fatal("automatic recovery did not overrun", err)
 	}
@@ -152,12 +152,26 @@ func TestPolicyBudgetLatchRetriesRarelyWithoutReplayingDispatch(t *testing.T) {
 	if attempts() != 0 {
 		t.Fatal("retried inside the first interval", attempts())
 	}
+	// The observation pump reads and queues nothing for the fenced policy.
+	feeds := []policyFeed{{phase: "encounter", method: encounterObservationMethod}}
+	for i := 0; i < 3; i++ {
+		if err := p.stepObservation(context.Background(), "aw-4", feeds); !errors.Is(err, behavior.ErrSessionFault) || !strings.Contains(err.Error(), "event budget recovery:") {
+			t.Fatal("observation step did not report the fenced policy", err)
+		}
+	}
+	if now := p.vm.Status(); now.Buffered != latched.Buffered || attempts() != 0 {
+		t.Fatal("observations queued into a fenced policy, or retried early", now)
+	}
 	time.Sleep(250 * time.Millisecond)
 	for i := 0; i < 3; i++ {
 		step() // one attempt; the next waits twice as long from its end
 	}
 	if attempts() != 1 {
 		t.Fatal("not exactly one retry after the interval", attempts())
+	}
+	recovery, _ := policyStateView(t, m)["faultRecovery"].(map[string]any)
+	if recovery["state"] != "retrying" || recovery["failedAttempts"] != float64(1) || !strings.Contains(recovery["lastError"].(string), "Lua execution budget exhausted") {
+		t.Fatal("policy_state does not show the retry", recovery)
 	}
 	after := p.vm.Status()
 	if !p.vm.BudgetLatched() || after.Buffered != latched.Buffered || after.Pending != 1 || after.Cursor != latched.Cursor || *writes != 1 {
