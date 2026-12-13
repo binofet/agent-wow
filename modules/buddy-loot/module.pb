@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-Ô
+õ
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1585,7 +1585,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"¤(
+targeted_resurrection_supported (RtargetedResurrectionSupported"Å)
 State
 	following (R	following
 moving (Rmoving*
@@ -1694,7 +1694,11 @@ engage_npcm (2(.warcraftbuddy.actions.v1.EngageNPCStateR	engageNpcV
 spell_presses} (2(.warcraftbuddy.actions.v1.SpellOperationRspellPresses6
 spell_presses_truncated~ (RspellPressesTruncated0
 spell_press_revision (RspellPressRevisionB
-spell_press_ambiguous_results€ (RspellPressAmbiguousResultsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
+spell_press_ambiguous_results€ (RspellPressAmbiguousResults 
+follow_plan (	R
+followPlan=
+follow_plan_next_attempt_ms‚ (RfollowPlanNextAttemptMs>
+follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode

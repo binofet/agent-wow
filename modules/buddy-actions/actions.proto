@@ -745,6 +745,14 @@ message State {
   bool spell_presses_truncated = 126;
   uint64 spell_press_revision = 127;
   uint64 spell_press_ambiguous_results = 128;
+  // Set while the follower's own route planning is spaced out after failing
+  // for an unchanged body position, target and follow intent: "unreachable",
+  // or "planner_timeout" when the planner ran out of time and measured nothing.
+  // Empty otherwise. nav_reason carries the planner's last answer. A changed
+  // position, target, owner or follow intent ends the wait at once.
+  string follow_plan = 129;
+  uint32 follow_plan_next_attempt_ms = 130;
+  uint32 follow_plan_failed_attempts = 131;
 }
 // A failed attempted packet write is uncertainty, not a behavior cancellation.
 // Sequence identifies the attempted write; it does not confirm server receipt.

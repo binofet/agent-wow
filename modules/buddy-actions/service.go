@@ -264,6 +264,16 @@ func (s *Service) stateLocked() *actionsv1.State {
 	if s.formation.lastFailure != nil {
 		out.LastFollowPolicyFailure = proto.Clone(s.formation.lastFailure).(*actionsv1.PolicyDecisionFailure)
 	}
+	if failed := s.followNav.failed; failed.attempts > 0 && s.state.Following {
+		// Why a follower is standing still, and when it next asks the planner.
+		out.FollowPlan, out.FollowPlanFailedAttempts = "unreachable", uint32(failed.attempts)
+		if failed.timedOut {
+			out.FollowPlan = "planner_timeout"
+		}
+		if wait := s.followNav.nextPlanAt.Sub(s.now()); wait > 0 {
+			out.FollowPlanNextAttemptMs = uint32(wait / time.Millisecond)
+		}
+	}
 	out.Recovery = s.recoveryStateLocked()
 	out.Recovery.MotionPending = s.state.Moving || s.state.MotionUnconfirmed
 	out.Fargodeep = s.fargodeep.snapshot(s.now())
