@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/klauspost/compress/zstd"
 	"io"
 	"os"
 	"path/filepath"
@@ -21,7 +22,7 @@ func Episodes(root string) ([]string, error) {
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() && info.Name() == "seg-000000.ndjson.gz" {
+		if !info.IsDir() && (info.Name() == "seg-000000.ndjson.gz" || info.Name() == "seg-000000.ndjson.zst") {
 			out = append(out, filepath.Dir(path))
 		}
 		return nil
@@ -30,16 +31,33 @@ func Episodes(root string) ([]string, error) {
 	return out, err
 }
 
+// segmentFiles lists an episode's segments in order. A segment is gzip
+// (.ndjson.gz) or zstd (.ndjson.zst); the number in the name orders them
+// whichever they are.
+func segmentFiles(dir string) ([]string, error) {
+	segments, err := filepath.Glob(filepath.Join(dir, "seg-*.ndjson.*"))
+	if err != nil {
+		return nil, err
+	}
+	kept := segments[:0]
+	for _, name := range segments {
+		if strings.HasSuffix(name, ".ndjson.gz") || strings.HasSuffix(name, ".ndjson.zst") {
+			kept = append(kept, name)
+		}
+	}
+	sort.Strings(kept)
+	return kept, nil
+}
+
 // ReadEpisode calls fn for every record of an episode, in file order, with
 // observation deltas expanded back to complete values. A truncated final line
 // (a recording still being written, or cut short) ends the read cleanly and
 // is reported through truncated.
 func ReadEpisode(dir string, fn func(segment int, record map[string]any) error) (truncated bool, err error) {
-	segments, err := filepath.Glob(filepath.Join(dir, "seg-*.ndjson.gz"))
+	segments, err := segmentFiles(dir)
 	if err != nil {
 		return false, err
 	}
-	sort.Strings(segments)
 	if len(segments) == 0 {
 		return false, fmt.Errorf("%s holds no segments", dir)
 	}
@@ -59,11 +77,18 @@ func readSegment(name string, fn func(map[string]any) error) (bool, error) {
 		return false, err
 	}
 	defer file.Close()
-	gz, err := gzip.NewReader(file)
-	if err != nil {
+	var stream io.Reader
+	if strings.HasSuffix(name, ".zst") {
+		decoder, err := zstd.NewReader(file, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return false, err
+		}
+		defer decoder.Close()
+		stream = decoder
+	} else if stream, err = gzip.NewReader(file); err != nil {
 		return false, err
 	}
-	reader := bufio.NewReaderSize(gz, 1<<20)
+	reader := bufio.NewReaderSize(stream, 1<<20)
 	prev := map[string]map[string]any{}
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -78,7 +103,7 @@ func readSegment(name string, fn func(map[string]any) error) (bool, error) {
 			}
 		}
 		if err != nil {
-			// A flushed but unterminated gzip stream ends with an unexpected
+			// A flushed but unterminated gzip or zstd stream ends with an unexpected
 			// EOF; everything before it has been delivered.
 			if errors.Is(err, io.EOF) {
 				return len(line) != 0, nil
@@ -181,7 +206,7 @@ func Validate(root string) (*Report, error) {
 	for _, dir := range episodes {
 		r.Episodes++
 		name := filepath.Base(dir)
-		segments, _ := filepath.Glob(filepath.Join(dir, "seg-*.ndjson.gz"))
+		segments, _ := segmentFiles(dir)
 		r.Segments += len(segments)
 		for _, segment := range segments {
 			if info, err := os.Stat(segment); err == nil {
