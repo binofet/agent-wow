@@ -455,13 +455,14 @@ func TestAutomaticPolymorphNeverChoosesACreatureThatCannotBePolymorphed(t *testi
 			}
 		})
 	}
-	// An explicit order for that creature is refused with its reason, not cast.
+	// An explicit order is Joel's own request: it is cast as asked, and only
+	// the game server refuses it. The catalog's opinion rides in the status.
 	host, obs, focus, add = setup(tortheldrin)
 	obs.Party.RaidTargets.Marks[0].TargetGuid = add
 	sendPolicyCommand(t, host, map[string]any{"task": "control", "technique": "polymorph", "mark": "moon"})
 	out := commandDecision(t, host, observeCommandPolicy(t, host, obs), encounterGUID(focus))
-	control, _ := out["control"].(map[string]any)
-	if out["action"] != nil || control["phase"] != "target_cannot_be_controlled" || control["reason"] != "immune" {
-		t.Fatalf("explicit polymorph of an immune creature: %+v", out)
+	expectControlAction(t, out, "polymorph", encounterGUID(add))
+	if control, _ := out["control"].(map[string]any); control["expectedRefusal"] != "immune" {
+		t.Fatalf("explicit polymorph of an immune creature should carry the expected refusal: %+v", out)
 	}
 }

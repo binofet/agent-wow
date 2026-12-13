@@ -1539,9 +1539,11 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
                     return query,status
                 end
             end
-        elseif control_refused(request.technique,target) then
-            -- Never cast a control at a creature that cannot take it: a boss,
-            -- the wrong creature type, or one immune to that mechanic.
+        elseif request.auto and control_refused(request.technique,target) then
+            -- The automatic default never casts a control at a creature that
+            -- cannot take it: a boss, the wrong creature type, or one immune
+            -- to that mechanic. An explicit order is cast as asked below; only
+            -- the game server refuses a player's direct request.
             status.phase="target_cannot_be_controlled"
             status.reason=control_refused(request.technique,target)
         elseif state.rangedOnly and target and target.entry==state.rangedOnly.creatureEntry and
@@ -1549,6 +1551,9 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         elseif alive(target) and target.mapKnown == true and target.mapId == obs.mapId and target.attackable == true and spell then
             status = {pending=true, requestId=request.id, technique=request.technique,
                       targetGuid=request.boundGuid, phase="waiting_for_spell"}
+            -- The catalog's opinion rides along so the reply can say the
+            -- ordered cast is expected to fail.
+            status.expectedRefusal=control_refused(request.technique,target) or nil
             if request.technique == "sap" then
                 if self.combatKnown ~= true or self.inCombat == true or target.unitFlagsKnown ~= true or
                    math.floor((target.unitFlags or 0)/524288)%2 == 1 then return nil,status end
