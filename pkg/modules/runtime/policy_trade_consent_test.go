@@ -153,7 +153,8 @@ return actual`
 	checkInput(preparation, initial, "prepare")
 	// This actual native callback must return wait at its unchanged accepted
 	// Session budget; a standalone CLI resource refusal cannot satisfy it.
-	if host.vm.Options().ExecutionLimit != behavior.DefaultSessionExecutionLimit {
+	// The session budget here is the one this real-bundle test states.
+	if host.vm.Options().ExecutionLimit != realBundleExecutionLimit {
 		t.Fatal("native accepted-source execution budget changed", host.vm.Options())
 	}
 	accepted := tradeServicePreparationHostInput(sid, "4")

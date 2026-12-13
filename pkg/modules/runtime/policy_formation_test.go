@@ -30,6 +30,7 @@ import (
 // The intercepted RPC is the production typed dispatch, with no game transport.
 func TestPolicyFollowFormationReloadsInTheSameSession(t *testing.T) {
 	const sid, key = "formation-policy-session", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)
@@ -229,6 +230,7 @@ func TestPolicyFollowFormationReloadsInTheSameSession(t *testing.T) {
 // is absent. Reload changes the Lua response envelope for this same live host.
 func TestPolicyNearOwnerFollowReloadsInTheSameSession(t *testing.T) {
 	const sid, key = "near-owner-policy-session", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()
 	if err != nil {
 		t.Fatal(err)
