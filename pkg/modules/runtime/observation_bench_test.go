@@ -15,23 +15,21 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// This file adds a rerunnable benchmark of one policy tick's observation path:
-// reading a feed through readPolicyObservation, which is the manager's real
-// ingest step (peer GetState -> decorateGearState -> protojson.Marshal with
-// EmitUnpopulated -> json.Unmarshal into the map Lua is handed). The profiles
-// that motivated this work put "reading observation feeds" at 22-23% of CPU and
-// the gear decoration it feeds at 30% of all allocation, so this is the path the
-// overnight changes (gear-state cache, identity-only session checks) act on.
+// BenchmarkObservationFeedRead measures one policy tick's inventory observation
+// read: readPolicyObservation for "buddy-inventory.state". One iteration runs a
+// buddy-inventory peer GetState over an in-process bufconn, then
+// decorateGearState's deterministic marshal/unwrap prelude, then converts the
+// state with invokeJSON's protojson.Marshal(EmitUnpopulated) and
+// readPolicyObservation's json.Unmarshal into the returned observation map.
 //
-// Run it with one command:
+// No Lua policy is attached, so decorateGearState returns after its prelude and
+// no gear_evaluation runs here; the Lua gear decoration is benchmarked
+// separately in policy_gear_cache_bench_test.go. The fixture is a fully
+// populated body state built in code, never a live recording.
+//
+// Run with:
 //
 //	nice -n 19 go test -run '^$' -bench BenchmarkObservationFeedRead -benchmem -count=3 ./pkg/modules/runtime/
-//
-// The fixture is built in code from the same shape the recorder's encounter and
-// inventory test helpers use (a fully populated body state), never from a live
-// recording file. No Lua policy is attached, so decorateGearState stops after
-// its marshal/identity prelude; the Lua gear_evaluation path is benchmarked
-// separately in policy_gear_cache_bench_test.go.
 
 const (
 	observationBenchSessionID = "observation-bench"
