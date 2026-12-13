@@ -71,6 +71,18 @@ func (s *Service) reconcileEncounterSwingLocked(ctx context.Context) {
 		return
 	}
 	self, c := w.Self, w.GetRequestedCreature()
+	if swing.target>>48 == 0 {
+		// A player victim is an ordinary observed row, never the exact creature lookup.
+		p := observedHealingPlayer(w, swing.target)
+		if !self.AliveKnown || !self.Alive || !self.HealthKnown || self.Health == 0 || !self.UnitFlagsKnown || self.UnitFlags&0x80000 != 0 ||
+			p.GetGuid() != swing.target || !p.GetPresent() || !p.GetMapKnown() || p.GetMapId() != self.MapId ||
+			!p.GetAliveKnown() || p.GetAlive() || !p.GetHealthKnown() || p.GetMaxHealth() == 0 || p.GetHealth() != 0 {
+			return
+		}
+		s.encounterSwing = encounterMeleeSwing{}
+		s.clearAutoAttackLocked()
+		return
+	}
 	if !self.AliveKnown || !self.Alive || !self.HealthKnown || self.Health == 0 || !self.UnitFlagsKnown || self.UnitFlags&0x80000 != 0 ||
 		c.GetGuid() != swing.target || !c.GetPresent() || !c.GetMapKnown() || c.GetMapId() != self.MapId ||
 		!c.GetAliveKnown() || c.GetAlive() || !c.GetHealthKnown() || c.GetMaxHealth() == 0 || c.GetHealth() != 0 {
