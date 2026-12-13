@@ -105,9 +105,10 @@ After execution, inspect the affected health, target, position or inventory befo
 claiming the requested effect. A command acknowledgement only proves transport.
 Use gmTasks.addConsumables to hand a player a varied kit of the best consumables
 for its class and level (potions, flask, battle and guardian elixirs, stat food and
-weapon enhancements). The kit is chosen by the editable Lua consumablesPolicy; stand
-the GM near the player so its class and level are observed, then inspect the
-player's inventory. Add --dry-run to see the kit without sending anything.
+weapon enhancements). The kit is chosen by the editable Lua consumablesPolicy from
+the player's class and level. Items are addressed by character name, so the GM need
+not be nearby; a bare .additem with a selected player gives to the GM on this realm.
+Inspect the player's inventory afterwards. Add --dry-run to send nothing.
 For an authorized immediate GM combat rescue, .damage <amount> acts on the
 selected enemy; this command is confirmed available on this rank-2 realm.
 For an authorized health refill, select the player and use .modify hp <their
@@ -151,7 +152,8 @@ def tools(root, guid, rpc_url, *, gm_guid=DEFAULT_GM_GUID):
             '--select-guid','<exact observed target GUID; omit for name-based commands>'],
         addConsumables=command+['add_consumables','--rpc-url',rpc_url,
             '--transport',str(profile/'gm-transport.json'),
-            '--session-id','<current sessionId>','--select-guid','<exact observed player GUID>'],
+            '--session-id','<current sessionId>','--player-name','<exact character name>',
+            '--player-rpc','<that companion\'s own public RPC; for a human pass --class-id and --level instead>'],
         consumablesPolicy=str(root/'behaviors/gm-consumables.lua'),
         select=command+['select','--rpc-url',rpc_url,
             '--transport',str(profile/'gm-transport.json'),
@@ -1230,25 +1232,23 @@ def private_task_folder(root,gm_guid,task_id):
     return folder
 
 
-def add_consumables(args,*,rpc=None,bridge=None,execute=None):
-    """Give the selected player the kit behaviors/gm-consumables.lua picks for its class and level."""
+def add_consumables(args,*,player_rpc=None,bridge=None,execute=None):
+    """Give the named player the kit behaviors/gm-consumables.lua picks for its class and level."""
     import gm_consumables
-    guid=actor_guid(args.select_guid)
-    world={}
-    if args.rpc_url and args.session_id:
-        rpc=rpc or task_rpc(args.rpc_url)
-        config=actor_config(json.loads(args.transport.read_text()),args.gm_guid) if args.transport else {}
-        world,_=_target_snapshot(rpc,args.session_id,gm_guid=actor_guid(config.get('gmGuid',args.gm_guid or DEFAULT_GM_GUID)))
-    facts=gm_consumables.target_facts(world,guid,args.class_id,args.level)
+    name=actor_name(args.player_name)
+    own={}
+    if args.player_rpc or player_rpc:
+        own=(player_rpc or task_rpc(args.player_rpc)).call('buddy-world.snapshot',{}).get('self',{})
+    facts=gm_consumables.target_facts(own,args.class_id,args.level)
     source=args.consumables_policy.read_text()
     items=gm_consumables.select(bridge or task_bridge(args.policy_binary,ROOT/'modules'),source,facts['classId'],facts['level'])
-    out=dict(targetGuid=guid,target=facts,policy=str(args.consumables_policy),
+    out=dict(player=name,target=facts,policy=str(args.consumables_policy),
         policySha256=hashlib.sha256(source.encode()).hexdigest(),items=items,gameEffectClaimed=False)
     if args.dry_run:return dict(out,dryRun=True)
     if execute is None:
-        config=actor_config(json.loads(args.transport.read_text()),args.gm_guid)
-        execute=lambda command,target:execute_command(rpc,config,command,select_guid=target,expected_session=args.session_id)
-    out['sent']=gm_consumables.give(execute,items,guid)
+        config=actor_config(json.loads(args.transport.read_text()),args.gm_guid);rpc=task_rpc(args.rpc_url)
+        execute=lambda command:execute_command(rpc,config,command,expected_session=args.session_id)
+    out['sent']=gm_consumables.give(execute,items,name)
     out['allCommandsWritten']=len(out['sent'])==len(items) and all(r['commandTransportWritten'] for r in out['sent'])
     out['next']="Inspect the player's own inventory; a written command is not proof the items arrived."
     return out
@@ -1266,14 +1266,17 @@ def main(argv=None):
     parser.add_argument('--anchor-guid',help='revive-party: living member to regroup on (default: leader, then any living member)')
     parser.add_argument('--destination',help='revive-party: MAP,X,Y,Z instead of a living anchor')
     parser.add_argument('--consumables-policy',type=Path,default=ROOT/'behaviors/gm-consumables.lua')
-    parser.add_argument('--class-id',type=int,help='add_consumables: native class id when the GM cannot observe the player')
-    parser.add_argument('--level',type=int,help='add_consumables: level when the GM cannot observe the player')
+    parser.add_argument('--player-name',help='add_consumables: exact character name of the player to give to')
+    parser.add_argument('--player-rpc',help="add_consumables: the player's own public RPC, read for its class and level")
+    parser.add_argument('--class-id',type=int,help='add_consumables: native class id when the player has no RPC')
+    parser.add_argument('--level',type=int,help='add_consumables: level when the player has no RPC')
     parser.add_argument('--dry-run',action='store_true',help='add_consumables: print the chosen kit and send nothing')
     args=parser.parse_args(argv)
     if args.command=='add_consumables':
-        if not args.select_guid or args.gm_command:parser.error('add_consumables requires --select-guid and no command')
+        if not args.player_name or args.gm_command or args.select_guid:
+            parser.error('add_consumables requires --player-name and no command or selection')
         if not args.dry_run and (not args.rpc_url or not args.transport or not args.session_id):
-            parser.error('add_consumables requires --rpc-url, --transport and --session-id (or --dry-run with --class-id and --level)')
+            parser.error('add_consumables requires --rpc-url, --transport and --session-id (or --dry-run)')
         print(json.dumps(add_consumables(args)));return 0
     if args.command in ('execute','select'):
         if not args.rpc_url or not args.transport or not args.session_id:

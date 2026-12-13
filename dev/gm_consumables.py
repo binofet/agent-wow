@@ -1,8 +1,9 @@
 """`gm-task add_consumables`: hand a player the consumable kit an editable Lua policy picks.
 
-The host reads the selected player's public class and level, asks
-behaviors/gm-consumables.lua which items fit, and sends one `.additem` per row
-through the ordinary selected-target GM command path. It never claims the items
+The host reads the player's class and level (from the player's own public RPC,
+or given explicitly), asks behaviors/gm-consumables.lua which items fit, and
+sends one name-addressed `.additem <Name> <item> <count>` per row through the
+ordinary GM command path. The GM does not need to be near the player. It never claims the items
 arrived: inspect the player's own inventory afterwards.
 """
 import re
@@ -11,18 +12,16 @@ MAX_ITEMS=32
 MAX_COUNT=200
 
 
-def target_facts(world,guid,class_id=None,level=None):
-    """Class and level of the target: explicit values, else the GM's own public observation."""
-    row={}
-    for player in [world.get('self',{}),world.get('owner',{}),*world.get('nearbyPlayers',[])]:
-        if isinstance(player,dict) and str(player.get('guid'))==str(guid) and player.get('present') is True:
-            row=player;break
-    if class_id is None and row.get('classKnown') is True:class_id=row.get('classId')
-    if level is None and row.get('levelKnown') is True:level=row.get('level')
+def target_facts(own,class_id=None,level=None):
+    """Class and level of the player: explicit values, else the player's own public self observation."""
+    own=own if isinstance(own,dict) else {}
+    observed=own.get('present',True) is not False and bool(own)
+    if class_id is None and observed and own.get('classKnown') is True:class_id=own.get('classId')
+    if level is None and observed and own.get('levelKnown') is True:level=own.get('level')
     for name,value,top in (('class',class_id,11),('level',level,80)):
         if type(value) is not int or not 1<=value<=top:
-            raise ValueError('consumables_target_%s_unobserved: stand the GM near the player or pass it explicitly'%name)
-    return dict(classId=class_id,level=level,observed=bool(row))
+            raise ValueError('consumables_target_%s_unobserved: pass --player-rpc for a companion or --class-id and --level'%name)
+    return dict(classId=class_id,level=level,observed=observed)
 
 
 def select(bridge,policy_source,class_id,level):
@@ -47,12 +46,17 @@ def select(bridge,policy_source,class_id,level):
     return out
 
 
-def give(execute,items,guid):
-    """Send one .additem per row to the selected player. Stops at the first unwritten command."""
+def give(execute,items,name):
+    """Send one name-addressed .additem per row. Stops at the first unwritten command.
+
+    The realm's .additem gives to the named player; without a name it fell back
+    to the GM's own bags even with the player selected, so a name is required.
+    """
+    if not isinstance(name,str) or not re.fullmatch(r'[A-Za-z]{2,12}',name):raise ValueError('confirmed player character name required')
     sent=[]
     for row in items:
-        command='.additem %d %d'%(row['itemId'],row['count'])
-        result=execute(command,guid)
+        command='.additem %s %d %d'%(name,row['itemId'],row['count'])
+        result=execute(command)
         written=result.get('commandTransportWritten') is True
         sent.append(dict(row,command=command,commandTransportWritten=written,
             completion=result.get('completion'),commandError=result.get('commandError')))
