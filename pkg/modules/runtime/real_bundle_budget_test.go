@@ -44,6 +44,7 @@ func allowRealBundleExecution(t testing.TB) {
 // Outside a real-bundle test StartPolicy keeps the production budget, and a
 // real-bundle test's allowance ends with it.
 func TestStartPolicyDefaultBudgetIsProductionOutsideRealBundleTests(t *testing.T) {
+	t.Setenv(behavior.SessionExecutionEnv, "") // this test is about the production default, not a CI-widened one
 	const source = `return {on_event=function()return true end,decide=function()return {}end,export_state=function()return {version=1,data={}}end,import_state=function()return true end}`
 	limit := func(t *testing.T) time.Duration {
 		m := catalogManager(t, 4, "default-budget")
@@ -74,6 +75,7 @@ func TestStartPolicyDefaultBudgetIsProductionOutsideRealBundleTests(t *testing.T
 // than the production budget fails there without the allowance and is answered
 // with it, so the allowance reaches that evaluator.
 func TestRealBundleAllowanceReachesThePureExportEvaluator(t *testing.T) {
+	t.Setenv(behavior.SessionExecutionEnv, "") // this test is about the production default, not a CI-widened one
 	const source = `return {on_event=function()return true end,decide=function()return {}end,
  export_state=function()return {version=1,data={}}end,import_state=function()return true end,
  follow_formation=function(input)local n=0;for i=1,input.spin do n=n+1 end;return {spun=n}end}`
