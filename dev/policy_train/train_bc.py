@@ -1,0 +1,270 @@
+"""Behaviour cloning of one narrow decision: which button, and on which unit.
+
+    python3 dev/policy_train/train_bc.py --rows <recordings root> --out <dir>
+
+Trains on the earlier part of the recorded time and reports on the later part,
+which the model never saw. The split is by time, not by row, because rows a
+quarter of a second apart are nearly the same; a random split would leak.
+
+The decision is narrow: each tick, press nothing or one of the buttons seen
+often enough in training, and on which unit (the body, the players in view and
+the nearest creatures). Movement is not predicted.
+
+Reading the held-out figures (also written to metrics.json):
+
+  all-rows accuracy       dominated by ticks with no press (about 98%), so it
+                          is printed beside the always-nothing baseline
+  press this exact tick   asks for the right quarter second
+  press within 2 ticks    the fairer timing figure
+  which button / target   take the timing as given and score the choice,
+                          each beside a baseline
+
+These measure agreement with the recorded policy on states it produced. A
+model that agrees often can still play badly once its own actions change what
+it sees. Serve the checkpoint with serve_bc.py and attach a body in shadow
+mode (char play --policy-act) for the next measurement.
+
+Rows come from a live recording (char play --policy-record) or from an
+observer capture (go run ./cmd/policyrec reconstruct ...).
+"""
+import argparse
+import json
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import features  # noqa: E402
+import rows as rowfile  # noqa: E402
+from model import ButtonTarget  # noqa: E402
+
+
+def load(root, sources, cache):
+    if cache and os.path.exists(cache):
+        with np.load(cache, allow_pickle=True) as data:
+            return {key: data[key] for key in data.files}
+    own, units, mask, labels, targets, when, tick, episode, lowest = [], [], [], [], [], [], [], [], []
+    names = {}
+    chunks = {"own": [], "units": [], "mask": []}
+
+    def pack():
+        # Features are packed as they are read: Python lists of floats cost
+        # far more memory than the rows do.
+        for name, values in (("own", own), ("units", units), ("mask", mask)):
+            if values:
+                chunks[name].append(np.asarray(values, np.float16))
+                values.clear()
+
+    started = time.time()
+    for count, row in enumerate(rowfile.rows(root, sources)):
+        example = features.encode(row["obs"])
+        own.append(example["self"])
+        units.append(example["units"])
+        mask.append(example["mask"])
+        labels.append(rowfile.button_label(row["act"]))
+        candidate = features.candidate_of(example, rowfile.target_slot(row["act"]))
+        targets.append(-1 if candidate is None else candidate)
+        when.append(row.get("unix_ms", 0))
+        tick.append(row["tick"])
+        episode.append(names.setdefault(row["header"]["episode"], len(names)))
+        # Heuristic baseline for the target: the most hurt player in view.
+        hurt = [(u[features.UNIT_NAMES.index("hp")], i) for i, u in enumerate(example["units"])
+                if example["mask"][i] and u[features.UNIT_NAMES.index("is_player")] and u[features.UNIT_NAMES.index("hp_known")]]
+        lowest.append(min(hurt)[1] if hurt else 0)
+        if count % 20000 == 19999:
+            pack()
+        if count % 200000 == 0 and count:
+            print("  read %d rows (%.0f s)" % (count, time.time() - started), flush=True)
+    pack()
+    if not chunks["own"]:
+        return {"labels": np.asarray([])}
+    data = {
+        "own": np.concatenate(chunks["own"]), "units": np.concatenate(chunks["units"]), "mask": np.concatenate(chunks["mask"]),
+        "labels": np.asarray(labels), "targets": np.asarray(targets, np.int64), "when": np.asarray(when, np.int64),
+        "tick": np.asarray(tick, np.int64), "episode": np.asarray(episode, np.int64), "lowest": np.asarray(lowest, np.int64),
+    }
+    if cache:
+        np.savez(cache, **data)
+    return data
+
+
+def within(predicted, true, tick, episode, slack):
+    """Count predicted presses that have a true press within slack ticks, and the reverse."""
+    def near(a, b):
+        hit = 0
+        index = {}
+        for i in np.flatnonzero(b):
+            index.setdefault(int(episode[i]), []).append(int(tick[i]))
+        for i in np.flatnonzero(a):
+            ticks = index.get(int(episode[i]), ())
+            if any(abs(t - int(tick[i])) <= slack for t in ticks):
+                hit += 1
+        return hit
+    return near(predicted, true), near(true, predicted)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rows", required=True, help="recordings root (policy-rows-v1)")
+    parser.add_argument("--out", required=True, help="directory for the checkpoint, the feature cache and metrics.json")
+    parser.add_argument("--source", action="append", help="keep rows whose source starts with this (repeatable)")
+    parser.add_argument("--holdout", type=float, default=0.2, help="share of recorded time, at the end, never trained on")
+    parser.add_argument("--min-presses", type=int, default=20, help="a button needs this many training presses to get its own class")
+    parser.add_argument("--none-keep", type=float, default=0.25, help="share of no-press training rows kept (reweighted, so unbiased)")
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--seed", type=int, default=1)
+    args = parser.parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    os.makedirs(args.out, exist_ok=True)
+
+    data = load(args.rows, args.source, os.path.join(args.out, "features.npz"))
+    total = len(data["labels"])
+    if total == 0:
+        sys.exit("no rows under %s" % args.rows)
+    cutoff = np.quantile(data["when"], 1 - args.holdout)
+    train, test = data["when"] < cutoff, data["when"] >= cutoff
+
+    # Button vocabulary from the training part only.
+    counts = {}
+    for label in data["labels"][train]:
+        counts[label] = counts.get(label, 0) + 1
+    vocabulary = ["none", "other"] + sorted(l for l, n in counts.items() if l != "none" and n >= args.min_presses)
+    index = {label: i for i, label in enumerate(vocabulary)}
+    button = np.asarray([index.get(label, 1) for label in data["labels"]], np.int64)
+    pressed = button != 0
+
+    keep = train & (pressed | (np.random.rand(total) < args.none_keep))
+    weight = np.where(pressed, 1.0, 1.0 / args.none_keep).astype(np.float32)
+    device = torch.device(args.device)
+    tensor = lambda name, rows: torch.from_numpy(data[name][rows]).to(device)  # noqa: E731
+    x_own, x_units, x_mask = (tensor(name, keep).float() for name in ("own", "units", "mask"))
+    y_button = torch.from_numpy(button[keep]).to(device)
+    y_target = tensor("targets", keep)
+    w = torch.from_numpy(weight[keep]).to(device)
+
+    model = ButtonTarget(features.SELF_WIDTH, features.UNIT_WIDTH, len(vocabulary)).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    n = len(y_button)
+    schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, 3e-3, total_steps=args.epochs * ((n + 2047) // 2048))
+    for epoch in range(args.epochs):
+        model.train()
+        order = torch.randperm(n, device=device)
+        running = 0.0
+        for start in range(0, n, 2048):
+            batch = order[start:start + 2048]
+            logits, target_logits = model(x_own[batch], x_units[batch], x_mask[batch], y_button[batch])
+            loss = (F.cross_entropy(logits, y_button[batch], reduction="none") * w[batch]).sum() / w[batch].sum()
+            has_target = y_target[batch] >= 0
+            if has_target.any():
+                loss = loss + F.cross_entropy(target_logits[has_target], y_target[batch][has_target])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            schedule.step()
+            running += loss.item() * len(batch)
+        if epoch % 5 == 4 or epoch == args.epochs - 1:
+            print("epoch %d  loss %.4f" % (epoch + 1, running / n), flush=True)
+
+    # Held-out evaluation, on every held-out row (nothing subsampled).
+    model.eval()
+
+    def press_probability(selected):
+        out = []
+        with torch.no_grad():
+            for start in range(0, len(selected), 8192):
+                part = selected[start:start + 8192]
+                own, units, mask = (torch.from_numpy(data[k][part]).to(device).float() for k in ("own", "units", "mask"))
+                out.append((1 - torch.softmax(model(own, units, mask)[0], -1)[:, 0]).cpu().numpy())
+        return np.concatenate(out) if out else np.zeros(0)
+
+    # A press is about one tick in a hundred, so "more likely than not" almost
+    # never fires. The second timing figure uses a threshold set on the
+    # training part so the model presses as often there as the recording did.
+    train_rows = np.flatnonzero(train)
+    train_probability = press_probability(train_rows)
+    threshold = float(np.quantile(train_probability, 1 - pressed[train_rows].mean())) if len(train_rows) else 1.0
+    rows = np.flatnonzero(test)
+    matched_press = press_probability(rows) >= threshold
+    predicted, target_given_true, target_free, press_choice = [], [], [], []
+    with torch.no_grad():
+        for start in range(0, len(rows), 8192):
+            part = rows[start:start + 8192]
+            own, units, mask = (torch.from_numpy(data[k][part]).to(device).float() for k in ("own", "units", "mask"))
+            true = torch.from_numpy(button[part]).to(device)
+            logits, given = model(own, units, mask, true)
+            _, free = model(own, units, mask)
+            predicted.append(logits.argmax(-1).cpu().numpy())
+            target_given_true.append(given.argmax(-1).cpu().numpy())
+            target_free.append(free.argmax(-1).cpu().numpy())
+            press_choice.append((logits[:, 1:].argmax(-1) + 1).cpu().numpy())  # best button if it must press
+    predicted, target_given_true = np.concatenate(predicted), np.concatenate(target_given_true)
+    target_free, press_choice = np.concatenate(target_free), np.concatenate(press_choice)
+    true, true_target = button[rows], data["targets"][rows]
+    true_press, predicted_press = true != 0, predicted != 0
+    tp = int((true_press & predicted_press).sum())
+    near_predicted, near_true = within(predicted_press, true_press, data["tick"][rows], data["episode"][rows], 2)
+    matched_tp = int((true_press & matched_press).sum())
+    matched_near_predicted, matched_near_true = within(matched_press, true_press, data["tick"][rows], data["episode"][rows], 2)
+    share = lambda a, b: float(a) / float(b) if b else 0.0  # noqa: E731
+    press_rows = np.flatnonzero(true_press)
+    targeted = press_rows[true_target[press_rows] >= 0]
+    train_presses = button[train & pressed]
+    majority_button = int(np.bincount(train_presses).argmax()) if len(train_presses) else 0
+    train_targets = data["targets"][train & pressed]
+    train_targets = train_targets[train_targets >= 0]
+    majority_target = int(np.bincount(train_targets).argmax()) if len(train_targets) else 0
+    per_button = {}
+    for i, label in enumerate(vocabulary):
+        mine = true == i
+        if i and mine.any():
+            per_button[label] = {"held_out_presses": int(mine.sum()), "chosen_when_pressing": round(share((press_choice[mine] == i).sum(), mine.sum()), 4)}
+    metrics = {
+        "rows": {"total": int(total), "train": int(train.sum()), "train_used": int(keep.sum()), "held_out": int(test.sum())},
+        "presses": {"train": int((train & pressed).sum()), "held_out": int(true_press.sum())},
+        "buttons": vocabulary,
+        "held_out": {
+            "all_rows_button_accuracy": round(share((predicted == true).sum(), len(rows)), 4),
+            "all_rows_baseline_always_none": round(share((~true_press).sum(), len(rows)), 4),
+            "press_this_exact_tick": {"precision": round(share(tp, predicted_press.sum()), 4), "recall": round(share(tp, true_press.sum()), 4),
+                                      "predicted_presses": int(predicted_press.sum())},
+            "press_within_2_ticks": {"precision": round(share(near_predicted, predicted_press.sum()), 4), "recall": round(share(near_true, true_press.sum()), 4)},
+            "press_at_the_recorded_rate": {
+                "threshold": round(threshold, 5), "predicted_presses": int(matched_press.sum()),
+                "exact_tick": {"precision": round(share(matched_tp, matched_press.sum()), 4), "recall": round(share(matched_tp, true_press.sum()), 4)},
+                "within_2_ticks": {"precision": round(share(matched_near_predicted, matched_press.sum()), 4), "recall": round(share(matched_near_true, true_press.sum()), 4)},
+            },
+            "which_button_given_a_press": {"accuracy": round(share((press_choice[press_rows] == true[press_rows]).sum(), len(press_rows)), 4),
+                                           "baseline_most_frequent": round(share((true[press_rows] == majority_button).sum(), len(press_rows)), 4)},
+            "which_target_given_the_button": {"rows": int(len(targeted)),
+                                              "accuracy": round(share((target_given_true[targeted] == true_target[targeted]).sum(), len(targeted)), 4),
+                                              "baseline_most_frequent_candidate": round(share((true_target[targeted] == majority_target).sum(), len(targeted)), 4),
+                                              "baseline_most_hurt_player": round(share((data["lowest"][rows][targeted] == true_target[targeted]).sum(), len(targeted)), 4)},
+            "button_and_target_exact_tick": round(share(((predicted == true) & ((true_target < 0) | (target_free == true_target)))[press_rows].sum(), len(press_rows)), 4),
+            "per_button": per_button,
+        },
+        "split": {"by": "time", "held_out_share_of_time": args.holdout, "cutoff_unix_ms": int(cutoff)},
+        "caveats": [
+            "Agreement with the recorded policy on its own recorded states; not a measure of play.",
+            "Rows a quarter second apart are nearly identical, so the split is by time; the held-out part is the last of the recorded period.",
+            "On reconstructed rows a press is one the server accepted: rejected presses are invisible, and the press is dated by the server's packet.",
+            "Presses whose target is not among the candidates (out of the nearest %d units) have no target label and are left out of target accuracy." % features.MAX_UNITS,
+        ],
+    }
+    checkpoint = {"state": model.state_dict(), "buttons": vocabulary, "self_names": features.SELF_NAMES, "unit_names": features.UNIT_NAMES,
+                  "max_units": features.MAX_UNITS, "press_threshold": threshold, "metrics": metrics}
+    torch.save(checkpoint, os.path.join(args.out, "model.pt"))
+    with open(os.path.join(args.out, "metrics.json"), "w") as out:
+        json.dump(metrics, out, indent=1)
+    print(json.dumps(metrics, indent=1))
+
+
+if __name__ == "__main__":
+    main()
