@@ -40,6 +40,7 @@ type engine struct {
 	rates                 movementRateOrders
 	canFly                canFlyClears
 	waterWalk             waterWalkOrders
+	latches               ackLatches
 	transport             transportScopeState
 	taxiBody              taxiBodyGuard
 	writeSerial           uint64
@@ -272,8 +273,15 @@ func (e *engine) loop(packets <-chan packet) error {
 		}
 		return nil
 	}
+	var latchTimer *time.Timer
+	defer func() {
+		if latchTimer != nil {
+			latchTimer.Stop()
+		}
+	}()
 	for {
 		var rateReady <-chan struct{}
+		var latchDue <-chan time.Time
 		if len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 || len(e.waterWalk.pending) != 0 || e.impulse != nil && e.impulse.root != nil {
 			e.s.mu.Lock()
 			if e.s.bodyUpdates.changed == nil {
@@ -294,6 +302,18 @@ func (e *engine) loop(packets <-chan packet) error {
 				return err
 			}
 		}
+		// A held order must change state by the clock alone: the inbound
+		// packet that would otherwise wake this loop may never come.
+		if delay, waiting := e.observeAckLatches(); waiting {
+			if latchTimer == nil {
+				latchTimer = time.NewTimer(delay)
+			} else {
+				latchTimer.Reset(delay)
+			}
+			latchDue = latchTimer.C
+		} else if latchTimer != nil {
+			latchTimer.Stop()
+		}
 		var knockbackDue, knockbackRecovery <-chan time.Time
 		if e.impulse != nil {
 			knockbackDue = e.impulse.next
@@ -312,6 +332,7 @@ func (e *engine) loop(packets <-chan packet) error {
 		}
 		select {
 		case <-rateReady:
+		case <-latchDue:
 		case <-creatureDue:
 			if err := drain(); err != nil {
 				return err
