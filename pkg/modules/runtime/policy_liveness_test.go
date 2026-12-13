@@ -116,13 +116,13 @@ func TestEnteredDispatchDoesNotStopFreshDecisionOrIndependentDefense(t *testing.
 
 func testEnteredDispatchDefense(t *testing.T, fault string) {
 	m := catalogManager(t, 4, "aw-4")
-	p, err := m.StartPolicy(context.Background(), `local s={};return {
+	p, err := m.StartPolicyWithOptions(context.Background(), `local s={};return {
  on_event=function(e)if e.kind=="injury" then s.injured=true end;return true end,
  decide=function(f)if f.input.start then return {action={capability="plan_route_leg"}} end
  if f.input.fault=="ordinary" then s.uncommitted=true;error("failed tactical substep") end
  if f.input.fault=="watchdog" or f.input.fault=="parent" then s.uncommitted=true;while true do end end
  if s.injured and #f.pending==1 then return {action={capability="heal"},original=f.pending[1]} end;return {} end,
- export_state=function()return {version=1,data=s}end,import_state=function(c)s=c.data;return true end}`)
+ export_state=function()return {version=1,data=s}end,import_state=function(c)s=c.data;return true end}`, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
 	if err != nil {
 		t.Fatal(err)
 	}
