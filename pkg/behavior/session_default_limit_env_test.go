@@ -10,7 +10,7 @@ import (
 // The environment widens only the default; explicit options and an unset
 // variable behave as before, and a malformed value is refused.
 func TestSessionDefaultExecutionLimitEnvironment(t *testing.T) {
-	const source = "return {on_event=function(event) end, decide=function() return {} end, export_state=function() return {} end, import_state=function(state) end}"
+	const source = "return {on_event=function(event) end, decide=function() return {} end, export_state=function() return {version=1, data={}} end, import_state=function(state) end}"
 	limit := func(options SessionOptions) time.Duration {
 		t.Helper()
 		session, err := NewSessionWithOptions(context.Background(), "limit-env", source, options)
