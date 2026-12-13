@@ -25,7 +25,7 @@ return {on_event=function(e)
 func eventBudgetHost(t *testing.T, always bool) (*Manager, *SessionPolicy, func(map[string]any) (PolicyDispatch, error), *int) {
 	t.Helper()
 	m := catalogManager(t, 4, "aw-4")
-	p, err := m.StartPolicy(context.Background(), eventBudgetPolicy)
+	p, err := m.StartPolicyWithOptions(context.Background(), eventBudgetPolicy, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
 	if err != nil {
 		t.Fatal(err)
 	}
