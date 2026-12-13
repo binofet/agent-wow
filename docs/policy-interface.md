@@ -695,6 +695,7 @@ that acted in `source`, and a `shadow` record keeps the other one:
 | `abstained` | the network answered `null` | Lua |
 | `timeout`, `disconnected` | no answer inside the deadline | Lua |
 | `fenced` | Lua's proposal could not be closed in the ledger, so nothing was replaced | Lua |
+| `yielded` | Lua proposed an action the canonical action cannot express (a movement lease, loot roll, party message, equipment change and the like); control covers presses and movement only | Lua |
 | `late` | the answer that arrived after its deadline; never sent | Lua |
 | `invalid` | the answer was not an action | Lua |
 | `unmappable` | the action names a free slot or something with no actuator | Lua |
@@ -710,15 +711,22 @@ Limits of control today, each visible in the record and none silent:
   `portalCatchup` outputs are not renewed that tick, so two movers do not
   fight. When it is not, they stand.
 - Lua still runs every tick, and its ledger stays true. When its own
-  proposal is replaced it receives a `not_dispatched` receipt for it
-  (`admissionPhase: superseded_by_attached_policy`, `transport_written:
-  false`) before the network's action is reserved under a ledger ID of its
-  own; the receipts of that action reach Lua like any other. The superseded
-  ID is on the tick's `shadow` record. A Lua policy that advances its state
-  from receipts, as the session contract asks, stays correct. One that assumes
-  a proposal was sent because it proposed it does not, and one that matches
-  receipts to its own request IDs will see receipts for actions it never
-  proposed.
+  proposal is replaced it receives a `not_dispatched` receipt for it before
+  the network's action is reserved under a ledger ID of its own; the receipts
+  of that action reach Lua like any other. The superseded ID is on the tick's
+  `shadow` record.
+- The superseded receipt has the shape of any other admission rejection:
+  `admissionRejected: true`, `transport_written: false`, `admissionPhase:
+  superseded_by_attached_policy`, the proposal's `capability`, `owner` and
+  `mode`, and Lua's own `actionRequestId` as `policy_request_id`. The
+  network's action never carries Lua's request ID.
+- What this does not cover. A superseded receipt has no `target_guid` or
+  `spell_id`, because only a sent action has them; a Lua wait that clears
+  only on those fields, or that was set when the action was proposed and has
+  no receipt handling at all, does not clear. A Lua policy that assumes a
+  proposal was sent because it proposed it is wrong for that tick. Several
+  stock behaviours have such waits, so control mode is not yet safe to run
+  under the stock encounter policy on a live body.
 - An owner's stop, logout or pause applies as before. The switch is per
   process: restarting without `--policy-act-mode control` returns the body to
   Lua.
