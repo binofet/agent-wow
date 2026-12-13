@@ -5950,8 +5950,16 @@ type State struct {
 	SpellPressesTruncated      bool              `protobuf:"varint,126,opt,name=spell_presses_truncated,json=spellPressesTruncated,proto3" json:"spell_presses_truncated,omitempty"`
 	SpellPressRevision         uint64            `protobuf:"varint,127,opt,name=spell_press_revision,json=spellPressRevision,proto3" json:"spell_press_revision,omitempty"`
 	SpellPressAmbiguousResults uint64            `protobuf:"varint,128,opt,name=spell_press_ambiguous_results,json=spellPressAmbiguousResults,proto3" json:"spell_press_ambiguous_results,omitempty"`
-	unknownFields              protoimpl.UnknownFields
-	sizeCache                  protoimpl.SizeCache
+	// Set while the follower's own route planning is spaced out after failing
+	// for an unchanged body position, target and follow intent: "unreachable",
+	// or "planner_timeout" when the planner ran out of time and measured nothing.
+	// Empty otherwise. nav_reason carries the planner's last answer. A changed
+	// position, target, owner or follow intent ends the wait at once.
+	FollowPlan               string `protobuf:"bytes,129,opt,name=follow_plan,json=followPlan,proto3" json:"follow_plan,omitempty"`
+	FollowPlanNextAttemptMs  uint32 `protobuf:"varint,130,opt,name=follow_plan_next_attempt_ms,json=followPlanNextAttemptMs,proto3" json:"follow_plan_next_attempt_ms,omitempty"`
+	FollowPlanFailedAttempts uint32 `protobuf:"varint,131,opt,name=follow_plan_failed_attempts,json=followPlanFailedAttempts,proto3" json:"follow_plan_failed_attempts,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *State) Reset() {
@@ -6652,6 +6660,27 @@ func (x *State) GetSpellPressRevision() uint64 {
 func (x *State) GetSpellPressAmbiguousResults() uint64 {
 	if x != nil {
 		return x.SpellPressAmbiguousResults
+	}
+	return 0
+}
+
+func (x *State) GetFollowPlan() string {
+	if x != nil {
+		return x.FollowPlan
+	}
+	return ""
+}
+
+func (x *State) GetFollowPlanNextAttemptMs() uint32 {
+	if x != nil {
+		return x.FollowPlanNextAttemptMs
+	}
+	return 0
+}
+
+func (x *State) GetFollowPlanFailedAttempts() uint32 {
+	if x != nil {
+		return x.FollowPlanFailedAttempts
 	}
 	return 0
 }
@@ -17664,7 +17693,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x06 \x01(\tR\tsessionId\x12\x1b\n" +
 	"\tself_guid\x18\a \x01(\x04R\bselfGuid\x12F\n" +
-	"\x1ftargeted_resurrection_supported\x18\b \x01(\bR\x1dtargetedResurrectionSupported\"\xa4(\n" +
+	"\x1ftargeted_resurrection_supported\x18\b \x01(\bR\x1dtargetedResurrectionSupported\"\xc5)\n" +
 	"\x05State\x12\x1c\n" +
 	"\tfollowing\x18\x01 \x01(\bR\tfollowing\x12\x16\n" +
 	"\x06moving\x18\x03 \x01(\bR\x06moving\x12*\n" +
@@ -17773,7 +17802,11 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\rspell_presses\x18} \x03(\v2(.warcraftbuddy.actions.v1.SpellOperationR\fspellPresses\x126\n" +
 	"\x17spell_presses_truncated\x18~ \x01(\bR\x15spellPressesTruncated\x120\n" +
 	"\x14spell_press_revision\x18\x7f \x01(\x04R\x12spellPressRevision\x12B\n" +
-	"\x1dspell_press_ambiguous_results\x18\x80\x01 \x01(\x04R\x1aspellPressAmbiguousResultsJ\x04\b\x02\x10\x03J\x04\b\x0e\x10\x0fJ\x04\bF\x10GJ\x04\bI\x10dJ\x04\bq\x10rR\ahealingR\x1ahealing_lease_remaining_ms\"\x85\x01\n" +
+	"\x1dspell_press_ambiguous_results\x18\x80\x01 \x01(\x04R\x1aspellPressAmbiguousResults\x12 \n" +
+	"\vfollow_plan\x18\x81\x01 \x01(\tR\n" +
+	"followPlan\x12=\n" +
+	"\x1bfollow_plan_next_attempt_ms\x18\x82\x01 \x01(\rR\x17followPlanNextAttemptMs\x12>\n" +
+	"\x1bfollow_plan_failed_attempts\x18\x83\x01 \x01(\rR\x18followPlanFailedAttemptsJ\x04\b\x02\x10\x03J\x04\b\x0e\x10\x0fJ\x04\bF\x10GJ\x04\bI\x10dJ\x04\bq\x10rR\ahealingR\x1ahealing_lease_remaining_ms\"\x85\x01\n" +
 	"\x10TransportFailure\x12\x1a\n" +
 	"\bsequence\x18\x01 \x01(\x04R\bsequence\x12\x16\n" +
 	"\x06opcode\x18\x02 \x01(\rR\x06opcode\x12\x14\n" +
