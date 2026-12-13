@@ -195,6 +195,7 @@ func TestConsumableUnknownWriteNeverReplaysAndFoodLocationRemainsLuaPolicy(t *te
 	}
 }
 
+// No trade record decides whether a character may drink.
 func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
 	const closed = "server_cancel_indicated_cleanup_written"
 	for _, tc := range []struct {
@@ -204,12 +205,14 @@ func TestDrinkAfterServerCanceledPeerTrade(t *testing.T) {
 	}{
 		{"written_cleanup", "CLOSED", closed, 3, true},
 		{"deployed_written_cleanup", "CANCEL_SENT", "server_closed_or_rejected_trade", 3, true},
-		{"before_cleanup", "CLOSED", "server_closed_or_rejected_trade", 3, false},
-		{"pending_write", "CANCEL_SENT", "server_cancel_indicated_cleanup_pending", 3, false},
-		{"different_server_rejection", "CANCEL_SENT", "server_closed_or_rejected_trade", 10, false},
-		{"ambiguous_cleanup", "CANCEL_SENT", "transport_unconfirmed_no_retry", 3, false},
-		{"new_request_with_previous_status", "CANCEL_SENT", "", 3, false},
-		{"active_accept", "ACCEPT_SENT", closed, 3, false},
+		{"before_cleanup", "CLOSED", "server_closed_or_rejected_trade", 3, true},
+		{"pending_write", "CANCEL_SENT", "server_cancel_indicated_cleanup_pending", 3, true},
+		{"different_server_rejection", "CANCEL_SENT", "server_closed_or_rejected_trade", 10, true},
+		{"ambiguous_cleanup", "CANCEL_SENT", "transport_unconfirmed_no_retry", 3, true},
+		{"new_request_with_previous_status", "CANCEL_SENT", "", 3, true},
+		{"active_accept", "ACCEPT_SENT", closed, 3, true},
+		// Live 13 Dec: a server-cancelled party water gift left this record and the healer never drank again.
+		{"idle_with_partner_after_canceled_gift", "IDLE", "party_gift_server_canceled", 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, r := exactConsumableItemFixture(t, 3772, 1133) // Conjured Spring Water

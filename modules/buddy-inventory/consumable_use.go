@@ -16,7 +16,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // This bounds one admission/write, not resting duration or a retry policy.
@@ -61,10 +60,13 @@ func consumableAfterTradeCancel(t *tradev1.State) bool {
 }
 
 func (s *Service) consumableReadyLocked() bool {
+	// Body readiness describes the body only. A trade, loot or profession
+	// record must never decide whether a character may drink: a party water
+	// gift the server cancelled left the trade "IDLE with a partner", which
+	// read as unsettled and kept the healer from drinking for the rest of the
+	// session (live, 13 Dec).
 	return s.known && !s.closed && s.active == nil && consumableBodySafe(s.view.w) &&
-		consumableActionSafe(s.actions, s.state.SessionId, s.selfGUID) && s.actions.InteractionOwner == "" &&
-		(settledTrade(s.trade) || consumableAfterTradeCancel(s.trade)) && s.loot.GetPendingCorpseGuid() == 0 && s.loot.GetPendingGameObjectGuid() == 0 &&
-		!s.prof.GetActive() && !s.prof.GetClosing()
+		consumableActionSafe(s.actions, s.state.SessionId, s.selfGUID) && s.actions.InteractionOwner == ""
 }
 
 // Drink and EatBuffFood preserve their deployed request/response prefixes.
@@ -145,7 +147,7 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 		s.mu.Unlock()
 		return nil, 0, fail("exact_usable_consumable_and_ready_stationary_body_required")
 	}
-	baseline, baselineTrade := s.view, s.trade
+	baseline := s.view
 	baselineAura := s.state.GetConsumableContext().GetSelfAuras().GetRevision()
 	baselineAurasKnown := s.consumableAurasAvailable
 	s.mu.Unlock()
@@ -155,15 +157,6 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 	// sendMu and the InteractionOwner=="" admission above; custody is unchanged.
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	if complete := baselineTrade.GetPhase() == "COMPLETE"; complete || consumableAfterTradeCancel(baselineTrade) {
-		current := &tradev1.State{}
-		if s.invoke(ctx, "buddy-trade", "state", &emptypb.Empty{}, current) != nil || current.SessionId != sid ||
-			current.PartnerGuid != baselineTrade.PartnerGuid || current.Revision < baselineTrade.Revision ||
-			complete && (current.CompletedTrades != baselineTrade.CompletedTrades || !settledTrade(current)) ||
-			!complete && !consumableAfterTradeCancel(current) {
-			return nil, 0, fail("consumable_trade_changed_during_lease")
-		}
-	}
 	w := &worldv1.SnapshotResponse{}
 	if s.invoke(ctx, "buddy-world", "snapshot", &worldv1.SnapshotRequest{}, w) != nil {
 		return nil, 0, fail("fresh_owned_consumable_inventory_required")
