@@ -352,6 +352,15 @@ func (t *transportScopeState) reserve(op uint32, payload []byte, requested *modv
 		}
 		return nil
 	}
+	if requested != nil && (op == opcode.CMSGPetAction || op == opcode.CMSGPetSpellAutocast) {
+		// A pet-bar press: command, reaction, spell or autocast toggle. It
+		// carries no body motion; the module checked the pet and the realm
+		// decides the press. The socket owns the final visit boundary.
+		if t.exhausted || !sameTransferVisit(t.scope, requested) {
+			return modcb.PacketNotDispatchedError("the pet owner's visit changed")
+		}
+		return nil
+	}
 	if requested != nil && (op == opcode.CMSGMessagechat || op == opcode.MSGRaidTargetUpdate) {
 		// A Lua party signal: one PARTY addon message or one raid mark. It
 		// carries no body motion; the module checked its group and target, and
