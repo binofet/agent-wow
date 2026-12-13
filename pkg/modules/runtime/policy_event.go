@@ -31,7 +31,7 @@ func (m *Manager) sendPolicyEvent(ctx context.Context, params json.RawMessage) (
 	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF || r.SessionID == "" || r.CharacterGUID == "" || !policyPhase.MatchString(r.Kind) {
 		return fault(-32602, status.Error(codes.InvalidArgument, "current session and character identity, event kind and object value required"))
 	}
-	c, _, err := m.observedSession()
+	c, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return fault(-32000, err)
 	}

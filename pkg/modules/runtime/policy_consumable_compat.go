@@ -46,7 +46,7 @@ func legacyConsumableRequest(name, path string, req proto.Message) (string, bool
 // A legacy request acknowledges ordered input only. The current policy owns
 // item choice, thresholds, reserves, movement ownership and eventual completion.
 func (m *Manager) queueLegacyConsumable(ctx context.Context, inst *instance, req, result proto.Message, kind string) error {
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func (m *Manager) queueLegacyConsumable(ctx context.Context, inst *instance, req
 	if stateSID == nil || stateSelf == nil || view.Get(stateSID).String() != catalog.SessionID || strconv.FormatUint(view.Get(stateSelf).Uint(), 10) != catalog.CharacterGUID {
 		return status.Error(codes.FailedPrecondition, "Inventory state does not match the current body")
 	}
-	current, _, err := m.observedSession()
+	current, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return err
 	}
