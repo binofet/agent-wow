@@ -653,7 +653,7 @@ class MaintenanceTests(unittest.TestCase):
         # Stop once the route call is observed, not after a wall-clock delay:
         # a 50 ms timer fired before a slow runner had reached the route.
         self.agent.stopped=lambda:'buddy-actions.travel_trainer' in self.methods()
-        with self.assertRaises(m.Error):self.tick()
+        with self.assertRaisesRegex(m.Error,'Class trainer travel stopped'):self.tick()
         self.assertIsNone(self.rpc.token)
         self.assertTrue(self.rpc.block_travel.is_set())
         self.assertNotIn('buddy-training.buy',self.methods())
