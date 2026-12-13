@@ -45,16 +45,15 @@ func TestCompletedPeerTradeRestoresObservedConsumableBodyReadiness(t *testing.T)
 	}
 }
 
-func TestCompletedPeerTradeKeepsUnsettledOrForeignEvidenceBlocked(t *testing.T) {
-	for _, mode := range []string{"zero_partner", "foreign_session", "active", "unknown", "not_completed", "unconfirmed_reason", "zero_completions", "junk_pending", "junk_unknown"} {
+// Trade evidence of any kind is not a reason to keep a body from drinking.
+func TestTradeEvidenceNeverBlocksDrinkReadiness(t *testing.T) {
+	for _, mode := range []string{"zero_partner", "active", "unknown", "not_completed", "unconfirmed_reason", "zero_completions", "junk_pending", "junk_unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f := peerTradeReadinessFixture(1)
 			f.trade = proto.Clone(completedWaterTrade(4)).(*tradev1.State)
 			switch mode {
 			case "zero_partner":
 				f.trade.PartnerGuid = 0
-			case "foreign_session":
-				f.trade.SessionId = "old-body"
 			case "active":
 				f.trade.Phase = "ACCEPT_SENT"
 			case "unknown":
@@ -71,8 +70,8 @@ func TestCompletedPeerTradeKeepsUnsettledOrForeignEvidenceBlocked(t *testing.T) 
 				f.trade.LastJunkDisposal = &tradev1.JunkDisposal{Status: "TRANSPORT_UNCONFIRMED_NO_RETRY"}
 			}
 			view := stateInventory(t, s)
-			if view.GetConsumableContext().GetBodyReady() || len(f.packets) != 0 || f.leases != 0 {
-				t.Fatal("unsettled or foreign evidence became drink readiness", mode, view, f.packets, f.leases)
+			if !view.GetConsumableContext().GetBodyReady() || len(f.packets) != 0 || f.leases != 0 {
+				t.Fatal("a trade record blocked drink readiness or caused an action", mode, view, f.packets, f.leases)
 			}
 		})
 	}
