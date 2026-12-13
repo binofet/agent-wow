@@ -196,6 +196,7 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	s.encounterSpells(w, online, out)
 	out.TargetMovement = s.targetMovementSnapshotLocked()
 	out.Support = s.encounterSupportLocked(ctx, w, online)
+	out.Pet = s.petObservationLocked(s.now())
 
 	// The policy event uses this same JSON representation. Refuse an
 	// oversized composite view as a whole, since dropping arbitrary rows

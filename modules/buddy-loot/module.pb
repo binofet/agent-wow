@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-õ
+‹
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1889,7 +1889,7 @@ session_id (	R	sessionId
 threat (2(.warcraftbuddy.actions.v1.SelfManaThreatRthreat?
 spells (2'.warcraftbuddy.actions.v1.SelfManaSpellRspells
 
-host_owned (R	hostOwned"·
+host_owned (R	hostOwned"ó
 EncounterObservationResponse
 
 session_id (	R	sessionId
@@ -1937,7 +1937,8 @@ navigation`
 flightpath# (27.warcraftbuddy.actions.v1.FlightpathObservationResponseR
 flightpath|
 creature_templates$ (2M.warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntryRcreatureTemplatess
-hostile_players% (2J.warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntryRhostilePlayerse
+hostile_players% (2J.warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntryRhostilePlayers:
+pet& (2(.warcraftbuddy.actions.v1.PetObservationRpete
 PlayersEntry
 key (	Rkey?
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8g
@@ -1958,7 +1959,61 @@ flightpath|
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8B	
 _map_idB
 _host_ownedB
-_host_requested"ä
+_host_requested"Ñ
+PetObservation
+known (Rknown
+pet_guid (RpetGuid
+family (Rfamily
+react_state (R
+reactState#
+command_state (RcommandState:
+spells (2".warcraftbuddy.actions.v1.PetSpellRspells
+revision (Rrevision
+
+bar_age_ms (RbarAgeMsT
+last_cast_failure	 (2(.warcraftbuddy.actions.v1.PetCastFailureRlastCastFailure#
+last_feedback
+ (RlastFeedback+
+feedback_revision (RfeedbackRevision&
+feedback_age_ms (RfeedbackAgeMsL
+last_action (2+.warcraftbuddy.actions.v1.PetActionResponseR
+lastAction
+	supported (R	supported"n
+PetSpell
+spell_id (RspellId
+autocast (Rautocast+
+cooldown_ms_at_bar (RcooldownMsAtBar"v
+PetCastFailure
+spell_id (RspellId
+result (Rresult
+revision (Rrevision
+age_ms (RageMs"é
+PetActionRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+visit_id (RvisitId
+pet_guid (RpetGuid
+kind (	Rkind
+value (Rvalue
+target_guid (R
+targetGuid
+enabled (Renabled"É
+PetActionResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+visit_id (RvisitId
+pet_guid (RpetGuid
+kind (	Rkind
+value (Rvalue
+target_guid (R
+targetGuid
+enabled (Renabled+
+transport_written	 (RtransportWritten
+phase
+ (	Rphase
+sequence (Rsequence"ä
 BodyMovementRequest
 
 session_id (	R	sessionId
@@ -2922,7 +2977,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2¾>
+z (Rz2¤?
 BuddyActionsy
 PressAreaTrigger1.warcraftbuddy.actions.v1.PressAreaTriggerRequest2.warcraftbuddy.actions.v1.PressAreaTriggerResponsep
 UseGameObject..warcraftbuddy.actions.v1.UseGameObjectRequest/.warcraftbuddy.actions.v1.UseGameObjectResponse~
@@ -2942,7 +2997,8 @@ last_phase (	R	lastPhase9
 AdoptFlightpathTransfer8.warcraftbuddy.actions.v1.AdoptFlightpathTransferRequest7.warcraftbuddy.actions.v1.FlightpathObservationResponsem
 SelectTarget-.warcraftbuddy.actions.v1.SelectTargetRequest..warcraftbuddy.actions.v1.SelectTargetResponsej
 SetRaidMark,.warcraftbuddy.actions.v1.SetRaidMarkRequest-.warcraftbuddy.actions.v1.PartySignalResponset
-SendPartyMessage1.warcraftbuddy.actions.v1.SendPartyMessageRequest-.warcraftbuddy.actions.v1.PartySignalResponseb
+SendPartyMessage1.warcraftbuddy.actions.v1.SendPartyMessageRequest-.warcraftbuddy.actions.v1.PartySignalResponsed
+	PetAction*.warcraftbuddy.actions.v1.PetActionRequest+.warcraftbuddy.actions.v1.PetActionResponseb
 ApproachTarget/.warcraftbuddy.actions.v1.ApproachTargetRequest.warcraftbuddy.actions.v1.StateZ
 MoveBody-.warcraftbuddy.actions.v1.BodyMovementRequest.warcraftbuddy.actions.v1.State`
 InterruptCast..warcraftbuddy.actions.v1.InterruptCastRequest.warcraftbuddy.actions.v1.State^
