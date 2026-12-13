@@ -96,7 +96,9 @@ func (s *Service) explorationContextLocked(ctx context.Context, token string, ma
 // TravelTo permits normal movement toward a finite point, never interaction or
 // an assertion that a remembered NPC exists there. Only the complete verified
 // route is used; no caller path, raw packets, teleport or direct fallback exists.
-func (s *Service) TravelTo(ctx context.Context, r *actionsv1.TravelToRequest) (result *actionsv1.State, err error) {
+// travelToOnce is one planned and walked attempt. TravelTo (travel_stall.go)
+// adds bounded recovery when it ends short without progress.
+func (s *Service) travelToOnce(ctx context.Context, r *actionsv1.TravelToRequest) (result *actionsv1.State, err error) {
 	ctx = modcb.ForwardPolicySpell(ctx)
 	if r == nil || r.Token == "" || len(r.Token) > 128 || !finite(position{x: r.X, y: r.Y, z: r.Z}) {
 		return nil, status.Error(codes.InvalidArgument, "exploration token and finite destination are required")
