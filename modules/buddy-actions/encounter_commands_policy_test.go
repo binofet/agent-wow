@@ -407,3 +407,62 @@ func TestLuaControlCommandStopsOwnSwingBeforeReservingCast(t *testing.T) {
 	obs.ActiveMeleeTargetGuid = 0
 	expectControlAction(t, commandDecision(t, host, observeCommandPolicy(t, host, obs), "2"), "polymorph", target)
 }
+
+func commandPolicyWithCreatureControl(t *testing.T) string {
+	t.Helper()
+	catalog, err := os.ReadFile("../../behaviors/creature-control.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "local encounter_creature_control=(function()\n" + string(catalog) + "\nend)()\n" + commandPolicySource(t)
+}
+
+// Joel, 13 Dec: the mage pressed Polymorph at Immol'thar eight times in one
+// fight. "Can I CC this target?" is answered from the creature catalog before
+// a target is chosen or a cast is proposed.
+func TestAutomaticPolymorphNeverChoosesACreatureThatCannotBePolymorphed(t *testing.T) {
+	const immolthar, tortheldrin, mageLord = 11496, 11486, 11444 // demon boss; immune humanoid boss; ordinary humanoid
+	setup := func(addEntry uint32) (*behavior.Session, *actionsv1.EncounterObservationResponse, uint64, uint64) {
+		host, err := behavior.NewSession(context.Background(), "commands-body", withClassModules(commandPolicyWithCreatureControl(t)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(host.Close)
+		obs := commandObservation()
+		obs.Party.Group.Members = []*partyv1.Member{{Guid: 1, Online: true}, {Guid: 3, Online: true}}
+		obs.Engagement = map[string]*actionsv1.EncounterEngagement{}
+		focus, add := sheepTarget, sheepTarget+1
+		for _, id := range []uint64{focus, add} {
+			npc := proto.Clone(obs.Targets[encounterGUID(sheepTarget)]).(*actionsv1.EncounterCreature)
+			npc.Guid, npc.X, npc.HealthKnown, npc.Health, npc.MaxHealth, npc.Engaged = id, 10, true, 100, 100, true
+			npc.Entry = mageLord
+			obs.Targets[encounterGUID(id)] = npc
+			obs.Engagement[encounterGUID(id)] = &actionsv1.EncounterEngagement{VictimGuid: 1, AgeMs: 100}
+		}
+		obs.Targets[encounterGUID(add)].Entry = addEntry
+		obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: add, VisitId: 1, RangeYards: 30, RequireLos: true, Ready: true}
+		return host, obs, focus, add
+	}
+	host, obs, focus, add := setup(mageLord)
+	expectControlAction(t, commandDecision(t, host, observeCommandPolicy(t, host, obs), encounterGUID(focus)), "polymorph", encounterGUID(add))
+	for name, entry := range map[string]uint32{"wrong creature type": immolthar, "immune to polymorph": tortheldrin} {
+		t.Run(name, func(t *testing.T) {
+			host, obs, focus, _ := setup(entry)
+			for i := 0; i < 3; i++ {
+				if out := commandDecision(t, host, observeCommandPolicy(t, host, obs), encounterGUID(focus)); out["action"] != nil {
+					t.Fatalf("proposed a control action at a creature that cannot take it: %+v", out)
+				}
+			}
+		})
+	}
+	// An explicit order is Joel's own request: it is cast as asked, and only
+	// the game server refuses it. The catalog's opinion rides in the status.
+	host, obs, focus, add = setup(tortheldrin)
+	obs.Party.RaidTargets.Marks[0].TargetGuid = add
+	sendPolicyCommand(t, host, map[string]any{"task": "control", "technique": "polymorph", "mark": "moon"})
+	out := commandDecision(t, host, observeCommandPolicy(t, host, obs), encounterGUID(focus))
+	expectControlAction(t, out, "polymorph", encounterGUID(add))
+	if control, _ := out["control"].(map[string]any); control["expectedRefusal"] != "immune" {
+		t.Fatalf("explicit polymorph of an immune creature should carry the expected refusal: %+v", out)
+	}
+}

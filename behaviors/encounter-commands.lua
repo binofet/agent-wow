@@ -1123,6 +1123,17 @@ local function banish_secondary(obs,row,selected)
     return member and leader
 end
 
+-- "Can this creature take this control at all?" from the generated creature
+-- catalog (type and mechanic immunities for every stock creature) plus the
+-- body's own observed template. Returns the refusal reason, or false. An
+-- unknown creature, or a host composed without the catalog, refuses nothing.
+local creature_control = encounter_creature_control
+local function control_refused(technique,target)
+    if not creature_control or type(target)~="table" then return false end
+    local ok,reason=creature_control.can(technique,target.entry,target.template)
+    return ok==false and (reason or "ineligible") or false
+end
+
 local function banishable(target)
     local kind=target and target.template and target.template.creatureType
     return kind==3 or kind==4
@@ -1393,7 +1404,8 @@ local function automatic_target(obs, request, focusGuid)
         local attack = (obs.engagement or {})[key] or {}
         local separation = distance(self,target)
         -- A protected focus still counts as a threat, not a CC candidate.
-        local eligible=request.technique~="banish" or banish_secondary(obs,request,key)==true and banishable(target)
+        local eligible=(request.technique~="banish" or banish_secondary(obs,request,key)==true and banishable(target)) and
+            not control_refused(request.technique,target)
         targets[key] = {present=target.present,aliveKnown=target.aliveKnown,alive=target.alive,
             attackable=target.attackable and (not target.healthKnown or (tonumber(target.health) or 0) > 0),controlEligible=eligible,
             attackVictimKnown=target.engaged == true and guid(attack.victimGuid) ~= nil,
@@ -1527,11 +1539,21 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
                     return query,status
                 end
             end
+        elseif request.auto and control_refused(request.technique,target) then
+            -- The automatic default never casts a control at a creature that
+            -- cannot take it: a boss, the wrong creature type, or one immune
+            -- to that mechanic. An explicit order is cast as asked below; only
+            -- the game server refuses a player's direct request.
+            status.phase="target_cannot_be_controlled"
+            status.reason=control_refused(request.technique,target)
         elseif state.rangedOnly and target and target.entry==state.rangedOnly.creatureEntry and
             (request.technique=="sap" or obs.hostTargetRangeBandSupported~=true) then status.phase="waiting_for_ranged_scope"
         elseif alive(target) and target.mapKnown == true and target.mapId == obs.mapId and target.attackable == true and spell then
             status = {pending=true, requestId=request.id, technique=request.technique,
                       targetGuid=request.boundGuid, phase="waiting_for_spell"}
+            -- The catalog's opinion rides along so the reply can say the
+            -- ordered cast is expected to fail.
+            status.expectedRefusal=control_refused(request.technique,target) or nil
             if request.technique == "sap" then
                 if self.combatKnown ~= true or self.inCombat == true or target.unitFlagsKnown ~= true or
                    math.floor((target.unitFlags or 0)/524288)%2 == 1 then return nil,status end
