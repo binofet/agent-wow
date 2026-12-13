@@ -281,3 +281,32 @@ func TestWarlockWithoutATankBringsTheVoidwalker(t *testing.T) {
 func castOf(remaining uint32) *worldv1.CreatureCast {
 	return &worldv1.CreatureCast{SpellId: 9672, RemainingMs: remaining, Revision: 1}
 }
+
+// A taught or freshly summoned Imp can arrive with every autocast off, as
+// Nixwick's did in Dire Maul West: no Blood Pact for the party, no Firebolt.
+func TestWarlockTurnsOnBloodPactAndFireboltWhenTheImpArrivesWithAutocastOff(t *testing.T) {
+	w, obs := warlockPolicy(t, "{}")
+	destructionSpells(obs)
+	obs.Targets, obs.Engagement = map[string]*actionsv1.EncounterCreature{}, map[string]*actionsv1.EncounterEngagement{}
+	obs.Players["4"].InCombat = false
+	obs.Pet = petBar(23, &actionsv1.PetSpell{SpellId: 11762}, &actionsv1.PetSpell{SpellId: 11767}, &actionsv1.PetSpell{SpellId: 4511})
+	a := w.step(obs, 0)
+	expectPet(t, a, "autocast", 11767, "0")
+	if a["enabled"] != true {
+		t.Fatal(a)
+	}
+	// The next bar shows Blood Pact on; Firebolt is next.
+	obs.Pet = petBar(23, &actionsv1.PetSpell{SpellId: 11762}, &actionsv1.PetSpell{SpellId: 11767, Autocast: true}, &actionsv1.PetSpell{SpellId: 4511})
+	obs.Pet.Revision = 4
+	a = w.step(obs, 5000)
+	expectPet(t, a, "autocast", 11762, "0")
+	if a["enabled"] != true {
+		t.Fatal(a)
+	}
+	// Both on: nothing more is toggled.
+	obs.Pet = petBar(23, &actionsv1.PetSpell{SpellId: 11762, Autocast: true}, &actionsv1.PetSpell{SpellId: 11767, Autocast: true}, &actionsv1.PetSpell{SpellId: 4511})
+	obs.Pet.Revision = 5
+	if a := w.step(obs, 10000); a["capability"] == "pet_action" && a["kind"] == "autocast" {
+		t.Fatalf("toggled autocast with nothing to change %+v", a)
+	}
+}
