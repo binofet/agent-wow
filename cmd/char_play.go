@@ -69,6 +69,7 @@ func (deps characterCommands) playCommand(timeout *time.Duration) *cobra.Command
 	var policyRecordFull string
 	var policyActAddress, policyActMode string
 	var policyActDeadlineMs int
+	var profileListen string
 	command := &cobra.Command{
 		Use: "play <name|guid>", Short: "Enter the world and serve a local gameplay RPC API",
 		Long: `Enter the world as the selected character. This creates a persistent connection with the world server and exposes a
@@ -114,6 +115,10 @@ local RPC API for gameplay actions.`,
 			}
 			act, err := policyActOptions(policyActAddress, policyActMode, policyActDeadlineMs, record != nil,
 				cmd.Flags().Changed("policy-act"), cmd.Flags().Changed("policy-act-mode"), os.Getenv)
+			if err != nil {
+				return err
+			}
+			profile, err := profileListenAddress(profileListen, cmd.Flags().Changed("profile-listen"), os.Getenv)
 			if err != nil {
 				return err
 			}
@@ -166,6 +171,14 @@ local RPC API for gameplay actions.`,
 			logger := slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), &slog.HandlerOptions{Level: config.Get().LogLevel}))
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
+			if profile != "" {
+				bound, stopProfiling, err := startProfiling(profile)
+				if err != nil {
+					return err
+				}
+				defer stopProfiling()
+				logger.Info("profiling endpoint open", "address", bound, "cpu", "http://"+bound+"/debug/pprof/profile?seconds=30", "heap", "http://"+bound+"/debug/pprof/heap")
+			}
 			startup, cancel := context.WithTimeout(ctx, *timeout)
 			defer cancel()
 			listener, err := worldrpc.Listen(startup, worldRPCAddress())
@@ -226,6 +239,7 @@ local RPC API for gameplay actions.`,
 	command.Flags().StringVar(&policyRecordFull, "policy-record-full", "stop", "At the byte budget: stop (finish the open episode, start no new one) or drop-oldest (delete the oldest whole episodes to make room)")
 	command.Flags().StringVar(&policyActAddress, "policy-act", "", "Attach an out-of-process policy at unix:/path or host:port; needs --policy-record; off when empty (env: AGENT_WOW_POLICY_ACT)")
 	command.Flags().StringVar(&policyActMode, "policy-act-mode", "shadow", "shadow: record the attached policy's actions and never send them; control: send them, with the Lua decision as fallback (env: AGENT_WOW_POLICY_ACT_MODE)")
+	command.Flags().StringVar(&profileListen, "profile-listen", "", "Serve Go CPU and heap profiles (pprof) on this loopback address, such as 127.0.0.1:6190; off when empty (env: AGENT_WOW_PROFILE_LISTEN)")
 	command.Flags().IntVar(&policyActDeadlineMs, "policy-act-deadline-ms", 100, "In control mode, how long a tick waits for the attached policy before the Lua decision is used")
 	command.MarkFlagsMutuallyExclusive("observer-capture", "observer-live-capture")
 	return command
