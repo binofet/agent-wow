@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"sync"
@@ -16,6 +17,24 @@ import (
 // sessionCatchupLimit is the cumulative scheduling window for one catch-up
 // pass. It is a variable only so a test can make the yield happen at once.
 var sessionCatchupLimit = 500 * time.Millisecond
+
+// SessionExecutionEnv widens the limit a session gets when its caller names
+// none. The limit is wall-clock, so on a machine that is starved of CPU (a
+// shared CI runner) correct Lua can lose the 50 ms default. Unset or empty,
+// nothing changes; an explicit SessionOptions.ExecutionLimit always wins.
+const SessionExecutionEnv = "AGENT_WOW_LUA_SESSION_DEFAULT_EXECUTION_MS"
+
+func defaultSessionExecutionLimit() (time.Duration, error) {
+	raw := os.Getenv(SessionExecutionEnv)
+	if raw == "" {
+		return DefaultSessionExecutionLimit, nil
+	}
+	ms, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || ms <= 0 || ms > int64(time.Hour/time.Millisecond) {
+		return 0, errors.New(SessionExecutionEnv + " must be a positive number of milliseconds")
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
 
 const (
 	// DefaultSessionExecutionLimit bounds one persistent Lua callback. Sessions
@@ -157,7 +176,11 @@ func NewSessionWithOptions(ctx context.Context, sessionID, source string, option
 		return nil, errors.New("session execution limit must not be negative")
 	}
 	if options.ExecutionLimit == 0 {
-		options.ExecutionLimit = DefaultSessionExecutionLimit
+		limit, err := defaultSessionExecutionLimit()
+		if err != nil {
+			return nil, err
+		}
+		options.ExecutionLimit = limit
 	}
 	if sessionID == "" || len(sessionID) > 128 || !utf8.ValidString(sessionID) {
 		return nil, errors.New("behavior session needs a bounded session id")

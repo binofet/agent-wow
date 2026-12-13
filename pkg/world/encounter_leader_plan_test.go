@@ -406,7 +406,8 @@ local current
 return {on_event=function(e)if e.kind=='encounter_observation' then current=e.value end;return tasks.on_event(e)end,
 decide=function(f)local v=tasks.step(current,f,'99',{},false,true);return {task=v.status}end,
 export_state=tasks.export_state,import_state=tasks.import_state}`
-	h, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	// The limit is named so a CI-widened default cannot loosen this test: its subject is the 50 ms budget.
+	h, err := behavior.NewSessionWithOptions(context.Background(), fallbackSession, source, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit})
 	if err != nil {
 		t.Fatal(err)
 	}
