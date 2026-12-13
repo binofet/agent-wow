@@ -36,6 +36,9 @@ func TestDefaultExecutionEnvironmentAppliesOnlyWithoutExplicitLimit(t *testing.T
 	if got := spin("-execution-ms", "7"); !strings.Contains(got, "(7ms configured)") {
 		t.Fatalf("explicit flag must win: %s", got)
 	}
+	if got := spin("-execution-profile", "standalone"); !strings.Contains(got, "(20ms configured)") {
+		t.Fatalf("the named standalone profile is the same default and must widen: %s", got)
+	}
 	if got := spin("-execution-profile", "session"); !strings.Contains(got, "(50ms configured)") {
 		t.Fatalf("explicit profile must win: %s", got)
 	}

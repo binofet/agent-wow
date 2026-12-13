@@ -36,6 +36,15 @@ UNIT_NAMES = [
 SELF_WIDTH = len(SELF_NAMES)
 HISTORY_TICKS = 8
 
+# Extra self features that only exist when the trainer derives cast state
+# from the recording (caststate.derive); see self_width().
+DERIVED_EXTRA_NAMES = ["gcd_remaining"]
+
+
+def self_width(derived=False):
+    """Width of the body feature vector; derived adds the GCD feature."""
+    return SELF_WIDTH + (len(DERIVED_EXTRA_NAMES) if derived else 0)
+
 
 def unit_names(auras=()):
     """Names of one unit's features, given the aura spell IDs in use."""
@@ -138,11 +147,16 @@ def _unit(unit, body, players, pressure, is_self, auras, view):
     ] + changes + [min(harmful, 5) / 5.0] + aura_values
 
 
-def encode(observation, auras=(), history=None):
+def encode(observation, auras=(), history=None, cast_state=None):
     """Return {"self": [...], "units": [[...]], "mask": [...], "slots": [...]}.
 
     auras: the aura spell IDs that get per-unit features (see unit_names).
     history: this episode's History; without one, changes are unknown.
+    cast_state: a derived cast-state dict from caststate.derive (keys
+    "casting", "cast_remaining_ms", "gcd_remaining_ms"), for recordings whose
+    rows carry no casting field. It stands in for observation.self.casting in
+    the "casting"/"cast_remaining" features and appends one "gcd_remaining"
+    feature, so the self vector is self_width(derived=True) wide.
     """
     body = observation.get("self") or {}
     units = observation.get("units") or []
@@ -163,6 +177,8 @@ def encode(observation, auras=(), history=None):
     hp, hp_known = _fraction(body, "hp", "hp_max")
     power, power_known = _fraction(body, "power", "power_max")
     cast = body.get("casting") or {}
+    if cast_state is not None:
+        cast = {"remaining_ms": cast_state.get("cast_remaining_ms")} if cast_state.get("casting") else {}
     tick = observation.get("tick", 0)
     health = {0: hp} if hp_known else {}
     for unit in ordered:
@@ -188,6 +204,8 @@ def encode(observation, auras=(), history=None):
         min(sum(1 for u in ordered if u.get("kind") == "creature" and (u.get("dist") or 999) < 40), 16) / 16.0,
         min(hurt + (1 if hp_known and hp < 0.7 else 0), 5) / 5.0,
     ] + list(recent)
+    if cast_state is not None:
+        own.append(min(cast_state.get("gcd_remaining_ms") or 0, 4000) / 4000.0)
     auras = tuple(auras)
     rows = [_unit(body, body, players, pressure, True, auras, view)] + [_unit(u, body, players, pressure, False, auras, view) for u in ordered]
     slots = [0] + [u["slot"] for u in ordered]

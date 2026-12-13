@@ -46,7 +46,7 @@ func (p *gearInputPeer) EquipGear(_ context.Context, r *inventoryv1.EquipGearReq
 	p.writes = append(p.writes, proto.Clone(r).(*inventoryv1.EquipGearRequest))
 	return proto.Clone(p.state).(*inventoryv1.State), nil
 }
-func gearInputManager(t *testing.T) (*Manager, *gearInputPeer) {
+func gearInputManager(t testing.TB) (*Manager, *gearInputPeer) {
 	t.Helper()
 	registry, err := moddisc.Load(filepath.Join("..", "..", "..", "modules"))
 	if err != nil {
