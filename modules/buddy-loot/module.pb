@@ -980,7 +980,7 @@ BuddyPartyF
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
 RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-‰Œ
+Ô
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2777,6 +2777,22 @@ request_id (	R	requestId
 objectGuid
 	transport (	R	transport
 error (	Rerror)
+transport_writes (RtransportWrites"“
+PressAreaTriggerRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+
+trigger_id (R	triggerId
+
+request_id (	R	requestId"·
+PressAreaTriggerResponse
+
+request_id (	R	requestId
+
+trigger_id (R	triggerId
+	transport (	R	transport
+error (	Rerror)
 transport_writes (RtransportWrites"·
 MovementPoint
 x (Rx
@@ -2902,8 +2918,9 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2Ã=
-BuddyActionsp
+z (Rz2¾>
+BuddyActionsy
+PressAreaTrigger1.warcraftbuddy.actions.v1.PressAreaTriggerRequest2.warcraftbuddy.actions.v1.PressAreaTriggerResponsep
 UseGameObject..warcraftbuddy.actions.v1.UseGameObjectRequest/.warcraftbuddy.actions.v1.UseGameObjectResponse~
 AreaTriggerReference5.warcraftbuddy.actions.v1.AreaTriggerReferenceRequest/.warcraftbuddy.actions.v1.AreaTriggerReferencesw
 NotifyAreaTrigger2.warcraftbuddy.actions.v1.NotifyAreaTriggerRequest..warcraftbuddy.actions.v1.AreaTriggerOperation`

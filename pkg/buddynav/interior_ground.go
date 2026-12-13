@@ -59,8 +59,14 @@ func (p *planner) ordinaryGroundRoute(ctx context.Context, contains func(Point) 
 		a, b := path[i-1], path[i]
 		// A normal verified staircase can meet an ankle-height chord on a
 		// riser. Retain that step proof on unchanged ground. On the newly
-		// exposed layer, check the feet as well.
-		err := p.clearGroundSweep(ctx, groundSweep{a, b, holes[i]}, clear)
+		// exposed layer, check the feet as well: either along the straight
+		// chord or, at a measured step, by lifting over its riser.
+		var err error
+		if holes[i] {
+			err = p.clearInteriorGroundStep(ctx, a, b, clear)
+		} else {
+			err = p.clearGroundSweep(ctx, groundSweep{a, b, false}, clear)
+		}
 		if errors.Is(err, errBodyCollision) {
 			return p.clearInteriorGround(ctx, path, dest, contains, plan, clear)
 		}
@@ -103,10 +109,97 @@ func (p *planner) clearGroundSweep(ctx context.Context, s groundSweep, clearRay 
 	return err
 }
 
+// The exposed layer's own floor can meet the ankle chord: a threshold riser
+// between two samples, or a low dais rising under one side of the body. Only
+// a measured step or measured relief within the body step height lets the
+// feet lift over it. Everything else at ankle height remains an obstruction.
+func (p *planner) clearInteriorGroundStep(ctx context.Context, a, b Point, clear bodyClear) error {
+	err := p.clearMeasuredGroundStep(ctx, a, b, clear)
+	if !errors.Is(err, errBodyCollision) || p.floors == nil {
+		return err
+	}
+	return clearMeasuredGroundRelief(ctx, a, b, func(q Point) (float32, bool, error) {
+		return p.floors.heightContext(ctx, q, q.Z, bodyGroundStep, 2*bodyGroundStep)
+	}, clear)
+}
+
+// Measure the physical floor under the three foot lines once per foot radius.
+// Each line must stay supported within one body step of the sampled route and
+// of the lower endpoint. Torso and head then lift to the highest measured
+// floor, cross and lower around the route samples, while each foot ray does
+// the same from and onto its own measured floor. A wall, post or ceiling still
+// meets one of those rays.
+func clearMeasuredGroundRelief(ctx context.Context, a, b Point, floor func(Point) (float32, bool, error), clear bodyClear) error {
+	horizontal := horizontalDistance(a, b)
+	if horizontal < .01 || horizontal > 2 || math.Abs(float64(a.Z-b.Z)) > bodyGroundStep {
+		return errBodyCollision
+	}
+	bearing := math.Atan2(float64(b.Y-a.Y), float64(b.X-a.X))
+	n := int(math.Ceil(horizontal / .25))
+	low, top := min(a.Z, b.Z), max(a.Z, b.Z)
+	var feet [3][2]Point
+	for i, side := range [...]float64{-.25, 0, .25} {
+		dx, dy := float32(-math.Sin(bearing)*side), float32(math.Cos(bearing)*side)
+		var previous float32
+		for j := 0; j <= n; j++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			f := float32(j) / float32(n)
+			q := Point{a.X + (b.X-a.X)*f + dx, a.Y + (b.Y-a.Y)*f + dy, a.Z + (b.Z-a.Z)*f}
+			h, known, err := floor(q)
+			if err != nil {
+				return err
+			}
+			if !known || !finite(h) || math.Abs(float64(h-q.Z)) > bodyGroundStep || j > 0 && math.Abs(float64(h-previous)) > bodyGroundStep {
+				return errBodyCollision
+			}
+			previous, top = h, max(top, h)
+			q.Z = h
+			if j == 0 {
+				feet[i][0] = q
+			}
+			feet[i][1] = q
+		}
+	}
+	if top-low > bodyGroundStep {
+		return errBodyCollision
+	}
+	topA, topB := a, b
+	topA.Z, topB.Z = top, top
+	for _, s := range [][2]Point{{a, topA}, {topA, topB}, {topB, b}} {
+		if s[0] != s[1] {
+			if err := clearBodyAtHeights(s[0], s[1], bearing, false, clear); err != nil {
+				return err
+			}
+		}
+	}
+	for _, foot := range feet {
+		from, to := foot[0], foot[1]
+		from.Z += .1
+		to.Z += .1
+		liftedFrom, liftedTo := from, to
+		liftedFrom.Z, liftedTo.Z = top+.1, top+.1
+		for _, s := range [][2]Point{{from, liftedFrom}, {liftedFrom, liftedTo}, {liftedTo, to}} {
+			if s[0] == s[1] {
+				continue
+			}
+			visible, err := clear(s[0], s[1])
+			if err != nil {
+				return err
+			}
+			if !visible {
+				return errBodyCollision
+			}
+		}
+	}
+	return nil
+}
+
 func (p *planner) clearInteriorGround(ctx context.Context, path []Point, dest Point, contains func(Point) bool,
 	plan func(Point, Point) ([]Point, error), clear bodyClear) ([]Point, error) {
 	return detourBodyCollision(ctx, path, dest, contains, plan, func(a, b Point) error {
-		return p.clearGroundSweep(ctx, groundSweep{a, b, true}, clear)
+		return p.clearInteriorGroundStep(ctx, a, b, clear)
 	})
 }
 
