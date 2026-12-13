@@ -1,7 +1,7 @@
 local classes=assert(encounter_classes,"class policy closure required")
 -- Identity-bound command events are queued by the host. Every gameplay choice
 -- below stays in Lua, including binding marks, approaching and entering Stealth.
-local state = {requests={}}
+local state = {requests={}, controlRefused={}}
 local ranged_options, ranged_control_proposal, ranged_hold_proposal, ranged_ground_proposal
 local movement = encounter_movement
 local tactics = encounter_tactics
@@ -32,6 +32,14 @@ end
 
 local function observed_dead(target)
     return target and target.present==true and target.aliveKnown==true and target.alive==false
+end
+
+-- [FIX 1] True only when the caster is definitively out of combat. Automatic
+-- crowd control is a transient combat artifact; callers still check approach and
+-- effect custody before retiring a request on this signal alone.
+local function self_out_of_combat(obs)
+    local self=(obs.players or {})[obs.selfGuid]
+    return self~=nil and self.combatKnown==true and self.inCombat==false
 end
 
 
@@ -838,6 +846,15 @@ local function on_event(event,current)
                 if payload.capability == "cast_self" and payload.spell_id == row.stealthPending then row.stealthPending = nil end
                 if payload.capability == row.technique and payload.target_guid == row.boundGuid and
                    payload.spell_id == row.controlPending then row.controlPending = nil end
+                -- [FIX 2] The server rejected control on this exact target (for
+                -- example an immune boss). A rejection is an observed fact about the
+                -- target, not a standing order to retry: remember it so automatic
+                -- selection does not press the same spell at the same target again
+                -- this visit.
+                if outcome == "failed" and payload.capability == row.technique and
+                   payload.target_guid == row.boundGuid then
+                    state.controlRefused[payload.target_guid] = true
+                end
             end
         end
     end
@@ -1140,6 +1157,9 @@ local function banishable(target)
 end
 
 local function refresh(obs)
+    -- [FIX 2] A rejected target is only "do not retry this visit". Scope the
+    -- refusal memory to the current visit so it cannot leak into the next fight.
+    if state.controlRefusedVisit ~= obs.visitId then state.controlRefused, state.controlRefusedVisit = {}, obs.visitId end
     local cast=state.banishCast
     if banish_here(cast,obs) then
         local target=(obs.targets or {})[cast.target]
@@ -1169,6 +1189,7 @@ local function refresh(obs)
     end
     local requests = {}
     for _, row in ipairs(state.requests) do
+        local retire = false
         if not row.boundGuid and guid(obs.visitId) and (row.technique~="banish" or banish_here(row,obs)) then
             row.boundGuid = resolve(obs, row)
             if row.boundGuid then row.visitId = obs.visitId end
@@ -1176,10 +1197,14 @@ local function refresh(obs)
         local target = row.visitId == obs.visitId and (obs.targets or {})[row.boundGuid]
         local dead = observed_dead(target)
         if row.auto and (dead or row.visitId ~= obs.visitId) then
+            -- Retire only a request genuinely bound to a dead target or a different
+            -- visit. An unbound shell whose visit is not yet set is awaiting
+            -- selection and must survive to propose its approach or cast.
+            local stale = dead or (row.visitId ~= nil and row.visitId ~= obs.visitId)
             row.boundGuid,row.controlPending,row.stealthPending = nil,nil,nil
             row.auraSlot,row.auraRevision=nil,nil
             -- Banish's visit binds the opt-in even while no add is selected.
-            if row.technique~="banish" then row.visitId=nil end
+            if row.technique~="banish" then row.visitId=nil; if stale then retire=true end end
             target=nil
             dead = false
         end
@@ -1190,12 +1215,21 @@ local function refresh(obs)
             row.controlActive=aura~=nil and (aura.remainingMs==nil or aura.remainingMs>0)
         else row.controlActive = row.visitId == obs.visitId and observed_control(obs, row) or false end
         if row.controlActive then row.controlPending = nil end
+        -- [FIX 1] Automatic crowd control is a transient combat artifact. When the
+        -- caster is definitively out of combat and the request holds no effect, cast
+        -- or approach custody, retire it rather than carrying a stale request between
+        -- encounters. An approach that still owes its STOP is never retired here.
+        if row.auto and row.technique~="banish" and guid(row.boundGuid) and not row.controlActive and not row.controlPending and
+           not row.stealthPending and self_out_of_combat(obs) and
+           (not row.approachRequestId or row.approachScope and row.approachScope.visitId ~= obs.visitId) then
+            retire = true
+        end
         local unused_default=lyceum_push(obs) and row.id=="automatic:polymorph" and
             not row.controlActive and not row.controlPending and not row.stealthPending
         local group=(obs.party or {}).group
         local replaced=row.technique=="banish" and (not banish_here(row,obs) or group and group.known and
             (not group.inGroup or group.groupGuid~=row.groupGuid or group.leaderGuid~=row.leaderGuid))
-        if not dead and not unused_default and not replaced and
+        if not retire and not dead and not unused_default and not replaced and
            not (row.controlActive and row.maintain == false) then requests[#requests+1] = row end
     end
     state.requests = requests
@@ -1321,7 +1355,15 @@ local function queue_intent(obs,frame,in_combat)
     for _, row in ipairs(state.requests) do
         if guid(row.boundGuid) and row.visitId == obs.visitId and
            (row.technique~="banish" or banish_secondary(obs,row) and banishable((obs.targets or {})[row.boundGuid])) then
-            out.controlTargets[row.boundGuid] = true
+            -- [FIX 2] A bound but idle control request must not reserve its target
+            -- out of the damage queue. Only an observed effect, a cast in flight, or
+            -- an approach that still owes custody protects the target; a rejected or
+            -- abandoned request must never stop the mage attacking.
+            if row.technique=="banish" or row.controlActive or row.controlPending or
+               (row.approachRequestId and row.approachScope and row.approachScope.visitId==obs.visitId and
+                row.approachScope.targetGuid==row.boundGuid) then
+                out.controlTargets[row.boundGuid] = true
+            end
         end
     end
     local o=state.leadObjective
@@ -1423,6 +1465,7 @@ local function automatic_target(obs, request, focusGuid)
     end
     local result = tactics.decide({kind="automatic_control",casterGuid=obs.selfGuid,inCombat=true,
         party=obs.party,players=obs.players,mapId=obs.mapId,focusGuid=focusGuid,focusTargets=focused,controlObserved=observed,targets=targets,
+        attemptedTargets=state.controlRefused,
         preferredGuid=request.boundGuid,capabilities={{guid=obs.selfGuid,technique=request.technique,ready=true}}})
     return result.control and result.control.targetGuid
 end
@@ -1520,7 +1563,7 @@ local function control_action(obs, frame, focusGuid, planned_control, allow_acti
         if request.controlActive then
             status = {pending=true,requestId=request.id,technique=request.technique,
                       targetGuid=request.boundGuid,phase="control_observed"}
-        elseif request.boundGuid == focusGuid then status.phase = "waiting_for_focus_change"
+        elseif request.boundGuid and request.boundGuid == focusGuid then status.phase = "waiting_for_focus_change"
         elseif request.visitId ~= obs.visitId then status.phase = "waiting_for_visit"
         elseif request.technique=="banish" and (not banish_secondary(obs,request) or not alive((obs.targets or {})[focusGuid]) or
                not obs.targets[focusGuid].engaged or target.protected or not classes.for_player(self) or not (classes.for_player(self).controls or {}).banish) then
