@@ -44,9 +44,16 @@ import torch
 from torch.nn import functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import castlabels  # noqa: E402
+import caststate  # noqa: E402
 import features  # noqa: E402
 import rows as rowfile  # noqa: E402
 from model import ButtonTarget  # noqa: E402
+
+
+# Definitive rejections whose presses accomplished nothing (task 2 labels):
+# with --cast-labels they are trained as "press nothing" instead.
+_CURATED_AWAY = (castlabels.REJECTED_CAST_IN_PROGRESS, castlabels.REJECTED_COOLDOWN, castlabels.REJECTED_OTHER)
 
 
 ROW_TIME = re.compile(rb'"unix_ms":(\d+)')
@@ -83,13 +90,19 @@ def aura_vocabulary(root, holdout, top):
     return sorted(sorted(counts, key=lambda spell: (-counts[spell], spell))[:top])
 
 
-def load(root, sources, cache, holdout, top):
+def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
     if cache and os.path.exists(cache):
         with np.load(cache, allow_pickle=True) as data:
-            return {key: data[key] for key in data.files}
+            loaded = {key: data[key] for key in data.files}
+        if bool(loaded.get("derived", False)) != derived or bool(loaded.get("cast_labels", False)) != cast_labels:
+            raise SystemExit("feature cache %s was built with different --derived/--cast-labels; delete it and rerun" % cache)
+        return loaded
     started = time.time()
     auras = aura_vocabulary(root, holdout, top)
     print("  aura features for %d spells (%.0f s)" % (len(auras), time.time() - started), flush=True)
+    states = caststate.derive(rowfile.rows(root, sources)) if derived else []
+    if derived:
+        print("  derived cast state for %d rows (%.0f s)" % (len(states), time.time() - started), flush=True)
     history, current = features.History(), None
     own, units, mask, labels, targets, when, tick, episode, lowest = [], [], [], [], [], [], [], [], []
     names = {}
@@ -107,12 +120,23 @@ def load(root, sources, cache, holdout, top):
         if row["header"]["episode"] != current:
             current = row["header"]["episode"]
             history.reset()
-        example = features.encode(row["obs"], auras, history)
+        state = states[count] if derived else None
+        example = features.encode(row["obs"], auras, history, cast_state=state)
         own.append(example["self"])
         units.append(example["units"])
         mask.append(example["mask"])
-        labels.append(rowfile.button_label(row["act"]))
-        candidate = features.candidate_of(example, rowfile.target_slot(row["act"]))
+        label = rowfile.button_label(row["act"])
+        target_slot = rowfile.target_slot(row["act"])
+        if cast_labels and label.startswith("spell:") and castlabels.label_press(row) in _CURATED_AWAY:
+            # The server definitively rejected this press: a cast was already
+            # in progress, or the spell or GCD was not ready. It accomplished
+            # nothing, so train it as "press nothing" — this is the
+            # "do not press while busy" supervision the rows cannot otherwise
+            # give. Presses that started a cast, and unknowns, keep their
+            # button; aux presses are not curated.
+            label, target_slot = "none", None
+        labels.append(label)
+        candidate = features.candidate_of(example, target_slot)
         targets.append(-1 if candidate is None else candidate)
         when.append(row.get("unix_ms", 0))
         tick.append(row["tick"])
@@ -133,6 +157,7 @@ def load(root, sources, cache, holdout, top):
         "labels": np.asarray(labels), "targets": np.asarray(targets, np.int64), "when": np.asarray(when, np.int64),
         "tick": np.asarray(tick, np.int64), "episode": np.asarray(episode, np.int64), "lowest": np.asarray(lowest, np.int64),
         "auras": np.asarray(auras, np.int64),
+        "derived": np.asarray(bool(derived)), "cast_labels": np.asarray(bool(cast_labels)),
     }
     if cache:
         np.savez(cache, **data)
@@ -183,6 +208,10 @@ def main():
     parser.add_argument("--hidden", type=int, default=128)
     parser.add_argument("--press-wait", type=int, default=5, help="ticks after a press in which the spaced press rule does not press again")
     parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--derived", action="store_true",
+                        help="add derived cast-state features (casting, cast remaining, GCD remaining) from caststate.derive")
+    parser.add_argument("--cast-labels", action="store_true",
+                        help="curate button labels with cast-start labels: definitively rejected spell presses become 'none'")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
@@ -191,7 +220,8 @@ def main():
     torch.manual_seed(args.seed)
     os.makedirs(args.out, exist_ok=True)
 
-    data = load(args.rows, args.source, os.path.join(args.out, "features.npz"), args.holdout, args.auras)
+    data = load(args.rows, args.source, os.path.join(args.out, "features.npz"), args.holdout, args.auras,
+                args.derived, args.cast_labels)
     auras = [int(spell) for spell in data["auras"]]
     unit_names = features.unit_names(auras)
     total = len(data["labels"])
@@ -218,7 +248,7 @@ def main():
     y_target = tensor("targets", keep)
     w = torch.from_numpy(weight[keep]).to(device)
 
-    model = ButtonTarget(features.SELF_WIDTH, len(unit_names), len(vocabulary), args.hidden).to(device)
+    model = ButtonTarget(features.self_width(args.derived), len(unit_names), len(vocabulary), args.hidden).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
     n = len(y_button)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, 3e-3, total_steps=args.epochs * ((n + 2047) // 2048))
@@ -338,6 +368,7 @@ def main():
             "per_button": per_button,
         },
         "split": {"by": "time", "held_out_share_of_time": args.holdout, "cutoff_unix_ms": int(cutoff)},
+        "derived_features": args.derived, "cast_start_labels": args.cast_labels,
         "caveats": [
             "Agreement with the recorded policy on its own recorded states; not a measure of play.",
             "Rows a quarter second apart are nearly identical, so the split is by time; the held-out part is the last of the recorded period.",
@@ -345,14 +376,22 @@ def main():
             "Presses whose target is not among the candidates (out of the nearest %d units) have no target label and are left out of target accuracy." % features.MAX_UNITS,
         ],
     }
+    if args.derived:
+        metrics["caveats"].append(
+            "Derived cast-state features come from caststate.derive over the recording (cast-start labels + spellbook cast times), not from live observation.")
+    if args.cast_labels:
+        metrics["caveats"].append(
+            "Button labels are curated by cast-start labels: definitively rejected spell presses are trained as 'press nothing'.")
     # The checkpoint is two files: model.pt holds tensors only, so it loads
     # with weights_only=True, and model.json says how to build and feed it.
     torch.save(model.state_dict(), os.path.join(args.out, "model.pt"))
     with open(os.path.join(args.out, "model.json"), "w") as out:
         json.dump({"format": "policy-train-bc-2", "buttons": vocabulary, "auras": auras, "hidden": args.hidden,
-                   "self_names": features.SELF_NAMES, "unit_names": unit_names, "max_units": features.MAX_UNITS,
+                   "self_names": features.SELF_NAMES + (features.DERIVED_EXTRA_NAMES if args.derived else []),
+                   "unit_names": unit_names, "max_units": features.MAX_UNITS,
                    "history_ticks": features.HISTORY_TICKS, "press_threshold": threshold,
-                   "press_wait_ticks": args.press_wait, "press_spaced_threshold": spaced_threshold}, out, indent=1)
+                   "press_wait_ticks": args.press_wait, "press_spaced_threshold": spaced_threshold,
+                   "derived": args.derived, "cast_labels": args.cast_labels}, out, indent=1)
     with open(os.path.join(args.out, "metrics.json"), "w") as out:
         json.dump(metrics, out, indent=1)
     print(json.dumps(metrics, indent=1))

@@ -23,7 +23,7 @@ func (m *Manager) queueLegacyHeal(ctx context.Context, inst *instance, result pr
 // Identity/order/acknowledgment only; gameplay interpretation belongs to the
 // currently attached Lua source, including edits made in this same session.
 func (m *Manager) queuePolicyActionInput(ctx context.Context, inst *instance, result proto.Message, kind string, value map[string]any, ack string) error {
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return err
 	}
@@ -53,7 +53,7 @@ func (m *Manager) queuePolicyActionInput(ctx context.Context, inst *instance, re
 		strconv.FormatUint(view.Get(self).Uint(), 10) != catalog.CharacterGUID {
 		return status.Error(codes.FailedPrecondition, "action status does not match the current policy body")
 	}
-	current, _, err := m.observedSession()
+	current, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return err
 	}

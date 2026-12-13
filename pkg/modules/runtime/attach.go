@@ -71,7 +71,7 @@ func (m *Manager) attach(ctx context.Context, params json.RawMessage) (json.RawM
 		if err != nil {
 			return fault(-32000, err)
 		}
-		current, _, err := m.observedSession()
+		current, _, err := m.observedSessionIdentity()
 		if err != nil {
 			return fault(-32000, err)
 		}

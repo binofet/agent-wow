@@ -26,7 +26,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-func followFallbackBundle(t *testing.T) string {
+func followFallbackBundle(t testing.TB) string {
 	t.Helper()
 	allowRealBundleExecution(t)
 	bundle, err := exec.Command("python3", filepath.Join("..", "..", "..", "dev", "encounter-bundle")).Output()

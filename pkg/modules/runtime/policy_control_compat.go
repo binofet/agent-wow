@@ -40,7 +40,7 @@ func (m *Manager) queueLegacyControl(ctx context.Context, inst *instance, reques
 	if view.Get(sid).String() == "" || spell == 0 || patient>>48 != 0xf130 || patient&0xffffff == 0 || view.Get(prepare).Bool() && view.Get(cancel).Bool() {
 		return status.Error(codes.InvalidArgument, "current session, exact spell rank and NPC GUID required")
 	}
-	catalog, _, err := m.observedSession()
+	catalog, _, err := m.observedSessionIdentity()
 	if err != nil {
 		return err
 	}

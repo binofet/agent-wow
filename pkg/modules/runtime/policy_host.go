@@ -59,6 +59,7 @@ type SessionPolicy struct {
 
 	followFallback      atomic.Pointer[policyFollowFallback]
 	gearEvaluation      atomic.Pointer[policyFollowFallback]
+	gearStateCache      atomic.Pointer[gearStateCacheEntry]
 	disposalEvaluation  atomic.Pointer[policyFollowFallback]
 	starterSpell        atomic.Pointer[policyFollowFallback]
 	tradeConsent        atomic.Pointer[policyFollowFallback]
@@ -82,7 +83,7 @@ func (m *Manager) StartPolicy(ctx context.Context, source string) (*SessionPolic
 
 // StartPolicyWithOptions binds a persistent VM with the configured Lua budget.
 func (m *Manager) StartPolicyWithOptions(ctx context.Context, source string, options behavior.SessionOptions) (*SessionPolicy, error) {
-	catalog, observer, err := m.observedSession()
+	catalog, observer, err := m.observedSessionIdentity()
 	if err != nil {
 		return nil, err
 	}
