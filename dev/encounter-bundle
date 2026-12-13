@@ -12,6 +12,7 @@ import profession_policy
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--intent", type=Path, help="Lua module returning plan/damage preferences and optional cloud_points(nowMs, scope, sightings) -> {x,y,z,radiusYards,expiresAtMs} array")
+    parser.add_argument("--control", action="store_true", help="end with control-session.lua: for a body whose presses come from an attached policy (--policy-act-mode control)")
     args = parser.parse_args()
     behaviors = Path(__file__).resolve().parent.parent / "behaviors"
     modules = [
@@ -62,7 +63,13 @@ def main():
         parts.extend(f"local {name} = (function()\n{source.read_text(encoding='utf-8')}\nend)()\n"
                      for name, source in modules)
 
-        parts.append((behaviors / "encounter-session.lua").read_text(encoding="utf-8"))
+        session = (behaviors / "encounter-session.lua").read_text(encoding="utf-8")
+        if args.control:
+            # The stock session is built for the functions the host calls by
+            # name; its decide and on_event are never run.
+            parts.append(f"local encounter_stock_session = (function()\n{session}\nend)()\n")
+            session = (behaviors / "control-session.lua").read_text(encoding="utf-8")
+        parts.append(session)
     except (OSError, UnicodeError) as error:
         parser.exit(1, f"{error}\n")
     sys.stdout.write("".join(parts))

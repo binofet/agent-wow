@@ -267,7 +267,9 @@ type Shadow struct {
 	Status string `json:"status"`
 	// ActionID is the ledger ID under which a superseded Lua proposal was
 	// closed as not sent; its outcome record joins here, not to a row.
-	ActionID  string          `json:"action_id,omitempty"`
+	ActionID string `json:"action_id,omitempty"`
+	// Reason is Lua's stated reason for status "held".
+	Reason    string          `json:"reason,omitempty"`
 	Error     string          `json:"error,omitempty"`
 	Dropped   []string        `json:"dropped,omitempty"`
 	LatencyMs *int64          `json:"latency_ms,omitempty"`

@@ -49,6 +49,8 @@ type networkAnswer struct {
 	// and superseded the ledger ID under which Lua was told it was not sent.
 	lua        map[string]any
 	superseded string
+	// reason is Lua's stated reason when it held the body for the tick.
+	reason string
 }
 
 // SetPolicyAct attaches a policy socket to the policy started afterwards. It
@@ -141,6 +143,15 @@ func (p *SessionPolicy) consultNetwork(ctx context.Context, decision *behavior.D
 		answer.status, answer.err = "unmappable", err.Error()
 		return
 	}
+	if hold, _ := decision.Output["attachedPolicy"].(map[string]any); hold["hold"] == true {
+		// Lua keeps the body this tick: an owner's hold or stop, a dead
+		// body, an operator recovery, or an action of Lua's own in progress.
+		// The answer is recorded so the tick is not lost to the network's
+		// history, and nothing from it is sent.
+		answer.status = "held"
+		answer.reason, _ = hold["reason"].(string)
+		return
+	}
 	answer.lua, _ = decision.Output["action"].(map[string]any)
 	if answer.lua != nil && !policyrecord.InActionSpace(answer.lua) {
 		// Lua proposed something the attached policy cannot express, such as
@@ -230,7 +241,7 @@ func (p *SessionPolicy) recordShadow(r *policyRecording, tick *policyTick, obser
 	if answer == nil {
 		return
 	}
-	shadow := policyrecord.Shadow{T: "shadow", Tick: tick.cycle, Source: answer.source, Status: answer.status, Error: answer.err, Act: answer.act, Dropped: answer.dropped}
+	shadow := policyrecord.Shadow{T: "shadow", Tick: tick.cycle, Source: answer.source, Status: answer.status, Error: answer.err, Reason: answer.reason, Act: answer.act, Dropped: answer.dropped}
 	if answer.latency > 0 {
 		ms := answer.latency.Milliseconds()
 		shadow.LatencyMs = &ms

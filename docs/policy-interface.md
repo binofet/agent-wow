@@ -696,6 +696,7 @@ that acted in `source`, and a `shadow` record keeps the other one:
 | `timeout`, `disconnected` | no answer inside the deadline | Lua |
 | `fenced` | Lua's proposal could not be closed in the ledger, so nothing was replaced | Lua |
 | `yielded` | Lua proposed an action the canonical action cannot express (a movement lease, loot roll, party message, equipment change and the like); control covers presses and movement only | Lua |
+| `held` | Lua's output carried `attachedPolicy = {hold = true, reason = ...}`: the body stays with Lua for the tick (an owner's hold or stop, a dead body, an operator recovery, an action of Lua's own in progress). The answer is recorded with Lua's `reason` | Lua |
 | `late` | the answer that arrived after its deadline; never sent | Lua |
 | `invalid` | the answer was not an action | Lua |
 | `unmappable` | the action names a free slot or something with no actuator | Lua |
@@ -727,6 +728,18 @@ Limits of control today, each visible in the record and none silent:
   proposal was sent because it proposed it is wrong for that tick. Several
   stock behaviours have such waits, so control mode is not yet safe to run
   under the stock encounter policy on a live body.
+- Control covers presses and movement only, for now. Leases, loot, party
+  messages and equipment stay with Lua because the canonical action has no
+  way to name them. Bringing those under an attached policy is a later goal
+  and needs the action space widened first (decided 12 December 2026).
+- `behaviors/control-session.lua` (`dev/encounter-bundle --control`) is the
+  Lua session meant to run under control mode. It proposes no presses, so
+  nothing of its is ever superseded. It keeps following out of combat, loot,
+  death recovery and the operator recovery hold, and it takes the owner's
+  word through the ordinary command event: `{task = "attached_policy", mode =
+  "run" | "hold" | "stop"}`. `hold` keeps the attached policy from acting
+  while Lua carries on; `stop` also has Lua propose nothing. The mode
+  survives a reload and has no timeout.
 - An owner's stop, logout or pause applies as before. The switch is per
   process: restarting without `--policy-act-mode control` returns the body to
   Lua.
