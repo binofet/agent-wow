@@ -16,7 +16,6 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -93,11 +92,11 @@ func (m *Manager) invokeJSON(ctx context.Context, full string, params json.RawMe
 	if len(params) == 0 || params[0] != '{' {
 		return fault(-32602, status.Error(codes.InvalidArgument, "params must be an object"))
 	}
-	req := dynamicpb.NewMessage(md.Descriptor().Input())
+	req := newCallMessage(md.Descriptor().Input())
 	if err := (protojson.UnmarshalOptions{Resolver: inst.definition.Types()}).Unmarshal(params, req); err != nil {
 		return fault(-32602, status.Error(codes.InvalidArgument, err.Error()))
 	}
-	result := dynamicpb.NewMessage(md.Descriptor().Output())
+	result := newCallMessage(md.Descriptor().Output())
 	var trailers metadata.MD
 	if observationRead, _ := ctx.Value(policyObservationReadKey{}).(bool); observationRead {
 		// Bind the exception to this exact outer read. A nested metadata query
@@ -152,14 +151,14 @@ func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv
 	if err != nil {
 		return nil, err
 	}
-	input := dynamicpb.NewMessage(md.Descriptor().Input())
+	input := newCallMessage(md.Descriptor().Input())
 	if req.Request == nil || !req.Request.MessageIs(input) {
 		return nil, status.Error(codes.InvalidArgument, "request type does not match target method")
 	}
 	if err := anypb.UnmarshalTo(req.Request, input, proto.UnmarshalOptions{Resolver: inst.definition.Types()}); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	result := dynamicpb.NewMessage(md.Descriptor().Output())
+	result := newCallMessage(md.Descriptor().Output())
 	if err := m.invoke(ctx, internalCall, callerName, req.Module, inst, md, input, result); err != nil {
 		return nil, err
 	}
