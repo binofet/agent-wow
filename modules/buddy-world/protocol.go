@@ -938,14 +938,11 @@ func bodyInputValueUnchanged(p *observed, field int, value uint32) bool {
 		if !p.known[unitHealth] || !p.known[unitMaxHealth] {
 			return false
 		}
-		health, maxHealth := p.fields[unitHealth], p.fields[unitMaxHealth]
-		alive := health > 0 && health <= maxHealth
-		if field == unitHealth {
-			health = value
-		} else {
-			maxHealth = value
-		}
-		return alive && health > 0 && health <= maxHealth
+		// Only a life transition matters to body input. A stamina buff
+		// raises health and max health in one update, health first, so the
+		// new health briefly exceeds the old maximum on a living body. That
+		// ordering is not a restriction and must never stop movement.
+		return p.fields[unitHealth] > 0 && p.fields[unitMaxHealth] > 0 && value > 0
 	case unitBytes0:
 		mask = 0x00ffffff // race, class and gender; the high byte is power type
 	case unitFlags:
