@@ -22,6 +22,10 @@ jobs:
         partition: [core, party-quests]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # The evaluator's 5 ms default is wall-clock; a shared runner loses it on
+      # correct Lua. Host tests check policy results, not runner speed.
+      AGENT_WOW_LUAPOLICY_DEFAULT_EXECUTION_MS: "250"
 
     steps:
       - name: Check out code
