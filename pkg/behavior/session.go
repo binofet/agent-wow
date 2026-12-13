@@ -13,8 +13,11 @@ import (
 	"unicode/utf8"
 )
 
+// sessionCatchupLimit is the cumulative scheduling window for one catch-up
+// pass. It is a variable only so a test can make the yield happen at once.
+var sessionCatchupLimit = 500 * time.Millisecond
+
 const (
-	sessionCatchupLimit = 500 * time.Millisecond
 	// DefaultSessionExecutionLimit bounds one persistent Lua callback. Sessions
 	// compose combat, healing, and mana policies and have a separate budget from
 	// the stateless evaluator. Caller deadlines may impose a shorter limit.
