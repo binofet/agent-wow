@@ -174,12 +174,21 @@ message ConsumableSpell {
   uint32 food_aura_spell_id = 4; uint32 food_delay_ms = 5;
   repeated ConsumableAuraEffect food_effects = 6;
   bool drink_supported = 7; bool food_supported = 8;
+  // Classification of a subclass 1/2/3 consumable's on-use spell:
+  // health_restore, mana_restore, battle_elixir, guardian_elixir or flask
+  // ("unclassified" otherwise). An observation for the consumables policy,
+  // never permission to use. cooldown_category / category_cooldown_ms expose
+  // the shared potion cooldown the policy must respect.
+  string category = 9; uint32 cooldown_category = 10; uint32 category_cooldown_ms = 11;
 }
 message ConsumableMetadata { bool usable = 1; string blocked_reason = 2; repeated ConsumableSpell spells = 3; }
 message ConsumableContext {
   bool body_ready = 1; bool dungeon = 2;
   warcraftbuddy.actions.v1.PlayerAuras self_auras = 3;
   bool food_buff_present = 4; bool food_buff_known = 5;
+  // Whether a flask / battle-elixir / guardian-elixir aura is already active on
+  // self, so the consumables policy never runs a flask together with elixirs.
+  bool flask_aura_active = 6; bool battle_elixir_aura_active = 7; bool guardian_elixir_aura_active = 8;
 }
 message ConsumableUse {
   string request_id = 1; string kind = 2; ItemRef source = 3;

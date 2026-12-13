@@ -2076,8 +2076,16 @@ type ConsumableSpell struct {
 	FoodEffects     []*ConsumableAuraEffect `protobuf:"bytes,6,rep,name=food_effects,json=foodEffects,proto3" json:"food_effects,omitempty"`
 	DrinkSupported  bool                    `protobuf:"varint,7,opt,name=drink_supported,json=drinkSupported,proto3" json:"drink_supported,omitempty"`
 	FoodSupported   bool                    `protobuf:"varint,8,opt,name=food_supported,json=foodSupported,proto3" json:"food_supported,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Classification of a subclass 1/2/3 consumable's on-use spell:
+	// health_restore, mana_restore, battle_elixir, guardian_elixir or flask
+	// ("unclassified" otherwise). An observation for the consumables policy,
+	// never permission to use. cooldown_category / category_cooldown_ms expose
+	// the shared potion cooldown the policy must respect.
+	Category           string `protobuf:"bytes,9,opt,name=category,proto3" json:"category,omitempty"`
+	CooldownCategory   uint32 `protobuf:"varint,10,opt,name=cooldown_category,json=cooldownCategory,proto3" json:"cooldown_category,omitempty"`
+	CategoryCooldownMs uint32 `protobuf:"varint,11,opt,name=category_cooldown_ms,json=categoryCooldownMs,proto3" json:"category_cooldown_ms,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ConsumableSpell) Reset() {
@@ -2166,6 +2174,27 @@ func (x *ConsumableSpell) GetFoodSupported() bool {
 	return false
 }
 
+func (x *ConsumableSpell) GetCategory() string {
+	if x != nil {
+		return x.Category
+	}
+	return ""
+}
+
+func (x *ConsumableSpell) GetCooldownCategory() uint32 {
+	if x != nil {
+		return x.CooldownCategory
+	}
+	return 0
+}
+
+func (x *ConsumableSpell) GetCategoryCooldownMs() uint32 {
+	if x != nil {
+		return x.CategoryCooldownMs
+	}
+	return 0
+}
+
 type ConsumableMetadata struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Usable        bool                   `protobuf:"varint,1,opt,name=usable,proto3" json:"usable,omitempty"`
@@ -2233,8 +2262,13 @@ type ConsumableContext struct {
 	SelfAuras       *api1.PlayerAuras      `protobuf:"bytes,3,opt,name=self_auras,json=selfAuras,proto3" json:"self_auras,omitempty"`
 	FoodBuffPresent bool                   `protobuf:"varint,4,opt,name=food_buff_present,json=foodBuffPresent,proto3" json:"food_buff_present,omitempty"`
 	FoodBuffKnown   bool                   `protobuf:"varint,5,opt,name=food_buff_known,json=foodBuffKnown,proto3" json:"food_buff_known,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Whether a flask / battle-elixir / guardian-elixir aura is already active on
+	// self, so the consumables policy never runs a flask together with elixirs.
+	FlaskAuraActive          bool `protobuf:"varint,6,opt,name=flask_aura_active,json=flaskAuraActive,proto3" json:"flask_aura_active,omitempty"`
+	BattleElixirAuraActive   bool `protobuf:"varint,7,opt,name=battle_elixir_aura_active,json=battleElixirAuraActive,proto3" json:"battle_elixir_aura_active,omitempty"`
+	GuardianElixirAuraActive bool `protobuf:"varint,8,opt,name=guardian_elixir_aura_active,json=guardianElixirAuraActive,proto3" json:"guardian_elixir_aura_active,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *ConsumableContext) Reset() {
@@ -2298,6 +2332,27 @@ func (x *ConsumableContext) GetFoodBuffPresent() bool {
 func (x *ConsumableContext) GetFoodBuffKnown() bool {
 	if x != nil {
 		return x.FoodBuffKnown
+	}
+	return false
+}
+
+func (x *ConsumableContext) GetFlaskAuraActive() bool {
+	if x != nil {
+		return x.FlaskAuraActive
+	}
+	return false
+}
+
+func (x *ConsumableContext) GetBattleElixirAuraActive() bool {
+	if x != nil {
+		return x.BattleElixirAuraActive
+	}
+	return false
+}
+
+func (x *ConsumableContext) GetGuardianElixirAuraActive() bool {
+	if x != nil {
+		return x.GuardianElixirAuraActive
 	}
 	return false
 }
@@ -6178,7 +6233,7 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\n" +
 	"misc_value\x18\x02 \x01(\x05R\tmiscValue\x12\x16\n" +
 	"\x06points\x18\x03 \x01(\x05R\x06points\x12\x12\n" +
-	"\x04dice\x18\x04 \x01(\x05R\x04dice\"\xda\x02\n" +
+	"\x04dice\x18\x04 \x01(\x05R\x04dice\"\xd5\x03\n" +
 	"\x0fConsumableSpell\x12\x19\n" +
 	"\bspell_id\x18\x01 \x01(\rR\aspellId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\"\n" +
@@ -6187,11 +6242,15 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\rfood_delay_ms\x18\x05 \x01(\rR\vfoodDelayMs\x12S\n" +
 	"\ffood_effects\x18\x06 \x03(\v20.warcraftbuddy.inventory.v1.ConsumableAuraEffectR\vfoodEffects\x12'\n" +
 	"\x0fdrink_supported\x18\a \x01(\bR\x0edrinkSupported\x12%\n" +
-	"\x0efood_supported\x18\b \x01(\bR\rfoodSupported\"\x98\x01\n" +
+	"\x0efood_supported\x18\b \x01(\bR\rfoodSupported\x12\x1a\n" +
+	"\bcategory\x18\t \x01(\tR\bcategory\x12+\n" +
+	"\x11cooldown_category\x18\n" +
+	" \x01(\rR\x10cooldownCategory\x120\n" +
+	"\x14category_cooldown_ms\x18\v \x01(\rR\x12categoryCooldownMs\"\x98\x01\n" +
 	"\x12ConsumableMetadata\x12\x16\n" +
 	"\x06usable\x18\x01 \x01(\bR\x06usable\x12%\n" +
 	"\x0eblocked_reason\x18\x02 \x01(\tR\rblockedReason\x12C\n" +
-	"\x06spells\x18\x03 \x03(\v2+.warcraftbuddy.inventory.v1.ConsumableSpellR\x06spells\"\xe6\x01\n" +
+	"\x06spells\x18\x03 \x03(\v2+.warcraftbuddy.inventory.v1.ConsumableSpellR\x06spells\"\x8c\x03\n" +
 	"\x11ConsumableContext\x12\x1d\n" +
 	"\n" +
 	"body_ready\x18\x01 \x01(\bR\tbodyReady\x12\x18\n" +
@@ -6199,7 +6258,10 @@ const file_modules_buddy_inventory_inventory_proto_rawDesc = "" +
 	"\n" +
 	"self_auras\x18\x03 \x01(\v2%.warcraftbuddy.actions.v1.PlayerAurasR\tselfAuras\x12*\n" +
 	"\x11food_buff_present\x18\x04 \x01(\bR\x0ffoodBuffPresent\x12&\n" +
-	"\x0ffood_buff_known\x18\x05 \x01(\bR\rfoodBuffKnown\"\x8a\x05\n" +
+	"\x0ffood_buff_known\x18\x05 \x01(\bR\rfoodBuffKnown\x12*\n" +
+	"\x11flask_aura_active\x18\x06 \x01(\bR\x0fflaskAuraActive\x129\n" +
+	"\x19battle_elixir_aura_active\x18\a \x01(\bR\x16battleElixirAuraActive\x12=\n" +
+	"\x1bguardian_elixir_aura_active\x18\b \x01(\bR\x18guardianElixirAuraActive\"\x8a\x05\n" +
 	"\rConsumableUse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x12\n" +
