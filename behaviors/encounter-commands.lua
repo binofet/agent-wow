@@ -253,9 +253,13 @@ local function settle_unknown_approach(o,obs)
     if op.stoppedAt==state.sequence then return end
     op.stoppedAt,op.stoppedSeen=state.sequence,(op.stoppedSeen or 0)+1
     if op.stoppedSeen<UNKNOWN_APPROACH_STOPPED_OBSERVATIONS then return end
-    o.unknownApproach=o.unknownApproach or {}
-    o.unknownApproach[#o.unknownApproach+1]={requestId=op.id,actionId=op.actionId,receipt=unknown}
-    if #o.unknownApproach>8 then table.remove(o.unknownApproach,1) end
+    -- Keep the newest 8 (no table library in the policy sandbox).
+    local rows={}
+    for _,row in ipairs(o.unknownApproach or {}) do rows[#rows+1]=row end
+    rows[#rows+1]={requestId=op.id,actionId=op.actionId,receipt=unknown}
+    local kept={}
+    for i=math.max(1,#rows-7),#rows do kept[#kept+1]=rows[i] end
+    o.unknownApproach=kept
     o.operation=nil
 end
 

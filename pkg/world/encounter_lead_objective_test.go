@@ -1015,3 +1015,47 @@ func unknownApproachSettles(t *testing.T, mode string) {
 		t.Fatal("the unknown receipt must remain in exported Lua state", string(saved))
 	}
 }
+
+// Live, UNKNOWN approaches recur every few seconds; the bounded history must
+// keep working (newest 8) well past its bound without faulting the policy.
+func TestLeaderObjectiveManyUnknownApproachesKeepNewestEight(t *testing.T) {
+	p, obs := leadObjectiveFixture(t, fallbackSelf)
+	first := fallbackGUID(fallbackNPC)
+	obs.MeleeKnown, obs.Spells = true, nil
+	objectiveTick(t, p, obs, "guardian_selected")
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Phase: "stopped"}
+	var last any
+	for round := 0; round < 11; round++ {
+		var d behavior.Decision
+		for i := 0; i < 6; i++ {
+			d = p.decide(observeSparseEncounter(t, p, obs))
+			if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "approach_target" {
+				break
+			}
+		}
+		if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "approach_target" || d.Output["actionRequestId"] == last {
+			t.Fatal("round", round, "expected a new approach press", d.Output)
+		}
+		last = d.Output["actionRequestId"]
+		id, err := p.host.ReserveAction(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+			SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{
+				"policy_request_id": last, "target_guid": first, "capability": "approach_target",
+				"phase": "dispatch_unconfirmed_no_retry", "transport_written": false,
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := p.host.State(context.Background())
+	if err != nil || state.Status.Fault != "" {
+		t.Fatal("policy faulted", err, state.Status.Fault)
+	}
+	saved, _ := json.Marshal(state.Checkpoint)
+	if n := strings.Count(string(saved), `"requestId"`); n != 8 {
+		t.Fatal("want the newest 8 historical unknown approaches, got", n)
+	}
+}
