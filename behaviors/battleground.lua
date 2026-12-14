@@ -25,6 +25,7 @@ local M = {tuning = {
     buffAgainSeconds = 30,      -- do not re-press a buff on the same target and spell
     healCarrierBelow = 0.9,     -- keep our flag carrier healed under this health fraction
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
+    flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -542,6 +543,19 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
     local carriers = flag_carriers(enc)
     local carrying = carriers[selfGuid] == true
+    -- An attacker that sees the enemy flag within flagFirstYards goes for it
+    -- before fighting: casting at, or closing on, the defender that patrols
+    -- the flag room left attackers brawling beside the flag (Grommash, 14 Dec:
+    -- 37 flag presses 06:16-07:18, 4 in 07:41-08:32). Heals and class
+    -- actions still come first; other roles keep their own priorities.
+    local flagNear = false
+    if not carrying and (p.role == nil or p.role == "attacker") then
+        for _, key in ipairs({"enemyFlagDropped", "enemyFlagStand"}) do
+            local object = first_object(context.observations[key])
+            local distance = object and range(me, object)
+            if distance and distance <= num(p.flagFirstYards, t.flagFirstYards) then flagNear = true end
+        end
+    end
     -- A flag carrier does not stop to fight or heal: it keeps walking home, in
     -- combat or not (live 13 Dec: carriers stood still in every brawl).
     local nearest
@@ -552,7 +566,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         enemy, nearest = choose_enemy(enc, me, p, carriers)
         -- A melee body starts its auto-attack before spending abilities.
         local swinging = melee_state(context, d, now, p)
-        if enemy and (p.melee ~= true or swinging) then
+        if enemy and not flagNear and (p.melee ~= true or swinging) then
             return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
         end
     end
@@ -635,7 +649,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return tasks.await(context, "meleeing")
         end
     end
-    if me.inCombat == true and not carrying and not grab and not escortee and not defending and not hunting and not raiding then
+    if me.inCombat == true and not carrying and not grab and not flagNear and not escortee and not defending and not hunting and not raiding then
         -- Aggression (Joel's lean, 14 Dec): an attacker in combat with a
         -- visible enemy within aggressionYards closes on it instead of waiting
         -- out the fight. Grommash match 17: 28% of living time was this wait,
