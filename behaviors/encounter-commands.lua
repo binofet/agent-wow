@@ -264,7 +264,7 @@ end
 local function settle_saved_ready_approach(o)
     local op,last=o and o.operation,o and o.lastReceipt
     local p=type(last)=="table" and last.payload
-    if not op or op.kind~="approach_target" or not guid(op.actionId) or last.action_id~=op.actionId or
+    if not op or op.kind~="approach_target" or not guid(op.actionId) or type(last)~="table" or last.action_id~=op.actionId or
        last.outcome~="settled_unverified" or type(p)~="table" or p.phase~="approach_ready_no_write" or
        p.transport_written~=false or p.grpc_status or p.transport_outcome_unknown or p.correlation_ambiguous then return end
     o.approach=o.selected
