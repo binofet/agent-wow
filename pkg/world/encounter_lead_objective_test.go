@@ -918,3 +918,26 @@ func TestLeaderObjectiveOldCompletedApproachRequiresNewRangedAim(t *testing.T) {
 		t.Fatal("completed old approach overrode new UNKNOWN", d.Output)
 	}
 }
+
+// Quest creatures such as Northshire's wolves and kobolds are not hostile to
+// the party by faction. The lead's authored entries are the explicit request
+// that lets those observed in its area into the queue; other neutral
+// creatures stay out.
+func TestLeaderObjectiveSelectsNeutralAuthorizedEntriesOnly(t *testing.T) {
+	p, obs := leadObjectiveFixture(t, fallbackSelf)
+	// NPC+2 has another entry inside the area; NPC+3 has the entry but is outside it.
+	first, other, outside := fallbackGUID(fallbackNPC), fallbackGUID(fallbackNPC+2), fallbackGUID(fallbackNPC+3)
+	for _, npc := range obs.Targets {
+		npc.FactionTemplateHostileToSelf = proto.Bool(false)
+	}
+	d := objectiveTick(t, p, obs, "guardian_selected")
+	if d.Output["leadObjective"].(map[string]any)["selectedGuid"] != first {
+		t.Fatal(d.Output)
+	}
+	for _, row := range d.Output["queue"].([]any) {
+		if id := row.(map[string]any)["targetGuid"]; id == other || id == outside {
+			t.Fatal("neutral creature with another entry or outside the area entered the queue", d.Output["queue"])
+		}
+	}
+	settleObjectiveAction(t, p, objectiveTick(t, p, obs, "waiting_for_action_receipt"), first, behavior.ActionConfirmed)
+}
