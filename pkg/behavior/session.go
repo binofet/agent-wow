@@ -44,6 +44,15 @@ const (
 	DefaultSessionValueBytes     = 8 * 1024 * 1024
 )
 
+// SessionLoadLimit bounds running a session policy chunk's top level when it
+// is loaded or reloaded, if the execution limit is shorter. That run builds
+// the bundle's tables and functions once; it is not a decision. Under the
+// per-callback limit a large bundle (1.1-1.7 MB) failed to load on a host
+// at load 125, and the client exited. A chunk that never returns still
+// fails, and the caller's context still cancels it. A variable only so a
+// test can shorten it.
+var SessionLoadLimit = 5 * time.Second
+
 // SessionOptions configures the persistent VM. A zero execution limit uses the
 // default. The limit applies to Lua execution, excluding host data conversion.
 type SessionOptions struct {
