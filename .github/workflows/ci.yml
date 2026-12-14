@@ -64,6 +64,7 @@ jobs:
           python3 -B dev/test_quest_rewards.py
           python3 -B dev/test_loot_roll_policy.py
           python3 -B dev/test_battleground_policy.py
+          python3 -B dev/test_battleground_goals.py
           python3 -B dev/test_starter_rewards_policy.py
           python3 -B dev/test_starter_objective_policy.py
           python3 -B dev/test_starter_pickup_policy.py
