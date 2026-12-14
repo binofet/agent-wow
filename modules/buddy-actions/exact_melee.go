@@ -31,9 +31,15 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
+	// The attached policy host identifies its operation with a token so the
+	// outcome can be reported back on its callback. A Lua runner outside the
+	// client (dev/task-runtime) calls this public RPC without one and reads the
+	// outcome from the returned and later observed state instead; the realm's
+	// attack replies settle the operation either way. A malformed token is
+	// still refused.
 	token, supplied := modcb.IncomingPolicySpell(ctx)
 	var tokenBytes [32]byte
-	if n, err := hex.Decode(tokenBytes[:], []byte(token)); !supplied || err != nil || n != len(tokenBytes) || hex.EncodeToString(tokenBytes[:]) != token {
+	if n, err := hex.Decode(tokenBytes[:], []byte(token)); supplied && (err != nil || n != len(tokenBytes) || hex.EncodeToString(tokenBytes[:]) != token) {
 		return nil, status.Error(codes.PermissionDenied, "authenticated policy melee operation required")
 	}
 

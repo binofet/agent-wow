@@ -84,7 +84,7 @@ func TestExactMeleeStartsOnceAndStopsAcknowledgedOwnTargetAfterLoss(t *testing.T
 
 func TestExactMeleeStartRejectsUnqualifiedRequestWithoutWrites(t *testing.T) {
 	for _, name := range []string{
-		"no token", "wrong visit", "wrong body", "unlearned", "control lost", "dead caster", "mounted caster", "dead target", "wrong target map", "protected",
+		"malformed token", "wrong visit", "wrong body", "unlearned", "control lost", "dead caster", "mounted caster", "dead target", "wrong target map", "protected",
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, f, request, _ := exactMeleeFixture(t)
@@ -92,8 +92,8 @@ func TestExactMeleeStartRejectsUnqualifiedRequestWithoutWrites(t *testing.T) {
 			self, target := f.world.Self, f.world.RequestedCreature
 			want := codes.FailedPrecondition
 			switch name {
-			case "no token":
-				ctx, want = context.Background(), codes.PermissionDenied
+			case "malformed token":
+				ctx, want = metadata.NewIncomingContext(context.Background(), metadata.Pairs("agentwow-policy-spell", strings.Repeat("z", 64))), codes.PermissionDenied
 			case "wrong visit":
 				f.world.VisitRevision++
 			case "wrong body":
@@ -237,5 +237,22 @@ func TestEncounterMeleeReadinessMeansAttackStartNotHitReadiness(t *testing.T) {
 	view = encounterTestRead(t, s, f).Targets[encounterGUID(request.TargetGuid)]
 	if view == nil || view.MeleeReady {
 		t.Fatal("actual control loss admitted an attack start", view)
+	}
+}
+
+// Live 13 Dec: Warsong Gulch Lua runners (dev/task-runtime) could not start
+// auto-attack on players because Melee required the attached host's token.
+func TestExactMeleeStartsForAnExternalLuaRunnerWithoutToken(t *testing.T) {
+	s, f, request, _ := exactMeleeFixture(t)
+	st, err := s.Melee(context.Background(), request)
+	op := st.GetLastMeleeOperation()
+	if err != nil || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGAttackswing ||
+		binary.LittleEndian.Uint64(f.packets[0].Payload) != enemyGUID || !op.GetTransportWritten() || op.GetPhase() != "waiting_server" {
+		t.Fatalf("untokened start = %v, %v, packets %v", st, err, f.packets)
+	}
+	acknowledgeExactMeleeStart(t, s, enemyGUID)
+	request.Stop = true
+	if st, err = s.Melee(context.Background(), request); err != nil || len(f.packets) != 2 || f.packets[1].Opcode != opcode.CMSGAttackstop {
+		t.Fatalf("untokened stop = %v, %v, packets %v", st, err, f.packets)
 	}
 }
