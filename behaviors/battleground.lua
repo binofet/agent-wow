@@ -22,6 +22,7 @@ local M = {tuning = {
     shieldBelow = 0.8,          -- shield a focused ally under this health fraction
     chaseYards = 15,            -- close on an enemy this far when nothing can reach it
     chaseAgainSeconds = 10,     -- do not re-press a chase spell on the same target
+    buffAgainSeconds = 30,      -- do not re-press a buff on the same target and spell
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -301,22 +302,39 @@ local function choose_class_action(enc, me, p, t, carriers, d, now)
         end
     end
 
-    -- 6. Buffs: out of combat only, on this body first, then allies in range
-    -- whose observed auras do not already carry the buff (ranks share a name,
-    -- not an id, so auraIds lists every rank of the buff).
+    -- 6. Buffs: out of combat only. An ally is buffed only on positive
+    -- evidence: a complete observed aura row that lacks the buff (ranks share
+    -- a name, not an id, so auraIds lists every rank). A missing row is no
+    -- evidence either way, and a body must not stand buffing unobserved allies
+    -- instead of walking to an objective. Every press -- self included, whose
+    -- own row may be unobserved -- is bounded by a per-target, per-spell
+    -- window so one unobserved aura cannot cause a loop.
     if me.inCombat ~= true then
+        d.classBuffAt = d.classBuffAt or {}
+        local buffAgain = num(p.buffAgainSeconds, t.buffAgainSeconds)
         for _, entry in ipairs(type(p.buffSpells) == "table" and p.buffSpells or {}) do
             local spell = type(entry) == "table" and entry.spell
             local auraIds = type(entry) == "table" and entry.auraIds
             if spell ~= nil then
-                if not has_spell_aura(enc, selfGuid, auraIds) and pick_spell(enc, {spell}, 0) then
+                local selfKey = selfGuid .. ":" .. tostring(spell)
+                local selfLast = d.classBuffAt[selfKey]
+                if (not selfLast or now - selfLast >= buffAgain)
+                    and not has_spell_aura(enc, selfGuid, auraIds) and pick_spell(enc, {spell}, 0) then
+                    -- A press under an exploration lease is deferred, so the
+                    -- window is only spent when the press actually goes out.
+                    if not d.lease then d.classBuffAt[selfKey] = now end
                     return {spell = spell, guid = enc.selfGuid, phase = "buffing_self"}
                 end
                 for _, guid in ipairs(sorted_keys(enc.players)) do
                     local ally = enc.players[guid]
-                    if living(ally) and not has_spell_aura(enc, guid, auraIds) then
+                    if living(ally) and guid ~= selfGuid and complete_aura_row(enc, guid)
+                        and not has_spell_aura(enc, guid, auraIds) then
                         local distance = range(me, ally)
-                        if distance and pick_spell(enc, {spell}, distance) then
+                        local key = guid .. ":" .. tostring(spell)
+                        local last = d.classBuffAt[key]
+                        if distance and (not last or now - last >= buffAgain)
+                            and pick_spell(enc, {spell}, distance) then
+                            if not d.lease then d.classBuffAt[key] = now end
                             return {spell = spell, guid = guid, phase = "buffing_ally"}
                         end
                     end

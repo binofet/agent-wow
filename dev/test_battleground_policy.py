@@ -468,11 +468,13 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (600, '98'))
 
     def test_out_of_combat_buff_goes_to_the_ally_missing_it_only(self):
-        # Rule 5: self and the ally at 99 already carry the buff; 98 does not.
+        # Rule 6: self and the ally at 99 already carry the buff; 98 has a
+        # complete observed row that lacks it.
         self.rpc.players['98'] = body(98, x=10.)
         self.rpc.players['99'] = body(99, x=12.)
-        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=1244)]),
-                          dict(targetGuid='99', auras=[dict(slot=1, spellId=1244)])]
+        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
+                          dict(targetGuid='98', complete=True, auras=[]),
+                          dict(targetGuid='99', complete=True, auras=[dict(slot=1, spellId=1244)])]
         self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
         runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
         self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
@@ -485,6 +487,31 @@ class BattlegroundMatchTests(unittest.TestCase):
         before = len(self.rpc.did('cast_spell'))
         self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
         self.assertEqual(len(self.rpc.did('cast_spell')), before)
+
+    def test_buff_requires_a_complete_observed_row_and_waits_out_the_window(self):
+        # Khadgar's review of rule 6: an ally whose auras this body does not
+        # observe is not buffed -- the body must not stand buffing instead of
+        # walking -- and an ally with a complete row lacking the buff is buffed
+        # once, not again inside buffAgainSeconds.
+        self.rpc.players['98'] = body(98, x=10.)   # no aura row at all
+        self.rpc.players['99'] = body(99, x=12.)   # complete row, lacks the buff
+        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
+                          dict(targetGuid='99', complete=True, auras=[])]
+        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
+        # 98 sorts before 99: the first press going to 99 proves the rowless
+        # ally was skipped, not merely outsorted.
+        self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '99')
+        # Inside the window: no re-press on the same target and spell.
+        self.tick(runner)
+        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
+        # Past the window the press goes out again: the aura still has not been
+        # observed, so the window -- not the observation -- bounds the loop.
+        self.assertEqual(self.tick(runner, seconds=30)['phase'], 'buffing_ally')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
+        for press in self.rpc.did('cast_spell'):
+            self.assertEqual(press['targets']['objectGuid'], '99')
 
     def test_dot_is_preferred_only_when_the_targets_auras_are_observed_complete(self):
         # Rule 6: a complete observed aura row without our dot takes the dot
