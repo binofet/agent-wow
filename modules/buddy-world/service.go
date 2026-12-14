@@ -212,8 +212,9 @@ func snapshot(p observed, now time.Time) *worldv1.PlayerState {
 
 func (s *Service) Snapshot(ctx context.Context, request *worldv1.SnapshotRequest) (*worldv1.SnapshotResponse, error) {
 	guid := request.GetCreatureGuid()
-	if request.GetCreatureEntry() > 0xffffff || request.GetGameObjectEntry() > 0xffffff {
-		return nil, status.Error(codes.InvalidArgument, "entry filters must fit actual creature/gameobject GUID entries")
+	creatureEntries, objectEntries, err := requestedEntries(request)
+	if err != nil {
+		return nil, err
 	}
 	if guid != 0 && !creatureGUID(guid) {
 		return nil, status.Error(codes.InvalidArgument, "creature_guid must identify a creature or be zero")
@@ -223,10 +224,15 @@ func (s *Service) Snapshot(ctx context.Context, request *worldv1.SnapshotRequest
 	defer s.mu.Unlock()
 	now := s.now()
 	settleSelfSpline(&s.state.players[0], now)
-	r := &worldv1.SnapshotResponse{Self: snapshot(s.state.players[0], now), IgnoredPackets: s.ignored, MalformedPackets: s.malformed, ObservedPackets: s.observed, LastOpcode: s.lastOpcode, LastParseError: s.lastError}
-	if r.Self.Guid != 0 && r.Self.Present && r.Self.MapKnown {
+	r := &worldv1.SnapshotResponse{IgnoredPackets: s.ignored, MalformedPackets: s.malformed, ObservedPackets: s.observed, LastOpcode: s.lastOpcode, LastParseError: s.lastError}
+	if self := s.state.players[0]; self.guid != 0 && self.present && self.mapKnown {
 		r.VisitRevision = s.state.visitRevision
 	}
+	if request.GetRequestedOnly() {
+		s.appendRequestedLookups(r, request, guid, creatureEntries, objectEntries, now)
+		return r, nil
+	}
+	r.Self = snapshot(s.state.players[0], now)
 	r.SelfAmmoKnown, r.SelfAmmoEntry = s.state.ammoView()
 	r.SelfAmmoRevision = s.state.ammoRevision
 	r.SelfMovementFacts = s.state.ownMovement.snapshot(now)
@@ -241,7 +247,14 @@ func (s *Service) Snapshot(ctx context.Context, request *worldv1.SnapshotRequest
 	s.state.appendSnapshot(r, now)
 	r.DiscoveryAnchor = s.state.discoverySnapshot(now)
 	s.state.appendPlayerCorpses(r, now)
-	s.state.appendRequested(r, now, request.GetCreatureEntry(), request.GetGameObjectEntry(), request.GetCreatureFactionTemplate())
+	s.appendRequestedLookups(r, request, guid, creatureEntries, objectEntries, now)
+	return r, nil
+}
+
+// appendRequestedLookups adds the caller's exact lookups, the only part of a
+// requested_only snapshot beyond its revision and counters.
+func (s *Service) appendRequestedLookups(r *worldv1.SnapshotResponse, request *worldv1.SnapshotRequest, guid uint64, creatureEntries, objectEntries []uint32, now time.Time) {
+	s.state.appendRequested(r, now, creatureEntries, objectEntries, request.GetCreatureFactionTemplate())
 	if request.GetIncludeGatheringObjects() {
 		s.state.appendGatheringObjects(r, now)
 	}
@@ -249,7 +262,45 @@ func (s *Service) Snapshot(ctx context.Context, request *worldv1.SnapshotRequest
 		r.RequestedCreature = creatureSnapshot(p, &s.state, now)
 		r.RequestedCreatureStationaryPositionKnown = p.positionKnown && !p.positionInferred && p.stationaryPosition
 	}
-	return r, nil
+}
+
+const maxRequestedEntries = 16
+
+// requestedEntries joins the single and listed entry filters, without
+// duplicates. Zero in the single fields means none; zero in a list is an error.
+func requestedEntries(request *worldv1.SnapshotRequest) (creatures, objects []uint32, err error) {
+	join := func(single uint32, list []uint32, kind string) ([]uint32, error) {
+		if len(list) > maxRequestedEntries {
+			return nil, status.Errorf(codes.InvalidArgument, "at most %d %s entries", maxRequestedEntries, kind)
+		}
+		var out []uint32
+		add := func(entry uint32) {
+			for _, seen := range out {
+				if seen == entry {
+					return
+				}
+			}
+			out = append(out, entry)
+		}
+		if single > 0xffffff {
+			return nil, status.Error(codes.InvalidArgument, "entry filters must fit actual creature/gameobject GUID entries")
+		}
+		if single != 0 {
+			add(single)
+		}
+		for _, entry := range list {
+			if entry == 0 || entry > 0xffffff {
+				return nil, status.Error(codes.InvalidArgument, "entry filters must fit actual creature/gameobject GUID entries")
+			}
+			add(entry)
+		}
+		return out, nil
+	}
+	if creatures, err = join(request.GetCreatureEntry(), request.GetCreatureEntries(), "creature"); err != nil {
+		return nil, nil, err
+	}
+	objects, err = join(request.GetGameObjectEntry(), request.GetGameObjectEntries(), "game object")
+	return creatures, objects, err
 }
 
 // Callback failures are deliberately local: a malformed gameplay observation

@@ -41,6 +41,7 @@ ALLOW = [
     'buddy-actions.press_area_trigger', 'buddy-actions.release_spirit',
     'buddy-battleground.spirit_healer_queue', 'buddy-actions.acquire_interaction',
     'buddy-actions.travel_to', 'buddy-actions.release_interaction',
+    'buddy-actions.melee',
 ]
 
 
@@ -75,39 +76,59 @@ def is_healer(row, spells):
     return bool(known and known.get('heal'))
 
 
-def assign_roles(rows, spells):
-    """Deterministic per-faction role plan for the generated goals.
+# Per-class role plan, derived from the live map's per-faction composition
+# (bg.py SIDE/ROLES/RAIDERS): each class maps to an ordered list of
+# (role, is_raider) slots handed to that class's bodies in roster order; a class
+# with more bodies than slots gives the extras the last slot. Class-based and
+# never player names, so the plan is reproducible from the roster. Since the
+# 10v10 decision (14 Dec) the warlock is the only defender, both priests escort,
+# paladins attack, and hunter and rogue hunt the enemy carrier; warrior, mage
+# and druid each give one raider (they join the raid while our flag is carried).
+# The 10-body side is 1 defender, 2 escorts, 2 hunters, 5 attackers (3 raiders);
+# the full 15-body roster adds two shamans: 1/3/2/9 with 4 raiders.
+ROLE_SLOTS = {
+    'warlock': (('defender', False),),
+    'priest':  (('escort', False), ('escort', False)),
+    'paladin': (('attacker', False), ('attacker', False)),
+    'hunter':  (('hunter', False),),
+    'rogue':   (('hunter', False),),
+    'shaman':  (('escort', False), ('attacker', True)),  # not in the 10v10 roster today
+    'warrior': (('attacker', True), ('attacker', False)),
+    'mage':    (('attacker', True), ('attacker', False)),
+    'druid':   (('attacker', True), ('attacker', False)),
+}
 
-    Per faction, in roster order: the first healer-class row anchors the defenders
-    (so every faction's three defenders include a healer); the remaining defender
-    slots are then filled in roster order up to 3, and the escort slots up to 2 from
-    the rows not already defending; every other row is an attacker. Returns
-    {name: role} with role in defender/escort/attacker. This is the reproducible
-    offline plan; the live runner keeps its own hand-tuned name map.
-    """
-    roles = {}
+
+def _role_and_raider(rows):
+    """{name: (role, raider_bool)} from ROLE_SLOTS, roster order within each class."""
+    plan = {}
     for faction in ('alliance', 'horde'):
-        fr = [r for r in rows if r.get('faction') == faction]
-        defender, escort = [], []
-        for i, r in enumerate(fr):
-            if is_healer(r, spells):
-                defender.append(i)
-                break
-        for i in range(len(fr)):
-            if len(defender) >= 3:
-                break
-            if i not in defender:
-                defender.append(i)
-        for i in range(len(fr)):
-            if len(escort) >= 2:
-                break
-            if i not in defender and i not in escort:
-                escort.append(i)
-        dset, eset = set(defender), set(escort)
-        for i, r in enumerate(fr):
-            name = r.get('name') or r.get('account')
-            roles[name] = 'defender' if i in dset else ('escort' if i in eset else 'attacker')
-    return roles
+        by_class = {}
+        for r in rows:
+            if r.get('faction') == faction:
+                by_class.setdefault(r.get('class'), []).append(r)
+        for cls, bodies in by_class.items():
+            slots = ROLE_SLOTS.get(cls) or (('attacker', False),)
+            for i, r in enumerate(bodies):
+                role, raider = slots[i] if i < len(slots) else slots[-1]
+                plan[r.get('name') or r.get('account')] = (role, raider)
+    return plan
+
+
+def assign_roles(rows, spells=None):
+    """Deterministic per-faction role plan for the generated goals: {name: role}.
+
+    Roles come from ROLE_SLOTS (class-based, derived from the live map's
+    composition), never from hard-coded names. ``spells`` is accepted for
+    call-site compatibility; the plan no longer depends on it.
+    """
+    return {name: v[0] for name, v in _role_and_raider(rows).items()}
+
+
+def assign_raiders(rows):
+    """{name: raider_bool}: attackers marked to join the raid while our flag is
+    carried (the policy's p.raider). Derived from the same ROLE_SLOTS plan."""
+    return {name: v[1] for name, v in _role_and_raider(rows).items()}
 
 
 def world(gameObjectEntry=None, creatureEntry=None):
@@ -120,7 +141,7 @@ def world(gameObjectEntry=None, creatureEntry=None):
                 select=['requestedGameObjects', 'requestedCreatures'])
 
 
-def build(row, spells, wsg, route, missing, role=None, actions=None):
+def build(row, spells, wsg, route, missing, role=None, raider=False, actions=None):
     """One goal dict for a roster row. Records every value it could not fill."""
     cls = row.get('class')
     faction = row.get('faction')
@@ -160,6 +181,29 @@ def build(row, spells, wsg, route, missing, role=None, actions=None):
         params['route'] = route
     else:
         missing.append('%s: no route points' % name)
+
+    # Live match params (mirrors bg.py match_goal): the melee flag + chase range for
+    # the melee classes, the raider overlay, own-flag world state, the enemy base,
+    # and the raid-gather tuning. All read from the checked-in data tables.
+    match = wsg.get('match', {})
+    if cls in match.get('meleeClasses', []):
+        params['melee'] = True
+        if match.get('meleeChaseYards') is not None:
+            params['meleeChaseYards'] = match['meleeChaseYards']
+    if raider:
+        params['raider'] = True
+    if flag.get('ownFlagState') is not None:
+        params['ownFlagState'] = flag['ownFlagState']
+    else:
+        missing.append('%s: no ownFlagState for faction %r' % (name, faction))
+    enemy_flag = wsg.get('flag', {}).get('horde' if faction == 'alliance' else 'alliance', {})
+    if enemy_flag.get('capturePoint'):
+        params['enemyBase'] = enemy_flag['capturePoint']
+    else:
+        missing.append('%s: no enemy capture point for faction %r' % (name, faction))
+    for key in ('returners', 'raidGroup', 'gatherSeconds'):
+        if match.get(key) is not None:
+            params[key] = match[key]
 
     # Class combat priorities: only lists the curated table actually supplies
     # are emitted, so a class with nothing to add stays exactly as before.
@@ -209,11 +253,13 @@ def main(argv=None):
     if args.one:
         rows = json.loads(Path(args.roster).read_text())['rows'] if args.roster else []
         roles = assign_roles(rows, spells)
+        raiders = assign_raiders(rows)
         for row in rows:
             if row.get('name') == args.one:
                 missing = []
+                key = row.get('name') or row.get('account')
                 goal = build(row, spells, wsg, route, missing,
-                             role=roles.get(row.get('name') or row.get('account')))
+                             role=roles.get(key), raider=raiders.get(key, False))
                 print(json.dumps(goal, indent=2))
                 for m in missing:
                     print('MISSING: ' + m, file=sys.stderr)
@@ -225,15 +271,17 @@ def main(argv=None):
         ap.error('--roster and --out are required (or use --print NAME)')
     rows = json.loads(Path(args.roster).read_text())['rows']
     roles = assign_roles(rows, spells)
+    raiders = assign_raiders(rows)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     all_missing = []
     for row in rows:
         missing = []
+        key = row.get('name') or row.get('account')
         goal = build(row, spells, wsg, route, missing,
-                     role=roles.get(row.get('name') or row.get('account')))
+                     role=roles.get(key), raider=raiders.get(key, False))
         all_missing.extend(missing)
-        name = (row.get('name') or row.get('account')).lower()
+        name = key.lower()
         (out / (name + '.goal.json')).write_text(json.dumps(goal) + '\n')
     print('wrote %d goals to %s' % (len(rows), out))
     for m in all_missing:
