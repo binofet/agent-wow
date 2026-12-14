@@ -379,6 +379,12 @@ class BuddyLifecycleTests(unittest.TestCase):
         self.spawn.assert_not_called()
         self.send_signal.assert_not_called()
 
+    def test_launch_passes_through_an_operator_log_level(self):
+        with mock.patch.dict(os.environ, {"AGENT_WOW_LOG_LEVEL": "debug"}):
+            self.launch()
+        _, kwargs = self.spawn_arguments
+        self.assertEqual(kwargs["env"]["AGENT_WOW_LOG_LEVEL"], "debug")
+
     def test_private_detached_launch_and_exact_readiness(self):
         record = self.launch()
         self.assertEqual(record["pid"], 12345)
@@ -390,7 +396,8 @@ class BuddyLifecycleTests(unittest.TestCase):
         self.assertTrue(kwargs["start_new_session"])
         self.assertTrue(kwargs["close_fds"])
         self.assertEqual(kwargs["env"]["AGENT_WOW_MODULE_DIR"], str(buddy.ROOT / "modules"))
-        self.assertEqual(kwargs["env"]["AGENT_WOW_LOG_LEVEL"], "debug")
+        # No forced level: the client's own client.yaml log_level (default info) applies.
+        self.assertNotIn("AGENT_WOW_LOG_LEVEL", kwargs["env"])
         self.assertEqual(kwargs["env"]["BUDDY_INDEPENDENT"], "false")
         self.assertIs(record["independent"], False)
 
