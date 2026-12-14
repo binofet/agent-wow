@@ -479,6 +479,9 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		Init: committedObject{Name: initName, SHA256: initDigest, Bytes: len(initData)}}
 	initPending := view.initSent != initName
 	for _, segment := range pending {
+		if len(commit.Segments) == maxCommitSegments {
+			break // the rest goes in the next batch
+		}
 		info, err := os.Lstat(filepath.Join(directory, segment.Name))
 		if err != nil || now.Sub(info.ModTime()) > p.cfg.MaxAge {
 			p.drop(view, "stale_media")
@@ -540,6 +543,9 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		view.last, view.initSent = sent, initName
 	})
 }
+
+// maxCommitSegments is the most segments the relay accepts in one batch.
+const maxCommitSegments = 4
 
 // pendingCommit is a batch whose result is not known yet. Its number and
 // its exact bytes belong together for good: the same bytes are retried
