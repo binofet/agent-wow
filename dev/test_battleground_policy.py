@@ -484,6 +484,12 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('defending_carrier', phases)
         self.assertIn(89, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
 
+    def test_with_nothing_in_sight_a_body_pushes_to_the_enemy_base_not_the_rally_point(self):
+        runner = self.runner(enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=100., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('pushing_enemy_half', phases)
+        self.assertEqual(round(self.rpc.did('travel_to')[0].get('x', 0.)), 300)  # (the fake arrives at once; only then the rally)
+
     def test_a_defender_patrols_toward_the_rally_point(self):
         runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
                              rallyPoint=dict(x=100., y=0., z=0.), patrolYards=20, patrolSeconds=4)

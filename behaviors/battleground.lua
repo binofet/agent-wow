@@ -671,6 +671,18 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return tasks.await(context, "guarding_flag_room")
     end
     if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
+    -- Nothing in sight and no objective of our own: join our living carrier,
+    -- else push into the enemy half. The rally point is the last fallback.
+    for _, guid in ipairs(sorted_keys(carriers)) do
+        local ally = type(enc.players) == "table" and enc.players[guid]
+        if guid ~= selfGuid and living(ally) and (range(me, ally) or 0) > num(p.escortYards, 12) then
+            return walk(ally, "joining_carrier")
+        end
+    end
+    if type(p.enemyBase) == "table" then
+        local base = {positionKnown = true, x = p.enemyBase.x, y = p.enemyBase.y, z = p.enemyBase.z}
+        if (range(me, base) or 0) > num(p.useYards, t.useYards) * 3 then return walk(base, "pushing_enemy_half") end
+    end
     if type(p.rallyPoint) == "table" then
         local point = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "moving_to_rally_point") end
