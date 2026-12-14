@@ -152,6 +152,17 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.pose['x'], 100)  # Ended lead: walk back in, then lead again.
             self.assertEqual(self.rpc.events[1]['value']['task'], 'lead_objective')
 
+    def test_live_lead_waiting_outside_its_area_walks_in_and_keeps_the_lead(self):
+        # Live, a lead reported leader_outside_authorized_objective_area and
+        # the runner waited instead of walking the last few yards in.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'waiting_for_objective_area'
+            self.rpc.pose.update(x=160, revision=str(int(self.rpc.pose['revision']) + 1))
+            self.until(runner, lambda: self.rpc.pose['x'] == 100, limit=20, pause=0.1)
+            self.assertEqual(len(self.rpc.events), 1)  # Same lead: not canceled or reissued.
+
     def test_one_regroup_trip_per_sighting_then_a_distinct_phase(self):
         self.goal['params']['objectives'][0]['regroupSeconds'] = 1
         self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)

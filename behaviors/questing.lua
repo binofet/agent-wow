@@ -171,8 +171,11 @@ function M.quest_objective(context, frame)
     -- A live lead owns its area and fights; chasing a creature past the edge
     -- is part of that fight. Walk back in only when no lead is running.
     local live = frame.leadId and not frame.canceled and not (phase and M.ENDED[phase])
-    if not live and not inside(p, data, 5) then
-        frame.leadId, frame.canceled = nil, nil
+    -- A live lead that reports the leader outside its area is not fighting:
+    -- walk in and keep the same lead.
+    local idleOutside = live and phase == "waiting_for_objective_area"
+    if (not live or idleOutside) and not inside(p, data, 5) then
+        if not live then frame.leadId, frame.canceled = nil, nil end
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId})
         return
     end
