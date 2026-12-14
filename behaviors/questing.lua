@@ -10,7 +10,8 @@
 --
 -- Goal params (in addition to expedition's): objectives = list of
 --   {questId, mapId, x, y, z, radiusYards, entries?, minHealthPercent?,
---    minManaPercent?, reissueSeconds?}
+--    minManaPercent?, reissueSeconds?, regroupSeconds?}; a known `rendezvous`
+-- is the regroup point until the leader has seen every member together.
 -- `entries` names the creatures to fight. When absent, the quest's own
 -- CREATURE targets from the journal observation are used. Item drops need
 -- explicit entries because the journal names the item, not its source.
@@ -100,7 +101,32 @@ end
 local function lead_phase(observations, id)
     local decision = (observations.policy or {}).latestDecision or {}
     local lead = decision.leadObjective or (decision.output or {}).leadObjective
-    if type(lead) == "table" and lead.id == id then return lead.phase or "", lead.goalStatus end
+    if type(lead) == "table" and lead.id == id then return lead.phase or "", lead end
+end
+
+-- Followers stop at their last sighting of the leader. Remember where the
+-- leader last saw every other online member, so a lead blocked on members it
+-- cannot observe can walk back there instead of waiting forever.
+local function note_regroup(state)
+    local obs = state.observations or {}
+    local group = (obs.party or {}).group or {}
+    local p = (obs.actions or {}).position or {}
+    if group.inGroup ~= true or type(group.members) ~= "table" or not p.known or not p.mapKnown then return end
+    local seen = {}
+    for _, row in ipairs((obs.world or {}).nearbyPlayers or {}) do
+        if row.present then seen[tostring(row.guid)] = true end
+    end
+    for _, m in ipairs(group.members) do
+        if not m.self and m.online and not seen[tostring(m.guid)] then return end
+    end
+    state.memory.regroup = {mapId=p.mapId or 0, x=number(p.x), y=number(p.y), z=number(p.z), at=number(state.now)}
+end
+
+local function missing_members(lead)
+    for _, reason in pairs(((lead or {}).partyReadiness or {}).context or {}) do
+        if reason == "member_observation_missing" then return true end
+    end
+    return false
 end
 
 M.ENDED = {canceled=true, superseded=true, scope_changed=true, not_current_group_leader=true, leader_died=true,
@@ -153,7 +179,30 @@ function M.quest_objective(context, frame)
     if group.inGroup ~= true or not equal(group.leaderGuid, state.body.selfGuid) then
         return tasks.await(context, "not_party_leader")
     end
-    local phase = frame.leadId and lead_phase(context.observations, frame.leadId)
+    local phase, lead = nil, nil
+    if frame.leadId then phase, lead = lead_phase(context.observations, frame.leadId) end
+    if not (phase == "waiting_for_party_readiness" and missing_members(lead)) then frame.missingSince = nil
+    elseif not frame.missingSince then frame.missingSince = number(state.now) end
+    local back, meet = context.memory.regroup, state.goal.params.rendezvous
+    if not back and type(meet) == "table" and meet.known and type(meet.x) == "number" and type(meet.y) == "number"
+       and type(meet.z) == "number" then
+        back = {mapId=meet.mapId or 0, x=meet.x, y=meet.y, z=meet.z}  -- Nobody seen together yet: the party's meeting point.
+    end
+    if frame.missingSince and back and number(state.now) - frame.missingSince >= number(data.regroupSeconds or 45)
+       and inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=1000}, 0)
+       and not inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=15}, 0) then
+        frame.canceled, frame.missingSince = true, nil
+        frame.regroupTo = back
+        local _, wait = tasks.call(context, frame, "session.send_event",
+            {kind="command", value={task="cancel_task", id=frame.leadId}}, "regrouping_unseen_members")
+        return wait
+    end
+    if frame.regroupTo then
+        local back = frame.regroupTo
+        frame.regroupTo, frame.leadId, frame.canceled = nil, nil, nil
+        tasks.push(context, "travel", {mapId=back.mapId, x=back.x, y=back.y, z=back.z, questId=data.questId})
+        return
+    end
     local reissue = number(data.reissueSeconds) > 0 and data.reissueSeconds or 20
     if frame.leadId and not (phase and M.ENDED[phase] and number(state.now) - number(frame.sentAt) >= reissue) then
         return tasks.await(context, "leading_objective:" .. tostring(phase or "awaiting_policy_report"))
@@ -179,6 +228,8 @@ expedition.attach({handlers={quest_objective=M.quest_objective}})
 local policy = {questing=M}
 function policy.decide(state)
     local memory = state.memory or {}
+    state.memory = memory
+    note_regroup(state)
     local stack = memory.stack
     local root = stack and #stack == 1 and stack[1]
     if root and root.kind == state.goal.kind and not root.waiting and not root.child and not root.token
