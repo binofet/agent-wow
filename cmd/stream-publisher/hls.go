@@ -160,16 +160,22 @@ func only(parent box, kind string) (box, error) {
 	return found[0], nil
 }
 
-// InspectInit requires an initialization segment with exactly one track,
-// a video track, and returns its track id. A sound track is refused here
-// whatever the director's status says about audio.
-func InspectInit(data []byte) (uint32, error) {
+// Tracks are the track ids of an accepted initialization segment.
+type Tracks struct {
+	Video uint32
+	Audio uint32 // 0 when there is no sound track
+}
+
+// InspectInit requires an initialization segment with exactly one video
+// track and at most one sound track, and nothing else.
+func InspectInit(data []byte) (Tracks, error) {
+	var found Tracks
 	top, err := boxes(data)
 	if err != nil {
-		return 0, fmt.Errorf("init: %w", err)
+		return found, fmt.Errorf("init: %w", err)
 	}
 	if len(top) == 0 || top[0].kind != "ftyp" {
-		return 0, errors.New("init: does not start with ftyp")
+		return found, errors.New("init: does not start with ftyp")
 	}
 	var movie *box
 	for index, entry := range top {
@@ -177,54 +183,63 @@ func InspectInit(data []byte) (uint32, error) {
 		case "ftyp", "free":
 		case "moov":
 			if movie != nil {
-				return 0, errors.New("init: more than one moov")
+				return found, errors.New("init: more than one moov")
 			}
 			movie = &top[index]
 		default:
-			return 0, fmt.Errorf("init: unexpected %s box", entry.kind)
+			return found, fmt.Errorf("init: unexpected %s box", entry.kind)
 		}
 	}
 	if movie == nil {
-		return 0, errors.New("init: no moov")
+		return found, errors.New("init: no moov")
 	}
-	track, err := only(*movie, "trak")
+	tracks, err := children(*movie, "trak")
 	if err != nil {
-		return 0, fmt.Errorf("init: %w (exactly one video track is allowed)", err)
+		return found, fmt.Errorf("init: %w", err)
 	}
-	media, err := only(track, "mdia")
-	if err != nil {
-		return 0, fmt.Errorf("init: %w", err)
+	for _, track := range tracks {
+		media, err := only(track, "mdia")
+		if err != nil {
+			return found, fmt.Errorf("init: %w", err)
+		}
+		handler, err := only(media, "hdlr")
+		if err != nil {
+			return found, fmt.Errorf("init: %w", err)
+		}
+		header, err := only(track, "tkhd")
+		if err != nil {
+			return found, fmt.Errorf("init: %w", err)
+		}
+		offset := 12
+		if len(header.payload) > 0 && header.payload[0] == 1 {
+			offset = 20
+		}
+		if len(header.payload) < offset+4 || len(handler.payload) < 12 {
+			return found, errors.New("init: short track header")
+		}
+		id := binary.BigEndian.Uint32(header.payload[offset:])
+		switch kind := string(handler.payload[8:12]); {
+		case id == 0:
+			return found, errors.New("init: track id 0")
+		case kind == "vide" && found.Video == 0:
+			found.Video = id
+		case kind == "soun" && found.Audio == 0:
+			found.Audio = id
+		default:
+			return found, fmt.Errorf("init: unexpected %s track", kind)
+		}
 	}
-	handler, err := only(media, "hdlr")
-	if err != nil {
-		return 0, fmt.Errorf("init: %w", err)
+	if found.Video == 0 || found.Video == found.Audio {
+		return found, errors.New("init: exactly one video track is required")
 	}
-	if len(handler.payload) < 12 || string(handler.payload[8:12]) != "vide" {
-		return 0, errors.New("init: the track is not video")
-	}
-	header, err := only(track, "tkhd")
-	if err != nil {
-		return 0, fmt.Errorf("init: %w", err)
-	}
-	offset := 12
-	if len(header.payload) > 0 && header.payload[0] == 1 {
-		offset = 20
-	}
-	if len(header.payload) < offset+4 {
-		return 0, errors.New("init: short tkhd")
-	}
-	id := binary.BigEndian.Uint32(header.payload[offset:])
-	if id == 0 {
-		return 0, errors.New("init: track id 0")
-	}
-	return id, nil
+	return found, nil
 }
 
 const sampleIsNonSync = 0x00010000
 
-// InspectSegment requires complete movie fragments for the one video track
-// of the matching initialization segment, the first starting on a keyframe.
-func InspectSegment(data []byte, track uint32) error {
+// InspectSegment requires complete movie fragments for the tracks of the
+// matching initialization segment, the video starting on a keyframe.
+func InspectSegment(data []byte, tracks Tracks) error {
 	top, err := boxes(data)
 	if err != nil {
 		return fmt.Errorf("segment: %w", err)
@@ -241,7 +256,7 @@ func InspectSegment(data []byte, track uint32) error {
 			if index+1 >= len(top) || top[index+1].kind != "mdat" {
 				return errors.New("segment: moof without its mdat")
 			}
-			if err := inspectFragment(entry, track, fragments == 0); err != nil {
+			if err := inspectFragment(entry, tracks, fragments == 0); err != nil {
 				return fmt.Errorf("segment: %w", err)
 			}
 			fragments++
@@ -255,25 +270,41 @@ func InspectSegment(data []byte, track uint32) error {
 	return nil
 }
 
-func inspectFragment(fragment box, track uint32, needKeyframe bool) error {
-	run, err := only(fragment, "traf")
-	if err != nil {
-		return fmt.Errorf("%w (exactly one track is allowed)", err)
-	}
-	header, err := only(run, "tfhd")
+func inspectFragment(fragment box, tracks Tracks, needKeyframe bool) error {
+	runs, err := children(fragment, "traf")
 	if err != nil {
 		return err
 	}
-	if len(header.payload) < 8 {
-		return errors.New("short tfhd")
+	var run *box
+	seen := map[uint32]bool{}
+	for index, candidate := range runs {
+		header, err := only(candidate, "tfhd")
+		if err != nil {
+			return err
+		}
+		if len(header.payload) < 8 {
+			return errors.New("short tfhd")
+		}
+		id := binary.BigEndian.Uint32(header.payload[4:])
+		if id == 0 || (id != tracks.Video && id != tracks.Audio) || seen[id] {
+			return errors.New("fragment is for a track the initialization segment does not have")
+		}
+		seen[id] = true
+		if id == tracks.Video {
+			run = &runs[index]
+		}
 	}
-	flags := binary.BigEndian.Uint32(header.payload) & 0xffffff
-	if binary.BigEndian.Uint32(header.payload[4:]) != track {
-		return errors.New("fragment is for a track the initialization segment does not have")
+	if len(runs) == 0 {
+		return errors.New("fragment has no track")
 	}
 	if !needKeyframe {
 		return nil
 	}
+	if run == nil {
+		return errors.New("the first fragment has no video")
+	}
+	header, _ := only(*run, "tfhd")
+	flags := binary.BigEndian.Uint32(header.payload) & 0xffffff
 	first, known := uint32(0), false
 	offset := 8
 	for _, field := range []struct {
@@ -290,14 +321,14 @@ func inspectFragment(fragment box, track uint32, needKeyframe bool) error {
 		}
 		first, known = binary.BigEndian.Uint32(header.payload[offset:]), true
 	}
-	runs, err := children(run, "trun")
+	samples, err := children(*run, "trun")
 	if err != nil {
 		return err
 	}
-	if len(runs) == 0 || len(runs[0].payload) < 8 {
+	if len(samples) == 0 || len(samples[0].payload) < 8 {
 		return errors.New("fragment has no sample run")
 	}
-	body := runs[0].payload
+	body := samples[0].payload
 	flags = binary.BigEndian.Uint32(body) & 0xffffff
 	if binary.BigEndian.Uint32(body[4:]) == 0 {
 		return errors.New("fragment has no samples")

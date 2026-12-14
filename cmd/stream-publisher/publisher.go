@@ -37,6 +37,9 @@ type Config struct {
 	MaxAge         time.Duration // oldest segment still worth sending
 	Rejoin         time.Duration // how long a dropped view stays out
 	MaxViewBitrate float64       // bits per second; 0 disables the check
+	WorldStale     time.Duration // oldest recorder status still believed
+	Settle         time.Duration // media this soon after entering the world is not sent
+	Confirm        time.Duration // the recorder must still be in the world this long after a segment
 
 	Slate *Slate // sent in place of a view that may not be shown; nil sends nothing
 
@@ -56,8 +59,11 @@ func (c *Config) defaults() {
 	set(&c.RequestTimeout, 4*time.Second)
 	set(&c.MaxAge, 20*time.Second)
 	set(&c.Rejoin, 30*time.Second)
+	set(&c.WorldStale, 5*time.Second)
+	set(&c.Settle, 6*time.Second)
+	set(&c.Confirm, 3*time.Second)
 	if c.MaxBacklog <= 0 {
-		c.MaxBacklog = 4
+		c.MaxBacklog = 6
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -101,21 +107,62 @@ func (c Config) validate() error {
 }
 
 // sourceRow is the only part of the director's status the publisher reads.
-// Paths, ports, reasons and clip details are never decoded, so they cannot
-// be forwarded.
+// Ports, reasons and clip details are never decoded, so they cannot be
+// forwarded. The spool path is used locally to find the recorder's own
+// status and is never sent.
 type sourceRow struct {
 	Name  string  `json:"name"`
 	Live  bool    `json:"live"`
 	Score float64 `json:"score"`
 	Tap   struct {
 		State string `json:"state"`
-		Audio bool   `json:"audio"`
-		// PublicSafe is a proposed director field, not an existing one: the
-		// director would set it only while the recorder attests that the
-		// view is in the world under the public-safe capture profile. Until
-		// it exists and is true, live media of the view is never sent.
-		PublicSafe bool `json:"publicSafe"`
+		Spool string `json:"spool"`
 	} `json:"tap"`
+}
+
+// inWorld reports whether the recorder behind a view currently states that
+// its client is in the world, since when, and when it last said so.
+//
+// The signal is the recorder's own recording-status.json, found through the
+// spool the director is tapping (origin.json names the recorder's work
+// directory). The recorder writes phase "recording" only after its viewer
+// client has attached to the world and a decoded frame has passed its
+// world-and-camera checkpoint, and rewrites it every second for as long as
+// the viewer has not disconnected, the feed has not ended and no child
+// process has exited. Every earlier phase (starting, awaiting the world
+// bootstrap, login, framing) and every later one (stopping, stopped,
+// failed) is not in the world. A missing, unreadable, mismatched or stale
+// status is unknown, which is also not in the world.
+func (p *Publisher) inWorld(row sourceRow, now time.Time) (since, confirmed time.Time, reason string) {
+	if !filepath.IsAbs(row.Tap.Spool) {
+		return since, confirmed, "world_signal_missing"
+	}
+	encoded, _, err := readRegular(filepath.Join(row.Tap.Spool, "origin.json"), 64<<10)
+	var origin struct {
+		Work string `json:"work"`
+	}
+	if err != nil || json.Unmarshal(encoded, &origin) != nil || !filepath.IsAbs(origin.Work) {
+		return since, confirmed, "world_signal_missing"
+	}
+	encoded, _, err = readRegular(filepath.Join(origin.Work, "recording-status.json"), 1<<20)
+	var status struct {
+		At        float64 `json:"at"`
+		Character string  `json:"character"`
+		Phase     string  `json:"phase"`
+		Started   float64 `json:"recordingStartedAt"`
+	}
+	if err != nil || json.Unmarshal(encoded, &status) != nil || !strings.EqualFold(status.Character, row.Name) {
+		return since, confirmed, "world_signal_missing"
+	}
+	if status.Phase != "recording" || status.Started <= 0 {
+		return since, confirmed, "not_in_world"
+	}
+	unix := func(seconds float64) time.Time { return time.Unix(0, int64(seconds*1e9)) }
+	since, confirmed = unix(status.Started), unix(status.At)
+	if age := now.Sub(confirmed); age > p.cfg.WorldStale || age < -2*time.Second || since.After(confirmed) {
+		return since, confirmed, "world_signal_stale"
+	}
+	return since, confirmed, ""
 }
 
 const (
@@ -346,14 +393,13 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 	case !found:
 		reset(stateWaiting, "source_missing")
 		return
-	case row.Tap.Audio:
-		reset(stateRefused, "audio_track_present")
-		return
 	case !row.Live || row.Tap.State != "live":
 		reset(stateWaiting, "source_not_live")
 		return
-	case !row.Tap.PublicSafe:
-		reset(stateRefused, "not_verified_public_safe")
+	}
+	since, confirmed, unsafe := p.inWorld(row, now)
+	if unsafe != "" {
+		reset(stateRefused, unsafe)
 		return
 	}
 	directory := filepath.Join(p.cfg.LiveRoot, row.Name)
@@ -411,33 +457,48 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		p.drop(view, "init_unreadable")
 		return
 	}
-	track, err := InspectInit(initData)
+	tracks, err := InspectInit(initData)
 	if err != nil {
 		p.drop(view, "init_rejected")
 		p.cfg.Log("view %s: %v", view.view.ID, err)
 		return
 	}
 	initName, initDigest := objectName(initData, ".mp4")
+	var sent int64
 	commit := commitRequest{SchemaVersion: 1, Batch: view.batch + 1, Discontinuity: view.gap, Priority: view.priority,
 		Init: committedObject{Name: initName, SHA256: initDigest, Bytes: len(initData)}}
-	if view.initSent != initName {
-		if err := p.put(deadline, current, base+"/objects/"+initName, "video/mp4", initData, initDigest); err != nil {
-			p.failed(view, err)
-			return
-		}
-	}
+	initPending := view.initSent != initName
 	for _, segment := range pending {
 		info, err := os.Lstat(filepath.Join(directory, segment.Name))
 		if err != nil || now.Sub(info.ModTime()) > p.cfg.MaxAge {
 			p.drop(view, "stale_media")
 			return
 		}
+		// A segment is finished at its modification time, so its frames
+		// are no newer than that. Frames from before the client was
+		// settled in the world are never sent, and a segment is sent only
+		// once the recorder has confirmed, later than the segment, that
+		// the client was still in the world.
+		finished := info.ModTime()
+		if started := finished.Add(-time.Duration(segment.Duration * float64(time.Second))); started.Before(since.Add(p.cfg.Settle)) {
+			if len(commit.Segments) > 0 {
+				break
+			}
+			view.mu.Lock()
+			view.last, view.gap = segment.Sequence, true
+			view.mu.Unlock()
+			continue
+		}
+		if confirmed.Sub(finished) < p.cfg.Confirm {
+			break
+		}
+		sent = segment.Sequence
 		data, err := readObject(directory, segment.Name, maxSegmentBytes)
 		if err != nil {
 			p.drop(view, "segment_unreadable")
 			return
 		}
-		if err := InspectSegment(data, track); err != nil {
+		if err := InspectSegment(data, tracks); err != nil {
 			p.drop(view, "segment_rejected")
 			p.cfg.Log("view %s %s: %v", view.view.ID, segment.Name, err)
 			return
@@ -446,6 +507,13 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 			p.drop(view, "bitrate_over_limit")
 			return
 		}
+		if initPending {
+			if err := p.put(deadline, current, base+"/objects/"+initName, "video/mp4", initData, initDigest); err != nil {
+				p.failed(view, err)
+				return
+			}
+			initPending = false
+		}
 		name, digest := objectName(data, ".m4s")
 		if err := p.put(deadline, current, base+"/objects/"+name, "video/iso.segment", data, digest); err != nil {
 			p.failed(view, err)
@@ -453,6 +521,9 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		}
 		commit.Segments = append(commit.Segments, committedObject{Name: name, SHA256: digest, Bytes: len(data),
 			DurationMs: int(math.Round(segment.Duration * 1000))})
+	}
+	if len(commit.Segments) == 0 {
+		return
 	}
 	body, _ := json.Marshal(commit)
 	if !p.active(current) {
@@ -464,7 +535,7 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 	}
 	view.mu.Lock()
 	view.state, view.reason, view.gap, view.slate = statePublishing, "", false, false
-	view.batch, view.last, view.initSent = commit.Batch, pending[len(pending)-1].Sequence, initName
+	view.batch, view.last, view.initSent = commit.Batch, sent, initName
 	view.mu.Unlock()
 }
 

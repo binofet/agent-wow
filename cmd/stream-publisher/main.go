@@ -82,7 +82,7 @@ func run(args []string) {
 	flags.StringVar(&cfg.StatusURL, "status", "http://127.0.0.1:8790/api/status", "the director's loopback status URL")
 	flags.StringVar(&cfg.IngestURL, "ingest", "", "the relay's HTTPS ingest base URL")
 	tokenFile := flags.String("token-file", "", "file holding the publication token, readable by its owner only")
-	flags.IntVar(&cfg.MaxBacklog, "max-backlog", 4, "segments a view may fall behind before it is dropped")
+	flags.IntVar(&cfg.MaxBacklog, "max-backlog", 6, "segments a view may fall behind before it is dropped")
 	megabits := flags.Float64("max-view-mbps", 6, "drop a view whose segments exceed this bitrate; 0 disables")
 	flags.DurationVar(&cfg.Rejoin, "rejoin", 30*time.Second, "how long a dropped view stays out")
 	slateDirectory := flags.String("slate", "", "directory of the pre-encoded slate sent in place of a view that may not be shown")

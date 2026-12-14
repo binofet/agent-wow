@@ -80,6 +80,28 @@ type fixture struct {
 	commitBodies [][]byte
 	relayStatus  int
 	publisher    *Publisher
+
+	source     string
+	work       string
+	worldPhase string    // what the recorder's status says; "" removes the file
+	worldSince time.Time // recordingStartedAt
+	worldAge   time.Duration
+}
+
+// world writes the recorder status the publisher finds through the spool.
+func (f *fixture) world() {
+	path := filepath.Join(f.work, "recording-status.json")
+	if f.worldPhase == "" {
+		os.Remove(path)
+		return
+	}
+	body := fmt.Sprintf(`{"at":%f,"character":"Arlen","phase":%q,"video":{"captureHealth":{}}`,
+		float64(f.now.Add(-f.worldAge).UnixNano())/1e9, f.worldPhase)
+	if f.worldPhase == "recording" || f.worldPhase == "stopping" {
+		body += fmt.Sprintf(`,"recordingStartedAt":%f`, float64(f.worldSince.UnixNano())/1e9)
+	}
+	os.WriteFile(path+".tmp", []byte(body+"}"), 0o644)
+	os.Rename(path+".tmp", path)
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -115,22 +137,36 @@ func newFixture(t *testing.T) *fixture {
 	t.Cleanup(f.director.Close)
 	t.Cleanup(f.relay.Close)
 	f.writeIntent("run-1", f.now.Add(time.Hour))
-	f.setStatus(false)
+	f.work, f.worldPhase, f.worldSince = t.TempDir(), "recording", f.now.Add(-time.Minute)
+	spool := t.TempDir()
+	os.WriteFile(filepath.Join(spool, "origin.json"), []byte(fmt.Sprintf(`{"video":"v.mkv","work":%q}`, f.work)), 0o644)
+	f.status = fmt.Sprintf(`{"rulesFile":"/secret/rules.lua","streams":[
+		{"name":"Arlen","port":8611,"live":true,"score":42.4,"reason":"private reason","clipFile":"/secret/clip.mp4",
+		 "tap":{"state":"live","spool":%q,"audio":true,"epoch":3}},
+		{"name":"Other","port":8612,"live":true,"score":99,"tap":{"state":"live","audio":false,"epoch":1}}]}`, spool)
 	var err error
 	f.publisher, err = NewPublisher(Config{IntentPath: f.intent, LiveRoot: f.root, StatusURL: f.director.URL + "/api/status",
-		IngestURL: f.relay.URL, Token: "fixture-token-0123456789", Now: func() time.Time { return f.now }})
+		IngestURL: f.relay.URL, Token: "fixture-token-0123456789", MaxBacklog: 4, Now: func() time.Time { return f.now }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return f
 }
 
+func (f *fixture) writeIntentFor(source string) {
+	f.source = source
+	f.writeIntent("run-1", f.now.Add(time.Hour))
+}
+
 func (f *fixture) writeIntent(run string, expires time.Time) {
 	f.t.Helper()
+	if f.source == "" {
+		f.source = "Arlen"
+	}
 	body := fmt.Sprintf(`{"schemaVersion":1,"runId":%q,"kind":"dungeon","title":"Dire Maul West","startedAt":%q,
 		"expiresAt":%q,"audience":"private","delaySeconds":30,
-		"views":[{"source":"Arlen","id":"priest","label":"Arlen · priest"}]}`,
-		run, f.now.Add(-time.Minute).Format(time.RFC3339), expires.Format(time.RFC3339))
+		"views":[{"source":%q,"id":"priest","label":"Arlen · priest"}]}`,
+		run, f.now.Add(-time.Minute).Format(time.RFC3339), expires.Format(time.RFC3339), f.source)
 	temporary := f.intent + ".tmp"
 	if err := os.WriteFile(temporary, []byte(body), 0o600); err != nil {
 		f.t.Fatal(err)
@@ -138,19 +174,6 @@ func (f *fixture) writeIntent(run string, expires time.Time) {
 	if err := os.Rename(temporary, f.intent); err != nil {
 		f.t.Fatal(err)
 	}
-}
-
-// setStatus serves a director status with private fields that must never
-// reach the relay.
-func (f *fixture) setStatus(audio bool) { f.setSafe(audio, true) }
-
-func (f *fixture) setSafe(audio, safe bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.status = fmt.Sprintf(`{"rulesFile":"/secret/rules.lua","streams":[
-		{"name":"Arlen","port":8611,"live":true,"score":42.4,"reason":"private reason","clipFile":"/secret/clip.mp4",
-		 "tap":{"state":"live","spool":"/secret/spool","audio":%v,"epoch":3,"publicSafe":%v}},
-		{"name":"Other","port":8612,"live":true,"score":99,"tap":{"state":"live","audio":false,"epoch":1}}]}`, audio, safe)
 }
 
 // media writes a live directory holding segments first..last of epoch 3.
@@ -164,12 +187,19 @@ func (f *fixture) media(name string, first, last int, init []byte, firstFlags ui
 	for index := first; index <= last; index++ {
 		segment := fmt.Sprintf("seg-3-%06d.m4s", index)
 		os.WriteFile(filepath.Join(directory, segment), fragment(1, firstFlags, fmt.Sprint("frame ", index)), 0o644)
+		f.finished(name, index, f.now.Add(-4*time.Second))
 		list += "#EXTINF:2.000000,\n" + segment + "\n"
 	}
 	os.WriteFile(filepath.Join(directory, "index.m3u8"), []byte(list), 0o644)
 }
 
+// finished sets when the muxer completed a segment.
+func (f *fixture) finished(name string, index int, at time.Time) {
+	os.Chtimes(filepath.Join(f.root, name, fmt.Sprintf("seg-3-%06d.m4s", index)), at, at)
+}
+
 func (f *fixture) tick() {
+	f.world()
 	f.publisher.Tick(context.Background())
 	f.publisher.steps.Wait()
 }
@@ -231,7 +261,7 @@ func TestPublishesOnlyNewMediaOfAllowlistedViews(t *testing.T) {
 		}
 	}
 	for request, body := range f.bodies {
-		for _, private := range []string{"secret", "8611", "private reason", "Arlen\"", "Other", "spool"} {
+		for _, private := range []string{"secret", "8611", "private reason", "Arlen\"", "Other", "spool", f.work, "/tmp"} {
 			if strings.Contains(request, "Other") || (!strings.Contains(request, "/objects/") && strings.Contains(string(body), private)) {
 				t.Fatalf("%s carries private text %q: %s", request, private, body)
 			}
@@ -255,25 +285,138 @@ func (f *fixture) viewStateLocked() (string, string) {
 	return out.Views[0].State, out.Views[0].Reason
 }
 
-func TestRefusesAudio(t *testing.T) {
+func TestGameAudioIsCopiedButOtherTracksAreRefused(t *testing.T) {
 	f := newFixture(t)
-	f.setStatus(true)
-	f.media("Arlen", 1, 3, video, keyframe)
-	f.tick()
-	f.media("Arlen", 1, 4, video, keyframe)
-	f.tick()
-	if state, reason := f.viewState(); state != stateRefused || reason != "audio_track_present" || len(f.hits("/objects/")) != 0 {
-		t.Fatalf("a view the director reports audio for: %s %s %v", state, reason, f.hits("/objects/"))
-	}
-	// The media is checked too, whatever the status says.
-	f.setStatus(false)
 	withSound := initSegment(track(1, "vide"), track(2, "soun"))
+	f.media("Arlen", 1, 3, withSound, keyframe)
+	f.tick()
 	f.media("Arlen", 1, 4, withSound, keyframe)
 	f.tick()
-	f.media("Arlen", 1, 5, withSound, keyframe)
+	if state, _ := f.viewState(); state != statePublishing || len(f.hits("/commit")) != 1 {
+		t.Fatalf("a view with one sound track: %s", state)
+	}
+	twoSounds := initSegment(track(1, "vide"), track(2, "soun"), track(3, "soun"))
+	f.media("Arlen", 1, 5, twoSounds, keyframe)
 	f.tick()
-	if state, reason := f.viewState(); state != stateDropped || reason != "init_rejected" || len(f.hits("/objects/")) != 0 {
-		t.Fatalf("an initialization segment with a sound track: %s %s %v", state, reason, f.hits("/objects/"))
+	if state, reason := f.viewState(); state != stateDropped || reason != "init_rejected" || len(f.hits("/commit")) != 1 {
+		t.Fatalf("an initialization segment with a third track: %s %s", state, reason)
+	}
+}
+
+// The recorder's status is the only thing that makes a view publishable.
+func TestOnlyAViewInTheWorldIsPublished(t *testing.T) {
+	for name, test := range map[string]struct {
+		phase  string
+		age    time.Duration
+		break_ func(f *fixture)
+		reason string
+	}{
+		"login":                  {phase: "awaiting_login", reason: "not_in_world"},
+		"world bootstrap":        {phase: "awaiting_world_bootstrap", reason: "not_in_world"},
+		"framing":                {phase: "framing", reason: "not_in_world"},
+		"stopping":               {phase: "stopping", reason: "not_in_world"},
+		"failed":                 {phase: "failed", reason: "not_in_world"},
+		"no status":              {phase: "", reason: "world_signal_missing"},
+		"recorder silent":        {phase: "recording", age: 8 * time.Second, reason: "world_signal_stale"},
+		"status from the future": {phase: "recording", age: -time.Minute, reason: "world_signal_stale"},
+		"other character": {phase: "recording", reason: "world_signal_missing", break_: func(f *fixture) {
+			f.status = strings.Replace(f.status, `"name":"Arlen"`, `"name":"Arlem"`, 1)
+			os.Rename(filepath.Join(f.root, "Arlen"), filepath.Join(f.root, "Arlem"))
+			f.writeIntentFor("Arlem")
+		}},
+		"no spool": {phase: "recording", reason: "world_signal_missing", break_: func(f *fixture) {
+			f.status = strings.Replace(f.status, `"spool":"`, `"spool":"relative`, 1)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.withSlate()
+			f.worldPhase, f.worldAge = test.phase, test.age
+			f.media("Arlen", 1, 3, video, keyframe)
+			if test.break_ != nil {
+				test.break_(f)
+			}
+			f.tick()
+			f.media(map[bool]string{true: "Arlem", false: "Arlen"}[name == "other character"], 1, 5, video, keyframe)
+			f.tick()
+			commits := f.commits()
+			if state, reason := f.viewState(); state != stateRefused || reason != test.reason || len(commits) != 1 || !commits[0].Slate {
+				t.Fatalf("state %s %s, commits %+v", state, reason, commits)
+			}
+			if got := f.hits("PUT "); len(got) != 2 {
+				t.Fatalf("live media was uploaded: %v", got)
+			}
+		})
+	}
+}
+
+// Around a restart the buffer can still hold frames from before the client
+// was in the world, and the recorder notices a disconnect up to a second
+// late. Neither kind of frame may be sent.
+func TestFramesAroundARestartAreNotSent(t *testing.T) {
+	f := newFixture(t)
+	slate := f.withSlate()
+	f.worldPhase = "awaiting_login"
+	f.media("Arlen", 1, 3, video, keyframe)
+	f.tick() // slate
+	// The recorder reports the world one second ago. Segments 4 to 6 were
+	// finished 8, 6 and 4 seconds after that moment minus their two
+	// seconds of content: only one that began at least six seconds in is sent.
+	f.worldPhase, f.worldSince = "recording", f.now.Add(-time.Second)
+	f.tick() // watermark at 3
+	f.now = f.now.Add(12 * time.Second)
+	f.media("Arlen", 1, 6, video, keyframe)
+	entered := f.worldSince
+	f.finished("Arlen", 4, entered.Add(4*time.Second))         // began 2 s in
+	f.finished("Arlen", 5, entered.Add(6*time.Second))         // began 4 s in
+	f.finished("Arlen", 6, entered.Add(8500*time.Millisecond)) // began 6.5 s in
+	f.tick()
+	live := func() (out []commitRequest) {
+		for _, commit := range f.commits() {
+			if !commit.Slate {
+				out = append(out, commit)
+			}
+		}
+		return out
+	}
+	if got := live(); len(got) != 1 || len(got[0].Segments) != 1 || !got[0].Discontinuity || got[0].Init.Name == slate.Init.Name {
+		t.Fatalf("only the settled segment may be sent, as a break from the slate: %+v", got)
+	}
+	// A segment finishes now. The recorder's latest word is from the same
+	// moment, which is not yet late enough to vouch for it.
+	f.media("Arlen", 4, 7, video, keyframe)
+	f.finished("Arlen", 7, f.now)
+	f.tick()
+	if len(live()) != 1 {
+		t.Fatal("a segment was sent before the recorder confirmed the client was still in the world")
+	}
+	// The client had in fact dropped to the login screen: the recorder
+	// says so a second later. That segment is never sent, and the slate returns.
+	f.now = f.now.Add(time.Second)
+	f.worldPhase = "stopping"
+	before := len(f.commits())
+	f.tick()
+	f.now = f.now.Add(5 * time.Second)
+	f.tick()
+	commits := f.commits()
+	if len(live()) != 1 || len(commits) <= before || !commits[len(commits)-1].Slate {
+		t.Fatalf("after the disconnect: %d live commits, last %+v", len(live()), commits[len(commits)-1])
+	}
+	// Had the recorder stayed in the world, the same segment goes out once
+	// its confirmation is three seconds newer than the segment.
+	g := newFixture(t)
+	g.media("Arlen", 1, 3, video, keyframe)
+	g.tick()
+	g.media("Arlen", 1, 4, video, keyframe)
+	g.finished("Arlen", 4, g.now.Add(-2*time.Second))
+	g.tick()
+	if len(g.hits("/commit")) != 0 {
+		t.Fatal("sent two seconds after it finished")
+	}
+	g.now = g.now.Add(1500 * time.Millisecond)
+	g.tick()
+	if len(g.hits("/commit")) != 1 {
+		t.Fatal("not sent three seconds after it finished")
 	}
 }
 
@@ -328,6 +471,7 @@ func TestRejectsUnsafeFiles(t *testing.T) {
 	if err := os.Symlink(secret, link); err != nil {
 		t.Fatal(err)
 	}
+	f.now = f.now.Add(4 * time.Second) // the link is as old as a confirmed segment
 	f.tick()
 	if state, reason := f.viewState(); state != stateDropped || reason != "segment_unreadable" || len(f.hits(".m4s")) != 0 {
 		t.Fatalf("a symlinked segment: %s %s %v", state, reason, f.hits(".m4s"))

@@ -35,12 +35,18 @@ func TestParsePlaylist(t *testing.T) {
 }
 
 func TestInspectMedia(t *testing.T) {
-	if id, err := InspectInit(initSegment(track(7, "vide"))); err != nil || id != 7 {
+	if id, err := InspectInit(initSegment(track(7, "vide"))); err != nil || id != (Tracks{Video: 7}) {
+		t.Fatal(id, err)
+	}
+	if id, err := InspectInit(initSegment(track(2, "soun"), track(7, "vide"))); err != nil || id != (Tracks{Video: 7, Audio: 2}) {
 		t.Fatal(id, err)
 	}
 	for name, bad := range map[string][]byte{
 		"sound only":  initSegment(track(1, "soun")),
-		"two tracks":  initSegment(track(1, "vide"), track(2, "soun")),
+		"two videos":  initSegment(track(1, "vide"), track(2, "vide")),
+		"two sounds":  initSegment(track(1, "vide"), track(2, "soun"), track(3, "soun")),
+		"text track":  initSegment(track(1, "vide"), track(2, "text")),
+		"same id":     initSegment(track(1, "vide"), track(1, "soun")),
 		"truncated":   initSegment(track(1, "vide"))[:30],
 		"with media":  append(initSegment(track(1, "vide")), fragment(1, keyframe, "x")...),
 		"no ftyp":     mp4box("moov", track(1, "vide")),
@@ -55,8 +61,22 @@ func TestInspectMedia(t *testing.T) {
 	}
 	good := append(mp4box("styp", []byte("msdh")), fragment(7, keyframe, "a")...)
 	good = append(good, fragment(7, nonKeyframe, "b")...) // later fragments need not be keyframes
-	if err := InspectSegment(good, 7); err != nil {
+	if err := InspectSegment(good, Tracks{Video: 7}); err != nil {
 		t.Fatal(err)
+	}
+	both := func(video, sound []byte) []byte {
+		return append(mp4box("moof", sound, video), mp4box("mdat", []byte("x"))...)
+	}
+	videoRun := mp4box("traf", mp4box("tfhd", u32(0x020000, 7)), mp4box("trun", u32(0x000005, 1, 0, keyframe)))
+	soundRun := mp4box("traf", mp4box("tfhd", u32(0x020000, 2)), mp4box("trun", u32(0x000001, 1, 0)))
+	if err := InspectSegment(both(videoRun, soundRun), Tracks{Video: 7, Audio: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if InspectSegment(both(videoRun, soundRun), Tracks{Video: 7}) == nil {
+		t.Error("sound the initialization segment does not declare was accepted")
+	}
+	if InspectSegment(both(nil, soundRun), Tracks{Video: 7, Audio: 2}) == nil {
+		t.Error("a first fragment without video was accepted")
 	}
 	unknown := append(mp4box("moof", mp4box("traf", mp4box("tfhd", u32(0, 7)), mp4box("trun", u32(0, 1)))), mp4box("mdat")...)
 	for name, bad := range map[string][]byte{
@@ -70,7 +90,7 @@ func TestInspectMedia(t *testing.T) {
 		"foreign box":    append(mp4box("uuid", []byte("x")), good...),
 		"mdat by itself": mp4box("mdat", []byte("x")),
 	} {
-		if err := InspectSegment(bad, 7); err == nil {
+		if err := InspectSegment(bad, Tracks{Video: 7}); err == nil {
 			t.Errorf("segment %s was accepted", name)
 		}
 	}

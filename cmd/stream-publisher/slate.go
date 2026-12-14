@@ -66,9 +66,12 @@ func LoadSlate(directory string) (*Slate, error) {
 	if slate.initData, _, err = readRegular(filepath.Join(directory, "init.mp4"), maxInitBytes); err != nil {
 		return nil, fmt.Errorf("slate: init.mp4: %w", err)
 	}
-	track, err := InspectInit(slate.initData)
+	tracks, err := InspectInit(slate.initData)
 	if err != nil {
 		return nil, fmt.Errorf("slate: %w", err)
+	}
+	if tracks.Audio != 0 {
+		return nil, errors.New("slate: a slate must not carry sound")
 	}
 	if slate.Params, err = ReadVideoParams(slate.initData); err != nil {
 		return nil, fmt.Errorf("slate: %w", err)
@@ -84,7 +87,7 @@ func LoadSlate(directory string) (*Slate, error) {
 		if err != nil {
 			return nil, fmt.Errorf("slate: %s: %w", entry.File, err)
 		}
-		if err := InspectSegment(data, track); err != nil {
+		if err := InspectSegment(data, tracks); err != nil {
 			return nil, fmt.Errorf("slate: %s: %w", entry.File, err)
 		}
 		if total += len(data); total > maxSlateBytes {
@@ -112,13 +115,27 @@ func ReadVideoParams(data []byte) (VideoParams, error) {
 	if err != nil {
 		return VideoParams{}, err
 	}
-	at := box{kind: "file"}
+	var movie box
 	for _, entry := range top {
 		if entry.kind == "moov" {
-			at = entry
+			movie = entry
 		}
 	}
-	for _, kind := range []string{"trak", "mdia", "minf", "stbl", "stsd"} {
+	tracks, err := children(movie, "trak")
+	if err != nil {
+		return VideoParams{}, err
+	}
+	var at box
+	for _, track := range tracks {
+		media, err := only(track, "mdia")
+		if err != nil {
+			return VideoParams{}, fmt.Errorf("init: %w", err)
+		}
+		if handler, err := only(media, "hdlr"); err == nil && len(handler.payload) >= 12 && string(handler.payload[8:12]) == "vide" {
+			at = media
+		}
+	}
+	for _, kind := range []string{"minf", "stbl", "stsd"} {
 		if at, err = only(at, kind); err != nil {
 			return VideoParams{}, fmt.Errorf("init: %w", err)
 		}

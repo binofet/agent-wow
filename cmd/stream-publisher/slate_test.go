@@ -41,6 +41,9 @@ func TestLoadSlateRefusesBadAssets(t *testing.T) {
 		"sound track": func(d string) {
 			os.WriteFile(filepath.Join(d, "init.mp4"), initSegment(track(1, "vide"), track(2, "soun")), 0o644)
 		},
+		"no video": func(d string) {
+			os.WriteFile(filepath.Join(d, "init.mp4"), initSegment(track(1, "soun")), 0o644)
+		},
 		"not a keyframe": func(d string) {
 			os.WriteFile(filepath.Join(d, "slate-000.m4s"), fragment(1, nonKeyframe, "x"), 0o644)
 		},
@@ -85,7 +88,7 @@ func (f *fixture) commits() (out []commitRequest) {
 func TestSlateStandsInForAnUnverifiedView(t *testing.T) {
 	f := newFixture(t)
 	slate := f.withSlate()
-	f.setSafe(false, false) // the director does not vouch for the view
+	f.worldPhase = "awaiting_login" // the client is on its login screen
 	f.media("Arlen", 1, 3, video, keyframe)
 	f.tick()
 	f.media("Arlen", 1, 5, video, keyframe)
@@ -108,12 +111,12 @@ func TestSlateStandsInForAnUnverifiedView(t *testing.T) {
 	}
 	f.publisher.Heartbeat(context.Background())
 	_, out := f.publisher.snapshot()
-	if view := out.Views[0]; view.State != stateRefused || view.Reason != "not_verified_public_safe" || !view.Slate {
+	if view := out.Views[0]; view.State != stateRefused || view.Reason != "not_in_world" || !view.Slate {
 		t.Fatalf("heartbeat view = %+v", view)
 	}
-	// Once the view is vouched for, live media resumes from fresh segments
-	// only and is marked as a break from the slate.
-	f.setSafe(false, true)
+	// Once the client is in the world, live media resumes from fresh
+	// segments only and is marked as a break from the slate.
+	f.worldPhase = "recording"
 	f.now = f.now.Add(2 * time.Second)
 	f.media("Arlen", 1, 7, video, keyframe)
 	f.tick() // watermark; one more slate while waiting for new media
@@ -126,7 +129,7 @@ func TestSlateStandsInForAnUnverifiedView(t *testing.T) {
 	}
 	before := len(commits)
 	f.now = f.now.Add(10 * time.Second)
-	os.Chtimes(filepath.Join(f.root, "Arlen", "seg-3-000008.m4s"), f.now, f.now)
+	f.finished("Arlen", 8, f.now)
 	f.tick()
 	if len(f.commits()) != before {
 		t.Fatal("a slate was sent over a view that is publishing")
@@ -136,7 +139,7 @@ func TestSlateStandsInForAnUnverifiedView(t *testing.T) {
 func TestSlateIsNotSentWithoutAnApprovedRunOrOnMismatch(t *testing.T) {
 	f := newFixture(t)
 	f.withSlate()
-	f.setSafe(false, false)
+	f.worldPhase = "awaiting_login"
 	f.media("Arlen", 1, 3, initSegment(sizedTrack(1, "vide", 1280, 720)), keyframe)
 	f.tick()
 	if len(f.commits()) != 0 {
