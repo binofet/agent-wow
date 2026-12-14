@@ -241,8 +241,10 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 			// thirty-second waits ahead of current combat. Capture on return,
 			// before batching/backpressure, and never re-date cached facts.
 			// The decision read gets a few intervals: on a starved host a
-			// late answer is still dated when it arrived, and keeping it is
-			// cheaper than discarding the whole cycle and reading it again.
+			// late answer is kept, which is cheaper than discarding the whole
+			// cycle and reading it again. Its clock is read by CaptureEvent
+			// below, after the answer arrived, never at the read's start, so
+			// Lua sees the answer's true age.
 			// The next cycle waits for this one, so reads never overlap.
 			limit := policyObservationInterval
 			if i == len(feeds)-1 {

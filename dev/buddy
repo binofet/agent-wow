@@ -641,7 +641,7 @@ def start(*, deadline=None):
         environment["AGENT_WOW_POLICY_FILE"] = launch_policy["policyFile"]
     trace_environment(environment, independent)
     environment.update(BUDDY_INDEPENDENT="true" if independent else "false",
-                       AGENT_WOW_MODULE_DIR=str(MODULE_DIR or ROOT / "modules"), AGENT_WOW_LOG_LEVEL="debug",
+                       AGENT_WOW_MODULE_DIR=str(MODULE_DIR or ROOT / "modules"),
                        AGENT_WOW_WORLDRPC_HOST=RPC_HOST, AGENT_WOW_WORLDRPC_PORT=str(RPC_PORT))
     if CONFIG_DIR is not None:
         environment.update(AGENT_WOW_CONFIG_DIR=str(CONFIG_DIR),

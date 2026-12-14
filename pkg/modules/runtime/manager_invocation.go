@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/anypb"
 )
@@ -171,8 +172,17 @@ func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	result := newCallMessage(md.Descriptor().Output())
-	if err := m.invoke(ctx, internalCall, callerName, req.Module, inst, md, input, result); err != nil {
+	var forward *forwardAnswer
+	var opts []grpc.CallOption
+	if !decoratesAnswer(req.GetModule(), md.Path()) {
+		forward = &forwardAnswer{}
+		opts = append(opts, grpc.ForceCodecV2(forward))
+	}
+	if err := m.invoke(ctx, internalCall, callerName, req.Module, inst, md, input, result, opts...); err != nil {
 		return nil, err
+	}
+	if forward != nil && forward.received {
+		return &modv1.InvokeModuleResponse{Result: forward.any(anyTypeURL(md.Descriptor().Output().FullName()))}, nil
 	}
 	packed, err := anypb.New(result)
 	if err != nil {
@@ -241,7 +251,7 @@ func (m *Manager) invoke(ctx context.Context, kind callKind, caller, name string
 		}
 	}
 	err = inst.conn.Invoke(ctx, md.Path(), req, result, opts...)
-	if err == nil && name == "buddy-inventory" && md.Path() == "/warcraftbuddy.inventory.v1.BuddyInventory/GetState" {
+	if err == nil && decoratesAnswer(name, md.Path()) {
 		m.decorateGearState(ctx, inst, result)
 	}
 	// Observation transport failure invalidates that domain at the pump; it
@@ -252,4 +262,15 @@ func (m *Manager) invoke(ctx context.Context, kind callKind, caller, name string
 		m.fail(name, err)
 	}
 	return err
+}
+
+// decoratesAnswer reports a method whose module answer the host changes after
+// it arrives, so the answer must be decoded here.
+func decoratesAnswer(module, path string) bool {
+	return module == "buddy-inventory" && path == "/warcraftbuddy.inventory.v1.BuddyInventory/GetState"
+}
+
+// anyTypeURL is the type URL anypb.New gives a message of this type.
+func anyTypeURL(name protoreflect.FullName) string {
+	return "type.googleapis.com/" + string(name)
 }
