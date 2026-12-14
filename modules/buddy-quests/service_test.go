@@ -604,10 +604,14 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	if !ok || !module.Requires("buddy-world") || !module.Requires("buddy-actions") {
 		t.Fatal("missing module/dependencies")
 	}
-	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "journal", "turn_in", "claim_reward"} {
+	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest"} {
 		if _, ok := module.RPC(alias); !ok {
 			t.Error("missing alias", alias)
 		}
+	}
+	share, ok := module.RPC("share_quest")
+	if !ok || share.Descriptor().Input().Fields().ByName("quest_log_revision") == nil || share.Descriptor().Output().Fields().ByName("receipt").Message().Fields().ByName("results") == nil {
+		t.Fatal("share_quest descriptor is stale")
 	}
 	state, _ := module.RPC("state")
 	log := state.Descriptor().Output().Fields().ByName("quest_log")

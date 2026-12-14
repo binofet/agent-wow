@@ -2,6 +2,7 @@ services:
   module:
     environment:
       BUDDY_INDEPENDENT: "${BUDDY_INDEPENDENT:-false}"
+      BUDDY_OWNER_GUID:
     build:
       context: ../..
       dockerfile: modules/buddy-quests/Dockerfile
