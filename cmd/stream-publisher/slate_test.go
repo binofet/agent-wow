@@ -153,3 +153,21 @@ func TestSlateIsNotSentWithoutAnApprovedRunOrOnMismatch(t *testing.T) {
 		t.Fatal("a slate was sent under an expired intent")
 	}
 }
+
+// The manifest the relay operator approves is checked in beside the asset
+// and must describe exactly those bytes.
+func TestCheckedInSlateManifestMatchesTheAsset(t *testing.T) {
+	slate, err := LoadSlate("slate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.MarshalIndent(slate.Manifest(), "", "  ")
+	got, _ := os.ReadFile(filepath.Join("slate", "manifest.json"))
+	if strings.TrimSpace(string(got)) != string(want) {
+		t.Fatalf("slate/manifest.json is out of date; regenerate it with slate-manifest:\n%s", want)
+	}
+	manifest := slate.Manifest()
+	if !strings.HasPrefix(manifest.Codec, "avc1.") || manifest.Audio || manifest.LoopDurationMs != 2000 || len(manifest.Init.SHA256) != 64 {
+		t.Fatalf("%+v", manifest)
+	}
+}

@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -31,6 +32,17 @@ func main() {
 		run(os.Args[2:])
 	case "check":
 		check(os.Args[2:])
+	case "slate-manifest":
+		flags := flag.NewFlagSet("slate-manifest", flag.ExitOnError)
+		directory := flags.String("slate", "", "slate directory")
+		flags.Parse(os.Args[2:])
+		slate, err := LoadSlate(*directory)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		encoded, _ := json.MarshalIndent(slate.Manifest(), "", "  ")
+		fmt.Println(string(encoded))
 	default:
 		usage()
 	}
@@ -40,6 +52,7 @@ func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   stream-publisher run --intent FILE --live-root DIR --ingest URL --token-file FILE [--slate DIR] [--status http://127.0.0.1:8790/api/status]
   stream-publisher check --intent FILE
+  stream-publisher slate-manifest --slate DIR
 `)
 	os.Exit(2)
 }

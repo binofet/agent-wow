@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -25,6 +24,7 @@ type Slate struct {
 	Init     committedObject
 	initData []byte
 	Params   VideoParams
+	codec    string
 	Segments []slateSegment
 }
 
@@ -73,7 +73,7 @@ func LoadSlate(directory string) (*Slate, error) {
 	if tracks.Audio != 0 {
 		return nil, errors.New("slate: a slate must not carry sound")
 	}
-	if slate.Params, err = ReadVideoParams(slate.initData); err != nil {
+	if slate.Params, slate.codec, err = readVideoParams(slate.initData); err != nil {
 		return nil, fmt.Errorf("slate: %w", err)
 	}
 	name, digest := objectName(slate.initData, ".mp4")
@@ -100,6 +100,43 @@ func LoadSlate(directory string) (*Slate, error) {
 	return slate, nil
 }
 
+// SlateManifest is the exact identity of a slate, for the relay operator to
+// approve: `stream-publisher slate-manifest --slate DIR` prints it.
+type SlateManifest struct {
+	SchemaVersion  int               `json:"schemaVersion"`
+	Codec          string            `json:"codec"`
+	Width          int               `json:"width"`
+	Height         int               `json:"height"`
+	Audio          bool              `json:"audio"`
+	LoopDurationMs int               `json:"loopDurationMs"`
+	Init           committedObject   `json:"init"`
+	Segments       []committedObject `json:"segments"`
+}
+
+func (s *Slate) Manifest() SlateManifest {
+	out := SlateManifest{SchemaVersion: 1, Codec: s.codec, Width: s.Params.Width, Height: s.Params.Height, Init: s.Init}
+	for _, segment := range s.Segments {
+		out.Segments = append(out.Segments, segment.object)
+		out.LoopDurationMs += segment.object.DurationMs
+	}
+	return out
+}
+
+// codecString is the RFC 6381 name of an AVC sample entry, such as
+// avc1.640028, or the bare sample entry type for any other codec.
+func codecString(entry box) string {
+	if len(entry.payload) > 78 {
+		if inner, err := boxes(entry.payload[78:]); err == nil {
+			for _, child := range inner {
+				if child.kind == "avcC" && len(child.payload) >= 4 {
+					return fmt.Sprintf("%s.%02x%02x%02x", entry.kind, child.payload[1], child.payload[2], child.payload[3])
+				}
+			}
+		}
+	}
+	return entry.kind
+}
+
 // VideoParams is what a slate must share with the view it stands in for.
 type VideoParams struct {
 	Codec         string
@@ -111,9 +148,14 @@ func (v VideoParams) String() string { return fmt.Sprintf("%s %dx%d", v.Codec, v
 // ReadVideoParams reads the sample entry of an initialization segment
 // that InspectInit has accepted.
 func ReadVideoParams(data []byte) (VideoParams, error) {
+	params, _, err := readVideoParams(data)
+	return params, err
+}
+
+func readVideoParams(data []byte) (VideoParams, string, error) {
 	top, err := boxes(data)
 	if err != nil {
-		return VideoParams{}, err
+		return VideoParams{}, "", err
 	}
 	var movie box
 	for _, entry := range top {
@@ -123,13 +165,13 @@ func ReadVideoParams(data []byte) (VideoParams, error) {
 	}
 	tracks, err := children(movie, "trak")
 	if err != nil {
-		return VideoParams{}, err
+		return VideoParams{}, "", err
 	}
 	var at box
 	for _, track := range tracks {
 		media, err := only(track, "mdia")
 		if err != nil {
-			return VideoParams{}, fmt.Errorf("init: %w", err)
+			return VideoParams{}, "", fmt.Errorf("init: %w", err)
 		}
 		if handler, err := only(media, "hdlr"); err == nil && len(handler.payload) >= 12 && string(handler.payload[8:12]) == "vide" {
 			at = media
@@ -137,19 +179,19 @@ func ReadVideoParams(data []byte) (VideoParams, error) {
 	}
 	for _, kind := range []string{"minf", "stbl", "stsd"} {
 		if at, err = only(at, kind); err != nil {
-			return VideoParams{}, fmt.Errorf("init: %w", err)
+			return VideoParams{}, "", fmt.Errorf("init: %w", err)
 		}
 	}
 	if len(at.payload) < 8 {
-		return VideoParams{}, errors.New("init: short stsd")
+		return VideoParams{}, "", errors.New("init: short stsd")
 	}
 	entries, err := boxes(at.payload[8:])
 	if err != nil || len(entries) != 1 || len(entries[0].payload) < 28 {
-		return VideoParams{}, errors.New("init: exactly one video sample entry is required")
+		return VideoParams{}, "", errors.New("init: exactly one video sample entry is required")
 	}
 	body := entries[0].payload
 	return VideoParams{Codec: entries[0].kind, Width: int(binary.BigEndian.Uint16(body[24:])),
-		Height: int(binary.BigEndian.Uint16(body[26:]))}, nil
+		Height: int(binary.BigEndian.Uint16(body[26:]))}, codecString(entries[0]), nil
 }
 
 // liveParams reads the video parameters of a view's own buffer when it has
@@ -216,30 +258,30 @@ func (p *Publisher) slateStep(ctx context.Context, current *session, view *viewS
 	if err == nil {
 		err = upload(segment.object, "video/iso.segment", segment.data)
 	}
-	if err == nil {
-		body, _ := json.Marshal(commitRequest{SchemaVersion: 1, Batch: view.batch + 1, Discontinuity: true, Slate: true,
-			Priority: 0, Init: slate.Init, Segments: []committedObject{segment.object}})
-		if !p.active(current) {
-			return
-		}
-		err = p.send(ctx, http.MethodPost, current.path(base+"/commit"), "application/json", body, "", nil)
-	}
 	if err != nil {
-		var refused relayError
-		if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
-			p.revoke(err)
+		if terminal(err) {
+			p.revoke(current, err)
 		} else if !errors.Is(err, errSessionEnded) {
 			p.cfg.Log("view %s slate: %v", view.view.ID, err)
 		}
 		return
 	}
-	view.mu.Lock()
-	view.batch++
-	view.slate, view.gap = true, true
-	view.slateIndex++
-	if view.slateNext.IsZero() || now.Sub(view.slateNext) > time.Second {
-		view.slateNext = now // starting, or behind: never send a burst to catch up
+	// A slate batch holds slate objects only and says so, so the relay can
+	// check it against the approved slate and never count it as gameplay.
+	accepted := p.commit(ctx, current, view, commitRequest{SchemaVersion: 1, Batch: view.allocated + 1, Discontinuity: true,
+		Slate: true, Init: slate.Init, Segments: []committedObject{segment.object}}, func() {
+		view.slate, view.gap = true, true
+		view.slateIndex++
+		if view.slateNext.IsZero() || now.Sub(view.slateNext) > time.Second {
+			view.slateNext = now // starting, or behind: never send a burst to catch up
+		}
+		view.slateNext = view.slateNext.Add(time.Duration(segment.object.DurationMs) * time.Millisecond)
+	})
+	if !accepted {
+		view.mu.Lock()
+		if view.pending == nil { // refused outright: do not ask again every loop
+			view.slateNext = now.Add(p.cfg.Rejoin)
+		}
+		view.mu.Unlock()
 	}
-	view.slateNext = view.slateNext.Add(time.Duration(segment.object.DurationMs) * time.Millisecond)
-	view.mu.Unlock()
 }

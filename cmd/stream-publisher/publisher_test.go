@@ -79,6 +79,7 @@ type fixture struct {
 	bodies       map[string][]byte
 	commitBodies [][]byte
 	relayStatus  int
+	commitStatus int // answer to commits only
 	publisher    *Publisher
 
 	source     string
@@ -125,6 +126,10 @@ func newFixture(t *testing.T) *fixture {
 		f.bodies[r.Method+" "+r.URL.Path] = body
 		if strings.HasSuffix(r.URL.Path, "/commit") {
 			f.commitBodies = append(f.commitBodies, body)
+			if f.commitStatus != 0 {
+				w.WriteHeader(f.commitStatus)
+				return
+			}
 		}
 		if f.relayStatus != 0 {
 			w.WriteHeader(f.relayStatus)
@@ -543,5 +548,98 @@ func TestConfigRefusesOpenEndpoints(t *testing.T) {
 		if bad.validate() == nil {
 			t.Errorf("%s was accepted", name)
 		}
+	}
+}
+
+// A commit whose answer is lost keeps its number and its bytes: the same
+// body is sent again, nothing else is committed meanwhile, and a number
+// that was never settled is never given to other media.
+func TestLostCommitAnswerIsReconciledNotReused(t *testing.T) {
+	f := newFixture(t)
+	f.media("Arlen", 1, 3, video, keyframe)
+	f.tick()
+	f.media("Arlen", 1, 4, video, keyframe)
+	f.mu.Lock()
+	f.commitStatus = http.StatusBadGateway // the relay may or may not have applied it
+	f.mu.Unlock()
+	f.tick()
+	f.media("Arlen", 1, 5, video, keyframe)
+	f.tick()
+	f.mu.Lock()
+	f.commitStatus = 0
+	f.mu.Unlock()
+	f.now = f.now.Add(time.Second)
+	f.tick()
+	f.mu.Lock()
+	bodies := append([][]byte(nil), f.commitBodies...)
+	f.mu.Unlock()
+	if len(bodies) < 3 || string(bodies[0]) != string(bodies[1]) || string(bodies[1]) != string(bodies[2]) {
+		t.Fatalf("the unanswered batch was not retried byte for byte: %d bodies", len(bodies))
+	}
+	if state, _ := f.viewState(); state != statePublishing {
+		t.Fatalf("state after the retry was accepted: %s", state)
+	}
+	f.now = f.now.Add(time.Second)
+	f.media("Arlen", 1, 5, video, keyframe)
+	f.tick()
+	commits := f.commits()
+	if last := commits[len(commits)-1]; last.Batch != 2 || len(last.Segments) != 1 || last.Discontinuity {
+		t.Fatalf("the batch after reconciliation = %+v", last)
+	}
+
+	// With no answer at all inside the limit, the number is burnt.
+	g := newFixture(t)
+	g.media("Arlen", 1, 3, video, keyframe)
+	g.tick()
+	g.media("Arlen", 1, 4, video, keyframe)
+	g.mu.Lock()
+	g.commitStatus = http.StatusBadGateway
+	g.mu.Unlock()
+	g.tick()
+	g.now = g.now.Add(30 * time.Second)
+	g.tick()
+	if state, reason := g.viewState(); state != stateDropped || reason != "commit_unreconciled" {
+		t.Fatalf("an unanswered batch after the limit: %s %s", state, reason)
+	}
+	g.mu.Lock()
+	g.commitStatus = 0
+	g.mu.Unlock()
+	g.now = g.now.Add(time.Minute)
+	g.media("Arlen", 1, 6, video, keyframe)
+	g.tick()
+	g.media("Arlen", 1, 7, video, keyframe)
+	g.tick()
+	commits = g.commits()
+	if last := commits[len(commits)-1]; last.Batch == 1 || !last.Discontinuity {
+		t.Fatalf("a later batch reused an unsettled number or hid the break: %+v", last)
+	}
+}
+
+// A refusal that arrives late belongs to the run that sent the request.
+func TestLateRefusalDoesNotStopANewerRun(t *testing.T) {
+	f := newFixture(t)
+	f.media("Arlen", 1, 3, video, keyframe)
+	f.tick()
+	f.publisher.mu.Lock()
+	old := f.publisher.session
+	f.publisher.mu.Unlock()
+	f.now = f.now.Add(4 * time.Second)
+	f.writeIntent("run-2", f.now.Add(time.Hour))
+	f.tick()
+	f.publisher.revoke(old, relayError{status: http.StatusGone, text: "late"})
+	f.media("Arlen", 1, 4, video, keyframe)
+	f.tick()
+	f.media("Arlen", 1, 5, video, keyframe)
+	f.tick()
+	if !strings.HasPrefix(f.publisher.Report(), "run run-2") || len(f.hits("/v1/runs/run-2/generations/")) == 0 {
+		t.Fatalf("the newer run was stopped by the old run's refusal: %s", f.publisher.Report())
+	}
+	// The refusal still ends the run it was for.
+	sent := len(f.hits("/v1/runs/run-1/"))
+	f.now = f.now.Add(4 * time.Second)
+	f.writeIntent("run-1", f.now.Add(time.Hour))
+	f.tick()
+	if len(f.hits("/v1/runs/run-1/")) != sent || !strings.Contains(f.publisher.Report(), "revoked run run-1") {
+		t.Fatalf("the refused run came back: %s", f.publisher.Report())
 	}
 }

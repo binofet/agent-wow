@@ -180,7 +180,9 @@ type viewState struct {
 	state       string
 	reason      string
 	priority    int
-	batch       uint64
+	batch       uint64 // last batch the relay accepted
+	allocated   uint64 // last batch number ever used, accepted or not
+	pending     *pendingCommit
 	watermarked bool
 	epoch       int
 	last        int64 // sequence of the last committed segment
@@ -206,14 +208,17 @@ type session struct {
 type Publisher struct {
 	cfg Config
 
-	mu        sync.Mutex
-	session   *session
-	latched   string // run id the relay revoked; nothing is sent for it again
-	offline   string // why nothing is being published
-	retryAt   time.Time
-	lastBeat  time.Time
-	steps     sync.WaitGroup
-	directory map[string]sourceRow
+	mu       sync.Mutex
+	session  *session
+	latched  map[string]bool // run ids the relay refused; nothing is sent for them again
+	offline  string          // why nothing is being published
+	retryAt  time.Time
+	lastBeat time.Time
+	steps    sync.WaitGroup
+	// used holds the highest batch number ever used per generation and
+	// view, so a session opened again on the same generation continues
+	// the numbering instead of starting over.
+	used map[string]uint64
 }
 
 func NewPublisher(cfg Config) (*Publisher, error) {
@@ -221,7 +226,7 @@ func NewPublisher(cfg Config) (*Publisher, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	return &Publisher{cfg: cfg, offline: "starting"}, nil
+	return &Publisher{cfg: cfg, offline: "starting", latched: map[string]bool{}, used: map[string]uint64{}}, nil
 }
 
 // Run publishes until the context ends, then asks the relay for a normal end.
@@ -263,7 +268,7 @@ func (p *Publisher) Tick(ctx context.Context) {
 		p.goOffline(err.Error())
 		return
 	}
-	if p.latched == intent.RunID {
+	if p.latched[intent.RunID] {
 		p.goOffline("the relay revoked run " + intent.RunID + "; a new run id is required")
 		return
 	}
@@ -299,11 +304,16 @@ func (p *Publisher) Tick(ctx context.Context) {
 		p.steps.Add(1)
 		go func(view *viewState) {
 			defer p.steps.Done()
+			defer func() {
+				view.mu.Lock()
+				view.busy = false
+				view.mu.Unlock()
+			}()
+			if !p.reconcile(ctx, current, view) {
+				return
+			}
 			p.step(ctx, current, view, row, found)
 			p.slateStep(ctx, current, view, filepath.Join(p.cfg.LiveRoot, filepath.Base(view.view.Source)))
-			view.mu.Lock()
-			view.busy = false
-			view.mu.Unlock()
 		}(view)
 	}
 }
@@ -465,7 +475,7 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 	}
 	initName, initDigest := objectName(initData, ".mp4")
 	var sent int64
-	commit := commitRequest{SchemaVersion: 1, Batch: view.batch + 1, Discontinuity: view.gap, Priority: view.priority,
+	commit := commitRequest{SchemaVersion: 1, Batch: view.allocated + 1, Discontinuity: view.gap, Priority: view.priority,
 		Init: committedObject{Name: initName, SHA256: initDigest, Bytes: len(initData)}}
 	initPending := view.initSent != initName
 	for _, segment := range pending {
@@ -509,14 +519,14 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		}
 		if initPending {
 			if err := p.put(deadline, current, base+"/objects/"+initName, "video/mp4", initData, initDigest); err != nil {
-				p.failed(view, err)
+				p.failed(current, view, err)
 				return
 			}
 			initPending = false
 		}
 		name, digest := objectName(data, ".m4s")
 		if err := p.put(deadline, current, base+"/objects/"+name, "video/iso.segment", data, digest); err != nil {
-			p.failed(view, err)
+			p.failed(current, view, err)
 			return
 		}
 		commit.Segments = append(commit.Segments, committedObject{Name: name, SHA256: digest, Bytes: len(data),
@@ -525,18 +535,84 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 	if len(commit.Segments) == 0 {
 		return
 	}
-	body, _ := json.Marshal(commit)
-	if !p.active(current) {
-		return
-	}
-	if err := p.send(deadline, http.MethodPost, current.path(base+"/commit"), "application/json", body, "", nil); err != nil {
-		p.failed(view, err)
-		return
-	}
+	p.commit(deadline, current, view, commit, func() {
+		view.state, view.reason, view.gap, view.slate = statePublishing, "", false, false
+		view.last, view.initSent = sent, initName
+	})
+}
+
+// pendingCommit is a batch whose result is not known yet. Its number and
+// its exact bytes belong together for good: the same bytes are retried
+// until the relay answers, and the number is never given to other media.
+type pendingCommit struct {
+	batch   uint64
+	body    []byte
+	first   time.Time
+	applied func() // run with the view locked once the relay has accepted the batch
+}
+
+func terminal(err error) bool {
+	var refused relayError
+	return errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410)
+}
+
+// commit allocates the batch number and sends the batch.
+func (p *Publisher) commit(ctx context.Context, current *session, view *viewState, request commitRequest, applied func()) bool {
+	body, _ := json.Marshal(request)
+	p.mu.Lock()
+	p.used[current.generation+"/"+view.view.ID] = request.Batch
+	p.mu.Unlock()
 	view.mu.Lock()
-	view.state, view.reason, view.gap, view.slate = statePublishing, "", false, false
-	view.batch, view.last, view.initSent = commit.Batch, sent, initName
+	view.allocated = request.Batch
+	view.pending = &pendingCommit{batch: request.Batch, body: body, first: p.cfg.Now(), applied: applied}
 	view.mu.Unlock()
+	return p.reconcile(ctx, current, view)
+}
+
+// reconcile settles the view's pending batch and reports whether the view
+// is free for new work. An accepted batch is applied. A batch the relay
+// answers with a plain refusal is over. A batch with no answer is sent
+// again unchanged, which the relay treats as the same batch, and while it
+// is unsettled nothing else is committed for the view. If no answer comes
+// within MaxAge the publisher stops trying and cannot say whether the
+// relay holds it: the number stays used, the view is dropped, and the next
+// batch carries a higher number and a discontinuity, so the missing number
+// is visible to the relay instead of being papered over.
+func (p *Publisher) reconcile(ctx context.Context, current *session, view *viewState) bool {
+	view.mu.Lock()
+	pending := view.pending
+	view.mu.Unlock()
+	if pending == nil {
+		return true
+	}
+	if !p.active(current) {
+		return false
+	}
+	err := p.send(ctx, http.MethodPost, current.path("/views/"+view.view.ID+"/commit"), "application/json", pending.body, "", nil)
+	var answered relayError
+	switch {
+	case err == nil:
+		view.mu.Lock()
+		pending.applied()
+		view.batch, view.pending = pending.batch, nil
+		view.mu.Unlock()
+		return true
+	case terminal(err):
+		p.revoke(current, err)
+	case errors.As(err, &answered) && answered.status >= 400 && answered.status < 500:
+		view.mu.Lock()
+		view.pending = nil
+		view.mu.Unlock()
+		p.drop(view, "commit_rejected")
+		p.cfg.Log("view %s batch %d: %v", view.view.ID, pending.batch, err)
+	case p.cfg.Now().Sub(pending.first) > p.cfg.MaxAge:
+		view.mu.Lock()
+		view.pending = nil
+		view.mu.Unlock()
+		p.drop(view, "commit_unreconciled")
+		p.cfg.Log("view %s batch %d: no answer in %s; its number is not reused", view.view.ID, pending.batch, p.cfg.MaxAge)
+	}
+	return false
 }
 
 type relayError struct {
@@ -548,21 +624,27 @@ func (e relayError) Error() string { return fmt.Sprintf("relay answered %d %s", 
 
 // failed drops the view. A refusal of the credentials or of the generation
 // ends the whole run: the publisher never retries its way back in.
-func (p *Publisher) failed(view *viewState, err error) {
-	var refused relayError
-	if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
-		p.revoke(err)
+func (p *Publisher) failed(current *session, view *viewState, err error) {
+	if terminal(err) {
+		p.revoke(current, err)
 	}
 	p.drop(view, "upload_failed")
 	p.cfg.Log("view %s: %v", view.view.ID, err)
 }
 
-func (p *Publisher) revoke(err error) {
+// revoke ends the run whose request was refused, and only that run. The
+// refusal belongs to the session that sent the request: an answer that
+// arrives after a newer run has started latches the old run id and leaves
+// the newer session alone.
+func (p *Publisher) revoke(origin *session, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.session != nil {
-		p.latched = p.session.intent.RunID
-		p.goOffline("the relay refused run " + p.latched + ": " + err.Error())
+	run := origin.intent.RunID
+	p.latched[run] = true
+	if p.session == origin || p.session != nil && p.session.intent.RunID == run {
+		p.goOffline("the relay refused run " + run + ": " + err.Error())
+	} else {
+		p.cfg.Log("late refusal for ended run %s: %v", run, err)
 	}
 }
 
@@ -649,7 +731,7 @@ func (p *Publisher) open(ctx context.Context, intent Intent) (*session, error) {
 	err := p.send(ctx, http.MethodPost, "/v1/runs/"+intent.RunID+"/session", "application/json", body, "", &answer)
 	var refused relayError
 	if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
-		p.latched = intent.RunID
+		p.latched[intent.RunID] = true
 	}
 	if err != nil {
 		return nil, err
@@ -658,6 +740,10 @@ func (p *Publisher) open(ctx context.Context, intent Intent) (*session, error) {
 		return nil, errors.New("the relay returned no usable generation")
 	}
 	opened.generation = answer.Generation
+	for _, view := range opened.views {
+		view.allocated = p.used[opened.generation+"/"+view.view.ID]
+		view.batch = view.allocated
+	}
 	return opened, nil
 }
 
@@ -702,9 +788,8 @@ func (p *Publisher) Heartbeat(ctx context.Context) {
 	}
 	body, _ := json.Marshal(out)
 	err := p.send(ctx, http.MethodPost, current.path("/heartbeat"), "application/json", body, "", nil)
-	var refused relayError
-	if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
-		p.revoke(err)
+	if terminal(err) {
+		p.revoke(current, err)
 	} else if err != nil {
 		p.cfg.Log("heartbeat: %v", err)
 	}
