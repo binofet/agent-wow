@@ -159,13 +159,19 @@ function M.quest_objective(context, frame)
         return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
     end
     local p = ((context.observations.actions or {}).position) or {}
-    if not inside(p, data, 5) then
-        if frame.leadId and not frame.canceled then
-            frame.canceled = true
-            local _, wait = tasks.call(context, frame, "session.send_event",
-                {kind="command", value={task="cancel_task", id=frame.leadId}}, "leaving_objective_area")
-            return wait
-        end
+    if frame.regroupTo then  -- Its lead is already canceled: walk back to where everyone was seen.
+        local back = frame.regroupTo
+        frame.regroupTo, frame.leadId, frame.canceled = nil, nil, nil
+        frame.regroupedFrom = back.at or "rendezvous"
+        tasks.push(context, "travel", {mapId=back.mapId, x=back.x, y=back.y, z=back.z, questId=data.questId})
+        return
+    end
+    local phase, lead = nil, nil
+    if frame.leadId and not frame.canceled then phase, lead = lead_phase(context.observations, frame.leadId) end
+    -- A live lead owns its area and fights; chasing a creature past the edge
+    -- is part of that fight. Walk back in only when no lead is running.
+    local live = frame.leadId and not frame.canceled and not (phase and M.ENDED[phase])
+    if not live and not inside(p, data, 5) then
         frame.leadId, frame.canceled = nil, nil
         tasks.push(context, "travel", {mapId=data.mapId, x=data.x, y=data.y, z=data.z, questId=data.questId})
         return
@@ -179,8 +185,6 @@ function M.quest_objective(context, frame)
     if group.inGroup ~= true or not equal(group.leaderGuid, state.body.selfGuid) then
         return tasks.await(context, "not_party_leader")
     end
-    local phase, lead = nil, nil
-    if frame.leadId then phase, lead = lead_phase(context.observations, frame.leadId) end
     if not (phase == "waiting_for_party_readiness" and missing_members(lead)) then frame.missingSince = nil
     elseif not frame.missingSince then frame.missingSince = number(state.now) end
     local back, meet = context.memory.regroup, state.goal.params.rendezvous
@@ -189,19 +193,18 @@ function M.quest_objective(context, frame)
         back = {mapId=meet.mapId or 0, x=meet.x, y=meet.y, z=meet.z}  -- Nobody seen together yet: the party's meeting point.
     end
     if frame.missingSince and back and number(state.now) - frame.missingSince >= number(data.regroupSeconds or 45)
-       and inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=1000}, 0)
-       and not inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=15}, 0) then
+       and inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=1000}, 0) then
+        -- One trip per sighting: a dead, released or stuck member is not
+        -- found by walking back again to the same place.
+        if (back.at or "rendezvous") == frame.regroupedFrom
+           or inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=15}, 0) then
+            return tasks.await(context, "regroup_point_reached_members_missing")
+        end
         frame.canceled, frame.missingSince = true, nil
         frame.regroupTo = back
         local _, wait = tasks.call(context, frame, "session.send_event",
             {kind="command", value={task="cancel_task", id=frame.leadId}}, "regrouping_unseen_members")
         return wait
-    end
-    if frame.regroupTo then
-        local back = frame.regroupTo
-        frame.regroupTo, frame.leadId, frame.canceled = nil, nil, nil
-        tasks.push(context, "travel", {mapId=back.mapId, x=back.x, y=back.y, z=back.z, questId=data.questId})
-        return
     end
     local reissue = number(data.reissueSeconds) > 0 and data.reissueSeconds or 20
     if frame.leadId and not (phase and M.ENDED[phase] and number(state.now) - number(frame.sentAt) >= reissue) then
