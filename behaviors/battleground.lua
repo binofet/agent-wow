@@ -460,8 +460,14 @@ local function handler(context, frame)
         if d.pressKind == "port" and waited < again then return tasks.await(context, "entering_match") end
         return press("port", {bgTypeId = bgTypeId, arenaType = slot.arenaType or 0, enter = true}, "accepting_invitation")
     elseif status == "IN_PROGRESS" then
-        if not d.inMatch then d.inMatch, d.pressKind = true, nil end
         local board = bg.scoreboard
+        if not d.inMatch then
+            d.inMatch, d.pressKind = true, nil
+            -- A runner that arrives in a match already running (a restart) can
+            -- still see the previous match's ended board; it ends nothing here.
+            -- Live 13 Dec 23:26: 30 fresh runners left match 5 and got Deserter.
+            if type(board) == "table" and board.ended == true and d.leftBoard == nil then d.leftBoard = board.observedRevision end
+        end
         -- A scoreboard kept from the previous match must not end this one.
         if type(board) == "table" and board.known == true and board.ended == true and
            board.observedRevision ~= d.leftBoard then

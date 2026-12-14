@@ -97,6 +97,16 @@ class BattlegroundLifecycleTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'in_match')
         self.assertEqual(len(self.rpc.presses('leave')), 1)
 
+    def test_a_restarted_runner_does_not_leave_a_running_match_over_the_previous_board(self):
+        # Live 13 Dec 23:26: fresh runners in a running match saw the last match's ended board and left (Deserter).
+        self.rpc.set_slot('IN_PROGRESS')
+        self.rpc.board = dict(known=True, ended=True, winner=1, observedRevision='40')
+        runner = self.runner()
+        for _ in range(3): self.assertEqual(self.tick(runner)['phase'], 'in_match')
+        self.assertEqual(self.rpc.presses('leave'), [])
+        self.rpc.board = dict(known=True, ended=True, winner=0, observedRevision='41')  # this match ends
+        self.assertEqual(self.tick(runner)['phase'], 'leaving_finished_match')
+
     def test_max_matches_completes(self):
         runner = self.runner(maxMatches=1)
         self.tick(runner); self.rpc.set_slot('IN_PROGRESS'); self.tick(runner)
