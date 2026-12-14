@@ -138,7 +138,11 @@ func (s *Service) useConsumable(ctx context.Context, kind, sid string, self uint
 	valid := false
 	if kind == "drink" {
 		use, _ := m.manaDrink(s.view.w.GetSelf())
-		valid = use == spell
+		// kind="drink" carries PR 3's subclass 1/2/3 potion/elixir/flask presses
+		// alongside subclass-5 mana drinks. The Lua policy selects the item by the
+		// observed category; the realm resolves whether the press lands. This adds
+		// acceptance only - it never refuses a drink that was previously valid.
+		valid = use == spell || m.consumableUseSpell(spell)
 	} else {
 		food := m.foodBuff(s.view.w.GetSelf())
 		aura, valid = food.aura, food.useSpell == spell && food.aura != 0
