@@ -210,6 +210,23 @@ class ExpeditionTests(unittest.TestCase):
             runner.tick();self.assertIn('702',runner.data['memory']['accepted'])
             self.assertFalse(runner.data['memory'].get('completed'))
 
+    def test_expired_offer_refusal_requeries_giver_then_accepts_fresh_offer(self):
+        self.configured_pickup_goal();original=self.rpc.call;refused=[]
+        def call(method,params,timeout=5):
+            if method=='buddy-quests.accept' and not refused:
+                refused.append(params)
+                raise host.Error('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = '
+                                 'quest offer no longer matches this session, revision, NPC and quest')
+            return original(method,params,timeout)
+        self.rpc.call=call
+        with host.Store(self.folder) as store:
+            runner=self.runner(store);self.until(runner,lambda:bool(refused))
+            self.until(runner,lambda:self.rpc.accept_requested)
+            self.assertEqual(self.count('buddy-quests.offer'),2)
+            resolved=[r for r in runner.data['attempts'] if r.get('outcome')=='policy_observation_resolution']
+            self.assertEqual(resolved[-1]['resolution']['outcome'],'accept_refused_offer_expired_log_unchanged')
+            self.rpc.confirm_acceptance();self.until(runner,lambda:'702' in runner.data['memory'].get('accepted',{}))
+
     def test_rendezvous_uses_existing_verified_legs_and_records_arrival_without_objective_credit(self):
         self.configured_pickup_goal();self.rpc.quest['questLog'][0]={'questId':702}
         self.goal['params']['rendezvous']=dict(known=True,mapId=0,x=220,y=0,z=5)
