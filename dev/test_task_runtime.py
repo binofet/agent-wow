@@ -150,6 +150,20 @@ class BridgeDiagnosticsTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Error, 'positive_execution_budget_required'):
                 m.Bridge('/not/executed', '/unused', execution_ms=bad)
 
+    def test_bridge_timeout_defaults_to_six_seconds_and_is_configurable(self):
+        ok = subprocess.CompletedProcess([], 0, stdout=b'{}\n', stderr=b'')
+        with patch.object(m.subprocess, 'run', return_value=ok) as child:
+            m.Bridge('/not/executed', '/unused').evaluate('return {}', {})
+            self.assertEqual(child.call_args.kwargs['timeout'], 6)
+            m.Bridge('/not/executed', '/unused', call_timeout_seconds=30).evaluate('return {}', {})
+            self.assertEqual(child.call_args.kwargs['timeout'], 30)
+        with patch.object(m.subprocess, 'run', side_effect=subprocess.TimeoutExpired('luapolicy', 30)):
+            with self.assertRaisesRegex(m.Error, 'typed_bridge_unavailable'):
+                m.Bridge('/not/executed', '/unused', call_timeout_seconds=30).evaluate('return {}', {})
+        for bad in (0, -1, float('nan'), float('inf'), 601):
+            with self.assertRaisesRegex(m.Error, 'positive_bridge_timeout_required'):
+                m.Bridge('/not/executed', '/unused', call_timeout_seconds=bad)
+
     def test_execution_profile_is_opt_in_and_preserves_explicit_budgets(self):
         ok = subprocess.CompletedProcess([], 0, stdout=b'{}\n', stderr=b'')
         with patch.object(m.subprocess, 'run', return_value=ok) as child:
