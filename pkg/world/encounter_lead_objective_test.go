@@ -158,7 +158,7 @@ func TestLeaderObjectiveWaitsForVisibleGuardianWithUnknownAttackability(t *testi
 }
 
 func TestLeaderObjectiveBindsAnApproachToItsTarget(t *testing.T) {
-	for _, mode := range []string{"written", "checked_without_write", "transport_unknown"} {
+	for _, mode := range []string{"written", "checked_without_write", "transport_unknown", "ready_no_write"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			first, second := fallbackGUID(fallbackNPC), fallbackGUID(fallbackNPC+1)
@@ -173,7 +173,7 @@ func TestLeaderObjectiveBindsAnApproachToItsTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			phase := map[string]string{"written": "transport_written", "checked_without_write": "dispatch_unconfirmed_no_retry", "transport_unknown": "transport_unconfirmed_no_retry"}[mode]
+			phase := map[string]string{"written": "transport_written", "checked_without_write": "dispatch_unconfirmed_no_retry", "transport_unknown": "transport_unconfirmed_no_retry", "ready_no_write": "approach_ready_no_write"}[mode]
 			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
 				SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{
 					"policy_request_id": d.Output["actionRequestId"], "target_guid": first, "capability": "approach_target",

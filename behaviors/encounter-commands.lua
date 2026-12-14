@@ -849,6 +849,15 @@ local function on_event(event,current)
                     -- arrival, aim endpoint, swing or physical effect.
                     o.approach=o.selected
                     o.operation=nil
+                elseif op.kind=="approach_target" and outcome=="settled_unverified" and
+                       payload.phase=="approach_ready_no_write" and payload.transport_written==false and
+                       not payload.grpc_status and not payload.transport_outcome_unknown and not payload.correlation_ambiguous then
+                    -- The actuator found the body stationary and already in
+                    -- range, so it wrote nothing. Proceed to the swing.
+                    o.approach=o.selected
+                    if o.positionCheck then o.positionCheck.superseded=true end
+                    if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
+                    o.operation=nil
                 elseif op.kind=="approach_target" and type(op.approach)=="table" and known_unwritten_position_check(event.receipt) then
                     -- A no-packet native range/LOS check has no later effect receipt.
                     -- Keep its outcome; only fresh exact readiness may authorize a different action.
