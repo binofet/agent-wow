@@ -150,6 +150,23 @@ class BridgeDiagnosticsTests(unittest.TestCase):
             with self.assertRaisesRegex(m.Error, 'positive_execution_budget_required'):
                 m.Bridge('/not/executed', '/unused', execution_ms=bad)
 
+    def test_validation_of_the_same_request_runs_luapolicy_once(self):
+        ok = subprocess.CompletedProcess([], 0, stdout=b'{"a":1}\n', stderr=b'')
+        with patch.object(m.subprocess, 'run', return_value=ok) as child:
+            bridge = m.Bridge('/not/executed', '/unused')
+            first = bridge.validate('buddy-actions.status', {'a': 1})
+            first['a'] = 2
+            self.assertEqual(bridge.validate('buddy-actions.status', {'a': 1}), {'a': 1})
+            self.assertEqual(child.call_count, 1)
+            bridge.validate('buddy-actions.status', {'a': 3})
+            self.assertEqual(child.call_count, 2)
+        bad = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'rejected')
+        with patch.object(m.subprocess, 'run', return_value=bad) as child:
+            bridge = m.Bridge('/not/executed', '/unused')
+            for _ in range(2):
+                with self.assertRaises(m.Error): bridge.validate('buddy-actions.status', {})
+            self.assertEqual(child.call_count, 2)
+
     def test_bridge_timeout_defaults_to_six_seconds_and_is_configurable(self):
         ok = subprocess.CompletedProcess([], 0, stdout=b'{}\n', stderr=b'')
         with patch.object(m.subprocess, 'run', return_value=ok) as child:

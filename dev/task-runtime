@@ -340,7 +340,16 @@ class Bridge:
         return decoded(result.stdout)
 
     def describe(self): return self.call('describe')
-    def validate(self, method, params): return self.call('validate', params, method=method)
+    def validate(self, method, params):
+        # Validation is a pure function of (method, params) for this binary and
+        # module set; a tick re-validates the same constant reads many times, and
+        # each luapolicy process costs seconds on a loaded machine.
+        key = (method, packed(params, self.value_bytes))
+        cache = self.__dict__.setdefault('_validated', {})
+        if key not in cache:
+            if len(cache) >= 512: cache.clear()
+            cache[key] = packed(self.call('validate', params, method=method), self.value_bytes)
+        return decoded(cache[key])
     def evaluate(self, source, value, *, default_execution_profile=None):
         # A domain default never replaces the caller's explicit budget.
         return self.call('evaluate', value, source=source, default_execution_profile=default_execution_profile)
