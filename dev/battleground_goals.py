@@ -3,7 +3,7 @@
 
 The policy (behaviors/battleground.lua) takes everything class- and side-specific
 from its goal: healSpells, offenseSpells, route, capturePoint, captureTrigger,
-rallyPoint. This generator turns a roster row into that goal using two data tables
+rallyPoint, role, guardPoint. This generator turns a roster row into that goal using two data tables
 under dev/data/ (class_spells_level19.json, wsg_points.json) plus the recorded
 Warsong route. It is preparation only: nothing is sent to the realm here.
 
@@ -51,6 +51,47 @@ def load_route():
     return route
 
 
+def is_healer(row, spells):
+    """True when the row's class has at least one level-19 heal spell in the table."""
+    known = spells.get(row.get('class'))
+    return bool(known and known.get('heal'))
+
+
+def assign_roles(rows, spells):
+    """Deterministic per-faction role plan for the generated goals.
+
+    Per faction, in roster order: the first healer-class row anchors the defenders
+    (so every faction's three defenders include a healer); the remaining defender
+    slots are then filled in roster order up to 3, and the escort slots up to 2 from
+    the rows not already defending; every other row is an attacker. Returns
+    {name: role} with role in defender/escort/attacker. This is the reproducible
+    offline plan; the live runner keeps its own hand-tuned name map.
+    """
+    roles = {}
+    for faction in ('alliance', 'horde'):
+        fr = [r for r in rows if r.get('faction') == faction]
+        defender, escort = [], []
+        for i, r in enumerate(fr):
+            if is_healer(r, spells):
+                defender.append(i)
+                break
+        for i in range(len(fr)):
+            if len(defender) >= 3:
+                break
+            if i not in defender:
+                defender.append(i)
+        for i in range(len(fr)):
+            if len(escort) >= 2:
+                break
+            if i not in defender and i not in escort:
+                escort.append(i)
+        dset, eset = set(defender), set(escort)
+        for i, r in enumerate(fr):
+            name = r.get('name') or r.get('account')
+            roles[name] = 'defender' if i in dset else ('escort' if i in eset else 'attacker')
+    return roles
+
+
 def world(gameObjectEntry=None, creatureEntry=None):
     params = {}
     if gameObjectEntry is not None:
@@ -61,7 +102,7 @@ def world(gameObjectEntry=None, creatureEntry=None):
                 select=['requestedGameObjects', 'requestedCreatures'])
 
 
-def build(row, spells, wsg, route, missing):
+def build(row, spells, wsg, route, missing, role=None):
     """One goal dict for a roster row. Records every value it could not fill."""
     cls = row.get('class')
     faction = row.get('faction')
@@ -82,9 +123,11 @@ def build(row, spells, wsg, route, missing):
     if not offense:
         missing.append('%s: class %r has no level-19 offense spell in the table' % (name, cls))
 
-    params = dict(bgTypeId=2, offenseSpells=offense, healSpells=heal)
+    params = dict(bgTypeId=2, offenseSpells=offense, healSpells=heal, role=role or 'attacker')
     if flag.get('capturePoint'):
         params['capturePoint'] = flag['capturePoint']
+        # Defenders hold their own flag room; guardPoint is the own capture point.
+        params['guardPoint'] = flag['capturePoint']
     else:
         missing.append('%s: no capture point for faction %r' % (name, faction))
     if trigger is not None:
@@ -128,10 +171,12 @@ def main(argv=None):
 
     if args.one:
         rows = json.loads(Path(args.roster).read_text())['rows'] if args.roster else []
+        roles = assign_roles(rows, spells)
         for row in rows:
             if row.get('name') == args.one:
                 missing = []
-                goal = build(row, spells, wsg, route, missing)
+                goal = build(row, spells, wsg, route, missing,
+                             role=roles.get(row.get('name') or row.get('account')))
                 print(json.dumps(goal, indent=2))
                 for m in missing:
                     print('MISSING: ' + m, file=sys.stderr)
@@ -142,12 +187,14 @@ def main(argv=None):
     if not args.roster or not args.out:
         ap.error('--roster and --out are required (or use --print NAME)')
     rows = json.loads(Path(args.roster).read_text())['rows']
+    roles = assign_roles(rows, spells)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     all_missing = []
     for row in rows:
         missing = []
-        goal = build(row, spells, wsg, route, missing)
+        goal = build(row, spells, wsg, route, missing,
+                     role=roles.get(row.get('name') or row.get('account')))
         all_missing.extend(missing)
         name = (row.get('name') or row.get('account')).lower()
         (out / (name + '.goal.json')).write_text(json.dumps(goal) + '\n')
