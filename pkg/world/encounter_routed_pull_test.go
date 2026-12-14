@@ -94,7 +94,7 @@ func advanceRangedPose(t *testing.T, o *actionsv1.EncounterObservationResponse, 
 	t.Helper()
 	a := d.Output["action"].(map[string]any)
 	self := o.Players["4"]
-	if a["capability"] != "move_body" || a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 200 {
+	if a["capability"] != "move_body" || a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 2500 {
 		t.Fatal("route bypassed bounded physical writer", a)
 	}
 	angle := float64(self.Orientation) + a["bearingRadians"].(float64)
@@ -397,7 +397,7 @@ func settleRangedBodyPhase(t *testing.T, p *fallbackPolicyTest, d behavior.Decis
 // 14 yd from its anchor for minutes.
 func TestRangedPullStepEndedEarlyIsSettledByObservedProgress(t *testing.T) {
 	p, o := outboundRoutedPull(t)
-	prepareRangedRoute(t, p, o, straightRangedRoute(o, 14))
+	prepareRangedRoute(t, p, o, straightRangedRoute(o, 40)) // longer than one held key press
 	d := pullAction(t, p, o, "move_body")
 	advanceRangedPose(t, o, d, false)
 	settleRangedBodyPhase(t, p, d, "body_or_authoritative_position_changed")

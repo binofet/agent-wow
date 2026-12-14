@@ -428,6 +428,23 @@ class SpectatorPackageTest(unittest.TestCase):
                               "captureScreenshot = true", config)
         self.assertEqual((template / "WTF/Config.wtf").read_text(), 'SET gxResolution "1280x720"\n')
 
+    def test_startup_waits_scale_for_a_loaded_machine(self):
+        recorder = self.run_launcher("Mira", "127.0.0.42")
+        self.assertEqual(recorder["args"].startup_wait_scale, 3)
+        clock = [100.0]
+        recorder["wait_for"].__globals__["check_stop"] = lambda logfile: None
+        with patch.object(recorder["time"], "monotonic", lambda: clock[0]), \
+                patch.object(recorder["time"], "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            started = clock[0]
+            with self.assertRaisesRegex(RuntimeError, "fixture slow start"):
+                recorder["wait_for"](lambda: False, 30, "fixture slow start")
+            self.assertGreaterEqual(clock[0] - started, 90)
+            ready = iter([False] * 200 + [True])
+            recorder["wait_for"](lambda: next(ready), 30, "fixture slow start")
+        for bad in ("0.5", "21"):
+            with self.assertRaises(SystemExit):
+                self.run_launcher("Mira", "127.0.0.42", "--startup-wait-scale", bad)
+
     def test_desktop_recording_preserves_caller_x_and_pins_window_helper(self):
         recorder = self.run_launcher("Mira", "127.0.0.42", "--record-desktop", "--audio", "game",
                                      "--record-fps", "12", display="desktop")

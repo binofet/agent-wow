@@ -25,6 +25,10 @@ import (
 // The optional parent lease permits this one normal body input while retaining
 // its exact already-admitted idle custody. It does not acquire, renew, release
 // or call the generic idle guard while its own physical movement is active.
+// One forward input may hold the key this long. A human runs a straight leg
+// with one key press; 500 ms made every pull walk a series of taps.
+const maxBodyInputMs = 2500
+
 func (s *Service) bodyIdleLeaseCurrentLocked(r *actionsv1.BodyMovementRequest, now time.Time) bool {
 	b := s.idleInteraction
 	return r.IdleToken != "" && !s.closed && s.sessionID == r.SessionId && s.selfGUID == r.SelfGuid &&
@@ -45,7 +49,7 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 	}
 	if r.GetLanding() == "" || backpedal {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second+time.Duration(r.GetDurationMs())*time.Millisecond)
 		defer cancel()
 	} else if r.Landing != "ground_or_water" && r.Landing != "follow_water" || r.Landing == "follow_water" && (r.Jump || r.IdleToken != "") {
 		return nil, status.Error(codes.InvalidArgument, "unknown or incompatible body landing mode")
@@ -53,7 +57,7 @@ func (s *Service) MoveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 || r.GetSequenceId() == 0 ||
 		len(r.GetIdleToken()) > 128 ||
 		math.IsNaN(float64(r.BearingRadians)) || math.IsInf(float64(r.BearingRadians), 0) || math.Abs(float64(r.BearingRadians)) > math.Pi+.001 ||
-		!r.Jump && (r.DurationMs == 0 || r.DurationMs > 500) {
+		!r.Jump && (r.DurationMs == 0 || r.DurationMs > maxBodyInputMs) {
 		return nil, status.Error(codes.InvalidArgument, "current body, visit, sequence and bounded relative input required")
 	}
 	r = proto.Clone(r).(*actionsv1.BodyMovementRequest)
