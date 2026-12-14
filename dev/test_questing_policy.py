@@ -1,0 +1,190 @@
+"""Questing objective hunting on the actual Go Lua bridge with a fake public-client endpoint."""
+import copy
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec); loader.exec_module(module)
+    return module
+
+
+expedition_test = load('questing_expedition_fixture', ROOT / 'dev/test_expedition_policy.py')
+host, BINARY = expedition_test.host, expedition_test.BINARY
+bundle = load('questing_bundle_tested', ROOT / 'dev/questing-bundle')
+
+
+class Endpoint(expedition_test.Endpoint):
+    def __init__(self):
+        super().__init__()
+        self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
+        self.events, self.lead_phase, self.readiness, self.visible_below = [], 'waiting_for_objective_candidates', None, 50
+
+    def call(self, method, params, timeout=5):
+        if method == 'buddy-quests.journal':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, questLogRevision=self.quest['questLogRevision'], entries=[dict(questId=7, templateKnown=True,
+                targets=[dict(kind='CREATURE', targetId=6, requiredCount=10), dict(kind='ITEM', targetId=50432, requiredCount=8)])])
+        if method == 'buddy-party.state':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid,
+                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]))
+        if method == 'buddy-world.snapshot':
+            value = super().call(method, params, timeout)
+            # The follower stays behind: visible only until the leader leaves x < 50.
+            value['nearbyPlayers'] = [dict(guid='88', present=True)] if self.pose['x'] < self.visible_below else []
+            return value
+        if method == 'buddy-actions.encounter_observation':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0)
+        if method == 'session.policy_state':
+            self.calls.append((method, copy.deepcopy(params)))
+            assert params == dict(sessionId=self.sid, characterGuid=self.guid)
+            lead = self.events[-1]['value'] if self.events else {}
+            report = dict(id=lead.get('id'), phase=self.lead_phase)
+            if self.readiness: report['partyReadiness'] = copy.deepcopy(self.readiness)
+            return dict(generation='1', fault='', latestDecision=dict(leadObjective=report))
+        if method == 'session.send_event':
+            self.calls.append((method, copy.deepcopy(params)))
+            self.events.append(copy.deepcopy(params))
+            return dict(queued=True)
+        return super().call(method, params, timeout)
+
+
+@unittest.skipUnless(BINARY, 'set BUDDY_LUAPOLICY_TEST_BINARY to the compiled local bridge')
+class QuestingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name).resolve()
+        self.source = self.folder / 'questing.lua'
+        self.source.write_text(bundle.compose())
+        self.rpc = Endpoint()
+        self.bridge = host.Bridge(BINARY, ROOT / 'modules', execution_ms=1000)  # Runs as dev/task-runtime --execution-ms 1000.
+        self.goal = bundle.goal('questing-test', dict(targetQuestIds=[7], handIns=[], pickups=[], rendezvous={'known': False},
+            objectives=[dict(questId=7, mapId=0, x=100, y=0, z=5, radiusYards=30)]))
+
+    def runner(self, store):
+        return host.Runner(store, self.bridge, self.rpc, 87, self.rpc.sid, self.goal, self.source,
+                           ROOT / 'behaviors/task-stack.lua', rpc_timeout=35, reward_policy=ROOT / 'behaviors/quest-rewards.lua')
+
+    def until(self, runner, predicate, limit=20, pause=0.0):
+        for _ in range(limit):
+            runner.tick(); time.sleep(pause)  # pause lets wall-clock waits such as regroupSeconds elapse.
+            if predicate(): return
+        self.fail(str(host.status(runner.data)))
+
+    def test_travels_into_area_then_leads_journal_creatures_and_cancels_when_complete(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (100, 0))  # Arrived through expedition travel.
+            event = self.rpc.events[0]
+            # The runtime binds identity; Lua supplies only the command.
+            self.assertEqual((event['sessionId'], event['characterGuid'], event['kind']), (self.rpc.sid, '87', 'command'))
+            lead = event['value']
+            self.assertEqual((lead['task'], lead['entries'], lead['visitId'], lead['groupGuid'], lead['radiusYards']),
+                             ('lead_objective', [6], '5', '900', 30))
+            self.assertEqual(lead['anchor'], dict(x=100, y=0, z=5))
+            for _ in range(3): runner.tick()
+            self.assertEqual(len(self.rpc.events), 1)  # A live, not ended lead is not reissued.
+            self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=lead['id']))
+
+    def test_ended_lead_is_reissued_with_a_new_id(self):
+        self.goal['params']['objectives'][0]['reissueSeconds'] = 5
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'observed_guardians_defeated_pylon_unverified'
+            runner.data['memory']['stack'][-1]['sentAt'] -= 10
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertNotEqual(self.rpc.events[1]['value']['id'], self.rpc.events[0]['value']['id'])
+            self.assertEqual(self.rpc.events[1]['value']['task'], 'lead_objective')
+
+    def test_lead_blocked_on_unseen_member_walks_back_to_where_all_were_seen(self):
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.assertEqual(self.rpc.pose['x'], 100)
+            for _ in range(2): runner.tick()
+            self.assertEqual(len(self.rpc.events), 1)  # Readiness waits on its own; no regroup yet.
+            self.rpc.lead_phase = 'waiting_for_party_readiness'
+            self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+            self.until(runner, lambda: self.rpc.pose['x'] < 50, limit=40, pause=0.1)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=self.rpc.events[0]['value']['id']))
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (10, 0))  # Last place the leader saw every member.
+
+    def test_without_any_sighting_the_known_rendezvous_is_the_regroup_point(self):
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)
+        self.rpc.visible_below = -1000  # Never seen together since this runner started.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'waiting_for_party_readiness'
+            self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+            self.until(runner, lambda: self.rpc.pose['x'] < 50, limit=40, pause=0.1)
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (40, 0))
+
+    def test_live_lead_chasing_past_the_edge_is_not_canceled(self):
+        self.goal['params']['objectives'][0]['reissueSeconds'] = 5
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'defending_current_encounter'
+            self.rpc.pose.update(x=160, revision=str(int(self.rpc.pose['revision']) + 1))  # Chased a creature out.
+            for _ in range(3): runner.tick()
+            self.assertEqual(len(self.rpc.events), 1)
+            self.assertEqual(self.rpc.pose['x'], 160)  # No walk back while the lead fights.
+            self.rpc.lead_phase = 'canceled'
+            runner.data['memory']['stack'][-1]['sentAt'] -= 10
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.pose['x'], 100)  # Ended lead: walk back in, then lead again.
+            self.assertEqual(self.rpc.events[1]['value']['task'], 'lead_objective')
+
+    def test_live_lead_waiting_outside_its_area_walks_in_and_keeps_the_lead(self):
+        # Live, a lead reported leader_outside_authorized_objective_area and
+        # the runner waited instead of walking the last few yards in.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'waiting_for_objective_area'
+            self.rpc.pose.update(x=160, revision=str(int(self.rpc.pose['revision']) + 1))
+            self.until(runner, lambda: self.rpc.pose['x'] == 100, limit=20, pause=0.1)
+            self.assertEqual(len(self.rpc.events), 1)  # Same lead: not canceled or reissued.
+
+    def test_one_regroup_trip_per_sighting_then_a_distinct_phase(self):
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)
+        self.rpc.visible_below = -1000  # The missing member is never seen again (dead, released, stuck).
+        self.rpc.lead_phase = 'waiting_for_party_readiness'
+        self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.pose['x'] == 40, limit=40, pause=0.1)  # The one trip.
+            self.until(runner, lambda: runner.data['phase'] == 'regroup_point_reached_members_missing', limit=40, pause=0.1)
+            self.assertEqual(self.rpc.pose['x'], 100)  # Back in the area, leading, not walking back again.
+            for _ in range(3): runner.tick()
+            self.assertEqual(self.rpc.pose['x'], 100)
+            self.assertEqual(sum(e['value']['task'] == 'cancel_task' for e in self.rpc.events), 1)
+
+    def test_runtime_refuses_foreign_identity_or_non_command_events(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for params in (dict(kind='command', value={}, sessionId='other'), dict(kind='move', value={}), dict(kind='command', value=[])):
+                with self.assertRaises(host.Error): runner.session_params('session.send_event', params)
+            with self.assertRaises(host.Error): runner.session_params('session.policy_state', dict(characterGuid='1'))
+
+
+if __name__ == '__main__':
+    unittest.main()

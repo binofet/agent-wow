@@ -310,8 +310,9 @@ class BattlegroundGoalsTests(unittest.TestCase):
                                  '%s defender pressed a game object: %s' % (fixture['name'], phases))
                 self.assertNotIn('taking_enemy_flag', phases)
                 self.assertNotIn('taking_dropped_enemy_flag', phases)
-                self.assertIn('guarding_flag_room', phases,
-                              '%s defender did not hold the room: %s' % (fixture['name'], phases))
+                # Holding the room is standing at the stand or patrolling it (PR 732).
+                self.assertTrue({'guarding_flag_room', 'patrolling_flag_room'} & set(phases),
+                                '%s defender did not hold the room: %s' % (fixture['name'], phases))
 
     def test_an_escort_goal_follows_its_carrier(self):
         # One representative per unique (class, faction) escort profile, per the

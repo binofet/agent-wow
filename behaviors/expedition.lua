@@ -464,6 +464,9 @@ handlers.followup=function(context,frame)
         if out or not near then return out end
         frame.stage="offer"
     end
+    if frame.stage=="offer" and not frame.waiting and number(frame.expiredOffers)>3 then
+        return defer_child(context,frame,"quest_offer_expired_before_accept")
+    end
     if frame.stage=="offer" then
         local _,query=tasks.call(context,frame,"buddy-quests.offer",{sessionId=context.state.body.sessionId,npcGuid=frame.guid},
                                 "querying_observed_followup_giver")
@@ -650,6 +653,21 @@ local function abandoned_navigation_revision(context,frame,row)
     return p.revision
 end
 
+-- The quest module checks an offer before it writes anything, so this exact
+-- refusal is a definite no-op. With the own log unchanged since the accept and
+-- no acceptance for that offer, settle it and query the giver again.
+local STALE_OFFER="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = quest offer no longer matches this session, revision, NPC and quest"
+local function stale_offer_refusal(context,frame,row)
+    if row.effect~="mutation" or row.error~=STALE_OFFER then return nil end
+    local q,log=journal(context)
+    local binding=frame.binding or {}
+    if not q or log[tostring(frame.data.questId)] or not binding.baselineLogRevision
+       or not equal(q.questLogRevision,binding.baselineLogRevision) then return nil end
+    local a=q.lastAcceptance or {}
+    if equal(a.questId,frame.data.questId) and equal(a.offerRevision,binding.offerRevision) then return nil end
+    return q.questLogRevision
+end
+
 local function decide(state)
     if #(state.pending or {})>0 then
         local memory=state.memory or {}
@@ -678,6 +696,12 @@ local function decide(state)
             if receipt then
                 frame.stage="receipt"
                 return tasks.resolve(context,frame,"quests","lastAcceptance.confirmedLogRevision",receipt.confirmedLogRevision,"acceptance_in_own_log_observed")
+            end
+            local unchanged=(frame.kind=="followup" or frame.kind=="pickup") and frame.waiting.method=="buddy-quests.accept"
+                and stale_offer_refusal(context,frame,row)
+            if unchanged then
+                frame.stage="offer";frame.binding=nil;frame.expiredOffers=number(frame.expiredOffers)+1
+                return tasks.resolve(context,frame,"quests","questLogRevision",unchanged,"accept_refused_offer_expired_log_unchanged")
             end
         end
         return {memory=memory,phase="blocked_on_ambiguous_call",done=false}

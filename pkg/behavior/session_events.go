@@ -143,12 +143,10 @@ func prepareTimedEvent(event Event, valueBytes int, clock *ClockReading) (queued
 	// Include the largest possible sequence in the budget before taking the
 	// ingress lock. JSON round-tripping detaches buffers supplied by the host.
 	body["sequence"] = "18446744073709551615"
-	if err := validateSessionInput(body, valueBytes); err != nil {
-		return queuedEvent{}, fmt.Errorf("invalid behavior event: %w", err)
-	}
-	raw, err := json.Marshal(body)
+	// One encoding serves both the byte bound and the detached copy.
+	raw, err := encodeSessionInput(body, valueBytes)
 	if err != nil {
-		return queuedEvent{}, err
+		return queuedEvent{}, fmt.Errorf("invalid behavior event: %w", err)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()

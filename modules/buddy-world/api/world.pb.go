@@ -3131,8 +3131,18 @@ type SnapshotRequest struct {
 	// Retain the existing Nixwick client lookup contract during consolidation.
 	// Both nonzero filters must match actual observed fields.
 	CreatureFactionTemplate uint32 `protobuf:"varint,5,opt,name=creature_faction_template,json=creatureFactionTemplate,proto3" json:"creature_faction_template,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// More exact-entry filters, combined with the single fields above. Each
+	// list holds at most 16 nonzero entries; each entry keeps its own nearest 32
+	// matches. The faction filter applies to every creature entry.
+	CreatureEntries   []uint32 `protobuf:"varint,6,rep,packed,name=creature_entries,json=creatureEntries,proto3" json:"creature_entries,omitempty"`
+	GameObjectEntries []uint32 `protobuf:"varint,7,rep,packed,name=game_object_entries,json=gameObjectEntries,proto3" json:"game_object_entries,omitempty"`
+	// true builds and returns only the requested lookups (requested_creature,
+	// requested_creatures, requested_game_objects, nearby_gathering_objects),
+	// visit_revision and the packet counters. Every other field stays empty,
+	// which does not mean unknown: ask without it for the full snapshot.
+	RequestedOnly bool `protobuf:"varint,8,opt,name=requested_only,json=requestedOnly,proto3" json:"requested_only,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SnapshotRequest) Reset() {
@@ -3198,6 +3208,27 @@ func (x *SnapshotRequest) GetCreatureFactionTemplate() uint32 {
 		return x.CreatureFactionTemplate
 	}
 	return 0
+}
+
+func (x *SnapshotRequest) GetCreatureEntries() []uint32 {
+	if x != nil {
+		return x.CreatureEntries
+	}
+	return nil
+}
+
+func (x *SnapshotRequest) GetGameObjectEntries() []uint32 {
+	if x != nil {
+		return x.GameObjectEntries
+	}
+	return nil
+}
+
+func (x *SnapshotRequest) GetRequestedOnly() bool {
+	if x != nil {
+		return x.RequestedOnly
+	}
+	return false
 }
 
 // A successful client movement write, supplied by the movement controller.
@@ -7259,13 +7290,16 @@ const file_modules_buddy_world_world_proto_rawDesc = "" +
 	"\n" +
 	"durability\x18\x06 \x01(\rR\n" +
 	"durability\x12%\n" +
-	"\x0emax_durability\x18\a \x01(\rR\rmaxDurability\"\x81\x02\n" +
+	"\x0emax_durability\x18\a \x01(\rR\rmaxDurability\"\x83\x03\n" +
 	"\x0fSnapshotRequest\x12#\n" +
 	"\rcreature_guid\x18\x01 \x01(\x04R\fcreatureGuid\x12%\n" +
 	"\x0ecreature_entry\x18\x02 \x01(\rR\rcreatureEntry\x12*\n" +
 	"\x11game_object_entry\x18\x03 \x01(\rR\x0fgameObjectEntry\x12:\n" +
 	"\x19include_gathering_objects\x18\x04 \x01(\bR\x17includeGatheringObjects\x12:\n" +
-	"\x19creature_faction_template\x18\x05 \x01(\rR\x17creatureFactionTemplate\"\x83\x02\n" +
+	"\x19creature_faction_template\x18\x05 \x01(\rR\x17creatureFactionTemplate\x12)\n" +
+	"\x10creature_entries\x18\x06 \x03(\rR\x0fcreatureEntries\x12.\n" +
+	"\x13game_object_entries\x18\a \x03(\rR\x11gameObjectEntries\x12%\n" +
+	"\x0erequested_only\x18\b \x01(\bR\rrequestedOnly\"\x83\x02\n" +
 	"\x15ClientMovementRequest\x12\x1b\n" +
 	"\tself_guid\x18\x01 \x01(\x04R\bselfGuid\x12\x15\n" +
 	"\x06map_id\x18\x02 \x01(\rR\x05mapId\x128\n" +

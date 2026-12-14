@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -462,8 +463,20 @@ func (b *liveBuddy) transfer(ctx context.Context, world *worldWire, next liveFra
 	return b.createSelf(world, next, sequence)
 }
 
+// worldportWait is how long the viewer may take to load the next map. Loading
+// takes about 35 s at most on an idle machine and several times that on a
+// loaded one, where a recorder runs at low priority beside many clients.
+// WB_OBSERVER_LOAD_WAIT_SCALE (1-20, default 3) multiplies it.
+func worldportWait(getenv func(string) string) time.Duration {
+	scale := 3.0
+	if value, err := strconv.ParseFloat(getenv("WB_OBSERVER_LOAD_WAIT_SCALE"), 64); err == nil && value >= 1 && value <= 20 {
+		scale = value
+	}
+	return time.Duration(scale * float64(35*time.Second))
+}
+
 func (world *worldWire) waitForWorldport(ctx context.Context) error {
-	wait := time.NewTimer(35 * time.Second)
+	wait := time.NewTimer(worldportWait(os.Getenv))
 	defer wait.Stop()
 	select {
 	case <-ctx.Done():

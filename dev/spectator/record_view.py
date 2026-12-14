@@ -898,7 +898,9 @@ def record_gpu(env):
         # The maintained addon settles its startup camera for four seconds.
         checkpoint_after = time.monotonic_ns() + 4_000_000_000
         def framed():
-            checkpoint = gpu.checkpoint(checkpoint_after, decode_env)
+            # Decoding one frame in software takes seconds when the recorder
+            # runs at low priority on a loaded machine.
+            checkpoint = gpu.checkpoint(checkpoint_after, decode_env, decode_seconds=5 * args.startup_wait_scale)
             if checkpoint:
                 active["framingCheckpoint"] = checkpoint
             return checkpoint

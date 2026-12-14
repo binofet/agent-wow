@@ -227,6 +227,56 @@ local function observe_objective(o,obs)
     end
 end
 
+-- An UNKNOWN approach stays in custody: its receipt is never erased, guessed
+-- or replayed. It must not hold the objective forever, though. Once the body
+-- is observed stopped with no approach in progress over several fresh
+-- observations, the receipt moves to historical custody and the objective
+-- chooses again; any later approach is a new press with a new request id.
+local UNKNOWN_APPROACH_STOPPED_OBSERVATIONS=3
+local function settle_unknown_approach(o,obs)
+    local op=o and o.operation
+    local last=o and o.lastReceipt
+    -- State saved before op.unknown existed still holds the same UNKNOWN as lastReceipt.
+    local unknown=op and (op.unknown or type(last)=="table" and last.outcome=="unknown" and
+        guid(op.actionId) and last.action_id==op.actionId and last)
+    if not op or op.kind~="approach_target" or not unknown then return end
+    local self=(obs.players or {})[obs.selfGuid]
+    local move=obs.targetMovement or {}
+    -- Another session or visit cannot be running this press. In the same
+    -- one, an approach that did run ends in position at its target.
+    local scope=obs.sessionId==o.sessionId and obs.visitId==o.visitId
+    local idle=self and self.movementKnown==true and self.moving~=true and
+        (not scope or move.phase=="stopped" or move.phase=="awaiting_movement_decision" or
+         guid(move.visitId) and move.visitId~=o.visitId or
+         move.phase=="in_position" and move.targetGuid==o.selected and move.visitId==o.visitId)
+    if not idle then op.stoppedSeen,op.stoppedAt=nil,nil;return end
+    if op.stoppedAt==state.sequence then return end
+    op.stoppedAt,op.stoppedSeen=state.sequence,(op.stoppedSeen or 0)+1
+    if op.stoppedSeen<UNKNOWN_APPROACH_STOPPED_OBSERVATIONS then return end
+    -- Keep the newest 8 (no table library in the policy sandbox).
+    local rows={}
+    for _,row in ipairs(o.unknownApproach or {}) do rows[#rows+1]=row end
+    rows[#rows+1]={requestId=op.id,actionId=op.actionId,receipt=unknown}
+    local kept={}
+    for i=math.max(1,#rows-7),#rows do kept[#kept+1]=rows[i] end
+    o.unknownApproach=kept
+    o.operation=nil
+end
+
+-- State saved before approach_ready_no_write was handled keeps that settled
+-- receipt only as lastReceipt for the open approach; finish it the same way.
+local function settle_saved_ready_approach(o)
+    local op,last=o and o.operation,o and o.lastReceipt
+    local p=type(last)=="table" and last.payload
+    if not op or op.kind~="approach_target" or not guid(op.actionId) or type(last)~="table" or last.action_id~=op.actionId or
+       last.outcome~="settled_unverified" or type(p)~="table" or p.phase~="approach_ready_no_write" or
+       p.transport_written~=false or p.grpc_status or p.transport_outcome_unknown or p.correlation_ambiguous then return end
+    o.approach=o.selected
+    if o.positionCheck then o.positionCheck.superseded=true end
+    if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
+    o.operation=nil
+end
+
 local function confirmed_swing(o)
     local receipt=o.meleeStart or o.lastReceipt
     if type(receipt)~="table" or type(receipt.payload)~="table" then return end
@@ -563,6 +613,14 @@ end
 
 -- Only an untouched automatic future choice may yield to the maintained
 -- queue. Entered aim/approach/shot and its UNKNOWN receipt keep their owner.
+-- The lead's authored entries are the leader's explicit request for those
+-- creatures: an observed, undefeated one inside the area may enter the queue
+-- even when its faction is not hostile to us (neutral quest wolves, kobolds).
+local function objective_authorized(id)
+    local o=state.leadObjective
+    return o~=nil and not o.ended and o.observed[id]~=nil and not o.defeated[id]
+end
+
 local function patrol_area(obs)
     local o=state.leadObjective
     local group=(obs.party or {}).group
@@ -779,6 +837,7 @@ local function on_event(event,current)
             outcome=="not_dispatched" and payload.admissionRejected and payload.transport_written==false) then
             op.actionId=event.receipt.action_id
             o.lastReceipt=event.receipt
+            if outcome=="unknown" and op.kind=="approach_target" then op.unknown=event.receipt end
             if o.pullSpellId and op.kind=="approach_target" and not payload.grpc_status and not payload.reconciliationRequired and
                outcome=="settled_unverified" and
                (payload.phase=="transport_written" and payload.transport_written==true or
@@ -808,6 +867,15 @@ local function on_event(event,current)
                     -- arrival, aim endpoint, swing or physical effect.
                     o.approach=o.selected
                     o.operation=nil
+                elseif op.kind=="approach_target" and outcome=="settled_unverified" and
+                       payload.phase=="approach_ready_no_write" and payload.transport_written==false and
+                       not payload.grpc_status and not payload.transport_outcome_unknown and not payload.correlation_ambiguous then
+                    -- The actuator found the body stationary and already in
+                    -- range, so it wrote nothing. Proceed to the swing.
+                    o.approach=o.selected
+                    if o.positionCheck then o.positionCheck.superseded=true end
+                    if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
+                    o.operation=nil
                 elseif op.kind=="approach_target" and type(op.approach)=="table" and known_unwritten_position_check(event.receipt) then
                     -- A no-packet native range/LOS check has no later effect receipt.
                     -- Keep its outcome; only fresh exact readiness may authorize a different action.
@@ -817,6 +885,16 @@ local function on_event(event,current)
                     o.operation=nil
                 elseif outcome=="not_dispatched" or outcome=="failed" then
                     continue_refused_pull(o,op,event.receipt)
+                end
+            end
+        else
+            -- A late result for an already settled UNKNOWN approach is kept
+            -- with that historical record, never applied to a newer press.
+            for _,lead in ipairs({state.leadObjective or false,state.priorLead or false}) do
+                for _,row in ipairs(lead and lead.unknownApproach or {}) do
+                    if row.actionId==event.receipt.action_id and #(row.late or {})<4 then
+                        row.late=row.late or {};row.late[#row.late+1]=event.receipt
+                    end
                 end
             end
         end
@@ -912,6 +990,9 @@ local function on_event(event,current)
         if state.leadObjective and state.leadObjective.ended=="pull_refused" and not state.leadObjective.operation then
             continue_refused_pull(state.leadObjective,nil,state.leadObjective.lastReceipt)
         end
+        settle_unknown_approach(state.leadObjective,obs)
+        settle_unknown_approach(state.priorLead,obs)
+        settle_saved_ready_approach(state.leadObjective)
         if state.leadObjective and not state.leadObjective.ended then
             observe_objective(state.leadObjective,obs)
             observe_refused_ranged_lane(state.leadObjective,obs)
@@ -1699,6 +1780,9 @@ local function valid_saved_objective(o,seen)
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
+        (o.unknownApproach==nil or type(o.unknownApproach)=="table" and #o.unknownApproach<=8 and
+            (function() for _,row in ipairs(o.unknownApproach) do
+                if type(row)~="table" or type(row.requestId)~="string" then return false end end return true end)()) and
         (o.operation==nil or o.selected and type(o.operation)=="table" and
             type(o.operation.id)=="string" and type(o.operation.kind)=="string")
 end
@@ -2687,7 +2771,7 @@ local function commit_banish(selected)
     end
 end
 
-return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,patrol_first=patrol_first,patrol_area=patrol_area,
+return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,objective_authorized=objective_authorized,patrol_first=patrol_first,patrol_area=patrol_area,
         engage_status=engage_status,
         boss_script_status=function() return boss_script_status(state.bossScript) end,
         explicit_control=function(proposed) return proposed~=nil and proposed==explicit_control_proposal end,

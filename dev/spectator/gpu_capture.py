@@ -401,7 +401,7 @@ class GpuCapture:
             result["error"] = self.error
         return result
 
-    def checkpoint(self, earliest_monotonic_ns, env):
+    def checkpoint(self, earliest_monotonic_ns, env, decode_seconds=5):
         self.poll()
         if self.error:
             raise RuntimeError(self.error)
@@ -415,7 +415,7 @@ class GpuCapture:
             image = Path(directory) / "frame.jpg"
             command = [self.ffmpeg, "-n", "-v", "error", "-nostdin", "-hwaccel", "none", "-i", str(self.output),
                        "-an", "-vf", f"select=eq(n\\,{frame[0] - 1})", "-frames:v", "1", str(image)]
-            process = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            process = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=decode_seconds)
             if process.returncode or not image.is_file() or image.stat().st_size == 0:
                 return None
             checkpoint = self.work / "framing-checkpoint.jpg"

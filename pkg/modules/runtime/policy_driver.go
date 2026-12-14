@@ -2,7 +2,6 @@ package modrt
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -12,11 +11,17 @@ import (
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var policyPhase = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 const policyObservationInterval = 250 * time.Millisecond
+
+// policyDecisionReadLimit bounds the decision feed's read; context feeds keep
+// one interval and fall back to an unavailable record.
+const policyDecisionReadLimit = 4 * policyObservationInterval
 
 type policyFeed struct {
 	phase, method string
@@ -235,7 +240,17 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 			// A context read gets one observation interval, not a chain of
 			// thirty-second waits ahead of current combat. Capture on return,
 			// before batching/backpressure, and never re-date cached facts.
-			read, cancel := context.WithTimeout(context.WithValue(ctx, policyObservationReadKey{}, true), policyObservationInterval)
+			// The decision read gets a few intervals: on a starved host a
+			// late answer is kept, which is cheaper than discarding the whole
+			// cycle and reading it again. Its clock is read by CaptureEvent
+			// below, after the answer arrived, never at the read's start, so
+			// Lua sees the answer's true age.
+			// The next cycle waits for this one, so reads never overlap.
+			limit := policyObservationInterval
+			if i == len(feeds)-1 {
+				limit = policyDecisionReadLimit
+			}
+			read, cancel := context.WithTimeout(context.WithValue(ctx, policyObservationReadKey{}, true), limit)
 			defer cancel()
 			observed, err := p.manager.readPolicyObservation(read, sid, feed.method)
 			if err != nil && i < len(feeds)-1 && ctx.Err() == nil {
@@ -362,18 +377,20 @@ func (p *SessionPolicy) enqueueCapturedObservation(ctx context.Context, event be
 }
 
 func (m *Manager) readPolicyObservation(ctx context.Context, sid, method string) (map[string]any, error) {
-	body, err := m.invokeJSON(ctx, method, nil, true)
+	answer, types, err := m.invokeMessage(ctx, method, nil, true)
 	if err != nil {
 		return nil, err
 	}
 	if method == inventoryModule+".rolls" {
-		if err := m.reconcileRollReceipts(sid, body); err != nil {
+		if err := m.reconcileRollReceipts(sid, answer); err != nil {
 			return nil, err
 		}
 	}
-	var observed map[string]any
-	if err := json.Unmarshal(body, &observed); err != nil {
-		return nil, err
+	// The same map the protojson text would decode to, without the text.
+	observed, err := observationValue(answer.ProtoReflect(), types)
+	if err != nil {
+		name, alias, _ := strings.Cut(method, ".")
+		return nil, &CallError{Code: -32000, Module: name, Method: alias, Err: status.Error(codes.Internal, err.Error())}
 	}
 	if observed["sessionId"] != sid {
 		return nil, fmt.Errorf("policy observation %q did not identify the current session", method)

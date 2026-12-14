@@ -4,9 +4,13 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	lua "github.com/yuin/gopher-lua"
 )
+
+// lastStandaloneChunk is the most recently compiled standalone source.
+var lastStandaloneChunk atomic.Pointer[policy]
 
 // EvaluateSourceContext performs one stateless evaluation. Compilation remains
 // source-bounded; the existing cumulative execution budget covers the complete
@@ -33,9 +37,19 @@ func EvaluateSourceContext(ctx context.Context, source string, input map[string]
 	}
 	L := newVM()
 	defer L.Close()
-	fn, err := L.Load(strings.NewReader(source), "policy")
-	if err != nil {
-		return nil, fmt.Errorf("invalid behavior policy: %w", err)
+	// A long-lived bridge (luapolicy serve) evaluates the same source every
+	// tick. Reuse its compiled code, as sessions do; the sandbox, the
+	// initialization and the decision are still fresh for every call.
+	revision := sourceRevision(source)
+	var fn *lua.LFunction
+	if compiled := lastStandaloneChunk.Load(); compiled != nil && compiled.revision == revision {
+		fn = L.NewFunctionFromProto(compiled.proto)
+	} else {
+		fn, err = L.Load(strings.NewReader(source), "policy")
+		if err != nil {
+			return nil, fmt.Errorf("invalid behavior policy: %w", err)
+		}
+		lastStandaloneChunk.Store(&policy{revision: revision, proto: fn.Proto})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
