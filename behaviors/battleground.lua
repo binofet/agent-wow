@@ -236,6 +236,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- Dead: release once per death, then ask the graveyard spirit guide.
     local recovery = type(enc.recovery) == "table" and enc.recovery or {}
     if me.alive == false then
+        d.gatherSince, d.raidCommitted = nil, nil -- a respawned raider gathers again
         local ghost = math.floor(num(me.playerFlags, 0) / 16) % 2 == 1 or recovery.ghostObserved == true
         if not ghost then
             if recovery.deathEpoch == nil then return tasks.await(context, "dead_waiting_for_death_epoch") end

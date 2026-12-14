@@ -403,6 +403,20 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('raiding_enemy_base', phases)
         self.assertIn(300, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
 
+    def test_a_raider_that_died_gathers_again_after_respawn(self):
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.players['98'] = body(98, x=5.)
+        self.rpc.players['99'] = body(99, x=-5.)
+        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.), raidGroup=3)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('raiding_enemy_base', phases)
+        del self.rpc.players['98']; del self.rpc.players['99']
+        self.rpc.players['97'].update(alive=False, health=0)
+        self.tick(runner)
+        self.rpc.players['97'].update(alive=True, health=1000, x=0.)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('gathering_raid', phases)
+
     def test_a_raider_alone_goes_in_after_gather_seconds(self):
         self.rpc.world_states = {'2339': 2}
         runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.),
