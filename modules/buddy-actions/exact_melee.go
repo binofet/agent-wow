@@ -31,9 +31,15 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	if err := ctx.Err(); err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
+	// The attached policy host identifies its operation with a token so the
+	// outcome can be reported back on its callback. A Lua runner outside the
+	// client (dev/task-runtime) calls this public RPC without one and reads the
+	// outcome from the returned and later observed state instead; the realm's
+	// attack replies settle the operation either way. A malformed token is
+	// still refused.
 	token, supplied := modcb.IncomingPolicySpell(ctx)
 	var tokenBytes [32]byte
-	if n, err := hex.Decode(tokenBytes[:], []byte(token)); !supplied || err != nil || n != len(tokenBytes) || hex.EncodeToString(tokenBytes[:]) != token {
+	if n, err := hex.Decode(tokenBytes[:], []byte(token)); supplied && (err != nil || n != len(tokenBytes) || hex.EncodeToString(tokenBytes[:]) != token) {
 		return nil, status.Error(codes.PermissionDenied, "authenticated policy melee operation required")
 	}
 
@@ -69,7 +75,12 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	} else if !r.Stop && !s.exactMeleeStartObservedLocked(w, target) {
 		return nil, status.Error(codes.FailedPrecondition, "living controllable caster and selected current attackable creature required")
 	}
-	if !s.admitsPolicyEncounterLocked(ctx, w) {
+	// Like cast_spell (healingVisitCurrentLocked): a caller that claims no
+	// host encounter (no token, no encounter visit) is an external Lua runner
+	// and needs only the current visit; the attached host keeps its own check.
+	external := !supplied && modcb.IncomingPolicyEncounterVisit(ctx) == 0
+	if external && s.encounterVisit.revision != 0 && !s.matchesCurrentEncounterVisitLocked(w) ||
+		!external && !s.admitsPolicyEncounterLocked(ctx, w) {
 		return nil, status.Error(codes.FailedPrecondition, "active Lua owner for the current encounter required")
 	}
 	if err := ctx.Err(); err != nil {
