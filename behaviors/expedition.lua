@@ -340,6 +340,21 @@ handlers.travel=function(context,frame)
     end
 end
 
+-- Optional member mode: act only on an observed giver within this many yards,
+-- so a party member hands in and picks up beside whoever leads (AI or human)
+-- and never walks off alone to a distant giver.
+local function near_limit(context)
+    local yards=context.state.goal.params.nearbyGiverYards
+    if yards==nil then return nil end
+    assert(type(yards)=="number" and yards>=5 and yards<=60,"bounded nearbyGiverYards required")
+    return yards
+end
+local function giver_near(context,entry)
+    local yards=near_limit(context)
+    if not yards then return true end
+    local near,p=giver(context,entry),position(context)
+    return near~=nil and p~=nil and near.distanceKnown==true and distance(p,near.creature)<=yards
+end
 local function locate(context,frame)
     if frame.waiting and frame.waiting.method=="buddy-quests.discover" then
         local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
@@ -355,6 +370,9 @@ local function locate(context,frame)
     if near and p and near.canInteract and near.distanceKnown and distance(p,near.creature)<=4
        and frame.discoveryAt and context.state.now-frame.discoveryAt<=10 then
         frame.guid=near.creature.guid;return near,nil
+    end
+    if near_limit(context) and not giver_near(context,frame.data.npcEntry) then
+        return nil,defer_child(context,frame,"giver_not_near")
     end
     local to=near and near.creature or frame.data
     if near then to={mapId=to.mapId or 0,x=number(to.x),y=number(to.y),z=number(to.z)} end
@@ -562,13 +580,33 @@ handlers.journal_sync=function(context,frame)
                 x=row.x,y=row.y,z=row.z});return
         end
     end
+    -- Member mode sees givers only through a fresh read-only discovery.
+    if near_limit(context) then
+        local wanted=frame.waiting and frame.waiting.method=="buddy-quests.discover"
+        if not wanted and number(context.state.now)-number(context.memory.discoveredAt)>=10 then
+            for _,row in ipairs(params.handIns or {}) do
+                local own=log[tostring(row.questId)]
+                if own and own.complete and not own.failed and not deferred(context,"hand_in",row.questId) then wanted=true end
+            end
+            for _,row in ipairs(params.pickups or {}) do
+                if contains(params.targetQuestIds,row.questId) and not log[tostring(row.questId)]
+                   and not deferred(context,"pickup",row.questId) then wanted=true end
+            end
+        end
+        if wanted then
+            local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_nearby_givers")
+            if out then return out end
+            context.memory.discoveredAt=context.state.now
+            return tasks.await(context,"nearby_givers_discovered")
+        end
+    end
     local cooling=false
     for _,priority in ipairs({true,false}) do
         for _,row in ipairs(params.handIns or {}) do
             local own=log[tostring(row.questId)]
             if own and own.complete and not own.failed then
                 if deferred(context,"hand_in",row.questId) then cooling=true
-                elseif contains(params.initialHandInQuestIds,row.questId)==priority then
+                elseif contains(params.initialHandInQuestIds,row.questId)==priority and giver_near(context,row.npcEntry) then
                     tasks.push(context,"hand_in",row);return
                 end
             end
@@ -589,7 +627,7 @@ handlers.journal_sync=function(context,frame)
             and type(row.npcEntry)=="number" and row.npcEntry>0 and row.npcEntry%1==0,"configured quest/giver required")
         if contains(params.targetQuestIds,row.questId) and not log[tostring(row.questId)] then
             if deferred(context,"pickup",row.questId) or deferred(context,"followup",row.questId) then cooling=true
-            else tasks.push(context,"pickup",row);return end
+            elseif giver_near(context,row.npcEntry) then tasks.push(context,"pickup",row);return end
         end
     end
     context.memory.remaining={}

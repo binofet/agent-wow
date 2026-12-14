@@ -168,6 +168,23 @@ class ExpeditionTests(unittest.TestCase):
             self.assertFalse(runner.data['memory'].get('completed'));self.assertFalse(runner.data['done'])
             self.assertEqual(self.count('buddy-quests.accept'),1)
 
+    def test_member_mode_acts_only_on_a_discovered_giver_within_range(self):
+        # A party member picks up beside whoever leads and never walks off to
+        # a distant giver; it learns givers only by read-only discovery.
+        self.configured_pickup_goal();self.goal['params']['nearbyGiverYards']=20
+        self.rpc.giver_x=200;self.rpc.discover()
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            for _ in range(6): runner.tick()
+            for method in ('buddy-actions.acquire_interaction','buddy-actions.travel_to','buddy-actions.plan_route_leg',
+                           'buddy-quests.offer','buddy-quests.accept'):
+                self.assertEqual(self.count(method),0,method)
+            self.assertLessEqual(self.count('buddy-quests.discover'),2)
+            self.assertFalse(runner.data['done'])
+            self.rpc.giver_x=20;runner.data['memory']['discoveredAt']=0
+            self.until(runner,lambda:self.rpc.accept_requested)
+            self.assertEqual(next(p for name,p in self.rpc.calls if name=='buddy-quests.accept')['questId'],702)
+
     def test_configured_target_already_present_is_not_accepted_again_or_marked_complete(self):
         self.configured_pickup_goal();self.rpc.quest['questLog'][0]={'questId':702}
         self.goal['params']['pickups'].append(dict(questId=704,npcEntry=1234,mapId=0,x=10,y=0,z=5))
