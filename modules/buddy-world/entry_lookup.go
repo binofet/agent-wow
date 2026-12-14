@@ -27,7 +27,8 @@ func (s *observations) gameObjectSnapshot(p *observed, now time.Time) *worldv1.G
 
 // appendRequested adds the present creatures and game objects whose entry is
 // in the requested sets, nearest first, at most 32 for each entry. An empty
-// creature set with a faction filter asks for every creature of that faction.
+// creature set with a faction filter asks for the nearest 32 creatures of that
+// faction in all.
 func (s *observations) appendRequested(r *worldv1.SnapshotResponse, now time.Time, creatureEntries, objectEntries []uint32, faction uint32) {
 	if len(creatureEntries) != 0 || faction != 0 {
 		for _, p := range s.creatures {
@@ -41,7 +42,13 @@ func (s *observations) appendRequested(r *worldv1.SnapshotResponse, now time.Tim
 			r.RequestedCreatures = append(r.RequestedCreatures, creatureSnapshot(p, s, now))
 		}
 		s.sortDiscoveryCreatures(r.RequestedCreatures, false, true)
-		r.RequestedCreatures = nearestPerEntry(r.RequestedCreatures, func(c *worldv1.CreatureState) uint32 { return c.Entry })
+		if len(creatureEntries) == 0 {
+			// Faction only: any number of entries can match, so keep the
+			// nearest 32 in all, as before.
+			r.RequestedCreatures = r.RequestedCreatures[:min(len(r.RequestedCreatures), 32)]
+		} else {
+			r.RequestedCreatures = nearestPerEntry(r.RequestedCreatures, func(c *worldv1.CreatureState) uint32 { return c.Entry })
+		}
 	}
 	if len(objectEntries) != 0 {
 		for _, p := range s.gameObjects {

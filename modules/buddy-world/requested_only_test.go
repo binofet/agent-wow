@@ -93,6 +93,17 @@ func TestEntryListsKeepNearest32PerEntryAndValidate(t *testing.T) {
 	if counts[186234] != 32 || counts[179830] != 1 {
 		t.Fatal(counts)
 	}
+	// Faction only, 40 creatures of 40 different entries: still 32 in all.
+	for i := uint64(1); i <= 40; i++ {
+		fields := npcFields(0)
+		fields[3] = 2000 + uint32(i)
+		fields[0x37] = 35
+		packet(t, s, opcode.SMSGUpdateObject, objectFixture(uint64(0xf130000000000000)|uint64(2000+i)<<24|i, 3, fields))
+	}
+	byFaction, err := s.Snapshot(context.Background(), &worldv1.SnapshotRequest{CreatureFactionTemplate: 35, RequestedOnly: true})
+	if err != nil || len(byFaction.RequestedCreatures) != 32 {
+		t.Fatal(len(byFaction.GetRequestedCreatures()), err)
+	}
 	tooMany := make([]uint32, 17)
 	for i := range tooMany {
 		tooMany[i] = uint32(i + 1)
