@@ -38,7 +38,7 @@ func main() {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
-  stream-publisher run --intent FILE --live-root DIR --ingest URL --token-file FILE [--status http://127.0.0.1:8790/api/status]
+  stream-publisher run --intent FILE --live-root DIR --ingest URL --token-file FILE [--slate DIR] [--status http://127.0.0.1:8790/api/status]
   stream-publisher check --intent FILE
 `)
 	os.Exit(2)
@@ -85,7 +85,16 @@ func run(args []string) {
 	flags.IntVar(&cfg.MaxBacklog, "max-backlog", 4, "segments a view may fall behind before it is dropped")
 	megabits := flags.Float64("max-view-mbps", 6, "drop a view whose segments exceed this bitrate; 0 disables")
 	flags.DurationVar(&cfg.Rejoin, "rejoin", 30*time.Second, "how long a dropped view stays out")
+	slateDirectory := flags.String("slate", "", "directory of the pre-encoded slate sent in place of a view that may not be shown")
 	flags.Parse(args)
+	if *slateDirectory != "" {
+		slate, err := LoadSlate(*slateDirectory)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		cfg.Slate = slate
+	}
 	cfg.MaxViewBitrate = *megabits * 1e6
 	if cfg.IntentPath == "" || cfg.LiveRoot == "" || cfg.IngestURL == "" || *tokenFile == "" {
 		usage()

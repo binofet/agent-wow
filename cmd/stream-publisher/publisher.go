@@ -38,6 +38,8 @@ type Config struct {
 	Rejoin         time.Duration // how long a dropped view stays out
 	MaxViewBitrate float64       // bits per second; 0 disables the check
 
+	Slate *Slate // sent in place of a view that may not be shown; nil sends nothing
+
 	Client *http.Client
 	Now    func() time.Time
 	Log    func(format string, args ...any)
@@ -108,6 +110,11 @@ type sourceRow struct {
 	Tap   struct {
 		State string `json:"state"`
 		Audio bool   `json:"audio"`
+		// PublicSafe is a proposed director field, not an existing one: the
+		// director would set it only while the recorder attests that the
+		// view is in the world under the public-safe capture profile. Until
+		// it exists and is true, live media of the view is never sent.
+		PublicSafe bool `json:"publicSafe"`
 	} `json:"tap"`
 }
 
@@ -133,6 +140,12 @@ type viewState struct {
 	initSent    string
 	gap         bool // the next batch does not continue the previous one
 	until       time.Time
+
+	slate         bool // the last batch committed was slate
+	slateNext     time.Time
+	slateIndex    int
+	slateSent     map[string]bool
+	slateMismatch bool
 }
 
 type session struct {
@@ -240,6 +253,7 @@ func (p *Publisher) Tick(ctx context.Context) {
 		go func(view *viewState) {
 			defer p.steps.Done()
 			p.step(ctx, current, view, row, found)
+			p.slateStep(ctx, current, view, filepath.Join(p.cfg.LiveRoot, filepath.Base(view.view.Source)))
 			view.mu.Lock()
 			view.busy = false
 			view.mu.Unlock()
@@ -307,6 +321,7 @@ type commitRequest struct {
 	SchemaVersion int               `json:"schemaVersion"`
 	Batch         uint64            `json:"batch"`
 	Discontinuity bool              `json:"discontinuity"`
+	Slate         bool              `json:"slate"`
 	Priority      int               `json:"priority"`
 	Init          committedObject   `json:"init"`
 	Segments      []committedObject `json:"segments"`
@@ -336,6 +351,9 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		return
 	case !row.Live || row.Tap.State != "live":
 		reset(stateWaiting, "source_not_live")
+		return
+	case !row.Tap.PublicSafe:
+		reset(stateRefused, "not_verified_public_safe")
 		return
 	}
 	directory := filepath.Join(p.cfg.LiveRoot, row.Name)
@@ -445,7 +463,7 @@ func (p *Publisher) step(ctx context.Context, current *session, view *viewState,
 		return
 	}
 	view.mu.Lock()
-	view.state, view.reason, view.gap = statePublishing, "", false
+	view.state, view.reason, view.gap, view.slate = statePublishing, "", false, false
 	view.batch, view.last, view.initSent = commit.Batch, pending[len(pending)-1].Sequence, initName
 	view.mu.Unlock()
 }
@@ -575,6 +593,7 @@ func (p *Publisher) open(ctx context.Context, intent Intent) (*session, error) {
 type beatView struct {
 	ID       string `json:"id"`
 	State    string `json:"state"`
+	Slate    bool   `json:"slate"`
 	Reason   string `json:"reason,omitempty"`
 	Priority int    `json:"priority"`
 	Batch    uint64 `json:"batch"`
@@ -596,7 +615,7 @@ func (p *Publisher) snapshot() (*session, beat) {
 	out := beat{SchemaVersion: 1, Sequence: p.session.heartbeat}
 	for _, view := range p.session.views {
 		view.mu.Lock()
-		out.Views = append(out.Views, beatView{ID: view.view.ID, State: view.state, Reason: view.reason,
+		out.Views = append(out.Views, beatView{ID: view.view.ID, State: view.state, Slate: view.slate, Reason: view.reason,
 			Priority: view.priority, Batch: view.batch})
 		view.mu.Unlock()
 	}

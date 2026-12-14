@@ -38,9 +38,15 @@ func u32(values ...uint32) []byte {
 }
 
 func track(id uint32, handler string) []byte {
+	return sizedTrack(id, handler, 1920, 1080)
+}
+
+func sizedTrack(id uint32, handler string, width, height uint16) []byte {
+	entry := append(make([]byte, 24), byte(width>>8), byte(width), byte(height>>8), byte(height))
 	return mp4box("trak",
 		mp4box("tkhd", u32(0, 0, 0, id, 0)),
-		mp4box("mdia", mp4box("hdlr", u32(0, 0), []byte(handler), u32(0, 0, 0))))
+		mp4box("mdia", mp4box("hdlr", u32(0, 0), []byte(handler), u32(0, 0, 0)),
+			mp4box("minf", mp4box("stbl", mp4box("stsd", u32(0, 1), mp4box("avc1", entry))))))
 }
 
 func initSegment(tracks ...[]byte) []byte {
@@ -71,6 +77,7 @@ type fixture struct {
 	status       string
 	relayHits    []string
 	bodies       map[string][]byte
+	commitBodies [][]byte
 	relayStatus  int
 	publisher    *Publisher
 }
@@ -94,6 +101,9 @@ func newFixture(t *testing.T) *fixture {
 		}
 		f.relayHits = append(f.relayHits, r.Method+" "+r.URL.Path)
 		f.bodies[r.Method+" "+r.URL.Path] = body
+		if strings.HasSuffix(r.URL.Path, "/commit") {
+			f.commitBodies = append(f.commitBodies, body)
+		}
 		if f.relayStatus != 0 {
 			w.WriteHeader(f.relayStatus)
 			return
@@ -132,13 +142,15 @@ func (f *fixture) writeIntent(run string, expires time.Time) {
 
 // setStatus serves a director status with private fields that must never
 // reach the relay.
-func (f *fixture) setStatus(audio bool) {
+func (f *fixture) setStatus(audio bool) { f.setSafe(audio, true) }
+
+func (f *fixture) setSafe(audio, safe bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.status = fmt.Sprintf(`{"rulesFile":"/secret/rules.lua","streams":[
 		{"name":"Arlen","port":8611,"live":true,"score":42.4,"reason":"private reason","clipFile":"/secret/clip.mp4",
-		 "tap":{"state":"live","spool":"/secret/spool","audio":%v,"epoch":3}},
-		{"name":"Other","port":8612,"live":true,"score":99,"tap":{"state":"live","audio":false,"epoch":1}}]}`, audio)
+		 "tap":{"state":"live","spool":"/secret/spool","audio":%v,"epoch":3,"publicSafe":%v}},
+		{"name":"Other","port":8612,"live":true,"score":99,"tap":{"state":"live","audio":false,"epoch":1}}]}`, audio, safe)
 }
 
 // media writes a live directory holding segments first..last of epoch 3.
