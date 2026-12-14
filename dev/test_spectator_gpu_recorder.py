@@ -387,6 +387,22 @@ class OffscreenRecorderTest(unittest.TestCase):
             result = gpu.checkpoint(3000 * 1000, {})
         self.assertEqual(result["sequence"], 8)
 
+    def test_checkpoint_decode_wait_follows_the_startup_scale(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        gpu.origin = {"originMonotonicUs": 1000}
+        gpu.recent.append((8, 2000))
+        timeouts = []
+        def decode(argv, **options):
+            timeouts.append(options["timeout"])
+            Path(argv[-1]).write_bytes(b"synthetic JPEG")
+            return SimpleNamespace(returncode=0)
+        with patch.object(gpu, "poll"), patch("spectator.gpu_capture.subprocess.run", side_effect=decode):
+            gpu.checkpoint(3000 * 1000, {})
+            gpu.checkpoint(3000 * 1000, {}, decode_seconds=15)
+        self.assertEqual(timeouts, [5, 15])
+        source = (Path(__file__).parent / "spectator" / "record_view.py").read_text()
+        self.assertIn("decode_seconds=5 * args.startup_wait_scale", source)
+
     def test_fenced_synthetic_input_uses_regular_stdin_and_retires_exited_helpers(self):
         (self.root / "proton.log").write_text("WB_GPU_FRAME sequence=30 monotonic_us=1\n")
         log = self.root / "observer.log"
