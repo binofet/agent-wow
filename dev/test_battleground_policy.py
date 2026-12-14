@@ -261,6 +261,17 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
 
+    def test_a_route_step_the_body_already_stands_on_is_skipped(self):
+        # Live 13 Dec: in the flag room the last two route points are 2.7 yards apart.
+        # The carrier's next step was the point it stood on; the walk "arrived" at once
+        # and the carrier never left the room. The step now skips such points.
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.short_walk = True
+        runner = self.runner(route=[dict(x=x, y=0., z=0.) for x in (0., 2.7, 45., 90.)],
+                             capturePoint=dict(x=120., y=0., z=0.), captureTrigger=3647)
+        for _ in range(3): self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {45})
+
     def test_a_refused_walk_is_asked_again_after_a_pause_not_every_tick(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
         self.rpc.refuse_walk = True
@@ -296,8 +307,29 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.tick(runner)
         self.assertEqual(len(self.rpc.did('press_area_trigger')), 2)
         self.assertEqual(self.rpc.did('use_game_object'), [])
+        # A carrier in combat away from home keeps walking home (it no longer waits out the fight).
         self.rpc.players['97']['inCombat'] = True; self.rpc.players['97']['x'] = 0.
-        self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
+        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+
+    def test_out_of_reach_the_enemy_flag_carrier_is_chased_before_a_nearer_enemy(self):
+        # Live 13 Dec: both flags out, nobody went after the enemy carrier, no capture could count.
+        self.rpc.hostile = {'201': body(201, x=60.), '202': body(202, x=150.)}
+        self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('chasing_flag_carrier', phases)
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {150})
+
+    def test_a_flag_carrier_in_combat_keeps_walking_home_and_casts_nothing(self):
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.short_walk = True  # the walk is accepted but the body has not arrived yet
+        runner = self.runner(capturePoint=dict(x=-60., y=0., z=0.), captureTrigger=3647)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'carrying_flag_home'})
+        self.assertEqual(self.rpc.did('cast_spell'), [])
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {-60})
 
     def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
         self.rpc.hostile = {'201': body(201, x=20.)}

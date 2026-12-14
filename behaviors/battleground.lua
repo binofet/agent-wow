@@ -124,7 +124,11 @@ local function choose_enemy(enc, me, p, carriers)
         local enemy = enc.hostilePlayers[guid]
         local distance = living(enemy) and range(me, enemy)
         if distance then
-            if not nearest or distance < nearest.distance then nearest = {guid = guid, unit = enemy, distance = distance} end
+            -- An enemy flag carrier is the one worth closing on, however far: killing it returns our flag.
+            local carrier = carriers[guid] == true
+            if not nearest or (carrier and not nearest.carrier) or (carrier == nearest.carrier and distance < nearest.distance) then
+                nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier}
+            end
             local spell = pick_spell(enc, p.offenseSpells, distance)
             if spell then
                 local score = (carriers[guid] and 0 or 10) + (fraction(enemy) or 1)
@@ -199,7 +203,17 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 if not on then
                     to = route[near]                          -- join the route first
                 elseif near ~= far then
-                    to = route[near + (far > near and 1 or -1)] -- one verified step along it
+                    -- One verified step along it, skipping points this body already
+                    -- stands on: a step that close counts as arrived and never moves it.
+                    local dir, onYards = far > near and 1 or -1, num(p.onRouteYards, t.onRouteYards)
+                    local i = near + dir
+                    while i ~= far do
+                        local r = route[i]
+                        local d = range(here, {positionKnown = true, x = r.x, y = r.y, z = r.z})
+                        if not d or d > onYards then break end
+                        i = i + dir
+                    end
+                    to = route[i]
                 end                                           -- at the last point: straight to the target
             end
         end
@@ -251,15 +265,21 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, visitId = enc.visitId,
             spellId = spell, targets = {mask = 2, objectGuid = guid}}, phase)
     end
-    local heal = choose_heal(enc, me, p, t)
-    if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
     local carriers = flag_carriers(enc)
-    local enemy, nearest = choose_enemy(enc, me, p, carriers)
-    if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
-
-    -- Objectives. Walking is this policy's own choice to make only out of combat.
-    if me.inCombat == true then return tasks.await(context, "in_combat_nothing_in_reach") end
     local carrying = carriers[selfGuid] == true
+    -- A flag carrier does not stop to fight or heal: it keeps walking home, in
+    -- combat or not (live 13 Dec: carriers stood still in every brawl).
+    local nearest
+    if not carrying then
+        local heal = choose_heal(enc, me, p, t)
+        if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
+        local enemy
+        enemy, nearest = choose_enemy(enc, me, p, carriers)
+        if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
+    end
+
+    -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
+    if me.inCombat == true and not carrying then return tasks.await(context, "in_combat_nothing_in_reach") end
     local goals = {{"ownFlagDropped", "returning_own_flag"}}
     if not carrying then
         goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}
@@ -291,7 +311,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
     end
-    if nearest then return walk(nearest.unit, "closing_on_enemy") end
+    if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
     if type(p.rallyPoint) == "table" then
         local point = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "moving_to_rally_point") end
