@@ -75,7 +75,12 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	} else if !r.Stop && !s.exactMeleeStartObservedLocked(w, target) {
 		return nil, status.Error(codes.FailedPrecondition, "living controllable caster and selected current attackable creature required")
 	}
-	if !s.admitsPolicyEncounterLocked(ctx, w) {
+	// Like cast_spell (healingVisitCurrentLocked): a caller that claims no
+	// host encounter (no token, no encounter visit) is an external Lua runner
+	// and needs only the current visit; the attached host keeps its own check.
+	external := !supplied && modcb.IncomingPolicyEncounterVisit(ctx) == 0
+	if external && s.encounterVisit.revision != 0 && !s.matchesCurrentEncounterVisitLocked(w) ||
+		!external && !s.admitsPolicyEncounterLocked(ctx, w) {
 		return nil, status.Error(codes.FailedPrecondition, "active Lua owner for the current encounter required")
 	}
 	if err := ctx.Err(); err != nil {

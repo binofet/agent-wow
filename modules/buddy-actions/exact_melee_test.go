@@ -256,3 +256,19 @@ func TestExactMeleeStartsForAnExternalLuaRunnerWithoutToken(t *testing.T) {
 		t.Fatalf("untokened stop = %v, %v, packets %v", st, err, f.packets)
 	}
 }
+
+// Live 14 Dec, match 6: on an encounter-host profile every untokened runner
+// press was refused "active Lua owner for the current encounter required".
+func TestExactMeleeExternalRunnerOnEncounterHostProfile(t *testing.T) {
+	s, f, request, _ := exactMeleeFixture(t)
+	if err := s.UseHostEncounterWriter(testEncounterKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Melee(encounterHostContext(strings.Repeat("c", 64), request.VisitId), request); status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
+		t.Fatal("a caller claiming the host encounter with a wrong key was admitted", err, f.packets)
+	}
+	st, err := s.Melee(context.Background(), request)
+	if err != nil || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGAttackswing || !st.GetLastMeleeOperation().GetTransportWritten() {
+		t.Fatalf("external runner start on host profile = %v, %v, packets %v", st, err, f.packets)
+	}
+}
