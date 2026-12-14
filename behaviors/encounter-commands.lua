@@ -235,7 +235,11 @@ end
 local UNKNOWN_APPROACH_STOPPED_OBSERVATIONS=3
 local function settle_unknown_approach(o,obs)
     local op=o and o.operation
-    if not op or op.kind~="approach_target" or not op.unknown then return end
+    local last=o and o.lastReceipt
+    -- State saved before op.unknown existed still holds the same UNKNOWN as lastReceipt.
+    local unknown=op and (op.unknown or type(last)=="table" and last.outcome=="unknown" and
+        guid(op.actionId) and last.action_id==op.actionId and last)
+    if not op or op.kind~="approach_target" or not unknown then return end
     local self=(obs.players or {})[obs.selfGuid]
     local move=obs.targetMovement or {}
     local idle=self and self.movementKnown==true and self.moving~=true and
@@ -245,7 +249,7 @@ local function settle_unknown_approach(o,obs)
     op.stoppedAt,op.stoppedSeen=state.sequence,(op.stoppedSeen or 0)+1
     if op.stoppedSeen<UNKNOWN_APPROACH_STOPPED_OBSERVATIONS then return end
     o.unknownApproach=o.unknownApproach or {}
-    o.unknownApproach[#o.unknownApproach+1]={requestId=op.id,actionId=op.actionId,receipt=op.unknown}
+    o.unknownApproach[#o.unknownApproach+1]={requestId=op.id,actionId=op.actionId,receipt=unknown}
     if #o.unknownApproach>8 then table.remove(o.unknownApproach,1) end
     o.operation=nil
 end
