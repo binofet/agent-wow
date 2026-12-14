@@ -124,7 +124,11 @@ local function choose_enemy(enc, me, p, carriers)
         local enemy = enc.hostilePlayers[guid]
         local distance = living(enemy) and range(me, enemy)
         if distance then
-            if not nearest or distance < nearest.distance then nearest = {guid = guid, unit = enemy, distance = distance} end
+            -- An enemy flag carrier is the one worth closing on, however far: killing it returns our flag.
+            local carrier = carriers[guid] == true
+            if not nearest or (carrier and not nearest.carrier) or (carrier == nearest.carrier and distance < nearest.distance) then
+                nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier}
+            end
             local spell = pick_spell(enc, p.offenseSpells, distance)
             if spell then
                 local score = (carriers[guid] and 0 or 10) + (fraction(enemy) or 1)
@@ -301,7 +305,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
     end
-    if nearest then return walk(nearest.unit, "closing_on_enemy") end
+    if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
     if type(p.rallyPoint) == "table" then
         local point = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "moving_to_rally_point") end

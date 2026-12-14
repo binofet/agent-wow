@@ -310,6 +310,15 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.players['97']['inCombat'] = True; self.rpc.players['97']['x'] = 0.
         self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
 
+    def test_out_of_reach_the_enemy_flag_carrier_is_chased_before_a_nearer_enemy(self):
+        # Live 13 Dec: both flags out, nobody went after the enemy carrier, no capture could count.
+        self.rpc.hostile = {'201': body(201, x=60.), '202': body(202, x=150.)}
+        self.rpc.auras = [dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('chasing_flag_carrier', phases)
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {150})
+
     def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
         self.rpc.hostile = {'201': body(201, x=20.)}
         self.rpc.fail = 'buddy-actions.cast_spell'
