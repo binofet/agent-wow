@@ -77,7 +77,7 @@ func (v *sessionVM) load(parent context.Context, source string) error {
 
 	top := state.GetTop()
 	defer state.SetTop(top)
-	err = v.execute(parent, chunk)
+	err = v.run(parent, max(v.executionLimit, SessionLoadLimit), chunk)
 	if err != nil {
 		return err
 	}
@@ -107,7 +107,13 @@ func (v *sessionVM) load(parent context.Context, source string) error {
 // execute applies the watchdog to bytecode only. Input and output conversion
 // run under the caller's context in the owning load/call operation.
 func (v *sessionVM) execute(parent context.Context, fn *lua.LFunction, args ...lua.LValue) error {
-	ctx, cancel := context.WithTimeout(parent, v.executionLimit)
+	return v.run(parent, v.executionLimit, fn, args...)
+}
+
+// run calls fn under a wall-clock limit. Callbacks get the execution limit;
+// running a chunk's top level at load gets SessionLoadLimit.
+func (v *sessionVM) run(parent context.Context, limit time.Duration, fn *lua.LFunction, args ...lua.LValue) error {
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	v.state.SetContext(ctx)
 	defer v.state.RemoveContext()
@@ -116,7 +122,7 @@ func (v *sessionVM) execute(parent context.Context, fn *lua.LFunction, args ...l
 		return parent.Err()
 	}
 	if ctx.Err() != nil {
-		return fmt.Errorf("%w (%s configured): %w", ErrExecutionBudget, v.executionLimit, ctx.Err())
+		return fmt.Errorf("%w (%s configured): %w", ErrExecutionBudget, limit, ctx.Err())
 	}
 	return err
 }
