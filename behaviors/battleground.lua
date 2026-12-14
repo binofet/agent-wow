@@ -265,15 +265,21 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, visitId = enc.visitId,
             spellId = spell, targets = {mask = 2, objectGuid = guid}}, phase)
     end
-    local heal = choose_heal(enc, me, p, t)
-    if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
     local carriers = flag_carriers(enc)
-    local enemy, nearest = choose_enemy(enc, me, p, carriers)
-    if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
-
-    -- Objectives. Walking is this policy's own choice to make only out of combat.
-    if me.inCombat == true then return tasks.await(context, "in_combat_nothing_in_reach") end
     local carrying = carriers[selfGuid] == true
+    -- A flag carrier does not stop to fight or heal: it keeps walking home, in
+    -- combat or not (live 13 Dec: carriers stood still in every brawl).
+    local nearest
+    if not carrying then
+        local heal = choose_heal(enc, me, p, t)
+        if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
+        local enemy
+        enemy, nearest = choose_enemy(enc, me, p, carriers)
+        if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
+    end
+
+    -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
+    if me.inCombat == true and not carrying then return tasks.await(context, "in_combat_nothing_in_reach") end
     local goals = {{"ownFlagDropped", "returning_own_flag"}}
     if not carrying then
         goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}

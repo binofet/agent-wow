@@ -319,6 +319,16 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('chasing_flag_carrier', phases)
         self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {150})
 
+    def test_a_flag_carrier_in_combat_keeps_walking_home_and_casts_nothing(self):
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner(capturePoint=dict(x=-60., y=0., z=0.), captureTrigger=3647)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertEqual(set(phases), {'carrying_flag_home'})
+        self.assertEqual(self.rpc.did('cast_spell'), [])
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {-60})
+
     def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
         self.rpc.hostile = {'201': body(201, x=20.)}
         self.rpc.fail = 'buddy-actions.cast_spell'
