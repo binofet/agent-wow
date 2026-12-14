@@ -154,7 +154,12 @@ class DisenchantTests(unittest.TestCase):
                 binary = os.environ['BUDDY_LUAPOLICY_TEST_BINARY']
                 bridge = m.runtime.Bridge(binary, m.ROOT/'modules', **settings) if settings else None
                 scanner = m.Scanner(fixture.client, bridge=bridge)
-                with patch.object(m.runtime.subprocess, 'run', wraps=m.runtime.subprocess.run) as invokes:
+                # Force the one-shot fallback so each phase's execution profile is
+                # observed on a real luapolicy argv; the persistent server carries the
+                # same profiles (see test_task_runtime.py).
+                with patch.object(m.runtime, '_server_for',
+                            side_effect=m.runtime._PolicyServerDead('fork-profile coverage')), \
+                        patch.object(m.runtime.subprocess, 'run', wraps=m.runtime.subprocess.run) as invokes:
                     selected, reason, _ = scanner.scan(fixture.inventories[4])
                 if slotted:
                     self.assertEqual(m.town.ref(selected), m.town.ref(fixture.source))

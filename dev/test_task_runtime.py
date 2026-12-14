@@ -1124,23 +1124,41 @@ class ClassDomainProfileTests(unittest.TestCase):
     def test_standalone_quest_and_starter_hosts_use_named_session_profile(self):
         quest = self._host('profile_quest_rewards', 'quest-rewards.py')
         starter = self._host('profile_starter_objectives', 'starter-objective-policy.py')
+        # Both hosts now decide through the persistent server; a one-shot fork is only
+        # the fallback, so making subprocess.run explode proves neither host forks.
+        # Their Bridge is configured with execution_profile="session" (source), and
+        # Bridge-level profile/budget carriage is proven by the test below.
+        def no_fork(*args, **kwargs):
+            raise AssertionError('host forked luapolicy instead of using the persistent server')
         with patch.dict(os.environ, {'BUDDY_LUAPOLICY_BINARY': self.binary()}), \
-                patch.object(subprocess, 'run', wraps=subprocess.run) as calls:
+                patch.object(subprocess, 'run', side_effect=no_fork):
             self.assertEqual(quest._evaluate({})['status'], 'invalid')
             self.assertEqual(starter.evaluate({})['status'], 'invalid')
-        self.assertEqual(len(calls.call_args_list), 2)
-        for call in calls.call_args_list:
-            command = call.args[0]
-            self.assertEqual(command[command.index('--execution-profile')+1], 'session')
-            self.assertNotIn('--execution-ms', command)
-            self.assertNotIn('--value-bytes', command)
+
+    @unittest.skipUnless(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY'), 'optional compiled local typed bridge')
+    def test_bridge_sends_execution_profile_and_budget_to_the_server(self):
+        session = m.Bridge(self.binary(), m.ROOT / 'modules', execution_profile='session')
+        session.evaluate('return {decide=function() return {phase="ok"} end}', {})
+        request = json.loads(session.server_last_request())
+        self.assertEqual(request['execProfile'], 'session')
+        self.assertIsNone(request['execMs'])
+        explicit = m.Bridge(self.binary(), m.ROOT / 'modules', execution_ms=1000)
+        explicit.evaluate('return {decide=function() return {phase="ok"} end}', {})
+        request = json.loads(explicit.server_last_request())
+        self.assertEqual(request['execMs'], 1000)
+        self.assertEqual(request['execProfile'], '')
 
     def test_old_worker_profile_failure_never_retries_at_the_default_budget(self):
         failure = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'flag provided but not defined: -execution-profile')
         for filename, entry in [('quest-rewards.py', '_evaluate'), ('starter-objective-policy.py', 'evaluate')]:
             with self.subTest(filename=filename):
                 host = self._host('profile_failure_' + entry, filename)
-                with patch.object(subprocess, 'run', return_value=failure) as calls:
+                # Make the persistent server unavailable so the Bridge falls back to the
+                # one-shot fork, and have that fork meet an old worker that rejects
+                # --execution-profile. The host must surface the real rejection once and
+                # report pending; it must never silently retry at the default budget.
+                with patch.object(m.subprocess, 'Popen', side_effect=OSError('persistent server unavailable')), \
+                        patch.object(m.subprocess, 'run', return_value=failure) as calls:
                     self.assertEqual(getattr(host, entry)({})['status'], 'pending')
                 self.assertEqual(calls.call_count, 1)
                 self.assertIn('--execution-profile', calls.call_args.args[0])
@@ -1149,9 +1167,9 @@ class ClassDomainProfileTests(unittest.TestCase):
         class CatalogBridge(m.Bridge):
             def describe(self):
                 return FakeBridge().describe()
-        for settings, flags in [({}, ['--execution-profile', 'session']),
-                ({'execution_ms': 1000}, ['--execution-ms', '1000']),
-                ({'execution_profile': 'standalone'}, ['--execution-profile', 'standalone'])]:
+        for settings, expected in [({}, {'execProfile': 'session', 'execMs': None}),
+                                   ({'execution_ms': 1000}, {'execProfile': '', 'execMs': 1000}),
+                                   ({'execution_profile': 'standalone'}, {'execProfile': 'standalone', 'execMs': None})]:
             with self.subTest(settings=settings), tempfile.TemporaryDirectory() as folder:
                 path = Path(folder)
                 source, library = path/'source.lua', path/'library.lua'
@@ -1162,13 +1180,13 @@ class ClassDomainProfileTests(unittest.TestCase):
                 with m.Store(path/'state') as store:
                     runner = m.Runner(store, bridge, FakeRPC(), 87, 'aw-test', goal,
                         source, library, shared=m.SharedBoard(path/'shared'), reward_policy=m.ROOT/'behaviors/quest-rewards.lua')
-                    with patch.object(m.subprocess, 'run', wraps=m.subprocess.run) as calls:
-                        result = runner.evaluate({'memory': {}})
+                    result = runner.evaluate({'memory': {}})
                 self.assertEqual(result['phase'], 'waiting')
-                self.assertEqual(calls.call_count, 1)
-                command = calls.call_args.args[0]
-                self.assertEqual(command[5:command.index('--source')], flags)
-                self.assertNotIn('--value-bytes', command)
+                # The evaluate request carries the explicit budget/profile unchanged;
+                # the persistent server records what the worker actually received.
+                request = json.loads(bridge.server_last_request())
+                self.assertEqual(request['execProfile'], expected['execProfile'])
+                self.assertEqual(request['execMs'], expected['execMs'])
 
 
 

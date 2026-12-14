@@ -109,7 +109,12 @@ end}
         self.assertEqual(self.tick()['action']['choice'], expected)
 
     def test_component_bridge_matches_the_native_session_profile(self):
-        with patch.object(host.subprocess, 'run', wraps=host.subprocess.run) as calls:
+        # Force the one-shot fallback so the session profile is observed on a real
+        # luapolicy argv; the persistent server carries the same profile (see
+        # test_task_runtime.py) but this test pins the host's profile selection.
+        with patch.object(host, '_server_for',
+                    side_effect=host._PolicyServerDead('fork-profile coverage')), \
+                patch.object(host.subprocess, 'run', wraps=host.subprocess.run) as calls:
             self.choice('need')
         self.assertEqual(calls.call_count, 1)
         command = calls.call_args.args[0]

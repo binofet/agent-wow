@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run bounded pure-Lua task decisions against explicitly admitted public RPCs."""
 import argparse
+import atexit
 from class_policy import bundle_source as class_bundle_source
 import copy
 import fcntl
@@ -10,10 +11,12 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -297,6 +300,148 @@ class RPC:
         except (OSError, ValueError): raise Error('rpc_result_unconfirmed') from None
 
 
+class _PolicyServerDead(Error):
+    """Internal: the persistent server is unavailable or desynchronized. The
+    caller falls back to one-shot evaluation; it never surfaces to a task."""
+
+
+def _set_nonblock(fd):
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+
+
+def _await_readable(fd, timeout):
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        if not sel.select(timeout): raise _PolicyServerDead('read timeout')
+
+
+def _await_writable(fd, timeout):
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_WRITE)
+        if not sel.select(timeout): raise _PolicyServerDead('write timeout')
+
+
+class PolicyServer:
+    """One long-lived ``luapolicy --mode server`` process, shared by every Bridge
+    with the same budget configuration. One request is in flight at a time, serialized
+    by a lock; a dead or desynchronized server is closed so the next caller restarts
+    it or falls back to one-shot evaluation. The server is stateless per request: the
+    Lua source arrives with each request, so hot reload and fresh-VM semantics are
+    preserved exactly as in the one-shot mode."""
+
+    def __init__(self, binary, modules, value_bytes, source_bytes):
+        self._command = [str(binary), '--mode', 'server', '--modules', str(modules)]
+        if value_bytes != MAX_INPUT: self._command += ['--value-bytes', str(value_bytes)]
+        if source_bytes != MAX_SOURCE: self._command += ['--source-bytes', str(source_bytes)]
+        self._lock = threading.Lock()
+        self._proc = self._stdin = self._stdout = None
+        self._buffer = b''
+        self.last_request = None  # Raw header of the most recent request (diagnostics).
+
+    def _spawn(self):
+        self._proc = subprocess.Popen(self._command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, bufsize=0)
+        self._stdin, self._stdout = self._proc.stdin, self._proc.stdout
+        _set_nonblock(self._stdin.fileno()); _set_nonblock(self._stdout.fileno())
+        self._buffer = b''
+
+    def _close(self):
+        proc, self._proc = self._proc, None
+        self._buffer = b''
+        self._stdin = self._stdout = None
+        if proc is None: return
+        try: proc.stdin.close()
+        except OSError: pass
+        try: proc.wait(timeout=2)
+        except Exception:
+            try: proc.kill(); proc.wait(timeout=2)
+            except Exception: pass
+
+    def close(self):
+        with self._lock: self._close()
+
+    def __del__(self):
+        # Best-effort cleanup when a PolicyServer is garbage-collected -- e.g. a host
+        # that loads task-runtime as a fresh module per call. Interpreter shutdown is
+        # covered by the atexit registry; this only reclaims an orphaned server early.
+        try: self._close()
+        except Exception: pass
+
+    def _write(self, data, deadline):
+        fd = self._stdin.fileno()
+        while data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: raise _PolicyServerDead('write timeout')
+            try:
+                written = os.write(fd, data); data = data[written:]
+            except BlockingIOError:
+                _await_writable(fd, remaining)
+            except OSError:
+                raise _PolicyServerDead('write failed') from None
+
+    def _readline(self, deadline):
+        while True:
+            newline = self._buffer.find(b'\n')
+            if newline >= 0:
+                line, self._buffer = self._buffer[:newline], self._buffer[newline + 1:]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: raise _PolicyServerDead('read timeout')
+            try:
+                chunk = os.read(self._stdout.fileno(), 65536)
+            except BlockingIOError:
+                _await_readable(self._stdout.fileno(), remaining); continue
+            except OSError:
+                raise _PolicyServerDead('read failed') from None
+            if not chunk: raise _PolicyServerDead('server closed stdout')
+            self._buffer += chunk
+
+    def request(self, header, value_line, timeout):
+        """Send one request; return (ok, payload). ok payload is the value line,
+        a not-ok payload is the evaluator's real reason. Raises _PolicyServerDead
+        when the process is unavailable, times out, or desynchronizes."""
+        with self._lock:
+            deadline = time.monotonic() + timeout
+            try:
+                if self._proc is None or self._proc.poll() is not None:
+                    self._close(); self._spawn()
+                payload = header
+                if value_line is not None: payload += b'\n' + value_line
+                self.last_request = header
+                self._write(payload + b'\n', deadline)
+                status = json.loads(self._readline(deadline))
+                if not isinstance(status, dict): raise _PolicyServerDead('malformed status')
+                if status.get('ok') is True:
+                    return True, self._readline(deadline)
+                if status.get('ok') is False and isinstance(status.get('error'), str):
+                    return False, status['error']
+                raise _PolicyServerDead('malformed status')
+            except _PolicyServerDead:
+                self._close(); raise
+            except (ValueError, OSError):
+                self._close(); raise _PolicyServerDead('protocol error') from None
+
+
+_SERVERS, _SERVERS_LOCK = {}, threading.Lock()
+_ATEXIT_REGISTERED = False
+
+
+def _server_for(key):
+    global _ATEXIT_REGISTERED
+    with _SERVERS_LOCK:
+        server = _SERVERS.get(key)
+        if server is None:
+            server = _SERVERS[key] = PolicyServer(*key)
+            if not _ATEXIT_REGISTERED:
+                atexit.register(_close_all_servers); _ATEXIT_REGISTERED = True
+        return server
+
+
+def _close_all_servers():
+    with _SERVERS_LOCK: servers = list(_SERVERS.values())
+    for server in servers: server.close()
+
+
 class Bridge:
     def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None, execution_profile=None, call_timeout_seconds=6):
         require(type(source_bytes) is int and source_bytes>0,'positive_source_budget_required')
@@ -312,7 +457,56 @@ class Bridge:
         self.call_timeout_seconds = call_timeout_seconds
         self.execution_ms = execution_ms
 
+    def _server_key(self):
+        return (self.binary, self.modules, self.value_bytes, self.source_bytes)
+
     def call(self, mode, value=None, method=None, source=None, default_execution_profile=None):
+        require(default_execution_profile in (None, 'standalone', 'session'), 'known_execution_profile_required')
+        # Validate the frame once so an invalid value or source fails before any
+        # process is involved. Then prefer the persistent server; the one-shot fork
+        # stays as the fallback so a decision is never lost when it is unavailable.
+        raw_input = packed(value, self.value_bytes) if value is not None else None
+        if source is not None:
+            require(0 < len(source.encode()) <= self.source_bytes, 'configured_source_budget_exceeded')
+        exec_ms, exec_profile = self.execution_ms, None
+        if exec_ms is None and mode in ('evaluate', 'evaluate-runtime'):
+            exec_profile = self.execution_profile if self.execution_profile is not None else default_execution_profile
+        try:
+            return self._server_call(mode, raw_input, source, method, exec_ms, exec_profile)
+        except _PolicyServerDead:
+            pass  # The persistent process is unavailable; decide via one-shot fork.
+        return self._fork_call(mode, value, method, source, default_execution_profile)
+
+    def _server_call(self, mode, raw_input, source, method, exec_ms, exec_profile):
+        server = _server_for(self._server_key())
+        header = json.dumps({'mode': mode, 'source': source or '', 'method': method or '',
+                             'hasValue': raw_input is not None, 'execMs': exec_ms,
+                             'execProfile': exec_profile or ''}, separators=(',', ':')).encode()
+        ok, payload = server.request(header, raw_input, self.call_timeout_seconds)
+        if not ok:
+            # The loop reports the evaluator's real reason; sanitize it and raise the
+            # same typed rejection the one-shot mode would, never a silent retry.
+            detail = ''.join(c if 32 <= ord(c) < 127 else ' ' for c in payload).strip()[:192]
+            raise BridgeFailure(mode, detail, raw_input, self.value_bytes)
+        require(len(payload) <= (2097152 if mode == 'describe' else self.value_bytes), 'typed_bridge_output_bound')
+        return decoded(payload)
+
+    def server_last_request(self):
+        """Diagnostic hook: the raw header of the last request this Bridge sent to
+        its shared persistent server, or None if it has not sent one yet."""
+        with _SERVERS_LOCK:
+            server = _SERVERS.get(self._server_key())
+        return server.last_request if server is not None else None
+
+    def close(self):
+        """Close this Bridge's shared persistent server. Idempotent and optional:
+        process exit closes it too, and a closed server restarts on the next call."""
+        with _SERVERS_LOCK:
+            server = _SERVERS.get(self._server_key())
+        if server is not None:
+            server.close()
+
+    def _fork_call(self, mode, value=None, method=None, source=None, default_execution_profile=None):
         require(default_execution_profile in (None, 'standalone', 'session'), 'known_execution_profile_required')
         command = [self.binary, '--mode', mode, '--modules', self.modules]
         if self.value_bytes != MAX_INPUT: command += ['--value-bytes',str(self.value_bytes)]

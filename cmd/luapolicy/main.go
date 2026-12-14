@@ -64,6 +64,12 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
+	// The persistent request loop is a separate entry: it parses the shared
+	// budget flags but takes its execution budget per request, so it dispatches
+	// before the one-shot flag resolution below.
+	if *mode == "server" {
+		return runServer(in, out, *modules, *valueBytes, *sourceBytes)
+	}
 	executionProfileSet, executionMSSet := false, false
 	flags.Visit(func(f *flag.Flag) {
 		executionProfileSet = executionProfileSet || f.Name == "execution-profile"

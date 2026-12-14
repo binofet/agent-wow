@@ -45,7 +45,13 @@ class ItemDisposalProfileTests(unittest.TestCase):
         context = armor_context(entry)
         misc = dict(itemId=entry, available=True, itemClass=15, sellPrice=5, rawTemplateFacts={})
         explicit = disposal.runtime.Bridge(binary, disposal.ROOT/'modules', execution_ms=100)
+        # These assertions pin the per-call execution profile the host selects. The
+        # persistent server carries that profile too (covered in test_task_runtime.py);
+        # here we force the one-shot fallback so the profile carriage is observed on a
+        # real luapolicy argv, exactly as the fallback path must carry it.
         with patch.dict(os.environ, {'BUDDY_LUAPOLICY_BINARY': binary}), \
+                patch.object(disposal.runtime, '_server_for',
+                    side_effect=disposal.runtime._PolicyServerDead('fork-profile coverage')), \
                 patch.object(disposal.runtime.subprocess, 'run', wraps=disposal.runtime.subprocess.run) as invokes:
             gray = disposal.classify(item, 'gray_armor_destroy', context=context)
             self.assertEqual(gray, {'status': 'eligible', 'reason': 'known_worn_armor_dominates'})
