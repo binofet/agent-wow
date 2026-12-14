@@ -242,8 +242,13 @@ local function settle_unknown_approach(o,obs)
     if not op or op.kind~="approach_target" or not unknown then return end
     local self=(obs.players or {})[obs.selfGuid]
     local move=obs.targetMovement or {}
+    -- Another session or visit cannot be running this press. In the same
+    -- one, an approach that did run ends in position at its target.
+    local scope=obs.sessionId==o.sessionId and obs.visitId==o.visitId
     local idle=self and self.movementKnown==true and self.moving~=true and
-        (move.phase=="stopped" or move.phase=="awaiting_movement_decision" or guid(move.visitId) and move.visitId~=o.visitId)
+        (not scope or move.phase=="stopped" or move.phase=="awaiting_movement_decision" or
+         guid(move.visitId) and move.visitId~=o.visitId or
+         move.phase=="in_position" and move.targetGuid==o.selected and move.visitId==o.visitId)
     if not idle then op.stoppedSeen,op.stoppedAt=nil,nil;return end
     if op.stoppedAt==state.sequence then return end
     op.stoppedAt,op.stoppedSeen=state.sequence,(op.stoppedSeen or 0)+1
@@ -1747,7 +1752,9 @@ local function valid_saved_objective(o,seen)
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
-        (o.unknownApproach==nil or type(o.unknownApproach)=="table" and #o.unknownApproach<=8) and
+        (o.unknownApproach==nil or type(o.unknownApproach)=="table" and #o.unknownApproach<=8 and
+            (function() for _,row in ipairs(o.unknownApproach) do
+                if type(row)~="table" or type(row.requestId)~="string" then return false end end return true end)()) and
         (o.operation==nil or o.selected and type(o.operation)=="table" and
             type(o.operation.id)=="string" and type(o.operation.kind)=="string")
 end

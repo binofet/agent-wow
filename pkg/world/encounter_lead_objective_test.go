@@ -948,6 +948,14 @@ func TestLeaderObjectiveSelectsNeutralAuthorizedEntriesOnly(t *testing.T) {
 // ledger and Lua history) and is never replayed, but once the body is seen
 // stopped over several fresh observations the objective presses anew.
 func TestLeaderObjectiveUnknownApproachSettlesOnStoppedBodyAndPressesAnew(t *testing.T) {
+	// "stopped": the press may never have run. "in_position": it ran and
+	// arrived at its target in this visit. Both settle; neither is replayed.
+	for _, mode := range []string{"stopped", "in_position"} {
+		t.Run(mode, func(t *testing.T) { unknownApproachSettles(t, mode) })
+	}
+}
+
+func unknownApproachSettles(t *testing.T, mode string) {
 	p, obs := leadObjectiveFixture(t, fallbackSelf)
 	first := fallbackGUID(fallbackNPC)
 	obs.MeleeKnown, obs.Spells = true, nil
@@ -976,7 +984,11 @@ func TestLeaderObjectiveUnknownApproachSettlesOnStoppedBodyAndPressesAnew(t *tes
 			t.Fatal("pressed while the unknown approach may still be moving", d.Output)
 		}
 	}
-	obs.Players["4"].Moving, obs.TargetMovement.Phase = false, "stopped"
+	obs.Players["4"].Moving, obs.TargetMovement.Phase = false, mode
+	if mode == "in_position" {
+		obs.TargetMovement.TargetGuid, obs.TargetMovement.Ready = obs.Targets[first].Guid, true
+		obs.Targets[first].MeleeReady = true
+	}
 	var fresh map[string]any
 	for i := 0; i < 6 && fresh == nil; i++ {
 		d = p.decide(observeSparseEncounter(t, p, obs))
@@ -986,8 +998,9 @@ func TestLeaderObjectiveUnknownApproachSettlesOnStoppedBodyAndPressesAnew(t *tes
 			fresh = a
 		}
 	}
-	if fresh == nil || fresh["capability"] != "approach_target" || fresh["targetGuid"] != first || d.Output["actionRequestId"] == oldRequest {
-		t.Fatal("expected a new approach press with a new request id", fresh, d.Output["actionRequestId"], oldRequest)
+	if fresh == nil || (fresh["capability"] != "approach_target" && fresh["capability"] != "melee_start") ||
+		fresh["targetGuid"] != first || d.Output["actionRequestId"] == nil || d.Output["actionRequestId"] == oldRequest {
+		t.Fatal("expected a new press with a new request id", fresh, d.Output["actionRequestId"], oldRequest, d.Output["leadObjective"])
 	}
 	pending := p.host.Outstanding()
 	if len(pending) != 1 || pending[0].ActionID != oldID || pending[0].Outcome != behavior.ActionUnknown {
