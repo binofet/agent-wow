@@ -194,9 +194,13 @@ func PlanSurfaceGravityContext(ctx context.Context, dataDir string, mapID uint32
 	return planBodyWithSurfaceContext(ctx, dataDir, mapID, start, bearing, 0, 0, false, true, &bodyFallSource{elapsed: elapsed, initial: initial}, &surface)
 }
 
+// bodyInputMax is the longest ordinary (non-jump) press the planner samples.
+// It matches the binding's maxBodyInputMs so a press Lua may ask for can run.
+const bodyInputMax = 2500 * time.Millisecond
+
 func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, speed float64, duration time.Duration, jump, allowDrop bool, gravity *bodyFallSource, surface *MovingSurface) ([]BodyMotionSample, error) {
 	if !worldPoint(start) || math.IsNaN(bearing) || math.IsInf(bearing, 0) || gravity == nil && (speed < .1 || speed > 14 || math.IsNaN(speed) ||
-		!jump && (duration < time.Millisecond || duration > 500*time.Millisecond)) {
+		!jump && (duration < time.Millisecond || duration > bodyInputMax)) {
 		return nil, errors.New("finite current pose, observed speed and bounded body input required")
 	}
 	if !allowDrop {

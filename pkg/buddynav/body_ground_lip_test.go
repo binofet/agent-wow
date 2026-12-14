@@ -2,6 +2,7 @@ package buddynav
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 )
@@ -27,5 +28,17 @@ func TestForwardInputWalksDownAOneYardLipButNotUpIt(t *testing.T) {
 	}
 	if _, err := planBodyMotion(context.Background(), Point{Z: 0}, 0, 7, 500*time.Millisecond, false, lip(0, -1.5), clear); err == nil {
 		t.Fatal("a drop beyond one yard stays refused to forward input")
+	}
+}
+
+func TestBodyMotionRunsALongPress(t *testing.T) {
+	clear := func(Point, Point) (bool, error) { return true, nil }
+	flat := func(Point, float32, float32) (float32, bool, error) { return 0, true, nil }
+	points, err := planBodyMotion(context.Background(), Point{}, 0, 7, 2500*time.Millisecond, false, flat, clear)
+	if err != nil || len(points) == 0 {
+		t.Fatalf("a 2500 ms press on flat ground: %v (%d samples)", err, len(points))
+	}
+	if last := points[len(points)-1]; math.Hypot(float64(last.Point.X), float64(last.Point.Y)) < 15 {
+		t.Fatalf("a 2500 ms press at 7 yd/s ended at %+v", last.Point)
 	}
 }

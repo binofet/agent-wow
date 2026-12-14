@@ -770,7 +770,12 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
             local stepKey=math.floor(p.x*10)..":"..math.floor(p.y*10)
             if task.stepKey==stepKey then task.stepStuck=(task.stepStuck or 0)+1 else task.stepKey=stepKey;task.stepStuck=0 end
             if view.action and (task.hopNext or task.stepStuck>=2) then
-                view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500)
+                -- Bounded: after ranged_stuck_hops hops from stuck spots the task
+                -- keeps issuing ordinary steps and reports the stall instead.
+                task.stuckHops=(task.stuckHops or 0)+1
+                if task.stuckHops<=(M.tuning.ranged_stuck_hops or 6) then
+                    view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500)
+                else view.status.phase="route_step_stalled" end
                 task.hopNext=nil;task.stepStuck=0
             end
             view.from,view.positionRevision,view.clientRevision=p,self.positionRevision,route.clientRevision
