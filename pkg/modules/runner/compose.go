@@ -86,6 +86,26 @@ func (ComposeRunner) Down(ctx context.Context, l Launch) error {
 	_, err := docker(ctx, append(composeArgs(l), "down", "--timeout", "5")...)
 	return err
 }
+
+// ForceRemover removes a launch's containers when an orderly Down failed.
+type ForceRemover interface {
+	ForceRemove(context.Context, Launch) (int, error)
+}
+
+// ForceRemove kills and removes every container of the launch's compose
+// project, found by the project label Compose sets, and reports how many.
+func (ComposeRunner) ForceRemove(ctx context.Context, l Launch) (int, error) {
+	out, err := docker(ctx, "ps", "--all", "--quiet", "--filter", "label=com.docker.compose.project="+l.Project)
+	if err != nil {
+		return 0, err
+	}
+	ids := strings.Fields(out)
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	_, err = docker(ctx, append([]string{"rm", "--force"}, ids...)...)
+	return len(ids), err
+}
 func composeArgs(l Launch) []string {
 	return []string{"compose", "--project-name", l.Project, "--project-directory", l.Manifest.Directory, "-f", filepath.Join(l.Manifest.Directory, l.Manifest.Compose.File), "-f", l.Override}
 }

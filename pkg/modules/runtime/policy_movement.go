@@ -202,7 +202,11 @@ func (m *Manager) invokePolicyMovement(ctx context.Context, inst *instance, md m
 		}
 	}
 	m.policySpells.mu.Unlock()
-	if op.capability == "approach_target" && (outcome == behavior.ActionUnknown || op.movement.unknown || op.movement.reconciliation) {
+	// A body-level motion_unconfirmed belongs to the earlier write that caused
+	// it, and that action already holds its UNKNOWN. A dispatch that entered
+	// no packet callback reports it as a fact; it adds no second UNKNOWN.
+	if op.capability == "approach_target" && (outcome == behavior.ActionUnknown || op.movement.unknown ||
+		op.movement.reconciliation && (op.attempted || op.written)) {
 		// A refused route is distinct from an entered/unknown cleanup STOP.
 		// Keep that uncertainty owned by this action, including a written prefix.
 		payload["reconciliationRequired"] = true
@@ -276,10 +280,15 @@ func (op *policySpell) approachRefusedBeforeWrite() bool {
 // A complete native reply can observe a prior stride between checkpoints.
 // Nothing entered this dispatch's packet callback, so its lack of a new write
 // is known. It neither retires another action nor confirms physical arrival.
+// The body's motion_unconfirmed (state.MotionUnconfirmed) is sticky: native
+// sets it when an earlier stride's world readback fails and clears it only on
+// an exact readback, so a repeat press during a running approach often sees
+// it. It describes that earlier write, whose own action already holds the
+// UNKNOWN; this dispatch reports it in its payload and still wrote nothing.
 func (op *policySpell) approachCheckpointWithoutWrite() bool {
 	m := op.movement
 	return m != nil && m.approachBound && m.approachMoving && !m.approachReady && m.phase == "approaching" &&
-		!op.attempted && !op.written && !m.unknown && !m.reconciliation
+		!op.attempted && !op.written && !m.unknown
 }
 
 // A complete native reply that the body is already within the requested band,
@@ -288,7 +297,7 @@ func (op *policySpell) approachCheckpointWithoutWrite() bool {
 func (op *policySpell) approachReadyStationaryWithoutWrite() bool {
 	m := op.movement
 	return m != nil && m.approachBound && m.approachReady && !m.approachMoving &&
-		!op.attempted && !op.written && !m.unknown && !m.reconciliation
+		!op.attempted && !op.written && !m.unknown
 }
 
 func routeScopeBound(scope *modv1.TransportScope) bool {
@@ -398,6 +407,9 @@ func (op *policySpell) movementPayload(phase string, written bool) map[string]an
 		"transport_written": written, "effect_observed": false, "detail": op.movement.detail}
 	if op.movement.approachBound {
 		payload["native_movement_phase"] = op.movement.phase
+		if op.movement.reconciliation {
+			payload["motion_unconfirmed"] = true
+		}
 	}
 	return payload
 }

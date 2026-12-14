@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
@@ -204,6 +205,30 @@ func TestTypedCompositionAndPublicValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := orchestrator.InvokeModule(context.Background(), &modv1.InvokeModuleRequest{Module: "worker", Method: "OnPacket", Request: input}); status.Code(err) != codes.NotFound {
+		t.Fatal(err)
+	}
+	// The host forwards a module's answer to the calling module as received:
+	// same Any type URL as anypb.New, same content, errors still carried.
+	asked, _ := anypb.New(&fixturev1.Request{Number: 9007199254740993, Payload: []byte{1, 2, 3}})
+	answer, err := orchestrator.InvokeModule(context.Background(), &modv1.InvokeModuleRequest{Module: "worker", Method: "execute", Request: asked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, _ := anypb.New(&fixturev1.Result{}); answer.Result.GetTypeUrl() != want.GetTypeUrl() {
+		t.Fatalf("type URL %q, want %q", answer.Result.GetTypeUrl(), want.GetTypeUrl())
+	}
+	var forwarded fixturev1.Result
+	if err := answer.Result.UnmarshalTo(&forwarded); err != nil {
+		t.Fatal(err)
+	}
+	if forwarded.Number != 9007199254740993 || !bytes.Equal(forwarded.Payload, []byte{1, 2, 3}) || forwarded.ClientTimeMs != 12345 {
+		t.Fatalf("forwarded answer %v", &forwarded)
+	}
+	if wire, _ := proto.Marshal(&forwarded); !bytes.Equal(wire, answer.Result.GetValue()) {
+		t.Fatalf("forwarded bytes %x, module encoding %x", answer.Result.GetValue(), wire)
+	}
+	failing, _ := anypb.New(&fixturev1.Request{Failure: "expected gameplay error"})
+	if _, err := orchestrator.InvokeModule(context.Background(), &modv1.InvokeModuleRequest{Module: "worker", Method: "execute", Request: failing}); status.Code(err) != codes.InvalidArgument {
 		t.Fatal(err)
 	}
 }

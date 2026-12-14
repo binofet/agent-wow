@@ -216,7 +216,7 @@ class RewardTests(unittest.TestCase):
         for args in (dict(level=True), dict(level=0), dict(race_id=9),
                      dict(weapon_subclasses={True}), dict(weapon_subclasses={21})):
             self.assertEqual(self.select([offer(1)], [item(1)], **args)["status"], "invalid")
-        for class_id in (None, True, 0, 1):
+        for class_id in (None, True, 0, 11):  # Druid still has no reward stats.
             self.assertEqual(self.select([offer(1)], [item(1)], class_id)["status"], "pending")
 
     def test_display_name_does_not_change_selection_or_inject_controls(self):

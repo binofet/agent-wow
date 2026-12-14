@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -297,8 +298,91 @@ class RPC:
         except (OSError, ValueError): raise Error('rpc_result_unconfirmed') from None
 
 
+class PolicyServer:
+    """One long-lived `luapolicy --mode serve` process answering framed calls.
+
+    Each call runs in that process exactly as a separate luapolicy process
+    would; only the fork per decision is saved. The process is replaced when
+    the binary file changes, so a new release is used on the next call."""
+
+    def __init__(self, binary):
+        self.binary = binary
+        self.identity = self.binary_identity()
+        self.process = subprocess.Popen([binary, '--mode', 'serve'], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.buffer = b''
+
+    def binary_identity(self):
+        info = os.stat(self.binary)
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+    def current(self):
+        try: return self.process.poll() is None and self.binary_identity() == self.identity
+        except OSError: return False
+
+    def close(self):
+        # End of input ends the server; it is killed if it does not exit.
+        try: self.process.stdin.close()
+        except OSError: pass
+        try: self.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.process.kill(); self.process.wait()
+        self.process.stdout.close()
+
+    def kill(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        for stream in (self.process.stdin, self.process.stdout):
+            try: stream.close()
+            except OSError: pass
+
+    def __del__(self):
+        # A bridge dropped without close() still ends its server.
+        process = self.__dict__.get('process')
+        if process is not None and process.poll() is None:
+            self.close()
+
+    def request(self, args, raw_input, source, timeout):
+        """Returns (ok, error, output). Raises OSError when the process is gone
+        or broke the protocol, TimeoutError when it did not answer in time."""
+        source_bytes = source.encode() if source is not None else b''
+        header = json.dumps(dict(args=args, inputBytes=len(raw_input), hasSource=source is not None,
+                                 sourceBytes=len(source_bytes)), separators=(',', ':')).encode() + b'\n'
+        self.process.stdin.write(header + raw_input + source_bytes)
+        self.process.stdin.flush()
+        deadline = time.monotonic() + timeout
+        line = self.read_until(lambda: b'\n' in self.buffer, deadline)
+        line, self.buffer = self.buffer.split(b'\n', 1)
+        response = json.loads(line)
+        size = response.get('bytes')
+        if not isinstance(size, int) or size < 0: raise OSError('policy server protocol')
+        self.read_until(lambda: len(self.buffer) >= size, deadline)
+        output, self.buffer = self.buffer[:size], self.buffer[size:]
+        return response.get('ok') is True, str(response.get('error', '')), output
+
+    def read_until(self, done, deadline):
+        fd = self.process.stdout.fileno()
+        while not done():
+            left = deadline - time.monotonic()
+            if left <= 0: raise TimeoutError
+            ready, _, _ = select.select([fd], [], [], left)
+            if not ready: continue
+            chunk = os.read(fd, 1 << 16)
+            if not chunk: raise OSError('policy server closed')
+            self.buffer += chunk
+
+
 class Bridge:
-    def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None, execution_profile=None, call_timeout_seconds=6):
+    # After this many consecutive server failures the bridge stops trying the
+    # long-lived process and forks per call, as before.
+    SERVER_FAILURE_LIMIT = 3
+
+    def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None, execution_profile=None, call_timeout_seconds=6, persistent=False):
+        # persistent keeps one `luapolicy --mode serve` process for this
+        # bridge instead of forking one per call. A long-lived runner opts
+        # in; BUDDY_LUAPOLICY_PERSISTENT=0 turns it off everywhere.
+        self.persistent = persistent is True
         require(type(source_bytes) is int and source_bytes>0,'positive_source_budget_required')
         require(type(value_bytes) is int and value_bytes>0,'positive_value_budget_required')
         require(execution_ms is None or (type(execution_ms) is int and 0<execution_ms<=(2**63-1)//1000000),
@@ -322,6 +406,18 @@ class Bridge:
             if profile is not None: command += ['--execution-profile', profile]
         raw_input = packed(value, self.value_bytes) if value is not None else None
         if method is not None: command += ['--method', method]
+        if source is not None:
+            require(0<len(source.encode())<=self.source_bytes,'configured_source_budget_exceeded')
+        served = self.served(command[1:] + (['--source-bytes', str(self.source_bytes)]
+                                            if source is not None and self.source_bytes != MAX_SOURCE else []),
+                             raw_input, source)
+        if served is not None:
+            ok, error, output = served
+            if not ok:
+                detail = ''.join(c if 32 <= ord(c) < 127 else ' ' for c in error).strip()[:192]
+                raise BridgeFailure(mode, detail, raw_input, self.value_bytes)
+            require(len(output.removesuffix(b'\n')) <= (2097152 if mode == 'describe' else self.value_bytes), 'typed_bridge_output_bound')
+            return decoded(output)
         with tempfile.TemporaryDirectory(prefix='buddy-task-policy-') as folder:
             if source is not None:
                 require(0<len(source.encode())<=self.source_bytes,'configured_source_budget_exceeded')
@@ -342,6 +438,34 @@ class Bridge:
         # configured JSON byte budget. Other task clients keep their defaults.
         require(len(result.stdout.removesuffix(b'\n')) <= (2097152 if mode == 'describe' else self.value_bytes), 'typed_bridge_output_bound')
         return decoded(result.stdout)
+
+    def served(self, args, raw_input, source):
+        """Answer through the long-lived process, or None to fork as before.
+        A crash or protocol break falls back to a fork for this call and the
+        next call starts a new process; a timeout is the same typed failure a
+        forked call that hangs gives."""
+        if not self.persistent or os.environ.get('BUDDY_LUAPOLICY_PERSISTENT') == '0': return None
+        failures = self.__dict__.get('server_failures', 0)
+        if failures >= self.SERVER_FAILURE_LIMIT: return None
+        server = self.__dict__.get('server')
+        try:
+            if server is None or not server.current():
+                if server is not None: server.close()
+                server = self.server = PolicyServer(self.binary)
+            result = server.request(args, raw_input or b'', source, self.call_timeout_seconds)
+        except TimeoutError:
+            server.kill(); self.server = None
+            raise Error('typed_bridge_unavailable') from None
+        except (OSError, ValueError, AttributeError):
+            if server is not None: server.kill()
+            self.server, self.server_failures = None, failures + 1
+            return None
+        self.server_failures = 0
+        return result
+
+    def close(self):
+        server = self.__dict__.pop('server', None)
+        if server is not None: server.close()
 
     def describe(self): return self.call('describe')
     def validate(self, method, params):
@@ -833,7 +957,7 @@ def main(argv=None):
     signal.signal(signal.SIGINT, stop); signal.signal(signal.SIGTERM, stop)
     deadline = time.monotonic() + args.max_seconds
     with Store(args.state_dir,args.controller_state_bytes) as store:
-        runner = Runner(store, Bridge(args.policy_binary, ROOT / 'modules',args.source_bytes,value_bytes=args.policy_value_bytes,execution_ms=args.execution_ms,call_timeout_seconds=args.bridge_timeout_seconds), RPC(args.rpc_url), int(args.guid),
+        runner = Runner(store, Bridge(args.policy_binary, ROOT / 'modules',args.source_bytes,value_bytes=args.policy_value_bytes,execution_ms=args.execution_ms,call_timeout_seconds=args.bridge_timeout_seconds,persistent=True), RPC(args.rpc_url), int(args.guid),
             args.session_id, decoded(read_file(args.goal, MAX_INPUT)), args.source, ROOT / 'behaviors/task-stack.lua',
             deadline, lambda: stopped[0] or stop_requested(store, runner.data), args.rpc_timeout_seconds,
             source_bytes=args.source_bytes, reward_policy=args.reward_policy,policy_value_bytes=args.policy_value_bytes)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"unicode/utf8"
 
 	lua "github.com/yuin/gopher-lua"
@@ -49,14 +50,138 @@ func jsonSize(value any) error {
 }
 
 func boundedJSONSize(value any, maxBytes int) error {
-	data, err := json.Marshal(value)
+	size, err := encodedJSONSize(value)
 	if err != nil {
 		return err
 	}
-	if len(data) > maxBytes {
+	if size > maxBytes {
 		return errors.New("policy JSON exceeds byte bound")
 	}
 	return nil
+}
+
+// encodedJSONSize is len(json.Marshal(value)) without building the JSON. It
+// counts the policy value shapes (objects, arrays, strings, float64, bools and
+// null) itself and asks json.Marshal for anything else, including a string
+// with control characters or invalid UTF-8 and a NaN or infinite number, so
+// the size and any error are exactly json.Marshal's.
+func encodedJSONSize(value any) (int, error) {
+	if size, err := countJSONSize(value); err == nil {
+		return size, nil
+	}
+	// Report exactly json.Marshal's error, which for an object names the
+	// first bad member in sorted key order.
+	data, err := json.Marshal(value)
+	return len(data), err
+}
+
+func countJSONSize(value any) (int, error) {
+	switch v := value.(type) {
+	case nil:
+		return 4, nil
+	case bool:
+		if v {
+			return 4, nil
+		}
+		return 5, nil
+	case string:
+		if n, ok := plainJSONStringSize(v); ok {
+			return n, nil
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return jsonFloatSize(v), nil
+		}
+	case json.Number:
+		// Events are decoded with UseNumber. json.Marshal writes a valid
+		// number as is and an empty one as 0; it rejects anything else.
+		if v == "" {
+			return 1, nil
+		}
+		if validJSONNumber(string(v)) {
+			return len(v), nil
+		}
+	case int:
+		return len(strconv.AppendInt(make([]byte, 0, 24), int64(v), 10)), nil
+	case int64:
+		return len(strconv.AppendInt(make([]byte, 0, 24), v, 10)), nil
+	case uint64:
+		return len(strconv.AppendUint(make([]byte, 0, 24), v, 10)), nil
+	case uint32:
+		return len(strconv.AppendUint(make([]byte, 0, 24), uint64(v), 10)), nil
+	case map[string]any:
+		if v == nil {
+			return 4, nil
+		}
+		size := 2 + max(len(v)-1, 0)
+		for key, item := range v {
+			keySize, err := countJSONSize(key)
+			if err != nil {
+				return 0, err
+			}
+			itemSize, err := countJSONSize(item)
+			if err != nil {
+				return 0, err
+			}
+			size += keySize + 1 + itemSize
+		}
+		return size, nil
+	case []any:
+		if v == nil {
+			return 4, nil
+		}
+		size := 2 + max(len(v)-1, 0)
+		for _, item := range v {
+			itemSize, err := countJSONSize(item)
+			if err != nil {
+				return 0, err
+			}
+			size += itemSize
+		}
+		return size, nil
+	}
+	data, err := json.Marshal(value)
+	return len(data), err
+}
+
+// plainJSONStringSize sizes a valid UTF-8 string with no control characters
+// as json.Marshal writes it: quotes, \" and \\, HTML-safe \u003c-style
+// escapes for <, > and &, and \u2028 and \u2029.
+func plainJSONStringSize(s string) (int, bool) {
+	size := 2 + len(s)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c < 0x20:
+			return 0, false
+		case c == '"' || c == '\\':
+			size++
+		case c == '<' || c == '>' || c == '&':
+			size += 5
+		case c == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9):
+			size += 3
+		}
+	}
+	if !utf8.ValidString(s) {
+		return 0, false
+	}
+	return size, true
+}
+
+// jsonFloatSize is the length of encoding/json's text for a finite float64.
+func jsonFloatSize(f float64) int {
+	var buf [32]byte
+	abs, format := math.Abs(f), byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	b := strconv.AppendFloat(buf[:0], f, format, -1, 64)
+	if format == 'e' {
+		// json writes e-07 as e-7.
+		if n := len(b); n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+			return n - 1
+		}
+	}
+	return len(b)
 }
 
 func validateInput(input map[string]any) error {
@@ -250,4 +375,42 @@ func encodeSessionInput(input map[string]any, bytes int) ([]byte, error) {
 		return nil, errors.New("policy JSON exceeds byte bound")
 	}
 	return data, nil
+}
+
+// validJSONNumber is the JSON number grammar json.Marshal checks a
+// json.Number against: -?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?
+func validJSONNumber(s string) bool {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	digits := func() int {
+		start := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		return i - start
+	}
+	switch {
+	case i < len(s) && s[i] == '0':
+		i++
+	case digits() == 0:
+		return false
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if digits() == 0 {
+			return false
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		if digits() == 0 {
+			return false
+		}
+	}
+	return i == len(s)
 }
