@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -157,7 +158,7 @@ func TestLeaderObjectiveWaitsForVisibleGuardianWithUnknownAttackability(t *testi
 }
 
 func TestLeaderObjectiveBindsAnApproachToItsTarget(t *testing.T) {
-	for _, mode := range []string{"written", "checked_without_write", "transport_unknown"} {
+	for _, mode := range []string{"written", "checked_without_write", "transport_unknown", "ready_no_write"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			first, second := fallbackGUID(fallbackNPC), fallbackGUID(fallbackNPC+1)
@@ -172,7 +173,7 @@ func TestLeaderObjectiveBindsAnApproachToItsTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			phase := map[string]string{"written": "transport_written", "checked_without_write": "dispatch_unconfirmed_no_retry", "transport_unknown": "transport_unconfirmed_no_retry"}[mode]
+			phase := map[string]string{"written": "transport_written", "checked_without_write": "dispatch_unconfirmed_no_retry", "transport_unknown": "transport_unconfirmed_no_retry", "ready_no_write": "approach_ready_no_write"}[mode]
 			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
 				SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{
 					"policy_request_id": d.Output["actionRequestId"], "target_guid": first, "capability": "approach_target",
@@ -940,4 +941,121 @@ func TestLeaderObjectiveSelectsNeutralAuthorizedEntriesOnly(t *testing.T) {
 		}
 	}
 	settleObjectiveAction(t, p, objectiveTick(t, p, obs, "waiting_for_action_receipt"), first, behavior.ActionConfirmed)
+}
+
+// Live: an approach press came back UNKNOWN (dispatch_unconfirmed_no_retry)
+// and the lead waited on it for good. The UNKNOWN stays in custody (host
+// ledger and Lua history) and is never replayed, but once the body is seen
+// stopped over several fresh observations the objective presses anew.
+func TestLeaderObjectiveUnknownApproachSettlesOnStoppedBodyAndPressesAnew(t *testing.T) {
+	// "stopped": the press may never have run. "in_position": it ran and
+	// arrived at its target in this visit. Both settle; neither is replayed.
+	for _, mode := range []string{"stopped", "in_position"} {
+		t.Run(mode, func(t *testing.T) { unknownApproachSettles(t, mode) })
+	}
+}
+
+func unknownApproachSettles(t *testing.T, mode string) {
+	p, obs := leadObjectiveFixture(t, fallbackSelf)
+	first := fallbackGUID(fallbackNPC)
+	obs.MeleeKnown, obs.Spells = true, nil
+	objectiveTick(t, p, obs, "guardian_selected")
+	d := objectiveTick(t, p, obs, "waiting_for_action_receipt")
+	if a := d.Output["action"].(map[string]any); a["capability"] != "approach_target" || a["targetGuid"] != first {
+		t.Fatal(a)
+	}
+	oldRequest := d.Output["actionRequestId"]
+	oldID, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: fallbackSession, ActionID: oldID, Outcome: behavior.ActionUnknown, Payload: map[string]any{
+			"policy_request_id": oldRequest, "target_guid": first, "capability": "approach_target",
+			"phase": "dispatch_unconfirmed_no_retry", "transport_written": false,
+		},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Phase: "approaching"}
+	obs.Players["4"].Moving = true
+	for i := 0; i < 4; i++ { // A body still moving proves nothing: keep waiting, press nothing.
+		if d := objectiveTick(t, p, obs, "waiting_for_action_receipt"); d.Output["action"] != nil {
+			t.Fatal("pressed while the unknown approach may still be moving", d.Output)
+		}
+	}
+	obs.Players["4"].Moving, obs.TargetMovement.Phase = false, mode
+	if mode == "in_position" {
+		obs.TargetMovement.TargetGuid, obs.TargetMovement.Ready = obs.Targets[first].Guid, true
+		obs.Targets[first].MeleeReady = true
+	}
+	var fresh map[string]any
+	for i := 0; i < 6 && fresh == nil; i++ {
+		d = p.decide(observeSparseEncounter(t, p, obs))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && i < 2 {
+			t.Fatal("settled before several stopped observations", d.Output)
+		} else if a != nil {
+			fresh = a
+		}
+	}
+	if fresh == nil || (fresh["capability"] != "approach_target" && fresh["capability"] != "melee_start") ||
+		fresh["targetGuid"] != first || d.Output["actionRequestId"] == nil || d.Output["actionRequestId"] == oldRequest {
+		t.Fatal("expected a new press with a new request id", fresh, d.Output["actionRequestId"], oldRequest, d.Output["leadObjective"])
+	}
+	pending := p.host.Outstanding()
+	if len(pending) != 1 || pending[0].ActionID != oldID || pending[0].Outcome != behavior.ActionUnknown {
+		t.Fatal("the original UNKNOWN must stay in the host ledger", pending)
+	}
+	state, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := json.Marshal(state.Checkpoint)
+	if !strings.Contains(string(saved), "unknownApproach") || !strings.Contains(string(saved), "dispatch_unconfirmed_no_retry") {
+		t.Fatal("the unknown receipt must remain in exported Lua state", string(saved))
+	}
+}
+
+// Live, UNKNOWN approaches recur every few seconds; the bounded history must
+// keep working (newest 8) well past its bound without faulting the policy.
+func TestLeaderObjectiveManyUnknownApproachesKeepNewestEight(t *testing.T) {
+	p, obs := leadObjectiveFixture(t, fallbackSelf)
+	first := fallbackGUID(fallbackNPC)
+	obs.MeleeKnown, obs.Spells = true, nil
+	objectiveTick(t, p, obs, "guardian_selected")
+	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackNPC, VisitId: 1, RangeYards: 3.5, RequireLos: true, Phase: "stopped"}
+	var last any
+	for round := 0; round < 11; round++ {
+		var d behavior.Decision
+		for i := 0; i < 6; i++ {
+			d = p.decide(observeSparseEncounter(t, p, obs))
+			if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "approach_target" {
+				break
+			}
+		}
+		if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "approach_target" || d.Output["actionRequestId"] == last {
+			t.Fatal("round", round, "expected a new approach press", d.Output)
+		}
+		last = d.Output["actionRequestId"]
+		id, err := p.host.ReserveAction(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+			SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionUnknown, Payload: map[string]any{
+				"policy_request_id": last, "target_guid": first, "capability": "approach_target",
+				"phase": "dispatch_unconfirmed_no_retry", "transport_written": false,
+			},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := p.host.State(context.Background())
+	if err != nil || state.Status.Fault != "" {
+		t.Fatal("policy faulted", err, state.Status.Fault)
+	}
+	saved, _ := json.Marshal(state.Checkpoint)
+	if n := strings.Count(string(saved), `"requestId"`); n != 8 {
+		t.Fatal("want the newest 8 historical unknown approaches, got", n)
+	}
 }
