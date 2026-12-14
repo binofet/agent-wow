@@ -1,0 +1,113 @@
+"""Questing objective hunting on the actual Go Lua bridge with a fake public-client endpoint."""
+import copy
+import importlib.machinery
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec); loader.exec_module(module)
+    return module
+
+
+expedition_test = load('questing_expedition_fixture', ROOT / 'dev/test_expedition_policy.py')
+host, BINARY = expedition_test.host, expedition_test.BINARY
+bundle = load('questing_bundle_tested', ROOT / 'dev/questing-bundle')
+
+
+class Endpoint(expedition_test.Endpoint):
+    def __init__(self):
+        super().__init__()
+        self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
+        self.events, self.lead_phase = [], 'waiting_for_objective_candidates'
+
+    def call(self, method, params, timeout=5):
+        if method == 'buddy-quests.journal':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, questLogRevision=self.quest['questLogRevision'], entries=[dict(questId=7, templateKnown=True,
+                targets=[dict(kind='CREATURE', targetId=6, requiredCount=10), dict(kind='ITEM', targetId=50432, requiredCount=8)])])
+        if method == 'buddy-party.state':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid))
+        if method == 'buddy-actions.encounter_observation':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0)
+        if method == 'session.policy_state':
+            self.calls.append((method, copy.deepcopy(params)))
+            assert params == dict(sessionId=self.sid, characterGuid=self.guid)
+            lead = self.events[-1]['value'] if self.events else {}
+            return dict(generation='1', fault='', latestDecision=dict(leadObjective=dict(id=lead.get('id'), phase=self.lead_phase)))
+        if method == 'session.send_event':
+            self.calls.append((method, copy.deepcopy(params)))
+            self.events.append(copy.deepcopy(params))
+            return dict(queued=True)
+        return super().call(method, params, timeout)
+
+
+@unittest.skipUnless(BINARY, 'set BUDDY_LUAPOLICY_TEST_BINARY to the compiled local bridge')
+class QuestingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(); self.addCleanup(temporary.cleanup)
+        self.folder = Path(temporary.name).resolve()
+        self.source = self.folder / 'questing.lua'
+        self.source.write_text(bundle.compose())
+        self.rpc = Endpoint()
+        self.bridge = host.Bridge(BINARY, ROOT / 'modules', execution_ms=1000)  # Runs as dev/task-runtime --execution-ms 1000.
+        self.goal = bundle.goal('questing-test', dict(targetQuestIds=[7], handIns=[], pickups=[], rendezvous={'known': False},
+            objectives=[dict(questId=7, mapId=0, x=100, y=0, z=5, radiusYards=30)]))
+
+    def runner(self, store):
+        return host.Runner(store, self.bridge, self.rpc, 87, self.rpc.sid, self.goal, self.source,
+                           ROOT / 'behaviors/task-stack.lua', rpc_timeout=35, reward_policy=ROOT / 'behaviors/quest-rewards.lua')
+
+    def until(self, runner, predicate, limit=20):
+        for _ in range(limit):
+            runner.tick()
+            if predicate(): return
+        self.fail(str(host.status(runner.data)))
+
+    def test_travels_into_area_then_leads_journal_creatures_and_cancels_when_complete(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (100, 0))  # Arrived through expedition travel.
+            event = self.rpc.events[0]
+            # The runtime binds identity; Lua supplies only the command.
+            self.assertEqual((event['sessionId'], event['characterGuid'], event['kind']), (self.rpc.sid, '87', 'command'))
+            lead = event['value']
+            self.assertEqual((lead['task'], lead['entries'], lead['visitId'], lead['groupGuid'], lead['radiusYards']),
+                             ('lead_objective', [6], '5', '900', 30))
+            self.assertEqual(lead['anchor'], dict(x=100, y=0, z=5))
+            for _ in range(3): runner.tick()
+            self.assertEqual(len(self.rpc.events), 1)  # A live, not ended lead is not reissued.
+            self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=lead['id']))
+
+    def test_ended_lead_is_reissued_with_a_new_id(self):
+        self.goal['params']['objectives'][0]['reissueSeconds'] = 5
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'observed_guardians_defeated_pylon_unverified'
+            runner.data['memory']['stack'][-1]['sentAt'] -= 10
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertNotEqual(self.rpc.events[1]['value']['id'], self.rpc.events[0]['value']['id'])
+            self.assertEqual(self.rpc.events[1]['value']['task'], 'lead_objective')
+
+    def test_runtime_refuses_foreign_identity_or_non_command_events(self):
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for params in (dict(kind='command', value={}, sessionId='other'), dict(kind='move', value={}), dict(kind='command', value=[])):
+                with self.assertRaises(host.Error): runner.session_params('session.send_event', params)
+            with self.assertRaises(host.Error): runner.session_params('session.policy_state', dict(characterGuid='1'))
+
+
+if __name__ == '__main__':
+    unittest.main()

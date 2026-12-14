@@ -27,6 +27,10 @@ MAX_CONTROLLER_STATE, MAX_CONTROLLER_LIMIT = 16*1024*1024, 256*1024*1024
 LIFECYCLE_HEADROOM = 128*1024
 MAX_SOURCE = 8 * 1024 * 1024  # Default Lua source budget; independent of JSON state.
 ALIAS = re.compile(r'[a-z][a-z0-9-]*\.[a-z][a-z0-9_]*')
+# The body's own attached in-client policy, outside the module catalog. A goal
+# admits these by name; the runtime binds them to its own session and GUID, so
+# a task can command or read only the policy of the body it runs on.
+SESSION_METHODS = {'session.send_event': 'mutation', 'session.policy_state': 'read'}
 POLICY_SOURCE_ALIASES = {
     ROOT / 'behaviors/fishing.lua': ROOT / 'behaviors/professions/fishing.lua',
     ROOT / 'behaviors/disenchant.lua': ROOT / 'behaviors/professions/enchanting.lua',
@@ -340,7 +344,15 @@ class Bridge:
         return decoded(result.stdout)
 
     def describe(self): return self.call('describe')
-    def validate(self, method, params): return self.call('validate', params, method=method)
+    def validate(self, method, params):
+        # Validation is a pure function of this binary, its module descriptors
+        # and the input; each bridge process costs seconds, so reuse it.
+        key = (method, json.dumps(params, sort_keys=True, separators=(',', ':')))
+        cache = self.__dict__.setdefault('validated', {})
+        if key not in cache:
+            if len(cache) >= 256: cache.clear()
+            cache[key] = self.call('validate', params, method=method)
+        return copy.deepcopy(cache[key])
     def evaluate(self, source, value, *, default_execution_profile=None):
         # A domain default never replaces the caller's explicit budget.
         return self.call('evaluate', value, source=source, default_execution_profile=default_execution_profile)
@@ -484,6 +496,7 @@ class Runner:
                         for m in catalog['methods']), 'catalog_invalid')
         self.methods = {m['name']: m['effect'] for m in catalog['methods']}
         require(len(self.methods) == len(catalog['methods']), 'duplicate_catalog_method')
+        self.methods.update({m: e for m, e in SESSION_METHODS.items() if m in goal['allow']})
         self.admit('buddy-actions.status', 'read', identity=True)
         for method in goal['allow']: self.admit(method)
         for observation in goal['observations'].values(): self.admit(observation['method'], 'read', 'query')
@@ -552,6 +565,15 @@ class Runner:
         require(value.get('sessionId') == self.sid and str(value.get('selfGuid', '')) == str(self.guid), 'body_changed')
         return dict(sessionId=self.sid, selfGuid=str(self.guid))
 
+    def session_params(self, method, params):
+        # Lua supplies only the event; identity always comes from this runner's body.
+        if method == 'session.send_event':
+            require(isinstance(params, dict) and set(params) == {'kind', 'value'} and params['kind'] == 'command'
+                    and isinstance(params['value'], dict), 'session_event_command_object_required')
+            return dict(sessionId=self.sid, characterGuid=str(self.guid), kind='command', value=params['value'])
+        require(params == {}, 'session_read_takes_no_parameters')
+        return dict(sessionId=self.sid, characterGuid=str(self.guid))
+
     def request(self, action, observation=False, select=None):
         require(not observation or isinstance(select,list) and 1<=len(select)<=32, 'observation_projection_required')
         method, params, request_id = action['method'], action['params'], action['id']
@@ -559,7 +581,7 @@ class Runner:
         require(not any(r['id'] == request_id for r in self.data['attempts']), 'action_id_already_attempted')
         if effect == 'mutation': require(not self.data['pending'], 'pending_outcome_blocks_mutation')
         packed(params,MAX_INPUT)  # A larger policy frame never widens native inputs.
-        params = self.bridge.validate(method, params)
+        params = self.session_params(method, params) if method in SESSION_METHODS else self.bridge.validate(method, params)
         require(isinstance(params, dict), 'typed_parameters_required')
         packed(params,MAX_INPUT)
         fingerprint = hashlib.sha256(packed(dict(method=method, params=params))).hexdigest()
@@ -626,7 +648,8 @@ class Runner:
                     and isinstance(action['params'], dict), 'policy_action_invalid')
             self.admit(action['method'])
             packed(action['params'],MAX_INPUT)
-            self.bridge.validate(action['method'], action['params'])
+            if action['method'] in SESSION_METHODS: self.session_params(action['method'], action['params'])
+            else: self.bridge.validate(action['method'], action['params'])
         resolution = value.get('resolve')
         if resolution is not None:
             require(isinstance(resolution, dict) and {'id', 'observation', 'path', 'equals'} <= set(resolution)

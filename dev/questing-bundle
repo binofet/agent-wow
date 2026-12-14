@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Write the questing task Lua (expedition + objective hunting) to stdout for dev/task-runtime.
+
+Run it with `dev/task-runtime run --source <this output> --reward-policy behaviors/quest-rewards.lua`
+and a goal of kind journal_sync; see goal() for the observations and methods it needs."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+BEHAVIORS = Path(__file__).resolve().parent.parent / "behaviors"
+
+
+def compose(behaviors=BEHAVIORS):
+    expedition = (behaviors / "expedition.lua").read_text(encoding="utf-8")
+    return "local expedition=(function()\n" + expedition + "\nend)()\n" + (behaviors / "questing.lua").read_text(encoding="utf-8")
+
+
+def goal(goal_id, params):
+    """A task-runtime goal for one leader body. params holds expedition's keys plus objectives."""
+    return dict(id=goal_id, kind='journal_sync', params=params,
+        allow=['buddy-actions.status', 'buddy-world.snapshot', 'buddy-quests.state', 'buddy-quests.discover',
+               'buddy-quests.turn_in', 'buddy-quests.claim_reward', 'buddy-quests.offer', 'buddy-quests.accept',
+               'buddy-quests.journal', 'buddy-actions.acquire_interaction', 'buddy-actions.travel_to',
+               'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
+               'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state'],
+        observations=dict(
+            world=dict(method='buddy-world.snapshot', params={}, select=['self']),
+            actions=dict(method='buddy-actions.status', params={}, select=['sessionId', 'selfGuid', 'position',
+                'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason']),
+            quests=dict(method='buddy-quests.state', params={}, select=['sessionId', 'questLogKnown', 'questLogRevision',
+                'questLog', 'nearby', 'turnInOffer', 'lastReward', 'offer', 'lastAcceptance', 'actionInFlight']),
+            journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
+            party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
+            encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId']),
+            policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--goal", nargs=2, metavar=("ID", "PARAMS_JSON"), help="print a goal instead of the Lua")
+    args = parser.parse_args()
+    if args.goal:
+        print(json.dumps(goal(args.goal[0], json.loads(Path(args.goal[1]).read_text())), indent=1))
+    else:
+        sys.stdout.write(compose())
+
+
+if __name__ == "__main__":
+    main()
