@@ -16,6 +16,10 @@ local M = {tuning = {
     walkAgainSeconds = 4,       -- pause before asking the planner again for a destination it just refused
     useYards = 4,               -- close enough to press a flag
     guideAgainSeconds = 10,     -- ask the spirit guide again while still a ghost
+    emergencyBelow = 0.35,      -- self-only defense below this health fraction
+    closeYards = 8,             -- an enemy this near triggers the close-range list
+    controlAgainSeconds = 8,    -- do not re-press a control spell on the same target
+    shieldBelow = 0.8,          -- shield a focused ally under this health fraction
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -94,6 +98,45 @@ local function first_object(observation)
     end
 end
 
+local function aura_rows(enc)
+    return type(enc.support) == "table" and type(enc.support.playerAuras) == "table" and enc.support.playerAuras or {}
+end
+local function aura_row_for(enc, guid)
+    for _, row in ipairs(aura_rows(enc)) do
+        if tostring(row.targetGuid) == tostring(guid) then return row end
+    end
+end
+-- True only when the target's observed auras positively carry one of the ids.
+-- A missing row is no evidence either way; callers decide what absence means.
+local function has_spell_aura(enc, guid, ids)
+    local row = aura_row_for(enc, guid)
+    if type(row) ~= "table" then return false end
+    for _, aura in ipairs(type(row.auras) == "table" and row.auras or {}) do
+        for _, id in ipairs(type(ids) == "table" and ids or {}) do
+            if num(aura.spellId, -1) == num(id, -2) then return true end
+        end
+    end
+    return false
+end
+local function complete_aura_row(enc, guid)
+    for _, row in ipairs(aura_rows(enc)) do
+        if tostring(row.targetGuid) == tostring(guid) and row.complete == true then return true end
+    end
+    return false
+end
+-- Offense rotation: a dot first when the target's observed auras are complete
+-- and lack one of ours. The encounter observation carries no per-hostile aura
+-- field; without a complete row there is no evidence, so the flat offense list
+-- is used rather than a guess.
+local function pick_offense_spell(enc, p, targetGuid, distance)
+    local dots = type(p.dotSpells) == "table" and p.dotSpells or {}
+    if #dots > 0 and complete_aura_row(enc, targetGuid) and not has_spell_aura(enc, targetGuid, dots) then
+        local dot = pick_spell(enc, dots, distance)
+        if dot then return dot end
+    end
+    return pick_spell(enc, p.offenseSpells, distance)
+end
+
 -- Lowest health first; an ally that enemies have selected is healed earlier.
 local function choose_heal(enc, me, p, t)
     local focus = {}
@@ -129,7 +172,7 @@ local function choose_enemy(enc, me, p, carriers)
             if not nearest or (carrier and not nearest.carrier) or (carrier == nearest.carrier and distance < nearest.distance) then
                 nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier}
             end
-            local spell = pick_spell(enc, p.offenseSpells, distance)
+            local spell = pick_offense_spell(enc, p, guid, distance)
             if spell then
                 local score = (carriers[guid] and 0 or 10) + (fraction(enemy) or 1)
                 if not best or score < best.score then
@@ -139,6 +182,116 @@ local function choose_enemy(enc, me, p, carriers)
         end
     end
     return best, nearest
+end
+
+-- Class combat priorities from the goal parameters alone, in Grommash's order:
+-- emergency self-defense, close-range panic, flag-carrier control, carrier and
+-- focused-ally shields, then out-of-combat buffs. Returns {spell, guid, phase}
+-- or nil, so the ordinary heal/attack flow continues when nothing applies.
+-- `d` and `now` carry the frame's own bookkeeping: the bridge is a fresh Lua
+-- state every tick, so the per-target control memory has to live in frame data
+-- like d.used and d.captureAt.
+local function choose_class_action(enc, me, p, t, carriers, d, now)
+    local selfGuid = tostring(enc.selfGuid)
+
+    -- 1. Emergency: a self-only spell while this body is nearly dead.
+    local myHealth = living(me) and fraction(me)
+    if myHealth and myHealth < num(p.emergencyBelow, t.emergencyBelow) then
+        local spell = pick_spell(enc, p.emergencySpells, 0)
+        if spell then return {spell = spell, guid = enc.selfGuid, phase = "emergency_defense"} end
+    end
+
+    -- 2. Close: the nearest enemy inside close range. A spell marked "self" in
+    -- closeSpellTarget goes on this body; every other listed spell goes on that
+    -- enemy, subject to the same known/ready/range checks pick_spell uses.
+    local close, closeD
+    for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+        local enemy = enc.hostilePlayers[guid]
+        local distance = living(enemy) and range(me, enemy)
+        if distance and distance <= num(p.closeYards, t.closeYards) and (not closeD or distance < closeD) then
+            close, closeD = guid, distance
+        end
+    end
+    if close then
+        local targets = type(p.closeSpellTarget) == "table" and p.closeSpellTarget or {}
+        for _, id in ipairs(type(p.closeSpells) == "table" and p.closeSpells or {}) do
+            if targets[tostring(id)] == "self" then
+                if pick_spell(enc, {id}, 0) then return {spell = id, guid = enc.selfGuid, phase = "close_defense"} end
+            elseif pick_spell(enc, {id}, closeD) then
+                return {spell = id, guid = close, phase = "close_defense"}
+            end
+        end
+    end
+
+    -- 3. Control: the enemy flag carrier only, never again within
+    -- controlAgainSeconds of this body's own last press on that target.
+    d.classControlAt = d.classControlAt or {}
+    local controlAgain = num(p.controlAgainSeconds, t.controlAgainSeconds)
+    for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+        if carriers[guid] == true then
+            local enemy = enc.hostilePlayers[guid]
+            local distance = living(enemy) and range(me, enemy)
+            local last = d.classControlAt[guid]
+            if distance and (not last or now - last >= controlAgain) then
+                local spell = pick_spell(enc, p.controlSpells, distance)
+                if spell then
+                    d.classControlAt[guid] = now
+                    return {spell = spell, guid = guid, phase = "controlling_flag_carrier"}
+                end
+            end
+        end
+    end
+
+    -- 4. Shields: an ally carrying the flag first, then an ally the enemies have
+    -- focused under shieldBelow. A carrier's own press is left to rule 1.
+    local shieldBelow = num(p.shieldBelow, t.shieldBelow)
+    for _, guid in ipairs(sorted_keys(enc.players)) do
+        local ally = enc.players[guid]
+        if living(ally) and guid ~= selfGuid and carriers[guid] == true then
+            local distance = range(me, ally)
+            local spell = distance and pick_spell(enc, p.shieldSpells, distance)
+            if spell then return {spell = spell, guid = guid, phase = "shielding_flag_carrier"} end
+        end
+    end
+    local focus = {}
+    for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+        local target = enc.hostilePlayers[guid].selectedTargetGuid
+        if target ~= nil then focus[tostring(target)] = true end
+    end
+    for _, guid in ipairs(sorted_keys(enc.players)) do
+        local ally = enc.players[guid]
+        local health = living(ally) and fraction(ally)
+        if health and health < shieldBelow and focus[guid] == true then
+            local distance = range(me, ally)
+            local spell = distance and pick_spell(enc, p.shieldSpells, distance)
+            if spell then return {spell = spell, guid = guid, phase = "shielding_focused_ally"} end
+        end
+    end
+
+    -- 5. Buffs: out of combat only, on this body first, then allies in range
+    -- whose observed auras do not already carry the buff (ranks share a name,
+    -- not an id, so auraIds lists every rank of the buff).
+    if me.inCombat ~= true then
+        for _, entry in ipairs(type(p.buffSpells) == "table" and p.buffSpells or {}) do
+            local spell = type(entry) == "table" and entry.spell
+            local auraIds = type(entry) == "table" and entry.auraIds
+            if spell ~= nil then
+                if not has_spell_aura(enc, selfGuid, auraIds) and pick_spell(enc, {spell}, 0) then
+                    return {spell = spell, guid = enc.selfGuid, phase = "buffing_self"}
+                end
+                for _, guid in ipairs(sorted_keys(enc.players)) do
+                    local ally = enc.players[guid]
+                    if living(ally) and not has_spell_aura(enc, guid, auraIds) then
+                        local distance = range(me, ally)
+                        if distance and pick_spell(enc, {spell}, distance) then
+                            return {spell = spell, guid = guid, phase = "buffing_ally"}
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
 end
 
 local function match(context, frame, d, enc, bg, now, p, t)
@@ -271,8 +424,8 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- combat or not (live 13 Dec: carriers stood still in every brawl).
     local nearest
     if not carrying then
-        local heal = choose_heal(enc, me, p, t)
-        if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
+        local heal = choose_class_action(enc, me, p, t, carriers, d, now) or choose_heal(enc, me, p, t)
+        if heal then return cast(heal.spell, heal.guid, heal.phase or (heal.focused and heal.focused > 0 and "healing_focused_ally" or "healing_ally")) end
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers)
         if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end

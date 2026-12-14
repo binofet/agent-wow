@@ -3,9 +3,12 @@
 
 The policy (behaviors/battleground.lua) takes everything class- and side-specific
 from its goal: healSpells, offenseSpells, route, capturePoint, captureTrigger,
-rallyPoint. This generator turns a roster row into that goal using two data tables
-under dev/data/ (class_spells_level19.json, wsg_points.json) plus the recorded
-Warsong route. It is preparation only: nothing is sent to the realm here.
+rallyPoint, plus the class combat lists (emergencySpells, closeSpells,
+controlSpells, shieldSpells, buffSpells, dotSpells). This generator turns a
+roster row into that goal using three data tables under dev/data/
+(class_spells_level19.json, wsg_points.json, class_actions_level19.json) plus
+the recorded Warsong route. It is preparation only: nothing is sent to the
+realm here.
 
 Usage:
   python3 dev/battleground_goals.py --roster PATH --out DIR
@@ -22,10 +25,14 @@ import sys
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent / 'data'
-# Both data tables are checked in under dev/data/ so the generator is fully
+# All data tables are checked in under dev/data/ so the generator is fully
 # reproducible from a fresh checkout; nothing is read from a private artifact dir.
 CLASS_SPELLS = DATA / 'class_spells_level19.json'
 WSG_POINTS = DATA / 'wsg_points.json'
+# Hand-curated per class: which learned level-19 spells are emergency, close,
+# control, shield, buff or dot. Judgment, not effect classification, so it is a
+# separate table that gen_battleground_data.py does not regenerate.
+CLASS_ACTIONS = DATA / 'class_actions_level19.json'
 
 ALLOW = [
     'buddy-actions.status', 'buddy-battleground.state', 'buddy-battleground.queue_join',
@@ -41,6 +48,17 @@ def load_data():
     spells = json.loads(CLASS_SPELLS.read_text())
     wsg = json.loads(WSG_POINTS.read_text())
     return spells, wsg
+
+
+_ACTIONS = None
+
+
+def load_actions():
+    """The curated class combat lists, read once per process."""
+    global _ACTIONS
+    if _ACTIONS is None:
+        _ACTIONS = json.loads(CLASS_ACTIONS.read_text())
+    return _ACTIONS
 
 
 def load_route():
@@ -61,7 +79,7 @@ def world(gameObjectEntry=None, creatureEntry=None):
                 select=['requestedGameObjects', 'requestedCreatures'])
 
 
-def build(row, spells, wsg, route, missing):
+def build(row, spells, wsg, route, missing, actions=None):
     """One goal dict for a roster row. Records every value it could not fill."""
     cls = row.get('class')
     faction = row.get('faction')
@@ -99,6 +117,17 @@ def build(row, spells, wsg, route, missing):
         params['route'] = route
     else:
         missing.append('%s: no route points' % name)
+
+    # Class combat priorities: only lists the curated table actually supplies
+    # are emitted, so a class with nothing to add stays exactly as before.
+    class_actions = (load_actions() if actions is None else actions).get(cls) or {}
+    for key in ('emergencySpells', 'closeSpells', 'controlSpells', 'shieldSpells', 'dotSpells'):
+        if class_actions.get(key):
+            params[key] = class_actions[key]
+    if class_actions.get('closeSpellTarget'):
+        params['closeSpellTarget'] = class_actions['closeSpellTarget']
+    if class_actions.get('buffSpells'):
+        params['buffSpells'] = class_actions['buffSpells']
 
     goal = dict(id='wsg-' + str(name).lower(), kind='battleground_cycle', params=params,
                 allow=ALLOW,
