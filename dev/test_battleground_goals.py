@@ -153,9 +153,9 @@ class BattlegroundGoalsTests(unittest.TestCase):
             except host.Error:
                 raise AssertionError(runner.data.get('policyError'))
 
-    def make_goal(self, fixture):
+    def make_goal(self, fixture, role=None):
         missing = []
-        goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing)
+        goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing, role=role)
         return goal, missing
 
     def test_all_30_fixture_goals_build(self):
@@ -188,6 +188,117 @@ class BattlegroundGoalsTests(unittest.TestCase):
         self.assertEqual(offense_gaps, paladins,
                          'offense gaps %r should be exactly the paladins %r'
                          % (sorted(offense_gaps), sorted(paladins)))
+
+    # --- roles -------------------------------------------------------------
+    def fixture_roles(self):
+        """{fixture name: role} from the generator's deterministic role plan."""
+        return gen.assign_roles([roster_row(f) for f in FIXTURE_ROWS], self.spells)
+
+    def test_each_faction_gets_three_defenders_two_escorts_and_the_rest_attack(self):
+        roles = self.fixture_roles()
+        defenders = {'horde': [], 'alliance': []}
+        escorts = {'horde': [], 'alliance': []}
+        attackers = {'horde': 0, 'alliance': 0}
+        healer_defenders = {'horde': 0, 'alliance': 0}
+        for fixture in FIXTURE_ROWS:
+            role = roles[fixture['name']]
+            fac = fixture['faction']
+            if role == 'defender':
+                defenders[fac].append(fixture)
+                if gen.is_healer(roster_row(fixture), self.spells):
+                    healer_defenders[fac] += 1
+            elif role == 'escort':
+                escorts[fac].append(fixture)
+            else:
+                self.assertEqual(role, 'attacker', '%s has unexpected role %r' % (fixture['name'], role))
+                attackers[fac] += 1
+        for fac in ('horde', 'alliance'):
+            self.assertEqual(len(defenders[fac]), 3, '%s defender count' % fac)
+            self.assertEqual(len(escorts[fac]), 2, '%s escort count' % fac)
+            self.assertEqual(attackers[fac], 10, '%s attacker count' % fac)
+            self.assertGreaterEqual(healer_defenders[fac], 1,
+                                    '%s defenders include no healer' % fac)
+        # Every generated goal carries its assigned role and the own-capture-point
+        # guardPoint the defender role holds.
+        for fixture in FIXTURE_ROWS:
+            goal, _ = self.make_goal(fixture, role=roles[fixture['name']])
+            params = goal['params']
+            self.assertEqual(params['role'], roles[fixture['name']], fixture['name'])
+            self.assertEqual(params['guardPoint'],
+                             self.wsg['flag'][fixture['faction']]['capturePoint'], fixture['name'])
+
+    # "All 30 generated goals run through the real policy with their role" is proven
+    # by BattlegroundGoalsTimingTests.test_decide_median_and_worst_under_50ms below:
+    # it builds every fixture goal with its assigned role and runs each through a real
+    # harness tick plus 20 policy evaluations, asserting a real frame is captured. That
+    # keeps the roles brief's coverage without a second 30-tick pass over the core CI
+    # partition, which sits close to its 15-minute job timeout.
+
+    def test_a_defender_goal_never_presses_the_enemy_flag(self):
+        # One representative per unique (class, faction) defender profile, per the
+        # file's behavior_profiles convention: same class+faction+role => byte-identical
+        # params => identical policy behavior.
+        roles = self.fixture_roles()
+        seen = set()
+        for fixture in FIXTURE_ROWS:
+            if roles[fixture['name']] != 'defender':
+                continue
+            key = (fixture['cls'], fixture['faction'])
+            if key in seen:
+                continue
+            seen.add(key)
+            with self.subTest(character=fixture['name']):
+                goal, _ = self.make_goal(fixture, role='defender')
+                flag = self.wsg['flag'][fixture['faction']]
+                rpc = GoalEndpoint()
+                # Stand the body on its own guard point so it holds the room, and put
+                # the enemy flag stand in view: a defender must never go for it.
+                rpc.players['97'].update(x=flag['capturePoint']['x'], y=flag['capturePoint']['y'],
+                                         z=flag['capturePoint']['z'])
+                rpc.objects[flag['enemyFlagStand']] = [dict(guid='501', present=True, positionKnown=True,
+                                                             x=flag['capturePoint']['x'] + 60., y=0., z=0.)]
+                runner = self.runner_for(goal, rpc)
+                phases = [self.tick(runner)['phase'] for _ in range(2)]
+                self.assertEqual(rpc.did('use_game_object'), [],
+                                 '%s defender pressed a game object: %s' % (fixture['name'], phases))
+                self.assertNotIn('taking_enemy_flag', phases)
+                self.assertNotIn('taking_dropped_enemy_flag', phases)
+                self.assertIn('guarding_flag_room', phases,
+                              '%s defender did not hold the room: %s' % (fixture['name'], phases))
+
+    def test_an_escort_goal_follows_its_carrier(self):
+        # One representative per unique (class, faction) escort profile, per the
+        # file's behavior_profiles convention.
+        roles = self.fixture_roles()
+        seen = set()
+        for fixture in FIXTURE_ROWS:
+            if roles[fixture['name']] != 'escort':
+                continue
+            key = (fixture['cls'], fixture['faction'])
+            if key in seen:
+                continue
+            seen.add(key)
+            with self.subTest(character=fixture['name']):
+                goal, _ = self.make_goal(fixture, role='escort')
+                flag = self.wsg['flag'][fixture['faction']]
+                rpc = GoalEndpoint()
+                # An ally carries our flag a short way off (inside directYards, so the
+                # escort walks straight to it) and the enemy flag stand is in view:
+                # the escort follows the carrier and never touches the enemy flag.
+                rpc.players['98'] = body(98, x=20.)
+                rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+                rpc.objects[flag['enemyFlagStand']] = [dict(guid='501', present=True, positionKnown=True,
+                                                             x=flag['capturePoint']['x'] + 120., y=0., z=0.)]
+                runner = self.runner_for(goal, rpc)
+                phases = [self.tick(runner)['phase'] for _ in range(2)]
+                self.assertIn('escorting_carrier', phases,
+                              '%s escort did not follow the carrier: %s' % (fixture['name'], phases))
+                walks = rpc.did('travel_to')
+                self.assertTrue(walks, '%s escort issued no walk' % fixture['name'])
+                self.assertEqual({round(w.get('x', 0)) for w in walks}, {20},
+                                 '%s escort did not walk to the carrier' % fixture['name'])
+                self.assertEqual(rpc.did('use_game_object'), [],
+                                 '%s escort pressed a game object' % fixture['name'])
 
     # --- per-goal behaviour assertions -------------------------------------
     def test_healer_heals_hurt_ally_with_own_spell(self):
@@ -321,6 +432,11 @@ class BattlegroundGoalsTimingTests(unittest.TestCase):
         self.source = ROOT / 'behaviors/battleground.lua'
         self.spells, self.wsg = gen.load_data()
         self.route = gen.load_route()
+        # Each goal is built with its assigned role, so this timing pass also proves
+        # every one of the 30 generated goals runs through the real policy with its
+        # role (the roles brief's requirement): the harness tick below runs each
+        # role goal once and asserts a real policy frame is captured.
+        self.roles = gen.assign_roles([roster_row(f) for f in FIXTURE_ROWS], self.spells)
         # Record the wall time of every Lua decide (bridge.evaluate) call and keep
         # the most recent real policy frame so the decide can be timed in isolation.
         self.decide_times = []
@@ -341,7 +457,8 @@ class BattlegroundGoalsTimingTests(unittest.TestCase):
         worst_overall = 0.0
         for fixture in FIXTURE_ROWS:
             missing = []
-            goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing)
+            goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing,
+                             role=self.roles[fixture['name']])
             rpc = GoalEndpoint()
             store = host.Store(self.root / fixture['name']); store.__enter__(); self.addCleanup(store.__exit__, None, None, None)
             runner = host.Runner(store, self.bridge, rpc, int(rpc.guid), rpc.sid, goal, self.source,
