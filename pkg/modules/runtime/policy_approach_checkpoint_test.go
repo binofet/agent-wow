@@ -66,7 +66,7 @@ func TestPolicyApproachBetweenCheckpointsDoesNotInventUnknown(t *testing.T) {
 }
 
 func TestPolicyApproachCheckpointPreservesPriorUnknownAndRequiresExactProof(t *testing.T) {
-	for _, mode := range []string{"ongoing", "not_moving", "motion_unknown", "wrong_session", "wrong_body", "wrong_target", "wrong_visit", "wrong_range", "ready", "ready_stationary", "ready_stationary_motion_unknown", "rpc_error", "entered_unknown"} {
+	for _, mode := range []string{"ongoing", "not_moving", "motion_unknown", "wrong_session", "wrong_body", "wrong_target", "wrong_visit", "wrong_range", "ready", "ready_stationary", "ready_stationary_motion_unknown", "rpc_error", "entered_unknown", "entered_motion_unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			x := newInstanceEntryFixture(t)
 			d, err := x.p.vm.Decide(context.Background(), map[string]any{"request": map[string]any{"capability": "travel_to", "requestId": "retained-trip"}})
@@ -122,6 +122,10 @@ func TestPolicyApproachCheckpointPreservesPriorUnknownAndRequiresExactProof(t *t
 					state.TargetMovement.Ready, state.Moving, state.TargetMovement.Phase, state.MotionUnconfirmed = true, false, "in_position", true
 				case "entered_unknown":
 					_, _ = x.callback.SendPacket(ctx, &modv1.SendPacketRequest{Opcode: opcode.MSGMoveStartForward, Payload: policyMovementPacket(22)})
+				case "entered_motion_unknown":
+					// This press entered a packet itself: its own outcome stays UNKNOWN.
+					state.MotionUnconfirmed = true
+					_, _ = x.callback.SendPacket(ctx, &modv1.SendPacketRequest{Opcode: opcode.MSGMoveStartForward, Payload: policyMovementPacket(22)})
 				}
 				proto.Merge(result, state)
 				if mode == "rpc_error" {
@@ -135,14 +139,26 @@ func TestPolicyApproachCheckpointPreservesPriorUnknownAndRequiresExactProof(t *t
 			if err := x.p.vm.Drain(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "ongoing" {
-				if r.Outcome != behavior.ActionSettledUnverified || r.Payload["phase"] != "movement_checkpoint_pending" || physical != 0 || !reflect.DeepEqual(before, x.p.vm.Outstanding()) {
+			// A repeat press during a running approach (K12, live 14 Dec) often
+			// sees the body's sticky motion_unconfirmed from an earlier stride.
+			// This dispatch wrote nothing: a factual no-write receipt that carries
+			// the flag, never a second UNKNOWN and never a refusal.
+			unconfirmed := mode == "motion_unknown" || mode == "ready_stationary_motion_unknown" || mode == "entered_motion_unknown"
+			if r.Payload["motion_unconfirmed"] != nil && (!unconfirmed || r.Payload["motion_unconfirmed"] != true) {
+				t.Fatal("motion_unconfirmed reported without the body flag", r)
+			}
+			if mode == "ongoing" || mode == "motion_unknown" {
+				if r.Outcome != behavior.ActionSettledUnverified || r.Payload["phase"] != "movement_checkpoint_pending" || r.Payload["transport_written"] != false ||
+					r.Payload["reconciliationRequired"] != nil || physical != 0 || !reflect.DeepEqual(before, x.p.vm.Outstanding()) ||
+					unconfirmed && r.Payload["motion_unconfirmed"] != true {
 					t.Fatal("known checkpoint changed prior UNKNOWN custody", r, physical, before, x.p.vm.Outstanding())
 				}
-			} else if mode == "ready_stationary" {
+			} else if mode == "ready_stationary" || mode == "ready_stationary_motion_unknown" {
 				// Healers press approach on targets already in range every tick.
 				// That known no-write must not grow the UNKNOWN ledger.
-				if r.Outcome != behavior.ActionSettledUnverified || r.Payload["phase"] != "approach_ready_no_write" || r.Payload["transport_written"] != false || physical != 0 || !reflect.DeepEqual(before, x.p.vm.Outstanding()) {
+				if r.Outcome != behavior.ActionSettledUnverified || r.Payload["phase"] != "approach_ready_no_write" || r.Payload["transport_written"] != false ||
+					r.Payload["reconciliationRequired"] != nil || physical != 0 || !reflect.DeepEqual(before, x.p.vm.Outstanding()) ||
+					unconfirmed && r.Payload["motion_unconfirmed"] != true {
 					t.Fatal("stationary ready approach not settled as a known no-write", r, physical)
 				}
 			} else if r.Outcome != behavior.ActionUnknown || r.Payload["phase"] == "movement_checkpoint_pending" {
