@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -143,6 +144,10 @@ type Definition struct {
 type Registry struct {
 	definitions map[string]*Definition
 	order       []string
+
+	built    sync.Once
+	cached   Catalog
+	buildErr error
 }
 
 // Load validates enabled modules' assets, protobuf contracts, and dependencies without starting services.

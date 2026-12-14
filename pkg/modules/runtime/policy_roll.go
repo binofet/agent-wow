@@ -13,7 +13,6 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
@@ -136,10 +135,19 @@ func (op *policySpell) undispatchedRollResult(result proto.Message) (behavior.Ac
 
 // A read can observe a native deadline retirement without an incoming world
 // packet. Correlate that retained receipt before queuing the newer feed value.
-func (m *Manager) reconcileRollReceipts(sessionID string, raw []byte) error {
-	var state inventoryv1.RollState
-	if err := protojson.Unmarshal(raw, &state); err != nil {
-		return err
+func (m *Manager) reconcileRollReceipts(sessionID string, answer proto.Message) error {
+	state, linked := answer.(*inventoryv1.RollState)
+	if !linked {
+		// A module built from another copy of the contract answers with a
+		// dynamic message; its wire bytes are the same.
+		raw, err := proto.Marshal(answer)
+		if err != nil {
+			return err
+		}
+		state = &inventoryv1.RollState{}
+		if err := proto.Unmarshal(raw, state); err != nil {
+			return err
+		}
 	}
 	if state.GetSessionId() != sessionID {
 		return errors.New("roll receipt feed changed session")

@@ -232,8 +232,22 @@ func fromLua(value lua.LValue, b *budget, path map[*lua.LTable]bool, depth int) 
 // the small stateless evaluator. Their memory budget is configured at startup.
 func sessionValueNodes(bytes int) int { return max(MaxInputNodes, bytes/16) }
 func validateSessionInput(input map[string]any, bytes int) error {
+	_, err := encodeSessionInput(input, bytes)
+	return err
+}
+
+// encodeSessionInput validates a session value and returns its JSON encoding,
+// which is what the byte bound measures.
+func encodeSessionInput(input map[string]any, bytes int) ([]byte, error) {
 	if _, err := toLua(nil, input, &budget{nodeLimit: sessionValueNodes(bytes), byteLimit: bytes}); err != nil {
-		return err
+		return nil, err
 	}
-	return boundedJSONSize(input, bytes)
+	data, err := json.Marshal(input)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > bytes {
+		return nil, errors.New("policy JSON exceeds byte bound")
+	}
+	return data, nil
 }

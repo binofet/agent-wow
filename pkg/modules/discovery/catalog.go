@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -145,12 +146,29 @@ func SchemaKey(module, protobufName string) string { return module + "::" + prot
 // later snapshot. All message/enum references are module-namespaced; scalar
 // references remain scalar kind names. ProtobufName retains each real wire name.
 func (r *Registry) Catalog() Catalog {
-	catalog, err := r.catalog()
-	if err != nil {
+	// A registry does not change after Load, so its catalog is built once;
+	// session.attach and session.describe ask for it on every call.
+	r.built.Do(func() { r.cached, r.buildErr = r.catalog() })
+	if r.buildErr != nil {
 		// Only package-internal mutation after validated Load could reach this.
-		panic(err)
+		panic(r.buildErr)
 	}
-	return catalog
+	return r.cached.clone()
+}
+
+// clone copies every slice and map a caller could change.
+func (c Catalog) clone() Catalog {
+	out := Catalog{Revision: c.Revision, Methods: slices.Clone(c.Methods),
+		Messages: make(map[string]CatalogMessage, len(c.Messages)), Enums: make(map[string]CatalogEnum, len(c.Enums))}
+	for name, message := range c.Messages {
+		message.Fields = slices.Clone(message.Fields)
+		out.Messages[name] = message
+	}
+	for name, enum := range c.Enums {
+		enum.Values = slices.Clone(enum.Values)
+		out.Enums[name] = enum
+	}
+	return out
 }
 
 func (r *Registry) catalog() (Catalog, error) {
