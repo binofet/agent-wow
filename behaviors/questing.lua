@@ -10,7 +10,8 @@
 --
 -- Goal params (in addition to expedition's): objectives = list of
 --   {questId, mapId, x, y, z, radiusYards, entries?, minHealthPercent?,
---    minManaPercent?, reissueSeconds?, regroupSeconds?}
+--    minManaPercent?, reissueSeconds?, regroupSeconds?}; a known `rendezvous`
+-- is the regroup point until the leader has seen every member together.
 -- `entries` names the creatures to fight. When absent, the quest's own
 -- CREATURE targets from the journal observation are used. Item drops need
 -- explicit entries because the journal names the item, not its source.
@@ -182,7 +183,11 @@ function M.quest_objective(context, frame)
     if frame.leadId then phase, lead = lead_phase(context.observations, frame.leadId) end
     if not (phase == "waiting_for_party_readiness" and missing_members(lead)) then frame.missingSince = nil
     elseif not frame.missingSince then frame.missingSince = number(state.now) end
-    local back = context.memory.regroup
+    local back, meet = context.memory.regroup, state.goal.params.rendezvous
+    if not back and type(meet) == "table" and meet.known and type(meet.x) == "number" and type(meet.y) == "number"
+       and type(meet.z) == "number" then
+        back = {mapId=meet.mapId or 0, x=meet.x, y=meet.y, z=meet.z}  -- Nobody seen together yet: the party's meeting point.
+    end
     if frame.missingSince and back and number(state.now) - frame.missingSince >= number(data.regroupSeconds or 45)
        and inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=1000}, 0)
        and not inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=15}, 0) then

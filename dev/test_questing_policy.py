@@ -25,7 +25,7 @@ class Endpoint(expedition_test.Endpoint):
     def __init__(self):
         super().__init__()
         self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
-        self.events, self.lead_phase, self.readiness = [], 'waiting_for_objective_candidates', None
+        self.events, self.lead_phase, self.readiness, self.visible_below = [], 'waiting_for_objective_candidates', None, 50
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
@@ -39,7 +39,7 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-world.snapshot':
             value = super().call(method, params, timeout)
             # The follower stays behind: visible only until the leader leaves x < 50.
-            value['nearbyPlayers'] = [dict(guid='88', present=True)] if self.pose['x'] < 50 else []
+            value['nearbyPlayers'] = [dict(guid='88', present=True)] if self.pose['x'] < self.visible_below else []
             return value
         if method == 'buddy-actions.encounter_observation':
             self.calls.append((method, copy.deepcopy(params)))
@@ -122,6 +122,18 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: self.rpc.pose['x'] < 50)
             self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=self.rpc.events[0]['value']['id']))
             self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (10, 0))  # Last place the leader saw every member.
+
+    def test_without_any_sighting_the_known_rendezvous_is_the_regroup_point(self):
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)
+        self.rpc.visible_below = -1000  # Never seen together since this runner started.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'waiting_for_party_readiness'
+            self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+            self.until(runner, lambda: self.rpc.pose['x'] < 50)
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (40, 0))
 
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
