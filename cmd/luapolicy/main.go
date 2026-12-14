@@ -52,9 +52,16 @@ func validate(registry *moddisc.Registry, name string, raw json.RawMessage) (jso
 const defaultExecutionMSEnv = "AGENT_WOW_LUAPOLICY_DEFAULT_EXECUTION_MS"
 
 func run(args []string, in io.Reader, out io.Writer) error {
+	return runWithSource(args, in, out, nil)
+}
+
+// runWithSource is run with the policy source given as bytes instead of a
+// --source file. serve uses it so a runner need not write the source to disk
+// every tick. A nil code reads --source as before.
+func runWithSource(args []string, in io.Reader, out io.Writer, code []byte) error {
 	flags := flag.NewFlagSet("luapolicy", flag.ContinueOnError)
 	modules := flags.String("modules", "modules", "validated module metadata directory")
-	mode := flags.String("mode", "evaluate", "evaluate, evaluate-runtime, validate or describe")
+	mode := flags.String("mode", "evaluate", "evaluate, evaluate-runtime, validate, describe or serve")
 	source := flags.String("source", "", "Lua decide policy")
 	sourceBytes := flags.Int("source-bytes", 0, "Lua source budget (0 uses 8 MiB)")
 	valueBytes := flags.Int("value-bytes", 0, "JSON value budget (0 keeps the standalone 32 KiB default)")
@@ -63,6 +70,12 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	method := flags.String("method", "", "public method to validate or describe")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *mode == "serve" {
+		if serving || code != nil || flags.NFlag() != 1 {
+			return errors.New("serve takes no other flags and cannot be nested")
+		}
+		return serve(in, out)
 	}
 	executionProfileSet, executionMSSet := false, false
 	flags.Visit(func(f *flag.Flag) {
@@ -111,13 +124,18 @@ func run(args []string, in io.Reader, out io.Writer) error {
 	var value any
 	switch *mode {
 	case "evaluate", "evaluate-runtime":
-		file, err := os.Open(*source)
-		if err != nil {
-			return err
+		if code == nil {
+			file, err := os.Open(*source)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			code, err = io.ReadAll(io.LimitReader(file, int64(limit)+1))
+			if err != nil {
+				return fmt.Errorf("bounded policy source required (configured limit %d bytes)", limit)
+			}
 		}
-		defer file.Close()
-		code, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
-		if err != nil || len(code) > limit {
+		if len(code) > limit {
 			return fmt.Errorf("bounded policy source required (configured limit %d bytes)", limit)
 		}
 		input := map[string]any{}

@@ -458,7 +458,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
         end
         if now - d.lease.at > 20 then
-            return press("unlease", {owner = "exploration", token = d.lease.token}, "renewing_movement")
+            -- Renew the held lease in place (same owner and token) instead of
+            -- releasing it: a release stops the body, and on a loaded machine
+            -- each stop cost 10+ s (Grommash 14 Dec: flag runners averaged
+            -- 0.8 yd/s against a run speed of 7).
+            return press("lease", {owner = "exploration", token = d.lease.token, leaseMs = 30000}, "renewing_movement")
         end
         -- Never invent a point: the planner needs real ground. Far targets are
         -- reached along goal.route, whose neighbours are known to be walkable

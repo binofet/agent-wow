@@ -7,6 +7,12 @@ M.power_type=1; M.max_armor=4
 M.can_resurrect=false
 M.cloth_caster=false
 M.prefer_behind=false
+-- Quest reward preferences. Warriors wear leather from level 1, so leather
+-- body pieces are useful; stat weights favour a tank (strength, stamina,
+-- defense and avoidance), then hit, expertise and attack power.
+M.reward_leather=true
+M.reward_stats={[1]=.01,[3]=2,[4]=4,[7]=4,[12]=3,[13]=2,[14]=2,[15]=2,[31]=3,[32]=2,[37]=3,[38]=1,[44]=1,[48]=1}
+M.quest_rewards={[33]=6070}
 M.gear={}
 M.spells={}
 M.buffs={}
