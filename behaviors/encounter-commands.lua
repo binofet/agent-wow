@@ -563,6 +563,14 @@ end
 
 -- Only an untouched automatic future choice may yield to the maintained
 -- queue. Entered aim/approach/shot and its UNKNOWN receipt keep their owner.
+-- The lead's authored entries are the leader's explicit request for those
+-- creatures: an observed, undefeated one inside the area may enter the queue
+-- even when its faction is not hostile to us (neutral quest wolves, kobolds).
+local function objective_authorized(id)
+    local o=state.leadObjective
+    return o~=nil and not o.ended and o.observed[id]~=nil and not o.defeated[id]
+end
+
 local function patrol_area(obs)
     local o=state.leadObjective
     local group=(obs.party or {}).group
@@ -2687,7 +2695,7 @@ local function commit_banish(selected)
     end
 end
 
-return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,patrol_first=patrol_first,patrol_area=patrol_area,
+return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,objective_authorized=objective_authorized,patrol_first=patrol_first,patrol_area=patrol_area,
         engage_status=engage_status,
         boss_script_status=function() return boss_script_status(state.bossScript) end,
         explicit_control=function(proposed) return proposed~=nil and proposed==explicit_control_proposal end,
