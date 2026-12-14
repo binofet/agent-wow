@@ -316,12 +316,15 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local defending = role == "defender" and guard ~= nil and not carrying
     -- A hunter goes after the enemy carrier of our flag wherever it is seen,
     -- in combat too, and leaves the enemy flag alone while ours is out.
-    -- Our flag is carried (realm world state ownFlagState == 2): attackers and
+    -- Our flag is carried (realm world state ownFlagState == 2): raiders and
     -- hunters go for its carrier together, to the enemy base when it is not
     -- seen. Live 14 Dec match 7: lone hunters died, the rest never went.
     local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
     local ourFlagCarried = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 0) == 2
-    local hunter = (role == "hunter" or (ourFlagCarried and role ~= "defender" and role ~= "escort")) and not carrying
+    -- Only hunters and attackers marked `raider` join; the other attackers keep
+    -- going for the enemy flag. Live 14 Dec match 10: every Horde attacker
+    -- hunted into the Alliance base (69 deaths), nobody took their flag, 0-3.
+    local hunter = (role == "hunter" or (ourFlagCarried and p.raider == true and role ~= "defender" and role ~= "escort")) and not carrying
     local hunting = hunter and nearest ~= nil and nearest.carrier == true
     local raiding = hunter and not hunting and ourFlagCarried and type(p.enemyBase) == "table"
 

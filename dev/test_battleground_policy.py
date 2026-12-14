@@ -384,16 +384,24 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
         self.rpc.world_states = {'2339': 2}
         self.rpc.players['97']['inCombat'] = True
-        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('raiding_enemy_base', phases)
         self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {300})
         self.assertEqual(self.rpc.did('use_game_object'), [])
 
+    def test_with_our_flag_carried_a_non_raider_attacker_still_takes_the_enemy_flag(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertNotIn('raiding_enemy_base', phases)
+        self.assertIn('taking_enemy_flag', phases)
+
     def test_a_lone_raider_gathers_at_the_rally_point_then_goes_with_two_more(self):
         self.rpc.world_states = {'2339': 2}
         rally = dict(x=100., y=0., z=0.)
-        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=rally, raidGroup=3)
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=rally, raidGroup=3)
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('gathering_raid', phases)
         self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {100})
@@ -407,7 +415,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.world_states = {'2339': 2}
         self.rpc.players['98'] = body(98, x=5.)
         self.rpc.players['99'] = body(99, x=-5.)
-        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.), raidGroup=3)
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.), raidGroup=3)
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('raiding_enemy_base', phases)
         del self.rpc.players['98']; del self.rpc.players['99']
@@ -419,7 +427,7 @@ class BattlegroundMatchTests(unittest.TestCase):
 
     def test_a_raider_alone_goes_in_after_gather_seconds(self):
         self.rpc.world_states = {'2339': 2}
-        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.),
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.),
                              raidGroup=3, gatherSeconds=4)
         phases = [self.tick(runner)['phase'] for _ in range(2)]
         self.assertEqual(set(phases), {'gathering_raid'})
@@ -430,7 +438,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.world_states = {'2339': 2}
         self.rpc.players['98'] = body(98, x=5.)
         self.rpc.players['99'] = body(99, x=-5.)
-        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.), raidGroup=3)
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=0., y=0., z=0.), raidGroup=3)
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertIn('raiding_enemy_base', phases)
         del self.rpc.players['98']; del self.rpc.players['99']  # the group is lost inside the base
