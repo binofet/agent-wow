@@ -34,6 +34,7 @@ the compiled local bridge to run.
 import importlib.machinery
 import importlib.util
 import os
+from collections import Counter
 from pathlib import Path
 import statistics
 import tempfile
@@ -153,9 +154,10 @@ class BattlegroundGoalsTests(unittest.TestCase):
             except host.Error:
                 raise AssertionError(runner.data.get('policyError'))
 
-    def make_goal(self, fixture, role=None):
+    def make_goal(self, fixture, role=None, raider=False):
         missing = []
-        goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing, role=role)
+        goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing,
+                         role=role, raider=raider)
         return goal, missing
 
     def test_all_30_fixture_goals_build(self):
@@ -194,38 +196,85 @@ class BattlegroundGoalsTests(unittest.TestCase):
         """{fixture name: role} from the generator's deterministic role plan."""
         return gen.assign_roles([roster_row(f) for f in FIXTURE_ROWS], self.spells)
 
-    def test_each_faction_gets_three_defenders_two_escorts_and_the_rest_attack(self):
+    def fixture_raiders(self):
+        """{fixture name: raider_bool} from the same role plan."""
+        return gen.assign_raiders([roster_row(f) for f in FIXTURE_ROWS])
+
+    def test_each_faction_gets_the_live_role_and_raider_composition(self):
+        # Mirrors the live map's per-faction composition: 3 defenders, 3 escorts,
+        # 2 hunters and 7 attackers, 4 of the attackers flagged raider.
         roles = self.fixture_roles()
-        defenders = {'horde': [], 'alliance': []}
-        escorts = {'horde': [], 'alliance': []}
-        attackers = {'horde': 0, 'alliance': 0}
+        raiders = self.fixture_raiders()
+        counts = {'horde': Counter(), 'alliance': Counter()}
         healer_defenders = {'horde': 0, 'alliance': 0}
+        raider_counts = {'horde': 0, 'alliance': 0}
         for fixture in FIXTURE_ROWS:
             role = roles[fixture['name']]
             fac = fixture['faction']
-            if role == 'defender':
-                defenders[fac].append(fixture)
-                if gen.is_healer(roster_row(fixture), self.spells):
-                    healer_defenders[fac] += 1
-            elif role == 'escort':
-                escorts[fac].append(fixture)
-            else:
-                self.assertEqual(role, 'attacker', '%s has unexpected role %r' % (fixture['name'], role))
-                attackers[fac] += 1
+            self.assertIn(role, ('defender', 'escort', 'hunter', 'attacker'),
+                          '%s has unexpected role %r' % (fixture['name'], role))
+            counts[fac][role] += 1
+            if role == 'defender' and gen.is_healer(roster_row(fixture), self.spells):
+                healer_defenders[fac] += 1
+            if raiders[fixture['name']]:
+                raider_counts[fac] += 1
+                self.assertEqual(role, 'attacker',
+                                 '%s is flagged raider but has role %r' % (fixture['name'], role))
         for fac in ('horde', 'alliance'):
-            self.assertEqual(len(defenders[fac]), 3, '%s defender count' % fac)
-            self.assertEqual(len(escorts[fac]), 2, '%s escort count' % fac)
-            self.assertEqual(attackers[fac], 10, '%s attacker count' % fac)
+            self.assertEqual(counts[fac]['defender'], 3, '%s defender count' % fac)
+            self.assertEqual(counts[fac]['escort'], 3, '%s escort count' % fac)
+            self.assertEqual(counts[fac]['hunter'], 2, '%s hunter count' % fac)
+            self.assertEqual(counts[fac]['attacker'], 7, '%s attacker count' % fac)
+            self.assertEqual(raider_counts[fac], 4, '%s raider count' % fac)
             self.assertGreaterEqual(healer_defenders[fac], 1,
                                     '%s defenders include no healer' % fac)
-        # Every generated goal carries its assigned role and the own-capture-point
-        # guardPoint the defender role holds.
+        # Every generated goal carries its assigned role, the raider flag, and the
+        # own-capture-point guardPoint the defender role holds.
         for fixture in FIXTURE_ROWS:
-            goal, _ = self.make_goal(fixture, role=roles[fixture['name']])
+            goal, _ = self.make_goal(fixture, role=roles[fixture['name']],
+                                     raider=raiders[fixture['name']])
             params = goal['params']
             self.assertEqual(params['role'], roles[fixture['name']], fixture['name'])
+            self.assertEqual(params.get('raider', False), raiders[fixture['name']], fixture['name'])
             self.assertEqual(params['guardPoint'],
                              self.wsg['flag'][fixture['faction']]['capturePoint'], fixture['name'])
+
+    def test_live_match_params_are_emitted_from_data(self):
+        # The generator emits the full live goal param set (bg.py match_goal):
+        # melee flag + chase range, raider overlay, own-flag world state, enemy
+        # base, and raid-gather tuning. All read from the checked-in data.
+        roles = self.fixture_roles()
+        raiders = self.fixture_raiders()
+        for fixture in FIXTURE_ROWS:
+            with self.subTest(character=fixture['name']):
+                goal, missing = self.make_goal(fixture, role=roles[fixture['name']],
+                                               raider=raiders[fixture['name']])
+                params = goal['params']
+                fac = fixture['faction']
+                # ownFlagState: 2338 alliance, 2339 horde (from data).
+                self.assertIn(params.get('ownFlagState'), (2338, 2339), fixture['name'])
+                if fac == 'alliance':
+                    self.assertEqual(params['ownFlagState'], 2338)
+                else:
+                    self.assertEqual(params['ownFlagState'], 2339)
+                # enemyBase: opposite faction's capture point.
+                enemy_fac = 'horde' if fac == 'alliance' else 'alliance'
+                self.assertEqual(params['enemyBase'],
+                                 self.wsg['flag'][enemy_fac]['capturePoint'], fixture['name'])
+                # returners / raidGroup / gatherSeconds (from data).
+                self.assertEqual(params.get('returners'), self.wsg['match']['returners'], fixture['name'])
+                self.assertEqual(params.get('raidGroup'), self.wsg['match']['raidGroup'], fixture['name'])
+                self.assertEqual(params.get('gatherSeconds'), self.wsg['match']['gatherSeconds'], fixture['name'])
+                # melee flag + chase range for the melee classes only.
+                is_melee = fixture['cls'] in self.wsg['match']['meleeClasses']
+                self.assertEqual(params.get('melee', False), is_melee, fixture['name'])
+                if is_melee:
+                    self.assertEqual(params['meleeChaseYards'], self.wsg['match']['meleeChaseYards'], fixture['name'])
+                # buddy-actions.melee is in the allow list (needed by melee bodies).
+                self.assertIn('buddy-actions.melee', goal['allow'], fixture['name'])
+                # No missing values for the new params.
+                for key in ('ownFlagState', 'enemyBase', 'returners', 'raidGroup', 'gatherSeconds'):
+                    self.assertNotIn(key, str(missing), '%s: missing %s' % (fixture['name'], missing))
 
     # "All 30 generated goals run through the real policy with their role" is proven
     # by BattlegroundGoalsTimingTests.test_decide_median_and_worst_under_50ms below:
@@ -330,6 +379,9 @@ class BattlegroundGoalsTests(unittest.TestCase):
                     # A class the level-19 table cannot arm with an offense spell.
                     # Reported as an expected limitation, not a policy fault.
                     continue
+                if goal['params'].get('melee'):
+                    # Melee bodies engage with closing_for_melee, not a spell cast.
+                    continue
                 rpc = GoalEndpoint()
                 rpc.hostile = {'201': body(201, x=15.)}  # enemy in range
                 rpc.spells = {str(s): dict(known=True, ready=True, maxRange=30.) for s in offense}
@@ -346,8 +398,8 @@ class BattlegroundGoalsTests(unittest.TestCase):
         for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
-                if goal['params']['healSpells'] or not goal['params']['offenseSpells']:
-                    continue
+                if goal['params']['healSpells'] or not goal['params']['offenseSpells'] or goal['params'].get('melee'):
+                    continue  # healer, no offense, or a melee body (closes for melee, not a cast)
                 rpc = GoalEndpoint()
                 rpc.hostile = {'201': body(201, x=15.)}
                 rpc.spells = {str(s): dict(known=True, ready=True, maxRange=30.) for s in goal['params']['offenseSpells']}
@@ -432,11 +484,12 @@ class BattlegroundGoalsTimingTests(unittest.TestCase):
         self.source = ROOT / 'behaviors/battleground.lua'
         self.spells, self.wsg = gen.load_data()
         self.route = gen.load_route()
-        # Each goal is built with its assigned role, so this timing pass also proves
-        # every one of the 30 generated goals runs through the real policy with its
-        # role (the roles brief's requirement): the harness tick below runs each
-        # role goal once and asserts a real policy frame is captured.
+        # Each goal is built with its assigned role and raider flag, so this timing
+        # pass also proves every one of the 30 generated goals runs through the real
+        # policy with its role (the roles brief's requirement): the harness tick below
+        # runs each role goal once and asserts a real policy frame is captured.
         self.roles = gen.assign_roles([roster_row(f) for f in FIXTURE_ROWS], self.spells)
+        self.raiders = gen.assign_raiders([roster_row(f) for f in FIXTURE_ROWS])
         # Record the wall time of every Lua decide (bridge.evaluate) call and keep
         # the most recent real policy frame so the decide can be timed in isolation.
         self.decide_times = []
@@ -458,7 +511,7 @@ class BattlegroundGoalsTimingTests(unittest.TestCase):
         for fixture in FIXTURE_ROWS:
             missing = []
             goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing,
-                             role=self.roles[fixture['name']])
+                             role=self.roles[fixture['name']], raider=self.raiders[fixture['name']])
             rpc = GoalEndpoint()
             store = host.Store(self.root / fixture['name']); store.__enter__(); self.addCleanup(store.__exit__, None, None, None)
             runner = host.Runner(store, self.bridge, rpc, int(rpc.guid), rpc.sid, goal, self.source,
