@@ -691,6 +691,11 @@ class Runner:
             return result
         except (Error, OSError, UnicodeError) as failure:
             error = str(failure)
+            if error == 'typed_bridge_unavailable':
+                # luapolicy gave no answer (e.g. timed out on a loaded machine).
+                # That says nothing about the source, so it is not quarantined.
+                self.data['policyError'] = error
+                raise
             self.bridge_failure(failure, locals().get('revision', ''), 'candidate')
             if 'revision' in locals(): self.data['rejectedRevision'] = revision
         self.data['policyError'] = error[:256]
@@ -820,7 +825,15 @@ def main(argv=None):
         try:
             runner.persist()
             while not runner.stopped() and time.monotonic() < deadline:
-                runner.tick()
+                try:
+                    runner.tick()
+                except Error as error:
+                    # luapolicy did not answer in time. That happens before this tick
+                    # dispatches anything and leaves pending custody untouched, so the
+                    # next tick re-reads and re-evaluates; nothing is replayed.
+                    if str(error) != 'typed_bridge_unavailable': raise
+                    runner.data['hostError'] = 'typed_bridge_unavailable_retrying'
+                    runner.persist()
                 if runner.data['done']: break
                 time.sleep(min(args.interval_seconds, max(0, deadline - time.monotonic())))
         except (Error,OSError) as error:

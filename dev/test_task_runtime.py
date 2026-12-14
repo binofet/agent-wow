@@ -503,6 +503,25 @@ class RuntimeTests(unittest.TestCase):
         data=m.Store(self.folder).load();data['run']['active']=True;m.Store(self.folder).save(data)
         self.assertFalse(m.request_stop(m.Store(self.folder),87,'aw-test',self.rpc.url)['stopRequested'])
 
+    def test_cli_retries_a_luapolicy_timeout_on_the_next_tick_without_replaying(self):
+        calls=[]
+        def decide(value):
+            calls.append(1)
+            if len(calls)==1: raise m.Error('typed_bridge_unavailable')
+            return self.buy()
+        self.bridge.decide=decide
+        goal=self.root/'goal.json';goal.write_text(json.dumps(self.goal))
+        sleeps=[]
+        def sleep(_):
+            sleeps.append(1)
+            if len(sleeps)==2: m.request_stop(m.Store(self.folder),87,'aw-test',self.rpc.url)
+        with patch.object(m,'Bridge',return_value=self.bridge),patch.object(m,'RPC',return_value=self.rpc),\
+                patch.object(m.signal,'signal'),patch.object(m.time,'sleep',side_effect=sleep),patch('sys.stdout',new=io.StringIO()):
+            self.assertEqual(m.main(['run','--guid','87','--session-id','aw-test','--rpc-url',self.rpc.url,
+                '--goal',str(goal),'--source',str(self.source),'--state-dir',str(self.folder)]),0)
+        self.assertGreaterEqual(len(calls),2);self.assertEqual(len(self.purchases()),1)
+        self.assertFalse(m.Store(self.folder).held())
+
     def test_cli_cooperative_exit_releases_lock_without_clearing_pending(self):
         self.bridge.decide=lambda _:self.buy()
         self.rpc.hook=lambda method,_:(_ for _ in ()).throw(m.Error('lost')) if method=='vendor.buy' else None
