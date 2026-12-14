@@ -156,6 +156,19 @@ func (s Spell) ProvidesWaterBreathing() bool {
 	return false
 }
 
+// RestoresMana reports a direct mana restore effect. Consumable callers apply
+// this to an item's on-use spell; effect kind 30 is also used by a few
+// non-consumable spells, so this is an observation for the policy, never a
+// permission to consume.
+func (s Spell) RestoresMana() bool {
+	for _, effect := range s.Effects {
+		if effect.Kind == 30 {
+			return true
+		}
+	}
+	return false
+}
+
 // FriendlyDispelMask describes direct single-unit dispels. A selector of 25
 // can also target an enemy in game; the cleanse handler restricts it to allies.
 func (s Spell) FriendlyDispelMask() uint32 {
@@ -343,6 +356,39 @@ type Catalog struct {
 	index        map[uint32]span
 	dispelTypes  map[uint32]DispelType
 	groundMounts map[uint32]uint32
+	elixirGroups map[uint32]uint8
+}
+
+// Consumable classification categories. A consumable item's on-use spell is
+// classified so callers (the consumables policy) can tell a healing or mana
+// potion from a battle elixir, guardian elixir or flask without hardcoding
+// spell IDs. These are observations for the policy, never permission to use.
+type ConsumableCategory uint8
+
+const (
+	ConsumableUnclassified ConsumableCategory = iota
+	ConsumableHealthRestore
+	ConsumableManaRestore
+	ConsumableBattleElixir
+	ConsumableGuardianElixir
+	ConsumableFlask
+)
+
+func (c ConsumableCategory) String() string {
+	switch c {
+	case ConsumableHealthRestore:
+		return "health_restore"
+	case ConsumableManaRestore:
+		return "mana_restore"
+	case ConsumableBattleElixir:
+		return "battle_elixir"
+	case ConsumableGuardianElixir:
+		return "guardian_elixir"
+	case ConsumableFlask:
+		return "flask"
+	default:
+		return "unclassified"
+	}
 }
 
 // New indexes compact line records once. Individual records are decoded on
@@ -404,8 +450,69 @@ func (c *Catalog) GroundMountSpeed(id uint32) uint32 {
 	return c.groundMounts[id]
 }
 
+const (
+	elixirBattleBit   uint8 = 1 << 0
+	elixirGuardianBit uint8 = 1 << 1
+)
+
+// ConsumableCategoryFor classifies a consumable item's on-use spell so the
+// consumables policy can tell a healing or mana potion from a battle elixir,
+// guardian elixir or flask without hardcoding spell IDs. Battle elixirs and
+// guardian elixirs coexist; a flask belongs to both spell groups and therefore
+// replaces both. This is an observation for the policy, never permission to
+// consume, and an unclassified result does not block an explicit use.
+func (c *Catalog) ConsumableCategoryFor(id uint32) ConsumableCategory {
+	if c == nil || id == 0 {
+		return ConsumableUnclassified
+	}
+	if mask := c.elixirGroups[id]; mask != 0 {
+		switch {
+		case mask&elixirBattleBit != 0 && mask&elixirGuardianBit != 0:
+			return ConsumableFlask
+		case mask&elixirBattleBit != 0:
+			return ConsumableBattleElixir
+		default:
+			return ConsumableGuardianElixir
+		}
+	}
+	s, ok := c.Lookup(id)
+	if !ok {
+		return ConsumableUnclassified
+	}
+	if s.IsHealing() {
+		return ConsumableHealthRestore
+	}
+	if s.RestoresMana() {
+		return ConsumableManaRestore
+	}
+	return ConsumableUnclassified
+}
+
+type elixirGroupFile struct {
+	BattleElixir   []uint32 `json:"battle_elixir"`
+	GuardianElixir []uint32 `json:"guardian_elixir"`
+}
+
+func (c *Catalog) loadElixirGroups() error {
+	var file elixirGroupFile
+	if err := json.Unmarshal(elixirGroups, &file); err != nil {
+		return err
+	}
+	c.elixirGroups = make(map[uint32]uint8, len(file.BattleElixir)+len(file.GuardianElixir))
+	for _, id := range file.BattleElixir {
+		c.elixirGroups[id] |= elixirBattleBit
+	}
+	for _, id := range file.GuardianElixir {
+		c.elixirGroups[id] |= elixirGuardianBit
+	}
+	return nil
+}
+
 //go:embed ground-mounts.json
 var groundMounts []byte
+
+//go:embed elixir-groups.json
+var elixirGroups []byte
 
 //go:embed spells.jsonl
 var records []byte
@@ -427,6 +534,9 @@ func Default() *Catalog {
 			panic(err)
 		}
 		if err := json.Unmarshal(dispelTypes, &defaultCatalog.dispelTypes); err != nil {
+			panic(err)
+		}
+		if err := defaultCatalog.loadElixirGroups(); err != nil {
 			panic(err)
 		}
 	})

@@ -294,7 +294,7 @@ class RPC:
 
 
 class Bridge:
-    def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None, execution_profile=None):
+    def __init__(self, binary, modules, source_bytes=MAX_SOURCE, value_bytes=MAX_INPUT, execution_ms=None, execution_profile=None, call_timeout_seconds=6):
         require(type(source_bytes) is int and source_bytes>0,'positive_source_budget_required')
         require(type(value_bytes) is int and value_bytes>0,'positive_value_budget_required')
         require(execution_ms is None or (type(execution_ms) is int and 0<execution_ms<=(2**63-1)//1000000),
@@ -304,6 +304,8 @@ class Bridge:
         self.execution_profile = execution_profile
         self.binary, self.modules, self.source_bytes = str(binary), str(modules), source_bytes
         self.value_bytes = value_bytes
+        require(isinstance(call_timeout_seconds,(int,float)) and math.isfinite(call_timeout_seconds) and 0<call_timeout_seconds<=600,'positive_bridge_timeout_required')
+        self.call_timeout_seconds = call_timeout_seconds
         self.execution_ms = execution_ms
 
     def call(self, mode, value=None, method=None, source=None, default_execution_profile=None):
@@ -324,7 +326,7 @@ class Bridge:
                 if self.source_bytes!=MAX_SOURCE:command += ['--source-bytes',str(self.source_bytes)]
             try:
                 result = subprocess.run(command, input=raw_input if raw_input is not None else b'',
-                                        capture_output=True, timeout=6, check=False)
+                                        capture_output=True, timeout=self.call_timeout_seconds, check=False)
             except (OSError, subprocess.SubprocessError): raise Error('typed_bridge_unavailable') from None
         if result.returncode != 0:
             # Preserve the native validator's actual reason, not a guessed
@@ -790,6 +792,10 @@ def main(argv=None):
     run.add_argument('--source-bytes',type=int,default=MAX_SOURCE)
     run.add_argument('--policy-value-bytes',type=int,default=MAX_INPUT,
         help='policy frame, output and retained-value bytes (default 32768; maximum 8388608); native request/goal bounds unchanged')
+    run.add_argument('--execution-ms', type=int, default=None,
+        help='Lua wall-clock budget per policy call in ms (default: luapolicy standalone 5 ms); for a loaded machine')
+    run.add_argument('--bridge-timeout-seconds', type=float, default=6,
+        help='seconds to wait for one luapolicy process (default 6); for a loaded machine')
     run.add_argument('--reward-policy', type=Path, help='shared reward policy for a custom expedition composition')
     args = parser.parse_args(argv)
     if args.command == 'status':
@@ -804,7 +810,7 @@ def main(argv=None):
     signal.signal(signal.SIGINT, stop); signal.signal(signal.SIGTERM, stop)
     deadline = time.monotonic() + args.max_seconds
     with Store(args.state_dir,args.controller_state_bytes) as store:
-        runner = Runner(store, Bridge(args.policy_binary, ROOT / 'modules',args.source_bytes,value_bytes=args.policy_value_bytes), RPC(args.rpc_url), int(args.guid),
+        runner = Runner(store, Bridge(args.policy_binary, ROOT / 'modules',args.source_bytes,value_bytes=args.policy_value_bytes,execution_ms=args.execution_ms,call_timeout_seconds=args.bridge_timeout_seconds), RPC(args.rpc_url), int(args.guid),
             args.session_id, decoded(read_file(args.goal, MAX_INPUT)), args.source, ROOT / 'behaviors/task-stack.lua',
             deadline, lambda: stopped[0] or stop_requested(store, runner.data), args.rpc_timeout_seconds,
             source_bytes=args.source_bytes, reward_policy=args.reward_policy,policy_value_bytes=args.policy_value_bytes)

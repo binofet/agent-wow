@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "codec": "avc1.640028",
+  "width": 1920,
+  "height": 1080,
+  "audio": false,
+  "loopDurationMs": 2000,
+  "init": {
+    "name": "e94750b90e7897b0163b1e97125206e6.mp4",
+    "sha256": "e94750b90e7897b0163b1e97125206e6dcc4ca25956b61780065b835a864c1f6",
+    "bytes": 835
+  },
+  "segments": [
+    {
+      "name": "2b85f52dc0c3888db3b7ea7902037b4d.m4s",
+      "sha256": "2b85f52dc0c3888db3b7ea7902037b4d2f94a52ee137fda0960e782421329043",
+      "bytes": 8558,
+      "durationMs": 2000
+    }
+  ]
+}

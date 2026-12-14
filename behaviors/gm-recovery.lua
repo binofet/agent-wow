@@ -34,6 +34,14 @@ end
 local function find(rows,guid)
     for _,p in ipairs(rows or {}) do if same(p.guid,guid) then return p end end
 end
+-- A member the GM can observe standing on the destination map is the copy
+-- witness: appearing at it and then seeing it is what proves a shared instance.
+local function instance_anchor(m,obs,destination)
+    for _,mem in ipairs(m.members) do
+        local p=find(obs.members,mem.guid)
+        if p and pose(p) and same(p.mapId,destination.mapId) then return p end
+    end
+end
 local function result(m,phase,err)
     return {memory=m,phase=phase,done=false,error=err}
 end
@@ -278,11 +286,56 @@ local function decide(frame)
     -- Bounded local phase transitions; only one actual action is ever emitted.
     for _=1,40 do
         local stage=m.stage;local out
-        if stage~="move" and not near(obs.gm,destination,m.tolerance) then return result(m,"blocked_destination","gm_left_verified_destination") end
+        -- The instance-copy dance below is still the move phase: the GM is
+        -- deliberately away from the destination until it observes a member's copy.
+        local movePhase=stage=="move" or stage=="instance_leave" or stage=="instance_unbind" or stage=="instance_appear"
+        if not movePhase and not near(obs.gm,destination,m.tolerance) then return result(m,"blocked_destination","gm_left_verified_destination") end
         if stage=="move" then
-            out=effect(near(obs.gm,destination,m.tolerance) and (not m.player or destination.visibleToGm==true),"validate_destination")
+            -- An instance destination needs a copy witness before anything else:
+            -- a GM that entered the map alone holds a private copy and the realm
+            -- then refuses every group summon. When no write is pending, join an
+            -- observed member's copy first -- leave the map, drop the GM's binds
+            -- and appear at a member -- continuing only once that member is
+            -- actually visible to the GM.
+            if type(destination)=="table" and destination.instance==true and not m.waiting then
+                local anchor=instance_anchor(m,obs,destination)
+                if not anchor then return result(m,"blocked_destination","instance_destination_member_required") end
+                if anchor.visibleToGm~=true then
+                    m.instanceAnchorGuid=anchor.guid;m.instanceAnchorName=anchor.name
+                    m.stage="instance_leave"
+                end
+            end
+            if m.stage==stage then
+                out=effect(near(obs.gm,destination,m.tolerance) and (not m.player or destination.visibleToGm==true),"validate_destination")
+                if out then return out end
+                if m.stage==stage then return command("move",move_command(m)) end
+            end
+        elseif stage=="instance_leave" then
+            -- A near-teleport keeps the GM in whichever copy it already occupies,
+            -- so it must not still stand on the instance map. Leave to this
+            -- realm's GM island, then drop the GM's own instance binds.
+            local onMap=pose(obs.gm) and same(obs.gm.mapId,destination.mapId)
+            out=effect(not onMap,"instance_unbind")
             if out then return out end
-            if m.stage==stage then return command("move",move_command(m)) end
+            if m.stage==stage and onMap then return command(stage,".tele GMIsland") end
+        elseif stage=="instance_unbind" then
+            -- .instance unbind all (issued with nothing selected) has no
+            -- game-state observable in the frame. Its own transport receipt
+            -- settles the write; the visible-member witness after .appear is
+            -- the real gate before any group transport is attempted.
+            local pending=m.waiting;local last=frame.last
+            local settled=pending and last and same(last.id,pending.id) and
+                (last.outcome=="written" or last.outcome=="transport_written")
+            out=effect(settled,"instance_appear")
+            if out then return out end
+            if m.stage==stage then return command(stage,".instance unbind all") end
+        elseif stage=="instance_appear" then
+            -- Only a member actually visible to the GM proves the shared copy;
+            -- matching map and coordinates alone never do.
+            local anchor=find(obs.members,m.instanceAnchorGuid)
+            out=effect(anchor~=nil and anchor.visibleToGm==true,"move")
+            if out then return out end
+            if m.stage==stage then return command(stage,".appear "..tostring(m.instanceAnchorName)) end
         elseif stage=="validate_destination" then
             -- Teleport completion is an observed position, not a walking route.
             m.stage="clear_combat"
@@ -342,7 +395,10 @@ local function decide(frame)
             if m.stage==stage then
                 local admitted,who=departure_still_admitted(m,obs)
                 if not admitted then return result(m,"blocked_departure","unobserved_transport_not_admitted:"..who) end
-                return command(stage,".groupsummon "..m.leader.name)
+                -- The displaced member is the one outside the destination and
+                -- needs summoning; the leader is already colocated. Summoning
+                -- the leader here observed no effect (tasks 009/010/011).
+                return command(stage,".groupsummon "..(m.displaced and m.displaced.name or m.leader.name))
             end
         elseif stage=="restore_leader" then
             out=effect(group_matches(obs.group,roster(m,m.swap and m.swap.guid,true),m.originalLeader),"remove_gm")

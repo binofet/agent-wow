@@ -227,6 +227,18 @@ func (s *Service) observe(ctx context.Context, query *inventoryv1.DiscoverReques
 				if known && spell.Name == "Well Fed" {
 					s.state.ConsumableContext.FoodBuffPresent = true
 				}
+				// An elixir or flask aura carries its on-use spell's own id, so
+				// the catalog classifies the active aura directly. These are
+				// observations for the consumables policy (never stack a flask on
+				// elixirs), never a permission to consume.
+				switch spellcatalog.Default().ConsumableCategoryFor(aura.SpellId) {
+				case spellcatalog.ConsumableFlask:
+					s.state.ConsumableContext.FlaskAuraActive = true
+				case spellcatalog.ConsumableBattleElixir:
+					s.state.ConsumableContext.BattleElixirAuraActive = true
+				case spellcatalog.ConsumableGuardianElixir:
+					s.state.ConsumableContext.GuardianElixirAuraActive = true
+				}
 			}
 		}
 	}
