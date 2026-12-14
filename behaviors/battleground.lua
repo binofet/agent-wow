@@ -389,18 +389,24 @@ local function match(context, frame, d, enc, bg, now, p, t)
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
     end
     -- A far carrier sits in its guarded base: go in together. Gather at the
-    -- rally point until `raidGroup` (3) of us stand within 30 yards.
-    if (raiding or hunting and nearest.distance > num(p.raidFarYards, 60)) and type(p.rallyPoint) == "table" then
+    -- rally point until `raidGroup` (3) of us stand within 30 yards, or for at
+    -- most `gatherSeconds` (20) from this body's first gathering tick; then go
+    -- with whoever is there. Once gone, stay committed while our flag is
+    -- carried and this body lives (no walking back out after a loss).
+    if not (raiding or hunting) or not living(me) then d.gatherSince, d.raidCommitted = nil, nil end
+    if (raiding or hunting and nearest.distance > num(p.raidFarYards, 60)) and type(p.rallyPoint) == "table" and not d.raidCommitted then
         local group = 1
         for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
             local ally = enc.players[guid]
             if guid ~= selfGuid and living(ally) and (range(me, ally) or math.huge) <= 30 then group = group + 1 end
         end
-        if group < num(p.raidGroup, 3) then
+        d.gatherSince = d.gatherSince or now
+        if group < num(p.raidGroup, 3) and now - d.gatherSince < num(p.gatherSeconds, 20) then
             local rally = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
             if (range(me, rally) or 0) > num(p.useYards, t.useYards) * 3 then return walk(rally, "gathering_raid") end
             return tasks.await(context, "gathering_raid")
         end
+        d.raidCommitted = true
     end
     if hunting then return walk(nearest.unit, "hunting_flag_carrier") end
     if raiding then
