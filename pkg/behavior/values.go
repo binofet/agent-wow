@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"unicode/utf8"
 
 	lua "github.com/yuin/gopher-lua"
@@ -49,14 +50,111 @@ func jsonSize(value any) error {
 }
 
 func boundedJSONSize(value any, maxBytes int) error {
-	data, err := json.Marshal(value)
+	size, err := encodedJSONSize(value)
 	if err != nil {
 		return err
 	}
-	if len(data) > maxBytes {
+	if size > maxBytes {
 		return errors.New("policy JSON exceeds byte bound")
 	}
 	return nil
+}
+
+// encodedJSONSize is len(json.Marshal(value)) without building the JSON. It
+// counts the policy value shapes (objects, arrays, strings, float64, bools and
+// null) itself and asks json.Marshal for anything else, including a string
+// with control characters or invalid UTF-8 and a NaN or infinite number, so
+// the size and any error are exactly json.Marshal's.
+func encodedJSONSize(value any) (int, error) {
+	switch v := value.(type) {
+	case nil:
+		return 4, nil
+	case bool:
+		if v {
+			return 4, nil
+		}
+		return 5, nil
+	case string:
+		if n, ok := plainJSONStringSize(v); ok {
+			return n, nil
+		}
+	case float64:
+		if !math.IsNaN(v) && !math.IsInf(v, 0) {
+			return jsonFloatSize(v), nil
+		}
+	case map[string]any:
+		if v == nil {
+			return 4, nil
+		}
+		size := 2 + max(len(v)-1, 0)
+		for key, item := range v {
+			keySize, err := encodedJSONSize(key)
+			if err != nil {
+				return 0, err
+			}
+			itemSize, err := encodedJSONSize(item)
+			if err != nil {
+				return 0, err
+			}
+			size += keySize + 1 + itemSize
+		}
+		return size, nil
+	case []any:
+		if v == nil {
+			return 4, nil
+		}
+		size := 2 + max(len(v)-1, 0)
+		for _, item := range v {
+			itemSize, err := encodedJSONSize(item)
+			if err != nil {
+				return 0, err
+			}
+			size += itemSize
+		}
+		return size, nil
+	}
+	data, err := json.Marshal(value)
+	return len(data), err
+}
+
+// plainJSONStringSize sizes a valid UTF-8 string with no control characters
+// as json.Marshal writes it: quotes, \" and \\, HTML-safe \u003c-style
+// escapes for <, > and &, and \u2028 and \u2029.
+func plainJSONStringSize(s string) (int, bool) {
+	size := 2 + len(s)
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c < 0x20:
+			return 0, false
+		case c == '"' || c == '\\':
+			size++
+		case c == '<' || c == '>' || c == '&':
+			size += 5
+		case c == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && (s[i+2] == 0xA8 || s[i+2] == 0xA9):
+			size += 3
+		}
+	}
+	if !utf8.ValidString(s) {
+		return 0, false
+	}
+	return size, true
+}
+
+// jsonFloatSize is the length of encoding/json's text for a finite float64.
+func jsonFloatSize(f float64) int {
+	var buf [32]byte
+	abs, format := math.Abs(f), byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	b := strconv.AppendFloat(buf[:0], f, format, -1, 64)
+	if format == 'e' {
+		// json writes e-07 as e-7.
+		if n := len(b); n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+			return n - 1
+		}
+	}
+	return len(b)
 }
 
 func validateInput(input map[string]any) error {
