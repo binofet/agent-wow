@@ -799,6 +799,23 @@ class BattlegroundMatchTests(unittest.TestCase):
         runner = self.runner(melee=True, meleeChaseYards=10)
         self.assertEqual(self.tick(runner)['phase'], 'closing_on_enemy')
 
+    def test_an_attacker_in_combat_takes_the_enemy_flag_before_the_enemy_beside_it(self):
+        # Grommash 14 Dec: with the aggression close first, attackers fought the
+        # defender patrolling the flag room instead of pressing the flag beside
+        # them (37 flag presses before it went live, 4 after). The enemy flag
+        # seen within flagFirstYards (40) now comes before casting at or
+        # closing on an enemy.
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=2., y=0., z=0.)]
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('closing_on_enemy', phases)
+        self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
+        # A flag farther than flagFirstYards holds nothing: the enemy is fought.
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=60., y=0., z=0.)]
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+
 
 if __name__ == '__main__':
     unittest.main()
