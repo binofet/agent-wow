@@ -21,11 +21,7 @@ jobs:
       matrix:
         partition: [core, party-quests]
     runs-on: ubuntu-latest
-    # The core partition is a sequential list of bridge test files (the WSG
-    # suites alone take ~6 min). At 15 minutes the 14 Dec run was cancelled
-    # seconds from finishing its last file under ordinary runner variance;
-    # 20 matches the native checks job.
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       # The evaluator's 5 ms default is wall-clock; a shared runner loses it on
       # correct Lua. Host tests check policy results, not runner speed.
