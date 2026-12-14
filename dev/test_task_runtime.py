@@ -215,6 +215,63 @@ class BridgeDiagnosticsTests(unittest.TestCase):
         bridge = m.Bridge(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY'), m.ROOT/'modules', value_bytes=262144, execution_ms=1000)
         self.assertEqual(bridge.evaluate('return {decide=function(frame)return frame end}', value), value)
 
+    @unittest.skipUnless(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY'), 'compiled typed bridge not requested')
+    def test_long_lived_policy_process_answers_like_forked_calls(self):
+        binary = os.environ['BUDDY_LUAPOLICY_TEST_BINARY']
+        source = 'local n=0 return {decide=function(f) n=n+1 return {seen=f.x, n=n} end}'
+        broken = 'return {decide=function(f) return f.missing.field end}'
+        def answers(bridge):
+            result = []
+            for call in (lambda: bridge.evaluate(source, {'x': 1}),
+                         lambda: bridge.evaluate(source, {'x': 'two\nlines'}, default_execution_profile='session'),
+                         lambda: bridge.evaluate(broken, {'x': 3}),
+                         lambda: bridge.validate('buddy-actions.travel_to', {'x': 1, 'y': 2, 'z': 3}),
+                         lambda: bridge.validate('buddy-actions.nope', {}),
+                         lambda: sorted(bridge.describe())):
+                try: result.append(('ok', call()))
+                except m.BridgeFailure as failure: result.append(('failure', str(failure), failure.evidence))
+            return result
+        forked = answers(m.Bridge(binary, m.ROOT/'modules', execution_ms=1000))
+        served = m.Bridge(binary, m.ROOT/'modules', execution_ms=1000, persistent=True)
+        try:
+            with patch.object(m.subprocess, 'run', side_effect=AssertionError('forked a call')):
+                self.assertEqual(answers(served), forked)
+            first = served.server.process
+            self.assertIsNone(first.poll())
+            # A crashed process: this call forks as before, the next starts a new one.
+            first.kill(); first.wait()
+            self.assertEqual(served.evaluate(source, {'x': 4}), {'seen': 4, 'n': 1})
+            self.assertEqual(served.evaluate(source, {'x': 5}), {'seen': 5, 'n': 1})
+            self.assertIsNot(served.server.process, first)
+            self.assertIsNone(served.server.process.poll())
+            # A replaced binary is picked up on the next call.
+            with tempfile.TemporaryDirectory() as folder:
+                copy_path = Path(folder)/'luapolicy'
+                copy_path.write_bytes(Path(binary).read_bytes()); copy_path.chmod(0o700)
+                moved = m.Bridge(str(copy_path), m.ROOT/'modules', execution_ms=1000, persistent=True)
+                moved.evaluate(source, {'x': 6})
+                before = moved.server.process
+                replacement = Path(folder)/'luapolicy.new'
+                replacement.write_bytes(Path(binary).read_bytes()); replacement.chmod(0o700)
+                os.replace(replacement, copy_path)
+                moved.evaluate(source, {'x': 7})
+                self.assertIsNot(moved.server.process, before)
+                self.assertIsNotNone(before.poll())
+                moved.close()
+        finally:
+            served.close()
+
+    @unittest.skipUnless(os.environ.get('BUDDY_LUAPOLICY_TEST_BINARY'), 'compiled typed bridge not requested')
+    def test_long_lived_policy_process_timeout_is_the_typed_failure(self):
+        bridge = m.Bridge(os.environ['BUDDY_LUAPOLICY_TEST_BINARY'], m.ROOT/'modules', execution_ms=60000, call_timeout_seconds=0.5, persistent=True)
+        try:
+            with self.assertRaisesRegex(m.Error, 'typed_bridge_unavailable'):
+                bridge.evaluate('return {decide=function(f) while true do end end}', {})
+            self.assertIsNone(bridge.__dict__.get('server'))
+            self.assertEqual(bridge.evaluate('return {decide=function(f) return {ok=true} end}', {}), {'ok': True})
+        finally:
+            bridge.close()
+
     def test_rpc_keeps_bound_server_rejection_distinct_from_unknown_transport(self):
         rpc=m.RPC('http://127.0.0.1:8090/rpc')
         response=io.BytesIO(json.dumps({'jsonrpc':'2.0','id':1,'error':{
