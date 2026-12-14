@@ -179,9 +179,12 @@ end
 
 -- Target ranking (Grommash's peel brief, 14 Dec): an enemy whose target is our
 -- flag carrier and that stands within peelYards of it peels first -- protect the
--- run home before chasing theirs (Maiev). Then the enemy flag carrier (killing
--- it returns our flag). Then an enemy healer (classId in healerClasses) above
--- other enemies at equal reach. Then the rest, weakest first.
+-- run home before chasing theirs (Maiev). Peel is local: only a body itself
+-- within peelYards of our carrier peels, and hunters never do (they are our
+-- carrier killers), so a peel far away never pulls bodies off the enemy carrier.
+-- Then the enemy flag carrier (killing it returns our flag). Then an enemy healer
+-- (classId in healerClasses), deliberately above any other enemy whatever its
+-- distance (aggression: healers die first). Then the rest, weakest first.
 local function choose_enemy(enc, me, p, carriers, t)
     local ourCarrierGuid, ourCarrier
     for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
@@ -191,6 +194,7 @@ local function choose_enemy(enc, me, p, carriers, t)
         end
     end
     local peelYards = num(p.peelYards, t.peelYards)
+    local mayPeel = ourCarrier ~= nil and p.role ~= "hunter" and (range(me, ourCarrier) or math.huge) <= peelYards
     local healerClasses = type(p.healerClasses) == "table" and p.healerClasses or t.healerClasses
     local best, nearest
     for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
@@ -200,7 +204,7 @@ local function choose_enemy(enc, me, p, carriers, t)
             local carrier = carriers[guid] == true
             -- Peel: this enemy is focused on our carrier and stands near it.
             local peel = false
-            if ourCarrierGuid and enemy.selectedTargetGuid ~= nil
+            if mayPeel and enemy.selectedTargetGuid ~= nil
                     and tostring(enemy.selectedTargetGuid) == tostring(ourCarrierGuid) then
                 local toCarrier = range(enemy, ourCarrier)
                 if toCarrier and toCarrier <= peelYards then peel = true end
