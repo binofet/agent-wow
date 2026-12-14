@@ -28,7 +28,9 @@ func main() {
 func run() error {
 	moduleSocket, sessionSocket := os.Getenv("AGENT_WOW_MODULE_SOCKET"), os.Getenv("AGENT_WOW_SESSION_SOCKET")
 	sessionID := os.Getenv("AGENT_WOW_SESSION_ID")
-	identity, err := buddyidentity.Parse(os.Getenv("AGENT_WOW_CHARACTER_GUID"), os.Getenv("BUDDY_INDEPENDENT"))
+	// Same owner identity as buddy-world/buddy-actions: BUDDY_OWNER_GUID when
+	// set, otherwise the companion default; zero in independent mode.
+	identity, err := buddyidentity.FromEnvironment()
 	if moduleSocket == "" || sessionSocket == "" || sessionID == "" || err != nil || uint32(identity.SelfGUID) == 0 {
 		return errors.New("session-owned sockets, session ID and player identity are required")
 	}
@@ -48,9 +50,11 @@ func run() error {
 	}
 	defer connection.Close()
 	server := grpc.NewServer()
-	service := buddyquests.NewService(modv1.NewSessionClient(connection), sessionID, identity.SelfGUID)
+	var service *buddyquests.Service
 	if identity.Independent() {
 		service = buddyquests.NewIndependentService(modv1.NewSessionClient(connection), sessionID, identity.SelfGUID)
+	} else if service, err = buddyquests.NewServiceWithOwner(modv1.NewSessionClient(connection), sessionID, identity.SelfGUID, identity.OwnerGUID); err != nil {
+		return err
 	}
 	questsv1.RegisterBuddyQuestsServer(server, service)
 	readiness := health.NewServer()

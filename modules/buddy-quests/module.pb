@@ -884,7 +884,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ÝI
+ÞS
 !modules/buddy-quests/quests.protowarcraftbuddy.quests.v1api/module/v1/session.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"›
 Quest
 quest_id (RquestId
@@ -930,7 +930,7 @@ Acceptance
 server_reason	 (RserverReason"@
 GiverStatus
 npc_guid (RnpcGuid
-status (Rstatus"Ä
+status (Rstatus"Ï	
 StateResponse
 
 session_id (	R	sessionId
@@ -952,7 +952,9 @@ lastRewardN
 pending_share (2).warcraftbuddy.quests.v1.SharedQuestOfferRpendingShared
 last_shared_acceptance (2..warcraftbuddy.quests.v1.SharedQuestAcceptanceRlastSharedAcceptance2
 shared_quests_enabled (RsharedQuestsEnabledV
-last_exploration (2+.warcraftbuddy.quests.v1.ExplorationReceiptRlastExploration"—
+last_exploration (2+.warcraftbuddy.quests.v1.ExplorationReceiptRlastExplorationM
+quest_shares (2*.warcraftbuddy.quests.v1.QuestShareReceiptRquestShares:
+unattributed_push_results (RunattributedPushResults"—
 ExploreRequest
 
 session_id (	R	sessionId
@@ -979,7 +981,7 @@ sharerGuid4
 quest (2.warcraftbuddy.quests.v1.QuestRquest<
 kind (2(.warcraftbuddy.quests.v1.SharedQuestKindRkind"
 expires_in_ms (RexpiresInMs)
-accept_requested (RacceptRequested"Ñ
+accept_requested (RacceptRequested"©
 SharedQuestAcceptance%
 share_sequence (RshareSequence
 sharer_guid (R
@@ -992,14 +994,50 @@ sharerGuid
 confirmed_log_revision (RconfirmedLogRevision
 failure	 (	Rfailure#
 server_reason
- (RserverReason"–
+ (RserverReason&
+sharer_is_owner (RsharerIsOwner.
+sharer_party_member (RsharerPartyMember"–
 SharedQuestRequest
 
 session_id (	R	sessionId%
 share_sequence (RshareSequence
 sharer_guid (R
 sharerGuid
-quest_id (RquestId"Ü
+quest_id (RquestId"š
+ShareQuestRequest
+
+session_id (	R	sessionId
+
+request_id (	R	requestId
+quest_id (RquestId,
+quest_log_revision (RquestLogRevision"t
+QuestPushResult
+member_guid (R
+memberGuid
+result_code (R
+resultCode
+result_name (	R
+resultName"£
+QuestShareReceipt
+
+request_id (	R	requestId%
+share_sequence (RshareSequence
+quest_id (RquestId,
+quest_log_revision (RquestLogRevision+
+transport_written (RtransportWritten+
+write_unconfirmed (RwriteUnconfirmed
+failure (	RfailureB
+results (2(.warcraftbuddy.quests.v1.QuestPushResultRresults'
+results_dropped	 (RresultsDropped
+
+superseded
+ (R
+superseded"ý
+ShareQuestResult+
+transport_written (RtransportWritten8
+server_response_received (RserverResponseReceivedD
+receipt (2*.warcraftbuddy.quests.v1.QuestShareReceiptRreceipt<
+state (2&.warcraftbuddy.quests.v1.StateResponseRstate"Ü
 QuestObjective
 kind (	Rkind
 index (Rindex
@@ -1146,7 +1184,7 @@ session_id (	R	sessionId%
 REWARD_CONFIRMED
 REWARD_UNCONFIRMED
 REWARD_REJECTED
-REWARD_WRITE_UNCONFIRMED2Ø
+REWARD_WRITE_UNCONFIRMED2½
 BuddyQuestsJ
 Discover.google.protobuf.Empty&.warcraftbuddy.quests.v1.StateResponseG
 State.google.protobuf.Empty&.warcraftbuddy.quests.v1.StateResponseX
@@ -1157,5 +1195,7 @@ session_id (	R	sessionId%
 Journal'.warcraftbuddy.quests.v1.JournalRequest(.warcraftbuddy.quests.v1.JournalResponseZ
 TurnIn&.warcraftbuddy.quests.v1.TurnInRequest(.warcraftbuddy.quests.v1.OperationResult_
 ClaimReward&.warcraftbuddy.quests.v1.RewardRequest(.warcraftbuddy.quests.v1.OperationResult\
-Explore'.warcraftbuddy.quests.v1.ExploreRequest(.warcraftbuddy.quests.v1.OperationResultC
+Explore'.warcraftbuddy.quests.v1.ExploreRequest(.warcraftbuddy.quests.v1.OperationResultc
+
+ShareQuest*.warcraftbuddy.quests.v1.ShareQuestRequest).warcraftbuddy.quests.v1.ShareQuestResultC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyBBZ@github.com/agent-wow/agent-wow/modules/buddy-quests/api;questsv1bproto3
