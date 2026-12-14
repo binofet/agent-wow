@@ -390,6 +390,19 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {300})
         self.assertEqual(self.rpc.did('use_game_object'), [])
 
+    def test_a_lone_raider_gathers_at_the_rally_point_then_goes_with_two_more(self):
+        self.rpc.world_states = {'2339': 2}
+        rally = dict(x=100., y=0., z=0.)
+        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.), rallyPoint=rally, raidGroup=3)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('gathering_raid', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {100})
+        self.rpc.players['98'] = body(98, x=105.)
+        self.rpc.players['99'] = body(99, x=95.)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('raiding_enemy_base', phases)
+        self.assertIn(300, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
     def test_an_escort_follows_our_flag_carrier_instead_of_the_enemy_flag(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=200., y=0., z=0.)]
         self.rpc.players['98'] = body(98, x=60.)
@@ -400,6 +413,18 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('escorting_carrier', phases)
         self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {60})
         self.assertEqual(self.rpc.did('use_game_object'), [])
+
+    def test_only_the_two_nearest_go_back_for_our_dropped_flag(self):
+        self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.players['98'] = body(98, x=18.)
+        self.rpc.players['99'] = body(99, x=19.)
+        runner = self.runner(returners=2)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertNotIn('returning_own_flag', phases)
+        self.assertEqual(self.rpc.did('use_game_object'), [])
+        del self.rpc.players['99']
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('returning_own_flag', phases)
 
     def test_in_combat_our_dropped_flag_nearby_is_returned(self):
         self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]

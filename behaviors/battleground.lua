@@ -290,7 +290,21 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local guard = type(p.guardPoint) == "table" and {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
     local guardYards = num(p.guardYards, 40)
     local ownDropped = first_object(context.observations.ownFlagDropped)
-    local grab = ownDropped and (range(me, ownDropped) or math.huge) <= num(p.grabYards, 30)
+    -- Only the `returners` (2) living allies nearest our dropped flag go back
+    -- for it; the rest keep fighting. Live 14 Dec: three or four left one fight.
+    local returner = false
+    if ownDropped then
+        local mine, nearer = range(me, ownDropped) or math.huge, 0
+        for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
+            local ally = enc.players[guid]
+            if guid ~= selfGuid and living(ally) and not carriers[guid] then
+                local theirs = range(ally, ownDropped)
+                if theirs and (theirs < mine or theirs == mine and guid < selfGuid) then nearer = nearer + 1 end
+            end
+        end
+        returner = nearer < num(p.returners, 2)
+    end
+    local grab = returner and (range(me, ownDropped) or math.huge) <= num(p.grabYards, 30)
     local escortee
     if role == "escort" and not carrying then
         for _, guid in ipairs(sorted_keys(carriers)) do
@@ -342,7 +356,8 @@ local function match(context, frame, d, enc, bg, now, p, t)
     if me.inCombat == true and not carrying and not grab and not escortee and not defending and not hunting and not raiding then
         return tasks.await(context, "in_combat_nothing_in_reach")
     end
-    local goals = {{"ownFlagDropped", "returning_own_flag"}}
+    local goals = {}
+    if returner then goals[1] = {"ownFlagDropped", "returning_own_flag"} end
     if not carrying and not defending and not escortee and not hunting and not raiding then
         goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}
         goals[#goals + 1] = {"enemyFlagStand", "taking_enemy_flag"}
@@ -372,6 +387,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if not d.lease then d.captureAt = now end
         return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
+    end
+    -- A far carrier sits in its guarded base: go in together. Gather at the
+    -- rally point until `raidGroup` (3) of us stand within 30 yards.
+    if (raiding or hunting and nearest.distance > num(p.raidFarYards, 60)) and type(p.rallyPoint) == "table" then
+        local group = 1
+        for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
+            local ally = enc.players[guid]
+            if guid ~= selfGuid and living(ally) and (range(me, ally) or math.huge) <= 30 then group = group + 1 end
+        end
+        if group < num(p.raidGroup, 3) then
+            local rally = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
+            if (range(me, rally) or 0) > num(p.useYards, t.useYards) * 3 then return walk(rally, "gathering_raid") end
+            return tasks.await(context, "gathering_raid")
+        end
     end
     if hunting then return walk(nearest.unit, "hunting_flag_carrier") end
     if raiding then
