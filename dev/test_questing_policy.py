@@ -25,7 +25,7 @@ class Endpoint(expedition_test.Endpoint):
     def __init__(self):
         super().__init__()
         self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
-        self.events, self.lead_phase = [], 'waiting_for_objective_candidates'
+        self.events, self.lead_phase, self.readiness, self.visible_below = [], 'waiting_for_objective_candidates', None, 50
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
@@ -34,7 +34,13 @@ class Endpoint(expedition_test.Endpoint):
                 targets=[dict(kind='CREATURE', targetId=6, requiredCount=10), dict(kind='ITEM', targetId=50432, requiredCount=8)])])
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
-            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid))
+            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid,
+                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]))
+        if method == 'buddy-world.snapshot':
+            value = super().call(method, params, timeout)
+            # The follower stays behind: visible only until the leader leaves x < 50.
+            value['nearbyPlayers'] = [dict(guid='88', present=True)] if self.pose['x'] < self.visible_below else []
+            return value
         if method == 'buddy-actions.encounter_observation':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0)
@@ -42,7 +48,9 @@ class Endpoint(expedition_test.Endpoint):
             self.calls.append((method, copy.deepcopy(params)))
             assert params == dict(sessionId=self.sid, characterGuid=self.guid)
             lead = self.events[-1]['value'] if self.events else {}
-            return dict(generation='1', fault='', latestDecision=dict(leadObjective=dict(id=lead.get('id'), phase=self.lead_phase)))
+            report = dict(id=lead.get('id'), phase=self.lead_phase)
+            if self.readiness: report['partyReadiness'] = copy.deepcopy(self.readiness)
+            return dict(generation='1', fault='', latestDecision=dict(leadObjective=report))
         if method == 'session.send_event':
             self.calls.append((method, copy.deepcopy(params)))
             self.events.append(copy.deepcopy(params))
@@ -100,6 +108,32 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: len(self.rpc.events) == 2)
             self.assertNotEqual(self.rpc.events[1]['value']['id'], self.rpc.events[0]['value']['id'])
             self.assertEqual(self.rpc.events[1]['value']['task'], 'lead_objective')
+
+    def test_lead_blocked_on_unseen_member_walks_back_to_where_all_were_seen(self):
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.assertEqual(self.rpc.pose['x'], 100)
+            for _ in range(2): runner.tick()
+            self.assertEqual(len(self.rpc.events), 1)  # Readiness waits on its own; no regroup yet.
+            self.rpc.lead_phase = 'waiting_for_party_readiness'
+            self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+            self.until(runner, lambda: self.rpc.pose['x'] < 50)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=self.rpc.events[0]['value']['id']))
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (10, 0))  # Last place the leader saw every member.
+
+    def test_without_any_sighting_the_known_rendezvous_is_the_regroup_point(self):
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)
+        self.rpc.visible_below = -1000  # Never seen together since this runner started.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.rpc.lead_phase = 'waiting_for_party_readiness'
+            self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+            self.until(runner, lambda: self.rpc.pose['x'] < 50)
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (40, 0))
 
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:

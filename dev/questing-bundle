@@ -26,7 +26,7 @@ def goal(goal_id, params):
                'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
                'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state'],
         observations=dict(
-            world=dict(method='buddy-world.snapshot', params={}, select=['self']),
+            world=dict(method='buddy-world.snapshot', params={}, select=['self', 'nearbyPlayers']),
             actions=dict(method='buddy-actions.status', params={}, select=['sessionId', 'selfGuid', 'position',
                 'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason']),
             quests=dict(method='buddy-quests.state', params={}, select=['sessionId', 'questLogKnown', 'questLogRevision',
