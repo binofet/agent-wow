@@ -227,6 +227,29 @@ local function observe_objective(o,obs)
     end
 end
 
+-- An UNKNOWN approach stays in custody: its receipt is never erased, guessed
+-- or replayed. It must not hold the objective forever, though. Once the body
+-- is observed stopped with no approach in progress over several fresh
+-- observations, the receipt moves to historical custody and the objective
+-- chooses again; any later approach is a new press with a new request id.
+local UNKNOWN_APPROACH_STOPPED_OBSERVATIONS=3
+local function settle_unknown_approach(o,obs)
+    local op=o and o.operation
+    if not op or op.kind~="approach_target" or not op.unknown then return end
+    local self=(obs.players or {})[obs.selfGuid]
+    local move=obs.targetMovement or {}
+    local idle=self and self.movementKnown==true and self.moving~=true and
+        (move.phase=="stopped" or move.phase=="awaiting_movement_decision" or guid(move.visitId) and move.visitId~=o.visitId)
+    if not idle then op.stoppedSeen,op.stoppedAt=nil,nil;return end
+    if op.stoppedAt==state.sequence then return end
+    op.stoppedAt,op.stoppedSeen=state.sequence,(op.stoppedSeen or 0)+1
+    if op.stoppedSeen<UNKNOWN_APPROACH_STOPPED_OBSERVATIONS then return end
+    o.unknownApproach=o.unknownApproach or {}
+    o.unknownApproach[#o.unknownApproach+1]={requestId=op.id,actionId=op.actionId,receipt=op.unknown}
+    if #o.unknownApproach>8 then table.remove(o.unknownApproach,1) end
+    o.operation=nil
+end
+
 local function confirmed_swing(o)
     local receipt=o.meleeStart or o.lastReceipt
     if type(receipt)~="table" or type(receipt.payload)~="table" then return end
@@ -787,6 +810,7 @@ local function on_event(event,current)
             outcome=="not_dispatched" and payload.admissionRejected and payload.transport_written==false) then
             op.actionId=event.receipt.action_id
             o.lastReceipt=event.receipt
+            if outcome=="unknown" and op.kind=="approach_target" then op.unknown=event.receipt end
             if o.pullSpellId and op.kind=="approach_target" and not payload.grpc_status and not payload.reconciliationRequired and
                outcome=="settled_unverified" and
                (payload.phase=="transport_written" and payload.transport_written==true or
@@ -825,6 +849,16 @@ local function on_event(event,current)
                     o.operation=nil
                 elseif outcome=="not_dispatched" or outcome=="failed" then
                     continue_refused_pull(o,op,event.receipt)
+                end
+            end
+        else
+            -- A late result for an already settled UNKNOWN approach is kept
+            -- with that historical record, never applied to a newer press.
+            for _,lead in ipairs({state.leadObjective or false,state.priorLead or false}) do
+                for _,row in ipairs(lead and lead.unknownApproach or {}) do
+                    if row.actionId==event.receipt.action_id and #(row.late or {})<4 then
+                        row.late=row.late or {};row.late[#row.late+1]=event.receipt
+                    end
                 end
             end
         end
@@ -920,6 +954,8 @@ local function on_event(event,current)
         if state.leadObjective and state.leadObjective.ended=="pull_refused" and not state.leadObjective.operation then
             continue_refused_pull(state.leadObjective,nil,state.leadObjective.lastReceipt)
         end
+        settle_unknown_approach(state.leadObjective,obs)
+        settle_unknown_approach(state.priorLead,obs)
         if state.leadObjective and not state.leadObjective.ended then
             observe_objective(state.leadObjective,obs)
             observe_refused_ranged_lane(state.leadObjective,obs)
@@ -1707,6 +1743,7 @@ local function valid_saved_objective(o,seen)
         (o.rangedAim==nil or type(o.rangedAim)=="table" and ranged_endpoint(o.rangedAim.from) and ranged_endpoint(o.rangedAim.to)) and
         (o.approach==nil or guid(o.approach)) and (o.positionCheck==nil or type(o.positionCheck)=="table" and
             guid(o.positionCheck.target) and type(o.positionCheck.receipt)=="table" and type(o.positionCheck.request)=="table") and
+        (o.unknownApproach==nil or type(o.unknownApproach)=="table" and #o.unknownApproach<=8) and
         (o.operation==nil or o.selected and type(o.operation)=="table" and
             type(o.operation.id)=="string" and type(o.operation.kind)=="string")
 end
