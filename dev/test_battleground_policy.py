@@ -466,6 +466,40 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {60})
         self.assertEqual(self.rpc.did('use_game_object'), [])
 
+    def test_in_combat_with_nothing_in_reach_a_body_keeps_moving(self):
+        self.rpc.hostile = {'201': body(201, x=150.)}
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('in_combat_nothing_in_reach', phases)
+        self.assertIn(150, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
+    def test_an_escort_goes_at_an_enemy_near_our_carrier(self):
+        self.rpc.players['98'] = body(98, x=60.)
+        self.rpc.players['97']['x'] = 50.
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile = {'201': body(201, x=89.)}
+        runner = self.runner(role='escort', escortYards=12, escortEngageYards=30)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('defending_carrier', phases)
+        self.assertIn(89, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
+    def test_with_nothing_in_sight_a_body_pushes_to_the_enemy_base_not_the_rally_point(self):
+        runner = self.runner(enemyBase=dict(x=300., y=0., z=0.), rallyPoint=dict(x=100., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('pushing_enemy_half', phases)
+        self.assertEqual(round(self.rpc.did('travel_to')[0].get('x', 0.)), 300)  # (the fake arrives at once; only then the rally)
+
+    def test_a_defender_patrols_toward_the_rally_point(self):
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40,
+                             rallyPoint=dict(x=100., y=0., z=0.), patrolYards=20, patrolSeconds=4)
+        phases = []
+        for _ in range(14):  # ticks take about a second here; the patrol turns every 4 s
+            phases.append(self.tick(runner)['phase'])
+            if 20 in {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}: break
+        self.assertIn('patrolling_flag_room', phases)
+        self.assertIn(20, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
     def test_only_the_two_nearest_go_back_for_our_dropped_flag(self):
         self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
         self.rpc.players['98'] = body(98, x=18.)
@@ -595,7 +629,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         # In combat the same goal stops buffing entirely.
         self.rpc.players['97']['inCombat'] = True
         before = len(self.rpc.did('cast_spell'))
-        self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
+        self.assertNotIn('buff', self.tick(runner)['phase'])
         self.assertEqual(len(self.rpc.did('cast_spell')), before)
 
     def test_buff_requires_a_complete_observed_row_and_waits_out_the_window(self):

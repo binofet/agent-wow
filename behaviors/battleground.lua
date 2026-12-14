@@ -392,6 +392,18 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
         return press(what, params, phase)
     end
+    -- Alternate every patrolSeconds (10) between `home` and a point
+    -- patrolYards (20) from it toward the rally point, so a body that holds
+    -- an area keeps moving inside it instead of standing on one spot.
+    local function patrol_point(home)
+        local rally = type(p.rallyPoint) == "table" and p.rallyPoint
+        if not rally then return home end
+        local dx, dy = rally.x - home.x, rally.y - home.y
+        local length = math.sqrt(dx * dx + dy * dy)
+        if length < 1 or math.floor(now / num(p.patrolSeconds, 10)) % 2 == 0 then return home end
+        local f = math.min(1, num(p.patrolYards, 20) / length)
+        return {positionKnown = true, x = home.x + dx * f, y = home.y + dy * f, z = home.z + (rally.z - home.z) * f}
+    end
     local function walk(point, phase)
         local here = {positionKnown = me.positionKnown, x = me.x, y = me.y, z = me.z}
         local distance = range(here, point)
@@ -572,9 +584,9 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return tasks.await(context, "meleeing")
         end
     end
-    if me.inCombat == true and not carrying and not grab and not escortee and not defending and not hunting and not raiding then
-        return tasks.await(context, "in_combat_nothing_in_reach")
-    end
+    -- In combat with nothing in reach this body keeps going (objective, then
+    -- the nearest enemy) rather than standing: live 14 Dec, standing in
+    -- in_combat_nothing_in_reach read as "nothing happening" on stream.
     local goals = {}
     if returner then goals[1] = {"ownFlagDropped", "returning_own_flag"} end
     if not carrying and not defending and not escortee and not hunting and not raiding then
@@ -598,7 +610,15 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
     if carrying and type(p.capturePoint) == "table" then
         local point = {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
-        if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "carrying_flag_home") end
+        local atPoint = (range(me, point) or 0) <= num(p.useYards, t.useYards)
+        -- Our flag away from home: the capture cannot count, so keep moving
+        -- around the base (the cast block above still answers attackers).
+        local ownAway = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 1) ~= 1
+        if ownAway and atPoint and d.captureAt and now - d.captureAt < again then
+            local spot = patrol_point(point)
+            if (range(me, spot) or 0) > num(p.useYards, t.useYards) then return walk(spot, "holding_flag_waiting_for_ours") end
+        end
+        if not atPoint then return walk(point, "carrying_flag_home") end
         -- The capture is the realm's answer to an area-trigger notice. Whether
         -- our own flag is home, and so whether it counts, is the realm's call.
         if num(p.captureTrigger) == nil then return tasks.await(context, "at_capture_point_no_trigger_in_goal") end
@@ -634,17 +654,35 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
     if escortee then
         if (range(me, escortee) or 0) > num(p.escortYards, 12) then return walk(escortee, "escorting_carrier") end
+        if nearest and (range(escortee, nearest.unit) or math.huge) <= num(p.escortEngageYards, 30) then
+            return walk(nearest.unit, "defending_carrier")
+        end
         return tasks.await(context, "escorting_carrier")
     end
     if defending then
         if nearest and (range(guard, nearest.unit) or math.huge) <= guardYards then
             return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "defending_flag_room")
         end
-        if (range(me, guard) or 0) > num(p.useYards, t.useYards) * 3 then return walk(guard, "returning_to_guard") end
+        local spot = patrol_point(guard)
+        if (range(me, spot) or 0) > num(p.useYards, t.useYards) * 3 then
+            return walk(spot, spot == guard and "returning_to_guard" or "patrolling_flag_room")
+        end
         if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "guarding_flag_room") end
         return tasks.await(context, "guarding_flag_room")
     end
     if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
+    -- Nothing in sight and no objective of our own: join our living carrier,
+    -- else push into the enemy half. The rally point is the last fallback.
+    for _, guid in ipairs(sorted_keys(carriers)) do
+        local ally = type(enc.players) == "table" and enc.players[guid]
+        if guid ~= selfGuid and living(ally) and (range(me, ally) or 0) > num(p.escortYards, 12) then
+            return walk(ally, "joining_carrier")
+        end
+    end
+    if type(p.enemyBase) == "table" then
+        local base = {positionKnown = true, x = p.enemyBase.x, y = p.enemyBase.y, z = p.enemyBase.z}
+        if (range(me, base) or 0) > num(p.useYards, t.useYards) * 3 then return walk(base, "pushing_enemy_half") end
+    end
     if type(p.rallyPoint) == "table" then
         local point = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "moving_to_rally_point") end
