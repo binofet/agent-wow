@@ -131,6 +131,8 @@ parser.add_argument("--render-fps", type=frame_rate, help="override the in-game 
 parser.add_argument("--background-fps", type=frame_rate, help="override the inactive-window FPS cap")
 parser.add_argument("--record-fps", type=frame_rate, help="video sampling rate (default 30, or 24 for low-cost)")
 parser.add_argument("--record-width", type=output_width, help="scale recording to this width without stretching")
+parser.add_argument("--startup-wait-scale", type=float, default=3, metavar="FACTOR",
+                    help="multiply every start-up wait by this factor (1-20, default 3); a loaded machine starts slowly")
 args = parser.parse_args()
 PACKAGE = Path(__file__).resolve().parent
 ROOT = args.output_root.resolve()
@@ -169,6 +171,8 @@ if args.listen_game_audio and not DESKTOP:
     parser.error("--listen-game-audio requires desktop mode")
 if args.sound_volume is not None and args.audio != "game":
     parser.error("--sound-volume requires --audio game")
+if not 1 <= args.startup_wait_scale <= 20:
+    parser.error("--startup-wait-scale must be between 1 and 20")
 if args.record_fps == 0:
     parser.error("--record-fps must be positive")
 if not RECORDING and (args.record_fps is not None or args.record_width is not None):
@@ -310,7 +314,7 @@ def check_stop(logfile=None):
 
 
 def wait_for(predicate, seconds, description, logfile=None):
-    deadline = None if seconds is None else time.monotonic() + seconds
+    deadline = None if seconds is None else time.monotonic() + seconds * args.startup_wait_scale
     while True:
         check_stop(logfile)
         if predicate():
