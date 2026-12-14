@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -73,9 +74,24 @@ func (m *Manager) InvokeJSON(ctx context.Context, full string, params json.RawMe
 }
 
 func (m *Manager) invokeJSON(ctx context.Context, full string, params json.RawMessage, emitDefaults bool) (json.RawMessage, error) {
+	result, types, err := m.invokeMessage(ctx, full, params, emitDefaults)
+	if err != nil {
+		return nil, err
+	}
+	body, err := (protojson.MarshalOptions{Resolver: types, EmitUnpopulated: emitDefaults}).Marshal(result)
+	if err != nil {
+		name, alias, _ := strings.Cut(full, ".")
+		return nil, &CallError{Code: -32000, Module: name, Method: alias, Err: status.Error(codes.Internal, err.Error())}
+	}
+	return json.RawMessage(body), nil
+}
+
+// invokeMessage is invokeJSON before the answer is written as JSON. It
+// returns the module's answer and the types that resolve it.
+func (m *Manager) invokeMessage(ctx context.Context, full string, params json.RawMessage, emitDefaults bool) (proto.Message, *dynamicpb.Types, error) {
 	name, alias, _ := strings.Cut(full, ".")
-	fault := func(code int, err error) (json.RawMessage, error) {
-		return nil, &CallError{Code: code, Module: name, Method: alias, Err: err}
+	fault := func(code int, err error) (proto.Message, *dynamicpb.Types, error) {
+		return nil, nil, &CallError{Code: code, Module: name, Method: alias, Err: err}
 	}
 	inst, md, err := m.lookup(name, alias, true)
 	if err != nil {
@@ -114,11 +130,7 @@ func (m *Manager) invokeJSON(ctx context.Context, full string, params json.RawMe
 	if invokeErr != nil {
 		return fault(-32000, invokeErr)
 	}
-	body, err := (protojson.MarshalOptions{Resolver: inst.definition.Types(), EmitUnpopulated: emitDefaults}).Marshal(result)
-	if err != nil {
-		return fault(-32000, status.Error(codes.Internal, err.Error()))
-	}
-	return json.RawMessage(body), nil
+	return result, inst.definition.Types(), nil
 }
 
 func (m *Manager) invokeModule(ctx context.Context, callerName string, req *modv1.InvokeModuleRequest) (*modv1.InvokeModuleResponse, error) {
