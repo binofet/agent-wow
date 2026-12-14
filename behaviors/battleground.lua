@@ -37,7 +37,7 @@ local match_methods = {
     cast = "buddy-actions.cast_spell", use = "buddy-actions.use_game_object",
     capture = "buddy-actions.press_area_trigger", release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
     lease = "buddy-actions.acquire_interaction", travel = "buddy-actions.travel_to",
-    unlease = "buddy-actions.release_interaction",
+    unlease = "buddy-actions.release_interaction", melee = "buddy-actions.melee",
 }
 local FLAG_AURAS = {[23333] = true, [23335] = true}
 
@@ -275,7 +275,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers)
-        if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
+        -- A melee body starts its auto-attack before spending abilities.
+        local act = type(context.observations.act) == "table" and context.observations.act or {}
+        local swinging = act.autoAttacking == true or act.autoAttackRequested == true
+        if enemy and (p.melee ~= true or swinging) then
+            return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
+        end
     end
 
     -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
@@ -294,6 +299,36 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     local defending = role == "defender" and guard ~= nil and not carrying
+
+    -- Melee (goal param melee): auto-attack is the realm's swing; Lua picks the
+    -- victim (our flag's carrier first, else the nearest), closes in and presses.
+    if p.melee == true and not carrying and nearest and nearest.distance <= num(p.meleeChaseYards, 40) and
+        not (defending and (range(guard, nearest.unit) or math.huge) > guardYards) then
+        local act = type(context.observations.act) == "table" and context.observations.act or {}
+        local swinging = act.autoAttacking == true or act.autoAttackRequested == true
+        local victim = act.autoAttackTargetGuid ~= nil and tostring(act.autoAttackTargetGuid) or nil
+        local meleeYards = num(p.meleeYards, 4)
+        if swinging and victim ~= nearest.guid then
+            local old = type(enc.hostilePlayers) == "table" and enc.hostilePlayers[victim]
+            local oldRange = living(old) and range(me, old)
+            if not oldRange or oldRange > meleeYards * 2 then
+                if d.meleeStopAt and now - d.meleeStopAt < again then return tasks.await(context, "switching_melee_target") end
+                if not d.lease then d.meleeStopAt = now end
+                return hands_free("melee", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, targetGuid = victim,
+                    visitId = enc.visitId, stop = true}, "switching_melee_target")
+            end
+        elseif nearest.distance > meleeYards then
+            return walk(nearest.unit, swinging and "chasing_melee_target" or "closing_for_melee")
+        elseif not swinging then
+            if d.meleeAt and now - d.meleeAt < again then return tasks.await(context, "starting_melee") end
+            if not d.lease then d.meleeAt = now end
+            return hands_free("melee", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, targetGuid = nearest.guid,
+                visitId = enc.visitId}, "starting_melee")
+        else
+            if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "meleeing") end
+            return tasks.await(context, "meleeing")
+        end
+    end
     if me.inCombat == true and not carrying and not grab and not escortee and not defending then
         return tasks.await(context, "in_combat_nothing_in_reach")
     end

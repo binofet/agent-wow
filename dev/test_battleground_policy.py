@@ -141,7 +141,7 @@ class BattlegroundLifecycleTests(unittest.TestCase):
 MATCH_ALLOW = ALLOW + ['buddy-actions.encounter_observation', 'buddy-world.snapshot', 'buddy-actions.cast_spell',
                        'buddy-actions.use_game_object', 'buddy-actions.press_area_trigger', 'buddy-actions.release_spirit',
                        'buddy-battleground.spirit_healer_queue', 'buddy-actions.acquire_interaction',
-                       'buddy-actions.travel_to', 'buddy-actions.release_interaction']
+                       'buddy-actions.travel_to', 'buddy-actions.release_interaction', 'buddy-actions.melee']
 FLAG, GUIDE = str(0xf110 << 48 | 179831 << 24 | 9), str(0xf130 << 48 | 13117 << 24 | 4)
 
 
@@ -168,8 +168,14 @@ class MatchEndpoint(Endpoint):
         if method == 'buddy-world.snapshot':
             if params.get('creatureEntry'): return dict(requestedCreatures=copy.deepcopy(self.creatures))
             return dict(requestedGameObjects=copy.deepcopy(self.objects.get(params.get('gameObjectEntry'), [])))
-        if method in ('buddy-actions.status', 'buddy-battleground.state'): return super().call(method, params, timeout)
+        if method == 'buddy-actions.status':
+            out = super().call(method, params, timeout)
+            out.update(autoAttacking=self.swinging, autoAttackRequested=False, autoAttackTargetGuid=self.victim)
+            return out
+        if method == 'buddy-battleground.state': return super().call(method, params, timeout)
         self.calls.append((method, copy.deepcopy(params)))
+        if method == 'buddy-actions.melee' and method != self.fail:
+            self.swinging, self.victim = not params.get('stop', False), params.get('targetGuid', '0')
         if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
         if method == 'buddy-actions.acquire_interaction': return dict(token='lease-%d' % len(self.calls))
         if method == 'buddy-actions.travel_to':
@@ -183,6 +189,8 @@ class MatchEndpoint(Endpoint):
 
     refuse_walk = False
     short_walk = False
+    swinging = False
+    victim = '0'
 
     def did(self, method):
         return [p for m, p in self.calls if m.endswith('.' + method)]
@@ -202,6 +210,8 @@ class BattlegroundMatchTests(unittest.TestCase):
                         enc=dict(method='buddy-actions.encounter_observation', params={},
                                  select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
                                          'support.playerAuras', 'recovery']),
+                        act=dict(method='buddy-actions.status', params={},
+                                 select=['autoAttacking', 'autoAttackRequested', 'autoAttackTargetGuid']),
                         enemyFlagStand=world(gameObjectEntry=179831), enemyFlagDropped=world(gameObjectEntry=179786),
                         ownFlagDropped=world(gameObjectEntry=179785), spiritGuide=world(creatureEntry=13117)))
         store = host.Store(self.root/'state'); store.__enter__(); self.addCleanup(store.__exit__, None, None, None)
@@ -364,6 +374,30 @@ class BattlegroundMatchTests(unittest.TestCase):
         phases = [self.tick(runner)['phase'] for _ in range(5)]
         self.assertIn('returning_own_flag', phases)
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
+
+    def test_a_melee_body_closes_in_starts_its_auto_attack_then_uses_abilities(self):
+        self.rpc.hostile = {'201': body(201, x=20.)}
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner(melee=True, meleeYards=4)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('closing_for_melee', phases)
+        self.assertEqual(self.rpc.did('cast_spell'), [])  # the swing comes first
+        for _ in range(4): phases.append(self.tick(runner)['phase'])
+        self.assertIn('starting_melee', phases)
+        self.assertEqual(self.rpc.did('melee')[0]['targetGuid'], '201')
+        self.assertNotIn('stop', self.rpc.did('melee')[0])
+        for _ in range(2): phases.append(self.tick(runner)['phase'])
+        self.assertIn('attacking_enemy', phases)  # swinging: abilities are pressed too
+
+    def test_a_melee_body_swinging_at_a_far_body_switches_to_the_near_one(self):
+        self.rpc.hostile = {'201': body(201, x=2.), '202': body(202, x=90.)}
+        self.rpc.swinging, self.rpc.victim = True, '202'
+        self.rpc.spells = {}
+        runner = self.runner(melee=True)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('switching_melee_target', phases)
+        self.assertEqual(self.rpc.did('melee')[0], dict(sessionId=self.rpc.sid, selfGuid='97', targetGuid='202', visitId='5', stop=True))
+        self.assertIn('starting_melee', phases)
 
     def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
         self.rpc.hostile = {'201': body(201, x=20.)}
