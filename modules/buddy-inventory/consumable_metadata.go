@@ -9,7 +9,13 @@ import (
 )
 
 func consumableMetadata(m itemMetadata, p *worldv1.PlayerState) *inventoryv1.ConsumableMetadata {
-	if !m.known || m.class != 0 || m.subclass != 5 {
+	if !m.known || m.class != 0 {
+		return nil
+	}
+	if m.subclass == 1 || m.subclass == 2 || m.subclass == 3 {
+		return consumableClassification(m)
+	}
+	if m.subclass != 5 {
 		return nil
 	}
 	view := &inventoryv1.ConsumableMetadata{}
@@ -41,6 +47,33 @@ func consumableMetadata(m itemMetadata, p *worldv1.PlayerState) *inventoryv1.Con
 	}
 	if !view.Usable {
 		view.BlockedReason = "ordinary_usable_self_drink_or_buff_food_effect_unproven"
+	}
+	return view
+}
+
+// consumableClassification observes what a subclass 1/2/3 consumable's on-use
+// spell is - a healing or mana potion, a battle or guardian elixir, or a flask -
+// together with the shared potion cooldown category. These are observations for
+// the consumables policy, never a decision or permission to use the item; an
+// unclassified spell is reported as such and blocks nothing.
+func consumableClassification(m itemMetadata) *inventoryv1.ConsumableMetadata {
+	catalog := spellcatalog.Default()
+	view := &inventoryv1.ConsumableMetadata{}
+	for _, id := range m.onUseSpells {
+		if id == 0 {
+			continue
+		}
+		spell, known := catalog.Lookup(id)
+		if !known {
+			continue
+		}
+		view.Spells = append(view.Spells, &inventoryv1.ConsumableSpell{
+			SpellId:            id,
+			Name:               spell.Name,
+			Category:           catalog.ConsumableCategoryFor(id).String(),
+			CooldownCategory:   spell.Category,
+			CategoryCooldownMs: spell.CategoryCooldownMs,
+		})
 	}
 	return view
 }
