@@ -37,7 +37,7 @@ local match_methods = {
     cast = "buddy-actions.cast_spell", use = "buddy-actions.use_game_object",
     capture = "buddy-actions.press_area_trigger", release_spirit = "buddy-actions.release_spirit", guide = "buddy-battleground.spirit_healer_queue",
     lease = "buddy-actions.acquire_interaction", travel = "buddy-actions.travel_to",
-    unlease = "buddy-actions.release_interaction",
+    unlease = "buddy-actions.release_interaction", melee = "buddy-actions.melee",
 }
 local FLAG_AURAS = {[23333] = true, [23335] = true}
 
@@ -124,7 +124,11 @@ local function choose_enemy(enc, me, p, carriers)
         local enemy = enc.hostilePlayers[guid]
         local distance = living(enemy) and range(me, enemy)
         if distance then
-            if not nearest or distance < nearest.distance then nearest = {guid = guid, unit = enemy, distance = distance} end
+            -- An enemy flag carrier is the one worth closing on, however far: killing it returns our flag.
+            local carrier = carriers[guid] == true
+            if not nearest or (carrier and not nearest.carrier) or (carrier == nearest.carrier and distance < nearest.distance) then
+                nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier}
+            end
             local spell = pick_spell(enc, p.offenseSpells, distance)
             if spell then
                 local score = (carriers[guid] and 0 or 10) + (fraction(enemy) or 1)
@@ -199,7 +203,17 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 if not on then
                     to = route[near]                          -- join the route first
                 elseif near ~= far then
-                    to = route[near + (far > near and 1 or -1)] -- one verified step along it
+                    -- One verified step along it, skipping points this body already
+                    -- stands on: a step that close counts as arrived and never moves it.
+                    local dir, onYards = far > near and 1 or -1, num(p.onRouteYards, t.onRouteYards)
+                    local i = near + dir
+                    while i ~= far do
+                        local r = route[i]
+                        local d = range(here, {positionKnown = true, x = r.x, y = r.y, z = r.z})
+                        if not d or d > onYards then break end
+                        i = i + dir
+                    end
+                    to = route[i]
                 end                                           -- at the last point: straight to the target
             end
         end
@@ -251,17 +265,75 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, visitId = enc.visitId,
             spellId = spell, targets = {mask = 2, objectGuid = guid}}, phase)
     end
-    local heal = choose_heal(enc, me, p, t)
-    if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
     local carriers = flag_carriers(enc)
-    local enemy, nearest = choose_enemy(enc, me, p, carriers)
-    if enemy then return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy") end
-
-    -- Objectives. Walking is this policy's own choice to make only out of combat.
-    if me.inCombat == true then return tasks.await(context, "in_combat_nothing_in_reach") end
     local carrying = carriers[selfGuid] == true
-    local goals = {{"ownFlagDropped", "returning_own_flag"}}
+    -- A flag carrier does not stop to fight or heal: it keeps walking home, in
+    -- combat or not (live 13 Dec: carriers stood still in every brawl).
+    local nearest
     if not carrying then
+        local heal = choose_heal(enc, me, p, t)
+        if heal then return cast(heal.spell, heal.guid, heal.focused > 0 and "healing_focused_ally" or "healing_ally") end
+        local enemy
+        enemy, nearest = choose_enemy(enc, me, p, carriers)
+        -- A melee body starts its auto-attack before spending abilities.
+        local act = type(context.observations.act) == "table" and context.observations.act or {}
+        local swinging = act.autoAttacking == true or act.autoAttackRequested == true
+        if enemy and (p.melee ~= true or swinging) then
+            return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
+        end
+    end
+
+    -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
+    -- Roles (goal param role): "defender" holds near guardPoint, "escort" stays with our carrier,
+    -- anything else attacks. Returning our own dropped flag nearby beats waiting out a fight.
+    local role = p.role
+    local guard = type(p.guardPoint) == "table" and {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
+    local guardYards = num(p.guardYards, 40)
+    local ownDropped = first_object(context.observations.ownFlagDropped)
+    local grab = ownDropped and (range(me, ownDropped) or math.huge) <= num(p.grabYards, 30)
+    local escortee
+    if role == "escort" and not carrying then
+        for _, guid in ipairs(sorted_keys(carriers)) do
+            local ally = type(enc.players) == "table" and enc.players[guid]
+            if guid ~= selfGuid and living(ally) then escortee = ally break end
+        end
+    end
+    local defending = role == "defender" and guard ~= nil and not carrying
+
+    -- Melee (goal param melee): auto-attack is the realm's swing; Lua picks the
+    -- victim (our flag's carrier first, else the nearest), closes in and presses.
+    if p.melee == true and not carrying and nearest and nearest.distance <= num(p.meleeChaseYards, 40) and
+        not (defending and (range(guard, nearest.unit) or math.huge) > guardYards) then
+        local act = type(context.observations.act) == "table" and context.observations.act or {}
+        local swinging = act.autoAttacking == true or act.autoAttackRequested == true
+        local victim = act.autoAttackTargetGuid ~= nil and tostring(act.autoAttackTargetGuid) or nil
+        local meleeYards = num(p.meleeYards, 4)
+        if swinging and victim ~= nearest.guid then
+            local old = type(enc.hostilePlayers) == "table" and enc.hostilePlayers[victim]
+            local oldRange = living(old) and range(me, old)
+            if not oldRange or oldRange > meleeYards * 2 then
+                if d.meleeStopAt and now - d.meleeStopAt < again then return tasks.await(context, "switching_melee_target") end
+                if not d.lease then d.meleeStopAt = now end
+                return hands_free("melee", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, targetGuid = victim,
+                    visitId = enc.visitId, stop = true}, "switching_melee_target")
+            end
+        elseif nearest.distance > meleeYards then
+            return walk(nearest.unit, swinging and "chasing_melee_target" or "closing_for_melee")
+        elseif not swinging then
+            if d.meleeAt and now - d.meleeAt < again then return tasks.await(context, "starting_melee") end
+            if not d.lease then d.meleeAt = now end
+            return hands_free("melee", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, targetGuid = nearest.guid,
+                visitId = enc.visitId}, "starting_melee")
+        else
+            if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "meleeing") end
+            return tasks.await(context, "meleeing")
+        end
+    end
+    if me.inCombat == true and not carrying and not grab and not escortee and not defending then
+        return tasks.await(context, "in_combat_nothing_in_reach")
+    end
+    local goals = {{"ownFlagDropped", "returning_own_flag"}}
+    if not carrying and not defending and not escortee then
         goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}
         goals[#goals + 1] = {"enemyFlagStand", "taking_enemy_flag"}
     end
@@ -291,7 +363,19 @@ local function match(context, frame, d, enc, bg, now, p, t)
         return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
     end
-    if nearest then return walk(nearest.unit, "closing_on_enemy") end
+    if escortee then
+        if (range(me, escortee) or 0) > num(p.escortYards, 12) then return walk(escortee, "escorting_carrier") end
+        return tasks.await(context, "escorting_carrier")
+    end
+    if defending then
+        if nearest and (range(guard, nearest.unit) or math.huge) <= guardYards then
+            return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "defending_flag_room")
+        end
+        if (range(me, guard) or 0) > num(p.useYards, t.useYards) * 3 then return walk(guard, "returning_to_guard") end
+        if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "guarding_flag_room") end
+        return tasks.await(context, "guarding_flag_room")
+    end
+    if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
     if type(p.rallyPoint) == "table" then
         local point = {positionKnown = true, x = p.rallyPoint.x, y = p.rallyPoint.y, z = p.rallyPoint.z}
         if (range(me, point) or 0) > num(p.useYards, t.useYards) then return walk(point, "moving_to_rally_point") end
@@ -376,8 +460,14 @@ local function handler(context, frame)
         if d.pressKind == "port" and waited < again then return tasks.await(context, "entering_match") end
         return press("port", {bgTypeId = bgTypeId, arenaType = slot.arenaType or 0, enter = true}, "accepting_invitation")
     elseif status == "IN_PROGRESS" then
-        if not d.inMatch then d.inMatch, d.pressKind = true, nil end
         local board = bg.scoreboard
+        if not d.inMatch then
+            d.inMatch, d.pressKind = true, nil
+            -- A runner that arrives in a match already running (a restart) can
+            -- still see the previous match's ended board; it ends nothing here.
+            -- Live 13 Dec 23:26: 30 fresh runners left match 5 and got Deserter.
+            if type(board) == "table" and board.ended == true and d.leftBoard == nil then d.leftBoard = board.observedRevision end
+        end
         -- A scoreboard kept from the previous match must not end this one.
         if type(board) == "table" and board.known == true and board.ended == true and
            board.observedRevision ~= d.leftBoard then

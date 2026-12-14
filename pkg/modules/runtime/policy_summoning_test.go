@@ -18,6 +18,8 @@ import (
 	modsession "github.com/agent-wow/agent-wow/pkg/modules/session"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -210,6 +212,12 @@ func TestGroupSummoningFullEncounterBundle(t *testing.T) {
 				}
 				if mode == "release" {
 					state, err := a.native.ReleaseMovement(ctx, &actionsv1.MovementOwnerRelease{SessionId: a.o.SessionId, SelfGuid: g, Owner: owner, Token: token})
+					if status.Code(err) == codes.FailedPrecondition {
+						// The native lease is finite on the wall clock (lease_ms, 3 s) and
+						// this test does not renew it, so on a slow runner it has already
+						// expired by itself. That is the same end state as a release: read it.
+						state, err = a.native.Status(ctx, nil)
+					}
 					if err != nil || state.GetMovementOwner().GetActive() || !state.GetFollowing() {
 						t.Fatal("release lost native follow intent", state, err)
 					}

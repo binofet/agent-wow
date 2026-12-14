@@ -24,6 +24,12 @@ const BodyMotionHorizon = 1100 * time.Millisecond
 // A regular forward input can change support by this much at a ground sample.
 const bodyGroundStep = .5
 
+// A regular forward input may walk down off a lip this high. The realm's own
+// navmesh treats a one-yard change as walkable, and the floor search below
+// already reaches one yard. Refusing a 0.8 yd courtyard lip left the tank
+// unable to step at all (live, Dire Maul West, 13 Dec).
+const bodyGroundDrop = 1
+
 type BodyMotionSample struct {
 	At       time.Duration
 	Point    Point
@@ -188,9 +194,13 @@ func PlanSurfaceGravityContext(ctx context.Context, dataDir string, mapID uint32
 	return planBodyWithSurfaceContext(ctx, dataDir, mapID, start, bearing, 0, 0, false, true, &bodyFallSource{elapsed: elapsed, initial: initial}, &surface)
 }
 
+// bodyInputMax is the longest ordinary (non-jump) press the planner samples.
+// It matches the binding's maxBodyInputMs so a press Lua may ask for can run.
+const bodyInputMax = 2500 * time.Millisecond
+
 func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, speed float64, duration time.Duration, jump, allowDrop bool, gravity *bodyFallSource, surface *MovingSurface) ([]BodyMotionSample, error) {
 	if !worldPoint(start) || math.IsNaN(bearing) || math.IsInf(bearing, 0) || gravity == nil && (speed < .1 || speed > 14 || math.IsNaN(speed) ||
-		!jump && (duration < time.Millisecond || duration > 500*time.Millisecond)) {
+		!jump && (duration < time.Millisecond || duration > bodyInputMax)) {
 		return nil, errors.New("finite current pose, observed speed and bounded body input required")
 	}
 	if !allowDrop {
@@ -433,7 +443,7 @@ func planBodyInput(ctx context.Context, start Point, bearing, speed float64, dur
 		}
 		landed := jump && BodyJumpVelocity-BodyGravity*seconds < 0 && q.Z <= h+.025
 		if !jump {
-			if math.Abs(float64(h-previous.Z)) > bodyGroundStep {
+			if float64(h-previous.Z) > bodyGroundStep || float64(previous.Z-h) > bodyGroundDrop {
 				return nil, errors.New("body ground probe intersects an unsupported step")
 			}
 			q.Z = h

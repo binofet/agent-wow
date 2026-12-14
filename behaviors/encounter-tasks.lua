@@ -474,7 +474,10 @@ function M.on_event(event)
             receipt.outcome=="not_dispatched" and p.admissionRejected==true and p.transport_written==false) then
             op.receipt=receipt
             if not p.reconciliationRequired and (receipt.outcome=="failed" or receipt.outcome=="not_dispatched") then
-                op.refused=true;finish(task,"return_step_refused")
+                if p.phase=="local_physics_refused" and (task.returnHops or 0)<4 then
+                    -- One refused ground step never abandons a pull: hop the lip and replan the leg.
+                    task.returnHops=(task.returnHops or 0)+1;task.hopNext=true;task.returnPending=nil;clear_ranged_route(task)
+                else op.refused=true;finish(task,"return_step_refused") end
             else return_step_settled(op) end
         end
     end
@@ -734,10 +737,47 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
             end
             if straight then aim=destination;view.status.phase="backpedal_straight_to_anchor" end
         end
+        -- Run, do not tap. One press goes to the farthest planned point that one
+        -- held key press can reach with every skipped point within 0.25 yd of the
+        -- straight line to it, so no corner is cut.
+        local legMs=M.tuning.ranged_leg_step_ms or 2000
+        if not task.outbound and M.tuning.ranged_return_step_ms then legMs=M.tuning.ranged_return_step_ms end
+        if aim==points[route.index] then
+            local reach=(tonumber(self.groundRunSpeed) or 7)*(task.backpedal and not task.outbound and .642857 or 1)*legMs/1000
+            local last=route.index
+            while last<#points do
+                local n=points[last+1]
+                local ax,ay=n.x-p.x,n.y-p.y
+                local len=math.sqrt(ax*ax+ay*ay)
+                if len>reach or len<.001 or math.abs(n.z-p.z)>1 then break end
+                local straight=true
+                for k=route.index,last do
+                    local m=points[k]
+                    if math.abs((m.x-p.x)*ay-(m.y-p.y)*ax)/len>.25 then straight=false;break end
+                end
+                if not straight then break end
+                last=last+1
+            end
+            aim=points[last]
+        end
         if can_act then
             view.action=encounter_movement.anchor_step(obs,sequence,aim,
                 {token=task.token,owner="task:"..task.id,sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId},
-                not task.outbound and {maxMs=M.tuning.ranged_return_step_ms or 200,backpedal=task.backpedal} or nil)
+                {maxMs=legMs,backpedal=not task.outbound and task.backpedal or nil})
+            -- Never stand still against a refused step. A step issued twice from
+            -- the same spot was refused there (a floor lip or a physics-probe
+            -- disagreement with the route): hop it and replan from the landing.
+            local stepKey=math.floor(p.x*10)..":"..math.floor(p.y*10)
+            if task.stepKey==stepKey then task.stepStuck=(task.stepStuck or 0)+1 else task.stepKey=stepKey;task.stepStuck=0 end
+            if view.action and (task.hopNext or task.stepStuck>=2) then
+                -- Bounded: after ranged_stuck_hops hops from stuck spots the task
+                -- keeps issuing ordinary steps and reports the stall instead.
+                task.stuckHops=(task.stuckHops or 0)+1
+                if task.stuckHops<=(M.tuning.ranged_stuck_hops or 6) then
+                    view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500)
+                else view.status.phase="route_step_stalled" end
+                task.hopNext=nil;task.stepStuck=0
+            end
             view.from,view.positionRevision,view.clientRevision=p,self.positionRevision,route.clientRevision
             if not view.action then view.status.phase="route_corner_ground_step_unavailable" end
         end

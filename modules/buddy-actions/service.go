@@ -1462,6 +1462,17 @@ func (s *Service) explicitStopLocked(ctx context.Context) bool {
 		s.state.Moving = true
 	}
 	stopped := s.stopLocked(ctx)
+	// A STOP the transport positively refused before sending (for example a
+	// body-input scope that went stale between the read and the write) was
+	// never on the wire. Press it again against the current scope instead of
+	// leaving the body "unconfirmed" and refusing every later movement: that
+	// was the operation_reply_unknown wedge (live, 13 Dec), cleared only by a
+	// client restart.
+	for attempt := 0; attempt < 3 && !stopped && priorUnknown && !s.state.MotionUnconfirmed &&
+		s.state.Reason == "movement_not_dispatched" && ctx.Err() == nil; attempt++ {
+		s.state.Moving = true
+		stopped = s.stopLocked(ctx)
+	}
 	if !stopped && priorUnknown {
 		s.state.MotionUnconfirmed = true
 	}
