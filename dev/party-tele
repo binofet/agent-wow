@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""Run, inspect or cancel the generic party teleport task."""
+from party_tele import PartyTeleError, main
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except PartyTeleError as error:
+        print('REFUSED:', error)
+        raise SystemExit(2)
