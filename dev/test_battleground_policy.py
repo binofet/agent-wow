@@ -183,12 +183,15 @@ class MatchEndpoint(Endpoint):
             return dict(requestedGameObjects=copy.deepcopy(self.objects.get(params.get('gameObjectEntry'), [])))
         if method == 'buddy-actions.status':
             out = super().call(method, params, timeout)
-            out.update(autoAttacking=self.swinging, autoAttackRequested=False, autoAttackTargetGuid=self.victim)
+            out.update(autoAttacking=self.swinging and not self.flag_lies, autoAttackRequested=False,
+                       autoAttackTargetGuid=self.victim if not self.flag_lies else '0')
+            if self.melee_op: out['lastMeleeOperation'] = dict(self.melee_op)
             return out
         if method == 'buddy-battleground.state': return super().call(method, params, timeout)
         self.calls.append((method, copy.deepcopy(params)))
         if method == 'buddy-actions.melee' and method != self.fail:
             self.swinging, self.victim = not params.get('stop', False), params.get('targetGuid', '0')
+            self.melee_op = dict(phase='confirmed_attack_start', enabled=not params.get('stop', False), targetGuid=params.get('targetGuid'))
         if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
         if method == 'buddy-actions.acquire_interaction': return dict(token='lease-%d' % len(self.calls))
         if method == 'buddy-actions.travel_to':
@@ -204,6 +207,8 @@ class MatchEndpoint(Endpoint):
     short_walk = False
     swinging = False
     victim = '0'
+    melee_op = None
+    flag_lies = False  # live: status autoAttacking reads false while the realm swing lands
 
     def did(self, method):
         return [p for m, p in self.calls if m.endswith('.' + method)]
@@ -224,7 +229,7 @@ class BattlegroundMatchTests(unittest.TestCase):
                                  select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
                                          'support.playerAuras', 'recovery']),
                         act=dict(method='buddy-actions.status', params={},
-                                 select=['autoAttacking', 'autoAttackRequested', 'autoAttackTargetGuid']),
+                                 select=['autoAttacking', 'autoAttackRequested', 'autoAttackTargetGuid', 'lastMeleeOperation']),
                         enemyFlagStand=world(gameObjectEntry=179831), enemyFlagDropped=world(gameObjectEntry=179786),
                         ownFlagDropped=world(gameObjectEntry=179785), spiritGuide=world(creatureEntry=13117)))
         store = host.Store(self.root/'state'); store.__enter__(); self.addCleanup(store.__exit__, None, None, None)
@@ -494,6 +499,15 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertNotIn('stop', self.rpc.did('melee')[0])
         for _ in range(2): phases.append(self.tick(runner)['phase'])
         self.assertIn('attacking_enemy', phases)  # swinging: abilities are pressed too
+
+    def test_a_confirmed_melee_start_counts_as_swinging_when_auto_attacking_reads_false(self):
+        self.rpc.hostile = {'201': body(201, x=2.)}
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.flag_lies = True
+        runner = self.runner(melee=True, meleeYards=4, meleeRepressSeconds=30)
+        phases = [self.tick(runner)['phase'] for _ in range(6)]
+        self.assertEqual(len(self.rpc.did('melee')), 1)
+        self.assertIn('attacking_enemy', phases)  # abilities are pressed while the confirmed swing runs
 
     def test_a_melee_body_swinging_at_a_far_body_switches_to_the_near_one(self):
         self.rpc.hostile = {'201': body(201, x=2.), '202': body(202, x=90.)}

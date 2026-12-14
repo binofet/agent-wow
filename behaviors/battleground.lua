@@ -345,6 +345,20 @@ local function choose_class_action(enc, me, p, t, carriers, d, now)
     return nil
 end
 
+local function melee_state(context, d, now, p)
+    -- The realm's confirmed attack start on our last press counts as swinging
+    -- for meleeRepressSeconds (10); status autoAttacking alone reads false while
+    -- hits land (live 14 Dec: Bramhoof 676 melee hits, autoAttacking never true).
+    local act = type(context.observations.act) == "table" and context.observations.act or {}
+    local op = type(act.lastMeleeOperation) == "table" and act.lastMeleeOperation or {}
+    local confirmed = op.phase == "confirmed_attack_start" and op.enabled == true and d.meleeAt ~= nil and
+        now - d.meleeAt < num(p.meleeRepressSeconds, 10)
+    local swinging = act.autoAttacking == true or act.autoAttackRequested == true or confirmed
+    local victim = act.autoAttackTargetGuid ~= nil and tostring(act.autoAttackTargetGuid) or
+        (confirmed and op.targetGuid ~= nil and tostring(op.targetGuid)) or nil
+    return swinging, victim
+end
+
 local function match(context, frame, d, enc, bg, now, p, t)
     local reply, kind = d.reply, d.matchPress
     d.reply, d.matchPress = nil, nil
@@ -481,8 +495,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers)
         -- A melee body starts its auto-attack before spending abilities.
-        local act = type(context.observations.act) == "table" and context.observations.act or {}
-        local swinging = act.autoAttacking == true or act.autoAttackRequested == true
+        local swinging = melee_state(context, d, now, p)
         if enemy and (p.melee ~= true or swinging) then
             return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
         end
@@ -536,9 +549,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- victim (our flag's carrier first, else the nearest), closes in and presses.
     if p.melee == true and not carrying and nearest and nearest.distance <= num(p.meleeChaseYards, 40) and
         not (defending and (range(guard, nearest.unit) or math.huge) > guardYards) then
-        local act = type(context.observations.act) == "table" and context.observations.act or {}
-        local swinging = act.autoAttacking == true or act.autoAttackRequested == true
-        local victim = act.autoAttackTargetGuid ~= nil and tostring(act.autoAttackTargetGuid) or nil
+        local swinging, victim = melee_state(context, d, now, p)
         local meleeYards = num(p.meleeYards, 4)
         if swinging and victim ~= nearest.guid then
             local old = type(enc.hostilePlayers) == "table" and enc.hostilePlayers[victim]
