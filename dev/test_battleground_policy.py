@@ -506,6 +506,34 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.tick(runner)
         self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
 
+    def test_chase_spell_closes_on_an_enemy_beyond_offense_reach(self):
+        # Grommash's match-7 ask: the rogue's Sprint closes on an enemy no
+        # offense spell can reach but chaseYards still covers, and never again
+        # within chaseAgainSeconds of the last press on that target.
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5.)  # melee-only offense
+        self.rpc.spells['2983'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(chaseSpells=[2983])
+        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2983, '97'))
+        # Inside the window: no re-press on the same target.
+        self.tick(runner)
+        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
+        # Past the window while the body walks: the press is deferred to the
+        # movement release and lands the next tick, without spending the window
+        # on a press that never went out.
+        self.assertEqual(self.tick(runner, seconds=9)['phase'], 'releasing_movement_for_cast')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
+        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
+        # An enemy inside offense reach is attacked, not chased.
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=30.)
+        before = len(self.rpc.did('cast_spell'))
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(len(self.rpc.did('cast_spell')), before + 1)
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -121,7 +121,15 @@ def build(row, spells, wsg, route, missing, actions=None):
     # Class combat priorities: only lists the curated table actually supplies
     # are emitted, so a class with nothing to add stays exactly as before.
     class_actions = (load_actions() if actions is None else actions).get(cls) or {}
-    for key in ('emergencySpells', 'closeSpells', 'controlSpells', 'shieldSpells', 'dotSpells'):
+    # Grommash, 14 Dec (match 7): rogues lost kiting targets at 4 yd, so the
+    # rogue closes with Sprint when nothing can reach the enemy. Kidney Shot is
+    # not learned at 19 on this realm (earliest catalog row is level 20), and
+    # the stealth-gated openers (Ambush/Garrote/Sap) need a stealth observation
+    # the policy does not have; Gouge is already the rogue's offense spell.
+    if cls == 'rogue':
+        class_actions = dict(class_actions)
+        class_actions.setdefault('chaseSpells', [2983])
+    for key in ('emergencySpells', 'closeSpells', 'controlSpells', 'shieldSpells', 'chaseSpells', 'dotSpells'):
         if class_actions.get(key):
             params[key] = class_actions[key]
     if class_actions.get('closeSpellTarget'):

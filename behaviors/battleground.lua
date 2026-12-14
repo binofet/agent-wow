@@ -20,6 +20,8 @@ local M = {tuning = {
     closeYards = 8,             -- an enemy this near triggers the close-range list
     controlAgainSeconds = 8,    -- do not re-press a control spell on the same target
     shieldBelow = 0.8,          -- shield a focused ally under this health fraction
+    chaseYards = 15,            -- close on an enemy this far when nothing can reach it
+    chaseAgainSeconds = 10,     -- do not re-press a chase spell on the same target
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -235,7 +237,10 @@ local function choose_class_action(enc, me, p, t, carriers, d, now)
             if distance and (not last or now - last >= controlAgain) then
                 local spell = pick_spell(enc, p.controlSpells, distance)
                 if spell then
-                    d.classControlAt[guid] = now
+                    -- A press under an exploration lease is deferred to the
+                    -- release tick, so the window is only spent when the press
+                    -- actually goes out; otherwise it would re-fire next tick.
+                    if not d.lease then d.classControlAt[guid] = now end
                     return {spell = spell, guid = guid, phase = "controlling_flag_carrier"}
                 end
             end
@@ -268,7 +273,35 @@ local function choose_class_action(enc, me, p, t, carriers, d, now)
         end
     end
 
-    -- 5. Buffs: out of combat only, on this body first, then allies in range
+    -- 5. Chase: an enemy beyond every offense spell's reach but still within
+    -- chaseYards gets closed on with a mobility spell (the rogue's Sprint), so
+    -- melee can stick. Self-cast, with a per-target re-press window like rule 3.
+    if type(p.chaseSpells) == "table" and #p.chaseSpells > 0 then
+        d.classChaseAt = d.classChaseAt or {}
+        local reach = 0
+        for _, id in ipairs(type(p.offenseSpells) == "table" and p.offenseSpells or {}) do
+            local row = enc.spells[tostring(id)]
+            if row then reach = math.max(reach, num(row.maxRange, 0)) end
+        end
+        local chaseAgain = num(p.chaseAgainSeconds, t.chaseAgainSeconds)
+        for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
+            local enemy = enc.hostilePlayers[guid]
+            local distance = living(enemy) and range(me, enemy)
+            local last = d.classChaseAt[guid]
+            if distance and distance > math.max(reach, 5) and distance <= num(p.chaseYards, t.chaseYards)
+                and (not last or now - last >= chaseAgain) then
+                local spell = pick_spell(enc, p.chaseSpells, 0)
+                if spell then
+                    -- Like control: the window is only spent when the press
+                    -- goes out, not when a held lease defers it.
+                    if not d.lease then d.classChaseAt[guid] = now end
+                    return {spell = spell, guid = enc.selfGuid, phase = "chasing_enemy"}
+                end
+            end
+        end
+    end
+
+    -- 6. Buffs: out of combat only, on this body first, then allies in range
     -- whose observed auras do not already carry the buff (ranks share a name,
     -- not an id, so auraIds lists every rank of the buff).
     if me.inCombat ~= true then
