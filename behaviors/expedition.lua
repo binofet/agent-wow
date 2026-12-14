@@ -689,12 +689,22 @@ handlers.journal_sync=function(context,frame)
         elseif child.taskKind and child.data and context.memory.deferredQuests then
             context.memory.deferredQuests[child.taskKind..":"..tostring(child.data.questId)]=nil
         end
+        local pause=params.partyPauseSeconds
+        if pause~=nil and (child.status=="reward_confirmed" or child.status=="acceptance_confirmed") then
+            assert(type(pause)=="number" and pause>=0 and pause<=120,"bounded partyPauseSeconds required")
+            -- A short bounded pause at the giver lets party members passing it
+            -- do their own pickups and hand-ins before the leader moves on.
+            context.memory.partyPauseUntil=number(context.state.now)+pause
+        end
         if child.status=="reward_confirmed" and number(child.data.followupQuestId)>0
            and contains(params.targetQuestIds,child.data.followupQuestId) then
             local row=child.data
             tasks.push(context,"followup",{questId=row.followupQuestId,npcEntry=row.npcEntry,mapId=row.mapId,
                 x=row.x,y=row.y,z=row.z});return
         end
+    end
+    if number(context.state.now)<number(context.memory.partyPauseUntil) then
+        return tasks.await(context,"waiting_for_party_at_giver")
     end
     -- Member mode sees givers only through a fresh read-only discovery.
     if near_limit(context) then

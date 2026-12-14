@@ -234,6 +234,20 @@ class ExpeditionTests(unittest.TestCase):
             claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
             self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
 
+    def test_party_pause_holds_after_a_confirmed_pickup_then_resumes(self):
+        self.configured_pickup_goal(); self.goal['params']['partyPauseSeconds'] = 30
+        self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.accept_requested)
+            self.rpc.confirm_acceptance()
+            self.until(runner, lambda: runner.data['phase'] == 'waiting_for_party_at_giver')
+            travels = self.count('buddy-actions.travel_to')
+            for _ in range(3): runner.tick()
+            self.assertEqual(self.count('buddy-actions.travel_to'), travels)  # Holds at the giver.
+            runner.data['memory']['partyPauseUntil'] = 0
+            self.until(runner, lambda: self.count('buddy-actions.travel_to') > travels)  # Then on to the rendezvous.
+
     def test_configured_target_already_present_is_not_accepted_again_or_marked_complete(self):
         self.configured_pickup_goal();self.rpc.quest['questLog'][0]={'questId':702}
         self.goal['params']['pickups'].append(dict(questId=704,npcEntry=1234,mapId=0,x=10,y=0,z=5))
