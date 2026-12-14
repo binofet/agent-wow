@@ -307,8 +307,9 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.tick(runner)
         self.assertEqual(len(self.rpc.did('press_area_trigger')), 2)
         self.assertEqual(self.rpc.did('use_game_object'), [])
+        # A carrier in combat away from home keeps walking home (it no longer waits out the fight).
         self.rpc.players['97']['inCombat'] = True; self.rpc.players['97']['x'] = 0.
-        self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
+        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
 
     def test_out_of_reach_the_enemy_flag_carrier_is_chased_before_a_nearer_enemy(self):
         # Live 13 Dec: both flags out, nobody went after the enemy carrier, no capture could count.
@@ -323,6 +324,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
         self.rpc.hostile = {'201': body(201, x=10.)}
         self.rpc.players['97']['inCombat'] = True
+        self.rpc.short_walk = True  # the walk is accepted but the body has not arrived yet
         runner = self.runner(capturePoint=dict(x=-60., y=0., z=0.), captureTrigger=3647)
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertEqual(set(phases), {'carrying_flag_home'})
