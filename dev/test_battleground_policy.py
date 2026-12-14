@@ -366,6 +366,17 @@ class BattlegroundMatchTests(unittest.TestCase):
         for _ in range(3): phase = self.tick(runner)['phase']
         self.assertIn(35, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
 
+    def test_a_hunter_chases_the_enemy_carrier_in_combat_and_leaves_the_enemy_flag(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.hostile = {'201': body(201, x=150.)}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner(role='hunter')
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('hunting_flag_carrier', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {150})
+        self.assertEqual(self.rpc.did('use_game_object'), [])
+
     def test_an_escort_follows_our_flag_carrier_instead_of_the_enemy_flag(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=200., y=0., z=0.)]
         self.rpc.players['98'] = body(98, x=60.)
