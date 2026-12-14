@@ -201,12 +201,12 @@ class BattlegroundGoalsTests(unittest.TestCase):
         return gen.assign_raiders([roster_row(f) for f in FIXTURE_ROWS])
 
     def test_each_faction_gets_the_live_role_and_raider_composition(self):
-        # Mirrors the live map's per-faction composition: 3 defenders, 3 escorts,
-        # 2 hunters and 7 attackers, 4 of the attackers flagged raider.
+        # Mirrors the live map's per-faction composition on the full 15-body roster:
+        # the warlock defends, both priests and one shaman escort, hunter and rogue
+        # hunt, the rest attack; warrior, mage, druid and a shaman are raiders.
         roles = self.fixture_roles()
         raiders = self.fixture_raiders()
         counts = {'horde': Counter(), 'alliance': Counter()}
-        healer_defenders = {'horde': 0, 'alliance': 0}
         raider_counts = {'horde': 0, 'alliance': 0}
         for fixture in FIXTURE_ROWS:
             role = roles[fixture['name']]
@@ -214,20 +214,18 @@ class BattlegroundGoalsTests(unittest.TestCase):
             self.assertIn(role, ('defender', 'escort', 'hunter', 'attacker'),
                           '%s has unexpected role %r' % (fixture['name'], role))
             counts[fac][role] += 1
-            if role == 'defender' and gen.is_healer(roster_row(fixture), self.spells):
-                healer_defenders[fac] += 1
+            if role == 'defender':
+                self.assertEqual(fixture['cls'], 'warlock', '%s defends but is not the warlock' % fixture['name'])
             if raiders[fixture['name']]:
                 raider_counts[fac] += 1
                 self.assertEqual(role, 'attacker',
                                  '%s is flagged raider but has role %r' % (fixture['name'], role))
         for fac in ('horde', 'alliance'):
-            self.assertEqual(counts[fac]['defender'], 3, '%s defender count' % fac)
+            self.assertEqual(counts[fac]['defender'], 1, '%s defender count' % fac)
             self.assertEqual(counts[fac]['escort'], 3, '%s escort count' % fac)
             self.assertEqual(counts[fac]['hunter'], 2, '%s hunter count' % fac)
-            self.assertEqual(counts[fac]['attacker'], 7, '%s attacker count' % fac)
+            self.assertEqual(counts[fac]['attacker'], 9, '%s attacker count' % fac)
             self.assertEqual(raider_counts[fac], 4, '%s raider count' % fac)
-            self.assertGreaterEqual(healer_defenders[fac], 1,
-                                    '%s defenders include no healer' % fac)
         # Every generated goal carries its assigned role, the raider flag, and the
         # own-capture-point guardPoint the defender role holds.
         for fixture in FIXTURE_ROWS:

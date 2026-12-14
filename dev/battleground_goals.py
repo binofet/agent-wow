@@ -80,16 +80,19 @@ def is_healer(row, spells):
 # (bg.py SIDE/ROLES/RAIDERS): each class maps to an ordered list of
 # (role, is_raider) slots handed to that class's bodies in roster order; a class
 # with more bodies than slots gives the extras the last slot. Class-based and
-# never player names, so the plan is reproducible from the roster. Per faction
-# this yields 3 defenders, 3 escorts, 2 hunters and 7 attackers, 4 of the
-# attackers flagged raider (they join the raid while our flag is carried).
+# never player names, so the plan is reproducible from the roster. Since the
+# 10v10 decision (14 Dec) the warlock is the only defender, both priests escort,
+# paladins attack, and hunter and rogue hunt the enemy carrier; warrior, mage
+# and druid each give one raider (they join the raid while our flag is carried).
+# The 10-body side is 1 defender, 2 escorts, 2 hunters, 5 attackers (3 raiders);
+# the full 15-body roster adds two shamans: 1/3/2/9 with 4 raiders.
 ROLE_SLOTS = {
     'warlock': (('defender', False),),
+    'priest':  (('escort', False), ('escort', False)),
+    'paladin': (('attacker', False), ('attacker', False)),
     'hunter':  (('hunter', False),),
     'rogue':   (('hunter', False),),
-    'paladin': (('defender', False), ('escort', False)),
-    'priest':  (('defender', False), ('escort', False)),
-    'shaman':  (('escort', False), ('attacker', True)),
+    'shaman':  (('escort', False), ('attacker', True)),  # not in the 10v10 roster today
     'warrior': (('attacker', True), ('attacker', False)),
     'mage':    (('attacker', True), ('attacker', False)),
     'druid':   (('attacker', True), ('attacker', False)),
