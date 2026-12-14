@@ -279,9 +279,26 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
 
     -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
-    if me.inCombat == true and not carrying then return tasks.await(context, "in_combat_nothing_in_reach") end
+    -- Roles (goal param role): "defender" holds near guardPoint, "escort" stays with our carrier,
+    -- anything else attacks. Returning our own dropped flag nearby beats waiting out a fight.
+    local role = p.role
+    local guard = type(p.guardPoint) == "table" and {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
+    local guardYards = num(p.guardYards, 40)
+    local ownDropped = first_object(context.observations.ownFlagDropped)
+    local grab = ownDropped and (range(me, ownDropped) or math.huge) <= num(p.grabYards, 30)
+    local escortee
+    if role == "escort" and not carrying then
+        for _, guid in ipairs(sorted_keys(carriers)) do
+            local ally = type(enc.players) == "table" and enc.players[guid]
+            if guid ~= selfGuid and living(ally) then escortee = ally break end
+        end
+    end
+    local defending = role == "defender" and guard ~= nil and not carrying
+    if me.inCombat == true and not carrying and not grab and not escortee and not defending then
+        return tasks.await(context, "in_combat_nothing_in_reach")
+    end
     local goals = {{"ownFlagDropped", "returning_own_flag"}}
-    if not carrying then
+    if not carrying and not defending and not escortee then
         goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}
         goals[#goals + 1] = {"enemyFlagStand", "taking_enemy_flag"}
     end
@@ -310,6 +327,18 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if not d.lease then d.captureAt = now end
         return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
+    end
+    if escortee then
+        if (range(me, escortee) or 0) > num(p.escortYards, 12) then return walk(escortee, "escorting_carrier") end
+        return tasks.await(context, "escorting_carrier")
+    end
+    if defending then
+        if nearest and (range(guard, nearest.unit) or math.huge) <= guardYards then
+            return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "defending_flag_room")
+        end
+        if (range(me, guard) or 0) > num(p.useYards, t.useYards) * 3 then return walk(guard, "returning_to_guard") end
+        if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "guarding_flag_room") end
+        return tasks.await(context, "guarding_flag_room")
     end
     if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
     if type(p.rallyPoint) == "table" then

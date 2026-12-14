@@ -331,6 +331,40 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('cast_spell'), [])
         self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {-60})
 
+    def test_a_defender_holds_the_flag_room_and_leaves_the_enemy_flag_alone(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=200., y=0., z=0.)]
+        self.rpc.players['97']['x'] = 100.
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('returning_to_guard', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {0})  # a zero coordinate is omitted on the wire
+        self.assertEqual(self.rpc.did('use_game_object'), [])
+        # An enemy far from the room is not chased; one inside it is.
+        self.rpc.hostile = {'201': body(201, x=150.)}
+        self.assertEqual(self.tick(runner)['phase'], 'guarding_flag_room')
+        self.rpc.hostile = {'201': body(201, x=35.)}
+        for _ in range(3): phase = self.tick(runner)['phase']
+        self.assertIn(35, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
+    def test_an_escort_follows_our_flag_carrier_instead_of_the_enemy_flag(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=200., y=0., z=0.)]
+        self.rpc.players['98'] = body(98, x=60.)
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner(role='escort', escortYards=12)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('escorting_carrier', phases)
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {60})
+        self.assertEqual(self.rpc.did('use_game_object'), [])
+
+    def test_in_combat_our_dropped_flag_nearby_is_returned(self):
+        self.rpc.objects[179785] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner()
+        phases = [self.tick(runner)['phase'] for _ in range(5)]
+        self.assertIn('returning_own_flag', phases)
+        self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
+
     def test_error_reply_to_a_cast_is_recorded_and_the_fight_goes_on_with_a_new_press(self):
         self.rpc.hostile = {'201': body(201, x=20.)}
         self.rpc.fail = 'buddy-actions.cast_spell'
