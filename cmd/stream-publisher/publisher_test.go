@@ -464,6 +464,24 @@ func TestDropsInsteadOfQueueing(t *testing.T) {
 	}
 }
 
+func TestABacklogIsSentInBatchesTheRelayAccepts(t *testing.T) {
+	f := newFixture(t)
+	f.publisher.cfg.MaxBacklog = 6 // the command's default, above the relay's batch limit
+	f.media("Arlen", 1, 3, video, keyframe)
+	f.tick()
+	f.media("Arlen", 1, 9, video, keyframe) // six new segments
+	f.tick()
+	f.tick()
+	commits := f.commits()
+	if state, reason := f.viewState(); state != statePublishing || len(commits) != 2 {
+		t.Fatalf("state %s %s, %d commits", state, reason, len(commits))
+	}
+	if len(commits[0].Segments) != maxCommitSegments || len(commits[1].Segments) != 2 || commits[1].Batch != commits[0].Batch+1 {
+		t.Fatalf("batches %d and %d of %d and %d segments", commits[0].Batch, commits[1].Batch,
+			len(commits[0].Segments), len(commits[1].Segments))
+	}
+}
+
 func TestRejectsUnsafeFiles(t *testing.T) {
 	f := newFixture(t)
 	f.media("Arlen", 1, 3, video, keyframe)
