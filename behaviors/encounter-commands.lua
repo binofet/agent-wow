@@ -259,6 +259,20 @@ local function settle_unknown_approach(o,obs)
     o.operation=nil
 end
 
+-- State saved before approach_ready_no_write was handled keeps that settled
+-- receipt only as lastReceipt for the open approach; finish it the same way.
+local function settle_saved_ready_approach(o)
+    local op,last=o and o.operation,o and o.lastReceipt
+    local p=type(last)=="table" and last.payload
+    if not op or op.kind~="approach_target" or not guid(op.actionId) or last.action_id~=op.actionId or
+       last.outcome~="settled_unverified" or type(p)~="table" or p.phase~="approach_ready_no_write" or
+       p.transport_written~=false or p.grpc_status or p.transport_outcome_unknown or p.correlation_ambiguous then return end
+    o.approach=o.selected
+    if o.positionCheck then o.positionCheck.superseded=true end
+    if o.meleeStart then o.positionedSwing=o.meleeStart.action_id end
+    o.operation=nil
+end
+
 local function confirmed_swing(o)
     local receipt=o.meleeStart or o.lastReceipt
     if type(receipt)~="table" or type(receipt.payload)~="table" then return end
@@ -974,6 +988,7 @@ local function on_event(event,current)
         end
         settle_unknown_approach(state.leadObjective,obs)
         settle_unknown_approach(state.priorLead,obs)
+        settle_saved_ready_approach(state.leadObjective)
         if state.leadObjective and not state.leadObjective.ended then
             observe_objective(state.leadObjective,obs)
             observe_refused_ranged_lane(state.leadObjective,obs)
