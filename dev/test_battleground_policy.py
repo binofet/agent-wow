@@ -193,7 +193,7 @@ class MatchEndpoint(Endpoint):
             self.swinging, self.victim = not params.get('stop', False), params.get('targetGuid', '0')
             self.melee_op = dict(phase='confirmed_attack_start', enabled=not params.get('stop', False), targetGuid=params.get('targetGuid'))
         if method == self.fail: raise host.Error('rpc_error: FailedPrecondition')
-        if method == 'buddy-actions.acquire_interaction': return dict(token='lease-%d' % len(self.calls))
+        if method == 'buddy-actions.acquire_interaction': return dict(token=params.get('token') or 'lease-%d' % len(self.calls))
         if method == 'buddy-actions.travel_to':
             if self.refuse_walk: return dict(reason='exploration_navigation_unavailable')
             if self.short_walk:  # accepted, moved part of the way, and says nothing about why it returned
@@ -798,6 +798,23 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.hostile = {'201': body(201, x=15.)}
         runner = self.runner(melee=True, meleeChaseYards=10)
         self.assertEqual(self.tick(runner)['phase'], 'closing_on_enemy')
+
+    def test_a_long_walk_renews_its_lease_in_place_instead_of_stopping(self):
+        # Releasing the lease every 20 s stopped the body; on a loaded machine
+        # each stop cost 10+ s. The walk renews the same token instead.
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=150., y=0., z=0.)]
+        self.rpc.short_walk = True                           # each leg moves 5 yd: the walk is still going
+        runner = self.runner()
+        self.tick(runner); self.tick(runner)                 # lease, then the first leg
+        token = self.rpc.did('acquire_interaction')[0].get('token')
+        self.assertIsNone(token)
+        first = self.rpc.did('travel_to')[0]['token']
+        self.assertEqual(self.tick(runner, seconds=25)['phase'], 'renewing_movement')
+        renew = self.rpc.did('acquire_interaction')[-1]
+        self.assertEqual(renew.get('token'), first)
+        self.assertEqual(self.rpc.did('release_interaction'), [])
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('travel_to')[-1]['token'], first)
 
     def test_an_attacker_in_combat_takes_the_enemy_flag_before_the_enemy_beside_it(self):
         # Grommash 14 Dec: with the aggression close first, attackers fought the

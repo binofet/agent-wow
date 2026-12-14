@@ -162,7 +162,7 @@ class StarterRewardsPolicyTests(unittest.TestCase):
         base = facts(questId=33, ownQuestIds=[33], candidates=[npc],
                      turnInOffer=offer(npc, 33, [item(80), item(6070, index=1)]),
                      claimReservation=[SESSION, npc["guid"], "8"])
-        for fields in (dict(classKnown=False), dict(classId=1)):
+        for fields in (dict(classKnown=False), dict(classId=11)):
             with self.subTest(fields=fields):
                 value = copy.deepcopy(base) | fields
                 selected = self.choice(value, "wait")
@@ -256,6 +256,23 @@ class StarterRewardsPolicyTests(unittest.TestCase):
         result = self.bridge.evaluate(self.source, dict(mode="useful", choices=choices, items=rows,
                                                        classId=5, weaponSubclasses=[]))
         self.assertEqual((result["status"], result["position"]), ("selected", 1))
+
+    def test_warrior_useful_reward_scores_leather_without_waiting_for_class(self):
+        # Live, Hollin's quest-33 hand-in looped on reward_class_unknown:
+        # the warrior class had no reward stats.
+        choices = [item(80), item(6070, index=1)]
+        rows = [dict(itemId=80, available=True, itemClass=4, subclass=1, inventoryType=8, quality=1,
+                     itemLevel=5, buyPrice=36, sellPrice=7, armor=7,
+                     allowableClass=4294967295, allowableRace=4294967295),
+                dict(itemId=6070, available=True, itemClass=4, subclass=2, inventoryType=9, quality=1,
+                     itemLevel=5, buyPrice=31, sellPrice=6, armor=15,
+                     allowableClass=4294967295, allowableRace=4294967295)]
+        result = self.bridge.evaluate(self.source, dict(mode="useful", choices=choices, items=rows,
+                                                       classId=1, level=1, raceId=1, weaponSubclasses=[]))
+        self.assertEqual((result["status"], result["position"]), ("selected", 2), result)
+        result = self.bridge.evaluate(self.source, dict(mode="offer_preference", choices=choices,
+                                                       questId=33, classId=1))
+        self.assertEqual((result["status"], result["position"], result["itemId"]), ("selected", 2, 6070), result)
 
     def test_malformed_direct_identity_ledger_and_candidate_facts_are_invalid(self):
         changes = [dict(sessionId=""), dict(now="100"), dict(ownQuestIds=False),
