@@ -408,11 +408,11 @@ function M.anchor_step(obs,sequence,anchor,ownHold,opts)
     local bearing=heading-(self.orientation or 0)
     while bearing>3.141592653589793 do bearing=bearing-6.283185307179586 end
     while bearing< -3.141592653589793 do bearing=bearing+6.283185307179586 end
-    -- opts.maxMs: longer bounded steps (move_body allows 500 ms) for a fast retreat.
+    -- opts.maxMs: one held key press up to 2500 ms (the move_body limit), so a straight leg is run, not tapped.
     -- opts.backpedal: travel toward the point while keeping the opposite facing
     -- (the run-back rate is ~0.64 of the run rate on this realm).
     local speed=self.groundRunSpeed*(opts.backpedal and .642857 or 1)
-    local cap=number(opts.maxMs) and opts.maxMs>=1 and opts.maxMs<=500 and opts.maxMs or 200
+    local cap=number(opts.maxMs) and opts.maxMs>=1 and opts.maxMs<=2500 and opts.maxMs or 200
     local duration=math.min(cap,math.floor(d/speed*1000))
     if duration<1 then return end
     local step={capability="move_body",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,

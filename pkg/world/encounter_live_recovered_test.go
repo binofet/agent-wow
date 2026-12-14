@@ -49,7 +49,7 @@ func TestRangedPullBackpedalReturnUsesBackpedalBodySteps(t *testing.T) {
 	prepareRangedRoute(t, p, o, straightRangedRoute(o, 10))
 	d = pullAction(t, p, o, "move_body")
 	a := d.Output["action"].(map[string]any)
-	if a["landing"] != "backpedal" || a["jump"] != false || a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 200 {
+	if a["landing"] != "backpedal" || a["jump"] != false || a["respectCreatureClearances"] != true || a["durationMs"].(float64) > 2500 {
 		t.Fatal("backpedal return did not use a bounded backpedal body step", d.Output)
 	}
 }
