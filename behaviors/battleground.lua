@@ -503,6 +503,16 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     local defending = role == "defender" and guard ~= nil and not carrying
+    -- A hunter goes after the enemy carrier of our flag wherever it is seen,
+    -- in combat too, and leaves the enemy flag alone while ours is out.
+    -- Our flag is carried (realm world state ownFlagState == 2): attackers and
+    -- hunters go for its carrier together, to the enemy base when it is not
+    -- seen. Live 14 Dec match 7: lone hunters died, the rest never went.
+    local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
+    local ourFlagCarried = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 0) == 2
+    local hunter = (role == "hunter" or (ourFlagCarried and role ~= "defender" and role ~= "escort")) and not carrying
+    local hunting = hunter and nearest ~= nil and nearest.carrier == true
+    local raiding = hunter and not hunting and ourFlagCarried and type(p.enemyBase) == "table"
 
     -- Melee (goal param melee): auto-attack is the realm's swing; Lua picks the
     -- victim (our flag's carrier first, else the nearest), closes in and presses.
@@ -533,11 +543,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
             return tasks.await(context, "meleeing")
         end
     end
-    if me.inCombat == true and not carrying and not grab and not escortee and not defending then
+    if me.inCombat == true and not carrying and not grab and not escortee and not defending and not hunting and not raiding then
         return tasks.await(context, "in_combat_nothing_in_reach")
     end
     local goals = {{"ownFlagDropped", "returning_own_flag"}}
-    if not carrying and not defending and not escortee then
+    if not carrying and not defending and not escortee and not hunting and not raiding then
         goals[#goals + 1] = {"enemyFlagDropped", "taking_dropped_enemy_flag"}
         goals[#goals + 1] = {"enemyFlagStand", "taking_enemy_flag"}
     end
@@ -566,6 +576,11 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if not d.lease then d.captureAt = now end
         return hands_free("capture", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, triggerId = p.captureTrigger,
             requestId = context.state.goal.id .. ":capture:" .. tostring(d.matchPresses + 1)}, "capturing_flag")
+    end
+    if hunting then return walk(nearest.unit, "hunting_flag_carrier") end
+    if raiding then
+        local base = {positionKnown = true, x = p.enemyBase.x, y = p.enemyBase.y, z = p.enemyBase.z}
+        if (range(me, base) or 0) > num(p.useYards, t.useYards) * 3 then return walk(base, "raiding_enemy_base") end
     end
     if escortee then
         if (range(me, escortee) or 0) > num(p.escortYards, 12) then return walk(escortee, "escorting_carrier") end

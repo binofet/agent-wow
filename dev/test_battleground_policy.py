@@ -33,7 +33,10 @@ class Endpoint:
         out = dict(sessionId=self.sid, revision=str(self.revision), slots=copy.deepcopy(self.slots))
         if self.join is not None: out['lastJoinResult'] = copy.deepcopy(self.join)
         if self.board is not None: out['scoreboard'] = copy.deepcopy(self.board)
+        if self.world_states: out['worldStates'] = dict(values=dict(self.world_states))
         return out
+
+    world_states = None
 
     def set_slot(self, status):
         self.revision += 1
@@ -216,7 +219,7 @@ class BattlegroundMatchTests(unittest.TestCase):
                     params=dict(bgTypeId=2, offenseSpells=[133], healSpells=[2050], **params),
                     observations=dict(
                         bg=dict(method='buddy-battleground.state', params={},
-                                select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer']),
+                                select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer', 'worldStates']),
                         enc=dict(method='buddy-actions.encounter_observation', params={},
                                  select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
                                          'support.playerAuras', 'recovery']),
@@ -365,6 +368,27 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.hostile = {'201': body(201, x=35.)}
         for _ in range(3): phase = self.tick(runner)['phase']
         self.assertIn(35, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
+    def test_a_hunter_chases_the_enemy_carrier_in_combat_and_leaves_the_enemy_flag(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.hostile = {'201': body(201, x=150.)}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner(role='hunter')
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('hunting_flag_carrier', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {150})
+        self.assertEqual(self.rpc.did('use_game_object'), [])
+
+    def test_with_our_flag_carried_an_attacker_raids_the_enemy_base_and_leaves_their_flag(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.players['97']['inCombat'] = True
+        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('raiding_enemy_base', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {300})
+        self.assertEqual(self.rpc.did('use_game_object'), [])
 
     def test_an_escort_follows_our_flag_carrier_instead_of_the_enemy_flag(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=200., y=0., z=0.)]
