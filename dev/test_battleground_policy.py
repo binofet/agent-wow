@@ -261,6 +261,17 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
 
+    def test_a_route_step_the_body_already_stands_on_is_skipped(self):
+        # Live 13 Dec: in the flag room the last two route points are 2.7 yards apart.
+        # The carrier's next step was the point it stood on; the walk "arrived" at once
+        # and the carrier never left the room. The step now skips such points.
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.short_walk = True
+        runner = self.runner(route=[dict(x=x, y=0., z=0.) for x in (0., 2.7, 45., 90.)],
+                             capturePoint=dict(x=120., y=0., z=0.), captureTrigger=3647)
+        for _ in range(3): self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+        self.assertEqual({round(p['x']) for p in self.rpc.did('travel_to')}, {45})
+
     def test_a_refused_walk_is_asked_again_after_a_pause_not_every_tick(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
         self.rpc.refuse_walk = True

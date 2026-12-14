@@ -199,7 +199,17 @@ local function match(context, frame, d, enc, bg, now, p, t)
                 if not on then
                     to = route[near]                          -- join the route first
                 elseif near ~= far then
-                    to = route[near + (far > near and 1 or -1)] -- one verified step along it
+                    -- One verified step along it, skipping points this body already
+                    -- stands on: a step that close counts as arrived and never moves it.
+                    local dir, onYards = far > near and 1 or -1, num(p.onRouteYards, t.onRouteYards)
+                    local i = near + dir
+                    while i ~= far do
+                        local r = route[i]
+                        local d = range(here, {positionKnown = true, x = r.x, y = r.y, z = r.z})
+                        if not d or d > onYards then break end
+                        i = i + dir
+                    end
+                    to = route[i]
                 end                                           -- at the last point: straight to the target
             end
         end
