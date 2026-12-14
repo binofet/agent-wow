@@ -705,6 +705,23 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
         self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '97')
 
+    def test_a_nearly_dead_carrier_presses_emergency_then_keeps_walking_home(self):
+        # Khadgar's review of PR 733 point 1: the carrier's emergency spell goes
+        # out first with phase emergency_defense, and the carrier does not stop
+        # walking home on the next tick -- the press does not derail the run.
+        self.rpc.players['97'].update(health=300)   # 30%: below emergencyBelow
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.spells['2565'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(emergencySpells=[2565], capturePoint=dict(x=500., y=0., z=0.))
+        # Below the emergency line: the self-defense press goes out, on the run.
+        self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2565, '97'))
+        # The press spends the emergency spell (now on cooldown), so the next
+        # tick the carrier walks home instead of standing or fighting.
+        self.rpc.spells['2565'] = dict(known=True, ready=False, maxRange=40.)
+        self.assertEqual(self.tick(runner)['phase'], 'carrying_flag_home')
+
     def test_a_healer_keeps_our_flag_carrier_up_before_close_and_chase(self):
         # reviews/724.txt point 1: the carrier heal runs ahead of the close and
         # chase rules -- a body that can heal does not spend the GCD on a panic
