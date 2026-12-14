@@ -91,6 +91,24 @@ func TestCloseBringsEveryModuleDownInParallel(t *testing.T) {
 	}
 }
 
+// A module still comes down only after every module that requires it.
+func TestCloseBringsDependentsDownFirst(t *testing.T) {
+	runner := &slowDownRunner{delay: 50 * time.Millisecond, removes: map[string]bool{}}
+	m := shutdownManager(runner, []string{"base", "middle", "top", "other"})
+	m.instances["middle"].launch.Manifest.Requires = []string{"base"}
+	m.instances["top"].launch.Manifest.Requires = []string{"middle", "base"}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	at := map[string]int{}
+	for i, project := range runner.downs {
+		at[project] = i
+	}
+	if len(runner.downs) != 4 || at["top"] > at["middle"] || at["middle"] > at["base"] {
+		t.Fatalf("down order %v", runner.downs)
+	}
+}
+
 // A module whose down fails has its containers force-removed; only one that
 // may still be running is an error.
 func TestCloseForceRemovesWhatDownLeft(t *testing.T) {

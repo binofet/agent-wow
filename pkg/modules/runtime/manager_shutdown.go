@@ -52,7 +52,9 @@ func (m *Manager) Close() error {
 }
 
 // downModules stops and removes every module container this manager tried to
-// start. A module whose orderly down fails has its containers force-removed.
+// start. Independent modules come down side by side, but a module still goes
+// down only after every module that requires it, as in the old reverse-order
+// loop. A module whose orderly down fails has its containers force-removed.
 // Only containers that may still be running are reported as errors.
 func (m *Manager) downModules() error {
 	var (
@@ -60,15 +62,31 @@ func (m *Manager) downModules() error {
 		errs error
 		wg   sync.WaitGroup
 	)
-	slots := make(chan struct{}, moduleDownParallel)
+	done := map[string]chan struct{}{}
 	for _, name := range m.order {
-		inst := m.instances[name]
-		if inst == nil || !inst.attempted {
-			continue
+		if inst := m.instances[name]; inst != nil && inst.attempted {
+			done[name] = make(chan struct{})
 		}
+	}
+	// dependents[x] lists the started modules that require x.
+	dependents := map[string][]string{}
+	for name := range done {
+		for _, required := range m.instances[name].launch.Manifest.Requires {
+			if _, started := done[required]; started {
+				dependents[required] = append(dependents[required], name)
+			}
+		}
+	}
+	slots := make(chan struct{}, moduleDownParallel)
+	for name, finished := range done {
+		inst := m.instances[name]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer close(finished)
+			for _, dependent := range dependents[name] {
+				<-done[dependent]
+			}
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			err := m.downModule(name, inst.launch)
