@@ -1,0 +1,649 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Config holds everything the publisher is given. It has no way to send a
+// command: the only director request it makes is GET StatusURL.
+type Config struct {
+	IntentPath string
+	LiveRoot   string
+	StatusURL  string // loopback only
+	IngestURL  string // HTTPS, or loopback for tests
+	Token      string
+
+	Tick           time.Duration // local poll
+	Heartbeat      time.Duration
+	RequestTimeout time.Duration
+	MaxBacklog     int           // segments a view may be behind before it is dropped
+	MaxAge         time.Duration // oldest segment still worth sending
+	Rejoin         time.Duration // how long a dropped view stays out
+	MaxViewBitrate float64       // bits per second; 0 disables the check
+
+	Client *http.Client
+	Now    func() time.Time
+	Log    func(format string, args ...any)
+}
+
+func (c *Config) defaults() {
+	set := func(value *time.Duration, fallback time.Duration) {
+		if *value <= 0 {
+			*value = fallback
+		}
+	}
+	set(&c.Tick, 500*time.Millisecond)
+	set(&c.Heartbeat, 3*time.Second)
+	set(&c.RequestTimeout, 4*time.Second)
+	set(&c.MaxAge, 20*time.Second)
+	set(&c.Rejoin, 30*time.Second)
+	if c.MaxBacklog <= 0 {
+		c.MaxBacklog = 4
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Log == nil {
+		c.Log = func(string, ...any) {}
+	}
+	if c.Client == nil {
+		c.Client = &http.Client{}
+	}
+	// A redirect could carry the publication token to another host.
+	c.Client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+}
+
+func loopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (c Config) validate() error {
+	status, err := url.Parse(c.StatusURL)
+	if err != nil || status.Scheme != "http" || !loopbackHost(status.Hostname()) || status.Path != "/api/status" || status.RawQuery != "" {
+		return errors.New("--status must be http://<loopback>/api/status")
+	}
+	ingest, err := url.Parse(c.IngestURL)
+	if err != nil || ingest.Host == "" || ingest.User != nil || ingest.RawQuery != "" || ingest.Fragment != "" ||
+		!(ingest.Scheme == "https" || ingest.Scheme == "http" && loopbackHost(ingest.Hostname())) {
+		return errors.New("--ingest must be an https:// URL without credentials or query")
+	}
+	if len(c.Token) < 16 || len(c.Token) > 512 || strings.ContainsAny(c.Token, " \t\r\n") {
+		return errors.New("the publication token must be 16 to 512 characters without spaces")
+	}
+	info, err := os.Stat(c.LiveRoot)
+	if err != nil || !info.IsDir() {
+		return errors.New("--live-root must be the director's live directory")
+	}
+	return nil
+}
+
+// sourceRow is the only part of the director's status the publisher reads.
+// Paths, ports, reasons and clip details are never decoded, so they cannot
+// be forwarded.
+type sourceRow struct {
+	Name  string  `json:"name"`
+	Live  bool    `json:"live"`
+	Score float64 `json:"score"`
+	Tap   struct {
+		State string `json:"state"`
+		Audio bool   `json:"audio"`
+	} `json:"tap"`
+}
+
+const (
+	stateWaiting    = "waiting"
+	statePublishing = "publishing"
+	stateDropped    = "dropped"
+	stateRefused    = "refused"
+)
+
+type viewState struct {
+	view IntentView
+
+	mu          sync.Mutex
+	busy        bool
+	state       string
+	reason      string
+	priority    int
+	batch       uint64
+	watermarked bool
+	epoch       int
+	last        int64 // sequence of the last committed segment
+	initSent    string
+	gap         bool // the next batch does not continue the previous one
+	until       time.Time
+}
+
+type session struct {
+	intent     Intent
+	generation string
+	views      []*viewState
+	heartbeat  uint64
+}
+
+// Publisher copies approved, completed live objects to the relay.
+type Publisher struct {
+	cfg Config
+
+	mu        sync.Mutex
+	session   *session
+	latched   string // run id the relay revoked; nothing is sent for it again
+	offline   string // why nothing is being published
+	retryAt   time.Time
+	lastBeat  time.Time
+	steps     sync.WaitGroup
+	directory map[string]sourceRow
+}
+
+func NewPublisher(cfg Config) (*Publisher, error) {
+	cfg.defaults()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	return &Publisher{cfg: cfg, offline: "starting"}, nil
+}
+
+// Run publishes until the context ends, then asks the relay for a normal end.
+func (p *Publisher) Run(ctx context.Context) {
+	ticker := time.NewTicker(p.cfg.Tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			p.steps.Wait()
+			p.end()
+			return
+		case <-ticker.C:
+			p.Tick(ctx)
+			if p.cfg.Now().Sub(p.lastBeat) >= p.cfg.Heartbeat {
+				p.lastBeat = p.cfg.Now()
+				go p.Heartbeat(ctx)
+			}
+		}
+	}
+}
+
+func (p *Publisher) goOffline(reason string) {
+	if p.offline != reason {
+		p.cfg.Log("offline: %s", reason)
+	}
+	p.offline, p.session = reason, nil
+}
+
+// Tick reads the intent and status and starts at most one step per view.
+// A view whose previous step is still running is left alone, so slow
+// uploads show up as backlog and drop the view instead of queueing work.
+func (p *Publisher) Tick(ctx context.Context) {
+	now := p.cfg.Now()
+	intent, err := LoadIntent(p.cfg.IntentPath, now)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		p.goOffline(err.Error())
+		return
+	}
+	if p.latched == intent.RunID {
+		p.goOffline("the relay revoked run " + intent.RunID + "; a new run id is required")
+		return
+	}
+	if p.session == nil || p.session.intent.digest != intent.digest {
+		p.session = nil
+		if now.Before(p.retryAt) {
+			return
+		}
+		p.retryAt = now.Add(p.cfg.Heartbeat)
+		opened, err := p.open(ctx, intent)
+		if err != nil {
+			p.goOffline("relay session: " + err.Error())
+			return
+		}
+		p.session, p.offline = opened, ""
+		p.cfg.Log("run %s accepted by the relay with %d views", intent.RunID, len(opened.views))
+	}
+	rows, err := p.status(ctx)
+	if err != nil {
+		p.cfg.Log("director status: %v", err)
+		return // nothing is uploaded on a tick without a status
+	}
+	current := p.session
+	for _, view := range current.views {
+		view.mu.Lock()
+		start := !view.busy
+		view.busy = view.busy || start
+		view.mu.Unlock()
+		if !start {
+			continue
+		}
+		row, found := rows[strings.ToLower(view.view.Source)]
+		p.steps.Add(1)
+		go func(view *viewState) {
+			defer p.steps.Done()
+			p.step(ctx, current, view, row, found)
+			view.mu.Lock()
+			view.busy = false
+			view.mu.Unlock()
+		}(view)
+	}
+}
+
+func (p *Publisher) status(ctx context.Context) (map[string]sourceRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, p.cfg.StatusURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := p.cfg.Client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status %d", response.StatusCode)
+	}
+	var decoded struct {
+		Streams []sourceRow `json:"streams"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&decoded); err != nil {
+		return nil, err
+	}
+	rows := map[string]sourceRow{}
+	for _, row := range decoded.Streams {
+		rows[strings.ToLower(row.Name)] = row
+	}
+	return rows, nil
+}
+
+func (v *viewState) set(state, reason string) {
+	v.mu.Lock()
+	v.state, v.reason = state, reason
+	v.mu.Unlock()
+}
+
+func (p *Publisher) drop(view *viewState, reason string) {
+	p.cfg.Log("view %s dropped: %s", view.view.ID, reason)
+	view.mu.Lock()
+	view.state, view.reason = stateDropped, reason
+	view.watermarked, view.initSent, view.gap = false, "", true
+	view.until = p.cfg.Now().Add(p.cfg.Rejoin)
+	view.mu.Unlock()
+}
+
+func objectName(data []byte, extension string) (string, string) {
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	return digest[:32] + extension, digest
+}
+
+type committedObject struct {
+	Name       string `json:"name"`
+	SHA256     string `json:"sha256"`
+	Bytes      int    `json:"bytes"`
+	DurationMs int    `json:"durationMs,omitempty"`
+}
+
+type commitRequest struct {
+	SchemaVersion int               `json:"schemaVersion"`
+	Batch         uint64            `json:"batch"`
+	Discontinuity bool              `json:"discontinuity"`
+	Priority      int               `json:"priority"`
+	Init          committedObject   `json:"init"`
+	Segments      []committedObject `json:"segments"`
+}
+
+// step moves one view forward by at most MaxBacklog segments.
+func (p *Publisher) step(ctx context.Context, current *session, view *viewState, row sourceRow, found bool) {
+	now := p.cfg.Now()
+	view.mu.Lock()
+	waiting := view.state == stateDropped && now.Before(view.until)
+	view.priority = int(math.Max(0, math.Min(1000, math.Round(row.Score))))
+	view.mu.Unlock()
+	if waiting {
+		return
+	}
+	reset := func(state, reason string) {
+		view.mu.Lock()
+		view.state, view.reason, view.watermarked, view.initSent, view.gap = state, reason, false, "", true
+		view.mu.Unlock()
+	}
+	switch {
+	case !found:
+		reset(stateWaiting, "source_missing")
+		return
+	case row.Tap.Audio:
+		reset(stateRefused, "audio_track_present")
+		return
+	case !row.Live || row.Tap.State != "live":
+		reset(stateWaiting, "source_not_live")
+		return
+	}
+	directory := filepath.Join(p.cfg.LiveRoot, row.Name)
+	if info, err := os.Lstat(directory); err != nil || !info.IsDir() || filepath.Base(row.Name) != row.Name {
+		reset(stateWaiting, "live_directory_missing")
+		return
+	}
+	encoded, _, err := readRegular(filepath.Join(directory, "index.m3u8"), maxPlaylistBytes)
+	if err != nil {
+		reset(stateWaiting, "playlist_missing")
+		return
+	}
+	list, err := ParsePlaylist(encoded)
+	if err != nil {
+		p.drop(view, "playlist_rejected")
+		p.cfg.Log("view %s: %v", view.view.ID, err)
+		return
+	}
+	if len(list.Segments) == 0 {
+		return
+	}
+	newest := list.Segments[len(list.Segments)-1].Sequence
+	if !view.watermarked || view.epoch != list.Epoch {
+		// Whatever was already in the buffer when publishing became
+		// possible is history and is never sent.
+		view.mu.Lock()
+		view.watermarked, view.epoch, view.last, view.initSent, view.gap = true, list.Epoch, newest, "", true
+		if view.state != statePublishing {
+			view.state, view.reason = stateWaiting, "awaiting_new_media"
+		}
+		view.mu.Unlock()
+		return
+	}
+	var pending []Segment
+	for _, segment := range list.Segments {
+		if segment.Sequence > view.last {
+			pending = append(pending, segment)
+		}
+	}
+	switch {
+	case len(pending) == 0:
+		return
+	case pending[0].Sequence != view.last+1:
+		p.drop(view, "gap")
+		return
+	case len(pending) > p.cfg.MaxBacklog:
+		p.drop(view, "backlog")
+		return
+	}
+	deadline, cancel := context.WithTimeout(ctx, time.Duration(len(pending)+2)*p.cfg.RequestTimeout)
+	defer cancel()
+	base := "/views/" + view.view.ID
+	initData, err := readObject(directory, list.Init, maxInitBytes)
+	if err != nil {
+		p.drop(view, "init_unreadable")
+		return
+	}
+	track, err := InspectInit(initData)
+	if err != nil {
+		p.drop(view, "init_rejected")
+		p.cfg.Log("view %s: %v", view.view.ID, err)
+		return
+	}
+	initName, initDigest := objectName(initData, ".mp4")
+	commit := commitRequest{SchemaVersion: 1, Batch: view.batch + 1, Discontinuity: view.gap, Priority: view.priority,
+		Init: committedObject{Name: initName, SHA256: initDigest, Bytes: len(initData)}}
+	if view.initSent != initName {
+		if err := p.put(deadline, current, base+"/objects/"+initName, "video/mp4", initData, initDigest); err != nil {
+			p.failed(view, err)
+			return
+		}
+	}
+	for _, segment := range pending {
+		info, err := os.Lstat(filepath.Join(directory, segment.Name))
+		if err != nil || now.Sub(info.ModTime()) > p.cfg.MaxAge {
+			p.drop(view, "stale_media")
+			return
+		}
+		data, err := readObject(directory, segment.Name, maxSegmentBytes)
+		if err != nil {
+			p.drop(view, "segment_unreadable")
+			return
+		}
+		if err := InspectSegment(data, track); err != nil {
+			p.drop(view, "segment_rejected")
+			p.cfg.Log("view %s %s: %v", view.view.ID, segment.Name, err)
+			return
+		}
+		if p.cfg.MaxViewBitrate > 0 && float64(len(data))*8/segment.Duration > p.cfg.MaxViewBitrate {
+			p.drop(view, "bitrate_over_limit")
+			return
+		}
+		name, digest := objectName(data, ".m4s")
+		if err := p.put(deadline, current, base+"/objects/"+name, "video/iso.segment", data, digest); err != nil {
+			p.failed(view, err)
+			return
+		}
+		commit.Segments = append(commit.Segments, committedObject{Name: name, SHA256: digest, Bytes: len(data),
+			DurationMs: int(math.Round(segment.Duration * 1000))})
+	}
+	body, _ := json.Marshal(commit)
+	if !p.active(current) {
+		return
+	}
+	if err := p.send(deadline, http.MethodPost, current.path(base+"/commit"), "application/json", body, "", nil); err != nil {
+		p.failed(view, err)
+		return
+	}
+	view.mu.Lock()
+	view.state, view.reason, view.gap = statePublishing, "", false
+	view.batch, view.last, view.initSent = commit.Batch, pending[len(pending)-1].Sequence, initName
+	view.mu.Unlock()
+}
+
+type relayError struct {
+	status int
+	text   string
+}
+
+func (e relayError) Error() string { return fmt.Sprintf("relay answered %d %s", e.status, e.text) }
+
+// failed drops the view. A refusal of the credentials or of the generation
+// ends the whole run: the publisher never retries its way back in.
+func (p *Publisher) failed(view *viewState, err error) {
+	var refused relayError
+	if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
+		p.revoke(err)
+	}
+	p.drop(view, "upload_failed")
+	p.cfg.Log("view %s: %v", view.view.ID, err)
+}
+
+func (p *Publisher) revoke(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.session != nil {
+		p.latched = p.session.intent.RunID
+		p.goOffline("the relay refused run " + p.latched + ": " + err.Error())
+	}
+}
+
+var generationPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,64}$`)
+
+func (s *session) path(rest string) string {
+	return "/v1/runs/" + s.intent.RunID + "/generations/" + s.generation + rest
+}
+
+func (p *Publisher) active(current *session) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.session == current
+}
+
+var errSessionEnded = errors.New("the session ended")
+
+func (p *Publisher) put(ctx context.Context, current *session, path, kind string, data []byte, digest string) error {
+	if !p.active(current) {
+		return errSessionEnded
+	}
+	return p.send(ctx, http.MethodPut, current.path(path), kind, data, digest, nil)
+}
+
+func (p *Publisher) send(ctx context.Context, method, path, kind string, body []byte, digest string, into any) error {
+	ctx, cancel := context.WithTimeout(ctx, p.cfg.RequestTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(p.cfg.IngestURL, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+p.cfg.Token)
+	request.Header.Set("Content-Type", kind)
+	if digest != "" {
+		request.Header.Set("X-Content-SHA256", digest)
+	}
+	response, err := p.cfg.Client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	answer, _ := io.ReadAll(io.LimitReader(response.Body, 64<<10))
+	if response.StatusCode < 200 || response.StatusCode > 299 {
+		return relayError{status: response.StatusCode, text: strings.TrimSpace(string(answer[:min(len(answer), 200)]))}
+	}
+	if into != nil {
+		return json.Unmarshal(answer, into)
+	}
+	return nil
+}
+
+type sessionRequest struct {
+	SchemaVersion int           `json:"schemaVersion"`
+	RunID         string        `json:"runId"`
+	Kind          string        `json:"kind"`
+	Title         string        `json:"title"`
+	StartedAt     string        `json:"startedAt"`
+	ExpiresAt     string        `json:"expiresAt"`
+	Audience      string        `json:"audience"`
+	DelaySeconds  int           `json:"delaySeconds"`
+	Views         []sessionView `json:"views"`
+}
+
+type sessionView struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// open asks the relay for a generation. The relay, not the publisher,
+// decides whether this run is armed; a refusal latches the run off.
+func (p *Publisher) open(ctx context.Context, intent Intent) (*session, error) {
+	request := sessionRequest{SchemaVersion: 1, RunID: intent.RunID, Kind: intent.Kind, Title: intent.Title,
+		StartedAt: intent.StartedAt.UTC().Format(time.RFC3339), ExpiresAt: intent.ExpiresAt.UTC().Format(time.RFC3339),
+		Audience: intent.Audience, DelaySeconds: intent.DelaySeconds}
+	opened := &session{intent: intent}
+	for _, view := range intent.Views {
+		request.Views = append(request.Views, sessionView{ID: view.ID, Label: view.Label})
+		opened.views = append(opened.views, &viewState{view: view, state: stateWaiting, reason: "awaiting_new_media"})
+	}
+	body, _ := json.Marshal(request)
+	var answer struct {
+		Generation string `json:"generation"`
+	}
+	err := p.send(ctx, http.MethodPost, "/v1/runs/"+intent.RunID+"/session", "application/json", body, "", &answer)
+	var refused relayError
+	if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
+		p.latched = intent.RunID
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !generationPattern.MatchString(answer.Generation) {
+		return nil, errors.New("the relay returned no usable generation")
+	}
+	opened.generation = answer.Generation
+	return opened, nil
+}
+
+type beatView struct {
+	ID       string `json:"id"`
+	State    string `json:"state"`
+	Reason   string `json:"reason,omitempty"`
+	Priority int    `json:"priority"`
+	Batch    uint64 `json:"batch"`
+}
+
+type beat struct {
+	SchemaVersion int        `json:"schemaVersion"`
+	Sequence      uint64     `json:"sequence"`
+	Views         []beatView `json:"views"`
+}
+
+func (p *Publisher) snapshot() (*session, beat) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.session == nil {
+		return nil, beat{}
+	}
+	p.session.heartbeat++
+	out := beat{SchemaVersion: 1, Sequence: p.session.heartbeat}
+	for _, view := range p.session.views {
+		view.mu.Lock()
+		out.Views = append(out.Views, beatView{ID: view.view.ID, State: view.state, Reason: view.reason,
+			Priority: view.priority, Batch: view.batch})
+		view.mu.Unlock()
+	}
+	return p.session, out
+}
+
+// Heartbeat tells the relay the publisher is alive and which views it is
+// still feeding. With no session nothing is sent and the relay's lease runs out.
+func (p *Publisher) Heartbeat(ctx context.Context) {
+	current, out := p.snapshot()
+	if current == nil {
+		return
+	}
+	body, _ := json.Marshal(out)
+	err := p.send(ctx, http.MethodPost, current.path("/heartbeat"), "application/json", body, "", nil)
+	var refused relayError
+	if errors.As(err, &refused) && (refused.status == 401 || refused.status == 403 || refused.status == 410) {
+		p.revoke(err)
+	} else if err != nil {
+		p.cfg.Log("heartbeat: %v", err)
+	}
+}
+
+// end offers the relay a normal end naming the last batch it already holds
+// for each view. It sends no media and is not retried.
+func (p *Publisher) end() {
+	current, out := p.snapshot()
+	if current == nil {
+		return
+	}
+	body, _ := json.Marshal(out)
+	if err := p.send(context.Background(), http.MethodPost, current.path("/end"), "application/json", body, "", nil); err != nil {
+		p.cfg.Log("end: %v", err)
+	}
+}
+
+// Report is the publisher's own local summary for its log.
+func (p *Publisher) Report() string {
+	current, out := p.snapshot()
+	if current == nil {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return "offline: " + p.offline
+	}
+	parts := []string{"run " + current.intent.RunID}
+	for _, view := range out.Views {
+		parts = append(parts, fmt.Sprintf("%s=%s%s", view.ID, view.State, map[bool]string{true: "(" + view.Reason + ")"}[view.Reason != ""]))
+	}
+	return strings.Join(parts, " ")
+}
