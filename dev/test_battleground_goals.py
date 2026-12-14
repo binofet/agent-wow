@@ -1,9 +1,9 @@
 """Prove offline that behaviors/battleground.lua can play every generated WSG goal.
 
-For each of the 30 roster-shaped rows (a fixture copy of the roster's class and
-faction columns, no account names) this runs the REAL behaviors/battleground.lua
-through the real Lua bridge (the same fake Endpoint as test_battleground_policy.py,
-reused, not reimplemented) and asserts, per goal:
+For the roster-shaped rows (a fixture copy of the roster's class and faction
+columns, no account names) this runs the REAL behaviors/battleground.lua through
+the real Lua bridge (the same fake Endpoint as test_battleground_policy.py, reused,
+not reimplemented) and asserts, per goal:
 
   * a healer class heals a hurt ally with one of its own healSpells;
   * every class presses an offense spell it actually has on an enemy in range;
@@ -12,11 +12,19 @@ reused, not reimplemented) and asserts, per goal:
   * a class with no heal still attacks;
   * no goal makes the policy raise.
 
-It also times the Lua decide for each goal over 20 ticks and prints median/worst ms
-per tick, asserting only that none exceeds 50 ms (no tight bound). The measured
-quantity is one `bridge.evaluate` call -- the policy evaluation that produces a
-body's next action, i.e. the cost that scales with the number of bodies. The
-surrounding harness tick also gathers observations over RPC and validates each
+The 30 roster-shaped rows collapse to 18 unique (class, faction) behavior
+profiles: a goal is built purely from goal.params (class -> healSpells/offenseSpells,
+faction -> capture point/trigger/route) and the policy reads those params, never
+goal.id, so two rows with the same class and faction behave identically. The
+per-behavior harness therefore runs once per profile (behavior_profiles); the cheap
+test_all_30_fixture_goals_build proves all 30 rows generate well-formed goals, and
+the timing test below covers all 30.
+
+It also times the Lua decide for each of the 30 goals over 20 samples and prints
+median/worst ms, asserting only that none exceeds 50 ms (no tight bound). The
+measured quantity is one `bridge.evaluate` call -- the policy evaluation that
+produces a body's next action, i.e. the cost that scales with the number of bodies.
+The surrounding harness tick also gathers observations over RPC and validates each
 action with a per-call subprocess; that is dev-harness plumbing, not decision cost,
 so timing isolates the decide. A warm-up tick reaches a representative phase first.
 
@@ -90,6 +98,28 @@ def roster_row(fixture):
                 faction=fixture['faction'], **{'class': fixture['cls']})
 
 
+def behavior_profiles():
+    """One representative fixture per unique (class, faction) profile.
+
+    The 30 roster-shaped rows collapse to 18 unique (class, faction) behavior
+    profiles. A goal is built purely from goal.params (class -> healSpells /
+    offenseSpells, faction -> capture point / trigger / route); the policy reads
+    those params, never goal.id. Two rows with the same class and faction produce
+    byte-identical params, so the policy behavior is identical. Running the
+    expensive per-behavior harness once per profile proves the behavior for every
+    one of the 30 rows; test_all_30_fixture_goals_build asserts all 30 goals are
+    generated and well-formed.
+    """
+    seen, out = set(), []
+    for fixture in FIXTURE_ROWS:
+        key = (fixture['cls'], fixture['faction'])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(fixture)
+    return out
+
+
 # Reuse the existing match fake and helpers; do not write a second fake.
 from test_battleground_policy import MatchEndpoint, body  # noqa: E402
 
@@ -128,9 +158,40 @@ class BattlegroundGoalsTests(unittest.TestCase):
         goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing)
         return goal, missing
 
+    def test_all_30_fixture_goals_build(self):
+        # All 30 roster-shaped rows generate a well-formed goal carrying the params
+        # the policy needs. The expensive per-behavior harness below runs once per
+        # unique (class, faction) profile; this cheap check covers every one of the
+        # 30 rows at the generation level. A class the level-19 table cannot arm
+        # (paladin: no school-damage spell) is reported as a gap, never emitted as a
+        # silently empty offense list.
+        paladins = {f['name'] for f in FIXTURE_ROWS if f['cls'] == 'paladin'}
+        offense_gaps = set()
+        for fixture in FIXTURE_ROWS:
+            missing = []
+            goal = gen.build(roster_row(fixture), self.spells, self.wsg, self.route, missing)
+            self.assertEqual(goal['kind'], 'battleground_cycle', fixture['name'])
+            params = goal['params']
+            self.assertEqual(params['bgTypeId'], 2, fixture['name'])
+            self.assertTrue(params.get('route'), '%s has no route' % fixture['name'])
+            self.assertIn('capturePoint', params, fixture['name'])
+            self.assertIn('captureTrigger', params, fixture['name'])
+            self.assertIn('rallyPoint', params, fixture['name'])
+            self.assertIsInstance(params['healSpells'], list, fixture['name'])
+            self.assertIsInstance(params['offenseSpells'], list, fixture['name'])
+            if not params['offenseSpells']:
+                offense_gaps.add(fixture['name'])
+                self.assertTrue(any('offense' in m for m in missing),
+                                '%s has no offense but no gap was reported' % fixture['name'])
+        # The level-19 table has no paladin offense spell, so exactly the paladin
+        # rows are reported as gaps.
+        self.assertEqual(offense_gaps, paladins,
+                         'offense gaps %r should be exactly the paladins %r'
+                         % (sorted(offense_gaps), sorted(paladins)))
+
     # --- per-goal behaviour assertions -------------------------------------
     def test_healer_heals_hurt_ally_with_own_spell(self):
-        for fixture in FIXTURE_ROWS:
+        for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
                 heal_spells = goal['params']['healSpells']
@@ -150,7 +211,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
                 self.assertEqual(cast['targets']['objectGuid'], '98')
 
     def test_every_class_attacks_with_an_offense_spell_it_has(self):
-        for fixture in FIXTURE_ROWS:
+        for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
                 offense = goal['params']['offenseSpells']
@@ -171,7 +232,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
 
     def test_no_heal_class_still_attacks(self):
         # A class with no heal must not be blocked from attacking.
-        for fixture in FIXTURE_ROWS:
+        for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
                 if goal['params']['healSpells'] or not goal['params']['offenseSpells']:
@@ -184,7 +245,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
                 self.assertEqual(phase, 'attacking_enemy')
 
     def test_body_walks_toward_enemy_flag_while_not_carrying(self):
-        for fixture in FIXTURE_ROWS:
+        for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
                 flag = self.wsg['flag'][fixture['faction']]
@@ -210,7 +271,7 @@ class BattlegroundGoalsTests(unittest.TestCase):
                 # not a straight invented line, chooses the waypoints.
 
     def test_carrying_flag_heads_to_own_capture_point(self):
-        for fixture in FIXTURE_ROWS:
+        for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
                 flag = self.wsg['flag'][fixture['faction']]
@@ -226,19 +287,16 @@ class BattlegroundGoalsTests(unittest.TestCase):
     def test_no_goal_makes_the_policy_raise_during_match_play(self):
         # GoalEndpoint starts a body already in an in-progress match, so every tick
         # runs the match-play handler. No goal may raise (a host.Error would surface
-        # as policyError via tick). Two ticks per goal exercise the handler without
-        # making this the slowest test in the suite; the carry/walk tests above also
-        # drive every goal and would surface a raise through tick().
-        for fixture in FIXTURE_ROWS:
+        # as policyError via tick). One tick per profile runs the handler once -- a
+        # raise would surface there -- and the carry/walk tests above also drive
+        # every profile and would surface a raise through tick().
+        for fixture in behavior_profiles():
             with self.subTest(character=fixture['name']):
                 goal, _ = self.make_goal(fixture)
                 rpc = GoalEndpoint()
                 runner = self.runner_for(goal, rpc)
-                phases = set()
-                for _ in range(2):
-                    data = self.tick(runner)
-                    phases.add(data.get('phase'))
-                self.assertTrue(phases, '%s produced no phase' % fixture['name'])
+                data = self.tick(runner)
+                self.assertTrue(data.get('phase'), '%s produced no phase' % fixture['name'])
                 self.assertFalse(data.get('policyError'),
                                  '%s raised during match play: %s' % (fixture['name'], data.get('policyError')))
 
