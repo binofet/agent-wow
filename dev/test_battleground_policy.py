@@ -532,6 +532,145 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(len({a['id'] for a in attempts}), 2)
         self.assertIn('FailedPrecondition', attempts[0]['error'])
 
+    # --- class combat priorities (choose_class_action), one test per rule -----
+    def test_close_spell_goes_on_self_when_the_spell_needs_it(self):
+        # Rule 2: a mage with a warrior at 5 yards casts Frost Nova on itself.
+        self.rpc.hostile = {'201': body(201, x=5.)}
+        self.rpc.spells['122'] = dict(known=True, ready=True, maxRange=10.)
+        runner = self.runner(closeSpells=[122], closeSpellTarget={'122': 'self'})
+        self.assertEqual(self.tick(runner)['phase'], 'close_defense')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (122, '97'))
+
+    def test_emergency_spell_shields_self_under_emergency_health(self):
+        # Rule 1: a priest under the emergency threshold shields itself.
+        self.rpc.players['97']['health'] = 250
+        self.rpc.spells['600'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(emergencySpells=[600])
+        self.assertEqual(self.tick(runner)['phase'], 'emergency_defense')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (600, '97'))
+
+    def test_control_spell_hits_the_enemy_carrier_only_once_per_window(self):
+        # Rule 3: the carrier is controlled, not controlled again within
+        # controlAgainSeconds (default 8); the ordinary attack fills the gap.
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.spells['118'] = dict(known=True, ready=True, maxRange=30.)
+        runner = self.runner(controlSpells=[118])
+        self.assertEqual(self.tick(runner)['phase'], 'controlling_flag_carrier')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (118, '201'))
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_flag_carrier')
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+        self.assertEqual(self.tick(runner, seconds=9)['phase'], 'controlling_flag_carrier')
+        polymorphs = [p for p in self.rpc.did('cast_spell') if p['spellId'] == 118]
+        self.assertEqual(len(polymorphs), 2)
+
+    def test_shield_spell_goes_on_the_own_flag_carrier(self):
+        # Rule 4: an ally carrying the flag is shielded.
+        self.rpc.players['98'] = body(98, x=10.)
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.spells['600'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(shieldSpells=[600])
+        self.assertEqual(self.tick(runner)['phase'], 'shielding_flag_carrier')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (600, '98'))
+
+    def test_out_of_combat_buff_goes_to_the_ally_missing_it_only(self):
+        # Rule 6: self and the ally at 99 already carry the buff; 98 has a
+        # complete observed row that lacks it.
+        self.rpc.players['98'] = body(98, x=10.)
+        self.rpc.players['99'] = body(99, x=12.)
+        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
+                          dict(targetGuid='98', complete=True, auras=[]),
+                          dict(targetGuid='99', complete=True, auras=[dict(slot=1, spellId=1244)])]
+        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
+        self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
+        self.tick(runner)
+        for press in self.rpc.did('cast_spell'):
+            self.assertNotEqual(press['targets']['objectGuid'], '99')
+        # In combat the same goal stops buffing entirely.
+        self.rpc.players['97']['inCombat'] = True
+        before = len(self.rpc.did('cast_spell'))
+        self.assertEqual(self.tick(runner)['phase'], 'in_combat_nothing_in_reach')
+        self.assertEqual(len(self.rpc.did('cast_spell')), before)
+
+    def test_buff_requires_a_complete_observed_row_and_waits_out_the_window(self):
+        # Khadgar's review of rule 6: an ally whose auras this body does not
+        # observe is not buffed -- the body must not stand buffing instead of
+        # walking -- and an ally with a complete row lacking the buff is buffed
+        # once, not again inside buffAgainSeconds.
+        self.rpc.players['98'] = body(98, x=10.)   # no aura row at all
+        self.rpc.players['99'] = body(99, x=12.)   # complete row, lacks the buff
+        self.rpc.auras = [dict(targetGuid='97', complete=True, auras=[dict(slot=1, spellId=1244)]),
+                          dict(targetGuid='99', complete=True, auras=[])]
+        self.rpc.spells['1244'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(buffSpells=[dict(spell=1244, auraIds=[1243, 1244])])
+        # 98 sorts before 99: the first press going to 99 proves the rowless
+        # ally was skipped, not merely outsorted.
+        self.assertEqual(self.tick(runner)['phase'], 'buffing_ally')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '99')
+        # Inside the window: no re-press on the same target and spell.
+        self.tick(runner)
+        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
+        # Past the window the press goes out again: the aura still has not been
+        # observed, so the window -- not the observation -- bounds the loop.
+        self.assertEqual(self.tick(runner, seconds=30)['phase'], 'buffing_ally')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
+        for press in self.rpc.did('cast_spell'):
+            self.assertEqual(press['targets']['objectGuid'], '99')
+
+    def test_dot_is_preferred_only_when_the_targets_auras_are_observed_complete(self):
+        # Rule 6: a complete observed aura row without our dot takes the dot
+        # first; with no row at all there is no evidence and the flat offense
+        # list is used rather than a guess.
+        self.rpc.hostile = {'201': body(201, x=15.)}
+        self.rpc.spells['348'] = dict(known=True, ready=True, maxRange=30.)
+        self.rpc.auras = [dict(targetGuid='201', complete=True, auras=[])]
+        runner = self.runner(dotSpells=[348])
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 348)
+        # No aura row for the next target: the offense spell, never a guessed dot.
+        self.rpc.hostile = {'202': body(202, x=15.)}
+        self.rpc.auras = []
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+        # A complete row that already carries the dot: no re-application.
+        self.rpc.auras = [dict(targetGuid='202', complete=True, auras=[dict(slot=1, spellId=348)])]
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+
+    def test_chase_spell_closes_on_an_enemy_beyond_offense_reach(self):
+        # Grommash's match-7 ask: the rogue's Sprint closes on an enemy no
+        # offense spell can reach but chaseYards still covers, and never again
+        # within chaseAgainSeconds of the last press on that target.
+        self.rpc.hostile = {'201': body(201, x=10.)}
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=5.)  # melee-only offense
+        self.rpc.spells['2983'] = dict(known=True, ready=True, maxRange=40.)
+        runner = self.runner(chaseSpells=[2983])
+        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
+        cast = self.rpc.did('cast_spell')[0]
+        self.assertEqual((cast['spellId'], cast['targets']['objectGuid']), (2983, '97'))
+        # Inside the window: no re-press on the same target.
+        self.tick(runner)
+        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
+        # Past the window while the body walks: the press is deferred to the
+        # movement release and lands the next tick, without spending the window
+        # on a press that never went out.
+        self.assertEqual(self.tick(runner, seconds=9)['phase'], 'releasing_movement_for_cast')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 1)
+        self.assertEqual(self.tick(runner)['phase'], 'chasing_enemy')
+        self.assertEqual(len(self.rpc.did('cast_spell')), 2)
+        # An enemy inside offense reach is attacked, not chased.
+        self.rpc.spells['133'] = dict(known=True, ready=True, maxRange=30.)
+        before = len(self.rpc.did('cast_spell'))
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(len(self.rpc.did('cast_spell')), before + 1)
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+
 
 if __name__ == '__main__':
     unittest.main()

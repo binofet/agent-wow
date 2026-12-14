@@ -1,0 +1,196 @@
+{
+  "druid": {
+    "buffSpells": [
+      {
+        "auraIds": [
+          1126,
+          5232,
+          5234,
+          6756,
+          8907,
+          9884,
+          9885,
+          16878,
+          24752,
+          26990,
+          39233,
+          48469
+        ],
+        "spell": 5232
+      }
+    ],
+    "controlSpells": [
+      1062
+    ],
+    "dotSpells": [
+      8925
+    ]
+  },
+  "hunter": {
+    "closeSpellTarget": {
+      "2974": "enemy",
+      "5116": "enemy"
+    },
+    "closeSpells": [
+      5116,
+      2974
+    ],
+    "dotSpells": [
+      13550
+    ]
+  },
+  "mage": {
+    "buffSpells": [
+      {
+        "auraIds": [
+          1459,
+          1460,
+          1461,
+          1472,
+          1473,
+          1474,
+          1475,
+          10156,
+          10157,
+          10158,
+          13326,
+          16876,
+          27126,
+          27393,
+          36880,
+          39235,
+          42995,
+          42999,
+          45525
+        ],
+        "spell": 1460
+      }
+    ],
+    "closeSpellTarget": {
+      "122": "self"
+    },
+    "closeSpells": [
+      122
+    ],
+    "controlSpells": [
+      118
+    ]
+  },
+  "paladin": {
+    "buffSpells": [
+      {
+        "auraIds": [
+          19740,
+          19834,
+          19835,
+          19836,
+          19837,
+          19838,
+          25291,
+          27140,
+          48931,
+          48932,
+          56520
+        ],
+        "spell": 19834
+      },
+      {
+        "auraIds": [
+          19742,
+          19850,
+          19852,
+          19853,
+          19854,
+          25290,
+          27142,
+          48935,
+          48936,
+          56521
+        ],
+        "spell": 19742
+      }
+    ],
+    "closeSpellTarget": {
+      "853": "enemy"
+    },
+    "closeSpells": [
+      853
+    ],
+    "controlSpells": [
+      853
+    ],
+    "emergencySpells": [
+      498
+    ],
+    "shieldSpells": [
+      1022
+    ]
+  },
+  "priest": {
+    "buffSpells": [
+      {
+        "auraIds": [
+          1243,
+          1244,
+          1245,
+          2791,
+          10937,
+          10938,
+          13864,
+          23947,
+          23948,
+          25389,
+          36004,
+          48161,
+          58921
+        ],
+        "spell": 1244
+      }
+    ],
+    "closeSpellTarget": {
+      "8122": "self"
+    },
+    "closeSpells": [
+      8122
+    ],
+    "dotSpells": [
+      970
+    ],
+    "emergencySpells": [
+      600
+    ],
+    "shieldSpells": [
+      600
+    ]
+  },
+  "rogue": {},
+  "shaman": {
+    "dotSpells": [
+      8052
+    ]
+  },
+  "warlock": {
+    "controlSpells": [
+      5782
+    ],
+    "dotSpells": [
+      707,
+      6222,
+      1014
+    ]
+  },
+  "warrior": {
+    "closeSpellTarget": {
+      "1715": "enemy"
+    },
+    "closeSpells": [
+      1715
+    ],
+    "dotSpells": [
+      6546
+    ],
+    "emergencySpells": [
+      2565
+    ]
+  }
+}
