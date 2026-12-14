@@ -34,6 +34,26 @@ class GMActorPolicyTests(unittest.TestCase):
                                       threats=[], group=dict(known=True, inGroup=True,
                                                             leaderGuid='1', members=copy.deepcopy(members))))
 
+    def instance_frame(self):
+        """A GM standing on an instance map that is not the members' copy."""
+        names = [('1', 'Arlen'), ('5', 'Rook')]
+        members = [dict(guid=g, name=n) for g, n in names]
+        def player(g, n):
+            return dict(guid=g, name=n, sessionId='aw-'+g, positionKnown=True,
+                        mapId=429, x=100, y=100, z=0, visibleToGm=False,
+                        aliveKnown=True, alive=True, combatKnown=True, inCombat=False,
+                        hp=100, maxHp=100, manaUser=False)
+        issuer = dict(guid='96', name='Evilglassik', sessionId='aw-96', positionKnown=True,
+                      mapId=429, x=50, y=50, z=0, visibleToGm=True,
+                      aliveKnown=True, alive=True, combatKnown=True, inCombat=False,
+                      hp=100, maxHp=100, manaUser=False)
+        return dict(goal=dict(id='instance-check', members=copy.deepcopy(members),
+                              destination=dict(mapId=429, x=10, y=10, z=10, instance=True)),
+                    memory={}, last=None, pending=[], now=1,
+                    observations=dict(gm=issuer, members=[player(g, n) for g, n in names],
+                                      threats=[], group=dict(known=True, inGroup=True,
+                                                            leaderGuid='1', members=copy.deepcopy(members))))
+
     def evaluate(self, frame):
         return self.bridge.evaluate(self.source, frame)
 
@@ -62,6 +82,20 @@ class GMActorPolicyTests(unittest.TestCase):
             for row in obs['members']:
                 if row['guid'] in present:
                     row.update(x=10, y=10, z=10, mapId=349)
+        elif command == '.tele GMIsland':
+            # GMIsland is some other map; the exact value is irrelevant here.
+            issuer.update(mapId=0, x=0, y=0, z=0)
+        elif words[:2] == ['.instance', 'unbind']:
+            pass  # No frame-observable effect; the write receipt settles it.
+        elif words[0] == '.appear':
+            target = next((p for p in obs['members'] if p['name'] == words[1]), None)
+            if target is None:
+                self.fail('appear target not observed: ' + command)
+            issuer.update(x=target['x'], y=target['y'], z=target['z'], mapId=target['mapId'])
+            target['visibleToGm'] = True
+        elif words[:2] == ['.go', 'xyz']:
+            dest = frame['goal']['destination']
+            issuer.update(x=dest['x'], y=dest['y'], z=dest['z'], mapId=dest['mapId'])
         else:
             self.fail('unexpected recovery command: '+command)
 
@@ -84,7 +118,7 @@ class GMActorPolicyTests(unittest.TestCase):
                 self.assertEqual(commands, [
                     '.group remove Rook', '.group join Arlen '+name,
                     '.group leader '+name, '.groupsummon Arlen', '.group remove Mira',
-                    '.group join '+name+' Rook', '.groupsummon Arlen',
+                    '.group join '+name+' Rook', '.groupsummon Rook',
                     '.group leader Arlen', '.group remove '+name, '.group join Arlen Mira'])
                 self.assertEqual(out['memory']['gmGuid'], guid)
                 self.assertEqual(out['memory']['gmName'], name)
@@ -182,6 +216,39 @@ class GMActorPolicyTests(unittest.TestCase):
         frame['goal']['members'].append(dict(guid='96', name='Evilglassik'))
         out = self.evaluate(frame)
         self.assertEqual(out['error'], 'invalid_member_identity')
+        self.assertNotIn('action', out)
+
+    def test_instance_destination_joins_observed_member_copy_before_moving(self):
+        frame = self.instance_frame()
+        commands = []
+        for _ in range(10):
+            out = self.evaluate(frame)
+            self.assertIsNone(out.get('error'), out)
+            action = out.get('action')
+            self.assertIsNotNone(action, out)
+            command = action['command']
+            commands.append(command)
+            self.retain(frame, out)
+            self.observe_command_effect(frame, command)
+            if command.startswith('.go xyz'):
+                break
+        # The GM stood on the instance map in the wrong copy: leave it, drop the
+        # binds, appear at an observed member, and only then travel to the spot.
+        self.assertEqual(commands[:3], ['.tele GMIsland', '.instance unbind all', '.appear Arlen'])
+        self.assertTrue(commands[3].startswith('.go xyz'), commands)
+
+    def test_instance_destination_with_visible_member_skips_copy_dance(self):
+        frame = self.instance_frame()
+        frame['observations']['members'][0]['visibleToGm'] = True  # copy already witnessed
+        out = self.evaluate(frame)
+        self.assertTrue(out['action']['command'].startswith('.go xyz'), out)
+
+    def test_instance_destination_without_observed_member_blocks(self):
+        frame = self.instance_frame()
+        for row in frame['observations']['members']:
+            row['mapId'] = 0  # nobody stands on the instance map
+        out = self.evaluate(frame)
+        self.assertEqual(out.get('error'), 'instance_destination_member_required')
         self.assertNotIn('action', out)
 
 
