@@ -268,6 +268,9 @@ func (s *Service) acceptOwnMeleeAttackLocked(target uint64, enabled bool) bool {
 }
 
 func (op *meleeAttempt) reportPolicyMeleeEffect(ctx context.Context) {
+	if op.token == "" {
+		return // An external caller has no policy callback to report to.
+	}
 	switch op.view.Phase {
 	case "confirmed_attack_start", "confirmed_attack_stop", "outcome_unconfirmed_no_retry":
 		if modcb.ReportPolicyMeleeEffect(ctx, op.token, &op.view) {
