@@ -62,3 +62,27 @@ func TestComposeOverrideWithCLI(t *testing.T) {
 		t.Fatalf("bad socket mount: %s", out)
 	}
 }
+
+// ForceRemove finds the launch's containers by the compose project label and
+// removes them with docker rm --force.
+func TestForceRemoveRemovesTheProjectsContainers(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho \"$@\" >> " + log + "\ncase \"$1\" in ps) printf 'c1\\nc2\\n';; esac\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	removed, err := ComposeRunner{}.ForceRemove(context.Background(), Launch{Project: "aw-123-4"})
+	if err != nil || removed != 2 {
+		t.Fatal(removed, err)
+	}
+	calls, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "ps --all --quiet --filter label=com.docker.compose.project=aw-123-4\nrm --force c1 c2\n"
+	if string(calls) != want {
+		t.Fatalf("docker calls %q, want %q", calls, want)
+	}
+}

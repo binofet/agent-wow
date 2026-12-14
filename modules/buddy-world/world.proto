@@ -422,6 +422,16 @@ message SnapshotRequest {
   // Retain the existing Nixwick client lookup contract during consolidation.
   // Both nonzero filters must match actual observed fields.
   uint32 creature_faction_template = 5;
+  // More exact-entry filters, combined with the single fields above. Each
+  // list holds at most 16 nonzero entries; each entry keeps its own nearest 32
+  // matches. The faction filter applies to every creature entry.
+  repeated uint32 creature_entries = 6;
+  repeated uint32 game_object_entries = 7;
+  // true builds and returns only the requested lookups (requested_creature,
+  // requested_creatures, requested_game_objects, nearby_gathering_objects),
+  // visit_revision and the packet counters. Every other field stays empty,
+  // which does not mean unknown: ask without it for the full snapshot.
+  bool requested_only = 8;
 }
 
 // A successful client movement write, supplied by the movement controller.
