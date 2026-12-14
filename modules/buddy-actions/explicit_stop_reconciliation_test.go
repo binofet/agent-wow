@@ -20,18 +20,19 @@ type explicitStopWriter struct {
 	sessionAPI
 	attempts []*modv1.SendPacketRequest
 	refusal  error
+	refusals int // 0: refuse every attempt; n: refuse only the first n
 }
 
 func (w *explicitStopWriter) SendPacket(ctx context.Context, r *modv1.SendPacketRequest, options ...grpc.CallOption) (*emptypb.Empty, error) {
 	w.attempts = append(w.attempts, proto.Clone(r).(*modv1.SendPacketRequest))
-	if w.refusal != nil {
+	if w.refusal != nil && (w.refusals == 0 || len(w.attempts) <= w.refusals) {
 		return nil, w.refusal
 	}
 	return w.sessionAPI.SendPacket(ctx, r, options...)
 }
 
 func TestExplicitTargetStopReconcilesOldUnknownWithoutReplayingIt(t *testing.T) {
-	for _, outcome := range []string{"written", "written_self_target", "physical_scope_refused", "write_unknown"} {
+	for _, outcome := range []string{"written", "written_self_target", "physical_scope_refused", "physical_scope_refused_once", "write_unknown"} {
 		t.Run(outcome, func(t *testing.T) {
 			s, f, request, ctx, _ := targetMovementFixture(t)
 			s.state.Following, s.state.Assisting = true, true
@@ -60,11 +61,21 @@ func TestExplicitTargetStopReconcilesOldUnknownWithoutReplayingIt(t *testing.T) 
 				request.TargetGuid, request.RangeYards = s.selfGUID, 0
 				f.world.RequestedCreature = nil
 			}
+			// A STOP positively refused unsent is pressed again against the
+			// current scope (three more times at most); it is never left as a
+			// standing "unconfirmed" body that refuses all later movement.
+			wantAttempts := 1
 			if outcome == "physical_scope_refused" {
+				wantAttempts = 4
+			}
+			if outcome == "physical_scope_refused_once" {
+				wantAttempts, writer.refusals = 2, 1
+			}
+			if outcome == "physical_scope_refused" || outcome == "physical_scope_refused_once" {
 				writer.refusal = modcb.PacketNotDispatchedError("ground STOP transport scope is absent or no longer current")
 			}
 			current, err := s.ApproachTarget(ctx, request)
-			if err != nil || len(writer.attempts) != 1 {
+			if err != nil || len(writer.attempts) != wantAttempts {
 				t.Fatal("fresh STOP was blocked before its physical writer", current, err, len(writer.attempts))
 			}
 			packet := writer.attempts[0]
@@ -76,13 +87,17 @@ func TestExplicitTargetStopReconcilesOldUnknownWithoutReplayingIt(t *testing.T) 
 			if !proto.Equal(original, preserved) || !current.Following || !current.Assisting || s.followRevision != 17 {
 				t.Fatal("new STOP rewrote the original receipt or standing intent", current)
 			}
-			if outcome == "written" || outcome == "written_self_target" {
+			if outcome == "physical_scope_refused_once" {
+				if current.MotionUnconfirmed || current.Moving || !current.TargetMovement.Ready || current.TargetMovement.Phase != "stopped" || len(f.packets) != beforePackets+1 {
+					t.Fatal("a STOP refused once unsent was not pressed again and settled", current)
+				}
+			} else if outcome == "written" || outcome == "written_self_target" {
 				if current.MotionUnconfirmed || current.Moving || !current.TargetMovement.Ready || current.TargetMovement.Phase != "stopped" || len(f.packets) != beforePackets+1 || current.TransportWrites != beforeWrites+1 {
 					t.Fatal("actual new STOP did not settle physical motion", current)
 				}
 			} else {
 				failure := current.LastTransportFailure
-				if !current.MotionUnconfirmed || current.TargetMovement.Ready || current.TargetMovement.Phase != "movement_stop_unconfirmed" || failure.Sequence != beforeFailure+1 || failure.OutcomeUnknown != (outcome == "write_unknown") || current.TransportWrites != beforeWrites {
+				if !current.MotionUnconfirmed || current.TargetMovement.Ready || current.TargetMovement.Phase != "movement_stop_unconfirmed" || failure.Sequence != beforeFailure+uint64(wantAttempts) || failure.OutcomeUnknown != (outcome == "write_unknown") || current.TransportWrites != beforeWrites {
 					t.Fatal("refused/unknown new STOP was reported as settled", current)
 				}
 				if outcome == "physical_scope_refused" && len(f.packets) != beforePackets {
@@ -90,7 +105,7 @@ func TestExplicitTargetStopReconcilesOldUnknownWithoutReplayingIt(t *testing.T) 
 				}
 			}
 			// Reading status cannot retry either the original or the new write.
-			if _, err := s.Status(ctx, &emptypb.Empty{}); err != nil || len(writer.attempts) != 1 {
+			if _, err := s.Status(ctx, &emptypb.Empty{}); err != nil || len(writer.attempts) != wantAttempts {
 				t.Fatal("status retried a movement operation", err, len(writer.attempts))
 			}
 		})

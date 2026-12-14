@@ -279,9 +279,9 @@ func TestPolicyBodyMovementAcceptsEveryBoundedShortInputDuration(t *testing.T) {
 	t.Cleanup(m.cancel)
 	m.instances[actionsModule] = &instance{healthy: true}
 	p := &SessionPolicy{vm: vm, manager: m, body: "9"}
-	for _, duration := range []float64{0, 1, 50, 99, 100, 500, 501} {
+	for _, duration := range []float64{0, 1, 50, 99, 100, 500, 2500, 2501} {
 		_, err := p.resolveBodyMovement(map[string]any{"sessionId": "move", "selfGuid": "9", "visitId": "1", "sequenceId": "17", "durationMs": duration})
-		if duration >= 1 && duration <= 500 {
+		if duration >= 1 && duration <= 2500 {
 			if err != nil {
 				t.Fatal("bounded short input was refused by the runtime adapter", duration, err)
 			}
