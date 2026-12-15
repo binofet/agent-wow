@@ -432,6 +432,8 @@ message SnapshotRequest {
   // visit_revision and the packet counters. Every other field stays empty,
   // which does not mean unknown: ask without it for the full snapshot.
   bool requested_only = 8;
+  // true adds party_members, with or without requested_only.
+  bool include_party_members = 9;
 }
 
 // A successful client movement write, supplied by the movement controller.
@@ -871,6 +873,30 @@ message SnapshotResponse {
   CreatureState selected_creature_outside_nearby = 67;
   // Moving-transport GameObjects observed in this visit. Visibility can extend beyond boarding range.
   repeated GameObjectState moving_transports = 68;
+  // Only when include_party_members was requested. See PartyMemberLocation.
+  repeated PartyMemberLocation party_members = 69;
+}
+
+// The latest party member status (SMSG_PARTY_MEMBER_STATS[_FULL]) this body
+// received about another member, as a minimap shows a member out of sight.
+// The server sends it to members who cannot see that player. x and y are the
+// server's integer-truncated world coordinates: no map, height or facing, so
+// this is not a pose; zone_id is the member's own zone. Each part keeps its
+// own age, because one packet may carry only the parts that changed. Members
+// are retained across visits until this body leaves its group, at most 40.
+message PartyMemberLocation {
+  uint64 guid = 1;
+  bool zone_known = 2;
+  uint32 zone_id = 3;
+  uint64 zone_age_ms = 4;
+  bool position_known = 5;
+  int32 x = 6;
+  int32 y = 7;
+  uint64 position_age_ms = 8;
+  // From the status field: online, alive and not a ghost.
+  bool status_known = 9;
+  bool living = 10;
+  uint64 status_age_ms = 11;
 }
 
 // Passive server combat packet evidence for exactly one authenticated session.

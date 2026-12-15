@@ -27,6 +27,12 @@ M.tuning={shield_wall_health_fraction=0.45,last_stand_health_fraction=0.30,stanc
 -- Stances and the survival cooldowns are off the global cooldown and are never
 -- replaced by a spatial adjustment.
 M.off_gcd={[71]=true,[2457]=true,[871]=true,[12975]=true}
+-- Loss-of-control breaks (the shared class registry selects them). Berserker
+-- Rage gives immunity to fear, sap and incapacitate; sap and incapacitate are
+-- stun auras, so a real stun press is the realm's to refuse. The pinned 3.3.5
+-- catalog row for 18499 has no stance requirement (usable in every stance
+-- since 3.0.2), so a tank keeps Defensive Stance while pressing it.
+M.control_breaks={{family=18499,breaks={fear=true,stun=true,control_lost=true}}}
 local state={cooldowns={}}
 local proposed
 local inventory
