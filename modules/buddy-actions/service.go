@@ -863,7 +863,10 @@ func safePlayerMovementFlags(snapshot *worldv1.SnapshotResponse, selfGUID uint64
 	}
 	// Passive water-walk/slow-fall/hover status is compatible with ground
 	// movement. Actual transports, swimming, falling and flight remain excluded.
-	if !selfMode(a.MovementFlags, a.ExtraMovementFlags) || !ownerMode(b.MovementFlags, b.ExtraMovementFlags) {
+	if !selfMode(a.MovementFlags, a.ExtraMovementFlags) {
+		return movementflags.UnsupportedReason("self", a.MovementFlags)
+	}
+	if !ownerMode(b.MovementFlags, b.ExtraMovementFlags) {
 		return "unsupported_movement_state"
 	}
 	if b.MovementFlags&(0xff|swimAscendingFlag|swimDescendingFlag) != 0 && b.PositionAgeMs > 2000 {
