@@ -39,6 +39,13 @@ type Manager struct {
 	calls                                 callLog
 	policyRecord                          *policyrecord.Options // guarded by mu
 	policyAct                             *PolicyActOptions     // guarded by mu
+	// policyExternal is the policy-less external recorder, active only while
+	// policyRecord is set and no policy is attached. It is created lazily on the
+	// first external call and closed when a policy attaches or the manager closes.
+	// policyExternalFailed records an unrecoverable open error so a bad
+	// configuration is logged once instead of on every call. Guarded by mu.
+	policyExternal        *externalRecording
+	policyExternalFailed  bool
 	mu                                    sync.Mutex
 	instances                             map[string]*instance
 	session                               modsession.Session

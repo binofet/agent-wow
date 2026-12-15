@@ -281,13 +281,22 @@ type Shadow struct {
 }
 
 // HostCall is one module call made on the body by something other than the
-// recorded policy (a Python host, a person's tool).
+// recorded policy (a Python host, a person's tool, or an out-of-process runner
+// on a policy-less body).
 type HostCall struct {
-	T      string          `json:"t"`
-	Tick   uint64          `json:"tick"`
-	Source string          `json:"source"` // host:<caller>
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params,omitempty"`
+	T      string `json:"t"`
+	Tick   uint64 `json:"tick"`
+	Source string `json:"source"` // host:<caller> | external
+	Method string `json:"method"`
+	// OperationID is the caller's own operation id, read from Params when the
+	// params carry one; it is never generated here. Empty when the params carry
+	// none. Only the policy-less external recorder sets it.
+	OperationID string `json:"operation_id,omitempty"`
+	Params      json.RawMessage `json:"params,omitempty"`
+	// Result is the call's return body, size-capped like Params and absent when
+	// the call failed or the body exceeds the cap. Only the policy-less external
+	// recorder sets it; the attached-policy recorder keeps Params and Error only.
+	Result json.RawMessage `json:"result,omitempty"`
 	Error  string          `json:"error,omitempty"`
 }
 
