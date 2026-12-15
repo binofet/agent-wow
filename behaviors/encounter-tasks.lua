@@ -1792,7 +1792,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2709,6 +2709,20 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local bstep=boss_step_for(plan,obs,pg,"patrol_path")
                 if bstep and not in_combat then return push_boss_step(plan,obs,bstep,"patrol_path",frame,sequence,in_combat,can_act) end
                 plan_note(plan,{event="anchor_in_patrol_path",patrolGuid=pg,entry=prow.entry,sample={x=ps.x,y=ps.y,z=ps.z}})
+                -- The patrol comes to us: ambush it at the anchor instead of
+                -- ending (DMW 15 Dec 16:28, the Ironbark Protectors' path
+                -- reaches the entrance cubby; the ended plans left the party
+                -- standing in the open with nothing watching them).
+                local T_=M.plan_tuning
+                local failed=type(plan.ambushFailures)=="table" and (plan.ambushFailures[pg] or 0)>0
+                local ambush=not in_combat and T_.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,pg)
+                if ambush then
+                    plan.pullSerial=(plan.pullSerial or 0)+1
+                    plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards})
+                    plan.current={targetGuid=pg,pullId=plan.id.."-"..plan.pullSerial,points={{anchor=true}},zones={},ambush=ambush,index=1}
+                    plan.stage="planned"
+                    return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+                end
                 plan_end(plan,"anchor_in_patrol_path");return
             end
         end
@@ -3166,9 +3180,59 @@ local function plan_child_defend(plan,obs)
     plan_note(plan,{event="walk_yields_to_defense",child=plan.child,kind=plan.childKind})
     M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
 end
+-- Every body, every decision out of combat (Joel, 15 Dec: "every person
+-- should be thinking that"): standing inside an observed patrol's path with
+-- the patrol within its aggro range plus patrol_evade_yards, move now: a
+-- follower regroups on the party leader (the tank takes the hits; at the
+-- cubby the plan ambushes the patrol), a leader without a plan steps to the
+-- nearest point outside every observed patrol path that is not closer to
+-- the patrol. A leader running a plan is left to the plan's ambush. patrol_evade_yards=false turns it off.
+local function patrol_evade(obs,frame,in_combat,can_act)
+    local T=M.plan_tuning
+    if not number(T.patrol_evade_yards) or in_combat or not can_act or state.current or state.next or state.plan then return end
+    local now=frame and frame.clock and frame.clock.monotonicMs
+    if number(now) and number(state.evadeAt) and now-state.evadeAt<(T.patrol_evade_retry_ms or 4000) then return end
+    local self=(obs.players or {})[obs.selfGuid]
+    local p=alive(self) and position(self,obs.mapId)
+    if not p then return end
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local g,row=patrol_hit(obs,p,level)
+    if not g then return end
+    local npc=(obs.targets or {})[g]
+    local q=alive(npc) and npc.engaged~=true and position(npc,obs.mapId)
+    if not q then return end
+    local l=number(row.level) and row.level or level
+    local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_evade_yards
+    if (q.x-p.x)^2+(q.y-p.y)^2>r*r then return end
+    local best
+    local group=(obs.party or {}).group or {}
+    local lead=group.inGroup==true and group.leaderGuid~=obs.selfGuid and (obs.players or {})[group.leaderGuid]
+    local lp=alive(lead) and position(lead,obs.mapId)
+    if lp then
+        -- With the tank already: he takes the hits there.
+        if flat(p,lp)<=(T.patrol_evade_regroup_yards or 8) then return end
+        best=lp
+    end
+    if not best then
+        local far=flat(p,q)
+        for _,rad in ipairs({12,20,28}) do
+            for i=0,7 do
+                local a=i*0.7853981633974483
+                local c={x=p.x+rad*math.cos(a),y=p.y+rad*math.sin(a),z=p.z}
+                if not best and not patrol_hit(obs,c,level) and flat(c,q)>=far then best=c end
+            end
+        end
+    end
+    if not best then return end
+    state.evadeSerial=(state.evadeSerial or 0)+1;state.evadeAt=now
+    local id="evade-"..tostring(obs.selfGuid).."-"..state.evadeSerial
+    M.on_event({kind="command",value={task="go_to",id=id,mapId=obs.mapId,x=best.x,y=best.y,z=best.z,arrivalDistance=3}})
+    state.evaded={id=id,patrolGuid=g,to={x=best.x,y=best.y,z=best.z}}
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_child_watchdog(plan_top(state.plan),frame)
     plan_child_defend(plan_top(state.plan),obs)
+    patrol_evade(obs,frame,in_combat,can_act)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
     if recovery then
         recovery.active=state.current~=nil or state.next~=nil or state.plan~=nil
