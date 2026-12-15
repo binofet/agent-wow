@@ -15,8 +15,26 @@ import (
 )
 
 // sessionCatchupLimit is the cumulative scheduling window for one catch-up
-// pass. It is a variable only so a test can make the yield happen at once.
-var sessionCatchupLimit = 500 * time.Millisecond
+// pass. It is adjustable only so a test can make the yield happen at once;
+// it is atomic because a session's own goroutines read it.
+const defaultSessionCatchupLimit = 500 * time.Millisecond
+
+var catchupLimitNanos atomic.Int64
+
+func sessionCatchupLimit() time.Duration {
+	if limit := catchupLimitNanos.Load(); limit > 0 {
+		return time.Duration(limit)
+	}
+	return defaultSessionCatchupLimit
+}
+
+// SetCatchupLimitForTesting replaces the catch-up scheduling window and
+// returns a function that restores the previous one. Tests use it to make a
+// catch-up yield certain instead of depending on how fast the machine is.
+func SetCatchupLimitForTesting(limit time.Duration) (restore func()) {
+	previous := catchupLimitNanos.Swap(int64(limit))
+	return func() { catchupLimitNanos.Store(previous) }
+}
 
 // SessionExecutionEnv widens the limit a session gets when its caller names
 // none. The limit is wall-clock, so on a machine that is starved of CPU (a
@@ -500,7 +518,7 @@ func (s *Session) Drain(ctx context.Context) error {
 	through := s.tail
 	s.mu.Unlock()
 	for {
-		window, cancel := context.WithTimeout(ctx, sessionCatchupLimit)
+		window, cancel := context.WithTimeout(ctx, sessionCatchupLimit())
 		err := s.drainWindow(ctx, window, through, true)
 		cancel()
 		if !errors.Is(err, ErrFenced) {
@@ -512,7 +530,7 @@ func (s *Session) Drain(ctx context.Context) error {
 }
 
 func (s *Session) drain(ctx context.Context) error {
-	window, cancel := context.WithTimeout(ctx, sessionCatchupLimit)
+	window, cancel := context.WithTimeout(ctx, sessionCatchupLimit())
 	defer cancel()
 	return s.drainWindow(ctx, window, 0, false)
 }
