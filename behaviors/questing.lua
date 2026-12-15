@@ -121,10 +121,12 @@ local function learn_drop_sources(state)
 end
 
 -- Candidate creature entries for an objective whose journal row names only an
--- item. Learns from observed drops first; otherwise takes attackable hostile
--- creatures inside the objective area, most numerous first, at most 8. The
--- attackable/hostile test is the encounter policy's own (targets[g].attackable
--- and .factionTemplateHostileToSelf); nearbyCreatures carries no such field.
+-- item. Learns from observed drops first; otherwise takes attackable creatures
+-- inside the objective area whose faction template is not friendly to us, most
+-- numerous first, at most 8. Hostiles and neutrals both qualify; an absent
+-- factionTemplateFriendlyToSelf is unknown and is not counted. The test is the
+-- encounter policy's own (targets[g].attackable and .factionTemplateFriendlyToSelf);
+-- nearbyCreatures carries no such field.
 local function objective_entries_from_world(state, data)
     local obs = state.observations or {}
     local memory = state.memory or {}
@@ -149,7 +151,7 @@ local function objective_entries_from_world(state, data)
             local dx, dy, dz = number(c.x) - number(data.x), number(c.y) - number(data.y), number(c.z) - number(data.z)
             if dx*dx + dy*dy + dz*dz <= r*r then
                 local t = targets[tostring(c.guid)]
-                if t and t.attackable == true and t.factionTemplateHostileToSelf == true then
+                if t and t.attackable == true and t.factionTemplateFriendlyToSelf == false then
                     local entry, key = number(c.entry), tostring(number(c.entry))
                     if not counts[key] then counts[key] = 0; order[#order+1] = entry end
                     counts[key] = counts[key] + 1

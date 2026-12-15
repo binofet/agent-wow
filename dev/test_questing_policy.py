@@ -221,14 +221,33 @@ class QuestingTests(unittest.TestCase):
         # Two hostiles in the area (entries 201, 202), a vendor (npcFlags=2), and one out of radius.
         self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105),
                                      creature('103', 203, 100, npcFlags=2), creature('104', 204, 200)]
-        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True),
-                                      '102': dict(attackable=True, factionTemplateHostileToSelf=True)}
+        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False),
+                                      '102': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False)}
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
             self.until(runner, lambda: self.rpc.events)
             lead = self.rpc.events[0]['value']
             self.assertEqual(lead['task'], 'lead_objective')
             self.assertEqual(lead['entries'], [201, 202])  # Vendor 203 and out-of-radius 204 excluded.
+
+    def test_item_objective_accepts_neutral_and_rejects_friendly_or_unknown_faction(self):
+        # Gazlowe PR 804 semantics: a neutral creature is hostile=false and
+        # friendly=false, a friendly one is friendly=true, and an absent field
+        # is unknown. Only attackable creatures with friendly==false are candidates.
+        self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
+        creature = lambda guid, entry, x: dict(
+            guid=guid, entry=entry, present=True, aliveKnown=True, alive=True,
+            mapKnown=True, mapId=0, positionKnown=True, x=x, y=0, z=5, npcFlags=0)
+        # All three attackable and in the area: a neutral wolf, a friendly critter, an unknown.
+        self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105), creature('103', 203, 110)]
+        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=False, factionTemplateFriendlyToSelf=False),
+                                      '102': dict(attackable=True, factionTemplateHostileToSelf=False, factionTemplateFriendlyToSelf=True),
+                                      '103': dict(attackable=True)}
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual(lead['entries'], [201])  # Neutral only; friendly and unknown are not candidates.
 
     def test_learned_drop_source_replaces_area_candidates_on_reissue(self):
         self.goal['params']['objectives'][0]['reissueSeconds'] = 5
@@ -237,8 +256,8 @@ class QuestingTests(unittest.TestCase):
             guid=guid, entry=entry, present=True, aliveKnown=True, alive=True,
             mapKnown=True, mapId=0, positionKnown=True, x=x, y=0, z=5, npcFlags=0)
         self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105)]
-        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True),
-                                      '102': dict(attackable=True, factionTemplateHostileToSelf=True)}
+        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False),
+                                      '102': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False)}
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
             self.until(runner, lambda: self.rpc.events)
