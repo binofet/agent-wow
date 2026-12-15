@@ -62,6 +62,127 @@ local function journal_known(observations, questId)
     return false
 end
 
+-- The quest's collection item (kind == "ITEM"); the journal names the item, not its source.
+local function journal_item(observations, questId)
+    for _,entry in ipairs((observations.journal or {}).entries or {}) do
+        if number(entry.questId) == questId and entry.templateKnown == true then
+            for _,t in ipairs(entry.targets or {}) do
+                if t.kind == "ITEM" and number(t.targetId) > 0 then return number(t.targetId) end
+            end
+        end
+    end
+    return 0
+end
+
+-- Remember which creature entry each observed guid belongs to (a live creature or
+-- a lootable corpse), so a loot receipt can be traced back to what dropped it.
+-- Accumulated across ticks because a corpse is looted after it was last seen; the
+-- count guard is a safety valve, not normal behaviour.
+local function note_corpse_entries(state)
+    local memory = state.memory or {}
+    local world = (state.observations or {}).world or {}
+    local seen = memory.corpseEntries or {}
+    local count = 0
+    for _ in pairs(seen) do count = count + 1 end
+    if count > 4096 then seen = {} end
+    memory.corpseEntries = seen
+    for _,c in ipairs(world.lootableCorpses or {}) do
+        if number(c.entry) > 0 then seen[tostring(c.guid)] = number(c.entry) end
+    end
+    for _,c in ipairs(world.nearbyCreatures or {}) do
+        if number(c.entry) > 0 then seen[tostring(c.guid)] = number(c.entry) end
+    end
+end
+
+-- Trace each new loot receipt to the creature that dropped it and record the
+-- item -> entry drop sources. Bounded to 8 entries per item; items whose quest
+-- left the log are pruned in policy.decide. A GameObject gather is noted so the
+-- objective can report objective_gather_unsupported instead of hunting creatures.
+local function learn_drop_sources(state)
+    local memory = state.memory or {}
+    local loot = (state.observations or {}).loot or {}
+    note_corpse_entries(state)
+    local gather = loot.lastGather or {}
+    if number(gather.questId) > 0 then
+        memory.gatheredQuests = memory.gatheredQuests or {}
+        memory.gatheredQuests[tostring(number(gather.questId))] = number(state.now)
+    end
+    local lastGuid = loot.lastCorpseGuid
+    local lastKey = lastGuid == nil and "" or tostring(lastGuid)
+    if lastKey == "" or lastKey == "0" or lastKey == tostring(memory.lastLootCorpse or "") then return end
+    memory.lastLootCorpse = lastKey
+    local entry = (memory.corpseEntries or {})[lastKey]
+    if not entry or entry <= 0 then return end
+    local sources = memory.dropSources or {}
+    memory.dropSources = sources
+    for _,item in ipairs(loot.recentItems or {}) do
+        local itemId = number(item.itemId)
+        if itemId > 0 then
+            local byEntry = sources[tostring(itemId)] or {}
+            local n = 0
+            for _ in pairs(byEntry) do n = n + 1 end
+            if byEntry[tostring(entry)] or n < 8 then
+                byEntry[tostring(entry)] = number(byEntry[tostring(entry)]) + number(item.count)
+                sources[tostring(itemId)] = byEntry
+            end
+        end
+    end
+end
+
+-- Candidate creature entries for an objective whose journal row names only an
+-- item. Learns from observed drops first; otherwise takes attackable creatures
+-- inside the objective area whose faction template is not friendly to us, most
+-- numerous first, at most 8. Hostiles and neutrals both qualify; an absent
+-- factionTemplateFriendlyToSelf is unknown and is not counted. The test is the
+-- encounter policy's own (targets[g].attackable and .factionTemplateFriendlyToSelf);
+-- nearbyCreatures carries no such field.
+local function objective_entries_from_world(state, data)
+    local obs = state.observations or {}
+    local memory = state.memory or {}
+    local out = {}
+    local itemId = journal_item(obs, number(data.questId))
+    if itemId > 0 then
+        local learned = (memory.dropSources or {})[tostring(itemId)]
+        if learned then
+            for entry in pairs(learned) do
+                if #out < 8 then out[#out+1] = number(entry) end
+            end
+            if #out > 0 then return out end
+        end
+    end
+    local targets = (obs.encounter or {}).targets or {}
+    local counts, order = {}, {}
+    local r = number(data.radiusYards)
+    for _,c in ipairs((obs.world or {}).nearbyCreatures or {}) do
+        if c.present == true and c.aliveKnown == true and c.alive == true
+           and c.mapKnown == true and equal(c.mapId or 0, data.mapId)
+           and c.positionKnown == true and (c.npcFlags or 0) == 0 and number(c.entry) > 0 then
+            local dx, dy, dz = number(c.x) - number(data.x), number(c.y) - number(data.y), number(c.z) - number(data.z)
+            if dx*dx + dy*dy + dz*dz <= r*r then
+                local t = targets[tostring(c.guid)]
+                if t and t.attackable == true and t.factionTemplateFriendlyToSelf == false then
+                    local entry, key = number(c.entry), tostring(number(c.entry))
+                    if not counts[key] then counts[key] = 0; order[#order+1] = entry end
+                    counts[key] = counts[key] + 1
+                end
+            end
+        end
+    end
+    local remaining = {}
+    for _,e in ipairs(order) do remaining[#remaining+1] = e end
+    while #remaining > 0 and #out < 8 do  -- most numerous first; no table library.
+        local best = 1
+        for i = 2, #remaining do
+            if counts[tostring(remaining[i])] > counts[tostring(remaining[best])] then best = i end
+        end
+        out[#out+1] = remaining[best]
+        local rest = {}
+        for i, e in ipairs(remaining) do if i ~= best then rest[#rest+1] = e end end
+        remaining = rest
+    end
+    return out
+end
+
 local function valid_objective(row)
     if type(row) ~= "table" or number(row.questId) <= 0 or row.questId % 1 ~= 0 then return false end
     for _,axis in ipairs({"x","y","z"}) do
@@ -1077,7 +1198,18 @@ function M.quest_objective(context, frame)
         return tasks.await(context, "leading_objective:" .. tostring(phase or "awaiting_policy_report"))
     end
     local entries = data.entries or journal_entries(context.observations, data.questId)
-    if #entries == 0 then return defer_objective(context, frame, "objective_entries_unknown") end
+    if #entries == 0 then
+        -- An ITEM objective (or any row without CREATURE targets) learns the
+        -- creature entries from observed drops, or from the area's hostiles.
+        entries = objective_entries_from_world(context, data)
+    end
+    if #entries == 0 then
+        local reason = "objective_sources_unobserved"
+        if ((context.memory or {}).gatheredQuests or {})[tostring(data.questId)] then
+            reason = "objective_gather_unsupported"
+        end
+        return defer_objective(context, frame, reason)
+    end
     context.memory.serial = context.memory.serial + 1
     -- The serial restarts with a fresh runner, and the attached policy keeps
     -- retired lead ids: the wall-clock second keeps a new lead's id new.
@@ -1100,6 +1232,7 @@ function policy.decide(state)
     local memory = state.memory or {}
     state.memory = memory
     note_regroup(state)
+    learn_drop_sources(state)
     if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
         M.remember_givers(state); M.rate_towns(state)
     end
@@ -1181,6 +1314,24 @@ function policy.decide(state)
         end
         for key in pairs(memory.toldParty or {}) do
             if not present[key] and memory.toldParty[key].kind == "DONE" then memory.toldParty[key] = nil end
+        end
+        for key in pairs(memory.gatheredQuests or {}) do if not present[key] then memory.gatheredQuests[key] = nil end end
+        -- Forget learned drop sources for items no quest in the log still wants.
+        -- Only prune once the journal is readable, so a transient journal gap
+        -- cannot wipe what the leader already learned.
+        local wanted, journalKnown = {}, false
+        for _,id in ipairs(M.log_ids(state.observations or {})) do
+            for _,entry in ipairs(((state.observations or {}).journal or {}).entries or {}) do
+                if number(entry.questId) == id and entry.templateKnown == true then
+                    journalKnown = true
+                    for _,t in ipairs(entry.targets or {}) do
+                        if t.kind == "ITEM" and number(t.targetId) > 0 then wanted[tostring(number(t.targetId))] = true end
+                    end
+                end
+            end
+        end
+        if journalKnown then
+            for key in pairs(memory.dropSources or {}) do if not wanted[key] then memory.dropSources[key] = nil end end
         end
     end
     return expedition.decide(state)

@@ -35,6 +35,7 @@ local M = {tuning = {
     -- standoffHoldPoint and standoffChaseYards are goal params: standoffHoldPoint
     -- overrides the capture point as the carrier's hold spot; standoffChaseYards
     -- limits the chase on the enemy carrier (unset = any distance, 0 = off).
+    fearBreakSpells = {7744, 59752, 42292}, -- learned fear breaks, priority order: Will of the Forsaken, Every Man for Himself, PvP trinket
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -77,6 +78,13 @@ local function range(a, b)
 end
 local function living(u)
     return type(u) == "table" and u.present == true and u.alive == true and (num(u.health, 0) > 0)
+end
+-- The server holds a feared body and moves it along a spline (unit flag 0x800000,
+-- fleeing), so World and Actions report no own position until the fear ends. The
+-- encounter policy's known_runner reads this same bit.
+local function is_feared(u)
+    return type(u) == "table" and u.unitFlagsKnown == true and number(u.unitFlags) and
+        math.floor(u.unitFlags / 0x800000) % 2 == 1
 end
 local function sorted_keys(map)
     local keys = {}
@@ -495,7 +503,21 @@ local function match(context, frame, d, enc, bg, now, p, t)
     local function walk(point, phase)
         local here = {positionKnown = me.positionKnown, x = me.x, y = me.y, z = me.z}
         local distance = range(here, point)
-        if not distance then return tasks.await(context, "own_position_unobserved") end
+        if not distance then
+            -- Feared: the server holds the body, so there is no own position to walk
+            -- from. Press a learned, ready fear-break if the observation has one;
+            -- otherwise wait the fear out under an honest phase. Never fabricate a cast.
+            if is_feared(me) then
+                local breaks = type(p.fearBreakSpells) == "table" and p.fearBreakSpells or t.fearBreakSpells
+                local spell = pick_spell(enc, breaks, 0)
+                if spell then
+                    return hands_free("cast", {sessionId = enc.sessionId, selfGuid = enc.selfGuid,
+                        visitId = enc.visitId, spellId = spell, targets = {mask = 2, objectGuid = enc.selfGuid}}, "feared")
+                end
+                return tasks.await(context, "feared")
+            end
+            return tasks.await(context, "own_position_unobserved")
+        end
         if not d.lease then
             if d.leaseRefusedAt and now - d.leaseRefusedAt < 2 then return tasks.await(context, "movement_lease_refused") end
             return press("lease", {owner = "exploration", leaseMs = 30000}, phase)
