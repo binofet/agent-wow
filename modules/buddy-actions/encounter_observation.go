@@ -570,7 +570,7 @@ func (s *Service) reportPolledPolicyEffectsLocked(ctx context.Context) {
 		op.reportPolicySpellEffect(ctx, s.state.CastPending)
 		op.policySpellToken = token
 	}
-	if op := s.meleeOp; op != nil && op.token != "" {
+	if op := s.nextReportableMeleePressLocked(); op != nil {
 		token := op.token
 		op.reportPolicyMeleeEffect(ctx)
 		op.token = token
