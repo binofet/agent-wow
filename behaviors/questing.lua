@@ -75,6 +75,20 @@ local function valid_objective(row)
 end
 
 -- The first configured objective whose quest is in the own log and unfinished.
+-- A trip that found nothing there to fight waits ten minutes from its
+-- deferral (live 15 Dec: quest 6's named target was absent trip after trip);
+-- other deferrals keep the goal's blocked-child cooldown.
+local UNSEEN = {objective_sources_unobserved=true, objective_entries_unknown=true}
+local UNSEEN_BACKOFF_SECONDS = 600
+local function objective_cooling(state, row)
+    if not row then return false end
+    local now = number(state.now)
+    if now < number(row.retryAfter) then return true end
+    local cooldown = number((state.goal.params or {}).blockedChildCooldownSeconds)
+    if cooldown <= 0 then cooldown = 60 end
+    return UNSEEN[row.reason] == true and now < number(row.retryAfter) - cooldown + UNSEEN_BACKOFF_SECONDS
+end
+
 function M.next_objective(state)
     local log = quest_log(state.observations or {})
     if not log then return nil end
@@ -85,8 +99,7 @@ function M.next_objective(state)
         assert(valid_objective(row), "objective needs questId, mapId, x/y/z, radiusYards 10..100, at most 8 entries")
         local own = log[tostring(row.questId)]
         local cooling = deferred["quest_objective:" .. tostring(row.questId)]
-        if own and not own.complete and not own.failed
-           and not (cooling and number(state.now) < number(cooling.retryAfter)) then return row end
+        if own and not own.complete and not own.failed and not objective_cooling(state, cooling) then return row end
     end
     if (state.goal.params or {}).autoQuests ~= true then return nil end
     local configured = {}
@@ -96,7 +109,7 @@ function M.next_objective(state)
         local area = (((state.memory or {}).poi or {})[key] or {}).objective
         local cooling = deferred["quest_objective:" .. key]
         if not configured[key] and own and not own.complete and not own.failed and area
-           and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+           and not objective_cooling(state, cooling) then
             return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map",
                     objectiveIndex=area.objectiveIndex}
         end
@@ -436,7 +449,7 @@ function M.next_party_need(state)
     for _,n in ipairs(needs) do
         local key = tostring(n.questId) .. ":" .. tostring(n.objectiveIndex)
         local cooling = deferred["quest_objective:" .. tostring(n.questId)]
-        if counts[key] > bestCount and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+        if counts[key] > bestCount and not objective_cooling(state, cooling) then
             best, bestCount = n, counts[key]
         end
     end
@@ -807,6 +820,18 @@ function M.scan_towns(context, frame)
     return wait
 end
 
+local function defer_objective(context, frame, reason)
+    local result = {status="blocked", reason=reason, taskKind="quest_objective", data=frame.data}
+    if frame.leadId and not frame.canceled then
+        frame.canceled, frame.deferWith = true, result
+        local _, wait = tasks.call(context, frame, "session.send_event",
+            {kind="command", value={task="cancel_task", id=frame.leadId}}, "ending_lead_before_deferral")
+        return wait
+    end
+    tasks.pop(context, result)
+    return tasks.await(context, "quest_child_deferred")
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -827,9 +852,14 @@ function M.quest_objective(context, frame)
         if wait then return wait end
         if reply.readError then frame.leadId = nil end
     end
-    if child and child.status == "blocked" then
-        tasks.pop(context, {status="blocked", reason=child.reason, taskKind="quest_objective", data=data})
+    -- A deferral ends this runner's lead first, so neither the lead nor its
+    -- reservations outlive the objective (live 15 Dec: lead 618 lingered).
+    if frame.deferWith and not frame.waiting then
+        tasks.pop(context, frame.deferWith)
         return tasks.await(context, "quest_child_deferred")
+    end
+    if child and child.status == "blocked" then
+        return defer_objective(context, frame, child.reason)
     end
     if done then
         if frame.leadId and not frame.canceled then
@@ -922,10 +952,7 @@ function M.quest_objective(context, frame)
         return tasks.await(context, "leading_objective:" .. tostring(phase or "awaiting_policy_report"))
     end
     local entries = data.entries or journal_entries(context.observations, data.questId)
-    if #entries == 0 then
-        tasks.pop(context, {status="blocked", reason="objective_entries_unknown", taskKind="quest_objective", data=data})
-        return tasks.await(context, "quest_child_deferred")
-    end
+    if #entries == 0 then return defer_objective(context, frame, "objective_entries_unknown") end
     context.memory.serial = context.memory.serial + 1
     -- The serial restarts with a fresh runner, and the attached policy keeps
     -- retired lead ids: the wall-clock second keeps a new lead's id new.
