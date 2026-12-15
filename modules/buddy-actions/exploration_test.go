@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	moddisc "github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc/codes"
@@ -236,11 +237,11 @@ func TestExplorationMissingMalformedAndOverBudgetNavigationNeverFallsBack(t *tes
 					b.x -= 4
 					return []position{a, b}, nil
 				case "points":
-					p := make([]position, 257)
+					p := make([]position, buddynav.MaxSampledPoints+1)
 					for i := range p {
 						p[i] = a
 					}
-					p[256] = b
+					p[len(p)-1] = b
 					return p, nil
 				case "detour":
 					return []position{a, {x: a.x + 130, y: a.y + 100, z: a.z}, b}, nil
