@@ -284,12 +284,10 @@ function M.propose(frame,obs,sequence,geometry)
             task.phase="positioning_motion_unconfirmed";return nil,status(task)
         end
     end
-    -- Range, sight and facing come before a stationary hold: that hold stops
-    -- a moving body, which would undo each approach step (DMW 15 Dec 05:16).
-    -- The limit bounds getting into position. It is checked after this
-    -- decision's position is evaluated, so a body that is in range and facing
-    -- goes on to the hold and the cast however long it took to get there
-    -- (DMW 15 Dec 05:28: in_position, then positioning_timeout).
+    -- The limit bounds getting into position. Position is evaluated first, so
+    -- a body that is in range, in sight and facing goes on to the hold and the
+    -- cast however long it took to get there (DMW 15 Dec 05:28: in_position,
+    -- then positioning_timeout).
     local function position_ready()
         local target=task.targets and task.targets.objectGuid
         local spell=(obs.spells or {})[tostring(task.spellId)]
@@ -324,17 +322,21 @@ function M.propose(frame,obs,sequence,geometry)
         task.phase=step.phase
         return step.action,step.ready==true
     end
-    if position then
-        local action,ready=position_ready()
-        if not ready then
-            if now>=task.positionDeadline and stopped(obs) then
-                finish("positioning_timeout");return nil,copy(state.last)
-            elseif now>=task.positionDeadline and (not self or self.movementKnown~=true) then
-                task.phase="positioning_timeout_waiting_for_stationary_facts";return nil,status(task)
-            end
-            return action,status(task)
+    -- Evaluated at most once per decision, and only where needed: approach
+    -- steps keep per-sequence stall state (encounter-movement recovery).
+    local positioned
+    local function in_position()
+        if not positioned then positioned={position_ready()} end
+        return positioned[2],positioned[1]
+    end
+    if position and now>=task.positionDeadline and not in_position() then
+        if stopped(obs) then
+            finish("positioning_timeout");return nil,copy(state.last)
+        elseif not self or self.movementKnown~=true then
+            task.phase="positioning_timeout_waiting_for_stationary_facts";return nil,status(task)
         end
     end
+    local approaching=false
     if required(task,obs) then
         local prep=task.preparation
         if not prep then prep={owner="spell:"..task.id};task.preparation=prep end
@@ -354,9 +356,15 @@ function M.propose(frame,obs,sequence,geometry)
         if (obs.navigation or {}).motionUnconfirmed==true then
             prep.phase="movement_outcome_unconfirmed";return nil,status(task)
         end
+        -- While this task holds its own lease and its positioning deadline has
+        -- not passed, the body moving is the task's own approach: stopping it
+        -- would undo each approach step (DMW 15 Dec 05:16). The stationary
+        -- checks run as usual once the body is in position.
+        approaching=position and prep.token and owner.active==true and owner.owner==prep.owner and
+            number(task.positionDeadline) and now<task.positionDeadline and not in_position()
         -- STOP may be needed before acquisition because bounded body input can
         -- still own the writer. The exact self target needs no enemy/route.
-        if self and self.movementKnown==true and self.moving==true then
+        if not approaching and self and self.movementKnown==true and self.moving==true then
             local a={capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
                 visitId=obs.visitId,observationSequence=sequence,targetGuid=obs.selfGuid,rangeYards=0}
             proposed_preparation={action=a,prep=prep,sequence=sequence,now=now}
@@ -367,7 +375,7 @@ function M.propose(frame,obs,sequence,geometry)
             prep.phase="acquiring_stationary_cast_movement"
             return prepare_action(task,obs,sequence,now,"acquire"),status(task)
         end
-        if not stopped(obs) or sequence==prep.afterSequence then
+        if not approaching and (not stopped(obs) or sequence==prep.afterSequence) then
             prep.phase="waiting_for_observed_stationary_body";return nil,status(task)
         end
         if (tonumber(owner.remainingMs) or 0)<=M.preparation.renew_below_ms then
@@ -375,6 +383,10 @@ function M.propose(frame,obs,sequence,geometry)
             return prepare_action(task,obs,sequence,now,"renew"),status(task)
         end
         prep.phase="stationary_cast_ready"
+    end
+    if position then
+        local ready,action=in_position()
+        if not ready then return action,status(task) end
     end
     proposed={capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
         visitId=obs.visitId,spellId=task.spellId,observationSequence=sequence,
