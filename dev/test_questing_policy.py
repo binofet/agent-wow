@@ -73,6 +73,10 @@ class Endpoint(expedition_test.Endpoint):
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, selfGuid=self.guid, mapId=params.get('mapId', 0),
                         columns=[dict(point=p, heights=[2.0, 5.0, 40.0]) for p in params['points']])
+        if method == 'buddy-actions.flightpath_reference':
+            self.calls.append((method, copy.deepcopy(params)))
+            node = getattr(self, 'town_nodes', {}).get(params['nodeId'])
+            return dict(referenceOnly=True, nodeFound=bool(node), node=copy.deepcopy(node or {}))
         if method == 'session.send_event':
             self.calls.append((method, copy.deepcopy(params)))
             self.events.append(copy.deepcopy(params))
@@ -222,6 +226,33 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             for _ in range(15): runner.tick()
             self.assertEqual(self.rpc.events, [])
+
+    def test_auto_leader_walks_to_a_giver_it_saw_and_reads_it_once(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.goal['params']['townScanMax'] = 0  # Not this test's concern.
+        self.rpc.giver_x = 200; self.rpc.discover()  # Seen, 200 yards off, never read.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-quests.offer') >= 1, limit=60)
+            self.assertLessEqual(abs(self.rpc.pose['x'] - 200), 20)  # Walked over, then read it.
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 1)  # Read: not visited again at this level.
+
+    def test_auto_leader_with_nothing_left_walks_to_the_nearest_unvisited_town(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.goal['params']['townScanMax'] = 4
+        self.rpc.discover = lambda: self.rpc.quest.update(nearby=[])
+        self.rpc.quest['nearby'] = []
+        self.rpc.town_nodes = {1: dict(nodeId=1, mapId=0, x=-300, y=0, z=5, name='Near Town', mapReferenceKnown=True),
+                               2: dict(nodeId=2, mapId=1, x=-20, y=0, z=5, name='Other Map', mapReferenceKnown=True),
+                               3: dict(nodeId=3, mapId=0, x=900, y=0, z=5, name='Far Town', mapReferenceKnown=True)}
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (-300, 0), limit=60)
+            self.assertEqual([p['nodeId'] for m, p in self.rpc.calls if m == 'buddy-actions.flightpath_reference'], [1, 2, 3, 4])
+            # Then the next, 1200 yards on: beyond one native plan bound, so in hops.
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (900, 0), limit=80)
+            self.assertEqual(self.count_calls('buddy-actions.flightpath_reference'), 4)  # Read once.
 
     def count_calls(self, method):
         return len([m for m, _ in self.rpc.calls if m == method])
