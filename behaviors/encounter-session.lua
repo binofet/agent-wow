@@ -1645,6 +1645,33 @@ local function goal_child_retained(child)
         return pull and pull.id==child.id and pull.commandSequence==child.commandSequence or false
     end
 end
+-- How often to decide. The host ticks every 250 ms; a policy may ask to
+-- decide less often while nothing is going on, and the host still decides at
+-- once on combat, cast, aura, chat, party, loot, death, transfer packets and
+-- on any queued event or unsettled press (policy_wake.go). Movement and
+-- object updates do not wake it, so a body that follows, or holds a goal,
+-- decides every 500 ms: that also renews the 1 s encounter lease that
+-- formation following needs. A body with nothing to follow decides once a
+-- second. Anything active returns to every tick.
+local idle_decide_ms={stationary=1000,following=500}
+local function empty(t) return type(t)~="table" or next(t)==nil end
+local function decide_interval(frame,o,out)
+    if type(o)~="table" or out.action or not empty(frame.pending) or not empty(frame.retainedUnknownActions) then return nil end
+    if not host_can_decide(o) or o.sessionId~=frame.session_id then return nil end
+    local self=(o.players or {})[o.selfGuid]
+    if not (self and self.aliveKnown==true and self.alive==true and self.combatKnown==true and self.inCombat==false) then return nil end
+    if not empty(o.engagement) or (o.interaction or {}).owner then return nil end
+    for _,t in pairs(o.targets or {}) do if t.engaged==true then return nil end end
+    local nav=o.navigation or {}
+    if (nav.movementOwner or {}).active==true or nav.motionUnconfirmed==true then return nil end
+    if transient_tasks and (transient_tasks.busy and transient_tasks.busy() or transient_tasks.withholds_assistance and transient_tasks.withholds_assistance()) then return nil end
+    if spell_invocation and spell_invocation.pending and spell_invocation.pending() then return nil end
+    if nav.following==true or out.followFormation or out.goalIntent and out.goalIntent.phase and out.goalIntent.phase~="uncommissioned" then
+        return idle_decide_ms.following
+    end
+    return idle_decide_ms.stationary
+end
+
 local function decide(frame)
     -- Ordinary decorations (engage, boss script, goal intent, retained
     -- unknowns) belong to gameplay decisions, not the advisory pass.
@@ -1655,6 +1682,10 @@ local function decide(frame)
     if commands and commands.engage_status then out.engageIntent=commands.engage_status(policy_observation or observation) end
     if commands and commands.boss_script_status then out.bossScript=commands.boss_script_status() end
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
+    if frame.input.kind=="encounter" then
+        local every=decide_interval(frame,policy_observation or observation,out)
+        out.observe=every and {encounter={everyMs=every}} or {}
+    end
     return out
 end
 return {decide=decide, on_event=on_event, export_state=export_state, import_state=import_state,
