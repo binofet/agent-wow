@@ -88,7 +88,6 @@ func readEncounterBundle(t *testing.T) string {
 	return source + "local encounter_healing = (function()\n" + read(healing) + "\nend)()\n" +
 		"local encounter_self_mana = (function()\n" + read(filepath.Join(root, "self-mana.lua")) + "\nend)()\n" +
 		"local encounter_buffs = (function()\n" + read(filepath.Join(root, "buffs.lua")) + "\nend)()\n" +
-		"local encounter_control_recovery = (function()\n" + read(filepath.Join(root, "control-recovery.lua")) + "\nend)()\n" +
 		"local encounter_support = (function()\n" + read(filepath.Join(root, "support.lua")) + "\nend)()\n" +
 		"local encounter_movement = (function()\n" + read(filepath.Join(root, "encounter-movement.lua")) + "\nend)()\n" +
 		"local encounter_priors = (function()\n" + read(filepath.Join(root, "encounter-priors.lua")) + "\nend)()\n" +
