@@ -78,6 +78,14 @@ class TaskStackTests(unittest.TestCase):
                 self.assertNotIn('action', result)
                 self.assertEqual(self.evaluate()['phase'], 'blocked_on_ambiguous_call')
 
+    def test_a_call_rejected_before_any_write_returns_its_reason_and_frees_the_frame(self):
+        reply = self.reserve()
+        result = self.evaluate(dict(reply, effect='mutation', outcome='rejected_before_write',
+                                    error='rpc_rejected(-32000): request_id malformed'))
+        self.assertEqual(result['phase'], 'reply_consumed')
+        self.assertEqual(result['memory']['stack'][0]['reply'], {'callRejected': 'rpc_rejected(-32000): request_id malformed'})
+        self.assertNotIn('waiting', result['memory']['stack'][0])
+
     def test_reply_identity_and_method_cannot_consume_a_different_call(self):
         reply = self.reserve()
         result = self.evaluate(dict(reply, id='another:1', effect='read', error='definite read refusal'))
