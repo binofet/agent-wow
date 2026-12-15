@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-¥Û
+ùÞ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"¤
 PlayerState
 guid (Rguid
@@ -429,7 +429,7 @@ slot_known (R	slotKnown
 
 durability (R
 durability%
-max_durability (RmaxDurability"ƒ
+max_durability (RmaxDurability"·
 SnapshotRequest#
 creature_guid (RcreatureGuid%
 creature_entry (RcreatureEntry*
@@ -438,7 +438,8 @@ durability%
 creature_faction_template (RcreatureFactionTemplate)
 creature_entries (RcreatureEntries.
 game_object_entries (RgameObjectEntries%
-requested_only (RrequestedOnly"ƒ
+requested_only (RrequestedOnly2
+include_party_members	 (RincludePartyMembers"ƒ
 ClientMovementRequest
 	self_guid (RselfGuid
 map_id (RmapId8
@@ -730,7 +731,7 @@ SkillState
 value (Rvalue
 	max_value (RmaxValue'
 temporary_bonus (RtemporaryBonus'
-permanent_bonus (RpermanentBonus"Ô"
+permanent_bonus (RpermanentBonus"¦#
 SnapshotResponse7
 self (2#.warcraftbuddy.world.v1.PlayerStateRself9
 owner (2#.warcraftbuddy.world.v1.PlayerStateRowner'
@@ -804,7 +805,22 @@ own_corpse, (2#.warcraftbuddy.world.v1.CorpseStateR	ownCorpseR
 summoning_objectsA (2'.warcraftbuddy.world.v1.GameObjectStateRsummoningObjects^
 ,requested_creature_stationary_position_knownB (R(requestedCreatureStationaryPositionKnownn
  selected_creature_outside_nearbyC (2%.warcraftbuddy.world.v1.CreatureStateRselectedCreatureOutsideNearbyT
-moving_transportsD (2'.warcraftbuddy.world.v1.GameObjectStateRmovingTransports"q
+moving_transportsD (2'.warcraftbuddy.world.v1.GameObjectStateRmovingTransportsP
+party_membersE (2+.warcraftbuddy.world.v1.PartyMemberLocationRpartyMembers"Ë
+PartyMemberLocation
+guid (Rguid
+
+zone_known (R	zoneKnown
+zone_id (RzoneId
+zone_age_ms (R	zoneAgeMs%
+position_known (RpositionKnown
+x (Rx
+y (Ry&
+position_age_ms (RpositionAgeMs!
+status_known	 (RstatusKnown
+living
+ (Rliving"
+status_age_ms (RstatusAgeMs"q
 CombatEventsRequest
 
 session_id (	R	sessionId%
@@ -1040,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-‹
+
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2477,7 +2493,7 @@ requireLos
 min_range_yards (RminRangeYards4
 clearance_target_guids	 (RclearanceTargetGuids'
 clearance_yards
- (RclearanceYards"Ì
+ (RclearanceYards"¥
 EncounterSupport(
 caster_in_combat (RcasterInCombatR
 resurrections (2,.warcraftbuddy.actions.v1.ResurrectionOptionRresurrectionsI
@@ -2487,26 +2503,25 @@ interruptsH
 player_auras (2%.warcraftbuddy.actions.v1.PlayerAurasRplayerAuras[
 aura_spells (2:.warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntryR
 auraSpells_
-control_recovery (24.warcraftbuddy.actions.v1.ControlRecoveryObservationRcontrolRecoveryg
+control_recovery (24.warcraftbuddy.actions.v1.ControlRecoveryObservationRcontrolRecoveryW
+equipped_use_items (2).warcraftbuddy.actions.v1.EquippedUseItemRequippedUseItemsg
 AuraSpellsEntry
 key (Rkey>
-value (2(.warcraftbuddy.actions.v1.EncounterSpellRvalue:8"¤
+value (2(.warcraftbuddy.actions.v1.EncounterSpellRvalue:8"Ñ
 ControlRecoveryObservation#
 fleeing_known (RfleeingKnown
 fleeing (RfleeingE
 
-fear_auras (2&.warcraftbuddy.actions.v1.ObservedAuraR	fearAurasF
-options (2,.warcraftbuddy.actions.v1.ControlBreakOptionRoptions8
-attempted_aura_revisions (RattemptedAuraRevisions"æ
-ControlBreakOption
-spell_id (RspellId
-	item_guid (RitemGuid
-	item_slot (RitemSlot
-ready (Rready
+fear_auras (2&.warcraftbuddy.actions.v1.ObservedAuraR	fearAurasJJRoptionsRattempted_aura_revisions"ä
+EquippedUseItem
+slot (Rslot
+	item_guid (RitemGuid
+entry (Rentry
+spell_id (RspellId
 cooldown_ms (R
 cooldownMs0
-category_cooldown_ms (RcategoryCooldownMs
-rank (Rrank"Œ
+category_cooldown_ms (RcategoryCooldownMs
+	available (R	available"Œ
 BreakControlRequest
 
 session_id (	R	sessionId
