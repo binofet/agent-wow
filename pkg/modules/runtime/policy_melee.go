@@ -91,7 +91,13 @@ func (op *policySpell) decodeMeleeEffect(body []byte) (behavior.ActionOutcome, m
 	default:
 		return "", nil, nil
 	}
-	return outcome, op.meleePayload(native.GetPhase(), native.GetTransportWritten(), outcome == behavior.ActionConfirmed), nil
+	payload := op.meleePayload(native.GetPhase(), native.GetTransportWritten(), outcome == behavior.ActionConfirmed)
+	// Report the client's revision for this START so Lua can name it in a
+	// later withdrawal STOP (buddy-actions.melee expected_start_revision).
+	if !melee.stop && native.GetOperationRevision() != 0 {
+		payload["operation_revision"] = strconv.FormatUint(native.GetOperationRevision(), 10)
+	}
+	return outcome, payload, nil
 }
 
 func (m *Manager) writePolicyMeleeWithdrawal(ctx context.Context, token, sessionID, module string, code uint32, body []byte, scope *modv1.TransportScope) (bool, error) {
