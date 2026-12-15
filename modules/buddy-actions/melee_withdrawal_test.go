@@ -93,8 +93,12 @@ func TestWithdrawingExactMissingMeleeVictim(t *testing.T) {
 			if mode == "new swing" {
 				r.Stop, r.ExpectedStartRevision = false, 0
 				f.lookupCreatures[r.TargetGuid] = originalCreature
-				if _, err = s.Melee(ctx, r); err == nil {
-					t.Fatal("same target reacquired before a distinct realm boundary")
+				// A new START press for the withdrawn victim is Lua's to make. It
+				// gets its own identity; a late realm START for that victim stays
+				// with the withdrawal and is not guessed onto this press.
+				again, err := s.Melee(ctx, r)
+				if err != nil || again.LastMeleeOperation.OperationRevision == old.OperationRevision || countPackets(f, opcode.CMSGAttackswing) != 2 {
+					t.Fatal("a new same-target START press was refused or reused the old identity", err, again)
 				}
 				other := proto.Clone(originalCreature).(*worldv1.CreatureState)
 				other.Guid++
@@ -233,25 +237,70 @@ func checkTravelWithdrawal(t *testing.T, outcome string) {
 	}
 }
 
-func TestUncertainStartTransportCannotAuthorizeMeleeWithdrawal(t *testing.T) {
-	s, f, r, ctx, advance := leasedMeleeFixture(t)
-	seedSyntheticPortalWorldScope(f, 9)
-	f.failSend, f.failSendOpcode = true, opcode.CMSGAttackswing
-	start, err := s.Melee(ctx, r)
-	if err != nil || start.LastMeleeOperation.TransportWritten || !start.AutoAttackUnconfirmed {
-		t.Fatal("expected a genuinely uncertain first write", start, err)
-	}
-	f.failSend = false
-	for i := 0; i < 8; i++ {
-		advance(500 * time.Millisecond)
-		if _, err = s.RenewPolicyEncounterLease(encounterHostContext(testEncounterKey, r.VisitId), wrapperspb.UInt64(r.VisitId)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	original := state(t, s).LastMeleeOperation
-	r.Stop, r.ExpectedStartRevision = true, original.OperationRevision
-	if _, err = s.Melee(ctx, r); err == nil || countPackets(f, opcode.CMSGAttackstop) != 0 || !proto.Equal(original, state(t, s).LastMeleeOperation) || state(t, s).LastMeleeWithdrawal != nil {
-		t.Fatal("uncertain original transport granted a new STOP", err, state(t, s))
+// A START whose one write returned an uncertain transport result may or may
+// not have reached the realm. Lua may withdraw it with a distinct STOP press
+// naming its revision (AGENTS.md: an earlier UNKNOWN never vetoes a new
+// press). The START itself is never replayed and keeps its original receipt;
+// the withdrawal reports the STOP's own outcome.
+func TestUncertainStartTransportCanBeWithdrawnByADistinctStop(t *testing.T) {
+	for _, mode := range []string{"before expiry", "after expiry", "older revision", "stop also uncertain"} {
+		t.Run(mode, func(t *testing.T) {
+			s, f, r, ctx, advance := leasedMeleeFixture(t)
+			seedSyntheticPortalWorldScope(f, 9)
+			f.failSend, f.failSendOpcode = true, opcode.CMSGAttackswing
+			start, err := s.Melee(ctx, r)
+			if err != nil || start.LastMeleeOperation.TransportWritten || !start.AutoAttackUnconfirmed || start.LastMeleeOperation.OperationRevision == 0 {
+				t.Fatal("expected a genuinely uncertain first write", start, err)
+			}
+			f.failSend = false
+			if mode != "before expiry" {
+				for i := 0; i < 8; i++ {
+					advance(500 * time.Millisecond)
+					if _, err = s.RenewPolicyEncounterLease(encounterHostContext(testEncounterKey, r.VisitId), wrapperspb.UInt64(r.VisitId)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			original := state(t, s).LastMeleeOperation
+			swings := countPackets(f, opcode.CMSGAttackswing)
+			r.Stop, r.ExpectedStartRevision = true, original.OperationRevision
+			switch mode {
+			case "older revision":
+				r.ExpectedStartRevision++
+			case "stop also uncertain":
+				f.failSend, f.failSendOpcode = true, opcode.CMSGAttackstop
+			}
+			out, err := s.Melee(ctx, r)
+			if countPackets(f, opcode.CMSGAttackswing) != swings {
+				t.Fatal("the uncertain START was replayed", f.packets)
+			}
+			if mode == "older revision" {
+				if err == nil || countPackets(f, opcode.CMSGAttackstop) != 0 || !proto.Equal(original, state(t, s).LastMeleeOperation) || state(t, s).LastMeleeWithdrawal != nil {
+					t.Fatal("a STOP naming another START was written", err, state(t, s))
+				}
+				return
+			}
+			if err != nil || countPackets(f, opcode.CMSGAttackstop) != 1 || len(f.packets[len(f.packets)-1].Payload) != 0 {
+				t.Fatal("expected one ordinary empty STOP", err, f.packets)
+			}
+			w := out.LastMeleeWithdrawal
+			if w == nil || !proto.Equal(w.Start, original) || w.Start.TransportWritten {
+				t.Fatal("the withdrawal lost the START's original uncertain receipt", w, original)
+			}
+			if !proto.Equal(original, out.LastMeleeOperation) {
+				t.Fatal("the withdrawal rewrote the START's receipt", out.LastMeleeOperation, original)
+			}
+			if mode == "stop also uncertain" {
+				if w.StopWritten || !w.StopTransportUnknown || w.Phase != "withdrawal_transport_unknown_no_retry" {
+					t.Fatal("an uncertain STOP was reported as written", w)
+				}
+			} else if !w.StopWritten || w.StopTransportUnknown || w.Phase != "client_withdrawal_written" || out.AutoAttackRequested {
+				t.Fatal("a written STOP was not reported factually", w, out)
+			}
+			if _, err = s.Melee(ctx, r); err == nil || countPackets(f, opcode.CMSGAttackstop) != 1 {
+				t.Fatal("the same withdrawal was written twice", err, f.packets)
+			}
+		})
 	}
 }
 

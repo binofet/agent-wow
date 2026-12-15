@@ -46,16 +46,16 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireMeleeOperationLocked()
-	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || s.pendingMeleeOperationLocked() != nil {
-		return nil, status.Error(codes.FailedPrecondition, "current body and idle melee operation required")
-	}
-	if s.autoStopping || s.state.AutoAttackUnconfirmed {
-		return nil, status.Error(codes.FailedPrecondition, "prior melee state is unconfirmed")
+	// An earlier press that is pending, unconfirmed or ambiguous never refuses
+	// this one (AGENTS.md, 6 Dec): each press keeps its own receipt, and the
+	// server's results settle each without being guessed onto another.
+	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID {
+		return nil, status.Error(codes.FailedPrecondition, "current body required")
 	}
 	s.expireInteractionLocked()
 	var requested []uint64
 	if !r.Stop {
-		if s.encounterSwing.target != 0 || !s.exactMeleeStartAvailableLocked(target) {
+		if !s.exactMeleeStartAdmissibleLocked(target) {
 			return nil, status.Error(codes.FailedPrecondition, "current body and available melee custody required")
 		}
 		requested = []uint64{target}
@@ -67,12 +67,13 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 		self.GetGuid() != s.selfGUID || !self.GetPresent() || !self.GetMapKnown() || self.GetMapId() != visit.mapID {
 		return nil, status.Error(codes.FailedPrecondition, "current own world visit is not established")
 	}
-	if r.Stop && r.ExpectedStartRevision == 0 {
-		// The World read may retire an attack on an observed dead body.
-		if !s.state.AutoAttacking || s.state.AutoAttackTargetGuid != target || s.autoTarget != target || s.meleeAcknowledgedVisit != r.VisitId || s.encounterSwing.stopIssued {
-			return nil, status.Error(codes.FailedPrecondition, "exact active own melee target is not acknowledged")
-		}
-	} else if !r.Stop && !s.exactMeleeStartObservedLocked(w, target) {
+	if r.Stop && r.ExpectedStartRevision == 0 && s.state.AutoAttacking && s.meleeAcknowledgedVisit == r.VisitId && s.state.AutoAttackTargetGuid != target {
+		// The wire STOP names no victim: it would stop the acknowledged swing
+		// on another creature, which this press did not name.
+		return nil, status.Error(codes.FailedPrecondition, "STOP names a creature other than the acknowledged own swing")
+	}
+	if !r.Stop && !(s.exactMeleeCasterObservedLocked(w) && s.exactMeleeStartAdmissibleLocked(target) &&
+		(exactOffenseTarget(w, w.RequestedCreature, target, nil) || exactOffensePlayer(w, target))) {
 		return nil, status.Error(codes.FailedPrecondition, "living controllable caster and selected current attackable creature required")
 	}
 	// Like cast_spell (healingVisitCurrentLocked): a caller that claims no
@@ -90,15 +91,10 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	if r.ExpectedStartRevision != 0 {
 		return s.withdrawRequestedMeleeLocked(ctx, r, w)
 	}
-	var revision uint64
-	if !r.Stop {
-		if s.openMeleeWithdrawals[target] != nil {
-			return nil, status.Error(codes.FailedPrecondition, "earlier withdrawal for this victim still lacks a distinct realm boundary")
-		}
-		revision, err = s.nextOperationRevisionLocked()
-		if err != nil {
-			return nil, err
-		}
+	// Every press, START or STOP, has its own operation revision.
+	revision, err := s.nextOperationRevisionLocked()
+	if err != nil {
+		return nil, err
 	}
 	op := s.reserveMeleeOperationLocked(token, target, !r.Stop)
 	op.view.OperationRevision = revision
@@ -107,6 +103,10 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	}
 	var code uint32
 	var payload []byte
+	// AzerothCore's AttackStop answers only when the body had a victim. With no
+	// swing the realm acknowledged, a STOP has no answer to wait for: it
+	// withdraws the requested attack like a withdrawal STOP once written.
+	observedSwing := s.state.AutoAttacking && s.meleeAcknowledgedVisit == r.VisitId
 	if r.Stop {
 		code = opcode.CMSGAttackstop
 		if s.encounterSwing.target == target {
@@ -138,8 +138,26 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	} else {
 		op.view.TransportWritten = true
 		s.state.TransportWrites++
+		if r.Stop && !observedSwing {
+			// Late realm evidence for an earlier START still settles that
+			// START's own receipt and the body's observed attack state.
+			op.view.Phase = "outcome_unconfirmed_no_retry"
+			s.state.Reason = "exact_melee_stop_written_no_acknowledged_swing"
+			s.encounterSwing = encounterMeleeSwing{}
+			s.clearAutoAttackLocked()
+		}
 	}
 	return s.stateLocked(), nil
+}
+
+// exactMeleeStartAdmissibleLocked admits a START press. Unlike the
+// availability fact reported to Lua, it does not depend on any earlier melee
+// press or swing: switching or repeating an attack is the player's choice.
+func (s *Service) exactMeleeStartAdmissibleLocked(target uint64) bool {
+	return s.spellbookKnown && s.state.KnownAutoAttack && !s.clientControlLost && !s.clientControlRestoring &&
+		!s.state.CastPending && !s.state.MotionUnconfirmed && s.state.InteractionOwner == "" &&
+		!s.state.Practicing && !s.fargodeep.active && !s.recovery.state.Active &&
+		!s.targetProtection.blocks(target, s.now())
 }
 
 func (s *Service) exactMeleeStartAvailableLocked(target uint64) bool {
