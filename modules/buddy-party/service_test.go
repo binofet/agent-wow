@@ -376,12 +376,13 @@ func TestModuleManifestAndDescriptor(t *testing.T) {
 	if !ok {
 		t.Fatal("module not discovered")
 	}
-	for _, name := range []string{"state", "poll", "accept", "decline", "invite", "leave"} {
+	for _, name := range []string{"state", "poll", "accept", "decline", "invite", "leave", "refresh_raid_targets", "start_ready_check", "answer_ready_check"} {
 		if _, ok := definition.RPC(name); !ok {
 			t.Error("missing public RPC alias", name)
 		}
 	}
-	for _, operation := range []uint32{opcode.SMSGGroupInvite, opcode.SMSGGroupList, opcode.SMSGGroupDecline, opcode.SMSGGroupDestroyed, opcode.SMSGGroupUninvite, opcode.SMSGPartyCommandResult} {
+	for _, operation := range []uint32{opcode.SMSGGroupInvite, opcode.SMSGGroupList, opcode.SMSGGroupDecline, opcode.SMSGGroupDestroyed, opcode.SMSGGroupUninvite, opcode.SMSGPartyCommandResult,
+		opcode.MSGRaidTargetUpdate, opcode.MSGRaidReadyCheck, opcode.MSGRaidReadyCheckConfirm, opcode.MSGRaidReadyCheckFinished} {
 		if _, ok := definition.Packet(uint16(operation)); !ok {
 			t.Error("missing public packet handler", operation)
 		}
