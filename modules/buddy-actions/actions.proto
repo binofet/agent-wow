@@ -753,6 +753,11 @@ message State {
   string follow_plan = 129;
   uint32 follow_plan_next_attempt_ms = 130;
   uint32 follow_plan_failed_attempts = 131;
+  // Every melee press keeps its own receipt (bounded public tail, oldest
+  // first). last_melee_operation is the newest of these.
+  repeated MeleeOperation melee_presses = 132;
+  bool melee_presses_truncated = 133;
+  uint64 melee_press_ambiguous_results = 134;
 }
 // A failed attempted packet write is uncertainty, not a behavior cancellation.
 // Sequence identifies the attempted write; it does not confirm server receipt.
@@ -802,6 +807,10 @@ message MeleeOperation {
   bool transport_written = 5;
   uint64 visit_id = 6;
   uint64 operation_revision = 7;
+  // A server START/STOP carries no request ID. When it matched more than one
+  // open press of the same direction, target and visit, no press is
+  // confirmed by it; each such press is marked here and settles unconfirmed.
+  bool correlation_ambiguous = 8;
 }
 message HealingRank {
   uint32 spell_id = 1;
@@ -1269,6 +1278,12 @@ message EncounterCreature {
   optional uint32 mount_display_id = 47;
   optional float scale = 48;
   optional uint32 unit_bytes_1 = 49;
+  // Directional friendliness in the same two FactionTemplate.dbc rows: the NPC's
+  // row names the body's faction or group as friendly. With hostile false and
+  // friendly false the template is neutral (for example a Northshire wolf);
+  // attackable alone cannot tell neutral from friendly. Absent when either row
+  // is unknown. Not reputation, AI behavior or a future attack.
+  optional bool faction_template_friendly_to_self = 50;
 }
 message EncounterFlightmaster {
   bool stationary_position_known = 1;
@@ -1389,23 +1404,29 @@ message EncounterSupport {
   repeated PlayerAuras player_auras = 4;
   map<uint32, EncounterSpell> aura_spells = 5;
   ControlRecoveryObservation control_recovery = 6;
+  repeated EquippedUseItem equipped_use_items = 7;
 }
-// Enumerated mechanical choices, not a selected fear-break policy.
+// Observed loss-of-control facts. Lua selects any break (class-registry
+// control_break); nothing here lists, ranks or readies a break.
 message ControlRecoveryObservation {
+  reserved 4, 5;
+  reserved "options", "attempted_aura_revisions";
   bool fleeing_known = 1;
   bool fleeing = 2;
   repeated ObservedAura fear_auras = 3;
-  repeated ControlBreakOption options = 4;
-  repeated uint64 attempted_aura_revisions = 5;
 }
-message ControlBreakOption {
-  uint32 spell_id = 1;
+// One on-use spell of an item equipped on this body, from the observed slot
+// and the pinned item template. Facts only: Lua decides whether to press it
+// (break_control with item_guid and item_slot). available reports only that no
+// locally tracked cooldown covers the use; the realm resolves the press.
+message EquippedUseItem {
+  uint32 slot = 1;
   uint64 item_guid = 2;
-  uint32 item_slot = 3;
-  bool ready = 4;
+  uint32 entry = 3;
+  uint32 spell_id = 4;
   uint32 cooldown_ms = 5;
   uint32 category_cooldown_ms = 6;
-  uint32 rank = 7;
+  bool available = 7;
 }
 message BreakControlRequest {
   string session_id = 1;

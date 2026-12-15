@@ -91,7 +91,9 @@ func TestActiveDrinkDefersRoutineResurrectionButKeepsRealHelp(t *testing.T) {
 				self.Power = 60
 				obs.Spells["1244"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, Capability: "buff", TargetRule: "ally", FamilyId: 1243, Rank: 2, Cost: 1, MaxRange: 30}
 			case "fear break":
-				obs.Support.ControlRecovery = &actionsv1.ControlRecoveryObservation{FleeingKnown: true, Fleeing: true, FearAuras: []*actionsv1.ObservedAura{{Slot: 5, SpellId: 7399, Revision: 1, MetadataKnown: true, Negative: true}}, Options: []*actionsv1.ControlBreakOption{{SpellId: 59752, Ready: true}}}
+				obs.Support.ControlRecovery = &actionsv1.ControlRecoveryObservation{FleeingKnown: true, Fleeing: true, FearAuras: []*actionsv1.ObservedAura{{Slot: 5, SpellId: 7399, Revision: 1, MetadataKnown: true, Negative: true}}}
+				self.RaceKnown, self.RaceId = true, 1
+				obs.Spells["59752"] = &actionsv1.EncounterSpell{Known: true, MetadataKnown: true, FamilyId: 59752, Rank: 1, Available: true, Capability: "generic"}
 			case "interrupt":
 				addFallbackTarget(obs, fallbackNPC, fallbackSelf, 100)
 				obs.Support.Interrupts = []*actionsv1.InterruptOption{{TargetGuid: fallbackNPC, SpellId: 1766, CastRevision: 7, RemainingMs: 300, Healing: true, Ready: true, CanApproach: true}}
@@ -153,7 +155,7 @@ func TestActiveDrinkDefersRoutineResurrectionButKeepsRealHelp(t *testing.T) {
 					t.Fatal("drink blocked real triage", d.Output)
 				}
 			case "fear break":
-				if a["capability"] != "fear_break" {
+				if a["spellId"] != float64(59752) || a["controlBreak"] != true {
 					t.Fatal("drink blocked fear recovery", d.Output)
 				}
 			case "interrupt":

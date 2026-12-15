@@ -49,6 +49,22 @@ class RPCRejected(Error):
         self.code, self.data = code, copy.deepcopy(data)
 
 
+# A JSON-RPC rejection proves no write only when the call never reached the
+# module (unknown method, undecodable params) or the called module itself
+# answered with an argument or precondition refusal. Transport failures
+# (DeadlineExceeded, Unavailable, Canceled, Internal, ...) stay UNKNOWN.
+DEFINITE_REJECTION_STATUSES = ('InvalidArgument', 'FailedPrecondition')
+
+
+def rejected_before_write(error, method):
+    if not isinstance(error, RPCRejected) or error.method != method: return False
+    data = error.data if isinstance(error.data, dict) else {}
+    module, _, alias = method.partition('.')
+    if data.get('module') != module or data.get('method') != alias: return False
+    if error.code in (-32601, -32602): return True
+    return error.code == -32000 and data.get('grpc_status') in DEFINITE_REJECTION_STATUSES
+
+
 class BridgeFailure(Error):
     def __init__(self, mode, detail, raw, value_bytes=MAX_INPUT):
         super().__init__('typed_bridge_rejected' + (': ' + detail if detail else ''))
@@ -649,7 +665,8 @@ class Runner:
                     and isinstance(row.get('params'), dict) and isinstance(row.get('requestSHA256'), str)
                     and row['requestSHA256'] == hashlib.sha256(packed(dict(method=row['method'], params=row['params']))).hexdigest()
                     and type(row.get('reservedAt')) in (float, int) and math.isfinite(row['reservedAt']) and row['reservedAt'] > 0
-                    and row.get('outcome') in ('pending', 'rpc_result', 'policy_observation_resolution', 'not_dispatched'), 'saved_attempt_invalid')
+                    and row.get('outcome') in ('pending', 'rpc_result', 'policy_observation_resolution', 'not_dispatched',
+                                               'rejected_before_write'), 'saved_attempt_invalid')
         require(len({r['id'] for r in attempts}) == len(attempts)
                 and all(r in attempts and r.get('outcome') == 'pending' for r in self.data['pending'])
                 and len({r['id'] for r in self.data['pending']}) == len(self.data['pending'])
@@ -745,6 +762,12 @@ class Runner:
                     row.update(outcome='not_dispatched', stoppedAt=time.time())
                     self.data['pending'] = [r for r in self.data['pending'] if r['id'] != request_id]
                     if not observation: self.data['last'].update(outcome='not_dispatched')
+                elif rejected_before_write(error, method):
+                    # A definite refusal is a factual result for Lua, not an
+                    # uncertain write: the runner keeps going (AGENTS.md).
+                    row.update(outcome='rejected_before_write', rejectedAt=time.time())
+                    self.data['pending'] = [r for r in self.data['pending'] if r['id'] != request_id]
+                    if not observation: self.data['last'].update(outcome='rejected_before_write')
             self.persist()
             if observation or str(error) == 'body_changed': raise
             return None

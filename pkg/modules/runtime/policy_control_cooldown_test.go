@@ -37,7 +37,7 @@ func TestPolicyControlBreakDefinitiveRejectionAllowsSameVMRetunedChoice(t *testi
 	}
 	// Selection remains in editable Lua. A changed same-session policy now
 	// prefers the equipped source sharing the rejected cast's category.
-	tuned := strings.Replace(source, "spell_weights={}", "spell_weights={[42292]=10}", 1)
+	tuned := strings.Replace(source, "prefer_item=false", "prefer_item=true", 1)
 	if tuned == source {
 		t.Fatal("actual Lua preference was not edited")
 	}
@@ -89,16 +89,11 @@ func TestPolicyControlBreakRejectionKeepsNewObservedServerCooldown(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var found bool
-	for _, o := range observed.GetSupport().GetControlRecovery().GetOptions() {
-		if o.SpellId == 59752 {
-			found = true
-			if o.Ready {
-				t.Fatal("server cooldown lost", o)
-			}
-		}
+	row := observed.GetSpells()["59752"]
+	if row == nil {
+		t.Fatal("observed cooldown hid the learned row")
 	}
-	if !found {
-		t.Fatal("observed cooldown hid learned option")
+	if row.Available {
+		t.Fatal("server cooldown lost", row)
 	}
 }

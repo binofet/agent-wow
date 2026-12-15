@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,17 +16,35 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
+// A minimal Lua chooser that exercises the break_control actuator. The
+// production break decision is class-registry control_break; these tests
+// cover only the runtime's exact press, custody and receipts.
 func controlBreakRuntimeSource(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "..", "behaviors", "control-recovery.lua"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return "local policy=(function()\n" + string(b) + "\nend)()\n" + `local obs
- return {on_event=function(e)if e.kind=='encounter_observation' then obs=e.value end return policy.on_event(e) end,
- decide=function(frame)return {encounterOwnership={visitId=obs.visitId,observationSequence=frame.input.observationSequence},action=policy.decide(frame,obs)} end,
- export_state=function()return {version=1,data={obs=obs,control=policy.export_state()}}end,
- import_state=function(c)obs=c.data.obs;return policy.import_state(c.data.control)end}`
+	return `local prefer_item=false
+local spell=59752
+local obs
+local function choose()
+ local item=((obs.support or {}).equippedUseItems or {})[1]
+ local row=(obs.spells or {})[tostring(spell)]
+ local learned=row and row.available==true
+ if item and (prefer_item or not learned) then return item.spellId,item end
+ if learned then return spell end
+end
+return {on_event=function(e)if e.kind=='encounter_observation' then obs=e.value end return true end,
+ decide=function(frame)
+  local action
+  local aura=(((obs.support or {}).controlRecovery or {}).fearAuras or {})[1]
+  local id,item=choose()
+  if aura and id and #frame.pending==0 then
+   action={capability='fear_break',sessionId=obs.sessionId,selfGuid=obs.selfGuid,targetGuid=obs.selfGuid,visitId=obs.visitId,
+    spellId=id,auraSlot=aura.slot or 0,auraRevision=aura.revision,auraSpellId=aura.spellId}
+   if item then action.itemGuid=item.itemGuid;action.itemSlot=item.slot end
+  end
+  return {encounterOwnership={visitId=obs.visitId,observationSequence=frame.input.observationSequence},action=action}
+ end,
+ export_state=function()return {version=1,data={obs=obs}}end,
+ import_state=function(c)obs=c.data.obs;return true end}`
 }
 func runtimeControlFear(t *testing.T, native *buddyactions.Service, spell uint32) {
 	t.Helper()
@@ -67,10 +83,9 @@ func TestPolicyControlBreakRealOwnedNativeSelectedRankAndUnknownReload(t *testin
 	runtimeControlBook(t, native, 59752, 18499)
 	cb.world.Self.UnitFlags |= 0x800000
 	runtimeControlFear(t, native, 7399)
+	// Lua selects the racial over the learned Berserker Rage. No Go selector
+	// may replace the Lua-selected spell.
 	source := controlBreakRuntimeSource(t)
-	// A same-session edit chooses the longer racial over the default short-CD
-	// learned ability. No Go selector may replace the Lua-selected rank.
-	source = strings.Replace(source, "spell_weights={}", "spell_weights={[59752]=10}", 1)
 	p, err := m.StartPolicy(context.Background(), source)
 	if err != nil {
 		t.Fatal(err)

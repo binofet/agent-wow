@@ -634,6 +634,63 @@ class ExpeditionTests(unittest.TestCase):
             self.assertNotIn('701',runner.data['memory'].get('completed',{}))
             self.assertEqual(self.count('buddy-actions.travel_to'),0)
 
+    OFF_GROUND=('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = complete recovery corridor: '
+                'destination: sample is outside ground polygon')
+
+    def test_an_off_ground_giver_spot_is_reached_from_ground_beside_it(self):
+        # Live 14 Dec: the Northshire class trainers' quest-map spot lies just
+        # off the ground polygon; two members circled other givers for 20 min.
+        self.rpc.giver_x=40;self.rpc.discover();self.goal['params']['handIns'][0]['x']=40
+        original=self.rpc.call
+        def call(method,params,timeout=5):
+            if method=='buddy-actions.plan_route_leg' and params['x']==40 and params.get('y',0)==0:
+                self.rpc.calls.append((method,copy.deepcopy(params)))
+                raise host.Error(self.OFF_GROUND)
+            if method=='buddy-actions.plan_route_leg':
+                # The walkable ground beside the giver sits higher than its
+                # recorded spot (live: 1-2 yd), so the ring point is >3 yd away in 3D.
+                params=dict(params,z=params.get('z',0)+2.5)
+            return original(method,params,timeout)
+        self.rpc.call=call
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:self.count('buddy-quests.turn_in')==1,limit=40)
+            plans=[(p['x'],p.get('y',0)) for name,p in self.rpc.calls if name=='buddy-actions.plan_route_leg']
+            self.assertEqual(plans[0],(40,0))
+            # Ground beside the giver, nearest the approach side first, inside the 3-yard arrival.
+            self.assertAlmostEqual(plans[1][0],38);self.assertAlmostEqual(plans[1][1],0)
+            self.assertLessEqual(abs(self.rpc.pose['x']-40),3)
+
+    def test_auto_member_hands_in_at_an_off_ground_giver(self):
+        # Live 14 Dec: Tobin read Jorik's list with 3102 complete beside him
+        # (ground 1-2 yd above the recorded spot) and never handed it in.
+        self.auto_goal();self.goal['params']['nearbyGiverYards']=60
+        self.rpc.offer_quests=[dict(questId=701, icon=4)]
+        self.rpc.giver_x=40;self.rpc.discover()
+        original=self.rpc.call
+        def call(method,params,timeout=5):
+            if method=='buddy-actions.plan_route_leg' and params['x']==40 and params.get('y',0)==0:
+                self.rpc.calls.append((method,copy.deepcopy(params)))
+                raise host.Error(self.OFF_GROUND)
+            if method=='buddy-actions.plan_route_leg':
+                params=dict(params,z=params.get('z',0)+2.5)
+            return original(method,params,timeout)
+        self.rpc.call=call
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:self.count('buddy-quests.turn_in')==1,limit=60)
+            self.assertEqual(next(p for name,p in self.rpc.calls if name=='buddy-quests.turn_in')['questId'],701)
+
+    def test_an_off_ground_spot_with_no_ground_nearby_blocks_after_the_ring(self):
+        self.rpc.giver_x=40;self.rpc.discover();self.goal['params']['handIns'][0]['x']=40
+        self.rpc.plan_error=self.OFF_GROUND
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:runner.data['phase']=='waiting_for_deferred_quests',limit=40)
+            self.assertEqual(self.count('buddy-actions.plan_route_leg'),9)
+            self.assertEqual(self.count('buddy-actions.travel_to'),0)
+            self.assertFalse(runner.data['pending'])
+
     def test_running_mira_policy_shortens_only_definite_rejected_route_query(self):
         self.source=ROOT/'data/tasks/expedition/4/policy.lua'
         self.rpc.giver_x=400;self.rpc.discover()

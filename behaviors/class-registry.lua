@@ -61,7 +61,17 @@ M.racial_control_breaks={
  [5]={{family=7744,breaks={fear=true,charm=true,stun=true,control_lost=true}}}, -- Will of the Forsaken (sleep is a stun aura)
  [7]={{family=20589,breaks={root=true}}}, -- Escape Artist
 }
-M.control_break_tuning={retry_ms=1000,racial_first=false}
+-- Equipped item uses, matched by the item's observed use spell. They come
+-- after the class and racial lists.
+M.item_control_breaks={
+ {spell=42292,breaks={fear=true,stun=true,confuse=true,root=true,charm=true,control_lost=true}}, -- PvP trinket
+}
+-- An entry marked major (Ice Block, Divine Shield) is a big defensive
+-- cooldown: it answers only a fear or charm (or a server-held body with no
+-- reflected confuse), a stun with at least major_min_stun_ms observed
+-- remaining, or any listed control when health is at or below
+-- major_low_health_fraction. Never a root or a short or unmeasured stun.
+M.control_break_tuning={retry_ms=1000,racial_first=false,major_min_stun_ms=4000,major_low_health_fraction=0.35}
 -- Observed negative self aura types: 5 confuse, 6 charm, 7 fear, 12 stun
 -- (sap, gouge and sleep are stun auras too), 26 root.
 local control_aura_kinds={[5]="confuse",[6]="charm",[7]="fear",[12]="stun",[26]="root"}
@@ -69,6 +79,7 @@ local break_state={}
 local break_proposed
 local function control_kinds(obs)
  local kinds,any={},false
+ local stun_ms
  local support=obs.support or {}
  local recovery=support.controlRecovery or {}
  if recovery.fleeingKnown==true and recovery.fleeing==true or #(recovery.fearAuras or {})>0 then kinds.fear=true;any=true end
@@ -79,15 +90,28 @@ local function control_kinds(obs)
      for _,t in ipairs(aura.auraTypes or {}) do
       local kind=control_aura_kinds[t]
       if kind then kinds[kind]=true;any=true end
+      if kind=="stun" and aura.durationKnown==true then stun_ms=math.max(stun_ms or 0,aura.remainingMs or 0) end
      end
     end
    end
   end
  end
  if (obs.navigation or {}).phase=="movement_control_with_server" then kinds.control_lost=true;any=true end
+ if any then kinds.stun_ms=stun_ms end
  return any and kinds or nil
 end
 M.control_kinds=control_kinds
+local function major_allowed(kinds,self)
+ local tuning=M.control_break_tuning
+ if kinds.fear or kinds.charm or kinds.control_lost and not kinds.confuse then return true end
+ if kinds.stun and kinds.stun_ms and kinds.stun_ms>=(tuning.major_min_stun_ms or 0) then return true end
+ return self.healthKnown==true and (self.maxHealth or 0)>0 and (self.health or 0)<=(self.maxHealth or 0)*(tuning.major_low_health_fraction or 0)
+end
+local function equipped_break(obs,spell)
+ for _,item in ipairs((obs.support or {}).equippedUseItems or {}) do
+  if item.spellId==spell and item.available==true and type(item.itemGuid)=="string" and item.itemGuid~="0" and type(item.slot)=="number" then return item end
+ end
+end
 local function learned_break(obs,family)
  local best
  for key,r in pairs(obs.spells or {}) do
@@ -116,13 +140,25 @@ function M.control_break(frame,obs)
   for _,entry in ipairs(list) do
    local answers=false
    for kind in pairs(kinds) do if entry.breaks[kind] then answers=true end end
-   local pick=answers and entry.enabled~=false and learned_break(obs,entry.family)
+   local pick=answers and entry.enabled~=false and (entry.major~=true or major_allowed(kinds,self)) and learned_break(obs,entry.family)
    if pick then
     local action={capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
-     spellId=pick.id,targetGuid=obs.selfGuid,targets={}}
+     spellId=pick.id,targetGuid=obs.selfGuid,targets={},controlBreak=true}
     break_proposed={action=action,now=now}
     return action
    end
+  end
+ end
+ for _,entry in ipairs(M.item_control_breaks) do
+  local answers=false
+  for kind in pairs(kinds) do if entry.breaks[kind] then answers=true end end
+  local item=answers and entry.enabled~=false and (entry.major~=true or major_allowed(kinds,self)) and equipped_break(obs,entry.spell)
+  if item then
+   -- The mechanical self press of an equipped item use (break_control RPC).
+   local action={capability="fear_break",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
+    spellId=item.spellId,targetGuid=obs.selfGuid,itemGuid=item.itemGuid,itemSlot=item.slot,controlBreak=true}
+   break_proposed={action=action,now=now}
+   return action
   end
  end
 end

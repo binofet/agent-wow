@@ -84,9 +84,12 @@ func TestExactMeleeStopCannotReopenAttackRetiredByItsWorldRead(t *testing.T) {
 	acknowledgeExactMeleeStart(t, s, req.TargetGuid)
 	f.world.Self.Alive, f.world.Self.Health = false, 0
 	req.Stop = true
-	_, err := s.Melee(ctx, req)
-	if err == nil || countPackets(f, opcode.CMSGAttackstop) != 0 || s.state.AutoAttackUnconfirmed || s.state.AutoAttacking || s.meleeOp.view.Phase != "confirmed_attack_start" {
-		t.Fatal("a STOP whose own World read observed death must preserve the prior START receipt", err, s.stateLocked())
+	// The World read retired the swing; the STOP press is still written, has
+	// nothing to wait for, and leaves the START's confirmed receipt intact.
+	st, err := s.Melee(ctx, req)
+	if err != nil || countPackets(f, opcode.CMSGAttackstop) != 1 || st.AutoAttackUnconfirmed || st.AutoAttacking ||
+		len(st.MeleePresses) != 2 || st.MeleePresses[0].Phase != "confirmed_attack_start" {
+		t.Fatal("a STOP whose own World read observed death must preserve the prior START receipt", err, st)
 	}
 }
 

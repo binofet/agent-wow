@@ -79,10 +79,77 @@ local function motion_hint(unit)
     local flags=unit.movementFlags
     return uint(flags) and (flags%256~=0 or math.floor(flags/0x08000000)%2==1)
 end
-M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30}
+-- unseen_retention_ms bounds how long an entity absent from the observation is
+-- carried as an entity_observation_gap row, measured from its last received
+-- sample (atMs/referenceAtMs) or, without one, from when it first went unseen.
+-- max_unseen_rows caps those gap rows, dropping the oldest first. A dropped
+-- entity that returns is tracked again from a first pose, never continuity.
+-- decide() applies the same two bounds to its tracks for GUIDs absent from the
+-- current creature observation, measured from the track's last accepted
+-- sample (atMs). A track past either bound is demoted to a revision floor:
+-- entry, revision, sample time and pose only. The floor keeps a reappearing
+-- old pose (same revision/point, a regressed revision, or a newer revision
+-- sampled no later) from being accepted as a new fresh sample; risk, motion
+-- and roamer evidence are not kept. max_revision_floors caps the floors,
+-- dropping the oldest sample first.
+M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30,
+    unseen_retention_ms=30000,max_unseen_rows=64,max_revision_floors=256}
 local function setting(spec,key,fallback)
     local v=type(spec)=="table" and spec[key]
     return number(v) and v>0 and v or fallback
+end
+local function count_setting(spec,key,fallback)
+    local v=type(spec)=="table" and spec[key]
+    return uint(v) and v or fallback
+end
+local function floor_record(v)
+    return type(v)=="table" and point(v) and decimal(v.revision) and uint(v.atMs) and uint(v.entry)
+end
+-- A floor re-enters decide() as an interrupted track with no risk or motion.
+local function from_floor(v)
+    return {x=v.x,y=v.y,z=v.z,revision=v.revision,entry=v.entry,atMs=v.atMs,
+        moving=false,exposed=false,ambiguous=false,observedMotion=false,continuous=false}
+end
+local function bound_tracks(memory,targets,spec)
+    local now,tracks,floors=memory.nowMs,memory.tracks,{}
+    local retention=setting(spec,"unseenRetentionMs",M.motion_tuning.unseen_retention_ms)
+    local cap=count_setting(spec,"maxUnseenRows",M.motion_tuning.max_unseen_rows)
+    local floor_cap=count_setting(spec,"maxRevisionFloors",M.motion_tuning.max_revision_floors)
+    local function oldest(rows)
+        local id
+        for guid,at in pairs(rows) do
+            if not id or at<rows[id] or at==rows[id] and newer(id,guid) then id=guid end
+        end
+        return id
+    end
+    local function demote(guid)
+        local row=tracks[guid]
+        floors[guid]={x=row.x,y=row.y,z=row.z,revision=row.revision,entry=row.entry,atMs=row.atMs}
+        tracks[guid]=nil
+    end
+    local unseen,count={},0
+    -- Without a creature observation nothing is classified unseen; the
+    -- existing tracks are carried and no new ones can be added.
+    if type(targets)=="table" then
+        for guid,row in pairs(tracks) do
+            if targets[guid]==nil then
+                if now-row.atMs<=retention then unseen[guid]=row.atMs;count=count+1 else demote(guid) end
+            end
+        end
+    end
+    while count>cap do
+        local guid=oldest(unseen)
+        unseen[guid]=nil;count=count-1
+        demote(guid)
+    end
+    local times,n={},0
+    for guid,row in pairs(floors) do times[guid]=row.atMs;n=n+1 end
+    while n>floor_cap do
+        local guid=oldest(times)
+        times[guid],floors[guid]=nil,nil;n=n-1
+    end
+    if next(floors) then memory.floors=floors end
+    return memory
 end
 local function out_of_combat(unit)
     local flags=unit.unitFlags or 0
@@ -122,7 +189,8 @@ function M.decide(input)
             phase,reason,target,evidence="current_encounter","observed_fight_or_control_survivor",nil,nil
         end
         return {plan={phase=phase,reason=reason,targetGuid=target,evidence=evidence,
-            observationSequence=input.sequence,partyPoseSources=party_sources,gameEffectClaimed=false},memory=memory}
+            observationSequence=input.sequence,partyPoseSources=party_sources,gameEffectClaimed=false},
+            memory=memory and bound_tracks(memory,type(obs)=="table" and obs.targets,spec)}
     end
     if spec==nil then return result("disabled","working_area_not_authored") end
     if type(obs)~="table" or not uint(input.nowMs) then return result("hold","current_observation_required") end
@@ -142,6 +210,11 @@ function M.decide(input)
     local retained={}
     for guid,row in pairs(prior.tracks) do
         if decimal(guid) and record(row) and not (input.engaged or {})[guid] then retained[guid]=row end
+    end
+    for guid,row in pairs(type(prior.floors)=="table" and prior.floors or {}) do
+        if decimal(guid) and not retained[guid] and floor_record(row) and not (input.engaged or {})[guid] then
+            retained[guid]=from_floor(row)
+        end
     end
     prior={tracks=retained}
     local memory={scope=key,nowMs=input.nowMs,tracks={}}
@@ -556,14 +629,35 @@ function M.observe(input)
     end
     for id,p in pairs(type(obs)=="table" and obs.players or {}) do observe(id,p,"player") end
     for id,p in pairs(type(obs)=="table" and obs.targets or {}) do observe(id,p,"creature") end
+    for id in pairs(seen) do
+        local row=memory.entities[id]
+        if row then row.unseenSinceMs=nil end
+    end
+    local retention=setting(spec,"unseenRetentionMs",M.motion_tuning.unseen_retention_ms)
+    local cap=type(spec)=="table" and uint(spec.maxUnseenRows) and spec.maxUnseenRows or M.motion_tuning.max_unseen_rows
+    local unseen,count={},0
     for id,old in pairs(previous.entities) do
         if not seen[id] then
             path_cache[id]=nil
             local row={}
             for k,v in pairs(old) do row[k]=v end
             row.fresh,row.continuous,row.velocity,row.reason=false,false,nil,"entity_observation_gap"
-            memory.entities[id]=row
+            if not uint(row.unseenSinceMs) or row.unseenSinceMs>now then row.unseenSinceMs=now end
+            local last=uint(row.atMs) and row.atMs<=now and row.atMs or nil
+            if uint(row.referenceAtMs) and row.referenceAtMs<=now and (not last or row.referenceAtMs>last) then last=row.referenceAtMs end
+            last=last or row.unseenSinceMs
+            if now-last<=retention then
+                memory.entities[id]=row
+                unseen[id]=last;count=count+1
+            end
         end
+    end
+    while count>cap do
+        local oldest
+        for id,last in pairs(unseen) do
+            if not oldest or last<unseen[oldest] or last==unseen[oldest] and newer(oldest,id) then oldest=id end
+        end
+        unseen[oldest],memory.entities[oldest]=nil,nil;count=count-1
     end
     return memory
 end

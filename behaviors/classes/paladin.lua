@@ -10,6 +10,7 @@ M.spells={mana_reserve_fraction=.15}
 M.buffs={self_reserve_fraction=.05}
 M.consumables={}
 -- Loss-of-control break (the shared class registry selects it). Divine
--- Shield removes stun, fear and polymorph; set enabled=false to keep it.
-M.control_breaks={{family=642,breaks={stun=true,fear=true,confuse=true,control_lost=true},enabled=true}}
+-- Shield is major: a long stun, fear or charm, or low health (see
+-- class-registry); set enabled=false to keep it.
+M.control_breaks={{family=642,breaks={stun=true,fear=true,confuse=true,charm=true,control_lost=true},major=true,enabled=true}}
 return M

@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-‹
+† 
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1661,7 +1661,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"Å)
+targeted_resurrection_supported (RtargetedResurrectionSupported"’+
 State
 	following (R	following
 moving (Rmoving*
@@ -1774,7 +1774,10 @@ engage_npcm (2(.warcraftbuddy.actions.v1.EngageNPCStateR	engageNpcV
 follow_plan (	R
 followPlan=
 follow_plan_next_attempt_ms‚ (RfollowPlanNextAttemptMs>
-follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
+follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsN
+melee_presses„ (2(.warcraftbuddy.actions.v1.MeleeOperationRmeleePresses7
+melee_presses_truncated… (RmeleePressesTruncatedB
+melee_press_ambiguous_results† (RmeleePressAmbiguousResultsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode
@@ -1849,7 +1852,7 @@ session_id (	R	sessionId
 targetGuid
 stop (Rstop
 visit_id (RvisitId6
-expected_start_revision (RexpectedStartRevision"õ
+expected_start_revision (RexpectedStartRevision"ª
 MeleeOperation
 	self_guid (RselfGuid
 target_guid (R
@@ -1858,7 +1861,8 @@ targetGuid
 phase (	Rphase+
 transport_written (RtransportWritten
 visit_id (RvisitId-
-operation_revision (RoperationRevision"Ð
+operation_revision (RoperationRevision3
+correlation_ambiguous (RcorrelationAmbiguous"Ð
 HealingRank
 spell_id (RspellId
 rank (H Rrankˆ
@@ -2298,7 +2302,7 @@ type_flags (H R	typeFlagsˆ
 rank (HRrankˆB
 _type_flagsB	
 _familyB
-_rank"î
+_rank"ã
 EncounterCreature
 guid (Rguid
 entry (Rentry
@@ -2363,7 +2367,8 @@ display_id- (HR	displayIdˆ/
 mount_display_id/ (HRmountDisplayIdˆ
 scale0 (HRscaleˆ%
 unit_bytes_11 (HR
-unitBytes1ˆB	
+unitBytes1ˆM
+!faction_template_friendly_to_self2 (HRfactionTemplateFriendlyToSelfˆB	
 _map_idB
 _aliveB
 _combat_reachB
@@ -2382,7 +2387,8 @@ _npc_flagsB
 _native_display_idB
 _mount_display_idB
 _scaleB
-_unit_bytes_1"Œ
+_unit_bytes_1B$
+"_faction_template_friendly_to_self"Œ
 EncounterFlightmaster:
 stationary_position_known (RstationaryPositionKnown&
 position_age_ms (RpositionAgeMs,
@@ -2493,7 +2499,7 @@ requireLos
 min_range_yards (RminRangeYards4
 clearance_target_guids	 (RclearanceTargetGuids'
 clearance_yards
- (RclearanceYards"Ì
+ (RclearanceYards"¥
 EncounterSupport(
 caster_in_combat (RcasterInCombatR
 resurrections (2,.warcraftbuddy.actions.v1.ResurrectionOptionRresurrectionsI
@@ -2503,26 +2509,25 @@ interruptsH
 player_auras (2%.warcraftbuddy.actions.v1.PlayerAurasRplayerAuras[
 aura_spells (2:.warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntryR
 auraSpells_
-control_recovery (24.warcraftbuddy.actions.v1.ControlRecoveryObservationRcontrolRecoveryg
+control_recovery (24.warcraftbuddy.actions.v1.ControlRecoveryObservationRcontrolRecoveryW
+equipped_use_items (2).warcraftbuddy.actions.v1.EquippedUseItemRequippedUseItemsg
 AuraSpellsEntry
 key (Rkey>
-value (2(.warcraftbuddy.actions.v1.EncounterSpellRvalue:8"¤
+value (2(.warcraftbuddy.actions.v1.EncounterSpellRvalue:8"Ñ
 ControlRecoveryObservation#
 fleeing_known (RfleeingKnown
 fleeing (RfleeingE
 
-fear_auras (2&.warcraftbuddy.actions.v1.ObservedAuraR	fearAurasF
-options (2,.warcraftbuddy.actions.v1.ControlBreakOptionRoptions8
-attempted_aura_revisions (RattemptedAuraRevisions"æ
-ControlBreakOption
-spell_id (RspellId
-	item_guid (RitemGuid
-	item_slot (RitemSlot
-ready (Rready
+fear_auras (2&.warcraftbuddy.actions.v1.ObservedAuraR	fearAurasJJRoptionsRattempted_aura_revisions"ä
+EquippedUseItem
+slot (Rslot
+	item_guid (RitemGuid
+entry (Rentry
+spell_id (RspellId
 cooldown_ms (R
 cooldownMs0
-category_cooldown_ms (RcategoryCooldownMs
-rank (Rrank"Œ
+category_cooldown_ms (RcategoryCooldownMs
+	available (R	available"Œ
 BreakControlRequest
 
 session_id (	R	sessionId
