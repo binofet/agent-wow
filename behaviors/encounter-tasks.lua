@@ -881,7 +881,9 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
                 -- keeps issuing ordinary steps and reports the stall instead.
                 task.stuckHops=(task.stuckHops or 0)+1
                 if task.stuckHops<=(M.tuning.ranged_stuck_hops or 6) then
-                    view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500)
+                    -- A jump lands on ground or water: the harness refuses a
+                    -- backpedal landing with a jump, so the hop faces forward.
+                    view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500);view.action.landing=nil
                 else view.status.phase="route_step_stalled" end
                 task.hopNext=nil;task.stepStuck=0
             end
