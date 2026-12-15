@@ -27,8 +27,8 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
 	// Observed walking a path 37 yd north of the anchor, just outside its
 	// danger band, then away.
-	for _, y := range []float32{60, 53, 47, 53, 60} {
-		walker.X, walker.Y, walker.Z = 10, y, 10
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
@@ -173,8 +173,8 @@ func TestLeaderPlanAmbushesAnInAreaPatroller(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, y := range []float32{60, 53, 47, 53, 60, 53, 47} {
-		walker.X, walker.Y, walker.Z = 10, y, 10
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
@@ -203,8 +203,8 @@ func TestLeaderPlanRetriesAFailedPatrolAmbush(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, y := range []float32{60, 53, 47, 53, 60, 53, 47} {
-		walker.X, walker.Y, walker.Z = 10, y, 10
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
@@ -254,4 +254,37 @@ func skippedPatrol(plan map[string]any, guid string) bool {
 		}
 	}
 	return false
+}
+
+// DMW run 3b, 15 Dec 2026, 07:14-07:27: a creature wandering 60-71 yd from the
+// anchor had one recorded sample 35 yd out (while it chased someone). That
+// single sample made it an ambush target; it never came within 40 yd, and
+// four plans in a row waited out their ambush. A path passes the anchor only
+// when at least two samples come within range; otherwise the ordinary
+// firing-point pull is planned.
+func TestLeaderPlanDoesNotAmbushOnOneCloseSample(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	wanderer := uint64(0xf130002c37000003)
+	addFallbackTarget(o, wanderer, 0, 1000)
+	w := o.Targets[fallbackGUID(wanderer)]
+	w.FactionTemplateHostileToSelf = proto.Bool(true)
+	w.LevelKnown, w.Level = true, proto.Uint32(60)
+	for _, y := range []float32{60, 55, 45, 55, 60, 53, 52} {
+		w.X, w.Y, w.Z = 10, y, 10
+		w.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	for i := 0; i < 8; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "ranged_pull" && task["ambush"] != nil {
+			t.Fatalf("ambushed a wanderer on one close sample: %+v", task)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a["capability"] == "ground_layers" {
+			return // The ordinary firing-point survey.
+		}
+	}
+	t.Fatal("no firing-point pull planned for the wanderer")
 }
