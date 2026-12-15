@@ -478,10 +478,118 @@ function M.tell_party(context, frame)
         selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
         "telling_party_quest_need")
     if wait then return wait end
+    if frame.data.kind == "HAVE" then
+        context.memory.haveSent = {body=frame.data.body, key=frame.data.haveKey, at=state.now}
+        tasks.pop(context, {status="party_told"})
+        return tasks.await(context, "party_told")
+    end
     context.memory.toldParty = context.memory.toldParty or {}
     context.memory.toldParty[frame.data.key] = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
     tasks.pop(context, {status="party_told"})
     return tasks.await(context, "party_told")
+end
+
+-- Sharing quests, as people in a party do. Every party body says which
+-- quests it holds (HAVE|id|id...), again when its log or the roster changes
+-- and once a minute. A body holding a quest shares it when a current member's
+-- fresh list lacks it; of several holders only the lowest guid shares, once per
+-- quest per five minutes. Every body accepts a pending share from a current
+-- party member for a quest not in its own log. A member that never says HAVE
+-- (a human) is never assumed to lack anything.
+local HAVE_RESEND_SECONDS, SHARE_RETRY_SECONDS = 60, 300
+local function roster_key(state)
+    local group = party_group(state.observations or {})
+    local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
+    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    return key
+end
+
+function M.have_message(state)
+    local body = "HAVE"
+    for _,id in ipairs(M.log_ids(state.observations or {})) do body = body .. "|" .. tostring(id) end
+    local sent, key = (state.memory or {}).haveSent, roster_key(state)
+    if sent and sent.body == body and sent.key == key and number(state.now) - number(sent.at) < HAVE_RESEND_SECONDS then return nil end
+    return {kind="HAVE", body=body, haveKey=key}
+end
+
+-- Newest fresh HAVE per current member: guid -> {[questId]=true}.
+function M.party_holdings(state)
+    local obs = state.observations or {}
+    local members = {}
+    for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
+    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
+    local lists = {}
+    for i = #msgs, 1, -1 do
+        local m = msgs[i]
+        local f, sender = m.fields or {}, tostring(m.senderGuid or "")
+        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and not lists[sender]
+           and number(m.ageMs) < NEED_TTL_MS and f[1] == "HAVE" then
+            local held = {}
+            for j = 2, #f do if number(f[j]) > 0 then held[number(f[j])] = true end end
+            lists[sender] = held
+        end
+    end
+    return lists
+end
+
+-- The quest this body should share now, if any.
+function M.next_share(state)
+    local log = quest_log(state.observations or {})
+    if not log then return nil end
+    local lists, self = M.party_holdings(state), tostring((state.body or {}).selfGuid)
+    local shared = (state.memory or {}).sharedQuests or {}
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local own = log[tostring(id)]
+        if own and not own.failed and not own.complete
+           and number(state.now) - number(shared[tostring(id)]) >= SHARE_RETRY_SECONDS then
+            local lacking, lowest = false, true
+            for guid, held in pairs(lists) do
+                if not held[id] then lacking = true
+                elseif number(guid) < number(self) then lowest = false end
+            end
+            if lacking and lowest then return id end
+        end
+    end
+end
+
+-- A pending share this body should accept, if any.
+function M.share_to_accept(state)
+    local obs = state.observations or {}
+    local q, log = obs.quests or {}, quest_log(obs)
+    local p = q.pendingShare
+    if not log or q.sharedQuestsEnabled ~= true or type(p) ~= "table" or p.acceptRequested == true then return nil end
+    local id = number((p.quest or {}).questId)
+    if id <= 0 or log[tostring(id)] or ((state.memory or {}).acceptedShares or {})[tostring(p.sequence)] then return nil end
+    if #M.log_ids(obs) >= 25 then return nil end  -- No room: the share lapses rather than failing at the server.
+    for _,m in ipairs(party_group(obs).members or {}) do
+        if not m.self and equal(m.guid, p.sharerGuid) then
+            return {questId=id, shareSequence=p.sequence, sharerGuid=p.sharerGuid}
+        end
+    end
+end
+
+function M.share_quest(context, frame)
+    local state = context.state
+    local q = context.observations.quests or {}
+    local id = frame.data.questId
+    local _, wait = tasks.call(context, frame, "buddy-quests.share_quest", {sessionId=state.body.sessionId,
+        requestId="share-" .. tostring(id) .. "-" .. tostring(math.floor(number(state.now))), questId=id,  -- [A-Za-z0-9_-]{1,64}
+        questLogRevision=q.questLogRevision}, "sharing_quest")
+    if wait then return wait end
+    tasks.pop(context, {status="quest_shared"})
+    return tasks.await(context, "quest_shared")
+end
+
+function M.accept_share(context, frame)
+    local state = context.state
+    context.memory.acceptedShares = context.memory.acceptedShares or {}
+    context.memory.acceptedShares[tostring(frame.data.shareSequence)] = true
+    local _, wait = tasks.call(context, frame, "buddy-quests.accept_shared", {sessionId=state.body.sessionId,
+        shareSequence=frame.data.shareSequence, sharerGuid=frame.data.sharerGuid, questId=frame.data.questId},
+        "accepting_shared_quest")
+    if wait then return wait end
+    tasks.pop(context, {status="shared_quest_accepted"})
+    return tasks.await(context, "shared_quest_accepted")
 end
 
 -- Finding new givers (a person walks over to the "!" they saw earlier, then
@@ -780,7 +888,7 @@ function M.quest_objective(context, frame)
 end
 
 expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party,
-    scan_towns=M.scan_towns}})
+    scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
 function policy.decide(state)
@@ -802,7 +910,16 @@ function policy.decide(state)
         local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
         if not row and idle and auto and #unlocated == 0 and role == "leader" then row = M.next_party_need(state) end
         local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
-        if #unlocated > 0 then
+        local grouped = auto and role ~= "solo"
+        local accept = grouped and M.share_to_accept(state)
+        if grouped and not message then message = M.have_message(state) end
+        local share = grouped and not message and M.next_share(state)
+        if accept then stack[2] = {kind="accept_share", data=accept, stage="start"}
+        elseif share then
+            memory.sharedQuests = memory.sharedQuests or {}
+            memory.sharedQuests[tostring(share)] = state.now
+            stack[2] = {kind="share_quest", data={questId=share}, stage="start"}
+        elseif #unlocated > 0 then
             stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
@@ -848,6 +965,7 @@ function policy.decide(state)
         for _,id in ipairs(M.log_ids(state.observations or {})) do present[tostring(id)] = true end
         for key in pairs(memory.poi or {}) do if not present[key] then memory.poi[key] = nil end end
         for key in pairs(memory.turninTrips or {}) do if not present[key] then memory.turninTrips[key] = nil end end
+        for key in pairs(memory.sharedQuests or {}) do if not present[key] then memory.sharedQuests[key] = nil end end
         for key,at in pairs(memory.partyTurninTrips or {}) do
             if number(state.now) - number(at) >= 600 then memory.partyTurninTrips[key] = nil end
         end
