@@ -1,7 +1,6 @@
 package behavior
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -141,19 +140,28 @@ func prepareTimedEvent(event Event, valueBytes int, clock *ClockReading) (queued
 		}
 	}
 	// Include the largest possible sequence in the budget before taking the
-	// ingress lock. JSON round-tripping detaches buffers supplied by the host.
+	// ingress lock.
 	body["sequence"] = "18446744073709551615"
-	// One encoding serves both the byte bound and the detached copy.
-	raw, err := encodeSessionInput(body, valueBytes)
+	// The detached copy is the value the JSON encoding would decode to
+	// (detach.go), so Lua sees what it saw when the copy was a round trip,
+	// and the byte bound is that encoding's length, sized without writing it.
+	if _, err := toLua(nil, body, &budget{nodeLimit: sessionValueNodes(valueBytes), byteLimit: valueBytes}); err != nil {
+		return queuedEvent{}, fmt.Errorf("invalid behavior event: %w", err)
+	}
+	detached, err := detachJSONValue(body)
 	if err != nil {
 		return queuedEvent{}, fmt.Errorf("invalid behavior event: %w", err)
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	if err := decoder.Decode(&out.body); err != nil {
-		return queuedEvent{}, err
+	// The copy encodes to the same JSON as the input, and sizing it reuses
+	// its already formatted numbers.
+	size, err := encodedJSONSize(detached)
+	if err != nil {
+		return queuedEvent{}, fmt.Errorf("invalid behavior event: %w", err)
 	}
-	out.bytes = len(raw)
+	if size > valueBytes {
+		return queuedEvent{}, errors.New("invalid behavior event: policy JSON exceeds byte bound")
+	}
+	out.body, out.bytes = detached.(map[string]any), size
 	return out, nil
 }
 
