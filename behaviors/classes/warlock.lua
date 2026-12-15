@@ -560,7 +560,10 @@ function M.on_event(e)
  -- A live owner choice: {warlockPet="succubus"} or {warlockPet="auto"}.
  if e.kind=="command" and type(e.value)=="table" and type(e.value.warlockPet)=="string" then
   local name=e.value.warlockPet
-  if name=="auto" then state.petOverride=nil elseif M.demons[name] then state.petOverride=name end
+  -- An explicit choice is a fresh start for that demon: earlier refusals in
+  -- this visit no longer block it.
+  if name=="auto" then state.petOverride=nil
+  elseif M.demons[name] then state.petOverride=name;if state.summonFailures then state.summonFailures[name]=nil end end
  end
  local s,receipt=state.summon,e.receipt
  if s and receipt then
@@ -568,8 +571,15 @@ function M.on_event(e)
   local d=M.demons[s.name]
   if d and pay.capability=="cast_spell" and receipt.outcome and (receipt.outcome=="failed" or receipt.outcome=="not_dispatched") then
    local id=number(pay.spell_id)
-   -- Only this summon's own failure counts toward giving up on that demon.
-   if id and (id==d.summon or pay.familyId==d.summon) then
+   -- Only this summon's own failure counts toward giving up on that demon,
+   -- and only a failure that says something about the demon. The realm's
+   -- refusal for the caster's passing state (moving, interrupted, busy,
+   -- stunned) is retried: DMW 15 Dec 07:09, two MOVING refusals while
+   -- following wrote the Imp off and the party lost Blood Pact.
+   local code=pay.server_failure_known==true and number(pay.server_failure)
+   if id and (id==d.summon or pay.familyId==d.summon) and code and M.transient_summon_failures[code] then
+    state.summon=nil
+   elseif id and (id==d.summon or pay.familyId==d.summon) then
     state.summonFailures=state.summonFailures or {}
     state.summonFailures[s.name]=(state.summonFailures[s.name] or 0)+1
     state.summon=nil
@@ -580,6 +590,13 @@ function M.on_event(e)
 end
 
 function M.status() return {petPlan=state.petPlan,seduce=state.seduce,petAttack=state.petAttack,override=state.petOverride} end
+
+-- SpellCastResult codes (AzerothCore SharedDefines.h) that describe the
+-- caster's moment, not the demon: affecting combat 1, confused 26, fleeing 34,
+-- interrupted 40/41, moving 51, not ready 67, not standing 69, no power 85,
+-- pacified 98, silenced 104, spell in progress 105, stunned 108.
+M.transient_summon_failures={[1]=true,[26]=true,[34]=true,[40]=true,[41]=true,[51]=true,[67]=true,[69]=true,
+ [85]=true,[98]=true,[104]=true,[105]=true,[108]=true}
 
 local function valid_state(d)
  if type(d)~="table" then return false end

@@ -362,8 +362,11 @@ type Operation struct {
 	SourceBag                 uint32 `protobuf:"varint,44,opt,name=source_bag,json=sourceBag,proto3" json:"source_bag,omitempty"`
 	SourceSlot                uint32 `protobuf:"varint,45,opt,name=source_slot,json=sourceSlot,proto3" json:"source_slot,omitempty"`
 	InputConsumedObserved     bool   `protobuf:"varint,46,opt,name=input_consumed_observed,json=inputConsumedObserved,proto3" json:"input_consumed_observed,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// A later attempt superseded this one while its outcome or cleanup was
+	// unobserved. Its facts stay as recorded; it is never replayed.
+	Superseded    bool `protobuf:"varint,47,opt,name=superseded,proto3" json:"superseded,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Operation) Reset() {
@@ -714,6 +717,13 @@ func (x *Operation) GetSourceSlot() uint32 {
 func (x *Operation) GetInputConsumedObserved() bool {
 	if x != nil {
 		return x.InputConsumedObserved
+	}
+	return false
+}
+
+func (x *Operation) GetSuperseded() bool {
+	if x != nil {
+		return x.Superseded
 	}
 	return false
 }
@@ -1600,7 +1610,7 @@ const file_modules_buddy_professions_professions_proto_rawDesc = "" +
 	"\x13channel_duration_ms\x18\f \x01(\rR\x11channelDurationMs\x12\x14\n" +
 	"\x05ready\x18\r \x01(\bR\x05ready\x12\x16\n" +
 	"\x06reason\x18\x0e \x01(\tR\x06reason\x12/\n" +
-	"\x13metadata_provenance\x18\x0f \x01(\tR\x12metadataProvenance\"\xb8\x10\n" +
+	"\x13metadata_provenance\x18\x0f \x01(\tR\x12metadataProvenance\"\xd8\x10\n" +
 	"\tOperation\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x1d\n" +
 	"\n" +
@@ -1658,7 +1668,10 @@ const file_modules_buddy_professions_professions_proto_rawDesc = "" +
 	"source_bag\x18, \x01(\rR\tsourceBag\x12\x1f\n" +
 	"\vsource_slot\x18- \x01(\rR\n" +
 	"sourceSlot\x126\n" +
-	"\x17input_consumed_observed\x18. \x01(\bR\x15inputConsumedObserved\"\xa9\x02\n" +
+	"\x17input_consumed_observed\x18. \x01(\bR\x15inputConsumedObserved\x12\x1e\n" +
+	"\n" +
+	"superseded\x18/ \x01(\bR\n" +
+	"superseded\"\xa9\x02\n" +
 	"\x0eSkinningTarget\x12A\n" +
 	"\bcreature\x18\x01 \x01(\v2%.warcraftbuddy.world.v1.CreatureStateR\bcreature\x122\n" +
 	"\x15fully_looted_observed\x18\x02 \x01(\bR\x13fullyLootedObserved\x12\x14\n" +

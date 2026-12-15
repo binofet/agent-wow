@@ -10,7 +10,7 @@ import (
 
 func (s *Service) cleanseCasterAvailableLocked(w *worldv1.SnapshotResponse, r spellcatalog.Spell) bool {
 	self := w.GetSelf()
-	return !s.closed && safeSelfCombat(w, s.selfGUID) == "" && self.UnitFlags&0x2000 == 0 &&
+	return !s.closed && safeSelfCast(w, s.selfGUID) == "" && self.UnitFlags&0x2000 == 0 &&
 		self.ChannelSpellId == 0 && !s.clientControlLost && !s.clientControlRestoring &&
 		!s.state.CastPending && !s.state.MotionUnconfirmed && s.state.InteractionOwner == "" &&
 		(r.CastMs == 0 || !s.state.Moving && self.MovementFlags&0xff == 0) &&
