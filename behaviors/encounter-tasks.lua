@@ -118,10 +118,18 @@ end
 -- module (body, lease or authoritative position changed mid-step); the
 -- observed pose decides its progress. UNKNOWN or reconciliation stays pending.
 -- Also applied to a receipt already held, so a reload settles it.
+-- A step the module ended before writing anything (transport_written=false on a
+-- settled, non-UNKNOWN receipt) is over too: nothing can still arrive, so it
+-- settles as noWrite and is never replayed. UNKNOWN, a gRPC error, a required
+-- reconciliation or an uncertain/ambiguous write keeps its custody.
 return_step_settled=function(op)
     local r=op.receipt;local p=r and r.payload or {}
-    if r and (r.outcome=="confirmed" or r.outcome=="settled_unverified") and p.transport_written==true and
-       not p.grpc_status and not p.reconciliationRequired then op.settled=true end
+    if r and (r.outcome=="confirmed" or r.outcome=="settled_unverified") and
+       not p.grpc_status and not p.reconciliationRequired then
+        if p.transport_written==true then op.settled=true
+        elseif p.transport_written==false and not p.transport_outcome_unknown and not p.correlation_ambiguous and
+               not p.write_unconfirmed and not p.writeUnconfirmed then op.settled=true;op.noWrite=true end
+    end
     return op.settled
 end
 -- The local pull lane: how far a ranged pull may walk from its anchor, and how
@@ -1609,6 +1617,14 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         end
         local op=task.returnPending
         if op and not op.settled and op.receipt then return_step_settled(op) end
+        if op and op.settled and op.noWrite then
+            -- Nothing was written: no pose evidence can follow. Replan the leg from the
+            -- observed pose as a fresh step, a bounded number of times.
+            task.lastReturnReceipt=op.receipt;task.returnPending=nil;clear_ranged_route(task)
+            task.returnNoWrites=(task.returnNoWrites or 0)+1
+            if task.returnNoWrites>4 then finish(task,"return_step_wrote_nothing") end
+            op=nil
+        end
         if op then
             local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and
                 guid(op.clientRevision) and newer_revision(self.writtenPositionRevision,op.clientRevision)
