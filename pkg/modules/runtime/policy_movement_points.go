@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -73,10 +75,19 @@ func (p *SessionPolicy) stepMovementPointsObservation(ctx context.Context, sid s
 	if err != nil {
 		return err
 	}
+	var extra []string
 	for key := range decision.Output {
 		if key != "movementPoints" && key != "movementPointStatus" && key != "encounterOwnership" && key != "patrolMonitor" {
-			return errors.New("movement points advisory output contains gameplay or unrelated fields")
+			extra = append(extra, key)
 		}
+	}
+	if len(extra) > 0 {
+		// Name the fields (never their values) so the policy can be fixed.
+		slices.Sort(extra)
+		if len(extra) > 8 {
+			extra = append(extra[:8], "...")
+		}
+		return errors.New("movement points advisory output contains gameplay or unrelated fields: " + strings.Join(extra, ","))
 	}
 	p.recordAdvisory(decision)
 	visitText, _ := observed["visitId"].(string)
