@@ -355,6 +355,14 @@ func (s *Service) GetState(ctx context.Context, _ *emptypb.Empty) (*inventoryv1.
 	return s.snapshot(), nil
 }
 
+// A finished loot source's uncertain record (no window, no pending source) and
+// a finished profession attempt with an unobserved outcome do not hold a sale
+// or gear press. Their late effects can only make this operation's exact
+// inventory and copper proof fail to match, never confirm it falsely.
+func lootUncertainRecordPhase(phase string) bool {
+	return phase == "loot_cleanup_unconfirmed" || phase == "loot_mutation_unconfirmed"
+}
+
 // Sales and gear operations can share passive follow, assist and loot settings.
 func (s *Service) idleForOperationLocked(leased, allowPassive bool) string {
 	if !s.known || s.closed {
@@ -378,7 +386,7 @@ func (s *Service) idleForOperationLocked(leased, allowPassive bool) string {
 	if !settledTrade(s.trade) {
 		return "trade_or_junk_operation_busy"
 	}
-	if s.loot == nil || (!allowPassive && s.loot.Enabled) || s.loot.PendingCorpseGuid != 0 || s.loot.PendingGameObjectGuid != 0 || (s.loot.Phase != "disabled" && s.loot.Phase != "idle") || s.prof == nil || s.prof.Active || s.prof.Closing || s.prof.Operation != nil && (s.prof.Operation.CleanupUnconfirmed || s.prof.Operation.Status == professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED) {
+	if s.loot == nil || (!allowPassive && s.loot.Enabled) || s.loot.PendingCorpseGuid != 0 || s.loot.PendingGameObjectGuid != 0 || (s.loot.Phase != "disabled" && s.loot.Phase != "idle" && !lootUncertainRecordPhase(s.loot.Phase)) || s.prof == nil || s.prof.Active || s.prof.Closing {
 		return "loot_or_profession_operation_busy"
 	}
 	for _, i := range s.view.slots {

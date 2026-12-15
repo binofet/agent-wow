@@ -81,12 +81,26 @@ func TestLeaseMeleeResumesAfterOwnControlLossStopsTheSwing(t *testing.T) {
 	if _, err := s.Melee(ctx, request); err != nil || countPackets(f, opcode.CMSGAttackswing) != 2 {
 		t.Fatal("new exact policy attack after recovery", err, f.packets)
 	}
-	if _, err := s.Melee(ctx, request); status.Code(err) != codes.FailedPrecondition {
-		t.Fatal("replayed the newly written attack before its own acknowledgement", err)
+	// A second press before the first is acknowledged is a distinct press:
+	// written once, with its own identity. The realm's START cannot say which
+	// press it answers, so it confirms neither and marks both.
+	second, err := s.Melee(ctx, request)
+	if err != nil || countPackets(f, opcode.CMSGAttackswing) != 3 || len(second.MeleePresses) < 2 {
+		t.Fatal("a second START press was refused", err, f.packets)
+	}
+	presses := second.MeleePresses[len(second.MeleePresses)-2:]
+	if presses[0].OperationRevision == presses[1].OperationRevision {
+		t.Fatal("two presses shared an identity", presses)
 	}
 	acknowledgeExactMeleeStart(t, s, request.TargetGuid)
-	if !s.state.AutoAttacking || s.state.AutoAttackTargetGuid != request.TargetGuid {
-		t.Fatal("new exact START was not confirmed", s.stateLocked())
+	after := s.stateLocked()
+	if !after.AutoAttacking || after.AutoAttackTargetGuid != request.TargetGuid || after.MeleePressAmbiguousResults != 1 {
+		t.Fatal("the realm START was not observed", after)
+	}
+	for _, op := range after.MeleePresses[len(after.MeleePresses)-2:] {
+		if !op.CorrelationAmbiguous || op.Phase == "confirmed_attack_start" {
+			t.Fatal("a realm START was guessed onto one of two open presses", after.MeleePresses)
+		}
 	}
 }
 

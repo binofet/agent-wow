@@ -295,9 +295,21 @@ func TestDisenchantAmbiguousStoreRetainsPendingAndLateProofNeverWrites(t *testin
 				if s.pendingDisenchant != op || !state.Operation.CleanupUnconfirmed || state.Operation.Status != professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED {
 					t.Fatal(state)
 				}
-				if _, err := s.Attempt(context.Background(), professionRequest(s, "blocked-other-skill", 3275)); err == nil || len(f.packets) != 2 {
-					t.Fatal("pending materials permitted another attempt", err)
+				// A new distinct press supersedes the pending record; it is
+				// kept as recorded and never replayed.
+				if _, err := s.Attempt(context.Background(), professionRequest(s, "after-pending-materials", 3275)); err != nil {
+					t.Fatal("pending materials refused a new press", err)
 				}
+				s.mu.Lock()
+				ok := s.pendingDisenchant == nil && op.receipt.Superseded && op.receipt.Status == professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED
+				if s.active != nil {
+					s.active.cancel()
+				}
+				s.mu.Unlock()
+				if !ok {
+					t.Fatal("the pending disenchant lost its own receipt", op.receipt)
+				}
+				return
 			} else if s.pendingDisenchant != nil || state.Operation.Status != professionsv1.AttemptStatus_COMPLETED || state.Operation.CleanupUnconfirmed || !state.Operation.InputConsumedObserved || !state.Operation.OutputInventoryObserved {
 				t.Fatal("late exact proof did not reconcile", state)
 			}
