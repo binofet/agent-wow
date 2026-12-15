@@ -195,6 +195,23 @@ local function travel_anchor(context,frame,p)
     end
     return best,index
 end
+-- The native planner refuses a destination sample that lies just off the
+-- walkable ground polygon (an NPC standing on a step or rug). Arrival already
+-- accepts 3 yards, so a refused point may be approached by ground samples on a
+-- 2-yard ring, nearest the current pose first. Only this exact refusal: any
+-- other route failure keeps its normal blocked outcome.
+local OFF_GROUND_DESTINATION="rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = complete recovery corridor: destination: sample is outside ground polygon"
+local NEAR_RING_YARDS=2
+local NEAR_RING={{1,0},{0.7071,0.7071},{0.7071,-0.7071},{0,1},{0,-1},{-0.7071,0.7071},{-0.7071,-0.7071},{-1,0}}
+local function near_destination(frame,p,index)
+    local d=frame.data;local dx,dy=number(p.x)-number(d.x),number(p.y)-number(d.y)
+    local length=math.sqrt(dx*dx+dy*dy)
+    if length<0.01 then dx,dy,length=1,0,1 end
+    dx,dy=dx/length,dy/length
+    local r=NEAR_RING[index]
+    return {mapId=d.mapId or 0,x=number(d.x)+(dx*r[1]-dy*r[2])*NEAR_RING_YARDS,
+            y=number(d.y)+(dx*r[2]+dy*r[1])*NEAR_RING_YARDS,z=number(d.z)}
+end
 local function travel_blocked(context,reason)
     tasks.pop(context,{status="blocked",reason=reason})
 end
@@ -233,8 +250,8 @@ handlers.travel=function(context,frame)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
             if distance(p,frame.data)<=3 then tasks.pop(context,{status="arrived"});return end
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
-            frame.planGoal=frame.data;frame.planAnchor=nil
-            if distance(p,frame.data)>=1200 then
+            frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
+            if not frame.nearPoint and distance(p,frame.data)>=1200 then
                 frame.planGoal,frame.planAnchor=travel_anchor(context,frame,p)
                 if not frame.planGoal then travel_blocked(context,"travel_goal_outside_native_plan_bound");return end
             end
@@ -247,6 +264,12 @@ handlers.travel=function(context,frame)
         if out then return out end
         if reply.readError then
             context.memory.lastRoutePlanError={error=reply.readError,goal=goal,at=context.state.now}
+            if not frame.planAnchor and reply.readError==OFF_GROUND_DESTINATION and number(frame.nearTried)<#NEAR_RING then
+                frame.nearTried=number(frame.nearTried)+1
+                frame.nearPoint=near_destination(frame,position(context),frame.nearTried)
+                frame.planGoal=nil
+                return tasks.await(context,"travel_trying_ground_near_destination")
+            end
             if frame.planAnchor then
                 frame.anchorTried=frame.anchorTried or {};frame.anchorTried[tostring(frame.planAnchor)]=true
                 frame.planGoal=nil;frame.planAnchor=nil
