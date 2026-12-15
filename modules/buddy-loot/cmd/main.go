@@ -13,6 +13,7 @@ import (
 
 	buddyloot "github.com/agent-wow/agent-wow/modules/buddy-loot"
 	lootv1 "github.com/agent-wow/agent-wow/modules/buddy-loot/api"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,6 +29,7 @@ func main() {
 	}
 }
 func run() error {
+	defer profiling.Serve()()
 	moduleSocket, sessionSocket := os.Getenv("AGENT_WOW_MODULE_SOCKET"), os.Getenv("AGENT_WOW_SESSION_SOCKET")
 	sessionID := os.Getenv("AGENT_WOW_SESSION_ID")
 	if moduleSocket == "" || sessionSocket == "" || sessionID == "" {

@@ -27,25 +27,30 @@ def goal(goal_id, params):
     # An empty filter would read the whole rewarded set every tick; a goal with
     # no targets (autoQuests) learns availability from the givers' offers.
     params.setdefault('queryCompletedQuests', bool(targets))
+    # Quest-giver marks need a client with buddy-quests.query_giver_statuses
+    # (PR 821); a goal turns them on with giverMarks=true.
+    params.setdefault('giverMarks', False)
     params.setdefault('lookupRewardItems', True)  # goal() always admits buddy-trade.lookup_items (#777).
     value = dict(id=goal_id, kind='journal_sync', params=params,
         allow=['buddy-actions.status', 'buddy-world.snapshot', 'buddy-quests.state', 'buddy-quests.discover',
                'buddy-quests.turn_in', 'buddy-quests.claim_reward', 'buddy-quests.offer', 'buddy-quests.accept',
-               'buddy-quests.completed_quests', 'buddy-quests.query_completed_quests',
+               'buddy-quests.completed_quests', 'buddy-quests.query_completed_quests', 'buddy-quests.query_giver_statuses',
                'buddy-quests.journal', 'buddy-actions.acquire_interaction', 'buddy-actions.travel_to',
                'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
                'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state',
                'buddy-quests.query_quest_poi', 'buddy-quests.quest_poi', 'buddy-actions.ground_layers',
                'buddy-trade.lookup_items', 'buddy-loot.state',
                'buddy-actions.acquire_movement', 'buddy-actions.release_movement',
-               'buddy-actions.send_party_message', 'buddy-actions.flightpath_reference'],
+               'buddy-actions.send_party_message', 'buddy-actions.flightpath_reference',
+               'buddy-quests.share_quest', 'buddy-quests.accept_shared'],
         observations=dict(
             world=dict(method='buddy-world.snapshot', params={}, select=['self', 'owner', 'nearbyPlayers', 'nearbyCreatures', 'lootableCorpses']),
             actions=dict(method='buddy-actions.status', params={}, select=['sessionId', 'selfGuid', 'position',
                 'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason',
                 'movementOwner']),
             quests=dict(method='buddy-quests.state', params={}, select=['sessionId', 'questLogKnown', 'questLogRevision',
-                'questLog', 'nearby', 'turnInOffer', 'lastReward', 'offer', 'lastAcceptance', 'actionInFlight']),
+                'questLog', 'nearby', 'turnInOffer', 'lastReward', 'offer', 'lastAcceptance', 'actionInFlight',
+                'sharedQuestsEnabled', 'pendingShare', 'lastSharedAcceptance', 'giverStatuses', 'giverStatusesSummary']),
             completed=dict(method='buddy-quests.completed_quests', params={'questIds': targets},
                 select=['sessionId', 'summary', 'questIds']),
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
@@ -54,6 +59,8 @@ def goal(goal_id, params):
             loot=dict(method='buddy-loot.state', params={}, select=['phase', 'lastCorpseGuid', 'recentItems', 'lastGather']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
     if not targets: del value['observations']['completed']
+    if params.get('vendorTrips') is True:  # K25: sell safe junk when bags run short (expedition vendor tasks).
+        value['allow'] += ['buddy-inventory.discover', 'buddy-inventory.sell', 'session.policy_service']
     return value
 
 
