@@ -177,6 +177,23 @@ class QuestingTests(unittest.TestCase):
             lead = self.rpc.events[0]['value']
             self.assertEqual((lead['entries'], lead['anchor']), ([6], dict(x=100, y=0, z=5)))
 
+    def test_an_objective_with_nothing_to_fight_waits_ten_minutes(self):
+        # Live 15 Dec: Hollin walked to quest 6's absent named target every
+        # minute or two; a trip that finds nothing now waits ten minutes.
+        self.auto_goal()
+        self.rpc.journal_targets = [dict(kind='ITEM', index=0, targetId=182, requiredCount=1, currentKnown=True, currentCount=0)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            deferred = lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:7') or {}
+            self.until(runner, lambda: deferred().get('attempts') == 1, limit=60)
+            self.assertIn(deferred()['reason'], ('objective_entries_unknown', 'objective_sources_unobserved'))  # The latter with #801.
+            real = time.time
+            with mock.patch.object(time, 'time', lambda: real() + 300):  # Past the 60 s cooldown.
+                for _ in range(20): runner.tick()
+                self.assertEqual(deferred()['attempts'], 1)
+            with mock.patch.object(time, 'time', lambda: real() + 700):
+                self.until(runner, lambda: deferred().get('attempts') == 2, limit=60)
+
     def test_auto_leader_takes_a_complete_quest_to_its_turn_in_area(self):
         self.auto_goal()
         self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
@@ -466,6 +483,19 @@ class QuestingTests(unittest.TestCase):
             self.rpc.pose.update(x=160, revision=str(int(self.rpc.pose['revision']) + 1))
             self.until(runner, lambda: self.rpc.pose['x'] == 100, limit=20, pause=0.1)
             self.assertEqual(len(self.rpc.events), 1)  # Same lead: not canceled or reissued.
+
+    def test_a_lead_is_ended_before_its_objective_defers(self):
+        # Live 15 Dec: the walk back into a lead's area failed, the objective
+        # deferred, and lead 618 stayed open while the leader went elsewhere.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            lead = self.rpc.events[0]['value']['id']
+            self.rpc.lead_phase = 'waiting_for_objective_area'
+            self.rpc.plan_error = 'rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = no ground route'
+            self.rpc.pose.update(x=160, revision=str(int(self.rpc.pose['revision']) + 1))
+            self.until(runner, lambda: 'quest_objective:7' in (runner.data['memory'].get('deferredQuests') or {}), limit=60, pause=0.1)
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
 
     def test_one_regroup_trip_per_sighting_then_a_distinct_phase(self):
         self.goal['params']['objectives'][0]['regroupSeconds'] = 1
