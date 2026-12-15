@@ -60,6 +60,9 @@ while true; do
   # Wait until the feed wants another body (after the hold) or the interval ends.
   while [ "$next" -lt 0 ]; do
     el=$(( $(date +%s) - onair_since ))
+    # The view on air ended (its body's client restarted, for example): move on now, not at the interval.
+    if [ -n "$onair" ] && ! kill -0 "$(cat "$STATE_DIR/views/$onair/live.pid" 2>/dev/null)" 2>/dev/null; then
+      log "$onair view ended"; rm -rf "${VIEW_ROOT:?}/$onair"; onair=""; next=$(pick "$current"); [ "$next" -ge 0 ] && break; fi
     if [ -n "$onair" ] && [ $el -ge "$HOLD_SECONDS" ]; then
       w=$(wanted); if [ "$w" -ge 0 ]; then next=$w; log "feed: $(name_of $w) ($(score_of "$(name_of $w)"))"; break; fi; fi
     if [ -z "$onair" ] || [ $el -ge "$ROTATE_SECONDS" ]; then
