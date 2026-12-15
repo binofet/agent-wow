@@ -1784,7 +1784,21 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
     patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
-    max_known_anchors=8}
+    max_known_anchors=8,
+    -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
+    -- every observed live hostile is a candidate, however far. Entries listed
+    -- here (mapId nil: any map), registered boss steps and registered boss
+    -- scripts are objectives, preferred over nearer plain trash while
+    -- frontier_prefer_objectives. Candidates within pack_yards of the chosen
+    -- one are its group: a refused advance skips the whole group. When the
+    -- walked route toward it enters a pullable creature's aggro range before
+    -- any clear advance, that observed creature is pulled from the anchor
+    -- first (frontier_pull_blockers).
+    objective_entries={
+        {entry=11480,mapId=429}, -- Dire Maul West pylon guard: Arcane Aberration
+        {entry=11483,mapId=429}, -- Dire Maul West pylon guard: Mana Remnant
+    },
+    frontier_prefer_objectives=true,frontier_pull_blockers=true}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -1968,6 +1982,14 @@ local function choose_target(plan,obs)
             if d<=plan.areaYards and (not bestd or d<bestd) then best,bestd=g,d end
         end
     end
+    -- An observed creature blocking the walk toward the frontier is pulled
+    -- from this anchor, wherever it stands.
+    if not best and plan.frontierPull then
+        local g=plan.frontierPull;local npc=(obs.targets or {})[g]
+        if alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+           npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) then return g end
+        plan.frontierPull=nil
+    end
     if not best then return nil,"no_observed_target_in_area" end
     return best
 end
@@ -2006,35 +2028,59 @@ local function patrol_safe_anchor(plan,obs,level)
     end
     return best and {x=best.x,y=best.y,z=best.z} or nil
 end
+-- An objective: an objective_entries row, a registered boss step or a
+-- registered boss script's boss, for this map.
+local function frontier_objective(npc,mapId)
+    local e=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or nil
+    if not e then return false end
+    for _,o in ipairs(type(M.plan_tuning.objective_entries)=="table" and M.plan_tuning.objective_entries or {}) do
+        if type(o)=="table" and o.entry==e and (o.mapId==nil or o.mapId==mapId) then return true end
+    end
+    local reg=M.boss_steps[e]
+    if type(reg)=="table" and (reg.mapId==nil or reg.mapId==mapId) then return true end
+    if encounter_commands and encounter_commands.boss_script_for and encounter_commands.boss_script_for(e,mapId) then return true end
+    return false
+end
+local function frontier_candidate(plan,obs,g,npc)
+    return alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+        npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
+end
+-- The frontier: the nearest observed live hostile, objectives first, then this
+-- floor before other floors (other floors only with advance_other_floors; the
+-- navmesh route decides whether a ramp or stair reaches it, and an unreachable
+-- one is skipped like any other refused advance). Returns its guid, position,
+-- whether it is on another floor, and its group (candidates within pack_yards).
 local function plan_frontier(plan,obs)
-    local T=M.plan_tuning;local best,bestd,bp
+    local T=M.plan_tuning;local best,bestr,bestd,bp
     for g,npc in pairs(obs.targets or {}) do
-        local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
-            npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
-        if p and math.abs(p.z-plan.anchor.z)<=T.advance_floor_yards then
-            local d=flat(p,plan.anchor)
-            if not bestd or d<bestd then best,bestd,bp=g,d,p end
+        local p=frontier_candidate(plan,obs,g,npc)
+        local same=p and math.abs(p.z-plan.anchor.z)<=T.advance_floor_yards
+        if p and (same or T.advance_other_floors==true) then
+            local r=same and 1 or 2
+            if T.frontier_prefer_objectives~=false and frontier_objective(npc,obs.mapId) then r=r-2 end
+            local d=same and flat(p,plan.anchor) or dist3(p,plan.anchor)
+            if not bestr or r<bestr or r==bestr and d<bestd then best,bestr,bestd,bp=g,r,d,p end
         end
     end
-    if best or T.advance_other_floors~=true then return best,bp end
-    -- This floor is clear: the nearest observed hostile on any other floor.
-    -- The navmesh route decides whether a ramp or stair reaches it; an
-    -- unreachable one is skipped like any other refused advance.
+    if not best then return end
+    local group={best}
     for g,npc in pairs(obs.targets or {}) do
-        local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
-            npc.engaged~=true and not plan.frontierSkipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
-        if p then
-            local d=dist3(p,plan.anchor)
-            if not bestd or d<bestd then best,bestd,bp=g,d,p end
-        end
+        local p=g~=best and frontier_candidate(plan,obs,g,npc)
+        if p and dist3(p,bp)<=T.pack_yards then group[#group+1]=g end
     end
-    return best,bp,best and true or nil
+    return best,bp,(bestr==0 or bestr==2) or nil,group
+end
+-- A creature the advance may pull first instead: observed, live, pullable.
+local function frontier_blocker(plan,obs,g)
+    local npc=g and (obs.targets or {})[g]
+    return npc and alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+        npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) and true or false
 end
 local function advance_clear(obs,level,q)
-    for _,other in pairs(obs.targets or {}) do
+    for g,other in pairs(obs.targets or {}) do
         local p=alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
         local r=p and floor_radius(p,plan_aggro(other,level)+M.plan_tuning.advance_clear_yards,q.z)
-        if r and flat(p,q)<r then return false end
+        if r and flat(p,q)<r then return false,g end
     end
     return true
 end
@@ -2046,12 +2092,15 @@ local function advance_along_route(plan,obs,points)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
-    local to,walked,prev,stop=nil,0,nil,nil
+    local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
     for i,q in ipairs(points) do
         if prev then walked=walked+dist3(prev,q) end
         if walked>T.advance_yards then stop="advance_yards";break end
         -- The start is where the tank already stands.
-        if i>1 and not advance_clear(obs,level,q) then stop="aggro_range";break end
+        if i>1 then
+            local clear,g=advance_clear(obs,level,q)
+            if not clear then stop="aggro_range";blocker=g;break end
+        end
         -- Never across, or into, an observed patrol's path.
         if i>1 and patrol_hit(obs,q,level) then stop="patrol_path";break end
         local blocked=false
@@ -2062,7 +2111,7 @@ local function advance_along_route(plan,obs,points)
         if i>1 and walked>=T.min_advance_yards and not blocked then to={x=q.x,y=q.y,z=q.z,walked=walked} end
         prev=q
     end
-    return to,stop
+    return to,stop,blocker
 end
 
 -- Firing points: the anchor itself when the target is in shot range, else ring
@@ -2267,7 +2316,7 @@ function plan_status(plan)
     return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
         unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
-        advances=plan.advances,advanceTo=plan.advanceTo,entry=plan.entry,script=plan.script,parentId=plan.parentId,
+        advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
 end
@@ -2335,13 +2384,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if p and to and near(p,to,T.home_yards) then
                 plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward})
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
-                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped={};plan.frontierSkipped={};plan.attempts={}
+                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped={};plan.frontierSkipped={};plan.attempts={};plan.frontierPull=nil
                 remember_anchor(plan,to)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
+                for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
             end
-            plan.advanceToward=nil
+            plan.advanceToward=nil;plan.advanceGroup=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" then
@@ -2682,12 +2732,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
         local target,reason=choose_target(plan,obs)
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
-            local toward,tp,other=plan_frontier(plan,obs)
+            local toward,tp,other,group=plan_frontier(plan,obs)
             if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
             -- Read the body's current position first: a route leg binds to
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}
-            plan.advanceToward=toward
+            plan.advanceToward=toward;plan.advanceGroup=group
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
@@ -2709,7 +2759,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local function advance_skipped(reason)
         plan_note(plan,{event="advance_skipped",towards=plan.advanceToward,reason=reason})
         if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
-        plan.advanceToward=nil;plan.current=nil;plan.stage="gather"
+        for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
+        plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
         return wait(reason)
     end
     if plan.stage=="advance_status" then
@@ -2737,9 +2788,16 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if not leg then return advance_skipped(why or "route_unavailable") end
         if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
-        local to,stop=advance_along_route(plan,obs,leg.plannedPoints)
+        local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
-            walked=to and to.walked,stop=stop,to=to and {x=to.x,y=to.y,z=to.z}})
+            walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
+        if not to and stop=="aggro_range" and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
+            -- The walk enters this observed creature's range before any clear
+            -- step: pull it from here as usual, then look again.
+            plan_note(plan,{event="frontier_blocked",towards=cur.targetGuid,blocker=blocker})
+            plan.frontierPull=blocker;plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
+            return wait("pulling_frontier_blocker")
+        end
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
         plan.current=nil
