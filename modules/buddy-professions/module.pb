@@ -903,7 +903,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ù3
+™4
 +modules/buddy-professions/professions.protowarcraftbuddy.professions.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto"P
 Skill
 skill_id (RskillId
@@ -926,7 +926,7 @@ castTimeMs.
 channel_duration_ms (RchannelDurationMs
 ready (Rready
 reason (	Rreason/
-metadata_provenance (	RmetadataProvenance"¸
+metadata_provenance (	RmetadataProvenance"Ø
 	Operation!
 operation_id (	RoperationId
 
@@ -984,7 +984,10 @@ targetGuid8
 source_bag, (R	sourceBag
 source_slot- (R
 sourceSlot6
-input_consumed_observed. (RinputConsumedObserved"©
+input_consumed_observed. (RinputConsumedObserved
+
+superseded/ (R
+superseded"©
 SkinningTargetA
 creature (2%.warcraftbuddy.world.v1.CreatureStateRcreature2
 fully_looted_observed (RfullyLootedObserved
