@@ -5,6 +5,7 @@ import (
 	"github.com/agent-wow/agent-wow/pkg/policyrecord"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/modules/discovery"
@@ -34,6 +35,7 @@ type Manager struct {
 	runner                                modrunner.Runner
 	logger                                *slog.Logger
 	slowPackets                           uint64
+	policyWakes                           atomic.Uint64 // server packets that wake an idle policy; see policy_wake.go
 	calls                                 callLog
 	policyRecord                          *policyrecord.Options // guarded by mu
 	policyAct                             *PolicyActOptions     // guarded by mu

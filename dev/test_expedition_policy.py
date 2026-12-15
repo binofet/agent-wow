@@ -307,6 +307,53 @@ class ExpeditionTests(unittest.TestCase):
         # One quest-list read: 701 is in the own log and ends here (icon 4); 702 is offered (icon 2).
         self.rpc.offer_quests = [dict(questId=701, icon=4, available=False), dict(questId=702, icon=2, available=True)]
 
+    def test_leader_near_distance_is_a_goal_parameter(self):
+        self.member_with_leader_at(150)  # 140 yards: beyond the default 45.
+        self.goal['params']['leaderNearYards'] = 200
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def test_auto_member_reads_givers_only_while_its_leader_is_near(self):
+        # Live 14 Dec: members kept re-reading abbey givers 130 yards behind
+        # their leader, holding movement instead of following.
+        leader = self.member_with_leader_at(300)
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.count('buddy-quests.offer'), 0)  # Leader 290 yards off: follow, don't read.
+            leader['x'] = 20
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def test_a_follower_finds_its_leader_as_its_follow_owner(self):
+        # Live 14 Dec: buddy-world reports a follower's leader as world.owner,
+        # never in nearbyPlayers; the members read no giver at all.
+        leader = self.member_with_leader_at(20)
+        leader['as'] = 'owner'
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def member_with_leader_at(self, x):
+        self.auto_goal()
+        self.goal['allow'].append('buddy-party.state')
+        self.goal['observations']['party'] = dict(method='buddy-party.state', params={}, select=['sessionId', 'group'])
+        self.goal['observations']['world']['select'] = ['self', 'owner', 'nearbyPlayers']
+        leader = {'x': x, 'as': 'nearbyPlayers'}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            if method == 'buddy-party.state':
+                return dict(sessionId=self.rpc.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid='88',
+                    members=[dict(guid='88', online=True), dict(guid=self.rpc.guid, self=True, online=True)]))
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                row = dict(guid='88', present=True, positionKnown=True, x=leader['x'], y=0, z=5)
+                if leader['as'] == 'owner': value['owner'], value['nearbyPlayers'] = row, []
+                else: value['nearbyPlayers'] = [row]
+            return value
+        self.rpc.call = fake
+        return leader
+
     def test_auto_member_reads_nearby_giver_hands_in_then_accepts_like_a_player(self):
         self.auto_goal()
         with host.Store(self.folder) as store:
@@ -323,8 +370,29 @@ class ExpeditionTests(unittest.TestCase):
             self.assertEqual(self.count('buddy-actions.travel_to'), 0)  # Beside the giver: no walk.
             self.assertFalse(runner.data['done'])
 
+    def test_configured_hand_in_also_looks_up_offered_reward_items(self):
+        # Live 14 Dec: a hand-written goal deferred quests 18 and 21 forever with
+        # reward_choice_requires_selection; only auto mode read the templates.
+        self.goal['allow'].append('buddy-trade.lookup_items'); self.goal['params']['lookupRewardItems'] = True
+        self.reward_templates()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
+            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))
+
     def test_auto_member_looks_up_offered_reward_items_and_chooses_by_class(self):
         self.auto_goal()
+        self.reward_templates()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            lookup = next(p for name, p in self.rpc.calls if name == 'buddy-trade.lookup_items')
+            self.assertEqual(sorted(lookup['itemIds']), [80, 6070])
+            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
+            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
+
+    def reward_templates(self):
         self.rpc.choices = [dict(itemId=80, count=1), dict(index=1, itemId=6070, count=1)]
         templates = {80: dict(itemId=80, available=True, name='Shoes', itemClass=4, subclass=1, inventoryType=8, quality=1,
                               itemLevel=5, buyPrice=36, sellPrice=7, armor=7, allowableClass=4294967295,
@@ -342,13 +410,6 @@ class ExpeditionTests(unittest.TestCase):
                 value['self'].update(classKnown=True, classId=4, levelKnown=True, level=2, raceKnown=True, raceId=1)
             return value
         self.rpc.call = fake
-        with host.Store(self.folder) as store:
-            runner = self.runner(store)
-            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
-            lookup = next(p for name, p in self.rpc.calls if name == 'buddy-trade.lookup_items')
-            self.assertEqual(sorted(lookup['itemIds']), [80, 6070])
-            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
-            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
 
     def test_party_pause_holds_after_a_confirmed_pickup_then_resumes(self):
         self.configured_pickup_goal(); self.goal['params']['partyPauseSeconds'] = 30

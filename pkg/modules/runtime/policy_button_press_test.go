@@ -225,7 +225,7 @@ func TestEncounterDefendsWithEarlierUnknownSpell(t *testing.T) {
 				return nil
 			}
 			first, out := mountEncounterStep(t, m, p)
-			if first == nil || first.Outcome != behavior.ActionUnknown || first.Payload["capability"] != "fear_break" {
+			if first == nil || first.Outcome != behavior.ActionUnknown || first.Payload["capability"] != "cast_spell" || first.Payload["spell_id"] != uint32(59752) {
 				t.Fatal("canonical Lua did not enter the original press", first, out)
 			}
 			// A later threat needs defense even though the old press remains unanswered.
