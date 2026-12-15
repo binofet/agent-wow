@@ -191,7 +191,7 @@ func (s *Session) reloadGuarded(ctx context.Context, source, expectedRevision st
 		s.mu.Unlock()
 	}()
 
-	window, cancel := context.WithTimeout(ctx, sessionCatchupLimit)
+	window, cancel := context.WithTimeout(ctx, sessionCatchupLimit())
 	defer cancel()
 	if !recovering {
 		ctx = window
