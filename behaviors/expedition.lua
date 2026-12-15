@@ -249,6 +249,12 @@ handlers.travel=function(context,frame)
             local p=position(context)
             if not equal(p.mapId or 0,frame.data.mapId or 0) then travel_blocked(context,"travel_map_change_required");return end
             if distance(p,frame.data)<=3 then tasks.pop(context,{status="arrived"});return end
+            -- Ground beside an off-ground destination can sit a yard above
+            -- its sample; standing on the verified ring point is arrival.
+            local n=frame.nearPoint
+            if n and math.sqrt((number(p.x)-n.x)^2+(number(p.y)-n.y)^2)<=1.5 and math.abs(number(p.z)-n.z)<=4 then
+                tasks.pop(context,{status="arrived"});return
+            end
             if number(frame.legs)>=32 then travel_blocked(context,"travel_leg_budget");return end
             frame.planGoal=frame.nearPoint or frame.data;frame.planAnchor=nil
             if not frame.nearPoint and distance(p,frame.data)>=1200 then
@@ -419,10 +425,16 @@ local function locate(context,frame)
         return nil,defer_child(context,frame,"giver_reference_unknown")
     end
     if not p or not equal(p.mapId or 0,to.mapId or 0) then return nil,defer_child(context,frame,"giver_map_or_position_unknown") end
-    if distance(p,to)>3 then
+    -- Within the interaction bound of an observed giver (ground beside an
+    -- off-ground spot), refresh discovery instead of travelling; travel on
+    -- only if a fresh observation says it cannot be reached from here.
+    local fresh=frame.discoveryAt and context.state.now-frame.discoveryAt<=10
+    local reachable=near and distance(p,to)<=4 and (near.canInteract or not fresh)
+    if distance(p,to)>3 and not reachable then
         tasks.push(context,"travel",{mapId=to.mapId or 0,x=to.x,y=to.y,z=to.z});return nil,nil
     end
-    if not frame.discoveryAt or context.state.now-frame.discoveryAt>=30 or frame.waiting then
+    if not frame.discoveryAt or context.state.now-frame.discoveryAt>=30 or frame.waiting
+       or (reachable and not fresh) then
         local _,out=tasks.call(context,frame,"buddy-quests.discover",{},"discovering_actual_giver")
         if out then return nil,out end
         frame.discoveryAt=context.state.now

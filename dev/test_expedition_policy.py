@@ -569,6 +569,10 @@ class ExpeditionTests(unittest.TestCase):
             if method=='buddy-actions.plan_route_leg' and params['x']==40 and params.get('y',0)==0:
                 self.rpc.calls.append((method,copy.deepcopy(params)))
                 raise host.Error(self.OFF_GROUND)
+            if method=='buddy-actions.plan_route_leg':
+                # The walkable ground beside the giver sits higher than its
+                # recorded spot (live: 1-2 yd), so the ring point is >3 yd away in 3D.
+                params=dict(params,z=params.get('z',0)+2.5)
             return original(method,params,timeout)
         self.rpc.call=call
         with host.Store(self.folder) as store:
