@@ -116,16 +116,46 @@ func TestUnansweredReleaseAdmitsAnOpenOnAnotherCorpseAndKeepsItsOwnReceipt(t *te
 	}
 }
 
-func TestUncertainMutationStillHoldsLaterOpens(t *testing.T) {
-	s, f, r, _ := unansweredReleaseRig(t)
-	s.cleanup.safeToContinue = false
+// An uncertain item take no longer holds opens on other sources: the realm
+// handles the earlier take before the later open, and that open releases the
+// old loot first. The take keeps its own receipt and its item ID stays in
+// permanent push isolation.
+func TestUncertainItemTakeAdmitsAnOpenOnAnotherCorpse(t *testing.T) {
+	s, f, r := exactCorpseRig(t)
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	if _, err := s.OpenCorpse(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	emit(s, opcode.SMSGLootResponse, windowPacket(corpseGUID, 0, lootItem{slot: 2, id: 42, count: 1}))
+	if _, err := s.TakeSlot(context.Background(), windowTakeRequest(t, s, true)); err != nil {
+		t.Fatal(err)
+	}
+	// No removal or push ever arrives. Lua closes, then retires the release.
+	close := &lootv1.CloseCorpseRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, CorpseGuid: r.CorpseGuid}
+	if _, err := s.CloseCorpse(context.Background(), close); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(3 * time.Second)
+	close.RetireUnconfirmed = true
+	if _, err := s.CloseCorpse(context.Background(), close); err != nil {
+		t.Fatal(err)
+	}
+	s.Tick(context.Background())
+	if got := current(t, s); got.Phase != "loot_mutation_unconfirmed" || s.token != "" {
+		t.Fatal("fixture must hold an uncertain item take", got)
+	}
 	next := proto.Clone(f.world.LootableCorpses[0]).(*worldv1.CreatureState)
 	next.Guid = corpseGUID + 1
 	f.world.LootableCorpses = append(f.world.LootableCorpses, next)
-	before := len(f.packets)
-	if _, err := s.OpenCorpse(context.Background(), &lootv1.OpenCorpseRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, CorpseGuid: next.Guid, RequestId: "next-corpse",
-		ExpectedPositionRevision: 1, ExpectedCorpseRevision: 1, ExpectedInventoryRevision: f.world.InventoryRevision}); status.Code(err) != codes.FailedPrecondition || len(f.packets) != before || f.leaseOwner != "" {
-		t.Fatal("this change is scoped to unanswered releases; an uncertain mutation keeps its hold", err, f.packets)
+	op, err := s.OpenCorpse(context.Background(), &lootv1.OpenCorpseRequest{SessionId: r.SessionId, SelfGuid: r.SelfGuid, CorpseGuid: next.Guid, RequestId: "next-corpse",
+		ExpectedPositionRevision: 1, ExpectedCorpseRevision: 1, ExpectedInventoryRevision: f.world.InventoryRevision})
+	if err != nil || !op.OpeningTransportWritten {
+		t.Fatal("an open on another corpse was refused behind the uncertain take", err, op)
+	}
+	old, _ := s.OpenCorpse(context.Background(), r)
+	if !old.Terminal || old.Phase != "mutation_unconfirmed_superseded" || !s.unconfirmedItems[42] || !s.retired[corpseGUID] {
+		t.Fatal("the uncertain take lost its own receipt or push isolation", old, s.unconfirmedItems)
 	}
 }
 
