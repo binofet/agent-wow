@@ -40,7 +40,8 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.leader or self.guid,
-                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]))
+                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]
+                        + [dict(guid=g, online=True) for g in getattr(self, 'extra_members', [])]))
         if method == 'buddy-world.snapshot':
             value = super().call(method, params, timeout)
             # The follower stays behind: visible only until the leader leaves x < 50.
@@ -152,6 +153,29 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (100, 0))
             for _ in range(3): runner.tick()
             self.assertEqual(len([m for m, _ in self.rpc.calls if m == 'buddy-quests.query_quest_poi']), 1)  # Once.
+
+    def test_auto_leader_leads_what_two_members_need_before_its_own_quest(self):
+        # Live 15 Dec: Hollin's own quest 6 (no member holds it) won every
+        # retry over quest 18, which all four members needed.
+        self.auto_goal(); self.rpc.extra_members = ['89']
+        need = ['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299']
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=need),
+                                   dict(senderGuid='89', sequence='2', ageMs=1000, fields=need)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['entries'], lead['anchor']), ([299], dict(x=150, y=0, z=5)))
+
+    def test_auto_leader_leads_its_own_quest_before_one_members_need(self):
+        self.auto_goal()
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,
+                                        fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['entries'], lead['anchor']), ([6], dict(x=100, y=0, z=5)))
 
     def test_auto_leader_takes_a_complete_quest_to_its_turn_in_area(self):
         self.auto_goal()
