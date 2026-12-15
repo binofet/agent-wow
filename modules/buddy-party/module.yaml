@@ -14,6 +14,8 @@ rpc:
   invite: /warcraftbuddy.party.v1.BuddyParty/Invite
   leave: /warcraftbuddy.party.v1.BuddyParty/Leave
   refresh_raid_targets: /warcraftbuddy.party.v1.BuddyParty/RefreshRaidTargets
+  start_ready_check: /warcraftbuddy.party.v1.BuddyParty/StartReadyCheck
+  answer_ready_check: /warcraftbuddy.party.v1.BuddyParty/AnswerReadyCheck
 packets:
   SMSG_GROUP_INVITE: /warcraftbuddy.party.v1.BuddyParty/OnPacket
   SMSG_GROUP_LIST: /warcraftbuddy.party.v1.BuddyParty/OnPacket
@@ -22,8 +24,13 @@ packets:
   SMSG_GROUP_UNINVITE: /warcraftbuddy.party.v1.BuddyParty/OnPacket
   SMSG_PARTY_COMMAND_RESULT: /warcraftbuddy.party.v1.BuddyParty/OnPacket
   MSG_RAID_TARGET_UPDATE: /warcraftbuddy.party.v1.BuddyParty/OnPacket
+  MSG_RAID_READY_CHECK: /warcraftbuddy.party.v1.BuddyParty/OnPacket
+  MSG_RAID_READY_CHECK_CONFIRM: /warcraftbuddy.party.v1.BuddyParty/OnPacket
+  MSG_RAID_READY_CHECK_FINISHED: /warcraftbuddy.party.v1.BuddyParty/OnPacket
 
 script_api:
   state: {effect: read}
   invite: {effect: mutation, description: Send an explicit normal party invitation; transport write does not prove acceptance or membership}
   refresh_raid_targets: {effect: query, description: Request the actual server raid target list without assigning icons}
+  start_ready_check: {effect: mutation, description: "Start a party ready check (sessionId, requestId). The server ignores it unless you are leader or assistant; a written packet is not a started check. Read state.readyCheck.sequence."}
+  answer_ready_check: {effect: mutation, description: "Answer the active observed ready check (sessionId, requestId, ready, optional checkSequence). Fails with no active observed check. Only leaders and assistants receive members' answers in state.readyCheck.members."}

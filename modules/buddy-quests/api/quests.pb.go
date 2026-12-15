@@ -732,8 +732,14 @@ type StateResponse struct {
 	QuestShares []*QuestShareReceipt `protobuf:"bytes,19,rep,name=quest_shares,json=questShares,proto3" json:"quest_shares,omitempty"`
 	// MSG_QUEST_PUSH_RESULT frames received before any share_quest write.
 	UnattributedPushResults uint64 `protobuf:"varint,20,opt,name=unattributed_push_results,json=unattributedPushResults,proto3" json:"unattributed_push_results,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Summary of the server-reported rewarded quest set; ids are read with
+	// CompletedQuests so a large set never enters every state reply.
+	CompletedQuests *CompletedQuestsSummary `protobuf:"bytes,21,opt,name=completed_quests,json=completedQuests,proto3" json:"completed_quests,omitempty"`
+	// Summary of cached quest map POI replies; blocks are read with QuestPoi so
+	// map polygons never enter every state reply.
+	QuestPoi      *QuestPoiSummary `protobuf:"bytes,22,opt,name=quest_poi,json=questPoi,proto3" json:"quest_poi,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StateResponse) Reset() {
@@ -904,6 +910,20 @@ func (x *StateResponse) GetUnattributedPushResults() uint64 {
 		return x.UnattributedPushResults
 	}
 	return 0
+}
+
+func (x *StateResponse) GetCompletedQuests() *CompletedQuestsSummary {
+	if x != nil {
+		return x.CompletedQuests
+	}
+	return nil
+}
+
+func (x *StateResponse) GetQuestPoi() *QuestPoiSummary {
+	if x != nil {
+		return x.QuestPoi
+	}
+	return nil
 }
 
 // Fixed client area triggers: Fargodeep quest62/88 and Jasperlode quest76/87.
@@ -2871,6 +2891,1145 @@ func (x *OperationResult) GetState() *StateResponse {
 	return nil
 }
 
+// One query_completed_quests press: CMSG_QUERY_QUESTS_COMPLETED (empty).
+type QueryCompletedQuestsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId     string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryCompletedQuestsRequest) Reset() {
+	*x = QueryCompletedQuestsRequest{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryCompletedQuestsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryCompletedQuestsRequest) ProtoMessage() {}
+
+func (x *QueryCompletedQuestsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryCompletedQuestsRequest.ProtoReflect.Descriptor instead.
+func (*QueryCompletedQuestsRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *QueryCompletedQuestsRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *QueryCompletedQuestsRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+type CompletedQuestsQuery struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Local press order within this body's session.
+	Sequence         uint64 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	TransportWritten bool   `protobuf:"varint,3,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	// The write returned an error; whether the server received it is unknown.
+	WriteUnconfirmed bool   `protobuf:"varint,4,opt,name=write_unconfirmed,json=writeUnconfirmed,proto3" json:"write_unconfirmed,omitempty"`
+	Failure          string `protobuf:"bytes,5,opt,name=failure,proto3" json:"failure,omitempty"`
+	// A full SMSG_QUERY_QUESTS_COMPLETED_RESPONSE arrived after this press's
+	// write began and before any later press's write began. The frame carries
+	// no request identity.
+	ResponseReceived bool `protobuf:"varint,6,opt,name=response_received,json=responseReceived,proto3" json:"response_received,omitempty"`
+	// A later press's write began; no further response attaches here.
+	Superseded    bool `protobuf:"varint,7,opt,name=superseded,proto3" json:"superseded,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletedQuestsQuery) Reset() {
+	*x = CompletedQuestsQuery{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletedQuestsQuery) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletedQuestsQuery) ProtoMessage() {}
+
+func (x *CompletedQuestsQuery) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletedQuestsQuery.ProtoReflect.Descriptor instead.
+func (*CompletedQuestsQuery) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *CompletedQuestsQuery) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *CompletedQuestsQuery) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *CompletedQuestsQuery) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *CompletedQuestsQuery) GetWriteUnconfirmed() bool {
+	if x != nil {
+		return x.WriteUnconfirmed
+	}
+	return false
+}
+
+func (x *CompletedQuestsQuery) GetFailure() string {
+	if x != nil {
+		return x.Failure
+	}
+	return ""
+}
+
+func (x *CompletedQuestsQuery) GetResponseReceived() bool {
+	if x != nil {
+		return x.ResponseReceived
+	}
+	return false
+}
+
+func (x *CompletedQuestsQuery) GetSuperseded() bool {
+	if x != nil {
+		return x.Superseded
+	}
+	return false
+}
+
+// Factual observation of AzerothCore Player::m_RewardedQuests for this body:
+// the last full SMSG_QUERY_QUESTS_COMPLETED_RESPONSE ([uint32 count][uint32
+// quest id x count]) plus quest ids this client later saw rewarded in its own
+// SMSG_QUESTGIVER_QUEST_COMPLETE. A server-side removal (for example a GM
+// quest reset) is only seen by a new query. The rewarded set also contains
+// repeatable and daily quests.
+type CompletedQuestsSummary struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A full server list has been received in this session.
+	Known bool `protobuf:"varint,1,opt,name=known,proto3" json:"known,omitempty"`
+	// Increments whenever the observed set or a query receipt changes.
+	Revision uint64 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Local receipt time of the last full server list, 0 before any.
+	ReceivedUnixMs uint64 `protobuf:"varint,3,opt,name=received_unix_ms,json=receivedUnixMs,proto3" json:"received_unix_ms,omitempty"`
+	// Ids currently in the observed set.
+	Count uint32 `protobuf:"varint,4,opt,name=count,proto3" json:"count,omitempty"`
+	// Ids added from own reward receipts since the last full list (or before
+	// any list).
+	ObservedRewardCount uint32 `protobuf:"varint,5,opt,name=observed_reward_count,json=observedRewardCount,proto3" json:"observed_reward_count,omitempty"`
+	// The server list held more ids than this module keeps (65536).
+	Truncated bool `protobuf:"varint,6,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	// The press whose write began most recently.
+	LastQuery     *CompletedQuestsQuery `protobuf:"bytes,7,opt,name=last_query,json=lastQuery,proto3" json:"last_query,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletedQuestsSummary) Reset() {
+	*x = CompletedQuestsSummary{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletedQuestsSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletedQuestsSummary) ProtoMessage() {}
+
+func (x *CompletedQuestsSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletedQuestsSummary.ProtoReflect.Descriptor instead.
+func (*CompletedQuestsSummary) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *CompletedQuestsSummary) GetKnown() bool {
+	if x != nil {
+		return x.Known
+	}
+	return false
+}
+
+func (x *CompletedQuestsSummary) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *CompletedQuestsSummary) GetReceivedUnixMs() uint64 {
+	if x != nil {
+		return x.ReceivedUnixMs
+	}
+	return 0
+}
+
+func (x *CompletedQuestsSummary) GetCount() uint32 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
+func (x *CompletedQuestsSummary) GetObservedRewardCount() uint32 {
+	if x != nil {
+		return x.ObservedRewardCount
+	}
+	return 0
+}
+
+func (x *CompletedQuestsSummary) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+func (x *CompletedQuestsSummary) GetLastQuery() *CompletedQuestsQuery {
+	if x != nil {
+		return x.LastQuery
+	}
+	return nil
+}
+
+type QueryCompletedQuestsResult struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	TransportWritten bool                   `protobuf:"varint,1,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	// The full server list arrived during the bounded wait.
+	ServerResponseReceived bool                    `protobuf:"varint,2,opt,name=server_response_received,json=serverResponseReceived,proto3" json:"server_response_received,omitempty"`
+	Receipt                *CompletedQuestsQuery   `protobuf:"bytes,3,opt,name=receipt,proto3" json:"receipt,omitempty"`
+	CompletedQuests        *CompletedQuestsSummary `protobuf:"bytes,4,opt,name=completed_quests,json=completedQuests,proto3" json:"completed_quests,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *QueryCompletedQuestsResult) Reset() {
+	*x = QueryCompletedQuestsResult{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryCompletedQuestsResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryCompletedQuestsResult) ProtoMessage() {}
+
+func (x *QueryCompletedQuestsResult) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryCompletedQuestsResult.ProtoReflect.Descriptor instead.
+func (*QueryCompletedQuestsResult) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *QueryCompletedQuestsResult) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *QueryCompletedQuestsResult) GetServerResponseReceived() bool {
+	if x != nil {
+		return x.ServerResponseReceived
+	}
+	return false
+}
+
+func (x *QueryCompletedQuestsResult) GetReceipt() *CompletedQuestsQuery {
+	if x != nil {
+		return x.Receipt
+	}
+	return nil
+}
+
+func (x *QueryCompletedQuestsResult) GetCompletedQuests() *CompletedQuestsSummary {
+	if x != nil {
+		return x.CompletedQuests
+	}
+	return nil
+}
+
+// Membership read. quest_ids (at most 64) filters the reply; empty returns
+// the whole observed set.
+type CompletedQuestsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	QuestIds      []uint32               `protobuf:"varint,1,rep,packed,name=quest_ids,json=questIds,proto3" json:"quest_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletedQuestsRequest) Reset() {
+	*x = CompletedQuestsRequest{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletedQuestsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletedQuestsRequest) ProtoMessage() {}
+
+func (x *CompletedQuestsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletedQuestsRequest.ProtoReflect.Descriptor instead.
+func (*CompletedQuestsRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *CompletedQuestsRequest) GetQuestIds() []uint32 {
+	if x != nil {
+		return x.QuestIds
+	}
+	return nil
+}
+
+type CompletedQuestsResponse struct {
+	state     protoimpl.MessageState  `protogen:"open.v1"`
+	SessionId string                  `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Summary   *CompletedQuestsSummary `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
+	// Ascending observed rewarded ids (the requested ones that are in the set).
+	QuestIds      []uint32 `protobuf:"varint,3,rep,packed,name=quest_ids,json=questIds,proto3" json:"quest_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CompletedQuestsResponse) Reset() {
+	*x = CompletedQuestsResponse{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CompletedQuestsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CompletedQuestsResponse) ProtoMessage() {}
+
+func (x *CompletedQuestsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CompletedQuestsResponse.ProtoReflect.Descriptor instead.
+func (*CompletedQuestsResponse) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *CompletedQuestsResponse) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *CompletedQuestsResponse) GetSummary() *CompletedQuestsSummary {
+	if x != nil {
+		return x.Summary
+	}
+	return nil
+}
+
+func (x *CompletedQuestsResponse) GetQuestIds() []uint32 {
+	if x != nil {
+		return x.QuestIds
+	}
+	return nil
+}
+
+// One query_quest_poi press: CMSG_QUEST_POI_QUERY [uint32 count][uint32
+// quest id x count]. AzerothCore ignores a request with more than 25
+// (MAX_QUEST_LOG_SIZE) ids, so at most 25 nonzero unique ids are accepted.
+type QueryQuestPoiRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId     string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	QuestIds      []uint32               `protobuf:"varint,3,rep,packed,name=quest_ids,json=questIds,proto3" json:"quest_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueryQuestPoiRequest) Reset() {
+	*x = QueryQuestPoiRequest{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryQuestPoiRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryQuestPoiRequest) ProtoMessage() {}
+
+func (x *QueryQuestPoiRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryQuestPoiRequest.ProtoReflect.Descriptor instead.
+func (*QueryQuestPoiRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *QueryQuestPoiRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *QueryQuestPoiRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *QueryQuestPoiRequest) GetQuestIds() []uint32 {
+	if x != nil {
+		return x.QuestIds
+	}
+	return nil
+}
+
+type QuestPoiQuery struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Local press order within this body's session.
+	Sequence uint64 `protobuf:"varint,2,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	// The ids written, in request order.
+	QuestIds         []uint32 `protobuf:"varint,3,rep,packed,name=quest_ids,json=questIds,proto3" json:"quest_ids,omitempty"`
+	TransportWritten bool     `protobuf:"varint,4,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	// The write returned an error; whether the server received it is unknown.
+	WriteUnconfirmed bool   `protobuf:"varint,5,opt,name=write_unconfirmed,json=writeUnconfirmed,proto3" json:"write_unconfirmed,omitempty"`
+	Failure          string `protobuf:"bytes,6,opt,name=failure,proto3" json:"failure,omitempty"`
+	// A SMSG_QUEST_POI_QUERY_RESPONSE covering exactly this press's quest ids
+	// arrived after this press's write began and before any later press's write
+	// began. The frame carries no request identity.
+	ResponseReceived bool `protobuf:"varint,7,opt,name=response_received,json=responseReceived,proto3" json:"response_received,omitempty"`
+	// A later press's write began; no further response attaches here.
+	Superseded    bool `protobuf:"varint,8,opt,name=superseded,proto3" json:"superseded,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuestPoiQuery) Reset() {
+	*x = QuestPoiQuery{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoiQuery) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoiQuery) ProtoMessage() {}
+
+func (x *QuestPoiQuery) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoiQuery.ProtoReflect.Descriptor instead.
+func (*QuestPoiQuery) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *QuestPoiQuery) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *QuestPoiQuery) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *QuestPoiQuery) GetQuestIds() []uint32 {
+	if x != nil {
+		return x.QuestIds
+	}
+	return nil
+}
+
+func (x *QuestPoiQuery) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *QuestPoiQuery) GetWriteUnconfirmed() bool {
+	if x != nil {
+		return x.WriteUnconfirmed
+	}
+	return false
+}
+
+func (x *QuestPoiQuery) GetFailure() string {
+	if x != nil {
+		return x.Failure
+	}
+	return ""
+}
+
+func (x *QuestPoiQuery) GetResponseReceived() bool {
+	if x != nil {
+		return x.ResponseReceived
+	}
+	return false
+}
+
+func (x *QuestPoiQuery) GetSuperseded() bool {
+	if x != nil {
+		return x.Superseded
+	}
+	return false
+}
+
+type QuestPoiSummary struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Quests currently cached (at most 128; the least recently answered quest
+	// is evicted first).
+	KnownQuests uint32 `protobuf:"varint,1,opt,name=known_quests,json=knownQuests,proto3" json:"known_quests,omitempty"`
+	// Increments whenever the cache or a query receipt changes.
+	Revision uint64 `protobuf:"varint,2,opt,name=revision,proto3" json:"revision,omitempty"`
+	// Local receipt time of the last well-formed response, 0 before any.
+	ReceivedUnixMs uint64 `protobuf:"varint,3,opt,name=received_unix_ms,json=receivedUnixMs,proto3" json:"received_unix_ms,omitempty"`
+	// Well-formed responses applied in this session.
+	Responses uint64 `protobuf:"varint,4,opt,name=responses,proto3" json:"responses,omitempty"`
+	// Cached quests dropped to stay within the bound.
+	EvictedQuests uint64 `protobuf:"varint,5,opt,name=evicted_quests,json=evictedQuests,proto3" json:"evicted_quests,omitempty"`
+	// The press whose write began most recently.
+	LastQuery     *QuestPoiQuery `protobuf:"bytes,6,opt,name=last_query,json=lastQuery,proto3" json:"last_query,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuestPoiSummary) Reset() {
+	*x = QuestPoiSummary{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoiSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoiSummary) ProtoMessage() {}
+
+func (x *QuestPoiSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoiSummary.ProtoReflect.Descriptor instead.
+func (*QuestPoiSummary) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *QuestPoiSummary) GetKnownQuests() uint32 {
+	if x != nil {
+		return x.KnownQuests
+	}
+	return 0
+}
+
+func (x *QuestPoiSummary) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *QuestPoiSummary) GetReceivedUnixMs() uint64 {
+	if x != nil {
+		return x.ReceivedUnixMs
+	}
+	return 0
+}
+
+func (x *QuestPoiSummary) GetResponses() uint64 {
+	if x != nil {
+		return x.Responses
+	}
+	return 0
+}
+
+func (x *QuestPoiSummary) GetEvictedQuests() uint64 {
+	if x != nil {
+		return x.EvictedQuests
+	}
+	return 0
+}
+
+func (x *QuestPoiSummary) GetLastQuery() *QuestPoiQuery {
+	if x != nil {
+		return x.LastQuery
+	}
+	return nil
+}
+
+type QuestPoiPoint struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// World coordinates as sent (int32), on the block's map. No z is sent.
+	X             int32 `protobuf:"varint,1,opt,name=x,proto3" json:"x,omitempty"`
+	Y             int32 `protobuf:"varint,2,opt,name=y,proto3" json:"y,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuestPoiPoint) Reset() {
+	*x = QuestPoiPoint{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoiPoint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoiPoint) ProtoMessage() {}
+
+func (x *QuestPoiPoint) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoiPoint.ProtoReflect.Descriptor instead.
+func (*QuestPoiPoint) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *QuestPoiPoint) GetX() int32 {
+	if x != nil {
+		return x.X
+	}
+	return 0
+}
+
+func (x *QuestPoiPoint) GetY() int32 {
+	if x != nil {
+		return x.Y
+	}
+	return 0
+}
+
+// One quest_poi row as AzerothCore WorldSession::HandleQuestPOIQuery sends it.
+type QuestPoiBlock struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// quest_poi.id: the block's index within its quest.
+	Id uint32 `protobuf:"varint,1,opt,name=id,proto3" json:"id,omitempty"`
+	// quest_poi.ObjectiveIndex: the quest objective this area belongs to; -1 is
+	// the turn-in location.
+	ObjectiveIndex int32  `protobuf:"varint,2,opt,name=objective_index,json=objectiveIndex,proto3" json:"objective_index,omitempty"`
+	MapId          uint32 `protobuf:"varint,3,opt,name=map_id,json=mapId,proto3" json:"map_id,omitempty"`
+	// quest_poi.WorldMapAreaId (a WorldMapArea.dbc id, not an AreaTable id).
+	AreaId uint32 `protobuf:"varint,4,opt,name=area_id,json=areaId,proto3" json:"area_id,omitempty"`
+	// quest_poi.Floor.
+	Floor uint32 `protobuf:"varint,5,opt,name=floor,proto3" json:"floor,omitempty"`
+	// quest_poi.Priority (sent as "unk3").
+	Priority uint32 `protobuf:"varint,6,opt,name=priority,proto3" json:"priority,omitempty"`
+	// quest_poi.Flags (sent as "unk4").
+	Flags uint32 `protobuf:"varint,7,opt,name=flags,proto3" json:"flags,omitempty"`
+	// Polygon vertices in quest_poi_points Idx2 order, at most 64 kept.
+	Points []*QuestPoiPoint `protobuf:"bytes,8,rep,name=points,proto3" json:"points,omitempty"`
+	// Points the server sent for this block.
+	PointCount      uint32 `protobuf:"varint,9,opt,name=point_count,json=pointCount,proto3" json:"point_count,omitempty"`
+	PointsTruncated bool   `protobuf:"varint,10,opt,name=points_truncated,json=pointsTruncated,proto3" json:"points_truncated,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *QuestPoiBlock) Reset() {
+	*x = QuestPoiBlock{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoiBlock) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoiBlock) ProtoMessage() {}
+
+func (x *QuestPoiBlock) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoiBlock.ProtoReflect.Descriptor instead.
+func (*QuestPoiBlock) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *QuestPoiBlock) GetId() uint32 {
+	if x != nil {
+		return x.Id
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetObjectiveIndex() int32 {
+	if x != nil {
+		return x.ObjectiveIndex
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetMapId() uint32 {
+	if x != nil {
+		return x.MapId
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetAreaId() uint32 {
+	if x != nil {
+		return x.AreaId
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetFloor() uint32 {
+	if x != nil {
+		return x.Floor
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetPriority() uint32 {
+	if x != nil {
+		return x.Priority
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetFlags() uint32 {
+	if x != nil {
+		return x.Flags
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetPoints() []*QuestPoiPoint {
+	if x != nil {
+		return x.Points
+	}
+	return nil
+}
+
+func (x *QuestPoiBlock) GetPointCount() uint32 {
+	if x != nil {
+		return x.PointCount
+	}
+	return 0
+}
+
+func (x *QuestPoiBlock) GetPointsTruncated() bool {
+	if x != nil {
+		return x.PointsTruncated
+	}
+	return false
+}
+
+type QuestPoi struct {
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	QuestId uint32                 `protobuf:"varint,1,opt,name=quest_id,json=questId,proto3" json:"quest_id,omitempty"`
+	// A server response for this quest has been received in this session.
+	// known with no blocks means the server sent a zero count: the quest has no
+	// quest_poi rows, or it was not in this character's quest log when the
+	// server answered (the server sends zero blocks for both).
+	Known bool `protobuf:"varint,2,opt,name=known,proto3" json:"known,omitempty"`
+	// Local receipt time of the response this entry came from.
+	ReceivedUnixMs uint64 `protobuf:"varint,3,opt,name=received_unix_ms,json=receivedUnixMs,proto3" json:"received_unix_ms,omitempty"`
+	// Blocks in server order, at most 32 kept.
+	Blocks []*QuestPoiBlock `protobuf:"bytes,4,rep,name=blocks,proto3" json:"blocks,omitempty"`
+	// Blocks the server sent for this quest.
+	BlockCount      uint32 `protobuf:"varint,5,opt,name=block_count,json=blockCount,proto3" json:"block_count,omitempty"`
+	BlocksTruncated bool   `protobuf:"varint,6,opt,name=blocks_truncated,json=blocksTruncated,proto3" json:"blocks_truncated,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *QuestPoi) Reset() {
+	*x = QuestPoi{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[38]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoi) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoi) ProtoMessage() {}
+
+func (x *QuestPoi) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[38]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoi.ProtoReflect.Descriptor instead.
+func (*QuestPoi) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{38}
+}
+
+func (x *QuestPoi) GetQuestId() uint32 {
+	if x != nil {
+		return x.QuestId
+	}
+	return 0
+}
+
+func (x *QuestPoi) GetKnown() bool {
+	if x != nil {
+		return x.Known
+	}
+	return false
+}
+
+func (x *QuestPoi) GetReceivedUnixMs() uint64 {
+	if x != nil {
+		return x.ReceivedUnixMs
+	}
+	return 0
+}
+
+func (x *QuestPoi) GetBlocks() []*QuestPoiBlock {
+	if x != nil {
+		return x.Blocks
+	}
+	return nil
+}
+
+func (x *QuestPoi) GetBlockCount() uint32 {
+	if x != nil {
+		return x.BlockCount
+	}
+	return 0
+}
+
+func (x *QuestPoi) GetBlocksTruncated() bool {
+	if x != nil {
+		return x.BlocksTruncated
+	}
+	return false
+}
+
+type QueryQuestPoiResult struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	TransportWritten bool                   `protobuf:"varint,1,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	// The matching response arrived during the bounded wait.
+	ServerResponseReceived bool             `protobuf:"varint,2,opt,name=server_response_received,json=serverResponseReceived,proto3" json:"server_response_received,omitempty"`
+	Receipt                *QuestPoiQuery   `protobuf:"bytes,3,opt,name=receipt,proto3" json:"receipt,omitempty"`
+	QuestPoi               *QuestPoiSummary `protobuf:"bytes,4,opt,name=quest_poi,json=questPoi,proto3" json:"quest_poi,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
+}
+
+func (x *QueryQuestPoiResult) Reset() {
+	*x = QueryQuestPoiResult{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[39]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueryQuestPoiResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueryQuestPoiResult) ProtoMessage() {}
+
+func (x *QueryQuestPoiResult) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[39]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueryQuestPoiResult.ProtoReflect.Descriptor instead.
+func (*QueryQuestPoiResult) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{39}
+}
+
+func (x *QueryQuestPoiResult) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *QueryQuestPoiResult) GetServerResponseReceived() bool {
+	if x != nil {
+		return x.ServerResponseReceived
+	}
+	return false
+}
+
+func (x *QueryQuestPoiResult) GetReceipt() *QuestPoiQuery {
+	if x != nil {
+		return x.Receipt
+	}
+	return nil
+}
+
+func (x *QueryQuestPoiResult) GetQuestPoi() *QuestPoiSummary {
+	if x != nil {
+		return x.QuestPoi
+	}
+	return nil
+}
+
+// Cached POI read; 1 to 25 nonzero unique quest_ids.
+type QuestPoiRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	QuestIds      []uint32               `protobuf:"varint,1,rep,packed,name=quest_ids,json=questIds,proto3" json:"quest_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuestPoiRequest) Reset() {
+	*x = QuestPoiRequest{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[40]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoiRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoiRequest) ProtoMessage() {}
+
+func (x *QuestPoiRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[40]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoiRequest.ProtoReflect.Descriptor instead.
+func (*QuestPoiRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{40}
+}
+
+func (x *QuestPoiRequest) GetQuestIds() []uint32 {
+	if x != nil {
+		return x.QuestIds
+	}
+	return nil
+}
+
+type QuestPoiResponse struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	Summary   *QuestPoiSummary       `protobuf:"bytes,2,opt,name=summary,proto3" json:"summary,omitempty"`
+	// One entry per requested id, in request order.
+	Quests        []*QuestPoi `protobuf:"bytes,3,rep,name=quests,proto3" json:"quests,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuestPoiResponse) Reset() {
+	*x = QuestPoiResponse{}
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[41]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuestPoiResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuestPoiResponse) ProtoMessage() {}
+
+func (x *QuestPoiResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_quests_quests_proto_msgTypes[41]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuestPoiResponse.ProtoReflect.Descriptor instead.
+func (*QuestPoiResponse) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_quests_quests_proto_rawDescGZIP(), []int{41}
+}
+
+func (x *QuestPoiResponse) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *QuestPoiResponse) GetSummary() *QuestPoiSummary {
+	if x != nil {
+		return x.Summary
+	}
+	return nil
+}
+
+func (x *QuestPoiResponse) GetQuests() []*QuestPoi {
+	if x != nil {
+		return x.Quests
+	}
+	return nil
+}
+
 var File_modules_buddy_quests_quests_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_quests_quests_proto_rawDesc = "" +
@@ -2920,7 +4079,8 @@ const file_modules_buddy_quests_quests_proto_rawDesc = "" +
 	"\rserver_reason\x18\t \x01(\rR\fserverReason\"@\n" +
 	"\vGiverStatus\x12\x19\n" +
 	"\bnpc_guid\x18\x01 \x01(\x04R\anpcGuid\x12\x16\n" +
-	"\x06status\x18\x02 \x01(\rR\x06status\"\xcf\t\n" +
+	"\x06status\x18\x02 \x01(\rR\x06status\"\xf2\n" +
+	"\n" +
 	"\rStateResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -2944,7 +4104,9 @@ const file_modules_buddy_quests_quests_proto_rawDesc = "" +
 	"\x15shared_quests_enabled\x18\x11 \x01(\bR\x13sharedQuestsEnabled\x12V\n" +
 	"\x10last_exploration\x18\x12 \x01(\v2+.warcraftbuddy.quests.v1.ExplorationReceiptR\x0flastExploration\x12M\n" +
 	"\fquest_shares\x18\x13 \x03(\v2*.warcraftbuddy.quests.v1.QuestShareReceiptR\vquestShares\x12:\n" +
-	"\x19unattributed_push_results\x18\x14 \x01(\x04R\x17unattributedPushResults\"\x97\x01\n" +
+	"\x19unattributed_push_results\x18\x14 \x01(\x04R\x17unattributedPushResults\x12Z\n" +
+	"\x10completed_quests\x18\x15 \x01(\v2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryR\x0fcompletedQuests\x12E\n" +
+	"\tquest_poi\x18\x16 \x01(\v2(.warcraftbuddy.quests.v1.QuestPoiSummaryR\bquestPoi\"\x97\x01\n" +
 	"\x0eExploreRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
@@ -3144,7 +4306,106 @@ const file_modules_buddy_quests_quests_proto_rawDesc = "" +
 	"\x0fOperationResult\x12+\n" +
 	"\x11transport_written\x18\x01 \x01(\bR\x10transportWritten\x128\n" +
 	"\x18server_response_received\x18\x02 \x01(\bR\x16serverResponseReceived\x12<\n" +
-	"\x05state\x18\x03 \x01(\v2&.warcraftbuddy.quests.v1.StateResponseR\x05state*\xde\x01\n" +
+	"\x05state\x18\x03 \x01(\v2&.warcraftbuddy.quests.v1.StateResponseR\x05state\"[\n" +
+	"\x1bQueryCompletedQuestsRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\"\x92\x02\n" +
+	"\x14CompletedQuestsQuery\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1a\n" +
+	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12+\n" +
+	"\x11transport_written\x18\x03 \x01(\bR\x10transportWritten\x12+\n" +
+	"\x11write_unconfirmed\x18\x04 \x01(\bR\x10writeUnconfirmed\x12\x18\n" +
+	"\afailure\x18\x05 \x01(\tR\afailure\x12+\n" +
+	"\x11response_received\x18\x06 \x01(\bR\x10responseReceived\x12\x1e\n" +
+	"\n" +
+	"superseded\x18\a \x01(\bR\n" +
+	"superseded\"\xaa\x02\n" +
+	"\x16CompletedQuestsSummary\x12\x14\n" +
+	"\x05known\x18\x01 \x01(\bR\x05known\x12\x1a\n" +
+	"\brevision\x18\x02 \x01(\x04R\brevision\x12(\n" +
+	"\x10received_unix_ms\x18\x03 \x01(\x04R\x0ereceivedUnixMs\x12\x14\n" +
+	"\x05count\x18\x04 \x01(\rR\x05count\x122\n" +
+	"\x15observed_reward_count\x18\x05 \x01(\rR\x13observedRewardCount\x12\x1c\n" +
+	"\ttruncated\x18\x06 \x01(\bR\ttruncated\x12L\n" +
+	"\n" +
+	"last_query\x18\a \x01(\v2-.warcraftbuddy.quests.v1.CompletedQuestsQueryR\tlastQuery\"\xa8\x02\n" +
+	"\x1aQueryCompletedQuestsResult\x12+\n" +
+	"\x11transport_written\x18\x01 \x01(\bR\x10transportWritten\x128\n" +
+	"\x18server_response_received\x18\x02 \x01(\bR\x16serverResponseReceived\x12G\n" +
+	"\areceipt\x18\x03 \x01(\v2-.warcraftbuddy.quests.v1.CompletedQuestsQueryR\areceipt\x12Z\n" +
+	"\x10completed_quests\x18\x04 \x01(\v2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryR\x0fcompletedQuests\"5\n" +
+	"\x16CompletedQuestsRequest\x12\x1b\n" +
+	"\tquest_ids\x18\x01 \x03(\rR\bquestIds\"\xa0\x01\n" +
+	"\x17CompletedQuestsResponse\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12I\n" +
+	"\asummary\x18\x02 \x01(\v2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryR\asummary\x12\x1b\n" +
+	"\tquest_ids\x18\x03 \x03(\rR\bquestIds\"q\n" +
+	"\x14QueryQuestPoiRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12\x1b\n" +
+	"\tquest_ids\x18\x03 \x03(\rR\bquestIds\"\xa8\x02\n" +
+	"\rQuestPoiQuery\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1a\n" +
+	"\bsequence\x18\x02 \x01(\x04R\bsequence\x12\x1b\n" +
+	"\tquest_ids\x18\x03 \x03(\rR\bquestIds\x12+\n" +
+	"\x11transport_written\x18\x04 \x01(\bR\x10transportWritten\x12+\n" +
+	"\x11write_unconfirmed\x18\x05 \x01(\bR\x10writeUnconfirmed\x12\x18\n" +
+	"\afailure\x18\x06 \x01(\tR\afailure\x12+\n" +
+	"\x11response_received\x18\a \x01(\bR\x10responseReceived\x12\x1e\n" +
+	"\n" +
+	"superseded\x18\b \x01(\bR\n" +
+	"superseded\"\x86\x02\n" +
+	"\x0fQuestPoiSummary\x12!\n" +
+	"\fknown_quests\x18\x01 \x01(\rR\vknownQuests\x12\x1a\n" +
+	"\brevision\x18\x02 \x01(\x04R\brevision\x12(\n" +
+	"\x10received_unix_ms\x18\x03 \x01(\x04R\x0ereceivedUnixMs\x12\x1c\n" +
+	"\tresponses\x18\x04 \x01(\x04R\tresponses\x12%\n" +
+	"\x0eevicted_quests\x18\x05 \x01(\x04R\revictedQuests\x12E\n" +
+	"\n" +
+	"last_query\x18\x06 \x01(\v2&.warcraftbuddy.quests.v1.QuestPoiQueryR\tlastQuery\"+\n" +
+	"\rQuestPoiPoint\x12\f\n" +
+	"\x01x\x18\x01 \x01(\x05R\x01x\x12\f\n" +
+	"\x01y\x18\x02 \x01(\x05R\x01y\"\xcc\x02\n" +
+	"\rQuestPoiBlock\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\rR\x02id\x12'\n" +
+	"\x0fobjective_index\x18\x02 \x01(\x05R\x0eobjectiveIndex\x12\x15\n" +
+	"\x06map_id\x18\x03 \x01(\rR\x05mapId\x12\x17\n" +
+	"\aarea_id\x18\x04 \x01(\rR\x06areaId\x12\x14\n" +
+	"\x05floor\x18\x05 \x01(\rR\x05floor\x12\x1a\n" +
+	"\bpriority\x18\x06 \x01(\rR\bpriority\x12\x14\n" +
+	"\x05flags\x18\a \x01(\rR\x05flags\x12>\n" +
+	"\x06points\x18\b \x03(\v2&.warcraftbuddy.quests.v1.QuestPoiPointR\x06points\x12\x1f\n" +
+	"\vpoint_count\x18\t \x01(\rR\n" +
+	"pointCount\x12)\n" +
+	"\x10points_truncated\x18\n" +
+	" \x01(\bR\x0fpointsTruncated\"\xf1\x01\n" +
+	"\bQuestPoi\x12\x19\n" +
+	"\bquest_id\x18\x01 \x01(\rR\aquestId\x12\x14\n" +
+	"\x05known\x18\x02 \x01(\bR\x05known\x12(\n" +
+	"\x10received_unix_ms\x18\x03 \x01(\x04R\x0ereceivedUnixMs\x12>\n" +
+	"\x06blocks\x18\x04 \x03(\v2&.warcraftbuddy.quests.v1.QuestPoiBlockR\x06blocks\x12\x1f\n" +
+	"\vblock_count\x18\x05 \x01(\rR\n" +
+	"blockCount\x12)\n" +
+	"\x10blocks_truncated\x18\x06 \x01(\bR\x0fblocksTruncated\"\x85\x02\n" +
+	"\x13QueryQuestPoiResult\x12+\n" +
+	"\x11transport_written\x18\x01 \x01(\bR\x10transportWritten\x128\n" +
+	"\x18server_response_received\x18\x02 \x01(\bR\x16serverResponseReceived\x12@\n" +
+	"\areceipt\x18\x03 \x01(\v2&.warcraftbuddy.quests.v1.QuestPoiQueryR\areceipt\x12E\n" +
+	"\tquest_poi\x18\x04 \x01(\v2(.warcraftbuddy.quests.v1.QuestPoiSummaryR\bquestPoi\".\n" +
+	"\x0fQuestPoiRequest\x12\x1b\n" +
+	"\tquest_ids\x18\x01 \x03(\rR\bquestIds\"\xb0\x01\n" +
+	"\x10QuestPoiResponse\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12B\n" +
+	"\asummary\x18\x02 \x01(\v2(.warcraftbuddy.quests.v1.QuestPoiSummaryR\asummary\x129\n" +
+	"\x06quests\x18\x03 \x03(\v2!.warcraftbuddy.quests.v1.QuestPoiR\x06quests*\xde\x01\n" +
 	"\x10AcceptanceStatus\x12\b\n" +
 	"\x04NONE\x10\x00\x12\r\n" +
 	"\tREQUESTED\x10\x01\x12\x14\n" +
@@ -3174,7 +4435,7 @@ const file_modules_buddy_quests_quests_proto_rawDesc = "" +
 	"\x10REWARD_CONFIRMED\x10\x02\x12\x16\n" +
 	"\x12REWARD_UNCONFIRMED\x10\x03\x12\x13\n" +
 	"\x0fREWARD_REJECTED\x10\x04\x12\x1c\n" +
-	"\x18REWARD_WRITE_UNCONFIRMED\x10\x052\xbd\b\n" +
+	"\x18REWARD_WRITE_UNCONFIRMED\x10\x052\x86\f\n" +
 	"\vBuddyQuests\x12J\n" +
 	"\bDiscover\x12\x16.google.protobuf.Empty\x1a&.warcraftbuddy.quests.v1.StateResponse\x12G\n" +
 	"\x05State\x12\x16.google.protobuf.Empty\x1a&.warcraftbuddy.quests.v1.StateResponse\x12X\n" +
@@ -3187,7 +4448,11 @@ const file_modules_buddy_quests_quests_proto_rawDesc = "" +
 	"\vClaimReward\x12&.warcraftbuddy.quests.v1.RewardRequest\x1a(.warcraftbuddy.quests.v1.OperationResult\x12\\\n" +
 	"\aExplore\x12'.warcraftbuddy.quests.v1.ExploreRequest\x1a(.warcraftbuddy.quests.v1.OperationResult\x12c\n" +
 	"\n" +
-	"ShareQuest\x12*.warcraftbuddy.quests.v1.ShareQuestRequest\x1a).warcraftbuddy.quests.v1.ShareQuestResult\x12C\n" +
+	"ShareQuest\x12*.warcraftbuddy.quests.v1.ShareQuestRequest\x1a).warcraftbuddy.quests.v1.ShareQuestResult\x12\x81\x01\n" +
+	"\x14QueryCompletedQuests\x124.warcraftbuddy.quests.v1.QueryCompletedQuestsRequest\x1a3.warcraftbuddy.quests.v1.QueryCompletedQuestsResult\x12t\n" +
+	"\x0fCompletedQuests\x12/.warcraftbuddy.quests.v1.CompletedQuestsRequest\x1a0.warcraftbuddy.quests.v1.CompletedQuestsResponse\x12l\n" +
+	"\rQueryQuestPoi\x12-.warcraftbuddy.quests.v1.QueryQuestPoiRequest\x1a,.warcraftbuddy.quests.v1.QueryQuestPoiResult\x12_\n" +
+	"\bQuestPoi\x12(.warcraftbuddy.quests.v1.QuestPoiRequest\x1a).warcraftbuddy.quests.v1.QuestPoiResponse\x12C\n" +
 	"\bOnPacket\x12\x1f.agentwow.module.v1.WorldPacket\x1a\x16.google.protobuf.EmptyBBZ@github.com/agent-wow/agent-wow/modules/buddy-quests/api;questsv1b\x06proto3"
 
 var (
@@ -3203,106 +4468,142 @@ func file_modules_buddy_quests_quests_proto_rawDescGZIP() []byte {
 }
 
 var file_modules_buddy_quests_quests_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_modules_buddy_quests_quests_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
+var file_modules_buddy_quests_quests_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_modules_buddy_quests_quests_proto_goTypes = []any{
-	(AcceptanceStatus)(0),         // 0: warcraftbuddy.quests.v1.AcceptanceStatus
-	(ExplorationStatus)(0),        // 1: warcraftbuddy.quests.v1.ExplorationStatus
-	(SharedQuestKind)(0),          // 2: warcraftbuddy.quests.v1.SharedQuestKind
-	(RewardStatus)(0),             // 3: warcraftbuddy.quests.v1.RewardStatus
-	(*Quest)(nil),                 // 4: warcraftbuddy.quests.v1.Quest
-	(*Offer)(nil),                 // 5: warcraftbuddy.quests.v1.Offer
-	(*NearbyGiver)(nil),           // 6: warcraftbuddy.quests.v1.NearbyGiver
-	(*Acceptance)(nil),            // 7: warcraftbuddy.quests.v1.Acceptance
-	(*GiverStatus)(nil),           // 8: warcraftbuddy.quests.v1.GiverStatus
-	(*StateResponse)(nil),         // 9: warcraftbuddy.quests.v1.StateResponse
-	(*ExploreRequest)(nil),        // 10: warcraftbuddy.quests.v1.ExploreRequest
-	(*ExplorationReceipt)(nil),    // 11: warcraftbuddy.quests.v1.ExplorationReceipt
-	(*SharedQuestOffer)(nil),      // 12: warcraftbuddy.quests.v1.SharedQuestOffer
-	(*SharedQuestAcceptance)(nil), // 13: warcraftbuddy.quests.v1.SharedQuestAcceptance
-	(*SharedQuestRequest)(nil),    // 14: warcraftbuddy.quests.v1.SharedQuestRequest
-	(*ShareQuestRequest)(nil),     // 15: warcraftbuddy.quests.v1.ShareQuestRequest
-	(*QuestPushResult)(nil),       // 16: warcraftbuddy.quests.v1.QuestPushResult
-	(*QuestShareReceipt)(nil),     // 17: warcraftbuddy.quests.v1.QuestShareReceipt
-	(*ShareQuestResult)(nil),      // 18: warcraftbuddy.quests.v1.ShareQuestResult
-	(*QuestObjective)(nil),        // 19: warcraftbuddy.quests.v1.QuestObjective
-	(*QuestJournalEntry)(nil),     // 20: warcraftbuddy.quests.v1.QuestJournalEntry
-	(*JournalRequest)(nil),        // 21: warcraftbuddy.quests.v1.JournalRequest
-	(*JournalResponse)(nil),       // 22: warcraftbuddy.quests.v1.JournalResponse
-	(*RewardItem)(nil),            // 23: warcraftbuddy.quests.v1.RewardItem
-	(*TurnInOffer)(nil),           // 24: warcraftbuddy.quests.v1.TurnInOffer
-	(*RewardReceipt)(nil),         // 25: warcraftbuddy.quests.v1.RewardReceipt
-	(*TurnInRequest)(nil),         // 26: warcraftbuddy.quests.v1.TurnInRequest
-	(*RewardRequest)(nil),         // 27: warcraftbuddy.quests.v1.RewardRequest
-	(*OfferRequest)(nil),          // 28: warcraftbuddy.quests.v1.OfferRequest
-	(*QuestRequest)(nil),          // 29: warcraftbuddy.quests.v1.QuestRequest
-	(*OperationResult)(nil),       // 30: warcraftbuddy.quests.v1.OperationResult
-	(*api.CreatureState)(nil),     // 31: warcraftbuddy.world.v1.CreatureState
-	(*api.GameObjectState)(nil),   // 32: warcraftbuddy.world.v1.GameObjectState
-	(*api.QuestLogEntry)(nil),     // 33: warcraftbuddy.world.v1.QuestLogEntry
-	(*emptypb.Empty)(nil),         // 34: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),        // 35: agentwow.module.v1.WorldPacket
+	(AcceptanceStatus)(0),               // 0: warcraftbuddy.quests.v1.AcceptanceStatus
+	(ExplorationStatus)(0),              // 1: warcraftbuddy.quests.v1.ExplorationStatus
+	(SharedQuestKind)(0),                // 2: warcraftbuddy.quests.v1.SharedQuestKind
+	(RewardStatus)(0),                   // 3: warcraftbuddy.quests.v1.RewardStatus
+	(*Quest)(nil),                       // 4: warcraftbuddy.quests.v1.Quest
+	(*Offer)(nil),                       // 5: warcraftbuddy.quests.v1.Offer
+	(*NearbyGiver)(nil),                 // 6: warcraftbuddy.quests.v1.NearbyGiver
+	(*Acceptance)(nil),                  // 7: warcraftbuddy.quests.v1.Acceptance
+	(*GiverStatus)(nil),                 // 8: warcraftbuddy.quests.v1.GiverStatus
+	(*StateResponse)(nil),               // 9: warcraftbuddy.quests.v1.StateResponse
+	(*ExploreRequest)(nil),              // 10: warcraftbuddy.quests.v1.ExploreRequest
+	(*ExplorationReceipt)(nil),          // 11: warcraftbuddy.quests.v1.ExplorationReceipt
+	(*SharedQuestOffer)(nil),            // 12: warcraftbuddy.quests.v1.SharedQuestOffer
+	(*SharedQuestAcceptance)(nil),       // 13: warcraftbuddy.quests.v1.SharedQuestAcceptance
+	(*SharedQuestRequest)(nil),          // 14: warcraftbuddy.quests.v1.SharedQuestRequest
+	(*ShareQuestRequest)(nil),           // 15: warcraftbuddy.quests.v1.ShareQuestRequest
+	(*QuestPushResult)(nil),             // 16: warcraftbuddy.quests.v1.QuestPushResult
+	(*QuestShareReceipt)(nil),           // 17: warcraftbuddy.quests.v1.QuestShareReceipt
+	(*ShareQuestResult)(nil),            // 18: warcraftbuddy.quests.v1.ShareQuestResult
+	(*QuestObjective)(nil),              // 19: warcraftbuddy.quests.v1.QuestObjective
+	(*QuestJournalEntry)(nil),           // 20: warcraftbuddy.quests.v1.QuestJournalEntry
+	(*JournalRequest)(nil),              // 21: warcraftbuddy.quests.v1.JournalRequest
+	(*JournalResponse)(nil),             // 22: warcraftbuddy.quests.v1.JournalResponse
+	(*RewardItem)(nil),                  // 23: warcraftbuddy.quests.v1.RewardItem
+	(*TurnInOffer)(nil),                 // 24: warcraftbuddy.quests.v1.TurnInOffer
+	(*RewardReceipt)(nil),               // 25: warcraftbuddy.quests.v1.RewardReceipt
+	(*TurnInRequest)(nil),               // 26: warcraftbuddy.quests.v1.TurnInRequest
+	(*RewardRequest)(nil),               // 27: warcraftbuddy.quests.v1.RewardRequest
+	(*OfferRequest)(nil),                // 28: warcraftbuddy.quests.v1.OfferRequest
+	(*QuestRequest)(nil),                // 29: warcraftbuddy.quests.v1.QuestRequest
+	(*OperationResult)(nil),             // 30: warcraftbuddy.quests.v1.OperationResult
+	(*QueryCompletedQuestsRequest)(nil), // 31: warcraftbuddy.quests.v1.QueryCompletedQuestsRequest
+	(*CompletedQuestsQuery)(nil),        // 32: warcraftbuddy.quests.v1.CompletedQuestsQuery
+	(*CompletedQuestsSummary)(nil),      // 33: warcraftbuddy.quests.v1.CompletedQuestsSummary
+	(*QueryCompletedQuestsResult)(nil),  // 34: warcraftbuddy.quests.v1.QueryCompletedQuestsResult
+	(*CompletedQuestsRequest)(nil),      // 35: warcraftbuddy.quests.v1.CompletedQuestsRequest
+	(*CompletedQuestsResponse)(nil),     // 36: warcraftbuddy.quests.v1.CompletedQuestsResponse
+	(*QueryQuestPoiRequest)(nil),        // 37: warcraftbuddy.quests.v1.QueryQuestPoiRequest
+	(*QuestPoiQuery)(nil),               // 38: warcraftbuddy.quests.v1.QuestPoiQuery
+	(*QuestPoiSummary)(nil),             // 39: warcraftbuddy.quests.v1.QuestPoiSummary
+	(*QuestPoiPoint)(nil),               // 40: warcraftbuddy.quests.v1.QuestPoiPoint
+	(*QuestPoiBlock)(nil),               // 41: warcraftbuddy.quests.v1.QuestPoiBlock
+	(*QuestPoi)(nil),                    // 42: warcraftbuddy.quests.v1.QuestPoi
+	(*QueryQuestPoiResult)(nil),         // 43: warcraftbuddy.quests.v1.QueryQuestPoiResult
+	(*QuestPoiRequest)(nil),             // 44: warcraftbuddy.quests.v1.QuestPoiRequest
+	(*QuestPoiResponse)(nil),            // 45: warcraftbuddy.quests.v1.QuestPoiResponse
+	(*api.CreatureState)(nil),           // 46: warcraftbuddy.world.v1.CreatureState
+	(*api.GameObjectState)(nil),         // 47: warcraftbuddy.world.v1.GameObjectState
+	(*api.QuestLogEntry)(nil),           // 48: warcraftbuddy.world.v1.QuestLogEntry
+	(*emptypb.Empty)(nil),               // 49: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),              // 50: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_quests_quests_proto_depIdxs = []int32{
 	4,  // 0: warcraftbuddy.quests.v1.Offer.quests:type_name -> warcraftbuddy.quests.v1.Quest
-	31, // 1: warcraftbuddy.quests.v1.NearbyGiver.creature:type_name -> warcraftbuddy.world.v1.CreatureState
-	32, // 2: warcraftbuddy.quests.v1.NearbyGiver.game_object:type_name -> warcraftbuddy.world.v1.GameObjectState
+	46, // 1: warcraftbuddy.quests.v1.NearbyGiver.creature:type_name -> warcraftbuddy.world.v1.CreatureState
+	47, // 2: warcraftbuddy.quests.v1.NearbyGiver.game_object:type_name -> warcraftbuddy.world.v1.GameObjectState
 	0,  // 3: warcraftbuddy.quests.v1.Acceptance.status:type_name -> warcraftbuddy.quests.v1.AcceptanceStatus
 	5,  // 4: warcraftbuddy.quests.v1.StateResponse.offer:type_name -> warcraftbuddy.quests.v1.Offer
 	6,  // 5: warcraftbuddy.quests.v1.StateResponse.nearby:type_name -> warcraftbuddy.quests.v1.NearbyGiver
 	7,  // 6: warcraftbuddy.quests.v1.StateResponse.last_acceptance:type_name -> warcraftbuddy.quests.v1.Acceptance
 	8,  // 7: warcraftbuddy.quests.v1.StateResponse.giver_status:type_name -> warcraftbuddy.quests.v1.GiverStatus
-	33, // 8: warcraftbuddy.quests.v1.StateResponse.quest_log:type_name -> warcraftbuddy.world.v1.QuestLogEntry
+	48, // 8: warcraftbuddy.quests.v1.StateResponse.quest_log:type_name -> warcraftbuddy.world.v1.QuestLogEntry
 	24, // 9: warcraftbuddy.quests.v1.StateResponse.turn_in_offer:type_name -> warcraftbuddy.quests.v1.TurnInOffer
 	25, // 10: warcraftbuddy.quests.v1.StateResponse.last_reward:type_name -> warcraftbuddy.quests.v1.RewardReceipt
 	12, // 11: warcraftbuddy.quests.v1.StateResponse.pending_share:type_name -> warcraftbuddy.quests.v1.SharedQuestOffer
 	13, // 12: warcraftbuddy.quests.v1.StateResponse.last_shared_acceptance:type_name -> warcraftbuddy.quests.v1.SharedQuestAcceptance
 	11, // 13: warcraftbuddy.quests.v1.StateResponse.last_exploration:type_name -> warcraftbuddy.quests.v1.ExplorationReceipt
 	17, // 14: warcraftbuddy.quests.v1.StateResponse.quest_shares:type_name -> warcraftbuddy.quests.v1.QuestShareReceipt
-	1,  // 15: warcraftbuddy.quests.v1.ExplorationReceipt.status:type_name -> warcraftbuddy.quests.v1.ExplorationStatus
-	4,  // 16: warcraftbuddy.quests.v1.SharedQuestOffer.quest:type_name -> warcraftbuddy.quests.v1.Quest
-	2,  // 17: warcraftbuddy.quests.v1.SharedQuestOffer.kind:type_name -> warcraftbuddy.quests.v1.SharedQuestKind
-	2,  // 18: warcraftbuddy.quests.v1.SharedQuestAcceptance.kind:type_name -> warcraftbuddy.quests.v1.SharedQuestKind
-	0,  // 19: warcraftbuddy.quests.v1.SharedQuestAcceptance.status:type_name -> warcraftbuddy.quests.v1.AcceptanceStatus
-	16, // 20: warcraftbuddy.quests.v1.QuestShareReceipt.results:type_name -> warcraftbuddy.quests.v1.QuestPushResult
-	17, // 21: warcraftbuddy.quests.v1.ShareQuestResult.receipt:type_name -> warcraftbuddy.quests.v1.QuestShareReceipt
-	9,  // 22: warcraftbuddy.quests.v1.ShareQuestResult.state:type_name -> warcraftbuddy.quests.v1.StateResponse
-	19, // 23: warcraftbuddy.quests.v1.QuestJournalEntry.targets:type_name -> warcraftbuddy.quests.v1.QuestObjective
-	20, // 24: warcraftbuddy.quests.v1.JournalResponse.entries:type_name -> warcraftbuddy.quests.v1.QuestJournalEntry
-	20, // 25: warcraftbuddy.quests.v1.JournalResponse.requested_templates:type_name -> warcraftbuddy.quests.v1.QuestJournalEntry
-	23, // 26: warcraftbuddy.quests.v1.TurnInOffer.choices:type_name -> warcraftbuddy.quests.v1.RewardItem
-	23, // 27: warcraftbuddy.quests.v1.TurnInOffer.rewards:type_name -> warcraftbuddy.quests.v1.RewardItem
-	23, // 28: warcraftbuddy.quests.v1.TurnInOffer.required_items:type_name -> warcraftbuddy.quests.v1.RewardItem
-	3,  // 29: warcraftbuddy.quests.v1.RewardReceipt.status:type_name -> warcraftbuddy.quests.v1.RewardStatus
-	9,  // 30: warcraftbuddy.quests.v1.OperationResult.state:type_name -> warcraftbuddy.quests.v1.StateResponse
-	34, // 31: warcraftbuddy.quests.v1.BuddyQuests.Discover:input_type -> google.protobuf.Empty
-	34, // 32: warcraftbuddy.quests.v1.BuddyQuests.State:input_type -> google.protobuf.Empty
-	28, // 33: warcraftbuddy.quests.v1.BuddyQuests.Offer:input_type -> warcraftbuddy.quests.v1.OfferRequest
-	29, // 34: warcraftbuddy.quests.v1.BuddyQuests.Details:input_type -> warcraftbuddy.quests.v1.QuestRequest
-	29, // 35: warcraftbuddy.quests.v1.BuddyQuests.Accept:input_type -> warcraftbuddy.quests.v1.QuestRequest
-	14, // 36: warcraftbuddy.quests.v1.BuddyQuests.AcceptShared:input_type -> warcraftbuddy.quests.v1.SharedQuestRequest
-	21, // 37: warcraftbuddy.quests.v1.BuddyQuests.Journal:input_type -> warcraftbuddy.quests.v1.JournalRequest
-	26, // 38: warcraftbuddy.quests.v1.BuddyQuests.TurnIn:input_type -> warcraftbuddy.quests.v1.TurnInRequest
-	27, // 39: warcraftbuddy.quests.v1.BuddyQuests.ClaimReward:input_type -> warcraftbuddy.quests.v1.RewardRequest
-	10, // 40: warcraftbuddy.quests.v1.BuddyQuests.Explore:input_type -> warcraftbuddy.quests.v1.ExploreRequest
-	15, // 41: warcraftbuddy.quests.v1.BuddyQuests.ShareQuest:input_type -> warcraftbuddy.quests.v1.ShareQuestRequest
-	35, // 42: warcraftbuddy.quests.v1.BuddyQuests.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	9,  // 43: warcraftbuddy.quests.v1.BuddyQuests.Discover:output_type -> warcraftbuddy.quests.v1.StateResponse
-	9,  // 44: warcraftbuddy.quests.v1.BuddyQuests.State:output_type -> warcraftbuddy.quests.v1.StateResponse
-	30, // 45: warcraftbuddy.quests.v1.BuddyQuests.Offer:output_type -> warcraftbuddy.quests.v1.OperationResult
-	30, // 46: warcraftbuddy.quests.v1.BuddyQuests.Details:output_type -> warcraftbuddy.quests.v1.OperationResult
-	30, // 47: warcraftbuddy.quests.v1.BuddyQuests.Accept:output_type -> warcraftbuddy.quests.v1.OperationResult
-	30, // 48: warcraftbuddy.quests.v1.BuddyQuests.AcceptShared:output_type -> warcraftbuddy.quests.v1.OperationResult
-	22, // 49: warcraftbuddy.quests.v1.BuddyQuests.Journal:output_type -> warcraftbuddy.quests.v1.JournalResponse
-	30, // 50: warcraftbuddy.quests.v1.BuddyQuests.TurnIn:output_type -> warcraftbuddy.quests.v1.OperationResult
-	30, // 51: warcraftbuddy.quests.v1.BuddyQuests.ClaimReward:output_type -> warcraftbuddy.quests.v1.OperationResult
-	30, // 52: warcraftbuddy.quests.v1.BuddyQuests.Explore:output_type -> warcraftbuddy.quests.v1.OperationResult
-	18, // 53: warcraftbuddy.quests.v1.BuddyQuests.ShareQuest:output_type -> warcraftbuddy.quests.v1.ShareQuestResult
-	34, // 54: warcraftbuddy.quests.v1.BuddyQuests.OnPacket:output_type -> google.protobuf.Empty
-	43, // [43:55] is the sub-list for method output_type
-	31, // [31:43] is the sub-list for method input_type
-	31, // [31:31] is the sub-list for extension type_name
-	31, // [31:31] is the sub-list for extension extendee
-	0,  // [0:31] is the sub-list for field type_name
+	33, // 15: warcraftbuddy.quests.v1.StateResponse.completed_quests:type_name -> warcraftbuddy.quests.v1.CompletedQuestsSummary
+	39, // 16: warcraftbuddy.quests.v1.StateResponse.quest_poi:type_name -> warcraftbuddy.quests.v1.QuestPoiSummary
+	1,  // 17: warcraftbuddy.quests.v1.ExplorationReceipt.status:type_name -> warcraftbuddy.quests.v1.ExplorationStatus
+	4,  // 18: warcraftbuddy.quests.v1.SharedQuestOffer.quest:type_name -> warcraftbuddy.quests.v1.Quest
+	2,  // 19: warcraftbuddy.quests.v1.SharedQuestOffer.kind:type_name -> warcraftbuddy.quests.v1.SharedQuestKind
+	2,  // 20: warcraftbuddy.quests.v1.SharedQuestAcceptance.kind:type_name -> warcraftbuddy.quests.v1.SharedQuestKind
+	0,  // 21: warcraftbuddy.quests.v1.SharedQuestAcceptance.status:type_name -> warcraftbuddy.quests.v1.AcceptanceStatus
+	16, // 22: warcraftbuddy.quests.v1.QuestShareReceipt.results:type_name -> warcraftbuddy.quests.v1.QuestPushResult
+	17, // 23: warcraftbuddy.quests.v1.ShareQuestResult.receipt:type_name -> warcraftbuddy.quests.v1.QuestShareReceipt
+	9,  // 24: warcraftbuddy.quests.v1.ShareQuestResult.state:type_name -> warcraftbuddy.quests.v1.StateResponse
+	19, // 25: warcraftbuddy.quests.v1.QuestJournalEntry.targets:type_name -> warcraftbuddy.quests.v1.QuestObjective
+	20, // 26: warcraftbuddy.quests.v1.JournalResponse.entries:type_name -> warcraftbuddy.quests.v1.QuestJournalEntry
+	20, // 27: warcraftbuddy.quests.v1.JournalResponse.requested_templates:type_name -> warcraftbuddy.quests.v1.QuestJournalEntry
+	23, // 28: warcraftbuddy.quests.v1.TurnInOffer.choices:type_name -> warcraftbuddy.quests.v1.RewardItem
+	23, // 29: warcraftbuddy.quests.v1.TurnInOffer.rewards:type_name -> warcraftbuddy.quests.v1.RewardItem
+	23, // 30: warcraftbuddy.quests.v1.TurnInOffer.required_items:type_name -> warcraftbuddy.quests.v1.RewardItem
+	3,  // 31: warcraftbuddy.quests.v1.RewardReceipt.status:type_name -> warcraftbuddy.quests.v1.RewardStatus
+	9,  // 32: warcraftbuddy.quests.v1.OperationResult.state:type_name -> warcraftbuddy.quests.v1.StateResponse
+	32, // 33: warcraftbuddy.quests.v1.CompletedQuestsSummary.last_query:type_name -> warcraftbuddy.quests.v1.CompletedQuestsQuery
+	32, // 34: warcraftbuddy.quests.v1.QueryCompletedQuestsResult.receipt:type_name -> warcraftbuddy.quests.v1.CompletedQuestsQuery
+	33, // 35: warcraftbuddy.quests.v1.QueryCompletedQuestsResult.completed_quests:type_name -> warcraftbuddy.quests.v1.CompletedQuestsSummary
+	33, // 36: warcraftbuddy.quests.v1.CompletedQuestsResponse.summary:type_name -> warcraftbuddy.quests.v1.CompletedQuestsSummary
+	38, // 37: warcraftbuddy.quests.v1.QuestPoiSummary.last_query:type_name -> warcraftbuddy.quests.v1.QuestPoiQuery
+	40, // 38: warcraftbuddy.quests.v1.QuestPoiBlock.points:type_name -> warcraftbuddy.quests.v1.QuestPoiPoint
+	41, // 39: warcraftbuddy.quests.v1.QuestPoi.blocks:type_name -> warcraftbuddy.quests.v1.QuestPoiBlock
+	38, // 40: warcraftbuddy.quests.v1.QueryQuestPoiResult.receipt:type_name -> warcraftbuddy.quests.v1.QuestPoiQuery
+	39, // 41: warcraftbuddy.quests.v1.QueryQuestPoiResult.quest_poi:type_name -> warcraftbuddy.quests.v1.QuestPoiSummary
+	39, // 42: warcraftbuddy.quests.v1.QuestPoiResponse.summary:type_name -> warcraftbuddy.quests.v1.QuestPoiSummary
+	42, // 43: warcraftbuddy.quests.v1.QuestPoiResponse.quests:type_name -> warcraftbuddy.quests.v1.QuestPoi
+	49, // 44: warcraftbuddy.quests.v1.BuddyQuests.Discover:input_type -> google.protobuf.Empty
+	49, // 45: warcraftbuddy.quests.v1.BuddyQuests.State:input_type -> google.protobuf.Empty
+	28, // 46: warcraftbuddy.quests.v1.BuddyQuests.Offer:input_type -> warcraftbuddy.quests.v1.OfferRequest
+	29, // 47: warcraftbuddy.quests.v1.BuddyQuests.Details:input_type -> warcraftbuddy.quests.v1.QuestRequest
+	29, // 48: warcraftbuddy.quests.v1.BuddyQuests.Accept:input_type -> warcraftbuddy.quests.v1.QuestRequest
+	14, // 49: warcraftbuddy.quests.v1.BuddyQuests.AcceptShared:input_type -> warcraftbuddy.quests.v1.SharedQuestRequest
+	21, // 50: warcraftbuddy.quests.v1.BuddyQuests.Journal:input_type -> warcraftbuddy.quests.v1.JournalRequest
+	26, // 51: warcraftbuddy.quests.v1.BuddyQuests.TurnIn:input_type -> warcraftbuddy.quests.v1.TurnInRequest
+	27, // 52: warcraftbuddy.quests.v1.BuddyQuests.ClaimReward:input_type -> warcraftbuddy.quests.v1.RewardRequest
+	10, // 53: warcraftbuddy.quests.v1.BuddyQuests.Explore:input_type -> warcraftbuddy.quests.v1.ExploreRequest
+	15, // 54: warcraftbuddy.quests.v1.BuddyQuests.ShareQuest:input_type -> warcraftbuddy.quests.v1.ShareQuestRequest
+	31, // 55: warcraftbuddy.quests.v1.BuddyQuests.QueryCompletedQuests:input_type -> warcraftbuddy.quests.v1.QueryCompletedQuestsRequest
+	35, // 56: warcraftbuddy.quests.v1.BuddyQuests.CompletedQuests:input_type -> warcraftbuddy.quests.v1.CompletedQuestsRequest
+	37, // 57: warcraftbuddy.quests.v1.BuddyQuests.QueryQuestPoi:input_type -> warcraftbuddy.quests.v1.QueryQuestPoiRequest
+	44, // 58: warcraftbuddy.quests.v1.BuddyQuests.QuestPoi:input_type -> warcraftbuddy.quests.v1.QuestPoiRequest
+	50, // 59: warcraftbuddy.quests.v1.BuddyQuests.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	9,  // 60: warcraftbuddy.quests.v1.BuddyQuests.Discover:output_type -> warcraftbuddy.quests.v1.StateResponse
+	9,  // 61: warcraftbuddy.quests.v1.BuddyQuests.State:output_type -> warcraftbuddy.quests.v1.StateResponse
+	30, // 62: warcraftbuddy.quests.v1.BuddyQuests.Offer:output_type -> warcraftbuddy.quests.v1.OperationResult
+	30, // 63: warcraftbuddy.quests.v1.BuddyQuests.Details:output_type -> warcraftbuddy.quests.v1.OperationResult
+	30, // 64: warcraftbuddy.quests.v1.BuddyQuests.Accept:output_type -> warcraftbuddy.quests.v1.OperationResult
+	30, // 65: warcraftbuddy.quests.v1.BuddyQuests.AcceptShared:output_type -> warcraftbuddy.quests.v1.OperationResult
+	22, // 66: warcraftbuddy.quests.v1.BuddyQuests.Journal:output_type -> warcraftbuddy.quests.v1.JournalResponse
+	30, // 67: warcraftbuddy.quests.v1.BuddyQuests.TurnIn:output_type -> warcraftbuddy.quests.v1.OperationResult
+	30, // 68: warcraftbuddy.quests.v1.BuddyQuests.ClaimReward:output_type -> warcraftbuddy.quests.v1.OperationResult
+	30, // 69: warcraftbuddy.quests.v1.BuddyQuests.Explore:output_type -> warcraftbuddy.quests.v1.OperationResult
+	18, // 70: warcraftbuddy.quests.v1.BuddyQuests.ShareQuest:output_type -> warcraftbuddy.quests.v1.ShareQuestResult
+	34, // 71: warcraftbuddy.quests.v1.BuddyQuests.QueryCompletedQuests:output_type -> warcraftbuddy.quests.v1.QueryCompletedQuestsResult
+	36, // 72: warcraftbuddy.quests.v1.BuddyQuests.CompletedQuests:output_type -> warcraftbuddy.quests.v1.CompletedQuestsResponse
+	43, // 73: warcraftbuddy.quests.v1.BuddyQuests.QueryQuestPoi:output_type -> warcraftbuddy.quests.v1.QueryQuestPoiResult
+	45, // 74: warcraftbuddy.quests.v1.BuddyQuests.QuestPoi:output_type -> warcraftbuddy.quests.v1.QuestPoiResponse
+	49, // 75: warcraftbuddy.quests.v1.BuddyQuests.OnPacket:output_type -> google.protobuf.Empty
+	60, // [60:76] is the sub-list for method output_type
+	44, // [44:60] is the sub-list for method input_type
+	44, // [44:44] is the sub-list for extension type_name
+	44, // [44:44] is the sub-list for extension extendee
+	0,  // [0:44] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_quests_quests_proto_init() }
@@ -3316,7 +4617,7 @@ func file_modules_buddy_quests_quests_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_quests_quests_proto_rawDesc), len(file_modules_buddy_quests_quests_proto_rawDesc)),
 			NumEnums:      4,
-			NumMessages:   27,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

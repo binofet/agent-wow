@@ -39,6 +39,20 @@ const char* gpu_name() {
 }
 constexpr unsigned CudaMemoryDedicated = 0x1; // CUDA_EXTERNAL_MEMORY_DEDICATED
 
+// Constant H.264 bitrate in bits per second. WB_GPU_CAPTURE_BITRATE lowers it
+// for a constrained uplink (live views); unset keeps the 2 Mbps default.
+constexpr uint32_t DefaultBitrate = 2'000'000;
+uint32_t capture_bitrate() {
+    const char* requested = std::getenv("WB_GPU_CAPTURE_BITRATE");
+    if(!requested || !*requested) return DefaultBitrate;
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long value = std::strtoull(requested, &end, 10);
+    if(errno || *end || value < 100'000 || value > 50'000'000)
+        throw std::runtime_error("WB_GPU_CAPTURE_BITRATE must be decimal bits per second, 100000..50000000");
+    return static_cast<uint32_t>(value);
+}
+
 uint32_t capture_frame_limit(const WbHostEncoderInfo& info) {
     if(info.capture_mode==WB_HOST_ENCODER_UNLIMITED) {
         if(info.frame_limit)throw std::runtime_error("unlimited host encoder cannot have a frame limit");
@@ -428,7 +442,7 @@ struct Encoder {
         config.rcParams.enableLookahead = 0;
         config.rcParams.zeroReorderDelay = 1;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        config.rcParams.averageBitRate = 2'000'000;
+        config.rcParams.averageBitRate = capture_bitrate();
         config.encodeCodecConfig.h264Config.idrPeriod = info.fps;
         config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
         NV_ENC_INITIALIZE_PARAMS init{};
