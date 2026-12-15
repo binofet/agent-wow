@@ -404,13 +404,18 @@ func TestFlightpathActivationUnknownAndAcceptedCustodySurviveExpiryReloadTickAnd
 			}
 			// Prove the pending guards while the exact lease is still valid;
 			// expired-token rejection alone would not test mutual exclusion.
+			// An accepted flight is a known live booking and still holds new
+			// presses. An uncertain one admits a new distinct Lua press; that is
+			// covered by TestUncertainFlightpathActivationAdmitsANewPress.
 			readsBefore, sendsBefore := x.client.worldReads, x.client.sendCalls
-			if _, err := x.s.ActivateFlightpath(context.Background(), flightpathActivationRequest(t, x)); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("new activation bypassed pending custody under a valid lease", err)
-			}
-			if _, err := x.s.QueryFlightpath(context.Background(), x.request(t, "status")); status.Code(err) != codes.FailedPrecondition ||
-				x.client.worldReads != readsBefore || x.client.sendCalls != sendsBefore {
-				t.Fatal("new query bypassed pending activation under a valid lease", err)
+			if outcome == "accepted" {
+				if _, err := x.s.ActivateFlightpath(context.Background(), flightpathActivationRequest(t, x)); status.Code(err) != codes.FailedPrecondition {
+					t.Fatal("new activation bypassed an accepted booking under a valid lease", err)
+				}
+				if _, err := x.s.QueryFlightpath(context.Background(), x.request(t, "status")); status.Code(err) != codes.FailedPrecondition ||
+					x.client.worldReads != readsBefore || x.client.sendCalls != sendsBefore {
+					t.Fatal("new query bypassed an accepted booking under a valid lease", err)
+				}
 			}
 			x.advance(time.Hour)
 			if _, err := x.s.Status(context.Background(), &emptypb.Empty{}); err != nil || x.s.state.InteractionOwner != "" {
@@ -434,11 +439,13 @@ func TestFlightpathActivationUnknownAndAcceptedCustodySurviveExpiryReloadTickAnd
 			if err != nil || !proto.Equal(again.Activation, before) || x.client.worldReads != reads || x.client.sendCalls != 1 {
 				t.Fatal("unresolved exact retry reached physical dependencies", again, err)
 			}
-			if _, err := x.s.ActivateFlightpath(context.Background(), flightpathActivationRequest(t, x)); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("new activation bypassed pending custody", err)
-			}
-			if _, err := x.s.QueryFlightpath(context.Background(), x.request(t, "status")); status.Code(err) != codes.FailedPrecondition {
-				t.Fatal("new query bypassed pending activation custody", err)
+			if outcome == "accepted" {
+				if _, err := x.s.ActivateFlightpath(context.Background(), flightpathActivationRequest(t, x)); status.Code(err) != codes.FailedPrecondition {
+					t.Fatal("new activation bypassed an accepted booking", err)
+				}
+				if _, err := x.s.QueryFlightpath(context.Background(), x.request(t, "status")); status.Code(err) != codes.FailedPrecondition {
+					t.Fatal("new query bypassed an accepted booking", err)
+				}
 			}
 			x.packet(t, opcode.SMSGTransferPending, []byte{0, 0, 0, 0})
 			x.packet(t, opcode.SMSGActivatetaxireply, []byte{1, 0, 0, 0})
@@ -540,5 +547,53 @@ func TestFlightpathActivationTypedRefusalAndCanceledRequestNeverReplay(t *testin
 	x.packet(t, opcode.SMSGActivatetaxireply, []byte{0, 0, 0, 0})
 	if !proto.Equal(x.observation(t).Activation, view.Activation) {
 		t.Fatal("unsent activation consumed an unrelated acceptance reply")
+	}
+}
+
+// An activation whose write or reply is uncertain keeps its own record; Lua's
+// new activation press is admitted and written once. The next identity-free
+// reply may answer either, so it is marked ambiguous, not credited.
+func TestUncertainFlightpathActivationAdmitsANewPress(t *testing.T) {
+	x := newFlightpathActivationRig(t)
+	r := flightpathActivationRequest(t, x)
+	x.f.failSend = true
+	flightpathActivate(t, x, r)
+	x.f.failSend = false
+	before := x.observation(t).Activation
+	if !before.Pending || !before.TransportUnknown {
+		t.Fatal("fixture must hold an uncertain activation", before)
+	}
+	next := flightpathActivationRequest(t, x)
+	view, err := x.s.ActivateFlightpath(context.Background(), next)
+	if err != nil || x.client.sendCalls != 2 || !view.Activation.Pending || !view.Activation.TransportWritten || view.Activation.Revision == before.Revision {
+		t.Fatal("a new activation press was refused or reused the old identity", err, view)
+	}
+	old := view.SupersededActivations
+	if len(old) != 1 || old[0].Revision != before.Revision || old[0].Phase != "superseded_unresolved" || !old[0].TransportUnknown || old[0].Pending {
+		t.Fatal("the uncertain activation lost its own record", old)
+	}
+	x.packet(t, opcode.SMSGActivatetaxireply, []byte{0, 0, 0, 0})
+	got := x.observation(t).Activation
+	if !got.ReplyKnown || !got.ActivationAccepted || !got.CorrelationAmbiguous {
+		t.Fatal("an identity-free reply was credited to the new press alone", got)
+	}
+}
+
+func TestUncertainFlightpathActivationAdmitsANewQuery(t *testing.T) {
+	x := newFlightpathActivationRig(t)
+	x.f.failSend = true
+	flightpathActivate(t, x, flightpathActivationRequest(t, x))
+	x.f.failSend = false
+	view, err := x.s.QueryFlightpath(context.Background(), x.request(t, "status"))
+	if err != nil || x.client.sendCalls != 2 || !view.Operation.Pending || !view.Operation.TransportWritten {
+		t.Fatal("a status query was refused behind an uncertain activation", err, view)
+	}
+	if len(view.SupersededActivations) != 1 || view.Activation.Pending || view.Activation.Phase != "superseded_unresolved" {
+		t.Fatal("the uncertain activation was not kept as superseded", view)
+	}
+	// A late reply can only answer the superseded activation.
+	x.packet(t, opcode.SMSGActivatetaxireply, []byte{2, 0, 0, 0})
+	if old := x.observation(t).SupersededActivations[0]; !old.ReplyKnown || old.ReplyCode != 2 || old.Phase != "late_reply_after_supersede" {
+		t.Fatal("a late reply was not recorded on its own activation", old)
 	}
 }

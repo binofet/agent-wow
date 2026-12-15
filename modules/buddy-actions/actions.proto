@@ -1551,6 +1551,8 @@ message FlightpathOperation {
   uint64 completion_revision = 20;
   agentwow.module.v1.TransportScope transport_scope = 21;
   uint64 natural_landing_revision = 22;
+  // A reply from this NPC may answer a superseded query to the same NPC.
+  bool correlation_ambiguous = 23;
 }
 message FlightpathObservationResponse {
   string session_id = 1;
@@ -1565,6 +1567,10 @@ message FlightpathObservationResponse {
   FlightpathOperation activation_menu = 9;
   // Exact metadata-call custody; not a booking/transport/arrival receipt.
   FlightpathTransferAttempt transfer_attempt = 10;
+  // Earlier unresolved presses a later press superseded, oldest first
+  // (bounded); each keeps its own write facts and phase superseded_unresolved.
+  repeated FlightpathOperation superseded_queries = 11;
+  repeated FlightpathActivationOperation superseded_activations = 12;
 }
 
 // One normal direct-hop activation selected by Lua. The actual menu identifies
@@ -1625,6 +1631,9 @@ message FlightpathActivationOperation {
   FlightpathCurrentSegment current_segment = 25;
   // Evidence recorded by settlement without altering a completion receipt.
   string arrival_evidence = 26;
+  // The reply has no identity; it may answer a superseded activation whose
+  // write was possibly sent. Recorded, not credited to this one alone.
+  bool correlation_ambiguous = 27;
 }
 
 message FlightpathCurrentSegment {

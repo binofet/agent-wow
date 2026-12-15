@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-èù
+«ü
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -2647,7 +2647,7 @@ session_id (	R	sessionId
 completion_revision	 (RcompletionRevisionN
 opportunity
  (2,.warcraftbuddy.actions.v1.FlightmasterTargetRopportunity8
-natural_landing_revision (RnaturalLandingRevision"∑
+natural_landing_revision (RnaturalLandingRevision"Ï
 FlightpathOperation
 revision (Rrevision
 
@@ -2676,7 +2676,8 @@ knownNodes
 activation_revision (RactivationRevision/
 completion_revision (RcompletionRevisionK
 transport_scope (2".agentwow.module.v1.TransportScopeRtransportScope8
-natural_landing_revision (RnaturalLandingRevision"¬
+natural_landing_revision (RnaturalLandingRevision3
+correlation_ambiguous (RcorrelationAmbiguous"ê
 FlightpathObservationResponse
 
 session_id (	R	sessionId
@@ -2692,7 +2693,9 @@ activation (27.warcraftbuddy.actions.v1.FlightpathActivationOperationR
 activationV
 activation_menu	 (2-.warcraftbuddy.actions.v1.FlightpathOperationRactivationMenu^
 transfer_attempt
- (23.warcraftbuddy.actions.v1.FlightpathTransferAttemptRtransferAttempt"÷
+ (23.warcraftbuddy.actions.v1.FlightpathTransferAttemptRtransferAttempt\
+superseded_queries (2-.warcraftbuddy.actions.v1.FlightpathOperationRsupersededQueriesn
+superseded_activations (27.warcraftbuddy.actions.v1.FlightpathActivationOperationRsupersededActivations"÷
 FlightpathActivationRequest
 
 session_id (	R	sessionId
@@ -2708,7 +2711,7 @@ sourceNode)
 expected_copper_revision
  (RexpectedCopperRevision'
 expected_copper (RexpectedCopper.
-accept_unknown_fare (RacceptUnknownFare"¡
+accept_unknown_fare (RacceptUnknownFare"ˆ
 FlightpathActivationOperation
 revision (Rrevision
 
@@ -2740,7 +2743,8 @@ reply_code (R	replyCode/
 arrival_known (RarrivalKnownM
 acceptance_scope (2".agentwow.module.v1.TransportScopeRacceptanceScope[
 current_segment (22.warcraftbuddy.actions.v1.FlightpathCurrentSegmentRcurrentSegment)
-arrival_evidence (	RarrivalEvidence"÷
+arrival_evidence (	RarrivalEvidence3
+correlation_ambiguous (RcorrelationAmbiguous"÷
 FlightpathCurrentSegment
 visit_id (RvisitIdE
 source_scope (2".agentwow.module.v1.TransportScopeRsourceScope6
