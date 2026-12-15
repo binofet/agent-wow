@@ -333,7 +333,9 @@ end
 -- for the asker's log). The leader reads current members' newest message per
 -- quest, at most NEED_TTL_MS old, and leads those needs after its own log. A
 -- human leader simply ignores the messages; nothing assumes an AI leader.
-local NEED_TTL_MS, NEED_RESEND_SECONDS = 150000, 60
+-- A member busy at givers resends only when idle again, so a need stays
+-- fresh for five minutes (five resend periods).
+local NEED_TTL_MS, NEED_RESEND_SECONDS = 300000, 60
 local function party_group(observations) return ((observations.party or {}).group) or {} end
 function M.role(state)
     local g = party_group(state.observations or {})
@@ -501,6 +503,10 @@ function M.quest_objective(context, frame)
         tasks.pop(context, {status="complete", data=data})
         return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
     end
+    -- A lead this runner canceled because the work looked done (a party need
+    -- that lapsed) is over; if the work is back, start a new lead rather than
+    -- wait for a report on the canceled one.
+    if frame.leadId and frame.canceled and not frame.regroupTo then frame.leadId, frame.canceled = nil, nil end
     local p = ((context.observations.actions or {}).position) or {}
     if frame.regroupTo then  -- Its lead is already canceled: walk back to where everyone was seen.
         local back = frame.regroupTo
