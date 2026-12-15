@@ -402,6 +402,223 @@ local function near_limit(context)
     assert(type(yards)=="number" and yards>=5 and yards<=60,"bounded nearbyGiverYards required")
     return yards
 end
+-- Vendor trips (K25, 15 Dec: full backpacks refused quest rewards). The
+-- sale candidates are buddy-inventory's safe-junk facts; which vendor and
+-- which item come from the body's accepted service export
+-- (session.policy_service), the decision the town hosts already consult.
+-- A goal opts in with params.vendorTrips=true.
+local VENDOR_SCAN_SECONDS, VENDOR_NEAR_YARDS, VENDOR_SALES_PER_VISIT, VENDOR_REVISIT_SECONDS = 60, 35, 24, 600
+-- buddy-inventory.discover answers the current inventory with the vendors
+-- around; keep only what the decision needs: free slots, sale candidates and
+-- the revisions a sale must name.
+local function remember_inventory(context,discovery)
+    local inv=(discovery or {}).state
+    if type(inv)~="table" or not equal(inv.sessionId,context.state.body.sessionId) or inv.inventoryKnown~=true then return nil end
+    local free=0
+    for _,bag in ipairs(inv.inventoryBags or {}) do
+        if bag.contentsKnown==true then
+            for _,slot in ipairs(bag.slots or {}) do
+                if tostring(slot.itemGuid or "0")=="0" then free=free+1 end
+            end
+        end
+    end
+    local sales={}
+    for _,row in ipairs(inv.items or {}) do
+        local it=row.item or {}
+        if row.metadataKnown==true and row.safeJunkSaleEligible==true and number(row.unitSellPriceCopper)>0
+           and number(it.entry)>0 and tostring(it.itemGuid or "0")~="0" and #sales<VENDOR_SALES_PER_VISIT then
+            sales[#sales+1]={bag=number(it.bag),slot=number(it.slot),itemGuid=tostring(it.itemGuid),entry=number(it.entry),
+                stackCount=number(it.stackCount)>0 and number(it.stackCount) or 1,unit=number(row.unitSellPriceCopper)}
+        end
+    end
+    local facts={free=free,sales=sales,revision=inv.revision,inventoryRevision=inv.inventoryRevision,
+        copperKnown=inv.copperKnown==true,copperRevision=inv.copperRevision,at=context.state.now}
+    context.memory.bagFacts=facts
+    return facts
+end
+-- Room is short when a reward was refused for it, or when at most
+-- bagFreeSlotsLow slots are free; it matters only with junk to sell.
+local function bag_pressure(context)
+    local params=context.state.goal.params or {}
+    local facts=context.memory.bagFacts
+    if params.vendorTrips~=true or type(facts)~="table" then return nil end
+    local low=number(params.bagFreeSlotsLow)>0 and number(params.bagFreeSlotsLow) or 2
+    local refused=false
+    for _,row in pairs(context.memory.deferredQuests or {}) do
+        if row.taskKind=="hand_in" and row.reason=="reward_rejected:server_offered_reward_again" then refused=true end
+    end
+    local pressure=#(facts.sales or {})>0 and (number(facts.free)<=low or refused)
+    context.memory.bagState={free=number(facts.free),sales=#(facts.sales or {}),pressure=pressure,at=facts.at}
+    return pressure
+end
+local function remember_vendors(context,rows)
+    local seen=context.memory.vendors or {}
+    context.memory.vendors=seen
+    for _,row in ipairs(rows or {}) do
+        local c=row.creature or {}
+        if c.present==true and c.positionKnown==true and c.alive==true and number(c.npcFlags)%256>=128
+           and tostring(c.guid or "0")~="0" then
+            seen[tostring(c.guid)]={guid=tostring(c.guid),entry=number(c.entry),mapId=number(c.mapId),x=number(c.x),y=number(c.y),
+                z=number(c.z),at=context.state.now}
+        end
+    end
+    local count=0
+    for guid,row in pairs(seen) do
+        count=count+1
+        if count>32 or number(context.state.now)-number(row.at)>3600 then seen[guid]=nil end
+    end
+end
+local function service_choice(reply,field)
+    if type(reply)=="table" and reply.available==true and type(reply.decision)=="table" then return reply.decision[field] end
+end
+
+-- One vendor visit: walk up, then sell one item at a time, each the item the
+-- body's accepted policy chooses, with the revisions just observed.
+handlers.sell=function(context,frame)
+    local vendor=frame.data
+    local function finish(status,reason)
+        context.memory.vendorVisits=context.memory.vendorVisits or {}
+        context.memory.vendorVisits[tostring(vendor.guid)]={at=context.state.now,status=status,reason=reason,sold=number(frame.sold)}
+        if status=="blocked" then return defer_child(context,frame,reason) end
+        tasks.pop(context,{status=status,taskKind="sell",data=vendor})
+        return tasks.await(context,"vendor_sales_"..status)
+    end
+    if frame.waiting and frame.stage=="look" then
+        local reply,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_vendor")
+        if out then return out end
+        if reply.readError then return finish("blocked","vendor_discovery_failed") end
+        remember_vendors(context,reply.nearby)
+        frame.facts=remember_inventory(context,reply)
+        frame.interactable=false
+        for _,row in ipairs(reply.nearby or {}) do
+            if equal((row.creature or {}).guid,vendor.guid) and row.interactable==true then frame.interactable=true end
+        end
+        frame.stage="looked"
+    elseif frame.waiting and frame.stage=="choose" then
+        local reply,out=tasks.call(context,frame,"session.policy_service",{},"asking_policy_which_item_to_sell")
+        if out then return out end
+        frame.choice=service_choice(reply,"choice") or false
+        frame.stage="chosen"
+    elseif frame.waiting and frame.stage=="sell" then
+        local reply,out=tasks.call(context,frame,"buddy-inventory.sell",{},"selling_to_vendor")
+        if out then return out end
+        frame.sold=number(frame.sold)+1;frame.stage="start"
+        return tasks.await(context,"vendor_sale_answered")
+    end
+    if not quiet(context,false) then return tasks.await(context,"vendor_waiting_for_safe_idle") end
+    frame.stage=frame.stage or "start"
+    if frame.stage=="start" then
+        local p=position(context)
+        if not p or not equal(p.mapId or 0,vendor.mapId) then return finish("blocked","vendor_map_or_position_unknown") end
+        if distance(p,vendor)>4 and not frame.walked then
+            frame.walked=true
+            tasks.push(context,"travel",{mapId=vendor.mapId,x=vendor.x,y=vendor.y,z=vendor.z});return
+        end
+        frame.stage="look"
+        local _,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_vendor")
+        return out
+    end
+    local facts=frame.facts
+    if frame.stage=="looked" then
+        if not facts then return finish("blocked","own_inventory_unknown") end
+        if not frame.interactable then return finish("blocked","vendor_not_interactable") end
+        if number(frame.sold)>=VENDOR_SALES_PER_VISIT then return finish("sold","visit_sale_bound") end
+        if frame.lastGuid then
+            for _,row in ipairs(facts.sales) do
+                if row.itemGuid==frame.lastGuid then return finish("blocked","vendor_sale_not_observed") end
+            end
+        end
+        local candidates={}
+        for _,row in ipairs(facts.sales) do
+            candidates[#candidates+1]={bag=row.bag,slot=row.slot,itemGuid=row.itemGuid,entry=row.entry,stackCount=row.stackCount}
+        end
+        frame.stage="choose"
+        local _,out=tasks.call(context,frame,"session.policy_service",{input={kind="inventory_maintenance",
+            counts={equip=0,claim=0,sell=number(frame.sold)},emptyEquipmentSlots={},bagCandidates={},saleCandidates=candidates,
+            vendors={{guid=vendor.guid,distance=0}},vendorsKnown=true,mailAvailable=false,freeGeneralSlot=number(facts.free)>0,
+            claimsOnly=false,vendorExplicit=true}},"asking_policy_which_item_to_sell")
+        return out
+    end
+    if frame.stage=="chosen" then
+        local choice=frame.choice
+        frame.choice=nil
+        if type(choice)~="table" then return finish("blocked","service_policy_unavailable") end
+        if choice.kind=="finish" then return finish("sold",tostring(choice.reason or choice.phase or "finished")) end
+        if choice.kind~="sell" or not equal(choice.vendorGuid,vendor.guid) or type(choice.source)~="table" then
+            return finish("blocked","service_policy_choice_not_a_sale_here")
+        end
+        local pick
+        for _,row in ipairs(facts.sales) do
+            if row.itemGuid==tostring(choice.source.itemGuid) and row.bag==number(choice.source.bag)
+               and row.slot==number(choice.source.slot) then pick=row end
+        end
+        if not pick then return finish("blocked","chosen_sale_item_not_observed") end
+        if not facts.copperKnown then return finish("blocked","wallet_unknown") end
+        frame.lastGuid=pick.itemGuid
+        context.memory.saleSerial=number(context.memory.saleSerial)+1
+        frame.stage="sell"
+        local _,out=tasks.call(context,frame,"buddy-inventory.sell",{sessionId=context.state.body.sessionId,
+            requestId=context.state.goal.id..":sale:"..tostring(context.memory.saleSerial),
+            expectedRevision=facts.revision,expectedInventoryRevision=facts.inventoryRevision,
+            source={bag=pick.bag,slot=pick.slot,itemGuid=pick.itemGuid,entry=pick.entry,stackCount=pick.stackCount},
+            vendorGuid=vendor.guid,expectedUnitSellPriceCopper=pick.unit,expectedCopperRevision=facts.copperRevision},
+            "selling_to_vendor")
+        return out
+    end
+    return tasks.await(context,"vendor_stage_unknown")
+end
+
+-- Once a minute: read bags and vendors around. With room short, go to the
+-- vendor the body's policy ranks first; a vendor just visited waits.
+handlers.vendor_scan=function(context,frame)
+    if frame.waiting and frame.stage=="scan" then
+        local reply,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_bags_and_vendors")
+        if out then return out end
+        if not reply.readError then remember_vendors(context,reply.nearby);remember_inventory(context,reply) end
+        frame.stage="scanned"
+    elseif frame.waiting and frame.stage=="rank" then
+        local reply,out=tasks.call(context,frame,"session.policy_service",{},"asking_policy_which_vendor")
+        if out then return out end
+        local ranked=service_choice(reply,"vendors")
+        local vendor=type(ranked)=="table" and ranked[1] and (context.memory.vendors or {})[tostring(ranked[1])]
+        tasks.pop(context,{status="vendor_ranked",taskKind="vendor_scan"})
+        if vendor then tasks.push(context,"sell",vendor) end
+        return tasks.await(context,vendor and "vendor_chosen" or "no_vendor_ranked")
+    end
+    if (frame.stage or "start")=="start" then
+        frame.stage="scan"
+        local _,out=tasks.call(context,frame,"buddy-inventory.discover",{},"looking_at_bags_and_vendors")
+        return out
+    end
+    local p=position(context)
+    local candidates={}
+    if bag_pressure(context) and p then
+        for guid,row in pairs(context.memory.vendors or {}) do
+            local visit=(context.memory.vendorVisits or {})[guid]
+            if equal(row.mapId,p.mapId or 0) and distance(p,row)<=VENDOR_NEAR_YARDS
+               and not (visit and number(context.state.now)-number(visit.at)<VENDOR_REVISIT_SECONDS) and #candidates<96 then
+                candidates[#candidates+1]={guid=guid,distance=distance(p,row)}
+            end
+        end
+    end
+    if #candidates==0 then
+        tasks.pop(context,{status="no_vendor_needed_or_near",taskKind="vendor_scan"})
+        return tasks.await(context,"no_vendor_needed_or_near")
+    end
+    frame.stage="rank"
+    local _,out=tasks.call(context,frame,"session.policy_service",{input={kind="vendor",scope="nearby",candidates=candidates}},
+        "asking_policy_which_vendor")
+    return out
+end
+-- A vendor scan is due once a minute, sooner after a refused reward.
+local function vendor_step(context)
+    if (context.state.goal.params or {}).vendorTrips~=true then return false end
+    if number(context.state.now)-number(context.memory.vendorsScannedAt)<VENDOR_SCAN_SECONDS then return false end
+    context.memory.vendorsScannedAt=context.state.now
+    tasks.push(context,"vendor_scan",{})
+    return true
+end
+
 local function auto_mode(context)
     return context.state.goal.params.autoQuests==true and near_limit(context)~=nil
 end
@@ -876,6 +1093,7 @@ handlers.journal_sync=function(context,frame)
                 or entry.kind=="followup" and not own
             if wanted and giver_near(context,entry.data.npcEntry) then tasks.push(context,entry.kind,entry.data);return end
         end
+        if vendor_step(context) then return end
         local best,bestDistance
         local p=position(context)
         local yards=near_limit(context)

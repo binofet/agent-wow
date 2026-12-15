@@ -54,6 +54,8 @@ def goal(goal_id, params):
             encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party', 'targets']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
     if not targets: del value['observations']['completed']
+    if params.get('vendorTrips') is True:  # K25: sell safe junk when bags run short (expedition vendor tasks).
+        value['allow'] += ['buddy-inventory.discover', 'buddy-inventory.sell', 'session.policy_service']
     return value
 
 
