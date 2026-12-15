@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -270,14 +271,28 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             self.until(runner, lambda: self.rpc.events, limit=40)
             first = self.rpc.events[0]['value']['id']
-            self.rpc.party_messages = []  # Lapsed.
-            self.until(runner, lambda: len(self.rpc.events) >= 2, limit=20)
-            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first))
-            self.rpc.party_messages = [need]  # Said again.
-            self.until(runner, lambda: len(self.rpc.events) >= 3, limit=20)
-            again = self.rpc.events[2]['value']
-            self.assertEqual((again['task'], again['entries']), ('lead_objective', [299]))
-            self.assertNotEqual(again['id'], first)
+            self.rpc.party_messages = []
+            real = time.time
+            with mock.patch.object(time, 'time', lambda: real() + 301):  # Lapsed: not said for five minutes.
+                self.until(runner, lambda: len(self.rpc.events) >= 2, limit=20)
+                self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first))
+                self.rpc.party_messages = [dict(need, sequence='2')]  # Said again.
+                self.until(runner, lambda: len(self.rpc.events) >= 3, limit=20)
+                again = self.rpc.events[2]['value']
+                self.assertEqual((again['task'], again['entries']), ('lead_objective', [299]))
+                self.assertNotEqual(again['id'], first)
+
+    def test_auto_leader_keeps_a_need_the_client_no_longer_holds(self):
+        # Live 14 Dec: the client keeps a party message for a minute; members
+        # busy at givers resend later, so the leader ended and retook its lead.
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            self.rpc.party_messages = []  # Aged out of the client's window.
+            for _ in range(20): runner.tick()
+            self.assertEqual([e['value']['task'] for e in self.rpc.events], ['lead_objective'])
 
     def test_auto_leader_ignores_stale_or_non_member_needs(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]

@@ -365,17 +365,45 @@ function M.party_needs(state)
     local obs = state.observations or {}
     local members = {}
     for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
-    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
-    local seen, needs, turnins = {}, {}, {}
-    for i = #msgs, 1, -1 do
-        local m = msgs[i]
+    -- The client keeps a received message for a minute only, and a member busy
+    -- at givers resends later than that: remember each member's latest word
+    -- per quest here, for NEED_TTL_MS from when it was received.
+    local memory = state.memory or {}
+    state.memory = memory
+    local heard = memory.partyHeard or {}
+    memory.partyHeard = heard
+    local now = number(state.now)
+    for _,m in ipairs((((obs.encounter or {}).party or {}).messages) or {}) do
         local f = m.fields or {}
         local sender = tostring(m.senderGuid or "")
-        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and number(m.ageMs) < NEED_TTL_MS
-           and (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
+        if (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
             local key = sender .. ":" .. tostring(number(f[2]))
-            if not seen[key] then
-                seen[key] = true
+            local at = now - number(m.ageMs) / 1000
+            local old = heard[key]
+            if not old or (old.sequence ~= tostring(m.sequence) and at > number(old.at)) then
+                heard[key] = {sender=sender, at=at, sequence=tostring(m.sequence), fields=f}
+            end
+        end
+    end
+    -- Newest first (ties between needs keep this order); no table library.
+    local rows = {}
+    for key,row in pairs(heard) do
+        if not members[row.sender] or (now - number(row.at)) * 1000 >= NEED_TTL_MS then
+            heard[key] = nil
+        elseif not equal(row.sender, (state.body or {}).selfGuid) then
+            local i = #rows + 1
+            while i > 1 and (number(rows[i-1].at) < number(row.at)
+                or (number(rows[i-1].at) == number(row.at) and tostring(rows[i-1].sender) > tostring(row.sender))) do
+                rows[i] = rows[i-1]; i = i - 1
+            end
+            rows[i] = row
+        end
+    end
+    local needs, turnins = {}, {}
+    for _,row in ipairs(rows) do
+        local f, sender = row.fields or {}, row.sender
+        do
+            do
                 if f[1] == "NEED" and #f >= 8 then
                     -- An item objective names no creature: the need carries
                     -- only its area, and the leader finds the creatures there.
