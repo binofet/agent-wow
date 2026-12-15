@@ -35,6 +35,7 @@ SESSION_METHODS = {'session.send_event': 'mutation', 'session.policy_state': 're
 # Service decisions a goal may ask of the body's current accepted policy
 # (follow-formation service_destination): the same export town hosts consult.
 POLICY_SERVICE_KINDS = ('vendor', 'inventory_maintenance')
+POLICY_SOURCE_REPLY_BYTES = 24 * 1024 * 1024  # An 8 MiB source limit, JSON-escaped.
 POLICY_SOURCE_ALIASES = {
     ROOT / 'behaviors/fishing.lua': ROOT / 'behaviors/professions/fishing.lua',
     ROOT / 'behaviors/disenchant.lua': ROOT / 'behaviors/professions/enchanting.lua',
@@ -294,6 +295,13 @@ class RPC:
         self.url, self.sequence = url, 0
         self.request_bytes,self.response_bytes=request_bytes,response_bytes
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def with_response_bytes(self, response_bytes):
+        # A wider reply bound for one known large read (an accepted policy
+        # source); the request bound, loopback URL and opener stay the same.
+        wider = RPC(self.url, self.request_bytes, response_bytes)
+        wider.sequence = self.sequence
+        return wider
 
     def call(self, method, params, timeout=5):
         self.sequence += 1
@@ -727,7 +735,9 @@ class Runner:
         # Evaluate the body's current accepted service export, exactly as the
         # town hosts do; the decision stays in that policy, never in this host.
         identity = dict(sessionId=params['sessionId'], characterGuid=params['characterGuid'])
-        view = self.rpc.call('session.policy_source', identity, timeout=timeout)
+        # A full encounter policy is larger than the ordinary 1 MiB reply bound.
+        wide = getattr(self.rpc, 'with_response_bytes', None)
+        view = (wide(POLICY_SOURCE_REPLY_BYTES) if wide else self.rpc).call('session.policy_source', identity, timeout=timeout)
         source, revision, generation = view.get('source'), view.get('revision'), str(view.get('generation', ''))
         limit = view.get('sourceLimitBytes', MAX_SOURCE)
         require(view.get('sessionId') == identity['sessionId'] and str(view.get('characterGuid')) == identity['characterGuid']
