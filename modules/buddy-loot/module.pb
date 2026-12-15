@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-èù
+Ñû
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -2298,7 +2298,7 @@ type_flags (H R	typeFlagsà
 rank (HRrankàB
 _type_flagsB	
 _familyB
-_rank"Ó
+_rank"„
 EncounterCreature
 guid (Rguid
 entry (Rentry
@@ -2363,7 +2363,8 @@ display_id- (HR	displayIdà/
 mount_display_id/ (HRmountDisplayIdà
 scale0 (HRscaleà%
 unit_bytes_11 (HR
-unitBytes1àB	
+unitBytes1àM
+!faction_template_friendly_to_self2 (HRfactionTemplateFriendlyToSelfàB	
 _map_idB
 _aliveB
 _combat_reachB
@@ -2382,7 +2383,8 @@ _npc_flagsB
 _native_display_idB
 _mount_display_idB
 _scaleB
-_unit_bytes_1"å
+_unit_bytes_1B$
+"_faction_template_friendly_to_self"å
 EncounterFlightmaster:
 stationary_position_known (RstationaryPositionKnown&
 position_age_ms (RpositionAgeMs,
