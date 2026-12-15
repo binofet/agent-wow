@@ -449,6 +449,7 @@ handlers.sell=function(context,frame)
         if reply.readError then return finish("blocked","vendor_discovery_failed") end
         remember_vendors(context,reply.nearby)
         frame.facts=remember_inventory(context,reply)
+        bag_pressure(context)
         frame.interactable=false
         for _,row in ipairs(reply.nearby or {}) do
             if equal((row.creature or {}).guid,vendor.guid) and row.interactable==true then frame.interactable=true end
@@ -553,7 +554,9 @@ handlers.vendor_scan=function(context,frame)
     end
     local p=position(context)
     local candidates={}
-    if bag_pressure(context) and p and frame.data.sell then
+    local facts=context.memory.bagFacts or {}
+    local wanted=bag_pressure(context) or frame.data.any==true and #(facts.sales or {})>0
+    if wanted and p and frame.data.sell then
         for guid,row in pairs(context.memory.vendors or {}) do
             local visit=(context.memory.vendorVisits or {})[guid]
             if equal(row.mapId,p.mapId or 0) and distance(p,row)<=VENDOR_NEAR_YARDS
@@ -576,9 +579,13 @@ end
 -- leaves the junk until the body may go to a vendor.
 local function vendor_step(context,may_sell)
     if (context.state.goal.params or {}).vendorTrips~=true then return false end
-    if number(context.state.now)-number(context.memory.vendorsScannedAt)<VENDOR_SCAN_SECONDS then return false end
+    -- A body that told its party it is short (or a leader on a trip) sells
+    -- all its junk and looks more often until it is gone.
+    local any=(context.memory.bagsTold or {}).pressure==true or context.memory.vendorTrip~=nil
+    local every=any and 15 or VENDOR_SCAN_SECONDS
+    if number(context.state.now)-number(context.memory.vendorsScannedAt)<every then return false end
     context.memory.vendorsScannedAt=context.state.now
-    tasks.push(context,"vendor_scan",{sell=may_sell==true})
+    tasks.push(context,"vendor_scan",{sell=may_sell==true,any=any})
     return true
 end
 
