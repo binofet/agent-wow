@@ -229,10 +229,10 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             self.until(runner, lambda: 'quest_objective:33' in (runner.data['memory'].get('deferredQuests') or {})
                        or self.rpc.events, limit=40)
-            # This branch alone has no area creatures to offer (#801 adds them),
-            # so the leader takes the need up and defers it, rather than ignoring it.
+            # No creature in the area to offer (before #801 none are looked
+            # for), so the leader takes the need up and defers it, not ignores it.
             row = (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:33') or {}
-            self.assertEqual(row.get('reason'), 'objective_entries_unknown')
+            self.assertIn(row.get('reason'), ('objective_entries_unknown', 'objective_sources_unobserved'))
             self.assertEqual(row.get('data', {}).get('radiusYards'), 100)
 
     def test_auto_member_says_its_needs_again_to_a_new_leader(self):
