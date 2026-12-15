@@ -122,15 +122,82 @@ ROW_TIME = re.compile(rb'"unix_ms":(\d+)')
 AURA = re.compile(rb'"spell":(\d+),"caster"')
 
 
-def aura_vocabulary(root, holdout, top):
+def episode_holdout(episode, when, stride=5):
+    """Deterministic episode-level hold-out: every `stride`-th episode by start time.
+
+    Whole episodes are held out and never a part of one, so wipes, corpse runs
+    and newly learned spell ranks fall on both sides. Episodes are ordered by
+    the earliest row time each holds. Returns (train, test, sorted held-out
+    episode ids); `stride=5` holds out every fifth episode (~20% of episodes).
+    """
+    episode = np.asarray(episode)
+    when = np.asarray(when)
+    ids = sorted(set(int(e) for e in episode))
+    start = {}
+    for e in ids:
+        rows_in_ep = np.flatnonzero(episode == e)
+        if len(rows_in_ep):
+            start[e] = int(when[rows_in_ep[0]])
+    ordered = sorted(ids, key=lambda e: start.get(e, 0))
+    held = sorted(ordered[stride - 1::stride])
+    in_hold = np.isin(episode, held)
+    return ~in_hold, in_hold, held
+
+
+def episode_holdout_dirs(root, stride=5):
+    """The held-out episode directories: every `stride`-th by start time.
+
+    Episode directories end with their start_unix_ms and one body's episodes
+    are sequential visits, so path order is start-time order. Same rule as
+    episode_holdout, which works on loaded row indices; load() uses this to
+    keep held-out episodes out of the aura scan before rows are loaded.
+    """
+    def start(ep):
+        try:
+            return int(os.path.basename(ep).rsplit("-", 1)[-1])
+        except ValueError:
+            return 0
+    ordered = sorted(rowfile.episodes(root), key=start)
+    return set(ordered[stride - 1::stride])
+
+
+def raw_button_index(labels, index, spell_key="id", spell_family=None):
+    """Map raw (uncurated) button labels to indices for scoring.
+
+    Under --spell-key family a raw spell id is mapped to its family, so
+    "which button given a press" is compared at the level the family model's
+    button head predicts; without this every raw rank would score as "other".
+    Labels outside the vocabulary score as "other" (index 1), as before.
+    """
+    spell_family = spell_family or {}
+    out = []
+    for label in labels:
+        if spell_key == "family" and isinstance(label, str) and label.startswith("spell:"):
+            try:
+                sid = int(label.split(":", 1)[1])
+            except ValueError:
+                sid = None
+            if sid is not None and sid in spell_family:
+                label = "spell:%d" % spell_family[sid]
+        out.append(index.get(label, 1))
+    return np.asarray(out, np.int64)
+
+
+def aura_vocabulary(root, holdout, top, skip_episodes=None):
     """The aura spell IDs seen most often early in the recorded time.
 
     A quick scan of every tenth row. Only rows from well inside the training
     part count, so nothing about the held-out part decides which auras the
     model can see.
+
+    skip_episodes: episode directories to exclude outright (episode-level
+    hold-out). When given, every kept episode is training-side, so all of its
+    rows count and no time limit is applied.
     """
     seen = []
     for episode in rowfile.episodes(root):
+        if skip_episodes is not None and episode in skip_episodes:
+            continue  # held-out episodes never inform the feature vocabulary
         for segment in rowfile.segments(episode):
             try:
                 with rowfile.open_segment(segment) as lines:
@@ -143,16 +210,19 @@ def aura_vocabulary(root, holdout, top):
                 continue  # a truncated tail; rows.py tolerates it the same way
     if not seen:
         return []
-    limit = np.quantile([when for when, _ in seen], max(0.05, 1 - holdout - 0.05))
+    if skip_episodes is not None:
+        counted = seen
+    else:
+        limit = np.quantile([when for when, _ in seen], max(0.05, 1 - holdout - 0.05))
+        counted = [(when, spells) for when, spells in seen if when < limit]
     counts = {}
-    for when, spells in seen:
-        if when < limit:
-            for spell in spells:
-                counts[int(spell)] = counts.get(int(spell), 0) + 1
+    for when, spells in counted:
+        for spell in spells:
+            counts[int(spell)] = counts.get(int(spell), 0) + 1
     return sorted(sorted(counts, key=lambda spell: (-counts[spell], spell))[:top])
 
 
-def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, buttons="all", spell_key="id"):
+def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, buttons="all", spell_key="id", holdout_mode="time"):
     if cache and os.path.exists(cache):
         with np.load(cache, allow_pickle=True) as data:
             loaded = {key: data[key] for key in data.files}
@@ -162,12 +232,22 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, b
             raise SystemExit("feature cache %s was built with different --buttons; delete it and rerun" % cache)
         if str(loaded.get("spell_key", "id")) != spell_key:
             raise SystemExit("feature cache %s was built with different --spell-key; delete it and rerun" % cache)
-        for key in ("raw_labels", "ref_press"):
-            if key not in loaded:
-                raise SystemExit("feature cache %s was built before the common-reference fields; delete it and rerun" % cache)
+        if str(loaded.get("holdout_mode", "time")) != holdout_mode:
+            raise SystemExit("feature cache %s was built with a different --holdout-mode; delete it and rerun" % cache)
+        if any(key not in loaded for key in ("raw_labels", "ref_press")):
+            raise SystemExit("feature cache %s was built before the common-reference fields; delete it and rerun" % cache)
+        # np.savez pickles the dict metadata into 0-d object arrays; unwrap so
+        # callers get plain dicts on both the fresh-build and cached paths.
+        for key in ("aux_counts", "spell_family"):
+            value = loaded.get(key)
+            if isinstance(value, np.ndarray) and value.ndim == 0:
+                loaded[key] = value.item()
         return loaded
     started = time.time()
-    auras = aura_vocabulary(root, holdout, top)
+    # Episode-level hold-out: keep held-out episodes out of the aura scan too,
+    # so nothing about the held-out part decides which auras the model can see.
+    skip_eps = episode_holdout_dirs(root) if holdout_mode == "episodes" else None
+    auras = aura_vocabulary(root, holdout, top, skip_episodes=skip_eps)
     print("  aura features for %d spells (%.0f s)" % (len(auras), time.time() - started), flush=True)
     states = caststate.derive(rowfile.rows(root, sources)) if derived else []
     if derived:
@@ -182,17 +262,17 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, b
     # Build spell family mapping if spell_key="family"
     spell_family = {}  # spell_id -> family_id
     if spell_key == "family":
-        # Scan a sample of rows to build the mapping
-        print("  building spell family mapping...", flush=True)
+        # Full pass over the rows: a rank learned later (e.g. a heal upgraded
+        # mid-recording) only appears in spells[] from then on, so an early
+        # stop could miss the very ranks the family key exists to group.
+        # Every pressed spell is known, hence present in spells[] of some row.
+        print("  building spell family mapping (full pass)...", flush=True)
         for row in rowfile.rows(root, sources):
             for spell in row.get("obs", {}).get("spells", []):
                 spell_id = spell.get("id")
-                ext = spell.get("ext", {})
-                family_id = ext.get("familyId")
-                if spell_id and family_id:
-                    spell_family[spell_id] = family_id
-            if len(spell_family) > 100:  # enough coverage
-                break
+                family_id = (spell.get("ext") or {}).get("familyId")
+                if spell_id is not None and family_id is not None:
+                    spell_family[int(spell_id)] = int(family_id)
         print("  mapped %d spells to %d families" % (len(spell_family), len(set(spell_family.values()))), flush=True)
 
     def pack():
@@ -255,6 +335,9 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, b
     pack()
     if not chunks["own"]:
         return {"labels": np.asarray([])}
+    ep_names = [None] * len(names)
+    for episode_name, index in names.items():
+        ep_names[index] = episode_name
     data = {
         "own": np.concatenate(chunks["own"]), "units": np.concatenate(chunks["units"]), "mask": np.concatenate(chunks["mask"]),
         "labels": np.asarray(labels), "targets": np.asarray(targets, np.int64), "when": np.asarray(when, np.int64),
@@ -263,6 +346,8 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, b
         "auras": np.asarray(auras, np.int64),
         "derived": np.asarray(bool(derived)), "cast_labels": np.asarray(bool(cast_labels)),
         "buttons": np.asarray(buttons), "spell_key": np.asarray(spell_key),
+        "holdout_mode": np.asarray(holdout_mode),
+        "episode_names": np.asarray(ep_names),
         "aux_counts": aux_counts,  # dict of aux action kind -> count
         "spell_family": spell_family,  # dict of spell_id -> family_id (empty if spell_key="id")
     }
@@ -331,7 +416,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     data = load(args.rows, args.source, os.path.join(args.out, "features.npz"), args.holdout, args.auras,
-                args.derived, args.cast_labels, args.buttons, args.spell_key)
+                args.derived, args.cast_labels, args.buttons, args.spell_key, args.holdout_mode)
     auras = [int(spell) for spell in data["auras"]]
     unit_names = features.unit_names(auras)
     total = len(data["labels"])
@@ -340,24 +425,20 @@ def main():
     
     # Hold-out split: episodes mode (default) or time mode
     if args.holdout_mode == "episodes":
-        # Sort episodes by start time, hold out every fifth episode
-        episode_ids = sorted(set(int(e) for e in data["episode"]))
-        # Sort by the first row's time in each episode
-        episode_start = {}
-        for e in episode_ids:
-            rows_in_ep = np.flatnonzero(data["episode"] == e)
-            if len(rows_in_ep):
-                episode_start[e] = int(data["when"][rows_in_ep[0]])
-        sorted_episodes = sorted(episode_ids, key=lambda e: episode_start.get(e, 0))
-        # Hold out every fifth episode (indices 4, 9, 14, ...)
-        holdout_episodes = set(sorted_episodes[4::5])
-        train = ~np.isin(data["episode"], list(holdout_episodes))
-        test = np.isin(data["episode"], list(holdout_episodes))
+        train, test, holdout_episodes = episode_holdout(data["episode"], data["when"])
+        # Consistency guard: the aura scan skipped episodes by directory start
+        # time; this split skips them by first-row time. They must agree, or
+        # the vocabulary was built from the wrong side of the split.
+        held_dirs = {os.path.basename(d) for d in episode_holdout_dirs(args.rows)}
+        held_names = {str(data["episode_names"][i]) for i in holdout_episodes}
+        if held_dirs != held_names:
+            print("WARNING: aura-scan hold-out %s != split hold-out %s" % (sorted(held_dirs), sorted(held_names)), flush=True)
         cutoff = None  # not used in episodes mode
     else:
         # Time mode: last --holdout share
         cutoff = np.quantile(data["when"], 1 - args.holdout)
         train, test = data["when"] < cutoff, data["when"] >= cutoff
+        holdout_episodes = None
 
     # Button vocabulary from the training part only.
     counts = {}
@@ -498,7 +579,7 @@ def main():
         },
         "split": {"by": args.holdout_mode, "held_out_share_of_time": args.holdout if args.holdout_mode == "time" else None,
                   "cutoff_unix_ms": int(cutoff) if cutoff is not None else None,
-                  "holdout_episodes": sorted(list(holdout_episodes)) if args.holdout_mode == "episodes" else None},
+                  "holdout_episodes": holdout_episodes},
         "derived_features": args.derived, "cast_start_labels": args.cast_labels,
         "buttons": args.buttons, "spell_key": args.spell_key,
         "aux_action_counts": data.get("aux_counts", {}),  # count of aux actions by kind (when --buttons spells)
@@ -511,7 +592,7 @@ def main():
     }
     metrics["common_reference"] = common_reference_scores(
         data["ref_press"][rows],
-        np.asarray([index.get(label, 1) for label in data["raw_labels"][rows]], np.int64),
+        raw_button_index(data["raw_labels"][rows], index, args.spell_key, data.get("spell_family")),
         data["targets"][rows], data["lowest"][rows], predicted_press, spaced_press,
         press_choice, target_given_true, data["tick"][rows], data["episode"][rows])
     if args.derived:
