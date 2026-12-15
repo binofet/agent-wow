@@ -2785,7 +2785,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- A creature recorded walking a path that passes the anchor is
         -- ambushed there: firing points planned against where it stands now
         -- are out of range or sight by the time the tank reaches them.
-        local ambush=T.patrol_ambush_first~=false and patrol_ambush(plan,obs,target)
+        -- After an ambush that failed (the patroller never came within
+        -- trigger range), pull it where it now stands. The ambush stays the
+        -- fallback when no firing point reaches it (stage "planned"), and
+        -- ambush_retries bounds those.
+        local failed=type(plan.ambushFailures)=="table" and (plan.ambushFailures[target] or 0)>0
+        local ambush=T.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,target)
         if ambush then
             plan.pullSerial=(plan.pullSerial or 0)+1
             plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards})
@@ -2957,8 +2962,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         local point=cur.points[cur.index]
         if not point and cur.ambush and not plan.targetGuid then
-            -- A failed ambush is not a fact about the patrol: its next pass
-            -- may succeed. Retry up to ambush_retries before skipping it.
+            -- A failed ambush is not a fact about the patrol: the next
+            -- attempt pulls it where it stands, or ambushes its next pass when
+            -- no firing point reaches it. Up to ambush_retries, then skip.
             plan.ambushFailures=type(plan.ambushFailures)=="table" and plan.ambushFailures or {}
             local n=(plan.ambushFailures[cur.targetGuid] or 0)+1
             plan.ambushFailures[cur.targetGuid]=n
