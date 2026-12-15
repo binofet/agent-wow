@@ -16,6 +16,18 @@ func GroundCompatible(flags, extra uint32) bool {
 	return flags & ^GroundMask == 0 && extra == 0
 }
 
+// Root is MOVEMENTFLAG_ROOT. A root stops the body's own movement, not its
+// casting, so it stays excluded from GroundCompatible (movement) but is
+// accepted by CastCompatible (readiness to cast where the body stands).
+const Root uint32 = 0x800
+
+// CastCompatible reports whether the observed MovementInfo flags let the body
+// cast from where it stands: everything GroundCompatible accepts, plus a root.
+// Falling, flight, swimming, transport and unknown modes remain excluded.
+func CastCompatible(flags, extra uint32) bool {
+	return GroundCompatible(flags&^Root, extra)
+}
+
 const Mounted uint32 = 0x08000000
 
 // UnsafeUnitFlags are build-12340 unit states that exclude ordinary
