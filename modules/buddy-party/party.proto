@@ -80,6 +80,50 @@ message RaidTargetState {
   uint64 list_revision = 5;
 }
 
+enum ReadyCheckAnswerState {
+  READY_CHECK_ANSWER_UNKNOWN = 0;
+  READY_CHECK_ANSWER_READY = 1;
+  READY_CHECK_ANSWER_NOT_READY = 2;
+}
+
+message ReadyCheckMember {
+  uint64 guid = 1;
+  // As reported by a server MSG_RAID_READY_CHECK_CONFIRM. AzerothCore sends
+  // confirmations only to the leader and assistants, so ordinary members keep
+  // UNKNOWN for everyone. Offline members are reported NOT_READY by the server.
+  ReadyCheckAnswerState answer = 2;
+  // Raw state byte; 1 is ready, 0 not ready. Other values leave answer UNKNOWN.
+  uint32 wire_state = 3;
+  bool reported = 4;
+  // Party state revision of the latest confirmation for this member.
+  uint64 reported_revision = 5;
+}
+
+message ReadyCheck {
+  // Client-local sequence, incremented for every observed server start.
+  uint64 sequence = 1;
+  // Observed start not yet followed by a finished packet or leaving the group.
+  // There is no inferred timeout; use age_ms.
+  bool active = 2;
+  bool finished = 3;
+  uint64 initiator_guid = 4;
+  bool initiated_by_self = 5;
+  int64 started_unix_ms = 6;
+  // Milliseconds since the start was observed, computed when state is read.
+  uint64 age_ms = 7;
+  uint64 started_revision = 8;
+  uint64 finished_revision = 9;
+  int64 finished_unix_ms = 10;
+  // Group roster at the start (UNKNOWN) plus any confirmed GUID; at most 40.
+  repeated ReadyCheckMember members = 11;
+  // This client's own latest answer press for this check.
+  ReadyCheckAnswerState own_answer = 12;
+  bool own_answer_sent = 13;
+  string own_answer_request_id = 14;
+  // True when the check stopped being active because the group was left.
+  bool ended_without_finish = 15;
+}
+
 message StateResponse {
   string session_id = 1;
   uint64 revision = 2;
@@ -94,6 +138,8 @@ message StateResponse {
   uint64 ignored_packets = 9;
   // Absent before any marker packet for the current group roster.
   RaidTargetState raid_targets = 10;
+  // Latest observed ready check; absent before the first server start.
+  ReadyCheck ready_check = 11;
 }
 
 message InviteDecisionRequest {
@@ -122,6 +168,37 @@ message ActionResponse {
   bool transport_written = 1;
 }
 
+message StartReadyCheckRequest {
+  string session_id = 1;
+  // Caller-chosen identity of this press, echoed in the receipt.
+  string request_id = 2;
+}
+
+message StartReadyCheckResponse {
+  string request_id = 1;
+  // Confirms a transport write only. The server ignores non-leader,
+  // non-assistant requests; a started check appears as a new ready_check.sequence.
+  bool transport_written = 2;
+  // Observed check sequence before this press; a started check is greater.
+  uint64 prior_check_sequence = 3;
+}
+
+message AnswerReadyCheckRequest {
+  string session_id = 1;
+  string request_id = 2;
+  bool ready = 3;
+  // Optional; when nonzero it must equal the current observed check sequence.
+  uint64 check_sequence = 4;
+}
+
+message AnswerReadyCheckResponse {
+  string request_id = 1;
+  bool transport_written = 2;
+  // Observed check sequence this press answered.
+  uint64 check_sequence = 3;
+  bool ready = 4;
+}
+
 service BuddyParty {
   rpc State(google.protobuf.Empty) returns (StateResponse);
   rpc Accept(InviteDecisionRequest) returns (ActionResponse);
@@ -130,5 +207,9 @@ service BuddyParty {
   rpc Leave(LeaveRequest) returns (ActionResponse);
   // Requests the server's current icon list; does not assign or clear icons.
   rpc RefreshRaidTargets(RaidTargetListRequest) returns (ActionResponse);
+  // Leader/assistant press: MSG_RAID_READY_CHECK with no payload.
+  rpc StartReadyCheck(StartReadyCheckRequest) returns (StartReadyCheckResponse);
+  // Member press: MSG_RAID_READY_CHECK with a uint8 ready state.
+  rpc AnswerReadyCheck(AnswerReadyCheckRequest) returns (AnswerReadyCheckResponse);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
 }
