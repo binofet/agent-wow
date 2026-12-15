@@ -31,8 +31,10 @@ class Endpoint(expedition_test.Endpoint):
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
             self.calls.append((method, copy.deepcopy(params)))
+            targets = getattr(self, 'journal_targets', None) or [dict(kind='CREATURE', targetId=6, requiredCount=10),
+                                                                 dict(kind='ITEM', targetId=50432, requiredCount=8)]
             return dict(sessionId=self.sid, questLogRevision=self.quest['questLogRevision'], entries=[dict(questId=7, templateKnown=True,
-                targets=[dict(kind='CREATURE', targetId=6, requiredCount=10), dict(kind='ITEM', targetId=50432, requiredCount=8)])])
+                targets=copy.deepcopy(targets))])
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid,
@@ -52,6 +54,18 @@ class Endpoint(expedition_test.Endpoint):
             report = dict(id=lead.get('id'), phase=self.lead_phase)
             if self.readiness: report['partyReadiness'] = copy.deepcopy(self.readiness)
             return dict(generation='1', fault='', latestDecision=dict(leadObjective=report))
+        if method == 'buddy-quests.query_quest_poi':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(transportWritten=True, serverResponseReceived=True, receipt=dict(requestId=params.get('requestId')))
+        if method == 'buddy-quests.quest_poi':
+            self.calls.append((method, copy.deepcopy(params)))
+            blocks = getattr(self, 'poi_blocks', [])
+            return dict(sessionId=self.sid, summary={}, quests=[dict(questId=i, known=True, blocks=copy.deepcopy(blocks))
+                                                                for i in params['questIds']])
+        if method == 'buddy-actions.ground_layers':
+            self.calls.append((method, copy.deepcopy(params)))
+            return dict(sessionId=self.sid, selfGuid=self.guid, mapId=params.get('mapId', 0),
+                        columns=[dict(point=p, heights=[2.0, 5.0, 40.0]) for p in params['points']])
         if method == 'session.send_event':
             self.calls.append((method, copy.deepcopy(params)))
             self.events.append(copy.deepcopy(params))
@@ -98,6 +112,71 @@ class QuestingTests(unittest.TestCase):
             self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
             self.until(runner, lambda: len(self.rpc.events) == 2)
             self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=lead['id']))
+
+    def auto_goal(self):
+        self.goal = bundle.goal('questing-auto', dict(autoQuests=True, nearbyGiverYards=20, rendezvous={'known': False}))
+        square = lambda cx, cy: [dict(x=cx - 10, y=cy - 10), dict(x=cx + 10, y=cy - 10), dict(x=cx + 10, y=cy + 10), dict(x=cx - 10, y=cy + 10)]
+        self.rpc.poi_blocks = [dict(id=1, objectiveIndex=-1, mapId=0, points=square(-60, 0)),
+                               dict(id=2, objectiveIndex=0, mapId=0, points=square(100, 0))]
+        self.rpc.offer_quests = [dict(questId=999, icon=2, available=False)]  # Nearby giver: nothing to take or end.
+
+    def test_auto_leader_reads_quest_map_and_leads_the_objective_area(self):
+        self.auto_goal()
+        self.assertNotIn('completed', self.goal['observations'])  # No whole rewarded set read every tick.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            query = [p for m, p in self.rpc.calls if m == 'buddy-quests.query_quest_poi']
+            self.assertEqual(len(query), 1); self.assertEqual(query[0]['questIds'], [7])
+            lead = self.rpc.events[0]['value']
+            # Centroid of the objective block, floor height nearest the leader (z 5), journal creature 6.
+            self.assertEqual((lead['task'], lead['entries'], lead['anchor'], lead['radiusYards']),
+                             ('lead_objective', [6], dict(x=100, y=0, z=5), 20))
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (100, 0))
+            for _ in range(3): runner.tick()
+            self.assertEqual(len([m for m, _ in self.rpc.calls if m == 'buddy-quests.query_quest_poi']), 1)  # Once.
+
+    def test_auto_leader_takes_a_complete_quest_to_its_turn_in_area(self):
+        self.auto_goal()
+        self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (-60, 0), limit=40)
+            self.assertEqual(self.rpc.events, [])  # No objective lead for a complete quest.
+
+    def test_auto_leader_treats_an_empty_quest_map_answer_as_no_hint_not_done(self):
+        self.auto_goal(); self.rpc.poi_blocks = []
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (runner.data['memory'].get('poi') or {}).get('7', {}).get('state') == 'no_map_hint', limit=40)
+            for _ in range(3): runner.tick()
+            self.assertEqual(self.rpc.events, [])
+            self.assertEqual(self.count_calls('buddy-quests.query_quest_poi'), 1)  # Not re-asked at once...
+            runner.data['memory']['poi']['7']['at'] = 0
+            self.until(runner, lambda: self.count_calls('buddy-quests.query_quest_poi') == 2, limit=10)  # ...but later.
+            self.assertIn(7, [r.get('questId') for r in self.rpc.quest['questLog'] if r])  # Still held, not "done".
+
+    def test_auto_leader_moves_to_the_next_area_when_an_objective_finishes(self):
+        self.auto_goal()
+        square = lambda cx: [dict(x=cx - 10, y=-10), dict(x=cx + 10, y=-10), dict(x=cx + 10, y=10), dict(x=cx - 10, y=10)]
+        self.rpc.poi_blocks = [dict(id=2, objectiveIndex=0, mapId=0, points=square(100)),
+                               dict(id=3, objectiveIndex=1, mapId=0, points=square(200))]
+        self.rpc.journal_targets = [dict(kind='CREATURE', index=0, targetId=6, requiredCount=10, currentKnown=True, currentCount=3),
+                                    dict(kind='CREATURE', index=1, targetId=9, requiredCount=5, currentKnown=True, currentCount=0)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            first = self.rpc.events[0]['value']
+            self.assertEqual(first['anchor'], dict(x=100, y=0, z=5))
+            self.rpc.journal_targets[0]['currentCount'] = 10  # Objective 0 done; the quest is not complete.
+            self.until(runner, lambda: len(self.rpc.events) >= 3, limit=40)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first['id']))
+            second = self.rpc.events[2]['value']
+            self.assertEqual((second['task'], second['anchor']), ('lead_objective', dict(x=200, y=0, z=5)))
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (200, 0))
+
+    def count_calls(self, method):
+        return len([m for m, _ in self.rpc.calls if m == method])
 
     def test_ended_lead_is_reissued_with_a_new_id(self):
         self.goal['params']['objectives'][0]['reissueSeconds'] = 5

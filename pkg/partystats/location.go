@@ -14,6 +14,10 @@ type Member struct {
 	Flags             uint32
 	Status, Zone      uint16
 	Health, MaxHealth uint32
+	// X and Y are the server's integer-truncated world coordinates
+	// (GROUP_UPDATE_FLAG_POSITION), what a minimap shows for a member out of
+	// sight. They carry no map, height or facing: not a pose.
+	X, Y int16
 }
 
 const (
@@ -21,10 +25,12 @@ const (
 	health     = 1 << 1
 	maxHealth  = 1 << 2
 	zone       = 1 << 7
+	position   = 1 << 8
 	fullFields = status | health | maxHealth | 1<<4 | 1<<5 | 1<<6 | zone | 1<<8 | 1<<9 | 1<<11 | 1<<12 | 1<<18
 )
 
-func (m Member) HasZone() bool { return m.Flags&zone != 0 }
+func (m Member) HasZone() bool     { return m.Flags&zone != 0 }
+func (m Member) HasPosition() bool { return m.Flags&position != 0 }
 func (m Member) Unavailable() bool {
 	return m.Flags&status != 0 && (m.Status&1 == 0 || m.Status&12 != 0) || m.Flags&health != 0 && m.Health == 0
 }
@@ -106,6 +112,8 @@ func Decode(op uint32, b []byte) (m Member, ok bool) {
 			m.MaxHealth = binary.LittleEndian.Uint32(b)
 		case 7:
 			m.Zone = binary.LittleEndian.Uint16(b)
+		case 8:
+			m.X, m.Y = int16(binary.LittleEndian.Uint16(b)), int16(binary.LittleEndian.Uint16(b[2:]))
 		}
 		b = b[n:]
 	}
