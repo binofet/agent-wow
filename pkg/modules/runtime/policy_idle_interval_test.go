@@ -29,6 +29,11 @@ func TestEncounterBundleDecidesLessOftenOnlyWhenIdle(t *testing.T) {
 		{"movement_owner", func(o map[string]any) {
 			o["navigation"].(map[string]any)["movementOwner"] = map[string]any{"active": true}
 		}, nil},
+		{"questing_runner_work", func(o map[string]any) {
+			o["interaction"] = map[string]any{"owner": "exploration"}
+			o["navigation"].(map[string]any)["movementOwner"] = map[string]any{"active": true, "owner": "expedition_member_work"}
+		}, 500.0},
+		{"recovery_custody", func(o map[string]any) { o["interaction"] = map[string]any{"owner": "recovery"} }, nil},
 		{"in_combat", func(o map[string]any) {
 			o["players"].(map[string]any)["4"].(map[string]any)["inCombat"] = true
 		}, nil},

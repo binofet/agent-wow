@@ -1656,21 +1656,34 @@ end
 local idle_decide_ms={stationary=1000,following=500}
 local function empty(t) return type(t)~="table" or next(t)==nil end
 local function decide_interval(frame,o,out)
-    if type(o)~="table" or out.action or not empty(frame.pending) or not empty(frame.retainedUnknownActions) then return nil end
-    if not host_can_decide(o) or o.sessionId~=frame.session_id then return nil end
+    if type(o)~="table" then return nil,"no_observation" end
+    if out.action then return nil,"action" end
+    if not empty(frame.pending) then return nil,"pending_press" end
+    if not empty(frame.retainedUnknownActions) then return nil,"retained_unknown" end
+    if not host_can_decide(o) then return nil,"host_not_deciding" end
+    if o.sessionId~=frame.session_id then return nil,"other_session" end
     local self=(o.players or {})[o.selfGuid]
     -- Observations omit false booleans: inCombat is absent out of combat.
-    if not (self and self.aliveKnown==true and self.alive==true and self.combatKnown==true and self.inCombat~=true) then return nil end
-    if not empty(o.engagement) or (o.interaction or {}).owner then return nil end
-    for _,t in pairs(o.targets or {}) do if t.engaged==true then return nil end end
+    if not (self and self.aliveKnown==true and self.alive==true) then return nil,"not_alive" end
+    if not (self.combatKnown==true and self.inCombat~=true) then return nil,"combat" end
+    if not empty(o.engagement) then return nil,"engagement" end
+    -- A questing runner's exploration work holds the interaction slot and its
+    -- own movement override; this policy is not steering the body then, and
+    -- combat still wakes it at once. Any other owner keeps every tick.
+    local exploring=(o.interaction or {}).owner=="exploration"
+    if (o.interaction or {}).owner and not exploring then return nil,"interaction" end
+    for _,t in pairs(o.targets or {}) do if t.engaged==true then return nil,"engaged_target" end end
     local nav=o.navigation or {}
-    if (nav.movementOwner or {}).active==true or nav.motionUnconfirmed==true then return nil end
-    if transient_tasks and (transient_tasks.busy and transient_tasks.busy() or transient_tasks.withholds_assistance and transient_tasks.withholds_assistance()) then return nil end
-    if spell_invocation and spell_invocation.pending and spell_invocation.pending() then return nil end
+    if (nav.movementOwner or {}).active==true and not exploring then return nil,"movement_owner" end
+    if nav.motionUnconfirmed==true then return nil,"motion_unconfirmed" end
+    if transient_tasks and transient_tasks.busy and transient_tasks.busy() then return nil,"task" end
+    if transient_tasks and transient_tasks.withholds_assistance and transient_tasks.withholds_assistance() then return nil,"task" end
+    if spell_invocation and spell_invocation.pending and spell_invocation.pending() then return nil,"spell_invocation" end
+    if exploring then return idle_decide_ms.following,"exploration_work" end
     if nav.following==true or out.followFormation or out.goalIntent and out.goalIntent.phase and out.goalIntent.phase~="uncommissioned" then
-        return idle_decide_ms.following
+        return idle_decide_ms.following,"following"
     end
-    return idle_decide_ms.stationary
+    return idle_decide_ms.stationary,"stationary"
 end
 
 local function decide(frame)
@@ -1684,8 +1697,9 @@ local function decide(frame)
     if commands and commands.boss_script_status then out.bossScript=commands.boss_script_status() end
     if goal_intent then goal_intent.decorate(frame,policy_observation or observation,out,goal_child_retained) end
     if frame.input.kind=="encounter" then
-        local every=decide_interval(frame,policy_observation or observation,out)
+        local every,reason=decide_interval(frame,policy_observation or observation,out)
         out.observe=every and {encounter={everyMs=every}} or {}
+        out.decideCadence={everyMs=every or 250,reason=reason}
     end
     return out
 end
