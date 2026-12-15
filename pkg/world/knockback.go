@@ -267,10 +267,21 @@ func (e *engine) impulseOrigin(receivedAt time.Time) (movementinfo.Info, string)
 	if receivedReason == "" && (source == nil || raw.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
 		source = raw
 	}
+	// A written UNROOT (or other mode) ACK is the realm's current body
+	// (HandleMoveRootAck -> ProcessMovementInfo). Without it a knockback that
+	// follows an unroot before any other movement has no proven origin.
+	mode := e.rates.modePose
+	modeReason := poseRefusal(mode)
+	if modeReason == "" && (source == nil || mode.TransportScope.MotionRevision > source.TransportScope.MotionRevision) {
+		source = mode
+	}
 	if source == nil {
 		return movementinfo.Info{}, "origin_unproven written=" + writtenReason + " received=" + receivedReason
 	}
 	i, ok := movementinfo.OwnFrame(source.Payload, current.GetSelfGuid())
+	if source == mode {
+		i, ok = modePoseFrame(source, current.GetSelfGuid())
+	}
 	if !ok {
 		return movementinfo.Info{}, "own_frame_invalid"
 	}
