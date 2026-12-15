@@ -13,6 +13,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -99,7 +100,10 @@ func run(args []string) {
 	megabits := flags.Float64("max-view-mbps", 6, "drop a view whose segments exceed this bitrate; 0 disables")
 	flags.DurationVar(&cfg.Rejoin, "rejoin", 30*time.Second, "how long a dropped view stays out")
 	slateDirectory := flags.String("slate", "", "directory of the pre-encoded slate sent in place of a view that may not be shown")
+	var rotations rotationFlag
+	flags.Var(&rotations, "rotation", "source=Name,Name,...: a source that cycles through these characters (repeatable)")
 	flags.Parse(args)
+	cfg.Rotations = rotations
 	if *slateDirectory != "" {
 		slate, err := LoadSlate(*slateDirectory)
 		if err != nil {
@@ -141,4 +145,31 @@ func run(args []string) {
 		}
 	}()
 	publisher.Run(ctx)
+}
+
+// rotationFlag collects --rotation source=Name,Name values.
+type rotationFlag map[string][]string
+
+func (r *rotationFlag) String() string { return fmt.Sprint(map[string][]string(*r)) }
+
+func (r *rotationFlag) Set(value string) error {
+	source, names, ok := strings.Cut(value, "=")
+	source = strings.ToLower(strings.TrimSpace(source))
+	if !ok || source == "" {
+		return errors.New("--rotation must be source=Name,Name,...")
+	}
+	var members []string
+	for _, name := range strings.Split(names, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			members = append(members, name)
+		}
+	}
+	if len(members) == 0 {
+		return errors.New("--rotation needs at least one character name")
+	}
+	if *r == nil {
+		*r = rotationFlag{}
+	}
+	(*r)[source] = members
+	return nil
 }

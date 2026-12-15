@@ -7,6 +7,12 @@ M.power_type=1; M.max_armor=4
 M.can_resurrect=false
 M.cloth_caster=false
 M.prefer_behind=false
+-- Quest reward preferences. Warriors wear leather from level 1, so leather
+-- body pieces are useful; stat weights favour a tank (strength, stamina,
+-- defense and avoidance), then hit, expertise and attack power.
+M.reward_leather=true
+M.reward_stats={[1]=.01,[3]=2,[4]=4,[7]=4,[12]=3,[13]=2,[14]=2,[15]=2,[31]=3,[32]=2,[37]=3,[38]=1,[44]=1,[48]=1}
+M.quest_rewards={[33]=6070}
 M.gear={}
 M.spells={}
 M.buffs={}
@@ -24,6 +30,7 @@ M.off_gcd={[71]=true,[2457]=true,[871]=true,[12975]=true}
 local state={cooldowns={}}
 local proposed
 local inventory
+local loose={}
 local function number(v) local n=tonumber(v);return n and n==n and n-n==0 and n or nil end
 local function observed_shout(obs)
  if obs.sessionId~=state.session or obs.selfGuid~=state.self then return false end
@@ -64,28 +71,55 @@ local function range(self,target,row,point,margin)
  local d=math.sqrt(total)
  return d>=(number(row.minRange) or 0) and d+margin<=(number(row.maxRange) or 0)
 end
-local function taunt_target(obs,self,focus,queue,spell,pulse_radius)
+-- An engaged enemy is loose when its observed target (or, without a target
+-- observation, its witnessed victim) is a living, online party member other
+-- than this tank. The list is ranked for the peel: the lowest observed health
+-- fraction on the ally first, then the squishiest ally (lowest maximum
+-- health), then the shared kill order. Only existing observations are used.
+local function loose_enemies(obs,focus,queue)
  local group=(obs.party or {}).group or {}
- if group.known~=true or group.inGroup~=true then return end
- local function threatened_ally(npc)
-  local attack=(obs.engagement or {})[npc.guid]
-  local victim=attack and attack.victimGuid
+ if group.known~=true or group.inGroup~=true then return {} end
+ local online={}
+ for _,m in ipairs(group.members or {}) do if m.online==true then online[tostring(m.guid)]=true end end
+ local out,seen={},{}
+ local function consider(guid,engaged,protected,order)
+  if seen[guid] then return end
+  seen[guid]=true
+  local npc=(obs.targets or {})[guid]
+  if not engaged or protected or not npc or npc.guid~=guid or npc.present~=true or npc.aliveKnown~=true or npc.alive~=true or
+     npc.attackable==false or npc.protected==true then return end
+  local attack=npc.attackObservation
+  local victim
+  if type(attack)=='table' and attack.targetKnown==true then victim=attack.targetGuid
+  else victim=((obs.engagement or {})[guid] or {}).victimGuid end
   local ally=victim and (obs.players or {})[victim]
-  if victim==obs.selfGuid or not ally or ally.guid~=victim or ally.present~=true or ally.aliveKnown~=true or ally.alive~=true or
-     ally.mapKnown~=true or ally.mapId~=obs.mapId or not range(self,npc,spell,npc,0) then return false end
-  for _,member in ipairs(group.members or {}) do
-   if member.guid==victim and member.online==true then return true end
+  if not ally or victim==obs.selfGuid or not online[victim] or ally.guid~=victim or ally.present~=true or
+     ally.aliveKnown~=true or ally.alive~=true or ally.mapKnown~=true or ally.mapId~=obs.mapId then return end
+  local fraction,maxHealth=1,math.huge
+  if ally.healthKnown==true and (number(ally.maxHealth) or 0)>0 then
+   fraction,maxHealth=(number(ally.health) or 0)/ally.maxHealth,ally.maxHealth
   end
+  local row={npc=npc,ally=ally,fraction=fraction,maxHealth=maxHealth,order=order}
+  -- Insertion order: no table library in the policy sandbox.
+  local i=#out+1
+  while i>1 do
+   local o=out[i-1]
+   if o.fraction<fraction or o.fraction==fraction and (o.maxHealth<maxHealth or o.maxHealth==maxHealth and o.order<=order) then break end
+   out[i]=o;i=i-1
+  end
+  out[i]=row
  end
- if threatened_ally(focus) then return focus end
- -- Taunt has its own explicit spell target. The shared kill order and
- -- the tank's current swing stay on their original enemy.
- for _,row in ipairs(queue or {}) do
-  if row.targetGuid~=focus.guid and row.engaged and not row.protected then
-   local npc=obs.targets[row.targetGuid]
-   if npc and npc.guid==row.targetGuid and threatened_ally(npc) and
-      not (pulse_radius and pulse_radius(obs,row.targetGuid)) then return npc end
-  end
+ for i,row in ipairs(queue or {}) do consider(row.targetGuid,row.engaged,row.protected,i) end
+ if focus then consider(focus.guid,focus.engaged==true,focus.protected==true,0) end
+ return out
+end
+M.loose_enemies=loose_enemies
+-- Taunt and Mocking Blow have their own explicit spell target. The shared
+-- kill order and the tank's current swing stay on their original enemy.
+local function peel_target(obs,self,loose,spell,pulse_radius)
+ for _,row in ipairs(loose) do
+  local npc=row.npc
+  if range(self,npc,spell,npc,0) and not (pulse_radius and pulse_radius(obs,npc.guid)) then return npc end
  end
 end
 local function settled_pose(npc,current_pose)
@@ -159,24 +193,24 @@ local function pack_choices(obs, self, focus, targets, current_pose)
  -- Clap a pack, or any engaged attacker that is loose on an ally.
  -- Any two engaged enemies inside the clap are worth it, whether or not the
  -- kill-order target is one of them: that is how a tank holds a second add.
- return clap_safe and (clap_count>=2 or loose_in_clap),cleave_safe and cleave_secondary,travel
+ return clap_safe and (clap_count>=2 or loose_in_clap),cleave_safe and cleave_secondary,travel,clap_safe
 end
--- Engaged enemies within the shouts' 10 yards that are on an ally, not on the tank.
-local function loose_near(obs,self,current_pose)
+-- Loose enemies within the shouts' 10 yards, and the lowest ally health
+-- fraction among them.
+local function loose_near(self,current_pose,loose)
  local origin=current_pose and current_pose(self) or self
  local ox,oy,oz=number(origin and origin.x),number(origin and origin.y),number(origin and origin.z)
- if not ox or not oy or not oz then return 0 end
- local n=0
- for guid,e in pairs(obs.engagement or {}) do
-  local npc=(obs.targets or {})[guid]
-  local v=type(e)=='table' and e.victimGuid
-  if npc and npc.present==true and npc.alive==true and v and v~=obs.selfGuid and (obs.players or {})[v] then
-   local p=current_pose and current_pose(npc) or npc
-   local x,y,z=number(p and p.x),number(p and p.y),number(p and p.z)
-   if x and y and z and (x-ox)^2+(y-oy)^2+(z-oz)^2<=100 then n=n+1 end
+ if not ox or not oy or not oz then return 0,1 end
+ local n,lowest=0,1
+ for _,row in ipairs(loose) do
+  local p=current_pose and current_pose(row.npc) or row.npc
+  local x,y,z=number(p and p.x),number(p and p.y),number(p and p.z)
+  if x and y and z and (x-ox)^2+(y-oy)^2+(z-oz)^2<=100 then
+   n=n+1
+   if row.fraction<lowest then lowest=row.fraction end
   end
  end
- return n
+ return n,lowest
 end
 local function cast_slot(family)
  if family==845 or family==78 then return 'swing' end
@@ -223,10 +257,14 @@ M.tuning.threat_walk_yards=10
 M.tuning.threat_floor_yards=8
 M.tuning.taunt_settle_ms=4000
 M.tuning.challenging_shout_loose=2
+-- One loose enemy on an ally at or below this health fraction is reason
+-- enough for Challenging Shout when Taunt and Mocking Blow cannot answer.
+M.tuning.challenging_shout_ally_health_fraction=0.5
 M.tuning.demoralizing_refresh_ms=25000
 M.tuning.interrupt_min_remaining_ms=300
 -- Round up adds: when an engaged enemy is attacking an ally beyond Cleave's
--- reach and Taunt cannot peel it now, the tank's own focus goes to the nearest one so it walks over,
+-- reach and Taunt cannot peel it now, the tank's own focus goes to the one on the most
+-- endangered ally (see loose_enemies) so it walks over,
 -- swings and taunts. Once the add is within clap range the shared focus returns
 -- and Thunder Clap (any two engaged enemies, or one loose on an ally) and
 -- Taunt hold it from where the tank stands. Returns nil to keep the focus.
@@ -235,21 +273,14 @@ function M.threat_focus(frame,obs,focus_guid,queue,current_pose)
  if not self or not current_pose then return end
  local origin=current_pose(self)
  if not origin then return end
- local group=(obs.party or {}).group or {}
- local online={}
- for _,m in ipairs(group.members or {}) do if m.online==true then online[m.guid]=true end end
+ -- The most endangered ally's attacker first (lowest health, squishiest).
  local best,best_d
- for _,row in ipairs(queue or {}) do
-  local npc=row.engaged and not row.protected and (obs.targets or {})[row.targetGuid]
-  if npc and npc.present==true and npc.aliveKnown==true and npc.alive==true and npc.attackable==true then
-   local victim=((obs.engagement or {})[row.targetGuid] or {}).victimGuid
-   local ally=victim and victim~=obs.selfGuid and online[victim] and (obs.players or {})[victim]
-   local pose=current_pose(npc)
-   -- Another floor is not a walk; leave it to the healer's own escape.
-   if ally and ally.aliveKnown==true and ally.alive==true and pose and math.abs(pose.z-origin.z)<=M.tuning.threat_floor_yards then
-    local d=(pose.x-origin.x)^2+(pose.y-origin.y)^2+(pose.z-origin.z)^2
-    if not best_d or d<best_d then best,best_d=row.targetGuid,d end
-   end
+ for _,row in ipairs(loose_enemies(obs,(obs.targets or {})[focus_guid],queue)) do
+  local pose=current_pose(row.npc)
+  -- Another floor is not a walk; leave it to the healer's own escape.
+  if pose and math.abs(pose.z-origin.z)<=M.tuning.threat_floor_yards then
+   best,best_d=row.npc.guid,(pose.x-origin.x)^2+(pose.y-origin.y)^2+(pose.z-origin.z)^2
+   break
   end
  end
  if not best or best_d<=M.tuning.threat_walk_yards^2 then return end
@@ -277,7 +308,7 @@ function M.import_state(c)
  state=c.data;inventory=nil;return true
 end
 function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_pose,queue,pulse_radius)
- proposed=nil
+ proposed=nil;loose={}
  local self=(obs.players or {})[obs.selfGuid]
  if not self or self.classKnown~=true or self.classId~=1 or self.powerKnown~=true or self.powerType~=1 or
    self.aliveKnown~=true or self.alive~=true or not focus or focus.present~=true or focus.aliveKnown~=true or focus.alive~=true or
@@ -298,8 +329,8 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   if family==6673 and (obs.spellbookKnown~=true or row.selfAuraKnown~=true or
      row.selfAuraActive==true or shout_active or state.shoutAttempt) then return end
   local target=focus
-  if family==355 then
-   target=taunt_target(obs,self,focus,queue,row,pulse_radius)
+  if family==355 or family==694 then
+   target=peel_target(obs,self,loose,row,pulse_radius)
    if not target then return end
   end
   local point=target
@@ -331,6 +362,7 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
   return result
  end
  local tank=intent.role=='tank'
+ loose=tank and loose_enemies(obs,focus,queue) or {}
  local victim=(obs.engagement or {})[focus.guid]
  victim=victim and victim.victimGuid
  -- A warrior with no stance (the server drops it across some deaths and
@@ -367,7 +399,25 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
     local a=action(12975,true);if a then return a end
    end
   end
+  -- Peel an engaged enemy that is on another party member: Taunt the one on
+  -- the most endangered ally; while Taunt cannot answer (cooldown, range),
+  -- Challenging Shout several (or one on a badly hurt ally), else Mocking
+  -- Blow it, else Thunder Clap it from here before the ordinary swing.
   local a=action(355);if a then return a end
+  if #loose>0 then
+   local n,lowest=loose_near(self,current_pose,loose)
+   if n>=M.tuning.challenging_shout_loose or n>0 and lowest<=M.tuning.challenging_shout_ally_health_fraction then
+    local _,_,_,aoe_safe=pack_choices(obs,self,focus,targets,current_pose)
+    -- Like Thunder Clap, the shout must not reach an unengaged pack.
+    if aoe_safe then a=action(1161,true);if a then return a end end
+   end
+  end
+  if #loose>0 then
+   a=action(694);if a then return a end
+   if not active_melee and pack_choices(obs,self,focus,targets,current_pose) then
+    a=action(6343,true);if a then return a end
+   end
+  end
   -- Bloodrage: instant rage (no GCD) so the tank can open with Thunder Clap,
   -- Cleave and Revenge instead of waiting for swings to build rage.
   if (number(self.power) or 0)<M.tuning.bloodrage_below_rage then
@@ -400,11 +450,6 @@ function M.choose(frame,obs,focus,sequence,intent,active_melee,targets,current_p
    local a=action(72);if a then return a end
   end
   if clap then
-   -- Two or more enemies around the tank are on allies and Taunt cannot
-   -- answer now: Challenging Shout takes them all for its duration.
-   if loose_near(obs,self,current_pose)>=M.tuning.challenging_shout_loose and not rank(obs,355,now) then
-    local a=action(1161,true);if a then return a end
-   end
    local a=action(6343,true);if a then return a end
    -- Demoralizing Shout puts threat on every enemy around the tank.
    a=action(1160,true);if a then return a end

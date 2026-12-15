@@ -77,6 +77,17 @@ message StateResponse {
   SharedQuestAcceptance last_shared_acceptance = 16;
   bool shared_quests_enabled = 17;
   ExplorationReceipt last_exploration = 18;
+  // Bounded (newest last, at most 8) receipts of this body's own share_quest
+  // presses. Each press keeps its own receipt; none is overwritten.
+  repeated QuestShareReceipt quest_shares = 19;
+  // MSG_QUEST_PUSH_RESULT frames received before any share_quest write.
+  uint64 unattributed_push_results = 20;
+  // Summary of the server-reported rewarded quest set; ids are read with
+  // CompletedQuests so a large set never enters every state reply.
+  CompletedQuestsSummary completed_quests = 21;
+  // Summary of cached quest map POI replies; blocks are read with QuestPoi so
+  // map polygons never enter every state reply.
+  QuestPoiSummary quest_poi = 22;
 }
 // Fixed client area triggers: Fargodeep quest62/88 and Jasperlode quest76/87.
 // Callers select neither a raw trigger nor coordinates.
@@ -126,12 +137,60 @@ message SharedQuestAcceptance {
   uint64 confirmed_log_revision = 8;
   string failure = 9;
   uint32 server_reason = 10;
+  // Where the accepted share came from, checked against the current same-
+  // session party at acceptance time. At least one of these is true for any
+  // share AcceptShared answered; the decision to accept stays with Lua.
+  bool sharer_is_owner = 11;
+  bool sharer_party_member = 12;
 }
 message SharedQuestRequest {
   string session_id = 1;
   uint64 share_sequence = 2;
   uint64 sharer_guid = 3;
   uint32 quest_id = 4;
+}
+// share_quest: one CMSG_PUSHQUESTTOPARTY press for a quest in this body's own
+// log. request_id identifies this press; a new press needs a new request_id.
+message ShareQuestRequest {
+  string session_id = 1;
+  string request_id = 2;
+  uint32 quest_id = 3;
+  // The caller's observed own-log revision; a changed log is refused.
+  uint64 quest_log_revision = 4;
+}
+// One server MSG_QUEST_PUSH_RESULT frame received by this sharer:
+// [uint64 member GUID][uint8 AzerothCore QuestShareMessages].
+message QuestPushResult {
+  uint64 member_guid = 1;
+  uint32 result_code = 2;
+  // QUEST_PARTY_MSG_* name, or QUEST_PARTY_MSG_UNKNOWN_<code>.
+  string result_name = 3;
+}
+message QuestShareReceipt {
+  string request_id = 1;
+  // Local press order within this body's session.
+  uint64 share_sequence = 2;
+  uint32 quest_id = 3;
+  uint64 quest_log_revision = 4;
+  bool transport_written = 5;
+  // The write returned an error; whether the server received it is unknown.
+  bool write_unconfirmed = 6;
+  string failure = 7;
+  // Results received after this press's write began and before any later
+  // share_quest write began, in arrival order (at most 64). The server frame
+  // carries no quest ID, so a late answer to an earlier press (e.g. a member's
+  // ACCEPT/DECLINE) lands on whichever press was latest when it arrived.
+  repeated QuestPushResult results = 8;
+  uint64 results_dropped = 9;
+  // A later share_quest write began; no further results attach here.
+  bool superseded = 10;
+}
+message ShareQuestResult {
+  bool transport_written = 1;
+  // At least one MSG_QUEST_PUSH_RESULT arrived during the bounded wait.
+  bool server_response_received = 2;
+  QuestShareReceipt receipt = 3;
+  StateResponse state = 4;
 }
 message QuestObjective {
   string kind = 1;
@@ -259,6 +318,162 @@ message OperationResult {
   bool server_response_received = 2;
   StateResponse state = 3;
 }
+// One query_completed_quests press: CMSG_QUERY_QUESTS_COMPLETED (empty).
+message QueryCompletedQuestsRequest {
+  string session_id = 1;
+  string request_id = 2;
+}
+message CompletedQuestsQuery {
+  string request_id = 1;
+  // Local press order within this body's session.
+  uint64 sequence = 2;
+  bool transport_written = 3;
+  // The write returned an error; whether the server received it is unknown.
+  bool write_unconfirmed = 4;
+  string failure = 5;
+  // A full SMSG_QUERY_QUESTS_COMPLETED_RESPONSE arrived after this press's
+  // write began and before any later press's write began. The frame carries
+  // no request identity.
+  bool response_received = 6;
+  // A later press's write began; no further response attaches here.
+  bool superseded = 7;
+}
+// Factual observation of AzerothCore Player::m_RewardedQuests for this body:
+// the last full SMSG_QUERY_QUESTS_COMPLETED_RESPONSE ([uint32 count][uint32
+// quest id x count]) plus quest ids this client later saw rewarded in its own
+// SMSG_QUESTGIVER_QUEST_COMPLETE. A server-side removal (for example a GM
+// quest reset) is only seen by a new query. The rewarded set also contains
+// repeatable and daily quests.
+message CompletedQuestsSummary {
+  // A full server list has been received in this session.
+  bool known = 1;
+  // Increments whenever the observed set or a query receipt changes.
+  uint64 revision = 2;
+  // Local receipt time of the last full server list, 0 before any.
+  uint64 received_unix_ms = 3;
+  // Ids currently in the observed set.
+  uint32 count = 4;
+  // Ids added from own reward receipts since the last full list (or before
+  // any list).
+  uint32 observed_reward_count = 5;
+  // The server list held more ids than this module keeps (65536).
+  bool truncated = 6;
+  // The press whose write began most recently.
+  CompletedQuestsQuery last_query = 7;
+}
+message QueryCompletedQuestsResult {
+  bool transport_written = 1;
+  // The full server list arrived during the bounded wait.
+  bool server_response_received = 2;
+  CompletedQuestsQuery receipt = 3;
+  CompletedQuestsSummary completed_quests = 4;
+}
+// Membership read. quest_ids (at most 64) filters the reply; empty returns
+// the whole observed set.
+message CompletedQuestsRequest { repeated uint32 quest_ids = 1; }
+message CompletedQuestsResponse {
+  string session_id = 1;
+  CompletedQuestsSummary summary = 2;
+  // Ascending observed rewarded ids (the requested ones that are in the set).
+  repeated uint32 quest_ids = 3;
+}
+// One query_quest_poi press: CMSG_QUEST_POI_QUERY [uint32 count][uint32
+// quest id x count]. AzerothCore ignores a request with more than 25
+// (MAX_QUEST_LOG_SIZE) ids, so at most 25 nonzero unique ids are accepted.
+message QueryQuestPoiRequest {
+  string session_id = 1;
+  string request_id = 2;
+  repeated uint32 quest_ids = 3;
+}
+message QuestPoiQuery {
+  string request_id = 1;
+  // Local press order within this body's session.
+  uint64 sequence = 2;
+  // The ids written, in request order.
+  repeated uint32 quest_ids = 3;
+  bool transport_written = 4;
+  // The write returned an error; whether the server received it is unknown.
+  bool write_unconfirmed = 5;
+  string failure = 6;
+  // A SMSG_QUEST_POI_QUERY_RESPONSE covering exactly this press's quest ids
+  // arrived after this press's write began and before any later press's write
+  // began. The frame carries no request identity.
+  bool response_received = 7;
+  // A later press's write began; no further response attaches here.
+  bool superseded = 8;
+}
+message QuestPoiSummary {
+  // Quests currently cached (at most 128; the least recently answered quest
+  // is evicted first).
+  uint32 known_quests = 1;
+  // Increments whenever the cache or a query receipt changes.
+  uint64 revision = 2;
+  // Local receipt time of the last well-formed response, 0 before any.
+  uint64 received_unix_ms = 3;
+  // Well-formed responses applied in this session.
+  uint64 responses = 4;
+  // Cached quests dropped to stay within the bound.
+  uint64 evicted_quests = 5;
+  // The press whose write began most recently.
+  QuestPoiQuery last_query = 6;
+}
+message QuestPoiPoint {
+  // World coordinates as sent (int32), on the block's map. No z is sent.
+  int32 x = 1;
+  int32 y = 2;
+}
+// One quest_poi row as AzerothCore WorldSession::HandleQuestPOIQuery sends it.
+message QuestPoiBlock {
+  // quest_poi.id: the block's index within its quest.
+  uint32 id = 1;
+  // quest_poi.ObjectiveIndex: the quest objective this area belongs to; -1 is
+  // the turn-in location.
+  int32 objective_index = 2;
+  uint32 map_id = 3;
+  // quest_poi.WorldMapAreaId (a WorldMapArea.dbc id, not an AreaTable id).
+  uint32 area_id = 4;
+  // quest_poi.Floor.
+  uint32 floor = 5;
+  // quest_poi.Priority (sent as "unk3").
+  uint32 priority = 6;
+  // quest_poi.Flags (sent as "unk4").
+  uint32 flags = 7;
+  // Polygon vertices in quest_poi_points Idx2 order, at most 64 kept.
+  repeated QuestPoiPoint points = 8;
+  // Points the server sent for this block.
+  uint32 point_count = 9;
+  bool points_truncated = 10;
+}
+message QuestPoi {
+  uint32 quest_id = 1;
+  // A server response for this quest has been received in this session.
+  // known with no blocks means the server sent a zero count: the quest has no
+  // quest_poi rows, or it was not in this character's quest log when the
+  // server answered (the server sends zero blocks for both).
+  bool known = 2;
+  // Local receipt time of the response this entry came from.
+  uint64 received_unix_ms = 3;
+  // Blocks in server order, at most 32 kept.
+  repeated QuestPoiBlock blocks = 4;
+  // Blocks the server sent for this quest.
+  uint32 block_count = 5;
+  bool blocks_truncated = 6;
+}
+message QueryQuestPoiResult {
+  bool transport_written = 1;
+  // The matching response arrived during the bounded wait.
+  bool server_response_received = 2;
+  QuestPoiQuery receipt = 3;
+  QuestPoiSummary quest_poi = 4;
+}
+// Cached POI read; 1 to 25 nonzero unique quest_ids.
+message QuestPoiRequest { repeated uint32 quest_ids = 1; }
+message QuestPoiResponse {
+  string session_id = 1;
+  QuestPoiSummary summary = 2;
+  // One entry per requested id, in request order.
+  repeated QuestPoi quests = 3;
+}
 service BuddyQuests {
   rpc Discover(google.protobuf.Empty) returns (StateResponse);
   rpc State(google.protobuf.Empty) returns (StateResponse);
@@ -270,5 +485,10 @@ service BuddyQuests {
   rpc TurnIn(TurnInRequest) returns (OperationResult);
   rpc ClaimReward(RewardRequest) returns (OperationResult);
   rpc Explore(ExploreRequest) returns (OperationResult);
+  rpc ShareQuest(ShareQuestRequest) returns (ShareQuestResult);
+  rpc QueryCompletedQuests(QueryCompletedQuestsRequest) returns (QueryCompletedQuestsResult);
+  rpc CompletedQuests(CompletedQuestsRequest) returns (CompletedQuestsResponse);
+  rpc QueryQuestPoi(QueryQuestPoiRequest) returns (QueryQuestPoiResult);
+  rpc QuestPoi(QuestPoiRequest) returns (QuestPoiResponse);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
 }

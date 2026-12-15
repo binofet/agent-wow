@@ -304,13 +304,12 @@ func cachedMapPlannerMode(ctx context.Context, dir string, w mapWindow, bodyOnly
 	var query *detour.DtNavMeshQuery
 	if !bodyOnly {
 		var err error
-		mesh, err = loadMeshTiles(ctx, filepath.Join(dir, "mmaps"), w.mapID, w.meshTiles(), maxMapMeshBytes)
+		mesh, query, err = windowMesh(ctx, dir, key)
 		if err != nil {
+			if errors.Is(err, errQueryInit) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("map %d installed navigation metadata/tiles unavailable: %w", w.mapID, err)
-		}
-		query = detour.DtAllocNavMeshQuery()
-		if st := query.Init(mesh, 4096); detour.DtStatusFailed(st) {
-			return nil, errors.New("initialize navigation query failed")
 		}
 	}
 	filter := detour.DtAllocDtQueryFilter()
@@ -321,9 +320,6 @@ func cachedMapPlannerMode(ctx context.Context, dir string, w mapWindow, bodyOnly
 	floors.window = &w
 	floors.modelLimit = 16 << 20 // Measured Stormwind WMO is14.0MiB; decoded LRU stays32MiB.
 	p := &planner{mapID: w.mapID, mesh: mesh, query: query, filter: filter, terrainManager: pathfinding.NewTerrainManager(filepath.Join(dir, "maps")), floors: floors}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
 	if len(currentMapPlanners.order) >= maxMapPlanners {
 		old := currentMapPlanners.order[0]
 		delete(currentMapPlanners.items, old)
@@ -331,5 +327,10 @@ func cachedMapPlannerMode(ctx context.Context, dir string, w mapWindow, bodyOnly
 	}
 	currentMapPlanners.items[key] = p
 	currentMapPlanners.order = append(currentMapPlanners.order, key)
+	// Keep a planner that was built even when this caller's time ran out, so
+	// the next attempt does not load the window again.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return p, nil
 }

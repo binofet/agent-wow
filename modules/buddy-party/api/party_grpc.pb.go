@@ -27,6 +27,8 @@ const (
 	BuddyParty_Invite_FullMethodName             = "/warcraftbuddy.party.v1.BuddyParty/Invite"
 	BuddyParty_Leave_FullMethodName              = "/warcraftbuddy.party.v1.BuddyParty/Leave"
 	BuddyParty_RefreshRaidTargets_FullMethodName = "/warcraftbuddy.party.v1.BuddyParty/RefreshRaidTargets"
+	BuddyParty_StartReadyCheck_FullMethodName    = "/warcraftbuddy.party.v1.BuddyParty/StartReadyCheck"
+	BuddyParty_AnswerReadyCheck_FullMethodName   = "/warcraftbuddy.party.v1.BuddyParty/AnswerReadyCheck"
 	BuddyParty_OnPacket_FullMethodName           = "/warcraftbuddy.party.v1.BuddyParty/OnPacket"
 )
 
@@ -41,6 +43,10 @@ type BuddyPartyClient interface {
 	Leave(ctx context.Context, in *LeaveRequest, opts ...grpc.CallOption) (*ActionResponse, error)
 	// Requests the server's current icon list; does not assign or clear icons.
 	RefreshRaidTargets(ctx context.Context, in *RaidTargetListRequest, opts ...grpc.CallOption) (*ActionResponse, error)
+	// Leader/assistant press: MSG_RAID_READY_CHECK with no payload.
+	StartReadyCheck(ctx context.Context, in *StartReadyCheckRequest, opts ...grpc.CallOption) (*StartReadyCheckResponse, error)
+	// Member press: MSG_RAID_READY_CHECK with a uint8 ready state.
+	AnswerReadyCheck(ctx context.Context, in *AnswerReadyCheckRequest, opts ...grpc.CallOption) (*AnswerReadyCheckResponse, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
@@ -112,6 +118,26 @@ func (c *buddyPartyClient) RefreshRaidTargets(ctx context.Context, in *RaidTarge
 	return out, nil
 }
 
+func (c *buddyPartyClient) StartReadyCheck(ctx context.Context, in *StartReadyCheckRequest, opts ...grpc.CallOption) (*StartReadyCheckResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartReadyCheckResponse)
+	err := c.cc.Invoke(ctx, BuddyParty_StartReadyCheck_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyPartyClient) AnswerReadyCheck(ctx context.Context, in *AnswerReadyCheckRequest, opts ...grpc.CallOption) (*AnswerReadyCheckResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AnswerReadyCheckResponse)
+	err := c.cc.Invoke(ctx, BuddyParty_AnswerReadyCheck_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyPartyClient) OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -133,6 +159,10 @@ type BuddyPartyServer interface {
 	Leave(context.Context, *LeaveRequest) (*ActionResponse, error)
 	// Requests the server's current icon list; does not assign or clear icons.
 	RefreshRaidTargets(context.Context, *RaidTargetListRequest) (*ActionResponse, error)
+	// Leader/assistant press: MSG_RAID_READY_CHECK with no payload.
+	StartReadyCheck(context.Context, *StartReadyCheckRequest) (*StartReadyCheckResponse, error)
+	// Member press: MSG_RAID_READY_CHECK with a uint8 ready state.
+	AnswerReadyCheck(context.Context, *AnswerReadyCheckRequest) (*AnswerReadyCheckResponse, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	mustEmbedUnimplementedBuddyPartyServer()
 }
@@ -161,6 +191,12 @@ func (UnimplementedBuddyPartyServer) Leave(context.Context, *LeaveRequest) (*Act
 }
 func (UnimplementedBuddyPartyServer) RefreshRaidTargets(context.Context, *RaidTargetListRequest) (*ActionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RefreshRaidTargets not implemented")
+}
+func (UnimplementedBuddyPartyServer) StartReadyCheck(context.Context, *StartReadyCheckRequest) (*StartReadyCheckResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StartReadyCheck not implemented")
+}
+func (UnimplementedBuddyPartyServer) AnswerReadyCheck(context.Context, *AnswerReadyCheckRequest) (*AnswerReadyCheckResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method AnswerReadyCheck not implemented")
 }
 func (UnimplementedBuddyPartyServer) OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method OnPacket not implemented")
@@ -294,6 +330,42 @@ func _BuddyParty_RefreshRaidTargets_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyParty_StartReadyCheck_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartReadyCheckRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyPartyServer).StartReadyCheck(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyParty_StartReadyCheck_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyPartyServer).StartReadyCheck(ctx, req.(*StartReadyCheckRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyParty_AnswerReadyCheck_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AnswerReadyCheckRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyPartyServer).AnswerReadyCheck(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyParty_AnswerReadyCheck_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyPartyServer).AnswerReadyCheck(ctx, req.(*AnswerReadyCheckRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyParty_OnPacket_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(v1.WorldPacket)
 	if err := dec(in); err != nil {
@@ -342,6 +414,14 @@ var BuddyParty_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RefreshRaidTargets",
 			Handler:    _BuddyParty_RefreshRaidTargets_Handler,
+		},
+		{
+			MethodName: "StartReadyCheck",
+			Handler:    _BuddyParty_StartReadyCheck_Handler,
+		},
+		{
+			MethodName: "AnswerReadyCheck",
+			Handler:    _BuddyParty_AnswerReadyCheck_Handler,
 		},
 		{
 			MethodName: "OnPacket",

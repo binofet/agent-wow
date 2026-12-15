@@ -604,13 +604,52 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	if !ok || !module.Requires("buddy-world") || !module.Requires("buddy-actions") {
 		t.Fatal("missing module/dependencies")
 	}
-	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "journal", "turn_in", "claim_reward"} {
+	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest", "query_completed_quests", "completed_quests", "query_quest_poi", "quest_poi"} {
 		if _, ok := module.RPC(alias); !ok {
 			t.Error("missing alias", alias)
 		}
 	}
+	share, ok := module.RPC("share_quest")
+	if !ok || share.Descriptor().Input().Fields().ByName("quest_log_revision") == nil || share.Descriptor().Output().Fields().ByName("receipt").Message().Fields().ByName("results") == nil {
+		t.Fatal("share_quest descriptor is stale")
+	}
+	query, ok := module.RPC("query_completed_quests")
+	if !ok || query.Descriptor().Input().Fields().ByName("request_id") == nil || query.Descriptor().Output().Fields().ByName("receipt").Message().Fields().ByName("response_received") == nil {
+		t.Fatal("query_completed_quests descriptor is stale")
+	}
+	completed, ok := module.RPC("completed_quests")
+	if !ok || completed.Descriptor().Input().Fields().ByName("quest_ids") == nil || completed.Descriptor().Output().Fields().ByName("summary").Message().Fields().ByName("known") == nil {
+		t.Fatal("completed_quests descriptor is stale")
+	}
+	if script := module.Manifest().ScriptAPI; script["query_completed_quests"].Effect != "query" || script["completed_quests"].Effect != "read" {
+		t.Fatal("completed quest script effects", script["query_completed_quests"], script["completed_quests"])
+	}
+	poiQuery, ok := module.RPC("query_quest_poi")
+	if !ok || poiQuery.Descriptor().Input().Fields().ByName("quest_ids") == nil || poiQuery.Descriptor().Output().Fields().ByName("receipt").Message().Fields().ByName("response_received") == nil {
+		t.Fatal("query_quest_poi descriptor is stale")
+	}
+	poi, ok := module.RPC("quest_poi")
+	if !ok || poi.Descriptor().Input().Fields().ByName("quest_ids") == nil {
+		t.Fatal("quest_poi descriptor is stale")
+	}
+	block := poi.Descriptor().Output().Fields().ByName("quests").Message().Fields().ByName("blocks").Message()
+	if block.Fields().ByName("objective_index") == nil || block.Fields().ByName("objective_index").Kind().String() != "int32" || block.Fields().ByName("points").Message().Fields().ByName("x").Kind().String() != "int32" {
+		t.Fatal("quest_poi block descriptor is stale")
+	}
+	if script := module.Manifest().ScriptAPI; script["query_quest_poi"].Effect != "query" || script["quest_poi"].Effect != "read" {
+		t.Fatal("quest poi script effects", script["query_quest_poi"], script["quest_poi"])
+	}
+	if module.Manifest().Packets["SMSG_QUEST_POI_QUERY_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
+		t.Fatal("quest poi response is not routed")
+	}
+	if module.Manifest().Packets["SMSG_QUERY_QUESTS_COMPLETED_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
+		t.Fatal("completed quest response is not routed")
+	}
 	state, _ := module.RPC("state")
 	log := state.Descriptor().Output().Fields().ByName("quest_log")
+	if state.Descriptor().Output().Fields().ByName("completed_quests") == nil || state.Descriptor().Output().Fields().ByName("quest_poi") == nil {
+		t.Fatal("state descriptor lacks completed_quests")
+	}
 	if log == nil || log.Message().Fields().ByName("complete") == nil || log.Message().Fields().ByName("objective_counts") == nil {
 		t.Fatal("descriptor imports stale world quest progress schema")
 	}

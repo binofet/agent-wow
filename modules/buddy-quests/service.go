@@ -10,6 +10,7 @@ import (
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	questsv1 "github.com/agent-wow/agent-wow/modules/buddy-quests/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 	"google.golang.org/grpc"
@@ -31,6 +32,7 @@ type Service struct {
 	questsv1.UnimplementedBuddyQuestsServer
 	session                             sessionAPI
 	selfGUID                            uint64
+	ownerGUID                           uint64
 	mu                                  sync.Mutex
 	now                                 func() time.Time
 	state                               *questsv1.StateResponse
@@ -42,6 +44,9 @@ type Service struct {
 	turnIn                              turnInRuntime
 	journal                             journalRuntime
 	shares                              sharedQuestRuntime
+	pushes                              questShareRuntime
+	completed                           completedRuntime
+	poi                                 poiRuntime
 	explorationRequest                  *questsv1.ExploreRequest
 	explorations                        map[uint32]*explorationRecord
 	activeItemGiver                     *itemGiverBinding
@@ -50,12 +55,27 @@ type Service struct {
 	pendingItemFailure                  *itemQuestFailure
 }
 
+// NewService keeps the companion default owner (buddyidentity.CompanionOwnerGUID).
 func NewService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
-	return &Service{session: session, selfGUID: selfGUID, now: time.Now, state: &questsv1.StateResponse{SessionId: sessionID, SharedQuestsEnabled: sessionID != "" && selfGUID != 0 && selfGUID != 3 && selfGUID>>48 == 0}}
+	return newService(session, sessionID, selfGUID, buddyidentity.CompanionOwnerGUID)
+}
+
+// NewServiceWithOwner binds received party shares to the configured owner
+// identity (BUDDY_OWNER_GUID), the same identity buddy-world/actions follow.
+func NewServiceWithOwner(session sessionAPI, sessionID string, selfGUID, ownerGUID uint64) (*Service, error) {
+	if err := buddyidentity.ValidateFollowOwner(selfGUID, ownerGUID); err != nil {
+		return nil, err
+	}
+	return newService(session, sessionID, selfGUID, ownerGUID), nil
+}
+
+func newService(session sessionAPI, sessionID string, selfGUID, ownerGUID uint64) *Service {
+	return &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: &questsv1.StateResponse{SessionId: sessionID, SharedQuestsEnabled: sessionID != "" && selfGUID != 0 && selfGUID != ownerGUID && selfGUID>>48 == 0, CompletedQuests: &questsv1.CompletedQuestsSummary{}, QuestPoi: &questsv1.QuestPoiSummary{}}}
 }
 
 func NewIndependentService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
 	s := NewService(session, sessionID, selfGUID)
+	s.ownerGUID = 0
 	s.state.SharedQuestsEnabled = false
 	return s
 }
@@ -297,7 +317,7 @@ func (s *Service) reserve(ctx context.Context, sessionID string, shared ...bool)
 		return status.Error(codes.FailedPrecondition, "another quest operation is in flight")
 	}
 	if (len(shared) == 0 || !shared[0]) && s.state.SharedQuestsEnabled && s.state.PendingShare != nil && !s.state.PendingShare.AcceptRequested && s.now().Before(s.shares.until) {
-		return status.Error(codes.FailedPrecondition, "Joel's shared quest requires a decision before NPC interaction")
+		return status.Error(codes.FailedPrecondition, "a pending party quest share requires a decision before NPC interaction")
 	}
 	if a := s.state.LastAcceptance; a != nil && a.Status == questsv1.AcceptanceStatus_REQUESTED && s.now().Before(s.acceptUntil) {
 		return status.Error(codes.FailedPrecondition, "quest acceptance awaits server confirmation")
@@ -551,7 +571,7 @@ wait:
 }
 
 func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
-	if packet != nil && s.handleSharedPacket(packet) {
+	if packet != nil && (s.handleCompletedPacket(packet) || s.handlePOIPacket(packet) || s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
 		return &emptypb.Empty{}, nil
 	}
 	if packet != nil && (s.handleJournalPacket(packet) || s.handleTurnInPacket(packet)) {

@@ -18,6 +18,11 @@ rpc:
   turn_in: /warcraftbuddy.quests.v1.BuddyQuests/TurnIn
   claim_reward: /warcraftbuddy.quests.v1.BuddyQuests/ClaimReward
   explore: /warcraftbuddy.quests.v1.BuddyQuests/Explore
+  share_quest: /warcraftbuddy.quests.v1.BuddyQuests/ShareQuest
+  query_completed_quests: /warcraftbuddy.quests.v1.BuddyQuests/QueryCompletedQuests
+  completed_quests: /warcraftbuddy.quests.v1.BuddyQuests/CompletedQuests
+  query_quest_poi: /warcraftbuddy.quests.v1.BuddyQuests/QueryQuestPoi
+  quest_poi: /warcraftbuddy.quests.v1.BuddyQuests/QuestPoi
 packets:
   SMSG_QUESTGIVER_STATUS: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
   SMSG_QUESTGIVER_QUEST_LIST: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
@@ -32,6 +37,9 @@ packets:
   SMSG_QUESTGIVER_REQUEST_ITEMS: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
   SMSG_QUESTGIVER_OFFER_REWARD: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
   SMSG_QUESTGIVER_QUEST_COMPLETE: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
+  MSG_QUEST_PUSH_RESULT: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
+  SMSG_QUERY_QUESTS_COMPLETED_RESPONSE: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
+  SMSG_QUEST_POI_QUERY_RESPONSE: /warcraftbuddy.quests.v1.BuddyQuests/OnPacket
 
 script_api:
   state: {effect: read}
@@ -44,3 +52,8 @@ script_api:
   turn_in: {effect: query}
   claim_reward: {effect: mutation}
   explore: {effect: mutation}
+  share_quest: {effect: mutation}
+  query_completed_quests: {effect: query}
+  completed_quests: {effect: read}
+  query_quest_poi: {effect: query}
+  quest_poi: {effect: read}

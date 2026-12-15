@@ -1,6 +1,7 @@
 package buddyworld
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -24,32 +25,34 @@ func (s *observations) gameObjectSnapshot(p *observed, now time.Time) *worldv1.G
 	return v
 }
 
-func (s *observations) appendRequested(r *worldv1.SnapshotResponse, now time.Time, creatureEntry, objectEntryID uint32, factions ...uint32) {
-	var faction uint32
-	if len(factions) > 0 {
-		faction = factions[0]
-	}
-	if creatureEntry != 0 || faction != 0 {
+// appendRequested adds the present creatures and game objects whose entry is
+// in the requested sets, nearest first, at most 32 for each entry. An empty
+// creature set with a faction filter asks for the nearest 32 creatures of that
+// faction in all.
+func (s *observations) appendRequested(r *worldv1.SnapshotResponse, now time.Time, creatureEntries, objectEntries []uint32, faction uint32) {
+	if len(creatureEntries) != 0 || faction != 0 {
 		for _, p := range s.creatures {
-			if !p.present || creatureEntry != 0 && (!p.known[objectEntry] || p.fields[objectEntry] != creatureEntry) {
+			if !p.present || len(creatureEntries) != 0 && (!p.known[objectEntry] || !slices.Contains(creatureEntries, p.fields[objectEntry])) {
 				continue
 			}
 			self := s.players[0]
 			if faction != 0 && (!self.present || !self.mapKnown || p.mapKnown && p.mapID != self.mapID || !p.known[0x37] || p.fields[0x37] != faction) {
 				continue
 			}
-			{
-				r.RequestedCreatures = append(r.RequestedCreatures, creatureSnapshot(p, s, now))
-			}
+			r.RequestedCreatures = append(r.RequestedCreatures, creatureSnapshot(p, s, now))
 		}
 		s.sortDiscoveryCreatures(r.RequestedCreatures, false, true)
-		if len(r.RequestedCreatures) > 32 {
-			r.RequestedCreatures = r.RequestedCreatures[:32]
+		if len(creatureEntries) == 0 {
+			// Faction only: any number of entries can match, so keep the
+			// nearest 32 in all, as before.
+			r.RequestedCreatures = r.RequestedCreatures[:min(len(r.RequestedCreatures), 32)]
+		} else {
+			r.RequestedCreatures = nearestPerEntry(r.RequestedCreatures, func(c *worldv1.CreatureState) uint32 { return c.Entry })
 		}
 	}
-	if objectEntryID != 0 {
+	if len(objectEntries) != 0 {
 		for _, p := range s.gameObjects {
-			if p.present && p.known[objectEntry] && p.fields[objectEntry] == objectEntryID {
+			if p.present && p.known[objectEntry] && slices.Contains(objectEntries, p.fields[objectEntry]) {
 				r.RequestedGameObjects = append(r.RequestedGameObjects, s.gameObjectSnapshot(p, now))
 			}
 		}
@@ -65,8 +68,19 @@ func (s *observations) appendRequested(r *worldv1.SnapshotResponse, now time.Tim
 			}
 			return a.guid < b.guid
 		})
-		if len(r.RequestedGameObjects) > 32 {
-			r.RequestedGameObjects = r.RequestedGameObjects[:32]
+		r.RequestedGameObjects = nearestPerEntry(r.RequestedGameObjects, func(o *worldv1.GameObjectState) uint32 { return o.Entry })
+	}
+}
+
+// nearestPerEntry keeps the sorted order and drops matches past the 32nd of
+// their entry, so one common entry cannot hide another.
+func nearestPerEntry[T any](items []T, entry func(T) uint32) []T {
+	counts := map[uint32]int{}
+	kept := items[:0]
+	for _, item := range items {
+		if counts[entry(item)]++; counts[entry(item)] <= 32 {
+			kept = append(kept, item)
 		}
 	}
+	return kept
 }
