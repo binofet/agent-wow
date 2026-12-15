@@ -52,6 +52,10 @@ message State {
   // Trade statuses that could answer either a superseded trade or the current
   // request; recorded and not applied.
   uint64 ambiguous_trade_statuses = 39;
+  // The cancel an open writes first when it supersedes an uncertain trade, as
+  // its own outcome: written, transport_unknown, not_dispatched or
+  // skipped_visit_changed. Empty when the open superseded nothing.
+  string pre_open_cancel = 40;
 }
 message JunkDisposal {
   uint32 backpack_slot = 1;

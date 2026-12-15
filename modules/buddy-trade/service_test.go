@@ -527,8 +527,8 @@ func TestUncertainCancelAdmitsNewCancelAndOpenPresses(t *testing.T) {
 		s, f := uncertain(t)
 		st, err := s.Open(context.Background(), &tradev1.BoundRequest{SessionId: "session-A", Revision: s.snapshot().Revision})
 		if err != nil || st.Phase != "REQUESTED" || f.count(opcode.CMSGCancelTrade) != 2 || f.count(opcode.CMSGInitiateTrade) != 1 ||
-			f.packets[len(f.packets)-1].Opcode != opcode.CMSGInitiateTrade || st.UncertainTradesSuperseded != 1 {
-			t.Fatal("an open press was refused or not preceded by its own cancel", err, st, f.packets)
+			f.packets[len(f.packets)-1].Opcode != opcode.CMSGInitiateTrade || st.UncertainTradesSuperseded != 1 || st.PreOpenCancel != "written" {
+			t.Fatal("an open press was refused or not preceded by its own reported cancel", err, st, f.packets)
 		}
 		// A 3 before this request's window opens may answer either trade.
 		statusPacket(s, 3)

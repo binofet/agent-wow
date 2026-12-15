@@ -365,8 +365,9 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 		s.release(call)
 		return nil, err
 	}
-	staleCancel := false
+	staleCancel, preCancel := false, ""
 	if s.uncertainTradeLocked() {
+		preCancel = "skipped_visit_changed"
 		// The realm ignores INITIATE while it still holds a trade, so first
 		// cancel whatever it may hold. The earlier record is kept, not replayed.
 		s.supersedeUncertainLocked()
@@ -375,6 +376,14 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 			s.mu.Unlock()
 			err := s.sendPeer(call, world, oldPartner, oldWindow, opcode.CMSGCancelTrade, nil)
 			staleCancel = err == nil || !modcb.PacketWasNotDispatched(err)
+			switch {
+			case err == nil:
+				preCancel = "written"
+			case staleCancel:
+				preCancel = "transport_unknown"
+			default:
+				preCancel = "not_dispatched"
+			}
 			s.mu.Lock()
 			if err := s.boundLocked(r.SessionId, r.Revision); err != nil {
 				s.mu.Unlock()
@@ -385,6 +394,7 @@ func (s *Service) Open(ctx context.Context, r *tradev1.BoundRequest) (*tradev1.S
 	}
 	s.resetLocked("REQUESTED")
 	s.staleCancel = staleCancel
+	s.state.PreOpenCancel = preCancel
 	s.state.PartnerGuid = partner
 	s.windowScope = giftScope(world)
 	s.opening = true

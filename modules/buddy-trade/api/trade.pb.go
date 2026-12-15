@@ -148,8 +148,12 @@ type State struct {
 	// Trade statuses that could answer either a superseded trade or the current
 	// request; recorded and not applied.
 	AmbiguousTradeStatuses uint64 `protobuf:"varint,39,opt,name=ambiguous_trade_statuses,json=ambiguousTradeStatuses,proto3" json:"ambiguous_trade_statuses,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// The cancel an open writes first when it supersedes an uncertain trade, as
+	// its own outcome: written, transport_unknown, not_dispatched or
+	// skipped_visit_changed. Empty when the open superseded nothing.
+	PreOpenCancel string `protobuf:"bytes,40,opt,name=pre_open_cancel,json=preOpenCancel,proto3" json:"pre_open_cancel,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *State) Reset() {
@@ -404,6 +408,13 @@ func (x *State) GetAmbiguousTradeStatuses() uint64 {
 		return x.AmbiguousTradeStatuses
 	}
 	return 0
+}
+
+func (x *State) GetPreOpenCancel() string {
+	if x != nil {
+		return x.PreOpenCancel
+	}
+	return ""
 }
 
 type JunkDisposal struct {
@@ -1674,7 +1685,7 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x05count\x18\x03 \x01(\rR\x05count\x12\x1b\n" +
 	"\titem_guid\x18\x04 \x01(\x04R\bitemGuid\x12\x12\n" +
 	"\x04name\x18\x05 \x01(\tR\x04name\x12%\n" +
-	"\x0emetadata_known\x18\x06 \x01(\bR\rmetadataKnown\"\xfc\v\n" +
+	"\x0emetadata_known\x18\x06 \x01(\bR\rmetadataKnown\"\xa4\f\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -1712,7 +1723,8 @@ const file_modules_buddy_trade_trade_proto_rawDesc = "" +
 	"\x15gift_transport_writes\x18$ \x01(\x04H\x00R\x13giftTransportWrites\x88\x01\x01\x12>\n" +
 	"\x1buncertain_trades_superseded\x18% \x01(\x04R\x19uncertainTradesSuperseded\x122\n" +
 	"\x15last_superseded_trade\x18& \x01(\tR\x13lastSupersededTrade\x128\n" +
-	"\x18ambiguous_trade_statuses\x18' \x01(\x04R\x16ambiguousTradeStatusesB\x18\n" +
+	"\x18ambiguous_trade_statuses\x18' \x01(\x04R\x16ambiguousTradeStatuses\x12&\n" +
+	"\x0fpre_open_cancel\x18( \x01(\tR\rpreOpenCancelB\x18\n" +
 	"\x16_gift_transport_writes\"\xc0\x03\n" +
 	"\fJunkDisposal\x12#\n" +
 	"\rbackpack_slot\x18\x01 \x01(\rR\fbackpackSlot\x12\x1b\n" +
