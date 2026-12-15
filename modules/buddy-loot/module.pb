@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-† 
+¾¢
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2653,7 +2653,7 @@ session_id (	R	sessionId
 completion_revision	 (RcompletionRevisionN
 opportunity
  (2,.warcraftbuddy.actions.v1.FlightmasterTargetRopportunity8
-natural_landing_revision (RnaturalLandingRevision"·
+natural_landing_revision (RnaturalLandingRevision"ì
 FlightpathOperation
 revision (Rrevision
 
@@ -2682,7 +2682,8 @@ knownNodes
 activation_revision (RactivationRevision/
 completion_revision (RcompletionRevisionK
 transport_scope (2".agentwow.module.v1.TransportScopeRtransportScope8
-natural_landing_revision (RnaturalLandingRevision"Â
+natural_landing_revision (RnaturalLandingRevision3
+correlation_ambiguous (RcorrelationAmbiguous"
 FlightpathObservationResponse
 
 session_id (	R	sessionId
@@ -2698,7 +2699,9 @@ activation (27.warcraftbuddy.actions.v1.FlightpathActivationOperationR
 activationV
 activation_menu	 (2-.warcraftbuddy.actions.v1.FlightpathOperationRactivationMenu^
 transfer_attempt
- (23.warcraftbuddy.actions.v1.FlightpathTransferAttemptRtransferAttempt"Ö
+ (23.warcraftbuddy.actions.v1.FlightpathTransferAttemptRtransferAttempt\
+superseded_queries (2-.warcraftbuddy.actions.v1.FlightpathOperationRsupersededQueriesn
+superseded_activations (27.warcraftbuddy.actions.v1.FlightpathActivationOperationRsupersededActivations"Ö
 FlightpathActivationRequest
 
 session_id (	R	sessionId
@@ -2714,7 +2717,7 @@ sourceNode)
 expected_copper_revision
  (RexpectedCopperRevision'
 expected_copper (RexpectedCopper.
-accept_unknown_fare (RacceptUnknownFare"Á
+accept_unknown_fare (RacceptUnknownFare"ö
 FlightpathActivationOperation
 revision (Rrevision
 
@@ -2746,7 +2749,8 @@ reply_code (R	replyCode/
 arrival_known (RarrivalKnownM
 acceptance_scope (2".agentwow.module.v1.TransportScopeRacceptanceScope[
 current_segment (22.warcraftbuddy.actions.v1.FlightpathCurrentSegmentRcurrentSegment)
-arrival_evidence (	RarrivalEvidence"Ö
+arrival_evidence (	RarrivalEvidence3
+correlation_ambiguous (RcorrelationAmbiguous"Ö
 FlightpathCurrentSegment
 visit_id (RvisitIdE
 source_scope (2".agentwow.module.v1.TransportScopeRsourceScope6
@@ -3142,7 +3146,7 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 ObserveSummoning.google.protobuf.Empty..warcraftbuddy.actions.v1.SummoningObservationy
 UseSummoningObject3.warcraftbuddy.actions.v1.UseSummoningObjectRequest..warcraftbuddy.actions.v1.SummoningObservations
 RespondToSummon0.warcraftbuddy.actions.v1.RespondToSummonRequest..warcraftbuddy.actions.v1.SummoningObservationBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1bproto3
-ÇF
+¥G
 modules/buddy-loot/loot.protowarcraftbuddy.loot.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.proto")
 EnableRequest
 enabled (Renabled"Y
@@ -3168,7 +3172,7 @@ objectGuid!
 baseline_quest_log_revision (RbaselineQuestLogRevision=
 observed_quest_log_revision (RobservedQuestLogRevision=
 own_quest_complete_observed (RownQuestCompleteObserved
-reason (	Rreason"æ
+reason (	Rreason"˜
 State
 enabled (Renabled
 phase (	Rphase
@@ -3193,7 +3197,8 @@ lastGather
 
 session_id (	R	sessionId)
 inventory_paused (RinventoryPausedK
-capacity_pause (2$.warcraftbuddy.loot.v1.CapacityPauseRcapacityPause"
+capacity_pause (2$.warcraftbuddy.loot.v1.CapacityPauseRcapacityPause0
+new_releases_pressed (RnewReleasesPressed"
 CapacityPause
 source_guid (R
 sourceGuid
@@ -3251,7 +3256,7 @@ request_id (	R	requestId
  (RexpectedObjectRevision>
 expected_inventory_revision (RexpectedInventoryRevision=
 expected_quest_log_revision (RexpectedQuestLogRevision
-approach (Rapproach"Á
+approach (Rapproach"í
 CloseCorpseRequest
 
 session_id (	R	sessionId
@@ -3260,7 +3265,8 @@ session_id (	R	sessionId
 corpseGuid-
 retire_unconfirmed (RretireUnconfirmed
 source_guid (R
-sourceGuid"È
+sourceGuid*
+press_new_release (RpressNewRelease"È
 CorpseOperation
 
 session_id (	R	sessionId

@@ -59,6 +59,8 @@ message State {
   string session_id = 19;
   bool inventory_paused = 20;
   CapacityPause capacity_pause = 21;
+  // New releases Lua pressed for a source whose earlier release went unanswered.
+  uint64 new_releases_pressed = 22;
 }
 // Recorded capacity refusal for one retained container operation. This is
 // evidence, not a native decision about when another attempt should start.
@@ -87,7 +89,9 @@ message OpenGatherRequest {
   uint64 expected_inventory_revision = 11; uint64 expected_quest_log_revision = 12;
   bool approach = 13;
 }
-message CloseCorpseRequest { string session_id = 1; uint64 self_guid = 2; uint64 corpse_guid = 3; bool retire_unconfirmed = 4; uint64 source_guid = 5; }
+// press_new_release writes one new CMSG_LOOT_RELEASE for the source whose
+// earlier release went unanswered; each call is a distinct press.
+message CloseCorpseRequest { string session_id = 1; uint64 self_guid = 2; uint64 corpse_guid = 3; bool retire_unconfirmed = 4; uint64 source_guid = 5; bool press_new_release = 6; }
 message CorpseOperation {
   string session_id = 1; uint64 self_guid = 2; uint64 corpse_guid = 3; string request_id = 4;
   string phase = 5; string reason = 6; bool opening_transport_attempted = 7;

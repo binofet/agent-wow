@@ -53,6 +53,136 @@ local function journal_entries(observations, questId)
     return {}
 end
 
+-- The journal knows this quest's template (its objectives), whether or not
+-- they name creatures: an item objective names only the item.
+local function journal_known(observations, questId)
+    for _,entry in ipairs((observations.journal or {}).entries or {}) do
+        if number(entry.questId) == questId and entry.templateKnown == true then return true end
+    end
+    return false
+end
+
+-- The quest's collection item (kind == "ITEM"); the journal names the item, not its source.
+local function journal_item(observations, questId)
+    for _,entry in ipairs((observations.journal or {}).entries or {}) do
+        if number(entry.questId) == questId and entry.templateKnown == true then
+            for _,t in ipairs(entry.targets or {}) do
+                if t.kind == "ITEM" and number(t.targetId) > 0 then return number(t.targetId) end
+            end
+        end
+    end
+    return 0
+end
+
+-- Remember which creature entry each observed guid belongs to (a live creature or
+-- a lootable corpse), so a loot receipt can be traced back to what dropped it.
+-- Accumulated across ticks because a corpse is looted after it was last seen; the
+-- count guard is a safety valve, not normal behaviour.
+local function note_corpse_entries(state)
+    local memory = state.memory or {}
+    local world = (state.observations or {}).world or {}
+    local seen = memory.corpseEntries or {}
+    local count = 0
+    for _ in pairs(seen) do count = count + 1 end
+    if count > 4096 then seen = {} end
+    memory.corpseEntries = seen
+    for _,c in ipairs(world.lootableCorpses or {}) do
+        if number(c.entry) > 0 then seen[tostring(c.guid)] = number(c.entry) end
+    end
+    for _,c in ipairs(world.nearbyCreatures or {}) do
+        if number(c.entry) > 0 then seen[tostring(c.guid)] = number(c.entry) end
+    end
+end
+
+-- Trace each new loot receipt to the creature that dropped it and record the
+-- item -> entry drop sources. Bounded to 8 entries per item; items whose quest
+-- left the log are pruned in policy.decide. A GameObject gather is noted so the
+-- objective can report objective_gather_unsupported instead of hunting creatures.
+local function learn_drop_sources(state)
+    local memory = state.memory or {}
+    local loot = (state.observations or {}).loot or {}
+    note_corpse_entries(state)
+    local gather = loot.lastGather or {}
+    if number(gather.questId) > 0 then
+        memory.gatheredQuests = memory.gatheredQuests or {}
+        memory.gatheredQuests[tostring(number(gather.questId))] = number(state.now)
+    end
+    local lastGuid = loot.lastCorpseGuid
+    local lastKey = lastGuid == nil and "" or tostring(lastGuid)
+    if lastKey == "" or lastKey == "0" or lastKey == tostring(memory.lastLootCorpse or "") then return end
+    memory.lastLootCorpse = lastKey
+    local entry = (memory.corpseEntries or {})[lastKey]
+    if not entry or entry <= 0 then return end
+    local sources = memory.dropSources or {}
+    memory.dropSources = sources
+    for _,item in ipairs(loot.recentItems or {}) do
+        local itemId = number(item.itemId)
+        if itemId > 0 then
+            local byEntry = sources[tostring(itemId)] or {}
+            local n = 0
+            for _ in pairs(byEntry) do n = n + 1 end
+            if byEntry[tostring(entry)] or n < 8 then
+                byEntry[tostring(entry)] = number(byEntry[tostring(entry)]) + number(item.count)
+                sources[tostring(itemId)] = byEntry
+            end
+        end
+    end
+end
+
+-- Candidate creature entries for an objective whose journal row names only an
+-- item. Learns from observed drops first; otherwise takes attackable creatures
+-- inside the objective area whose faction template is not friendly to us, most
+-- numerous first, at most 8. Hostiles and neutrals both qualify; an absent
+-- factionTemplateFriendlyToSelf is unknown and is not counted. The test is the
+-- encounter policy's own (targets[g].attackable and .factionTemplateFriendlyToSelf);
+-- nearbyCreatures carries no such field.
+local function objective_entries_from_world(state, data)
+    local obs = state.observations or {}
+    local memory = state.memory or {}
+    local out = {}
+    local itemId = journal_item(obs, number(data.questId))
+    if itemId > 0 then
+        local learned = (memory.dropSources or {})[tostring(itemId)]
+        if learned then
+            for entry in pairs(learned) do
+                if #out < 8 then out[#out+1] = number(entry) end
+            end
+            if #out > 0 then return out end
+        end
+    end
+    local targets = (obs.encounter or {}).targets or {}
+    local counts, order = {}, {}
+    local r = number(data.radiusYards)
+    for _,c in ipairs((obs.world or {}).nearbyCreatures or {}) do
+        if c.present == true and c.aliveKnown == true and c.alive == true
+           and c.mapKnown == true and equal(c.mapId or 0, data.mapId)
+           and c.positionKnown == true and (c.npcFlags or 0) == 0 and number(c.entry) > 0 then
+            local dx, dy, dz = number(c.x) - number(data.x), number(c.y) - number(data.y), number(c.z) - number(data.z)
+            if dx*dx + dy*dy + dz*dz <= r*r then
+                local t = targets[tostring(c.guid)]
+                if t and t.attackable == true and t.factionTemplateFriendlyToSelf == false then
+                    local entry, key = number(c.entry), tostring(number(c.entry))
+                    if not counts[key] then counts[key] = 0; order[#order+1] = entry end
+                    counts[key] = counts[key] + 1
+                end
+            end
+        end
+    end
+    local remaining = {}
+    for _,e in ipairs(order) do remaining[#remaining+1] = e end
+    while #remaining > 0 and #out < 8 do  -- most numerous first; no table library.
+        local best = 1
+        for i = 2, #remaining do
+            if counts[tostring(remaining[i])] > counts[tostring(remaining[best])] then best = i end
+        end
+        out[#out+1] = remaining[best]
+        local rest = {}
+        for i, e in ipairs(remaining) do if i ~= best then rest[#rest+1] = e end end
+        remaining = rest
+    end
+    return out
+end
+
 local function valid_objective(row)
     if type(row) ~= "table" or number(row.questId) <= 0 or row.questId % 1 ~= 0 then return false end
     for _,axis in ipairs({"x","y","z"}) do
@@ -66,6 +196,20 @@ local function valid_objective(row)
 end
 
 -- The first configured objective whose quest is in the own log and unfinished.
+-- A trip that found nothing there to fight waits ten minutes from its
+-- deferral (live 15 Dec: quest 6's named target was absent trip after trip);
+-- other deferrals keep the goal's blocked-child cooldown.
+local UNSEEN = {objective_sources_unobserved=true, objective_entries_unknown=true}
+local UNSEEN_BACKOFF_SECONDS = 600
+local function objective_cooling(state, row)
+    if not row then return false end
+    local now = number(state.now)
+    if now < number(row.retryAfter) then return true end
+    local cooldown = number((state.goal.params or {}).blockedChildCooldownSeconds)
+    if cooldown <= 0 then cooldown = 60 end
+    return UNSEEN[row.reason] == true and now < number(row.retryAfter) - cooldown + UNSEEN_BACKOFF_SECONDS
+end
+
 function M.next_objective(state)
     local log = quest_log(state.observations or {})
     if not log then return nil end
@@ -76,8 +220,7 @@ function M.next_objective(state)
         assert(valid_objective(row), "objective needs questId, mapId, x/y/z, radiusYards 10..100, at most 8 entries")
         local own = log[tostring(row.questId)]
         local cooling = deferred["quest_objective:" .. tostring(row.questId)]
-        if own and not own.complete and not own.failed
-           and not (cooling and number(state.now) < number(cooling.retryAfter)) then return row end
+        if own and not own.complete and not own.failed and not objective_cooling(state, cooling) then return row end
     end
     if (state.goal.params or {}).autoQuests ~= true then return nil end
     local configured = {}
@@ -87,7 +230,7 @@ function M.next_objective(state)
         local area = (((state.memory or {}).poi or {})[key] or {}).objective
         local cooling = deferred["quest_objective:" .. key]
         if not configured[key] and own and not own.complete and not own.failed and area
-           and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+           and not objective_cooling(state, cooling) then
             return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map",
                     objectiveIndex=area.objectiveIndex}
         end
@@ -137,8 +280,16 @@ local function note_regroup(state)
     local p = (obs.actions or {}).position or {}
     if group.inGroup ~= true or type(group.members) ~= "table" or not p.known or not p.mapKnown then return end
     local seen = {}
+    state.memory.memberSeen = state.memory.memberSeen or {}
     for _, row in ipairs((obs.world or {}).nearbyPlayers or {}) do
-        if row.present then seen[tostring(row.guid)] = true end
+        if row.present then
+            seen[tostring(row.guid)] = true
+            -- Each member's own last sighting, for walking back to one who fell out of sight.
+            if row.positionKnown == true then
+                state.memory.memberSeen[tostring(row.guid)] = {mapId=p.mapId or 0, x=number(row.x), y=number(row.y),
+                    z=number(row.z), at=number(state.now)}
+            end
+        end
     end
     for _, m in ipairs(group.members) do
         if not m.self and m.online and not seen[tostring(m.guid)] then return end
@@ -348,24 +499,55 @@ function M.party_needs(state)
     local obs = state.observations or {}
     local members = {}
     for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
-    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
-    local seen, needs, turnins = {}, {}, {}
-    for i = #msgs, 1, -1 do
-        local m = msgs[i]
+    -- The client keeps a received message for a minute only, and a member busy
+    -- at givers resends later than that: remember each member's latest word
+    -- per quest here, for NEED_TTL_MS from when it was received.
+    local memory = state.memory or {}
+    state.memory = memory
+    local heard = memory.partyHeard or {}
+    memory.partyHeard = heard
+    local now = number(state.now)
+    for _,m in ipairs((((obs.encounter or {}).party or {}).messages) or {}) do
         local f = m.fields or {}
         local sender = tostring(m.senderGuid or "")
-        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and number(m.ageMs) < NEED_TTL_MS
-           and (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
-            local key = sender .. ":" .. tostring(number(f[2]))
-            if not seen[key] then
-                seen[key] = true
-                if f[1] == "NEED" and #f >= 9 then
+        if ((f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0) or (f[1] == "BAGS" and #f >= 3) then
+            local key = sender .. ":" .. (f[1] == "BAGS" and "bags" or tostring(number(f[2])))
+            local at = now - number(m.ageMs) / 1000
+            local old = heard[key]
+            if not old or (old.sequence ~= tostring(m.sequence) and at > number(old.at)) then
+                heard[key] = {sender=sender, at=at, sequence=tostring(m.sequence), fields=f}
+            end
+        end
+    end
+    -- Newest first (ties between needs keep this order); no table library.
+    local rows = {}
+    for key,row in pairs(heard) do
+        if not members[row.sender] or (now - number(row.at)) * 1000 >= NEED_TTL_MS then
+            heard[key] = nil
+        elseif not equal(row.sender, (state.body or {}).selfGuid) then
+            local i = #rows + 1
+            while i > 1 and (number(rows[i-1].at) < number(row.at)
+                or (number(rows[i-1].at) == number(row.at) and tostring(rows[i-1].sender) > tostring(row.sender))) do
+                rows[i] = rows[i-1]; i = i - 1
+            end
+            rows[i] = row
+        end
+    end
+    local needs, turnins = {}, {}
+    for _,row in ipairs(rows) do
+        local f, sender = row.fields or {}, row.sender
+        do
+            do
+                if f[1] == "NEED" and #f >= 8 then
+                    -- An item objective names no creature: the need carries
+                    -- only its area, and the leader finds the creatures there.
                     local entries = {}
                     for j = 9, math.min(#f, 16) do if number(f[j]) > 0 then entries[#entries+1] = number(f[j]) end end
                     local r = number(f[8])
-                    if #entries > 0 and r >= 10 and r <= 100 then
+                    if r >= 10 and r <= 100 then
                         needs[#needs+1] = {questId=number(f[2]), objectiveIndex=number(f[3]), mapId=number(f[4]),
-                            x=number(f[5]), y=number(f[6]), z=number(f[7]), radiusYards=r, entries=entries, member=sender}
+                            x=number(f[5]), y=number(f[6]), z=number(f[7]), radiusYards=r,
+                            entries=#entries > 0 and entries or nil, member=sender}
                     end
                 elseif f[1] == "TURNIN" and #f >= 6 then
                     turnins[#turnins+1] = {questId=number(f[2]), mapId=number(f[3]), x=number(f[4]), y=number(f[5]), z=number(f[6]), member=sender}
@@ -374,6 +556,94 @@ function M.party_needs(state)
         end
     end
     return needs, turnins
+end
+
+-- Members short of bag room (K25): BAGS|freeSlots|junkToSell, newest per
+-- member, fresh for NEED_TTL_MS; "0" junk means the member has room again.
+function M.party_bag_pressure(state)
+    M.party_needs(state)
+    local rows = {}
+    for _,row in pairs((state.memory or {}).partyHeard or {}) do
+        local f = row.fields or {}
+        if f[1] == "BAGS" and number(f[3]) > 0 then rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])} end
+    end
+    return rows
+end
+
+-- The leader takes the party to a vendor together, as a group of people
+-- would: to the nearest vendor it has seen, then waits there until every
+-- member that reported junk says it is done (BAGS|free|0) and its own junk is
+-- sold, at most VENDOR_TRIP_SECONDS per trip and one trip per ten minutes.
+-- Getting there may take VENDOR_TRAVEL_SECONDS; the wait there is bounded
+-- from arrival (live 15 Dec: a slow walk used up the whole trip).
+local VENDOR_TRAVEL_SECONDS, VENDOR_WAIT_BOUND_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 300, 240, 600, 12
+local VENDOR_WAIT_SCAN_SECONDS = 15
+function M.party_vendor_trip(state)
+    local memory = state.memory or {}
+    local bags = memory.bagState or {}
+    local members = M.party_bag_pressure(state)
+    memory.partyBagPressure = #members > 0 or nil
+    local trip = memory.vendorTrip
+    -- Short of room starts a trip; once there, junk left keeps it going until
+    -- the leader's own visit ended (sold or blocked) or two looks found none.
+    local ownDone = false
+    if trip then
+        for _,visit in pairs(memory.vendorVisits or {}) do
+            if number(visit.at) >= number(trip.started) then ownDone = true end
+        end
+        if number(trip.ownScans) >= 2 then ownDone = true end
+    end
+    local own = bags.pressure == true and not ownDone or (trip ~= nil and number(bags.sales) > 0 and not ownDone)
+    if not own and #members == 0 then memory.vendorTrip = nil; return nil end
+    local now = number(state.now)
+    if trip and not trip.ended and (trip.arrived and now - number(trip.arrived) >= VENDOR_WAIT_BOUND_SECONDS
+       or not trip.arrived and now - number(trip.started) >= VENDOR_TRAVEL_SECONDS) then
+        trip.ended = now
+    end
+    if trip and trip.ended then
+        if now - number(trip.ended) < VENDOR_TRIP_RETRY_SECONDS then return nil end
+        memory.vendorTrip = nil; trip = nil
+    end
+    local p = ((state.observations or {}).actions or {}).position or {}
+    if not (p.known and p.mapKnown) then return nil end
+    local best, bestDistance
+    for _,v in pairs(memory.vendors or {}) do
+        if equal(v.mapId, p.mapId or 0) then
+            local d = math.sqrt((number(v.x)-number(p.x))^2 + (number(v.y)-number(p.y))^2 + (number(v.z)-number(p.z))^2)
+            if not best or d < bestDistance then best, bestDistance = v, d end
+        end
+    end
+    if not best then return nil end
+    if not trip then trip = {started=now, vendor=best.guid}; memory.vendorTrip = trip end
+    if bestDistance > VENDOR_AT_YARDS then return {travel={mapId=best.mapId, x=best.x, y=best.y, z=best.z}} end
+    trip.arrived = trip.arrived or now
+    -- At the vendor: wait here while members sell; sell the leader's own too.
+    return {wait=true, sellOwn=own}
+end
+
+-- One short wait at the vendor; the trip decides again after it. The
+-- leader's own junk is sold through expedition's vendor_scan meanwhile.
+function M.vendor_wait(context, frame)
+    local memory = context.memory
+    frame.startedAt = frame.startedAt or context.state.now
+    local trip = M.party_vendor_trip(context.state)
+    if not (trip and trip.wait) then  -- Everyone is done (or the bound passed).
+        tasks.pop(context, {status="party_vendor_sales_done"})
+        return tasks.await(context, "party_vendor_sales_done")
+    end
+    if frame.data.sellOwn and not frame.scanned
+       and number(context.state.now) - number(memory.vendorsScannedAt) >= VENDOR_WAIT_SCAN_SECONDS then
+        frame.scanned = true
+        memory.vendorsScannedAt = context.state.now
+        if memory.vendorTrip then memory.vendorTrip.ownScans = number(memory.vendorTrip.ownScans) + 1 end
+        tasks.push(context, "vendor_scan", {sell=true, any=true})
+        return
+    end
+    if number(context.state.now) - number(frame.startedAt) >= 10 then
+        tasks.pop(context, {status="waited_at_vendor"})
+        return tasks.await(context, "waited_at_vendor")
+    end
+    return tasks.await(context, "waiting_for_party_vendor_sales")
 end
 
 -- The party need most members share; ties keep message order.
@@ -388,14 +658,27 @@ function M.next_party_need(state)
     for _,n in ipairs(needs) do
         local key = tostring(n.questId) .. ":" .. tostring(n.objectiveIndex)
         local cooling = deferred["quest_objective:" .. tostring(n.questId)]
-        if counts[key] > bestCount and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+        if counts[key] > bestCount and not objective_cooling(state, cooling) then
             best, bestCount = n, counts[key]
         end
     end
     if best then
         return {questId=best.questId, objectiveIndex=best.objectiveIndex, mapId=best.mapId, x=best.x, y=best.y, z=best.z,
-                radiusYards=best.radiusYards, entries=best.entries, source="party_need"}
+                radiusYards=best.radiusYards, entries=best.entries, source="party_need"}, bestCount
     end
+end
+
+-- A leader's own objective yields to a need two or more members share,
+-- unless a member needs the leader's quest too: the party works on what
+-- most of it holds, like people.
+local function party_first(state, own, need, count)
+    if not need then return own end
+    if not own then return need end
+    if count < 2 then return own end
+    for _,n in ipairs((M.party_needs(state))) do
+        if n.questId == number(own.questId) then return own end
+    end
+    return need
 end
 
 local function need_fresh(state, data)
@@ -445,7 +728,7 @@ function M.member_message(state)
             elseif not own.complete and located.objective then
                 local o = located.objective
                 local entries = journal_entries(state.observations or {}, id)
-                if #entries > 0 then
+                if journal_known(state.observations or {}, id) then
                     local body = "NEED|" .. key .. "|" .. tostring(number(o.objectiveIndex)) .. "|" .. tostring(number(o.mapId)) .. "|" ..
                         fmt(o.x) .. "|" .. fmt(o.y) .. "|" .. fmt(o.z) .. "|" .. tostring(math.floor(number(o.radiusYards)))
                     for _,e in ipairs(entries) do body = body .. "|" .. tostring(e) end
@@ -453,6 +736,27 @@ function M.member_message(state)
                 end
             end
         end
+    end
+end
+
+-- A member short of room says so once a minute; once it has room again it
+-- says BAGS|free|0 once.
+function M.bags_message(state)
+    local memory = state.memory or {}
+    local bags = memory.bagState
+    if type(bags) ~= "table" then return nil end
+    local told = memory.bagsTold
+    local now = number(state.now)
+    -- Once short, keep saying how much junk is left until it is all sold:
+    -- the leader waits at the vendor for that, not for room alone.
+    local reported = told and told.pressure == true
+    local selling = bags.pressure == true or (reported and number(bags.sales) > 0)
+    if selling and (not reported or now - number(told.at) >= NEED_RESEND_SECONDS or told.sales ~= number(bags.sales)) then
+        return {kind="BAGS", pressure=true, sales=number(bags.sales),
+                body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales))}
+    end
+    if not selling and reported then
+        return {kind="BAGS", pressure=false, body="BAGS|" .. tostring(number(bags.free)) .. "|0"}
     end
 end
 
@@ -470,10 +774,123 @@ function M.tell_party(context, frame)
         selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
         "telling_party_quest_need")
     if wait then return wait end
+    if frame.data.kind == "BAGS" then
+        context.memory.bagsTold = {pressure=frame.data.pressure, sales=frame.data.sales, at=state.now}
+        tasks.pop(context, {status="party_told"})
+        return tasks.await(context, "party_told")
+    end
+    if frame.data.kind == "HAVE" then
+        context.memory.haveSent = {body=frame.data.body, key=frame.data.haveKey, at=state.now}
+        tasks.pop(context, {status="party_told"})
+        return tasks.await(context, "party_told")
+    end
     context.memory.toldParty = context.memory.toldParty or {}
     context.memory.toldParty[frame.data.key] = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
     tasks.pop(context, {status="party_told"})
     return tasks.await(context, "party_told")
+end
+
+-- Sharing quests, as people in a party do. Every party body says which
+-- quests it holds (HAVE|id|id...), again when its log or the roster changes
+-- and once a minute. A body holding a quest shares it when a current member's
+-- fresh list lacks it; of several holders only the lowest guid shares, once per
+-- quest per five minutes. Every body accepts a pending share from a current
+-- party member for a quest not in its own log. A member that never says HAVE
+-- (a human) is never assumed to lack anything.
+local HAVE_RESEND_SECONDS, SHARE_RETRY_SECONDS = 60, 300
+local function roster_key(state)
+    local group = party_group(state.observations or {})
+    local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
+    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    return key
+end
+
+function M.have_message(state)
+    local body = "HAVE"
+    for _,id in ipairs(M.log_ids(state.observations or {})) do body = body .. "|" .. tostring(id) end
+    local sent, key = (state.memory or {}).haveSent, roster_key(state)
+    if sent and sent.body == body and sent.key == key and number(state.now) - number(sent.at) < HAVE_RESEND_SECONDS then return nil end
+    return {kind="HAVE", body=body, haveKey=key}
+end
+
+-- Newest fresh HAVE per current member: guid -> {[questId]=true}.
+function M.party_holdings(state)
+    local obs = state.observations or {}
+    local members = {}
+    for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
+    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
+    local lists = {}
+    for i = #msgs, 1, -1 do
+        local m = msgs[i]
+        local f, sender = m.fields or {}, tostring(m.senderGuid or "")
+        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and not lists[sender]
+           and number(m.ageMs) < NEED_TTL_MS and f[1] == "HAVE" then
+            local held = {}
+            for j = 2, #f do if number(f[j]) > 0 then held[number(f[j])] = true end end
+            lists[sender] = held
+        end
+    end
+    return lists
+end
+
+-- The quest this body should share now, if any.
+function M.next_share(state)
+    local log = quest_log(state.observations or {})
+    if not log then return nil end
+    local lists, self = M.party_holdings(state), tostring((state.body or {}).selfGuid)
+    local shared = (state.memory or {}).sharedQuests or {}
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local own = log[tostring(id)]
+        if own and not own.failed and not own.complete
+           and number(state.now) - number(shared[tostring(id)]) >= SHARE_RETRY_SECONDS then
+            local lacking, lowest = false, true
+            for guid, held in pairs(lists) do
+                if not held[id] then lacking = true
+                elseif number(guid) < number(self) then lowest = false end
+            end
+            if lacking and lowest then return id end
+        end
+    end
+end
+
+-- A pending share this body should accept, if any.
+function M.share_to_accept(state)
+    local obs = state.observations or {}
+    local q, log = obs.quests or {}, quest_log(obs)
+    local p = q.pendingShare
+    if not log or q.sharedQuestsEnabled ~= true or type(p) ~= "table" or p.acceptRequested == true then return nil end
+    local id = number((p.quest or {}).questId)
+    if id <= 0 or log[tostring(id)] or ((state.memory or {}).acceptedShares or {})[tostring(p.sequence)] then return nil end
+    if #M.log_ids(obs) >= 25 then return nil end  -- No room: the share lapses rather than failing at the server.
+    for _,m in ipairs(party_group(obs).members or {}) do
+        if not m.self and equal(m.guid, p.sharerGuid) then
+            return {questId=id, shareSequence=p.sequence, sharerGuid=p.sharerGuid}
+        end
+    end
+end
+
+function M.share_quest(context, frame)
+    local state = context.state
+    local q = context.observations.quests or {}
+    local id = frame.data.questId
+    local _, wait = tasks.call(context, frame, "buddy-quests.share_quest", {sessionId=state.body.sessionId,
+        requestId="share-" .. tostring(id) .. "-" .. tostring(math.floor(number(state.now))), questId=id,  -- [A-Za-z0-9_-]{1,64}
+        questLogRevision=q.questLogRevision}, "sharing_quest")
+    if wait then return wait end
+    tasks.pop(context, {status="quest_shared"})
+    return tasks.await(context, "quest_shared")
+end
+
+function M.accept_share(context, frame)
+    local state = context.state
+    context.memory.acceptedShares = context.memory.acceptedShares or {}
+    context.memory.acceptedShares[tostring(frame.data.shareSequence)] = true
+    local _, wait = tasks.call(context, frame, "buddy-quests.accept_shared", {sessionId=state.body.sessionId,
+        shareSequence=frame.data.shareSequence, sharerGuid=frame.data.sharerGuid, questId=frame.data.questId},
+        "accepting_shared_quest")
+    if wait then return wait end
+    tasks.pop(context, {status="shared_quest_accepted"})
+    return tasks.await(context, "shared_quest_accepted")
 end
 
 -- Finding new givers (a person walks over to the "!" they saw earlier, then
@@ -638,6 +1055,18 @@ function M.scan_towns(context, frame)
     return wait
 end
 
+local function defer_objective(context, frame, reason)
+    local result = {status="blocked", reason=reason, taskKind="quest_objective", data=frame.data}
+    if frame.leadId and not frame.canceled then
+        frame.canceled, frame.deferWith = true, result
+        local _, wait = tasks.call(context, frame, "session.send_event",
+            {kind="command", value={task="cancel_task", id=frame.leadId}}, "ending_lead_before_deferral")
+        return wait
+    end
+    tasks.pop(context, result)
+    return tasks.await(context, "quest_child_deferred")
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
@@ -652,15 +1081,27 @@ function M.quest_objective(context, frame)
        and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
         done = true
     end
+    -- A party that must sell first (full bags cannot loot the objective's
+    -- items) ends the lead without cooling the quest; the trip comes next.
+    if not done and not frame.canceled and M.role(state) == "leader" and (state.goal.params or {}).autoQuests == true then
+        local trip = M.party_vendor_trip(state)
+        if trip and (trip.travel or trip.wait) then frame.yieldTrip = true end
+    end
+    if frame.yieldTrip then done = true end
     local child = frame.child; frame.child = nil
     if frame.waiting then
         local reply, wait = tasks.call(context, frame, frame.waiting.method)
         if wait then return wait end
         if reply.readError then frame.leadId = nil end
     end
-    if child and child.status == "blocked" then
-        tasks.pop(context, {status="blocked", reason=child.reason, taskKind="quest_objective", data=data})
+    -- A deferral ends this runner's lead first, so neither the lead nor its
+    -- reservations outlive the objective (live 15 Dec: lead 618 lingered).
+    if frame.deferWith and not frame.waiting then
+        tasks.pop(context, frame.deferWith)
         return tasks.await(context, "quest_child_deferred")
+    end
+    if child and child.status == "blocked" then
+        return defer_objective(context, frame, child.reason)
     end
     if done then
         if frame.leadId and not frame.canceled then
@@ -668,6 +1109,10 @@ function M.quest_objective(context, frame)
             local _, wait = tasks.call(context, frame, "session.send_event",
                 {kind="command", value={task="cancel_task", id=frame.leadId}}, "ending_lead_objective")
             return wait
+        end
+        if frame.yieldTrip then
+            tasks.pop(context, {status="yielded", reason="party_vendor_trip", data=data})
+            return tasks.await(context, "objective_yielded_for_vendor_trip")
         end
         tasks.pop(context, {status="complete", data=data})
         return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
@@ -719,7 +1164,28 @@ function M.quest_objective(context, frame)
         -- found by walking back again to the same place.
         if (back.at or "rendezvous") == frame.regroupedFrom
            or inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=15}, 0) then
-            return tasks.await(context, "regroup_point_reached_members_missing")
+            -- Nobody here: walk to where a missing member was last seen,
+            -- the most recent sighting first, once per sighting.
+            local present, best = {}, nil
+            for _, row in ipairs((context.observations.world or {}).nearbyPlayers or {}) do
+                if row.present then present[tostring(row.guid)] = true end
+            end
+            frame.sightingsTried = frame.sightingsTried or {}
+            for _, m in ipairs(group.members or {}) do
+                local key = tostring(m.guid)
+                local last = (context.memory.memberSeen or {})[key]
+                if not m.self and m.online and not present[key] and last and number(last.mapId) == number(p.mapId)
+                   and not frame.sightingsTried[key .. ":" .. tostring(last.at)] and (not best or last.at > best.at) then
+                    best = {key=key, mapId=last.mapId, x=last.x, y=last.y, z=last.z, at=last.at}
+                end
+            end
+            if not best then return tasks.await(context, "regroup_point_reached_members_missing") end
+            frame.sightingsTried[best.key .. ":" .. tostring(best.at)] = true
+            frame.canceled, frame.missingSince = true, nil
+            frame.regroupTo = {mapId=best.mapId, x=best.x, y=best.y, z=best.z, at="member:" .. best.key .. ":" .. tostring(best.at)}
+            local _, wait = tasks.call(context, frame, "session.send_event",
+                {kind="command", value={task="cancel_task", id=frame.leadId}}, "walking_to_missing_member")
+            return wait
         end
         frame.canceled, frame.missingSince = true, nil
         frame.regroupTo = back
@@ -733,11 +1199,22 @@ function M.quest_objective(context, frame)
     end
     local entries = data.entries or journal_entries(context.observations, data.questId)
     if #entries == 0 then
-        tasks.pop(context, {status="blocked", reason="objective_entries_unknown", taskKind="quest_objective", data=data})
-        return tasks.await(context, "quest_child_deferred")
+        -- An ITEM objective (or any row without CREATURE targets) learns the
+        -- creature entries from observed drops, or from the area's hostiles.
+        entries = objective_entries_from_world(context, data)
+    end
+    if #entries == 0 then
+        local reason = "objective_sources_unobserved"
+        if ((context.memory or {}).gatheredQuests or {})[tostring(data.questId)] then
+            reason = "objective_gather_unsupported"
+        end
+        return defer_objective(context, frame, reason)
     end
     context.memory.serial = context.memory.serial + 1
-    frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial)
+    -- The serial restarts with a fresh runner, and the attached policy keeps
+    -- retired lead ids: the wall-clock second keeps a new lead's id new.
+    frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial) .. ":"
+        .. tostring(math.floor(number(state.now)))
     frame.sentAt, frame.canceled = number(state.now), nil
     local _, wait = tasks.call(context, frame, "session.send_event", {kind="command", value={
         task="lead_objective", id=frame.leadId, sessionId=state.body.sessionId, selfGuid=state.body.selfGuid,
@@ -747,14 +1224,15 @@ function M.quest_objective(context, frame)
     return wait
 end
 
-expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party,
-    scan_towns=M.scan_towns}})
+expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
+    scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
 function policy.decide(state)
     local memory = state.memory or {}
     state.memory = memory
     note_regroup(state)
+    learn_drop_sources(state)
     if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
         M.remember_givers(state); M.rate_towns(state)
     end
@@ -768,13 +1246,27 @@ function policy.decide(state)
         local unlocated = idle and auto and M.unlocated(state) or {}
         local role = M.role(state)
         local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
-        if not row and idle and auto and #unlocated == 0 and role == "leader" then row = M.next_party_need(state) end
+        if idle and auto and #unlocated == 0 and role == "leader" then row = party_first(state, row, M.next_party_need(state)) end
         local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
-        if #unlocated > 0 then
+        if not message and idle and auto and role == "member" then message = M.bags_message(state) end
+        local trip = idle and auto and role == "leader" and M.party_vendor_trip(state)
+        if trip then row = nil end
+        local grouped = auto and role ~= "solo"
+        local accept = grouped and M.share_to_accept(state)
+        if grouped and not message then message = M.have_message(state) end
+        local share = grouped and not message and M.next_share(state)
+        if accept then stack[2] = {kind="accept_share", data=accept, stage="start"}
+        elseif share then
+            memory.sharedQuests = memory.sharedQuests or {}
+            memory.sharedQuests[tostring(share)] = state.now
+            stack[2] = {kind="share_quest", data={questId=share}, stage="start"}
+        elseif #unlocated > 0 then
             stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
+        elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
+        elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
-        elseif idle and auto and role ~= "member" then
+        elseif idle and auto and role ~= "member" and not trip then
             -- One trip to each complete quest's turn-in area per five minutes;
             -- expedition reads the giver there and hands the quest in.
             memory.turninTrips = memory.turninTrips or {}
@@ -816,11 +1308,30 @@ function policy.decide(state)
         for _,id in ipairs(M.log_ids(state.observations or {})) do present[tostring(id)] = true end
         for key in pairs(memory.poi or {}) do if not present[key] then memory.poi[key] = nil end end
         for key in pairs(memory.turninTrips or {}) do if not present[key] then memory.turninTrips[key] = nil end end
+        for key in pairs(memory.sharedQuests or {}) do if not present[key] then memory.sharedQuests[key] = nil end end
         for key,at in pairs(memory.partyTurninTrips or {}) do
             if number(state.now) - number(at) >= 600 then memory.partyTurninTrips[key] = nil end
         end
         for key in pairs(memory.toldParty or {}) do
             if not present[key] and memory.toldParty[key].kind == "DONE" then memory.toldParty[key] = nil end
+        end
+        for key in pairs(memory.gatheredQuests or {}) do if not present[key] then memory.gatheredQuests[key] = nil end end
+        -- Forget learned drop sources for items no quest in the log still wants.
+        -- Only prune once the journal is readable, so a transient journal gap
+        -- cannot wipe what the leader already learned.
+        local wanted, journalKnown = {}, false
+        for _,id in ipairs(M.log_ids(state.observations or {})) do
+            for _,entry in ipairs(((state.observations or {}).journal or {}).entries or {}) do
+                if number(entry.questId) == id and entry.templateKnown == true then
+                    journalKnown = true
+                    for _,t in ipairs(entry.targets or {}) do
+                        if t.kind == "ITEM" and number(t.targetId) > 0 then wanted[tostring(number(t.targetId))] = true end
+                    end
+                end
+            end
+        end
+        if journalKnown then
+            for key in pairs(memory.dropSources or {}) do if not wanted[key] then memory.dropSources[key] = nil end end
         end
     end
     return expedition.decide(state)

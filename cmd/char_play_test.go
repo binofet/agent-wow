@@ -336,6 +336,20 @@ func TestPlayRequiresObservationForHostEncounterOwnership(t *testing.T) {
 	}
 }
 
+func TestPlayRejectsInvalidOwnerGuidAtStartup(t *testing.T) {
+	for _, owner := range []string{"", "0", "not-a-guid", "091"} {
+		t.Run("owner="+owner, func(t *testing.T) {
+			t.Setenv("BUDDY_OWNER_GUID", owner)
+			command := characterCommands{}.command()
+			command.SetArgs([]string{"play", "Mira"})
+			command.SetErr(io.Discard)
+			if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "BUDDY_OWNER_GUID") {
+				t.Fatalf("expected an immediate BUDDY_OWNER_GUID error, got %v", err)
+			}
+		})
+	}
+}
+
 func TestPlayDoesNotAnnounceEndedSession(t *testing.T) {
 	listener, err := worldrpc.Listen(context.Background(), "127.0.0.1:0")
 	if err != nil {

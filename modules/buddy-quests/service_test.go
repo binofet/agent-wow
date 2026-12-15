@@ -604,7 +604,7 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	if !ok || !module.Requires("buddy-world") || !module.Requires("buddy-actions") {
 		t.Fatal("missing module/dependencies")
 	}
-	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest", "query_completed_quests", "completed_quests", "query_quest_poi", "quest_poi"} {
+	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest", "query_completed_quests", "completed_quests", "query_quest_poi", "quest_poi", "query_giver_statuses"} {
 		if _, ok := module.RPC(alias); !ok {
 			t.Error("missing alias", alias)
 		}
@@ -641,6 +641,12 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	}
 	if module.Manifest().Packets["SMSG_QUEST_POI_QUERY_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
 		t.Fatal("quest poi response is not routed")
+	}
+	marks, ok := module.RPC("query_giver_statuses")
+	if !ok || marks.Descriptor().Input().Fields().ByName("request_id") == nil || marks.Descriptor().Output().Fields().ByName("giver_statuses") == nil ||
+		module.Manifest().ScriptAPI["query_giver_statuses"].Effect != "query" ||
+		module.Manifest().Packets["SMSG_QUESTGIVER_STATUS_MULTIPLE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
+		t.Fatal("query_giver_statuses manifest or descriptor is stale")
 	}
 	if module.Manifest().Packets["SMSG_QUERY_QUESTS_COMPLETED_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
 		t.Fatal("completed quest response is not routed")

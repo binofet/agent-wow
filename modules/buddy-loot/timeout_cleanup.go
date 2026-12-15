@@ -7,8 +7,11 @@ import (
 	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	lootv1 "github.com/agent-wow/agent-wow/modules/buddy-loot/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const maxRetiredLootSources = 128
@@ -80,6 +83,78 @@ func (s *Service) beginOrdinaryTimeout(ctx context.Context, reason string) {
 		s.state.Reason = "loot_timeout_cleanup_transport_unconfirmed"
 		s.pauseOrdinaryCleanup(ctx)
 	}
+}
+
+// An unanswered release is held as its own uncertain record; it does not stop
+// Lua's later presses. AzerothCore answers CMSG_LOOT_RELEASE only while it still
+// holds that loot GUID, and opening any loot releases the previous one first
+// (Player::SendLoot), so neither later press can replay this source's loot.
+const maxSupersededReleases = 128
+
+// supersedeUncertainRelease retires an uncertain release or mutation record
+// when Lua opens a different source. The same source keeps its custody.
+//
+// An uncertain item or money take needs no hold either: the realm handles an
+// earlier take before this later open, and the open first releases the old
+// loot (Player::SendLoot), so every later loot answer belongs to the new
+// window. An uncertain item ID still stays in permanent push isolation.
+func (s *Service) supersedeUncertainRelease(ctx context.Context, next uint64) bool {
+	if s.cleanup.source == 0 {
+		return true
+	}
+	if s.token != "" || next == s.cleanup.source || s.cleanup.releaseObserved && s.cleanup.safeToContinue {
+		return false
+	}
+	mutation := s.hasUnsettledLootMutation()
+	if mutation && s.itemRequested && !(s.removed && s.pushed) && s.index < len(s.items) {
+		id := s.items[s.index].id
+		if !s.unconfirmedItems[id] && len(s.unconfirmedItems) >= maxUnconfirmedLootItems {
+			return false
+		}
+		if s.unconfirmedItems == nil {
+			s.unconfirmedItems = map[uint32]bool{}
+		}
+		s.unconfirmedItems[id] = true
+	}
+	phase := "release_unconfirmed_superseded"
+	s.state.Reason = "uncertain_release_superseded_by_new_open"
+	if mutation {
+		phase = "mutation_unconfirmed_superseded"
+		s.state.Reason = "uncertain_mutation_superseded_by_new_open"
+	}
+	source := s.cleanup.source
+	if s.exactCorpse && s.corpseRequest != nil && s.corpseRequest.request.CorpseGuid == source {
+		s.finishCorpseReceipt(phase, true)
+		if s.supersededReleases == nil {
+			s.supersededReleases = map[uint64]*lootv1.CorpseOperation{}
+		}
+		if len(s.supersededReleases) < maxSupersededReleases {
+			s.supersededReleases[source] = s.corpseRequest.receipt
+		}
+		s.exactCorpse = false
+	}
+	s.finish(ctx)
+	s.cleanup = ordinaryLootCleanup{}
+	return true
+}
+
+// pressNewRelease writes one new CMSG_LOOT_RELEASE for the source whose earlier
+// release is unanswered. It is a distinct press: the earlier write is never
+// replayed by Go, and the new write's own outcome is reported.
+func (s *Service) pressNewRelease(ctx context.Context, source uint64) (*lootv1.CorpseOperation, error) {
+	if s.cleanup.source == 0 || s.cleanup.source != source || s.cleanup.releaseObserved || s.token != "" {
+		return nil, status.Error(codes.FailedPrecondition, "press_new_release names the current source whose release is unanswered")
+	}
+	s.cleanup.releaseRequested, s.cleanup.releaseRejected = true, false
+	s.state.NewReleasesPressed++
+	s.state.Reason = "new_release_pressed_for_uncertain_source"
+	if !s.write(ctx, opcode.CMSGLootRelease, guidPacket(source)) {
+		if modcb.PacketWasNotDispatched(s.lastLootWriteError) {
+			return s.windowOperation(source), s.lastLootWriteError
+		}
+		s.state.Reason = "new_release_transport_unconfirmed"
+	}
+	return s.windowOperation(source), nil
 }
 
 func (s *Service) pauseOrdinaryCleanup(ctx context.Context) {
