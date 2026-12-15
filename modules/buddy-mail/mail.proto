@@ -83,6 +83,81 @@ message BagClaimReceipt {
   uint32 equipment_error = 16;
   bool lease_released = 17;
 }
+// One mail exactly as the server listed it, exposed so Lua policy can decide
+// which mail to take. attachments reuse the BagAttachment shape (same fields).
+message ListedMail {
+  uint32 mail_id = 1;
+  uint32 sender_type = 2;    // server typeID: 0 player GUID, 2..5 bounded senders
+  uint64 sender_guid = 3;
+  string subject = 4;
+  uint32 money = 5;
+  uint32 cod = 6;            // >0 means a cash-on-delivery amount the receiver must pay
+  uint32 stationery = 7;
+  float expiry = 8;          // server expiration timer raw value
+  repeated BagAttachment attachments = 9;
+}
+// General money take. The packet is written only when the listed mail's money
+// equals expected_copper and cod is zero; COD mail is never paid silently.
+message TakeMoneyRequest {
+  string session_id = 1;
+  string request_id = 2;
+  uint64 list_revision = 3;
+  uint64 mailbox_guid = 4;
+  uint32 mail_id = 5;
+  uint32 expected_copper = 6;
+}
+message TakeMoneyReceipt {
+  string request_id = 1;
+  uint32 mail_id = 2;
+  ClaimStatus status = 3;
+  bool transport_written = 4;
+  bool server_acknowledged = 5;
+  bool wallet_increase_observed = 6;
+  uint32 expected_copper = 7;
+  uint32 baseline_copper = 8;
+  uint32 observed_copper = 9;
+  uint64 baseline_copper_revision = 10;
+  uint64 observed_copper_revision = 11;
+  uint32 confirmed_copper = 12;
+  uint32 server_error = 13;
+  string reason = 14;
+  // Set when a fresh mail list reconciles this uncertain outcome: the mail is
+  // gone (the take landed) or still listed (it did not). Reconciled receipts no
+  // longer block a new, deliberately different take of the same mail.
+  bool reconciled = 15;
+}
+// General attachment take: any attachment of any listed mail, not just Party bags.
+message TakeItemRequest {
+  string session_id = 1;
+  string request_id = 2;
+  uint64 list_revision = 3;
+  uint64 mailbox_guid = 4;
+  uint32 mail_id = 5;
+  uint32 attachment_index = 6;
+  uint32 item_guid_low = 7;
+  uint32 expected_count = 8;
+  uint64 expected_inventory_revision = 9;
+}
+message TakeItemReceipt {
+  string request_id = 1;
+  uint32 mail_id = 2;
+  uint32 attachment_index = 3;
+  uint32 item_guid_low = 4;
+  ClaimStatus status = 5;
+  bool transport_written = 6;
+  bool server_acknowledged = 7;
+  bool inventory_confirmed = 8;
+  uint32 expected_count = 9;
+  uint64 baseline_inventory_revision = 10;
+  uint64 observed_inventory_revision = 11;
+  uint32 server_error = 12;
+  uint32 equipment_error = 13;
+  string reason = 14;
+  // Set when a fresh mail list reconciles this uncertain outcome: the attachment
+  // mail is gone (the take landed) or still listed (it did not). Reconciled
+  // receipts no longer block a new, deliberately different take.
+  bool reconciled = 15;
+}
 message State {
   string session_id = 1;
   string phase = 2;
@@ -93,8 +168,8 @@ message State {
   uint64 mailbox_guid = 7;
   uint64 list_age_ms = 8;
   uint32 listed_mail_count = 9;
-  // Only exact normal console-sender0 GM stationery61 stipend messages.
-  // Other owned mail bodies, subjects and attachments are never exposed.
+  // Exact normal console-sender0 GM stationery61 stipend messages, retained for
+  // the legacy ClaimStipend flow.
   repeated StipendMail stipends = 10;
   ClaimReceipt last_claim = 11;
   uint64 transport_writes = 12;
@@ -106,11 +181,20 @@ message State {
   repeated BagClaimReceipt bag_claims = 17;
   uint32 bags_claim_reserved = 18;
   uint32 bags_claimed = 19;
+  // Every mail the server listed (bounded by the server's 50-mail cap), plus
+  // per-request-id general take receipts. Which mail to take is a Lua decision.
+  repeated ListedMail mails = 20;
+  repeated TakeMoneyReceipt take_money_receipts = 21;
+  TakeMoneyReceipt last_take_money = 22;
+  repeated TakeItemReceipt take_item_receipts = 23;
+  TakeItemReceipt last_take_item = 24;
 }
 service BuddyMail {
   rpc List(ListRequest) returns (State);
   rpc ClaimStipend(ClaimRequest) returns (State);
   rpc ClaimBagAttachment(ClaimBagAttachmentRequest) returns (State);
+  rpc TakeMoney(TakeMoneyRequest) returns (State);
+  rpc TakeItem(TakeItemRequest) returns (State);
   rpc GetState(google.protobuf.Empty) returns (State);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
   rpc BeforeLogout(google.protobuf.Empty) returns (google.protobuf.Empty);

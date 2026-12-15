@@ -838,6 +838,629 @@ func (x *BagClaimReceipt) GetLeaseReleased() bool {
 	return false
 }
 
+// One mail exactly as the server listed it, exposed so Lua policy can decide
+// which mail to take. attachments reuse the BagAttachment shape (same fields).
+type ListedMail struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MailId        uint32                 `protobuf:"varint,1,opt,name=mail_id,json=mailId,proto3" json:"mail_id,omitempty"`
+	SenderType    uint32                 `protobuf:"varint,2,opt,name=sender_type,json=senderType,proto3" json:"sender_type,omitempty"` // server typeID: 0 player GUID, 2..5 bounded senders
+	SenderGuid    uint64                 `protobuf:"varint,3,opt,name=sender_guid,json=senderGuid,proto3" json:"sender_guid,omitempty"`
+	Subject       string                 `protobuf:"bytes,4,opt,name=subject,proto3" json:"subject,omitempty"`
+	Money         uint32                 `protobuf:"varint,5,opt,name=money,proto3" json:"money,omitempty"`
+	Cod           uint32                 `protobuf:"varint,6,opt,name=cod,proto3" json:"cod,omitempty"` // >0 means a cash-on-delivery amount the receiver must pay
+	Stationery    uint32                 `protobuf:"varint,7,opt,name=stationery,proto3" json:"stationery,omitempty"`
+	Expiry        float32                `protobuf:"fixed32,8,opt,name=expiry,proto3" json:"expiry,omitempty"` // server expiration timer raw value
+	Attachments   []*BagAttachment       `protobuf:"bytes,9,rep,name=attachments,proto3" json:"attachments,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListedMail) Reset() {
+	*x = ListedMail{}
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListedMail) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListedMail) ProtoMessage() {}
+
+func (x *ListedMail) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListedMail.ProtoReflect.Descriptor instead.
+func (*ListedMail) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ListedMail) GetMailId() uint32 {
+	if x != nil {
+		return x.MailId
+	}
+	return 0
+}
+
+func (x *ListedMail) GetSenderType() uint32 {
+	if x != nil {
+		return x.SenderType
+	}
+	return 0
+}
+
+func (x *ListedMail) GetSenderGuid() uint64 {
+	if x != nil {
+		return x.SenderGuid
+	}
+	return 0
+}
+
+func (x *ListedMail) GetSubject() string {
+	if x != nil {
+		return x.Subject
+	}
+	return ""
+}
+
+func (x *ListedMail) GetMoney() uint32 {
+	if x != nil {
+		return x.Money
+	}
+	return 0
+}
+
+func (x *ListedMail) GetCod() uint32 {
+	if x != nil {
+		return x.Cod
+	}
+	return 0
+}
+
+func (x *ListedMail) GetStationery() uint32 {
+	if x != nil {
+		return x.Stationery
+	}
+	return 0
+}
+
+func (x *ListedMail) GetExpiry() float32 {
+	if x != nil {
+		return x.Expiry
+	}
+	return 0
+}
+
+func (x *ListedMail) GetAttachments() []*BagAttachment {
+	if x != nil {
+		return x.Attachments
+	}
+	return nil
+}
+
+// General money take. The packet is written only when the listed mail's money
+// equals expected_copper and cod is zero; COD mail is never paid silently.
+type TakeMoneyRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SessionId      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId      string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	ListRevision   uint64                 `protobuf:"varint,3,opt,name=list_revision,json=listRevision,proto3" json:"list_revision,omitempty"`
+	MailboxGuid    uint64                 `protobuf:"varint,4,opt,name=mailbox_guid,json=mailboxGuid,proto3" json:"mailbox_guid,omitempty"`
+	MailId         uint32                 `protobuf:"varint,5,opt,name=mail_id,json=mailId,proto3" json:"mail_id,omitempty"`
+	ExpectedCopper uint32                 `protobuf:"varint,6,opt,name=expected_copper,json=expectedCopper,proto3" json:"expected_copper,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *TakeMoneyRequest) Reset() {
+	*x = TakeMoneyRequest{}
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeMoneyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeMoneyRequest) ProtoMessage() {}
+
+func (x *TakeMoneyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeMoneyRequest.ProtoReflect.Descriptor instead.
+func (*TakeMoneyRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *TakeMoneyRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *TakeMoneyRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *TakeMoneyRequest) GetListRevision() uint64 {
+	if x != nil {
+		return x.ListRevision
+	}
+	return 0
+}
+
+func (x *TakeMoneyRequest) GetMailboxGuid() uint64 {
+	if x != nil {
+		return x.MailboxGuid
+	}
+	return 0
+}
+
+func (x *TakeMoneyRequest) GetMailId() uint32 {
+	if x != nil {
+		return x.MailId
+	}
+	return 0
+}
+
+func (x *TakeMoneyRequest) GetExpectedCopper() uint32 {
+	if x != nil {
+		return x.ExpectedCopper
+	}
+	return 0
+}
+
+type TakeMoneyReceipt struct {
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	RequestId              string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	MailId                 uint32                 `protobuf:"varint,2,opt,name=mail_id,json=mailId,proto3" json:"mail_id,omitempty"`
+	Status                 ClaimStatus            `protobuf:"varint,3,opt,name=status,proto3,enum=warcraftbuddy.mail.v1.ClaimStatus" json:"status,omitempty"`
+	TransportWritten       bool                   `protobuf:"varint,4,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	ServerAcknowledged     bool                   `protobuf:"varint,5,opt,name=server_acknowledged,json=serverAcknowledged,proto3" json:"server_acknowledged,omitempty"`
+	WalletIncreaseObserved bool                   `protobuf:"varint,6,opt,name=wallet_increase_observed,json=walletIncreaseObserved,proto3" json:"wallet_increase_observed,omitempty"`
+	ExpectedCopper         uint32                 `protobuf:"varint,7,opt,name=expected_copper,json=expectedCopper,proto3" json:"expected_copper,omitempty"`
+	BaselineCopper         uint32                 `protobuf:"varint,8,opt,name=baseline_copper,json=baselineCopper,proto3" json:"baseline_copper,omitempty"`
+	ObservedCopper         uint32                 `protobuf:"varint,9,opt,name=observed_copper,json=observedCopper,proto3" json:"observed_copper,omitempty"`
+	BaselineCopperRevision uint64                 `protobuf:"varint,10,opt,name=baseline_copper_revision,json=baselineCopperRevision,proto3" json:"baseline_copper_revision,omitempty"`
+	ObservedCopperRevision uint64                 `protobuf:"varint,11,opt,name=observed_copper_revision,json=observedCopperRevision,proto3" json:"observed_copper_revision,omitempty"`
+	ConfirmedCopper        uint32                 `protobuf:"varint,12,opt,name=confirmed_copper,json=confirmedCopper,proto3" json:"confirmed_copper,omitempty"`
+	ServerError            uint32                 `protobuf:"varint,13,opt,name=server_error,json=serverError,proto3" json:"server_error,omitempty"`
+	Reason                 string                 `protobuf:"bytes,14,opt,name=reason,proto3" json:"reason,omitempty"`
+	// Set when a fresh mail list reconciles this uncertain outcome: the mail is
+	// gone (the take landed) or still listed (it did not). Reconciled receipts no
+	// longer block a new, deliberately different take of the same mail.
+	Reconciled    bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeMoneyReceipt) Reset() {
+	*x = TakeMoneyReceipt{}
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeMoneyReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeMoneyReceipt) ProtoMessage() {}
+
+func (x *TakeMoneyReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeMoneyReceipt.ProtoReflect.Descriptor instead.
+func (*TakeMoneyReceipt) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *TakeMoneyReceipt) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *TakeMoneyReceipt) GetMailId() uint32 {
+	if x != nil {
+		return x.MailId
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetStatus() ClaimStatus {
+	if x != nil {
+		return x.Status
+	}
+	return ClaimStatus_CLAIM_NONE
+}
+
+func (x *TakeMoneyReceipt) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *TakeMoneyReceipt) GetServerAcknowledged() bool {
+	if x != nil {
+		return x.ServerAcknowledged
+	}
+	return false
+}
+
+func (x *TakeMoneyReceipt) GetWalletIncreaseObserved() bool {
+	if x != nil {
+		return x.WalletIncreaseObserved
+	}
+	return false
+}
+
+func (x *TakeMoneyReceipt) GetExpectedCopper() uint32 {
+	if x != nil {
+		return x.ExpectedCopper
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetBaselineCopper() uint32 {
+	if x != nil {
+		return x.BaselineCopper
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetObservedCopper() uint32 {
+	if x != nil {
+		return x.ObservedCopper
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetBaselineCopperRevision() uint64 {
+	if x != nil {
+		return x.BaselineCopperRevision
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetObservedCopperRevision() uint64 {
+	if x != nil {
+		return x.ObservedCopperRevision
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetConfirmedCopper() uint32 {
+	if x != nil {
+		return x.ConfirmedCopper
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetServerError() uint32 {
+	if x != nil {
+		return x.ServerError
+	}
+	return 0
+}
+
+func (x *TakeMoneyReceipt) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *TakeMoneyReceipt) GetReconciled() bool {
+	if x != nil {
+		return x.Reconciled
+	}
+	return false
+}
+
+// General attachment take: any attachment of any listed mail, not just Party bags.
+type TakeItemRequest struct {
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId                 string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId                 string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	ListRevision              uint64                 `protobuf:"varint,3,opt,name=list_revision,json=listRevision,proto3" json:"list_revision,omitempty"`
+	MailboxGuid               uint64                 `protobuf:"varint,4,opt,name=mailbox_guid,json=mailboxGuid,proto3" json:"mailbox_guid,omitempty"`
+	MailId                    uint32                 `protobuf:"varint,5,opt,name=mail_id,json=mailId,proto3" json:"mail_id,omitempty"`
+	AttachmentIndex           uint32                 `protobuf:"varint,6,opt,name=attachment_index,json=attachmentIndex,proto3" json:"attachment_index,omitempty"`
+	ItemGuidLow               uint32                 `protobuf:"varint,7,opt,name=item_guid_low,json=itemGuidLow,proto3" json:"item_guid_low,omitempty"`
+	ExpectedCount             uint32                 `protobuf:"varint,8,opt,name=expected_count,json=expectedCount,proto3" json:"expected_count,omitempty"`
+	ExpectedInventoryRevision uint64                 `protobuf:"varint,9,opt,name=expected_inventory_revision,json=expectedInventoryRevision,proto3" json:"expected_inventory_revision,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
+}
+
+func (x *TakeItemRequest) Reset() {
+	*x = TakeItemRequest{}
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeItemRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeItemRequest) ProtoMessage() {}
+
+func (x *TakeItemRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeItemRequest.ProtoReflect.Descriptor instead.
+func (*TakeItemRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *TakeItemRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *TakeItemRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *TakeItemRequest) GetListRevision() uint64 {
+	if x != nil {
+		return x.ListRevision
+	}
+	return 0
+}
+
+func (x *TakeItemRequest) GetMailboxGuid() uint64 {
+	if x != nil {
+		return x.MailboxGuid
+	}
+	return 0
+}
+
+func (x *TakeItemRequest) GetMailId() uint32 {
+	if x != nil {
+		return x.MailId
+	}
+	return 0
+}
+
+func (x *TakeItemRequest) GetAttachmentIndex() uint32 {
+	if x != nil {
+		return x.AttachmentIndex
+	}
+	return 0
+}
+
+func (x *TakeItemRequest) GetItemGuidLow() uint32 {
+	if x != nil {
+		return x.ItemGuidLow
+	}
+	return 0
+}
+
+func (x *TakeItemRequest) GetExpectedCount() uint32 {
+	if x != nil {
+		return x.ExpectedCount
+	}
+	return 0
+}
+
+func (x *TakeItemRequest) GetExpectedInventoryRevision() uint64 {
+	if x != nil {
+		return x.ExpectedInventoryRevision
+	}
+	return 0
+}
+
+type TakeItemReceipt struct {
+	state                     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId                 string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	MailId                    uint32                 `protobuf:"varint,2,opt,name=mail_id,json=mailId,proto3" json:"mail_id,omitempty"`
+	AttachmentIndex           uint32                 `protobuf:"varint,3,opt,name=attachment_index,json=attachmentIndex,proto3" json:"attachment_index,omitempty"`
+	ItemGuidLow               uint32                 `protobuf:"varint,4,opt,name=item_guid_low,json=itemGuidLow,proto3" json:"item_guid_low,omitempty"`
+	Status                    ClaimStatus            `protobuf:"varint,5,opt,name=status,proto3,enum=warcraftbuddy.mail.v1.ClaimStatus" json:"status,omitempty"`
+	TransportWritten          bool                   `protobuf:"varint,6,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	ServerAcknowledged        bool                   `protobuf:"varint,7,opt,name=server_acknowledged,json=serverAcknowledged,proto3" json:"server_acknowledged,omitempty"`
+	InventoryConfirmed        bool                   `protobuf:"varint,8,opt,name=inventory_confirmed,json=inventoryConfirmed,proto3" json:"inventory_confirmed,omitempty"`
+	ExpectedCount             uint32                 `protobuf:"varint,9,opt,name=expected_count,json=expectedCount,proto3" json:"expected_count,omitempty"`
+	BaselineInventoryRevision uint64                 `protobuf:"varint,10,opt,name=baseline_inventory_revision,json=baselineInventoryRevision,proto3" json:"baseline_inventory_revision,omitempty"`
+	ObservedInventoryRevision uint64                 `protobuf:"varint,11,opt,name=observed_inventory_revision,json=observedInventoryRevision,proto3" json:"observed_inventory_revision,omitempty"`
+	ServerError               uint32                 `protobuf:"varint,12,opt,name=server_error,json=serverError,proto3" json:"server_error,omitempty"`
+	EquipmentError            uint32                 `protobuf:"varint,13,opt,name=equipment_error,json=equipmentError,proto3" json:"equipment_error,omitempty"`
+	Reason                    string                 `protobuf:"bytes,14,opt,name=reason,proto3" json:"reason,omitempty"`
+	// Set when a fresh mail list reconciles this uncertain outcome: the attachment
+	// mail is gone (the take landed) or still listed (it did not). Reconciled
+	// receipts no longer block a new, deliberately different take.
+	Reconciled    bool `protobuf:"varint,15,opt,name=reconciled,proto3" json:"reconciled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TakeItemReceipt) Reset() {
+	*x = TakeItemReceipt{}
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TakeItemReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TakeItemReceipt) ProtoMessage() {}
+
+func (x *TakeItemReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TakeItemReceipt.ProtoReflect.Descriptor instead.
+func (*TakeItemReceipt) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *TakeItemReceipt) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *TakeItemReceipt) GetMailId() uint32 {
+	if x != nil {
+		return x.MailId
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetAttachmentIndex() uint32 {
+	if x != nil {
+		return x.AttachmentIndex
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetItemGuidLow() uint32 {
+	if x != nil {
+		return x.ItemGuidLow
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetStatus() ClaimStatus {
+	if x != nil {
+		return x.Status
+	}
+	return ClaimStatus_CLAIM_NONE
+}
+
+func (x *TakeItemReceipt) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *TakeItemReceipt) GetServerAcknowledged() bool {
+	if x != nil {
+		return x.ServerAcknowledged
+	}
+	return false
+}
+
+func (x *TakeItemReceipt) GetInventoryConfirmed() bool {
+	if x != nil {
+		return x.InventoryConfirmed
+	}
+	return false
+}
+
+func (x *TakeItemReceipt) GetExpectedCount() uint32 {
+	if x != nil {
+		return x.ExpectedCount
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetBaselineInventoryRevision() uint64 {
+	if x != nil {
+		return x.BaselineInventoryRevision
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetObservedInventoryRevision() uint64 {
+	if x != nil {
+		return x.ObservedInventoryRevision
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetServerError() uint32 {
+	if x != nil {
+		return x.ServerError
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetEquipmentError() uint32 {
+	if x != nil {
+		return x.EquipmentError
+	}
+	return 0
+}
+
+func (x *TakeItemReceipt) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+func (x *TakeItemReceipt) GetReconciled() bool {
+	if x != nil {
+		return x.Reconciled
+	}
+	return false
+}
+
 type State struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	SessionId         string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -849,8 +1472,8 @@ type State struct {
 	MailboxGuid       uint64                 `protobuf:"varint,7,opt,name=mailbox_guid,json=mailboxGuid,proto3" json:"mailbox_guid,omitempty"`
 	ListAgeMs         uint64                 `protobuf:"varint,8,opt,name=list_age_ms,json=listAgeMs,proto3" json:"list_age_ms,omitempty"`
 	ListedMailCount   uint32                 `protobuf:"varint,9,opt,name=listed_mail_count,json=listedMailCount,proto3" json:"listed_mail_count,omitempty"`
-	// Only exact normal console-sender0 GM stationery61 stipend messages.
-	// Other owned mail bodies, subjects and attachments are never exposed.
+	// Exact normal console-sender0 GM stationery61 stipend messages, retained for
+	// the legacy ClaimStipend flow.
 	Stipends         []*StipendMail `protobuf:"bytes,10,rep,name=stipends,proto3" json:"stipends,omitempty"`
 	LastClaim        *ClaimReceipt  `protobuf:"bytes,11,opt,name=last_claim,json=lastClaim,proto3" json:"last_claim,omitempty"`
 	TransportWrites  uint64         `protobuf:"varint,12,opt,name=transport_writes,json=transportWrites,proto3" json:"transport_writes,omitempty"`
@@ -862,13 +1485,20 @@ type State struct {
 	BagClaims         []*BagClaimReceipt `protobuf:"bytes,17,rep,name=bag_claims,json=bagClaims,proto3" json:"bag_claims,omitempty"`
 	BagsClaimReserved uint32             `protobuf:"varint,18,opt,name=bags_claim_reserved,json=bagsClaimReserved,proto3" json:"bags_claim_reserved,omitempty"`
 	BagsClaimed       uint32             `protobuf:"varint,19,opt,name=bags_claimed,json=bagsClaimed,proto3" json:"bags_claimed,omitempty"`
+	// Every mail the server listed (bounded by the server's 50-mail cap), plus
+	// per-request-id general take receipts. Which mail to take is a Lua decision.
+	Mails             []*ListedMail       `protobuf:"bytes,20,rep,name=mails,proto3" json:"mails,omitempty"`
+	TakeMoneyReceipts []*TakeMoneyReceipt `protobuf:"bytes,21,rep,name=take_money_receipts,json=takeMoneyReceipts,proto3" json:"take_money_receipts,omitempty"`
+	LastTakeMoney     *TakeMoneyReceipt   `protobuf:"bytes,22,opt,name=last_take_money,json=lastTakeMoney,proto3" json:"last_take_money,omitempty"`
+	TakeItemReceipts  []*TakeItemReceipt  `protobuf:"bytes,23,rep,name=take_item_receipts,json=takeItemReceipts,proto3" json:"take_item_receipts,omitempty"`
+	LastTakeItem      *TakeItemReceipt    `protobuf:"bytes,24,opt,name=last_take_item,json=lastTakeItem,proto3" json:"last_take_item,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
 
 func (x *State) Reset() {
 	*x = State{}
-	mi := &file_modules_buddy_mail_mail_proto_msgTypes[8]
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -880,7 +1510,7 @@ func (x *State) String() string {
 func (*State) ProtoMessage() {}
 
 func (x *State) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_mail_mail_proto_msgTypes[8]
+	mi := &file_modules_buddy_mail_mail_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -893,7 +1523,7 @@ func (x *State) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use State.ProtoReflect.Descriptor instead.
 func (*State) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{8}
+	return file_modules_buddy_mail_mail_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *State) GetSessionId() string {
@@ -1029,6 +1659,41 @@ func (x *State) GetBagsClaimed() uint32 {
 	return 0
 }
 
+func (x *State) GetMails() []*ListedMail {
+	if x != nil {
+		return x.Mails
+	}
+	return nil
+}
+
+func (x *State) GetTakeMoneyReceipts() []*TakeMoneyReceipt {
+	if x != nil {
+		return x.TakeMoneyReceipts
+	}
+	return nil
+}
+
+func (x *State) GetLastTakeMoney() *TakeMoneyReceipt {
+	if x != nil {
+		return x.LastTakeMoney
+	}
+	return nil
+}
+
+func (x *State) GetTakeItemReceipts() []*TakeItemReceipt {
+	if x != nil {
+		return x.TakeItemReceipts
+	}
+	return nil
+}
+
+func (x *State) GetLastTakeItem() *TakeItemReceipt {
+	if x != nil {
+		return x.LastTakeItem
+	}
+	return nil
+}
+
 var File_modules_buddy_mail_mail_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_mail_mail_proto_rawDesc = "" +
@@ -1097,7 +1762,83 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\robserved_slot\x18\x0e \x01(\rR\fobservedSlot\x12!\n" +
 	"\fserver_error\x18\x0f \x01(\rR\vserverError\x12'\n" +
 	"\x0fequipment_error\x18\x10 \x01(\rR\x0eequipmentError\x12%\n" +
-	"\x0elease_released\x18\x11 \x01(\bR\rleaseReleased\"\xea\x06\n" +
+	"\x0elease_released\x18\x11 \x01(\bR\rleaseReleased\"\xa9\x02\n" +
+	"\n" +
+	"ListedMail\x12\x17\n" +
+	"\amail_id\x18\x01 \x01(\rR\x06mailId\x12\x1f\n" +
+	"\vsender_type\x18\x02 \x01(\rR\n" +
+	"senderType\x12\x1f\n" +
+	"\vsender_guid\x18\x03 \x01(\x04R\n" +
+	"senderGuid\x12\x18\n" +
+	"\asubject\x18\x04 \x01(\tR\asubject\x12\x14\n" +
+	"\x05money\x18\x05 \x01(\rR\x05money\x12\x10\n" +
+	"\x03cod\x18\x06 \x01(\rR\x03cod\x12\x1e\n" +
+	"\n" +
+	"stationery\x18\a \x01(\rR\n" +
+	"stationery\x12\x16\n" +
+	"\x06expiry\x18\b \x01(\x02R\x06expiry\x12F\n" +
+	"\vattachments\x18\t \x03(\v2$.warcraftbuddy.mail.v1.BagAttachmentR\vattachments\"\xda\x01\n" +
+	"\x10TakeMoneyRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12#\n" +
+	"\rlist_revision\x18\x03 \x01(\x04R\flistRevision\x12!\n" +
+	"\fmailbox_guid\x18\x04 \x01(\x04R\vmailboxGuid\x12\x17\n" +
+	"\amail_id\x18\x05 \x01(\rR\x06mailId\x12'\n" +
+	"\x0fexpected_copper\x18\x06 \x01(\rR\x0eexpectedCopper\"\x93\x05\n" +
+	"\x10TakeMoneyReceipt\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
+	"\amail_id\x18\x02 \x01(\rR\x06mailId\x12:\n" +
+	"\x06status\x18\x03 \x01(\x0e2\".warcraftbuddy.mail.v1.ClaimStatusR\x06status\x12+\n" +
+	"\x11transport_written\x18\x04 \x01(\bR\x10transportWritten\x12/\n" +
+	"\x13server_acknowledged\x18\x05 \x01(\bR\x12serverAcknowledged\x128\n" +
+	"\x18wallet_increase_observed\x18\x06 \x01(\bR\x16walletIncreaseObserved\x12'\n" +
+	"\x0fexpected_copper\x18\a \x01(\rR\x0eexpectedCopper\x12'\n" +
+	"\x0fbaseline_copper\x18\b \x01(\rR\x0ebaselineCopper\x12'\n" +
+	"\x0fobserved_copper\x18\t \x01(\rR\x0eobservedCopper\x128\n" +
+	"\x18baseline_copper_revision\x18\n" +
+	" \x01(\x04R\x16baselineCopperRevision\x128\n" +
+	"\x18observed_copper_revision\x18\v \x01(\x04R\x16observedCopperRevision\x12)\n" +
+	"\x10confirmed_copper\x18\f \x01(\rR\x0fconfirmedCopper\x12!\n" +
+	"\fserver_error\x18\r \x01(\rR\vserverError\x12\x16\n" +
+	"\x06reason\x18\x0e \x01(\tR\x06reason\x12\x1e\n" +
+	"\n" +
+	"reconciled\x18\x0f \x01(\bR\n" +
+	"reconciled\"\xe6\x02\n" +
+	"\x0fTakeItemRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12#\n" +
+	"\rlist_revision\x18\x03 \x01(\x04R\flistRevision\x12!\n" +
+	"\fmailbox_guid\x18\x04 \x01(\x04R\vmailboxGuid\x12\x17\n" +
+	"\amail_id\x18\x05 \x01(\rR\x06mailId\x12)\n" +
+	"\x10attachment_index\x18\x06 \x01(\rR\x0fattachmentIndex\x12\"\n" +
+	"\ritem_guid_low\x18\a \x01(\rR\vitemGuidLow\x12%\n" +
+	"\x0eexpected_count\x18\b \x01(\rR\rexpectedCount\x12>\n" +
+	"\x1bexpected_inventory_revision\x18\t \x01(\x04R\x19expectedInventoryRevision\"\x8e\x05\n" +
+	"\x0fTakeItemReceipt\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12\x17\n" +
+	"\amail_id\x18\x02 \x01(\rR\x06mailId\x12)\n" +
+	"\x10attachment_index\x18\x03 \x01(\rR\x0fattachmentIndex\x12\"\n" +
+	"\ritem_guid_low\x18\x04 \x01(\rR\vitemGuidLow\x12:\n" +
+	"\x06status\x18\x05 \x01(\x0e2\".warcraftbuddy.mail.v1.ClaimStatusR\x06status\x12+\n" +
+	"\x11transport_written\x18\x06 \x01(\bR\x10transportWritten\x12/\n" +
+	"\x13server_acknowledged\x18\a \x01(\bR\x12serverAcknowledged\x12/\n" +
+	"\x13inventory_confirmed\x18\b \x01(\bR\x12inventoryConfirmed\x12%\n" +
+	"\x0eexpected_count\x18\t \x01(\rR\rexpectedCount\x12>\n" +
+	"\x1bbaseline_inventory_revision\x18\n" +
+	" \x01(\x04R\x19baselineInventoryRevision\x12>\n" +
+	"\x1bobserved_inventory_revision\x18\v \x01(\x04R\x19observedInventoryRevision\x12!\n" +
+	"\fserver_error\x18\f \x01(\rR\vserverError\x12'\n" +
+	"\x0fequipment_error\x18\r \x01(\rR\x0eequipmentError\x12\x16\n" +
+	"\x06reason\x18\x0e \x01(\tR\x06reason\x12\x1e\n" +
+	"\n" +
+	"reconciled\x18\x0f \x01(\bR\n" +
+	"reconciled\"\xf1\t\n" +
 	"\x05State\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -1122,7 +1863,12 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\n" +
 	"bag_claims\x18\x11 \x03(\v2&.warcraftbuddy.mail.v1.BagClaimReceiptR\tbagClaims\x12.\n" +
 	"\x13bags_claim_reserved\x18\x12 \x01(\rR\x11bagsClaimReserved\x12!\n" +
-	"\fbags_claimed\x18\x13 \x01(\rR\vbagsClaimed*\x96\x01\n" +
+	"\fbags_claimed\x18\x13 \x01(\rR\vbagsClaimed\x127\n" +
+	"\x05mails\x18\x14 \x03(\v2!.warcraftbuddy.mail.v1.ListedMailR\x05mails\x12W\n" +
+	"\x13take_money_receipts\x18\x15 \x03(\v2'.warcraftbuddy.mail.v1.TakeMoneyReceiptR\x11takeMoneyReceipts\x12O\n" +
+	"\x0flast_take_money\x18\x16 \x01(\v2'.warcraftbuddy.mail.v1.TakeMoneyReceiptR\rlastTakeMoney\x12T\n" +
+	"\x12take_item_receipts\x18\x17 \x03(\v2&.warcraftbuddy.mail.v1.TakeItemReceiptR\x10takeItemReceipts\x12L\n" +
+	"\x0elast_take_item\x18\x18 \x01(\v2&.warcraftbuddy.mail.v1.TakeItemReceiptR\flastTakeItem*\x96\x01\n" +
 	"\vClaimStatus\x12\x0e\n" +
 	"\n" +
 	"CLAIM_NONE\x10\x00\x12\x13\n" +
@@ -1138,11 +1884,13 @@ const file_modules_buddy_mail_mail_proto_rawDesc = "" +
 	"\x15BAG_CLAIM_UNCONFIRMED\x10\x03\x12\x1d\n" +
 	"\x19BAG_CLAIM_SERVER_REJECTED\x10\x04\x12\x1f\n" +
 	"\x1bBAG_CLAIM_WRITE_UNCONFIRMED\x10\x05\x12\x15\n" +
-	"\x11BAG_CLAIM_BLOCKED\x10\x062\xd5\x03\n" +
+	"\x11BAG_CLAIM_BLOCKED\x10\x062\xfb\x04\n" +
 	"\tBuddyMail\x12H\n" +
 	"\x04List\x12\".warcraftbuddy.mail.v1.ListRequest\x1a\x1c.warcraftbuddy.mail.v1.State\x12Q\n" +
 	"\fClaimStipend\x12#.warcraftbuddy.mail.v1.ClaimRequest\x1a\x1c.warcraftbuddy.mail.v1.State\x12d\n" +
-	"\x12ClaimBagAttachment\x120.warcraftbuddy.mail.v1.ClaimBagAttachmentRequest\x1a\x1c.warcraftbuddy.mail.v1.State\x12@\n" +
+	"\x12ClaimBagAttachment\x120.warcraftbuddy.mail.v1.ClaimBagAttachmentRequest\x1a\x1c.warcraftbuddy.mail.v1.State\x12R\n" +
+	"\tTakeMoney\x12'.warcraftbuddy.mail.v1.TakeMoneyRequest\x1a\x1c.warcraftbuddy.mail.v1.State\x12P\n" +
+	"\bTakeItem\x12&.warcraftbuddy.mail.v1.TakeItemRequest\x1a\x1c.warcraftbuddy.mail.v1.State\x12@\n" +
 	"\bGetState\x12\x16.google.protobuf.Empty\x1a\x1c.warcraftbuddy.mail.v1.State\x12C\n" +
 	"\bOnPacket\x12\x1f.agentwow.module.v1.WorldPacket\x1a\x16.google.protobuf.Empty\x12>\n" +
 	"\fBeforeLogout\x12\x16.google.protobuf.Empty\x1a\x16.google.protobuf.EmptyB>Z<github.com/agent-wow/agent-wow/modules/buddy-mail/api;mailv1b\x06proto3"
@@ -1160,7 +1908,7 @@ func file_modules_buddy_mail_mail_proto_rawDescGZIP() []byte {
 }
 
 var file_modules_buddy_mail_mail_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_modules_buddy_mail_mail_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_modules_buddy_mail_mail_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
 var file_modules_buddy_mail_mail_proto_goTypes = []any{
 	(ClaimStatus)(0),                  // 0: warcraftbuddy.mail.v1.ClaimStatus
 	(BagClaimStatus)(0),               // 1: warcraftbuddy.mail.v1.BagClaimStatus
@@ -1172,37 +1920,54 @@ var file_modules_buddy_mail_mail_proto_goTypes = []any{
 	(*BagMail)(nil),                   // 7: warcraftbuddy.mail.v1.BagMail
 	(*ClaimBagAttachmentRequest)(nil), // 8: warcraftbuddy.mail.v1.ClaimBagAttachmentRequest
 	(*BagClaimReceipt)(nil),           // 9: warcraftbuddy.mail.v1.BagClaimReceipt
-	(*State)(nil),                     // 10: warcraftbuddy.mail.v1.State
-	(*emptypb.Empty)(nil),             // 11: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),            // 12: agentwow.module.v1.WorldPacket
+	(*ListedMail)(nil),                // 10: warcraftbuddy.mail.v1.ListedMail
+	(*TakeMoneyRequest)(nil),          // 11: warcraftbuddy.mail.v1.TakeMoneyRequest
+	(*TakeMoneyReceipt)(nil),          // 12: warcraftbuddy.mail.v1.TakeMoneyReceipt
+	(*TakeItemRequest)(nil),           // 13: warcraftbuddy.mail.v1.TakeItemRequest
+	(*TakeItemReceipt)(nil),           // 14: warcraftbuddy.mail.v1.TakeItemReceipt
+	(*State)(nil),                     // 15: warcraftbuddy.mail.v1.State
+	(*emptypb.Empty)(nil),             // 16: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),            // 17: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_mail_mail_proto_depIdxs = []int32{
 	0,  // 0: warcraftbuddy.mail.v1.ClaimReceipt.status:type_name -> warcraftbuddy.mail.v1.ClaimStatus
 	6,  // 1: warcraftbuddy.mail.v1.BagMail.attachments:type_name -> warcraftbuddy.mail.v1.BagAttachment
 	8,  // 2: warcraftbuddy.mail.v1.BagClaimReceipt.request:type_name -> warcraftbuddy.mail.v1.ClaimBagAttachmentRequest
 	1,  // 3: warcraftbuddy.mail.v1.BagClaimReceipt.status:type_name -> warcraftbuddy.mail.v1.BagClaimStatus
-	4,  // 4: warcraftbuddy.mail.v1.State.stipends:type_name -> warcraftbuddy.mail.v1.StipendMail
-	5,  // 5: warcraftbuddy.mail.v1.State.last_claim:type_name -> warcraftbuddy.mail.v1.ClaimReceipt
-	7,  // 6: warcraftbuddy.mail.v1.State.bag_mails:type_name -> warcraftbuddy.mail.v1.BagMail
-	9,  // 7: warcraftbuddy.mail.v1.State.last_bag_claim:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
-	9,  // 8: warcraftbuddy.mail.v1.State.bag_claims:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
-	2,  // 9: warcraftbuddy.mail.v1.BuddyMail.List:input_type -> warcraftbuddy.mail.v1.ListRequest
-	3,  // 10: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:input_type -> warcraftbuddy.mail.v1.ClaimRequest
-	8,  // 11: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:input_type -> warcraftbuddy.mail.v1.ClaimBagAttachmentRequest
-	11, // 12: warcraftbuddy.mail.v1.BuddyMail.GetState:input_type -> google.protobuf.Empty
-	12, // 13: warcraftbuddy.mail.v1.BuddyMail.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	11, // 14: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:input_type -> google.protobuf.Empty
-	10, // 15: warcraftbuddy.mail.v1.BuddyMail.List:output_type -> warcraftbuddy.mail.v1.State
-	10, // 16: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:output_type -> warcraftbuddy.mail.v1.State
-	10, // 17: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:output_type -> warcraftbuddy.mail.v1.State
-	10, // 18: warcraftbuddy.mail.v1.BuddyMail.GetState:output_type -> warcraftbuddy.mail.v1.State
-	11, // 19: warcraftbuddy.mail.v1.BuddyMail.OnPacket:output_type -> google.protobuf.Empty
-	11, // 20: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:output_type -> google.protobuf.Empty
-	15, // [15:21] is the sub-list for method output_type
-	9,  // [9:15] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	6,  // 4: warcraftbuddy.mail.v1.ListedMail.attachments:type_name -> warcraftbuddy.mail.v1.BagAttachment
+	0,  // 5: warcraftbuddy.mail.v1.TakeMoneyReceipt.status:type_name -> warcraftbuddy.mail.v1.ClaimStatus
+	0,  // 6: warcraftbuddy.mail.v1.TakeItemReceipt.status:type_name -> warcraftbuddy.mail.v1.ClaimStatus
+	4,  // 7: warcraftbuddy.mail.v1.State.stipends:type_name -> warcraftbuddy.mail.v1.StipendMail
+	5,  // 8: warcraftbuddy.mail.v1.State.last_claim:type_name -> warcraftbuddy.mail.v1.ClaimReceipt
+	7,  // 9: warcraftbuddy.mail.v1.State.bag_mails:type_name -> warcraftbuddy.mail.v1.BagMail
+	9,  // 10: warcraftbuddy.mail.v1.State.last_bag_claim:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
+	9,  // 11: warcraftbuddy.mail.v1.State.bag_claims:type_name -> warcraftbuddy.mail.v1.BagClaimReceipt
+	10, // 12: warcraftbuddy.mail.v1.State.mails:type_name -> warcraftbuddy.mail.v1.ListedMail
+	12, // 13: warcraftbuddy.mail.v1.State.take_money_receipts:type_name -> warcraftbuddy.mail.v1.TakeMoneyReceipt
+	12, // 14: warcraftbuddy.mail.v1.State.last_take_money:type_name -> warcraftbuddy.mail.v1.TakeMoneyReceipt
+	14, // 15: warcraftbuddy.mail.v1.State.take_item_receipts:type_name -> warcraftbuddy.mail.v1.TakeItemReceipt
+	14, // 16: warcraftbuddy.mail.v1.State.last_take_item:type_name -> warcraftbuddy.mail.v1.TakeItemReceipt
+	2,  // 17: warcraftbuddy.mail.v1.BuddyMail.List:input_type -> warcraftbuddy.mail.v1.ListRequest
+	3,  // 18: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:input_type -> warcraftbuddy.mail.v1.ClaimRequest
+	8,  // 19: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:input_type -> warcraftbuddy.mail.v1.ClaimBagAttachmentRequest
+	11, // 20: warcraftbuddy.mail.v1.BuddyMail.TakeMoney:input_type -> warcraftbuddy.mail.v1.TakeMoneyRequest
+	13, // 21: warcraftbuddy.mail.v1.BuddyMail.TakeItem:input_type -> warcraftbuddy.mail.v1.TakeItemRequest
+	16, // 22: warcraftbuddy.mail.v1.BuddyMail.GetState:input_type -> google.protobuf.Empty
+	17, // 23: warcraftbuddy.mail.v1.BuddyMail.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	16, // 24: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:input_type -> google.protobuf.Empty
+	15, // 25: warcraftbuddy.mail.v1.BuddyMail.List:output_type -> warcraftbuddy.mail.v1.State
+	15, // 26: warcraftbuddy.mail.v1.BuddyMail.ClaimStipend:output_type -> warcraftbuddy.mail.v1.State
+	15, // 27: warcraftbuddy.mail.v1.BuddyMail.ClaimBagAttachment:output_type -> warcraftbuddy.mail.v1.State
+	15, // 28: warcraftbuddy.mail.v1.BuddyMail.TakeMoney:output_type -> warcraftbuddy.mail.v1.State
+	15, // 29: warcraftbuddy.mail.v1.BuddyMail.TakeItem:output_type -> warcraftbuddy.mail.v1.State
+	15, // 30: warcraftbuddy.mail.v1.BuddyMail.GetState:output_type -> warcraftbuddy.mail.v1.State
+	16, // 31: warcraftbuddy.mail.v1.BuddyMail.OnPacket:output_type -> google.protobuf.Empty
+	16, // 32: warcraftbuddy.mail.v1.BuddyMail.BeforeLogout:output_type -> google.protobuf.Empty
+	25, // [25:33] is the sub-list for method output_type
+	17, // [17:25] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_mail_mail_proto_init() }
@@ -1216,7 +1981,7 @@ func file_modules_buddy_mail_mail_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_mail_mail_proto_rawDesc), len(file_modules_buddy_mail_mail_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   9,
+			NumMessages:   14,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

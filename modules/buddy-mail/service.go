@@ -231,6 +231,7 @@ func (s *Service) List(ctx context.Context, r *mailv1.ListRequest) (*mailv1.Stat
 	s.state.ListCurrent = false
 	s.state.Stipends = nil
 	s.state.BagMails = nil
+	s.state.Mails = nil
 	s.state.MailboxGuid = guid
 	s.state.Phase = "waiting_for_server_mail_list"
 	s.pendingList = true
@@ -374,6 +375,8 @@ func (s *Service) GetState(ctx context.Context, _ *emptypb.Empty) (*mailv1.State
 		s.mu.Lock()
 		s.applyWalletLocked(w)
 		s.applyBagInventoryLocked(w)
+		s.applyTakeMoneyWalletLocked(w)
+		s.applyTakeItemInventoryLocked(w)
 		s.mu.Unlock()
 	}
 	s.mu.Lock()
@@ -417,6 +420,7 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 		s.state.ListedMailCount = uint32(len(entries))
 		s.state.Stipends = nil
 		s.state.BagMails = nil
+		s.state.Mails = nil
 		for _, entry := range entries {
 			if entry.stipend() {
 				s.state.Stipends = append(s.state.Stipends, &mailv1.StipendMail{MailId: entry.id, Copper: entry.money})
@@ -428,7 +432,22 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 				}
 				s.state.BagMails = append(s.state.BagMails, m)
 			}
+			lm := &mailv1.ListedMail{
+				MailId:     entry.id,
+				SenderType: uint32(entry.typeID),
+				SenderGuid: entry.sender,
+				Subject:    entry.subject,
+				Money:      entry.money,
+				Cod:        entry.cod,
+				Stationery: entry.stationery,
+				Expiry:     entry.expiry,
+			}
+			for _, a := range entry.attachments {
+				lm.Attachments = append(lm.Attachments, &mailv1.BagAttachment{AttachmentIndex: uint32(a.index), ItemGuidLow: a.itemLow, Entry: a.entry, Count: a.count})
+			}
+			s.state.Mails = append(s.state.Mails, lm)
 		}
+		s.reconcileTakeReceiptsLocked(entries)
 		s.listAt = s.now()
 		s.state.Phase = "server_mail_list_observed"
 		s.signalLocked()
@@ -439,6 +458,8 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 			break
 		}
 		s.applyBagResultLocked(r)
+		s.applyTakeMoneyResultLocked(r)
+		s.applyTakeItemResultLocked(r)
 		claim := s.state.LastClaim
 		if claim == nil || claim.MailId != r.id || r.action != 1 || claim.Status == mailv1.ClaimStatus_CLAIM_SERVER_REJECTED || claim.Status == mailv1.ClaimStatus_CLAIM_CONFIRMED {
 			break
@@ -455,6 +476,7 @@ func (s *Service) OnPacket(_ context.Context, p *modv1.WorldPacket) (*emptypb.Em
 		s.state.ListKnown = false
 		s.state.Stipends = nil
 		s.state.BagMails = nil
+		s.state.Mails = nil
 		s.state.MailboxGuid = 0
 		s.pendingList = false
 		s.signalLocked()
@@ -467,6 +489,7 @@ func (s *Service) BeforeLogout(_ context.Context, _ *emptypb.Empty) (*emptypb.Em
 	s.closed = true
 	s.state.ListKnown = false
 	s.state.BagMails = nil
+	s.state.Mails = nil
 	s.pendingList = false
 	s.state.Phase = "session_closing"
 	s.signalLocked()

@@ -17,6 +17,7 @@ type mailEntry struct {
 	sender                     uint64
 	typeID, items              byte
 	subject                    string
+	expiry                     float32
 	attachments                []mailAttachment
 }
 
@@ -97,6 +98,7 @@ func decodeMailList(p []byte) ([]mailEntry, error) {
 		if math.IsNaN(float64(days)) || math.IsInf(float64(days), 0) || days < 0 {
 			return nil, bad
 		}
+		m.expiry = days
 		i += 28
 		for field := 0; field < 2; field++ {
 			end := bytes.IndexByte(row[i:], 0)

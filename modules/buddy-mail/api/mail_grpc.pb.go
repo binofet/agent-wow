@@ -24,6 +24,8 @@ const (
 	BuddyMail_List_FullMethodName               = "/warcraftbuddy.mail.v1.BuddyMail/List"
 	BuddyMail_ClaimStipend_FullMethodName       = "/warcraftbuddy.mail.v1.BuddyMail/ClaimStipend"
 	BuddyMail_ClaimBagAttachment_FullMethodName = "/warcraftbuddy.mail.v1.BuddyMail/ClaimBagAttachment"
+	BuddyMail_TakeMoney_FullMethodName          = "/warcraftbuddy.mail.v1.BuddyMail/TakeMoney"
+	BuddyMail_TakeItem_FullMethodName           = "/warcraftbuddy.mail.v1.BuddyMail/TakeItem"
 	BuddyMail_GetState_FullMethodName           = "/warcraftbuddy.mail.v1.BuddyMail/GetState"
 	BuddyMail_OnPacket_FullMethodName           = "/warcraftbuddy.mail.v1.BuddyMail/OnPacket"
 	BuddyMail_BeforeLogout_FullMethodName       = "/warcraftbuddy.mail.v1.BuddyMail/BeforeLogout"
@@ -36,6 +38,8 @@ type BuddyMailClient interface {
 	List(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*State, error)
 	ClaimStipend(ctx context.Context, in *ClaimRequest, opts ...grpc.CallOption) (*State, error)
 	ClaimBagAttachment(ctx context.Context, in *ClaimBagAttachmentRequest, opts ...grpc.CallOption) (*State, error)
+	TakeMoney(ctx context.Context, in *TakeMoneyRequest, opts ...grpc.CallOption) (*State, error)
+	TakeItem(ctx context.Context, in *TakeItemRequest, opts ...grpc.CallOption) (*State, error)
 	GetState(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*State, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	BeforeLogout(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -79,6 +83,26 @@ func (c *buddyMailClient) ClaimBagAttachment(ctx context.Context, in *ClaimBagAt
 	return out, nil
 }
 
+func (c *buddyMailClient) TakeMoney(ctx context.Context, in *TakeMoneyRequest, opts ...grpc.CallOption) (*State, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(State)
+	err := c.cc.Invoke(ctx, BuddyMail_TakeMoney_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyMailClient) TakeItem(ctx context.Context, in *TakeItemRequest, opts ...grpc.CallOption) (*State, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(State)
+	err := c.cc.Invoke(ctx, BuddyMail_TakeItem_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyMailClient) GetState(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*State, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(State)
@@ -116,6 +140,8 @@ type BuddyMailServer interface {
 	List(context.Context, *ListRequest) (*State, error)
 	ClaimStipend(context.Context, *ClaimRequest) (*State, error)
 	ClaimBagAttachment(context.Context, *ClaimBagAttachmentRequest) (*State, error)
+	TakeMoney(context.Context, *TakeMoneyRequest) (*State, error)
+	TakeItem(context.Context, *TakeItemRequest) (*State, error)
 	GetState(context.Context, *emptypb.Empty) (*State, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	BeforeLogout(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
@@ -137,6 +163,12 @@ func (UnimplementedBuddyMailServer) ClaimStipend(context.Context, *ClaimRequest)
 }
 func (UnimplementedBuddyMailServer) ClaimBagAttachment(context.Context, *ClaimBagAttachmentRequest) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ClaimBagAttachment not implemented")
+}
+func (UnimplementedBuddyMailServer) TakeMoney(context.Context, *TakeMoneyRequest) (*State, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method TakeMoney not implemented")
+}
+func (UnimplementedBuddyMailServer) TakeItem(context.Context, *TakeItemRequest) (*State, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method TakeItem not implemented")
 }
 func (UnimplementedBuddyMailServer) GetState(context.Context, *emptypb.Empty) (*State, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetState not implemented")
@@ -222,6 +254,42 @@ func _BuddyMail_ClaimBagAttachment_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyMail_TakeMoney_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TakeMoneyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyMailServer).TakeMoney(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyMail_TakeMoney_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyMailServer).TakeMoney(ctx, req.(*TakeMoneyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyMail_TakeItem_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(TakeItemRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyMailServer).TakeItem(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyMail_TakeItem_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyMailServer).TakeItem(ctx, req.(*TakeItemRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyMail_GetState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(emptypb.Empty)
 	if err := dec(in); err != nil {
@@ -294,6 +362,14 @@ var BuddyMail_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ClaimBagAttachment",
 			Handler:    _BuddyMail_ClaimBagAttachment_Handler,
+		},
+		{
+			MethodName: "TakeMoney",
+			Handler:    _BuddyMail_TakeMoney_Handler,
+		},
+		{
+			MethodName: "TakeItem",
+			Handler:    _BuddyMail_TakeItem_Handler,
 		},
 		{
 			MethodName: "GetState",
