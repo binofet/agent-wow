@@ -330,18 +330,18 @@ local function owe_melee_withdrawal(o,op,receipt)
 end
 -- State saved while the lead waited on such a START holds its receipt only
 -- as lastReceipt for the open operation.
--- buddy-actions withdraws only the newest START. A newer own START in the
--- same visit supersedes the owed STOP: a STOP naming the older revision is
--- definitely refused, and the newer press has its own receipt and lifecycle.
-local function newer_revision(a,b)
-    return guid(a) and guid(b) and (#a>#b or #a==#b and a>b)
-end
+-- buddy-actions withdraws only the newest START. Another own START in the
+-- same visit, seen after the owed STOP was recorded, supersedes it: a STOP
+-- naming the older revision is definitely refused, and the newer press has
+-- its own receipt and lifecycle. Revisions are compared for identity only:
+-- a recreated module draws a new random epoch, so a newer revision can be
+-- numerically lower, and the counter is shared with other presses.
 local function observe_newer_melee_start(receipt)
     local w=state.meleeWithdrawal
     local p=type(receipt)=="table" and receipt.payload
     if not w or not w.revision or (w.phase~="due" and w.phase~="pressed") or type(p)~="table" or
        p.capability~="melee_start" or p.self_guid~=w.selfGuid or p.visit_id~=w.visitId or
-       not newer_revision(p.operation_revision,w.revision) then return end
+       not guid(p.operation_revision) or p.operation_revision==w.revision then return end
     w.phase,w.newerStart="superseded_by_newer_start",receipt
 end
 local function settle_saved_unconfirmed_melee(o)

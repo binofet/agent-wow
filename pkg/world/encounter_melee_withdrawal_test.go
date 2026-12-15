@@ -73,11 +73,12 @@ func TestLeaderObjectiveWithdrawsUnconfirmedMeleeStart(t *testing.T) {
 			}
 			if mode == "newer_start" {
 				// buddy-actions withdraws only the newest START. A receipt naming
-				// a newer own START (here on this reservation; the policy reads
+				// another own START seen later (a recreated module's new epoch can
+				// make its revision numerically lower, as here) (here on this reservation; the policy reads
 				// only its payload) retires the owed STOP instead of pressing a
 				// STOP the client must refuse.
 				newer := map[string]any{"capability": "melee_start", "self_guid": "4", "visit_id": "1", "target_guid": target, "enabled": true,
-					"effect_observed": false, "transport_written": true, "phase": "transport_written", "operation_revision": "4243"}
+					"effect_observed": false, "transport_written": true, "phase": "transport_written", "operation_revision": "17"}
 				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: stopID,
 					Outcome: behavior.ActionTransportAccepted, Payload: newer}}); err != nil {
 					t.Fatal(err)
