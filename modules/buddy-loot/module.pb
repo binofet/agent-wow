@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-
+† 
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1661,7 +1661,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"Å)
+targeted_resurrection_supported (RtargetedResurrectionSupported"’+
 State
 	following (R	following
 moving (Rmoving*
@@ -1774,7 +1774,10 @@ engage_npcm (2(.warcraftbuddy.actions.v1.EngageNPCStateR	engageNpcV
 follow_plan (	R
 followPlan=
 follow_plan_next_attempt_ms‚ (RfollowPlanNextAttemptMs>
-follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
+follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsN
+melee_presses„ (2(.warcraftbuddy.actions.v1.MeleeOperationRmeleePresses7
+melee_presses_truncated… (RmeleePressesTruncatedB
+melee_press_ambiguous_results† (RmeleePressAmbiguousResultsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode
@@ -1849,7 +1852,7 @@ session_id (	R	sessionId
 targetGuid
 stop (Rstop
 visit_id (RvisitId6
-expected_start_revision (RexpectedStartRevision"õ
+expected_start_revision (RexpectedStartRevision"ª
 MeleeOperation
 	self_guid (RselfGuid
 target_guid (R
@@ -1858,7 +1861,8 @@ targetGuid
 phase (	Rphase+
 transport_written (RtransportWritten
 visit_id (RvisitId-
-operation_revision (RoperationRevision"Ð
+operation_revision (RoperationRevision3
+correlation_ambiguous (RcorrelationAmbiguous"Ð
 HealingRank
 spell_id (RspellId
 rank (H Rrankˆ
@@ -2298,7 +2302,7 @@ type_flags (H R	typeFlagsˆ
 rank (HRrankˆB
 _type_flagsB	
 _familyB
-_rank"î
+_rank"ã
 EncounterCreature
 guid (Rguid
 entry (Rentry
@@ -2363,7 +2367,8 @@ display_id- (HR	displayIdˆ/
 mount_display_id/ (HRmountDisplayIdˆ
 scale0 (HRscaleˆ%
 unit_bytes_11 (HR
-unitBytes1ˆB	
+unitBytes1ˆM
+!faction_template_friendly_to_self2 (HRfactionTemplateFriendlyToSelfˆB	
 _map_idB
 _aliveB
 _combat_reachB
@@ -2382,7 +2387,8 @@ _npc_flagsB
 _native_display_idB
 _mount_display_idB
 _scaleB
-_unit_bytes_1"Œ
+_unit_bytes_1B$
+"_faction_template_friendly_to_self"Œ
 EncounterFlightmaster:
 stationary_position_known (RstationaryPositionKnown&
 position_age_ms (RpositionAgeMs,
@@ -3136,7 +3142,7 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 ObserveSummoning.google.protobuf.Empty..warcraftbuddy.actions.v1.SummoningObservationy
 UseSummoningObject3.warcraftbuddy.actions.v1.UseSummoningObjectRequest..warcraftbuddy.actions.v1.SummoningObservations
 RespondToSummon0.warcraftbuddy.actions.v1.RespondToSummonRequest..warcraftbuddy.actions.v1.SummoningObservationBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1bproto3
-ÇF
+¥G
 modules/buddy-loot/loot.protowarcraftbuddy.loot.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.proto")
 EnableRequest
 enabled (Renabled"Y
@@ -3162,7 +3168,7 @@ objectGuid!
 baseline_quest_log_revision (RbaselineQuestLogRevision=
 observed_quest_log_revision (RobservedQuestLogRevision=
 own_quest_complete_observed (RownQuestCompleteObserved
-reason (	Rreason"æ
+reason (	Rreason"˜
 State
 enabled (Renabled
 phase (	Rphase
@@ -3187,7 +3193,8 @@ lastGather
 
 session_id (	R	sessionId)
 inventory_paused (RinventoryPausedK
-capacity_pause (2$.warcraftbuddy.loot.v1.CapacityPauseRcapacityPause"
+capacity_pause (2$.warcraftbuddy.loot.v1.CapacityPauseRcapacityPause0
+new_releases_pressed (RnewReleasesPressed"
 CapacityPause
 source_guid (R
 sourceGuid
@@ -3245,7 +3252,7 @@ request_id (	R	requestId
  (RexpectedObjectRevision>
 expected_inventory_revision (RexpectedInventoryRevision=
 expected_quest_log_revision (RexpectedQuestLogRevision
-approach (Rapproach"Á
+approach (Rapproach"í
 CloseCorpseRequest
 
 session_id (	R	sessionId
@@ -3254,7 +3261,8 @@ session_id (	R	sessionId
 corpseGuid-
 retire_unconfirmed (RretireUnconfirmed
 source_guid (R
-sourceGuid"È
+sourceGuid*
+press_new_release (RpressNewRelease"È
 CorpseOperation
 
 session_id (	R	sessionId

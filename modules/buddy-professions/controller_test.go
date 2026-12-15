@@ -235,8 +235,19 @@ func TestControllerAmbiguousCastDoesNotResendAndCancelIsOwned(t *testing.T) {
 	if castWrites != 1 {
 		t.Fatal("ambiguous cast retried", castWrites)
 	}
-	if _, err := s.Attempt(context.Background(), professionRequest(s, "new-after-ambiguity", 3275)); status.Code(err) != codes.FailedPrecondition {
-		t.Fatal("unreconciled operation allowed fresh work", err)
+	// A new distinct press is admitted; the ambiguous one keeps its receipt
+	// and is never resent (TestUncertainAttemptAdmitsANewAttempt).
+	if _, err := s.Attempt(context.Background(), professionRequest(s, "new-after-ambiguity", 3275)); err != nil {
+		t.Fatal("a new press was refused behind the ambiguous one", err)
+	}
+	s.mu.Lock()
+	superseded := op.receipt.Superseded && op.receipt.CleanupUnconfirmed && op.receipt.Status == professionsv1.AttemptStatus_CANCELLED
+	if s.active != nil && s.active != op {
+		s.active.cancel()
+	}
+	s.mu.Unlock()
+	if !superseded {
+		t.Fatal("the ambiguous operation lost its own receipt", op.receipt)
 	}
 }
 
@@ -707,5 +718,32 @@ func TestControllerFishingLateWindowDuringCleanupAndMissingWindowRemainDistinct(
 				t.Fatal("late cleanup retried work or picked up items", f.events)
 			}
 		})
+	}
+}
+
+// A finished attempt whose outcome or cleanup was never observed keeps its own
+// receipt; Lua's next attempt is admitted, written once, and marks the old one
+// superseded instead of waiting for an answer that may never come.
+func TestUncertainAttemptAdmitsANewAttempt(t *testing.T) {
+	s, f := newProfessionServiceFixture(t)
+	old := professionDirectOperation(t, s, f, 3275)
+	s.mu.Lock()
+	old.receipt.Status, old.receipt.Reason, old.receipt.CleanupUnconfirmed = professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED, "finite_attempt_deadline; outcome_unconfirmed", true
+	s.active = nil
+	s.mu.Unlock()
+	f.mu.Lock()
+	f.token, f.actions.InteractionOwner = "", ""
+	f.mu.Unlock()
+	if _, err := s.Attempt(context.Background(), professionRequest(s, "after-uncertain", 3275)); err != nil {
+		t.Fatal("a new attempt was refused behind an uncertain one", err)
+	}
+	professionWaitPacket(t, f, opcode.CMSGCastSpell)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !old.receipt.Superseded || old.receipt.Status != professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED || s.last == old {
+		t.Fatal("the uncertain attempt lost its own receipt", old.receipt)
+	}
+	if s.active != nil {
+		s.active.cancel()
 	}
 }

@@ -1404,6 +1404,20 @@ local function decide_core(frame)
     -- observation in this callback. Project every entity once for each view;
     -- the next callback always recomputes with its new clock and facts.
     patrol_clearance_projection,patrol_monitor_projection={},{}
+    -- The host's advisory pass (a press is in flight) carries geometry only.
+    -- Answer it before any branch that decides or commits gameplay, recovery
+    -- custody included; the host refuses any other output field.
+    if frame.input.kind=="movement_points" then
+        local data=movement_points(frame)
+        local phase=data and "observation_only" or observation and observation.groundEffectsSupported==true and "movement_point_input_unavailable" or "ground_effect_input_unavailable"
+        local out={patrolMonitor=patrol_monitor(frame,observation),movementPoints=data,movementPointStatus={phase=phase,inputAvailable=data~=nil,gameEffectClaimed=false}}
+        local current=observation
+        if current and owns_current_observation(current,{input={kind="encounter",observationSequence=frame.input.observationSequence}},(current.players or {})[current.selfGuid]) then
+            out.encounterOwnership={visitId=current.visitId,observationSequence=state.sequence,
+                resurrection=support_policy~=nil,interrupts=support_policy~=nil}
+        end
+        return out
+    end
     if observation and (observation.interaction or {}).owner=="recovery" then
         local out={phase="operator_recovery_hold",patrolMonitor=patrol_monitor(frame,observation)}
         -- Alive, standing, motion unconfirmed for seconds: the custody is only
@@ -1424,16 +1438,15 @@ local function decide_core(frame)
         end
         return out
     end
-    if frame.input.kind=="movement_points" then
-        local data=movement_points(frame)
-        local phase=data and "observation_only" or observation and observation.groundEffectsSupported==true and "movement_point_input_unavailable" or "ground_effect_input_unavailable"
-        local out={patrolMonitor=patrol_monitor(frame,observation),movementPoints=data,movementPointStatus={phase=phase,inputAvailable=data~=nil,gameEffectClaimed=false}}
-        local current=observation
-        if current and owns_current_observation(current,{input={kind="encounter",observationSequence=frame.input.observationSequence}},(current.players or {})[current.selfGuid]) then
-            out.encounterOwnership={visitId=current.visitId,observationSequence=state.sequence,
-                resurrection=support_policy~=nil,interrupts=support_policy~=nil}
+    -- An unconfirmed lead START keeps the client's encounter melee owning the
+    -- body; every other body action is refused until it is withdrawn. Press
+    -- the owed withdrawal STOP before choosing other work.
+    if commands and commands.melee_withdrawal and observation then
+        local stop,request=commands.melee_withdrawal(frame,observation)
+        if stop then
+            return {action=stop,actionRequestId=request,phase="withdrawing_unconfirmed_melee_start",
+                patrolMonitor=patrol_monitor(frame,observation)}
         end
-        return out
     end
     ranged_config,ranged_status=nil,nil
     shot_proposal=nil
@@ -1633,6 +1646,9 @@ local function goal_child_retained(child)
     end
 end
 local function decide(frame)
+    -- Ordinary decorations (engage, boss script, goal intent, retained
+    -- unknowns) belong to gameplay decisions, not the advisory pass.
+    if frame.input.kind=="movement_points" then return decide_core(frame) end
     frame=pending_for_current_goals(frame)
     local out=decide_core(frame)
     out.retainedUnknownActions=frame.retainedUnknownActions

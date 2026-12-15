@@ -16,7 +16,41 @@ func GroundCompatible(flags, extra uint32) bool {
 	return flags & ^GroundMask == 0 && extra == 0
 }
 
+// Root is MOVEMENTFLAG_ROOT. A root stops the body's own movement, not its
+// casting, so it stays excluded from GroundCompatible (movement) but is
+// accepted by CastCompatible (readiness to cast where the body stands).
+const Root uint32 = 0x800
+
+// CastCompatible reports whether the observed MovementInfo flags let the body
+// cast from where it stands: everything GroundCompatible accepts, plus a root.
+// Falling, flight, swimming, transport and unknown modes remain excluded.
+func CastCompatible(flags, extra uint32) bool {
+	return GroundCompatible(flags&^Root, extra)
+}
+
 const Mounted uint32 = 0x08000000
+
+// Build-12340 MovementFlags bits named in refusal reasons.
+const (
+	Rooted      uint32 = 0x800
+	Falling     uint32 = 0x1000
+	FallingFar  uint32 = 0x2000
+	airborneAny        = Falling | FallingFar
+)
+
+// UnsupportedReason names why flags that are not compatible with ordinary
+// movement were refused, for a caller-supplied subject such as "self". A body
+// in the air (knockback, jump, fall) is "airborne" before it is "rooted"; any
+// other unsupported mode keeps the general unsupported_movement_state.
+func UnsupportedReason(subject string, flags uint32) string {
+	switch {
+	case flags&airborneAny != 0:
+		return subject + "_airborne"
+	case flags&Rooted != 0:
+		return subject + "_rooted"
+	}
+	return "unsupported_movement_state"
+}
 
 // UnsafeUnitFlags are build-12340 unit states that exclude ordinary
 // self-directed movement, including external control, stun, taxi and mount.

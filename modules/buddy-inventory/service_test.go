@@ -273,7 +273,7 @@ func TestInventorySaleActualWalletAndRemovalDespiteCallbackError(t *testing.T) {
 	}
 }
 func TestInventorySaleRechecksBusyLootAfterLease(t *testing.T) {
-	for _, phase := range []string{"window_ready", "loot_mutation_unconfirmed"} {
+	for _, phase := range []string{"window_ready", "opening"} {
 		t.Run(phase, func(t *testing.T) {
 			s, f := fixtureInventory()
 			f.loot = &lootv1.State{SessionId: "body", Enabled: true, Phase: "idle"}
@@ -537,16 +537,16 @@ func TestInventoryActualBagCapacityMustMatchQueriedNormalBagBeforeMoveOrSell(t *
 }
 
 func TestInventoryPendingCrossModuleAndOwnerCombatBlockBeforeLease(t *testing.T) {
-	for _, kind := range []string{"owner-combat", "profession-outcome", "profession-cleanup", "loot-phase", "trade-accept"} {
+	// A finished profession attempt with an unobserved outcome no longer
+	// blocks: TestInventorySaleAdmittedBehindUncertainLootOrProfessionRecord.
+	for _, kind := range []string{"owner-combat", "profession-active", "loot-phase", "trade-accept"} {
 		t.Run(kind, func(t *testing.T) {
 			s, f := fixtureInventory()
 			switch kind {
 			case "owner-combat":
 				f.w.Owner = &worldv1.PlayerState{Present: true, UnitFlagsKnown: true, UnitFlags: 0x80000}
-			case "profession-outcome":
-				f.prof = &professionsv1.State{SessionId: "body", SelfGuid: 6, Operation: &professionsv1.Operation{Status: professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED}}
-			case "profession-cleanup":
-				f.prof = &professionsv1.State{SessionId: "body", SelfGuid: 6, Operation: &professionsv1.Operation{CleanupUnconfirmed: true}}
+			case "profession-active":
+				f.prof = &professionsv1.State{SessionId: "body", SelfGuid: 6, Active: true}
 			case "loot-phase":
 				f.loot = &lootv1.State{SessionId: "body", Phase: "awaiting_release"}
 			case "trade-accept":
@@ -659,5 +659,38 @@ func TestInventoryExactVectorRejectsLostOrChangedOtherItems(t *testing.T) {
 	changed, _ := validateWorld(actual, 6)
 	if exactVector(expected, changed) {
 		t.Fatal("changed unrelated stack accepted")
+	}
+}
+
+// A finished loot source's uncertain record, or a finished profession attempt
+// whose outcome was never observed, no longer holds a sale press. Its late
+// effects could only make the sale's exact proof fail, never confirm it.
+func TestInventorySaleAdmittedBehindUncertainLootOrProfessionRecord(t *testing.T) {
+	for _, held := range []string{"loot_mutation_unconfirmed", "loot_cleanup_unconfirmed", "profession_outcome_unconfirmed", "profession_cleanup_unconfirmed"} {
+		t.Run(held, func(t *testing.T) {
+			s, f := fixtureInventory()
+			f.loot = &lootv1.State{SessionId: "body", Enabled: true, Phase: "idle"}
+			f.afterLease = func() {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				switch held {
+				case "profession_outcome_unconfirmed":
+					f.prof = &professionsv1.State{SessionId: "body", SelfGuid: 6, Operation: &professionsv1.Operation{Status: professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED}}
+				case "profession_cleanup_unconfirmed":
+					f.prof = &professionsv1.State{SessionId: "body", SelfGuid: 6, Operation: &professionsv1.Operation{Status: professionsv1.AttemptStatus_COMPLETED, CleanupUnconfirmed: true}}
+				default:
+					f.loot.Phase = held
+				}
+			}
+			r := sellRequest(t, s)
+			actualProof(s, f, true)
+			if _, err := s.Sell(context.Background(), r); err != nil {
+				t.Fatal(err)
+			}
+			op := waitInventory(t, s).Operation
+			if op.Reason == "loot_or_profession_operation_busy" || !op.TransportAttempted || len(f.packets) != 1 || f.packets[0].Opcode != opcode.CMSGSellItem {
+				t.Fatal("a sale press was refused behind a finished uncertain record", op, f.packets)
+			}
+		})
 	}
 }

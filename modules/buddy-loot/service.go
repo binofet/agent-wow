@@ -52,6 +52,7 @@ type Service struct {
 	itemCountKnown                             bool
 	cleanup                                    ordinaryLootCleanup
 	retired                                    map[uint64]bool
+	supersededReleases                         map[uint64]*lootv1.CorpseOperation
 	retiredCursor                              uint64
 	seen                                       map[uint64]bool
 	gatherSeen                                 map[uint64]bool
@@ -710,6 +711,17 @@ func (s *Service) OnPacket(_ context.Context, r *modv1.WorldPacket) (*emptypb.Em
 	case opcode.SMSGLootReleaseResponse:
 		if len(p) != 9 || p[8] > 1 {
 			bad = true
+			break
+		}
+		if late := s.supersededReleases[binary.LittleEndian.Uint64(p)]; late != nil {
+			// A GUID-bound answer for an uncertain release that a later open
+			// superseded belongs to that release's own receipt only.
+			if p[8] == 1 {
+				late.ReleaseObserved = true
+				late.Reason = "late_server_release_observed"
+				s.state.ReleasesObserved++
+			}
+			delete(s.supersededReleases, binary.LittleEndian.Uint64(p))
 			break
 		}
 		if s.cleanup.source != 0 {

@@ -881,7 +881,9 @@ local function ranged_route_step(task,obs,sequence,destination,p,can_act)
                 -- keeps issuing ordinary steps and reports the stall instead.
                 task.stuckHops=(task.stuckHops or 0)+1
                 if task.stuckHops<=(M.tuning.ranged_stuck_hops or 6) then
-                    view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500)
+                    -- A jump lands on ground or water: the harness refuses a
+                    -- backpedal landing with a jump, so the hop faces forward.
+                    view.action.jump=true;view.action.durationMs=math.min(view.action.durationMs,500);view.action.landing=nil
                 else view.status.phase="route_step_stalled" end
                 task.hopNext=nil;task.stepStuck=0
             end
@@ -966,8 +968,15 @@ local function ranged_pull_step(task,obs,frame,can_act)
         return waiting("waiting_for_learned_pull_spell")
     end
     if not can_act or spell_request.pending() then return waiting("waiting_for_spell_custody") end
+    -- An ambush from the anchor has no outbound walk to turn the
+    -- body toward the target: ask the cast for range, sight and facing first.
+    -- The server refuses a shot behind the caster (SPELL_FAILED_UNIT_NOT_INFRONT).
+    local req={stationary=true}
+    if task.ambush and not task.firingPoint and number(rank.maxRange) and rank.maxRange>M.tuning.pull_min_range_yards+M.tuning.pull_range_padding then
+        req.position={minRangeYards=math.max(1,rank.minRange or 0),maxRangeYards=rank.maxRange-M.tuning.pull_range_padding}
+    end
     spell_request.on_event({kind="command",value={task="cast_spell",id=task.childId,spellId=task.spellId,
-        targets={mask=2,objectGuid=task.targetGuid},requirements={stationary=true}}})
+        targets={mask=2,objectGuid=task.targetGuid},requirements=req}})
     local child=spell_request.request_status(task.childId)
     if not child or not child.current or child.spellId~=task.spellId or
        not child.targets or child.targets.objectGuid~=task.targetGuid then finish(task,"pull_child_not_admitted");return end
@@ -1764,7 +1773,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2050,6 +2059,28 @@ end
 -- navmesh route decides whether a ramp or stair reaches it, and an unreachable
 -- one is skipped like any other refused advance). Returns its guid, position,
 -- whether it is on another floor, and its group (candidates within pack_yards).
+-- A live patrol with no safe firing point now (it is far along its path):
+-- ambush it from the anchor when its observed path passes within
+-- patrol_ambush_yards. The ranged pull holds until the patrol is that close
+-- and every other observed patroller is patrol_ambush_avoid_yards away, then
+-- steps into shot range, shoots and returns.
+local function patrol_ambush(plan,obs,target)
+    local T=M.plan_tuning;local b=state.patrols
+    local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures
+    local row=book and book[target]
+    if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return end
+    local passes=false
+    for _,s in ipairs(row.samples) do
+        if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=true;break end
+    end
+    if not passes then return end
+    local avoid={}
+    for g,other in pairs(book) do
+        if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
+           #other.samples>=(T.patrol_min_samples or 3) then avoid[#avoid+1]=g end
+    end
+    return {triggerYards=T.patrol_ambush_yards,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil}
+end
 local function plan_frontier(plan,obs)
     local T=M.plan_tuning;local best,bestr,bestd,bp
     for g,npc in pairs(obs.targets or {}) do
@@ -2102,7 +2133,8 @@ local function advance_along_route(plan,obs,points)
             if not clear then stop="aggro_range";blocker=g;break end
         end
         -- Never across, or into, an observed patrol's path.
-        if i>1 and patrol_hit(obs,q,level) then stop="patrol_path";break end
+        local pg=i>1 and patrol_hit(obs,q,level)
+        if pg then stop="patrol_path";blocker=pg;break end
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
@@ -2731,6 +2763,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local pboss=patrol_boss_near(plan,obs)
         if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
         local target,reason=choose_target(plan,obs)
+        local pw=plan.patrolWait
+        if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp,other,group=plan_frontier(plan,obs)
             if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
@@ -2744,6 +2778,17 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not target then plan_end(plan,reason);return end
         local bstep=boss_step_for(plan,obs,target)
         if bstep then return push_boss_step(plan,obs,bstep,nil,frame,sequence,in_combat,can_act) end
+        -- A creature recorded walking a path that passes the anchor is
+        -- ambushed there: firing points planned against where it stands now
+        -- are out of range or sight by the time the tank reaches them.
+        local ambush=T.patrol_ambush_first~=false and patrol_ambush(plan,obs,target)
+        if ambush then
+            plan.pullSerial=(plan.pullSerial or 0)+1
+            plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards})
+            cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points={{anchor=true}},zones={},ambush=ambush,index=1}
+            plan.current=cur;plan.stage="planned"
+            return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+        end
         local points,why2,zones,limits=firing_points(plan,obs,target)
         plan.pullSerial=(plan.pullSerial or 0)+1
         cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=points,zones=zones,limits=limits,why=why2,index=1}
@@ -2791,12 +2836,26 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
-        if not to and stop=="aggro_range" and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
-            -- The walk enters this observed creature's range before any clear
-            -- step: pull it from here as usual, then look again.
+        if not to and (stop=="aggro_range" or stop=="patrol_path") and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
+            -- The walk enters this observed creature's range, or the observed
+            -- path of this live patrol, before any clear step: pull it from
+            -- here as usual, then look again.
             plan_note(plan,{event="frontier_blocked",towards=cur.targetGuid,blocker=blocker})
             plan.frontierPull=blocker;plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
             return wait("pulling_frontier_blocker")
+        end
+        if not to and stop=="patrol_path" and guid(blocker) and not (obs.targets or {})[blocker] and number(now) and
+           (not plan.patrolWait or plan.patrolWait.guid~=blocker or now-plan.patrolWait.since<T.patrol_wait_ms) then
+            -- The recorded patrol is out of sight on its loop: it cannot be
+            -- pulled now, and nothing behind it can be reached. Hold at the
+            -- anchor and look again; after patrol_wait_ms skip as before.
+            if not plan.patrolWait or plan.patrolWait.guid~=blocker then
+                plan.patrolWait={guid=blocker,since=now}
+                plan_note(plan,{event="waiting_for_blocking_patrol",towards=cur.targetGuid,blocker=blocker})
+            end
+            plan.patrolWait.at=now
+            plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
+            return wait("waiting_for_blocking_patrol")
         end
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
@@ -2845,6 +2904,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     end
     if plan.stage=="planned" then
         local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
+        if not points then
+            local ambush=patrol_ambush(plan,obs,target)
+            if ambush then
+                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards})
+                cur.ambush=ambush;cur.points={{anchor=true}};cur.zones={};cur.why=nil
+                points,why2,zones=cur.points,nil,cur.zones
+            end
+        end
         if not points then
             why2=why2 or "no_safe_firing_point"
             local bstep=boss_step_for(plan,obs,target,why2)
@@ -2896,7 +2963,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not a or not near(a,plan.anchor,T.home_yards) then return wait("waiting_for_stopped_anchor") end
         if not can_act then return wait("starting_pull") end
         plan.serial=plan.serial+1;plan.child=cur.pullId.."-"..cur.index;plan.childKind="ranged_pull"
-        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true}
+        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true,ambush=cur.ambush}
         if not point.anchor then
             v.firingPoint={x=point.x,y=point.y,z=point.z}
             if #cur.zones>0 then v.avoid=cur.zones end
@@ -2988,7 +3055,9 @@ local function plan_child_watchdog(plan,frame)
     local now=frame.clock and frame.clock.monotonicMs
     if not plan or not plan.child or plan.childKind~="ranged_pull" or not number(now) then return end
     plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
-    if not plan.childTimedOut and now-plan.childSince.at>=M.plan_tuning.pull_child_ms then
+    -- An ambush child waits for its patrol to come round: a longer bound.
+    local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
+    if not plan.childTimedOut and now-plan.childSince.at>=limit then
         plan.childTimedOut=true
         plan_note(plan,{event="pull_child_watchdog",child=plan.child})
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
