@@ -1056,6 +1056,7 @@ end
 -- flight, released when the runner is idle, and expires natively if the
 -- runner stops. A refused or unknown hold call is retired by observation.
 local HOLD_OWNER,HOLD_LEASE_MS,HOLD_RENEW_MS="expedition_member_work",30000,15000
+local HOLD_KINDS={travel=true,pickup=true,browse=true,hand_in=true,followup=true}
 local function hold_movement(state,out)
     local params=(state.goal or {}).params or {}
     if params.holdMovementWhileBusy~=true then return out end
@@ -1068,7 +1069,11 @@ local function hold_movement(state,out)
     if not equal(a.sessionId,state.body.sessionId) or not equal(a.selfGuid,state.body.selfGuid) then return out end
     local owner=a.movementOwner or {}
     local ours=owner.active==true and owner.owner==HOLD_OWNER and hold.token~=nil
-    local busy=#(memory.stack or {})>1 and not out.done
+    -- Busy means one of this runner's own giver or travel tasks is on top. A
+    -- composed task that only waits (a member's objective in not_party_leader)
+    -- is not, so the member keeps following.
+    local stack=memory.stack or {}
+    local busy=#stack>1 and HOLD_KINDS[(stack[#stack] or {}).kind]==true and not out.done
     if out.action then
         -- A route plan is a pure read planned from the current pose. Without a
         -- hold, drop this undispatched read and hold first; travel plans again.
