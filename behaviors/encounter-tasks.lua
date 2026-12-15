@@ -3,6 +3,7 @@
 local M = {tuning={rooted_owner_aura_types={[26]=true},lease_ms=3000,renew_below_ms=1500,response_yards=10,anchor_yards=2,pull_regroup_yards=10,pull_min_range_yards=8,pull_range_padding=2,contact_age_ms=5000,ambush_ready_health=95,ambush_ready_mana=80}}
 local return_step_settled
 local state = {retired={}}
+local plan_owns_child,owner_end_chain
 local instance_entry = encounter_instance_entry
 local summoning = encounter_party_summon
 local spell_request = encounter_spell_invocation
@@ -554,6 +555,10 @@ function M.on_event(event)
             state.retired[state.next.id]="follow_requested";state.next=nil
         end
     elseif v.task=="cancel_task" or v.task=="wait_for_pull" and v.cancel==true then
+        -- Naming the leader plan or its boss step cancels both, as cancel_plan.
+        local named=v.task=="cancel_task" and v.id~=nil and state.plan
+        while named and named.id~=v.id do named=named.sub end
+        if named then owner_end_chain("canceled",true) end
         if task and (v.id==nil or v.id==task.id or v.id==task.parentId) then
             finish(task,"canceled")
             if not task.sessionId and not task.operation then pop(task) end
@@ -568,18 +573,9 @@ function M.on_event(event)
             if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
         end
     elseif v.task=="cancel_plan" then
-        local plan=state.plan
-        if plan and (v.id==nil or v.id==plan.id) then
-            plan.abortReason="canceled";plan.stage="end";plan.ownerEnded="canceled"
-            if plan.current and plan.current.announced then
-                plan.pendingSignal={capability="send_party_message",fields={body="abort|"..plan.current.pullId}}
-            end
-            if plan.child then M.on_event({kind="command",value={task="cancel_task",id=plan.child}}) end
-            if plan.kind=="boss_pull" and plan.current and plan.current.engagedAt and encounter_commands then
-                encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
-                    value={task="engage",id=plan.id,cancel=true}})
-            end
-        end
+        local named=state.plan
+        while named and v.id~=nil and named.id~=v.id do named=named.sub end
+        if named then owner_end_chain("canceled",true) end
     elseif M.supports(v.task) then
         local next_task
         if v.task=="party_summon" then next_task=summoning and summoning.request(v)
@@ -604,11 +600,8 @@ function M.on_event(event)
             -- plan: it ends where the owner sends the body, never back at its
             -- old anchor, and still releases an announced party hold.
             local plan=state.plan
-            if plan and destination_task(v.task) and plan.child~=next_task.id and not plan.ownerEnded then
-                plan.abortReason="superseded_by_owner_task";plan.stage="end";plan.ownerEnded=plan.abortReason
-                if plan.current and plan.current.announced then
-                    plan.pendingSignal={capability="send_party_message",fields={body="abort|"..plan.current.pullId}}
-                end
+            if plan and destination_task(v.task) and not plan_owns_child(next_task.id) and not plan.ownerEnded then
+                owner_end_chain("superseded_by_owner_task",false)
             end
         end
     elseif task and (v.supersedes==task.id or task.parentId and v.supersedes==task.parentId) then finish(task,"superseded") end
@@ -1240,7 +1233,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
             -- destination again. A body already on the floor is not retried.
             if task.kind=="go_to" and view.status.phase=="blocked" and view.status.blockedBy=="plan_route_leg" and
                not task.floorRetry and not task.holdId and not state.next and #task.id<=70 and
-               not (state.plan and state.plan.child==task.id) then
+               not plan_owns_child(task.id) then
                 local g=task.routeGoal
                 M.on_event({kind="command",value={task="regain_floor",id=task.id..".floor"}})
                 if state.next and state.next.id==task.id..".floor" then
@@ -1650,7 +1643,20 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
     advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
-    boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000}
+    boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
+    -- clear_area boss handoff: a body pull waits until every observed member is
+    -- alive, out of combat and at boss_ready_health, and every observed member
+    -- of a boss_mana_classes class (or of unknown class) at boss_ready_mana.
+    -- A target skipped for a body_pull_reasons reason is body pulled; each
+    -- boss step is tried at most boss_step_attempts times per plan.
+    boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
+    boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true}}
+-- Boss entries a clear_area body pulls instead of shooting from a firing
+-- point, with the yards short of the boss the tank walks to after its forced
+-- engage order. Registered boss_scripts (encounter-commands) come first.
+M.boss_steps={
+    [11489]={mapId=429,stopYards=29}, -- Dire Maul West: Tendris Warpwood
+}
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
@@ -1730,8 +1736,57 @@ local function plan_note(plan,entry)
         plan.history=kept
     end
 end
+-- The innermost active plan: a clear_area's boss step runs as its sub plan.
+local function plan_top(plan)
+    while plan and plan.sub do plan=plan.sub end
+    return plan
+end
+-- A boss step's engage order or boss script must not outlive it.
+local function boss_step_release(p,obs)
+    if not encounter_commands or not p then return end
+    local seq=state.observed and state.observed.sequence
+    if p.kind=="boss_pull" and p.current and p.current.engagedAt and not p.released then
+        p.released=true
+        encounter_commands.on_event({kind="command",sequence=seq,value={task="engage",id=p.id,cancel=true}},obs)
+    elseif p.kind=="boss_script" and p.started and not p.released then
+        p.released=true
+        encounter_commands.on_event({kind="command",sequence=seq,value={task="boss_script",id=p.id,cancel=true}},obs)
+    end
+end
+-- Ending a sub plan pops it: its parent reads the result and resumes.
 local function plan_end(plan,reason)
-    plan.result=reason;plan.stage="ended";state.lastPlan=plan;state.plan=nil
+    plan.result=reason;plan.stage="ended"
+    local parent=state.plan
+    while parent and parent.sub and parent.sub~=plan do parent=parent.sub end
+    if parent and parent~=plan and parent.sub==plan then
+        parent.sub=nil
+        parent.subResult={id=plan.id,kind=plan.kind,reason=reason,entry=plan.entry,script=plan.script,
+            targetGuid=plan.bossGuid or plan.targetGuid or plan.current and plan.current.targetGuid}
+        return
+    end
+    -- A parent that ends first never leaves its step's orders behind.
+    local sub=plan.sub
+    while sub do boss_step_release(sub);sub=sub.sub end
+    plan.sub=nil
+    state.lastPlan=plan;state.plan=nil
+end
+-- An owner's cancel (or travel order) ends the whole chain: each plan sends
+-- its own abort, cancels its own child and withdraws its own orders.
+function owner_end_chain(reason,cancel_children)
+    local p=state.plan
+    while p do
+        p.abortReason=reason;p.stage="end";p.ownerEnded=reason
+        if p.current and p.current.announced and p.current.pullId then
+            p.pendingSignal={capability="send_party_message",fields={body="abort|"..p.current.pullId}}
+        end
+        if cancel_children and p.child then M.on_event({kind="command",value={task="cancel_task",id=p.child}}) end
+        boss_step_release(p)
+        p=p.sub
+    end
+end
+function plan_owns_child(id_)
+    local p=state.plan
+    while p do if p.child==id_ then return true end;p=p.sub end
 end
 local function excluded(plan,npc)
     for _,e in ipairs(plan.exclude) do if npc.entry==e or npc.templateEntry==e then return true end end
@@ -1962,6 +2017,57 @@ local function floor_points(plan,obs,target,points,columns,limits)
     if #out==0 then return nil,"no_floor_firing_point" end
     return out
 end
+-- Body pull readiness: who is dead, fighting, hurt or (a healer class) low on mana.
+local function boss_unready(obs)
+    local T=M.plan_tuning
+    local group=(obs.party or {}).group or {}
+    local members=group.known==true and group.inGroup==true and group.members or {{guid=obs.selfGuid}}
+    for _,m in ipairs(members) do
+        local p=m.online~=false and (obs.players or {})[m.guid]
+        -- Unobserved members and members elsewhere are unknown, not unready.
+        if p and p.present==true and (m.guid==obs.selfGuid or p.mapKnown~=true or p.mapId==obs.mapId) then
+            if p.aliveKnown==true and p.alive~=true then return m.guid,"member_dead" end
+            if p.combatKnown==true and p.inCombat==true then return m.guid,"member_in_combat" end
+            if p.healthKnown==true and (p.maxHealth or 0)>0 and (p.health or 0)*100<p.maxHealth*T.boss_ready_health then
+                return m.guid,"member_low_health"
+            end
+            local healer=p.classKnown~=true or (T.boss_mana_classes or {})[p.classId]
+            if healer and p.powerKnown==true and (p.powerType or 0)==0 and (p.maxPower or 0)>0 and
+               (p.power or 0)*100<p.maxPower*T.boss_ready_mana then return m.guid,"healer_low_mana" end
+        end
+    end
+end
+local function npc_entry(npc)
+    return uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or nil
+end
+-- The boss step for a clear_area's chosen target, if it is one: the registered
+-- boss script for its entry (while that script's boss is observed alive), else
+-- a registered body pull, else a body pull of a target that would be skipped
+-- for one of body_pull_reasons. Each step has its own attempt budget.
+local function boss_step_for(plan,obs,g,why)
+    local T=M.plan_tuning
+    local npc=(obs.targets or {})[g]
+    local entry=alive(npc) and npc_entry(npc)
+    if not entry or plan.kind~="clear_area" then return end
+    local tries=plan.bossAttempts or {}
+    local def=encounter_commands and encounter_commands.boss_script_for and encounter_commands.boss_script_for(entry,obs.mapId)
+    if def and (tries["script:"..def.name] or 0)<T.boss_step_attempts then
+        for bg,b in pairs(obs.targets or {}) do
+            if npc_entry(b)==def.entry and alive(b) and position(b,obs.mapId) then
+                return {kind="boss_script",script=def.name,entry=def.entry,targetGuid=bg,key="script:"..def.name}
+            end
+        end
+    end
+    if (tries[g] or 0)>=T.boss_step_attempts then return end
+    local reg=M.boss_steps[entry]
+    if type(reg)=="table" and (reg.mapId==nil or reg.mapId==obs.mapId) then
+        return {kind="boss_pull",entry=entry,targetGuid=g,key=g,
+            stopYards=reg.stopYards==nil and T.boss_stop_yards or reg.stopYards}
+    end
+    if why and (T.body_pull_reasons or {})[why] then
+        return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards}
+    end
+end
 local function plan_signal(plan,obs,capability,fields)
     local group=(obs.party or {}).group or {}
     local a={capability=capability,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid}
@@ -1969,11 +2075,13 @@ local function plan_signal(plan,obs,capability,fields)
     for k,v in pairs(fields) do a[k]=v end
     return a
 end
-local function plan_status(plan)
+local plan_status
+function plan_status(plan)
     return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
         unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
-        advances=plan.advances,advanceTo=plan.advanceTo}
+        advances=plan.advances,advanceTo=plan.advanceTo,entry=plan.entry,script=plan.script,parentId=plan.parentId,
+        boss=plan.sub and plan_status(plan.sub) or nil}
 end
 local function next_signal(plan,stage,capability,fields,extra)
     plan.stage=stage;plan.pendingSignal={capability=capability,fields=fields}
@@ -1981,20 +2089,51 @@ local function next_signal(plan,stage,capability,fields,extra)
 end
 -- One decision for the plan while no ordinary task owns the slot.
 local plan_step
+-- Push a boss step as this clear_area's child plan; plan_step awaits it and
+-- pops its result. The child keeps the parent's body, visit and anchor binding.
+local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_act)
+    plan.bossAttempts=plan.bossAttempts or {}
+    plan.bossAttempts[bstep.key]=(plan.bossAttempts[bstep.key] or 0)+1
+    plan.serial=plan.serial+1
+    local sub={id=plan.id.."-b"..plan.serial,kind=bstep.kind,parentId=plan.id,entry=bstep.entry,serial=0,pulls=0,
+        attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
+        mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}}
+    if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
+    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait" end
+    plan_note(plan,{event="boss_step_started",kind=sub.kind,id=sub.id,targetGuid=bstep.targetGuid,entry=bstep.entry,
+        script=sub.script,stopYards=sub.stopYards,reason=why})
+    plan.current=nil;plan.stage="gather"
+    if plan.dryRun then plan_end(plan,"dry_run");return end
+    plan.sub=sub
+    return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+end
 function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
-    if obs.sessionId~=plan.sessionId or obs.selfGuid~=plan.selfGuid then plan_end(plan,"body_changed");return end
-    if obs.visitId~=plan.visitId or obs.mapId~=plan.mapId then plan_end(plan,"visit_changed");return end
+    -- A boss step runs as this plan's child (push/await/pop): step it while it
+    -- lasts, then read its own result and resume clearing.
+    if plan.sub then
+        local r=plan_step(plan.sub,obs,frame,sequence,in_combat,can_act)
+        if plan.sub then
+            if r and r.status then r.status.plan=plan_status(plan) end
+            return r
+        end
+        local res=plan.subResult or {};plan.subResult=nil
+        local npc=res.targetGuid and (obs.targets or {})[res.targetGuid]
+        local dead=npc and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        plan_note(plan,{event="boss_step_ended",kind=res.kind,id=res.id,targetGuid=res.targetGuid,entry=res.entry,
+            script=res.script,reason=res.reason,targetDead=dead or nil})
+        plan.current=nil
+        if plan.stage~="end" then plan.stage="gather" end
+    end
+    if obs.sessionId~=plan.sessionId or obs.selfGuid~=plan.selfGuid then boss_step_release(plan,obs);plan_end(plan,"body_changed");return end
+    if obs.visitId~=plan.visitId or obs.mapId~=plan.mapId then boss_step_release(plan,obs);plan_end(plan,"visit_changed");return end
     if self and self.aliveKnown==true and self.alive==false then
         -- A dead leader's boss pull is over: once resurrected in place he
         -- must not walk back at the boss on the old forced order.
-        if plan.kind=="boss_pull" and plan.current and plan.current.engagedAt and encounter_commands then
-            encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
-                value={task="engage",id=plan.id,cancel=true}},obs)
-        end
+        boss_step_release(plan,obs)
         plan_end(plan,"dead");return
     end
     local cur=plan.current
@@ -2016,6 +2155,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
+        elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" then
+            -- The boss step reads where the body is; the walk's report is history.
+            plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
         elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
             if not p or not near(p,plan.anchor,T.home_yards) then
@@ -2059,6 +2201,59 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
     end
     local ended=plan.abortReason or plan.endReason or "complete"
+    if plan.kind=="boss_script" then
+        -- A registered boss script (encounter-commands) run as a child step:
+        -- walk to its wait anchor, start it, then await its pull and fight.
+        if plan.stage=="end" then plan_end(plan,ended);return end
+        local def=encounter_commands and encounter_commands.boss_script_for and encounter_commands.boss_script_for(plan.entry,plan.mapId)
+        if not def or def.name~=plan.script or not encounter_commands.boss_script_status then plan_end(plan,"boss_script_unavailable");return end
+        if plan.stage=="script_walk" then
+            if in_combat or party_fighting(obs) then return wait("waiting_for_combat_to_end") end
+            local p=position(self,obs.mapId);local a=def.waitAnchor
+            if not p then return wait("waiting_for_body_observation") end
+            if a and (flat(p,a)>(def.anchorYards or 8)-1 or math.abs(p.z-a.z)>(def.anchorFloorYards or 6)) then
+                if plan.walked then plan_end(plan,"wait_anchor_unreachable");return end
+                if not can_act then return wait("walking_to_wait_anchor") end
+                plan.walked=true
+                plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="script_walk"
+                M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=a.x,y=a.y,z=a.z,arrivalDistance=2}})
+                if not state.next or state.next.id~=plan.child then plan.child=nil;plan_end(plan,"wait_anchor_walk_not_admitted");return end
+                return wait("walking_to_wait_anchor")
+            end
+            plan.stage="script_start"
+        end
+        if plan.stage=="script_start" then
+            encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
+                value={task="boss_script",id=plan.id,script=plan.script}},obs)
+            local st=encounter_commands.boss_script_status()
+            if not st or st.id~=plan.id or st.active~=true then plan_end(plan,"boss_script_not_admitted");return end
+            plan.started=true;plan.stage="script_wait"
+            plan_note(plan,{event="boss_script_started",script=plan.script})
+        end
+        if plan.stage=="script_wait" then
+            local st=encounter_commands.boss_script_status()
+            if not st or st.id~=plan.id then plan.released=true;plan_end(plan,"boss_script_replaced");return end
+            if st.active==true and st.phase~="pulled" then return wait("boss_script_"..tostring(st.phase)) end
+            if not number(now) then return wait("task_clock_unavailable") end
+            plan.current=plan.current or {pullId=plan.id,targetGuid=st.bossGuid or plan.targetGuid}
+            cur=plan.current;cur.engagedAt=cur.engagedAt or now
+            local row=(obs.targets or {})[cur.targetGuid]
+            if row and row.present==true and row.aliveKnown==true and row.alive==false then
+                if in_combat or party_fighting(obs) then return wait("fighting_after_boss") end
+                plan_note(plan,{event="boss_dead",targetGuid=cur.targetGuid})
+                boss_step_release(plan,obs);plan_end(plan,"boss_dead");return
+            end
+            if in_combat or party_fighting(obs) then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
+            if st.active~=true then plan_end(plan,cur.fought and "boss_fight_ended" or tostring(st.phase));return end
+            cur.quietSince=cur.quietSince or now
+            if now-cur.quietSince<(cur.fought and T.boss_quiet_ms or T.boss_engage_wait_ms) then
+                return wait(cur.fought and "waiting_for_boss_outcome" or "waiting_for_boss_engagement")
+            end
+            boss_step_release(plan,obs)
+            plan_end(plan,cur.fought and "boss_fight_ended" or "boss_not_engaged");return
+        end
+        return wait("boss_script_stage_unknown")
+    end
     if plan.kind=="boss_pull" then
         if plan.stage=="end" then plan_end(plan,ended);return end
         -- The nearest living creature of that entry (trash can share one).
@@ -2094,14 +2289,21 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if plan.stage=="boss_wait" then
             if group.known==true and group.inGroup==true and group.leaderGuid~=obs.selfGuid then plan_end(plan,"not_party_leader");return end
+            -- A clear_area's boss step whose boss is already observed dead is over.
+            if not boss and plan.parentId and npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then
+                plan_end(plan,"boss_dead");return
+            end
             if not boss then return wait("waiting_for_boss_observation") end
             if npc.engaged==true then
                 plan.current={pullId=plan.id,targetGuid=boss};plan.stage="boss_fight"
                 return plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             if plan.near and (npc.x-plan.near.x)^2+(npc.y-plan.near.y)^2>plan.near.yards^2 then return wait("waiting_for_patrol_point") end
-            local who=in_combat and obs.selfGuid or ambush_unready(obs)
-            plan.unready=who and {guid=who,reason=in_combat and "in_combat" or "not_rested"} or nil
+            local who,why
+            if in_combat then who,why=obs.selfGuid,"in_combat"
+            elseif plan.parentId then who,why=boss_unready(obs)
+            else who=ambush_unready(obs);why=who and "not_rested" end
+            plan.unready=who and {guid=who,reason=why} or nil
             if who then return wait("waiting_for_party_ready") end
             plan.current={pullId=plan.id,targetGuid=boss}
             cur=plan.current
@@ -2135,6 +2337,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             plan_note(plan,{event="boss_engaged",targetGuid=boss,yards=math.floor(math.sqrt((npc.x-p.x)^2+(npc.y-p.y)^2)+.5)})
             plan.stage="boss_fight";cur.engagedAt=now
+            -- A body pull then walks the tank to stopYards short of the boss,
+            -- on the straight line toward it, at the boss's height.
+            local bp=number(plan.stopYards) and position(npc,obs.mapId)
+            local d=bp and flat(p,bp)
+            if d and d>plan.stopYards+T.home_yards then
+                local f=(d-plan.stopYards)/d
+                plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
+                M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,
+                    x=p.x+(bp.x-p.x)*f,y=p.y+(bp.y-p.y)*f,z=bp.z,arrivalDistance=2}})
+                if not state.next or state.next.id~=plan.child then
+                    plan_note(plan,{event="boss_walk_not_admitted",error=state.inputError});plan.child=nil
+                else return wait("walking_to_boss") end
+            end
         end
         if plan.stage=="boss_fight" then
             local row=(obs.targets or {})[cur.targetGuid]
@@ -2263,6 +2478,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if not target then plan_end(plan,reason);return end
+        local bstep=boss_step_for(plan,obs,target)
+        if bstep then return push_boss_step(plan,obs,bstep,nil,frame,sequence,in_combat,can_act) end
         local points,why2,zones,limits=firing_points(plan,obs,target)
         plan.pullSerial=(plan.pullSerial or 0)+1
         cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=points,zones=zones,limits=limits,why=why2,index=1}
@@ -2358,6 +2575,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
         if not points then
             why2=why2 or "no_safe_firing_point"
+            local bstep=boss_step_for(plan,obs,target,why2)
+            if bstep then plan.current=nil;return push_boss_step(plan,obs,bstep,why2,frame,sequence,in_combat,can_act) end
             plan.skipped[target]=why2;plan_note(plan,{event="target_skipped",targetGuid=target,reason=why2});plan.current=nil
             if plan.targetGuid then plan.endReason=why2;plan.stage="end";return plan_step(plan,obs,frame,sequence,in_combat,can_act) end
             -- One firing point search per decision: the next target waits for
@@ -2420,7 +2639,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     return wait(plan.stage)
 end
 function plan_receipt(event)
-    local plan=state.plan;local r=event.receipt
+    local plan=plan_top(state.plan);local r=event.receipt
     local op=plan and plan.signal
     if not op or op.settled or not r then return end
     local p=r.payload or {}
@@ -2540,7 +2759,7 @@ function M.stale_motion_stop(obs,frame,sequence)
     return stale_motion_stop(obs,frame,sequence,true)
 end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
-    plan_child_watchdog(state.plan,frame)
+    plan_child_watchdog(plan_top(state.plan),frame)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
     if recovery then
         recovery.active=state.current~=nil or state.next~=nil or state.plan~=nil
@@ -2549,11 +2768,12 @@ function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     end
     local view=step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     local plan=state.plan
+    local top=plan_top(plan)
     if plan and not state.current and not state.next then
         local planned=plan_step(plan,obs,frame,sequence,in_combat,can_act and not view.action)
         if planned then view=planned
         elseif not state.plan and state.lastPlan then view.status=with_plan(view.status,state.lastPlan) end
-    elseif plan and plan.ownerEnded and not (plan.child and (state.current and state.current.id==plan.child or state.next and state.next.id==plan.child)) then
+    elseif plan and top.ownerEnded and not (top.child and (state.current and state.current.id==top.child or state.next and state.next.id==top.child)) then
         -- The owner's task keeps the slot; the ended plan only sends its abort
         -- on a decision that task leaves free, then is gone.
         local planned=plan_step(plan,obs,frame,sequence,in_combat,can_act and not view.action)
@@ -2574,8 +2794,9 @@ function M.commit(view,chosen)
         if chosen and chosen==view.action then motion_watch.count=(motion_watch.count or 0)+1;motion_watch.lastAt=view.now end
         return
     end
-    if view and view.planSignal and chosen and chosen==view.action and state.plan and state.plan.pendingSignal==view.planSignal then
-        local plan,ps=state.plan,view.planSignal
+    local top=plan_top(state.plan)
+    if view and view.planSignal and chosen and chosen==view.action and top and top.pendingSignal==view.planSignal then
+        local plan,ps=top,view.planSignal
         plan.serial=plan.serial+1
         plan.signal={requestId="plan:"..plan.id..":"..plan.serial,capability=ps.capability,body=ps.fields.body,
             icon=ps.fields.icon,targetGuid=ps.fields.targetGuid,announce=ps.announce,pullId=ps.pullId,
@@ -2831,10 +3052,19 @@ function M.import_state(checkpoint)
            task.token~=nil and (type(task.token)~="string" or #task.token==0) or
            task.deadline~=nil and (not number(task.deadline) or task.deadline<0) then return false end
     end
-    local plan=checkpoint.data.plan
-    if plan~=nil and (type(plan)~="table" or not key_task_id(plan.id) or type(plan.anchor)~="table" or
-       not number(plan.anchor.x) or not number(plan.anchor.y) or not number(plan.anchor.z) or
-       plan.kind~="boss_pull" and not uint32(plan.spellId) or plan.kind=="boss_pull" and not uint32(plan.entry)) then return false end
+    local plan,depth=checkpoint.data.plan,0
+    while plan~=nil do
+        -- A boss step is a clear_area's child: one level, boss kinds only.
+        local step=depth>0
+        if depth>1 or type(plan)~="table" or not key_task_id(plan.id) or type(plan.anchor)~="table" or
+           not number(plan.anchor.x) or not number(plan.anchor.y) or not number(plan.anchor.z) or
+           step and (plan.kind~="boss_pull" and plan.kind~="boss_script" or not key_task_id(plan.parentId)) or
+           plan.kind=="boss_script" and (not step or type(plan.script)~="string" or not uint32(plan.entry)) or
+           plan.kind~="boss_pull" and plan.kind~="boss_script" and not uint32(plan.spellId) or
+           plan.kind=="boss_pull" and not uint32(plan.entry) or
+           plan.sub~=nil and plan.kind~="clear_area" then return false end
+        plan,depth=plan.sub,depth+1
+    end
     state=checkpoint.data
     return true
 end
