@@ -34,6 +34,8 @@ const (
 	BuddyQuests_ShareQuest_FullMethodName           = "/warcraftbuddy.quests.v1.BuddyQuests/ShareQuest"
 	BuddyQuests_QueryCompletedQuests_FullMethodName = "/warcraftbuddy.quests.v1.BuddyQuests/QueryCompletedQuests"
 	BuddyQuests_CompletedQuests_FullMethodName      = "/warcraftbuddy.quests.v1.BuddyQuests/CompletedQuests"
+	BuddyQuests_QueryQuestPoi_FullMethodName        = "/warcraftbuddy.quests.v1.BuddyQuests/QueryQuestPoi"
+	BuddyQuests_QuestPoi_FullMethodName             = "/warcraftbuddy.quests.v1.BuddyQuests/QuestPoi"
 	BuddyQuests_OnPacket_FullMethodName             = "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket"
 )
 
@@ -54,6 +56,8 @@ type BuddyQuestsClient interface {
 	ShareQuest(ctx context.Context, in *ShareQuestRequest, opts ...grpc.CallOption) (*ShareQuestResult, error)
 	QueryCompletedQuests(ctx context.Context, in *QueryCompletedQuestsRequest, opts ...grpc.CallOption) (*QueryCompletedQuestsResult, error)
 	CompletedQuests(ctx context.Context, in *CompletedQuestsRequest, opts ...grpc.CallOption) (*CompletedQuestsResponse, error)
+	QueryQuestPoi(ctx context.Context, in *QueryQuestPoiRequest, opts ...grpc.CallOption) (*QueryQuestPoiResult, error)
+	QuestPoi(ctx context.Context, in *QuestPoiRequest, opts ...grpc.CallOption) (*QuestPoiResponse, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
@@ -195,6 +199,26 @@ func (c *buddyQuestsClient) CompletedQuests(ctx context.Context, in *CompletedQu
 	return out, nil
 }
 
+func (c *buddyQuestsClient) QueryQuestPoi(ctx context.Context, in *QueryQuestPoiRequest, opts ...grpc.CallOption) (*QueryQuestPoiResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(QueryQuestPoiResult)
+	err := c.cc.Invoke(ctx, BuddyQuests_QueryQuestPoi_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *buddyQuestsClient) QuestPoi(ctx context.Context, in *QuestPoiRequest, opts ...grpc.CallOption) (*QuestPoiResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(QuestPoiResponse)
+	err := c.cc.Invoke(ctx, BuddyQuests_QuestPoi_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyQuestsClient) OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -222,6 +246,8 @@ type BuddyQuestsServer interface {
 	ShareQuest(context.Context, *ShareQuestRequest) (*ShareQuestResult, error)
 	QueryCompletedQuests(context.Context, *QueryCompletedQuestsRequest) (*QueryCompletedQuestsResult, error)
 	CompletedQuests(context.Context, *CompletedQuestsRequest) (*CompletedQuestsResponse, error)
+	QueryQuestPoi(context.Context, *QueryQuestPoiRequest) (*QueryQuestPoiResult, error)
+	QuestPoi(context.Context, *QuestPoiRequest) (*QuestPoiResponse, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	mustEmbedUnimplementedBuddyQuestsServer()
 }
@@ -271,6 +297,12 @@ func (UnimplementedBuddyQuestsServer) QueryCompletedQuests(context.Context, *Que
 }
 func (UnimplementedBuddyQuestsServer) CompletedQuests(context.Context, *CompletedQuestsRequest) (*CompletedQuestsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CompletedQuests not implemented")
+}
+func (UnimplementedBuddyQuestsServer) QueryQuestPoi(context.Context, *QueryQuestPoiRequest) (*QueryQuestPoiResult, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method QueryQuestPoi not implemented")
+}
+func (UnimplementedBuddyQuestsServer) QuestPoi(context.Context, *QuestPoiRequest) (*QuestPoiResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method QuestPoi not implemented")
 }
 func (UnimplementedBuddyQuestsServer) OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method OnPacket not implemented")
@@ -530,6 +562,42 @@ func _BuddyQuests_CompletedQuests_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyQuests_QueryQuestPoi_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryQuestPoiRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestsServer).QueryQuestPoi(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuests_QueryQuestPoi_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestsServer).QueryQuestPoi(ctx, req.(*QueryQuestPoiRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BuddyQuests_QuestPoi_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QuestPoiRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestsServer).QuestPoi(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuests_QuestPoi_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestsServer).QuestPoi(ctx, req.(*QuestPoiRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyQuests_OnPacket_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(v1.WorldPacket)
 	if err := dec(in); err != nil {
@@ -606,6 +674,14 @@ var BuddyQuests_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CompletedQuests",
 			Handler:    _BuddyQuests_CompletedQuests_Handler,
+		},
+		{
+			MethodName: "QueryQuestPoi",
+			Handler:    _BuddyQuests_QueryQuestPoi_Handler,
+		},
+		{
+			MethodName: "QuestPoi",
+			Handler:    _BuddyQuests_QuestPoi_Handler,
 		},
 		{
 			MethodName: "OnPacket",
