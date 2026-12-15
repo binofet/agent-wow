@@ -1,0 +1,120 @@
+package world
+
+import (
+	"testing"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"google.golang.org/protobuf/proto"
+)
+
+func planHistoryHas(plan map[string]any, event, reason string) bool {
+	history, _ := plan["history"].([]any)
+	for _, raw := range history {
+		h, _ := raw.(map[string]any)
+		if h["event"] == event && (reason == "" || h["reason"] == reason) {
+			return true
+		}
+	}
+	return false
+}
+
+// Live, Dire Maul West's clear_area skipped Tendris Warpwood because no
+// surveyed firing point could see him, then ended with every boss alive. A
+// target skipped for want of sight is now body pulled as the plan's own boss
+// step child; the plan resumes clearing when that step ends.
+func TestClearAreaBodyPullsATargetNoFiringPointCanSee(t *testing.T) {
+	// The travel mechanic (instance-entry) is in this bundle, as live.
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o)) // own stopped anchor witness
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	plan := planOf(t, out)
+	step, _ := plan["boss"].(map[string]any)
+	if plan["result"] != nil || step == nil || step["kind"] != "boss_pull" || step["parentId"] != "clear" {
+		t.Fatalf("want a body pull child instead of a skip: %+v", plan)
+	}
+	if !planHistoryHas(plan, "boss_step_started", "no_sight_firing_point") || planHistoryHas(plan, "target_skipped", "") {
+		t.Fatalf("want the step started for want of sight, not a skip: %+v", plan["history"])
+	}
+	id, _ := step["id"].(string)
+	if e, _ := out["engageIntent"].(map[string]any); e == nil || e["id"] != id || e["active"] != true || e["targetGuid"] != fallbackGUID(fallbackNPC) {
+		t.Fatalf("want the boss engaged by the step: %+v", out["engageIntent"])
+	}
+	if step["phase"] != "walking_to_boss" {
+		t.Fatalf("want the walk to stop yards short of the boss: %+v", step)
+	}
+	// The walk is the step's own child; it ends, the boss is observed dead,
+	// the step pops and the clear resumes (and finds the area clear).
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w1"})
+	boss.Alive = proto.Bool(false)
+	for i := 0; i < 8 && plan["result"] == nil; i++ {
+		plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	}
+	if plan["result"] != "no_observed_target_in_area" || !planHistoryHas(plan, "boss_step_ended", "boss_dead") {
+		t.Fatalf("want the clear resumed after the boss step: %+v", plan)
+	}
+}
+
+// Illyanna's patrol at the Dire Maul West ramp needs its registered script:
+// the clear hands off to that boss_script as its child step.
+func illyannaClear(t *testing.T) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, string) {
+	t.Helper()
+	p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+	o.MapId = proto.Uint32(429)
+	for _, pl := range o.Players {
+		pl.MapId = proto.Uint32(429)
+		pl.X, pl.Y, pl.Z = 90, 500, 28.6
+	}
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.MapId, boss.Entry = proto.Uint32(429), 11488
+	boss.X, boss.Y, boss.Z = 80, 530, 28.6
+	p.decide(observeSparseEncounter(t, p, o)) // own stopped anchor witness
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0})
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	plan := planOf(t, out)
+	step, _ := plan["boss"].(map[string]any)
+	if plan["result"] != nil || step == nil || step["kind"] != "boss_script" || step["script"] != "dmw_illyanna" {
+		t.Fatalf("want the registered boss script as the child step: %+v", plan)
+	}
+	id, _ := step["id"].(string)
+	if bs, _ := out["bossScript"].(map[string]any); bs == nil || bs["id"] != id || bs["active"] != true {
+		t.Fatalf("want the boss script started under the step's id: %+v", out["bossScript"])
+	}
+	return p, o, id
+}
+
+func TestClearAreaStartsTheRegisteredBossScript(t *testing.T) {
+	illyannaClear(t)
+}
+
+// cancel_task naming the clear or its boss step ends both: the script is
+// withdrawn and no plan is left behind.
+func TestClearAreaCancelDuringTheBossStepCleansUpBoth(t *testing.T) {
+	for _, which := range []string{"parent", "child"} {
+		t.Run(which, func(t *testing.T) {
+			p, o, id := illyannaClear(t)
+			target := "clear"
+			if which == "child" {
+				target = id
+			}
+			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": target})
+			out := p.decide(observeSparseEncounter(t, p, o)).Output
+			if bs, _ := out["bossScript"].(map[string]any); bs == nil || bs["id"] != id || bs["active"] != false {
+				t.Fatalf("the boss script outlived the cancel: %+v", out["bossScript"])
+			}
+			plan := planOf(t, out)
+			if plan["result"] != "canceled" || plan["boss"] != nil || !planHistoryHas(plan, "boss_step_ended", "canceled") {
+				t.Fatalf("want both plans cancelled: %+v", plan)
+			}
+			if e, _ := out["engageIntent"].(map[string]any); e != nil && e["active"] == true {
+				t.Fatalf("an engage order outlived the cancel: %+v", e)
+			}
+		})
+	}
+}
