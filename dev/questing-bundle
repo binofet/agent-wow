@@ -36,10 +36,11 @@ def goal(goal_id, params):
                'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
                'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state',
                'buddy-quests.query_quest_poi', 'buddy-quests.quest_poi', 'buddy-actions.ground_layers',
-               'buddy-trade.lookup_items', 'buddy-actions.acquire_movement', 'buddy-actions.release_movement',
+               'buddy-trade.lookup_items', 'buddy-loot.state',
+               'buddy-actions.acquire_movement', 'buddy-actions.release_movement',
                'buddy-actions.send_party_message', 'buddy-actions.flightpath_reference'],
         observations=dict(
-            world=dict(method='buddy-world.snapshot', params={}, select=['self', 'owner', 'nearbyPlayers']),
+            world=dict(method='buddy-world.snapshot', params={}, select=['self', 'owner', 'nearbyPlayers', 'nearbyCreatures', 'lootableCorpses']),
             actions=dict(method='buddy-actions.status', params={}, select=['sessionId', 'selfGuid', 'position',
                 'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason',
                 'movementOwner']),
@@ -50,6 +51,7 @@ def goal(goal_id, params):
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
             party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
             encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party', 'targets']),
+            loot=dict(method='buddy-loot.state', params={}, select=['phase', 'lastCorpseGuid', 'recentItems', 'lastGather']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
     if not targets: del value['observations']['completed']
     return value
