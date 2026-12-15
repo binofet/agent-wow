@@ -186,14 +186,7 @@ func (e *engine) rateBodySourceReason() (*modv1.WorldPacket, movementinfo.Info, 
 	// Actual airborne modes remain excluded by JumpPresent and the flags below.
 	i, ok := movementinfo.OwnFrame(source.Payload, current.SelfGuid)
 	if source == e.rates.modePose {
-		if source.Opcode == opcode.CMSGForceMoveUnrootAck {
-			// HandleMoveRootAck reads mover/counter and the movement frame.
-			i, ok = movementinfo.ReadRootAcknowledgement(source.Payload, current.SelfGuid)
-		} else {
-			// Both HandleMoveFlagChangeOpcode ACKs carry the complete movement
-			// frame after the mover/counter, followed by a zero uint32.
-			i, ok = movementinfo.ReadWaterWalkAcknowledgement(source.Payload, current.SelfGuid)
-		}
+		i, ok = modePoseFrame(source, current.SelfGuid)
 	}
 	if !ok {
 		return nil, movementinfo.Info{}, "own_frame_parse_failed"
@@ -329,4 +322,16 @@ func (e *engine) flushMovementRates() error {
 		e.publishTransportScope()
 	}
 	return nil
+}
+
+// modePoseFrame reads the movement frame of a written mode ACK retained as
+// rates.modePose.
+func modePoseFrame(source *modv1.WorldPacket, self uint64) (movementinfo.Info, bool) {
+	if source.Opcode == opcode.CMSGForceMoveUnrootAck {
+		// HandleMoveRootAck reads mover/counter and the movement frame.
+		return movementinfo.ReadRootAcknowledgement(source.Payload, self)
+	}
+	// Both HandleMoveFlagChangeOpcode ACKs carry the complete movement
+	// frame after the mover/counter, followed by a zero uint32.
+	return movementinfo.ReadWaterWalkAcknowledgement(source.Payload, self)
 }
