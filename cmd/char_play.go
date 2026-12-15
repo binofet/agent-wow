@@ -18,6 +18,7 @@ import (
 	"github.com/agent-wow/agent-wow/internal/observercapture"
 	"github.com/agent-wow/agent-wow/pkg/auth"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
 	"github.com/agent-wow/agent-wow/pkg/char"
 	"github.com/agent-wow/agent-wow/pkg/modules/discovery"
 	"github.com/agent-wow/agent-wow/pkg/modules/runtime"
@@ -165,6 +166,9 @@ local RPC API for gameplay actions.`,
 			if owned, _ := strconv.ParseBool(os.Getenv("BUDDY_HOST_ENCOUNTER_OWNED")); owned &&
 				(policy.File == "" || policy.Observation != "encounter=buddy-actions.encounter_observation") {
 				return errors.New("Lua-owned encounters require a policy file and the encounter observation feed")
+			}
+			if err := buddyidentity.ValidateOwnerEnvironment(); err != nil {
+				return err
 			}
 			if policy.File != "" {
 				body, err := os.ReadFile(policy.File)
