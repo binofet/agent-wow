@@ -27,7 +27,7 @@ class Endpoint(expedition_test.Endpoint):
         super().__init__()
         self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
         self.events, self.lead_phase, self.readiness, self.visible_below = [], 'waiting_for_objective_candidates', None, 50
-        self.leader, self.party_messages, self.sent_messages = None, [], []
+        self.leader, self.party_messages, self.sent_messages, self.have_messages = None, [], [], []
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
@@ -52,7 +52,8 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-actions.send_party_message':
             self.calls.append((method, copy.deepcopy(params)))
             assert (params['visitId'], params['expectedGroupGuid']) == ('5', '900') and len(params['body']) <= 200
-            self.sent_messages.append(params['body'])
+            if params['body'].startswith('HAVE'): self.have_messages.append(params['body'])
+            else: self.sent_messages.append(params['body'])
             return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', transportWritten=True, phase='party_message_written')
         if method == 'session.policy_state':
             self.calls.append((method, copy.deepcopy(params)))
@@ -77,6 +78,10 @@ class Endpoint(expedition_test.Endpoint):
             self.calls.append((method, copy.deepcopy(params)))
             node = getattr(self, 'town_nodes', {}).get(params['nodeId'])
             return dict(referenceOnly=True, nodeFound=bool(node), node=copy.deepcopy(node or {}))
+        if method in ('buddy-quests.share_quest', 'buddy-quests.accept_shared'):
+            self.calls.append((method, copy.deepcopy(params)))
+            assert params['sessionId'] == self.sid
+            return dict(transportWritten=True)
         if method == 'session.send_event':
             self.calls.append((method, copy.deepcopy(params)))
             self.events.append(copy.deepcopy(params))
@@ -445,6 +450,47 @@ class QuestingTests(unittest.TestCase):
                 ids.append(self.rpc.events[-1]['value']['id'])
             time.sleep(1.1)
         self.assertNotEqual(ids[0], ids[1])
+
+    def shares(self, method='buddy-quests.share_quest'):
+        return [p for m, p in self.rpc.calls if m == method]
+
+    def test_auto_member_says_what_it_holds_and_shares_a_quest_a_member_lacks(self):
+        # Khadgar 14 Dec: two members held quest 15, two did not; people share.
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=10, fields=['HAVE', '33'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.shares(), limit=40)
+            self.assertEqual(self.rpc.have_messages[0], 'HAVE|7')
+            share = self.shares()[0]
+            self.assertEqual((share['questId'], share['questLogRevision']), (7, self.rpc.quest['questLogRevision']))
+            for _ in range(5): runner.tick()
+            self.assertEqual(len(self.shares()), 1)  # Once per quest per five minutes.
+
+    def test_only_the_lowest_holder_shares_and_nobody_shares_with_a_silent_member(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(self.shares(), [])  # 88 never said HAVE: it may be a person.
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=10, fields=['HAVE', '7'])]
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.shares(), [])  # 88 holds it too; nobody lacks it.
+
+    def test_auto_member_accepts_a_share_from_a_party_member_only(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.quest['sharedQuestsEnabled'] = True
+        self.rpc.quest['pendingShare'] = dict(sequence='4', sharerGuid='99', quest=dict(questId=15), kind='SHARED_DETAILS')
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(self.shares('buddy-quests.accept_shared'), [])  # 99 is not in the party.
+            self.rpc.quest['pendingShare'] = dict(sequence='5', sharerGuid='88', quest=dict(questId=15), kind='SHARED_DETAILS')
+            self.until(runner, lambda: self.shares('buddy-quests.accept_shared'), limit=20)
+            self.assertEqual(self.shares('buddy-quests.accept_shared')[0],
+                             dict(sessionId=self.rpc.sid, shareSequence='5', sharerGuid='88', questId=15))
+            for _ in range(5): runner.tick()
+            self.assertEqual(len(self.shares('buddy-quests.accept_shared')), 1)
 
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
