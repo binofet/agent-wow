@@ -158,7 +158,7 @@ func (s *Service) OpenGather(ctx context.Context, r *lootv1.OpenGatherRequest) (
 		}
 		return s.gatherReceiptLocked(prior), nil
 	}
-	if !s.state.Enabled || s.token != "" || s.cleanup.source != 0 ||
+	if !s.state.Enabled || s.token != "" || s.cleanup.source == r.SourceGuid || s.cleanup.source != 0 && !s.cleanup.safeToContinue ||
 		s.gatherSeen[r.SourceGuid] || s.retired[r.SourceGuid] || len(s.gatherRequests) >= 128 || len(s.gatherSeen) >= 128 || s.state.InventoryPaused {
 		return nil, status.Error(codes.FailedPrecondition, "available gather operation with no active uncertain or retired source required")
 	}
@@ -172,6 +172,9 @@ func (s *Service) OpenGather(ctx context.Context, r *lootv1.OpenGatherRequest) (
 	selected, recipe := s.exactGatherCurrent(r, w, a)
 	if selected == nil || a.InteractionOwner != "" || a.AutoAttackRequested || !ownKnownFreeSlot(w, s.selfGUID) {
 		return nil, status.Error(codes.FailedPrecondition, "current exact supported source recipe pose capacity and unoccupied body required")
+	}
+	if !s.supersedeUncertainRelease(ctx, r.SourceGuid) {
+		return nil, status.Error(codes.FailedPrecondition, "available gather operation with no active uncertain or retired source required")
 	}
 	// Entering legacy body acquisition may issue STOP before a reply or later
 	// validation fails. Reserve the immutable request first, without claiming
