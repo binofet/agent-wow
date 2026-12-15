@@ -26,3 +26,26 @@ func TestPassiveModifiersAreNotActualAirborneMovement(t *testing.T) {
 		}
 	}
 }
+
+func TestCastCompatibleAdmitsOnlyRootBeyondGround(t *testing.T) {
+	// MOVEMENTFLAG_ROOT is 0x800 in build 12340; a root stops movement, not casting.
+	for _, flags := range []uint32{0x800, 0x800 | 0x1, 0x800 | 0x10000000} {
+		if GroundCompatible(flags, 0) {
+			t.Fatalf("root %08x became a movement-compatible state", flags)
+		}
+		if !CastCompatible(flags, 0) {
+			t.Fatalf("rooted state %08x refused as a casting state", flags)
+		}
+	}
+	for bit := uint(9); bit < 32; bit++ {
+		if bit == 11 || bit >= 28 && bit <= 30 {
+			continue
+		}
+		if CastCompatible(1<<bit, 0) || CastCompatible(0x800|1<<bit, 0) {
+			t.Fatalf("cast readiness admitted unsupported movement bit %d", bit)
+		}
+	}
+	if CastCompatible(0x800, 1) {
+		t.Fatal("extra movement flags became a casting state")
+	}
+}
