@@ -186,7 +186,7 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             deferred = lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:7') or {}
             self.until(runner, lambda: deferred().get('attempts') == 1, limit=60)
-            self.assertEqual(deferred()['reason'], 'objective_entries_unknown')
+            self.assertIn(deferred()['reason'], ('objective_entries_unknown', 'objective_sources_unobserved'))  # The latter with #801.
             real = time.time
             with mock.patch.object(time, 'time', lambda: real() + 300):  # Past the 60 s cooldown.
                 for _ in range(20): runner.tick()
