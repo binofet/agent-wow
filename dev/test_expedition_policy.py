@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -324,6 +325,21 @@ class ExpeditionTests(unittest.TestCase):
             self.assertEqual(self.count('buddy-quests.offer'), 0)  # Leader 290 yards off: follow, don't read.
             leader['x'] = 20
             self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def test_auto_member_reads_a_giver_again_only_after_its_log_or_level_changes(self):
+        # Live 14 Dec: ten abbey givers each re-read every ten minutes kept the
+        # members reading while their leader walked off to an objective.
+        self.member_with_leader_at(20)
+        self.rpc.offer_quests = [dict(questId=703, icon=0, available=False)]  # Nothing for this body.
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.offer') == 1, limit=20)
+            for _ in range(15): runner.tick()
+            reads = self.count('buddy-quests.offer')
+            real = time.time
+            with patch('time.time', lambda: real() + 700):  # Same log, same level, later.
+                for _ in range(15): runner.tick()
+            self.assertEqual(self.count('buddy-quests.offer'), reads)
 
     def test_a_follower_finds_its_leader_as_its_follow_owner(self):
         # Live 14 Dec: buddy-world reports a follower's leader as world.owner,
