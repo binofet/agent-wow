@@ -450,19 +450,37 @@ function M.party_bag_pressure(state)
 end
 
 -- The leader takes the party to a vendor together, as a group of people
--- would: to the nearest vendor it has seen, then waits there while members
--- sell, at most VENDOR_TRIP_SECONDS per trip and one trip per ten minutes.
-local VENDOR_TRIP_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 180, 600, 12
+-- would: to the nearest vendor it has seen, then waits there until every
+-- member that reported junk says it is done (BAGS|free|0) and its own junk is
+-- sold, at most VENDOR_TRIP_SECONDS per trip and one trip per ten minutes.
+-- Getting there may take VENDOR_TRAVEL_SECONDS; the wait there is bounded
+-- from arrival (live 15 Dec: a slow walk used up the whole trip).
+local VENDOR_TRAVEL_SECONDS, VENDOR_WAIT_BOUND_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 300, 240, 600, 12
+local VENDOR_WAIT_SCAN_SECONDS = 15
 function M.party_vendor_trip(state)
     local memory = state.memory or {}
-    local own = (memory.bagState or {}).pressure == true
+    local bags = memory.bagState or {}
     local members = M.party_bag_pressure(state)
     memory.partyBagPressure = #members > 0 or nil
-    if not own and #members == 0 then memory.vendorTrip = nil; return nil end
     local trip = memory.vendorTrip
+    -- Short of room starts a trip; once there, junk left keeps it going until
+    -- the leader's own visit ended (sold or blocked) or two looks found none.
+    local ownDone = false
+    if trip then
+        for _,visit in pairs(memory.vendorVisits or {}) do
+            if number(visit.at) >= number(trip.started) then ownDone = true end
+        end
+        if number(trip.ownScans) >= 2 then ownDone = true end
+    end
+    local own = bags.pressure == true and not ownDone or (trip ~= nil and number(bags.sales) > 0 and not ownDone)
+    if not own and #members == 0 then memory.vendorTrip = nil; return nil end
     local now = number(state.now)
-    if trip and now - number(trip.started) >= VENDOR_TRIP_SECONDS then
-        if now - number(trip.started) < VENDOR_TRIP_SECONDS + VENDOR_TRIP_RETRY_SECONDS then return nil end
+    if trip and not trip.ended and (trip.arrived and now - number(trip.arrived) >= VENDOR_WAIT_BOUND_SECONDS
+       or not trip.arrived and now - number(trip.started) >= VENDOR_TRAVEL_SECONDS) then
+        trip.ended = now
+    end
+    if trip and trip.ended then
+        if now - number(trip.ended) < VENDOR_TRIP_RETRY_SECONDS then return nil end
         memory.vendorTrip = nil; trip = nil
     end
     local p = ((state.observations or {}).actions or {}).position or {}
@@ -477,13 +495,29 @@ function M.party_vendor_trip(state)
     if not best then return nil end
     if not trip then trip = {started=now, vendor=best.guid}; memory.vendorTrip = trip end
     if bestDistance > VENDOR_AT_YARDS then return {travel={mapId=best.mapId, x=best.x, y=best.y, z=best.z}} end
-    -- At the vendor: members sell (expedition); the leader's own junk goes too.
-    if #members > 0 and not own then return {wait=true} end
-    return {here=true}  -- Expedition sells the leader's own junk.
+    trip.arrived = trip.arrived or now
+    -- At the vendor: wait here while members sell; sell the leader's own too.
+    return {wait=true, sellOwn=own}
 end
 
+-- One short wait at the vendor; the trip decides again after it. The
+-- leader's own junk is sold through expedition's vendor_scan meanwhile.
 function M.vendor_wait(context, frame)
+    local memory = context.memory
     frame.startedAt = frame.startedAt or context.state.now
+    local trip = M.party_vendor_trip(context.state)
+    if not (trip and trip.wait) then  -- Everyone is done (or the bound passed).
+        tasks.pop(context, {status="party_vendor_sales_done"})
+        return tasks.await(context, "party_vendor_sales_done")
+    end
+    if frame.data.sellOwn and not frame.scanned
+       and number(context.state.now) - number(memory.vendorsScannedAt) >= VENDOR_WAIT_SCAN_SECONDS then
+        frame.scanned = true
+        memory.vendorsScannedAt = context.state.now
+        if memory.vendorTrip then memory.vendorTrip.ownScans = number(memory.vendorTrip.ownScans) + 1 end
+        tasks.push(context, "vendor_scan", {sell=true, any=true})
+        return
+    end
     if number(context.state.now) - number(frame.startedAt) >= 10 then
         tasks.pop(context, {status="waited_at_vendor"})
         return tasks.await(context, "waited_at_vendor")
@@ -592,10 +626,15 @@ function M.bags_message(state)
     if type(bags) ~= "table" then return nil end
     local told = memory.bagsTold
     local now = number(state.now)
-    if bags.pressure == true and (not told or told.pressure ~= true or now - number(told.at) >= NEED_RESEND_SECONDS) then
-        return {kind="BAGS", pressure=true, body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales))}
+    -- Once short, keep saying how much junk is left until it is all sold:
+    -- the leader waits at the vendor for that, not for room alone.
+    local reported = told and told.pressure == true
+    local selling = bags.pressure == true or (reported and number(bags.sales) > 0)
+    if selling and (not reported or now - number(told.at) >= NEED_RESEND_SECONDS or told.sales ~= number(bags.sales)) then
+        return {kind="BAGS", pressure=true, sales=number(bags.sales),
+                body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales))}
     end
-    if bags.pressure ~= true and told and told.pressure == true then
+    if not selling and reported then
         return {kind="BAGS", pressure=false, body="BAGS|" .. tostring(number(bags.free)) .. "|0"}
     end
 end
@@ -615,7 +654,7 @@ function M.tell_party(context, frame)
         "telling_party_quest_need")
     if wait then return wait end
     if frame.data.kind == "BAGS" then
-        context.memory.bagsTold = {pressure=frame.data.pressure, at=state.now}
+        context.memory.bagsTold = {pressure=frame.data.pressure, sales=frame.data.sales, at=state.now}
         tasks.pop(context, {status="party_told"})
         return tasks.await(context, "party_told")
     end
@@ -1092,7 +1131,7 @@ function policy.decide(state)
             stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
         elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
-        elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={}, stage="start"}
+        elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={sellOwn=trip.sellOwn == true}, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
         elseif idle and auto and role ~= "member" and not trip then
             -- One trip to each complete quest's turn-in area per five minutes;
