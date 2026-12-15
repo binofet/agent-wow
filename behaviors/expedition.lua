@@ -552,7 +552,7 @@ handlers.vendor_scan=function(context,frame)
     end
     local p=position(context)
     local candidates={}
-    if bag_pressure(context) and p then
+    if bag_pressure(context) and p and frame.data.sell then
         for guid,row in pairs(context.memory.vendors or {}) do
             local visit=(context.memory.vendorVisits or {})[guid]
             if equal(row.mapId,p.mapId or 0) and distance(p,row)<=VENDOR_NEAR_YARDS
@@ -570,12 +570,14 @@ handlers.vendor_scan=function(context,frame)
         "asking_policy_which_vendor")
     return out
 end
--- A vendor scan is due once a minute, sooner after a refused reward.
-local function vendor_step(context)
+-- A vendor scan is due once a minute.
+-- may_sell false still reads bags (so a member can tell the party), but
+-- leaves the junk until the body may go to a vendor.
+local function vendor_step(context,may_sell)
     if (context.state.goal.params or {}).vendorTrips~=true then return false end
     if number(context.state.now)-number(context.memory.vendorsScannedAt)<VENDOR_SCAN_SECONDS then return false end
     context.memory.vendorsScannedAt=context.state.now
-    tasks.push(context,"vendor_scan",{})
+    tasks.push(context,"vendor_scan",{sell=may_sell==true})
     return true
 end
 
@@ -999,6 +1001,7 @@ handlers.journal_sync=function(context,frame)
             return tasks.await(context,"nearby_givers_discovered")
         end
     end
+    if vendor_step(context,true) then return end
     if auto_mode(context) then
         local queue=context.memory.autoTodo or {}
         while #queue>0 do
@@ -1011,7 +1014,6 @@ handlers.journal_sync=function(context,frame)
                 or entry.kind=="followup" and not own
             if wanted and giver_near(context,entry.data.npcEntry) then tasks.push(context,entry.kind,entry.data);return end
         end
-        if vendor_step(context) then return end
         local best,bestDistance
         local p=position(context)
         local yards=near_limit(context)
