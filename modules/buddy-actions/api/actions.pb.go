@@ -10955,8 +10955,14 @@ type EncounterCreature struct {
 	MountDisplayId  *uint32  `protobuf:"varint,47,opt,name=mount_display_id,json=mountDisplayId,proto3,oneof" json:"mount_display_id,omitempty"`
 	Scale           *float32 `protobuf:"fixed32,48,opt,name=scale,proto3,oneof" json:"scale,omitempty"`
 	UnitBytes_1     *uint32  `protobuf:"varint,49,opt,name=unit_bytes_1,json=unitBytes1,proto3,oneof" json:"unit_bytes_1,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Directional friendliness in the same two FactionTemplate.dbc rows: the NPC's
+	// row names the body's faction or group as friendly. With hostile false and
+	// friendly false the template is neutral (for example a Northshire wolf);
+	// attackable alone cannot tell neutral from friendly. Absent when either row
+	// is unknown. Not reputation, AI behavior or a future attack.
+	FactionTemplateFriendlyToSelf *bool `protobuf:"varint,50,opt,name=faction_template_friendly_to_self,json=factionTemplateFriendlyToSelf,proto3,oneof" json:"faction_template_friendly_to_self,omitempty"`
+	unknownFields                 protoimpl.UnknownFields
+	sizeCache                     protoimpl.SizeCache
 }
 
 func (x *EncounterCreature) Reset() {
@@ -11331,6 +11337,13 @@ func (x *EncounterCreature) GetUnitBytes_1() uint32 {
 		return *x.UnitBytes_1
 	}
 	return 0
+}
+
+func (x *EncounterCreature) GetFactionTemplateFriendlyToSelf() bool {
+	if x != nil && x.FactionTemplateFriendlyToSelf != nil {
+		return *x.FactionTemplateFriendlyToSelf
+	}
+	return false
 }
 
 type EncounterFlightmaster struct {
@@ -18859,7 +18872,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x04rank\x18\a \x01(\rH\x02R\x04rank\x88\x01\x01B\r\n" +
 	"\v_type_flagsB\t\n" +
 	"\a_familyB\a\n" +
-	"\x05_rank\"\xee\x12\n" +
+	"\x05_rank\"\xe3\x13\n" +
 	"\x11EncounterCreature\x12\x12\n" +
 	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12\x14\n" +
 	"\x05entry\x18\x02 \x01(\rR\x05entry\x12\x18\n" +
@@ -18924,7 +18937,8 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x10mount_display_id\x18/ \x01(\rH\x0fR\x0emountDisplayId\x88\x01\x01\x12\x19\n" +
 	"\x05scale\x180 \x01(\x02H\x10R\x05scale\x88\x01\x01\x12%\n" +
 	"\funit_bytes_1\x181 \x01(\rH\x11R\n" +
-	"unitBytes1\x88\x01\x01B\t\n" +
+	"unitBytes1\x88\x01\x01\x12M\n" +
+	"!faction_template_friendly_to_self\x182 \x01(\bH\x12R\x1dfactionTemplateFriendlyToSelf\x88\x01\x01B\t\n" +
 	"\a_map_idB\b\n" +
 	"\x06_aliveB\x0f\n" +
 	"\r_combat_reachB\b\n" +
@@ -18943,7 +18957,8 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x12_native_display_idB\x13\n" +
 	"\x11_mount_display_idB\b\n" +
 	"\x06_scaleB\x0f\n" +
-	"\r_unit_bytes_1\"\x8c\x02\n" +
+	"\r_unit_bytes_1B$\n" +
+	"\"_faction_template_friendly_to_self\"\x8c\x02\n" +
 	"\x15EncounterFlightmaster\x12:\n" +
 	"\x19stationary_position_known\x18\x01 \x01(\bR\x17stationaryPositionKnown\x12&\n" +
 	"\x0fposition_age_ms\x18\x02 \x01(\x04R\rpositionAgeMs\x12,\n" +

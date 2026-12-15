@@ -19,13 +19,13 @@ import (
 func (s *Service) withdrawRequestedMeleeLocked(ctx context.Context, r *actionsv1.MeleeRequest, w *worldv1.SnapshotResponse) (*actionsv1.State, error) {
 	scope := portalObservedWorldScope(w, s.selfGUID)
 	s.expireMovementOwnerLocked()
-	if !s.unacknowledgedWrittenSwingLocked() || s.meleeOp.view.OperationRevision != r.ExpectedStartRevision || !samePortalCoreVisit(s.meleeOp.startScope, scope) ||
+	if !s.withdrawableStartLocked() || s.meleeOp.view.OperationRevision != r.ExpectedStartRevision || !samePortalCoreVisit(s.meleeOp.startScope, scope) ||
 		s.encounterSwing.target != r.TargetGuid || s.encounterSwing.visit != r.VisitId ||
 		!w.Self.AliveKnown || !w.Self.Alive || !w.Self.HealthKnown || w.Self.Health == 0 ||
 		s.clientControlLost || s.clientControlRestoring || s.recovery.state.Active ||
 		s.state.CastPending || s.state.MotionUnconfirmed || s.state.Moving || s.state.Traveling || s.bodyMoving ||
 		s.state.InteractionOwner != "" || s.movementOwner.owner != "" {
-		return nil, status.Error(codes.FailedPrecondition, "exact current written unacknowledged own START required for withdrawal")
+		return nil, status.Error(codes.FailedPrecondition, "exact current unacknowledged own START (written or transport-uncertain) required for withdrawal")
 	}
 	withdrawal := &actionsv1.MeleeWithdrawal{Start: proto.Clone(&s.meleeOp.view).(*actionsv1.MeleeOperation)}
 	s.state.LastMeleeWithdrawal = withdrawal
