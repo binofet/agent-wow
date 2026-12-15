@@ -2104,7 +2104,8 @@ local function advance_along_route(plan,obs,points)
             if not clear then stop="aggro_range";blocker=g;break end
         end
         -- Never across, or into, an observed patrol's path.
-        if i>1 and patrol_hit(obs,q,level) then stop="patrol_path";break end
+        local pg=i>1 and patrol_hit(obs,q,level)
+        if pg then stop="patrol_path";blocker=pg;break end
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
@@ -2793,9 +2794,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
-        if not to and stop=="aggro_range" and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
-            -- The walk enters this observed creature's range before any clear
-            -- step: pull it from here as usual, then look again.
+        if not to and (stop=="aggro_range" or stop=="patrol_path") and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
+            -- The walk enters this observed creature's range, or the observed
+            -- path of this live patrol, before any clear step: pull it from
+            -- here as usual, then look again.
             plan_note(plan,{event="frontier_blocked",towards=cur.targetGuid,blocker=blocker})
             plan.frontierPull=blocker;plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
             return wait("pulling_frontier_blocker")
