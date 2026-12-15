@@ -91,20 +91,40 @@ func (s *Service) beginOrdinaryTimeout(ctx context.Context, reason string) {
 // (Player::SendLoot), so neither later press can replay this source's loot.
 const maxSupersededReleases = 128
 
-// supersedeUncertainRelease retires an uncertain release record when Lua opens
-// a different source. A record with an uncertain item or money mutation, or one
-// for the same source, keeps its existing custody.
+// supersedeUncertainRelease retires an uncertain release or mutation record
+// when Lua opens a different source. The same source keeps its custody.
+//
+// An uncertain item or money take needs no hold either: the realm handles an
+// earlier take before this later open, and the open first releases the old
+// loot (Player::SendLoot), so every later loot answer belongs to the new
+// window. An uncertain item ID still stays in permanent push isolation.
 func (s *Service) supersedeUncertainRelease(ctx context.Context, next uint64) bool {
 	if s.cleanup.source == 0 {
 		return true
 	}
-	if !s.cleanup.safeToContinue || s.cleanup.releaseObserved || s.token != "" || next == s.cleanup.source {
+	if s.token != "" || next == s.cleanup.source || s.cleanup.releaseObserved && s.cleanup.safeToContinue {
 		return false
 	}
-	source := s.cleanup.source
+	mutation := s.hasUnsettledLootMutation()
+	if mutation && s.itemRequested && !(s.removed && s.pushed) && s.index < len(s.items) {
+		id := s.items[s.index].id
+		if !s.unconfirmedItems[id] && len(s.unconfirmedItems) >= maxUnconfirmedLootItems {
+			return false
+		}
+		if s.unconfirmedItems == nil {
+			s.unconfirmedItems = map[uint32]bool{}
+		}
+		s.unconfirmedItems[id] = true
+	}
+	phase := "release_unconfirmed_superseded"
 	s.state.Reason = "uncertain_release_superseded_by_new_open"
+	if mutation {
+		phase = "mutation_unconfirmed_superseded"
+		s.state.Reason = "uncertain_mutation_superseded_by_new_open"
+	}
+	source := s.cleanup.source
 	if s.exactCorpse && s.corpseRequest != nil && s.corpseRequest.request.CorpseGuid == source {
-		s.finishCorpseReceipt("release_unconfirmed_superseded", true)
+		s.finishCorpseReceipt(phase, true)
 		if s.supersededReleases == nil {
 			s.supersededReleases = map[uint64]*lootv1.CorpseOperation{}
 		}

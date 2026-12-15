@@ -308,10 +308,11 @@ function M.decide(frame,encounter,quiet,urgent)
  if not id(pending) then pending=(o.state or {}).pendingGameObjectGuid end
  if id(pending) then
   if #frame.pending~=0 then return {phase="existing_action_custody",corpseGuid=pending} end
-  if (o.state or {}).phase=="loot_cleanup_unconfirmed" then
-   -- The unanswered release stays in buddy-loot's custody. Press one new
-   -- release for it; if that is unanswered too, go on looting elsewhere
-   -- (opening other loot releases this one on the server).
+  local held=(o.state or {}).phase
+  if held=="loot_cleanup_unconfirmed" or held=="loot_mutation_unconfirmed" then
+   -- The unanswered release or uncertain take stays in buddy-loot's custody.
+   -- Press one new release for it; if that is unanswered too, go on looting
+   -- elsewhere (opening other loot releases this one on the server).
    local now=frame.clock and frame.clock.monotonicMs
    if state.newReleaseFor~=pending then
     state.newReleaseFor,state.newReleaseAt=pending,now
@@ -319,7 +320,7 @@ function M.decide(frame,encounter,quiet,urgent)
     return {phase="press_new_release",corpseGuid=pending,action=action}
    end
    if not now or not state.newReleaseAt or now-state.newReleaseAt<M.tuning.responseTimeoutMs then
-    return {phase="loot_cleanup_unconfirmed",corpseGuid=pending}
+    return {phase=held,corpseGuid=pending}
    end
   else
    if (o.state or {}).pendingGameObjectGuid==pending and (o.window or {}).observed~=true then return {phase="retained_container_opening",corpseGuid=pending} end
