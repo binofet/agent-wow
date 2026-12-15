@@ -484,7 +484,14 @@ handlers.hand_in=function(context,frame)
         end
         local choices=offer.choices or {}
         local override
-        if auto_mode(context) and #choices>1 and not context.state.goal.params.rewardSelection then
+        -- Auto mode, or a configured goal that admits buddy-trade.lookup_items
+        -- (params.lookupRewardItems), reads the offered items' templates when no
+        -- selection data was supplied; otherwise a multi-choice reward is
+        -- deferred forever with reward_choice_requires_selection.
+        local supplied=context.state.goal.params.rewardSelection
+            or type(rewardConfig)=="table" and type(rewardConfig.items)=="table"
+        local lookup=auto_mode(context) or context.state.goal.params.lookupRewardItems==true
+        if lookup and #choices>1 and not supplied then
             local known,missing=context.memory.itemTemplates or {},{}
             for _,choice in ipairs(choices) do
                 if not known[tostring(choice.itemId)] then missing[#missing+1]=number(choice.itemId) end
