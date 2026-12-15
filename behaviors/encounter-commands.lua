@@ -330,6 +330,20 @@ local function owe_melee_withdrawal(o,op,receipt)
 end
 -- State saved while the lead waited on such a START holds its receipt only
 -- as lastReceipt for the open operation.
+-- buddy-actions withdraws only the newest START. A newer own START in the
+-- same visit supersedes the owed STOP: a STOP naming the older revision is
+-- definitely refused, and the newer press has its own receipt and lifecycle.
+local function newer_revision(a,b)
+    return guid(a) and guid(b) and (#a>#b or #a==#b and a>b)
+end
+local function observe_newer_melee_start(receipt)
+    local w=state.meleeWithdrawal
+    local p=type(receipt)=="table" and receipt.payload
+    if not w or not w.revision or (w.phase~="due" and w.phase~="pressed") or type(p)~="table" or
+       p.capability~="melee_start" or p.self_guid~=w.selfGuid or p.visit_id~=w.visitId or
+       not newer_revision(p.operation_revision,w.revision) then return end
+    w.phase,w.newerStart="superseded_by_newer_start",receipt
+end
 local function settle_saved_unconfirmed_melee(o)
     local op,last=o and o.operation,o and o.lastReceipt
     if not op or op.kind~="melee_start" or not guid(op.actionId) or type(last)~="table" or
@@ -917,6 +931,7 @@ local function on_event(event,current)
             banish.actionId,banish.outcome=event.receipt.action_id,outcome
             banish.refused=(outcome=="failed" or outcome=="not_dispatched") and not payload.reconciliationRequired
         end
+        observe_newer_melee_start(event.receipt)
         local w=state.meleeWithdrawal
         if w and payload.capability=="melee_stop" and w.requestId and guid(event.receipt.action_id) and
            (w.actionId==event.receipt.action_id or payload.policy_request_id==w.requestId or

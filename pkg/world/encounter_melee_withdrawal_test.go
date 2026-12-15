@@ -14,7 +14,7 @@ import (
 // that exact START as a new, distinct press, keeps the original START's result
 // in custody, and never replays it.
 func TestLeaderObjectiveWithdrawsUnconfirmedMeleeStart(t *testing.T) {
-	for _, mode := range []string{"lead_active", "transport_unknown", "lead_canceled", "no_revision", "withdrawal_refused"} {
+	for _, mode := range []string{"lead_active", "transport_unknown", "lead_canceled", "no_revision", "withdrawal_refused", "newer_start"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			target := fallbackGUID(fallbackNPC)
@@ -70,6 +70,36 @@ func TestLeaderObjectiveWithdrawsUnconfirmedMeleeStart(t *testing.T) {
 			stopID, err := p.host.ReserveAction(q)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if mode == "newer_start" {
+				// buddy-actions withdraws only the newest START. A receipt naming
+				// a newer own START (here on this reservation; the policy reads
+				// only its payload) retires the owed STOP instead of pressing a
+				// STOP the client must refuse.
+				newer := map[string]any{"capability": "melee_start", "self_guid": "4", "visit_id": "1", "target_guid": target, "enabled": true,
+					"effect_observed": false, "transport_written": true, "phase": "transport_written", "operation_revision": "4243"}
+				if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: stopID,
+					Outcome: behavior.ActionTransportAccepted, Payload: newer}}); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < 2; i++ {
+					r := p.decide(observeSparseEncounter(t, p, obs))
+					if a := get(r); a != nil && a["capability"] == "melee_stop" {
+						t.Fatal("pressed a STOP naming an older START", a)
+					}
+					if status, _ := r.Output["leadObjective"].(map[string]any); status["phase"] == "waiting_for_melee_withdrawal" {
+						t.Fatal("lead still waits on a superseded withdrawal", status)
+					}
+				}
+				state, err := p.host.State(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := state.Checkpoint["data"].(map[string]any)["commands"].(map[string]any)["data"].(map[string]any)["meleeWithdrawal"].(map[string]any)
+				if w["phase"] != "superseded_by_newer_start" || w["start"].(map[string]any)["action_id"] != fallbackGUID(startID) {
+					t.Fatal("superseded withdrawal lost its record", w)
+				}
+				return
 			}
 			withdrawal := map[string]any{"capability": "melee_stop", "self_guid": "4", "visit_id": "1", "target_guid": target, "enabled": false,
 				"effect_observed": false, "transport_written": true, "phase": "client_withdrawal_written", "expected_start_revision": "4242"}
