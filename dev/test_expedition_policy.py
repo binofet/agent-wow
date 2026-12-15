@@ -273,8 +273,29 @@ class ExpeditionTests(unittest.TestCase):
             self.assertEqual(self.count('buddy-actions.travel_to'), 0)  # Beside the giver: no walk.
             self.assertFalse(runner.data['done'])
 
+    def test_configured_hand_in_also_looks_up_offered_reward_items(self):
+        # Live 14 Dec: a hand-written goal deferred quests 18 and 21 forever with
+        # reward_choice_requires_selection; only auto mode read the templates.
+        self.goal['allow'].append('buddy-trade.lookup_items'); self.goal['params']['lookupRewardItems'] = True
+        self.reward_templates()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
+            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))
+
     def test_auto_member_looks_up_offered_reward_items_and_chooses_by_class(self):
         self.auto_goal()
+        self.reward_templates()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            lookup = next(p for name, p in self.rpc.calls if name == 'buddy-trade.lookup_items')
+            self.assertEqual(sorted(lookup['itemIds']), [80, 6070])
+            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
+            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
+
+    def reward_templates(self):
         self.rpc.choices = [dict(itemId=80, count=1), dict(index=1, itemId=6070, count=1)]
         templates = {80: dict(itemId=80, available=True, name='Shoes', itemClass=4, subclass=1, inventoryType=8, quality=1,
                               itemLevel=5, buyPrice=36, sellPrice=7, armor=7, allowableClass=4294967295,
@@ -292,13 +313,6 @@ class ExpeditionTests(unittest.TestCase):
                 value['self'].update(classKnown=True, classId=4, levelKnown=True, level=2, raceKnown=True, raceId=1)
             return value
         self.rpc.call = fake
-        with host.Store(self.folder) as store:
-            runner = self.runner(store)
-            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
-            lookup = next(p for name, p in self.rpc.calls if name == 'buddy-trade.lookup_items')
-            self.assertEqual(sorted(lookup['itemIds']), [80, 6070])
-            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
-            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
 
     def test_party_pause_holds_after_a_confirmed_pickup_then_resumes(self):
         self.configured_pickup_goal(); self.goal['params']['partyPauseSeconds'] = 30
