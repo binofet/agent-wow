@@ -49,6 +49,20 @@ func (f *flightpathActivationTracker) archiveTransferResult() {
 	})
 }
 
+// supersedeUnconfirmedTransferLocked archives a world_unconfirmed attempt as
+// superseded_unresolved when the current World completion slot does not carry
+// its receipt.
+func (s *Service) supersedeUnconfirmedTransferLocked(ctx context.Context) bool {
+	f := &s.flightpathActivation
+	w, err := s.readWorldSnapshot(ctx)
+	if err != nil || w.SplineCompletion == nil || flightpathTransferRequestMatchesReceipt(f.transferRequest, w.SplineCompletion.TransferAdoption) {
+		return false
+	}
+	f.transferAttempt.Phase = "superseded_unresolved"
+	f.transferResult = s.flightpathObservationLocked()
+	return true
+}
+
 func (s *Service) flightpathTransferReceiptFactsLocked(receipt *worldv1.SplineTransferAdoption) bool {
 	a := s.flightpathActivation.operation
 	if a == nil || receipt == nil || receipt.Revision == 0 || receipt.SelfGuid != a.SelfGuid ||
@@ -241,7 +255,15 @@ func (s *Service) AdoptFlightpathTransfer(ctx context.Context, request *actionsv
 	}
 	if f.transferRequest != nil {
 		if !proto.Equal(f.transferRequest, r) {
-			if f.transferResult == nil || f.transferAttempt.GetPhase() != "not_invoked" && f.transferAttempt.GetPhase() != "adopted" {
+			if f.transferAttempt.GetPhase() == "world_unconfirmed" {
+				// A new distinct request supersedes an adoption whose World
+				// outcome was never observed, once a current World read shows
+				// it did not land. One that landed stays to be consumed by its
+				// own exact request; neither is ever invoked again.
+				if !s.supersedeUnconfirmedTransferLocked(ctx) {
+					return nil, status.Error(codes.Aborted, "retained World transfer adoption landed or is unobservable; consume it with its own request")
+				}
+			} else if phase := f.transferAttempt.GetPhase(); f.transferResult == nil || phase != "not_invoked" && phase != "adopted" && phase != "superseded_unresolved" {
 				return nil, status.Error(codes.Aborted, "another flightpath transfer request is retained")
 			}
 			if f.transferAttempt.GetPhase() == "adopted" && r.VisitId <= f.operation.GetCurrentSegment().GetVisitId() {
