@@ -43,10 +43,17 @@ class Endpoint(expedition_test.Endpoint):
             value = super().call(method, params, timeout)
             # The follower stays behind: visible only until the leader leaves x < 50.
             value['nearbyPlayers'] = [dict(guid='88', present=True)] if self.pose['x'] < self.visible_below else []
+            value['nearbyCreatures'] = copy.deepcopy(getattr(self, 'nearby_creatures', []))
+            value['lootableCorpses'] = copy.deepcopy(getattr(self, 'lootable_corpses', []))
             return value
         if method == 'buddy-actions.encounter_observation':
             self.calls.append((method, copy.deepcopy(params)))
-            return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0)
+            return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0,
+                        targets=copy.deepcopy(getattr(self, 'encounter_targets', {})))
+        if method == 'buddy-loot.state':
+            self.calls.append((method, copy.deepcopy(params)))
+            return copy.deepcopy(getattr(self, 'loot_state',
+                dict(phase='idle', lastCorpseGuid='0', recentItems=[], lastGather={})))
         if method == 'session.policy_state':
             self.calls.append((method, copy.deepcopy(params)))
             assert params == dict(sessionId=self.sid, characterGuid=self.guid)
@@ -205,6 +212,56 @@ class QuestingTests(unittest.TestCase):
 
     def count_calls(self, method):
         return len([m for m, _ in self.rpc.calls if m == method])
+
+    def test_item_objective_leads_area_hostiles_excluding_vendor_and_outside(self):
+        self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
+        creature = lambda guid, entry, x, npcFlags=0: dict(
+            guid=guid, entry=entry, present=True, aliveKnown=True, alive=True,
+            mapKnown=True, mapId=0, positionKnown=True, x=x, y=0, z=5, npcFlags=npcFlags)
+        # Two hostiles in the area (entries 201, 202), a vendor (npcFlags=2), and one out of radius.
+        self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105),
+                                     creature('103', 203, 100, npcFlags=2), creature('104', 204, 200)]
+        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True),
+                                      '102': dict(attackable=True, factionTemplateHostileToSelf=True)}
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual(lead['task'], 'lead_objective')
+            self.assertEqual(lead['entries'], [201, 202])  # Vendor 203 and out-of-radius 204 excluded.
+
+    def test_learned_drop_source_replaces_area_candidates_on_reissue(self):
+        self.goal['params']['objectives'][0]['reissueSeconds'] = 5
+        self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
+        creature = lambda guid, entry, x: dict(
+            guid=guid, entry=entry, present=True, aliveKnown=True, alive=True,
+            mapKnown=True, mapId=0, positionKnown=True, x=x, y=0, z=5, npcFlags=0)
+        self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105)]
+        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True),
+                                      '102': dict(attackable=True, factionTemplateHostileToSelf=True)}
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            self.assertEqual(self.rpc.events[0]['value']['entries'], [201, 202])  # Area candidates first.
+            # A loot from corpse guid '5001' (entry 301) yields the quest item.
+            self.rpc.lootable_corpses = [dict(guid='5001', entry=301)]
+            self.rpc.loot_state = dict(phase='looting', lastCorpseGuid='5001',
+                recentItems=[dict(itemId=50432, count=1)], lastGather={})
+            for _ in range(2): runner.tick()  # learn_drop_sources records the source.
+            self.rpc.lead_phase = 'observed_guardians_defeated_pylon_unverified'
+            runner.data['memory']['stack'][-1]['sentAt'] -= 10
+            self.until(runner, lambda: len(self.rpc.events) == 2)
+            self.assertEqual(self.rpc.events[1]['value']['entries'], [301])  # Learned source only.
+
+    def test_item_objective_with_no_observed_sources_blocks_and_defers(self):
+        self.rpc.journal_targets = [dict(kind='ITEM', targetId=50432, requiredCount=8)]
+        # No nearby creatures, no encounter targets, no learned drops.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:7'), limit=40)
+            self.assertEqual(self.rpc.events, [])  # No lead was sent.
+            deferred = runner.data['memory']['deferredQuests']['quest_objective:7']
+            self.assertEqual(deferred['reason'], 'objective_sources_unobserved')
 
     def test_ended_lead_is_reissued_with_a_new_id(self):
         self.goal['params']['objectives'][0]['reissueSeconds'] = 5
