@@ -37,7 +37,7 @@ class Endpoint(expedition_test.Endpoint):
                 targets=copy.deepcopy(targets))])
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
-            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid,
+            return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=getattr(self, 'leader', None) or self.guid,
                 members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]))
         if method == 'buddy-world.snapshot':
             value = super().call(method, params, timeout)
@@ -174,6 +174,34 @@ class QuestingTests(unittest.TestCase):
             second = self.rpc.events[2]['value']
             self.assertEqual((second['task'], second['anchor']), ('lead_objective', dict(x=200, y=0, z=5)))
             self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (200, 0))
+
+    def test_member_waiting_for_a_leader_gives_its_movement_hold_back(self):
+        # Review of #771: a member's objective waiting in not_party_leader must not hold movement.
+        self.rpc.leader = '88'
+        self.goal['params']['holdMovementWhileBusy'] = True  # The bundle goal already allows and selects the hold.
+        rpc, hold, base_actions, base_call = self.rpc, {}, self.rpc.actions, self.rpc.call
+        def actions():
+            value = base_actions()
+            value['movementOwner'] = dict(active=True, owner='expedition_member_work', remainingMs=30000) if hold.get('token') else {}
+            return value
+        def call(method, params, timeout=5):
+            if method == 'buddy-actions.acquire_movement':
+                rpc.calls.append((method, copy.deepcopy(params))); hold['token'] = 't1'
+                return dict(token='t1', state=actions())
+            if method == 'buddy-actions.release_movement':
+                rpc.calls.append((method, copy.deepcopy(params))); hold['token'] = None
+                return actions()
+            return base_call(method, params, timeout)
+        rpc.actions, rpc.call = actions, call
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (100, 0), limit=40)
+            self.assertGreaterEqual(self.count_calls('buddy-actions.acquire_movement'), 1)  # Held while travelling.
+            self.until(runner, lambda: runner.data['phase'] == 'not_party_leader' and not hold.get('token'), limit=20)
+            taken = self.count_calls('buddy-actions.acquire_movement')
+            for _ in range(5): runner.tick()
+            self.assertEqual(self.count_calls('buddy-actions.acquire_movement'), taken)  # Not re-taken while it waits.
+            self.assertEqual(self.rpc.events, [])
 
     def count_calls(self, method):
         return len([m for m, _ in self.rpc.calls if m == method])
