@@ -295,7 +295,8 @@ local function settle_saved_ready_approach(o)
 end
 
 -- A lead's START that the realm never confirmed (Go settles it as
--- outcome_unconfirmed_no_retry) leaves the client's encounter melee owning
+-- outcome_unconfirmed_no_retry), or whose own write was uncertain
+-- (UNKNOWN, transport_unconfirmed_no_retry), leaves the client's encounter melee owning
 -- the body until a realm STOP arrives. Keep that START's result in custody,
 -- never replay it, and owe the documented withdrawal: one distinct STOP press
 -- naming its revision (buddy-actions.melee {stop:true, expectedStartRevision}).
@@ -303,8 +304,9 @@ end
 local MELEE_WITHDRAWAL_PRESSES=3
 local function unconfirmed_melee_start(receipt)
     local p=type(receipt)=="table" and receipt.payload
-    return type(p)=="table" and receipt.outcome=="settled_unverified" and p.capability=="melee_start" and
-        p.phase=="outcome_unconfirmed_no_retry" and p.transport_written==true and p.reconciliationRequired~=true
+    if type(p)~="table" or p.capability~="melee_start" or p.enabled~=true or p.reconciliationRequired==true then return false end
+    return receipt.outcome=="settled_unverified" and p.phase=="outcome_unconfirmed_no_retry" and p.transport_written==true or
+        receipt.outcome=="unknown" and p.phase=="transport_unconfirmed_no_retry" and p.transport_written~=true
 end
 local function owe_melee_withdrawal(o,op,receipt)
     local p=receipt.payload
@@ -946,6 +948,10 @@ local function on_event(event,current)
             op.actionId=event.receipt.action_id
             o.lastReceipt=event.receipt
             if outcome=="unknown" and op.kind=="approach_target" then op.unknown=event.receipt end
+            if op.kind=="melee_start" and outcome=="unknown" and unconfirmed_melee_start(event.receipt) then
+                -- The UNKNOWN START stays in the withdrawal's custody; never replayed.
+                owe_melee_withdrawal(o,op,event.receipt)
+            end
             if o.pullSpellId and op.kind=="approach_target" and not payload.grpc_status and not payload.reconciliationRequired and
                outcome=="settled_unverified" and
                (payload.phase=="transport_written" and payload.transport_written==true or

@@ -20,6 +20,9 @@ type policyMelee struct {
 	visit         uint64
 	stop          bool
 	startRevision uint64
+	// operationRevision is the client's revision for this START, recorded
+	// when it is written so every receipt can name it in a later withdrawal.
+	operationRevision uint64
 }
 
 func (p *SessionPolicy) resolveMelee(action map[string]any, capability string) (PolicyDispatch, error) {
@@ -66,6 +69,12 @@ func (op *policySpell) meleePayload(phase string, written, observed bool) map[st
 	if op.melee.startRevision != 0 {
 		result["expected_start_revision"] = strconv.FormatUint(op.melee.startRevision, 10)
 	}
+	// Lua names this START in a later withdrawal STOP
+	// (buddy-actions.melee expected_start_revision), also when its own
+	// write was uncertain.
+	if !op.melee.stop && op.melee.operationRevision != 0 {
+		result["operation_revision"] = strconv.FormatUint(op.melee.operationRevision, 10)
+	}
 	return result
 }
 
@@ -92,8 +101,6 @@ func (op *policySpell) decodeMeleeEffect(body []byte) (behavior.ActionOutcome, m
 		return "", nil, nil
 	}
 	payload := op.meleePayload(native.GetPhase(), native.GetTransportWritten(), outcome == behavior.ActionConfirmed)
-	// Report the client's revision for this START so Lua can name it in a
-	// later withdrawal STOP (buddy-actions.melee expected_start_revision).
 	if !melee.stop && native.GetOperationRevision() != 0 {
 		payload["operation_revision"] = strconv.FormatUint(native.GetOperationRevision(), 10)
 	}

@@ -14,7 +14,7 @@ import (
 // that exact START as a new, distinct press, keeps the original START's result
 // in custody, and never replays it.
 func TestLeaderObjectiveWithdrawsUnconfirmedMeleeStart(t *testing.T) {
-	for _, mode := range []string{"lead_active", "lead_canceled", "no_revision", "withdrawal_refused"} {
+	for _, mode := range []string{"lead_active", "transport_unknown", "lead_canceled", "no_revision", "withdrawal_refused"} {
 		t.Run(mode, func(t *testing.T) {
 			p, obs := leadObjectiveFixture(t, fallbackSelf)
 			target := fallbackGUID(fallbackNPC)
@@ -40,8 +40,14 @@ func TestLeaderObjectiveWithdrawsUnconfirmedMeleeStart(t *testing.T) {
 			if mode != "no_revision" {
 				start["operation_revision"] = "4242"
 			}
+			startOutcome := behavior.ActionSettledUnverified
+			if mode == "transport_unknown" {
+				// The START's own write was uncertain: UNKNOWN, never replayed.
+				start["transport_written"], start["phase"] = false, "transport_unconfirmed_no_retry"
+				startOutcome = behavior.ActionUnknown
+			}
 			if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: startID,
-				Outcome: behavior.ActionSettledUnverified, Payload: start}}); err != nil {
+				Outcome: startOutcome, Payload: start}}); err != nil {
 				t.Fatal(err)
 			}
 			if mode == "no_revision" {

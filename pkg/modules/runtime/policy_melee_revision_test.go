@@ -23,6 +23,12 @@ func TestMeleeStartReceiptReportsOperationRevision(t *testing.T) {
 			t.Fatalf("%s: outcome %q payload %v err %v", phase, outcome, payload, err)
 		}
 	}
+	// A START whose own write was uncertain gets no native effect receipt;
+	// its transport receipt names the revision recorded at the write.
+	uncertain := &policySpell{capability: "melee_start", target: 77, melee: &policyMelee{self: 5, visit: 9, operationRevision: 4243}}
+	if p := uncertain.payload("transport_unconfirmed_no_retry", false, false, false); p["operation_revision"] != "4243" || p["transport_written"] != false {
+		t.Fatal("uncertain START receipt lacks its revision", p)
+	}
 	stop := &policySpell{capability: "melee_stop", target: 77, melee: &policyMelee{self: 5, visit: 9, stop: true}}
 	body, _ := proto.Marshal(&actionsv1.MeleeOperation{SelfGuid: 5, TargetGuid: 77, VisitId: 9,
 		Phase: "confirmed_attack_stop", TransportWritten: true, OperationRevision: 4242})
