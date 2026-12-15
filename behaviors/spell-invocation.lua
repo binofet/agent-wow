@@ -255,7 +255,7 @@ local function required(task,obs)
     return r.channeled==true or (r.castTimeMs or spell.castTimeMs or 0)>0
 end
 local function status(task)
-    return {id=task.id,spellId=task.spellId,phase=task.phase,cancelRequested=task.cancelRequested,
+    return {id=task.id,spellId=task.spellId,phase=task.phase,cancelRequested=task.cancelRequested,ownPoseEstimated=task.ownPoseEstimated,
         receipt=copy(task.receipt),issued=task.issued,actionId=task.actionId,preparation=task.preparation and {phase=task.preparation.phase,
         owner=task.preparation.owner,receipt=copy(task.preparation.receipt)}}
 end
@@ -283,12 +283,60 @@ function M.propose(frame,obs,sequence,geometry)
         if (obs.navigation or {}).motionUnconfirmed==true then
             task.phase="positioning_motion_unconfirmed";return nil,status(task)
         end
-        if now>=task.positionDeadline and stopped(obs) then
+    end
+    -- The limit bounds getting into position. Position is evaluated first, so
+    -- a body that is in range, in sight and facing goes on to the hold and the
+    -- cast however long it took to get there (DMW 15 Dec 05:28: in_position,
+    -- then positioning_timeout).
+    local function position_ready()
+        local target=task.targets and task.targets.objectGuid
+        local spell=(obs.spells or {})[tostring(task.spellId)]
+        local unit=target and ((obs.targets or {})[target] or (obs.players or {})[target])
+        if not geometry or not geometry.movement or obs.hostTargetRangeBandSupported~=true then
+            task.phase="positioning_unsupported";return nil,false
+        end
+        if not task.targets or task.targets.mask~=2 or not id(target) or target==obs.selfGuid or
+           not unit or unit.guid~=target or unit.present~=true or unit.mapKnown~=true or unit.mapId~=obs.mapId or
+           unit.positionKnown~=true or unit.positionInferred==true or unit.positionEstimated==true or
+           not self or self.mapKnown~=true or self.mapId~=obs.mapId or self.positionKnown~=true or
+           self.positionInferred==true or self.positionEstimated==true and not stopped(obs) or
+           not number(self.orientation or 0) then
+            task.phase="positioning_target_facts_unavailable";return nil,false
+        end
+        -- The server never echoes the body's own movement: after any walk its
+        -- pose is the one this client wrote (positionEstimated). While the
+        -- body is observed stopped, with no unconfirmed movement write and
+        -- client control held (the host drops the estimate otherwise), that
+        -- pose is the client's own authority. Report that it was used.
+        task.ownPoseEstimated=self.positionEstimated==true or nil
+        if not spell or spell.known~=true or spell.metadataKnown~=true or not number(spell.maxRange) or spell.maxRange<=0 then
+            task.phase="positioning_spell_range_unavailable";return nil,false
+        end
+        local options={minRangeYards=math.max(position.minRangeYards,spell.minRange or 0),
+            rangeYards=math.min(position.maxRangeYards,spell.maxRange),requireLos=true,requireFacing=true}
+        if geometry.ranged then options=geometry.ranged(obs,target,options) end
+        if not options or options.rangeYards<=options.minRangeYards then
+            task.phase="positioning_safe_range_unavailable";return nil,false
+        end
+        local step=geometry.movement.decide(obs,sequence,target,options)
+        task.phase=step.phase
+        return step.action,step.ready==true
+    end
+    -- Evaluated at most once per decision, and only where needed: approach
+    -- steps keep per-sequence stall state (encounter-movement recovery).
+    local positioned
+    local function in_position()
+        if not positioned then positioned={position_ready()} end
+        return positioned[2],positioned[1]
+    end
+    if position and now>=task.positionDeadline and not in_position() then
+        if stopped(obs) then
             finish("positioning_timeout");return nil,copy(state.last)
-        elseif now>=task.positionDeadline and (not self or self.movementKnown~=true) then
+        elseif not self or self.movementKnown~=true then
             task.phase="positioning_timeout_waiting_for_stationary_facts";return nil,status(task)
         end
     end
+    local approaching=false
     if required(task,obs) then
         local prep=task.preparation
         if not prep then prep={owner="spell:"..task.id};task.preparation=prep end
@@ -308,9 +356,15 @@ function M.propose(frame,obs,sequence,geometry)
         if (obs.navigation or {}).motionUnconfirmed==true then
             prep.phase="movement_outcome_unconfirmed";return nil,status(task)
         end
+        -- While this task holds its own lease and its positioning deadline has
+        -- not passed, the body moving is the task's own approach: stopping it
+        -- would undo each approach step (DMW 15 Dec 05:16). The stationary
+        -- checks run as usual once the body is in position.
+        approaching=position and prep.token and owner.active==true and owner.owner==prep.owner and
+            number(task.positionDeadline) and now<task.positionDeadline and not in_position()
         -- STOP may be needed before acquisition because bounded body input can
         -- still own the writer. The exact self target needs no enemy/route.
-        if self and self.movementKnown==true and self.moving==true then
+        if not approaching and self and self.movementKnown==true and self.moving==true then
             local a={capability="stop_movement",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
                 visitId=obs.visitId,observationSequence=sequence,targetGuid=obs.selfGuid,rangeYards=0}
             proposed_preparation={action=a,prep=prep,sequence=sequence,now=now}
@@ -321,7 +375,7 @@ function M.propose(frame,obs,sequence,geometry)
             prep.phase="acquiring_stationary_cast_movement"
             return prepare_action(task,obs,sequence,now,"acquire"),status(task)
         end
-        if not stopped(obs) or sequence==prep.afterSequence then
+        if not approaching and (not stopped(obs) or sequence==prep.afterSequence) then
             prep.phase="waiting_for_observed_stationary_body";return nil,status(task)
         end
         if (tonumber(owner.remainingMs) or 0)<=M.preparation.renew_below_ms then
@@ -331,31 +385,8 @@ function M.propose(frame,obs,sequence,geometry)
         prep.phase="stationary_cast_ready"
     end
     if position then
-        local target=task.targets and task.targets.objectGuid
-        local spell=(obs.spells or {})[tostring(task.spellId)]
-        local unit=target and ((obs.targets or {})[target] or (obs.players or {})[target])
-        if not geometry or not geometry.movement or obs.hostTargetRangeBandSupported~=true then
-            task.phase="positioning_unsupported";return nil,status(task)
-        end
-        if not task.targets or task.targets.mask~=2 or not id(target) or target==obs.selfGuid or
-           not unit or unit.guid~=target or unit.present~=true or unit.mapKnown~=true or unit.mapId~=obs.mapId or
-           unit.positionKnown~=true or unit.positionInferred==true or unit.positionEstimated==true or
-           not self or self.mapKnown~=true or self.mapId~=obs.mapId or self.positionKnown~=true or
-           self.positionInferred==true or self.positionEstimated==true or not number(self.orientation or 0) then
-            task.phase="positioning_target_facts_unavailable";return nil,status(task)
-        end
-        if not spell or spell.known~=true or spell.metadataKnown~=true or not number(spell.maxRange) or spell.maxRange<=0 then
-            task.phase="positioning_spell_range_unavailable";return nil,status(task)
-        end
-        local options={minRangeYards=math.max(position.minRangeYards,spell.minRange or 0),
-            rangeYards=math.min(position.maxRangeYards,spell.maxRange),requireLos=true,requireFacing=true}
-        if geometry.ranged then options=geometry.ranged(obs,target,options) end
-        if not options or options.rangeYards<=options.minRangeYards then
-            task.phase="positioning_safe_range_unavailable";return nil,status(task)
-        end
-        local step=geometry.movement.decide(obs,sequence,target,options)
-        task.phase=step.phase
-        if not step.ready then return step.action,status(task) end
+        local ready,action=in_position()
+        if not ready then return action,status(task) end
     end
     proposed={capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
         visitId=obs.visitId,spellId=task.spellId,observationSequence=sequence,
@@ -535,6 +566,7 @@ local function valid_task(task)
        (task.requestId==nil or task.requestId=="spell:cast:"..task.id) and
        (task.issued==nil or type(task.issued)=="boolean") and
        (task.positionDeadline==nil or number(task.positionDeadline)) and
+       (task.ownPoseEstimated==nil or task.ownPoseEstimated==true) and
        (task.requirements==nil or type(task.requirements)=="table" and positioning(task.requirements.position))
 end
 function M.import_state(checkpoint)

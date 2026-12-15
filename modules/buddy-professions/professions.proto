@@ -84,6 +84,9 @@ message Operation {
   uint32 source_bag = 44;
   uint32 source_slot = 45;
   bool input_consumed_observed = 46;
+  // A later attempt superseded this one while its outcome or cleanup was
+  // unobserved. Its facts stay as recorded; it is never replayed.
+  bool superseded = 47;
 }
 message SkinningTarget {
   // Public actual cached corpse; never a static spawn or navigation target.
