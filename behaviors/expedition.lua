@@ -658,6 +658,23 @@ end
 -- person does on the way past; when the leader moves on, it follows instead
 -- of staying behind to re-read givers. Solo bodies and the leader are free.
 -- params.leaderNearYards tunes the distance (default 45, bounded 10..200).
+-- Quest-giver marks (buddy-quests.query_giver_statuses): like a player
+-- looking for a "!" or "?", read only givers whose latest mark offers a quest
+-- or a reward. A goal opts in with params.giverMarks=true (and must then allow
+-- the method); without it, or before any full list, every giver whose offers
+-- may have changed is read as before.
+local GIVER_MARKS_METHOD="buddy-quests.query_giver_statuses"
+local GIVER_WANTED={available=true,available_rep=true,reward=true,reward2=true,reward_rep=true}
+local GIVER_MARKS_REQUERY_SECONDS=30
+local function giver_marks_allowed(context)
+    return (context.state.goal.params or {}).giverMarks==true
+end
+local function giver_marks(q)
+    local summary=q.giverStatusesSummary
+    if type(summary)~="table" or number(summary.multipleResponses)<=0 then return nil end
+    return type(q.giverStatuses)=="table" and q.giverStatuses or {}
+end
+
 local function leader_near(context)
     local yards=number(context.state.goal.params.leaderNearYards)
     if yards<=0 then yards=45 end
@@ -879,12 +896,40 @@ handlers.journal_sync=function(context,frame)
         local best,bestDistance
         local p=position(context)
         local yards=near_limit(context)
+        if giver_marks_allowed(context) then
+            -- Ask again when the log or level changed, or when a giver in reach
+            -- is missing from the last list (it may have come into view since).
+            local asked=context.memory.giverMarks
+            local marks=giver_marks(q)
+            local unseen=false
+            for _,near in ipairs(q.nearby or {}) do
+                local npc=near.creature or {}
+                if marks and p and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
+                   and not marks[tostring(npc.guid)] then unseen=true end
+            end
+            local due=not asked or asked.pending or not equal(asked.revision,q.questLogRevision)
+                or number(asked.level)~=self_level(context)
+                or ((unseen or not marks) and number(context.state.now)-number(asked.at)>=GIVER_MARKS_REQUERY_SECONDS)
+            if due then
+                local requestId=asked and asked.pending or ("giver-marks-"..tostring(math.floor(number(context.state.now)*1000)))
+                context.memory.giverMarks={revision=(asked or {}).revision,level=(asked or {}).level,at=(asked or {}).at,pending=requestId}
+                local reply,out=tasks.call(context,frame,GIVER_MARKS_METHOD,
+                    {sessionId=context.state.body.sessionId,requestId=requestId},"querying_giver_marks")
+                if out then return out end
+                context.memory.giverMarks={revision=q.questLogRevision,level=self_level(context),at=context.state.now,
+                    failure=type(reply)=="table" and type(reply.receipt)=="table" and reply.receipt.failure or nil}
+                return tasks.await(context,"giver_marks_read")
+            end
+        end
+        local marks=giver_marks_allowed(context) and giver_marks(q)
         for _,near in ipairs(q.nearby or {}) do
             local npc=near.creature or {}
             local seen=(context.memory.browsed or {})[tostring(npc.guid)]
             -- A giver's offers change with this body's quest log or level, not with
             -- time: re-reading on a timer kept members at givers while the leader left.
             local stale=not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(context)
+            local mark=marks and marks[tostring(npc.guid)]
+            if marks and not (mark and GIVER_WANTED[mark.statusName]) then stale=false end
             if p and stale and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
                and (not best or distance(p,npc)<bestDistance) then
                 best,bestDistance=npc,distance(p,npc)

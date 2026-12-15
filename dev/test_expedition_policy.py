@@ -401,6 +401,41 @@ class ExpeditionTests(unittest.TestCase):
             self.assertEqual(deferred()['reason'], 'reward_rejected:server_offered_reward_again')
             self.assertEqual(self.count('buddy-quests.claim_reward'), 1)  # No replay of the refused press.
 
+    def with_giver_marks(self, mark):
+        # PR 821's buddy-quests.query_giver_statuses: a full list replaces the marks.
+        self.goal['allow'].append('buddy-quests.query_giver_statuses')
+        self.goal['params']['giverMarks'] = True
+        self.goal['observations']['quests']['select'] += ['giverStatuses', 'giverStatusesSummary']
+        marks = {'name': mark}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            if method == 'buddy-quests.query_giver_statuses':
+                self.rpc.calls.append((method, copy.deepcopy(params)))
+                assert params['sessionId'] == self.rpc.sid and params['requestId']
+                self.rpc.quest['giverStatuses'] = {self.rpc.npc: dict(status=0, statusName=marks['name'], source='status_multiple')}
+                self.rpc.quest['giverStatusesSummary'] = dict(revision='1', known=1, multipleResponses='1')
+                return dict(transportWritten=True, serverResponseReceived=True, receipt=dict(requestId=params['requestId'],
+                    transportWritten=True, responseReceived=True), summary=self.rpc.quest['giverStatusesSummary'])
+            return call(method, params, timeout)
+        self.rpc.call = fake
+        return marks
+
+    def test_auto_member_reads_only_a_giver_whose_mark_offers_something(self):
+        # Live 15 Dec: after a restart or level-up each body walked to all 12
+        # Northshire givers (15 minutes). With quest-giver marks it reads only
+        # a giver showing a quest or a reward, as a player looks for "!" and "?".
+        self.auto_goal()
+        marks = self.with_giver_marks('incomplete')
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            for _ in range(12): runner.tick()
+            self.assertEqual(self.count('buddy-quests.query_giver_statuses'), 1)  # Log and level unchanged: one ask.
+            self.assertEqual(self.count('buddy-quests.offer'), 0)
+            marks['name'] = 'reward'
+            self.rpc.quest['questLogRevision'] = '2'  # The log changed: ask again.
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            self.assertEqual(self.count('buddy-quests.query_giver_statuses'), 2)
+
     def test_configured_hand_in_also_looks_up_offered_reward_items(self):
         # Live 14 Dec: a hand-written goal deferred quests 18 and 21 forever with
         # reward_choice_requires_selection; only auto mode read the templates.

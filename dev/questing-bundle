@@ -27,11 +27,14 @@ def goal(goal_id, params):
     # An empty filter would read the whole rewarded set every tick; a goal with
     # no targets (autoQuests) learns availability from the givers' offers.
     params.setdefault('queryCompletedQuests', bool(targets))
+    # Quest-giver marks need a client with buddy-quests.query_giver_statuses
+    # (PR 821); a goal turns them on with giverMarks=true.
+    params.setdefault('giverMarks', False)
     params.setdefault('lookupRewardItems', True)  # goal() always admits buddy-trade.lookup_items (#777).
     value = dict(id=goal_id, kind='journal_sync', params=params,
         allow=['buddy-actions.status', 'buddy-world.snapshot', 'buddy-quests.state', 'buddy-quests.discover',
                'buddy-quests.turn_in', 'buddy-quests.claim_reward', 'buddy-quests.offer', 'buddy-quests.accept',
-               'buddy-quests.completed_quests', 'buddy-quests.query_completed_quests',
+               'buddy-quests.completed_quests', 'buddy-quests.query_completed_quests', 'buddy-quests.query_giver_statuses',
                'buddy-quests.journal', 'buddy-actions.acquire_interaction', 'buddy-actions.travel_to',
                'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
                'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state',
@@ -46,7 +49,7 @@ def goal(goal_id, params):
                 'movementOwner']),
             quests=dict(method='buddy-quests.state', params={}, select=['sessionId', 'questLogKnown', 'questLogRevision',
                 'questLog', 'nearby', 'turnInOffer', 'lastReward', 'offer', 'lastAcceptance', 'actionInFlight',
-                'sharedQuestsEnabled', 'pendingShare', 'lastSharedAcceptance']),
+                'sharedQuestsEnabled', 'pendingShare', 'lastSharedAcceptance', 'giverStatuses', 'giverStatusesSummary']),
             completed=dict(method='buddy-quests.completed_quests', params={'questIds': targets},
                 select=['sessionId', 'summary', 'questIds']),
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
