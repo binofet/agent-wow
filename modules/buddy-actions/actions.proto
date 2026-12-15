@@ -1269,6 +1269,12 @@ message EncounterCreature {
   optional uint32 mount_display_id = 47;
   optional float scale = 48;
   optional uint32 unit_bytes_1 = 49;
+  // Directional friendliness in the same two FactionTemplate.dbc rows: the NPC's
+  // row names the body's faction or group as friendly. With hostile false and
+  // friendly false the template is neutral (for example a Northshire wolf);
+  // attackable alone cannot tell neutral from friendly. Absent when either row
+  // is unknown. Not reputation, AI behavior or a future attack.
+  optional bool faction_template_friendly_to_self = 50;
 }
 message EncounterFlightmaster {
   bool stationary_position_known = 1;
@@ -1389,23 +1395,29 @@ message EncounterSupport {
   repeated PlayerAuras player_auras = 4;
   map<uint32, EncounterSpell> aura_spells = 5;
   ControlRecoveryObservation control_recovery = 6;
+  repeated EquippedUseItem equipped_use_items = 7;
 }
-// Enumerated mechanical choices, not a selected fear-break policy.
+// Observed loss-of-control facts. Lua selects any break (class-registry
+// control_break); nothing here lists, ranks or readies a break.
 message ControlRecoveryObservation {
+  reserved 4, 5;
+  reserved "options", "attempted_aura_revisions";
   bool fleeing_known = 1;
   bool fleeing = 2;
   repeated ObservedAura fear_auras = 3;
-  repeated ControlBreakOption options = 4;
-  repeated uint64 attempted_aura_revisions = 5;
 }
-message ControlBreakOption {
-  uint32 spell_id = 1;
+// One on-use spell of an item equipped on this body, from the observed slot
+// and the pinned item template. Facts only: Lua decides whether to press it
+// (break_control with item_guid and item_slot). available reports only that no
+// locally tracked cooldown covers the use; the realm resolves the press.
+message EquippedUseItem {
+  uint32 slot = 1;
   uint64 item_guid = 2;
-  uint32 item_slot = 3;
-  bool ready = 4;
+  uint32 entry = 3;
+  uint32 spell_id = 4;
   uint32 cooldown_ms = 5;
   uint32 category_cooldown_ms = 6;
-  uint32 rank = 7;
+  bool available = 7;
 }
 message BreakControlRequest {
   string session_id = 1;

@@ -307,6 +307,53 @@ class ExpeditionTests(unittest.TestCase):
         # One quest-list read: 701 is in the own log and ends here (icon 4); 702 is offered (icon 2).
         self.rpc.offer_quests = [dict(questId=701, icon=4, available=False), dict(questId=702, icon=2, available=True)]
 
+    def test_leader_near_distance_is_a_goal_parameter(self):
+        self.member_with_leader_at(150)  # 140 yards: beyond the default 45.
+        self.goal['params']['leaderNearYards'] = 200
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def test_auto_member_reads_givers_only_while_its_leader_is_near(self):
+        # Live 14 Dec: members kept re-reading abbey givers 130 yards behind
+        # their leader, holding movement instead of following.
+        leader = self.member_with_leader_at(300)
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.count('buddy-quests.offer'), 0)  # Leader 290 yards off: follow, don't read.
+            leader['x'] = 20
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def test_a_follower_finds_its_leader_as_its_follow_owner(self):
+        # Live 14 Dec: buddy-world reports a follower's leader as world.owner,
+        # never in nearbyPlayers; the members read no giver at all.
+        leader = self.member_with_leader_at(20)
+        leader['as'] = 'owner'
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def member_with_leader_at(self, x):
+        self.auto_goal()
+        self.goal['allow'].append('buddy-party.state')
+        self.goal['observations']['party'] = dict(method='buddy-party.state', params={}, select=['sessionId', 'group'])
+        self.goal['observations']['world']['select'] = ['self', 'owner', 'nearbyPlayers']
+        leader = {'x': x, 'as': 'nearbyPlayers'}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            if method == 'buddy-party.state':
+                return dict(sessionId=self.rpc.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid='88',
+                    members=[dict(guid='88', online=True), dict(guid=self.rpc.guid, self=True, online=True)]))
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                row = dict(guid='88', present=True, positionKnown=True, x=leader['x'], y=0, z=5)
+                if leader['as'] == 'owner': value['owner'], value['nearbyPlayers'] = row, []
+                else: value['nearbyPlayers'] = [row]
+            return value
+        self.rpc.call = fake
+        return leader
+
     def test_auto_member_reads_nearby_giver_hands_in_then_accepts_like_a_player(self):
         self.auto_goal()
         with host.Store(self.folder) as store:
@@ -323,8 +370,29 @@ class ExpeditionTests(unittest.TestCase):
             self.assertEqual(self.count('buddy-actions.travel_to'), 0)  # Beside the giver: no walk.
             self.assertFalse(runner.data['done'])
 
+    def test_configured_hand_in_also_looks_up_offered_reward_items(self):
+        # Live 14 Dec: a hand-written goal deferred quests 18 and 21 forever with
+        # reward_choice_requires_selection; only auto mode read the templates.
+        self.goal['allow'].append('buddy-trade.lookup_items'); self.goal['params']['lookupRewardItems'] = True
+        self.reward_templates()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
+            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))
+
     def test_auto_member_looks_up_offered_reward_items_and_chooses_by_class(self):
         self.auto_goal()
+        self.reward_templates()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
+            lookup = next(p for name, p in self.rpc.calls if name == 'buddy-trade.lookup_items')
+            self.assertEqual(sorted(lookup['itemIds']), [80, 6070])
+            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
+            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
+
+    def reward_templates(self):
         self.rpc.choices = [dict(itemId=80, count=1), dict(index=1, itemId=6070, count=1)]
         templates = {80: dict(itemId=80, available=True, name='Shoes', itemClass=4, subclass=1, inventoryType=8, quality=1,
                               itemLevel=5, buyPrice=36, sellPrice=7, armor=7, allowableClass=4294967295,
@@ -342,13 +410,6 @@ class ExpeditionTests(unittest.TestCase):
                 value['self'].update(classKnown=True, classId=4, levelKnown=True, level=2, raceKnown=True, raceId=1)
             return value
         self.rpc.call = fake
-        with host.Store(self.folder) as store:
-            runner = self.runner(store)
-            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=24)
-            lookup = next(p for name, p in self.rpc.calls if name == 'buddy-trade.lookup_items')
-            self.assertEqual(sorted(lookup['itemIds']), [80, 6070])
-            claim = next(p for name, p in self.rpc.calls if name == 'buddy-quests.claim_reward')
-            self.assertEqual((claim['expectedItemId'], claim['choiceIndex']), (6070, 1))  # Rogue: leather bracers.
 
     def test_party_pause_holds_after_a_confirmed_pickup_then_resumes(self):
         self.configured_pickup_goal(); self.goal['params']['partyPauseSeconds'] = 30
@@ -556,6 +617,63 @@ class ExpeditionTests(unittest.TestCase):
             self.assertNotIn('health',runner.data['memory']);self.assertFalse(runner.data['pending'])
             self.assertNotIn('701',runner.data['memory'].get('completed',{}))
             self.assertEqual(self.count('buddy-actions.travel_to'),0)
+
+    OFF_GROUND=('rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = complete recovery corridor: '
+                'destination: sample is outside ground polygon')
+
+    def test_an_off_ground_giver_spot_is_reached_from_ground_beside_it(self):
+        # Live 14 Dec: the Northshire class trainers' quest-map spot lies just
+        # off the ground polygon; two members circled other givers for 20 min.
+        self.rpc.giver_x=40;self.rpc.discover();self.goal['params']['handIns'][0]['x']=40
+        original=self.rpc.call
+        def call(method,params,timeout=5):
+            if method=='buddy-actions.plan_route_leg' and params['x']==40 and params.get('y',0)==0:
+                self.rpc.calls.append((method,copy.deepcopy(params)))
+                raise host.Error(self.OFF_GROUND)
+            if method=='buddy-actions.plan_route_leg':
+                # The walkable ground beside the giver sits higher than its
+                # recorded spot (live: 1-2 yd), so the ring point is >3 yd away in 3D.
+                params=dict(params,z=params.get('z',0)+2.5)
+            return original(method,params,timeout)
+        self.rpc.call=call
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:self.count('buddy-quests.turn_in')==1,limit=40)
+            plans=[(p['x'],p.get('y',0)) for name,p in self.rpc.calls if name=='buddy-actions.plan_route_leg']
+            self.assertEqual(plans[0],(40,0))
+            # Ground beside the giver, nearest the approach side first, inside the 3-yard arrival.
+            self.assertAlmostEqual(plans[1][0],38);self.assertAlmostEqual(plans[1][1],0)
+            self.assertLessEqual(abs(self.rpc.pose['x']-40),3)
+
+    def test_auto_member_hands_in_at_an_off_ground_giver(self):
+        # Live 14 Dec: Tobin read Jorik's list with 3102 complete beside him
+        # (ground 1-2 yd above the recorded spot) and never handed it in.
+        self.auto_goal();self.goal['params']['nearbyGiverYards']=60
+        self.rpc.offer_quests=[dict(questId=701, icon=4)]
+        self.rpc.giver_x=40;self.rpc.discover()
+        original=self.rpc.call
+        def call(method,params,timeout=5):
+            if method=='buddy-actions.plan_route_leg' and params['x']==40 and params.get('y',0)==0:
+                self.rpc.calls.append((method,copy.deepcopy(params)))
+                raise host.Error(self.OFF_GROUND)
+            if method=='buddy-actions.plan_route_leg':
+                params=dict(params,z=params.get('z',0)+2.5)
+            return original(method,params,timeout)
+        self.rpc.call=call
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:self.count('buddy-quests.turn_in')==1,limit=60)
+            self.assertEqual(next(p for name,p in self.rpc.calls if name=='buddy-quests.turn_in')['questId'],701)
+
+    def test_an_off_ground_spot_with_no_ground_nearby_blocks_after_the_ring(self):
+        self.rpc.giver_x=40;self.rpc.discover();self.goal['params']['handIns'][0]['x']=40
+        self.rpc.plan_error=self.OFF_GROUND
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:runner.data['phase']=='waiting_for_deferred_quests',limit=40)
+            self.assertEqual(self.count('buddy-actions.plan_route_leg'),9)
+            self.assertEqual(self.count('buddy-actions.travel_to'),0)
+            self.assertFalse(runner.data['pending'])
 
     def test_running_mira_policy_shortens_only_definite_rejected_route_query(self):
         self.source=ROOT/'data/tasks/expedition/4/policy.lua'

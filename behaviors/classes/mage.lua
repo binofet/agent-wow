@@ -21,4 +21,12 @@ function M.buff_group(s,helpers)
  if s.familySet==3 and helpers.has((s.familyFlags or {})[1],302252032) then return 1 end
 end
 M.controls={polymorph={planned=true,automatic=true,behind=false}}
+-- Loss-of-control breaks, in order (the shared class registry selects them).
+-- Blink removes stuns and roots. Ice Block is the five-minute answer to a
+-- long stun, fear or charm (major: see class-registry); set enabled=false
+-- to keep it for other uses.
+M.control_breaks={
+ {family=1953,breaks={stun=true,root=true}},
+ {family=45438,breaks={stun=true,fear=true,confuse=true,charm=true,control_lost=true},major=true,enabled=true},
+}
 return M
