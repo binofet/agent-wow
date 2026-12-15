@@ -62,6 +62,14 @@ def current(rpc, who):
     return world, actions, party
 
 
+def require_alive(world, reason):
+    # The realm releases an unreleased dead body to the graveyard when it logs
+    # out (AzerothCore WorldSession::LogoutPlayer). This logout/summon path is
+    # only for a living stuck companion; dead ones use in-instance GM recovery.
+    own = world.get("self") or {}
+    require(own.get("aliveKnown") is True and own.get("alive") is True, reason)
+
+
 def player(world, guid):
     for row in [world.get("self") or {}, world.get("owner") or {}, *world.get("nearbyPlayers", [])]:
         if str(row.get("guid")) == str(guid) and row.get("present") is True:
@@ -195,6 +203,7 @@ class Recovery:
         require(not expected_sid or who["sessionId"] == expected_sid, "Selected companion session changed")
         world, actions, party = current(self.rpc, who)
         group = roster(party)
+        require_alive(world, "Logout recovery is only for a living companion; a dead body would be released")
         require(dict(group["members"]).get(who["characterGuid"]) == self.actor["name"]
                 and dict(group["members"]).get("3") == "Joel"
                 and any(str(p["guid"])=="3" and p.get("online") is True for p in party["group"]["members"]),
@@ -301,7 +310,8 @@ class Recovery:
             require(all(latest.get(k) == v for k,v in who.items()) and latest.get("revision") == self.state["revision"]
                     and owner_goal(latest, self.actor["guid"]) and not latest.get("swapping"), "Accepted policy or intent changed before logout")
             files.write(self.folder/"logout-checkpoint.json", files.packed(latest))
-            _, actions, _ = current(self.rpc,who)
+            world, actions, _ = current(self.rpc,who)
+            require_alive(world, "Companion is no longer observed alive; logout would release the body")
             files.write(self.folder/"logout-actions.json",files.packed(actions))
             return self.body.mutate("stop", dict(operationId=self.op, expectedFingerprint=old["fingerprint"]))
 

@@ -24,7 +24,7 @@ class ReturnToOwner(unittest.TestCase):
         self.raw=b"-- full synthetic character policy\n"
         self.revision=recovery.files.sha(self.raw)
         self.phase="old";self.events=[];self.messages=[]
-        self.delayed=False;self.same_copy=True;self.gm_visible=True;self.gm_x=38;self.unknown_summon=False
+        self.dead=False;self.delayed=False;self.same_copy=True;self.gm_visible=True;self.gm_x=38;self.unknown_summon=False
         self.roster=[dict(guid="3",name="Joel",online=True),dict(guid="4",name="Mira",online=True),
                      dict(guid="5",name="Rook",online=True)]
         self.release=dict(binary="/existing/core",moduleDir="/existing/full-set",policyFile="original.lua",
@@ -70,7 +70,8 @@ class ReturnToOwner(unittest.TestCase):
             return dict(args,revision=self.revision,pendingActionIds=["733"] if self.phase=="old" else [],
                         checkpoint=dict(data=dict(movement=dict(followGoal=dict(selfGuid="4",kind="follow",active=True,targetGuid="3")))))
         def player(g,x):
-            return dict(guid=str(g),present=True,mapKnown=True,mapId=209,positionKnown=True,positionRevision="11",x=x)
+            return dict(guid=str(g),present=True,mapKnown=True,mapId=209,positionKnown=True,positionRevision="11",x=x,
+                        aliveKnown=True,alive=not(g==4 and self.dead))
         if method=="buddy-world.snapshot":
             if guid==87:
                 # The GM raw self remains the old login pose after a normal movement write.
@@ -160,6 +161,14 @@ class ReturnToOwner(unittest.TestCase):
         self.r.state=json.loads(self.saved.read_bytes())
         with self.assertRaisesRegex(ValueError,"unconfirmed"):self.perform()
         self.assertEqual(self.events,["stop",".summon Mira"])
+
+    def test_dead_companion_is_never_logged_out(self):
+        # Logging out an unreleased dead body makes the realm release it.
+        self.dead=True
+        with self.assertRaisesRegex(ValueError,"only for a living companion"):
+            self.r.capture(self.folder/"history","aw-4")
+        with self.assertRaisesRegex(ValueError,"no longer observed alive"):self.perform()
+        self.assertNotIn("stop",self.events)
 
     def test_missing_gm_chat_before_departure_and_at_summon_sends_no_command(self):
         self.gm_x=2
