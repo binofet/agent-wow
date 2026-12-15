@@ -8,6 +8,7 @@ local M = {tuning = {
     bgTypeId = 2,               -- Warsong Gulch
     requeue = true,
     pressAgainSeconds = 8,      -- no observed effect yet: press again as a new operation
+    meleeAgainSeconds = 2,      -- a melee start the realm has not confirmed is pressed again this soon
     refusalBackoffSeconds = 20, -- the realm refused the queue (for example Deserter)
     healBelow = 0.6,            -- heal an ally under this health fraction
     healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
@@ -228,7 +229,7 @@ local function choose_enemy(enc, me, p, carriers, t)
             if spell then
                 local score = tier * 10 + (fraction(enemy) or 1)
                 if not best or score < best.score then
-                    best = {guid = guid, spell = spell, score = score, carrier = carrier}
+                    best = {guid = guid, spell = spell, score = score, carrier = carrier, distance = distance}
                 end
             end
         end
@@ -669,7 +670,12 @@ local function match(context, frame, d, enc, bg, now, p, t)
         enemy, nearest = choose_enemy(enc, me, p, carriers, t)
         -- A melee body starts its auto-attack before spending abilities.
         local swinging = melee_state(context, d, now, p)
-        if enemy and not flagNear and (p.melee ~= true or swinging) then
+        -- A melee body starts its swing first. Once it has pressed the start
+        -- and the realm has not confirmed it, it uses its abilities on an enemy
+        -- in melee reach anyway: the ability itself starts the swing, and waiting
+        -- for the confirmation left it idle beside the enemy (live 14 Dec).
+        local pressedStart = d.meleeAt ~= nil and enemy ~= nil and enemy.distance <= num(p.meleeYards, 4)
+        if enemy and not flagNear and (p.melee ~= true or swinging or pressedStart) then
             return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
         end
     end
@@ -731,11 +737,15 @@ local function match(context, frame, d, enc, bg, now, p, t)
         not (defending and (range(guard, nearest.unit) or math.huge) > guardYards) then
         local swinging, victim = melee_state(context, d, now, p)
         local meleeYards = num(p.meleeYards, 4)
+        -- An unconfirmed start is pressed again after meleeAgainSeconds (2), not
+        -- pressAgainSeconds (8): live 14 Dec 18:51-00:12 the four melee bodies
+        -- spent 34-52 min each standing in starting_melee, p90 episode 8-18 s.
+        local meleeAgain = num(p.meleeAgainSeconds, t.meleeAgainSeconds)
         if swinging and victim ~= nearest.guid then
             local old = type(enc.hostilePlayers) == "table" and enc.hostilePlayers[victim]
             local oldRange = living(old) and range(me, old)
             if not oldRange or oldRange > meleeYards * 2 then
-                if d.meleeStopAt and now - d.meleeStopAt < again then return tasks.await(context, "switching_melee_target") end
+                if d.meleeStopAt and now - d.meleeStopAt < meleeAgain then return tasks.await(context, "switching_melee_target") end
                 if not d.lease then d.meleeStopAt = now end
                 return hands_free("melee", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, targetGuid = victim,
                     visitId = enc.visitId, stop = true}, "switching_melee_target")
@@ -743,7 +753,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         elseif nearest.distance > meleeYards then
             return walk(lead(nearest.guid, nearest.unit), swinging and "chasing_melee_target" or "closing_for_melee")
         elseif not swinging then
-            if d.meleeAt and now - d.meleeAt < again then return tasks.await(context, "starting_melee") end
+            if d.meleeAt and now - d.meleeAt < meleeAgain then return tasks.await(context, "starting_melee") end
             if not d.lease then d.meleeAt = now end
             return hands_free("melee", {sessionId = enc.sessionId, selfGuid = enc.selfGuid, targetGuid = nearest.guid,
                 visitId = enc.visitId}, "starting_melee")

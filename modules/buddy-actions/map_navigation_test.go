@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"errors"
+	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	"math"
 	"testing"
 	"time"
@@ -61,11 +62,11 @@ func TestMapPlannerRejectsMalformedRoutesAndNeverUsesLegacyFallback(t *testing.T
 				case "long":
 					return []position{s.pos, {x: s.pos.x + 130, y: s.pos.y + 100, z: s.pos.z}, target}, nil
 				case "points":
-					p := make([]position, 257)
+					p := make([]position, buddynav.MaxSampledPoints+1)
 					for i := range p {
 						p[i] = s.pos
 					}
-					p[256] = target
+					p[len(p)-1] = target
 					return p, nil
 				default:
 					return []position{s.pos, {x: target.x - 3, y: target.y, z: target.z}}, nil

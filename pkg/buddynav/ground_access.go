@@ -93,7 +93,7 @@ func (p *planner) groundAccessRoute(ctx context.Context, w mapWindow, name strin
 		}
 		route = append(route, access[1:]...)
 	}
-	if len(route) > MaxPoints || groundRouteLength(route) > MaxRouteLength {
+	if len(route) > MaxSampledPoints || groundRouteLength(route) > MaxRouteLength {
 		return nil, errors.New("ground access and mesh corridor exceed the route budget")
 	}
 	return route, nil

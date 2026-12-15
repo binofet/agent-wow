@@ -308,17 +308,54 @@ func TestSharedQuestCleanupBindsSourceAndDoesNotClaimAcceptance(t *testing.T) {
 	}
 }
 
-func TestSharedQuestIndependentModeAndNpcIsolation(t *testing.T) {
-	s, f, r := sharedRig(t, false)
-	independent := NewIndependentService(f, "body-one", 1)
-	packet(t, independent, opcode.SMSGQuestgiverQuestDetails, sharedDetails(t))
-	packet(t, independent, opcode.SMSGQuestConfirmAccept, sharedConfirm(7, 3))
-	if snapshot(t, independent).PendingShare != nil || snapshot(t, independent).SharedQuestsEnabled {
-		t.Fatal("independent accepted owner context")
+// An independent AI party leader (no configured owner) receives a party
+// member's share like any player and accepts it only when Lua presses
+// accept_shared; the sharer must be an online member of the current party.
+func TestIndependentLeaderAcceptsAPartyMembersShare(t *testing.T) {
+	for _, confirm := range []bool{false, true} {
+		for _, member := range []bool{true, false} {
+			_, f, _ := sharedRig(t, confirm)
+			independent := NewIndependentService(f, "body-one", 1)
+			if !snapshot(t, independent).SharedQuestsEnabled {
+				t.Fatal("independent body does not receive party shares")
+			}
+			if confirm {
+				packet(t, independent, opcode.SMSGQuestConfirmAccept, sharedConfirm(7, 3))
+			} else {
+				packet(t, independent, opcode.SMSGQuestgiverQuestDetails, sharedDetails(t))
+			}
+			p := snapshot(t, independent).PendingShare
+			if p == nil || p.SharerGuid != 3 || p.Quest.GetQuestId() != 7 || len(f.packets) != 0 {
+				t.Fatal("independent body lost or answered a share before Lua decided", p, f.packets)
+			}
+			if !member {
+				f.party.Group.Members[1].Online = false
+			}
+			f.onSend = func(_ context.Context, _ *modv1.SendPacketRequest) error { f.confirm(7); return nil }
+			r := &questsv1.SharedQuestRequest{SessionId: "body-one", ShareSequence: p.Sequence, SharerGuid: 3, QuestId: 7}
+			out, err := independent.AcceptShared(context.Background(), r)
+			if !member {
+				if status.Code(err) != codes.FailedPrecondition || len(f.packets) != 0 {
+					t.Fatal("independent body accepted a share from someone not in its party", out, err, f.packets)
+				}
+				continue
+			}
+			if err != nil || !out.TransportWritten || out.State.LastSharedAcceptance.Status != questsv1.AcceptanceStatus_CONFIRMED_IN_LOG || len(f.packets) != 1 {
+				t.Fatal(confirm, out, err, f.packets)
+			}
+			want, op := "03000000000000000700000000000000", uint32(opcode.CMSGQuestgiverAcceptQuest)
+			if confirm {
+				want, op = "07000000", opcode.CMSGQuestConfirmAccept
+			}
+			if f.packets[0].Opcode != op || hex.EncodeToString(f.packets[0].Payload) != want {
+				t.Fatal(f.packets[0])
+			}
+		}
 	}
-	if _, err := independent.AcceptShared(context.Background(), r); err == nil || len(f.packets) != 0 {
-		t.Fatal("independent shared write")
-	}
+}
+
+func TestSharedQuestNpcIsolation(t *testing.T) {
+	s, f, _ := sharedRig(t, false)
 	if _, err := s.Offer(context.Background(), &questsv1.OfferRequest{SessionId: "body-one", NpcGuid: npcGUID}); err == nil || len(f.packets) != 0 {
 		t.Fatal("NPC interaction overwrote undecided share")
 	}
