@@ -54,7 +54,7 @@ func planMapNavigation(ctx context.Context, root string, mapID uint32, from, to 
 }
 
 func validMapNavigationPath(path []position, from, to position) bool {
-	if !finite(from) || !finite(to) || len(path) < 2 || len(path) > 256 || distance(path[0], from) > 2 || distance(path[len(path)-1], to) > 2 {
+	if !finite(from) || !finite(to) || len(path) < 2 || len(path) > buddynav.MaxSampledPoints || distance(path[0], from) > 2 || distance(path[len(path)-1], to) > 2 {
 		return false
 	}
 	total := distance(from, path[0])
