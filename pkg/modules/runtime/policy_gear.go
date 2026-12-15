@@ -80,11 +80,30 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 		return
 	}
 	state := &inventoryv1.State{}
+	full, err := proto.Marshal(result)
+	if err != nil || proto.Unmarshal(full, state) != nil || state.GearContext == nil {
+		return
+	}
+	// The gear export decides equipment, not consumables: it is given the
+	// state without consumableContext, whose aura timers count down on every
+	// read and so made every read a cache miss (14 December 2026: the gear
+	// export ran on every tick of a resting body). The current context is put
+	// back on whatever decoration is served.
+	live := state.ConsumableContext
+	state.ConsumableContext = nil
+	restoreLive := func() {
+		if live == nil {
+			return
+		}
+		if encoded, err := proto.Marshal(&inventoryv1.State{ConsumableContext: live}); err == nil {
+			_ = proto.UnmarshalOptions{Merge: true}.Unmarshal(encoded, result)
+		}
+	}
 	// The cache key must be stable across calls for an equal state, so marshal
 	// deterministically (map entries sorted by key). Plain proto.Marshal
 	// randomizes map order, which would defeat the byte-identity check below.
-	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(result)
-	if err != nil || proto.Unmarshal(raw, state) != nil || state.GearContext == nil {
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(state)
+	if err != nil {
 		return
 	}
 	m.mu.Lock()
@@ -104,6 +123,7 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 	// accepted decoration only while the undecorated bytes and the published
 	// evaluator are identical; every live fence is re-checked before serving.
 	if host.serveGearStateCache(ctx, catalog, raw, result) {
+		restoreLive()
 		return
 	}
 	evaluator := host.gearEvaluation.Load()
@@ -125,6 +145,7 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 		}
 		encoded, _ := proto.Marshal(state)
 		_ = proto.Unmarshal(encoded, result)
+		restoreLive()
 		return
 	}
 	rows, ok := decision["items"].([]any)
@@ -160,6 +181,7 @@ func (m *Manager) decorateGearState(ctx context.Context, inst *instance, result 
 	encoded, err = proto.Marshal(state)
 	if err == nil {
 		_ = proto.Unmarshal(encoded, result)
+		restoreLive()
 		// Retain this decoration only while the evaluator that produced it is
 		// still the published one, so a concurrent reload can never key a stale
 		// decision under the replacement.

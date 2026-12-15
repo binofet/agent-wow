@@ -157,6 +157,7 @@ script_api:
   talent_state: {effect: read, description: Read complete normal player talent free-points/spec/rank/glyph facts and exact attempt receipts for the current body}
   learn_talent: {effect: mutation, description: Spend one caller-selected normal talent/rank request against an exact current body/spec/revision; acknowledgement does not prove the rank was learned}
   cast_spell: {effect: mutation, description: 'Issue one normal cast of any exact learned spell with composable current-visit targets; server validates spell requirements and effects remain unverified'}
+  send_party_message: {effect: mutation, description: 'Write one WBPARTY1 PARTY addon message (printable ASCII, at most 200 bytes) for the current group and visit; data for receivers'' Lua, never authority, and delivery appears only in their encounter party messages'}
   dismount_ground: {effect: mutation, description: Release the current body's observed ordinary ground mount. A supplied follow guard also requires the witnessed owner dismount.}
   cancel_spell: {effect: mutation, description: 'Cancel only the exact current owned cast or channel operation; an unknown cancellation is never replayed'}
   flightpath_reference: {effect: read, description: Read exact pinned node and outgoing path references; labels base prices and coordinates prove no live route fare or arrival}
@@ -171,7 +172,7 @@ script_api:
   select_target: {effect: mutation, description: Set or clear normal client UI selection for an observed local target or explicitly bound online group member}
   approach_target: {effect: mutation, description: Move one physical navigation step toward the exact observed target and caller-selected range}
   move_body: {effect: mutation, description: Execute one body-relative step or hop at observed speed. Use ground_or_water for measured forward input or follow_water for a verified crossing to the observed lower owner or backpedal for a step along the bearing that keeps the opposite facing at the observed run-back rate}
-  break_control: {effect: mutation, description: Execute the exact learned or equipped fear break against the selected observed self aura without movement preparation}
+  break_control: {effect: mutation, description: Press the caller-selected learned self spell or equipped item use (item_guid and item_slot) without movement preparation and optionally bound to an observed self aura}
   interrupt_cast: {effect: mutation, description: Cast one exact learned interrupt on the selected observed enemy cast revision}
   area_trigger_reference: {effect: read, description: Static current-map trigger volumes for explicit destination intent; no route or realm admission proof}
   press_area_trigger: {effect: mutation, description: 'One area-trigger notice by exact id. Writes one packet and reports WRITTEN or UNKNOWN; no position or catalog judgement, no portal custody, and no effect is claimed'}
