@@ -80,7 +80,7 @@ func PlanInteractionWith(ctx context.Context, start, npc Point, plan func(contex
 }
 
 func validInteractionRoute(path []Point, start, goal, npc Point) bool {
-	if len(path) < 2 || len(path) > MaxPoints || distance(path[0], start) > EndpointTolerance || distance(path[len(path)-1], goal) > EndpointTolerance {
+	if len(path) < 2 || len(path) > MaxSampledPoints || distance(path[0], start) > EndpointTolerance || distance(path[len(path)-1], goal) > EndpointTolerance {
 		return false
 	}
 	end := path[len(path)-1]
