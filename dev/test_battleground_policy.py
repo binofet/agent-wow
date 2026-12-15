@@ -374,6 +374,40 @@ class BattlegroundMatchTests(unittest.TestCase):
         for _ in range(3): phase = self.tick(runner)['phase']
         self.assertIn(35, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
 
+    # --- chase lead (Grommash 14 Dec: chasers walked to where the carrier had been) ---
+    def hunt(self, positions, refuse=False):
+        # A hunter chasing the enemy carrier (201) out of spell range; the carrier is
+        # observed at each (x, y) in turn, 2 s apart. Returns the travel_to presses.
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.refuse_walk = refuse
+        runner = self.runner(role='hunter')
+        for x, y in positions:
+            carrier = body(201, x=x); carrier['y'] = y
+            self.rpc.hostile = {'201': carrier}
+            self.tick(runner, seconds=2)
+        return self.rpc.did('travel_to')
+
+    def test_a_chase_aims_ahead_of_a_moving_enemy_carrier(self):
+        # The carrier runs +y at 10 yd/s, 45 yd away: the chase aims 3 s ahead
+        # (leadMaxSeconds), well past where it was last seen.
+        walks = self.hunt([(40., 0.), (40., 20.)])
+        self.assertEqual(len(walks), 1)
+        self.assertAlmostEqual(walks[0].get('y', 0.), 50., delta=1.)
+        self.assertAlmostEqual(walks[0].get('x', 0.), 40., delta=1.)
+
+    def test_a_chase_walks_straight_to_a_standing_enemy_carrier(self):
+        walks = self.hunt([(40., 0.), (40., 0.)])
+        self.assertEqual(len(walks), 1)
+        self.assertAlmostEqual(walks[0].get('x', 0.), 40., delta=0.5)
+        self.assertAlmostEqual(walks[0].get('y', 0.), 0., delta=0.5)
+
+    def test_a_refused_lead_point_falls_back_to_the_enemy_itself(self):
+        # The planner refuses the predicted point (off the walkable ground): the
+        # next chase goes to the carrier's observed position instead.
+        walks = self.hunt([(40., 0.), (40., 20.), (40., 40.)], refuse=True)
+        self.assertAlmostEqual(walks[0].get('y', 0.), 50., delta=1.)   # a lead point, refused
+        self.assertAlmostEqual(walks[-1].get('y', 0.), 40., delta=0.5)  # then the carrier itself
+
     def test_a_hunter_chases_the_enemy_carrier_in_combat_and_leaves_the_enemy_flag(self):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=20., y=0., z=0.)]
         self.rpc.hostile = {'201': body(201, x=150.)}
