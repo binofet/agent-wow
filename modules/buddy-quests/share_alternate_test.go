@@ -166,22 +166,19 @@ func TestSharedAutocompleteAmbiguousWriteCannotRetryThroughDetails(t *testing.T)
 }
 
 func TestSharedAutocompleteRespectsPartyBodyAndIndependentMode(t *testing.T) {
-	for _, mode := range []string{"party", "body", "source_changed", "independent"} {
+	for _, mode := range []string{"party", "body", "source_changed", "independent_not_member"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, r := sharedRig(t, false)
-			if mode == "independent" {
+			if mode == "independent_not_member" {
 				s = NewIndependentService(f, "body-one", 1)
 			}
 			p, op, _, _ := sharedAlternate(true, 8)
 			packet(t, s, op, p)
-			if mode == "independent" {
-				if snapshot(t, s).PendingShare != nil {
-					t.Fatal("independent mode cached owner alternate share")
-				}
-			} else {
-				r.ShareSequence = snapshot(t, s).PendingShare.Sequence
-			}
+			r.ShareSequence = snapshot(t, s).PendingShare.Sequence
 			switch mode {
+			case "independent_not_member":
+				// Without a configured owner only an online party member may share.
+				f.party.Group.Members[1].Online = false
 			case "party":
 				f.party.Group.InGroup = false
 			case "body":

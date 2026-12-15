@@ -73,10 +73,13 @@ func newService(session sessionAPI, sessionID string, selfGUID, ownerGUID uint64
 	return &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: &questsv1.StateResponse{SessionId: sessionID, SharedQuestsEnabled: sessionID != "" && selfGUID != 0 && selfGUID != ownerGUID && selfGUID>>48 == 0, CompletedQuests: &questsv1.CompletedQuestsSummary{}, QuestPoi: &questsv1.QuestPoiSummary{}}}
 }
 
+// NewIndependentService has no configured owner. A party member's quest share
+// is still received and offered to Lua, as for any party leader or member:
+// accepting it stays Lua's press (accept_shared), and the sharer must be an
+// online member of the current party.
 func NewIndependentService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
 	s := NewService(session, sessionID, selfGUID)
 	s.ownerGUID = 0
-	s.state.SharedQuestsEnabled = false
 	return s
 }
 
