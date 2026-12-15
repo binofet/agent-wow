@@ -51,6 +51,15 @@ class TestFaction(unittest.TestCase):
     def test_body_faction_none(self):
         self.assertIsNone(dr.body_faction([make_row(0, race=None)]))
 
+    def test_goblin_race_9_not_playable(self):
+        # Race 9 (Goblin) is commented out of AzerothCore 3.3.5a's Races enum
+        # and is not playable there, so it must not be in the Horde race set.
+        self.assertNotIn(9, dr.HORDE_RACES)
+        self.assertIsNone(dr.race_faction(9))
+        # the playable Horde races still map to H
+        for r in (2, 5, 6, 8, 10):
+            self.assertEqual(dr.race_faction(r), "H")
+
 
 class TestLabelling(unittest.TestCase):
     def test_death_within_window_is_positive(self):
@@ -152,6 +161,35 @@ class TestFeatures(unittest.TestCase):
         v1, _ = dr.extract_features(r1, "A", hist, vocab)
         self.assertAlmostEqual(v1[i_hp1], -0.5, places=5)
 
+    def test_missing_distances_encode_far_with_known_flag(self):
+        vocab = [1]
+        names = dr.feature_names(vocab)
+        # A body with no units in view: min_dist / min_hostile_dist /
+        # min_hostile_hp are missing.  They must encode as 1.0 ("far away" /
+        # "no hostile"), NOT 0.0 ("enemy at 0 yards / 0 hp"), and the known
+        # flags must be 0.
+        row = make_row(0, race=1, units=[])
+        vec, _ = dr.extract_features(row, "A", dr.History(), vocab)
+        self.assertEqual(vec[names.index("min_dist_norm")], 1.0)
+        self.assertEqual(vec[names.index("min_dist_known")], 0.0)
+        self.assertEqual(vec[names.index("min_hostile_dist_norm")], 1.0)
+        self.assertEqual(vec[names.index("min_hostile_dist_known")], 0.0)
+        self.assertEqual(vec[names.index("min_hostile_hp_frac")], 1.0)
+        self.assertEqual(vec[names.index("min_hostile_hp_known")], 0.0)
+
+    def test_present_distances_encode_norm_with_known_flag(self):
+        vocab = [1]
+        names = dr.feature_names(vocab)
+        row = make_row(0, race=1, units=[make_unit(1, race=2, dist=5.0)])
+        vec, _ = dr.extract_features(row, "A", dr.History(), vocab)
+        self.assertAlmostEqual(vec[names.index("min_dist_norm")], 5.0 / 100.0)
+        self.assertEqual(vec[names.index("min_dist_known")], 1.0)
+        self.assertAlmostEqual(vec[names.index("min_hostile_dist_norm")], 5.0 / 100.0)
+        self.assertEqual(vec[names.index("min_hostile_dist_known")], 1.0)
+        # the hostile unit has hp 50/100 -> min_hostile_hp_frac 0.5, known 1
+        self.assertAlmostEqual(vec[names.index("min_hostile_hp_frac")], 0.5)
+        self.assertEqual(vec[names.index("min_hostile_hp_known")], 1.0)
+
 
 class TestMetrics(unittest.TestCase):
     def test_average_precision_perfect(self):
@@ -188,6 +226,37 @@ class TestMetrics(unittest.TestCase):
 
     def test_median_warning_empty(self):
         self.assertIsNone(dr.median_warning([{"warning_ticks": None}], [False]))
+
+    def test_average_precision_ties_score_together(self):
+        # A large tie group must give the same AP regardless of the input order
+        # of the tied rows (health baselines produce large tie groups).
+        import random
+        scores = [1.0, 0.5, -1e9, -1e9, -1e9, -1e9]
+        labels = [1, 0, 1, 0, 1, 0]
+        ap = dr.average_precision(scores, labels)
+        # sorted desc: 1.0(pos), 0.5(neg), then 4 tied (2 pos, 2 neg).
+        # AP = (1/3)*1.0 [the 1.0] + 0 [the 0.5] + (2/3)*0.5 [tie group] = 2/3
+        self.assertAlmostEqual(ap, 2.0 / 3.0, places=6)
+        # shuffling the tied block must not change AP
+        idx = [2, 3, 4, 5]
+        random.Random(0).shuffle(idx)
+        s2 = [scores[0], scores[1]] + [scores[i] for i in idx]
+        l2 = [labels[0], labels[1]] + [labels[i] for i in idx]
+        self.assertAlmostEqual(dr.average_precision(s2, l2), ap, places=6)
+
+    def test_evaluate_detector_flags_at_recall_threshold(self):
+        # The model is flagged at its 50%-recall threshold, not a raw 0.5 logit
+        # cutoff, so median warning is comparable to the health baselines.
+        scores = [0.9, 0.8, 0.7, 0.1]
+        labels = [1, 1, 0, 0]
+        meta = [{"warning_ticks": 40}, {"warning_ticks": 30},
+                {"warning_ticks": 20}, {"warning_ticks": None}]
+        res = dr.evaluate_detector(scores, labels, meta)
+        # 50%-recall threshold = 0.9 (first positive in ranked order); only that
+        # row is flagged -> median warning = 40*0.25 = 10.0s.  (A raw >= 0.5
+        # cutoff would also flag the 0.8 row and give 8.75s.)
+        self.assertAlmostEqual(res["threshold"], 0.9)
+        self.assertAlmostEqual(res["median_warning_s"], 10.0)
 
 
 class TestBaselines(unittest.TestCase):
@@ -265,6 +334,41 @@ class TestTrainEval(unittest.TestCase):
         report = dr.run_train_eval(ds, heldout_groups=["b"])
         # every held-out row belongs to group b
         self.assertTrue(all(g == "b" for g in report["heldout_groups"]))
+
+
+class TestHealthOnlySanity(unittest.TestCase):
+    def _health_dataset(self, n_per_group=400, seed=0):
+        import random
+        rng = random.Random(seed)
+        width = dr.feature_width([1, 2])
+        feats, labels, threats, meta = [], [], [], []
+        for g in ("a", "b"):
+            for i in range(n_per_group):
+                hp = rng.random()
+                y = 1.0 if hp < 0.35 else 0.0
+                v = [0.0] * width
+                v[0] = hp      # hp_frac
+                v[1] = 1.0     # hp_known
+                feats.append(v)
+                labels.append(y)
+                threats.append(y)
+                meta.append({"group": g, "class": 1, "body_guid": str(i),
+                             "death_unix_ms": 1 if y else None,
+                             "warning_ticks": 20 if y else None,
+                             "hp_frac": hp, "tick": 0})
+        return {"features": torch.tensor(feats, dtype=torch.float32),
+                "labels": torch.tensor(labels, dtype=torch.float32),
+                "threats": torch.tensor(threats, dtype=torch.float32),
+                "meta": meta, "class_vocab": [1, 2],
+                "feature_width": width, "stats": {}}
+
+    def test_health_only_reaches_baseline(self):
+        ds = self._health_dataset()
+        res = dr.health_only_sanity(ds, heldout_groups=["b"], tol=0.15, epochs=100)
+        self.assertTrue(res["passes"], f"health-only sanity failed: {res}")
+        self.assertGreaterEqual(res["health_only_ap"],
+                                res["health_baseline_ap"] - 0.15)
+        self.assertEqual(res["heldout_groups"], ["b"])
 
 
 class TestCrossCheck(unittest.TestCase):

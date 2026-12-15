@@ -50,7 +50,10 @@ TICK_MS = 250
 WINDOW_TICKS = 40          # 10 s warning window
 VIEW_YARDS = 100           # policyrec --view-yards default; rows beyond are unreliable
 ALLIANCE_RACES = frozenset({1, 3, 4, 7, 11})
-HORDE_RACES = frozenset({2, 5, 6, 8, 9, 10})
+# Race 9 (Goblin) is commented out of AzerothCore 3.3.5a's Races enum and is
+# not playable there; the playable Horde races are Orc/Undead/Tauren/Troll/Blood
+# Elf.  Keeping 9 out avoids deriving a faction for a race that cannot appear.
+HORDE_RACES = frozenset({2, 5, 6, 8, 10})
 
 PLAYER_KINDS = ("party", "player")
 
@@ -205,10 +208,12 @@ FEATURE_BASE_NAMES = [
     "hp_frac", "hp_known", "power_frac", "power_known", "in_combat",
     "hp_d1_change", "hp_d1_known", "hp_d4_change", "hp_d4_known",
     "power_d1_change", "power_d4_change",
-    "n_units", "n_near_10", "n_near_25", "n_near_40", "min_dist_norm",
-    "n_hostile_10", "n_hostile_25", "min_hostile_dist_norm",
+    "n_units", "n_near_10", "n_near_25", "n_near_40",
+    "min_dist_norm", "min_dist_known",
+    "n_hostile_10", "n_hostile_25",
+    "min_hostile_dist_norm", "min_hostile_dist_known",
     "n_hostile_combat_25", "n_hostile_casting_body", "hostile_casting_flag",
-    "n_friendly_10", "min_hostile_hp_frac",
+    "n_friendly_10", "min_hostile_hp_frac", "min_hostile_hp_known",
 ]
 
 
@@ -304,15 +309,22 @@ def extract_features_base(row, faction, hist):
            float(min(n_near10, 16)) / 16.0,
            float(min(n_near25, 16)) / 16.0,
            float(min(n_near40, 16)) / 16.0,
-           0.0 if min_dist is None else min(min_dist, VIEW_YARDS) / VIEW_YARDS,
+           # A missing distance encodes as "far away" (1.0), not "right on top
+           # of us" (0.0); the *_known flag says whether anything was actually
+           # observed in view.  Same for the hostile-hp fraction: no hostile in
+           # view encodes as 1.0 ("nothing wounded"), not 0.0 ("hostile at 0 hp").
+           1.0 if min_dist is None else min(min_dist, VIEW_YARDS) / VIEW_YARDS,
+           1.0 if min_dist is not None else 0.0,
            float(min(n_host10, 8)) / 8.0,
            float(min(n_host25, 8)) / 8.0,
-           0.0 if min_host_dist is None else min(min_host_dist, VIEW_YARDS) / VIEW_YARDS,
+           1.0 if min_host_dist is None else min(min_host_dist, VIEW_YARDS) / VIEW_YARDS,
+           1.0 if min_host_dist is not None else 0.0,
            float(min(n_host_combat25, 8)) / 8.0,
            float(min(n_host_cast, 4)) / 4.0,
            hostile_casting_flag,
            float(min(n_friendly10, 8)) / 8.0,
-           0.0 if min_host_hp is None else min_host_hp]
+           1.0 if min_host_hp is None else min_host_hp,
+           1.0 if min_host_hp is not None else 0.0]
     )
     return base, threat_flag, cls
 
@@ -395,7 +407,11 @@ def build_dataset(rows_root, plan_path, view_yards=VIEW_YARDS):
             body_episodes.append((header, rows, signals))
             all_rows.extend(rows)
 
-        # Faction validation.
+        # Faction cross-check (informational, not a validation gate): a body's
+        # race-derived faction drives hostility in extract_features.  A body
+        # whose race-derived faction disagrees with its profile prefix (wsga->A,
+        # wsgh->H) does NOT have its faction or its rows invalidated; the
+        # agreement rate is reported as a data-quality observation only.
         faction = body_faction(all_rows)
         if profile_faction is not None and faction is not None:
             if faction == profile_faction:
@@ -486,22 +502,36 @@ class DeathRisk(nn.Module):
 # metrics
 # --------------------------------------------------------------------------- #
 def average_precision(scores, labels):
-    """Area under the precision-recall curve (step interpolation)."""
-    order = sorted(range(len(scores)), key=lambda i: -scores[i])
-    labels = [labels[i] for i in order]
-    scores = [scores[i] for i in order]
-    tp = fp = 0
-    last_idx = None
-    ap = 0.0
+    """Area under the precision-recall curve; tied-score groups score together.
+
+    Rows with equal scores form one tie group whose positives and negatives are
+    counted at once, so AP does not depend on the input order of tied rows.
+    This matters because the health baselines produce large tie groups (many
+    rows share a health fraction, and the no-threat block is all -1e9).  For
+    all-distinct scores this reduces to the standard step-interpolated AP.
+    """
     n_pos = sum(1 for y in labels if y > 0.5)
     if n_pos == 0:
         return 0.0
-    for idx, y in enumerate(labels):
-        if y > 0.5:
-            tp += 1
-            ap += tp / (tp + fp) / n_pos
-        else:
-            fp += 1
+    order = sorted(range(len(scores)), key=lambda i: -scores[i])
+    ap = 0.0
+    tp = fp = 0
+    prev_recall = 0.0
+    i = 0
+    n = len(order)
+    while i < n:
+        s = scores[order[i]]
+        j = i
+        while j < n and scores[order[j]] == s:
+            j += 1
+        group_tp = sum(1 for k in order[i:j] if labels[k] > 0.5)
+        tp += group_tp
+        fp += (j - i) - group_tp
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / n_pos
+        ap += (recall - prev_recall) * precision
+        prev_recall = recall
+        i = j
     return ap
 
 
@@ -546,7 +576,17 @@ def median_warning(meta, flags):
 # training + evaluation
 # --------------------------------------------------------------------------- #
 def train_model(features, labels, train_mask, width, hidden=64, epochs=30, lr=1e-3,
-                batch=256, seed=0, pos_weight=None):
+                batch=256, seed=0, pos_weight=None, val_mask=None, log=None,
+                log_every=1):
+    """Train the death-risk MLP.
+
+    Training used to be silent for all `epochs` iterations.  When a `log`
+    callback is supplied, each epoch reports its mean loss and — if `val_mask`
+    is given — the validation AP at that epoch, so progress (or stagnation) is
+    visible without a separate experiment.  Validation AP is for visibility
+    only: no early stopping or model selection uses it, so the held-out
+    evaluation in run_train_eval stays honest.
+    """
     torch.manual_seed(seed)
     model = DeathRisk(width, hidden)
     X, y = features[train_mask], labels[train_mask]
@@ -557,15 +597,33 @@ def train_model(features, labels, train_mask, width, hidden=64, epochs=30, lr=1e
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
     n = X.shape[0]
+    val_X = features[val_mask] if val_mask is not None else None
+    val_y = ([labels[i].item() for i in range(len(labels)) if val_mask[i]]
+             if val_mask is not None else None)
     model.train()
-    for _ in range(epochs):
+    for epoch in range(epochs):
         perm = torch.randperm(n)
+        epoch_loss = 0.0
+        n_batches = 0
         for start in range(0, n, batch):
             idx = perm[start:start + batch]
             opt.zero_grad()
             loss = loss_fn(model(X[idx]), y[idx])
             loss.backward()
             opt.step()
+            epoch_loss += loss.item()
+            n_batches += 1
+        if log is not None and (epoch + 1) % log_every == 0:
+            msg = (f"  [train] epoch {epoch+1}/{epochs}  "
+                   f"loss={epoch_loss / max(n_batches, 1):.4f}")
+            if val_X is not None:
+                model.eval()
+                with torch.no_grad():
+                    vs = model(val_X).tolist()
+                vap = average_precision(vs, val_y) if (val_y and max(val_y) > 0.5) else 0.0
+                msg += f"  val_ap={vap:.4f}"
+                model.train()
+            log(msg)
     model.eval()
     return model
 
@@ -576,11 +634,19 @@ def score_model(model, features):
 
 
 def evaluate_detector(scores, labels, meta, flags=None):
-    """AP, precision@50%R, median warning for one detector."""
-    if flags is None:
-        flags = [s >= 0.5 for s in scores]
+    """AP, precision@50%R, median warning for one detector.
+
+    When flags are not supplied the model is flagged at its own 50%-recall
+    threshold (the score at which precision_at_recall reaches the target), so
+    the median warning time is comparable to the health baselines, which are
+    also flagged at their 50%-recall operating point.  Flagging at a raw
+    logit cutoff of 0.5 is not comparable: the logit is not a calibrated
+    probability, so 0.5 is an arbitrary operating point.
+    """
     ap = average_precision(scores, labels) if max(labels) > 0.5 else 0.0
     p50, thr = precision_at_recall(scores, labels, 0.5)
+    if flags is None:
+        flags = [s >= thr for s in scores] if thr is not None else [False] * len(scores)
     warn = median_warning(meta, flags)
     return {"ap": ap, "precision_at_50r": p50, "threshold": thr, "median_warning_s": warn}
 
@@ -785,6 +851,12 @@ def main(argv=None):
     t.add_argument("--out", required=True)
     t.add_argument("--report", required=True)
 
+    s = sub.add_parser("sanity", help="health-only sanity run vs the health baseline")
+    s.add_argument("--dataset", required=True)
+    s.add_argument("--heldout-groups", nargs="*", default=None)
+    s.add_argument("--report", required=True)
+    s.add_argument("--tol", type=float, default=0.05)
+
     args = ap.parse_args(argv)
 
     if args.cmd == "build":
@@ -795,18 +867,30 @@ def main(argv=None):
                           "n_rows": int(ds["features"].shape[0])}, indent=2))
     elif args.cmd == "train":
         ds = torch.load(args.dataset, weights_only=False)
-        report = run_train_eval(ds, args.heldout_groups)
+        report = run_train_eval(ds, args.heldout_groups, log=print)
         torch.save(report.pop("model_state"), args.out)
         with open(args.report, "w") as fh:
             json.dump(report, fh, indent=2, default=str)
         print(json.dumps(report, indent=2, default=str))
+    elif args.cmd == "sanity":
+        ds = torch.load(args.dataset, weights_only=False)
+        res = health_only_sanity(ds, args.heldout_groups, tol=args.tol)
+        with open(args.report, "w") as fh:
+            json.dump(res, fh, indent=2, default=str)
+        print(json.dumps(res, indent=2, default=str))
 
 
-def run_train_eval(ds, heldout_groups=None):
+def run_train_eval(ds, heldout_groups=None, log=None):
     features = ds["features"]
     labels = ds["labels"]
     meta = ds["meta"]
     width = ds["feature_width"]
+
+    expected_w = feature_width(ds["class_vocab"])
+    if width != expected_w:
+        raise ValueError(
+            f"dataset feature_width {width} != {expected_w} expected for class_vocab "
+            f"{ds['class_vocab']}; the feature encoding changed, rebuild the dataset")
 
     groups = sorted({m["group"] for m in meta if m["group"] is not None})
     if heldout_groups is None:
@@ -820,7 +904,8 @@ def run_train_eval(ds, heldout_groups=None):
     n_train_pos = int(labels[train_mask].sum().item())
     n_held_pos = int(labels[held_mask].sum().item())
 
-    model = train_model(features, labels, train_mask, width)
+    model = train_model(features, labels, train_mask, width,
+                        val_mask=held_mask, log=log)
     scores = score_model(model, features)
 
     held_scores = [scores[i] for i in range(len(scores)) if held_mask[i]]
@@ -863,6 +948,59 @@ def run_train_eval(ds, heldout_groups=None):
         "per_class": per_class,
         "feature_width": width,
         "class_vocab": ds["class_vocab"],
+    }
+
+
+def health_only_sanity(ds, heldout_groups=None, hidden=64, epochs=30, seed=0, tol=0.05):
+    """Health-only sanity run against the health baseline.
+
+    The full model has hp_frac as an input feature, so it can represent the
+    health-only rule.  This trains a model on the two health columns alone
+    (hp_frac, hp_known) and compares its held-out AP to baseline_health.  If
+    the health-only model cannot reach the baseline within `tol`, the training
+    pipeline (pos_weight, epochs, encoding) is failing and the full model's
+    result says nothing about whether the extra features carry signal.
+    """
+    features = ds["features"]
+    labels = ds["labels"]
+    meta = ds["meta"]
+    width = ds["feature_width"]
+
+    expected_w = feature_width(ds["class_vocab"])
+    if width != expected_w:
+        raise ValueError(
+            f"dataset feature_width {width} != {expected_w} expected for class_vocab "
+            f"{ds['class_vocab']}; the feature encoding changed, rebuild the dataset")
+
+    groups = sorted({m["group"] for m in meta if m["group"] is not None})
+    if heldout_groups is None:
+        heldout = {groups[-1]} if groups else set()
+    else:
+        heldout = set(heldout_groups)
+    train_mask = torch.tensor([m["group"] not in heldout for m in meta])
+    held_mask = ~train_mask
+
+    health = features[:, :2]  # hp_frac, hp_known
+    model = train_model(health, labels, train_mask, width=2, hidden=hidden,
+                        epochs=epochs, seed=seed)
+    scores = score_model(model, health)
+
+    held_scores = [scores[i] for i in range(len(scores)) if held_mask[i]]
+    held_labels = [labels[i].item() for i in range(len(labels)) if held_mask[i]]
+    held_meta = [meta[i] for i in range(len(meta)) if held_mask[i]]
+    held_hp = [meta[i]["hp_frac"] for i in range(len(meta)) if held_mask[i]]
+
+    model_ap = (average_precision(held_scores, held_labels)
+                if (held_labels and max(held_labels) > 0.5) else 0.0)
+    base = baseline_health(held_hp, held_labels, held_meta)
+    return {
+        "health_only_ap": model_ap,
+        "health_baseline_ap": base["ap"],
+        "delta": model_ap - base["ap"],
+        "tol": tol,
+        "passes": model_ap >= base["ap"] - tol,
+        "n_held_rows": int(held_mask.sum().item()),
+        "heldout_groups": sorted(heldout),
     }
 
 
