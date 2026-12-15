@@ -635,6 +635,20 @@ class QuestingTests(unittest.TestCase):
             self.assertLessEqual(abs(self.rpc.pose['x'] - 60), 12)  # Waits there while members sell.
             self.assertEqual(self.rpc.events, [])  # No objective lead while the party goes to sell.
 
+    def test_auto_leader_ends_its_lead_when_a_member_runs_out_of_room(self):
+        # Live 15 Dec: Hollin kept leading wolf pelts (quest 33) while every
+        # member's bags were full, so nobody could loot a pelt.
+        self.vendor_goal(free=8)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']['id']
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '0', '6'])]
+            self.until(runner, lambda: any(e['value'] == dict(task='cancel_task', id=lead) for e in self.rpc.events), limit=20)
+            self.until(runner, lambda: abs(self.rpc.pose['x'] - 60) <= 12, limit=60)
+            deferred = runner.data['memory'].get('deferredQuests') or {}
+            self.assertNotIn('quest_objective:7', deferred)  # The quest is not cooled down.
+
     def test_auto_leader_with_no_member_short_of_room_keeps_questing(self):
         self.vendor_goal(free=8)
         self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '8', '0'])]

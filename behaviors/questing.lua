@@ -921,6 +921,13 @@ function M.quest_objective(context, frame)
        and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
         done = true
     end
+    -- A party that must sell first (full bags cannot loot the objective's
+    -- items) ends the lead without cooling the quest; the trip comes next.
+    if not done and not frame.canceled and M.role(state) == "leader" and (state.goal.params or {}).autoQuests == true then
+        local trip = M.party_vendor_trip(state)
+        if trip and (trip.travel or trip.wait) then frame.yieldTrip = true end
+    end
+    if frame.yieldTrip then done = true end
     local child = frame.child; frame.child = nil
     if frame.waiting then
         local reply, wait = tasks.call(context, frame, frame.waiting.method)
@@ -942,6 +949,10 @@ function M.quest_objective(context, frame)
             local _, wait = tasks.call(context, frame, "session.send_event",
                 {kind="command", value={task="cancel_task", id=frame.leadId}}, "ending_lead_objective")
             return wait
+        end
+        if frame.yieldTrip then
+            tasks.pop(context, {status="yielded", reason="party_vendor_trip", data=data})
+            return tasks.await(context, "objective_yielded_for_vendor_trip")
         end
         tasks.pop(context, {status="complete", data=data})
         return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
