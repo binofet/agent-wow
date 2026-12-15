@@ -59,7 +59,10 @@ func eventBudgetHost(t *testing.T, always bool) (*Manager, *SessionPolicy, func(
 	if !errors.Is(err, behavior.ErrSessionFault) || !errors.Is(err, behavior.ErrExecutionBudget) || !strings.Contains(err.Error(), "on_event") {
 		t.Fatal("fixture is not an on_event budget fault", err)
 	}
-	if !p.vm.RecoverableEventBudget() || p.vm.Status().Buffered != 2 {
+	// A drain commits its applied prefix with one checkpoint export, so the
+	// prefix ahead of the overrun ("before") stays queued with it and the
+	// recovery replays all three from the last checkpoint, each exactly once.
+	if !p.vm.RecoverableEventBudget() || p.vm.Status().Buffered != 3 {
 		t.Fatal("failed event not retained for recovery", p.vm.Status())
 	}
 	return m, p, resolve, &writes
@@ -109,7 +112,7 @@ func TestPolicyEventBudgetRepeatedOverrunStaysFenced(t *testing.T) {
 		t.Fatal("repeated overrun not reported", err)
 	}
 	failed := p.vm.Status()
-	if !strings.Contains(failed.Fault, "event budget recovery:") || p.vm.RecoverableEventBudget() || failed.Buffered != 2 || failed.Pending != 1 {
+	if !strings.Contains(failed.Fault, "event budget recovery:") || p.vm.RecoverableEventBudget() || failed.Buffered != 3 || failed.Pending != 1 {
 		t.Fatal("repeated overrun not a closed fault retaining its event", failed)
 	}
 	for i := 0; i < 3; i++ {

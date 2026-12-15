@@ -962,6 +962,72 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
 
+    # --- Grommash's standoff brief (14 Dec): break the both-flags-out standoff ---
+    def test_a_carrier_in_a_standoff_holds_near_home_and_does_not_capture(self):
+        # Standoff (both flags out): our capture cannot count, so the carrier holds
+        # near its capture point and stops travelling once it is there.
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23335)])]  # we carry the enemy flag
+        self.rpc.world_states = {'2339': 2}  # our flag is carried too: a standoff
+        runner = self.runner(ownFlagState=2339, capturePoint=dict(x=100., y=0., z=0.), captureTrigger=3647)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertIn('holding_in_standoff', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {100})
+        before = len(self.rpc.did('travel_to'))
+        for _ in range(3): self.tick(runner)
+        self.assertEqual(len(self.rpc.did('travel_to')), before)  # holds: no travel once there
+        self.assertEqual(self.rpc.did('press_area_trigger'), [])  # no capture while our flag is out
+
+    def test_an_attacker_in_a_standoff_converges_on_the_enemy_carrier_over_a_closer_one(self):
+        # Standoff: an attacker goes for the enemy carrier even with a closer enemy
+        # in combat range -- the convergence comes before the aggression close.
+        self.rpc.players['98'] = body(98, x=10.)  # an ally carries the enemy flag
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=60.), '202': body(202, x=35.)}  # 202 is the closer enemy
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(ownFlagState=2339)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('converging_on_enemy_carrier', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {60})
+
+    def test_an_escort_in_a_standoff_converges_on_the_enemy_carrier(self):
+        # Standoff: an escort leaves our carrier to converge on the enemy carrier
+        # (peel would still come first if our carrier were under attack).
+        self.rpc.players['98'] = body(98, x=10.)  # our carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=60.)}  # the enemy carrier of our flag
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(role='escort', ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('converging_on_enemy_carrier', phases)
+        self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {60})
+
+    def test_a_defender_in_a_standoff_stays_on_its_guard_point(self):
+        # The defender keeps the flag room in a standoff; it does not converge on
+        # the enemy carrier even though our flag is out.
+        self.rpc.players['98'] = body(98, x=10.)  # our carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=200.)}  # enemy carrier, far from the guard
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('converging_on_enemy_carrier', phases)
+        self.assertIn('guarding_flag_room', phases)
+
+    def test_with_only_one_flag_out_there_is_no_standoff_convergence(self):
+        # Our flag is carried but no ally carries the enemy flag: not a standoff,
+        # so the convergence does not fire (the attacker just chases as before).
+        self.rpc.hostile = {'201': body(201, x=60.)}  # enemy carrier of our flag
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.world_states = {'2339': 2}
+        runner = self.runner(ownFlagState=2339, enemyBase=dict(x=300., y=0., z=0.))
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('converging_on_enemy_carrier', phases)
+        self.assertNotIn('converging_enemy_base', phases)
+
 
 if __name__ == '__main__':
     unittest.main()

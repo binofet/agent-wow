@@ -1773,7 +1773,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2069,11 +2069,15 @@ local function patrol_ambush(plan,obs,target)
     local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures
     local row=book and book[target]
     if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return end
-    local passes=false
+    -- The path must pass within range more than once: a single close sample
+    -- can be the creature chasing someone, not its route. DMW 15 Dec 07:14:
+    -- a wanderer 60-71 yd out with one 35 yd sample held four plans in an
+    -- ambush that never triggered.
+    local passes=0
     for _,s in ipairs(row.samples) do
-        if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=true;break end
+        if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=passes+1 end
     end
-    if not passes then return end
+    if passes<(T.patrol_ambush_min_passes or 1) then return end
     local avoid={}
     for g,other in pairs(book) do
         if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
@@ -2781,7 +2785,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         -- A creature recorded walking a path that passes the anchor is
         -- ambushed there: firing points planned against where it stands now
         -- are out of range or sight by the time the tank reaches them.
-        local ambush=T.patrol_ambush_first~=false and patrol_ambush(plan,obs,target)
+        -- After an ambush that failed (the patroller never came within
+        -- trigger range), pull it where it now stands. The ambush stays the
+        -- fallback when no firing point reaches it (stage "planned"), and
+        -- ambush_retries bounds those.
+        local failed=type(plan.ambushFailures)=="table" and (plan.ambushFailures[target] or 0)>0
+        local ambush=T.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,target)
         if ambush then
             plan.pullSerial=(plan.pullSerial or 0)+1
             plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards})
@@ -2953,8 +2962,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         local point=cur.points[cur.index]
         if not point and cur.ambush and not plan.targetGuid then
-            -- A failed ambush is not a fact about the patrol: its next pass
-            -- may succeed. Retry up to ambush_retries before skipping it.
+            -- A failed ambush is not a fact about the patrol: the next
+            -- attempt pulls it where it stands, or ambushes its next pass when
+            -- no firing point reaches it. Up to ambush_retries, then skip.
             plan.ambushFailures=type(plan.ambushFailures)=="table" and plan.ambushFailures or {}
             local n=(plan.ambushFailures[cur.targetGuid] or 0)+1
             plan.ambushFailures[cur.targetGuid]=n
@@ -3047,6 +3057,10 @@ function plan_receipt(event)
         end
     end
 end
+
+-- Whether any task is running or queued; the session keeps deciding every
+-- tick while one is.
+function M.busy() return state.current~=nil or state.next~=nil end
 
 function M.withholds_assistance()
     local current,queued=state.current,state.next

@@ -13,6 +13,7 @@ import (
 
 	buddyquestitems "github.com/agent-wow/agent-wow/modules/buddy-quest-items"
 	questitemsv1 "github.com/agent-wow/agent-wow/modules/buddy-quest-items/api"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -49,6 +50,7 @@ func readRuntimeConfig(getenv func(string) string) (runtimeConfig, error) {
 }
 
 func run() error {
+	defer profiling.Serve()()
 	config, err := readRuntimeConfig(os.Getenv)
 	if err != nil {
 		return err

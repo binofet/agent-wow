@@ -598,6 +598,113 @@ class QuestingTests(unittest.TestCase):
             for _ in range(15): runner.tick()
             self.assertEqual(self.shares('buddy-quests.accept_shared'), [])
 
+    def vendor_goal(self, free, junk=True):
+        # Bags with `free` empty slots and one junk item; a vendor 60 yards east.
+        self.auto_goal()
+        self.goal = bundle.goal('questing-test', dict(self.goal['params'], vendorTrips=True))
+        inv = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid, revision='5', inventoryKnown=True, inventoryRevision='7',
+            copperKnown=True, copperRevision='2', inventoryBags=[dict(bag=0, contentsKnown=True,
+                slots=[dict(itemGuid='1')] * (16 - free) + [dict()] * free)],
+            items=[dict(item=dict(bag=0, slot=3, itemGuid='400', entry=755, stackCount=1), metadataKnown=True,
+                        safeJunkSaleEligible=True, unitSellPriceCopper=1)] if junk else [])
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            if method == 'buddy-inventory.discover':
+                self.rpc.calls.append((method, params))
+                return dict(state=copy.deepcopy(inv), nearby=[dict(creature=dict(guid='5000', entry=152, present=True,
+                    positionKnown=True, alive=True, mapId=0, x=60, y=0, z=5, npcFlags=0x80), distance=60, interactable=False)])
+            return call(method, params, timeout)
+        self.rpc.call = fake
+
+    def test_auto_member_short_of_bag_room_tells_the_party(self):
+        self.vendor_goal(free=0); self.rpc.leader = '88'
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: any(m.startswith('BAGS') for m in self.rpc.sent_messages), limit=40)
+            self.assertIn('BAGS|0|1', self.rpc.sent_messages)
+
+    def test_auto_leader_takes_the_party_to_a_vendor_when_a_member_is_short_of_room(self):
+        # Live 15 Dec (K25): full backpacks refused quest 18's reward. The
+        # leader walks the party to a vendor together; members sell there.
+        self.vendor_goal(free=8)
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '0', '6'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: abs(self.rpc.pose['x'] - 60) <= 12, limit=60)
+            for _ in range(10): runner.tick()
+            self.assertLessEqual(abs(self.rpc.pose['x'] - 60), 12)  # Waits there while members sell.
+            self.assertEqual(self.rpc.events, [])  # No objective lead while the party goes to sell.
+
+    def test_auto_leader_ends_its_lead_when_a_member_runs_out_of_room(self):
+        # Live 15 Dec: Hollin kept leading wolf pelts (quest 33) while every
+        # member's bags were full, so nobody could loot a pelt.
+        self.vendor_goal(free=8)
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']['id']
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '0', '6'])]
+            self.until(runner, lambda: any(e['value'] == dict(task='cancel_task', id=lead) for e in self.rpc.events), limit=20)
+            self.until(runner, lambda: abs(self.rpc.pose['x'] - 60) <= 12, limit=60)
+            deferred = runner.data['memory'].get('deferredQuests') or {}
+            self.assertNotIn('quest_objective:7', deferred)  # The quest is not cooled down.
+
+    def test_auto_leader_waits_at_the_vendor_until_members_report_done(self):
+        # Khadgar 15 Dec: members followed the leader away before selling
+        # everything. The leader waits until each member says it is done.
+        self.vendor_goal(free=8, junk=False)
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '0', '6'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: abs(self.rpc.pose['x'] - 60) <= 12, limit=60)
+            # Room again but junk left: still selling, so the leader stays.
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='2', ageMs=500, fields=['BAGS', '5', '3'])]
+            for _ in range(25): runner.tick()
+            self.assertLessEqual(abs(self.rpc.pose['x'] - 60), 12)
+            self.assertEqual(self.rpc.events, [])
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='3', ageMs=100, fields=['BAGS', '9', '0'])]
+            self.until(runner, lambda: self.rpc.events, limit=60)  # Done: back to the objective.
+
+    def test_auto_member_reports_junk_left_until_it_is_all_sold(self):
+        sent = []
+        state = dict(memory=dict(bagState=dict(free=0, sales=6, pressure=True)), now=100)
+        message = self.lua_bags(state)
+        self.assertEqual(message['body'], 'BAGS|0|6')
+        state['memory']['bagsTold'] = dict(pressure=True, sales=6, at=100)
+        state['memory']['bagState'] = dict(free=4, sales=3, pressure=False)  # Room, junk left.
+        self.assertEqual(self.lua_bags(state)['body'], 'BAGS|4|3')
+        state['memory']['bagsTold'] = dict(pressure=True, sales=3, at=100)
+        state['memory']['bagState'] = dict(free=7, sales=0, pressure=False)
+        self.assertEqual(self.lua_bags(state)['body'], 'BAGS|7|0')
+
+    def test_the_wait_at_the_vendor_is_bounded_from_arrival(self):
+        # Live 15 Dec: a slow walk to the vendor used up the whole trip, and
+        # Hollin left while three members still had junk.
+        at = dict(known=True, mapKnown=True, mapId=0, x=60, y=0, z=5)
+        state = dict(now=1000, observations=dict(actions=dict(position=at), party=dict(group=dict(inGroup=True, members=[dict(guid='88')]))),
+                     memory=dict(vendors={'5000': dict(guid='5000', mapId=0, x=60, y=0, z=5)}, vendorTrip=dict(started=710, vendor='5000'),
+                                 partyHeard={'88:bags': dict(sender='88', at=999, sequence='1', fields=['BAGS', '4', '3'])}))
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))  # 290 s on the way.
+        state['now'] = 1239; state['memory']['vendorTrip'] = dict(started=710, arrived=1000, vendor='5000')
+        state['memory']['partyHeard']['88:bags']['at'] = 1238
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        state['now'] = 1241
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})  # 241 s waited: on with questing.
+
+    def lua_bags(self, state): return self.lua_call('bags_message', state)
+
+    def lua_call(self, name, state):
+        source = ('local M=(function()\n' + bundle.compose() + '\nend)()\n'
+                  'return {decide=function(input) return M.questing.' + name + '(input) or {} end}\n')
+        return host.Bridge(BINARY, ROOT / 'modules', source_bytes=4 * 1024 * 1024, execution_ms=3000).evaluate(source, state)
+
+    def test_auto_leader_with_no_member_short_of_room_keeps_questing(self):
+        self.vendor_goal(free=8)
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '8', '0'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
