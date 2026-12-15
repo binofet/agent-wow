@@ -41,6 +41,19 @@ local function journal(context)
     end
     return q,seen
 end
+-- Server-reported rewarded quests (AzerothCore m_RewardedQuests), read through
+-- an optional goal observation `completed` = buddy-quests.completed_quests
+-- filtered to the goal's quest ids. A rewarded quest is done: never a missing
+-- pickup, objective or hand-in. Without the observation nothing here changes.
+local function rewarded_in(observations, sessionId, id)
+    local c = (observations or {}).completed
+    if type(c)~="table" or not equal(c.sessionId,sessionId) then return false end
+    for _,value in ipairs(c.questIds or {}) do if equal(value,id) then return true end end
+    return false
+end
+local function rewarded(context, id)
+    return rewarded_in(context.observations,context.state.body.sessionId,id)
+end
 local function giver(context, entry)
     local w = (context.observations.world or {}).self or {}
     local found
@@ -439,6 +452,9 @@ handlers.hand_in=function(context,frame)
         frame.stage="claim"
     end
     local own=log[tostring(frame.data.questId)]
+    if not own and frame.stage=="start" and not frame.waiting and not frame.binding and rewarded(context,frame.data.questId) then
+        tasks.pop(context,{status="server_reports_rewarded",taskKind=frame.kind,data=frame.data});return
+    end
     if not own or not own.complete or own.failed then return defer_child(context,frame,"complete_own_quest_required") end
     if not quiet(context,false) or q.actionInFlight then return tasks.await(context,"hand_in_waiting_for_safe_idle") end
     if frame.stage=="start" then
@@ -468,7 +484,14 @@ handlers.hand_in=function(context,frame)
         end
         local choices=offer.choices or {}
         local override
-        if auto_mode(context) and #choices>1 and not context.state.goal.params.rewardSelection then
+        -- Auto mode, or a configured goal that admits buddy-trade.lookup_items
+        -- (params.lookupRewardItems), reads the offered items' templates when no
+        -- selection data was supplied; otherwise a multi-choice reward is
+        -- deferred forever with reward_choice_requires_selection.
+        local supplied=context.state.goal.params.rewardSelection
+            or type(rewardConfig)=="table" and type(rewardConfig.items)=="table"
+        local lookup=auto_mode(context) or context.state.goal.params.lookupRewardItems==true
+        if lookup and #choices>1 and not supplied then
             local known,missing=context.memory.itemTemplates or {},{}
             for _,choice in ipairs(choices) do
                 if not known[tostring(choice.itemId)] then missing[#missing+1]=number(choice.itemId) end
@@ -510,6 +533,9 @@ handlers.followup=function(context,frame)
     end
     if log[tostring(frame.data.questId)] and frame.stage=="start" then
         tasks.pop(context,{status="already_in_own_log",taskKind=frame.kind,data=frame.data});return
+    end
+    if frame.stage=="start" and not frame.waiting and not frame.binding and rewarded(context,frame.data.questId) then
+        tasks.pop(context,{status="server_reports_rewarded",taskKind=frame.kind,data=frame.data});return
     end
     if frame.stage=="receipt" then return tasks.await(context,"waiting_for_acceptance_in_own_log") end
     if frame.stage=="accept" and frame.waiting then
@@ -574,6 +600,28 @@ end
 local function self_level(context)
     local w=(context.observations.world or {}).self or {}
     return w.levelKnown==true and number(w.level) or 0
+end
+-- A party member reads givers only while its leader is in sight nearby, as a
+-- person does on the way past; when the leader moves on, it follows instead
+-- of staying behind to re-read givers. Solo bodies and the leader are free.
+-- params.leaderNearYards tunes the distance (default 45, bounded 10..200).
+local function leader_near(context)
+    local yards=number(context.state.goal.params.leaderNearYards)
+    if yards<=0 then yards=45 end
+    yards=math.max(10,math.min(200,yards))
+    local group=((context.observations.party or {}).group) or {}
+    if group.inGroup~=true or equal(group.leaderGuid,context.state.body.selfGuid) then return true end
+    local p=position(context)
+    local world=context.observations.world or {}
+    -- A follower's follow owner is world.owner, not one of world.nearbyPlayers.
+    local rows={world.owner}
+    for _,player in ipairs(world.nearbyPlayers or {}) do rows[#rows+1]=player end
+    for _,player in ipairs(rows) do
+        if equal(player.guid,group.leaderGuid) and player.present==true and player.positionKnown==true and p then
+            return distance(p,player)<=yards
+        end
+    end
+    return false
 end
 handlers.browse=function(context,frame)
     local q,log=journal(context)
@@ -666,6 +714,37 @@ local function rendezvous(context,frame,target,cooling)
     tasks.push(context,"travel",{mapId=target.mapId or 0,x=target.x,y=target.y,z=target.z})
 end
 
+-- A goal opts in with params.queryCompletedQuests=true (and must then allow
+-- buddy-quests.query_completed_quests). While the observed set is not yet a
+-- full server list and a target is missing from the own log, press the query
+-- once per session and wait for it a bounded 10 s; afterwards continue as
+-- before whatever the outcome.
+local COMPLETED_QUERY="buddy-quests.query_completed_quests"
+local function completed_query(context,frame,log)
+    local params,memory,sid=context.state.goal.params,context.memory,context.state.body.sessionId
+    if frame.waiting and frame.waiting.method==COMPLETED_QUERY then
+        local _,out=tasks.call(context,frame,COMPLETED_QUERY,{},"querying_server_completed_quests")
+        if out then return out end
+    end
+    local c=context.observations.completed
+    if params.queryCompletedQuests~=true or frame.waiting or type(c)~="table" or not equal(c.sessionId,sid)
+       or (c.summary or {}).known then return nil end
+    local row=memory.completedQuery
+    if type(row)=="table" and equal(row.sessionId,sid) then
+        if number(context.state.now)-number(row.at)<10 then return tasks.await(context,"waiting_for_server_completed_quests") end
+        return nil
+    end
+    local needed=false
+    for _,id in ipairs(params.targetQuestIds or {}) do
+        if not log[tostring(id)] and not rewarded(context,id) then needed=true end
+    end
+    if not needed then return nil end
+    memory.completedQuery={sessionId=sid,at=context.state.now}
+    local _,out=tasks.call(context,frame,COMPLETED_QUERY,{sessionId=sid,
+        requestId="completed-"..tostring(math.floor(number(context.state.now)*1000))},"querying_server_completed_quests")
+    return out
+end
+
 handlers.journal_sync=function(context,frame)
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
@@ -697,7 +776,8 @@ handlers.journal_sync=function(context,frame)
             context.memory.partyPauseUntil=number(context.state.now)+pause
         end
         if child.status=="reward_confirmed" and number(child.data.followupQuestId)>0
-           and contains(params.targetQuestIds,child.data.followupQuestId) then
+           and contains(params.targetQuestIds,child.data.followupQuestId)
+           and not rewarded(context,child.data.followupQuestId) then
             local row=child.data
             tasks.push(context,"followup",{questId=row.followupQuestId,npcEntry=row.npcEntry,mapId=row.mapId,
                 x=row.x,y=row.y,z=row.z});return
@@ -706,6 +786,8 @@ handlers.journal_sync=function(context,frame)
     if number(context.state.now)<number(context.memory.partyPauseUntil) then
         return tasks.await(context,"waiting_for_party_at_giver")
     end
+    local querying=completed_query(context,frame,log)
+    if querying then return querying end
     -- Member mode sees givers only through a fresh read-only discovery.
     if near_limit(context) then
         local wanted=frame.waiting and frame.waiting.method=="buddy-quests.discover"
@@ -719,7 +801,7 @@ handlers.journal_sync=function(context,frame)
             end
             for _,row in ipairs(params.pickups or {}) do
                 if contains(params.targetQuestIds,row.questId) and not log[tostring(row.questId)]
-                   and not deferred(context,"pickup",row.questId) then wanted=true end
+                   and not rewarded(context,row.questId) and not deferred(context,"pickup",row.questId) then wanted=true end
             end
         end
         if wanted then
@@ -729,7 +811,7 @@ handlers.journal_sync=function(context,frame)
             return tasks.await(context,"nearby_givers_discovered")
         end
     end
-    if auto_mode(context) then
+    if auto_mode(context) and leader_near(context) then
         local queue=context.memory.autoTodo or {}
         while #queue>0 do
             local entry=queue[1]
@@ -774,7 +856,8 @@ handlers.journal_sync=function(context,frame)
     -- A blocked pre-accept followup stays eligible after its cooldown. An
     -- acceptance already dispatched never reaches this queue without proof.
     for _,row in pairs(context.memory.deferredQuests or {}) do
-        if row.taskKind=="followup" and contains(params.targetQuestIds,row.data.questId) and not log[tostring(row.data.questId)] then
+        if row.taskKind=="followup" and contains(params.targetQuestIds,row.data.questId) and not log[tostring(row.data.questId)]
+           and not rewarded(context,row.data.questId) then
             if deferred(context,"followup",row.data.questId) then cooling=true
             else tasks.push(context,"followup",row.data);return end
         end
@@ -784,17 +867,22 @@ handlers.journal_sync=function(context,frame)
     for _,row in ipairs(pickups) do
         assert(type(row)=="table" and type(row.questId)=="number" and row.questId>0 and row.questId%1==0
             and type(row.npcEntry)=="number" and row.npcEntry>0 and row.npcEntry%1==0,"configured quest/giver required")
-        if contains(params.targetQuestIds,row.questId) and not log[tostring(row.questId)] then
+        if contains(params.targetQuestIds,row.questId) and not log[tostring(row.questId)]
+           and not rewarded(context,row.questId) then
             if deferred(context,"pickup",row.questId) or deferred(context,"followup",row.questId) then cooling=true
             elseif giver_near(context,row.npcEntry) then tasks.push(context,"pickup",row);return end
         end
     end
     context.memory.remaining={}
-    local sync={targetIdsPresent=true,missingQuestIds={},unfinishedQuestIds={},completeQuestIds={},questLogRevision=q.questLogRevision}
+    local sync={targetIdsPresent=true,missingQuestIds={},unfinishedQuestIds={},completeQuestIds={},
+        rewardedQuestIds={},questLogRevision=q.questLogRevision}
     for _,id in ipairs(params.targetQuestIds or {}) do
         local own=log[tostring(id)]
-        context.memory.remaining[#context.memory.remaining+1]={questId=id,inLog=own~=nil,complete=own and own.complete==true or false}
-        if not own then sync.targetIdsPresent=false;sync.missingQuestIds[#sync.missingQuestIds+1]=id
+        local done=not own and rewarded(context,id)
+        context.memory.remaining[#context.memory.remaining+1]={questId=id,inLog=own~=nil,
+            complete=own and own.complete==true or false,rewarded=done or nil}
+        if done then sync.rewardedQuestIds[#sync.rewardedQuestIds+1]=id
+        elseif not own then sync.targetIdsPresent=false;sync.missingQuestIds[#sync.missingQuestIds+1]=id
         elseif own.complete and not own.failed then sync.completeQuestIds[#sync.completeQuestIds+1]=id
         else sync.unfinishedQuestIds[#sync.unfinishedQuestIds+1]=id end
     end
@@ -802,7 +890,7 @@ handlers.journal_sync=function(context,frame)
     return rendezvous(context,frame,params.rendezvous,cooling)
 end
 
-local policy={handlers=handlers}
+local policy={handlers=handlers,rewarded=rewarded_in}
 function policy.configureRewards(config) rewardConfig=config;return policy end
 function policy.attach(child)
     assert(type(child)=="table" and type(child.handlers)=="table","child module handlers required")
@@ -894,6 +982,17 @@ local function decide(state)
                 frame.stage="receipt"
                 return tasks.resolve(context,frame,"quests","lastAcceptance.confirmedLogRevision",receipt.confirmedLogRevision,"acceptance_in_own_log_observed")
             end
+            -- The completed-quest query is a pure server read; an uncertain
+            -- outcome cannot have changed gameplay, so retire it and continue.
+            -- The quest-map query is likewise a pure server read.
+            local acts=context.observations.actions or {}
+            if frame.waiting.method=="buddy-quests.query_quest_poi" and equal(acts.sessionId,state.body.sessionId) then
+                return tasks.resolve(context,frame,"actions","sessionId",acts.sessionId,"quest_map_query_read_only_outcome_unknown")
+            end
+            local c=context.observations.completed
+            if frame.waiting.method==COMPLETED_QUERY and type(c)=="table" and equal(c.sessionId,state.body.sessionId) then
+                return tasks.resolve(context,frame,"completed","sessionId",c.sessionId,"completed_quest_query_read_only_outcome_unknown")
+            end
             local unchanged=(frame.kind=="followup" or frame.kind=="pickup") and frame.waiting.method=="buddy-quests.accept"
                 and stale_offer_refusal(context,frame,row)
             if unchanged then
@@ -978,5 +1077,89 @@ local function progress(state,out)
     else memory.health=nil end
     return out
 end
+-- Optional params.holdMovementWhileBusy: while this body's runner has a task
+-- on its stack (travel, objective, giver, hand-in) it holds a finite movement
+-- owner, so native follow formation does not drag it away mid-route. Healing,
+-- defense and explicit travel are unaffected (buddy-actions acquire_movement).
+-- The hold is acquired and renewed only on a tick with no other call in
+-- flight, released when the runner is idle, and expires natively if the
+-- runner stops. A refused or unknown hold call is retired by observation.
+local HOLD_OWNER,HOLD_LEASE_MS,HOLD_RENEW_MS="expedition_member_work",30000,15000
+local HOLD_KINDS={travel=true,pickup=true,browse=true,hand_in=true,followup=true}
+local function hold_movement(state,out)
+    local params=(state.goal or {}).params or {}
+    if params.holdMovementWhileBusy~=true then return out end
+    local memory=out.memory or state.memory or {}
+    out.memory=memory
+    local hold=memory.movementHold or {frame={}}
+    memory.movementHold=hold
+    if out.resolve or #(state.pending or {})>0 then return out end
+    local a=(state.observations or {}).actions or {}
+    if not equal(a.sessionId,state.body.sessionId) or not equal(a.selfGuid,state.body.selfGuid) then return out end
+    local owner=a.movementOwner or {}
+    local ours=owner.active==true and owner.owner==HOLD_OWNER and hold.token~=nil
+    -- Busy means one of this runner's own giver or travel tasks is on top. A
+    -- composed task that only waits (a member's objective in not_party_leader)
+    -- is not, so the member keeps following.
+    local stack=memory.stack or {}
+    local busy=#stack>1 and HOLD_KINDS[(stack[#stack] or {}).kind]==true and not out.done
+    if out.action then
+        -- A route plan is a pure read planned from the current pose. Without a
+        -- hold, drop this undispatched read and hold first; travel plans again.
+        local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
+        if not (busy and renew and out.action.method=="buddy-actions.plan_route_leg") then return out end
+        for _,frame in ipairs(memory.stack or {}) do
+            if frame.waiting and frame.waiting.id==out.action.id then frame.waiting=nil end
+        end
+    end
+    for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    if busy and (not ours or number(owner.remainingMs)<HOLD_RENEW_MS) then
+        hold.call="acquire"
+        local _,wait=tasks.call(context,hold.frame,"buddy-actions.acquire_movement",{sessionId=state.body.sessionId,
+            selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=ours and hold.token or nil,leaseMs=HOLD_LEASE_MS},"holding_movement_for_own_task")
+        return wait
+    end
+    if not busy and ours then
+        hold.call="release"
+        local _,wait=tasks.call(context,hold.frame,"buddy-actions.release_movement",{sessionId=state.body.sessionId,
+            selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=hold.token},"releasing_movement_hold")
+        return wait
+    end
+    return out
+end
+-- Consume our own hold call's reply or retire its refusal before anything else.
+local function hold_reply(state)
+    local memory=state.memory or {}
+    local hold=memory.movementHold
+    if not hold or not hold.frame or not hold.frame.waiting then return nil end
+    local f=hold.frame
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    for _,row in ipairs(state.pending or {}) do
+        if row.id==f.waiting.id then
+            local a=context.observations.actions or {}
+            local owner=a.movementOwner or {}
+            if not equal(a.sessionId,state.body.sessionId) then return {memory=memory,phase="movement_hold_waiting_for_body",done=false} end
+            -- Whatever happened, the observed owner decides: ours only with a token we hold.
+            if not (owner.active==true and owner.owner==HOLD_OWNER) then hold.token=nil end
+            hold.call=nil
+            return tasks.resolve(context,f,"actions","sessionId",a.sessionId,"movement_hold_outcome_observed")
+        end
+    end
+    local last=state.last
+    if not last or last.id~=f.waiting.id then return nil end
+    local reply,wait=tasks.call(context,f,f.waiting.method,{})
+    if wait then return nil end
+    if hold.call=="acquire" and type(reply.token)=="string" and reply.token~="" then hold.token=reply.token
+    elseif hold.call=="release" then hold.token=nil end
+    hold.call=nil
+    return nil
+end
 policy.decide=function(state) return progress(state,decide(state)) end
+local undecorated=policy.decide
+policy.decide=function(state)
+    local resolved=hold_reply(state)
+    if resolved then return resolved end
+    return hold_movement(state,undecorated(state))
+end
 return policy
