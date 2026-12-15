@@ -83,7 +83,8 @@ local function expedition_has_work(state, log)
         if own and own.complete and not own.failed and not cooling("hand_in", row.questId) then return true end
     end
     for _,row in ipairs(params.pickups or {}) do
-        if not log[tostring(row.questId)] and not cooling("pickup", row.questId) and not cooling("followup", row.questId) then
+        if not log[tostring(row.questId)] and not cooling("pickup", row.questId) and not cooling("followup", row.questId)
+           and not (expedition.rewarded and expedition.rewarded(state.observations, (state.body or {}).sessionId, row.questId)) then
             for _,id in ipairs(params.targetQuestIds or {}) do if id == row.questId then return true end end
         end
     end

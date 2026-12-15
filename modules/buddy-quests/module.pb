@@ -887,7 +887,7 @@ BuddyWorld™
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-ÞS
+Ø_
 !modules/buddy-quests/quests.protowarcraftbuddy.quests.v1api/module/v1/session.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"›
 Quest
 quest_id (RquestId
@@ -933,7 +933,8 @@ Acceptance
 server_reason	 (RserverReason"@
 GiverStatus
 npc_guid (RnpcGuid
-status (Rstatus"Ï	
+status (Rstatus"«
+
 StateResponse
 
 session_id (	R	sessionId
@@ -957,7 +958,8 @@ lastRewardN
 shared_quests_enabled (RsharedQuestsEnabledV
 last_exploration (2+.warcraftbuddy.quests.v1.ExplorationReceiptRlastExplorationM
 quest_shares (2*.warcraftbuddy.quests.v1.QuestShareReceiptRquestShares:
-unattributed_push_results (RunattributedPushResults"—
+unattributed_push_results (RunattributedPushResultsZ
+completed_quests (2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryRcompletedQuests"—
 ExploreRequest
 
 session_id (	R	sessionId
@@ -1157,7 +1159,44 @@ session_id (	R	sessionId%
 OperationResult+
 transport_written (RtransportWritten8
 server_response_received (RserverResponseReceived<
-state (2&.warcraftbuddy.quests.v1.StateResponseRstate*Þ
+state (2&.warcraftbuddy.quests.v1.StateResponseRstate"[
+QueryCompletedQuestsRequest
+
+session_id (	R	sessionId
+
+request_id (	R	requestId"’
+CompletedQuestsQuery
+
+request_id (	R	requestId
+sequence (Rsequence+
+transport_written (RtransportWritten+
+write_unconfirmed (RwriteUnconfirmed
+failure (	Rfailure+
+response_received (RresponseReceived
+
+superseded (R
+superseded"ª
+CompletedQuestsSummary
+known (Rknown
+revision (Rrevision(
+received_unix_ms (RreceivedUnixMs
+count (Rcount2
+observed_reward_count (RobservedRewardCount
+	truncated (R	truncatedL
+
+last_query (2-.warcraftbuddy.quests.v1.CompletedQuestsQueryR	lastQuery"¨
+QueryCompletedQuestsResult+
+transport_written (RtransportWritten8
+server_response_received (RserverResponseReceivedG
+receipt (2-.warcraftbuddy.quests.v1.CompletedQuestsQueryRreceiptZ
+completed_quests (2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryRcompletedQuests"5
+CompletedQuestsRequest
+	quest_ids (RquestIds" 
+CompletedQuestsResponse
+
+session_id (	R	sessionIdI
+summary (2/.warcraftbuddy.quests.v1.CompletedQuestsSummaryRsummary
+	quest_ids (RquestIds*Þ
 AcceptanceStatus
 NONE 
 	REQUESTED
@@ -1187,7 +1226,8 @@ session_id (	R	sessionId%
 REWARD_CONFIRMED
 REWARD_UNCONFIRMED
 REWARD_REJECTED
-REWARD_WRITE_UNCONFIRMED2½
+REWARD_WRITE_UNCONFIRMED2·
+
 BuddyQuestsJ
 Discover.google.protobuf.Empty&.warcraftbuddy.quests.v1.StateResponseG
 State.google.protobuf.Empty&.warcraftbuddy.quests.v1.StateResponseX
@@ -1200,5 +1240,7 @@ session_id (	R	sessionId%
 ClaimReward&.warcraftbuddy.quests.v1.RewardRequest(.warcraftbuddy.quests.v1.OperationResult\
 Explore'.warcraftbuddy.quests.v1.ExploreRequest(.warcraftbuddy.quests.v1.OperationResultc
 
-ShareQuest*.warcraftbuddy.quests.v1.ShareQuestRequest).warcraftbuddy.quests.v1.ShareQuestResultC
+ShareQuest*.warcraftbuddy.quests.v1.ShareQuestRequest).warcraftbuddy.quests.v1.ShareQuestResult
+QueryCompletedQuests4.warcraftbuddy.quests.v1.QueryCompletedQuestsRequest3.warcraftbuddy.quests.v1.QueryCompletedQuestsResultt
+CompletedQuests/.warcraftbuddy.quests.v1.CompletedQuestsRequest0.warcraftbuddy.quests.v1.CompletedQuestsResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyBBZ@github.com/agent-wow/agent-wow/modules/buddy-quests/api;questsv1bproto3
