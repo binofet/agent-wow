@@ -386,6 +386,21 @@ class ExpeditionTests(unittest.TestCase):
             self.assertEqual(self.count('buddy-actions.travel_to'), 0)  # Beside the giver: no walk.
             self.assertFalse(runner.data['done'])
 
+    def test_a_hand_in_whose_reward_the_server_offers_again_defers(self):
+        # Live 15 Dec: with full backpacks the server re-offered quest 18's
+        # reward; Maribel and Corwick then waited 20 minutes for a receipt
+        # that could not come. The definite refusal now defers the hand-in.
+        self.auto_goal()
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+            self.rpc.quest['lastReward'] = dict(questId=701, npcGuid=self.rpc.npc, offerRevision='3', status='REWARD_REJECTED',
+                transportWritten=True, baselineLogRevision=self.rpc.active_baseline, failure='server_offered_reward_again')
+            deferred = lambda: (runner.data['memory'].get('deferredQuests') or {}).get('hand_in:701') or {}
+            self.until(runner, lambda: deferred().get('reason'), limit=20)
+            self.assertEqual(deferred()['reason'], 'reward_rejected:server_offered_reward_again')
+            self.assertEqual(self.count('buddy-quests.claim_reward'), 1)  # No replay of the refused press.
+
     def test_configured_hand_in_also_looks_up_offered_reward_items(self):
         # Live 14 Dec: a hand-written goal deferred quests 18 and 21 forever with
         # reward_choice_requires_selection; only auto mode read the templates.
