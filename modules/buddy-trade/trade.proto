@@ -45,6 +45,13 @@ message State {
   repeated JunkDisposal junk_operations = 35;
   // Confirmed writes from explicitly requested party gifts, excluding unrelated traffic.
   optional uint64 gift_transport_writes = 36;
+  // Uncertain trade records (unconfirmed window, accept or cancel write) that a
+  // later Lua cancel or open press superseded; the last one's phase:reason.
+  uint64 uncertain_trades_superseded = 37;
+  string last_superseded_trade = 38;
+  // Trade statuses that could answer either a superseded trade or the current
+  // request; recorded and not applied.
+  uint64 ambiguous_trade_statuses = 39;
 }
 message JunkDisposal {
   uint32 backpack_slot = 1;
