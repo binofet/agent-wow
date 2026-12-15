@@ -1,0 +1,59 @@
+package world
+
+import (
+	"testing"
+
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
+)
+
+// DMW run 3b, 15 Dec 2026, 05:01: after any walk the body's own pose is the
+// one this client wrote (positionEstimated), and it stays so while the body
+// stands still. A positioned spell press then waited at
+// positioning_target_facts_unavailable until positioning_timeout and the
+// tank's pull shot was never prepared. A stopped body's own written pose is
+// accepted, and the request reports that it used it.
+func TestPositionedSpellUsesAStoppedBodysOwnWrittenPose(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
+	self := o.Players["4"]
+	self.ClassKnown, self.ClassId = true, 1
+	self.PositionRevision = 11
+	self.GroundRunSpeed = proto.Float32(7)
+	self.HealthKnown, self.Health, self.MaxHealth = true, 1000, 1000
+	self.Orientation = 3.1 // Facing away from the target.
+	self.PositionEstimated = true
+	self.MovementKnown, self.Moving = true, false
+	o.Navigation.BodyMovementSupported, o.Navigation.CreatureClearancesSupported = true, true
+	o.Spells["3018"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, MinRange: 5, MaxRange: 30}
+	o.Targets[fallbackGUID(fallbackNPC)].X = 30
+	p.decide(observeRanged(t, p, o, true))
+	waitTaskCommand(t, p, map[string]any{"task": "cast_spell", "id": "pos1", "spellId": 3018,
+		"targets":      map[string]any{"mask": 2, "objectGuid": fallbackGUID(fallbackNPC)},
+		"requirements": map[string]any{"stationary": true, "position": map[string]any{"minRangeYards": 5, "maxRangeYards": 25}}})
+	var seen []any
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeRanged(t, p, o, true))
+		a, _ := d.Output["action"].(map[string]any)
+		si, _ := d.Output["spellInvocation"].(map[string]any)
+		seen = append(seen, a["capability"], si["phase"])
+		switch a["capability"] {
+		case "movement_owner":
+			settleWaitOwnership(t, p, d, behavior.ActionConfirmed, a["mode"].(string), a["owner"].(string), "tok")
+			if a["mode"] == "acquire" {
+				o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: a["owner"].(string), RemainingMs: 3000}
+			} else {
+				o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+			}
+		case "approach_target", "cast_spell":
+			if si["ownPoseEstimated"] != true {
+				t.Fatalf("the request does not report the estimated own pose: %+v", si)
+			}
+			return
+		}
+		if si["phase"] == "positioning_target_facts_unavailable" {
+			t.Fatalf("a stopped body's own pose was refused: %v", seen)
+		}
+	}
+	t.Fatalf("no positioning step: %v", seen)
+}
