@@ -72,6 +72,55 @@ func (InvitationDecision) EnumDescriptor() ([]byte, []int) {
 	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{0}
 }
 
+type ReadyCheckAnswerState int32
+
+const (
+	ReadyCheckAnswerState_READY_CHECK_ANSWER_UNKNOWN   ReadyCheckAnswerState = 0
+	ReadyCheckAnswerState_READY_CHECK_ANSWER_READY     ReadyCheckAnswerState = 1
+	ReadyCheckAnswerState_READY_CHECK_ANSWER_NOT_READY ReadyCheckAnswerState = 2
+)
+
+// Enum value maps for ReadyCheckAnswerState.
+var (
+	ReadyCheckAnswerState_name = map[int32]string{
+		0: "READY_CHECK_ANSWER_UNKNOWN",
+		1: "READY_CHECK_ANSWER_READY",
+		2: "READY_CHECK_ANSWER_NOT_READY",
+	}
+	ReadyCheckAnswerState_value = map[string]int32{
+		"READY_CHECK_ANSWER_UNKNOWN":   0,
+		"READY_CHECK_ANSWER_READY":     1,
+		"READY_CHECK_ANSWER_NOT_READY": 2,
+	}
+)
+
+func (x ReadyCheckAnswerState) Enum() *ReadyCheckAnswerState {
+	p := new(ReadyCheckAnswerState)
+	*p = x
+	return p
+}
+
+func (x ReadyCheckAnswerState) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ReadyCheckAnswerState) Descriptor() protoreflect.EnumDescriptor {
+	return file_modules_buddy_party_party_proto_enumTypes[1].Descriptor()
+}
+
+func (ReadyCheckAnswerState) Type() protoreflect.EnumType {
+	return &file_modules_buddy_party_party_proto_enumTypes[1]
+}
+
+func (x ReadyCheckAnswerState) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ReadyCheckAnswerState.Descriptor instead.
+func (ReadyCheckAnswerState) EnumDescriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{1}
+}
+
 type PendingInvite struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	Sequence    uint64                 `protobuf:"varint,1,opt,name=sequence,proto3" json:"sequence,omitempty"`
@@ -583,6 +632,250 @@ func (x *RaidTargetState) GetListRevision() uint64 {
 	return 0
 }
 
+type ReadyCheckMember struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Guid  uint64                 `protobuf:"varint,1,opt,name=guid,proto3" json:"guid,omitempty"`
+	// As reported by a server MSG_RAID_READY_CHECK_CONFIRM. AzerothCore sends
+	// confirmations only to the leader and assistants, so ordinary members keep
+	// UNKNOWN for everyone. Offline members are reported NOT_READY by the server.
+	Answer ReadyCheckAnswerState `protobuf:"varint,2,opt,name=answer,proto3,enum=warcraftbuddy.party.v1.ReadyCheckAnswerState" json:"answer,omitempty"`
+	// Raw state byte; 1 is ready, 0 not ready. Other values leave answer UNKNOWN.
+	WireState uint32 `protobuf:"varint,3,opt,name=wire_state,json=wireState,proto3" json:"wire_state,omitempty"`
+	Reported  bool   `protobuf:"varint,4,opt,name=reported,proto3" json:"reported,omitempty"`
+	// Party state revision of the latest confirmation for this member.
+	ReportedRevision uint64 `protobuf:"varint,5,opt,name=reported_revision,json=reportedRevision,proto3" json:"reported_revision,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ReadyCheckMember) Reset() {
+	*x = ReadyCheckMember{}
+	mi := &file_modules_buddy_party_party_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadyCheckMember) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadyCheckMember) ProtoMessage() {}
+
+func (x *ReadyCheckMember) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_party_party_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadyCheckMember.ProtoReflect.Descriptor instead.
+func (*ReadyCheckMember) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ReadyCheckMember) GetGuid() uint64 {
+	if x != nil {
+		return x.Guid
+	}
+	return 0
+}
+
+func (x *ReadyCheckMember) GetAnswer() ReadyCheckAnswerState {
+	if x != nil {
+		return x.Answer
+	}
+	return ReadyCheckAnswerState_READY_CHECK_ANSWER_UNKNOWN
+}
+
+func (x *ReadyCheckMember) GetWireState() uint32 {
+	if x != nil {
+		return x.WireState
+	}
+	return 0
+}
+
+func (x *ReadyCheckMember) GetReported() bool {
+	if x != nil {
+		return x.Reported
+	}
+	return false
+}
+
+func (x *ReadyCheckMember) GetReportedRevision() uint64 {
+	if x != nil {
+		return x.ReportedRevision
+	}
+	return 0
+}
+
+type ReadyCheck struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Client-local sequence, incremented for every observed server start.
+	Sequence uint64 `protobuf:"varint,1,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	// Observed start not yet followed by a finished packet or leaving the group.
+	// There is no inferred timeout; use age_ms.
+	Active          bool   `protobuf:"varint,2,opt,name=active,proto3" json:"active,omitempty"`
+	Finished        bool   `protobuf:"varint,3,opt,name=finished,proto3" json:"finished,omitempty"`
+	InitiatorGuid   uint64 `protobuf:"varint,4,opt,name=initiator_guid,json=initiatorGuid,proto3" json:"initiator_guid,omitempty"`
+	InitiatedBySelf bool   `protobuf:"varint,5,opt,name=initiated_by_self,json=initiatedBySelf,proto3" json:"initiated_by_self,omitempty"`
+	StartedUnixMs   int64  `protobuf:"varint,6,opt,name=started_unix_ms,json=startedUnixMs,proto3" json:"started_unix_ms,omitempty"`
+	// Milliseconds since the start was observed, computed when state is read.
+	AgeMs            uint64 `protobuf:"varint,7,opt,name=age_ms,json=ageMs,proto3" json:"age_ms,omitempty"`
+	StartedRevision  uint64 `protobuf:"varint,8,opt,name=started_revision,json=startedRevision,proto3" json:"started_revision,omitempty"`
+	FinishedRevision uint64 `protobuf:"varint,9,opt,name=finished_revision,json=finishedRevision,proto3" json:"finished_revision,omitempty"`
+	FinishedUnixMs   int64  `protobuf:"varint,10,opt,name=finished_unix_ms,json=finishedUnixMs,proto3" json:"finished_unix_ms,omitempty"`
+	// Group roster at the start (UNKNOWN) plus any confirmed GUID; at most 40.
+	Members []*ReadyCheckMember `protobuf:"bytes,11,rep,name=members,proto3" json:"members,omitempty"`
+	// This client's own latest answer press for this check.
+	OwnAnswer          ReadyCheckAnswerState `protobuf:"varint,12,opt,name=own_answer,json=ownAnswer,proto3,enum=warcraftbuddy.party.v1.ReadyCheckAnswerState" json:"own_answer,omitempty"`
+	OwnAnswerSent      bool                  `protobuf:"varint,13,opt,name=own_answer_sent,json=ownAnswerSent,proto3" json:"own_answer_sent,omitempty"`
+	OwnAnswerRequestId string                `protobuf:"bytes,14,opt,name=own_answer_request_id,json=ownAnswerRequestId,proto3" json:"own_answer_request_id,omitempty"`
+	// True when the check stopped being active because the group was left.
+	EndedWithoutFinish bool `protobuf:"varint,15,opt,name=ended_without_finish,json=endedWithoutFinish,proto3" json:"ended_without_finish,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *ReadyCheck) Reset() {
+	*x = ReadyCheck{}
+	mi := &file_modules_buddy_party_party_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadyCheck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadyCheck) ProtoMessage() {}
+
+func (x *ReadyCheck) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_party_party_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadyCheck.ProtoReflect.Descriptor instead.
+func (*ReadyCheck) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ReadyCheck) GetSequence() uint64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetActive() bool {
+	if x != nil {
+		return x.Active
+	}
+	return false
+}
+
+func (x *ReadyCheck) GetFinished() bool {
+	if x != nil {
+		return x.Finished
+	}
+	return false
+}
+
+func (x *ReadyCheck) GetInitiatorGuid() uint64 {
+	if x != nil {
+		return x.InitiatorGuid
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetInitiatedBySelf() bool {
+	if x != nil {
+		return x.InitiatedBySelf
+	}
+	return false
+}
+
+func (x *ReadyCheck) GetStartedUnixMs() int64 {
+	if x != nil {
+		return x.StartedUnixMs
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetAgeMs() uint64 {
+	if x != nil {
+		return x.AgeMs
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetStartedRevision() uint64 {
+	if x != nil {
+		return x.StartedRevision
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetFinishedRevision() uint64 {
+	if x != nil {
+		return x.FinishedRevision
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetFinishedUnixMs() int64 {
+	if x != nil {
+		return x.FinishedUnixMs
+	}
+	return 0
+}
+
+func (x *ReadyCheck) GetMembers() []*ReadyCheckMember {
+	if x != nil {
+		return x.Members
+	}
+	return nil
+}
+
+func (x *ReadyCheck) GetOwnAnswer() ReadyCheckAnswerState {
+	if x != nil {
+		return x.OwnAnswer
+	}
+	return ReadyCheckAnswerState_READY_CHECK_ANSWER_UNKNOWN
+}
+
+func (x *ReadyCheck) GetOwnAnswerSent() bool {
+	if x != nil {
+		return x.OwnAnswerSent
+	}
+	return false
+}
+
+func (x *ReadyCheck) GetOwnAnswerRequestId() string {
+	if x != nil {
+		return x.OwnAnswerRequestId
+	}
+	return ""
+}
+
+func (x *ReadyCheck) GetEndedWithoutFinish() bool {
+	if x != nil {
+		return x.EndedWithoutFinish
+	}
+	return false
+}
+
 type StateResponse struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -597,14 +890,16 @@ type StateResponse struct {
 	MalformedPackets  uint64         `protobuf:"varint,8,opt,name=malformed_packets,json=malformedPackets,proto3" json:"malformed_packets,omitempty"`
 	IgnoredPackets    uint64         `protobuf:"varint,9,opt,name=ignored_packets,json=ignoredPackets,proto3" json:"ignored_packets,omitempty"`
 	// Absent before any marker packet for the current group roster.
-	RaidTargets   *RaidTargetState `protobuf:"bytes,10,opt,name=raid_targets,json=raidTargets,proto3" json:"raid_targets,omitempty"`
+	RaidTargets *RaidTargetState `protobuf:"bytes,10,opt,name=raid_targets,json=raidTargets,proto3" json:"raid_targets,omitempty"`
+	// Latest observed ready check; absent before the first server start.
+	ReadyCheck    *ReadyCheck `protobuf:"bytes,11,opt,name=ready_check,json=readyCheck,proto3" json:"ready_check,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StateResponse) Reset() {
 	*x = StateResponse{}
-	mi := &file_modules_buddy_party_party_proto_msgTypes[6]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -616,7 +911,7 @@ func (x *StateResponse) String() string {
 func (*StateResponse) ProtoMessage() {}
 
 func (x *StateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_party_party_proto_msgTypes[6]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -629,7 +924,7 @@ func (x *StateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StateResponse.ProtoReflect.Descriptor instead.
 func (*StateResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{6}
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *StateResponse) GetSessionId() string {
@@ -702,6 +997,13 @@ func (x *StateResponse) GetRaidTargets() *RaidTargetState {
 	return nil
 }
 
+func (x *StateResponse) GetReadyCheck() *ReadyCheck {
+	if x != nil {
+		return x.ReadyCheck
+	}
+	return nil
+}
+
 type InviteDecisionRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	SessionId      string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -713,7 +1015,7 @@ type InviteDecisionRequest struct {
 
 func (x *InviteDecisionRequest) Reset() {
 	*x = InviteDecisionRequest{}
-	mi := &file_modules_buddy_party_party_proto_msgTypes[7]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -725,7 +1027,7 @@ func (x *InviteDecisionRequest) String() string {
 func (*InviteDecisionRequest) ProtoMessage() {}
 
 func (x *InviteDecisionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_party_party_proto_msgTypes[7]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -738,7 +1040,7 @@ func (x *InviteDecisionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InviteDecisionRequest.ProtoReflect.Descriptor instead.
 func (*InviteDecisionRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{7}
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *InviteDecisionRequest) GetSessionId() string {
@@ -772,7 +1074,7 @@ type InviteRequest struct {
 
 func (x *InviteRequest) Reset() {
 	*x = InviteRequest{}
-	mi := &file_modules_buddy_party_party_proto_msgTypes[8]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -784,7 +1086,7 @@ func (x *InviteRequest) String() string {
 func (*InviteRequest) ProtoMessage() {}
 
 func (x *InviteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_party_party_proto_msgTypes[8]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -797,7 +1099,7 @@ func (x *InviteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InviteRequest.ProtoReflect.Descriptor instead.
 func (*InviteRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{8}
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *InviteRequest) GetName() string {
@@ -817,7 +1119,7 @@ type LeaveRequest struct {
 
 func (x *LeaveRequest) Reset() {
 	*x = LeaveRequest{}
-	mi := &file_modules_buddy_party_party_proto_msgTypes[9]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -829,7 +1131,7 @@ func (x *LeaveRequest) String() string {
 func (*LeaveRequest) ProtoMessage() {}
 
 func (x *LeaveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_party_party_proto_msgTypes[9]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -842,7 +1144,7 @@ func (x *LeaveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LeaveRequest.ProtoReflect.Descriptor instead.
 func (*LeaveRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{9}
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *LeaveRequest) GetSessionId() string {
@@ -869,7 +1171,7 @@ type RaidTargetListRequest struct {
 
 func (x *RaidTargetListRequest) Reset() {
 	*x = RaidTargetListRequest{}
-	mi := &file_modules_buddy_party_party_proto_msgTypes[10]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -881,7 +1183,7 @@ func (x *RaidTargetListRequest) String() string {
 func (*RaidTargetListRequest) ProtoMessage() {}
 
 func (x *RaidTargetListRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_party_party_proto_msgTypes[10]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -894,7 +1196,7 @@ func (x *RaidTargetListRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaidTargetListRequest.ProtoReflect.Descriptor instead.
 func (*RaidTargetListRequest) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{10}
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *RaidTargetListRequest) GetSessionId() string {
@@ -921,7 +1223,7 @@ type ActionResponse struct {
 
 func (x *ActionResponse) Reset() {
 	*x = ActionResponse{}
-	mi := &file_modules_buddy_party_party_proto_msgTypes[11]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -933,7 +1235,7 @@ func (x *ActionResponse) String() string {
 func (*ActionResponse) ProtoMessage() {}
 
 func (x *ActionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_modules_buddy_party_party_proto_msgTypes[11]
+	mi := &file_modules_buddy_party_party_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -946,12 +1248,266 @@ func (x *ActionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActionResponse.ProtoReflect.Descriptor instead.
 func (*ActionResponse) Descriptor() ([]byte, []int) {
-	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{11}
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ActionResponse) GetTransportWritten() bool {
 	if x != nil {
 		return x.TransportWritten
+	}
+	return false
+}
+
+type StartReadyCheckRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Caller-chosen identity of this press, echoed in the receipt.
+	RequestId     string `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartReadyCheckRequest) Reset() {
+	*x = StartReadyCheckRequest{}
+	mi := &file_modules_buddy_party_party_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartReadyCheckRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartReadyCheckRequest) ProtoMessage() {}
+
+func (x *StartReadyCheckRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_party_party_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartReadyCheckRequest.ProtoReflect.Descriptor instead.
+func (*StartReadyCheckRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *StartReadyCheckRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *StartReadyCheckRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+type StartReadyCheckResponse struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	RequestId string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// Confirms a transport write only. The server ignores non-leader,
+	// non-assistant requests; a started check appears as a new ready_check.sequence.
+	TransportWritten bool `protobuf:"varint,2,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	// Observed check sequence before this press; a started check is greater.
+	PriorCheckSequence uint64 `protobuf:"varint,3,opt,name=prior_check_sequence,json=priorCheckSequence,proto3" json:"prior_check_sequence,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
+}
+
+func (x *StartReadyCheckResponse) Reset() {
+	*x = StartReadyCheckResponse{}
+	mi := &file_modules_buddy_party_party_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartReadyCheckResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartReadyCheckResponse) ProtoMessage() {}
+
+func (x *StartReadyCheckResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_party_party_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartReadyCheckResponse.ProtoReflect.Descriptor instead.
+func (*StartReadyCheckResponse) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *StartReadyCheckResponse) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *StartReadyCheckResponse) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *StartReadyCheckResponse) GetPriorCheckSequence() uint64 {
+	if x != nil {
+		return x.PriorCheckSequence
+	}
+	return 0
+}
+
+type AnswerReadyCheckRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SessionId string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	RequestId string                 `protobuf:"bytes,2,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	Ready     bool                   `protobuf:"varint,3,opt,name=ready,proto3" json:"ready,omitempty"`
+	// Optional; when nonzero it must equal the current observed check sequence.
+	CheckSequence uint64 `protobuf:"varint,4,opt,name=check_sequence,json=checkSequence,proto3" json:"check_sequence,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AnswerReadyCheckRequest) Reset() {
+	*x = AnswerReadyCheckRequest{}
+	mi := &file_modules_buddy_party_party_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnswerReadyCheckRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnswerReadyCheckRequest) ProtoMessage() {}
+
+func (x *AnswerReadyCheckRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_party_party_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnswerReadyCheckRequest.ProtoReflect.Descriptor instead.
+func (*AnswerReadyCheckRequest) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *AnswerReadyCheckRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *AnswerReadyCheckRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *AnswerReadyCheckRequest) GetReady() bool {
+	if x != nil {
+		return x.Ready
+	}
+	return false
+}
+
+func (x *AnswerReadyCheckRequest) GetCheckSequence() uint64 {
+	if x != nil {
+		return x.CheckSequence
+	}
+	return 0
+}
+
+type AnswerReadyCheckResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	RequestId        string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	TransportWritten bool                   `protobuf:"varint,2,opt,name=transport_written,json=transportWritten,proto3" json:"transport_written,omitempty"`
+	// Observed check sequence this press answered.
+	CheckSequence uint64 `protobuf:"varint,3,opt,name=check_sequence,json=checkSequence,proto3" json:"check_sequence,omitempty"`
+	Ready         bool   `protobuf:"varint,4,opt,name=ready,proto3" json:"ready,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AnswerReadyCheckResponse) Reset() {
+	*x = AnswerReadyCheckResponse{}
+	mi := &file_modules_buddy_party_party_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AnswerReadyCheckResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AnswerReadyCheckResponse) ProtoMessage() {}
+
+func (x *AnswerReadyCheckResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_modules_buddy_party_party_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AnswerReadyCheckResponse.ProtoReflect.Descriptor instead.
+func (*AnswerReadyCheckResponse) Descriptor() ([]byte, []int) {
+	return file_modules_buddy_party_party_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *AnswerReadyCheckResponse) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
+func (x *AnswerReadyCheckResponse) GetTransportWritten() bool {
+	if x != nil {
+		return x.TransportWritten
+	}
+	return false
+}
+
+func (x *AnswerReadyCheckResponse) GetCheckSequence() uint64 {
+	if x != nil {
+		return x.CheckSequence
+	}
+	return 0
+}
+
+func (x *AnswerReadyCheckResponse) GetReady() bool {
+	if x != nil {
+		return x.Ready
 	}
 	return false
 }
@@ -1011,7 +1567,33 @@ const file_modules_buddy_party_party_proto_rawDesc = "" +
 	"\brevision\x18\x02 \x01(\x04R\brevision\x12\x1a\n" +
 	"\bcomplete\x18\x03 \x01(\bR\bcomplete\x128\n" +
 	"\x05marks\x18\x04 \x03(\v2\".warcraftbuddy.party.v1.RaidTargetR\x05marks\x12#\n" +
-	"\rlist_revision\x18\x05 \x01(\x04R\flistRevision\"\x9e\x04\n" +
+	"\rlist_revision\x18\x05 \x01(\x04R\flistRevision\"\xd5\x01\n" +
+	"\x10ReadyCheckMember\x12\x12\n" +
+	"\x04guid\x18\x01 \x01(\x04R\x04guid\x12E\n" +
+	"\x06answer\x18\x02 \x01(\x0e2-.warcraftbuddy.party.v1.ReadyCheckAnswerStateR\x06answer\x12\x1d\n" +
+	"\n" +
+	"wire_state\x18\x03 \x01(\rR\twireState\x12\x1a\n" +
+	"\breported\x18\x04 \x01(\bR\breported\x12+\n" +
+	"\x11reported_revision\x18\x05 \x01(\x04R\x10reportedRevision\"\x8f\x05\n" +
+	"\n" +
+	"ReadyCheck\x12\x1a\n" +
+	"\bsequence\x18\x01 \x01(\x04R\bsequence\x12\x16\n" +
+	"\x06active\x18\x02 \x01(\bR\x06active\x12\x1a\n" +
+	"\bfinished\x18\x03 \x01(\bR\bfinished\x12%\n" +
+	"\x0einitiator_guid\x18\x04 \x01(\x04R\rinitiatorGuid\x12*\n" +
+	"\x11initiated_by_self\x18\x05 \x01(\bR\x0finitiatedBySelf\x12&\n" +
+	"\x0fstarted_unix_ms\x18\x06 \x01(\x03R\rstartedUnixMs\x12\x15\n" +
+	"\x06age_ms\x18\a \x01(\x04R\x05ageMs\x12)\n" +
+	"\x10started_revision\x18\b \x01(\x04R\x0fstartedRevision\x12+\n" +
+	"\x11finished_revision\x18\t \x01(\x04R\x10finishedRevision\x12(\n" +
+	"\x10finished_unix_ms\x18\n" +
+	" \x01(\x03R\x0efinishedUnixMs\x12B\n" +
+	"\amembers\x18\v \x03(\v2(.warcraftbuddy.party.v1.ReadyCheckMemberR\amembers\x12L\n" +
+	"\n" +
+	"own_answer\x18\f \x01(\x0e2-.warcraftbuddy.party.v1.ReadyCheckAnswerStateR\townAnswer\x12&\n" +
+	"\x0fown_answer_sent\x18\r \x01(\bR\rownAnswerSent\x121\n" +
+	"\x15own_answer_request_id\x18\x0e \x01(\tR\x12ownAnswerRequestId\x120\n" +
+	"\x14ended_without_finish\x18\x0f \x01(\bR\x12endedWithoutFinish\"\xe3\x04\n" +
 	"\rStateResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1a\n" +
@@ -1024,7 +1606,9 @@ const file_modules_buddy_party_party_proto_rawDesc = "" +
 	"\x11malformed_packets\x18\b \x01(\x04R\x10malformedPackets\x12'\n" +
 	"\x0fignored_packets\x18\t \x01(\x04R\x0eignoredPackets\x12J\n" +
 	"\fraid_targets\x18\n" +
-	" \x01(\v2'.warcraftbuddy.party.v1.RaidTargetStateR\vraidTargets\"\x82\x01\n" +
+	" \x01(\v2'.warcraftbuddy.party.v1.RaidTargetStateR\vraidTargets\x12C\n" +
+	"\vready_check\x18\v \x01(\v2\".warcraftbuddy.party.v1.ReadyCheckR\n" +
+	"readyCheck\"\x82\x01\n" +
 	"\x15InviteDecisionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12'\n" +
@@ -1041,11 +1625,38 @@ const file_modules_buddy_party_party_proto_rawDesc = "" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12.\n" +
 	"\x13expected_group_guid\x18\x02 \x01(\x04R\x11expectedGroupGuid\"=\n" +
 	"\x0eActionResponse\x12+\n" +
-	"\x11transport_written\x18\x01 \x01(\bR\x10transportWritten*N\n" +
+	"\x11transport_written\x18\x01 \x01(\bR\x10transportWritten\"V\n" +
+	"\x16StartReadyCheckRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\"\x97\x01\n" +
+	"\x17StartReadyCheckResponse\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12+\n" +
+	"\x11transport_written\x18\x02 \x01(\bR\x10transportWritten\x120\n" +
+	"\x14prior_check_sequence\x18\x03 \x01(\x04R\x12priorCheckSequence\"\x94\x01\n" +
+	"\x17AnswerReadyCheckRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x02 \x01(\tR\trequestId\x12\x14\n" +
+	"\x05ready\x18\x03 \x01(\bR\x05ready\x12%\n" +
+	"\x0echeck_sequence\x18\x04 \x01(\x04R\rcheckSequence\"\xa3\x01\n" +
+	"\x18AnswerReadyCheckResponse\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x01 \x01(\tR\trequestId\x12+\n" +
+	"\x11transport_written\x18\x02 \x01(\bR\x10transportWritten\x12%\n" +
+	"\x0echeck_sequence\x18\x03 \x01(\x04R\rcheckSequence\x12\x14\n" +
+	"\x05ready\x18\x04 \x01(\bR\x05ready*N\n" +
 	"\x12InvitationDecision\x12\v\n" +
 	"\aPENDING\x10\x00\x12\x14\n" +
 	"\x10ACCEPT_REQUESTED\x10\x01\x12\x15\n" +
-	"\x11DECLINE_REQUESTED\x10\x022\xf9\x04\n" +
+	"\x11DECLINE_REQUESTED\x10\x02*w\n" +
+	"\x15ReadyCheckAnswerState\x12\x1e\n" +
+	"\x1aREADY_CHECK_ANSWER_UNKNOWN\x10\x00\x12\x1c\n" +
+	"\x18READY_CHECK_ANSWER_READY\x10\x01\x12 \n" +
+	"\x1cREADY_CHECK_ANSWER_NOT_READY\x10\x022\xe4\x06\n" +
 	"\n" +
 	"BuddyParty\x12F\n" +
 	"\x05State\x12\x16.google.protobuf.Empty\x1a%.warcraftbuddy.party.v1.StateResponse\x12_\n" +
@@ -1053,7 +1664,9 @@ const file_modules_buddy_party_party_proto_rawDesc = "" +
 	"\aDecline\x12-.warcraftbuddy.party.v1.InviteDecisionRequest\x1a&.warcraftbuddy.party.v1.ActionResponse\x12W\n" +
 	"\x06Invite\x12%.warcraftbuddy.party.v1.InviteRequest\x1a&.warcraftbuddy.party.v1.ActionResponse\x12U\n" +
 	"\x05Leave\x12$.warcraftbuddy.party.v1.LeaveRequest\x1a&.warcraftbuddy.party.v1.ActionResponse\x12k\n" +
-	"\x12RefreshRaidTargets\x12-.warcraftbuddy.party.v1.RaidTargetListRequest\x1a&.warcraftbuddy.party.v1.ActionResponse\x12C\n" +
+	"\x12RefreshRaidTargets\x12-.warcraftbuddy.party.v1.RaidTargetListRequest\x1a&.warcraftbuddy.party.v1.ActionResponse\x12r\n" +
+	"\x0fStartReadyCheck\x12..warcraftbuddy.party.v1.StartReadyCheckRequest\x1a/.warcraftbuddy.party.v1.StartReadyCheckResponse\x12u\n" +
+	"\x10AnswerReadyCheck\x12/.warcraftbuddy.party.v1.AnswerReadyCheckRequest\x1a0.warcraftbuddy.party.v1.AnswerReadyCheckResponse\x12C\n" +
 	"\bOnPacket\x12\x1f.agentwow.module.v1.WorldPacket\x1a\x16.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1b\x06proto3"
 
 var (
@@ -1068,52 +1681,67 @@ func file_modules_buddy_party_party_proto_rawDescGZIP() []byte {
 	return file_modules_buddy_party_party_proto_rawDescData
 }
 
-var file_modules_buddy_party_party_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_modules_buddy_party_party_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_modules_buddy_party_party_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
+var file_modules_buddy_party_party_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_modules_buddy_party_party_proto_goTypes = []any{
-	(InvitationDecision)(0),       // 0: warcraftbuddy.party.v1.InvitationDecision
-	(*PendingInvite)(nil),         // 1: warcraftbuddy.party.v1.PendingInvite
-	(*Member)(nil),                // 2: warcraftbuddy.party.v1.Member
-	(*Group)(nil),                 // 3: warcraftbuddy.party.v1.Group
-	(*CommandResult)(nil),         // 4: warcraftbuddy.party.v1.CommandResult
-	(*RaidTarget)(nil),            // 5: warcraftbuddy.party.v1.RaidTarget
-	(*RaidTargetState)(nil),       // 6: warcraftbuddy.party.v1.RaidTargetState
-	(*StateResponse)(nil),         // 7: warcraftbuddy.party.v1.StateResponse
-	(*InviteDecisionRequest)(nil), // 8: warcraftbuddy.party.v1.InviteDecisionRequest
-	(*InviteRequest)(nil),         // 9: warcraftbuddy.party.v1.InviteRequest
-	(*LeaveRequest)(nil),          // 10: warcraftbuddy.party.v1.LeaveRequest
-	(*RaidTargetListRequest)(nil), // 11: warcraftbuddy.party.v1.RaidTargetListRequest
-	(*ActionResponse)(nil),        // 12: warcraftbuddy.party.v1.ActionResponse
-	(*emptypb.Empty)(nil),         // 13: google.protobuf.Empty
-	(*v1.WorldPacket)(nil),        // 14: agentwow.module.v1.WorldPacket
+	(InvitationDecision)(0),          // 0: warcraftbuddy.party.v1.InvitationDecision
+	(ReadyCheckAnswerState)(0),       // 1: warcraftbuddy.party.v1.ReadyCheckAnswerState
+	(*PendingInvite)(nil),            // 2: warcraftbuddy.party.v1.PendingInvite
+	(*Member)(nil),                   // 3: warcraftbuddy.party.v1.Member
+	(*Group)(nil),                    // 4: warcraftbuddy.party.v1.Group
+	(*CommandResult)(nil),            // 5: warcraftbuddy.party.v1.CommandResult
+	(*RaidTarget)(nil),               // 6: warcraftbuddy.party.v1.RaidTarget
+	(*RaidTargetState)(nil),          // 7: warcraftbuddy.party.v1.RaidTargetState
+	(*ReadyCheckMember)(nil),         // 8: warcraftbuddy.party.v1.ReadyCheckMember
+	(*ReadyCheck)(nil),               // 9: warcraftbuddy.party.v1.ReadyCheck
+	(*StateResponse)(nil),            // 10: warcraftbuddy.party.v1.StateResponse
+	(*InviteDecisionRequest)(nil),    // 11: warcraftbuddy.party.v1.InviteDecisionRequest
+	(*InviteRequest)(nil),            // 12: warcraftbuddy.party.v1.InviteRequest
+	(*LeaveRequest)(nil),             // 13: warcraftbuddy.party.v1.LeaveRequest
+	(*RaidTargetListRequest)(nil),    // 14: warcraftbuddy.party.v1.RaidTargetListRequest
+	(*ActionResponse)(nil),           // 15: warcraftbuddy.party.v1.ActionResponse
+	(*StartReadyCheckRequest)(nil),   // 16: warcraftbuddy.party.v1.StartReadyCheckRequest
+	(*StartReadyCheckResponse)(nil),  // 17: warcraftbuddy.party.v1.StartReadyCheckResponse
+	(*AnswerReadyCheckRequest)(nil),  // 18: warcraftbuddy.party.v1.AnswerReadyCheckRequest
+	(*AnswerReadyCheckResponse)(nil), // 19: warcraftbuddy.party.v1.AnswerReadyCheckResponse
+	(*emptypb.Empty)(nil),            // 20: google.protobuf.Empty
+	(*v1.WorldPacket)(nil),           // 21: agentwow.module.v1.WorldPacket
 }
 var file_modules_buddy_party_party_proto_depIdxs = []int32{
 	0,  // 0: warcraftbuddy.party.v1.PendingInvite.decision:type_name -> warcraftbuddy.party.v1.InvitationDecision
-	2,  // 1: warcraftbuddy.party.v1.Group.members:type_name -> warcraftbuddy.party.v1.Member
-	5,  // 2: warcraftbuddy.party.v1.RaidTargetState.marks:type_name -> warcraftbuddy.party.v1.RaidTarget
-	1,  // 3: warcraftbuddy.party.v1.StateResponse.pending_invite:type_name -> warcraftbuddy.party.v1.PendingInvite
-	3,  // 4: warcraftbuddy.party.v1.StateResponse.group:type_name -> warcraftbuddy.party.v1.Group
-	4,  // 5: warcraftbuddy.party.v1.StateResponse.last_command_result:type_name -> warcraftbuddy.party.v1.CommandResult
-	6,  // 6: warcraftbuddy.party.v1.StateResponse.raid_targets:type_name -> warcraftbuddy.party.v1.RaidTargetState
-	13, // 7: warcraftbuddy.party.v1.BuddyParty.State:input_type -> google.protobuf.Empty
-	8,  // 8: warcraftbuddy.party.v1.BuddyParty.Accept:input_type -> warcraftbuddy.party.v1.InviteDecisionRequest
-	8,  // 9: warcraftbuddy.party.v1.BuddyParty.Decline:input_type -> warcraftbuddy.party.v1.InviteDecisionRequest
-	9,  // 10: warcraftbuddy.party.v1.BuddyParty.Invite:input_type -> warcraftbuddy.party.v1.InviteRequest
-	10, // 11: warcraftbuddy.party.v1.BuddyParty.Leave:input_type -> warcraftbuddy.party.v1.LeaveRequest
-	11, // 12: warcraftbuddy.party.v1.BuddyParty.RefreshRaidTargets:input_type -> warcraftbuddy.party.v1.RaidTargetListRequest
-	14, // 13: warcraftbuddy.party.v1.BuddyParty.OnPacket:input_type -> agentwow.module.v1.WorldPacket
-	7,  // 14: warcraftbuddy.party.v1.BuddyParty.State:output_type -> warcraftbuddy.party.v1.StateResponse
-	12, // 15: warcraftbuddy.party.v1.BuddyParty.Accept:output_type -> warcraftbuddy.party.v1.ActionResponse
-	12, // 16: warcraftbuddy.party.v1.BuddyParty.Decline:output_type -> warcraftbuddy.party.v1.ActionResponse
-	12, // 17: warcraftbuddy.party.v1.BuddyParty.Invite:output_type -> warcraftbuddy.party.v1.ActionResponse
-	12, // 18: warcraftbuddy.party.v1.BuddyParty.Leave:output_type -> warcraftbuddy.party.v1.ActionResponse
-	12, // 19: warcraftbuddy.party.v1.BuddyParty.RefreshRaidTargets:output_type -> warcraftbuddy.party.v1.ActionResponse
-	13, // 20: warcraftbuddy.party.v1.BuddyParty.OnPacket:output_type -> google.protobuf.Empty
-	14, // [14:21] is the sub-list for method output_type
-	7,  // [7:14] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	3,  // 1: warcraftbuddy.party.v1.Group.members:type_name -> warcraftbuddy.party.v1.Member
+	6,  // 2: warcraftbuddy.party.v1.RaidTargetState.marks:type_name -> warcraftbuddy.party.v1.RaidTarget
+	1,  // 3: warcraftbuddy.party.v1.ReadyCheckMember.answer:type_name -> warcraftbuddy.party.v1.ReadyCheckAnswerState
+	8,  // 4: warcraftbuddy.party.v1.ReadyCheck.members:type_name -> warcraftbuddy.party.v1.ReadyCheckMember
+	1,  // 5: warcraftbuddy.party.v1.ReadyCheck.own_answer:type_name -> warcraftbuddy.party.v1.ReadyCheckAnswerState
+	2,  // 6: warcraftbuddy.party.v1.StateResponse.pending_invite:type_name -> warcraftbuddy.party.v1.PendingInvite
+	4,  // 7: warcraftbuddy.party.v1.StateResponse.group:type_name -> warcraftbuddy.party.v1.Group
+	5,  // 8: warcraftbuddy.party.v1.StateResponse.last_command_result:type_name -> warcraftbuddy.party.v1.CommandResult
+	7,  // 9: warcraftbuddy.party.v1.StateResponse.raid_targets:type_name -> warcraftbuddy.party.v1.RaidTargetState
+	9,  // 10: warcraftbuddy.party.v1.StateResponse.ready_check:type_name -> warcraftbuddy.party.v1.ReadyCheck
+	20, // 11: warcraftbuddy.party.v1.BuddyParty.State:input_type -> google.protobuf.Empty
+	11, // 12: warcraftbuddy.party.v1.BuddyParty.Accept:input_type -> warcraftbuddy.party.v1.InviteDecisionRequest
+	11, // 13: warcraftbuddy.party.v1.BuddyParty.Decline:input_type -> warcraftbuddy.party.v1.InviteDecisionRequest
+	12, // 14: warcraftbuddy.party.v1.BuddyParty.Invite:input_type -> warcraftbuddy.party.v1.InviteRequest
+	13, // 15: warcraftbuddy.party.v1.BuddyParty.Leave:input_type -> warcraftbuddy.party.v1.LeaveRequest
+	14, // 16: warcraftbuddy.party.v1.BuddyParty.RefreshRaidTargets:input_type -> warcraftbuddy.party.v1.RaidTargetListRequest
+	16, // 17: warcraftbuddy.party.v1.BuddyParty.StartReadyCheck:input_type -> warcraftbuddy.party.v1.StartReadyCheckRequest
+	18, // 18: warcraftbuddy.party.v1.BuddyParty.AnswerReadyCheck:input_type -> warcraftbuddy.party.v1.AnswerReadyCheckRequest
+	21, // 19: warcraftbuddy.party.v1.BuddyParty.OnPacket:input_type -> agentwow.module.v1.WorldPacket
+	10, // 20: warcraftbuddy.party.v1.BuddyParty.State:output_type -> warcraftbuddy.party.v1.StateResponse
+	15, // 21: warcraftbuddy.party.v1.BuddyParty.Accept:output_type -> warcraftbuddy.party.v1.ActionResponse
+	15, // 22: warcraftbuddy.party.v1.BuddyParty.Decline:output_type -> warcraftbuddy.party.v1.ActionResponse
+	15, // 23: warcraftbuddy.party.v1.BuddyParty.Invite:output_type -> warcraftbuddy.party.v1.ActionResponse
+	15, // 24: warcraftbuddy.party.v1.BuddyParty.Leave:output_type -> warcraftbuddy.party.v1.ActionResponse
+	15, // 25: warcraftbuddy.party.v1.BuddyParty.RefreshRaidTargets:output_type -> warcraftbuddy.party.v1.ActionResponse
+	17, // 26: warcraftbuddy.party.v1.BuddyParty.StartReadyCheck:output_type -> warcraftbuddy.party.v1.StartReadyCheckResponse
+	19, // 27: warcraftbuddy.party.v1.BuddyParty.AnswerReadyCheck:output_type -> warcraftbuddy.party.v1.AnswerReadyCheckResponse
+	20, // 28: warcraftbuddy.party.v1.BuddyParty.OnPacket:output_type -> google.protobuf.Empty
+	20, // [20:29] is the sub-list for method output_type
+	11, // [11:20] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_party_party_proto_init() }
@@ -1126,8 +1754,8 @@ func file_modules_buddy_party_party_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_modules_buddy_party_party_proto_rawDesc), len(file_modules_buddy_party_party_proto_rawDesc)),
-			NumEnums:      1,
-			NumMessages:   12,
+			NumEnums:      2,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

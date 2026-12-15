@@ -27,9 +27,18 @@ type destinationFlight struct {
 type destinationOwnerKey struct{}
 type followRunParentKey struct{}
 
+// lockedPlanningBudget bounds destination planning that the periodic tick runs
+// under the service lock. It may exceed the tick's own budget, but every
+// packet for this body waits on that lock, and the host reports a packet
+// delivery slower than 5 s (it used to end the client: Elspeth, Corwick and
+// four of Brann's followers, 14 Dec). A plan that runs out takes the normal
+// route-unavailable path and is tried again; a cold mesh keeps loading
+// without the caller (buddynav's shared mesh load).
+const lockedPlanningBudget = 2 * time.Second
+
 func destinationPlanningContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	if parent, ok := ctx.Value(followRunParentKey{}).(context.Context); ok {
-		return context.WithTimeout(parent, 10*time.Second)
+		return context.WithTimeout(parent, lockedPlanningBudget)
 	}
 	return context.WithCancel(ctx)
 }

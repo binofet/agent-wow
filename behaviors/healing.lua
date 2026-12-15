@@ -6,14 +6,81 @@ local observation, sequence
 local request_pending = false
 local visit, proposed = nil, nil
 local tuning = {heal_below_percent=85, self_urgent_percent=50, critical_percent=40,
-                rank_mode="effective_per_resource"}
+                rank_mode="effective_per_resource",
+                -- Incoming damage is the health lost since the highest sample
+                -- in the recent window. A projection subtracts that rate over
+                -- roughly one cast plus latency, so an ally dropping fast
+                -- outranks a steadier, more injured one.
+                damage_window_ms=3000, damage_min_span_ms=1000, projection_ms=2500,
+                dropping_percent_per_second=5, offense_hold_percent=85}
+-- Per-patient health samples taken from consumed healing observations, in this
+-- policy's own state. They are evidence for ranking, never a cast veto.
+local history, rates = {}, {}
+local offense_hold, offense_hold_at = nil, nil
+
+local function incoming_rate(patient)
+  local rate = rates[patient.guid]
+  if rate and rate.maxHealth == patient.maxHealth then return rate.perSecond end
+  return 0
+end
+
+-- Projected health after projection_ms of the current incoming damage.
+local function projected_health(patient)
+  return patient.health - incoming_rate(patient) * tuning.projection_ms / 1000
+end
+
+local function dropping(patient)
+  return incoming_rate(patient) * 100 >= patient.maxHealth * tuning.dropping_percent_per_second
+end
+
+local function below(patient, percent)
+  return patient.health * 100 < patient.maxHealth * percent or
+    projected_health(patient) * 100 < patient.maxHealth * percent
+end
+
+local function record_samples(view, now)
+  if type(now) ~= "number" or now ~= now or type(view.patients) ~= "table" then return end
+  local seen = {}
+  for _, patient in ipairs(view.patients) do
+    if type(patient) == "table" and type(patient.guid) == "string" and not seen[patient.guid] and
+        type(patient.health) == "number" and type(patient.maxHealth) == "number" and patient.maxHealth > 0 then
+      seen[patient.guid] = true
+      local entry = history[patient.guid]
+      if not entry or entry.maxHealth ~= patient.maxHealth or patient.health <= 0 then
+        entry = {maxHealth=patient.maxHealth, samples={}}
+      end
+      local kept, old = {}, entry.samples
+      for i = math.max(1, #old - 62), #old do
+        local sample = old[i]
+        if sample.t <= now and now - sample.t <= tuning.damage_window_ms then kept[#kept + 1] = sample end
+      end
+      kept[#kept + 1] = {t=now, h=patient.health}
+      entry.samples = kept
+      history[patient.guid] = entry
+      local peak = kept[1]
+      for _, sample in ipairs(kept) do
+        if sample.h >= peak.h then peak = sample end
+      end
+      local loss = peak.h - patient.health
+      local perSecond = 0
+      if loss > 0 then perSecond = loss * 1000 / math.max(tuning.damage_min_span_ms, now - peak.t) end
+      rates[patient.guid] = {maxHealth=patient.maxHealth, perSecond=perSecond}
+    end
+  end
+  -- A player absent from the healing observation is no longer an injured,
+  -- eligible patient; a later injury starts fresh evidence.
+  for guid in pairs(history) do
+    if not seen[guid] then history[guid], rates[guid] = nil, nil end
+  end
+end
 
 local function patient_priority(patient, selfGuid)
+  -- Self-preservation is for a healer actually in danger, not merely hurt.
   if patient.guid == selfGuid and patient.health * 100 < patient.maxHealth * tuning.self_urgent_percent then
     return 1
   end
-  if patient.health * 100 < patient.maxHealth * tuning.critical_percent then return 2 end
-  if patient.underAttack then return 3 end
+  if below(patient, tuning.critical_percent) then return 2 end
+  if patient.underAttack or dropping(patient) then return 3 end
   return 4
 end
 
@@ -27,7 +94,8 @@ local function prefer_patient(patient, best, selfGuid)
   if best == nil then return true end
   local a, b = patient_priority(patient, selfGuid), patient_priority(best, selfGuid)
   if a ~= b then return a < b end
-  local left, right = patient.health * best.maxHealth, best.health * patient.maxHealth
+  local left = projected_health(patient) * best.maxHealth
+  local right = projected_health(best) * patient.maxHealth
   if left ~= right then return left < right end
   a, b = tie_priority(patient, selfGuid), tie_priority(best, selfGuid)
   if a ~= b then return a < b end
@@ -106,7 +174,21 @@ end
 local function needs_heal(patient, explicit)
   return type(patient)=="table" and type(patient.guid)=="string" and
     type(patient.health)=="number" and patient.health>0 and type(patient.maxHealth)=="number" and
-    patient.health*100<patient.maxHealth*(explicit and 100 or tuning.heal_below_percent)
+    (explicit and patient.health<patient.maxHealth or not explicit and below(patient, tuning.heal_below_percent))
+end
+
+-- A healer's damage is opportunistic. Any living patient below the standing
+-- threshold, projected below it, or losing health fast holds new damage
+-- presses for this observation. Lua decides; the harness only transmits.
+local function offense_hold_reason(view)
+  for _, patient in ipairs(type(view.patients) == "table" and view.patients or {}) do
+    if type(patient) == "table" and type(patient.guid) == "string" and
+        type(patient.health) == "number" and patient.health > 0 and
+        type(patient.maxHealth) == "number" and patient.maxHealth > 0 then
+      if dropping(patient) then return "patient_dropping" end
+      if below(patient, tuning.offense_hold_percent) then return "patient_below_threshold" end
+    end
+  end
 end
 
 local function choose_cast(view, explicit, allow_busy, stationary)
@@ -174,6 +256,14 @@ end
 
 return {
   resource_reserve = resource_reserve,
+  -- The reason the last consumed observation holds healer damage presses, or
+  -- nil. Evidence older than the damage window no longer holds damage.
+  offense_hold = function(now)
+    if not offense_hold then return nil end
+    if type(now) == "number" and type(offense_hold_at) == "number" and
+        now - offense_hold_at > tuning.damage_window_ms then return nil end
+    return offense_hold
+  end,
   -- Planning a custody handoff is not a claim that a cast is currently ready.
   -- Reuse triage rather than duplicating its thresholds in maintenance policy.
   needs_access = function(view, obs)
@@ -209,6 +299,7 @@ return {
       observation, sequence = event.value, event.sequence
       if observation.visitId ~= visit then
         visit, proposed = observation.visitId, nil
+        history, rates, offense_hold, offense_hold_at = {}, {}, nil, nil
       end
     elseif event.kind == "healing_request" then
       request_pending = true
@@ -222,6 +313,9 @@ return {
     -- A transport or effect receipt cannot make a consumed snapshot fresh.
     local view = observation
     observation, sequence = nil, nil
+    local now = type(frame.clock) == "table" and frame.clock.monotonicMs or nil
+    record_samples(view, now)
+    offense_hold, offense_hold_at = offense_hold_reason(view), now
     -- No earlier pending or UNKNOWN action may block a new heal press.
     -- Caster readiness (movement, a pending cast) is an observation, never
     -- permission to let a teammate die.

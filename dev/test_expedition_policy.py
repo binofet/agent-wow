@@ -31,6 +31,8 @@ class Endpoint:
         self.choices_by_quest = {}
         self.no_reward_offer = set()
         self.giver_x,self.plan_endpoints,self.plan_error=10,[],''
+        # Server rewarded set (m_RewardedQuests) and whether this client has its full list.
+        self.rewarded,self.completed_known,self.query_reply=set(),False,'respond'
 
     def actions(self):
         return dict(sessionId=self.sid, selfGuid=self.guid, position=copy.deepcopy(self.pose),
@@ -50,6 +52,16 @@ class Endpoint:
                 positionKnown=True, x=-9000, y=90, z=60, classId=2)}
         if method == 'buddy-quests.state': return copy.deepcopy(self.quest)
         if method == 'buddy-quests.discover': self.discover(); return copy.deepcopy(self.quest)
+        if method == 'buddy-quests.completed_quests':
+            known = sorted(i for i in self.rewarded if self.completed_known)
+            return dict(sessionId=self.sid, summary=dict(known=self.completed_known, count=len(known)),
+                        questIds=[i for i in known if i in params.get('questIds', [])])
+        if method == 'buddy-quests.query_completed_quests':
+            assert params['sessionId'] == self.sid and params['requestId']
+            if self.query_reply == 'error': raise host.Error('rpc_result_unconfirmed')
+            self.completed_known = self.completed_known or self.query_reply == 'respond'
+            return dict(transportWritten=True, serverResponseReceived=self.completed_known,
+                        receipt=dict(requestId=params['requestId'], transportWritten=True, responseReceived=self.completed_known))
         if method == 'buddy-actions.plan_route_leg':
             assert not self.lease and params['sessionId']==self.sid and params['selfGuid']==self.guid
             assert params['expectedPositionRevision']==self.pose['revision']
@@ -148,6 +160,110 @@ class ExpeditionTests(unittest.TestCase):
         self.rpc.quest['questLog']=[{} for _ in range(25)];self.rpc.quest['questLogRevision']='2'
         self.goal['params'].update(handIns=[],initialHandInQuestIds=[],targetQuestIds=[702],
             pickups=[dict(questId=702,npcEntry=1234,mapId=0,x=10,y=0,z=5)])
+
+    def test_refused_or_unknown_movement_hold_is_retired_and_the_task_continues(self):
+        self.member_hold_goal(refuse=1)
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:self.rpc.accept_requested,limit=50)
+            self.assertGreaterEqual([m for m,_ in self.rpc.calls].count('buddy-actions.acquire_movement'),2)  # Retried later.
+            self.assertNotEqual(runner.data['phase'],'blocked_on_ambiguous_call')
+
+    def member_hold_goal(self,refuse=0):
+        self.configured_pickup_goal()
+        self.rpc.giver_x=200;self.rpc.discover();self.goal['params']['pickups'][0]['x']=200
+        self.goal['params']['holdMovementWhileBusy']=True
+        self.goal['allow']+=['buddy-actions.acquire_movement','buddy-actions.release_movement']
+        self.goal['observations']['actions']['select'].append('movementOwner')
+        rpc,hold,base_actions,base_call=self.rpc,{'refuse':refuse},self.rpc.actions,self.rpc.call
+        def actions():
+            value=base_actions()
+            if hold.get('token'): value['movementOwner']=dict(active=True,owner=hold['owner'],remainingMs=30000,revision=str(hold['rev']))
+            else: value['movementOwner']=dict(revision=str(hold.get('rev',0)))
+            return value
+        def call(method,params,timeout=5):
+            if method=='buddy-actions.acquire_movement':
+                rpc.calls.append((method,copy.deepcopy(params)))
+                if hold['refuse']>0:
+                    hold['refuse']-=1;raise host.Error('rpc_rejected(-32000): bounded body input still owns movement')
+                assert params['owner']=='expedition_member_work' and params['leaseMs']==30000
+                if not hold.get('token'): hold.update(token='t1',owner=params['owner'],rev=hold.get('rev',0)+1)
+                return dict(token=hold['token'],state=actions())
+            if method=='buddy-actions.release_movement':
+                rpc.calls.append((method,copy.deepcopy(params)))
+                assert params['token']==hold.get('token');hold.update(token=None,rev=hold['rev']+1)
+                return actions()
+            return base_call(method,params,timeout)
+        rpc.actions,rpc.call=actions,call
+        return hold
+
+    def test_member_holds_movement_while_its_own_task_runs_and_releases_when_done(self):
+        # Known problem K16: native follow formation dragged a member off its own route.
+        hold=self.member_hold_goal()
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:self.rpc.accept_requested,limit=40)
+            names=[m for m,_ in self.rpc.calls]
+            self.assertLess(names.index('buddy-actions.acquire_movement'),names.index('buddy-actions.plan_route_leg'))
+            self.rpc.confirm_acceptance()
+            # Idle again (waiting for its rendezvous): the hold is given back, not left to expire.
+            self.until(runner,lambda:'buddy-actions.release_movement' in [m for m,_ in self.rpc.calls],limit=20)
+            self.assertIsNone(hold.get('token'))
+            self.assertEqual([m for m,_ in self.rpc.calls].count('buddy-actions.acquire_movement'),1)  # Held, not re-taken each tick.
+
+    def completed_goal(self):
+        # Known problem K6: a fresh runner whose target 702 was already handed
+        # in. The giver (far away) no longer offers it.
+        self.configured_pickup_goal()
+        self.rpc.giver_x=200;self.rpc.discover();self.rpc.offer_quests=[dict(questId=999,available=True)]
+        self.goal['params']['pickups'][0]['x']=200
+        self.goal['params'].update(queryCompletedQuests=True,rendezvous=dict(known=True,mapId=0,x=10,y=0,z=5))
+        self.goal['allow']+=['buddy-quests.completed_quests','buddy-quests.query_completed_quests']
+        self.goal['observations']['completed']=dict(method='buddy-quests.completed_quests',params={'questIds':[702]},
+            select=['sessionId','summary','questIds'])
+        self.rpc.rewarded={702}
+
+    def assert_no_giver_trip(self, runner):
+        for method in ('buddy-actions.plan_route_leg','buddy-actions.acquire_interaction','buddy-actions.travel_to',
+                       'buddy-quests.offer','buddy-quests.accept'):
+            self.assertEqual(self.count(method),0,method)
+        self.assertNotIn('pickup:702',runner.data['memory'].get('deferredQuests') or {})
+
+    def test_fresh_runner_treats_server_rewarded_target_as_done(self):
+        self.completed_goal()
+        with host.Store(self.folder) as store:
+            runner=self.runner(store)
+            self.until(runner,lambda:runner.data['phase']=='journal_ids_present_rendezvous_arrived')
+            for _ in range(3): runner.tick()
+            self.assert_no_giver_trip(runner)
+            self.assertEqual(self.count('buddy-quests.query_completed_quests'),1)
+            sync=runner.data['memory']['journalSync']
+            self.assertEqual(sync['rewardedQuestIds'],[702]);self.assertFalse(sync['missingQuestIds'])
+            self.assertEqual(runner.data['phase'],'journal_ids_present_rendezvous_arrived')
+            self.assertNotEqual((runner.data['memory'].get('health') or {}).get('code'),'stalled')
+
+    def test_known_rewarded_set_retires_a_saved_pickup_frame_without_query(self):
+        self.completed_goal();self.rpc.completed_known=True
+        with host.Store(self.folder) as store:
+            runner=self.runner(store);runner.tick()
+            # An older runner left a pickup on the stack: it is retired, not traveled.
+            runner.data['memory']['stack'].append(dict(kind='pickup',data=dict(questId=702,npcEntry=1234,mapId=0,x=200,y=0,z=5),stage='start'))
+            self.until(runner,lambda:runner.data['phase']=='journal_ids_present_rendezvous_arrived')
+            self.assert_no_giver_trip(runner)
+            self.assertEqual(self.count('buddy-quests.query_completed_quests'),0)
+
+    def test_unanswered_or_failed_completed_query_is_bounded_and_keeps_old_behaviour(self):
+        for reply in ('silent','error'):
+            with self.subTest(reply=reply):
+                self.setUp();self.completed_goal();self.rpc.query_reply=reply
+                with host.Store(self.folder) as store:
+                    runner=self.runner(store)
+                    self.until(runner,lambda:runner.data['phase']=='waiting_for_server_completed_quests')
+                    self.assertFalse(runner.data['pending'])
+                    self.assert_no_giver_trip(runner)
+                    runner.data['memory']['completedQuery']['at']-=20  # The bounded wait has elapsed.
+                    self.until(runner,lambda:self.count('buddy-actions.plan_route_leg')>0)
+                    self.assertEqual(self.count('buddy-quests.query_completed_quests'),1)
 
     def test_configured_missing_target_pickup_requires_actual_offer_and_exact_own_log_receipt(self):
         self.configured_pickup_goal()

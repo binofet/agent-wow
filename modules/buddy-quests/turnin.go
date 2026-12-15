@@ -346,6 +346,7 @@ func (s *Service) handleTurnInPacket(p *modv1.WorldPacket) bool {
 			s.wait = nil
 		}
 	} else {
+		s.observeRewardLocked(receipt.QuestId)
 		a := s.state.LastReward
 		if a == nil || receipt.QuestId != a.QuestId || !s.now().Before(s.turnIn.receiptUntil) {
 			s.state.IgnoredPackets++
