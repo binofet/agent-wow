@@ -209,6 +209,32 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.sent_messages[1], 'DONE|7|0')
             self.assertEqual(self.rpc.sent_messages[2].split('|')[:3], ['TURNIN', '7', '0'])
 
+    def test_auto_member_tells_an_item_objective_as_an_area_need(self):
+        # Live 14 Dec: 18 (bandanas) and 33 (wolf pelts) name only items, so
+        # no NEED was sent and the leader never led the party to them.
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.journal_targets = [dict(kind='ITEM', index=0, targetId=752, requiredCount=8, currentKnown=True, currentCount=0)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.sent_messages, limit=40)
+            need = self.rpc.sent_messages[0].split('|')
+            self.assertEqual((need[0], need[1], need[2], need[3], need[8:]), ('NEED', '7', '0', '0', []))
+            self.assertEqual([float(v) for v in need[4:7]], [100, 0, 5])
+
+    def test_auto_leader_takes_up_an_area_need_that_names_no_creature(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,
+                                        fields=['NEED', '33', '4', '0', '150.0', '0.0', '5.0', '100'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: 'quest_objective:33' in (runner.data['memory'].get('deferredQuests') or {})
+                       or self.rpc.events, limit=40)
+            # This branch alone has no area creatures to offer (#801 adds them),
+            # so the leader takes the need up and defers it, rather than ignoring it.
+            row = (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:33') or {}
+            self.assertEqual(row.get('reason'), 'objective_entries_unknown')
+            self.assertEqual(row.get('data', {}).get('radiusYards'), 100)
+
     def test_auto_member_says_its_needs_again_to_a_new_leader(self):
         self.auto_goal(); self.rpc.leader = '88'
         with host.Store(self.folder / 'state') as store:
