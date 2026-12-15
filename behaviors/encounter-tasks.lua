@@ -2422,16 +2422,33 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             local p=position(self,obs.mapId);local to=plan.advanceTo
             plan.advanceTo=nil
             if p and to and near(p,to,T.home_yards) then
-                plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward})
+                -- An advance toward another floor that ends on this floor
+                -- (the route reaches no ramp) has not gained that floor: what
+                -- could not be pulled or reached on the other floor still
+                -- cannot. Forgetting it made DMW 15 Dec 12:00-14:20 walk
+                -- between two ground-floor anchors with 0 pulls.
+                local same=plan.advanceOtherFloor and math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards
+                plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward,floorNotReached=same or nil})
+                local skipped,frontier={},{}
+                if same then
+                    local function elsewhere(g)
+                        local q=position((obs.targets or {})[g],obs.mapId)
+                        return q and math.abs(q.z-to.z)>T.advance_floor_yards
+                    end
+                    for g,why in pairs(plan.skipped or {}) do if elsewhere(g) then skipped[g]=why end end
+                    for g in pairs(plan.frontierSkipped or {}) do if elsewhere(g) then frontier[g]=true end end
+                    if plan.advanceToward then frontier[plan.advanceToward]=true end
+                    for _,g in ipairs(plan.advanceGroup or {}) do frontier[g]=true end
+                end
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
-                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped={};plan.frontierSkipped={};plan.attempts={};plan.frontierPull=nil
+                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=nil
                 remember_anchor(plan,to)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
                 for _,g in ipairs(plan.advanceGroup or {}) do plan.frontierSkipped[g]=true end
             end
-            plan.advanceToward=nil;plan.advanceGroup=nil
+            plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" then
@@ -2780,7 +2797,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- Read the body's current position first: a route leg binds to
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}
-            plan.advanceToward=toward;plan.advanceGroup=group
+            plan.advanceToward=toward;plan.advanceGroup=group;plan.advanceOtherFloor=other
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
