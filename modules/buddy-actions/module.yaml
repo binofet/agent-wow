@@ -171,7 +171,7 @@ script_api:
   select_target: {effect: mutation, description: Set or clear normal client UI selection for an observed local target or explicitly bound online group member}
   approach_target: {effect: mutation, description: Move one physical navigation step toward the exact observed target and caller-selected range}
   move_body: {effect: mutation, description: Execute one body-relative step or hop at observed speed. Use ground_or_water for measured forward input or follow_water for a verified crossing to the observed lower owner or backpedal for a step along the bearing that keeps the opposite facing at the observed run-back rate}
-  break_control: {effect: mutation, description: Execute the exact learned or equipped fear break against the selected observed self aura without movement preparation}
+  break_control: {effect: mutation, description: Press the caller-selected learned self spell or equipped item use (item_guid and item_slot) without movement preparation and optionally bound to an observed self aura}
   interrupt_cast: {effect: mutation, description: Cast one exact learned interrupt on the selected observed enemy cast revision}
   area_trigger_reference: {effect: read, description: Static current-map trigger volumes for explicit destination intent; no route or realm admission proof}
   press_area_trigger: {effect: mutation, description: 'One area-trigger notice by exact id. Writes one packet and reports WRITTEN or UNKNOWN; no position or catalog judgement, no portal custody, and no effect is claimed'}

@@ -181,7 +181,7 @@ function M.prioritize(frame,obs,sequence,out,input,explicitSpell,ownMovement,tas
     local cap=action and action.capability
     -- Keep deliberate owner spells and friendly survival choices intact. This
     -- is editable Lua priority, not an engine rule or cancellation permission.
-    if action and (action==explicitSpell or cap=="heal" or cap=="cleanse" or cap=="resurrect" or cap=="fear_break" or cap=="consume" or cap=="cancel_spell") then
+    if action and (action==explicitSpell or cap=="heal" or cap=="cleanse" or cap=="resurrect" or cap=="fear_break" or action.controlBreak==true or cap=="consume" or cap=="cancel_spell") then
         out.movementPointStatus={phase="explicit_or_survival_action_priority",inside=true};return
     end
     if cap and cap~="offense" and cap~="cast_spell" and cap~="buff" and cap~="approach_target" and cap~="melee_start" then

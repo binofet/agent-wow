@@ -2470,7 +2470,7 @@ local function ranged_positioning(obs,frame,sequence,out,row,status,choose_spell
     if not self or self.aliveKnown~=true or self.alive~=true then return end
     local action=out.action
     local positionFailed=row.bodyStandoff and obs.hostTargetRangeBandSupported~=true and action and movement.position_failure(action.targetGuid)
-    local cleanup=action and (action.capability=="fear_break" or action.capability=="cancel_spell" or action.capability=="loot_close" or action.capability=="release_interaction" or action.capability=="melee_stop")
+    local cleanup=action and (action.capability=="fear_break" or action.controlBreak==true or action.capability=="cancel_spell" or action.capability=="loot_close" or action.capability=="release_interaction" or action.capability=="melee_stop")
     if cleanup then return end
     if #frame.pending~=0 then status.phase="waiting_for_native_custody";return end
     local swinging=guid(obs.activeMeleeTargetGuid)
