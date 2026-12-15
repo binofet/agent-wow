@@ -573,7 +573,7 @@ function M.share_quest(context, frame)
     local q = context.observations.quests or {}
     local id = frame.data.questId
     local _, wait = tasks.call(context, frame, "buddy-quests.share_quest", {sessionId=state.body.sessionId,
-        requestId="share:" .. tostring(id) .. ":" .. tostring(math.floor(number(state.now))), questId=id,
+        requestId="share-" .. tostring(id) .. "-" .. tostring(math.floor(number(state.now))), questId=id,  -- [A-Za-z0-9_-]{1,64}
         questLogRevision=q.questLogRevision}, "sharing_quest")
     if wait then return wait end
     tasks.pop(context, {status="quest_shared"})

@@ -464,6 +464,7 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.have_messages[0], 'HAVE|7')
             share = self.shares()[0]
             self.assertEqual((share['questId'], share['questLogRevision']), (7, self.rpc.quest['questLogRevision']))
+            self.assertRegex(share['requestId'], r'^[A-Za-z0-9_-]{1,64}$')  # buddy-quests refuses anything else.
             for _ in range(5): runner.tick()
             self.assertEqual(len(self.shares()), 1)  # Once per quest per five minutes.
 
