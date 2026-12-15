@@ -65,6 +65,7 @@ type SessionPolicy struct {
 	tradeConsent        atomic.Pointer[policyFollowFallback]
 	lastDispatch        atomic.Pointer[policyDispatchRecord]
 	observationCycle    atomic.Uint64
+	wakeSeen            atomic.Uint64 // the manager's wake count when the last cycle began
 	observationHealth   atomic.Pointer[policyObservationHealth]
 	retainedCompletions atomic.Pointer[policyRetainedCompletions]
 	recording           *policyRecording // nil unless enabled; set before the first step

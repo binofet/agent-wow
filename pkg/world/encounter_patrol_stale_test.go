@@ -52,8 +52,16 @@ func TestPatrolLiveTraceStaleMoverDoesNotVetoNewPull(t *testing.T) {
 		}
 		out := stalePatrolStep(t, input)
 		mon := out["monitor"].(map[string]any)
-		e := mon["entities"].(map[string]any)[guid].(map[string]any)
-		if e["direction"] != "unknown" || e["referenceUsable"] != false || e["velocity"] != nil ||
+		e, present := mon["entities"].(map[string]any)[guid].(map[string]any)
+		if mode == "missing" {
+			// Unseen far beyond the motion retention window: the gap row is
+			// pruned, while the decide track below keeps its revision floor.
+			_, kept := out["motionMemory"].(map[string]any)["entities"].(map[string]any)[guid]
+			if present || kept {
+				t.Fatal("long-unseen entity kept in motion memory", out)
+			}
+			e = map[string]any{}
+		} else if !present || e["direction"] != "unknown" || e["referenceUsable"] != false || e["velocity"] != nil ||
 			e["poseAgeMs"] != float64(651868) || e["positionRevision"] != "14" {
 			t.Fatal("stale pose lost its honest identity/age", mode, out)
 		}

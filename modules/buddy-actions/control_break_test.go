@@ -24,23 +24,27 @@ func (f refusedControlSession) SendPacket(context.Context, *modv1.SendPacketRequ
 	return nil, modcb.PacketNotDispatchedError("exact core admission refused before transport")
 }
 
+// Lua's class-registry control_break is the single break decision. Native
+// code reflects the fear facts and equipped item uses, and never lists,
+// ranks or readies a break.
 func TestControlBreakNativeTickNeverSelectsLearnedRankOrTrinket(t *testing.T) {
 	s, f, _ := buffRig(t, 1, humanBreakSpell, 7744, 18499)
 	f.world.Self.UnitFlags |= fleeingUnitFlag
 	s.clientControlLost = true
 	applyTestFear(s, 7399)
+	f.world.SelfEquipmentKnown = true
+	f.world.SelfEquipment = []*worldv1.EquipmentSlotState{{Slot: 12, SlotKnown: true, MetadataKnown: true, ItemGuid: 0x4000000000012345, Entry: 18854, StackCount: 1}}
 	s.Tick(context.Background())
 	if len(f.packets) != 0 {
 		t.Fatal("native Tick still chooses fear break", f.packets)
 	}
 	obs := s.controlBreakObservationLocked(f.world)
-	if len(obs.Options) != 3 || len(obs.FearAuras) != 1 || !obs.FleeingKnown || !obs.Fleeing {
+	if len(obs.FearAuras) != 1 || !obs.FleeingKnown || !obs.Fleeing {
 		t.Fatal(obs)
 	}
-	for _, option := range obs.Options {
-		if !option.Ready {
-			t.Fatal("server control made instant self break unavailable", option)
-		}
+	items := s.equippedUseItemsLocked(f.world)
+	if len(items) != 1 || items[0].SpellId != pvpBreakSpell || items[0].ItemGuid != 0x4000000000012345 || items[0].Slot != 12 || !items[0].Available {
+		t.Fatal("equipped item use not reflected as a plain fact", items)
 	}
 }
 
@@ -160,9 +164,9 @@ func TestControlBreakReflectsExactItemCooldownWithoutReservingItOnPress(t *testi
 			f.world.Self.UnitFlags |= fleeingUnitFlag
 			f.world.SelfEquipmentKnown = true
 			f.world.SelfEquipment = []*worldv1.EquipmentSlotState{{Slot: 12, SlotKnown: true, MetadataKnown: true, ItemGuid: 0x4000000000012345, Entry: row.item, StackCount: 1}}
-			out := s.controlBreakObservationLocked(f.world)
+			out := s.equippedUseItemsLocked(f.world)
 			found := false
-			for _, o := range out.Options {
+			for _, o := range out {
 				if o.ItemGuid != 0 {
 					found = true
 					if o.CooldownMs != row.millis || o.CategoryCooldownMs != row.millis {

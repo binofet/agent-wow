@@ -471,8 +471,8 @@ func (s *Service) supportPacketLocked(code uint32, p []byte) (bool, error) {
 		if op.view.Capability == string(spellcatalog.Resurrect) {
 			delete(s.resurrectionBindings, op.owner)
 		}
-		if op.view.Capability == fearBreakCapability && s.rejectControlBreakCooldownLocked(op) {
-			delete(s.controlBreakBindings, op.breakAuraSlot)
+		if op.view.Capability == fearBreakCapability {
+			s.rejectControlBreakCooldownLocked(op)
 		}
 	}
 	if active {
