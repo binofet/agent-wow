@@ -49,6 +49,9 @@ message GossipOperation {
   string phase = 9;
   uint64 response_sequence = 10;
   string failure = 11;
+  // A later menu or close for this NPC may answer an earlier press to the
+  // same NPC whose write was possibly sent; it is recorded but not credited.
+  bool correlation_ambiguous = 12;
 }
 message GossipObservationResponse {
   string session_id = 1;
@@ -63,6 +66,10 @@ message GossipObservationResponse {
   uint64 selection_writes = 10;
   GossipMenu menu = 11;
   GossipOperation operation = 12;
+  // Earlier unresolved presses a later press superseded, oldest first
+  // (bounded); each keeps its own write facts and phase superseded_unresolved.
+  repeated GossipOperation superseded_operations = 13;
+  uint64 superseded_unresolved = 14;
 }
 service BuddyGossip {
   rpc GossipObservation(google.protobuf.Empty) returns (GossipObservationResponse);

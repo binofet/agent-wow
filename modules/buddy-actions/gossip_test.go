@@ -151,10 +151,49 @@ func TestOrdinaryGossipReceivedMenuAndOneSelectedWire(t *testing.T) {
 	if got := send(req); !got.Operation.Pending || !got.Operation.TransportUnknown || got.ReceivedMenus != 3 || x.s.state.MalformedPackets != 1 {
 		t.Fatal(got)
 	}
-	next := proto.Clone(req).(*actionsv1.GossipRequest)
-	next.ExpectedRevision = v.Revision
-	refuse(next)
 	if len(x.f.packets) != count {
 		t.Fatal("replayed uncertain interaction")
+	}
+	// A new distinct Lua press is admitted. The uncertain press keeps its own
+	// record and is never replayed; the realm's next menu from that NPC may
+	// answer either press, so it is recorded but not credited.
+	next := proto.Clone(req).(*actionsv1.GossipRequest)
+	next.ExpectedRevision = v.Revision
+	got := send(next)
+	old := got.GetSupersededOperations()
+	if len(x.f.packets) != count+1 || x.f.packets[count].Opcode != opcode.CMSGGossipHello || !got.Operation.Pending || !got.Operation.TransportWritten ||
+		got.SupersededUnresolved != 1 || len(old) != 1 || old[0].Phase != "superseded_unresolved" || !old[0].TransportUnknown || old[0].Pending || old[0].Revision != v.Revision {
+		t.Fatal("new press refused or the uncertain press lost its own record", got)
+	}
+	receive(opcode.SMSGGossipMessage, raw)
+	if v = view(); v.Operation.Pending || v.Operation.Phase != "menu_observed" || !v.Operation.CorrelationAmbiguous {
+		t.Fatal("the next same-NPC menu was credited to the new press", v.Operation)
+	}
+}
+
+// A press whose write was uncertain ends its custody at a visit change, like a
+// written press: the conversation it might have opened cannot outlive the visit.
+func TestUncertainGossipPressEndsAtVisitChange(t *testing.T) {
+	ctx := context.Background()
+	x := walkedToFlightmaster(t)
+	if _, err := x.s.ReleaseInteraction(ctx, &actionsv1.InteractionRelease{Owner: "exploration", Token: x.token}); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := x.s.AcquireIdleInteraction(ctx, &actionsv1.IdleInteractionRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, VisitId: 1, Owner: "exploration", LeaseMs: 30000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	npc := x.f.lookupCreatures[x.npc]
+	npc.NpcFlagsKnown, npc.NpcFlags = true, 1
+	x.s.crowdControlSight = func(context.Context, string, uint32, position, position) (bool, error) { return true, nil }
+	x.f.failSend = true
+	v, err := x.s.GossipInteract(ctx, &actionsv1.GossipRequest{SessionId: x.s.sessionID, SelfGuid: x.s.selfGUID, VisitId: 1, Token: lease.Token, NpcGuid: x.npc})
+	if err != nil || !v.Operation.Pending || !v.Operation.TransportUnknown {
+		t.Fatal("fixture must hold an uncertain hello", v, err)
+	}
+	encounterTestPacket(t, x.s, opcode.SMSGNewWorld, make([]byte, 20))
+	v, _ = x.s.GossipObservation(ctx, &emptypb.Empty{})
+	if v.Operation.Pending || v.Operation.Phase != "visit_ended_without_response" || !v.Operation.TransportUnknown {
+		t.Fatal("an uncertain press outlived its visit", v.Operation)
 	}
 }

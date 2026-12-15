@@ -34,6 +34,38 @@ type flightpathActivationTracker struct {
 	transferAttempt    *actionsv1.FlightpathTransferAttempt
 	transferBooking    uint64
 	transferHistory    []flightpathTransferResult
+	superseded         []*actionsv1.FlightpathActivationOperation
+	// replyOwed: a superseded activation was possibly written and has no
+	// reply yet, so the next identity-free reply may answer it.
+	replyOwed *actionsv1.FlightpathActivationOperation
+}
+
+// flightpathActivationUncertainLocked: pending with no acceptance known. An
+// accepted flight is a live booking tracked to arrival, not an uncertain write.
+func (s *Service) flightpathActivationUncertainLocked() bool {
+	op := s.flightpathActivation.operation
+	return op.GetPending() && !op.ActivationAccepted
+}
+
+// supersedeUncertainActivationLocked ends an uncertain activation's custody on
+// a new distinct Lua press. Its facts stay on its own record and it is never
+// replayed; a late identity-free reply is recorded, not guessed.
+func (s *Service) supersedeUncertainActivationLocked() {
+	f := &s.flightpathActivation
+	if !s.flightpathActivationUncertainLocked() {
+		return
+	}
+	old := proto.Clone(f.operation).(*actionsv1.FlightpathActivationOperation)
+	old.Pending, old.Phase = false, "superseded_unresolved"
+	f.superseded = append(f.superseded, old)
+	if n := len(f.superseded); n > maxSupersededFlightpath {
+		f.superseded = f.superseded[n-maxSupersededFlightpath:]
+	}
+	f.replyOwed = nil
+	if !old.ReplyKnown && (old.TransportWritten || old.TransportUnknown) {
+		f.replyOwed = old
+	}
+	f.operation.Pending, f.operation.Phase = false, "superseded_unresolved"
 }
 
 func (s *Service) flightpathActivationObservationLocked(out *actionsv1.FlightpathObservationResponse) {
@@ -46,6 +78,9 @@ func (s *Service) flightpathActivationObservationLocked(out *actionsv1.Flightpat
 	}
 	if attempt := s.flightpathActivation.transferAttempt; attempt != nil {
 		out.TransferAttempt = proto.Clone(attempt).(*actionsv1.FlightpathTransferAttempt)
+	}
+	for _, op := range s.flightpathActivation.superseded {
+		out.SupersededActivations = append(out.SupersededActivations, proto.Clone(op).(*actionsv1.FlightpathActivationOperation))
 	}
 }
 
@@ -94,8 +129,8 @@ func (s *Service) ActivateFlightpath(ctx context.Context, request *actionsv1.Fli
 		}
 		return nil, status.Error(codes.Aborted, "flightpath activation revision changed")
 	}
-	if f.operation.GetPending() {
-		return nil, status.Error(codes.FailedPrecondition, "previous flightpath activation remains unresolved")
+	if f.operation.GetPending() && !s.flightpathActivationUncertainLocked() {
+		return nil, status.Error(codes.FailedPrecondition, "accepted flightpath activation remains unsettled")
 	}
 	if f.operation.GetCurrentSegment() != nil && !f.operation.GetArrivalKnown() {
 		return nil, status.Error(codes.FailedPrecondition, "transferred booking requires observed arrival before replacement")
@@ -112,6 +147,7 @@ func (s *Service) ActivateFlightpath(ctx context.Context, request *actionsv1.Fli
 		return nil, status.Error(codes.FailedPrecondition, "exact current completed flightmaster menu with both nodes known required")
 	}
 	baselineMenu := proto.Clone(menu).(*actionsv1.FlightpathOperation)
+	s.supersedeUncertainActivationLocked()
 	// Reservation precedes callbacks and the game write. A lost unary reply to
 	// a late refusal therefore still has one exact, retained zero-send receipt.
 	f.revision++
@@ -208,12 +244,19 @@ func (s *Service) flightpathActivationPacketLocked(opcodeID uint32, payload []by
 		return true, err
 	}
 	op := s.flightpathActivation.operation
+	owed := s.flightpathActivation.replyOwed
+	s.flightpathActivation.replyOwed = nil
 	if op == nil || !op.Pending || op.ReplyKnown || s.closed || op.SessionId != s.sessionID || op.SelfGuid != s.selfGUID ||
 		!s.encounterVisit.bound || op.VisitId == 0 || op.VisitId != s.encounterVisit.revision ||
 		(op.Phase != "requested" && op.Phase != "transport_unknown") || (!op.TransportWritten && !op.TransportUnknown) {
+		if owed != nil && owed.VisitId == s.encounterVisit.revision {
+			// Only the superseded activation could be answered.
+			owed.ReplyKnown, owed.ReplyCode, owed.Phase = true, code, "late_reply_after_supersede"
+		}
 		return true, nil
 	}
 	op.ReplyKnown, op.ReplyCode = true, code
+	op.CorrelationAmbiguous = owed != nil && owed.VisitId == op.VisitId
 	switch {
 	case code == 0:
 		op.ActivationAccepted, op.Phase = true, "accepted_unsettled"

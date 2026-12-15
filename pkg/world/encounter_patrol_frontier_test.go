@@ -27,8 +27,8 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
 	// Observed walking a path 37 yd north of the anchor, just outside its
 	// danger band, then away.
-	for _, y := range []float32{60, 53, 47, 53, 60} {
-		walker.X, walker.Y, walker.Z = 10, y, 10
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
@@ -173,8 +173,8 @@ func TestLeaderPlanAmbushesAnInAreaPatroller(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, y := range []float32{60, 53, 47, 53, 60, 53, 47} {
-		walker.X, walker.Y, walker.Z = 10, y, 10
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
@@ -186,7 +186,7 @@ func TestLeaderPlanAmbushesAnInAreaPatroller(t *testing.T) {
 // without a shot (positioning_timeout), and the plan skipped that patrol for
 // good: every later advance stopped at its path until the plan ended. A
 // failed ambush is retried on the patrol's next pass before it is skipped.
-func TestLeaderPlanRetriesAFailedPatrolAmbush(t *testing.T) {
+func TestLeaderPlanPullsAPatrolWhereItStandsAfterAFailedAmbush(t *testing.T) {
 	// The plan's watchdog ends the ambush child at once: a failed pull, not
 	// an owner cancel.
 	host, err := behavior.NewSession(context.Background(), fallbackSession,
@@ -203,16 +203,21 @@ func TestLeaderPlanRetriesAFailedPatrolAmbush(t *testing.T) {
 	walker := o.Targets[fallbackGUID(patrol)]
 	walker.FactionTemplateHostileToSelf = proto.Bool(true)
 	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
-	for _, y := range []float32{60, 53, 47, 53, 60, 53, 47} {
-		walker.X, walker.Y, walker.Z = 10, y, 10
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
 		walker.PositionRevision++
 		p.decide(observeSparseEncounter(t, p, o))
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	// DMW 15 Dec c419: a wanderer that never came within trigger range was
+	// ambushed again and again. After one failed ambush, the next attempt
+	// surveys firing points against where the patroller now stands.
 	var plan map[string]any
-	for i := 0; i < 60; i++ {
+	retried, surveyed := false, false
+	for i := 0; i < 60 && !surveyed; i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
-		if sig, _ := d.Output["action"].(map[string]any); sig != nil && sig["capability"] == "send_party_message" {
+		sig, _ := d.Output["action"].(map[string]any)
+		if sig != nil && sig["capability"] == "send_party_message" {
 			id, err := p.host.ReserveAction(d)
 			if err != nil {
 				t.Fatal(err)
@@ -225,33 +230,60 @@ func TestLeaderPlanRetriesAFailedPatrolAmbush(t *testing.T) {
 		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
 			plan, _ = task["plan"].(map[string]any)
 		}
-		if skippedPatrol(plan, fallbackGUID(patrol)) {
-			break
+		history, _ := plan["history"].([]any)
+		for _, h := range history {
+			if h.(map[string]any)["event"] == "ambush_retry" {
+				retried = true
+			}
+		}
+		if retried && sig != nil && sig["capability"] == "ground_layers" {
+			surveyed = true
 		}
 	}
-	// History keeps its last entries only: the pull serial counts ambushes.
-	// Three retries follow the first failure; the fourth failure skips it.
-	pulls := map[string]bool{}
+	if !retried || !surveyed {
+		t.Fatalf("want a firing-point survey after the failed ambush (retried=%v surveyed=%v): %+v", retried, surveyed, plan)
+	}
+	ambushes := 0
 	history, _ := plan["history"].([]any)
 	for _, h := range history {
-		if body, _ := h.(map[string]any)["body"].(string); strings.HasPrefix(body, "pull|adv-") {
-			pulls[strings.Split(body, "|")[1]] = true
+		if h.(map[string]any)["event"] == "patrol_ambush_planned" {
+			ambushes++
 		}
 	}
-	if !pulls["adv-4"] || pulls["adv-5"] {
-		t.Fatalf("want the fourth ambush to be the last before the skip: %v %+v", pulls, plan)
-	}
-	if !skippedPatrol(plan, fallbackGUID(patrol)) {
-		t.Fatalf("the patrol was not skipped after its retries: %+v", plan)
+	if ambushes != 1 {
+		t.Fatalf("want one ambush before the direct pull, got %d: %+v", ambushes, plan)
 	}
 }
 
-func skippedPatrol(plan map[string]any, guid string) bool {
-	history, _ := plan["history"].([]any)
-	for _, h := range history {
-		if e := h.(map[string]any); e["event"] == "target_skipped" && e["targetGuid"] == guid {
-			return true
+// DMW run 3b, 15 Dec 2026, 07:14-07:27: a creature wandering 60-71 yd from the
+// anchor had one recorded sample 35 yd out (while it chased someone). That
+// single sample made it an ambush target; it never came within 40 yd, and
+// four plans in a row waited out their ambush. A path passes the anchor only
+// when at least two samples come within range; otherwise the ordinary
+// firing-point pull is planned.
+func TestLeaderPlanDoesNotAmbushOnOneCloseSample(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	wanderer := uint64(0xf130002c37000003)
+	addFallbackTarget(o, wanderer, 0, 1000)
+	w := o.Targets[fallbackGUID(wanderer)]
+	w.FactionTemplateHostileToSelf = proto.Bool(true)
+	w.LevelKnown, w.Level = true, proto.Uint32(60)
+	for _, y := range []float32{60, 55, 45, 55, 60, 53, 52} {
+		w.X, w.Y, w.Z = 10, y, 10
+		w.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	for i := 0; i < 8; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "ranged_pull" && task["ambush"] != nil {
+			t.Fatalf("ambushed a wanderer on one close sample: %+v", task)
+		}
+		if a, _ := d.Output["action"].(map[string]any); a["capability"] == "ground_layers" {
+			return // The ordinary firing-point survey.
 		}
 	}
-	return false
+	t.Fatal("no firing-point pull planned for the wanderer")
 }
