@@ -52,6 +52,7 @@ func (m *Manager) publishObserved(op uint16, body []byte, scope *modv1.Transport
 	if m.err != nil {
 		return m.err
 	}
+	m.noteWakePacket(op)
 	for _, name := range m.order {
 		inst := m.instances[name]
 		if inst == nil {

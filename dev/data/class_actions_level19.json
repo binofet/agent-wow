@@ -37,6 +37,9 @@
     ],
     "dotSpells": [
       13550
+    ],
+    "controlSpells": [
+      5116
     ]
   },
   "mage": {
@@ -191,6 +194,9 @@
     ],
     "emergencySpells": [
       2565
+    ],
+    "controlSpells": [
+      1715
     ]
   }
 }
