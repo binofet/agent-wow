@@ -310,3 +310,48 @@ func TestWarlockTurnsOnBloodPactAndFireboltWhenTheImpArrivesWithAutocastOff(t *t
 		t.Fatalf("toggled autocast with nothing to change %+v", a)
 	}
 }
+
+// DMW run 3b, 15 Dec 2026, 07:09: Nixwick pressed Summon Imp as he started
+// following, the realm refused it twice with SPELL_FAILED_MOVING (51), and
+// those two refusals wrote the Imp off for the visit: he summoned the
+// Felhunter and the party lost Blood Pact. A refusal for the caster's moment
+// is retried; a refusal about the demon still counts toward giving up.
+func TestWarlockRetriesTheImpAfterAMovingRefusal(t *testing.T) {
+	w, obs := warlockPolicy(t, "{}")
+	destructionSpells(obs)
+	obs.Spells["691"] = warlockRank(691, 691, 1, 10000) // Summon Felhunter
+	obs.Targets, obs.Engagement = map[string]*actionsv1.EncounterCreature{}, map[string]*actionsv1.EncounterEngagement{}
+	obs.Players["4"].InCombat = false
+	refuse := func(code float64) {
+		t.Helper()
+		w.now += 20000
+		seq := w.observe(obs)
+		d, err := w.host.Decide(context.Background(), map[string]any{"kind": "encounter", "observationSequence": seq, "now": w.now})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, _ := d.Output["action"].(map[string]any)
+		expectCast(t, a, 688, fallbackGUID(fallbackSelf))
+		id, err := w.host.ReserveAction(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = w.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+			Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": "cast_spell", "spell_id": float64(688),
+				"policy_request_id": d.Output["actionRequestId"], "server_failure_known": true, "server_failure": code}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		refuse(51) // Moving: never counts against the Imp.
+	}
+	refuse(12) // A refusal about the demon counts ...
+	refuse(12) // ... and the second gives it up for this visit.
+	w.now += 20000
+	expectCast(t, w.step(obs, 0), 691, fallbackGUID(fallbackSelf))
+	// An explicit owner choice is a fresh start for that demon.
+	if _, err := w.host.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"warlockPet": "imp"}}); err != nil {
+		t.Fatal(err)
+	}
+	expectCast(t, w.step(obs, 20000), 688, fallbackGUID(fallbackSelf))
+}
