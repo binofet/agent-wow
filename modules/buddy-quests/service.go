@@ -47,6 +47,7 @@ type Service struct {
 	pushes                              questShareRuntime
 	completed                           completedRuntime
 	poi                                 poiRuntime
+	giverStatus                         giverStatusRuntime
 	explorationRequest                  *questsv1.ExploreRequest
 	explorations                        map[uint32]*explorationRecord
 	activeItemGiver                     *itemGiverBinding
@@ -571,7 +572,7 @@ wait:
 }
 
 func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
-	if packet != nil && (s.handleCompletedPacket(packet) || s.handlePOIPacket(packet) || s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
+	if packet != nil && (s.handleCompletedPacket(packet) || s.handlePOIPacket(packet) || s.handleGiverStatusPacket(packet) || s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
 		return &emptypb.Empty{}, nil
 	}
 	if packet != nil && (s.handleJournalPacket(packet) || s.handleTurnInPacket(packet)) {
@@ -653,6 +654,7 @@ func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*empty
 			s.wait = nil
 		}
 	} else if giver != nil {
+		s.recordSingleGiverStatusLocked(giver)
 		if giver.NpcGuid == s.queryNPC && s.now().Before(s.queryUntil) {
 			s.state.GiverStatus = giver
 		} else {
