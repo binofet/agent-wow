@@ -560,6 +560,7 @@ function M.share_to_accept(state)
     if not log or q.sharedQuestsEnabled ~= true or type(p) ~= "table" or p.acceptRequested == true then return nil end
     local id = number((p.quest or {}).questId)
     if id <= 0 or log[tostring(id)] or ((state.memory or {}).acceptedShares or {})[tostring(p.sequence)] then return nil end
+    if #M.log_ids(obs) >= 25 then return nil end  -- No room: the share lapses rather than failing at the server.
     for _,m in ipairs(party_group(obs).members or {}) do
         if not m.self and equal(m.guid, p.sharerGuid) then
             return {questId=id, shareSequence=p.sequence, sharerGuid=p.sharerGuid}

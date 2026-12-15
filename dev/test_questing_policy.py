@@ -492,6 +492,16 @@ class QuestingTests(unittest.TestCase):
             for _ in range(5): runner.tick()
             self.assertEqual(len(self.shares('buddy-quests.accept_shared')), 1)
 
+    def test_a_full_log_accepts_no_share(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.quest['questLog'] = [dict(questId=1000 + i) for i in range(25)]
+        self.rpc.quest['sharedQuestsEnabled'] = True
+        self.rpc.quest['pendingShare'] = dict(sequence='5', sharerGuid='88', quest=dict(questId=15), kind='SHARED_DETAILS')
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(self.shares('buddy-quests.accept_shared'), [])
+
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
