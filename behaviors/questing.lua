@@ -324,12 +324,329 @@ function M.locate_quests(context, frame)
     return tasks.await(context, "quest_map_stage_unknown")
 end
 
+-- Party needs (known problem K17). Objectives are led by the party leader,
+-- so a member that falls behind tells the party what it still needs, the way
+-- a person says "I still need wolf meat": a WBPARTY1 PARTY addon message
+--   NEED|quest|objectiveIndex|map|x|y|z|radius|entry1..entry8
+--   DONE|quest|objectiveIndex          TURNIN|quest|map|x|y|z
+-- The area comes from the member's own quest map (the server answers POI only
+-- for the asker's log). The leader reads current members' newest message per
+-- quest, at most NEED_TTL_MS old, and leads those needs after its own log. A
+-- human leader simply ignores the messages; nothing assumes an AI leader.
+-- A member busy at givers resends only when idle again, so a need stays
+-- fresh for five minutes (five resend periods).
+local NEED_TTL_MS, NEED_RESEND_SECONDS = 300000, 60
+local function party_group(observations) return ((observations.party or {}).group) or {} end
+function M.role(state)
+    local g = party_group(state.observations or {})
+    if g.inGroup ~= true then return "solo" end
+    return equal(g.leaderGuid, (state.body or {}).selfGuid) and "leader" or "member"
+end
+
+-- Newest message per (sender, quest) from current members, fresh only.
+function M.party_needs(state)
+    local obs = state.observations or {}
+    local members = {}
+    for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
+    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
+    local seen, needs, turnins = {}, {}, {}
+    for i = #msgs, 1, -1 do
+        local m = msgs[i]
+        local f = m.fields or {}
+        local sender = tostring(m.senderGuid or "")
+        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and number(m.ageMs) < NEED_TTL_MS
+           and (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
+            local key = sender .. ":" .. tostring(number(f[2]))
+            if not seen[key] then
+                seen[key] = true
+                if f[1] == "NEED" and #f >= 9 then
+                    local entries = {}
+                    for j = 9, math.min(#f, 16) do if number(f[j]) > 0 then entries[#entries+1] = number(f[j]) end end
+                    local r = number(f[8])
+                    if #entries > 0 and r >= 10 and r <= 100 then
+                        needs[#needs+1] = {questId=number(f[2]), objectiveIndex=number(f[3]), mapId=number(f[4]),
+                            x=number(f[5]), y=number(f[6]), z=number(f[7]), radiusYards=r, entries=entries, member=sender}
+                    end
+                elseif f[1] == "TURNIN" and #f >= 6 then
+                    turnins[#turnins+1] = {questId=number(f[2]), mapId=number(f[3]), x=number(f[4]), y=number(f[5]), z=number(f[6]), member=sender}
+                end
+            end
+        end
+    end
+    return needs, turnins
+end
+
+-- The party need most members share; ties keep message order.
+function M.next_party_need(state)
+    local needs = M.party_needs(state)
+    local deferred = (state.memory or {}).deferredQuests or {}
+    local best, bestCount, counts = nil, 0, {}
+    for _,n in ipairs(needs) do
+        local key = tostring(n.questId) .. ":" .. tostring(n.objectiveIndex)
+        counts[key] = (counts[key] or 0) + 1
+    end
+    for _,n in ipairs(needs) do
+        local key = tostring(n.questId) .. ":" .. tostring(n.objectiveIndex)
+        local cooling = deferred["quest_objective:" .. tostring(n.questId)]
+        if counts[key] > bestCount and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+            best, bestCount = n, counts[key]
+        end
+    end
+    if best then
+        return {questId=best.questId, objectiveIndex=best.objectiveIndex, mapId=best.mapId, x=best.x, y=best.y, z=best.z,
+                radiusYards=best.radiusYards, entries=best.entries, source="party_need"}
+    end
+end
+
+local function need_fresh(state, data)
+    for _,n in ipairs((M.party_needs(state))) do
+        if n.questId == number(data.questId) and n.objectiveIndex == number(data.objectiveIndex) then return true end
+    end
+    return false
+end
+
+local function fmt(v) return tostring(math.floor(number(v) * 10 + 0.5) / 10) end
+
+-- What this member should tell the party now, if anything: one message.
+function M.member_message(state)
+    local memory = state.memory or {}
+    local log = quest_log(state.observations or {})
+    if not log then return nil end
+    -- A new leader, roster or visit has not heard earlier announcements:
+    -- say everything again. (A restarted leader runner still hears the
+    -- periodic resend within NEED_TTL_MS.)
+    local group = party_group(state.observations or {})
+    local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
+    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    if memory.toldKey ~= key then memory.toldParty, memory.toldKey = {}, key end
+    local told = memory.toldParty or {}
+    -- First retract announcements that no longer hold.
+    for key,row in pairs(told) do
+        local own = log[key]
+        local area = (((memory.poi or {})[key] or {}).objective)
+        local still = own and not own.complete and not own.failed and area and row.kind == "NEED"
+            and number(area.objectiveIndex) == number(row.objectiveIndex)
+        local turnin = own and own.complete and row.kind == "TURNIN"
+        if not still and not turnin and row.kind ~= "DONE" then
+            return {key=key, kind="DONE", objectiveIndex=row.objectiveIndex,
+                    body="DONE|" .. key .. "|" .. tostring(number(row.objectiveIndex))}
+        end
+    end
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local key, own = tostring(id), log[tostring(id)]
+        local row = told[key]
+        local due = not row or row.kind == "DONE" or number(state.now) - number(row.at) >= NEED_RESEND_SECONDS
+        local located = (memory.poi or {})[key] or {}
+        if due and own and not own.failed then
+            if own.complete and located.turnin then
+                local t = located.turnin
+                return {key=key, kind="TURNIN", body="TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" ..
+                        fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)}
+            elseif not own.complete and located.objective then
+                local o = located.objective
+                local entries = journal_entries(state.observations or {}, id)
+                if #entries > 0 then
+                    local body = "NEED|" .. key .. "|" .. tostring(number(o.objectiveIndex)) .. "|" .. tostring(number(o.mapId)) .. "|" ..
+                        fmt(o.x) .. "|" .. fmt(o.y) .. "|" .. fmt(o.z) .. "|" .. tostring(math.floor(number(o.radiusYards)))
+                    for _,e in ipairs(entries) do body = body .. "|" .. tostring(e) end
+                    return {key=key, kind="NEED", objectiveIndex=o.objectiveIndex, body=body}
+                end
+            end
+        end
+    end
+end
+
+function M.tell_party(context, frame)
+    local state = context.state
+    local enc = context.observations.encounter or {}
+    local group = party_group(context.observations)
+    if not frame.waiting then
+        if not equal(enc.sessionId, state.body.sessionId) or type(enc.visitId) ~= "string" or group.inGroup ~= true then
+            tasks.pop(context, {status="party_message_not_possible"})
+            return tasks.await(context, "party_message_not_possible")
+        end
+    end
+    local _, wait = tasks.call(context, frame, "buddy-actions.send_party_message", {sessionId=state.body.sessionId,
+        selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
+        "telling_party_quest_need")
+    if wait then return wait end
+    context.memory.toldParty = context.memory.toldParty or {}
+    context.memory.toldParty[frame.data.key] = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
+    tasks.pop(context, {status="party_told"})
+    return tasks.await(context, "party_told")
+end
+
+-- Finding new givers (a person walks over to the "!" they saw earlier, then
+-- on to the next town). Every quest giver this body observes is remembered
+-- with its position. Gate rules follow party-quests.lua's area sweep: a
+-- present, alive quest giver (npcFlags bit 2) that is not in combat or
+-- unattackable, and at most three trips to one giver. A remembered giver is
+-- worth a trip if this body never read its quest list, or read it at a lower
+-- level (levels unlock quests). Expedition's auto mode reads it on arrival.
+-- With no such giver and nothing left in the log, the next town is the
+-- nearest flight-node town on this map not yet visited, from the client's
+-- static flight-node reference (read once, node IDs 1..townScanMax).
+local function bit(v, p) return math.floor(number(v) / p) % 2 == 1 end
+local function own_pose(state)
+    local p = (((state.observations or {}).actions or {}).position) or {}
+    if p.known == true and p.mapKnown == true then return p end
+end
+local function yards(a, b) return math.sqrt((number(a.x) - number(b.x))^2 + (number(a.y) - number(b.y))^2) end
+local function own_level(state)
+    local w = (((state.observations or {}).world or {}).self) or {}
+    return w.levelKnown == true and number(w.level) or 0
+end
+
+function M.remember_givers(state)
+    local memory = state.memory
+    memory.givers = memory.givers or {}
+    local count = 0
+    for _ in pairs(memory.givers) do count = count + 1 end
+    for _,near in ipairs((((state.observations or {}).quests or {}).nearby) or {}) do
+        local c = near.creature
+        if type(c) == "table" and c.present == true and c.positionKnown == true and c.mapKnown == true
+           and bit(c.npcFlags, 2) and not bit(c.unitFlags, 2) and not bit(c.unitFlags, 524288) then
+            local key = tostring(c.guid)
+            if not memory.givers[key] then
+                if count >= 96 then return end
+                count = count + 1
+                memory.givers[key] = {trips=0}
+            end
+            local g = memory.givers[key]
+            g.entry, g.mapId, g.x, g.y, g.z, g.seen = number(c.entry), number(c.mapId), number(c.x), number(c.y), number(c.z), state.now
+        end
+    end
+end
+
+function M.next_giver(state)
+    local memory, p = state.memory, own_pose(state)
+    if not p then return nil end
+    local near = number((state.goal.params or {}).nearbyGiverYards)
+    local level, best, bestYards = own_level(state), nil, nil
+    for key,g in pairs(memory.givers or {}) do
+        local read = (memory.browsed or {})[key]
+        local worth = not read or (level > 0 and number(read.level) < level)
+        local d = yards(p, g)
+        if worth and g.mapId == number(p.mapId) and number(g.trips) < 3 and d > near
+           and number(state.now) - number(g.tripAt) >= 900 and (not best or d < bestYards) then
+            best, bestYards = key, d
+        end
+    end
+    if best then
+        local g = memory.givers[best]
+        g.trips, g.tripAt = number(g.trips) + 1, state.now
+        return {mapId=g.mapId, x=g.x, y=g.y, z=g.z, giverGuid=best}
+    end
+end
+
+-- A town's level, as a person judges it: the median level of the attackable
+-- creatures seen within 150 yards of it (at least three).
+function M.rate_towns(state)
+    local towns = (state.memory or {}).towns
+    local targets = ((((state.observations or {}).encounter) or {}).targets) or {}
+    if not towns or not towns.nodes then return end
+    towns.ratings = towns.ratings or {}
+    for id,n in pairs(towns.nodes) do
+        local levels = {}
+        for _,t in pairs(targets) do
+            if type(t) == "table" and t.attackable == true and t.levelKnown == true and t.positionKnown == true
+               and number(t.npcFlags) == 0 and number(t.mapId) == n.mapId and yards(t, n) <= 150 then
+                -- Insertion keeps the list sorted (no table library in the sandbox).
+                local v, i = number(t.level), #levels + 1
+                while i > 1 and levels[i-1] > v do levels[i] = levels[i-1]; i = i - 1 end
+                levels[i] = v
+            end
+        end
+        if #levels >= 3 then towns.ratings[id] = {level=levels[math.floor((#levels + 1) / 2)], at=state.now} end
+    end
+end
+
+function M.next_town(state)
+    local memory, p = state.memory, own_pose(state)
+    local towns = memory.towns
+    if not p or not towns or not towns.scanned then return nil end
+    towns.visited = towns.visited or {}
+    for id,n in pairs(towns.nodes or {}) do
+        if n.mapId == number(p.mapId) and yards(p, n) <= 80 then towns.visited[id] = true end
+    end
+    -- Rated within reach first (at most three levels above), then unrated,
+    -- nearest first; a town rated too high waits until this body levels up.
+    local level = own_level(state)
+    local best, bestYards, bestRank
+    for id,n in pairs(towns.nodes or {}) do
+        local d = yards(p, n)
+        local rating = (towns.ratings or {})[id]
+        local rank = rating and 0 or 1
+        if rating and level > 0 and rating.level > level + 3 then rank = nil end
+        if rank and n.mapId == number(p.mapId) and not towns.visited[id] and number(state.now) - number(n.tripAt) >= 1800
+           and (not best or rank < bestRank or rank == bestRank and d < bestYards) then
+            best, bestYards, bestRank = id, d, rank
+        end
+    end
+    if not best then return nil end
+    local n = towns.nodes[best]
+    -- An unrated town is approached in shorter hops, so it can be seen and
+    -- turned away from before the party walks in.
+    local step = bestRank == 0 and 1000 or 400
+    if bestYards < step then
+        n.tripAt, n.hops = state.now, 0
+        return {mapId=n.mapId, x=n.x, y=n.y, z=n.z, townNode=number(best)}
+    end
+    -- Beyond one native plan bound: hop, as a person goes town to town. A
+    -- known town or giver that is reachable and brings it closer, else a
+    -- straight-line waypoint; a town that keeps failing cools for 30 minutes.
+    n.hops = number(n.hops) + 1
+    if n.hops > 12 then n.tripAt, n.hops = state.now, 0; return nil end
+    local hop, hopLeft
+    local function consider(q)
+        if number(q.mapId) == number(p.mapId) and yards(p, q) <= step and yards(p, q) >= 80 then
+            local left = yards(q, n)
+            if bestYards - left >= 100 and (not hop or left < hopLeft) then hop, hopLeft = q, left end
+        end
+    end
+    for _,q in pairs(towns.nodes or {}) do consider(q) end
+    for _,q in pairs(memory.givers or {}) do consider(q) end
+    if hop then return {mapId=hop.mapId, x=hop.x, y=hop.y, z=hop.z, townNode=number(best), hop=true} end
+    local f = (step - 100) / bestYards
+    return {mapId=n.mapId, x=number(p.x) + (n.x - number(p.x)) * f, y=number(p.y) + (n.y - number(p.y)) * f,
+            z=number(p.z) + (n.z - number(p.z)) * f, townNode=number(best), hop=true}
+end
+
+-- Reads the static flight-node reference one node per tick (pure reads).
+function M.scan_towns(context, frame)
+    local memory = context.memory
+    memory.towns = memory.towns or {nodes={}, next=1}
+    local towns = memory.towns
+    local limit = number((context.state.goal.params or {}).townScanMax)
+    if limit <= 0 then limit = 160 end
+    if frame.waiting then
+        local reply, wait = tasks.call(context, frame, frame.waiting.method)
+        if wait then return wait end
+        local n = type(reply) == "table" and reply.nodeFound == true and reply.node or nil
+        if type(n) == "table" and n.mapReferenceKnown == true and type(n.name) == "string" and n.name ~= "" then
+            towns.nodes[tostring(number(n.nodeId))] = {mapId=number(n.mapId), x=number(n.x), y=number(n.y), z=number(n.z), name=n.name}
+        end
+        towns.next = number(towns.next) + 1
+    end
+    if number(towns.next) > limit then
+        towns.scanned = true
+        tasks.pop(context, {status="towns_known"})
+        return tasks.await(context, "towns_known")
+    end
+    local _, wait = tasks.call(context, frame, "buddy-actions.flightpath_reference", {nodeId=number(towns.next)},
+        "reading_town_reference")
+    return wait
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
     if not log then return tasks.await(context, "own_quest_log_unknown") end
     local own = log[tostring(data.questId)]
     local done = not own or own.complete or own.failed
+    if data.source == "party_need" then
+        own = true; done = not need_fresh(state, data)
+    end
     -- A quest-map area is done once its own objective is observed finished.
     if not done and data.source == "quest_map" and data.objectiveIndex ~= nil
        and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
@@ -355,6 +672,10 @@ function M.quest_objective(context, frame)
         tasks.pop(context, {status="complete", data=data})
         return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
     end
+    -- A lead this runner canceled because the work looked done (a party need
+    -- that lapsed) is over; if the work is back, start a new lead rather than
+    -- wait for a report on the canceled one.
+    if frame.leadId and frame.canceled and not frame.regroupTo then frame.leadId, frame.canceled = nil, nil end
     local p = ((context.observations.actions or {}).position) or {}
     if frame.regroupTo then  -- Its lead is already canceled: walk back to where everyone was seen.
         local back = frame.regroupTo
@@ -426,13 +747,17 @@ function M.quest_objective(context, frame)
     return wait
 end
 
-expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests}})
+expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party,
+    scan_towns=M.scan_towns}})
 
 local policy = {questing=M}
 function policy.decide(state)
     local memory = state.memory or {}
     state.memory = memory
     note_regroup(state)
+    if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
+        M.remember_givers(state); M.rate_towns(state)
+    end
     local stack = memory.stack
     local root = stack and #stack == 1 and stack[1]
     if root and root.kind == state.goal.kind and not root.waiting and not root.child and not root.token
@@ -441,11 +766,15 @@ function policy.decide(state)
         local auto = (state.goal.params or {}).autoQuests == true
         local idle = log and not expedition_has_work(state, log)
         local unlocated = idle and auto and M.unlocated(state) or {}
-        local row = idle and #unlocated == 0 and M.next_objective(state)
+        local role = M.role(state)
+        local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
+        if not row and idle and auto and #unlocated == 0 and role == "leader" then row = M.next_party_need(state) end
+        local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
         if #unlocated > 0 then
             stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
+        elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
-        elseif idle and auto then
+        elseif idle and auto and role ~= "member" then
             -- One trip to each complete quest's turn-in area per five minutes;
             -- expedition reads the giver there and hands the quest in.
             memory.turninTrips = memory.turninTrips or {}
@@ -458,12 +787,41 @@ function policy.decide(state)
                     stack[2] = {kind="travel", data={mapId=area.mapId, x=area.x, y=area.y, z=area.z}, stage="start"}
                 end
             end
+            -- Then a member's complete quest: take the party to its turn-in area.
+            local _, turnins = M.party_needs(state)
+            for _,t in ipairs(turnins) do
+                local key = tostring(t.member) .. ":" .. tostring(t.questId)
+                memory.partyTurninTrips = memory.partyTurninTrips or {}
+                if not stack[2] and number(state.now) - number(memory.partyTurninTrips[key]) >= 300 then
+                    memory.partyTurninTrips[key] = state.now
+                    stack[2] = {kind="travel", data={mapId=t.mapId, x=t.x, y=t.y, z=t.z}, stage="start"}
+                end
+            end
+            -- Then a giver seen earlier that may have something new.
+            if not stack[2] then
+                local g = M.next_giver(state)
+                if g then stack[2] = {kind="travel", data=g, stage="start"} end
+            end
+            -- Nothing left to do here: on to the next town.
+            if not stack[2] and #M.log_ids(state.observations or {}) == 0 then
+                if not (memory.towns or {}).scanned then stack[2] = {kind="scan_towns", data={}, stage="start"}
+                else
+                    local town = M.next_town(state)
+                    if town then stack[2] = {kind="travel", data=town, stage="start"} end
+                end
+            end
         end
         -- Forget map areas for quests that left the log.
         local present = {}
         for _,id in ipairs(M.log_ids(state.observations or {})) do present[tostring(id)] = true end
         for key in pairs(memory.poi or {}) do if not present[key] then memory.poi[key] = nil end end
         for key in pairs(memory.turninTrips or {}) do if not present[key] then memory.turninTrips[key] = nil end end
+        for key,at in pairs(memory.partyTurninTrips or {}) do
+            if number(state.now) - number(at) >= 600 then memory.partyTurninTrips[key] = nil end
+        end
+        for key in pairs(memory.toldParty or {}) do
+            if not present[key] and memory.toldParty[key].kind == "DONE" then memory.toldParty[key] = nil end
+        end
     end
     return expedition.decide(state)
 end

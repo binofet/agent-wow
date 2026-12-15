@@ -43,6 +43,11 @@ type Config struct {
 
 	Slate *Slate // sent in place of a view that may not be shown; nil sends nothing
 
+	// RunStatePath, when set, always holds one line saying whether the run is
+	// live, offline or ended and why, rewritten on every change, so a run
+	// that has stopped publishing is noticed from outside within a tick.
+	RunStatePath string
+
 	// Rotations names, for a source that cycles through bodies, every character
 	// its recorder may show (source name, lower case, to character names). The
 	// recorder must still be one of them and in the world.
@@ -234,6 +239,7 @@ type Publisher struct {
 	session  *session
 	latched  map[string]bool // run ids the relay refused; nothing is sent for them again
 	offline  string          // why nothing is being published
+	run      string          // the run id of the intent last read
 	retryAt  time.Time
 	lastBeat time.Time
 	steps    sync.WaitGroup
@@ -260,6 +266,11 @@ func (p *Publisher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			p.steps.Wait()
 			p.end()
+			p.mu.Lock()
+			if p.offline == "" {
+				p.writeRunState("ended", "the publisher stopped")
+			}
+			p.mu.Unlock()
 			return
 		case <-ticker.C:
 			p.Tick(ctx)
@@ -274,8 +285,34 @@ func (p *Publisher) Run(ctx context.Context) {
 func (p *Publisher) goOffline(reason string) {
 	if p.offline != reason {
 		p.cfg.Log("offline: %s", reason)
+		state := "offline"
+		if p.latched[p.run] {
+			state = "ended"
+		}
+		p.writeRunState(state, reason)
 	}
 	p.offline, p.session = reason, nil
+}
+
+// writeRunState replaces the run-state file with one line. A failure to
+// write it is logged and does not affect publishing.
+func (p *Publisher) writeRunState(state, detail string) {
+	if p.cfg.RunStatePath == "" {
+		return
+	}
+	run := p.run
+	if run == "" {
+		run = "-"
+	}
+	line := fmt.Sprintf("%s run %s %s: %s\n", p.cfg.Now().Format(time.RFC3339), run, state, strings.ReplaceAll(detail, "\n", " "))
+	temporary := p.cfg.RunStatePath + ".tmp"
+	if err := os.WriteFile(temporary, []byte(line), 0o644); err != nil {
+		p.cfg.Log("run state: %v", err)
+		return
+	}
+	if err := os.Rename(temporary, p.cfg.RunStatePath); err != nil {
+		p.cfg.Log("run state: %v", err)
+	}
 }
 
 // Tick reads the intent and status and starts at most one step per view.
@@ -290,6 +327,7 @@ func (p *Publisher) Tick(ctx context.Context) {
 		p.goOffline(err.Error())
 		return
 	}
+	p.run = intent.RunID
 	if p.latched[intent.RunID] {
 		p.goOffline("the relay revoked run " + intent.RunID + "; a new run id is required")
 		return
@@ -307,6 +345,7 @@ func (p *Publisher) Tick(ctx context.Context) {
 		}
 		p.session, p.offline = opened, ""
 		p.cfg.Log("run %s accepted by the relay with %d views", intent.RunID, len(opened.views))
+		p.writeRunState("live", fmt.Sprintf("accepted by the relay with %d views", len(opened.views)))
 	}
 	rows, err := p.status(ctx)
 	if err != nil {

@@ -100,6 +100,7 @@ func run(args []string) {
 	megabits := flags.Float64("max-view-mbps", 6, "drop a view whose segments exceed this bitrate; 0 disables")
 	flags.DurationVar(&cfg.Rejoin, "rejoin", 30*time.Second, "how long a dropped view stays out")
 	slateDirectory := flags.String("slate", "", "directory of the pre-encoded slate sent in place of a view that may not be shown")
+	flags.StringVar(&cfg.RunStatePath, "run-state", "", "file kept to one line: whether the run is live, offline or ended, and why")
 	var rotations rotationFlag
 	flags.Var(&rotations, "rotation", "source=Name,Name,...: a source that cycles through these characters (repeatable)")
 	flags.Parse(args)

@@ -9,6 +9,7 @@ import (
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
+	"google.golang.org/protobuf/proto"
 )
 
 const meleeReceiptLimit = 3 * time.Second
@@ -38,12 +39,50 @@ func (s *Service) observeOwnMeleeActivityLocked(target uint64) {
 }
 
 func (s *Service) unacknowledgedWrittenSwingLocked() bool {
-	swing, op := s.encounterSwing, s.meleeOp
+	return s.unacknowledgedWrittenStartLocked(s.meleeOp)
+}
+
+func (s *Service) unacknowledgedWrittenStartLocked(op *meleeAttempt) bool {
+	swing := s.encounterSwing
 	return swing.target != 0 && op != nil && op.view.Enabled && op.view.TransportWritten && op.view.Phase == "outcome_unconfirmed_no_retry" &&
 		op.view.SelfGuid == s.selfGUID && op.view.VisitId == swing.visit && op.view.TargetGuid == swing.target &&
 		s.state.AutoAttackRequested && s.autoTarget == swing.target && s.meleeAcknowledgedVisit == 0 &&
 		!s.state.AutoAttacking && s.state.AutoAttackTargetGuid == 0 && !s.state.AutoAttackUnconfirmed &&
 		!s.autoStopping && !swing.stopIssued && swing.otherVictim == 0
+}
+
+// withdrawableStartLocked is the START a withdrawal STOP may name: the
+// current swing's START, unacknowledged after a written request, or whose
+// single write returned an uncertain transport result. Whether that START
+// reached the realm is unknown; a STOP is a distinct new press, not a
+// replay, so Go does not refuse it for that uncertainty. The STOP's own
+// outcome is reported as observed, and the START keeps its own receipt.
+func (s *Service) withdrawableStartLocked(op *meleeAttempt) bool {
+	if s.unacknowledgedWrittenStartLocked(op) {
+		return true
+	}
+	swing := s.encounterSwing
+	return swing.target != 0 && op != nil && op.view.Enabled && !op.view.TransportWritten &&
+		(op.view.Phase == "transport_unconfirmed_no_retry" || op.view.Phase == "outcome_unconfirmed_no_retry") &&
+		op.view.SelfGuid == s.selfGUID && op.view.VisitId == swing.visit && op.view.TargetGuid == swing.target &&
+		s.state.AutoAttackRequested && s.autoTarget == swing.target && s.meleeAcknowledgedVisit == 0 &&
+		!s.state.AutoAttacking && s.state.AutoAttackTargetGuid == 0 &&
+		!s.autoStopping && !swing.stopIssued && swing.otherVictim == 0
+}
+
+// newestMeleeStartLocked returns the newest START press when it carries this
+// revision. Only that START owns the current swing; naming an older START
+// never withdraws a newer one on the same creature.
+func (s *Service) newestMeleeStartLocked(revision uint64) *meleeAttempt {
+	for i := len(s.meleePresses) - 1; i >= 0; i-- {
+		if op := s.meleePresses[i]; op.view.Enabled {
+			if revision != 0 && op.view.OperationRevision == revision {
+				return op
+			}
+			return nil
+		}
+	}
+	return nil
 }
 
 // A body can still see the owner's portal while an attack prevents movement.
@@ -133,27 +172,107 @@ func (s *Service) reserveMeleeOperationLocked(token string, target uint64, enabl
 		token: token, until: s.now().Add(meleeReceiptLimit),
 	}
 	s.meleeOp = op
+	s.meleePresses = append(s.meleePresses, op)
+	s.pruneMeleePressesLocked()
 	return op
 }
 
+// meleePressLimit bounds retained receipts. A press still waiting for the
+// server, or whose settled outcome the policy has not yet received, is never
+// pruned.
+const meleePressLimit = 64
+
+func (s *Service) pruneMeleePressesLocked() {
+	if len(s.meleePresses) <= meleePressLimit {
+		return
+	}
+	kept := s.meleePresses[:0]
+	excess := len(s.meleePresses) - meleePressLimit
+	for _, op := range s.meleePresses {
+		if excess > 0 && op != s.meleeOp && !op.pending() && op.token == "" {
+			excess--
+			continue
+		}
+		kept = append(kept, op)
+	}
+	clear(s.meleePresses[len(kept):])
+	s.meleePresses = kept
+}
+
+func (op *meleeAttempt) pending() bool {
+	return op.view.Phase == "waiting_server" || op.view.Phase == "transport_unconfirmed_no_retry"
+}
+
+func (s *Service) meleePressStateLocked(out *actionsv1.State) {
+	start := max(0, len(s.meleePresses)-meleePressLimit)
+	out.MeleePressesTruncated = start != 0
+	for _, op := range s.meleePresses[start:] {
+		out.MeleePresses = append(out.MeleePresses, proto.Clone(&op.view).(*actionsv1.MeleeOperation))
+	}
+	out.MeleePressAmbiguousResults = s.meleePressAmbiguousResults
+}
+
+// pendingMeleeOperationLocked is the newest press while it awaits the
+// server: an observation for other actions and for Lua. It never refuses a
+// new melee press.
 func (s *Service) pendingMeleeOperationLocked() *meleeAttempt {
-	op := s.meleeOp
-	if op != nil && (op.view.Phase == "waiting_server" || op.view.Phase == "transport_unconfirmed_no_retry") {
+	if op := s.meleeOp; op != nil && op.pending() {
 		return op
 	}
 	return nil
 }
 
+func (s *Service) pendingMeleePressesLocked() []*meleeAttempt {
+	var out []*meleeAttempt
+	for _, op := range s.meleePresses {
+		if op.pending() {
+			out = append(out, op)
+		}
+	}
+	return out
+}
+
+// endMeleeOperationLocked settles every press still awaiting the server as
+// unconfirmed. It never claims a press reached the realm.
 func (s *Service) endMeleeOperationLocked() {
-	if op := s.pendingMeleeOperationLocked(); op != nil {
+	for _, op := range s.pendingMeleePressesLocked() {
 		op.view.Phase = "outcome_unconfirmed_no_retry"
 	}
 }
 
 func (s *Service) expireMeleeOperationLocked() {
-	if op := s.pendingMeleeOperationLocked(); op != nil && !s.now().Before(op.until) {
-		s.endMeleeOperationLocked()
+	now := s.now()
+	for _, op := range s.pendingMeleePressesLocked() {
+		if !now.Before(op.until) {
+			op.view.Phase = "outcome_unconfirmed_no_retry"
+		}
 	}
+}
+
+// The policy callback carries exactly one melee receipt per delivery, so
+// report the oldest settled press still holding its token. Later settled
+// presses keep theirs and are reported on the following deliveries.
+func (s *Service) nextReportableMeleePressLocked() *meleeAttempt {
+	for _, op := range s.meleePresses {
+		if op.token != "" && op.reportable() {
+			return op
+		}
+	}
+	return nil
+}
+
+func (s *Service) reportMeleePressesLocked(ctx context.Context) {
+	if op := s.nextReportableMeleePressLocked(); op != nil {
+		op.reportPolicyMeleeEffect(ctx)
+	}
+}
+
+func (op *meleeAttempt) reportable() bool {
+	switch op.view.Phase {
+	case "confirmed_attack_start", "confirmed_attack_stop", "outcome_unconfirmed_no_retry":
+		return true
+	}
+	return false
 }
 
 func (s *Service) meleeWorldBoundaryLocked(code uint32, p []byte) {
@@ -208,8 +327,9 @@ func (s *Service) settleControlMeleeStopLocked() {
 	s.clearAutoAttackLocked()
 }
 
-// START and STOP carry no request ID. Bind the server observation to the one
-// outstanding operation, its visit, direction and complete GUID pair.
+// START and STOP carry no request ID. A server result confirms a press only
+// when exactly one open press has its direction, target and visit; with more
+// than one, every such press is marked ambiguous and none is confirmed.
 // The caller has already checked the complete frame and the attacker GUID.
 func (s *Service) acceptOwnMeleeAttackLocked(target uint64, enabled bool) bool {
 	if handled, accept := s.observeMeleeWithdrawalLocked(target, enabled); handled {
@@ -231,29 +351,50 @@ func (s *Service) acceptOwnMeleeAttackLocked(target uint64, enabled bool) bool {
 		if target != swing.target || !s.encounterVisit.bound || swing.visit != s.encounterVisit.revision || enabled && swing.stopIssued {
 			return false
 		}
-		if op := s.pendingMeleeOperationLocked(); !enabled && op != nil && op.view.Enabled {
-			// A STOP proves the swing is no longer active but cannot prove an
-			// earlier START ever landed.
-			s.endMeleeOperationLocked()
+		if !enabled {
+			// A STOP proves the held swing on this victim is no longer active
+			// but cannot prove that any earlier START for it ever landed.
+			for _, op := range s.pendingMeleePressesLocked() {
+				if op.view.Enabled && op.view.TargetGuid == target {
+					op.view.Phase = "outcome_unconfirmed_no_retry"
+				}
+			}
 		}
 	}
-	op := s.pendingMeleeOperationLocked()
-	if op != nil {
+	pending := s.pendingMeleePressesLocked()
+	var matches []*meleeAttempt
+	open := false
+	for _, op := range pending {
+		if !op.pending() {
+			continue
+		}
+		open = true
 		if target == 0 || target != op.view.TargetGuid || enabled != op.view.Enabled {
-			return false
+			continue
 		}
 		if s.closed || s.selfGUID == 0 || s.selfGUID != op.view.SelfGuid || !s.encounterVisit.bound ||
 			op.view.VisitId == 0 || s.encounterVisit.revision != op.view.VisitId {
-			s.endMeleeOperationLocked()
-			return false
+			op.view.Phase = "outcome_unconfirmed_no_retry"
+			continue
 		}
+		matches = append(matches, op)
+	}
+	if open && len(matches) == 0 {
+		return false
+	}
+	if len(matches) > 1 {
+		for _, op := range matches {
+			op.view.CorrelationAmbiguous = true
+		}
+		s.meleePressAmbiguousResults++
+	} else if len(matches) == 1 && !matches[0].view.CorrelationAmbiguous {
 		if enabled {
-			op.view.Phase = "confirmed_attack_start"
+			matches[0].view.Phase = "confirmed_attack_start"
 			// A confirmed, subsequently requested distinct attack establishes
 			// a newer realm swing. Keep the original withdrawal receipts.
 			clear(s.openMeleeWithdrawals)
 		} else {
-			op.view.Phase = "confirmed_attack_stop"
+			matches[0].view.Phase = "confirmed_attack_stop"
 		}
 	}
 	if !enabled && swing.target != 0 {
