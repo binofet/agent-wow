@@ -1663,15 +1663,19 @@ local function decide_interval(frame,o,out)
     if not host_can_decide(o) then return nil,"host_not_deciding" end
     if o.sessionId~=frame.session_id then return nil,"other_session" end
     local self=(o.players or {})[o.selfGuid]
-    -- Observations omit false booleans: inCombat is absent out of combat.
+    -- inCombat may be false or absent out of combat.
     if not (self and self.aliveKnown==true and self.alive==true) then return nil,"not_alive" end
     if not (self.combatKnown==true and self.inCombat~=true) then return nil,"combat" end
     if not empty(o.engagement) then return nil,"engagement" end
     -- A questing runner's exploration work holds the interaction slot and its
     -- own movement override; this policy is not steering the body then, and
     -- combat still wakes it at once. Any other owner keeps every tick.
-    local exploring=(o.interaction or {}).owner=="exploration"
-    if (o.interaction or {}).owner and not exploring then return nil,"interaction" end
+    -- The host's observation carries unset fields as zero values: a free
+    -- interaction slot reads owner="", which is truthy in Lua.
+    local owner=(o.interaction or {}).owner
+    if owner=="" then owner=nil end
+    local exploring=owner=="exploration"
+    if owner and not exploring then return nil,"interaction" end
     for _,t in pairs(o.targets or {}) do if t.engaged==true then return nil,"engaged_target" end end
     local nav=o.navigation or {}
     if (nav.movementOwner or {}).active==true and not exploring then return nil,"movement_owner" end

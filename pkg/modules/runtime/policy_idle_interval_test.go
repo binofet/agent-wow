@@ -29,6 +29,10 @@ func TestEncounterBundleDecidesLessOftenOnlyWhenIdle(t *testing.T) {
 		{"movement_owner", func(o map[string]any) {
 			o["navigation"].(map[string]any)["movementOwner"] = map[string]any{"active": true}
 		}, nil},
+		{"free_interaction_slot", func(o map[string]any) {
+			// As the host's policy observation carries it: unset is "".
+			o["interaction"] = map[string]any{"owner": "", "token": ""}
+		}, 1000.0},
 		{"questing_runner_work", func(o map[string]any) {
 			o["interaction"] = map[string]any{"owner": "exploration"}
 			o["navigation"].(map[string]any)["movementOwner"] = map[string]any{"active": true, "owner": "expedition_member_work"}
