@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -23,6 +24,19 @@ const (
 )
 
 func fallbackGUID(guid uint64) string { return strconv.FormatUint(guid, 10) }
+
+func assertUnchangedPolicyUnknown(t *testing.T, host *behavior.Session, want behavior.ActionReceipt) {
+	t.Helper()
+	for _, pending := range host.Outstanding() {
+		if pending.ActionID == want.ActionID {
+			if want.Outcome != behavior.ActionUnknown || !reflect.DeepEqual(pending, want) {
+				t.Fatal("independent action changed the original UNKNOWN identity or outcome", pending, want)
+			}
+			return
+		}
+	}
+	t.Fatal("original UNKNOWN disappeared", want, host.Outstanding())
+}
 
 func fallbackPlayer(guid uint64) *actionsv1.EncounterPlayer {
 	return &actionsv1.EncounterPlayer{
