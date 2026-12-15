@@ -12,6 +12,7 @@ import (
 	buddychat "github.com/agent-wow/agent-wow/modules/buddy-chat"
 	chatv1 "github.com/agent-wow/agent-wow/modules/buddy-chat/api"
 	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -27,6 +28,7 @@ func main() {
 }
 
 func run() error {
+	defer profiling.Serve()()
 	moduleSocket, sessionSocket := os.Getenv("AGENT_WOW_MODULE_SOCKET"), os.Getenv("AGENT_WOW_SESSION_SOCKET")
 	if moduleSocket == "" || sessionSocket == "" {
 		return errors.New("AGENT_WOW_MODULE_SOCKET and AGENT_WOW_SESSION_SOCKET are required; start through agent-wow char play")

@@ -12,6 +12,7 @@ import (
 	buddyquests "github.com/agent-wow/agent-wow/modules/buddy-quests"
 	questsv1 "github.com/agent-wow/agent-wow/modules/buddy-quests/api"
 	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -26,6 +27,7 @@ func main() {
 	}
 }
 func run() error {
+	defer profiling.Serve()()
 	moduleSocket, sessionSocket := os.Getenv("AGENT_WOW_MODULE_SOCKET"), os.Getenv("AGENT_WOW_SESSION_SOCKET")
 	sessionID := os.Getenv("AGENT_WOW_SESSION_ID")
 	// Same owner identity as buddy-world/buddy-actions: BUDDY_OWNER_GUID when

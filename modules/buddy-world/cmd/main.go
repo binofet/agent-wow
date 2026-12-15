@@ -13,6 +13,7 @@ import (
 	buddyworld "github.com/agent-wow/agent-wow/modules/buddy-world"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/buddyidentity"
+	"github.com/agent-wow/agent-wow/pkg/modules/profiling"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -27,6 +28,7 @@ func main() {
 	}
 }
 func run() error {
+	defer profiling.Serve()()
 	socket := os.Getenv("AGENT_WOW_MODULE_SOCKET")
 	if socket == "" {
 		return errors.New("AGENT_WOW_MODULE_SOCKET is required; start through agent-wow char play")
