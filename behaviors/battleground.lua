@@ -31,6 +31,10 @@ local M = {tuning = {
     leadMaxSeconds = 3,         -- a chase aims this far ahead of a moving enemy at most
     runYardsPerSecond = 7,      -- our run speed, for how far ahead to aim
     healerClasses = {5, 7, 11}, -- enemy classIds ranked above other enemies at equal reach (priest, shaman, druid)
+    standoffHoldYards = 15,     -- in a standoff (both flags out) our carrier holds this close to its hold point
+    -- standoffHoldPoint and standoffChaseYards are goal params: standoffHoldPoint
+    -- overrides the capture point as the carrier's hold spot; standoffChaseYards
+    -- limits the chase on the enemy carrier (unset = any distance, 0 = off).
     fearBreakSpells = {7744, 59752, 42292}, -- learned fear breaks, priority order: Will of the Forsaken, Every Man for Himself, PvP trinket
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
@@ -724,6 +728,17 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- seen. Live 14 Dec match 7: lone hunters died, the rest never went.
     local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
     local ourFlagCarried = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 0) == 2
+    -- Standoff (Grommash brief, 14 Dec): both flags are out -- an ally carries the
+    -- enemy flag while the realm reports our flag carried (ownFlagState == 2). Our
+    -- carrier holds near home instead of pressing a capture that cannot count;
+    -- everyone else but the defender goes for the enemy carrier.
+    local allyCarrying = carrying
+    if not allyCarrying then
+        for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
+            if living(enc.players[guid]) and carriers[guid] == true then allyCarrying = true break end
+        end
+    end
+    local inStandoff = allyCarrying and ourFlagCarried
     -- Only hunters and attackers marked `raider` join; the other attackers keep
     -- going for the enemy flag. Live 14 Dec match 10: every Horde attacker
     -- hunted into the Alliance base (69 deaths), nobody took their flag, 0-3.
@@ -760,6 +775,31 @@ local function match(context, frame, d, enc, bg, now, p, t)
         else
             if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "meleeing") end
             return tasks.await(context, "meleeing")
+        end
+    end
+    -- Standoff convergence (Grommash brief, 14 Dec): with both flags out, every body
+    -- that is not carrying and not defending goes for the enemy carrier -- the one
+    -- holding our flag -- ahead of other enemies. Peel (749) still comes first: a body
+    -- that already ranks a peel enemy over the carrier keeps peeling. With the enemy
+    -- carrier unobserved, push to the enemy base where carriers hold. standoffChaseYards
+    -- 0 turns this off; unset chases from any distance.
+    local standoffChaseYards = num(p.standoffChaseYards, t.standoffChaseYards)
+    if inStandoff and not carrying and role ~= "defender" and standoffChaseYards ~= 0
+        and not (nearest ~= nil and nearest.tier == 0) then
+        local enemyCarrier
+        for _, guid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
+            local enemy = enc.hostilePlayers[guid]
+            if living(enemy) and carriers[guid] == true then
+                local dist = range(me, enemy)
+                if dist and (not standoffChaseYards or dist <= standoffChaseYards) then
+                    enemyCarrier = enemy break
+                end
+            end
+        end
+        if enemyCarrier then return walk(enemyCarrier, "converging_on_enemy_carrier") end
+        if type(p.enemyBase) == "table" then
+            local base = {positionKnown = true, x = p.enemyBase.x, y = p.enemyBase.y, z = p.enemyBase.z}
+            if (range(me, base) or 0) > num(p.useYards, t.useYards) * 3 then return walk(base, "converging_enemy_base") end
         end
     end
     if me.inCombat == true and not carrying and not grab and not flagNear and not escortee and not defending and not hunting and not raiding then
@@ -803,6 +843,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     if carrying and type(p.capturePoint) == "table" then
+        if inStandoff then
+            -- Standoff: our flag is out, so a capture cannot count. Hold near home
+            -- (or the goal's standoffHoldPoint) and stop there -- no travel once
+            -- arrived. The emergency and chase presses above still answer attackers.
+            -- When our flag is back, inStandoff clears and the capture path resumes.
+            local hold = type(p.standoffHoldPoint) == "table"
+                and {positionKnown = true, x = p.standoffHoldPoint.x, y = p.standoffHoldPoint.y, z = p.standoffHoldPoint.z}
+                or {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
+            if (range(me, hold) or 0) > num(p.standoffHoldYards, t.standoffHoldYards) then
+                return walk(hold, "holding_in_standoff")
+            end
+            if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "holding_in_standoff") end
+            return tasks.await(context, "holding_in_standoff")
+        end
         local point = {positionKnown = true, x = p.capturePoint.x, y = p.capturePoint.y, z = p.capturePoint.z}
         local atPoint = (range(me, point) or 0) <= num(p.useYards, t.useYards)
         -- Our flag away from home: the capture cannot count, so keep moving

@@ -567,3 +567,22 @@ func TestLeaderPlanEndsWhenTheOwnerSendsTheBodyElsewhere(t *testing.T) {
 		t.Fatalf("want the plan superseded by the owner's travel: %+v", plan)
 	}
 }
+
+// DMW 15 Dec 12:17: at high load the encounter observation alternated with
+// world_observation_unavailable, the group was unknown for a tick, and two
+// plans ended not_party_leader while the tank led an intact party. An unknown
+// group waits; the next known observation carries on.
+func TestLeaderPlanWaitsWhileThePartyIsUnknown(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "clear1"})
+	o.Players["3"].X = 12
+	o.Party.Group.Known = false
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if out["action"] != nil || planOf(t, out)["phase"] != "party_unknown" {
+		t.Fatalf("an unknown group should wait, not end or pull: %+v", out)
+	}
+	o.Party.Group.Known = true
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "set_raid_mark" {
+		t.Fatalf("want the plan to carry on once the group is known again: %+v", d.Output)
+	}
+}

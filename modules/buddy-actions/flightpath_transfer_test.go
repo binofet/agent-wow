@@ -484,3 +484,52 @@ func TestFlightpathTransferIdleExceptionRequiresAdoptedRetiredGroundAndCurrentBi
 		})
 	}
 }
+
+// An adoption whose World outcome was never observed no longer holds every
+// later request. Once a current World read shows it did not land, a new
+// distinct request supersedes it and reaches World; the old one keeps its own
+// receipt and is never invoked again. One that landed still holds.
+func TestFlightpathTransferUnlandedAdoptionAdmitsANewRequest(t *testing.T) {
+	x, client := newFlightpathTransferRig(t)
+	r := flightpathTransferRequest(t, x)
+	client.adoptError, client.refuseAdopt = errors.New("unknown World callback result"), true
+	if _, err := x.s.AdoptFlightpathTransfer(context.Background(), r); err == nil {
+		t.Fatal("fixture must leave an unconfirmed adoption")
+	}
+	if got := x.s.flightpathActivation.transferAttempt.GetPhase(); got != "world_unconfirmed" {
+		t.Fatal("fixture phase", got)
+	}
+	client.adoptError, client.refuseAdopt = nil, false
+	x.f.world.SplineCompletion.Revision++
+	next := flightpathTransferRequest(t, x)
+	if _, err := x.s.AdoptFlightpathTransfer(context.Background(), next); status.Code(err) == codes.Aborted || client.adoptCalls != 2 {
+		t.Fatal("a new distinct request was held behind the unlanded adoption", err, client.adoptCalls)
+	}
+	var old *actionsv1.FlightpathObservationResponse
+	for _, h := range x.s.flightpathActivation.transferHistory {
+		if proto.Equal(h.request, r) {
+			old = h.result
+		}
+	}
+	if old.GetTransferAttempt().GetPhase() != "superseded_unresolved" || !old.TransferAttempt.WorldInvoked {
+		t.Fatal("the unlanded adoption lost its own receipt", old)
+	}
+	if replay, err := x.s.AdoptFlightpathTransfer(context.Background(), r); err != nil || client.adoptCalls != 2 ||
+		replay.GetTransferAttempt().GetPhase() != "superseded_unresolved" {
+		t.Fatal("the superseded request was invoked again", replay, err, client.adoptCalls)
+	}
+}
+
+func TestFlightpathTransferLandedUnconfirmedAdoptionStillHolds(t *testing.T) {
+	x, client := newFlightpathTransferRig(t)
+	r := flightpathTransferRequest(t, x)
+	client.adoptError = errors.New("unknown World callback result")
+	client.afterAdopt = func() { x.f.world.SelfMotionAuthority.TransportScope.SplineRevision++ }
+	if _, err := x.s.AdoptFlightpathTransfer(context.Background(), r); err == nil {
+		t.Fatal("fixture must leave an unconfirmed adoption")
+	}
+	client.adoptError, client.afterAdopt = nil, nil
+	if _, err := x.s.AdoptFlightpathTransfer(context.Background(), flightpathTransferRequest(t, x)); status.Code(err) != codes.Aborted || client.adoptCalls != 1 {
+		t.Fatal("a landed adoption was superseded or World was invoked again", err, client.adoptCalls)
+	}
+}
