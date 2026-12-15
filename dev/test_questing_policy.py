@@ -31,8 +31,10 @@ class Endpoint(expedition_test.Endpoint):
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
             self.calls.append((method, copy.deepcopy(params)))
+            targets = getattr(self, 'journal_targets', None) or [dict(kind='CREATURE', targetId=6, requiredCount=10),
+                                                                 dict(kind='ITEM', targetId=50432, requiredCount=8)]
             return dict(sessionId=self.sid, questLogRevision=self.quest['questLogRevision'], entries=[dict(questId=7, templateKnown=True,
-                targets=[dict(kind='CREATURE', targetId=6, requiredCount=10), dict(kind='ITEM', targetId=50432, requiredCount=8)])])
+                targets=copy.deepcopy(targets))])
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.guid,
@@ -153,6 +155,25 @@ class QuestingTests(unittest.TestCase):
             runner.data['memory']['poi']['7']['at'] = 0
             self.until(runner, lambda: self.count_calls('buddy-quests.query_quest_poi') == 2, limit=10)  # ...but later.
             self.assertIn(7, [r.get('questId') for r in self.rpc.quest['questLog'] if r])  # Still held, not "done".
+
+    def test_auto_leader_moves_to_the_next_area_when_an_objective_finishes(self):
+        self.auto_goal()
+        square = lambda cx: [dict(x=cx - 10, y=-10), dict(x=cx + 10, y=-10), dict(x=cx + 10, y=10), dict(x=cx - 10, y=10)]
+        self.rpc.poi_blocks = [dict(id=2, objectiveIndex=0, mapId=0, points=square(100)),
+                               dict(id=3, objectiveIndex=1, mapId=0, points=square(200))]
+        self.rpc.journal_targets = [dict(kind='CREATURE', index=0, targetId=6, requiredCount=10, currentKnown=True, currentCount=3),
+                                    dict(kind='CREATURE', index=1, targetId=9, requiredCount=5, currentKnown=True, currentCount=0)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            first = self.rpc.events[0]['value']
+            self.assertEqual(first['anchor'], dict(x=100, y=0, z=5))
+            self.rpc.journal_targets[0]['currentCount'] = 10  # Objective 0 done; the quest is not complete.
+            self.until(runner, lambda: len(self.rpc.events) >= 3, limit=40)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first['id']))
+            second = self.rpc.events[2]['value']
+            self.assertEqual((second['task'], second['anchor']), ('lead_objective', dict(x=200, y=0, z=5)))
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (200, 0))
 
     def count_calls(self, method):
         return len([m for m, _ in self.rpc.calls if m == method])

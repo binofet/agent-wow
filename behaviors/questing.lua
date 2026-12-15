@@ -88,7 +88,8 @@ function M.next_objective(state)
         local cooling = deferred["quest_objective:" .. key]
         if not configured[key] and own and not own.complete and not own.failed and area
            and not (cooling and number(state.now) < number(cooling.retryAfter)) then
-            return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map"}
+            return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map",
+                    objectiveIndex=area.objectiveIndex}
         end
     end
 end
@@ -173,22 +174,8 @@ local function self_position(observations)
     if p.known and p.mapKnown then return p end
 end
 
--- Quests whose map area is not yet known for this session, at most five.
-function M.unlocated(state)
-    local memory, out = state.memory or {}, {}
-    local sid = (state.body or {}).sessionId
-    for _,id in ipairs(M.log_ids(state.observations or {})) do
-        local row = (memory.poi or {})[tostring(id)]
-        local fresh = type(row) == "table" and equal(row.sessionId, sid)
-            and (row.state == "located" or number(state.now) - number(row.at) < POI_RETRY_SECONDS)
-        if not fresh and #out < 5 then out[#out+1] = id end
-    end
-    return out
-end
-
--- The objective block to hunt: the lowest objective index on this map whose
--- journal objective is not yet observed finished; the turn-in block is -1.
-local function choose_blocks(observations, questId, blocks, mapId)
+-- Objective indices the journal observes finished (current >= required).
+function M.finished_objectives(observations, questId)
     local finished = {}
     for _,entry in ipairs((observations.journal or {}).entries or {}) do
         if number(entry.questId) == questId then
@@ -199,6 +186,32 @@ local function choose_blocks(observations, questId, blocks, mapId)
             end
         end
     end
+    return finished
+end
+
+-- Quests whose map area is not yet known for this session, at most five. A
+-- located objective area goes stale once the journal shows that objective
+-- finished, so a quest with several areas moves on to the next one.
+function M.unlocated(state)
+    local memory, out = state.memory or {}, {}
+    local sid = (state.body or {}).sessionId
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local row = (memory.poi or {})[tostring(id)]
+        local fresh = type(row) == "table" and equal(row.sessionId, sid)
+            and (row.state == "located" or number(state.now) - number(row.at) < POI_RETRY_SECONDS)
+        local area = fresh and row.objective
+        if area and M.finished_objectives(state.observations or {}, id)[tostring(number(area.objectiveIndex))] then
+            fresh = false
+        end
+        if not fresh and #out < 5 then out[#out+1] = id end
+    end
+    return out
+end
+
+-- The objective block to hunt: the lowest objective index on this map whose
+-- journal objective is not yet observed finished; the turn-in block is -1.
+local function choose_blocks(observations, questId, blocks, mapId)
+    local finished = M.finished_objectives(observations, questId)
     local objective, turnin
     for _,block in ipairs(blocks or {}) do
         local index = number(block.objectiveIndex)
@@ -317,6 +330,11 @@ function M.quest_objective(context, frame)
     if not log then return tasks.await(context, "own_quest_log_unknown") end
     local own = log[tostring(data.questId)]
     local done = not own or own.complete or own.failed
+    -- A quest-map area is done once its own objective is observed finished.
+    if not done and data.source == "quest_map" and data.objectiveIndex ~= nil
+       and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
+        done = true
+    end
     local child = frame.child; frame.child = nil
     if frame.waiting then
         local reply, wait = tasks.call(context, frame, frame.waiting.method)
