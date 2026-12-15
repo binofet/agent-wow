@@ -1773,7 +1773,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2763,6 +2763,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local pboss=patrol_boss_near(plan,obs)
         if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
         local target,reason=choose_target(plan,obs)
+        local pw=plan.patrolWait
+        if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp,other,group=plan_frontier(plan,obs)
             if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
@@ -2830,6 +2832,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan_note(plan,{event="frontier_blocked",towards=cur.targetGuid,blocker=blocker})
             plan.frontierPull=blocker;plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
             return wait("pulling_frontier_blocker")
+        end
+        if not to and stop=="patrol_path" and guid(blocker) and not (obs.targets or {})[blocker] and number(now) and
+           (not plan.patrolWait or plan.patrolWait.guid~=blocker or now-plan.patrolWait.since<T.patrol_wait_ms) then
+            -- The recorded patrol is out of sight on its loop: it cannot be
+            -- pulled now, and nothing behind it can be reached. Hold at the
+            -- anchor and look again; after patrol_wait_ms skip as before.
+            if not plan.patrolWait or plan.patrolWait.guid~=blocker then
+                plan.patrolWait={guid=blocker,since=now}
+                plan_note(plan,{event="waiting_for_blocking_patrol",towards=cur.targetGuid,blocker=blocker})
+            end
+            plan.patrolWait.at=now
+            plan.advanceToward=nil;plan.advanceGroup=nil;plan.current=nil;plan.stage="gather"
+            return wait("waiting_for_blocking_patrol")
         end
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
