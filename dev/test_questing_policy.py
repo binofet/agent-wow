@@ -677,9 +677,25 @@ class QuestingTests(unittest.TestCase):
         state['memory']['bagState'] = dict(free=7, sales=0, pressure=False)
         self.assertEqual(self.lua_bags(state)['body'], 'BAGS|7|0')
 
-    def lua_bags(self, state):
+    def test_the_wait_at_the_vendor_is_bounded_from_arrival(self):
+        # Live 15 Dec: a slow walk to the vendor used up the whole trip, and
+        # Hollin left while three members still had junk.
+        at = dict(known=True, mapKnown=True, mapId=0, x=60, y=0, z=5)
+        state = dict(now=1000, observations=dict(actions=dict(position=at), party=dict(group=dict(inGroup=True, members=[dict(guid='88')]))),
+                     memory=dict(vendors={'5000': dict(guid='5000', mapId=0, x=60, y=0, z=5)}, vendorTrip=dict(started=710, vendor='5000'),
+                                 partyHeard={'88:bags': dict(sender='88', at=999, sequence='1', fields=['BAGS', '4', '3'])}))
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))  # 290 s on the way.
+        state['now'] = 1239; state['memory']['vendorTrip'] = dict(started=710, arrived=1000, vendor='5000')
+        state['memory']['partyHeard']['88:bags']['at'] = 1238
+        self.assertEqual(self.lua_call('party_vendor_trip', state), dict(wait=True, sellOwn=False))
+        state['now'] = 1241
+        self.assertEqual(self.lua_call('party_vendor_trip', state), {})  # 241 s waited: on with questing.
+
+    def lua_bags(self, state): return self.lua_call('bags_message', state)
+
+    def lua_call(self, name, state):
         source = ('local M=(function()\n' + bundle.compose() + '\nend)()\n'
-                  'return {decide=function(input) return M.questing.bags_message(input) or {} end}\n')
+                  'return {decide=function(input) return M.questing.' + name + '(input) or {} end}\n')
         return host.Bridge(BINARY, ROOT / 'modules', source_bytes=4 * 1024 * 1024, execution_ms=3000).evaluate(source, state)
 
     def test_auto_leader_with_no_member_short_of_room_keeps_questing(self):
