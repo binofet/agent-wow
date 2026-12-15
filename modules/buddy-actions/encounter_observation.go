@@ -394,8 +394,9 @@ func (s *Service) encounterCreatures(w *worldv1.SnapshotResponse, out *actionsv1
 			view.DetectRangeAuraBaseYards = visibleDetectRangeBase(c.VisibleAuras)
 			if c.FactionTemplateKnown {
 				if self, npc, known := s.observedFactionTemplates(w.Self.FactionTemplate, c.FactionTemplate); known {
-					_, hostile := templateRelation(npc, self)
+					friendly, hostile := templateRelation(npc, self)
 					view.FactionTemplateHostileToSelf = proto.Bool(npc[0] != self[0] && hostile)
+					view.FactionTemplateFriendlyToSelf = proto.Bool(npc[0] == self[0] || friendly && !hostile)
 				}
 			}
 			if c.NpcFlagsKnown {

@@ -46,10 +46,15 @@ func (s *Service) Melee(ctx context.Context, r *actionsv1.MeleeRequest) (*action
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.expireMeleeOperationLocked()
-	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || s.pendingMeleeOperationLocked() != nil {
+	// A STOP naming the exact START whose own write was uncertain withdraws
+	// that START; its pending or unconfirmed state is what it answers, not a
+	// reason to refuse it.
+	withdrawing := r.Stop && r.ExpectedStartRevision != 0 && s.meleeOp != nil &&
+		s.meleeOp.view.OperationRevision == r.ExpectedStartRevision && s.withdrawableStartLocked()
+	if s.closed || s.session == nil || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || !withdrawing && s.pendingMeleeOperationLocked() != nil {
 		return nil, status.Error(codes.FailedPrecondition, "current body and idle melee operation required")
 	}
-	if s.autoStopping || s.state.AutoAttackUnconfirmed {
+	if !withdrawing && (s.autoStopping || s.state.AutoAttackUnconfirmed) {
 		return nil, status.Error(codes.FailedPrecondition, "prior melee state is unconfirmed")
 	}
 	s.expireInteractionLocked()

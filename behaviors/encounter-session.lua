@@ -12,7 +12,6 @@ local healing = encounter_healing
 local starter_spells = encounter_starter_spells
 local self_mana = encounter_self_mana
 local support_policy = encounter_support
-local control_recovery = encounter_control_recovery
 local loot_roll = encounter_loot_roll
 local consumables = encounter_consumables
 local auto_equipment = encounter_auto_equipment
@@ -92,7 +91,6 @@ local function on_event(event)
     end
     if not classes.on_event(event) then return false end
     if spell_invocation and not spell_invocation.on_event(event) then return false end
-    if control_recovery and not control_recovery.on_event(event) then return false end
     if movement and not movement.on_event(event) then return false end
     if commands and not commands.on_event(event,observation) then return false end
     if transient_tasks and not transient_tasks.on_event(event) then return false end
@@ -157,7 +155,7 @@ end
 
 local function export_state()
     local class_state=classes.export_state()
-    return {version=1, data={goalIntent=goal_intent and goal_intent.export_state(),classPolicies=class_state,warrior=class_state.classes.warrior,controlRecovery=control_recovery and control_recovery.export_state(),encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
+    return {version=1, data={goalIntent=goal_intent and goal_intent.export_state(),classPolicies=class_state,warrior=class_state.classes.warrior,encounter=state,deathRecovery=death_recovery and death_recovery.export_state(),buffs=buffs and buffs.export_state(), healing=healing and healing.export_state(),
                             selfMana=self_mana and self_mana.export_state(), commands=commands and commands.export_state(),
                             tasks=transient_tasks and transient_tasks.export_state(),
                             flightpoint=flightpoint and flightpoint.export_state(),
@@ -202,7 +200,8 @@ local function import_state(checkpoint)
     if checkpoint.data.tasks and (not transient_tasks or not transient_tasks.import_state(checkpoint.data.tasks)) then return false end
     if checkpoint.data.flightpoint and (not flightpoint or not flightpoint.import_state(checkpoint.data.flightpoint)) then return false end
     if checkpoint.data.spellInvocation and (not spell_invocation or not spell_invocation.import_state(checkpoint.data.spellInvocation)) then return false end
-    if checkpoint.data.controlRecovery and (not control_recovery or not control_recovery.import_state(checkpoint.data.controlRecovery)) then return false end
+    -- A retired control-recovery checkpoint (checkpoint.data.controlRecovery)
+    -- held only that selector's blocked revisions; the class break needs none.
     if checkpoint.data.support and (not support_policy or not support_policy.import_state or not support_policy.import_state(checkpoint.data.support)) then return false end
     if checkpoint.data.autoEquipment and (not auto_equipment or not auto_equipment.import_state(checkpoint.data.autoEquipment)) then return false end
     if checkpoint.data.lootRoll and (not loot_roll or not loot_roll.import_state(checkpoint.data.lootRoll)) then return false end
@@ -323,7 +322,7 @@ local function owns_current_observation(obs, frame, self)
     local nav=obs.navigation or {}
     if (nav.groundMount or {}).ready == true then return true end
     if spell_invocation and spell_invocation.pending() then return true end
-    if control_recovery and #(((obs.support or {}).controlRecovery or {}).options or {})>0 then return true end
+    if classes.control_kinds and classes.control_kinds(obs) then return true end
     for _, spell in pairs(obs.spells or {}) do
         if spell.known == true and (spell.capability == "offense" or healing and spell.capability == "heal" or
             (spell.groundMountSpeedPercent or 0)>0 and movement and (nav.following==true or
@@ -762,8 +761,11 @@ local function decide_encounter(frame)
         end
         if requested then prior_requested_spell=requested;out.action=requested;return out end
     end
-    local breaking = not pending_custody and control_recovery and control_recovery.decide(frame,obs)
-    if breaking then breaking.observationSequence=state.sequence;out.action=breaking;task_support_action=true;return out end
+    -- The single loss-of-control break decision: a learned class or racial
+    -- break, or an equipped item use, for any observed loss of control,
+    -- including a server-held body with no reflected fear aura.
+    local class_break = not pending_custody and classes.control_break and classes.control_break(frame,obs)
+    if class_break then class_break.observationSequence=state.sequence;out.action=class_break;task_support_action=true;return out end
     local interrupt = not pending_custody and support_policy and support_policy.interrupt(obs)
     if interrupt then
         task_support_action=true
@@ -1198,7 +1200,7 @@ end
 local function interaction_access(frame, obs, out)
     -- An admitted instant self control break needs no custody detour or STOP.
     -- Preserve its higher-priority proposal when that capability is composed.
-    if out.action and out.action.capability == "fear_break" then return end
+    if out.action and (out.action.capability == "fear_break" or out.action.controlBreak == true) then return end
     local held = obs and obs.interaction
     local self = obs and (obs.players or {})[obs.selfGuid]
     if type(held) ~= "table" or type(held.owner) ~= "string" or held.owner == "" or
@@ -1433,6 +1435,16 @@ local function decide_core(frame)
         end
         return out
     end
+    -- An unconfirmed lead START keeps the client's encounter melee owning the
+    -- body; every other body action is refused until it is withdrawn. Press
+    -- the owed withdrawal STOP before choosing other work.
+    if commands and commands.melee_withdrawal and observation then
+        local stop,request=commands.melee_withdrawal(frame,observation)
+        if stop then
+            return {action=stop,actionRequestId=request,phase="withdrawing_unconfirmed_melee_start",
+                patrolMonitor=patrol_monitor(frame,observation)}
+        end
+    end
     ranged_config,ranged_status=nil,nil
     shot_proposal=nil
     pack_proposal=nil
@@ -1460,7 +1472,7 @@ local function decide_core(frame)
         local action=out.action
         local self=(current.players or {})[current.selfGuid]
         local urgent=self and self.aliveKnown==true and self.alive==false or out.focusGuid~=nil or task_support_action or action and
-            (action.capability=="cast_spell" or action.capability=="fear_break" or action.capability=="heal" or action.capability=="cleanse" or action.capability=="interrupt" or
+            (action.capability=="cast_spell" or action.capability=="fear_break" or action.controlBreak==true or action.capability=="heal" or action.capability=="cleanse" or action.capability=="interrupt" or
              action.capability=="resurrect" or action.capability=="offense" or action.capability=="melee_start" or
              action.capability=="sap" or action.capability=="polymorph")
         if healing and healing.needs_access and current.healing then
@@ -1471,7 +1483,7 @@ local function decide_core(frame)
         local push=commands and commands.lyceum_push and commands.lyceum_push(current)
         local loot=corpse_loot.decide(frame,current,quiet and not push,urgent or push~=nil)
         out.corpseLoot=loot
-        if #frame.pending==0 and (not out.action or out.action.capability~="fear_break" and loot.action and loot.action.capability=="loot_close") then
+        if #frame.pending==0 and (not out.action or out.action.capability~="fear_break" and out.action.controlBreak~=true and loot.action and loot.action.capability=="loot_close") then
             out.action=loot.action
         end
         if loot.action or loot.corpseGuid then out.followFormation=nil;out.portalCatchup=nil end
