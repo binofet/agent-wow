@@ -178,7 +178,9 @@ func TestFlightpathAdjacentUnknownSecondEdgeOnlyReconcilesItsOwnReceipt(t *testi
 	}
 	conflict := proto.Clone(secondRequest).(*actionsv1.AdoptFlightpathTransferRequest)
 	conflict.AuthorityRevision++
-	if _, err := x.s.AdoptFlightpathTransfer(context.Background(), conflict); err == nil || client.adoptCalls != 2 || x.client.worldReads != reads {
+	// A distinct request may read World once to see whether the unresolved
+	// adoption landed; with World unobservable it is held and never invoked.
+	if _, err := x.s.AdoptFlightpathTransfer(context.Background(), conflict); err == nil || client.adoptCalls != 2 || x.client.worldReads > reads+1 {
 		t.Fatal("unresolved World invocation was replaced by another request", err)
 	}
 	x.f.failSnapshot = false
