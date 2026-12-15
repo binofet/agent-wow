@@ -45,6 +45,7 @@ type Service struct {
 	journal                             journalRuntime
 	shares                              sharedQuestRuntime
 	pushes                              questShareRuntime
+	completed                           completedRuntime
 	explorationRequest                  *questsv1.ExploreRequest
 	explorations                        map[uint32]*explorationRecord
 	activeItemGiver                     *itemGiverBinding
@@ -68,7 +69,7 @@ func NewServiceWithOwner(session sessionAPI, sessionID string, selfGUID, ownerGU
 }
 
 func newService(session sessionAPI, sessionID string, selfGUID, ownerGUID uint64) *Service {
-	return &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: &questsv1.StateResponse{SessionId: sessionID, SharedQuestsEnabled: sessionID != "" && selfGUID != 0 && selfGUID != ownerGUID && selfGUID>>48 == 0}}
+	return &Service{session: session, selfGUID: selfGUID, ownerGUID: ownerGUID, now: time.Now, state: &questsv1.StateResponse{SessionId: sessionID, SharedQuestsEnabled: sessionID != "" && selfGUID != 0 && selfGUID != ownerGUID && selfGUID>>48 == 0, CompletedQuests: &questsv1.CompletedQuestsSummary{}}}
 }
 
 func NewIndependentService(session sessionAPI, sessionID string, selfGUID uint64) *Service {
@@ -569,7 +570,7 @@ wait:
 }
 
 func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
-	if packet != nil && (s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
+	if packet != nil && (s.handleCompletedPacket(packet) || s.handlePushResultPacket(packet) || s.handleSharedPacket(packet)) {
 		return &emptypb.Empty{}, nil
 	}
 	if packet != nil && (s.handleJournalPacket(packet) || s.handleTurnInPacket(packet)) {

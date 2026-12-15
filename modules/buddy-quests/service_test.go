@@ -604,7 +604,7 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	if !ok || !module.Requires("buddy-world") || !module.Requires("buddy-actions") {
 		t.Fatal("missing module/dependencies")
 	}
-	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest"} {
+	for _, alias := range []string{"discover", "state", "offer", "details", "accept", "accept_shared", "journal", "turn_in", "claim_reward", "explore", "share_quest", "query_completed_quests", "completed_quests"} {
 		if _, ok := module.RPC(alias); !ok {
 			t.Error("missing alias", alias)
 		}
@@ -613,8 +613,25 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 	if !ok || share.Descriptor().Input().Fields().ByName("quest_log_revision") == nil || share.Descriptor().Output().Fields().ByName("receipt").Message().Fields().ByName("results") == nil {
 		t.Fatal("share_quest descriptor is stale")
 	}
+	query, ok := module.RPC("query_completed_quests")
+	if !ok || query.Descriptor().Input().Fields().ByName("request_id") == nil || query.Descriptor().Output().Fields().ByName("receipt").Message().Fields().ByName("response_received") == nil {
+		t.Fatal("query_completed_quests descriptor is stale")
+	}
+	completed, ok := module.RPC("completed_quests")
+	if !ok || completed.Descriptor().Input().Fields().ByName("quest_ids") == nil || completed.Descriptor().Output().Fields().ByName("summary").Message().Fields().ByName("known") == nil {
+		t.Fatal("completed_quests descriptor is stale")
+	}
+	if script := module.Manifest().ScriptAPI; script["query_completed_quests"].Effect != "query" || script["completed_quests"].Effect != "read" {
+		t.Fatal("completed quest script effects", script["query_completed_quests"], script["completed_quests"])
+	}
+	if module.Manifest().Packets["SMSG_QUERY_QUESTS_COMPLETED_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
+		t.Fatal("completed quest response is not routed")
+	}
 	state, _ := module.RPC("state")
 	log := state.Descriptor().Output().Fields().ByName("quest_log")
+	if state.Descriptor().Output().Fields().ByName("completed_quests") == nil {
+		t.Fatal("state descriptor lacks completed_quests")
+	}
 	if log == nil || log.Message().Fields().ByName("complete") == nil || log.Message().Fields().ByName("objective_counts") == nil {
 		t.Fatal("descriptor imports stale world quest progress schema")
 	}
