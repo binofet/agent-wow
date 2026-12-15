@@ -373,8 +373,11 @@ type GossipOperation struct {
 	Phase            string                 `protobuf:"bytes,9,opt,name=phase,proto3" json:"phase,omitempty"`
 	ResponseSequence uint64                 `protobuf:"varint,10,opt,name=response_sequence,json=responseSequence,proto3" json:"response_sequence,omitempty"`
 	Failure          string                 `protobuf:"bytes,11,opt,name=failure,proto3" json:"failure,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// A later menu or close for this NPC may answer an earlier press to the
+	// same NPC whose write was possibly sent; it is recorded but not credited.
+	CorrelationAmbiguous bool `protobuf:"varint,12,opt,name=correlation_ambiguous,json=correlationAmbiguous,proto3" json:"correlation_ambiguous,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GossipOperation) Reset() {
@@ -484,6 +487,13 @@ func (x *GossipOperation) GetFailure() string {
 	return ""
 }
 
+func (x *GossipOperation) GetCorrelationAmbiguous() bool {
+	if x != nil {
+		return x.CorrelationAmbiguous
+	}
+	return false
+}
+
 type GossipObservationResponse struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	SessionId       string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -498,8 +508,12 @@ type GossipObservationResponse struct {
 	SelectionWrites uint64                 `protobuf:"varint,10,opt,name=selection_writes,json=selectionWrites,proto3" json:"selection_writes,omitempty"`
 	Menu            *GossipMenu            `protobuf:"bytes,11,opt,name=menu,proto3" json:"menu,omitempty"`
 	Operation       *GossipOperation       `protobuf:"bytes,12,opt,name=operation,proto3" json:"operation,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Earlier unresolved presses a later press superseded, oldest first
+	// (bounded); each keeps its own write facts and phase superseded_unresolved.
+	SupersededOperations []*GossipOperation `protobuf:"bytes,13,rep,name=superseded_operations,json=supersededOperations,proto3" json:"superseded_operations,omitempty"`
+	SupersededUnresolved uint64             `protobuf:"varint,14,opt,name=superseded_unresolved,json=supersededUnresolved,proto3" json:"superseded_unresolved,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GossipObservationResponse) Reset() {
@@ -616,6 +630,20 @@ func (x *GossipObservationResponse) GetOperation() *GossipOperation {
 	return nil
 }
 
+func (x *GossipObservationResponse) GetSupersededOperations() []*GossipOperation {
+	if x != nil {
+		return x.SupersededOperations
+	}
+	return nil
+}
+
+func (x *GossipObservationResponse) GetSupersededUnresolved() uint64 {
+	if x != nil {
+		return x.SupersededUnresolved
+	}
+	return 0
+}
+
 var File_modules_buddy_actions_gossip_proto protoreflect.FileDescriptor
 
 const file_modules_buddy_actions_gossip_proto_rawDesc = "" +
@@ -653,7 +681,7 @@ const file_modules_buddy_actions_gossip_proto_rawDesc = "" +
 	"\x05token\x18\x04 \x01(\tR\x05token\x12\x19\n" +
 	"\bnpc_guid\x18\x05 \x01(\x04R\anpcGuid\x12+\n" +
 	"\x11expected_revision\x18\x06 \x01(\x04R\x10expectedRevision\x12G\n" +
-	"\tselection\x18\a \x01(\v2).warcraftbuddy.actions.v1.GossipSelectionR\tselection\"\x92\x03\n" +
+	"\tselection\x18\a \x01(\v2).warcraftbuddy.actions.v1.GossipSelectionR\tselection\"\xc7\x03\n" +
 	"\x0fGossipOperation\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12\x19\n" +
 	"\bvisit_id\x18\x02 \x01(\x04R\avisitId\x12\x19\n" +
@@ -666,9 +694,10 @@ const file_modules_buddy_actions_gossip_proto_rawDesc = "" +
 	"\x05phase\x18\t \x01(\tR\x05phase\x12+\n" +
 	"\x11response_sequence\x18\n" +
 	" \x01(\x04R\x10responseSequence\x12\x18\n" +
-	"\afailure\x18\v \x01(\tR\afailureB\f\n" +
+	"\afailure\x18\v \x01(\tR\afailure\x123\n" +
+	"\x15correlation_ambiguous\x18\f \x01(\bR\x14correlationAmbiguousB\f\n" +
 	"\n" +
-	"_option_id\"\xf5\x03\n" +
+	"_option_id\"\x8a\x05\n" +
 	"\x19GossipObservationResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -684,7 +713,9 @@ const file_modules_buddy_actions_gossip_proto_rawDesc = "" +
 	"\x10selection_writes\x18\n" +
 	" \x01(\x04R\x0fselectionWrites\x128\n" +
 	"\x04menu\x18\v \x01(\v2$.warcraftbuddy.actions.v1.GossipMenuR\x04menu\x12G\n" +
-	"\toperation\x18\f \x01(\v2).warcraftbuddy.actions.v1.GossipOperationR\toperation2\xdf\x01\n" +
+	"\toperation\x18\f \x01(\v2).warcraftbuddy.actions.v1.GossipOperationR\toperation\x12^\n" +
+	"\x15superseded_operations\x18\r \x03(\v2).warcraftbuddy.actions.v1.GossipOperationR\x14supersededOperations\x123\n" +
+	"\x15superseded_unresolved\x18\x0e \x01(\x04R\x14supersededUnresolved2\xdf\x01\n" +
 	"\vBuddyGossip\x12`\n" +
 	"\x11GossipObservation\x12\x16.google.protobuf.Empty\x1a3.warcraftbuddy.actions.v1.GossipObservationResponse\x12n\n" +
 	"\x0eGossipInteract\x12'.warcraftbuddy.actions.v1.GossipRequest\x1a3.warcraftbuddy.actions.v1.GossipObservationResponseBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1b\x06proto3"
@@ -716,15 +747,16 @@ var file_modules_buddy_actions_gossip_proto_depIdxs = []int32{
 	2, // 1: warcraftbuddy.actions.v1.GossipRequest.selection:type_name -> warcraftbuddy.actions.v1.GossipSelection
 	1, // 2: warcraftbuddy.actions.v1.GossipObservationResponse.menu:type_name -> warcraftbuddy.actions.v1.GossipMenu
 	4, // 3: warcraftbuddy.actions.v1.GossipObservationResponse.operation:type_name -> warcraftbuddy.actions.v1.GossipOperation
-	6, // 4: warcraftbuddy.actions.v1.BuddyGossip.GossipObservation:input_type -> google.protobuf.Empty
-	3, // 5: warcraftbuddy.actions.v1.BuddyGossip.GossipInteract:input_type -> warcraftbuddy.actions.v1.GossipRequest
-	5, // 6: warcraftbuddy.actions.v1.BuddyGossip.GossipObservation:output_type -> warcraftbuddy.actions.v1.GossipObservationResponse
-	5, // 7: warcraftbuddy.actions.v1.BuddyGossip.GossipInteract:output_type -> warcraftbuddy.actions.v1.GossipObservationResponse
-	6, // [6:8] is the sub-list for method output_type
-	4, // [4:6] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	4, // 4: warcraftbuddy.actions.v1.GossipObservationResponse.superseded_operations:type_name -> warcraftbuddy.actions.v1.GossipOperation
+	6, // 5: warcraftbuddy.actions.v1.BuddyGossip.GossipObservation:input_type -> google.protobuf.Empty
+	3, // 6: warcraftbuddy.actions.v1.BuddyGossip.GossipInteract:input_type -> warcraftbuddy.actions.v1.GossipRequest
+	5, // 7: warcraftbuddy.actions.v1.BuddyGossip.GossipObservation:output_type -> warcraftbuddy.actions.v1.GossipObservationResponse
+	5, // 8: warcraftbuddy.actions.v1.BuddyGossip.GossipInteract:output_type -> warcraftbuddy.actions.v1.GossipObservationResponse
+	7, // [7:9] is the sub-list for method output_type
+	5, // [5:7] is the sub-list for method input_type
+	5, // [5:5] is the sub-list for extension type_name
+	5, // [5:5] is the sub-list for extension extendee
+	0, // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_modules_buddy_actions_gossip_proto_init() }
