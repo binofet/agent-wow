@@ -1269,6 +1269,12 @@ message EncounterCreature {
   optional uint32 mount_display_id = 47;
   optional float scale = 48;
   optional uint32 unit_bytes_1 = 49;
+  // Directional friendliness in the same two FactionTemplate.dbc rows: the NPC's
+  // row names the body's faction or group as friendly. With hostile false and
+  // friendly false the template is neutral (for example a Northshire wolf);
+  // attackable alone cannot tell neutral from friendly. Absent when either row
+  // is unknown. Not reputation, AI behavior or a future attack.
+  optional bool faction_template_friendly_to_self = 50;
 }
 message EncounterFlightmaster {
   bool stationary_position_known = 1;
