@@ -962,6 +962,11 @@ local function decide(state)
             end
             -- The completed-quest query is a pure server read; an uncertain
             -- outcome cannot have changed gameplay, so retire it and continue.
+            -- The quest-map query is likewise a pure server read.
+            local acts=context.observations.actions or {}
+            if frame.waiting.method=="buddy-quests.query_quest_poi" and equal(acts.sessionId,state.body.sessionId) then
+                return tasks.resolve(context,frame,"actions","sessionId",acts.sessionId,"quest_map_query_read_only_outcome_unknown")
+            end
             local c=context.observations.completed
             if frame.waiting.method==COMPLETED_QUERY and type(c)=="table" and equal(c.sessionId,state.body.sessionId) then
                 return tasks.resolve(context,frame,"completed","sessionId",c.sessionId,"completed_quest_query_read_only_outcome_unknown")
@@ -1050,5 +1055,89 @@ local function progress(state,out)
     else memory.health=nil end
     return out
 end
+-- Optional params.holdMovementWhileBusy: while this body's runner has a task
+-- on its stack (travel, objective, giver, hand-in) it holds a finite movement
+-- owner, so native follow formation does not drag it away mid-route. Healing,
+-- defense and explicit travel are unaffected (buddy-actions acquire_movement).
+-- The hold is acquired and renewed only on a tick with no other call in
+-- flight, released when the runner is idle, and expires natively if the
+-- runner stops. A refused or unknown hold call is retired by observation.
+local HOLD_OWNER,HOLD_LEASE_MS,HOLD_RENEW_MS="expedition_member_work",30000,15000
+local HOLD_KINDS={travel=true,pickup=true,browse=true,hand_in=true,followup=true}
+local function hold_movement(state,out)
+    local params=(state.goal or {}).params or {}
+    if params.holdMovementWhileBusy~=true then return out end
+    local memory=out.memory or state.memory or {}
+    out.memory=memory
+    local hold=memory.movementHold or {frame={}}
+    memory.movementHold=hold
+    if out.resolve or #(state.pending or {})>0 then return out end
+    local a=(state.observations or {}).actions or {}
+    if not equal(a.sessionId,state.body.sessionId) or not equal(a.selfGuid,state.body.selfGuid) then return out end
+    local owner=a.movementOwner or {}
+    local ours=owner.active==true and owner.owner==HOLD_OWNER and hold.token~=nil
+    -- Busy means one of this runner's own giver or travel tasks is on top. A
+    -- composed task that only waits (a member's objective in not_party_leader)
+    -- is not, so the member keeps following.
+    local stack=memory.stack or {}
+    local busy=#stack>1 and HOLD_KINDS[(stack[#stack] or {}).kind]==true and not out.done
+    if out.action then
+        -- A route plan is a pure read planned from the current pose. Without a
+        -- hold, drop this undispatched read and hold first; travel plans again.
+        local renew=not ours or number(owner.remainingMs)<HOLD_RENEW_MS
+        if not (busy and renew and out.action.method=="buddy-actions.plan_route_leg") then return out end
+        for _,frame in ipairs(memory.stack or {}) do
+            if frame.waiting and frame.waiting.id==out.action.id then frame.waiting=nil end
+        end
+    end
+    for _,frame in ipairs(memory.stack or {}) do if frame.waiting then return out end end
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    if busy and (not ours or number(owner.remainingMs)<HOLD_RENEW_MS) then
+        hold.call="acquire"
+        local _,wait=tasks.call(context,hold.frame,"buddy-actions.acquire_movement",{sessionId=state.body.sessionId,
+            selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=ours and hold.token or nil,leaseMs=HOLD_LEASE_MS},"holding_movement_for_own_task")
+        return wait
+    end
+    if not busy and ours then
+        hold.call="release"
+        local _,wait=tasks.call(context,hold.frame,"buddy-actions.release_movement",{sessionId=state.body.sessionId,
+            selfGuid=state.body.selfGuid,owner=HOLD_OWNER,token=hold.token},"releasing_movement_hold")
+        return wait
+    end
+    return out
+end
+-- Consume our own hold call's reply or retire its refusal before anything else.
+local function hold_reply(state)
+    local memory=state.memory or {}
+    local hold=memory.movementHold
+    if not hold or not hold.frame or not hold.frame.waiting then return nil end
+    local f=hold.frame
+    local context={state=state,memory=memory,observations=state.observations or {}}
+    for _,row in ipairs(state.pending or {}) do
+        if row.id==f.waiting.id then
+            local a=context.observations.actions or {}
+            local owner=a.movementOwner or {}
+            if not equal(a.sessionId,state.body.sessionId) then return {memory=memory,phase="movement_hold_waiting_for_body",done=false} end
+            -- Whatever happened, the observed owner decides: ours only with a token we hold.
+            if not (owner.active==true and owner.owner==HOLD_OWNER) then hold.token=nil end
+            hold.call=nil
+            return tasks.resolve(context,f,"actions","sessionId",a.sessionId,"movement_hold_outcome_observed")
+        end
+    end
+    local last=state.last
+    if not last or last.id~=f.waiting.id then return nil end
+    local reply,wait=tasks.call(context,f,f.waiting.method,{})
+    if wait then return nil end
+    if hold.call=="acquire" and type(reply.token)=="string" and reply.token~="" then hold.token=reply.token
+    elseif hold.call=="release" then hold.token=nil end
+    hold.call=nil
+    return nil
+end
 policy.decide=function(state) return progress(state,decide(state)) end
+local undecorated=policy.decide
+policy.decide=function(state)
+    local resolved=hold_reply(state)
+    if resolved then return resolved end
+    return hold_movement(state,undecorated(state))
+end
 return policy
