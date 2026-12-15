@@ -49,6 +49,10 @@ func TestPositionedSpellUsesAStoppedBodysOwnWrittenPose(t *testing.T) {
 			if si["ownPoseEstimated"] != true {
 				t.Fatalf("the request does not report the estimated own pose: %+v", si)
 			}
+			if a["capability"] == "approach_target" {
+				settleApproach(t, p, d)
+				expectApproachNotStopped(t, p, o)
+			}
 			return
 		}
 		if si["phase"] == "positioning_target_facts_unavailable" {
@@ -56,4 +60,32 @@ func TestPositionedSpellUsesAStoppedBodysOwnWrittenPose(t *testing.T) {
 		}
 	}
 	t.Fatalf("no positioning step: %v", seen)
+}
+
+func settleApproach(t *testing.T, p *fallbackPolicyTest, d behavior.Decision) {
+	t.Helper()
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+		Outcome: behavior.ActionConfirmed, Payload: map[string]any{"capability": "approach_target", "policy_request_id": d.Output["actionRequestId"]}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// DMW run 3b, 15 Dec 2026, 05:16: the stationary-cast hold was taken before
+// positioning, and it stopped the body (stop_movement) after every approach
+// step, so the tank never reached range or facing. While the body walks
+// into position, the press waits instead of stopping it.
+func expectApproachNotStopped(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	self := o.Players["4"]
+	self.Moving, self.X = true, self.X+1
+	for i := 0; i < 4; i++ {
+		d := p.decide(observeRanged(t, p, o, true))
+		if a, _ := d.Output["action"].(map[string]any); a["capability"] == "stop_movement" || a["capability"] == "movement_owner" {
+			t.Fatalf("the press interrupted its own approach: %+v", d.Output)
+		}
+	}
 }

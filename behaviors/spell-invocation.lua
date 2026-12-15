@@ -289,6 +289,42 @@ function M.propose(frame,obs,sequence,geometry)
             task.phase="positioning_timeout_waiting_for_stationary_facts";return nil,status(task)
         end
     end
+    -- Range, sight and facing come before a stationary hold: that hold stops
+    -- a moving body, which would undo each approach step (DMW 15 Dec 05:16).
+    if position then
+        local target=task.targets and task.targets.objectGuid
+        local spell=(obs.spells or {})[tostring(task.spellId)]
+        local unit=target and ((obs.targets or {})[target] or (obs.players or {})[target])
+        if not geometry or not geometry.movement or obs.hostTargetRangeBandSupported~=true then
+            task.phase="positioning_unsupported";return nil,status(task)
+        end
+        if not task.targets or task.targets.mask~=2 or not id(target) or target==obs.selfGuid or
+           not unit or unit.guid~=target or unit.present~=true or unit.mapKnown~=true or unit.mapId~=obs.mapId or
+           unit.positionKnown~=true or unit.positionInferred==true or unit.positionEstimated==true or
+           not self or self.mapKnown~=true or self.mapId~=obs.mapId or self.positionKnown~=true or
+           self.positionInferred==true or self.positionEstimated==true and not stopped(obs) or
+           not number(self.orientation or 0) then
+            task.phase="positioning_target_facts_unavailable";return nil,status(task)
+        end
+        -- The server never echoes the body's own movement: after any walk its
+        -- pose is the one this client wrote (positionEstimated). While the
+        -- body is observed stopped, with no unconfirmed movement write and
+        -- client control held (the host drops the estimate otherwise), that
+        -- pose is the client's own authority. Report that it was used.
+        task.ownPoseEstimated=self.positionEstimated==true or nil
+        if not spell or spell.known~=true or spell.metadataKnown~=true or not number(spell.maxRange) or spell.maxRange<=0 then
+            task.phase="positioning_spell_range_unavailable";return nil,status(task)
+        end
+        local options={minRangeYards=math.max(position.minRangeYards,spell.minRange or 0),
+            rangeYards=math.min(position.maxRangeYards,spell.maxRange),requireLos=true,requireFacing=true}
+        if geometry.ranged then options=geometry.ranged(obs,target,options) end
+        if not options or options.rangeYards<=options.minRangeYards then
+            task.phase="positioning_safe_range_unavailable";return nil,status(task)
+        end
+        local step=geometry.movement.decide(obs,sequence,target,options)
+        task.phase=step.phase
+        if not step.ready then return step.action,status(task) end
+    end
     if required(task,obs) then
         local prep=task.preparation
         if not prep then prep={owner="spell:"..task.id};task.preparation=prep end
@@ -329,40 +365,6 @@ function M.propose(frame,obs,sequence,geometry)
             return prepare_action(task,obs,sequence,now,"renew"),status(task)
         end
         prep.phase="stationary_cast_ready"
-    end
-    if position then
-        local target=task.targets and task.targets.objectGuid
-        local spell=(obs.spells or {})[tostring(task.spellId)]
-        local unit=target and ((obs.targets or {})[target] or (obs.players or {})[target])
-        if not geometry or not geometry.movement or obs.hostTargetRangeBandSupported~=true then
-            task.phase="positioning_unsupported";return nil,status(task)
-        end
-        if not task.targets or task.targets.mask~=2 or not id(target) or target==obs.selfGuid or
-           not unit or unit.guid~=target or unit.present~=true or unit.mapKnown~=true or unit.mapId~=obs.mapId or
-           unit.positionKnown~=true or unit.positionInferred==true or unit.positionEstimated==true or
-           not self or self.mapKnown~=true or self.mapId~=obs.mapId or self.positionKnown~=true or
-           self.positionInferred==true or self.positionEstimated==true and not stopped(obs) or
-           not number(self.orientation or 0) then
-            task.phase="positioning_target_facts_unavailable";return nil,status(task)
-        end
-        -- The server never echoes the body's own movement: after any walk its
-        -- pose is the one this client wrote (positionEstimated). While the
-        -- body is observed stopped, with no unconfirmed movement write and
-        -- client control held (the host drops the estimate otherwise), that
-        -- pose is the client's own authority. Report that it was used.
-        task.ownPoseEstimated=self.positionEstimated==true or nil
-        if not spell or spell.known~=true or spell.metadataKnown~=true or not number(spell.maxRange) or spell.maxRange<=0 then
-            task.phase="positioning_spell_range_unavailable";return nil,status(task)
-        end
-        local options={minRangeYards=math.max(position.minRangeYards,spell.minRange or 0),
-            rangeYards=math.min(position.maxRangeYards,spell.maxRange),requireLos=true,requireFacing=true}
-        if geometry.ranged then options=geometry.ranged(obs,target,options) end
-        if not options or options.rangeYards<=options.minRangeYards then
-            task.phase="positioning_safe_range_unavailable";return nil,status(task)
-        end
-        local step=geometry.movement.decide(obs,sequence,target,options)
-        task.phase=step.phase
-        if not step.ready then return step.action,status(task) end
     end
     proposed={capability="cast_spell",sessionId=obs.sessionId,selfGuid=obs.selfGuid,
         visitId=obs.visitId,spellId=task.spellId,observationSequence=sequence,
