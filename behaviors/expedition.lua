@@ -81,6 +81,17 @@ local function reward_proof(context, frame)
        and number(q.questLogRevision)>=number(receipt.confirmedLogRevision)
        and not log[tostring(frame.data.questId)] and receipt
 end
+-- The server answered this claim by offering the reward again (a full
+-- backpack, for one): a definite refusal of this press, not an UNKNOWN.
+local function reward_refusal(context, frame)
+    local q=journal(context)
+    local receipt=(q or {}).lastReward or {}
+    if not (q and frame.binding and equal(receipt.questId,frame.data.questId) and equal(receipt.npcGuid,frame.guid)
+       and equal(receipt.offerRevision,frame.binding.offerRevision)
+       and equal(receipt.baselineLogRevision,frame.binding.baselineLogRevision)
+       and (receipt.status=="REWARD_REJECTED" or receipt.status==4)) then return nil end
+    return "reward_rejected:"..tostring(receipt.failure or "unknown")
+end
 local function acceptance_proof(context, frame)
     local q,log=journal(context)
     local receipt=(q or {}).lastAcceptance or {}
@@ -451,7 +462,14 @@ handlers.hand_in=function(context,frame)
         context.memory.completed[tostring(frame.data.questId)]=receipt
         tasks.pop(context,{status="reward_confirmed",taskKind=frame.kind,data=frame.data});return
     end
-    if frame.stage=="receipt" then return tasks.await(context,"waiting_for_reward_and_own_log_removal") end
+    if frame.stage=="receipt" then
+        -- Live 15 Dec: Maribel and Corwick waited 20 min on quest 18 after the
+        -- server re-offered the reward to a full backpack. Defer, and a later
+        -- hand-in is a new press once the body has room.
+        local refused=reward_refusal(context,frame)
+        if refused then return defer_child(context,frame,refused) end
+        return tasks.await(context,"waiting_for_reward_and_own_log_removal")
+    end
     if frame.stage=="claim" and frame.waiting then
         local _,out=tasks.call(context,frame,"buddy-quests.claim_reward",{},"claiming_exact_offered_reward")
         if out then return out end
