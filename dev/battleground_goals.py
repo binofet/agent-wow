@@ -231,7 +231,7 @@ def build(row, spells, wsg, route, missing, role=None, raider=False, actions=Non
                             select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer']),
                     enc=dict(method='buddy-actions.encounter_observation', params={},
                              select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers',
-                                     'spells', 'support.playerAuras', 'recovery']),
+                                     'spells', 'support.playerAuras', 'recovery', 'healing']),
                     enemyFlagStand=world(gameObjectEntry=flag.get('enemyFlagStand')),
                     enemyFlagDropped=world(gameObjectEntry=flag.get('enemyFlagDropped')),
                     ownFlagDropped=world(gameObjectEntry=flag.get('ownFlagDropped')),

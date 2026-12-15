@@ -592,7 +592,7 @@ class SharedBoard:
 
 
 class Runner:
-    def __init__(self, store, bridge, rpc, guid, sid, goal, source, library, deadline=None, stopped=lambda: False, rpc_timeout=5, shared=None, source_bytes=MAX_SOURCE, reward_policy=None, policy_value_bytes=MAX_INPUT):
+    def __init__(self, store, bridge, rpc, guid, sid, goal, source, library, deadline=None, stopped=lambda: False, rpc_timeout=5, shared=None, source_bytes=MAX_SOURCE, reward_policy=None, healing_policy=None, policy_value_bytes=MAX_INPUT):
         require(type(source_bytes) is int and source_bytes>0,'positive_source_budget_required')
         self.source_bytes=source_bytes
         require(type(policy_value_bytes) is int and 0<policy_value_bytes<=MAX_POLICY_VALUE,
@@ -609,6 +609,12 @@ class Runner:
         if reward_policy is None and self.source.resolve() == (ROOT / 'behaviors/expedition.lua').resolve():
             reward_policy = ROOT / 'behaviors/quest-rewards.lua'
         self.reward_policy = Path(reward_policy) if reward_policy is not None else None
+        # The battleground policy shares the encounter healing chooser: compose
+        # healing.lua as encounter_healing exactly as the encounter bundle does,
+        # so behaviors/battleground.lua reads the same shared library.
+        if healing_policy is None and self.source.resolve() == (ROOT / 'behaviors/battleground.lua').resolve():
+            healing_policy = ROOT / 'behaviors/healing.lua'
+        self.healing_policy = Path(healing_policy) if healing_policy is not None else None
         require(type(rpc_timeout) in (int, float) and math.isfinite(rpc_timeout) and .1 <= rpc_timeout <= 40,
                 'rpc_timeout_bounds_required')
         self.rpc_timeout = rpc_timeout
@@ -826,6 +832,9 @@ class Runner:
             if self.reward_policy is not None:
                 rewards = read_file(self.reward_policy, self.source_bytes).decode()
                 code = class_bundle_source(ROOT/'behaviors')+'local quest_rewards=(function()\n' + rewards + '\nend)()\n' + code
+            if self.healing_policy is not None:
+                healing_src = read_file(self.healing_policy, self.source_bytes).decode()
+                code = 'local encounter_healing=(function()\n' + healing_src + '\nend)()\n' + code
             require(0 < len(code.encode()) <= self.source_bytes, 'combined_source_size_bound')
             revision = hashlib.sha256(code.encode()).hexdigest()
             # Input-dependent failure does not revoke a source that already

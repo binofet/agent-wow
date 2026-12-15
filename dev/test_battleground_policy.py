@@ -177,6 +177,7 @@ class MatchEndpoint(Endpoint):
             out = dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=489, players=copy.deepcopy(self.players),
                        spells=self.spells, support=dict(playerAuras=copy.deepcopy(self.auras)), recovery=dict(self.recovery))
             if self.hostile: out['hostilePlayers'] = copy.deepcopy(self.hostile)
+            if self.healing_enabled: out['healing'] = self.healing_view()
             return out
         if method == 'buddy-world.snapshot':
             if params.get('creatureEntry'): return dict(requestedCreatures=copy.deepcopy(self.creatures))
@@ -209,6 +210,39 @@ class MatchEndpoint(Endpoint):
     victim = '0'
     melee_op = None
     flag_lies = False  # live: status autoAttacking reads false while the realm swing lands
+    healing_enabled = True  # tests can disable to isolate healing from other behaviors
+    healing_mana = 4000
+    heal_spell_ids = [2050]  # the harness default heal; tests passing healSpells= update this
+
+    def healing_view(self):
+        """Mirror the host's healing view: caster (self), injured allies as patients,
+        and the body's own healSpells as learned heal ranks. Spell 133 is an offense
+        spell, never a heal rank; the heal list defaults to the harness's 2050 and
+        tests that pass healSpells= teach the fake from the goal's first cast."""
+        self_body = self.players.get(self.guid)
+        if not self_body or not self_body.get('alive', False):
+            return None
+        caster = dict(guid=self.guid, mana=self.healing_mana, ready=True)
+        patients = []
+        for guid, p in self.players.items():
+            if guid != self.guid and p.get('alive', False) and p.get('healthKnown', False) and \
+               p.get('health', 0) > 0 and p.get('health', 0) < p.get('maxHealth', 1000):
+                distance = None
+                if p.get('positionKnown', False) and self_body.get('positionKnown', False):
+                    dx = (p.get('x', 0.) - self_body.get('x', 0.))
+                    dy = (p.get('y', 0.) - self_body.get('y', 0.))
+                    dz = (p.get('z', 0.) - self_body.get('z', 0.))
+                    distance = (dx*dx + dy*dy + dz*dz) ** 0.5
+                patients.append(dict(guid=guid, health=p['health'], maxHealth=p['maxHealth'],
+                                     distance=distance, isOwner=False, underAttack=False))
+        spells = []
+        for spell_id in self.heal_spell_ids:
+            spell = self.spells.get(str(spell_id))
+            if spell and spell.get('known', False) and spell.get('ready', False):
+                spells.append(dict(spellId=spell_id, rank=1, cost=100, amount=500,
+                                   castMs=1500, level=1, minRange=0.,
+                                   maxRange=spell.get('maxRange', 30.), selfOnly=False))
+        return dict(caster=caster, patients=patients, spells=spells)
 
     def did(self, method):
         return [p for m, p in self.calls if m.endswith('.' + method)]
@@ -227,7 +261,7 @@ class BattlegroundMatchTests(unittest.TestCase):
                                 select=['sessionId', 'revision', 'slots', 'lastJoinResult', 'scoreboard', 'spiritHealer', 'worldStates']),
                         enc=dict(method='buddy-actions.encounter_observation', params={},
                                  select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'players', 'hostilePlayers', 'spells',
-                                         'support.playerAuras', 'recovery']),
+                                         'support.playerAuras', 'recovery', 'healing']),
                         act=dict(method='buddy-actions.status', params={},
                                  select=['autoAttacking', 'autoAttackRequested', 'autoAttackTargetGuid', 'lastMeleeOperation']),
                         enemyFlagStand=world(gameObjectEntry=179831), enemyFlagDropped=world(gameObjectEntry=179786),
@@ -254,10 +288,15 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.players.update({'98': body(98, x=10., health=800), '99': body(99, x=12., health=700)})
         self.rpc.hostile = {'201': body(201, x=20., selectedTargetGuid='98')}
         runner = self.runner()
-        # 98 is above the ordinary threshold but is being focused; 99 is not hurt enough.
+        # The focused ally outranks the more-injured but unfocused one: being
+        # selected is the urgency signal, exactly as before the shared chooser.
         self.assertEqual(self.tick(runner)['phase'], 'healing_focused_ally')
         self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
+        # Every ally healthy now, so nothing holds the attack. The shared chooser
+        # heals under 85%, so a 70% ally would still be a patient; the test makes
+        # the field clear by returning both to full.
         self.rpc.players['98']['health'] = 1000
+        self.rpc.players['99']['health'] = 1000
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.rpc.players['99']['health'] = 300
         self.assertEqual(self.tick(runner)['phase'], 'healing_ally')
@@ -899,6 +938,41 @@ class BattlegroundMatchTests(unittest.TestCase):
         runner = self.runner()
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+
+    # --- Grommash's shared-healing brief (15 Dec): carrier weight, PvP offense_hold, projection ---
+    def test_the_flag_carrier_is_healed_before_an_equal_need_non_carrier(self):
+        # The carrier's patient weight ranks it above a non-carrier at equal
+        # priority, even though the non-carrier is the more injured of the two.
+        # This is the generic weight hook -- no PvP name lives in healing.lua.
+        self.rpc.players['98'] = body(98, x=10., health=850)  # our carrier at 85%
+        self.rpc.players['99'] = body(99, x=12., health=800)  # a non-carrier at 80%
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23333)])]
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'healing_flag_carrier')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
+
+    def test_a_priest_keeps_attacking_with_an_ally_at_seventy_percent_under_the_pvp_offense_hold(self):
+        # The PvP offense_hold is ~60%, not the dungeon 85%. An ally at 70% --
+        # out of healing reach, so the priest cannot heal them anyway -- does not
+        # hold the priest's damage under 60%; under the dungeon 85% threshold this
+        # ally would hold every damage press and the priest would never attack.
+        self.rpc.players['99'] = body(99, x=100., health=700)  # ally at 70%, far out of heal range
+        self.rpc.hostile = {'201': body(201, x=20.)}           # enemy within the 30-yard offense spell
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
+
+    def test_projection_heals_a_dropping_ally_before_a_steadier_more_injured_one(self):
+        # 768's projection: an ally losing health fast is more urgent than a
+        # steadier ally who is currently the more injured of the two. 98 starts
+        # above 99, takes heavy damage, and is then healed first.
+        self.rpc.players['98'] = body(98, x=10., health=800)  # 80%, about to take heavy damage
+        self.rpc.players['99'] = body(99, x=12., health=650)  # 65%, stable
+        runner = self.runner()
+        self.tick(runner)                       # baseline samples; 99 (more injured) goes first
+        self.rpc.players['98']['health'] = 700  # 98 is now taking heavy damage (dropping)
+        self.assertEqual(self.tick(runner)['phase'], 'healing_ally')
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['targets']['objectGuid'], '98')
 
 
 if __name__ == '__main__':
