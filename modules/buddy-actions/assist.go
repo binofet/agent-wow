@@ -17,6 +17,13 @@ func safeSelfCombat(w *worldv1.SnapshotResponse, selfGUID uint64) string {
 	return safeSelfMovement(w, selfGUID, movementflags.GroundCompatible)
 }
 
+// safeSelfCast is safeSelfCombat for cast readiness: a rooted body can still
+// cast, so a root does not make its spells unready. Movement keeps using
+// safeSelfCombat, which excludes roots.
+func safeSelfCast(w *worldv1.SnapshotResponse, selfGUID uint64) string {
+	return safeSelfMovement(w, selfGUID, movementflags.CastCompatible)
+}
+
 func safeSelfMovement(w *worldv1.SnapshotResponse, selfGUID uint64, compatible func(uint32, uint32) bool) string {
 	return safeSelfMovementFlags(w, selfGUID, compatible, w.GetSelf().GetUnitFlags())
 }
