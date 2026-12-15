@@ -1,6 +1,8 @@
 package world
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -44,7 +46,7 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
 }
 
-func expectPatrolAmbush(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, patrol string) {
+func expectPatrolAmbush(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, patrol string) map[string]any {
 	t.Helper()
 	var d behavior.Decision
 	var child map[string]any
@@ -73,6 +75,7 @@ func expectPatrolAmbush(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encoun
 	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(40) {
 		t.Fatalf("want the patrol ambushed from the anchor: %+v", child)
 	}
+	return child
 }
 
 // DMW run 3b, 15 Dec 2026: an ambush from the anchor fired while the tank
@@ -177,4 +180,78 @@ func TestLeaderPlanAmbushesAnInAreaPatroller(t *testing.T) {
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
 	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+}
+
+// DMW run 3b, 15 Dec 2026, 05:28: the ambush of the second Protector ended
+// without a shot (positioning_timeout), and the plan skipped that patrol for
+// good: every later advance stopped at its path until the plan ended. A
+// failed ambush is retried on the patrol's next pass before it is skipped.
+func TestLeaderPlanRetriesAFailedPatrolAmbush(t *testing.T) {
+	// The plan's watchdog ends the ambush child at once: a failed pull, not
+	// an owner cancel.
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "ambush_child_ms=300000", "ambush_child_ms=0", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, y := range []float32{60, 53, 47, 53, 60, 53, 47} {
+		walker.X, walker.Y, walker.Z = 10, y, 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	var plan map[string]any
+	for i := 0; i < 60; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if sig, _ := d.Output["action"].(map[string]any); sig != nil && sig["capability"] == "send_party_message" {
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+				Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "send_party_message", "policy_request_id": d.Output["actionRequestId"], "transport_written": true}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "clear_area" {
+			plan, _ = task["plan"].(map[string]any)
+		}
+		if skippedPatrol(plan, fallbackGUID(patrol)) {
+			break
+		}
+	}
+	// History keeps its last entries only: the pull serial counts ambushes.
+	// Three retries follow the first failure; the fourth failure skips it.
+	pulls := map[string]bool{}
+	history, _ := plan["history"].([]any)
+	for _, h := range history {
+		if body, _ := h.(map[string]any)["body"].(string); strings.HasPrefix(body, "pull|adv-") {
+			pulls[strings.Split(body, "|")[1]] = true
+		}
+	}
+	if !pulls["adv-4"] || pulls["adv-5"] {
+		t.Fatalf("want the fourth ambush to be the last before the skip: %v %+v", pulls, plan)
+	}
+	if !skippedPatrol(plan, fallbackGUID(patrol)) {
+		t.Fatalf("the patrol was not skipped after its retries: %+v", plan)
+	}
+}
+
+func skippedPatrol(plan map[string]any, guid string) bool {
+	history, _ := plan["history"].([]any)
+	for _, h := range history {
+		if e := h.(map[string]any); e["event"] == "target_skipped" && e["targetGuid"] == guid {
+			return true
+		}
+	}
+	return false
 }
