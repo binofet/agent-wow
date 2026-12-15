@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -27,7 +28,7 @@ class Endpoint(expedition_test.Endpoint):
         super().__init__()
         self.quest['questLog'] = [dict(questId=7)] + [{} for _ in range(24)]
         self.events, self.lead_phase, self.readiness, self.visible_below = [], 'waiting_for_objective_candidates', None, 50
-        self.leader, self.party_messages, self.sent_messages = None, [], []
+        self.leader, self.party_messages, self.sent_messages, self.have_messages = None, [], [], []
 
     def call(self, method, params, timeout=5):
         if method == 'buddy-quests.journal':
@@ -39,7 +40,8 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-party.state':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, group=dict(known=True, inGroup=True, groupGuid='900', leaderGuid=self.leader or self.guid,
-                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]))
+                members=[dict(guid=self.guid, self=True, online=True), dict(guid='88', online=True)]
+                        + [dict(guid=g, online=True) for g in getattr(self, 'extra_members', [])]))
         if method == 'buddy-world.snapshot':
             value = super().call(method, params, timeout)
             # The follower stays behind: visible only until the leader leaves x < 50.
@@ -52,7 +54,8 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-actions.send_party_message':
             self.calls.append((method, copy.deepcopy(params)))
             assert (params['visitId'], params['expectedGroupGuid']) == ('5', '900') and len(params['body']) <= 200
-            self.sent_messages.append(params['body'])
+            if params['body'].startswith('HAVE'): self.have_messages.append(params['body'])
+            else: self.sent_messages.append(params['body'])
             return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', transportWritten=True, phase='party_message_written')
         if method == 'session.policy_state':
             self.calls.append((method, copy.deepcopy(params)))
@@ -77,6 +80,10 @@ class Endpoint(expedition_test.Endpoint):
             self.calls.append((method, copy.deepcopy(params)))
             node = getattr(self, 'town_nodes', {}).get(params['nodeId'])
             return dict(referenceOnly=True, nodeFound=bool(node), node=copy.deepcopy(node or {}))
+        if method in ('buddy-quests.share_quest', 'buddy-quests.accept_shared'):
+            self.calls.append((method, copy.deepcopy(params)))
+            assert params['sessionId'] == self.sid
+            return dict(transportWritten=True)
         if method == 'session.send_event':
             self.calls.append((method, copy.deepcopy(params)))
             self.events.append(copy.deepcopy(params))
@@ -147,6 +154,46 @@ class QuestingTests(unittest.TestCase):
             for _ in range(3): runner.tick()
             self.assertEqual(len([m for m, _ in self.rpc.calls if m == 'buddy-quests.query_quest_poi']), 1)  # Once.
 
+    def test_auto_leader_leads_what_two_members_need_before_its_own_quest(self):
+        # Live 15 Dec: Hollin's own quest 6 (no member holds it) won every
+        # retry over quest 18, which all four members needed.
+        self.auto_goal(); self.rpc.extra_members = ['89']
+        need = ['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299']
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=need),
+                                   dict(senderGuid='89', sequence='2', ageMs=1000, fields=need)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['entries'], lead['anchor']), ([299], dict(x=150, y=0, z=5)))
+
+    def test_auto_leader_leads_its_own_quest_before_one_members_need(self):
+        self.auto_goal()
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,
+                                        fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            lead = self.rpc.events[0]['value']
+            self.assertEqual((lead['entries'], lead['anchor']), ([6], dict(x=100, y=0, z=5)))
+
+    def test_an_objective_with_nothing_to_fight_waits_ten_minutes(self):
+        # Live 15 Dec: Hollin walked to quest 6's absent named target every
+        # minute or two; a trip that finds nothing now waits ten minutes.
+        self.auto_goal()
+        self.rpc.journal_targets = [dict(kind='ITEM', index=0, targetId=182, requiredCount=1, currentKnown=True, currentCount=0)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            deferred = lambda: (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:7') or {}
+            self.until(runner, lambda: deferred().get('attempts') == 1, limit=60)
+            self.assertIn(deferred()['reason'], ('objective_entries_unknown', 'objective_sources_unobserved'))  # The latter with #801.
+            real = time.time
+            with mock.patch.object(time, 'time', lambda: real() + 300):  # Past the 60 s cooldown.
+                for _ in range(20): runner.tick()
+                self.assertEqual(deferred()['attempts'], 1)
+            with mock.patch.object(time, 'time', lambda: real() + 700):
+                self.until(runner, lambda: deferred().get('attempts') == 2, limit=60)
+
     def test_auto_leader_takes_a_complete_quest_to_its_turn_in_area(self):
         self.auto_goal()
         self.rpc.quest['questLog'][0] = dict(questId=7, complete=True)
@@ -204,6 +251,32 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.sent_messages[1], 'DONE|7|0')
             self.assertEqual(self.rpc.sent_messages[2].split('|')[:3], ['TURNIN', '7', '0'])
 
+    def test_auto_member_tells_an_item_objective_as_an_area_need(self):
+        # Live 14 Dec: 18 (bandanas) and 33 (wolf pelts) name only items, so
+        # no NEED was sent and the leader never led the party to them.
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.journal_targets = [dict(kind='ITEM', index=0, targetId=752, requiredCount=8, currentKnown=True, currentCount=0)]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.sent_messages, limit=40)
+            need = self.rpc.sent_messages[0].split('|')
+            self.assertEqual((need[0], need[1], need[2], need[3], need[8:]), ('NEED', '7', '0', '0', []))
+            self.assertEqual([float(v) for v in need[4:7]], [100, 0, 5])
+
+    def test_auto_leader_takes_up_an_area_need_that_names_no_creature(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000,
+                                        fields=['NEED', '33', '4', '0', '150.0', '0.0', '5.0', '100'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: 'quest_objective:33' in (runner.data['memory'].get('deferredQuests') or {})
+                       or self.rpc.events, limit=40)
+            # No creature in the area to offer (before #801 none are looked
+            # for), so the leader takes the need up and defers it, not ignores it.
+            row = (runner.data['memory'].get('deferredQuests') or {}).get('quest_objective:33') or {}
+            self.assertIn(row.get('reason'), ('objective_entries_unknown', 'objective_sources_unobserved'))
+            self.assertEqual(row.get('data', {}).get('radiusYards'), 100)
+
     def test_auto_member_says_its_needs_again_to_a_new_leader(self):
         self.auto_goal(); self.rpc.leader = '88'
         with host.Store(self.folder / 'state') as store:
@@ -239,14 +312,28 @@ class QuestingTests(unittest.TestCase):
             runner = self.runner(store)
             self.until(runner, lambda: self.rpc.events, limit=40)
             first = self.rpc.events[0]['value']['id']
-            self.rpc.party_messages = []  # Lapsed.
-            self.until(runner, lambda: len(self.rpc.events) >= 2, limit=20)
-            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first))
-            self.rpc.party_messages = [need]  # Said again.
-            self.until(runner, lambda: len(self.rpc.events) >= 3, limit=20)
-            again = self.rpc.events[2]['value']
-            self.assertEqual((again['task'], again['entries']), ('lead_objective', [299]))
-            self.assertNotEqual(again['id'], first)
+            self.rpc.party_messages = []
+            real = time.time
+            with mock.patch.object(time, 'time', lambda: real() + 301):  # Lapsed: not said for five minutes.
+                self.until(runner, lambda: len(self.rpc.events) >= 2, limit=20)
+                self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first))
+                self.rpc.party_messages = [dict(need, sequence='2')]  # Said again.
+                self.until(runner, lambda: len(self.rpc.events) >= 3, limit=20)
+                again = self.rpc.events[2]['value']
+                self.assertEqual((again['task'], again['entries']), ('lead_objective', [299]))
+                self.assertNotEqual(again['id'], first)
+
+    def test_auto_leader_keeps_a_need_the_client_no_longer_holds(self):
+        # Live 14 Dec: the client keeps a party message for a minute; members
+        # busy at givers resend later, so the leader ended and retook its lead.
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            self.rpc.party_messages = []  # Aged out of the client's window.
+            for _ in range(20): runner.tick()
+            self.assertEqual([e['value']['task'] for e in self.rpc.events], ['lead_objective'])
 
     def test_auto_leader_ignores_stale_or_non_member_needs(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
@@ -397,6 +484,19 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: self.rpc.pose['x'] == 100, limit=20, pause=0.1)
             self.assertEqual(len(self.rpc.events), 1)  # Same lead: not canceled or reissued.
 
+    def test_a_lead_is_ended_before_its_objective_defers(self):
+        # Live 15 Dec: the walk back into a lead's area failed, the objective
+        # deferred, and lead 618 stayed open while the leader went elsewhere.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events)
+            lead = self.rpc.events[0]['value']['id']
+            self.rpc.lead_phase = 'waiting_for_objective_area'
+            self.rpc.plan_error = 'rpc_rejected(-32000): rpc error: code = FailedPrecondition desc = no ground route'
+            self.rpc.pose.update(x=160, revision=str(int(self.rpc.pose['revision']) + 1))
+            self.until(runner, lambda: 'quest_objective:7' in (runner.data['memory'].get('deferredQuests') or {}), limit=60, pause=0.1)
+            self.assertEqual(self.rpc.events[-1]['value'], dict(task='cancel_task', id=lead))
+
     def test_one_regroup_trip_per_sighting_then_a_distinct_phase(self):
         self.goal['params']['objectives'][0]['regroupSeconds'] = 1
         self.goal['params']['rendezvous'] = dict(known=True, mapId=0, x=40, y=0, z=5)
@@ -411,6 +511,92 @@ class QuestingTests(unittest.TestCase):
             for _ in range(3): runner.tick()
             self.assertEqual(self.rpc.pose['x'], 100)
             self.assertEqual(sum(e['value']['task'] == 'cancel_task' for e in self.rpc.events), 1)
+
+    def test_when_the_regroup_point_is_empty_the_leader_walks_to_a_missing_members_last_sighting(self):
+        # Live 14 Dec: two members fell out of sight behind the regroup point;
+        # the leader waited there for good.
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        self.rpc.lead_phase = 'waiting_for_party_readiness'
+        self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+        gone = {'v': False}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                if self.rpc.pose['x'] >= 100: gone['v'] = True  # Left behind once the leader reached the area.
+                value['nearbyPlayers'] = [] if gone['v'] else [dict(guid='88', present=True, positionKnown=True, x=-30, y=0, z=5)]
+            return value
+        self.rpc.call = fake
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.pose['x'] == -30, limit=80, pause=0.1)
+            cancels = [e for e in self.rpc.events if e['value']['task'] == 'cancel_task']
+            self.assertGreaterEqual(len(cancels), 1)
+
+    def test_a_fresh_runner_never_reuses_an_earlier_runners_lead_id(self):
+        # Live 14 Dec: a restarted runner sent quest:7:2 again; the attached
+        # policy had retired that id and never reported on the new lead.
+        ids = []
+        for folder in ('first', 'second'):
+            self.rpc.pose.update(x=10, y=0, z=5)  # Same start: the same calls, so the same serial.
+            with host.Store(self.folder / folder) as store:
+                runner = self.runner(store)
+                self.until(runner, lambda: len(self.rpc.events) > len(ids))
+                ids.append(self.rpc.events[-1]['value']['id'])
+            time.sleep(1.1)
+        self.assertNotEqual(ids[0], ids[1])
+
+    def shares(self, method='buddy-quests.share_quest'):
+        return [p for m, p in self.rpc.calls if m == method]
+
+    def test_auto_member_says_what_it_holds_and_shares_a_quest_a_member_lacks(self):
+        # Khadgar 14 Dec: two members held quest 15, two did not; people share.
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=10, fields=['HAVE', '33'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.shares(), limit=40)
+            self.assertEqual(self.rpc.have_messages[0], 'HAVE|7')
+            share = self.shares()[0]
+            self.assertEqual((share['questId'], share['questLogRevision']), (7, self.rpc.quest['questLogRevision']))
+            self.assertRegex(share['requestId'], r'^[A-Za-z0-9_-]{1,64}$')  # buddy-quests refuses anything else.
+            for _ in range(5): runner.tick()
+            self.assertEqual(len(self.shares()), 1)  # Once per quest per five minutes.
+
+    def test_only_the_lowest_holder_shares_and_nobody_shares_with_a_silent_member(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(self.shares(), [])  # 88 never said HAVE: it may be a person.
+            self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=10, fields=['HAVE', '7'])]
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.shares(), [])  # 88 holds it too; nobody lacks it.
+
+    def test_auto_member_accepts_a_share_from_a_party_member_only(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.quest['sharedQuestsEnabled'] = True
+        self.rpc.quest['pendingShare'] = dict(sequence='4', sharerGuid='99', quest=dict(questId=15), kind='SHARED_DETAILS')
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(self.shares('buddy-quests.accept_shared'), [])  # 99 is not in the party.
+            self.rpc.quest['pendingShare'] = dict(sequence='5', sharerGuid='88', quest=dict(questId=15), kind='SHARED_DETAILS')
+            self.until(runner, lambda: self.shares('buddy-quests.accept_shared'), limit=20)
+            self.assertEqual(self.shares('buddy-quests.accept_shared')[0],
+                             dict(sessionId=self.rpc.sid, shareSequence='5', sharerGuid='88', questId=15))
+            for _ in range(5): runner.tick()
+            self.assertEqual(len(self.shares('buddy-quests.accept_shared')), 1)
+
+    def test_a_full_log_accepts_no_share(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        self.rpc.quest['questLog'] = [dict(questId=1000 + i) for i in range(25)]
+        self.rpc.quest['sharedQuestsEnabled'] = True
+        self.rpc.quest['pendingShare'] = dict(sequence='5', sharerGuid='88', quest=dict(questId=15), kind='SHARED_DETAILS')
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(self.shares('buddy-quests.accept_shared'), [])
 
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:

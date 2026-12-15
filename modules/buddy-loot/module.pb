@@ -3142,7 +3142,7 @@ CreateItem+.warcraftbuddy.actions.v1.CreateItemRequest.warcraftbuddy.actions.
 ObserveSummoning.google.protobuf.Empty..warcraftbuddy.actions.v1.SummoningObservationy
 UseSummoningObject3.warcraftbuddy.actions.v1.UseSummoningObjectRequest..warcraftbuddy.actions.v1.SummoningObservations
 RespondToSummon0.warcraftbuddy.actions.v1.RespondToSummonRequest..warcraftbuddy.actions.v1.SummoningObservationBDZBgithub.com/agent-wow/agent-wow/modules/buddy-actions/api;actionsv1bproto3
-ÇF
+¥G
 modules/buddy-loot/loot.protowarcraftbuddy.loot.v1api/module/v1/session.protogoogle/protobuf/empty.protomodules/buddy-world/world.proto#modules/buddy-actions/actions.proto")
 EnableRequest
 enabled (Renabled"Y
@@ -3168,7 +3168,7 @@ objectGuid!
 baseline_quest_log_revision (RbaselineQuestLogRevision=
 observed_quest_log_revision (RobservedQuestLogRevision=
 own_quest_complete_observed (RownQuestCompleteObserved
-reason (	Rreason"æ
+reason (	Rreason"˜
 State
 enabled (Renabled
 phase (	Rphase
@@ -3193,7 +3193,8 @@ lastGather
 
 session_id (	R	sessionId)
 inventory_paused (RinventoryPausedK
-capacity_pause (2$.warcraftbuddy.loot.v1.CapacityPauseRcapacityPause"
+capacity_pause (2$.warcraftbuddy.loot.v1.CapacityPauseRcapacityPause0
+new_releases_pressed (RnewReleasesPressed"
 CapacityPause
 source_guid (R
 sourceGuid
@@ -3251,7 +3252,7 @@ request_id (	R	requestId
  (RexpectedObjectRevision>
 expected_inventory_revision (RexpectedInventoryRevision=
 expected_quest_log_revision (RexpectedQuestLogRevision
-approach (Rapproach"Á
+approach (Rapproach"í
 CloseCorpseRequest
 
 session_id (	R	sessionId
@@ -3260,7 +3261,8 @@ session_id (	R	sessionId
 corpseGuid-
 retire_unconfirmed (RretireUnconfirmed
 source_guid (R
-sourceGuid"È
+sourceGuid*
+press_new_release (RpressNewRelease"È
 CorpseOperation
 
 session_id (	R	sessionId

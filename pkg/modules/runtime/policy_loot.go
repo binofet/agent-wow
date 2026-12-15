@@ -34,8 +34,10 @@ func (p *SessionPolicy) resolveCorpseLoot(action map[string]any, capability stri
 		params["sourceGuid"] = action["sourceGuid"]
 	}
 	method := "close_corpse"
-	if value, ok := action["retireUnconfirmed"]; ok {
-		params["retireUnconfirmed"] = value
+	for _, key := range []string{"retireUnconfirmed", "pressNewRelease"} {
+		if value, ok := action[key]; ok {
+			params[key] = value
+		}
 	}
 	if capability == "loot_money" || capability == "loot_slot" {
 		method = "take_money"
