@@ -342,6 +342,22 @@ class ExpeditionTests(unittest.TestCase):
                 for _ in range(15): runner.tick()
             self.assertEqual(self.count('buddy-quests.offer'), reads)
 
+    def test_auto_member_reads_a_giver_again_when_a_quest_completes(self):
+        # Live 15 Dec: the members read Eagan Peltskinner while quest 33 was
+        # unfinished. Looting the last wolf meat completed it without changing
+        # the quest-log revision, so nobody read him again and 33 waited three
+        # hours while the leader walked the party to him and back.
+        self.member_with_leader_at(20)
+        self.rpc.offer_quests = [dict(questId=701, icon=4, available=False)]  # Eagan: 701 ends here.
+        self.rpc.quest['questLog'][0]['complete'] = False
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.offer') == 1, limit=20)
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.count('buddy-quests.claim_reward'), 0)
+            self.rpc.quest['questLog'][0]['complete'] = True  # Same revision, same level.
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=30)
+
     def test_a_follower_finds_its_leader_as_its_follow_owner(self):
         # Live 14 Dec: buddy-world reports a follower's leader as world.owner,
         # never in nearbyPlayers; the members read no giver at all.

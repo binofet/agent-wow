@@ -881,6 +881,17 @@ local function self_level(context)
     local w=(context.observations.world or {}).self or {}
     return w.levelKnown==true and number(w.level) or 0
 end
+-- Which of this body's quests are complete. Collecting the last quest item
+-- completes a quest without changing the log revision, and a giver read
+-- before that offered no hand-in: the read is stale once this key changes.
+local function complete_key(log)
+    local n,sum,squares=0,0,0
+    for _,row in pairs(log or {}) do
+        local id=number(row.questId)
+        if id>0 and row.complete==true and not row.failed then n=n+1;sum=sum+id;squares=squares+id*id end
+    end
+    return tostring(n)..":"..tostring(sum)..":"..tostring(squares)
+end
 -- A party member reads givers only while its leader is in sight nearby, as a
 -- person does on the way past; when the leader moves on, it follows instead
 -- of staying behind to re-read givers. Solo bodies and the leader are free.
@@ -926,7 +937,7 @@ handlers.browse=function(context,frame)
     local function done(result)
         context.memory.browsed=context.memory.browsed or {}
         context.memory.browsed[tostring(frame.guid or frame.data.guid)]={revision=q.questLogRevision,
-            level=self_level(context),at=context.state.now}
+            level=self_level(context),complete=complete_key(log),at=context.state.now}
         tasks.pop(context,{status=result,taskKind="browse",data=frame.data})
     end
     if frame.stage=="offer" and frame.waiting then
@@ -941,7 +952,8 @@ handlers.browse=function(context,frame)
             if not out then return end
             if (context.memory.stack[#context.memory.stack] or {}).kind~="browse" then
                 context.memory.browsed=context.memory.browsed or {}
-                context.memory.browsed[tostring(frame.data.guid)]={revision=q.questLogRevision,level=self_level(context),at=context.state.now}
+                context.memory.browsed[tostring(frame.data.guid)]={revision=q.questLogRevision,level=self_level(context),
+                    complete=complete_key(log),at=context.state.now}
             end
             return out
         end
@@ -1153,9 +1165,11 @@ handlers.journal_sync=function(context,frame)
         for _,near in ipairs(q.nearby or {}) do
             local npc=near.creature or {}
             local seen=(context.memory.browsed or {})[tostring(npc.guid)]
-            -- A giver's offers change with this body's quest log or level, not with
-            -- time: re-reading on a timer kept members at givers while the leader left.
+            -- A giver's offers change with this body's quest log, level or completed
+            -- quests, not with time: re-reading on a timer kept members at givers
+            -- while the leader left.
             local stale=not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(context)
+                or seen.complete~=complete_key(log)
             local mark=marks and marks[tostring(npc.guid)]
             if marks and not (mark and GIVER_WANTED[mark.statusName]) then stale=false end
             if p and stale and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
