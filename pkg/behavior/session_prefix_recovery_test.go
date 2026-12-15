@@ -58,7 +58,7 @@ func TestFaultedReloadFullQueuePublishesOnlySafePrefixAndRetainsUnknown(t *testi
 	// Deterministically expire the cumulative window before replay, without
 	// spending any callback watchdog or expiring the caller. The old code passed
 	// this expired aggregate context into import/on_event and could not recover.
-	rev, err := s.reload(parent, source, before.Revision, func() { time.Sleep(sessionCatchupLimit + 20*time.Millisecond) })
+	rev, err := s.reload(parent, source, before.Revision, func() { time.Sleep(sessionCatchupLimit() + 20*time.Millisecond) })
 	after := s.Status()
 	if err != nil || rev != before.Revision || after.SessionID != before.SessionID || after.Epoch != before.Epoch+1 || after.Fault != "" || after.Cursor != 4 || after.Buffered != 255 || after.Pending != 2 || s.clockStart != startClock {
 		t.Fatal("safe prefix not published", after, err)
@@ -134,7 +134,7 @@ func TestHealthyReloadRetainsAtomicCatchupDeadline(t *testing.T) {
 	old := sessionDecide(t, s)
 	sessionEnqueue(t, s, 2, sessionObservation("queued"))
 	before, _ := s.State(context.Background())
-	_, err := s.reload(context.Background(), sessionPolicyV1+"\n-- healthy replacement", s.Status().Revision, func() { time.Sleep(sessionCatchupLimit + 20*time.Millisecond) })
+	_, err := s.reload(context.Background(), sessionPolicyV1+"\n-- healthy replacement", s.Status().Revision, func() { time.Sleep(sessionCatchupLimit() + 20*time.Millisecond) })
 	after, _ := s.State(context.Background())
 	if !errors.Is(err, context.DeadlineExceeded) || after.Status.Revision != before.Status.Revision || after.Status.Cursor != before.Status.Cursor || after.Status.Buffered != before.Status.Buffered || after.Status.Fault != "" || !reflect.DeepEqual(before.Checkpoint, after.Checkpoint) {
 		t.Fatal("healthy reload partially published", after, err)
