@@ -82,6 +82,14 @@ class OffscreenRecorderTest(unittest.TestCase):
         self.assertEqual(env["WB_GPU_CAPTURE_STOP_FILE"], str(self.root / ".gpu-stop"))
         self.assertEqual(env["PROTON_USE_WOW64"], "1")
 
+    def test_encoder_bitrate_reaches_the_capture_layer_only_when_set(self):
+        gpu = GpuCapture(self.root, self.package, "Nvenc", "ffmpeg")
+        with patch.dict(os.environ, {"WB_GPU_CAPTURE_BITRATE": "900000"}):
+            self.assertEqual(gpu.renderer_environment({}, self.video)["WB_GPU_CAPTURE_BITRATE"], "900000")
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("WB_GPU_CAPTURE_BITRATE", None)
+            self.assertNotIn("WB_GPU_CAPTURE_BITRATE", gpu.renderer_environment({}, self.video))
+
     def test_unqualified_rate_geometry_scaling_and_device_are_refused(self):
         args = SimpleNamespace(render_backend="dxvk", render_device=DEVICE)
         validate_video(self.video, args)
