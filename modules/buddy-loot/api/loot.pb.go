@@ -376,8 +376,10 @@ type State struct {
 	SessionId             string         `protobuf:"bytes,19,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	InventoryPaused       bool           `protobuf:"varint,20,opt,name=inventory_paused,json=inventoryPaused,proto3" json:"inventory_paused,omitempty"`
 	CapacityPause         *CapacityPause `protobuf:"bytes,21,opt,name=capacity_pause,json=capacityPause,proto3" json:"capacity_pause,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	// New releases Lua pressed for a source whose earlier release went unanswered.
+	NewReleasesPressed uint64 `protobuf:"varint,22,opt,name=new_releases_pressed,json=newReleasesPressed,proto3" json:"new_releases_pressed,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *State) Reset() {
@@ -555,6 +557,13 @@ func (x *State) GetCapacityPause() *CapacityPause {
 		return x.CapacityPause
 	}
 	return nil
+}
+
+func (x *State) GetNewReleasesPressed() uint64 {
+	if x != nil {
+		return x.NewReleasesPressed
+	}
+	return 0
 }
 
 // Recorded capacity refusal for one retained container operation. This is
@@ -1038,6 +1047,8 @@ func (x *OpenGatherRequest) GetApproach() bool {
 	return false
 }
 
+// press_new_release writes one new CMSG_LOOT_RELEASE for the source whose
+// earlier release went unanswered; each call is a distinct press.
 type CloseCorpseRequest struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	SessionId         string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
@@ -1045,6 +1056,7 @@ type CloseCorpseRequest struct {
 	CorpseGuid        uint64                 `protobuf:"varint,3,opt,name=corpse_guid,json=corpseGuid,proto3" json:"corpse_guid,omitempty"`
 	RetireUnconfirmed bool                   `protobuf:"varint,4,opt,name=retire_unconfirmed,json=retireUnconfirmed,proto3" json:"retire_unconfirmed,omitempty"`
 	SourceGuid        uint64                 `protobuf:"varint,5,opt,name=source_guid,json=sourceGuid,proto3" json:"source_guid,omitempty"`
+	PressNewRelease   bool                   `protobuf:"varint,6,opt,name=press_new_release,json=pressNewRelease,proto3" json:"press_new_release,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -1112,6 +1124,13 @@ func (x *CloseCorpseRequest) GetSourceGuid() uint64 {
 		return x.SourceGuid
 	}
 	return 0
+}
+
+func (x *CloseCorpseRequest) GetPressNewRelease() bool {
+	if x != nil {
+		return x.PressNewRelease
+	}
+	return false
 }
 
 type CorpseOperation struct {
@@ -2255,7 +2274,7 @@ const file_modules_buddy_loot_loot_proto_rawDesc = "" +
 	"\x1bbaseline_quest_log_revision\x18\r \x01(\x04R\x18baselineQuestLogRevision\x12=\n" +
 	"\x1bobserved_quest_log_revision\x18\x0e \x01(\x04R\x18observedQuestLogRevision\x12=\n" +
 	"\x1bown_quest_complete_observed\x18\x0f \x01(\bR\x18ownQuestCompleteObserved\x12\x16\n" +
-	"\x06reason\x18\x10 \x01(\tR\x06reason\"\xe6\a\n" +
+	"\x06reason\x18\x10 \x01(\tR\x06reason\"\x98\b\n" +
 	"\x05State\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x14\n" +
 	"\x05phase\x18\x02 \x01(\tR\x05phase\x12\x16\n" +
@@ -2280,7 +2299,8 @@ const file_modules_buddy_loot_loot_proto_rawDesc = "" +
 	"\n" +
 	"session_id\x18\x13 \x01(\tR\tsessionId\x12)\n" +
 	"\x10inventory_paused\x18\x14 \x01(\bR\x0finventoryPaused\x12K\n" +
-	"\x0ecapacity_pause\x18\x15 \x01(\v2$.warcraftbuddy.loot.v1.CapacityPauseR\rcapacityPause\"\x9d\x01\n" +
+	"\x0ecapacity_pause\x18\x15 \x01(\v2$.warcraftbuddy.loot.v1.CapacityPauseR\rcapacityPause\x120\n" +
+	"\x14new_releases_pressed\x18\x16 \x01(\x04R\x12newReleasesPressed\"\x9d\x01\n" +
 	"\rCapacityPause\x12\x1f\n" +
 	"\vsource_guid\x18\x01 \x01(\x04R\n" +
 	"sourceGuid\x12\x1b\n" +
@@ -2338,7 +2358,7 @@ const file_modules_buddy_loot_loot_proto_rawDesc = "" +
 	" \x01(\x04R\x16expectedObjectRevision\x12>\n" +
 	"\x1bexpected_inventory_revision\x18\v \x01(\x04R\x19expectedInventoryRevision\x12=\n" +
 	"\x1bexpected_quest_log_revision\x18\f \x01(\x04R\x18expectedQuestLogRevision\x12\x1a\n" +
-	"\bapproach\x18\r \x01(\bR\bapproach\"\xc1\x01\n" +
+	"\bapproach\x18\r \x01(\bR\bapproach\"\xed\x01\n" +
 	"\x12CloseCorpseRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -2347,7 +2367,8 @@ const file_modules_buddy_loot_loot_proto_rawDesc = "" +
 	"corpseGuid\x12-\n" +
 	"\x12retire_unconfirmed\x18\x04 \x01(\bR\x11retireUnconfirmed\x12\x1f\n" +
 	"\vsource_guid\x18\x05 \x01(\x04R\n" +
-	"sourceGuid\"\xc8\x03\n" +
+	"sourceGuid\x12*\n" +
+	"\x11press_new_release\x18\x06 \x01(\bR\x0fpressNewRelease\"\xc8\x03\n" +
 	"\x0fCorpseOperation\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +

@@ -27,6 +27,33 @@ type gossipTracker struct {
 	scope               *modv1.TransportScope
 	npcPositionRevision uint64
 	conversation        bool
+	// ambiguousNpc is an NPC an unresolved superseded press possibly reached:
+	// its next menu or close cannot be told apart from the new press's answer.
+	ambiguousNpc uint64
+}
+
+const maxSupersededGossip = 16
+
+// supersedeUnresolvedLocked ends an unresolved press's custody when Lua makes a
+// new distinct press. Its write facts stay on its own record; nothing about its
+// outcome is guessed, and it is never replayed.
+func (g *gossipTracker) supersedeUnresolvedLocked(next uint64) {
+	op := g.state.Operation
+	if !op.GetPending() {
+		g.ambiguousNpc = 0
+		return
+	}
+	old := proto.Clone(op).(*actionsv1.GossipOperation)
+	old.Pending, old.Phase = false, "superseded_unresolved"
+	g.state.SupersededOperations = append(g.state.SupersededOperations, old)
+	if n := len(g.state.SupersededOperations); n > maxSupersededGossip {
+		g.state.SupersededOperations = g.state.SupersededOperations[n-maxSupersededGossip:]
+	}
+	g.state.SupersededUnresolved++
+	g.ambiguousNpc = 0
+	if old.NpcGuid == next && (old.TransportWritten || old.TransportUnknown) {
+		g.ambiguousNpc = next
+	}
 }
 
 func (s *Service) gossipViewLocked() *actionsv1.GossipObservationResponse {
@@ -51,8 +78,9 @@ func (s *Service) observeGossipLocked(p *modv1.WorldPacket) bool {
 	case opcode.SMSGLoginVerifyWorld, opcode.SMSGNewWorld, opcode.SMSGTransferPending:
 		g.conversation = false
 		g.state.Menu = nil
+		g.ambiguousNpc = 0
 		op := g.state.Operation
-		if op.GetPending() && op.TransportWritten && p.Opcode != opcode.SMSGTransferPending && validEncounterWorldEntry(p.Payload) &&
+		if op.GetPending() && (op.TransportWritten || op.TransportUnknown) && p.Opcode != opcode.SMSGTransferPending && validEncounterWorldEntry(p.Payload) &&
 			s.encounterVisit.bound && op.VisitId != s.encounterVisit.revision {
 			op.Pending, op.Phase = false, "visit_ended_without_response"
 		}
@@ -91,6 +119,8 @@ func (s *Service) observeGossipLocked(p *modv1.WorldPacket) bool {
 		// transition after a known write; never settle an ambiguous transport.
 		if current && scoped && g.conversation && g.request == r && op.Pending && op.TransportWritten {
 			op.Pending, op.Phase, op.ResponseSequence = false, "menu_closed", g.state.MenuSequence
+			op.CorrelationAmbiguous = g.ambiguousNpc == op.NpcGuid
+			g.ambiguousNpc = 0
 		}
 		g.conversation = false
 		return true
@@ -120,6 +150,8 @@ func (s *Service) observeGossipLocked(p *modv1.WorldPacket) bool {
 	}
 	if g.request == r && op.Pending && op.TransportWritten {
 		op.Pending, op.ResponseSequence = false, v.Sequence
+		op.CorrelationAmbiguous = g.ambiguousNpc != 0 && g.ambiguousNpc == m.GUID
+		g.ambiguousNpc = 0
 		if m.GUID == op.NpcGuid {
 			op.Phase = "menu_observed"
 		} else {
@@ -222,9 +254,6 @@ func (s *Service) GossipInteract(ctx context.Context, request *actionsv1.GossipR
 		}
 		return nil, status.Error(codes.Aborted, "gossip operation revision changed")
 	}
-	if g.state.Operation.GetPending() {
-		return nil, status.Error(codes.FailedPrecondition, "previous NPC interaction remains unresolved")
-	}
 	if g.state.Revision == math.MaxUint64 || g.state.MenuSequence == math.MaxUint64 {
 		return nil, status.Error(codes.ResourceExhausted, "gossip sequence exhausted")
 	}
@@ -276,6 +305,7 @@ func (s *Service) GossipInteract(ctx context.Context, request *actionsv1.GossipR
 	}
 	call, cancel := context.WithTimeout(modcb.WithGossipWindow(ctx, n, g.state.MenuSequence), s.interactionUntil.Sub(now))
 	defer cancel()
+	g.supersedeUnresolvedLocked(r.NpcGuid)
 	g.state.Revision++
 	op := &actionsv1.GossipOperation{Revision: g.state.Revision, VisitId: r.VisitId, NpcGuid: r.NpcGuid, Phase: "awaiting_menu", Pending: true}
 	if r.Selection != nil {
