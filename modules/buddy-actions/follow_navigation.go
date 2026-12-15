@@ -101,7 +101,7 @@ func missingFormationEndpoint(err error) bool {
 func (s *Service) formationNavigationPath(ctx context.Context, target position, stop float64, ownerFallback ...position) ([]position, position, float64, bool, error) {
 	path, err := s.mapNavigationPath(ctx, s.navDataDir, s.posMap, s.pos, target)
 	validate := func(path []position, candidate position, alternate bool) (position, float64, bool) {
-		if len(path) > 256 || !followAtTarget(path[len(path)-1], candidate, stop) {
+		if len(path) > buddynav.MaxSampledPoints || !followAtTarget(path[len(path)-1], candidate, stop) {
 			return position{}, 0, false
 		}
 		arrival := path[len(path)-1]

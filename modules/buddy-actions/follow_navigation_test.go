@@ -3,6 +3,7 @@ package buddyactions
 import (
 	"context"
 	"errors"
+	"github.com/agent-wow/agent-wow/pkg/buddynav"
 	"math"
 	"strings"
 	"testing"
@@ -215,7 +216,7 @@ func TestFollowNavigationRejectsEndpointOutsideSlotAndOversizedRoute(t *testing.
 			s, f, _, target := followNavRig(t)
 			s.planPath = func(_ context.Context, _ string, from, to position) ([]position, error) {
 				if oversized {
-					path := make([]position, 257)
+					path := make([]position, buddynav.MaxSampledPoints+1)
 					for i := range path {
 						path[i] = from
 					}
