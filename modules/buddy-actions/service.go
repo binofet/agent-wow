@@ -147,6 +147,8 @@ type Service struct {
 	serverSpellReady, serverCategoryReady      map[uint32]time.Time
 	supportOp                                  *supportAttempt
 	meleeOp                                    *meleeAttempt
+	meleePresses                               []*meleeAttempt
+	meleePressAmbiguousResults                 uint64
 	openMeleeWithdrawals                       map[uint64]*actionsv1.MeleeWithdrawal
 	encounterSwing                             encounterMeleeSwing
 	meleeAcknowledgedVisit                     uint64
@@ -292,6 +294,7 @@ func (s *Service) stateLocked() *actionsv1.State {
 	if s.meleeOp != nil {
 		out.LastMeleeOperation = proto.Clone(&s.meleeOp.view).(*actionsv1.MeleeOperation)
 	}
+	s.meleePressStateLocked(out)
 	out.BuffReason = s.state.BuffReason
 	if s.buffOp != nil {
 		out.LastBuff = proto.Clone(&s.buffOp.view).(*actionsv1.BuffOperation)
@@ -1838,9 +1841,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 	if op := s.buffOp; op != nil && op.policySpellToken != "" {
 		defer op.reportPolicySpellEffect(ctx)
 	}
-	if op := s.meleeOp; op != nil && op.token != "" {
-		defer op.reportPolicyMeleeEffect(ctx)
-	}
+	defer s.reportMeleePressesLocked(ctx)
 	if s.dungeonTraceEnabled() {
 		s.traceOwnerPacket(packet.Opcode, packet.Payload, s.now())
 	}
