@@ -766,7 +766,10 @@ function M.quest_objective(context, frame)
         return tasks.await(context, "quest_child_deferred")
     end
     context.memory.serial = context.memory.serial + 1
-    frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial)
+    -- The serial restarts with a fresh runner, and the attached policy keeps
+    -- retired lead ids: the wall-clock second keeps a new lead's id new.
+    frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial) .. ":"
+        .. tostring(math.floor(number(state.now)))
     frame.sentAt, frame.canceled = number(state.now), nil
     local _, wait = tasks.call(context, frame, "session.send_event", {kind="command", value={
         task="lead_objective", id=frame.leadId, sessionId=state.body.sessionId, selfGuid=state.body.selfGuid,

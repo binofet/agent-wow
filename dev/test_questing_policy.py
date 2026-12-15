@@ -433,6 +433,19 @@ class QuestingTests(unittest.TestCase):
             cancels = [e for e in self.rpc.events if e['value']['task'] == 'cancel_task']
             self.assertGreaterEqual(len(cancels), 1)
 
+    def test_a_fresh_runner_never_reuses_an_earlier_runners_lead_id(self):
+        # Live 14 Dec: a restarted runner sent quest:7:2 again; the attached
+        # policy had retired that id and never reported on the new lead.
+        ids = []
+        for folder in ('first', 'second'):
+            self.rpc.pose.update(x=10, y=0, z=5)  # Same start: the same calls, so the same serial.
+            with host.Store(self.folder / folder) as store:
+                runner = self.runner(store)
+                self.until(runner, lambda: len(self.rpc.events) > len(ids))
+                ids.append(self.rpc.events[-1]['value']['id'])
+            time.sleep(1.1)
+        self.assertNotEqual(ids[0], ids[1])
+
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
