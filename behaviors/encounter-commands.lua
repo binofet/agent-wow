@@ -48,9 +48,26 @@ local boss_scripts={
     -- east-west line along y~547 between x~-53 and x~86 (about 2.5 minutes a
     -- loop). Wait at the ramp and pull at the east apex nearest it, so the fight
     -- happens at the ramp instead of chasing her across the courtyard.
+    -- escortEntries: creatures that walk with the boss, so a leader plan that
+    -- meets one of them hands off to this same script.
     dmw_illyanna={mapId=429,entry=11488,apex={x=80,y=546.5},triggerYards=10,maxPositionAgeMs=2500,
-        waitAnchor={x=90,y=500,z=28.6},anchorYards=12},
+        waitAnchor={x=90,y=500,z=28.6},anchorYards=12,escortEntries={14308}},
 }
+-- The registered script for a creature entry on a map, if any: the leader's
+-- clear_area plan starts it as a child step when its next objective is one.
+local function boss_script_for(entry,mapId)
+    local found
+    for name,def in pairs(boss_scripts) do
+        local hit=def.mapId==mapId and def.entry==entry
+        for _,e in ipairs(not hit and def.escortEntries or {}) do if e==entry then hit=true end end
+        if hit and (not found or name<found) then found=name end
+    end
+    if found then
+        local def=boss_scripts[found]
+        return {name=found,mapId=def.mapId,entry=def.entry,waitAnchor=def.waitAnchor,anchorYards=def.anchorYards,
+            anchorFloorYards=def.anchorFloorYards}
+    end
+end
 local function retire_pull(phase)
     if state.pull then
         state.pull.phase=phase
@@ -2774,6 +2791,7 @@ end
 return {on_event=on_event, export_state=export_state, import_state=import_state, banish_aura=banish_aura, commit_banish=commit_banish, body_input=body_input, objective_status=objective_status, objective_opening=objective_opening,objective_authorized=objective_authorized,patrol_first=patrol_first,patrol_area=patrol_area,
         engage_status=engage_status,
         boss_script_status=function() return boss_script_status(state.bossScript) end,
+        boss_script_for=boss_script_for,
         explicit_control=function(proposed) return proposed~=nil and proposed==explicit_control_proposal end,
         lyceum_push=lyceum_push, pack_cast_available=pack_cast_available, commit_pack_cast=commit_pack_cast,
         queue_intent=queue_intent, control_action=control_action, ranged_stance=ranged_stance, ranged_options=ranged_options, ranged_travel_safe=ranged_travel_safe,ranged_filter=ranged_filter, ranged_finish=ranged_finish, cloud_point_step=cloud_point_step, movement_point_owner=movement_point_owner}
