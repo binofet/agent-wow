@@ -121,6 +121,7 @@ type Service struct {
 	worldTransfer                worldTransferObservation
 	knockback                    *modv1.WorldPacket
 	knockbackControlRevision     uint64
+	partyMembers                 map[uint64]partyMemberLocation
 }
 
 func NewService(selfGUID uint64) *Service {
@@ -255,6 +256,9 @@ func (s *Service) Snapshot(ctx context.Context, request *worldv1.SnapshotRequest
 // requested_only snapshot beyond its revision and counters.
 func (s *Service) appendRequestedLookups(r *worldv1.SnapshotResponse, request *worldv1.SnapshotRequest, guid uint64, creatureEntries, objectEntries []uint32, now time.Time) {
 	s.state.appendRequested(r, now, creatureEntries, objectEntries, request.GetCreatureFactionTemplate())
+	if request.GetIncludePartyMembers() {
+		r.PartyMembers = s.partyMembersSnapshot(now)
+	}
 	if request.GetIncludeGatheringObjects() {
 		s.state.appendGatheringObjects(r, now)
 	}
@@ -335,6 +339,7 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 			s.ignored++
 			return &emptypb.Empty{}, nil
 		}
+		s.observePartyMembers(packet, s.now())
 		retired := s.state.observePartyCorpseLife(packet)
 		// Third-party status can arrive on the same body motion revision.
 		// It supplies no new owner location or movement authority.

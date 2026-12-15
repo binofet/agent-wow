@@ -23,19 +23,24 @@ def goal(goal_id, params):
     The `completed` observation reports which target quests the server lists as
     already rewarded, so a fresh runner never hunts their givers again."""
     params = dict(params)
-    params.setdefault('queryCompletedQuests', True)
     targets = list(params.get('targetQuestIds') or [])[:64]
-    return dict(id=goal_id, kind='journal_sync', params=params,
+    # An empty filter would read the whole rewarded set every tick; a goal with
+    # no targets (autoQuests) learns availability from the givers' offers.
+    params.setdefault('queryCompletedQuests', bool(targets))
+    value = dict(id=goal_id, kind='journal_sync', params=params,
         allow=['buddy-actions.status', 'buddy-world.snapshot', 'buddy-quests.state', 'buddy-quests.discover',
                'buddy-quests.turn_in', 'buddy-quests.claim_reward', 'buddy-quests.offer', 'buddy-quests.accept',
                'buddy-quests.completed_quests', 'buddy-quests.query_completed_quests',
                'buddy-quests.journal', 'buddy-actions.acquire_interaction', 'buddy-actions.travel_to',
                'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
-               'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state'],
+               'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state',
+               'buddy-quests.query_quest_poi', 'buddy-quests.quest_poi', 'buddy-actions.ground_layers',
+               'buddy-trade.lookup_items', 'buddy-actions.acquire_movement', 'buddy-actions.release_movement'],
         observations=dict(
             world=dict(method='buddy-world.snapshot', params={}, select=['self', 'owner', 'nearbyPlayers']),
             actions=dict(method='buddy-actions.status', params={}, select=['sessionId', 'selfGuid', 'position',
-                'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason']),
+                'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason',
+                'movementOwner']),
             quests=dict(method='buddy-quests.state', params={}, select=['sessionId', 'questLogKnown', 'questLogRevision',
                 'questLog', 'nearby', 'turnInOffer', 'lastReward', 'offer', 'lastAcceptance', 'actionInFlight']),
             completed=dict(method='buddy-quests.completed_quests', params={'questIds': targets},
@@ -44,6 +49,8 @@ def goal(goal_id, params):
             party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
             encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
+    if not targets: del value['observations']['completed']
+    return value
 
 
 def main():
