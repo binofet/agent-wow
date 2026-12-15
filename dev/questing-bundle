@@ -18,10 +18,17 @@ def compose(behaviors=BEHAVIORS):
 
 
 def goal(goal_id, params):
-    """A task-runtime goal for one leader body. params holds expedition's keys plus objectives."""
+    """A task-runtime goal for one leader body. params holds expedition's keys plus objectives.
+
+    The `completed` observation reports which target quests the server lists as
+    already rewarded, so a fresh runner never hunts their givers again."""
+    params = dict(params)
+    params.setdefault('queryCompletedQuests', True)
+    targets = list(params.get('targetQuestIds') or [])[:64]
     return dict(id=goal_id, kind='journal_sync', params=params,
         allow=['buddy-actions.status', 'buddy-world.snapshot', 'buddy-quests.state', 'buddy-quests.discover',
                'buddy-quests.turn_in', 'buddy-quests.claim_reward', 'buddy-quests.offer', 'buddy-quests.accept',
+               'buddy-quests.completed_quests', 'buddy-quests.query_completed_quests',
                'buddy-quests.journal', 'buddy-actions.acquire_interaction', 'buddy-actions.travel_to',
                'buddy-actions.release_interaction', 'buddy-actions.plan_route_leg', 'buddy-party.state',
                'buddy-actions.encounter_observation', 'session.send_event', 'session.policy_state'],
@@ -31,6 +38,8 @@ def goal(goal_id, params):
                 'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason']),
             quests=dict(method='buddy-quests.state', params={}, select=['sessionId', 'questLogKnown', 'questLogRevision',
                 'questLog', 'nearby', 'turnInOffer', 'lastReward', 'offer', 'lastAcceptance', 'actionInFlight']),
+            completed=dict(method='buddy-quests.completed_quests', params={'questIds': targets},
+                select=['sessionId', 'summary', 'questIds']),
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
             party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
             encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId']),
