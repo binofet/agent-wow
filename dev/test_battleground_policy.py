@@ -833,6 +833,73 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=60., y=0., z=0.)]
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
 
+    # --- Grommash's peel brief (14 Dec): peel for our carrier, then the enemy healer ---
+    def test_an_enemy_attacking_our_carrier_peels_before_the_enemy_carrier_and_a_closer_enemy(self):
+        # Maiev's guide: peel for your own flag carrier before chasing theirs.
+        # An enemy focused on our carrier and near it is the top target -- ahead
+        # of the enemy flag carrier and ahead of a closer ordinary enemy.
+        self.rpc.players['98'] = body(98, x=10.)  # our flag carrier
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='202', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {
+            '201': body(201, x=15., selectedTargetGuid='98'),  # focused on our carrier, 5 yd from it
+            '202': body(202, x=20.),                           # the enemy flag carrier
+            '203': body(203, x=5.),                            # a closer, ordinary enemy
+        }
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+
+    def test_a_far_peel_does_not_pull_bodies_off_the_enemy_carrier(self):
+        # Peel is local: our carrier is attacked 120 yd away, the enemy carrier is
+        # 60 yd from us (out of casting range, so movement decides). A hunter keeps
+        # on the enemy carrier; so does an attacker, because it is not near our
+        # carrier either.
+        for role in ('hunter', 'attacker'):
+            with self.subTest(role=role):
+                self.setUp()
+                self.rpc.players['98'] = body(98, x=-120.)  # our flag carrier, far away
+                self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                                  dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+                self.rpc.hostile = {
+                    '201': body(201, x=60.),                               # the enemy flag carrier
+                    '202': body(202, x=-115., selectedTargetGuid='98'),    # attacking our carrier, far away
+                }
+                runner = self.runner(role=role)
+                for _ in range(3): self.tick(runner)
+                casts = self.rpc.did('cast_spell')
+                moves = self.rpc.did('travel_to')
+                self.assertTrue(casts or moves, role)
+                if casts: self.assertEqual(casts[0]['targets']['objectGuid'], '201', role)
+                for m in moves: self.assertGreater(m.get('x', 0.), 0., '%s walked toward the far peel' % role)
+
+    def test_a_hunter_near_our_attacked_carrier_still_hunts_the_enemy_carrier(self):
+        # Hunters never peel, even right next to our carrier.
+        self.rpc.players['98'] = body(98, x=5.)  # our flag carrier, next to us
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
+                          dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {
+            '201': body(201, x=20.),                            # the enemy flag carrier
+            '202': body(202, x=8., selectedTargetGuid='98'),    # attacking our carrier, closer
+        }
+        runner = self.runner(role='hunter')
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+
+    def test_an_enemy_healer_is_attacked_before_a_closer_non_healer(self):
+        # With no threat to our carrier, an enemy healer (classId in
+        # healerClasses) ranks above the other enemies: the priest goes down
+        # before a closer, weaker enemy warrior.
+        self.rpc.players['98'] = body(98, x=10.)  # our carrier, untargeted
+        self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)])]
+        self.rpc.hostile = {
+            '201': body(201, x=20., classId=5, classKnown=True),             # enemy priest
+            '202': body(202, x=5., classId=1, classKnown=True, health=300),  # closer, weaker warrior
+        }
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '201')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -96,13 +96,16 @@ func TestSharedQuestFullDetailsAndConfirmHaveDistinctAuthenticatedLayouts(t *tes
 			t.Fatal("accepted prefix", i)
 		}
 	}
-	for _, mode := range []string{"self", "divider", "sharable", "tail"} {
+	// Any player sharer other than self decodes; NPC/self dividers never do.
+	for _, mode := range []string{"self", "divider", "divider_creature", "sharable", "tail"} {
 		q := append([]byte(nil), p...)
 		switch mode {
 		case "self":
 			binary.LittleEndian.PutUint64(q, 3)
 		case "divider":
-			binary.LittleEndian.PutUint64(q[8:], 4)
+			binary.LittleEndian.PutUint64(q[8:], 1)
+		case "divider_creature":
+			binary.LittleEndian.PutUint64(q[8:], npcGUID)
 		case "sharable":
 			r := reader{data: q[20:]}
 			r.text(512)
@@ -118,16 +121,16 @@ func TestSharedQuestFullDetailsAndConfirmHaveDistinctAuthenticatedLayouts(t *tes
 		}
 	}
 	p = sharedConfirm(7, 3)
-	if o, err := decodeSharedConfirm(p); err != nil || o.Kind != questsv1.SharedQuestKind_PARTY_CONFIRM || o.Quest.QuestId != 7 {
+	if o, err := decodeSharedConfirm(p, 1); err != nil || o.Kind != questsv1.SharedQuestKind_PARTY_CONFIRM || o.Quest.QuestId != 7 {
 		t.Fatal(o, err)
 	}
 	for i := range len(p) {
-		if _, err := decodeSharedConfirm(p[:i]); err == nil {
+		if _, err := decodeSharedConfirm(p[:i], 1); err == nil {
 			t.Fatal("accepted confirm prefix", i)
 		}
 	}
-	if _, err := decodeSharedConfirm(sharedConfirm(7, 4)); err == nil {
-		t.Fatal("accepted foreign confirmer")
+	if _, err := decodeSharedConfirm(sharedConfirm(7, 1), 1); err == nil {
+		t.Fatal("accepted self as confirmer")
 	}
 }
 
@@ -156,7 +159,7 @@ func TestSharedQuestAcceptsOnlyNewOwnLogInsertionAndUsesNormalGoldenPacket(t *te
 }
 
 func TestSharedQuestRequiresCorrectPartySessionAndFreshSource(t *testing.T) {
-	for _, mode := range []string{"request_session", "sequence", "quest", "sender", "party_session", "unknown_group", "not_grouped", "missing_owner", "owner_name", "offline_owner", "missing_self", "offline_self", "duplicate_guid", "wrong_self_flag", "dead", "unknown_log", "full_partial_log", "source_changed", "party_changed"} {
+	for _, mode := range []string{"request_session", "sequence", "quest", "sender", "party_session", "unknown_group", "not_grouped", "missing_owner", "missing_self", "offline_self", "duplicate_guid", "wrong_self_flag", "dead", "unknown_log", "full_partial_log", "source_changed", "party_changed"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, r := sharedRig(t, false)
 			switch mode {
@@ -176,10 +179,6 @@ func TestSharedQuestRequiresCorrectPartySessionAndFreshSource(t *testing.T) {
 				f.party.Group.InGroup = false
 			case "missing_owner":
 				f.party.Group.Members = f.party.Group.Members[:1]
-			case "owner_name":
-				f.party.Group.Members[1].Name = "Other"
-			case "offline_owner":
-				f.party.Group.Members[1].Online = false
 			case "missing_self":
 				f.party.Group.Members[0].Guid = 4
 				f.party.Group.Members[0].Self = false
@@ -204,7 +203,7 @@ func TestSharedQuestRequiresCorrectPartySessionAndFreshSource(t *testing.T) {
 			case "party_changed":
 				f.onParty = func(n int) {
 					if n == 2 {
-						f.party.Group.Members[1].Online = false
+						f.party.Group.InGroup = false // The owner identity alone no longer depends on its roster row.
 					}
 				}
 			}
