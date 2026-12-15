@@ -25,3 +25,6 @@ packets:
   SMSG_ITEM_QUERY_SINGLE_RESPONSE: /warcraftbuddy.trade.v1.BuddyTrade/OnPacket
 lifecycle:
   before_logout: /warcraftbuddy.trade.v1.BuddyTrade/BeforeLogout
+
+script_api:
+  lookup_items: {effect: query}

@@ -77,6 +77,11 @@ message StateResponse {
   SharedQuestAcceptance last_shared_acceptance = 16;
   bool shared_quests_enabled = 17;
   ExplorationReceipt last_exploration = 18;
+  // Bounded (newest last, at most 8) receipts of this body's own share_quest
+  // presses. Each press keeps its own receipt; none is overwritten.
+  repeated QuestShareReceipt quest_shares = 19;
+  // MSG_QUEST_PUSH_RESULT frames received before any share_quest write.
+  uint64 unattributed_push_results = 20;
 }
 // Fixed client area triggers: Fargodeep quest62/88 and Jasperlode quest76/87.
 // Callers select neither a raw trigger nor coordinates.
@@ -126,12 +131,60 @@ message SharedQuestAcceptance {
   uint64 confirmed_log_revision = 8;
   string failure = 9;
   uint32 server_reason = 10;
+  // Where the accepted share came from, checked against the current same-
+  // session party at acceptance time. At least one of these is true for any
+  // share AcceptShared answered; the decision to accept stays with Lua.
+  bool sharer_is_owner = 11;
+  bool sharer_party_member = 12;
 }
 message SharedQuestRequest {
   string session_id = 1;
   uint64 share_sequence = 2;
   uint64 sharer_guid = 3;
   uint32 quest_id = 4;
+}
+// share_quest: one CMSG_PUSHQUESTTOPARTY press for a quest in this body's own
+// log. request_id identifies this press; a new press needs a new request_id.
+message ShareQuestRequest {
+  string session_id = 1;
+  string request_id = 2;
+  uint32 quest_id = 3;
+  // The caller's observed own-log revision; a changed log is refused.
+  uint64 quest_log_revision = 4;
+}
+// One server MSG_QUEST_PUSH_RESULT frame received by this sharer:
+// [uint64 member GUID][uint8 AzerothCore QuestShareMessages].
+message QuestPushResult {
+  uint64 member_guid = 1;
+  uint32 result_code = 2;
+  // QUEST_PARTY_MSG_* name, or QUEST_PARTY_MSG_UNKNOWN_<code>.
+  string result_name = 3;
+}
+message QuestShareReceipt {
+  string request_id = 1;
+  // Local press order within this body's session.
+  uint64 share_sequence = 2;
+  uint32 quest_id = 3;
+  uint64 quest_log_revision = 4;
+  bool transport_written = 5;
+  // The write returned an error; whether the server received it is unknown.
+  bool write_unconfirmed = 6;
+  string failure = 7;
+  // Results received after this press's write began and before any later
+  // share_quest write began, in arrival order (at most 64). The server frame
+  // carries no quest ID, so a late answer to an earlier press (e.g. a member's
+  // ACCEPT/DECLINE) lands on whichever press was latest when it arrived.
+  repeated QuestPushResult results = 8;
+  uint64 results_dropped = 9;
+  // A later share_quest write began; no further results attach here.
+  bool superseded = 10;
+}
+message ShareQuestResult {
+  bool transport_written = 1;
+  // At least one MSG_QUEST_PUSH_RESULT arrived during the bounded wait.
+  bool server_response_received = 2;
+  QuestShareReceipt receipt = 3;
+  StateResponse state = 4;
 }
 message QuestObjective {
   string kind = 1;
@@ -270,5 +323,6 @@ service BuddyQuests {
   rpc TurnIn(TurnInRequest) returns (OperationResult);
   rpc ClaimReward(RewardRequest) returns (OperationResult);
   rpc Explore(ExploreRequest) returns (OperationResult);
+  rpc ShareQuest(ShareQuestRequest) returns (ShareQuestResult);
   rpc OnPacket(agentwow.module.v1.WorldPacket) returns (google.protobuf.Empty);
 }

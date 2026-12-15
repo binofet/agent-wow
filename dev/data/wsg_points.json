@@ -13,6 +13,7 @@
       "enemyFlagDropped": 179786,
       "enemyFlagStand": 179831,
       "ownFlagDropped": 179785,
+      "ownFlagState": 2338,
       "spiritGuide": 13116
     },
     "horde": {
@@ -24,10 +25,18 @@
       "enemyFlagDropped": 179785,
       "enemyFlagStand": 179830,
       "ownFlagDropped": 179786,
+      "ownFlagState": 2339,
       "spiritGuide": 13117
     }
   },
   "mapId": 489,
+  "match": {
+    "meleeClasses": ["warrior", "rogue", "paladin"],
+    "meleeChaseYards": 10,
+    "returners": 2,
+    "raidGroup": 3,
+    "gatherSeconds": 20
+  },
   "rallyPoint": {
     "x": 1227.0,
     "y": 1476.0,

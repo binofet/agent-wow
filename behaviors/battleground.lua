@@ -26,6 +26,8 @@ local M = {tuning = {
     healCarrierBelow = 0.9,     -- keep our flag carrier healed under this health fraction
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
+    peelYards = 40,             -- an enemy focused on our flag carrier this near the carrier is the peel target
+    healerClasses = {5, 7, 11}, -- enemy classIds ranked above other enemies at equal reach (priest, shaman, druid)
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
                  leave = "buddy-battleground.leave"}
@@ -78,6 +80,15 @@ local function sorted_keys(map)
         keys[at] = key
     end
     return keys
+end
+-- True when v is one of the ids in a list; a nil or non-number v matches nothing.
+local function in_ids(ids, v)
+    local n = num(v)
+    if not n then return false end
+    for _, id in ipairs(type(ids) == "table" and ids or {}) do
+        if num(id) == n then return true end
+    end
+    return false
 end
 -- The first listed spell that is observed ready and reaches this distance.
 local function pick_spell(enc, ids, distance)
@@ -166,23 +177,48 @@ local function choose_heal(enc, me, p, t)
     return best
 end
 
--- The enemy flag carrier first, then the weakest enemy this body can reach.
-local function choose_enemy(enc, me, p, carriers)
+-- Target ranking (Grommash's peel brief, 14 Dec): an enemy whose target is our
+-- flag carrier and that stands within peelYards of it peels first -- protect the
+-- run home before chasing theirs (Maiev). Peel is local: only a body itself
+-- within peelYards of our carrier peels, and hunters never do (they are our
+-- carrier killers), so a peel far away never pulls bodies off the enemy carrier.
+-- Then the enemy flag carrier (killing it returns our flag). Then an enemy healer
+-- (classId in healerClasses), deliberately above any other enemy whatever its
+-- distance (aggression: healers die first). Then the rest, weakest first.
+local function choose_enemy(enc, me, p, carriers, t)
+    local ourCarrierGuid, ourCarrier
+    for _, guid in ipairs(sorted_keys(type(enc.players) == "table" and enc.players or {})) do
+        if living(enc.players[guid]) and carriers[guid] == true then
+            ourCarrierGuid, ourCarrier = guid, enc.players[guid]
+            break
+        end
+    end
+    local peelYards = num(p.peelYards, t.peelYards)
+    local mayPeel = ourCarrier ~= nil and p.role ~= "hunter" and (range(me, ourCarrier) or math.huge) <= peelYards
+    local healerClasses = type(p.healerClasses) == "table" and p.healerClasses or t.healerClasses
     local best, nearest
     for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
         local enemy = enc.hostilePlayers[guid]
         local distance = living(enemy) and range(me, enemy)
         if distance then
-            -- An enemy flag carrier is the one worth closing on, however far: killing it returns our flag.
             local carrier = carriers[guid] == true
-            if not nearest or (carrier and not nearest.carrier) or (carrier == nearest.carrier and distance < nearest.distance) then
-                nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier}
+            -- Peel: this enemy is focused on our carrier and stands near it.
+            local peel = false
+            if mayPeel and enemy.selectedTargetGuid ~= nil
+                    and tostring(enemy.selectedTargetGuid) == tostring(ourCarrierGuid) then
+                local toCarrier = range(enemy, ourCarrier)
+                if toCarrier and toCarrier <= peelYards then peel = true end
+            end
+            -- Tier: 0 peel, 1 enemy carrier, 2 healer, 3 the rest.
+            local tier = peel and 0 or carrier and 1 or in_ids(healerClasses, enemy.classId) and 2 or 3
+            if not nearest or tier < nearest.tier or (tier == nearest.tier and distance < nearest.distance) then
+                nearest = {guid = guid, unit = enemy, distance = distance, carrier = carrier, tier = tier}
             end
             local spell = pick_offense_spell(enc, p, guid, distance)
             if spell then
-                local score = (carriers[guid] and 0 or 10) + (fraction(enemy) or 1)
+                local score = tier * 10 + (fraction(enemy) or 1)
                 if not best or score < best.score then
-                    best = {guid = guid, spell = spell, score = score, carrier = carriers[guid] == true}
+                    best = {guid = guid, spell = spell, score = score, carrier = carrier}
                 end
             end
         end
@@ -567,7 +603,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         local heal = choose_class_action(enc, me, p, t, carriers, d, now) or choose_heal(enc, me, p, t)
         if heal then return cast(heal.spell, heal.guid, heal.phase or (heal.focused and heal.focused > 0 and "healing_focused_ally" or "healing_ally")) end
         local enemy
-        enemy, nearest = choose_enemy(enc, me, p, carriers)
+        enemy, nearest = choose_enemy(enc, me, p, carriers, t)
         -- A melee body starts its auto-attack before spending abilities.
         local swinging = melee_state(context, d, now, p)
         if enemy and not flagNear and (p.melee ~= true or swinging) then
