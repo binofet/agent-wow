@@ -82,7 +82,7 @@ func TestPatrolLiveTraceStaleMoverDoesNotVetoNewPull(t *testing.T) {
 		} else if !tracked {
 			t.Fatal("observed stale target lost its track", mode, memory)
 		}
-		if row["revision"] != "14"|| row["atMs"] != float64(327529) || row["continuous"] != false {
+		if row["revision"] != "14" || row["atMs"] != float64(327529) || row["continuous"] != false {
 			t.Fatal("retired risk erased the revision floor or repaired its gap", row)
 		}
 	}
