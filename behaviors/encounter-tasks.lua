@@ -1962,7 +1962,11 @@ end
 -- Who is not ready: away from the anchor, dead, fighting or not rested.
 local function plan_unready(plan,obs)
     local group=(obs.party or {}).group or {}
-    if group.known~=true or group.inGroup~=true or group.leaderGuid~=obs.selfGuid then return "not_party_leader" end
+    -- An unknown group (the observation was unavailable this tick) is not a
+    -- fact about leadership: wait for the next one (DMW 15 Dec 12:17, load
+    -- ~160, two plans ended not_party_leader while Joel led the party).
+    if group.known~=true then return "party_unknown" end
+    if group.inGroup~=true or group.leaderGuid~=obs.selfGuid then return "not_party_leader" end
     for _,m in ipairs(group.members or {}) do
         local q=m.online~=false and (obs.players or {})[m.guid]
         if m.online~=false and (not q or q.present~=true) then return m.guid,"unobserved" end
@@ -2735,6 +2739,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.stage=="gather" then
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
+        if who=="party_unknown" then return wait("party_unknown") end
         plan.unready=who and {guid=who,reason=why} or nil
         -- A member who cannot reach an advanced anchor (a ledge the route
         -- planner refuses, say) is not waited for forever: after
