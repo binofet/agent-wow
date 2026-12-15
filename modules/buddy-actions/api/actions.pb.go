@@ -12339,15 +12339,16 @@ func (x *TargetMovementState) GetClearanceYards() float32 {
 }
 
 type EncounterSupport struct {
-	state           protoimpl.MessageState      `protogen:"open.v1"`
-	CasterInCombat  bool                        `protobuf:"varint,1,opt,name=caster_in_combat,json=casterInCombat,proto3" json:"caster_in_combat,omitempty"`
-	Resurrections   []*ResurrectionOption       `protobuf:"bytes,2,rep,name=resurrections,proto3" json:"resurrections,omitempty"`
-	Interrupts      []*InterruptOption          `protobuf:"bytes,3,rep,name=interrupts,proto3" json:"interrupts,omitempty"`
-	PlayerAuras     []*PlayerAuras              `protobuf:"bytes,4,rep,name=player_auras,json=playerAuras,proto3" json:"player_auras,omitempty"`
-	AuraSpells      map[uint32]*EncounterSpell  `protobuf:"bytes,5,rep,name=aura_spells,json=auraSpells,proto3" json:"aura_spells,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	ControlRecovery *ControlRecoveryObservation `protobuf:"bytes,6,opt,name=control_recovery,json=controlRecovery,proto3" json:"control_recovery,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state            protoimpl.MessageState      `protogen:"open.v1"`
+	CasterInCombat   bool                        `protobuf:"varint,1,opt,name=caster_in_combat,json=casterInCombat,proto3" json:"caster_in_combat,omitempty"`
+	Resurrections    []*ResurrectionOption       `protobuf:"bytes,2,rep,name=resurrections,proto3" json:"resurrections,omitempty"`
+	Interrupts       []*InterruptOption          `protobuf:"bytes,3,rep,name=interrupts,proto3" json:"interrupts,omitempty"`
+	PlayerAuras      []*PlayerAuras              `protobuf:"bytes,4,rep,name=player_auras,json=playerAuras,proto3" json:"player_auras,omitempty"`
+	AuraSpells       map[uint32]*EncounterSpell  `protobuf:"bytes,5,rep,name=aura_spells,json=auraSpells,proto3" json:"aura_spells,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	ControlRecovery  *ControlRecoveryObservation `protobuf:"bytes,6,opt,name=control_recovery,json=controlRecovery,proto3" json:"control_recovery,omitempty"`
+	EquippedUseItems []*EquippedUseItem          `protobuf:"bytes,7,rep,name=equipped_use_items,json=equippedUseItems,proto3" json:"equipped_use_items,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *EncounterSupport) Reset() {
@@ -12422,16 +12423,22 @@ func (x *EncounterSupport) GetControlRecovery() *ControlRecoveryObservation {
 	return nil
 }
 
-// Enumerated mechanical choices, not a selected fear-break policy.
+func (x *EncounterSupport) GetEquippedUseItems() []*EquippedUseItem {
+	if x != nil {
+		return x.EquippedUseItems
+	}
+	return nil
+}
+
+// Observed loss-of-control facts. Lua selects any break (class-registry
+// control_break); nothing here lists, ranks or readies a break.
 type ControlRecoveryObservation struct {
-	state                  protoimpl.MessageState `protogen:"open.v1"`
-	FleeingKnown           bool                   `protobuf:"varint,1,opt,name=fleeing_known,json=fleeingKnown,proto3" json:"fleeing_known,omitempty"`
-	Fleeing                bool                   `protobuf:"varint,2,opt,name=fleeing,proto3" json:"fleeing,omitempty"`
-	FearAuras              []*ObservedAura        `protobuf:"bytes,3,rep,name=fear_auras,json=fearAuras,proto3" json:"fear_auras,omitempty"`
-	Options                []*ControlBreakOption  `protobuf:"bytes,4,rep,name=options,proto3" json:"options,omitempty"`
-	AttemptedAuraRevisions []uint64               `protobuf:"varint,5,rep,packed,name=attempted_aura_revisions,json=attemptedAuraRevisions,proto3" json:"attempted_aura_revisions,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FleeingKnown  bool                   `protobuf:"varint,1,opt,name=fleeing_known,json=fleeingKnown,proto3" json:"fleeing_known,omitempty"`
+	Fleeing       bool                   `protobuf:"varint,2,opt,name=fleeing,proto3" json:"fleeing,omitempty"`
+	FearAuras     []*ObservedAura        `protobuf:"bytes,3,rep,name=fear_auras,json=fearAuras,proto3" json:"fear_auras,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ControlRecoveryObservation) Reset() {
@@ -12485,47 +12492,37 @@ func (x *ControlRecoveryObservation) GetFearAuras() []*ObservedAura {
 	return nil
 }
 
-func (x *ControlRecoveryObservation) GetOptions() []*ControlBreakOption {
-	if x != nil {
-		return x.Options
-	}
-	return nil
-}
-
-func (x *ControlRecoveryObservation) GetAttemptedAuraRevisions() []uint64 {
-	if x != nil {
-		return x.AttemptedAuraRevisions
-	}
-	return nil
-}
-
-type ControlBreakOption struct {
+// One on-use spell of an item equipped on this body, from the observed slot
+// and the pinned item template. Facts only: Lua decides whether to press it
+// (break_control with item_guid and item_slot). available reports only that no
+// locally tracked cooldown covers the use; the realm resolves the press.
+type EquippedUseItem struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
-	SpellId            uint32                 `protobuf:"varint,1,opt,name=spell_id,json=spellId,proto3" json:"spell_id,omitempty"`
+	Slot               uint32                 `protobuf:"varint,1,opt,name=slot,proto3" json:"slot,omitempty"`
 	ItemGuid           uint64                 `protobuf:"varint,2,opt,name=item_guid,json=itemGuid,proto3" json:"item_guid,omitempty"`
-	ItemSlot           uint32                 `protobuf:"varint,3,opt,name=item_slot,json=itemSlot,proto3" json:"item_slot,omitempty"`
-	Ready              bool                   `protobuf:"varint,4,opt,name=ready,proto3" json:"ready,omitempty"`
+	Entry              uint32                 `protobuf:"varint,3,opt,name=entry,proto3" json:"entry,omitempty"`
+	SpellId            uint32                 `protobuf:"varint,4,opt,name=spell_id,json=spellId,proto3" json:"spell_id,omitempty"`
 	CooldownMs         uint32                 `protobuf:"varint,5,opt,name=cooldown_ms,json=cooldownMs,proto3" json:"cooldown_ms,omitempty"`
 	CategoryCooldownMs uint32                 `protobuf:"varint,6,opt,name=category_cooldown_ms,json=categoryCooldownMs,proto3" json:"category_cooldown_ms,omitempty"`
-	Rank               uint32                 `protobuf:"varint,7,opt,name=rank,proto3" json:"rank,omitempty"`
+	Available          bool                   `protobuf:"varint,7,opt,name=available,proto3" json:"available,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
 
-func (x *ControlBreakOption) Reset() {
-	*x = ControlBreakOption{}
+func (x *EquippedUseItem) Reset() {
+	*x = EquippedUseItem{}
 	mi := &file_modules_buddy_actions_actions_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *ControlBreakOption) String() string {
+func (x *EquippedUseItem) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*ControlBreakOption) ProtoMessage() {}
+func (*EquippedUseItem) ProtoMessage() {}
 
-func (x *ControlBreakOption) ProtoReflect() protoreflect.Message {
+func (x *EquippedUseItem) ProtoReflect() protoreflect.Message {
 	mi := &file_modules_buddy_actions_actions_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -12537,58 +12534,58 @@ func (x *ControlBreakOption) ProtoReflect() protoreflect.Message {
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use ControlBreakOption.ProtoReflect.Descriptor instead.
-func (*ControlBreakOption) Descriptor() ([]byte, []int) {
+// Deprecated: Use EquippedUseItem.ProtoReflect.Descriptor instead.
+func (*EquippedUseItem) Descriptor() ([]byte, []int) {
 	return file_modules_buddy_actions_actions_proto_rawDescGZIP(), []int{112}
 }
 
-func (x *ControlBreakOption) GetSpellId() uint32 {
+func (x *EquippedUseItem) GetSlot() uint32 {
 	if x != nil {
-		return x.SpellId
+		return x.Slot
 	}
 	return 0
 }
 
-func (x *ControlBreakOption) GetItemGuid() uint64 {
+func (x *EquippedUseItem) GetItemGuid() uint64 {
 	if x != nil {
 		return x.ItemGuid
 	}
 	return 0
 }
 
-func (x *ControlBreakOption) GetItemSlot() uint32 {
+func (x *EquippedUseItem) GetEntry() uint32 {
 	if x != nil {
-		return x.ItemSlot
+		return x.Entry
 	}
 	return 0
 }
 
-func (x *ControlBreakOption) GetReady() bool {
+func (x *EquippedUseItem) GetSpellId() uint32 {
 	if x != nil {
-		return x.Ready
+		return x.SpellId
 	}
-	return false
+	return 0
 }
 
-func (x *ControlBreakOption) GetCooldownMs() uint32 {
+func (x *EquippedUseItem) GetCooldownMs() uint32 {
 	if x != nil {
 		return x.CooldownMs
 	}
 	return 0
 }
 
-func (x *ControlBreakOption) GetCategoryCooldownMs() uint32 {
+func (x *EquippedUseItem) GetCategoryCooldownMs() uint32 {
 	if x != nil {
 		return x.CategoryCooldownMs
 	}
 	return 0
 }
 
-func (x *ControlBreakOption) GetRank() uint32 {
+func (x *EquippedUseItem) GetAvailable() bool {
 	if x != nil {
-		return x.Rank
+		return x.Available
 	}
-	return 0
+	return false
 }
 
 type BreakControlRequest struct {
@@ -19072,7 +19069,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x0fmin_range_yards\x18\b \x01(\x02R\rminRangeYards\x124\n" +
 	"\x16clearance_target_guids\x18\t \x03(\x04R\x14clearanceTargetGuids\x12'\n" +
 	"\x0fclearance_yards\x18\n" +
-	" \x01(\x02R\x0eclearanceYards\"\xcc\x04\n" +
+	" \x01(\x02R\x0eclearanceYards\"\xa5\x05\n" +
 	"\x10EncounterSupport\x12(\n" +
 	"\x10caster_in_combat\x18\x01 \x01(\bR\x0ecasterInCombat\x12R\n" +
 	"\rresurrections\x18\x02 \x03(\v2,.warcraftbuddy.actions.v1.ResurrectionOptionR\rresurrections\x12I\n" +
@@ -19082,26 +19079,25 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\fplayer_auras\x18\x04 \x03(\v2%.warcraftbuddy.actions.v1.PlayerAurasR\vplayerAuras\x12[\n" +
 	"\vaura_spells\x18\x05 \x03(\v2:.warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntryR\n" +
 	"auraSpells\x12_\n" +
-	"\x10control_recovery\x18\x06 \x01(\v24.warcraftbuddy.actions.v1.ControlRecoveryObservationR\x0fcontrolRecovery\x1ag\n" +
+	"\x10control_recovery\x18\x06 \x01(\v24.warcraftbuddy.actions.v1.ControlRecoveryObservationR\x0fcontrolRecovery\x12W\n" +
+	"\x12equipped_use_items\x18\a \x03(\v2).warcraftbuddy.actions.v1.EquippedUseItemR\x10equippedUseItems\x1ag\n" +
 	"\x0fAuraSpellsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12>\n" +
-	"\x05value\x18\x02 \x01(\v2(.warcraftbuddy.actions.v1.EncounterSpellR\x05value:\x028\x01\"\xa4\x02\n" +
+	"\x05value\x18\x02 \x01(\v2(.warcraftbuddy.actions.v1.EncounterSpellR\x05value:\x028\x01\"\xd1\x01\n" +
 	"\x1aControlRecoveryObservation\x12#\n" +
 	"\rfleeing_known\x18\x01 \x01(\bR\ffleeingKnown\x12\x18\n" +
 	"\afleeing\x18\x02 \x01(\bR\afleeing\x12E\n" +
 	"\n" +
-	"fear_auras\x18\x03 \x03(\v2&.warcraftbuddy.actions.v1.ObservedAuraR\tfearAuras\x12F\n" +
-	"\aoptions\x18\x04 \x03(\v2,.warcraftbuddy.actions.v1.ControlBreakOptionR\aoptions\x128\n" +
-	"\x18attempted_aura_revisions\x18\x05 \x03(\x04R\x16attemptedAuraRevisions\"\xe6\x01\n" +
-	"\x12ControlBreakOption\x12\x19\n" +
-	"\bspell_id\x18\x01 \x01(\rR\aspellId\x12\x1b\n" +
-	"\titem_guid\x18\x02 \x01(\x04R\bitemGuid\x12\x1b\n" +
-	"\titem_slot\x18\x03 \x01(\rR\bitemSlot\x12\x14\n" +
-	"\x05ready\x18\x04 \x01(\bR\x05ready\x12\x1f\n" +
+	"fear_auras\x18\x03 \x03(\v2&.warcraftbuddy.actions.v1.ObservedAuraR\tfearAurasJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06R\aoptionsR\x18attempted_aura_revisions\"\xe4\x01\n" +
+	"\x0fEquippedUseItem\x12\x12\n" +
+	"\x04slot\x18\x01 \x01(\rR\x04slot\x12\x1b\n" +
+	"\titem_guid\x18\x02 \x01(\x04R\bitemGuid\x12\x14\n" +
+	"\x05entry\x18\x03 \x01(\rR\x05entry\x12\x19\n" +
+	"\bspell_id\x18\x04 \x01(\rR\aspellId\x12\x1f\n" +
 	"\vcooldown_ms\x18\x05 \x01(\rR\n" +
 	"cooldownMs\x120\n" +
-	"\x14category_cooldown_ms\x18\x06 \x01(\rR\x12categoryCooldownMs\x12\x12\n" +
-	"\x04rank\x18\a \x01(\rR\x04rank\"\x8c\x02\n" +
+	"\x14category_cooldown_ms\x18\x06 \x01(\rR\x12categoryCooldownMs\x12\x1c\n" +
+	"\tavailable\x18\a \x01(\bR\tavailable\"\x8c\x02\n" +
 	"\x13BreakControlRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -19843,7 +19839,7 @@ var file_modules_buddy_actions_actions_proto_goTypes = []any{
 	(*TargetMovementState)(nil),            // 109: warcraftbuddy.actions.v1.TargetMovementState
 	(*EncounterSupport)(nil),               // 110: warcraftbuddy.actions.v1.EncounterSupport
 	(*ControlRecoveryObservation)(nil),     // 111: warcraftbuddy.actions.v1.ControlRecoveryObservation
-	(*ControlBreakOption)(nil),             // 112: warcraftbuddy.actions.v1.ControlBreakOption
+	(*EquippedUseItem)(nil),                // 112: warcraftbuddy.actions.v1.EquippedUseItem
 	(*BreakControlRequest)(nil),            // 113: warcraftbuddy.actions.v1.BreakControlRequest
 	(*ResurrectionOption)(nil),             // 114: warcraftbuddy.actions.v1.ResurrectionOption
 	(*InterruptOption)(nil),                // 115: warcraftbuddy.actions.v1.InterruptOption
@@ -20031,8 +20027,8 @@ var file_modules_buddy_actions_actions_proto_depIdxs = []int32{
 	59,  // 110: warcraftbuddy.actions.v1.EncounterSupport.player_auras:type_name -> warcraftbuddy.actions.v1.PlayerAuras
 	172, // 111: warcraftbuddy.actions.v1.EncounterSupport.aura_spells:type_name -> warcraftbuddy.actions.v1.EncounterSupport.AuraSpellsEntry
 	111, // 112: warcraftbuddy.actions.v1.EncounterSupport.control_recovery:type_name -> warcraftbuddy.actions.v1.ControlRecoveryObservation
-	58,  // 113: warcraftbuddy.actions.v1.ControlRecoveryObservation.fear_auras:type_name -> warcraftbuddy.actions.v1.ObservedAura
-	112, // 114: warcraftbuddy.actions.v1.ControlRecoveryObservation.options:type_name -> warcraftbuddy.actions.v1.ControlBreakOption
+	112, // 113: warcraftbuddy.actions.v1.EncounterSupport.equipped_use_items:type_name -> warcraftbuddy.actions.v1.EquippedUseItem
+	58,  // 114: warcraftbuddy.actions.v1.ControlRecoveryObservation.fear_auras:type_name -> warcraftbuddy.actions.v1.ObservedAura
 	120, // 115: warcraftbuddy.actions.v1.SetActionButtonsRequest.buttons:type_name -> warcraftbuddy.actions.v1.ActionBarButton
 	120, // 116: warcraftbuddy.actions.v1.ActionBarState.buttons:type_name -> warcraftbuddy.actions.v1.ActionBarButton
 	121, // 117: warcraftbuddy.actions.v1.ActionBarState.writes:type_name -> warcraftbuddy.actions.v1.ActionBarWrite
