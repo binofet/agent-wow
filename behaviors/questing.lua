@@ -389,8 +389,8 @@ function M.party_needs(state)
     for _,m in ipairs((((obs.encounter or {}).party or {}).messages) or {}) do
         local f = m.fields or {}
         local sender = tostring(m.senderGuid or "")
-        if (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
-            local key = sender .. ":" .. tostring(number(f[2]))
+        if ((f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0) or (f[1] == "BAGS" and #f >= 3) then
+            local key = sender .. ":" .. (f[1] == "BAGS" and "bags" or tostring(number(f[2])))
             local at = now - number(m.ageMs) / 1000
             local old = heard[key]
             if not old or (old.sequence ~= tostring(m.sequence) and at > number(old.at)) then
@@ -435,6 +435,60 @@ function M.party_needs(state)
         end
     end
     return needs, turnins
+end
+
+-- Members short of bag room (K25): BAGS|freeSlots|junkToSell, newest per
+-- member, fresh for NEED_TTL_MS; "0" junk means the member has room again.
+function M.party_bag_pressure(state)
+    M.party_needs(state)
+    local rows = {}
+    for _,row in pairs((state.memory or {}).partyHeard or {}) do
+        local f = row.fields or {}
+        if f[1] == "BAGS" and number(f[3]) > 0 then rows[#rows+1] = {member=row.sender, free=number(f[2]), sales=number(f[3])} end
+    end
+    return rows
+end
+
+-- The leader takes the party to a vendor together, as a group of people
+-- would: to the nearest vendor it has seen, then waits there while members
+-- sell, at most VENDOR_TRIP_SECONDS per trip and one trip per ten minutes.
+local VENDOR_TRIP_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 180, 600, 12
+function M.party_vendor_trip(state)
+    local memory = state.memory or {}
+    local own = (memory.bagState or {}).pressure == true
+    local members = M.party_bag_pressure(state)
+    memory.partyBagPressure = #members > 0 or nil
+    if not own and #members == 0 then memory.vendorTrip = nil; return nil end
+    local trip = memory.vendorTrip
+    local now = number(state.now)
+    if trip and now - number(trip.started) >= VENDOR_TRIP_SECONDS then
+        if now - number(trip.started) < VENDOR_TRIP_SECONDS + VENDOR_TRIP_RETRY_SECONDS then return nil end
+        memory.vendorTrip = nil; trip = nil
+    end
+    local p = ((state.observations or {}).actions or {}).position or {}
+    if not (p.known and p.mapKnown) then return nil end
+    local best, bestDistance
+    for _,v in pairs(memory.vendors or {}) do
+        if equal(v.mapId, p.mapId or 0) then
+            local d = math.sqrt((number(v.x)-number(p.x))^2 + (number(v.y)-number(p.y))^2 + (number(v.z)-number(p.z))^2)
+            if not best or d < bestDistance then best, bestDistance = v, d end
+        end
+    end
+    if not best then return nil end
+    if not trip then trip = {started=now, vendor=best.guid}; memory.vendorTrip = trip end
+    if bestDistance > VENDOR_AT_YARDS then return {travel={mapId=best.mapId, x=best.x, y=best.y, z=best.z}} end
+    -- At the vendor: members sell (expedition); the leader's own junk goes too.
+    if #members > 0 and not own then return {wait=true} end
+    return {here=true}  -- Expedition sells the leader's own junk.
+end
+
+function M.vendor_wait(context, frame)
+    frame.startedAt = frame.startedAt or context.state.now
+    if number(context.state.now) - number(frame.startedAt) >= 10 then
+        tasks.pop(context, {status="waited_at_vendor"})
+        return tasks.await(context, "waited_at_vendor")
+    end
+    return tasks.await(context, "waiting_for_party_vendor_sales")
 end
 
 -- The party need most members share; ties keep message order.
@@ -530,6 +584,22 @@ function M.member_message(state)
     end
 end
 
+-- A member short of room says so once a minute; once it has room again it
+-- says BAGS|free|0 once.
+function M.bags_message(state)
+    local memory = state.memory or {}
+    local bags = memory.bagState
+    if type(bags) ~= "table" then return nil end
+    local told = memory.bagsTold
+    local now = number(state.now)
+    if bags.pressure == true and (not told or told.pressure ~= true or now - number(told.at) >= NEED_RESEND_SECONDS) then
+        return {kind="BAGS", pressure=true, body="BAGS|" .. tostring(number(bags.free)) .. "|" .. tostring(number(bags.sales))}
+    end
+    if bags.pressure ~= true and told and told.pressure == true then
+        return {kind="BAGS", pressure=false, body="BAGS|" .. tostring(number(bags.free)) .. "|0"}
+    end
+end
+
 function M.tell_party(context, frame)
     local state = context.state
     local enc = context.observations.encounter or {}
@@ -544,6 +614,11 @@ function M.tell_party(context, frame)
         selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
         "telling_party_quest_need")
     if wait then return wait end
+    if frame.data.kind == "BAGS" then
+        context.memory.bagsTold = {pressure=frame.data.pressure, at=state.now}
+        tasks.pop(context, {status="party_told"})
+        return tasks.await(context, "party_told")
+    end
     if frame.data.kind == "HAVE" then
         context.memory.haveSent = {body=frame.data.body, key=frame.data.haveKey, at=state.now}
         tasks.pop(context, {status="party_told"})
@@ -967,7 +1042,7 @@ function M.quest_objective(context, frame)
     return wait
 end
 
-expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party,
+expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party, vendor_wait=M.vendor_wait,
     scan_towns=M.scan_towns, share_quest=M.share_quest, accept_share=M.accept_share}})
 
 local policy = {questing=M}
@@ -990,6 +1065,9 @@ function policy.decide(state)
         local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
         if idle and auto and #unlocated == 0 and role == "leader" then row = party_first(state, row, M.next_party_need(state)) end
         local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
+        if not message and idle and auto and role == "member" then message = M.bags_message(state) end
+        local trip = idle and auto and role == "leader" and M.party_vendor_trip(state)
+        if trip then row = nil end
         local grouped = auto and role ~= "solo"
         local accept = grouped and M.share_to_accept(state)
         if grouped and not message then message = M.have_message(state) end
@@ -1002,8 +1080,10 @@ function policy.decide(state)
         elseif #unlocated > 0 then
             stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
         elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
+        elseif trip and trip.travel then stack[2] = {kind="travel", data=trip.travel, stage="start"}
+        elseif trip and trip.wait then stack[2] = {kind="vendor_wait", data={}, stage="start"}
         elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
-        elseif idle and auto and role ~= "member" then
+        elseif idle and auto and role ~= "member" and not trip then
             -- One trip to each complete quest's turn-in area per five minutes;
             -- expedition reads the giver there and hands the quest in.
             memory.turninTrips = memory.turninTrips or {}

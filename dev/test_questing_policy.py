@@ -598,6 +598,50 @@ class QuestingTests(unittest.TestCase):
             for _ in range(15): runner.tick()
             self.assertEqual(self.shares('buddy-quests.accept_shared'), [])
 
+    def vendor_goal(self, free):
+        # Bags with `free` empty slots and one junk item; a vendor 60 yards east.
+        self.auto_goal()
+        self.goal = bundle.goal('questing-test', dict(self.goal['params'], vendorTrips=True))
+        inv = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid, revision='5', inventoryKnown=True, inventoryRevision='7',
+            copperKnown=True, copperRevision='2', inventoryBags=[dict(bag=0, contentsKnown=True,
+                slots=[dict(itemGuid='1')] * (16 - free) + [dict()] * free)],
+            items=[dict(item=dict(bag=0, slot=3, itemGuid='400', entry=755, stackCount=1), metadataKnown=True,
+                        safeJunkSaleEligible=True, unitSellPriceCopper=1)])
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            if method == 'buddy-inventory.discover':
+                self.rpc.calls.append((method, params))
+                return dict(state=copy.deepcopy(inv), nearby=[dict(creature=dict(guid='5000', entry=152, present=True,
+                    positionKnown=True, alive=True, mapId=0, x=60, y=0, z=5, npcFlags=0x80), distance=60, interactable=False)])
+            return call(method, params, timeout)
+        self.rpc.call = fake
+
+    def test_auto_member_short_of_bag_room_tells_the_party(self):
+        self.vendor_goal(free=0); self.rpc.leader = '88'
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: any(m.startswith('BAGS') for m in self.rpc.sent_messages), limit=40)
+            self.assertIn('BAGS|0|1', self.rpc.sent_messages)
+
+    def test_auto_leader_takes_the_party_to_a_vendor_when_a_member_is_short_of_room(self):
+        # Live 15 Dec (K25): full backpacks refused quest 18's reward. The
+        # leader walks the party to a vendor together; members sell there.
+        self.vendor_goal(free=8)
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '0', '6'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: abs(self.rpc.pose['x'] - 60) <= 12, limit=60)
+            for _ in range(10): runner.tick()
+            self.assertLessEqual(abs(self.rpc.pose['x'] - 60), 12)  # Waits there while members sell.
+            self.assertEqual(self.rpc.events, [])  # No objective lead while the party goes to sell.
+
+    def test_auto_leader_with_no_member_short_of_room_keeps_questing(self):
+        self.vendor_goal(free=8)
+        self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=1000, fields=['BAGS', '8', '0'])]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
