@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -33,8 +34,14 @@ func TestClearAreaBodyPullsATargetNoFiringPointCanSee(t *testing.T) {
 	boss.X, boss.Y = 55, 10
 	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
 	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	// Nothing in the lane sees it: a wider search first, also blocked here.
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
 	plan := planOf(t, out)
+	if !planHistoryHas(plan, "sight_search_widened", "") {
+		t.Fatalf("want the wider sight search before the body pull: %+v", plan["history"])
+	}
 	step, _ := plan["boss"].(map[string]any)
 	if plan["result"] != nil || step == nil || step["kind"] != "boss_pull" || step["parentId"] != "clear" {
 		t.Fatalf("want a body pull child instead of a skip: %+v", plan)
@@ -116,5 +123,45 @@ func TestClearAreaCancelDuringTheBossStepCleansUpBoth(t *testing.T) {
 				t.Fatalf("an engage order outlived the cancel: %+v", e)
 			}
 		})
+	}
+}
+
+// DMW entrance, 15 Dec: every point within the 30 yd pull lane was behind the
+// corridor wall, so the tank walked into the pack and fought in a patrol's
+// lane. The wider search finds a point that sees around the corner; the tank
+// pulls from there and runs back to the anchor.
+func TestClearAreaPullsFromAWiderPointWhenTheLaneCannotSee(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return false })
+	var plan map[string]any
+	for tick := 0; tick < 6; tick++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		plan = planOf(t, d.Output)
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		if task := taskStatus(t, d.Output); task != nil && task["kind"] == "ranged_pull" {
+			break
+		}
+	}
+	if !planHistoryHas(plan, "sight_search_widened", "") {
+		t.Fatalf("want the wider search: %+v", plan["history"])
+	}
+	fp, _ := plan["firingPoint"].(map[string]any)
+	x, _ := fp["x"].(float64)
+	y, _ := fp["y"].(float64)
+	if fp == nil || (x-10)*(x-10)+(y-10)*(y-10) <= 29*29 {
+		t.Fatalf("want a firing point beyond the normal 30 yd lane: %+v", plan)
+	}
+	if planHistoryHas(plan, "boss_step_started", "") {
+		t.Fatalf("a target seen from the wider point is not body pulled: %+v", plan["history"])
 	}
 }

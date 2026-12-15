@@ -60,6 +60,10 @@ func TestLeaderPlanDropsFiringPointsWithoutSight(t *testing.T) {
 		if from, to := first["from"].(map[string]any), first["to"].(map[string]any); from["z"].(float64) != 11.6 || to["z"].(float64) != 11.5 {
 			t.Fatalf("want eye and target heights: %+v", first)
 		}
+		if everyPoint { // the wider search, blocked too
+			settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+			settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+		}
 		out := p.decide(observeSparseEncounter(t, p, o)).Output
 		plan := planOf(t, out)
 		history, _ := plan["history"].([]any)

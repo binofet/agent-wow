@@ -136,6 +136,13 @@ end
 -- far its floor may differ in height. Tuning, not a Go permission.
 local function lane_yards() return number(M.tuning.ranged_pull_lane_yards) and M.tuning.ranged_pull_lane_yards or 30 end
 local function floor_yards() return number(M.tuning.ranged_pull_floor_yards) and M.tuning.ranged_pull_floor_yards or 1 end
+-- A line-of-sight pull (nothing in the normal lane can see the target: walk
+-- out until it can, shoot, run back around the corner) may ask for a longer
+-- lane and more height difference, bounded by these.
+local function max_lane_yards() return number(M.tuning.los_pull_max_lane_yards) and M.tuning.los_pull_max_lane_yards or 45 end
+local function max_floor_yards() return number(M.tuning.los_pull_max_floor_yards) and M.tuning.los_pull_max_floor_yards or 3 end
+local function task_lane(task) return number(task.laneYards) and task.laneYards or lane_yards() end
+local function task_floor(task) return number(task.floorYards) and task.floorYards or floor_yards() end
 local function avoid_zones(list)
     if type(list)~="table" or #list>32 then return end
     local out={}
@@ -194,13 +201,16 @@ local function request(v)
         if not same_anchor(a,v.anchor) then return end
         local ambush=v.ambush~=nil and ambush_request(v.ambush,v.targetGuid)
         if v.ambush~=nil and not ambush then return end
+        if v.laneYards~=nil and (not number(v.laneYards) or v.laneYards<lane_yards() or v.laneYards>max_lane_yards()) then return end
+        if v.floorYards~=nil and (not number(v.floorYards) or v.floorYards<floor_yards() or v.floorYards>max_floor_yards()) then return end
+        local lane,flr=v.laneYards or lane_yards(),v.floorYards or floor_yards()
         local f=v.firingPoint
         if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
-           not near(a,f,lane_yards()) or math.abs(a.z-f.z)>floor_yards()) then return end
+           not near(a,f,lane) or math.abs(a.z-f.z)>flr) then return end
         -- Optional explicit return point (the safe spot) when firing from a post the tank already holds.
         local r=v.returnPoint
         if r~=nil and (type(r)~="table" or not number(r.x) or not number(r.y) or not number(r.z) or
-           not near(a,r,lane_yards()) or math.abs(a.z-r.z)>floor_yards()) then return end
+           not near(a,r,lane) or math.abs(a.z-r.z)>flr) then return end
         local back=a
         if r then back={};for k,val in pairs(a) do back[k]=val end;back.x,back.y,back.z=r.x,r.y,r.z end
         local avoid=v.avoid~=nil and avoid_zones(v.avoid)
@@ -212,7 +222,7 @@ local function request(v)
             -- Patrol pulls: wait at the firing point until the target walks into this range.
             awaitRange=number(v.awaitRangeYards) and v.awaitRangeYards>=5 and v.awaitRangeYards<=35 and v.awaitRangeYards or nil,
             awaitMs=number(v.awaitMs) and v.awaitMs>0 and v.awaitMs or 120000,
-            backpedal=v.backpedal==true or nil}
+            backpedal=v.backpedal==true or nil,laneYards=v.laneYards,floorYards=v.floorYards}
     end
     if v.task=="rally_to" then
         if not guid(v.guideGuid) or not v.deadlineMonotonicMs or
@@ -384,7 +394,7 @@ local function ranged_read_event(task,event)
         end
         local previous=op.from
         for _,point in ipairs(leg.plannedPoints) do
-            if not near(point,task.returnAnchor,lane_yards()) or math.abs(point.z-task.returnAnchor.z)>floor_yards() then
+            if not near(point,task.returnAnchor,task_lane(task)) or math.abs(point.z-task.returnAnchor.z)>task_floor(task) then
                 turn_back(task,op.from,"route_leaves_local_pull_lane");return
             end
             if task.outbound and task.avoid and avoid_hit(previous,point,task.avoid) then
@@ -963,7 +973,7 @@ local function ranged_pull_step(task,obs,frame,can_act)
     if not alive(npc) or npc.attackable~=true or npc.protected==true then finish(task,"pull_target_unavailable");return end
     if not alive(self) or not position(self,obs.mapId) or self.positionInferred==true or
        self.movementKnown~=true or nav.motionUnconfirmed==true then return waiting("waiting_for_pull_body_witness") end
-    if not near(position(self,obs.mapId),task.returnAnchor,lane_yards()) then finish(task,"return_anchor_outside_local_lane");return end
+    if not near(position(self,obs.mapId),task.returnAnchor,task_lane(task)) then finish(task,"return_anchor_outside_local_lane");return end
     if not rank or rank.known~=true or rank.metadataKnown~=true or rank.ready~=true or rank.available~=true then
         return waiting("waiting_for_learned_pull_spell")
     end
@@ -2164,7 +2174,7 @@ end
 -- against the same circles. Candidates are XY columns: the anchor's floor
 -- plane is only a guess, so floor_points keeps a column only where the navmesh
 -- has walkable floor within the lane's floor tolerance of the anchor.
-local function firing_points(plan,obs,target)
+local function firing_points(plan,obs,target,laneYards)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
@@ -2172,7 +2182,7 @@ local function firing_points(plan,obs,target)
     local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
     local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
     local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
-    local lane=lane_yards()-1
+    local lane=(laneYards or lane_yards())-1
     local rt=plan_aggro(npc,level)
     -- The target's pack: creatures within pack_yards of it (3D, so another
     -- floor is not counted). A pack of at most max_pack comes with the pull
@@ -2232,7 +2242,7 @@ local function firing_points(plan,obs,target)
         out[#out+1]={x=q.x,y=q.y,z=q.z,column=true}
     end
     if #out==0 then return nil,"no_safe_firing_point" end
-    return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1}
+    return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1,lane=laneYards}
 end
 -- Keep the anchor and each surveyed column with real floor near the anchor's
 -- height, rechecked in 3D at that floor, nearest first, at most
@@ -2253,7 +2263,7 @@ local function floor_points(plan,obs,target,points,columns,limits)
             -- The typed receipt carries every field: no error is "".
             local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
             for _,h in ipairs(ok and col.heights or {}) do
-                if number(h) and math.abs(h-plan.anchor.z)<=floor_yards() and
+                if number(h) and math.abs(h-plan.anchor.z)<=(limits.lane and max_floor_yards() or floor_yards()) and
                    (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
             end
             local f=best and {x=q.x,y=q.y,z=best}
@@ -2949,8 +2959,25 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         plan_note(plan,{event="sight_check",targetGuid=cur.targetGuid,points=#kept,blocked=blocked,error=cur.sightError})
         cur.points=#kept>0 and kept or nil
-        if not cur.points then cur.why="no_sight_firing_point" end
         cur.sight,cur.sightError=nil,nil;plan.stage="planned"
+        -- Nothing in the normal lane sees it (around a corner): search again
+        -- farther out, once. The tank walks out until it sees the target,
+        -- shoots, and runs back so the pull comes around the corner to us.
+        if not cur.points and not cur.widened and max_lane_yards()>lane_yards() then
+            cur.widened=true
+            local points,_,zones,limits=firing_points(plan,obs,cur.targetGuid,max_lane_yards())
+            local cols,keep={},{}
+            for _,q in ipairs(points or {}) do
+                if q.column and flat(q,plan.anchor)>lane_yards()-1 then cols[#cols+1]={x=q.x,y=q.y,z=q.z};keep[#keep+1]=q end
+            end
+            plan_note(plan,{event="sight_search_widened",targetGuid=cur.targetGuid,laneYards=max_lane_yards(),columns=#cols})
+            if #cols>0 and limits then
+                cur.points,cur.zones,cur.limits=keep,zones,limits
+                next_signal(plan,"survey","ground_layers",{mapId=plan.mapId,points=cols})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+        end
+        if not cur.points then cur.why="no_sight_firing_point" end
     end
     if plan.stage=="planned" then
         local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
@@ -3029,6 +3056,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true,ambush=cur.ambush}
         if not point.anchor then
             v.firingPoint={x=point.x,y=point.y,z=point.z}
+            if cur.widened and cur.limits and cur.limits.lane then v.laneYards,v.floorYards=max_lane_yards(),max_floor_yards() end
             if #cur.zones>0 then v.avoid=cur.zones end
         end
         M.on_event({kind="command",value=v})
@@ -3502,7 +3530,9 @@ function M.import_state(checkpoint)
             (task.outbound==nil or type(task.outbound)=="boolean") and
             (task.ambush==nil or ambush_valid(task.ambush,task.targetGuid)) and
             (task.firingPoint==nil or type(task.firingPoint)=="table" and number(task.firingPoint.x) and number(task.firingPoint.y) and
-                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,lane_yards()) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=floor_yards()) and
+                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,task_lane(task)) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=task_floor(task)) and
+            (task.laneYards==nil or number(task.laneYards) and task.laneYards>=lane_yards() and task.laneYards<=max_lane_yards()) and
+            (task.floorYards==nil or number(task.floorYards) and task.floorYards>=floor_yards() and task.floorYards<=max_floor_yards()) and
             (task.returnPending==nil or type(task.returnPending)=="table" and id(task.returnPending.id) and
                 guid(task.returnPending.sequence) and guid(task.returnPending.positionRevision) and
                 (task.returnPending.clientRevision==nil or guid(task.returnPending.clientRevision)) and
