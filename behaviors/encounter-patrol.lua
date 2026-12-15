@@ -79,7 +79,13 @@ local function motion_hint(unit)
     local flags=unit.movementFlags
     return uint(flags) and (flags%256~=0 or math.floor(flags/0x08000000)%2==1)
 end
-M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30}
+-- unseen_retention_ms bounds how long an entity absent from the observation is
+-- carried as an entity_observation_gap row, measured from its last received
+-- sample (atMs/referenceAtMs) or, without one, from when it first went unseen.
+-- max_unseen_rows caps those gap rows, dropping the oldest first. A dropped
+-- entity that returns is tracked again from a first pose, never continuity.
+M.motion_tuning={freshness_ms=2500,lookahead_ms=5000,max_sample_speed=30,step_ms=200,party_tether_yards=30,
+    unseen_retention_ms=30000,max_unseen_rows=64}
 local function setting(spec,key,fallback)
     local v=type(spec)=="table" and spec[key]
     return number(v) and v>0 and v or fallback
@@ -556,14 +562,35 @@ function M.observe(input)
     end
     for id,p in pairs(type(obs)=="table" and obs.players or {}) do observe(id,p,"player") end
     for id,p in pairs(type(obs)=="table" and obs.targets or {}) do observe(id,p,"creature") end
+    for id in pairs(seen) do
+        local row=memory.entities[id]
+        if row then row.unseenSinceMs=nil end
+    end
+    local retention=setting(spec,"unseenRetentionMs",M.motion_tuning.unseen_retention_ms)
+    local cap=type(spec)=="table" and uint(spec.maxUnseenRows) and spec.maxUnseenRows or M.motion_tuning.max_unseen_rows
+    local unseen,count={},0
     for id,old in pairs(previous.entities) do
         if not seen[id] then
             path_cache[id]=nil
             local row={}
             for k,v in pairs(old) do row[k]=v end
             row.fresh,row.continuous,row.velocity,row.reason=false,false,nil,"entity_observation_gap"
-            memory.entities[id]=row
+            if not uint(row.unseenSinceMs) or row.unseenSinceMs>now then row.unseenSinceMs=now end
+            local last=uint(row.atMs) and row.atMs<=now and row.atMs or nil
+            if uint(row.referenceAtMs) and row.referenceAtMs<=now and (not last or row.referenceAtMs>last) then last=row.referenceAtMs end
+            last=last or row.unseenSinceMs
+            if now-last<=retention then
+                memory.entities[id]=row
+                unseen[id]=last;count=count+1
+            end
         end
+    end
+    while count>cap do
+        local oldest
+        for id,last in pairs(unseen) do
+            if not oldest or last<unseen[oldest] or last==unseen[oldest] and newer(oldest,id) then oldest=id end
+        end
+        unseen[oldest],memory.entities[oldest]=nil,nil;count=count-1
     end
     return memory
 end
