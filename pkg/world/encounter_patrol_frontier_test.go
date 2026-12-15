@@ -3,6 +3,7 @@ package world
 import (
 	"testing"
 
+	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -36,5 +37,43 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	}
 	if plan["frontierPull"] != fallbackGUID(patrol) || plan["phase"] != "pulling_frontier_blocker" {
 		t.Fatalf("want the patrol whose path blocks the advance chosen for a pull: %+v", plan)
+	}
+	// No safe firing point exists while the patrol is away (the survey finds
+	// none): ambush it from the anchor where its path passes within range.
+	d = p.decide(observeSparseEncounter(t, p, o))
+	a, _ := d.Output["action"].(map[string]any)
+	if a["capability"] != "ground_layers" {
+		t.Fatal("want the firing-point survey", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+		Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": "ground_layers", "policy_request_id": d.Output["actionRequestId"], "error": "fixture: no floor"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var child map[string]any
+	for i := 0; i < 8 && child == nil; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "ranged_pull" {
+			child = task
+		}
+		if sig, _ := d.Output["action"].(map[string]any); sig != nil && sig["capability"] == "send_party_message" {
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+				Outcome: behavior.ActionSettledUnverified, Payload: map[string]any{"capability": "send_party_message", "policy_request_id": d.Output["actionRequestId"], "transport_written": true}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if child == nil || child["targetGuid"] != fallbackGUID(patrol) {
+		t.Fatalf("want a ranged pull of the patrol: %+v", d.Output)
+	}
+	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(40) {
+		t.Fatalf("want the patrol ambushed from the anchor: %+v", child)
 	}
 }

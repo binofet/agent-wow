@@ -1766,7 +1766,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2052,6 +2052,28 @@ end
 -- navmesh route decides whether a ramp or stair reaches it, and an unreachable
 -- one is skipped like any other refused advance). Returns its guid, position,
 -- whether it is on another floor, and its group (candidates within pack_yards).
+-- A live patrol with no safe firing point now (it is far along its path):
+-- ambush it from the anchor when its observed path passes within
+-- patrol_ambush_yards. The ranged pull holds until the patrol is that close
+-- and every other observed patroller is patrol_ambush_avoid_yards away, then
+-- steps into shot range, shoots and returns.
+local function patrol_ambush(plan,obs,target)
+    local T=M.plan_tuning;local b=state.patrols
+    local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures
+    local row=book and book[target]
+    if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return end
+    local passes=false
+    for _,s in ipairs(row.samples) do
+        if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=true;break end
+    end
+    if not passes then return end
+    local avoid={}
+    for g,other in pairs(book) do
+        if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
+           #other.samples>=(T.patrol_min_samples or 3) then avoid[#avoid+1]=g end
+    end
+    return {triggerYards=T.patrol_ambush_yards,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil}
+end
 local function plan_frontier(plan,obs)
     local T=M.plan_tuning;local best,bestr,bestd,bp
     for g,npc in pairs(obs.targets or {}) do
@@ -2850,6 +2872,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.stage=="planned" then
         local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
         if not points then
+            local ambush=patrol_ambush(plan,obs,target)
+            if ambush then
+                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards})
+                cur.ambush=ambush;cur.points={{anchor=true}};cur.zones={};cur.why=nil
+                points,why2,zones=cur.points,nil,cur.zones
+            end
+        end
+        if not points then
             why2=why2 or "no_safe_firing_point"
             local bstep=boss_step_for(plan,obs,target,why2)
             if bstep then plan.current=nil;return push_boss_step(plan,obs,bstep,why2,frame,sequence,in_combat,can_act) end
@@ -2900,7 +2930,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not a or not near(a,plan.anchor,T.home_yards) then return wait("waiting_for_stopped_anchor") end
         if not can_act then return wait("starting_pull") end
         plan.serial=plan.serial+1;plan.child=cur.pullId.."-"..cur.index;plan.childKind="ranged_pull"
-        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true}
+        local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true,ambush=cur.ambush}
         if not point.anchor then
             v.firingPoint={x=point.x,y=point.y,z=point.z}
             if #cur.zones>0 then v.avoid=cur.zones end
@@ -2992,7 +3022,9 @@ local function plan_child_watchdog(plan,frame)
     local now=frame.clock and frame.clock.monotonicMs
     if not plan or not plan.child or plan.childKind~="ranged_pull" or not number(now) then return end
     plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
-    if not plan.childTimedOut and now-plan.childSince.at>=M.plan_tuning.pull_child_ms then
+    -- An ambush child waits for its patrol to come round: a longer bound.
+    local limit=(plan.current or {}).ambush and M.plan_tuning.ambush_child_ms or M.plan_tuning.pull_child_ms
+    if not plan.childTimedOut and now-plan.childSince.at>=limit then
         plan.childTimedOut=true
         plan_note(plan,{event="pull_child_watchdog",child=plan.child})
         M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
