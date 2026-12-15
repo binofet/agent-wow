@@ -2456,7 +2456,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
         elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
-            if not p or not near(p,plan.anchor,T.home_yards) then
+            if plan.childDefended==child then
+                plan_note(plan,{event="return_home_paused_for_defense"})
+            elseif not p or not near(p,plan.anchor,T.home_yards) then
                 plan_note(plan,{event="return_home_failed",reason=report.reason,phase=report.phase})
                 plan.homeFailed=(plan.homeFailed or 0)+1
             end
@@ -2711,6 +2713,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         end
     end
+    -- Back to the anchor before anything else, but never while the party
+    -- fights: the tank stays on the attackers (see plan_child_defend).
+    if party_fighting(obs) then return wait("defending_party") end
     -- Back to the anchor before anything else.
     local p=position(self,obs.mapId)
     if not p then return wait("waiting_for_body_observation") end
@@ -3147,8 +3152,23 @@ end
 function M.stale_motion_stop(obs,frame,sequence)
     return stale_motion_stop(obs,frame,sequence,true)
 end
+-- The tank's place is between the enemy and the party. A plan walk that is
+-- not itself a pull (the walk home, regaining floor, a scripted wait walk)
+-- yields the moment anyone in the party fights: cancel it so the encounter
+-- policy can put the tank on the attackers. DMW run 4, 15 Dec 15:58: Joel
+-- kept walking home to the entrance anchor while a second pack killed the
+-- four others 40 yd behind him.
+local defend_yields={go_to=true,regain_floor=true,script_walk=true}
+local function plan_child_defend(plan,obs)
+    if not plan or not plan.child or not defend_yields[plan.childKind] or plan.childDefended==plan.child then return end
+    if not party_fighting(obs) then return end
+    plan.childDefended=plan.child
+    plan_note(plan,{event="walk_yields_to_defense",child=plan.child,kind=plan.childKind})
+    M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_child_watchdog(plan_top(state.plan),frame)
+    plan_child_defend(plan_top(state.plan),obs)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
     if recovery then
         recovery.active=state.current~=nil or state.next~=nil or state.plan~=nil
