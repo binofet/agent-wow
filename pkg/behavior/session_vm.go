@@ -77,7 +77,7 @@ func (v *sessionVM) load(parent context.Context, source string) error {
 
 	top := state.GetTop()
 	defer state.SetTop(top)
-	err = v.execute(parent, chunk)
+	err = v.run(parent, max(v.executionLimit, SessionLoadLimit), chunk)
 	if err != nil {
 		return err
 	}
@@ -104,19 +104,39 @@ func (v *sessionVM) load(parent context.Context, source string) error {
 	return parent.Err()
 }
 
+// callerErr classifies the caller's context. Its own deadline (for example the
+// host's observation step on a starved machine) expiring before a callback
+// finished is the same wall-time exhaustion as the callback's budget, not a
+// Lua error, so it takes the same bounded recovery paths instead of fencing
+// the policy until a manual reload (K15, live 14 Dec). An explicit
+// cancellation (owner stop, logout, replacement) stays terminal.
+func callerErr(parent context.Context, limit time.Duration) error {
+	err := parent.Err()
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w (caller deadline before the %s budget): %w", ErrExecutionBudget, limit, err)
+	}
+	return err
+}
+
 // execute applies the watchdog to bytecode only. Input and output conversion
 // run under the caller's context in the owning load/call operation.
 func (v *sessionVM) execute(parent context.Context, fn *lua.LFunction, args ...lua.LValue) error {
-	ctx, cancel := context.WithTimeout(parent, v.executionLimit)
+	return v.run(parent, v.executionLimit, fn, args...)
+}
+
+// run calls fn under a wall-clock limit. Callbacks get the execution limit;
+// running a chunk's top level at load gets SessionLoadLimit.
+func (v *sessionVM) run(parent context.Context, limit time.Duration, fn *lua.LFunction, args ...lua.LValue) error {
+	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	v.state.SetContext(ctx)
 	defer v.state.RemoveContext()
 	err := v.state.CallByParam(lua.P{Fn: fn, NRet: 1, Protect: true}, args...)
-	if parent.Err() != nil {
-		return parent.Err()
+	if perr := callerErr(parent, limit); perr != nil {
+		return perr
 	}
 	if ctx.Err() != nil {
-		return fmt.Errorf("%w (%s configured): %w", ErrExecutionBudget, v.executionLimit, ctx.Err())
+		return fmt.Errorf("%w (%s configured): %w", ErrExecutionBudget, limit, ctx.Err())
 	}
 	return err
 }
@@ -223,8 +243,8 @@ func (v *sessionVM) call(parent context.Context, name string, check func(context
 		}
 		inputs = append(inputs, value)
 	}
-	if err := parent.Err(); err != nil {
-		return err
+	if err := callerErr(parent, v.executionLimit); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
 	// Start the watchdog only after serialization and VM admission. Host work
 	// remains bounded by the caller context and the existing data-size limits.
@@ -232,8 +252,11 @@ func (v *sessionVM) call(parent context.Context, name string, check func(context
 	if err == nil {
 		err = check(parent, state.Get(-1))
 	}
-	if parent.Err() != nil {
-		return parent.Err()
+	if perr := callerErr(parent, v.executionLimit); perr != nil {
+		if errors.Is(perr, ErrExecutionBudget) {
+			return fmt.Errorf("%s: %w", name, perr)
+		}
+		return perr
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", name, err)

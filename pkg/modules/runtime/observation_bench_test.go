@@ -2,9 +2,14 @@ package modrt
 
 import (
 	"context"
+	"encoding/json"
+	"math/rand/v2"
 	"net"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	inventoryv1 "github.com/agent-wow/agent-wow/modules/buddy-inventory/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
@@ -13,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // BenchmarkObservationFeedRead measures one policy tick's inventory observation
@@ -155,5 +161,62 @@ func BenchmarkObservationFeedRead(b *testing.B) {
 		if observed["sessionId"] != observationBenchSessionID {
 			b.Fatalf("observation did not identify the session: %v", observed["sessionId"])
 		}
+	}
+}
+
+// cpuPerOp reports process CPU time per iteration (all goroutines, GC
+// included), which stays meaningful when the machine is loaded and wall time
+// per iteration is not.
+func cpuPerOp(b *testing.B) func() {
+	var start syscall.Rusage
+	syscall.Getrusage(syscall.RUSAGE_SELF, &start)
+	return func() {
+		var end syscall.Rusage
+		syscall.Getrusage(syscall.RUSAGE_SELF, &end)
+		used := time.Duration(end.Utime.Nano()+end.Stime.Nano()-start.Utime.Nano()-start.Stime.Nano()) * time.Nanosecond
+		b.ReportMetric(float64(used.Nanoseconds())/float64(b.N), "cpu-ns/op")
+	}
+}
+
+// BenchmarkObservationConversion compares the two ways a policy observation
+// map is made from a module's answer: the protojson text decoded by
+// encoding/json, and the direct conversion. The answers are the encounter
+// observation and the inventory state, filled with every field.
+//
+//	nice -n 19 go test -run '^$' -bench BenchmarkObservationConversion -benchmem ./pkg/modules/runtime/
+func BenchmarkObservationConversion(b *testing.B) {
+	registry, err := moddisc.Load(filepath.Join("..", "..", "..", "modules"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, method := range []string{"buddy-actions.encounter_observation", "buddy-inventory.state"} {
+		module, alias, _ := strings.Cut(method, ".")
+		definition, _ := registry.Lookup(module)
+		rpc, _ := definition.RPC(alias)
+		answer := newCallMessage(rpc.Descriptor().Output())
+		fillObservation(rand.New(rand.NewPCG(3, 5)), answer.ProtoReflect(), 0, false)
+		b.Run(alias+"/protojson_text", func(b *testing.B) {
+			b.ReportAllocs()
+			defer cpuPerOp(b)()
+			for i := 0; i < b.N; i++ {
+				body, err := protojson.MarshalOptions{Resolver: definition.Types(), EmitUnpopulated: true}.Marshal(answer)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var observed map[string]any
+				if err := json.Unmarshal(body, &observed); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(alias+"/direct", func(b *testing.B) {
+			b.ReportAllocs()
+			defer cpuPerOp(b)()
+			for i := 0; i < b.N; i++ {
+				if _, err := observationValue(answer.ProtoReflect(), definition.Types()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

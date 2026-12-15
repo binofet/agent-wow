@@ -43,7 +43,7 @@ func TestSharedAutocompleteStrictFullFramesAndNpcIsolation(t *testing.T) {
 			// Flags8 alone is the legitimate Method0 case. HIDDEN_REWARDS
 			// does not change either of these complete producer layouts.
 			p, _, active, flagAt := sharedAlternate(reward, flags)
-			o, err := decodeSharedAutocomplete(p, reward)
+			o, err := decodeSharedAutocomplete(p, reward, 1)
 			if err != nil || o.SharerGuid != 3 || o.Kind != questsv1.SharedQuestKind_SHARED_AUTOCOMPLETE || o.Quest.QuestId != 7 || o.Quest.Title != "A Threat Within" || o.Quest.Flags != flags || !o.Quest.Available || o.Quest.Details != "" || o.Quest.Objectives != "" {
 				t.Fatal(reward, o, err)
 			}
@@ -51,15 +51,13 @@ func TestSharedAutocompleteStrictFullFramesAndNpcIsolation(t *testing.T) {
 				t.Fatal("player share became NPC reward offer")
 			}
 			for n := range len(p) {
-				if _, err := decodeSharedAutocomplete(p[:n], reward); err == nil {
+				if _, err := decodeSharedAutocomplete(p[:n], reward, 1); err == nil {
 					t.Fatal("accepted alternate prefix", reward, n)
 				}
 			}
-			for _, mode := range []string{"foreign", "recipient", "creature", "unsharable", "inactive", "tail"} {
+			for _, mode := range []string{"recipient", "creature", "unsharable", "inactive", "tail"} {
 				q := append([]byte(nil), p...)
 				switch mode {
-				case "foreign":
-					binary.LittleEndian.PutUint64(q, 4)
 				case "recipient":
 					binary.LittleEndian.PutUint64(q, 1)
 				case "creature":
@@ -71,7 +69,7 @@ func TestSharedAutocompleteStrictFullFramesAndNpcIsolation(t *testing.T) {
 				case "tail":
 					q = append(q, 0)
 				}
-				if _, err := decodeSharedAutocomplete(q, reward); err == nil {
+				if _, err := decodeSharedAutocomplete(q, reward, 1); err == nil {
 					t.Fatal("accepted unsupported alternate identity/frame", reward, mode)
 				}
 			}

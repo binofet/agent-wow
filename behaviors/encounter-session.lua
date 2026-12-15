@@ -581,6 +581,11 @@ local function decide_encounter(frame)
     end
     local leader = players[group.leaderGuid]
     local leader_alive = alive(leader)
+    if commands and commands.objective_authorized then
+        for id, target in pairs(targets) do
+            if commands.objective_authorized(id) then target.objectiveAuthorized = true end
+        end
+    end
     local directive = commands and commands.queue_intent(obs,frame,next(state.engaged)~=nil) or {}
     local push=commands and commands.lyceum_push and commands.lyceum_push(obs)
     if push then out.lyceumPush={phase="holding_party"} end

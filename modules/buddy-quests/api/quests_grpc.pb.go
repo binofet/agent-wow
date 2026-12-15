@@ -31,6 +31,7 @@ const (
 	BuddyQuests_TurnIn_FullMethodName       = "/warcraftbuddy.quests.v1.BuddyQuests/TurnIn"
 	BuddyQuests_ClaimReward_FullMethodName  = "/warcraftbuddy.quests.v1.BuddyQuests/ClaimReward"
 	BuddyQuests_Explore_FullMethodName      = "/warcraftbuddy.quests.v1.BuddyQuests/Explore"
+	BuddyQuests_ShareQuest_FullMethodName   = "/warcraftbuddy.quests.v1.BuddyQuests/ShareQuest"
 	BuddyQuests_OnPacket_FullMethodName     = "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket"
 )
 
@@ -48,6 +49,7 @@ type BuddyQuestsClient interface {
 	TurnIn(ctx context.Context, in *TurnInRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	ClaimReward(ctx context.Context, in *RewardRequest, opts ...grpc.CallOption) (*OperationResult, error)
 	Explore(ctx context.Context, in *ExploreRequest, opts ...grpc.CallOption) (*OperationResult, error)
+	ShareQuest(ctx context.Context, in *ShareQuestRequest, opts ...grpc.CallOption) (*ShareQuestResult, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
@@ -159,6 +161,16 @@ func (c *buddyQuestsClient) Explore(ctx context.Context, in *ExploreRequest, opt
 	return out, nil
 }
 
+func (c *buddyQuestsClient) ShareQuest(ctx context.Context, in *ShareQuestRequest, opts ...grpc.CallOption) (*ShareQuestResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ShareQuestResult)
+	err := c.cc.Invoke(ctx, BuddyQuests_ShareQuest_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyQuestsClient) OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -183,6 +195,7 @@ type BuddyQuestsServer interface {
 	TurnIn(context.Context, *TurnInRequest) (*OperationResult, error)
 	ClaimReward(context.Context, *RewardRequest) (*OperationResult, error)
 	Explore(context.Context, *ExploreRequest) (*OperationResult, error)
+	ShareQuest(context.Context, *ShareQuestRequest) (*ShareQuestResult, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	mustEmbedUnimplementedBuddyQuestsServer()
 }
@@ -223,6 +236,9 @@ func (UnimplementedBuddyQuestsServer) ClaimReward(context.Context, *RewardReques
 }
 func (UnimplementedBuddyQuestsServer) Explore(context.Context, *ExploreRequest) (*OperationResult, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Explore not implemented")
+}
+func (UnimplementedBuddyQuestsServer) ShareQuest(context.Context, *ShareQuestRequest) (*ShareQuestResult, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ShareQuest not implemented")
 }
 func (UnimplementedBuddyQuestsServer) OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method OnPacket not implemented")
@@ -428,6 +444,24 @@ func _BuddyQuests_Explore_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyQuests_ShareQuest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ShareQuestRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestsServer).ShareQuest(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuests_ShareQuest_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestsServer).ShareQuest(ctx, req.(*ShareQuestRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyQuests_OnPacket_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(v1.WorldPacket)
 	if err := dec(in); err != nil {
@@ -492,6 +526,10 @@ var BuddyQuests_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Explore",
 			Handler:    _BuddyQuests_Explore_Handler,
+		},
+		{
+			MethodName: "ShareQuest",
+			Handler:    _BuddyQuests_ShareQuest_Handler,
 		},
 		{
 			MethodName: "OnPacket",
