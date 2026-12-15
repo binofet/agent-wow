@@ -56,6 +56,62 @@ from model import ButtonTarget  # noqa: E402
 _CURATED_AWAY = (castlabels.REJECTED_CAST_IN_PROGRESS, castlabels.REJECTED_COOLDOWN, castlabels.REJECTED_OTHER)
 
 
+def press_reference(row):
+    """True when this row's recorded press is one the server started.
+
+    The common reference for comparing models that curate labels differently:
+    held-out presses labelled `started` by castlabels — the same set for every
+    model regardless of --cast-labels. A press with no outcome, an unknown
+    outcome or a definitive rejection is not part of it.
+    """
+    label = rowfile.button_label(row["act"])
+    return label != "none" and castlabels.label_press(row) == castlabels.STARTED
+
+
+def common_reference_scores(ref, raw_button, true_target, lowest, predicted_press,
+                            spaced_press, press_choice, target_given_true, tick, episode):
+    """Score one model's held-out predictions against the common reference.
+
+    ref: the held-out rows whose recorded press is labelled `started`
+    (press_reference) — identical for every model. raw_button: the UNCURATED
+    button index of each held-out row, so a model trained with curated labels
+    is still scored on what the recording actually pressed. All remaining
+    arrays align positionally with the held-out rows. Returns the metric block
+    written to metrics.json as "common_reference".
+    """
+    def share(a, b):
+        return float(a) / float(b) if b else 0.0
+
+    ref_tp = int((ref & predicted_press).sum())
+    near_predicted, near_true = within(predicted_press, ref, tick, episode, 2)
+    spaced_tp = int((ref & spaced_press).sum())
+    spaced_near_predicted, spaced_near_true = within(spaced_press, ref, tick, episode, 2)
+    ref_rows = np.flatnonzero(ref)
+    targeted = ref_rows[true_target[ref_rows] >= 0]
+    majority_raw = int(np.bincount(raw_button[ref_rows]).argmax()) if len(ref_rows) else 0
+    majority_target = int(np.bincount(true_target[targeted]).argmax()) if len(targeted) else 0
+    return {
+        "definition": "held-out rows whose recorded press is labelled started by castlabels; "
+                      "the same reference set for every model, curated or not",
+        "presses": int(ref.sum()),
+        "press_this_exact_tick": {"precision": round(share(ref_tp, predicted_press.sum()), 4),
+                                  "recall": round(share(ref_tp, ref.sum()), 4),
+                                  "predicted_presses": int(predicted_press.sum())},
+        "press_within_2_ticks": {"precision": round(share(near_predicted, predicted_press.sum()), 4),
+                                 "recall": round(share(near_true, ref.sum()), 4)},
+        "press_spaced_within_2_ticks": {"precision": round(share(spaced_near_predicted, spaced_press.sum()), 4),
+                                        "recall": round(share(spaced_near_true, ref.sum()), 4)},
+        "press_spaced_exact_tick": {"precision": round(share(spaced_tp, spaced_press.sum()), 4),
+                                    "recall": round(share(spaced_tp, ref.sum()), 4)},
+        "which_button_given_a_press": {"accuracy": round(share((press_choice[ref_rows] == raw_button[ref_rows]).sum(), len(ref_rows)), 4),
+                                       "baseline_most_frequent": round(share((raw_button[ref_rows] == majority_raw).sum(), len(ref_rows)), 4)},
+        "which_target_given_the_button": {"rows": int(len(targeted)),
+                                          "accuracy": round(share((target_given_true[targeted] == true_target[targeted]).sum(), len(targeted)), 4),
+                                          "baseline_most_frequent_candidate": round(share((true_target[targeted] == majority_target).sum(), len(targeted)), 4),
+                                          "baseline_most_hurt_player": round(share((lowest[targeted] == true_target[targeted]).sum(), len(targeted)), 4)},
+    }
+
+
 ROW_TIME = re.compile(rb'"unix_ms":(\d+)')
 AURA = re.compile(rb'"spell":(\d+),"caster"')
 
@@ -96,6 +152,9 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
             loaded = {key: data[key] for key in data.files}
         if bool(loaded.get("derived", False)) != derived or bool(loaded.get("cast_labels", False)) != cast_labels:
             raise SystemExit("feature cache %s was built with different --derived/--cast-labels; delete it and rerun" % cache)
+        for key in ("raw_labels", "ref_press"):
+            if key not in loaded:
+                raise SystemExit("feature cache %s was built before the common-reference fields; delete it and rerun" % cache)
         return loaded
     started = time.time()
     auras = aura_vocabulary(root, holdout, top)
@@ -105,6 +164,7 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
         print("  derived cast state for %d rows (%.0f s)" % (len(states), time.time() - started), flush=True)
     history, current = features.History(), None
     own, units, mask, labels, targets, when, tick, episode, lowest = [], [], [], [], [], [], [], [], []
+    raw_labels, ref_press = [], []
     names = {}
     chunks = {"own": [], "units": [], "mask": []}
 
@@ -125,7 +185,8 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
         own.append(example["self"])
         units.append(example["units"])
         mask.append(example["mask"])
-        label = rowfile.button_label(row["act"])
+        raw = rowfile.button_label(row["act"])
+        label = raw
         target_slot = rowfile.target_slot(row["act"])
         if cast_labels and label.startswith("spell:") and castlabels.label_press(row) in _CURATED_AWAY:
             # The server definitively rejected this press: a cast was already
@@ -136,6 +197,8 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
             # button; aux presses are not curated.
             label, target_slot = "none", None
         labels.append(label)
+        raw_labels.append(raw)
+        ref_press.append(press_reference(row))
         candidate = features.candidate_of(example, target_slot)
         targets.append(-1 if candidate is None else candidate)
         when.append(row.get("unix_ms", 0))
@@ -156,6 +219,7 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
         "own": np.concatenate(chunks["own"]), "units": np.concatenate(chunks["units"]), "mask": np.concatenate(chunks["mask"]),
         "labels": np.asarray(labels), "targets": np.asarray(targets, np.int64), "when": np.asarray(when, np.int64),
         "tick": np.asarray(tick, np.int64), "episode": np.asarray(episode, np.int64), "lowest": np.asarray(lowest, np.int64),
+        "raw_labels": np.asarray(raw_labels), "ref_press": np.asarray(ref_press, bool),
         "auras": np.asarray(auras, np.int64),
         "derived": np.asarray(bool(derived)), "cast_labels": np.asarray(bool(cast_labels)),
     }
@@ -376,6 +440,11 @@ def main():
             "Presses whose target is not among the candidates (out of the nearest %d units) have no target label and are left out of target accuracy." % features.MAX_UNITS,
         ],
     }
+    metrics["common_reference"] = common_reference_scores(
+        data["ref_press"][rows],
+        np.asarray([index.get(label, 1) for label in data["raw_labels"][rows]], np.int64),
+        data["targets"][rows], data["lowest"][rows], predicted_press, spaced_press,
+        press_choice, target_given_true, data["tick"][rows], data["episode"][rows])
     if args.derived:
         metrics["caveats"].append(
             "Derived cast-state features come from caststate.derive over the recording (cast-start labels + spellbook cast times), not from live observation.")

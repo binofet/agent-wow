@@ -81,7 +81,7 @@ visitBound%
 SendPacket%.agentwow.module.v1.SendPacketRequest.google.protobuf.EmptyE
 GetClock.google.protobuf.Empty!.agentwow.module.v1.ClockResponsea
 InvokeModule'.agentwow.module.v1.InvokeModuleRequest(.agentwow.module.v1.InvokeModuleResponseB5Z3github.com/agent-wow/agent-wow/pkg/modules/v1;modv1bproto3
-•€
+˘ﬁ
 modules/buddy-world/world.protowarcraftbuddy.world.v1api/module/v1/session.protogoogle/protobuf/empty.proto"§
 PlayerState
 guid (Rguid
@@ -429,7 +429,7 @@ slot_known (R	slotKnown
 
 durability (R
 durability%
-max_durability (RmaxDurability"É
+max_durability (RmaxDurability"∑
 SnapshotRequest#
 creature_guid (RcreatureGuid%
 creature_entry (RcreatureEntry*
@@ -438,7 +438,8 @@ durability%
 creature_faction_template (RcreatureFactionTemplate)
 creature_entries (RcreatureEntries.
 game_object_entries (RgameObjectEntries%
-requested_only (RrequestedOnly"É
+requested_only (RrequestedOnly2
+include_party_members	 (RincludePartyMembers"É
 ClientMovementRequest
 	self_guid (RselfGuid
 map_id (RmapId8
@@ -730,7 +731,7 @@ SkillState
 value (Rvalue
 	max_value (RmaxValue'
 temporary_bonus (RtemporaryBonus'
-permanent_bonus (RpermanentBonus"‘"
+permanent_bonus (RpermanentBonus"¶#
 SnapshotResponse7
 self (2#.warcraftbuddy.world.v1.PlayerStateRself9
 owner (2#.warcraftbuddy.world.v1.PlayerStateRowner'
@@ -804,7 +805,22 @@ own_corpse, (2#.warcraftbuddy.world.v1.CorpseStateR	ownCorpseR
 summoning_objectsA (2'.warcraftbuddy.world.v1.GameObjectStateRsummoningObjects^
 ,requested_creature_stationary_position_knownB (R(requestedCreatureStationaryPositionKnownn
  selected_creature_outside_nearbyC (2%.warcraftbuddy.world.v1.CreatureStateRselectedCreatureOutsideNearbyT
-moving_transportsD (2'.warcraftbuddy.world.v1.GameObjectStateRmovingTransports"q
+moving_transportsD (2'.warcraftbuddy.world.v1.GameObjectStateRmovingTransportsP
+party_membersE (2+.warcraftbuddy.world.v1.PartyMemberLocationRpartyMembers"À
+PartyMemberLocation
+guid (Rguid
+
+zone_known (R	zoneKnown
+zone_id (RzoneId
+zone_age_ms (R	zoneAgeMs%
+position_known (RpositionKnown
+x (Rx
+y (Ry&
+position_age_ms (RpositionAgeMs!
+status_known	 (RstatusKnown
+living
+ (Rliving"
+status_age_ms (RstatusAgeMs"q
 CombatEventsRequest
 
 session_id (	R	sessionId%
@@ -887,7 +903,7 @@ BuddyWorldô
 Snapshot'.warcraftbuddy.world.v1.SnapshotRequest(.warcraftbuddy.world.v1.SnapshotResponse^
 ObserveClientMovement-.warcraftbuddy.world.v1.ClientMovementRequest.google.protobuf.EmptyC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-world/api;worldv1bproto3
-’
+ó'
 modules/buddy-party/party.protowarcraftbuddy.party.v1api/module/v1/session.protogoogle/protobuf/empty.proto"√
 PendingInvite
 sequence (Rsequence!
@@ -939,7 +955,33 @@ group_guid (R	groupGuid
 revision (Rrevision
 complete (Rcomplete8
 marks (2".warcraftbuddy.party.v1.RaidTargetRmarks#
-list_revision (RlistRevision"û
+list_revision (RlistRevision"’
+ReadyCheckMember
+guid (RguidE
+answer (2-.warcraftbuddy.party.v1.ReadyCheckAnswerStateRanswer
+
+wire_state (R	wireState
+reported (Rreported+
+reported_revision (RreportedRevision"è
+
+ReadyCheck
+sequence (Rsequence
+active (Ractive
+finished (Rfinished%
+initiator_guid (RinitiatorGuid*
+initiated_by_self (RinitiatedBySelf&
+started_unix_ms (RstartedUnixMs
+age_ms (RageMs)
+started_revision (RstartedRevision+
+finished_revision	 (RfinishedRevision(
+finished_unix_ms
+ (RfinishedUnixMsB
+members (2(.warcraftbuddy.party.v1.ReadyCheckMemberRmembersL
+
+own_answer (2-.warcraftbuddy.party.v1.ReadyCheckAnswerStateR	ownAnswer&
+own_answer_sent (RownAnswerSent1
+own_answer_request_id (	RownAnswerRequestId0
+ended_without_finish (RendedWithoutFinish"„
 StateResponse
 
 session_id (	R	sessionId
@@ -952,7 +994,9 @@ session_id (	R	sessionId
 malformed_packets (RmalformedPackets'
 ignored_packets	 (RignoredPacketsJ
 raid_targets
- (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargets"Ç
+ (2'.warcraftbuddy.party.v1.RaidTargetStateRraidTargetsC
+ready_check (2".warcraftbuddy.party.v1.ReadyCheckR
+readyCheck"Ç
 InviteDecisionRequest
 
 session_id (	R	sessionId'
@@ -969,11 +1013,38 @@ session_id (	R	sessionId.
 session_id (	R	sessionId.
 expected_group_guid (RexpectedGroupGuid"=
 ActionResponse+
-transport_written (RtransportWritten*N
+transport_written (RtransportWritten"V
+StartReadyCheckRequest
+
+session_id (	R	sessionId
+
+request_id (	R	requestId"ó
+StartReadyCheckResponse
+
+request_id (	R	requestId+
+transport_written (RtransportWritten0
+prior_check_sequence (RpriorCheckSequence"î
+AnswerReadyCheckRequest
+
+session_id (	R	sessionId
+
+request_id (	R	requestId
+ready (Rready%
+check_sequence (RcheckSequence"£
+AnswerReadyCheckResponse
+
+request_id (	R	requestId+
+transport_written (RtransportWritten%
+check_sequence (RcheckSequence
+ready (Rready*N
 InvitationDecision
 PENDING 
 ACCEPT_REQUESTED
-DECLINE_REQUESTED2˘
+DECLINE_REQUESTED*w
+ReadyCheckAnswerState
+READY_CHECK_ANSWER_UNKNOWN 
+READY_CHECK_ANSWER_READY 
+READY_CHECK_ANSWER_NOT_READY2‰
 
 BuddyPartyF
 State.google.protobuf.Empty%.warcraftbuddy.party.v1.StateResponse_
@@ -981,7 +1052,9 @@ BuddyPartyF
 Decline-.warcraftbuddy.party.v1.InviteDecisionRequest&.warcraftbuddy.party.v1.ActionResponseW
 Invite%.warcraftbuddy.party.v1.InviteRequest&.warcraftbuddy.party.v1.ActionResponseU
 Leave$.warcraftbuddy.party.v1.LeaveRequest&.warcraftbuddy.party.v1.ActionResponsek
-RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponseC
+RefreshRaidTargets-.warcraftbuddy.party.v1.RaidTargetListRequest&.warcraftbuddy.party.v1.ActionResponser
+StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
+AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
 ãù
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú

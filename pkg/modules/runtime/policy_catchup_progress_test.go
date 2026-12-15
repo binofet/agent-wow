@@ -29,13 +29,15 @@ func TestObservedPolicySlowLegalPrefixStillDecidesCapturedFeed(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	start := time.Now()
+	// Close the catch-up window at once, so the 201 events always cross
+	// many scheduling slices however fast the machine is. Each event still
+	// has its full 250 ms callback budget.
+	restore := behavior.SetCatchupLimitForTesting(time.Nanosecond)
+	defer restore()
 	if err := r.host.stepObservation(ctx, "points", []policyFeed{{phase: "encounter", method: encounterObservationMethod}}); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed <= 500*time.Millisecond {
-		t.Fatalf("fixture did not cross the scheduling slice: %s", elapsed)
-	}
+	restore()
 	state, err := r.host.vm.State(ctx)
 	if err != nil || state.Status.Fault != "" || state.Status.Cursor != 201 || state.Status.Buffered != 0 || state.LatestDecision == nil {
 		t.Fatal(state, err)

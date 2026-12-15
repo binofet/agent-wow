@@ -33,6 +33,7 @@ type Manager struct {
 	order                                 []string
 	runner                                modrunner.Runner
 	logger                                *slog.Logger
+	slowPackets                           uint64
 	calls                                 callLog
 	policyRecord                          *policyrecord.Options // guarded by mu
 	policyAct                             *PolicyActOptions     // guarded by mu
