@@ -442,8 +442,21 @@ function M.next_party_need(state)
     end
     if best then
         return {questId=best.questId, objectiveIndex=best.objectiveIndex, mapId=best.mapId, x=best.x, y=best.y, z=best.z,
-                radiusYards=best.radiusYards, entries=best.entries, source="party_need"}
+                radiusYards=best.radiusYards, entries=best.entries, source="party_need"}, bestCount
     end
+end
+
+-- A leader's own objective yields to a need two or more members share,
+-- unless a member needs the leader's quest too: the party works on what
+-- most of it holds, like people.
+local function party_first(state, own, need, count)
+    if not need then return own end
+    if not own then return need end
+    if count < 2 then return own end
+    for _,n in ipairs((M.party_needs(state))) do
+        if n.questId == number(own.questId) then return own end
+    end
+    return need
 end
 
 local function need_fresh(state, data)
@@ -948,7 +961,7 @@ function policy.decide(state)
         local unlocated = idle and auto and M.unlocated(state) or {}
         local role = M.role(state)
         local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
-        if not row and idle and auto and #unlocated == 0 and role == "leader" then row = M.next_party_need(state) end
+        if idle and auto and #unlocated == 0 and role == "leader" then row = party_first(state, row, M.next_party_need(state)) end
         local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
         local grouped = auto and role ~= "solo"
         local accept = grouped and M.share_to_accept(state)
