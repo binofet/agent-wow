@@ -453,7 +453,9 @@ end
 -- would: to the nearest vendor it has seen, then waits there until every
 -- member that reported junk says it is done (BAGS|free|0) and its own junk is
 -- sold, at most VENDOR_TRIP_SECONDS per trip and one trip per ten minutes.
-local VENDOR_TRIP_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 300, 600, 12
+-- Getting there may take VENDOR_TRAVEL_SECONDS; the wait there is bounded
+-- from arrival (live 15 Dec: a slow walk used up the whole trip).
+local VENDOR_TRAVEL_SECONDS, VENDOR_WAIT_BOUND_SECONDS, VENDOR_TRIP_RETRY_SECONDS, VENDOR_AT_YARDS = 300, 240, 600, 12
 local VENDOR_WAIT_SCAN_SECONDS = 15
 function M.party_vendor_trip(state)
     local memory = state.memory or {}
@@ -473,8 +475,12 @@ function M.party_vendor_trip(state)
     local own = bags.pressure == true and not ownDone or (trip ~= nil and number(bags.sales) > 0 and not ownDone)
     if not own and #members == 0 then memory.vendorTrip = nil; return nil end
     local now = number(state.now)
-    if trip and now - number(trip.started) >= VENDOR_TRIP_SECONDS then
-        if now - number(trip.started) < VENDOR_TRIP_SECONDS + VENDOR_TRIP_RETRY_SECONDS then return nil end
+    if trip and not trip.ended and (trip.arrived and now - number(trip.arrived) >= VENDOR_WAIT_BOUND_SECONDS
+       or not trip.arrived and now - number(trip.started) >= VENDOR_TRAVEL_SECONDS) then
+        trip.ended = now
+    end
+    if trip and trip.ended then
+        if now - number(trip.ended) < VENDOR_TRIP_RETRY_SECONDS then return nil end
         memory.vendorTrip = nil; trip = nil
     end
     local p = ((state.observations or {}).actions or {}).position or {}
@@ -489,6 +495,7 @@ function M.party_vendor_trip(state)
     if not best then return nil end
     if not trip then trip = {started=now, vendor=best.guid}; memory.vendorTrip = trip end
     if bestDistance > VENDOR_AT_YARDS then return {travel={mapId=best.mapId, x=best.x, y=best.y, z=best.z}} end
+    trip.arrived = trip.arrived or now
     -- At the vendor: wait here while members sell; sell the leader's own too.
     return {wait=true, sellOwn=own}
 end
