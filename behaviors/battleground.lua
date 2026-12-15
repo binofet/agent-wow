@@ -27,6 +27,8 @@ local M = {tuning = {
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
     peelYards = 40,             -- an enemy focused on our flag carrier this near the carrier is the peel target
+    leadMaxSeconds = 3,         -- a chase aims this far ahead of a moving enemy at most
+    runYardsPerSecond = 7,      -- our run speed, for how far ahead to aim
     healerClasses = {5, 7, 11}, -- enemy classIds ranked above other enemies at equal reach (priest, shaman, druid)
 }}
 local methods = {queue = "buddy-battleground.queue_join", port = "buddy-battleground.port",
@@ -583,6 +585,45 @@ local function match(context, frame, d, enc, bg, now, p, t)
     end
     local carriers = flag_carriers(enc)
     local carrying = carriers[selfGuid] == true
+
+    -- Chase lead (Grommash 14 Dec: a third of body time went on the enemy
+    -- carrier for one kill a match; chasers walked to where it had been).
+    -- Every tick each visible enemy's observed position and time are kept in
+    -- frame data, giving a velocity from two observations 0.5-6 s apart. A chase
+    -- aims at position + velocity * lead, lead = distance / run speed capped at
+    -- leadMaxSeconds. Positions jumping faster than 12 yd/s (a teleport or a
+    -- resurrection) give no velocity. When the planner refused a lead point a
+    -- moment ago, the chase falls back to the enemy's observed position.
+    d.track = type(d.track) == "table" and d.track or {}
+    local tracked = {}
+    for _, guid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
+        local u = enc.hostilePlayers[guid]
+        if living(u) and u.positionKnown == true and type(u.x) == "number" and type(u.y) == "number" then
+            local old = d.track[guid]
+            local row = {x = u.x, y = u.y, at = now}
+            if type(old) == "table" and now - old.at >= 0.5 and now - old.at <= 6 then
+                local dt = now - old.at
+                local vx, vy = (u.x - old.x) / dt, (u.y - old.y) / dt
+                if math.sqrt(vx * vx + vy * vy) <= 12 then row.vx, row.vy = vx, vy end
+            elseif type(old) == "table" and now - old.at < 0.5 then
+                row = old   -- too soon to measure: keep the older sample
+            end
+            tracked[guid] = row
+        end
+    end
+    d.track = tracked
+    local function lead(guid, unit)
+        local row = d.track[tostring(guid)]
+        local distance = range(me, unit)
+        if type(row) ~= "table" or type(row.vx) ~= "number" or not distance then return unit end
+        local last = d.travel
+        if d.leadAt and last and last.reason == "exploration_navigation_unavailable"
+            and now - d.leadAt < num(p.walkAgainSeconds, t.walkAgainSeconds) then return unit end
+        local ahead = math.min(num(p.leadMaxSeconds, t.leadMaxSeconds), distance / num(p.runYardsPerSecond, t.runYardsPerSecond))
+        if ahead <= 0 or row.vx * row.vx + row.vy * row.vy < 1 then return unit end
+        d.leadAt = now
+        return {positionKnown = true, x = unit.x + row.vx * ahead, y = unit.y + row.vy * ahead, z = unit.z}
+    end
     -- An attacker that sees the enemy flag within flagFirstYards goes for it
     -- before fighting: casting at, or closing on, the defender that patrols
     -- the flag room left attackers brawling beside the flag (Grommash, 14 Dec:
@@ -678,7 +719,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
                     visitId = enc.visitId, stop = true}, "switching_melee_target")
             end
         elseif nearest.distance > meleeYards then
-            return walk(nearest.unit, swinging and "chasing_melee_target" or "closing_for_melee")
+            return walk(lead(nearest.guid, nearest.unit), swinging and "chasing_melee_target" or "closing_for_melee")
         elseif not swinging then
             if d.meleeAt and now - d.meleeAt < again then return tasks.await(context, "starting_melee") end
             if not d.lease then d.meleeAt = now end
@@ -703,7 +744,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
             end
         end
         if closeEnemy then
-            return walk(closeEnemy, carriers[closeGuid] and "chasing_flag_carrier" or "closing_on_enemy")
+            return walk(lead(closeGuid, closeEnemy), carriers[closeGuid] and "chasing_flag_carrier" or "closing_on_enemy")
         end
         -- Nothing that near: keep going (objective, then the nearest enemy)
         -- rather than standing (Grommash PR 732).
@@ -768,7 +809,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
         d.raidCommitted = true
     end
-    if hunting then return walk(nearest.unit, "hunting_flag_carrier") end
+    if hunting then return walk(lead(nearest.guid, nearest.unit), "hunting_flag_carrier") end
     if raiding then
         local base = {positionKnown = true, x = p.enemyBase.x, y = p.enemyBase.y, z = p.enemyBase.z}
         if (range(me, base) or 0) > num(p.useYards, t.useYards) * 3 then return walk(base, "raiding_enemy_base") end
@@ -776,13 +817,13 @@ local function match(context, frame, d, enc, bg, now, p, t)
     if escortee then
         if (range(me, escortee) or 0) > num(p.escortYards, 12) then return walk(escortee, "escorting_carrier") end
         if nearest and (range(escortee, nearest.unit) or math.huge) <= num(p.escortEngageYards, 30) then
-            return walk(nearest.unit, "defending_carrier")
+            return walk(lead(nearest.guid, nearest.unit), "defending_carrier")
         end
         return tasks.await(context, "escorting_carrier")
     end
     if defending then
         if nearest and (range(guard, nearest.unit) or math.huge) <= guardYards then
-            return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "defending_flag_room")
+            return walk(lead(nearest.guid, nearest.unit), nearest.carrier and "chasing_flag_carrier" or "defending_flag_room")
         end
         local spot = patrol_point(guard)
         if (range(me, spot) or 0) > num(p.useYards, t.useYards) * 3 then
@@ -791,7 +832,7 @@ local function match(context, frame, d, enc, bg, now, p, t)
         if d.lease then return press("unlease", {owner = "exploration", token = d.lease.token}, "guarding_flag_room") end
         return tasks.await(context, "guarding_flag_room")
     end
-    if nearest then return walk(nearest.unit, nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
+    if nearest then return walk(lead(nearest.guid, nearest.unit), nearest.carrier and "chasing_flag_carrier" or "closing_on_enemy") end
     -- Nothing in sight and no objective of our own: join our living carrier,
     -- else push into the enemy half. The rally point is the last fallback.
     for _, guid in ipairs(sorted_keys(carriers)) do

@@ -291,7 +291,13 @@ local function offense_approach()
     return intent.role~="healer"
 end
 
+-- Set each encounter decision from the healing policy's own triage. While an
+-- ally is below the standing threshold or losing health fast, a healer starts
+-- no new damage press; explicit commands and requested spells are unaffected.
+local healer_offense_hold
+
 local function damage_spell(obs, target, options)
+    if healer_offense_hold then return end
     if encounter_priors and target then
         local allowed=encounter_priors.admission(obs,tostring(target.guid),prior_intent and prior_intent.explicitPullGuid)
         if not allowed then return end
@@ -758,6 +764,10 @@ local function decide_encounter(frame)
     end
     local breaking = not pending_custody and control_recovery and control_recovery.decide(frame,obs)
     if breaking then breaking.observationSequence=state.sequence;out.action=breaking;task_support_action=true;return out end
+    -- A learned class or racial break for any observed loss of control,
+    -- including a server-held body with no reflected fear aura.
+    local class_break = not pending_custody and classes.control_break and classes.control_break(frame,obs)
+    if class_break then class_break.observationSequence=state.sequence;out.action=class_break;task_support_action=true;return out end
     local interrupt = not pending_custody and support_policy and support_policy.interrupt(obs)
     if interrupt then
         task_support_action=true
@@ -770,10 +780,13 @@ local function decide_encounter(frame)
     if obs.worldObservationRevision and obs.healing then heal_sequence = state.sequence end
     if healing and
        state.healingSequence and heal_sequence == state.healingSequence then
-        local result = healing.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending,
+        local result = healing.decide({session_id=frame.session_id, cursor=frame.cursor, pending=frame.pending, clock=frame.clock,
             input={kind="healing", observationSequence=state.healingSequence,stationary=task_view and task_view.stationary}})
         support = result.action
     end
+    healer_offense_hold = intent.role=="healer" and healing and healing.offense_hold and
+        healing.offense_hold(type(frame.clock)=="table" and frame.clock.monotonicMs or nil) or nil
+    out.healerOffenseHold = healer_offense_hold
     local active_melee = guid(obs.activeMeleeTargetGuid)
     if support and support.capability == "heal" and support.sessionId == obs.sessionId and
        support.selfGuid == obs.selfGuid and guid(support.targetGuid) and members[support.targetGuid] ~= false and

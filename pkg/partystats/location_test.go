@@ -48,3 +48,22 @@ func TestCompleteGroupMemberWire(t *testing.T) {
 		t.Fatal("ordinary power change became a route barrier", m, ok)
 	}
 }
+
+func TestMemberCoarsePosition(t *testing.T) {
+	// Zone 12 and position (-8775, -186), as AzerothCore writes uint16(x), uint16(y).
+	b := binary.LittleEndian.AppendUint32([]byte{1, 3}, zone|position)
+	b = binary.LittleEndian.AppendUint16(b, 12)
+	x, y := int16(-8775), int16(-186)
+	b = binary.LittleEndian.AppendUint16(b, uint16(x))
+	b = binary.LittleEndian.AppendUint16(b, uint16(y))
+	m, ok := Decode(opcode.SMSGPartyMemberStats, b)
+	if !ok || !m.HasPosition() || m.X != -8775 || m.Y != -186 || m.Zone != 12 {
+		t.Fatal("coarse member position", m, ok)
+	}
+	if _, ok := Decode(opcode.SMSGPartyMemberStats, b[:len(b)-1]); ok {
+		t.Fatal("accepted a truncated position")
+	}
+	if m, _ := Decode(opcode.SMSGPartyMemberStats, binary.LittleEndian.AppendUint32([]byte{1, 3}, 1<<4)); m.HasPosition() {
+		t.Fatal("position without its flag")
+	}
+}
