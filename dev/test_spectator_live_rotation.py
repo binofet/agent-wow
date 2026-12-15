@@ -87,6 +87,25 @@ class RotateDecisionTest(unittest.TestCase):
         self.assertEqual(self.decide([], "Grukmar", "pick $current", down=["Tinkwyn"]), "Zalika")
         self.assertEqual(self.decide([], "Zalika", "pick $current"), "Grukmar")
 
+    def test_empty_spool_settings_stop_the_rotation_before_it_deletes_anything(self):
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(work)])
+        (work / "roster.txt").write_text(ROSTER)
+        for empty in ("SPOOL_ROOT", "ROTATION_SOURCE", "VIEW_ROOT"):
+            settings = {"STATE_DIR": f"{work}/state", "VIEW_ROOT": f"{work}/views", "SPOOL_ROOT": f"{work}/spool",
+                        "ROTATION_SOURCE": "pvp", "ROTATION_ROSTER": f"{work}/roster.txt"}
+            settings[empty] = ""
+            (work / "live.env").write_text("".join(f"{k}='{v}'\n" for k, v in settings.items()))
+            for script in ("rotate.sh", "view.sh"):
+                if script == "view.sh" and empty == "ROTATION_SOURCE":
+                    continue
+                result = subprocess.run(["bash", str(LIVE / script), "k", "Grukmar", "8700", "97", "ip", "gpu", "glob"],
+                                        env={"LIVE_ENV": f"{work}/live.env", "PATH": "/usr/bin:/bin"},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0, f"{script} ran with {empty} empty")
+                self.assertIn(empty, result.stderr)
+            self.assertFalse((work / "state" / "rotate.pid").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

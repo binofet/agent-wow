@@ -5,6 +5,7 @@
 # keeper never outlives the run it serves) or when STATE_DIR/views/<key>/KEEP_OFF exists.
 set -u
 source "${LIVE_ENV:?set LIVE_ENV to the live.env file}"
+: "${STATE_DIR:?}"
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 K=$1; shift; END=$(date -d "${KEEP_UNTIL:?set KEEP_UNTIL to the end of the run}" +%s) || exit 1
 mkdir -p "$STATE_DIR/views/$K"; echo $$ > "$STATE_DIR/views/$K/keep.pid"

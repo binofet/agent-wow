@@ -14,6 +14,8 @@
 # The two slots run their recorders in their own sessions; the TERM trap stops both.
 set -u
 source "${LIVE_ENV:?set LIVE_ENV to the live.env file}"
+# set -u does not catch an empty value; every path the rotation deletes under must be set and non-empty.
+: "${STATE_DIR:?}" "${VIEW_ROOT:?}" "${SPOOL_ROOT:?}" "${ROTATION_SOURCE:?}" "${ROTATION_ROSTER:?}"
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROTATE_SECONDS=${ROTATE_SECONDS:-90}; HOLD_SECONDS=${HOLD_SECONDS:-25}
 LOG=$STATE_DIR/rotate.log; read -r IP_A IP_B <<< "$ROTATION_IPS"
@@ -79,7 +81,7 @@ while true; do
   if [ $ok = 0 ]; then log "$name did not reach recording ($ph); skipping"; stop_slot $slot; next=$(pick "$current"); continue; fi
   sleep 3; [ -n "$onair" ] && stop_slot "$onair"; onair=$slot; onair_since=$(date +%s)
   # Remove spools of stopped recorders, keeping the one on air.
-  keep=$(ls -td "$SPOOL_ROOT/$ROTATION_SOURCE"/*/ 2>/dev/null | head -1)
-  for d in "$SPOOL_ROOT/$ROTATION_SOURCE"/*/; do [ "$d" = "$keep" ] || rm -rf "$d"; done
+  keep=$(ls -td "${SPOOL_ROOT:?}/${ROTATION_SOURCE:?}"/*/ 2>/dev/null | head -1)
+  for d in "${SPOOL_ROOT:?}/${ROTATION_SOURCE:?}"/*/; do [ "$d" = "$keep" ] || rm -rf "$d"; done
   log "on air: $name"
 done
