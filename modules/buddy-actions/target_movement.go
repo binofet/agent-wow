@@ -53,6 +53,30 @@ func (s *Service) targetMovementActiveLocked() bool {
 		(s.hostEncounterKey == "" || s.hostEncounterActiveLocked()) && s.now().Before(s.targetMovement.until)
 }
 
+// approachBodyUnavailableLocked reports why no client movement can be written
+// for this body now, or "" when it can. These are physical facts about who
+// moves the body, never a judgement about whether Lua should approach.
+func (s *Service) approachBodyUnavailableLocked(w *worldv1.SnapshotResponse, stop bool) string {
+	switch {
+	case s.clientControlLost:
+		// SMSG_CLIENT_CONTROL_UPDATE withdrew movement: the server moves the
+		// body (fear, charm) and would not accept a client movement write.
+		return "client_control_lost"
+	case s.clientControlRestoring:
+		return "client_control_restoring"
+	}
+	if reason := safeSelfCombat(w, s.selfGUID); reason != "" {
+		return reason
+	}
+	if !s.refreshPositionLocked(w) {
+		return "own_position_changed_while_moving"
+	}
+	if !stop && s.state.MotionUnconfirmed {
+		return "earlier_motion_unconfirmed"
+	}
+	return ""
+}
+
 // ApproachTarget executes one ordinary ground-navigation step for an exact
 // observed unit/corpse and requested geometric constraints. Range, LoS and
 // behind are caller inputs, not a second Go combat/CC policy. Autoswing is
@@ -80,8 +104,10 @@ func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTarge
 	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || r.VisitId != s.encounterVisit.revision || !s.admitsPolicyEncounterLocked(ctx, w) {
 		return nil, status.Error(codes.FailedPrecondition, "current observed visit and its Lua writer required")
 	}
-	if safeSelfCombat(w, s.selfGUID) != "" || s.clientControlLost || s.clientControlRestoring || !s.refreshPositionLocked(w) || !r.Stop && s.state.MotionUnconfirmed {
-		return nil, status.Error(codes.FailedPrecondition, "current controllable own ground position required")
+	if reason := s.approachBodyUnavailableLocked(w, r.Stop); reason != "" {
+		// Nothing is written. Name the exact physical fact so Lua can tell a
+		// server-held body (fear, charm) from its own earlier uncertain write.
+		return nil, status.Error(codes.FailedPrecondition, "current controllable own ground position required: "+reason)
 	}
 	ctx = modcb.ForwardPolicySpell(ctx)
 	ctx = context.WithValue(ctx, routeTargetKey{}, r)
