@@ -597,14 +597,17 @@ end
 -- A party member reads givers only while its leader is in sight nearby, as a
 -- person does on the way past; when the leader moves on, it follows instead
 -- of staying behind to re-read givers. Solo bodies and the leader are free.
-local LEADER_NEAR_YARDS=45
+-- params.leaderNearYards tunes the distance (default 45, bounded 10..200).
 local function leader_near(context)
+    local yards=number(context.state.goal.params.leaderNearYards)
+    if yards<=0 then yards=45 end
+    yards=math.max(10,math.min(200,yards))
     local group=((context.observations.party or {}).group) or {}
     if group.inGroup~=true or equal(group.leaderGuid,context.state.body.selfGuid) then return true end
     local p=position(context)
     for _,player in ipairs(((context.observations.world or {}).nearbyPlayers) or {}) do
         if equal(player.guid,group.leaderGuid) and player.present==true and player.positionKnown==true and p then
-            return distance(p,player)<=LEADER_NEAR_YARDS
+            return distance(p,player)<=yards
         end
     end
     return false

@@ -257,14 +257,30 @@ class ExpeditionTests(unittest.TestCase):
         # One quest-list read: 701 is in the own log and ends here (icon 4); 702 is offered (icon 2).
         self.rpc.offer_quests = [dict(questId=701, icon=4, available=False), dict(questId=702, icon=2, available=True)]
 
+    def test_leader_near_distance_is_a_goal_parameter(self):
+        self.member_with_leader_at(150)  # 140 yards: beyond the default 45.
+        self.goal['params']['leaderNearYards'] = 200
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
     def test_auto_member_reads_givers_only_while_its_leader_is_near(self):
         # Live 14 Dec: members kept re-reading abbey givers 130 yards behind
         # their leader, holding movement instead of following.
+        leader = self.member_with_leader_at(300)
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.count('buddy-quests.offer'), 0)  # Leader 290 yards off: follow, don't read.
+            leader['x'] = 20
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
+    def member_with_leader_at(self, x):
         self.auto_goal()
         self.goal['allow'].append('buddy-party.state')
         self.goal['observations']['party'] = dict(method='buddy-party.state', params={}, select=['sessionId', 'group'])
         self.goal['observations']['world']['select'] = ['self', 'nearbyPlayers']
-        leader = {'x': 300}
+        leader = {'x': x}
         call = self.rpc.call
         def fake(method, params, timeout=5):
             if method == 'buddy-party.state':
@@ -275,12 +291,7 @@ class ExpeditionTests(unittest.TestCase):
                 value['nearbyPlayers'] = [dict(guid='88', present=True, positionKnown=True, x=leader['x'], y=0, z=5)]
             return value
         self.rpc.call = fake
-        with host.Store(self.folder) as store:
-            runner = self.runner(store)
-            for _ in range(10): runner.tick()
-            self.assertEqual(self.count('buddy-quests.offer'), 0)  # Leader 290 yards off: follow, don't read.
-            leader['x'] = 20
-            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+        return leader
 
     def test_auto_member_reads_nearby_giver_hands_in_then_accepts_like_a_player(self):
         self.auto_goal()
