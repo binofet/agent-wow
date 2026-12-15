@@ -354,6 +354,10 @@ class GpuCapture:
                       WB_GPU_CAPTURE_MODE="unlimited", WB_GPU_CAPTURE_STOP_FILE=str(self.stop_file),
                       WB_OFFSCREEN_WIDTH=str(video.width), WB_OFFSCREEN_HEIGHT=str(video.height))
         result.pop("WB_GPU_CAPTURE_FRAME_LIMIT", None)
+        # The caller's environment is filtered; pass the optional encoder
+        # bitrate (bits per second) through to the capture layer.
+        if os.environ.get("WB_GPU_CAPTURE_BITRATE"):
+            result["WB_GPU_CAPTURE_BITRATE"] = os.environ["WB_GPU_CAPTURE_BITRATE"]
         return result
 
     def poll(self):

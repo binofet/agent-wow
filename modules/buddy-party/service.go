@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"time"
 
 	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
@@ -30,6 +31,10 @@ type Service struct {
 	mu         sync.Mutex
 	state      *partyv1.StateResponse
 	nextInvite uint64
+	// Ready check observation; now is replaceable by tests.
+	now           func() time.Time
+	readySequence uint64
+	readyStarted  time.Time
 }
 
 func NewService(session packetSender, sessionID string, selfGUID uint64, selfName string) *Service {
@@ -43,12 +48,19 @@ func (s *Service) State(ctx context.Context, _ *emptypb.Empty) (*partyv1.StateRe
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return proto.Clone(s.state).(*partyv1.StateResponse), nil
+	out := proto.Clone(s.state).(*partyv1.StateResponse)
+	if out.ReadyCheck != nil {
+		if age := s.clock().Sub(s.readyStarted); age > 0 {
+			out.ReadyCheck.AgeMs = uint64(age.Milliseconds())
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*emptypb.Empty, error) {
 	var group *partyv1.Group
 	var raid *raidTargetUpdate
+	var ready *readyCheckEvent
 	var result *partyv1.CommandResult
 	var name string
 	var active bool
@@ -66,6 +78,8 @@ func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*empty
 			group, err = decodeGroup(packet.Payload, s.selfGUID, s.selfName)
 		case uint32(opcode.MSGRaidTargetUpdate):
 			raid, err = decodeRaidTargets(packet.Payload)
+		case uint32(opcode.MSGRaidReadyCheck), uint32(opcode.MSGRaidReadyCheckConfirm), uint32(opcode.MSGRaidReadyCheckFinished):
+			ready, err = decodeReadyCheck(packet.Opcode, packet.Payload)
 		case uint32(opcode.SMSGPartyCommandResult):
 			result, err = decodeCommandResult(packet.Payload)
 		case uint32(opcode.SMSGGroupDecline):
@@ -97,7 +111,14 @@ func (s *Service) OnPacket(_ context.Context, packet *modv1.WorldPacket) (*empty
 		if !sameMarkerRoster(s.state.Group, group) {
 			s.state.RaidTargets = nil
 		}
+		if check := s.state.ReadyCheck; check.GetActive() && !group.InGroup {
+			check.Active, check.EndedWithoutFinish = false, true
+		}
 		s.state.Group, s.state.PendingInvite = group, nil
+	case ready != nil:
+		if !s.applyReadyCheck(ready) {
+			s.state.IgnoredPackets++
+		}
 	case raid != nil:
 		if group := s.state.Group; group.GetKnown() && group.GetInGroup() && group.GetGroupGuid() != 0 {
 			s.state.RaidTargets = applyRaidTargets(s.state.RaidTargets, group.GroupGuid, s.state.Revision, raid)
