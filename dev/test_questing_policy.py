@@ -225,6 +225,31 @@ class QuestingTests(unittest.TestCase):
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
             for _ in range(15): runner.tick()
+    def test_member_waiting_for_a_leader_gives_its_movement_hold_back(self):
+        # Review of #771: a member's objective waiting in not_party_leader must not hold movement.
+        self.rpc.leader = '88'
+        self.goal['params']['holdMovementWhileBusy'] = True  # The bundle goal already allows and selects the hold.
+        rpc, hold, base_actions, base_call = self.rpc, {}, self.rpc.actions, self.rpc.call
+        def actions():
+            value = base_actions()
+            value['movementOwner'] = dict(active=True, owner='expedition_member_work', remainingMs=30000) if hold.get('token') else {}
+            return value
+        def call(method, params, timeout=5):
+            if method == 'buddy-actions.acquire_movement':
+                rpc.calls.append((method, copy.deepcopy(params))); hold['token'] = 't1'
+                return dict(token='t1', state=actions())
+            if method == 'buddy-actions.release_movement':
+                rpc.calls.append((method, copy.deepcopy(params))); hold['token'] = None
+                return actions()
+            return base_call(method, params, timeout)
+        rpc.actions, rpc.call = actions, call
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            # K17: a member no longer takes the objective itself; it neither
+            # walks off nor holds movement, so it keeps following.
+            for _ in range(15): runner.tick()
+            self.assertEqual((self.rpc.pose['x'], self.rpc.pose['y']), (10, 0))
+            self.assertEqual(self.count_calls('buddy-actions.acquire_movement'), 0)
             self.assertEqual(self.rpc.events, [])
 
     def test_auto_leader_walks_to_a_giver_it_saw_and_reads_it_once(self):
