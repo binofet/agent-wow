@@ -758,6 +758,10 @@ local function decide_encounter(frame)
     end
     local breaking = not pending_custody and control_recovery and control_recovery.decide(frame,obs)
     if breaking then breaking.observationSequence=state.sequence;out.action=breaking;task_support_action=true;return out end
+    -- A learned class or racial break for any observed loss of control,
+    -- including a server-held body with no reflected fear aura.
+    local class_break = not pending_custody and classes.control_break and classes.control_break(frame,obs)
+    if class_break then class_break.observationSequence=state.sequence;out.action=class_break;task_support_action=true;return out end
     local interrupt = not pending_custody and support_policy and support_policy.interrupt(obs)
     if interrupt then
         task_support_action=true
