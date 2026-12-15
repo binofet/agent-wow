@@ -283,9 +283,8 @@ return {
 	}
 	// CPU returns. One callback has ample time; the catch-up window has none.
 	s.options.ExecutionLimit = time.Minute
-	window := sessionCatchupLimit
-	sessionCatchupLimit = time.Nanosecond
-	defer func() { sessionCatchupLimit = window }()
+	restore := SetCatchupLimitForTesting(time.Nanosecond)
+	defer restore()
 	if _, err := s.RecoverBudgetLatch(context.Background(), source, rev, nil); err != nil {
 		t.Fatal("full queue did not recover", err)
 	}
@@ -297,7 +296,7 @@ return {
 	if _, err := s.Enqueue(Event{Kind: "sample", Value: map[string]any{}}); err != nil {
 		t.Fatal("recovered session still refuses ingress", err)
 	}
-	sessionCatchupLimit = window
+	restore()
 	if err := s.Drain(context.Background()); err != nil {
 		t.Fatal(err)
 	}
