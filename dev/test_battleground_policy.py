@@ -1030,18 +1030,20 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertIn('converging_on_enemy_carrier', phases)
         self.assertEqual({round(p.get('x', 0.)) for p in self.rpc.did('travel_to')}, {60})
 
-    def test_a_defender_in_a_standoff_stays_on_its_guard_point(self):
-        # The defender keeps the flag room in a standoff; it does not converge on
-        # the enemy carrier even though our flag is out.
+    def test_a_defender_in_a_standoff_hunts_the_enemy_carrier(self):
+        # Carrier-focus brief (15 Dec) supersedes the earlier #788 standoff
+        # behavior: while our flag is carried the defender has no flag to guard,
+        # so in a standoff it works on the enemy carrier (hunting it) instead of
+        # holding the empty flag room. It still does not use the convergence phase.
         self.rpc.players['98'] = body(98, x=10.)  # our carrier
         self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23335)]),
                           dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
-        self.rpc.hostile = {'201': body(201, x=200.)}  # enemy carrier, far from the guard
+        self.rpc.hostile = {'201': body(201, x=200.)}  # enemy carrier of our flag
         self.rpc.world_states = {'2339': 2}
         runner = self.runner(role='defender', ownFlagState=2339, guardPoint=dict(x=0., y=0., z=0.))
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertNotIn('converging_on_enemy_carrier', phases)
-        self.assertIn('guarding_flag_room', phases)
+        self.assertIn('hunting_flag_carrier', phases)
 
     def test_with_only_one_flag_out_there_is_no_standoff_convergence(self):
         # Our flag is carried but no ally carries the enemy flag: not a standoff,
@@ -1053,6 +1055,58 @@ class BattlegroundMatchTests(unittest.TestCase):
         phases = [self.tick(runner)['phase'] for _ in range(3)]
         self.assertNotIn('converging_on_enemy_carrier', phases)
         self.assertNotIn('converging_enemy_base', phases)
+
+    # --- Grommash's carrier-focus brief (15 Dec): while our flag is carried the
+    # free bodies hunt its carrier -- defenders leave the empty flag room, raiders
+    # search the enemy base, and hunters focus the carrier instead of brawling. ---
+    def test_a_defender_hunts_the_enemy_carrier_while_our_flag_is_carried(self):
+        # While our flag is carried the defender has no flag to guard: it joins
+        # the hunters instead of patrolling an empty flag room.
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=50.)}
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40, ownFlagState=2339)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('hunting_flag_carrier', phases)
+        self.assertIn(50, {round(p.get('x', 0.)) for p in self.rpc.did('travel_to')})
+
+    def test_a_defender_still_guards_the_flag_room_when_our_flag_is_home(self):
+        # Control: the same defender with our flag home (state 1) guards instead
+        # of hunting -- the carrier-focus change does not leak into the home case.
+        self.rpc.world_states = {'2339': 1}
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=50.)}
+        runner = self.runner(role='defender', guardPoint=dict(x=0., y=0., z=0.), guardYards=40, ownFlagState=2339)
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertNotIn('hunting_flag_carrier', phases)
+        self.assertIn('guarding_flag_room', phases)
+
+    def test_a_raider_at_the_enemy_base_searches_instead_of_idling(self):
+        # A raider at the enemy base with the carrier not in sight circles the
+        # capture point instead of standing idle -- the enemy carrier waits there.
+        self.rpc.world_states = {'2339': 2}
+        self.rpc.players['97']['x'] = 92.
+        runner = self.runner(raider=True, ownFlagState=2339, enemyBase=dict(x=100., y=0., z=0.))
+        self.assertEqual(self.tick(runner)['phase'], 'searching_enemy_base')
+
+    def test_a_hunter_focuses_the_carrier_instead_of_brawling_with_a_non_carrier(self):
+        # The enemy carrier is out of spell range (35 yd) and a non-carrier is in
+        # range (20 yd): the hunter closes on the carrier, not the brawl.
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=35.), '202': body(202, x=20.)}
+        runner = self.runner(role='hunter')
+        self.assertEqual(self.tick(runner)['phase'], 'hunting_flag_carrier')
+        self.assertEqual(self.rpc.did('cast_spell'), [])
+
+    def test_a_hunter_still_hits_a_non_carrier_that_is_a_melee_threat(self):
+        # Control: the focus yields when the non-carrier is within melee reach and
+        # targeting the body -- it is a threat and gets hit.
+        self.rpc.auras = [dict(targetGuid='201', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=35.),
+                            '202': body(202, x=3., selectedTargetGuid='97')}
+        runner = self.runner(role='hunter')
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['targets']['objectGuid'], '202')
 
 
 if __name__ == '__main__':

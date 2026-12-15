@@ -667,6 +667,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- A flag carrier does not stop to fight or heal: it keeps walking home, in
     -- combat or not (live 13 Dec: carriers stood still in every brawl).
     local nearest
+    -- Role and flag-carry state. The cast block below needs `hunter` (a hunter
+    -- that sees the enemy carrier focuses on it); the objective logic after it
+    -- needs the rest.
+    local role = p.role
+    local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
+    local ourFlagCarried = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 0) == 2
+    -- A hunter goes after the enemy carrier of our flag wherever it is seen, in
+    -- combat too, and leaves the enemy flag alone while ours is out. Our flag is
+    -- carried (realm world state ownFlagState == 2): a defender has no flag to
+    -- guard, so raiders and defenders alike go for its carrier, to the enemy base
+    -- when it is not seen. Live 14 Dec match 7: lone hunters died, the rest never
+    -- went. Only hunters, attackers marked `raider` and (while our flag is
+    -- carried) defenders join; the other attackers keep going for the enemy flag.
+    local hunter = (role == "hunter" or (ourFlagCarried and (p.raider == true or role == "defender") and role ~= "escort")) and not carrying
     if not carrying then
         local heal = choose_class_action(enc, me, p, t, carriers, d, now) or choose_heal(enc, me, p, t)
         if heal then return cast(heal.spell, heal.guid, heal.phase or (heal.focused and heal.focused > 0 and "healing_focused_ally" or "healing_ally")) end
@@ -679,7 +693,20 @@ local function match(context, frame, d, enc, bg, now, p, t)
         -- in melee reach anyway: the ability itself starts the swing, and waiting
         -- for the confirmation left it idle beside the enemy (live 14 Dec).
         local pressedStart = d.meleeAt ~= nil and enemy ~= nil and enemy.distance <= num(p.meleeYards, 4)
-        if enemy and not flagNear and (p.melee ~= true or swinging or pressedStart) then
+        -- A hunter that sees the enemy carrier focuses on it: when the best cast
+        -- target is not the carrier, holding the cast and closing on the carrier
+        -- (the hunting walk below) beats brawling with the rest. A non-carrier
+        -- within melee reach that targets this body is still a threat and keeps
+        -- the cast. Grommash 15 Dec: carrier kills + returns stayed ~1.5/match.
+        local focusCarrier = hunter and nearest ~= nil and nearest.carrier == true
+            and enemy ~= nil and enemy.carrier ~= true
+        if focusCarrier then
+            local threat = type(enc.hostilePlayers) == "table" and enc.hostilePlayers[enemy.guid]
+            focusCarrier = not (threat ~= nil and enemy.distance <= num(p.meleeYards, 4)
+                and threat.selectedTargetGuid ~= nil
+                and tostring(threat.selectedTargetGuid) == tostring(selfGuid))
+        end
+        if enemy and not flagNear and (p.melee ~= true or swinging or pressedStart) and not focusCarrier then
             return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
         end
     end
@@ -694,7 +721,6 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- Objectives. Walking is this policy's own choice to make only out of combat, except for a carrier.
     -- Roles (goal param role): "defender" holds near guardPoint, "escort" stays with our carrier,
     -- anything else attacks. Returning our own dropped flag nearby beats waiting out a fight.
-    local role = p.role
     local guard = type(p.guardPoint) == "table" and {positionKnown = true, x = p.guardPoint.x, y = p.guardPoint.y, z = p.guardPoint.z} or nil
     local guardYards = num(p.guardYards, 40)
     local ownDropped = first_object(context.observations.ownFlagDropped)
@@ -720,14 +746,10 @@ local function match(context, frame, d, enc, bg, now, p, t)
             if guid ~= selfGuid and living(ally) then escortee = ally break end
         end
     end
-    local defending = role == "defender" and guard ~= nil and not carrying
-    -- A hunter goes after the enemy carrier of our flag wherever it is seen,
-    -- in combat too, and leaves the enemy flag alone while ours is out.
-    -- Our flag is carried (realm world state ownFlagState == 2): raiders and
-    -- hunters go for its carrier together, to the enemy base when it is not
-    -- seen. Live 14 Dec match 7: lone hunters died, the rest never went.
-    local states = type(bg.worldStates) == "table" and type(bg.worldStates.values) == "table" and bg.worldStates.values or {}
-    local ourFlagCarried = p.ownFlagState ~= nil and num(states[tostring(p.ownFlagState)], 0) == 2
+    -- A defender has no flag to guard while our flag is carried: it joins the
+    -- hunters instead. When our flag returns home it guards again; a dropped
+    -- flag goes to the returners rule first.
+    local defending = role == "defender" and guard ~= nil and not carrying and not ourFlagCarried
     -- Standoff (Grommash brief, 14 Dec): both flags are out -- an ally carries the
     -- enemy flag while the realm reports our flag carried (ownFlagState == 2). Our
     -- carrier holds near home instead of pressing a capture that cannot count;
@@ -739,10 +761,6 @@ local function match(context, frame, d, enc, bg, now, p, t)
         end
     end
     local inStandoff = allyCarrying and ourFlagCarried
-    -- Only hunters and attackers marked `raider` join; the other attackers keep
-    -- going for the enemy flag. Live 14 Dec match 10: every Horde attacker
-    -- hunted into the Alliance base (69 deaths), nobody took their flag, 0-3.
-    local hunter = (role == "hunter" or (ourFlagCarried and p.raider == true and role ~= "defender" and role ~= "escort")) and not carrying
     local hunting = hunter and nearest ~= nil and nearest.carrier == true
     local raiding = hunter and not hunting and ourFlagCarried and type(p.enemyBase) == "table"
 
@@ -899,6 +917,9 @@ local function match(context, frame, d, enc, bg, now, p, t)
     if raiding then
         local base = {positionKnown = true, x = p.enemyBase.x, y = p.enemyBase.y, z = p.enemyBase.z}
         if (range(me, base) or 0) > num(p.useYards, t.useYards) * 3 then return walk(base, "raiding_enemy_base") end
+        -- At the enemy base with the carrier not in sight: circle the capture
+        -- point instead of standing idle -- the enemy carrier waits around it.
+        if nearest == nil then return walk(patrol_point(base), "searching_enemy_base") end
     end
     if escortee then
         if (range(me, escortee) or 0) > num(p.escortYards, 12) then return walk(escortee, "escorting_carrier") end
