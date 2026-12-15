@@ -39,26 +39,22 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	if plan["frontierPull"] != fallbackGUID(patrol) || plan["phase"] != "pulling_frontier_blocker" {
 		t.Fatalf("want the patrol whose path blocks the advance chosen for a pull: %+v", plan)
 	}
-	// No safe firing point exists while the patrol is away (the survey finds
-	// none): ambush it from the anchor where its path passes within range.
-	d = p.decide(observeSparseEncounter(t, p, o))
-	a, _ := d.Output["action"].(map[string]any)
-	if a["capability"] != "ground_layers" {
-		t.Fatal("want the firing-point survey", d.Output)
-	}
-	id, err := p.host.ReserveAction(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
-		Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": "ground_layers", "policy_request_id": d.Output["actionRequestId"], "error": "fixture: no floor"}}}); err != nil {
-		t.Fatal(err)
-	}
+	// Its path passes within range of the anchor: ambush it there, with no
+	// firing points planned against where it happens to stand.
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+}
+
+func expectPatrolAmbush(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, patrol string) {
+	t.Helper()
+	var d behavior.Decision
 	var child map[string]any
 	for i := 0; i < 8 && child == nil; i++ {
 		d = p.decide(observeSparseEncounter(t, p, o))
 		if task, _ := d.Output["task"].(map[string]any); task["kind"] == "ranged_pull" {
 			child = task
+		}
+		if sig, _ := d.Output["action"].(map[string]any); sig != nil && sig["capability"] == "ground_layers" {
+			t.Fatalf("planned firing points for a recorded patrol: %+v", d.Output)
 		}
 		if sig, _ := d.Output["action"].(map[string]any); sig != nil && sig["capability"] == "send_party_message" {
 			id, err := p.host.ReserveAction(d)
@@ -71,8 +67,8 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 			}
 		}
 	}
-	if child == nil || child["targetGuid"] != fallbackGUID(patrol) {
-		t.Fatalf("want a ranged pull of the patrol: %+v", d.Output)
+	if child == nil || child["targetGuid"] != patrol {
+		t.Fatalf("want a ranged pull of the patrol: %+v", d.Output["task"])
 	}
 	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(40) {
 		t.Fatalf("want the patrol ambushed from the anchor: %+v", child)
@@ -158,4 +154,27 @@ func TestLeaderPlanWaitsForAnUnseenBlockingPatrol(t *testing.T) {
 	if plan["phase"] != "waiting_for_blocking_patrol" || plan["result"] != nil {
 		t.Fatalf("the hold did not last: %+v", plan)
 	}
+}
+
+// DMW run 3b, 15 Dec 2026, 05:09: the second Protector walked into the clear
+// area and was chosen as an ordinary target. Firing points planned against
+// where it stood were out of range (97) and out of sight (47) by the time the
+// tank reached them. A target recorded patrolling past the anchor is ambushed
+// at the anchor instead.
+func TestLeaderPlanAmbushesAnInAreaPatroller(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, y := range []float32{60, 53, 47, 53, 60, 53, 47} {
+		walker.X, walker.Y, walker.Z = 10, y, 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
 }
