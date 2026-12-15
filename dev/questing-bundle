@@ -27,6 +27,7 @@ def goal(goal_id, params):
     # An empty filter would read the whole rewarded set every tick; a goal with
     # no targets (autoQuests) learns availability from the givers' offers.
     params.setdefault('queryCompletedQuests', bool(targets))
+    params.setdefault('lookupRewardItems', True)  # goal() always admits buddy-trade.lookup_items (#777).
     value = dict(id=goal_id, kind='journal_sync', params=params,
         allow=['buddy-actions.status', 'buddy-world.snapshot', 'buddy-quests.state', 'buddy-quests.discover',
                'buddy-quests.turn_in', 'buddy-quests.claim_reward', 'buddy-quests.offer', 'buddy-quests.accept',
