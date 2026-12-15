@@ -229,6 +229,25 @@ class QuestingTests(unittest.TestCase):
             self.until(runner, lambda: len(self.rpc.events) >= 2, limit=20)
             self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=lead['id']))
 
+    def test_auto_leader_leads_a_need_again_after_it_lapsed_and_came_back(self):
+        # Live 14 Dec: the need lapsed while the member was busy, the lead was
+        # canceled, and when the need came back the frame waited forever.
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        need = dict(senderGuid='88', sequence='1', ageMs=1000, fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299'])
+        self.rpc.party_messages = [need]
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.events, limit=40)
+            first = self.rpc.events[0]['value']['id']
+            self.rpc.party_messages = []  # Lapsed.
+            self.until(runner, lambda: len(self.rpc.events) >= 2, limit=20)
+            self.assertEqual(self.rpc.events[1]['value'], dict(task='cancel_task', id=first))
+            self.rpc.party_messages = [need]  # Said again.
+            self.until(runner, lambda: len(self.rpc.events) >= 3, limit=20)
+            again = self.rpc.events[2]['value']
+            self.assertEqual((again['task'], again['entries']), ('lead_objective', [299]))
+            self.assertNotEqual(again['id'], first)
+
     def test_auto_leader_ignores_stale_or_non_member_needs(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
         self.rpc.party_messages = [dict(senderGuid='88', sequence='1', ageMs=900000, fields=['NEED', '33', '0', '0', '150', '0', '5', '40', '299']),
