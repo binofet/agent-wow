@@ -56,16 +56,22 @@ from model import ButtonTarget  # noqa: E402
 _CURATED_AWAY = (castlabels.REJECTED_CAST_IN_PROGRESS, castlabels.REJECTED_COOLDOWN, castlabels.REJECTED_OTHER)
 
 
-def press_reference(row):
+def press_reference(row, buttons="all"):
     """True when this row's recorded press is one the server started.
 
     The common reference for comparing models that curate labels differently:
     held-out presses labelled `started` by castlabels — the same set for every
     model regardless of --cast-labels. A press with no outcome, an unknown
     outcome or a definitive rejection is not part of it.
+    
+    Under --buttons spells: only spell presses count (aux actions are not presses).
     """
     label = rowfile.button_label(row["act"])
-    return label != "none" and castlabels.label_press(row) == castlabels.STARTED
+    if label == "none":
+        return False
+    if buttons == "spells" and not label.startswith("spell:"):
+        return False
+    return castlabels.label_press(row) == castlabels.STARTED
 
 
 def common_reference_scores(ref, raw_button, true_target, lowest, predicted_press,
@@ -146,12 +152,16 @@ def aura_vocabulary(root, holdout, top):
     return sorted(sorted(counts, key=lambda spell: (-counts[spell], spell))[:top])
 
 
-def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
+def load(root, sources, cache, holdout, top, derived=False, cast_labels=False, buttons="all", spell_key="id"):
     if cache and os.path.exists(cache):
         with np.load(cache, allow_pickle=True) as data:
             loaded = {key: data[key] for key in data.files}
         if bool(loaded.get("derived", False)) != derived or bool(loaded.get("cast_labels", False)) != cast_labels:
             raise SystemExit("feature cache %s was built with different --derived/--cast-labels; delete it and rerun" % cache)
+        if str(loaded.get("buttons", "all")) != buttons:
+            raise SystemExit("feature cache %s was built with different --buttons; delete it and rerun" % cache)
+        if str(loaded.get("spell_key", "id")) != spell_key:
+            raise SystemExit("feature cache %s was built with different --spell-key; delete it and rerun" % cache)
         for key in ("raw_labels", "ref_press"):
             if key not in loaded:
                 raise SystemExit("feature cache %s was built before the common-reference fields; delete it and rerun" % cache)
@@ -165,8 +175,25 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
     history, current = features.History(), None
     own, units, mask, labels, targets, when, tick, episode, lowest = [], [], [], [], [], [], [], [], []
     raw_labels, ref_press = [], []
+    aux_counts = {}  # count aux actions by kind when --buttons spells
     names = {}
     chunks = {"own": [], "units": [], "mask": []}
+    
+    # Build spell family mapping if spell_key="family"
+    spell_family = {}  # spell_id -> family_id
+    if spell_key == "family":
+        # Scan a sample of rows to build the mapping
+        print("  building spell family mapping...", flush=True)
+        for row in rowfile.rows(root, sources):
+            for spell in row.get("obs", {}).get("spells", []):
+                spell_id = spell.get("id")
+                ext = spell.get("ext", {})
+                family_id = ext.get("familyId")
+                if spell_id and family_id:
+                    spell_family[spell_id] = family_id
+            if len(spell_family) > 100:  # enough coverage
+                break
+        print("  mapped %d spells to %d families" % (len(spell_family), len(set(spell_family.values()))), flush=True)
 
     def pack():
         # Features are packed as they are read: Python lists of floats cost
@@ -188,6 +215,19 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
         raw = rowfile.button_label(row["act"])
         label = raw
         target_slot = rowfile.target_slot(row["act"])
+        
+        # Apply --buttons spells: relabel aux:* as "none" and count them
+        if buttons == "spells" and raw.startswith("aux:"):
+            aux_kind = raw.split(":", 1)[1] if ":" in raw else raw
+            aux_counts[aux_kind] = aux_counts.get(aux_kind, 0) + 1
+            label, target_slot = "none", None
+        
+        # Apply --spell-key family: map spell_id to family_id
+        if spell_key == "family" and label.startswith("spell:"):
+            spell_id = int(label.split(":")[1])
+            family_id = spell_family.get(spell_id, spell_id)  # fallback to id if not mapped
+            label = "spell:%d" % family_id
+        
         if cast_labels and label.startswith("spell:") and castlabels.label_press(row) in _CURATED_AWAY:
             # The server definitively rejected this press: a cast was already
             # in progress, or the spell or GCD was not ready. It accomplished
@@ -198,7 +238,7 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
             label, target_slot = "none", None
         labels.append(label)
         raw_labels.append(raw)
-        ref_press.append(press_reference(row))
+        ref_press.append(press_reference(row, buttons))
         candidate = features.candidate_of(example, target_slot)
         targets.append(-1 if candidate is None else candidate)
         when.append(row.get("unix_ms", 0))
@@ -222,6 +262,9 @@ def load(root, sources, cache, holdout, top, derived=False, cast_labels=False):
         "raw_labels": np.asarray(raw_labels), "ref_press": np.asarray(ref_press, bool),
         "auras": np.asarray(auras, np.int64),
         "derived": np.asarray(bool(derived)), "cast_labels": np.asarray(bool(cast_labels)),
+        "buttons": np.asarray(buttons), "spell_key": np.asarray(spell_key),
+        "aux_counts": aux_counts,  # dict of aux action kind -> count
+        "spell_family": spell_family,  # dict of spell_id -> family_id (empty if spell_key="id")
     }
     if cache:
         np.savez(cache, **data)
@@ -265,7 +308,8 @@ def main():
     parser.add_argument("--rows", required=True, help="recordings root (policy-rows-v1)")
     parser.add_argument("--out", required=True, help="directory for the checkpoint, the feature cache and metrics.json")
     parser.add_argument("--source", action="append", help="keep rows whose source starts with this (repeatable)")
-    parser.add_argument("--holdout", type=float, default=0.2, help="share of recorded time, at the end, never trained on")
+    parser.add_argument("--holdout", type=float, default=0.2, help="share of recorded time, at the end, never trained on (time mode only)")
+    parser.add_argument("--holdout-mode", choices=["episodes", "time"], default="episodes", help="episodes: every fifth episode; time: last --holdout share")
     parser.add_argument("--min-presses", type=int, default=20, help="a button needs this many training presses to get its own class")
     parser.add_argument("--none-keep", type=float, default=0.25, help="share of no-press training rows kept (reweighted, so unbiased)")
     parser.add_argument("--auras", type=int, default=24, help="how many aura spells get per-unit features")
@@ -276,6 +320,8 @@ def main():
                         help="add derived cast-state features (casting, cast remaining, GCD remaining) from caststate.derive")
     parser.add_argument("--cast-labels", action="store_true",
                         help="curate button labels with cast-start labels: definitively rejected spell presses become 'none'")
+    parser.add_argument("--buttons", choices=["spells", "all"], default="spells", help="spells: aux actions are not button presses; all: every action is a button class")
+    parser.add_argument("--spell-key", choices=["id", "family"], default="id", help="id: each spell rank is its own button; family: group ranks by familyId")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=1)
     args = parser.parse_args()
@@ -285,14 +331,33 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     data = load(args.rows, args.source, os.path.join(args.out, "features.npz"), args.holdout, args.auras,
-                args.derived, args.cast_labels)
+                args.derived, args.cast_labels, args.buttons, args.spell_key)
     auras = [int(spell) for spell in data["auras"]]
     unit_names = features.unit_names(auras)
     total = len(data["labels"])
     if total == 0:
         sys.exit("no rows under %s" % args.rows)
-    cutoff = np.quantile(data["when"], 1 - args.holdout)
-    train, test = data["when"] < cutoff, data["when"] >= cutoff
+    
+    # Hold-out split: episodes mode (default) or time mode
+    if args.holdout_mode == "episodes":
+        # Sort episodes by start time, hold out every fifth episode
+        episode_ids = sorted(set(int(e) for e in data["episode"]))
+        # Sort by the first row's time in each episode
+        episode_start = {}
+        for e in episode_ids:
+            rows_in_ep = np.flatnonzero(data["episode"] == e)
+            if len(rows_in_ep):
+                episode_start[e] = int(data["when"][rows_in_ep[0]])
+        sorted_episodes = sorted(episode_ids, key=lambda e: episode_start.get(e, 0))
+        # Hold out every fifth episode (indices 4, 9, 14, ...)
+        holdout_episodes = set(sorted_episodes[4::5])
+        train = ~np.isin(data["episode"], list(holdout_episodes))
+        test = np.isin(data["episode"], list(holdout_episodes))
+        cutoff = None  # not used in episodes mode
+    else:
+        # Time mode: last --holdout share
+        cutoff = np.quantile(data["when"], 1 - args.holdout)
+        train, test = data["when"] < cutoff, data["when"] >= cutoff
 
     # Button vocabulary from the training part only.
     counts = {}
@@ -431,8 +496,12 @@ def main():
             "button_and_target_exact_tick": round(share(((predicted == true) & ((true_target < 0) | (target_free == true_target)))[press_rows].sum(), len(press_rows)), 4),
             "per_button": per_button,
         },
-        "split": {"by": "time", "held_out_share_of_time": args.holdout, "cutoff_unix_ms": int(cutoff)},
+        "split": {"by": args.holdout_mode, "held_out_share_of_time": args.holdout if args.holdout_mode == "time" else None,
+                  "cutoff_unix_ms": int(cutoff) if cutoff is not None else None,
+                  "holdout_episodes": sorted(list(holdout_episodes)) if args.holdout_mode == "episodes" else None},
         "derived_features": args.derived, "cast_start_labels": args.cast_labels,
+        "buttons": args.buttons, "spell_key": args.spell_key,
+        "aux_action_counts": data.get("aux_counts", {}),  # count of aux actions by kind (when --buttons spells)
         "caveats": [
             "Agreement with the recorded policy on its own recorded states; not a measure of play.",
             "Rows a quarter second apart are nearly identical, so the split is by time; the held-out part is the last of the recorded period.",
