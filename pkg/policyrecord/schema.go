@@ -291,7 +291,7 @@ type HostCall struct {
 	// OperationID is the caller's own operation id, read from Params when the
 	// params carry one; it is never generated here. Empty when the params carry
 	// none. Only the policy-less external recorder sets it.
-	OperationID string `json:"operation_id,omitempty"`
+	OperationID string          `json:"operation_id,omitempty"`
 	Params      json.RawMessage `json:"params,omitempty"`
 	// Result is the call's return body, size-capped like Params and absent when
 	// the call failed or the body exceeds the cap. Only the policy-less external
