@@ -926,6 +926,17 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(rpc.opener,'open',return_value=io.BytesIO(raw)):
             with self.assertRaisesRegex(m.Error,'rpc_response_size_bound'):rpc.call('vendor.state',{})
 
+    def test_policy_source_reply_may_exceed_the_ordinary_bound(self):
+        # Live 15 Dec: Hollin's accepted policy source is 1.76 MB, so every
+        # session.policy_service read failed the 1 MiB reply bound.
+        rpc=m.RPC(self.rpc.url)
+        raw=json.dumps(dict(jsonrpc='2.0',id=1,result=dict(source='x'*(2*1048576)))).encode()
+        wide=rpc.with_response_bytes(m.POLICY_SOURCE_REPLY_BYTES)
+        with patch.object(wide.opener,'open',return_value=io.BytesIO(raw)):
+            self.assertEqual(len(wide.call('session.policy_source',{})['source']),2*1048576)
+        with patch.object(rpc.opener,'open',return_value=io.BytesIO(raw)):
+            with self.assertRaisesRegex(m.Error,'rpc_response_size_bound'):rpc.call('vendor.state',{})
+
     def large_inventory_flow(self):
         gear=[dict(itemGuid=str(2**62+i),entry=100+i,slot=i,stackCount=1,
             metadata=dict(name='reference gear '+str(i),description='x'*1200)) for i in range(17)]

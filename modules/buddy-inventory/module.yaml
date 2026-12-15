@@ -36,6 +36,8 @@ script_api:
   equip: {effect: mutation, description: 'Equip a selected carried bag into the exact observed container slot and verify all displaced contents and the returned bag'}
   equip_gear: {effect: mutation, description: 'Equip the exact selected owned item and destination; legacy requireConservativeUpgrade uses the current Lua gear evaluator'}
   apply_item_enhancement: {effect: mutation, description: 'Use an exact carried oil, poison, or enchant scroll on an exact equipped item in the current visit. Requires the observed prior enchant and verifies its replacement from the equipped item.'}
+  discover: {effect: read, description: 'Current inventory with nearby observed vendors (npc flags, distance, interactable) for a sale decision'}
+  sell: {effect: mutation, description: 'Sell one exact observed safe-junk item to an exact interactable vendor at the expected unit price; current body, inventory and copper revisions required; uncertain outcome never retries'}
   drink: {effect: mutation, description: 'Use an exact selected carried mana drink, or queue a no-item request to the current Lua policy'}
   eat_buff_food: {effect: mutation, description: 'Use exact selected carried buff food, or queue a no-item request to the current Lua policy'}
 packets:

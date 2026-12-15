@@ -1,5 +1,6 @@
 """Actual Go Lua/descriptor bridge plus a private fake public-client endpoint."""
 import copy
+import hashlib
 import importlib.machinery
 import importlib.util
 import math
@@ -1529,6 +1530,68 @@ return mission
                     runner = self.runner(store); runner.tick()
                     self.assertEqual(self.count('buddy-quests.claim_reward'), 0)
                     self.assertEqual(self.count('buddy-quests.turn_in'), 0)
+
+    def vendor_body(self, free=0):
+        # A full backpack with one junk item, a vendor beside the body, and an
+        # accepted policy whose service export ranks vendors and picks sales.
+        self.auto_goal()
+        self.goal['params'].update(vendorTrips=True)
+        self.goal['allow'] += ['buddy-inventory.discover', 'buddy-inventory.sell', 'session.policy_service']
+        self.rpc.offer_quests = []
+        vendor = '17379390965227856435'
+        junk = dict(bag=0, slot=3, itemGuid='4611686018427388000', entry=755, stackCount=1)
+        inv = dict(sessionId=self.rpc.sid, selfGuid=self.rpc.guid, revision='5', inventoryKnown=True, inventoryRevision='7',
+            copper=10, copperKnown=True, copperRevision='2',
+            inventoryBags=[dict(bag=0, contentsKnown=True, slots=[dict(entry=1, itemGuid='1')] * (16 - free) + [dict()] * free)],
+            items=[dict(item=junk, metadataKnown=True, safeJunkSaleEligible=True, unitSellPriceCopper=1)])
+        source = ('local M={} function M.service_destination(input) '
+            'if input.kind=="vendor" then return {vendors={input.candidates[1].guid}} end '
+            'if #input.saleCandidates>0 then return {choice={kind="sell",source=input.saleCandidates[1],vendorGuid=input.vendors[1].guid}} end '
+            'return {choice={kind="finish",phase="complete",reason="no_observed_safe_junk_sale"}} end return M')
+        revision = hashlib.sha256(source.encode()).hexdigest()
+        sold = []
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            if method == 'buddy-inventory.discover':
+                self.rpc.calls.append((method, params))
+                return dict(nearby=[dict(creature=dict(guid=vendor, entry=152, present=True, positionKnown=True, aliveKnown=True,
+                    alive=True, mapKnown=True, mapId=0, x=self.rpc.pose['x'] + 2, y=0, z=5, npcFlags=0x180),
+                    distance=2, interactable=True)], state=copy.deepcopy(inv))
+            if method == 'session.policy_source':
+                return dict(sessionId=self.rpc.sid, characterGuid=str(self.rpc.guid), source=source, revision=revision,
+                            generation='1', sourceLimitBytes=1 << 20)
+            if method == 'session.attach':
+                return dict(sessionId=self.rpc.sid, characterGuid=str(self.rpc.guid), policy=dict(revision=revision, generation='1'))
+            if method == 'buddy-inventory.sell':
+                self.rpc.calls.append((method, copy.deepcopy(params)))
+                sold.append(params); inv['items'] = []; inv['inventoryRevision'] = '8'
+                inv['inventoryBags'][0]['slots'] = inv['inventoryBags'][0]['slots'][:-1] + [dict()]
+                return copy.deepcopy(inv)
+            return call(method, params, timeout)
+        self.rpc.call = fake
+        return sold, vendor, junk
+
+    def test_a_full_backpack_sells_its_junk_to_the_vendor_its_policy_picks(self):
+        # Live 15 Dec: full backpacks refused quest 18's reward. A body short
+        # of room sells safe junk the way its accepted policy decides.
+        sold, vendor, junk = self.vendor_body(free=0)
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: sold, limit=40)
+            self.assertEqual(sold[0]['vendorGuid'], vendor)
+            self.assertRegex(sold[0]['requestId'], r'^[A-Za-z0-9_-]{1,64}$')  # buddy-inventory's request id bound.
+            self.assertEqual(sold[0]['source']['itemGuid'], junk['itemGuid'])
+            self.assertEqual((sold[0]['expectedInventoryRevision'], sold[0]['expectedUnitSellPriceCopper']), ('7', 1))
+            for _ in range(10): runner.tick()
+            self.assertEqual(len(sold), 1)  # Room again and no junk left: no more sales.
+
+    def test_a_body_with_room_keeps_its_junk(self):
+        sold, _, _ = self.vendor_body(free=6)
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            for _ in range(15): runner.tick()
+            self.assertEqual(sold, [])
+            self.assertEqual(self.count('buddy-inventory.discover'), 1)  # One look a minute.
 
     def test_stale_cached_giver_is_refreshed_and_actual_spawn_guid_is_used(self):
         old_guid = self.rpc.npc
