@@ -168,7 +168,7 @@ func (s *Service) OpenCorpse(ctx context.Context, r *lootv1.OpenCorpseRequest) (
 		}
 		return proto.Clone(prior.receipt).(*lootv1.CorpseOperation), nil
 	}
-	if s.token != "" || s.cleanup.source != 0 || s.retired[r.CorpseGuid] {
+	if s.token != "" || s.cleanup.source == r.CorpseGuid || s.cleanup.source != 0 && !s.cleanup.safeToContinue || s.retired[r.CorpseGuid] {
 		return nil, status.Error(codes.FailedPrecondition, "source remains uncertain or another loot operation remains active")
 	}
 	w, a := &worldv1.SnapshotResponse{}, &actionsv1.State{}
@@ -187,6 +187,10 @@ func (s *Service) OpenCorpse(ctx context.Context, r *lootv1.OpenCorpseRequest) (
 	}
 	if lease.Token == "" || !stoppedLootLease(lease.State) {
 		return nil, status.Error(codes.FailedPrecondition, "exact stopped loot custody required")
+	}
+	if !s.supersedeUncertainRelease(ctx, r.CorpseGuid) {
+		_ = s.invoke(ctx, "buddy-actions", "release_interaction", &actionsv1.InteractionRelease{Owner: "loot", Token: lease.Token}, &actionsv1.State{})
+		return nil, status.Error(codes.FailedPrecondition, "source remains uncertain or another loot operation remains active")
 	}
 	s.token, s.exactCorpse = lease.Token, true
 	s.corpseRequest = &corpseRequest{request: proto.Clone(r).(*lootv1.OpenCorpseRequest), receipt: &lootv1.CorpseOperation{
@@ -232,6 +236,9 @@ func (s *Service) CloseCorpse(ctx context.Context, r *lootv1.CloseCorpseRequest)
 	}
 	if s.closed || r.SessionId != s.state.SessionId || r.SelfGuid != s.selfGUID || s.windowOperation(closeWindowSource(r)) == nil {
 		return nil, status.Error(codes.FailedPrecondition, "current exact loot source operation required")
+	}
+	if r.PressNewRelease {
+		return s.pressNewRelease(ctx, closeWindowSource(r))
 	}
 	if s.windowOperation(closeWindowSource(r)).Terminal || !s.policyWindow() || s.token == "" || s.cleanup.source != 0 {
 		return s.windowOperation(closeWindowSource(r)), nil
