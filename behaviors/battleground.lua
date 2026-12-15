@@ -9,9 +9,9 @@ local M = {tuning = {
     requeue = true,
     pressAgainSeconds = 8,      -- no observed effect yet: press again as a new operation
     refusalBackoffSeconds = 20, -- the realm refused the queue (for example Deserter)
-    -- Healing thresholds live in the shared healing.lua chooser now (heal_below_percent,
-    -- offense_hold_percent). The battleground passes healCarrierBelow and healingOffenseHold
-    -- as goal params; see healing_view and healing_choose below.
+    -- Healing thresholds (Grommash review 800-B): per-patient healBelow values in
+    -- healing_view -- carrier, enemy-focused ally, ordinary ally -- exactly as
+    -- before the shared chooser; offense_hold_percent is tuned in healing_choose.
     directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
     onRouteYards = 8,           -- this near a route point counts as standing on it
     walkAgainSeconds = 4,       -- pause before asking the planner again for a destination it just refused
@@ -24,6 +24,8 @@ local M = {tuning = {
     chaseYards = 15,            -- close on an enemy this far when nothing can reach it
     chaseAgainSeconds = 10,     -- do not re-press a chase spell on the same target
     buffAgainSeconds = 30,      -- do not re-press a buff on the same target and spell
+    healBelow = 0.6,            -- heal an ally under this health fraction
+    healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
     healCarrierBelow = 0.9,     -- keep our flag carrier healed under this health fraction
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
@@ -267,23 +269,50 @@ local function healing_view(enc, p, t, carriers)
     local view = {}
     for key, value in pairs(src) do view[key] = value end
     view.visitId = enc.visitId
+    -- Per-patient heal thresholds, exactly as before the shared chooser (Grommash
+    -- review 800-B): our flag carrier under healCarrierBelow, an ally enemies have
+    -- selected under healFocusedBelow, everyone else under healBelow.
     local carrierBelow = (num(p.healCarrierBelow, t.healCarrierBelow) or 0.9) * 100
+    local focusedBelow = (num(p.healFocusedBelow, t.healFocusedBelow) or 0.85) * 100
+    local ordinaryBelow = (num(p.healBelow, t.healBelow) or 0.6) * 100
+    -- The body's heal reach: the widest rank it can cast now. A patient farther
+    -- than this cannot be healed from here, so they are not a hold patient
+    -- (Grommash review 800-A) -- holding damage for an unreachable ally buys
+    -- nothing, and a battleground healing view spans the whole team.
+    local maxRange = 0
+    for _, spell in ipairs(type(src.spells) == "table" and src.spells or {}) do
+        if type(spell) == "table" and type(spell.maxRange) == "number" and spell.maxRange > maxRange then
+            maxRange = spell.maxRange
+        end
+    end
+    local selfGuid = enc.selfGuid ~= nil and tostring(enc.selfGuid) or nil
     local patients = {}
     for _, patient in ipairs(type(src.patients) == "table" and src.patients or {}) do
         if type(patient) == "table" and patient.guid ~= nil then
-            local copy = {}
-            for key, value in pairs(patient) do copy[key] = value end
-            -- Under attack: a witnessed enemy selection here or the host's own
-            -- observation. Either is evidence for triage, never a cast veto.
-            copy.underAttack = patient.underAttack == true or focused_by_enemies(enc, copy.guid)
-            -- Our flag carrier outranks other patients at equal need and is
-            -- healed under a higher threshold (healCarrierBelow), so the run
-            -- home is not lost to a carrier standing at, say, 85%.
-            if carriers[tostring(copy.guid)] == true then
-                copy.weight = 1
-                copy.healBelow = carrierBelow
+            -- Only patients this body can heal now: itself, or an observed
+            -- distance within its heal reach. An unobserved distance is not a
+            -- reach; the patient stays out of the view (and out of the hold).
+            local inRange = selfGuid ~= nil and tostring(patient.guid) == selfGuid or
+                (type(patient.distance) == "number" and patient.distance <= maxRange)
+            if inRange then
+                local copy = {}
+                for key, value in pairs(patient) do copy[key] = value end
+                -- Under attack: a witnessed enemy selection here or the host's own
+                -- observation. Either is evidence for triage, never a cast veto.
+                copy.underAttack = patient.underAttack == true or focused_by_enemies(enc, copy.guid)
+                -- Our flag carrier outranks other patients at equal need (weight)
+                -- and heals under the highest threshold; an enemy-focused ally
+                -- under a higher one; everyone else under the ordinary one.
+                if carriers[tostring(copy.guid)] == true then
+                    copy.weight = 1
+                    copy.healBelow = carrierBelow
+                elseif copy.underAttack then
+                    copy.healBelow = focusedBelow
+                else
+                    copy.healBelow = ordinaryBelow
+                end
+                patients[#patients + 1] = copy
             end
-            patients[#patients + 1] = copy
         end
     end
     view.patients = patients

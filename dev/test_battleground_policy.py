@@ -288,15 +288,10 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.rpc.players.update({'98': body(98, x=10., health=800), '99': body(99, x=12., health=700)})
         self.rpc.hostile = {'201': body(201, x=20., selectedTargetGuid='98')}
         runner = self.runner()
-        # The focused ally outranks the more-injured but unfocused one: being
-        # selected is the urgency signal, exactly as before the shared chooser.
+        # 98 is above the ordinary threshold but is being focused; 99 isn't hurt enough.
         self.assertEqual(self.tick(runner)['phase'], 'healing_focused_ally')
         self.assertEqual(self.rpc.did('cast_spell')[0]['targets']['objectGuid'], '98')
-        # Every ally healthy now, so nothing holds the attack. The shared chooser
-        # heals under 85%, so a 70% ally would still be a patient; the test makes
-        # the field clear by returning both to full.
         self.rpc.players['98']['health'] = 1000
-        self.rpc.players['99']['health'] = 1000
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.rpc.players['99']['health'] = 300
         self.assertEqual(self.tick(runner)['phase'], 'healing_ally')
@@ -945,7 +940,7 @@ class BattlegroundMatchTests(unittest.TestCase):
         # priority, even though the non-carrier is the more injured of the two.
         # This is the generic weight hook -- no PvP name lives in healing.lua.
         self.rpc.players['98'] = body(98, x=10., health=850)  # our carrier at 85%
-        self.rpc.players['99'] = body(99, x=12., health=800)  # a non-carrier at 80%
+        self.rpc.players['99'] = body(99, x=12., health=550)  # a non-carrier at 55%, the more injured
         self.rpc.auras = [dict(targetGuid='98', auras=[dict(slot=1, spellId=23333)])]
         runner = self.runner()
         self.assertEqual(self.tick(runner)['phase'], 'healing_flag_carrier')
@@ -953,26 +948,39 @@ class BattlegroundMatchTests(unittest.TestCase):
 
     def test_a_priest_keeps_attacking_with_an_ally_at_seventy_percent_under_the_pvp_offense_hold(self):
         # The PvP offense_hold is ~60%, not the dungeon 85%. An ally at 70% --
-        # out of healing reach, so the priest cannot heal them anyway -- does not
-        # hold the priest's damage under 60%; under the dungeon 85% threshold this
-        # ally would hold every damage press and the priest would never attack.
-        self.rpc.players['99'] = body(99, x=100., health=700)  # ally at 70%, far out of heal range
+        # within heal range but above the 60% hold threshold -- does not hold the
+        # priest's damage; under the dungeon 85% threshold this ally would hold
+        # every damage press and the priest would never attack.
+        self.rpc.players['99'] = body(99, x=10., health=700)  # ally at 70%, within heal range
         self.rpc.hostile = {'201': body(201, x=20.)}           # enemy within the 30-yard offense spell
         runner = self.runner()
         self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
         self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
 
     def test_projection_heals_a_dropping_ally_before_a_steadier_more_injured_one(self):
-        # 768's projection: an ally losing health fast is more urgent than a
-        # steadier ally who is currently the more injured of the two. 98 starts
-        # above 99, takes heavy damage, and is then healed first.
+        # 768's projection: an ally losing health fast has its projected health
+        # fall under the heal threshold, so it is healed even though the steadier
+        # ally is currently the more injured. 98 starts above 99 and takes heavy
+        # damage; the steady 65% ally stays above the 60% ordinary threshold.
         self.rpc.players['98'] = body(98, x=10., health=800)  # 80%, about to take heavy damage
-        self.rpc.players['99'] = body(99, x=12., health=650)  # 65%, stable
+        self.rpc.players['99'] = body(99, x=12., health=650)  # 65%, stable, above the threshold
         runner = self.runner()
-        self.tick(runner)                       # baseline samples; 99 (more injured) goes first
+        self.tick(runner)                       # baseline; neither ally is under 60% yet
         self.rpc.players['98']['health'] = 700  # 98 is now taking heavy damage (dropping)
         self.assertEqual(self.tick(runner)['phase'], 'healing_ally')
         self.assertEqual(self.rpc.did('cast_spell')[-1]['targets']['objectGuid'], '98')
+
+    def test_a_healer_does_not_hold_damage_for_an_ally_out_of_heal_range(self):
+        # Grommash review 800-A: offense_hold only counts patients this body can
+        # heal now. An ally at 40% -- below the 60% hold threshold -- but 100
+        # yards away is out of heal range, so holding damage buys nothing and the
+        # healer attacks. This fails on the pre-fix head 91ef75b6, where the hold
+        # scanned every patient across the whole battleground view.
+        self.rpc.players['99'] = body(99, x=100., health=400)  # ally at 40%, 100 yd away
+        self.rpc.hostile = {'201': body(201, x=20.)}            # enemy within the 30-yard offense spell
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'attacking_enemy')
+        self.assertEqual(self.rpc.did('cast_spell')[-1]['spellId'], 133)
 
 
 if __name__ == '__main__':
