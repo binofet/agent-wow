@@ -46,6 +46,25 @@ func (s *Service) unacknowledgedWrittenSwingLocked() bool {
 		!s.autoStopping && !swing.stopIssued && swing.otherVictim == 0
 }
 
+// withdrawableStartLocked is the START a withdrawal STOP may name: an
+// unacknowledged written START, or a START whose single write returned an
+// uncertain transport result. Whether that START reached the realm is
+// unknown; a STOP is a distinct new press, not a replay, so Go does not
+// refuse it for that uncertainty. The STOP's own outcome is reported as
+// observed, and the withdrawal keeps the START's original receipt.
+func (s *Service) withdrawableStartLocked() bool {
+	if s.unacknowledgedWrittenSwingLocked() {
+		return true
+	}
+	swing, op := s.encounterSwing, s.meleeOp
+	return swing.target != 0 && op != nil && op.view.Enabled && !op.view.TransportWritten &&
+		(op.view.Phase == "transport_unconfirmed_no_retry" || op.view.Phase == "outcome_unconfirmed_no_retry") &&
+		op.view.SelfGuid == s.selfGUID && op.view.VisitId == swing.visit && op.view.TargetGuid == swing.target &&
+		s.state.AutoAttackRequested && s.autoTarget == swing.target && s.meleeAcknowledgedVisit == 0 &&
+		!s.state.AutoAttacking && s.state.AutoAttackTargetGuid == 0 &&
+		!s.autoStopping && !swing.stopIssued && swing.otherVictim == 0
+}
+
 // A body can still see the owner's portal while an attack prevents movement.
 // A fresh exact corpse proves the original victim cannot keep fighting. It
 // never establishes a successful START or resolves a different pending STOP.
