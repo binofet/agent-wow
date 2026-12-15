@@ -605,7 +605,11 @@ local function leader_near(context)
     local group=((context.observations.party or {}).group) or {}
     if group.inGroup~=true or equal(group.leaderGuid,context.state.body.selfGuid) then return true end
     local p=position(context)
-    for _,player in ipairs(((context.observations.world or {}).nearbyPlayers) or {}) do
+    local world=context.observations.world or {}
+    -- A follower's follow owner is world.owner, not one of world.nearbyPlayers.
+    local rows={world.owner}
+    for _,player in ipairs(world.nearbyPlayers or {}) do rows[#rows+1]=player end
+    for _,player in ipairs(rows) do
         if equal(player.guid,group.leaderGuid) and player.present==true and player.positionKnown==true and p then
             return distance(p,player)<=yards
         end

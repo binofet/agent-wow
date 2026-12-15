@@ -275,12 +275,21 @@ class ExpeditionTests(unittest.TestCase):
             leader['x'] = 20
             self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
 
+    def test_a_follower_finds_its_leader_as_its_follow_owner(self):
+        # Live 14 Dec: buddy-world reports a follower's leader as world.owner,
+        # never in nearbyPlayers; the members read no giver at all.
+        leader = self.member_with_leader_at(20)
+        leader['as'] = 'owner'
+        with host.Store(self.folder) as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count('buddy-quests.claim_reward') == 1, limit=20)
+
     def member_with_leader_at(self, x):
         self.auto_goal()
         self.goal['allow'].append('buddy-party.state')
         self.goal['observations']['party'] = dict(method='buddy-party.state', params={}, select=['sessionId', 'group'])
-        self.goal['observations']['world']['select'] = ['self', 'nearbyPlayers']
-        leader = {'x': x}
+        self.goal['observations']['world']['select'] = ['self', 'owner', 'nearbyPlayers']
+        leader = {'x': x, 'as': 'nearbyPlayers'}
         call = self.rpc.call
         def fake(method, params, timeout=5):
             if method == 'buddy-party.state':
@@ -288,7 +297,9 @@ class ExpeditionTests(unittest.TestCase):
                     members=[dict(guid='88', online=True), dict(guid=self.rpc.guid, self=True, online=True)]))
             value = call(method, params, timeout)
             if method == 'buddy-world.snapshot':
-                value['nearbyPlayers'] = [dict(guid='88', present=True, positionKnown=True, x=leader['x'], y=0, z=5)]
+                row = dict(guid='88', present=True, positionKnown=True, x=leader['x'], y=0, z=5)
+                if leader['as'] == 'owner': value['owner'], value['nearbyPlayers'] = row, []
+                else: value['nearbyPlayers'] = [row]
             return value
         self.rpc.call = fake
         return leader
