@@ -1435,6 +1435,16 @@ local function decide_core(frame)
         end
         return out
     end
+    -- An unconfirmed lead START keeps the client's encounter melee owning the
+    -- body; every other body action is refused until it is withdrawn. Press
+    -- the owed withdrawal STOP before choosing other work.
+    if commands and commands.melee_withdrawal and observation then
+        local stop,request=commands.melee_withdrawal(frame,observation)
+        if stop then
+            return {action=stop,actionRequestId=request,phase="withdrawing_unconfirmed_melee_start",
+                patrolMonitor=patrol_monitor(frame,observation)}
+        end
+    end
     ranged_config,ranged_status=nil,nil
     shot_proposal=nil
     pack_proposal=nil
