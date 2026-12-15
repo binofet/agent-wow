@@ -50,8 +50,7 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-actions.encounter_observation':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0,
-                        party=dict(messages=copy.deepcopy(self.party_messages)),
-                        targets=copy.deepcopy(getattr(self, 'encounter_targets', {})))
+                        party=dict(messages=copy.deepcopy(self.party_messages)), targets=copy.deepcopy(getattr(self, 'targets', {})))
         if method == 'buddy-actions.send_party_message':
             self.calls.append((method, copy.deepcopy(params)))
             assert (params['visitId'], params['expectedGroupGuid']) == ('5', '900') and len(params['body']) <= 200
@@ -80,6 +79,10 @@ class Endpoint(expedition_test.Endpoint):
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, selfGuid=self.guid, mapId=params.get('mapId', 0),
                         columns=[dict(point=p, heights=[2.0, 5.0, 40.0]) for p in params['points']])
+        if method == 'buddy-actions.flightpath_reference':
+            self.calls.append((method, copy.deepcopy(params)))
+            node = getattr(self, 'town_nodes', {}).get(params['nodeId'])
+            return dict(referenceOnly=True, nodeFound=bool(node), node=copy.deepcopy(node or {}))
         if method == 'session.send_event':
             self.calls.append((method, copy.deepcopy(params)))
             self.events.append(copy.deepcopy(params))
@@ -207,6 +210,17 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.sent_messages[1], 'DONE|7|0')
             self.assertEqual(self.rpc.sent_messages[2].split('|')[:3], ['TURNIN', '7', '0'])
 
+    def test_auto_member_says_its_needs_again_to_a_new_leader(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.sent_messages, limit=40)
+            for _ in range(3): runner.tick()
+            self.assertEqual(len(self.rpc.sent_messages), 1)
+            self.rpc.leader = '89'  # Leadership passed on: the new leader has not heard it.
+            self.until(runner, lambda: len(self.rpc.sent_messages) == 2, limit=10)
+            self.assertEqual(self.rpc.sent_messages[1], self.rpc.sent_messages[0])
+
     def test_auto_leader_leads_a_members_need_until_it_is_done(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]  # Nothing of its own left.
         need = dict(senderGuid='88', sequence='1', ageMs=1000, fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299', '69'])
@@ -274,6 +288,54 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.count_calls('buddy-actions.acquire_movement'), 0)
             self.assertEqual(self.rpc.events, [])
 
+    def test_auto_leader_walks_to_a_giver_it_saw_and_reads_it_once(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.goal['params']['townScanMax'] = 0  # Not this test's concern.
+        self.rpc.giver_x = 200; self.rpc.discover()  # Seen, 200 yards off, never read.
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.count_calls('buddy-quests.offer') >= 1, limit=60)
+            self.assertLessEqual(abs(self.rpc.pose['x'] - 200), 20)  # Walked over, then read it.
+            for _ in range(10): runner.tick()
+            self.assertEqual(self.count_calls('buddy-quests.offer'), 1)  # Read: not visited again at this level.
+
+    def test_auto_leader_with_nothing_left_walks_to_the_nearest_unvisited_town(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.goal['params']['townScanMax'] = 4
+        self.rpc.discover = lambda: self.rpc.quest.update(nearby=[])
+        self.rpc.quest['nearby'] = []
+        self.rpc.town_nodes = {1: dict(nodeId=1, mapId=0, x=-300, y=0, z=5, name='Near Town', mapReferenceKnown=True),
+                               2: dict(nodeId=2, mapId=1, x=-20, y=0, z=5, name='Other Map', mapReferenceKnown=True),
+                               3: dict(nodeId=3, mapId=0, x=900, y=0, z=5, name='Far Town', mapReferenceKnown=True)}
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (-300, 0), limit=60)
+            self.assertEqual([p['nodeId'] for m, p in self.rpc.calls if m == 'buddy-actions.flightpath_reference'], [1, 2, 3, 4])
+            # Then the next, 1200 yards on: beyond one native plan bound, so in hops.
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (900, 0), limit=80)
+            self.assertEqual(self.count_calls('buddy-actions.flightpath_reference'), 4)  # Read once.
+
+    def test_auto_leader_passes_a_nearer_town_whose_creatures_are_too_high(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.goal['params']['townScanMax'] = 2
+        self.rpc.discover = lambda: self.rpc.quest.update(nearby=[])
+        self.rpc.quest['nearby'] = []
+        self.rpc.town_nodes = {1: dict(nodeId=1, mapId=0, x=-200, y=0, z=5, name='Too High', mapReferenceKnown=True),
+                               2: dict(nodeId=2, mapId=0, x=350, y=0, z=5, name='Right Level', mapReferenceKnown=True)}
+        # Seen from here: level-20 creatures around the nearer town.
+        self.rpc.targets = {str(i): dict(guid=str(i), attackable=True, levelKnown=True, level=20, positionKnown=True, npcFlags=0,
+                                         mapId=0, x=-200 + i, y=10, z=5) for i in range(4)}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot': value['self'].update(levelKnown=True, level=3)
+            return value
+        self.rpc.call = fake
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (350, 0), limit=60)
+            self.assertTrue(all(p['x'] >= 10 for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'))  # Never toward it.
+
     def count_calls(self, method):
         return len([m for m, _ in self.rpc.calls if m == method])
 
@@ -285,7 +347,7 @@ class QuestingTests(unittest.TestCase):
         # Two hostiles in the area (entries 201, 202), a vendor (npcFlags=2), and one out of radius.
         self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105),
                                      creature('103', 203, 100, npcFlags=2), creature('104', 204, 200)]
-        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False),
+        self.rpc.targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False),
                                       '102': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False)}
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
@@ -304,7 +366,7 @@ class QuestingTests(unittest.TestCase):
             mapKnown=True, mapId=0, positionKnown=True, x=x, y=0, z=5, npcFlags=0)
         # All three attackable and in the area: a neutral wolf, a friendly critter, an unknown.
         self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105), creature('103', 203, 110)]
-        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=False, factionTemplateFriendlyToSelf=False),
+        self.rpc.targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=False, factionTemplateFriendlyToSelf=False),
                                       '102': dict(attackable=True, factionTemplateHostileToSelf=False, factionTemplateFriendlyToSelf=True),
                                       '103': dict(attackable=True)}
         with host.Store(self.folder / 'state') as store:
@@ -320,7 +382,7 @@ class QuestingTests(unittest.TestCase):
             guid=guid, entry=entry, present=True, aliveKnown=True, alive=True,
             mapKnown=True, mapId=0, positionKnown=True, x=x, y=0, z=5, npcFlags=0)
         self.rpc.nearby_creatures = [creature('101', 201, 100), creature('102', 202, 105)]
-        self.rpc.encounter_targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False),
+        self.rpc.targets = {'101': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False),
                                       '102': dict(attackable=True, factionTemplateHostileToSelf=True, factionTemplateFriendlyToSelf=False)}
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)

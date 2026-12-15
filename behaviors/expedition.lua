@@ -864,8 +864,9 @@ handlers.journal_sync=function(context,frame)
         for _,near in ipairs(q.nearby or {}) do
             local npc=near.creature or {}
             local seen=(context.memory.browsed or {})[tostring(npc.guid)]
+            -- A giver's offers change with this body's quest log or level, not with
+            -- time: re-reading on a timer kept members at givers while the leader left.
             local stale=not seen or not equal(seen.revision,q.questLogRevision) or number(seen.level)~=self_level(context)
-                or number(context.state.now)-number(seen.at)>=600
             if p and stale and near.distanceKnown and giver(context,npc.entry) and distance(p,npc)<=yards
                and (not best or distance(p,npc)<bestDistance) then
                 best,bestDistance=npc,distance(p,npc)

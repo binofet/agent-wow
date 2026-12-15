@@ -93,8 +93,12 @@ func TestWithdrawingExactMissingMeleeVictim(t *testing.T) {
 			if mode == "new swing" {
 				r.Stop, r.ExpectedStartRevision = false, 0
 				f.lookupCreatures[r.TargetGuid] = originalCreature
-				if _, err = s.Melee(ctx, r); err == nil {
-					t.Fatal("same target reacquired before a distinct realm boundary")
+				// A new START press for the withdrawn victim is Lua's to make. It
+				// gets its own identity; a late realm START for that victim stays
+				// with the withdrawal and is not guessed onto this press.
+				again, err := s.Melee(ctx, r)
+				if err != nil || again.LastMeleeOperation.OperationRevision == old.OperationRevision || countPackets(f, opcode.CMSGAttackswing) != 2 {
+					t.Fatal("a new same-target START press was refused or reused the old identity", err, again)
 				}
 				other := proto.Clone(originalCreature).(*worldv1.CreatureState)
 				other.Guid++
