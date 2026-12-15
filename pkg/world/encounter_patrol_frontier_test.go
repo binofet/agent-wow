@@ -3,6 +3,7 @@ package world
 import (
 	"testing"
 
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
 )
@@ -76,4 +77,54 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(40) {
 		t.Fatalf("want the patrol ambushed from the anchor: %+v", child)
 	}
+}
+
+// DMW run 3b, 15 Dec 2026: an ambush from the anchor fired while the tank
+// faced away from the patrol, and the shot went straight out
+// (SPELL_FAILED_UNIT_NOT_INFRONT, twice). Without an outbound walk to turn
+// the body, the ambush cast first prepares range, sight and facing.
+func TestRangedPullAnchorAmbushPreparesFacingBeforeTheShot(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, "local encounter_intent={role='tank'}\n"), pullBackObservation()
+	self := o.Players["4"]
+	self.ClassKnown, self.ClassId = true, 1
+	self.PositionRevision = 11
+	self.GroundRunSpeed = proto.Float32(7)
+	self.HealthKnown, self.Health, self.MaxHealth = true, 1000, 1000
+	self.Orientation = 3.1 // Facing west; the patrol comes from the east.
+	o.Navigation.BodyMovementSupported, o.Navigation.CreatureClearancesSupported = true, true
+	o.Spells["3018"] = &actionsv1.EncounterSpell{Known: true, Ready: true, Available: true, MetadataKnown: true, MinRange: 5, MaxRange: 30}
+	patrol := o.Targets[fallbackGUID(fallbackNPC)]
+	patrol.X, patrol.PositionAgeMs = 30, proto.Uint64(400) // 20 yards east of the anchor.
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "ranged_pull", "id": "amb", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 3018,
+		"anchor": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "visitId": "1", "mapId": 0, "positionRevision": "11", "x": 10, "y": 10, "z": 10},
+		"ambush": map[string]any{"triggerYards": 40}})
+	var seen []any
+	for i := 0; i < 12; i++ {
+		d := p.decide(observeRanged(t, p, o, true))
+		a, _ := d.Output["action"].(map[string]any)
+		task, _ := d.Output["task"].(map[string]any)
+		seen = append(seen, a["capability"], task["phase"])
+		switch a["capability"] {
+		case "cast_spell":
+			t.Fatalf("ambush shot sent without facing preparation: %v %+v", seen, d.Output)
+		case "movement_owner":
+			settleWaitOwnership(t, p, d, behavior.ActionConfirmed, a["mode"].(string), a["owner"].(string), "tok")
+			if a["mode"] == "acquire" {
+				o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: a["owner"].(string), RemainingMs: 3000}
+			} else {
+				o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+			}
+		case "approach_target":
+			// The native range/sight/facing preparation: the shot waits for it.
+			if a["targetGuid"] != fallbackGUID(fallbackNPC) {
+				t.Fatal("prepared toward another target", a)
+			}
+			return
+		case nil:
+		default:
+			t.Fatalf("unexpected ambush step %v: %+v", seen, d.Output)
+		}
+	}
+	t.Fatalf("no ambush shot preparation: %v", seen)
 }

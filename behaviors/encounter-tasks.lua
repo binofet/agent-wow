@@ -968,8 +968,15 @@ local function ranged_pull_step(task,obs,frame,can_act)
         return waiting("waiting_for_learned_pull_spell")
     end
     if not can_act or spell_request.pending() then return waiting("waiting_for_spell_custody") end
+    -- An ambush from the anchor has no outbound walk to turn the
+    -- body toward the target: ask the cast for range, sight and facing first.
+    -- The server refuses a shot behind the caster (SPELL_FAILED_UNIT_NOT_INFRONT).
+    local req={stationary=true}
+    if task.ambush and not task.firingPoint and number(rank.maxRange) and rank.maxRange>M.tuning.pull_min_range_yards+M.tuning.pull_range_padding then
+        req.position={minRangeYards=math.max(1,rank.minRange or 0),maxRangeYards=rank.maxRange-M.tuning.pull_range_padding}
+    end
     spell_request.on_event({kind="command",value={task="cast_spell",id=task.childId,spellId=task.spellId,
-        targets={mask=2,objectGuid=task.targetGuid},requirements={stationary=true}}})
+        targets={mask=2,objectGuid=task.targetGuid},requirements=req}})
     local child=spell_request.request_status(task.childId)
     if not child or not child.current or child.spellId~=task.spellId or
        not child.targets or child.targets.objectGuid~=task.targetGuid then finish(task,"pull_child_not_admitted");return end
