@@ -1659,7 +1659,8 @@ local function decide_interval(frame,o,out)
     if type(o)~="table" or out.action or not empty(frame.pending) or not empty(frame.retainedUnknownActions) then return nil end
     if not host_can_decide(o) or o.sessionId~=frame.session_id then return nil end
     local self=(o.players or {})[o.selfGuid]
-    if not (self and self.aliveKnown==true and self.alive==true and self.combatKnown==true and self.inCombat==false) then return nil end
+    -- Observations omit false booleans: inCombat is absent out of combat.
+    if not (self and self.aliveKnown==true and self.alive==true and self.combatKnown==true and self.inCombat~=true) then return nil end
     if not empty(o.engagement) or (o.interaction or {}).owner then return nil end
     for _,t in pairs(o.targets or {}) do if t.engaged==true then return nil end end
     local nav=o.navigation or {}

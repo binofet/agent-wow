@@ -15,6 +15,8 @@ func TestEncounterBundleDecidesLessOftenOnlyWhenIdle(t *testing.T) {
 	idle := func() map[string]any {
 		obs := pointActorObservation("4")
 		obs["targets"], obs["engagement"], obs["groundEffects"] = map[string]any{}, map[string]any{}, []any{}
+		// As on the wire: protojson leaves false booleans out.
+		delete(obs["players"].(map[string]any)["4"].(map[string]any), "inCombat")
 		return obs
 	}
 	cases := []struct {
