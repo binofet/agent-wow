@@ -137,8 +137,16 @@ local function note_regroup(state)
     local p = (obs.actions or {}).position or {}
     if group.inGroup ~= true or type(group.members) ~= "table" or not p.known or not p.mapKnown then return end
     local seen = {}
+    state.memory.memberSeen = state.memory.memberSeen or {}
     for _, row in ipairs((obs.world or {}).nearbyPlayers or {}) do
-        if row.present then seen[tostring(row.guid)] = true end
+        if row.present then
+            seen[tostring(row.guid)] = true
+            -- Each member's own last sighting, for walking back to one who fell out of sight.
+            if row.positionKnown == true then
+                state.memory.memberSeen[tostring(row.guid)] = {mapId=p.mapId or 0, x=number(row.x), y=number(row.y),
+                    z=number(row.z), at=number(state.now)}
+            end
+        end
     end
     for _, m in ipairs(group.members) do
         if not m.self and m.online and not seen[tostring(m.guid)] then return end
@@ -719,7 +727,28 @@ function M.quest_objective(context, frame)
         -- found by walking back again to the same place.
         if (back.at or "rendezvous") == frame.regroupedFrom
            or inside(p, {mapId=back.mapId, x=back.x, y=back.y, z=back.z, radiusYards=15}, 0) then
-            return tasks.await(context, "regroup_point_reached_members_missing")
+            -- Nobody here: walk to where a missing member was last seen,
+            -- the most recent sighting first, once per sighting.
+            local present, best = {}, nil
+            for _, row in ipairs((context.observations.world or {}).nearbyPlayers or {}) do
+                if row.present then present[tostring(row.guid)] = true end
+            end
+            frame.sightingsTried = frame.sightingsTried or {}
+            for _, m in ipairs(group.members or {}) do
+                local key = tostring(m.guid)
+                local last = (context.memory.memberSeen or {})[key]
+                if not m.self and m.online and not present[key] and last and number(last.mapId) == number(p.mapId)
+                   and not frame.sightingsTried[key .. ":" .. tostring(last.at)] and (not best or last.at > best.at) then
+                    best = {key=key, mapId=last.mapId, x=last.x, y=last.y, z=last.z, at=last.at}
+                end
+            end
+            if not best then return tasks.await(context, "regroup_point_reached_members_missing") end
+            frame.sightingsTried[best.key .. ":" .. tostring(best.at)] = true
+            frame.canceled, frame.missingSince = true, nil
+            frame.regroupTo = {mapId=best.mapId, x=best.x, y=best.y, z=best.z, at="member:" .. best.key .. ":" .. tostring(best.at)}
+            local _, wait = tasks.call(context, frame, "session.send_event",
+                {kind="command", value={task="cancel_task", id=frame.leadId}}, "walking_to_missing_member")
+            return wait
         end
         frame.canceled, frame.missingSince = true, nil
         frame.regroupTo = back
@@ -737,7 +766,10 @@ function M.quest_objective(context, frame)
         return tasks.await(context, "quest_child_deferred")
     end
     context.memory.serial = context.memory.serial + 1
-    frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial)
+    -- The serial restarts with a fresh runner, and the attached policy keeps
+    -- retired lead ids: the wall-clock second keeps a new lead's id new.
+    frame.leadId = "quest:" .. tostring(data.questId) .. ":" .. tostring(context.memory.serial) .. ":"
+        .. tostring(math.floor(number(state.now)))
     frame.sentAt, frame.canceled = number(state.now), nil
     local _, wait = tasks.call(context, frame, "session.send_event", {kind="command", value={
         task="lead_objective", id=frame.leadId, sessionId=state.body.sessionId, selfGuid=state.body.selfGuid,
