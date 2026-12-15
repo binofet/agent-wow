@@ -412,6 +412,27 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.pose['x'], 100)
             self.assertEqual(sum(e['value']['task'] == 'cancel_task' for e in self.rpc.events), 1)
 
+    def test_when_the_regroup_point_is_empty_the_leader_walks_to_a_missing_members_last_sighting(self):
+        # Live 14 Dec: two members fell out of sight behind the regroup point;
+        # the leader waited there for good.
+        self.goal['params']['objectives'][0]['regroupSeconds'] = 1
+        self.rpc.lead_phase = 'waiting_for_party_readiness'
+        self.rpc.readiness = dict(ready=False, context={'88': 'member_observation_missing'})
+        gone = {'v': False}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot':
+                if self.rpc.pose['x'] >= 100: gone['v'] = True  # Left behind once the leader reached the area.
+                value['nearbyPlayers'] = [] if gone['v'] else [dict(guid='88', present=True, positionKnown=True, x=-30, y=0, z=5)]
+            return value
+        self.rpc.call = fake
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.pose['x'] == -30, limit=80, pause=0.1)
+            cancels = [e for e in self.rpc.events if e['value']['task'] == 'cancel_task']
+            self.assertGreaterEqual(len(cancels), 1)
+
     def test_runtime_refuses_foreign_identity_or_non_command_events(self):
         with host.Store(self.folder / 'state') as store:
             runner = self.runner(store)
