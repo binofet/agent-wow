@@ -3058,6 +3058,10 @@ function plan_receipt(event)
     end
 end
 
+-- Whether any task is running or queued; the session keeps deciding every
+-- tick while one is.
+function M.busy() return state.current~=nil or state.next~=nil end
+
 function M.withholds_assistance()
     local current,queued=state.current,state.next
     return current and current.kind=="wait_here" and current.assist==false or
