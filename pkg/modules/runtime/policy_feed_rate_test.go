@@ -3,6 +3,7 @@ package modrt
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,21 +33,27 @@ return {
  import_state=function(c)s=c.data;s.imported=true;return true end}`
 
 type feedRateRig struct {
-	t     *testing.T
-	m     *Manager
-	p     *SessionPolicy
-	feeds []policyFeed
-	mu    sync.Mutex
-	reads map[string]int
+	t         *testing.T
+	encounter *actionsv1.EncounterObservationResponse // nil: an empty observation
+	m         *Manager
+	p         *SessionPolicy
+	feeds     []policyFeed
+	mu        sync.Mutex
+	reads     map[string]int
 }
 
 func newFeedRateRig(t *testing.T) *feedRateRig {
+	t.Helper()
+	return newFeedRateRigWith(t, feedRatePolicy, nil)
+}
+
+func newFeedRateRigWith(t *testing.T, source string, encounter *actionsv1.EncounterObservationResponse) *feedRateRig {
 	t.Helper()
 	registry, err := moddisc.Load(filepath.Join("..", "..", "..", "modules"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &feedRateRig{t: t, m: New(registry, nil, nil), reads: map[string]int{}}
+	r := &feedRateRig{t: t, m: New(registry, nil, nil), reads: map[string]int{}, encounter: encounter}
 	r.m.started, r.m.dir = true, "/synthetic/rates"
 	r.m.session.Identity = modsession.Identity{CharacterGUID: 4}
 	for _, inst := range r.m.instances {
@@ -64,8 +71,14 @@ func newFeedRateRig(t *testing.T) *feedRateRig {
 				r.count("loot_roll")
 			case actionsv1.BuddyActions_EncounterObservation_FullMethodName:
 				value = &actionsv1.EncounterObservationResponse{SessionId: "rates", SelfGuid: 4, VisitId: 1, HostRequested: proto.Bool(true)}
+				if r.encounter != nil {
+					value = proto.Clone(r.encounter)
+				}
 				r.count("encounter")
 			default:
+				if strings.HasSuffix(method, ".encounter.v1.Lease/Renew") {
+					return nil // the observation loop releases its lease when it stops
+				}
 				t.Errorf("unexpected method %s", method)
 				return nil
 			}
@@ -76,7 +89,7 @@ func newFeedRateRig(t *testing.T) *feedRateRig {
 		t.Fatal(err)
 	}
 	r.m.instances[inventoryModule].conn, r.m.instances[actionsModule].conn = conn, conn
-	if r.p, err = r.m.StartPolicyWithOptions(context.Background(), feedRatePolicy, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit}); err != nil {
+	if r.p, err = r.m.StartPolicyWithOptions(context.Background(), source, behavior.SessionOptions{ExecutionLimit: behavior.DefaultSessionExecutionLimit}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { r.p.close(); r.m.cancel(); conn.Close() })
@@ -180,15 +193,15 @@ func TestPolicyFeedDeclarationProblemsAreFactsNotFaults(t *testing.T) {
 	r.tick()
 	inventory, rolls, encounter := r.tick()
 	if inventory != 2 || rolls != 3 || encounter != 3 {
-		t.Fatal("clamped interval not applied, or the decision feed or an invalid one was slowed", inventory, rolls, encounter)
+		t.Fatal("clamped interval not applied, or a stepped decision feed or an invalid one was slowed", inventory, rolls, encounter)
 	}
 	if fault := r.p.vm.Status().Fault; fault != "" {
 		t.Fatal("a bad declaration faulted the policy", fault)
 	}
 	feeds := r.decision()["feeds"].(map[string]any)
 	problems, _ := feeds["declarationProblems"].(map[string]any)
-	if feeds["inventory"].(map[string]any)["everyMs"] != float64(10000) || len(problems) != 4 ||
-		problems["inventory"] != "everyMs clamped to 10000" || problems["encounter"] != "ignored: the decision feed is read every tick" ||
+	if feeds["inventory"].(map[string]any)["everyMs"] != float64(10000) || len(problems) != 3 ||
+		feeds["encounter"].(map[string]any)["everyMs"] != float64(5000) || problems["inventory"] != "everyMs clamped to 10000" ||
 		problems["weather"] != "ignored: no such observation feed" || problems["loot_roll"] == nil {
 		t.Fatal("declaration problems not reported to the next frame", feeds)
 	}
