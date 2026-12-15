@@ -858,7 +858,6 @@ def record_gpu(env):
                     raise RuntimeError(health["error"])
                 if gpu.origin is not None and (gpu.origin["width"], gpu.origin["height"]) != (video.width, video.height):
                     raise RuntimeError("native GPU capture geometry differs from the requested viewport")
-                publish_spool(spool, gpu, audio)
                 return predicate()
             wait_for(checked, seconds, description, logfile)
 
@@ -907,6 +906,11 @@ def record_gpu(env):
         wait_gpu(framed, 15, "GPU stream did not yield a decoded world/camera checkpoint", logfile)
         active["recordingStartedAt"] = time.time()
         status("recording", **active)
+        # Offer the spool to a live tap only now. A tap starts at the live edge
+        # of the newest spool, so publishing during login and framing put the
+        # client's uneven startup frames on air: a rotating view's switch made
+        # 10-12 s segments that the stream publisher rejects (14 Dec).
+        publish_spool(spool, gpu, audio)
         while True:
             check_stop(logfile)
             health = gpu.poll()

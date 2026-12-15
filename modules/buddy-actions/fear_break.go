@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
-	"github.com/agent-wow/agent-wow/pkg/channelstate"
 	"github.com/agent-wow/agent-wow/pkg/gamecatalog"
 	"github.com/agent-wow/agent-wow/pkg/spellcatalog"
 	"sort"
@@ -38,35 +37,6 @@ func (s *Service) isObservedFearLocked(a observedBuffAura) bool {
 	return false
 }
 
-func fearBreakSpell(spell spellcatalog.Spell) bool {
-	const purgesImmuneAuras = 0x8000
-	if !spell.TimingKnown || spell.CastMs != 0 || spell.Cost != 0 || spell.CostPerLevel != 0 || spell.CostPercent != 0 || spell.PerSecond != 0 ||
-		spell.Stances != 0 || spell.ItemClass != -1 || spell.Attrs[0]&0x40 != 0 || spell.Attrs[1]&purgesImmuneAuras == 0 {
-		return false
-	}
-	for _, e := range spell.Effects {
-		if e.Kind == 6 && e.A == 1 && e.B == 0 && e.Aura == 77 && (e.Misc == 5 || (spell.ID == humanBreakSpell || spell.ID == pvpBreakSpell) && e.Misc == 1) {
-			return true
-		}
-	}
-	return false
-}
-
-func observedFearBreakItem(item *worldv1.EquipmentSlotState) bool {
-	return item != nil && (item.GetSlot() == 12 || item.GetSlot() == 13) && item.GetSlotKnown() && item.GetMetadataKnown() &&
-		item.GetItemGuid()>>48 == 0x4000 && item.GetStackCount() == 1 && gamecatalog.TrinketHasUseSpell(item.GetEntry(), pvpBreakSpell)
-}
-
-// Instant self-targeted control breaks need no movement preparation, even
-// while fear gives movement to the server. Other live casts/channels retain
-// custody. Unknown movement is not falsely reconciled by a self cast.
-func (s *Service) controlBreakCasterLocked(w *worldv1.SnapshotResponse) bool {
-	self := w.GetSelf()
-	return !s.closed && !s.bodyMoving && !s.state.CastPending &&
-		self.GetGuid() == s.selfGUID && self.GetPresent() && self.GetAliveKnown() && self.GetAlive() &&
-		self.GetHealthKnown() && self.GetHealth() > 0 && self.GetUnitFlagsKnown() && self.GetUnitFlags()&fleeingUnitFlag != 0 && channelstate.Idle(self)
-}
-
 // Unavailable/partial aura baselines cannot prove that an in-flight source's
 // application ended. A real changed slot or newer complete cache can do so.
 func (s *Service) controlBreakRetiredLocked(slot uint32, prior observedBuffAura) bool {
@@ -84,11 +54,6 @@ func (s *Service) controlBreakRetiredLocked(slot uint32, prior observedBuffAura)
 // Called on actual aura packets as well as reads, so a removal and a new
 // same-caster application between policy samples do not retain stale custody.
 func (s *Service) retireControlBreaksLocked() {
-	for slot, prior := range s.controlBreakBindings {
-		if s.controlBreakRetiredLocked(slot, prior) {
-			delete(s.controlBreakBindings, slot)
-		}
-	}
 	if op := s.supportOp; op != nil && op.view.Capability == fearBreakCapability && op.breakAuraRevision != 0 {
 		if s.controlBreakRetiredLocked(op.breakAuraSlot, op.breakAura) {
 			if s.pendingSpell == op.view.SpellId && s.castCount == op.count {
@@ -102,7 +67,8 @@ func (s *Service) retireControlBreaksLocked() {
 	}
 }
 
-// Snapshot all actual options without choosing a spell, rank, trinket or aura.
+// Observed fear facts only. Lua selects any break, including an equipped
+// item use from equippedUseItemsLocked.
 func (s *Service) controlBreakObservationLocked(w *worldv1.SnapshotResponse) *actionsv1.ControlRecoveryObservation {
 	out := &actionsv1.ControlRecoveryObservation{FleeingKnown: w.GetSelf().GetUnitFlagsKnown(), Fleeing: w.GetSelf().GetUnitFlags()&fleeingUnitFlag != 0}
 	if set := s.buffAuras[s.selfGUID]; set != nil {
@@ -113,56 +79,53 @@ func (s *Service) controlBreakObservationLocked(w *worldv1.SnapshotResponse) *ac
 		}
 	}
 	s.retireControlBreaksLocked()
-	for slot, prior := range s.controlBreakBindings {
-		if set := s.buffAuras[s.selfGUID]; set != nil {
-			current := set.slots[slot]
-			if current.revision != 0 && current.spell == prior.spell && current.caster == prior.caster {
-				out.AttemptedAuraRevisions = append(out.AttemptedAuraRevisions, current.revision)
-			}
-		}
+	return out
+}
+
+// Every on-use spell of every observed equipped item, from the pinned item
+// template. No item, spell or slot is preferred, and nothing is readied.
+func (s *Service) equippedUseItemsLocked(w *worldv1.SnapshotResponse) []*actionsv1.EquippedUseItem {
+	if !w.GetSelfEquipmentKnown() {
+		return nil
 	}
-	sort.Slice(out.AttemptedAuraRevisions, func(i, j int) bool { return out.AttemptedAuraRevisions[i] < out.AttemptedAuraRevisions[j] })
-	caster := len(out.FearAuras) > 0 && s.controlBreakCasterLocked(w)
-	for _, r := range s.learnedContractsLocked() {
-		if r.ID == pvpBreakSpell || !fearBreakSpell(r) {
+	if s.spellData == nil {
+		s.spellData = spellcatalog.Default()
+	}
+	var out []*actionsv1.EquippedUseItem
+	for _, item := range w.SelfEquipment {
+		if item == nil || !item.GetSlotKnown() || !item.GetMetadataKnown() || item.GetItemGuid() == 0 || item.GetSlot() > 255 {
 			continue
 		}
-		out.Options = append(out.Options, &actionsv1.ControlBreakOption{SpellId: r.ID, Rank: r.Rank, CooldownMs: r.CooldownMs, CategoryCooldownMs: r.CategoryCooldownMs,
-			Ready: caster && (r.GcdMs == 0 || !s.now().Before(s.nextHeal) && !s.now().Before(s.nextAssist)) && !s.spellOnCooldownLocked(r)})
-	}
-	if w.GetSelfEquipmentKnown() {
-		for _, item := range w.SelfEquipment {
-			if observedFearBreakItem(item) {
-				r, known := s.controlBreakItemSpellLocked(item)
-				if !known {
-					continue
-				}
-				out.Options = append(out.Options, &actionsv1.ControlBreakOption{SpellId: pvpBreakSpell, ItemGuid: item.ItemGuid, ItemSlot: item.Slot, CooldownMs: r.CooldownMs, CategoryCooldownMs: r.CategoryCooldownMs,
-					Ready: caster && !s.spellOnCooldownLocked(r)})
-			}
+		for _, spell := range gamecatalog.EquipmentUseSpells(item.GetEntry()) {
+			r, _ := s.itemUseSpellLocked(item.GetEntry(), spell)
+			out = append(out, &actionsv1.EquippedUseItem{Slot: item.Slot, ItemGuid: item.ItemGuid, Entry: item.Entry, SpellId: spell,
+				CooldownMs: r.CooldownMs, CategoryCooldownMs: r.CategoryCooldownMs, Available: !s.spellOnCooldownLocked(r)})
 		}
 	}
-	sort.Slice(out.Options, func(i, j int) bool {
-		a, b := out.Options[i], out.Options[j]
-		return a.SpellId < b.SpellId || a.SpellId == b.SpellId && a.ItemGuid < b.ItemGuid
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		return a.Slot < b.Slot || a.Slot == b.Slot && a.SpellId < b.SpellId
 	})
 	return out
 }
 
 // Item-template cooldowns override DBC values, including the five-minute
-// Insignia versus two-minute Medallion. No native source/rank choice is made.
-func (s *Service) controlBreakItemSpellLocked(item *worldv1.EquipmentSlotState) (spellcatalog.Spell, bool) {
-	r, ok := s.spellData.Lookup(pvpBreakSpell)
-	facts, known := gamecatalog.FearBreakItemCooldown(item.Entry)
-	if !ok || !known {
-		return r, false
+// Insignia versus two-minute Medallion. Unknown overrides keep the DBC row.
+func (s *Service) itemUseSpellLocked(entry, spell uint32) (spellcatalog.Spell, bool) {
+	r, ok := s.spellData.Lookup(spell)
+	if !ok {
+		r = spellcatalog.Spell{ID: spell}
 	}
-	if facts.CooldownMs >= 0 || facts.CategoryCooldownMs >= 0 {
+	if spell != pvpBreakSpell {
+		return r, ok
+	}
+	facts, known := gamecatalog.FearBreakItemCooldown(entry)
+	if known && (facts.CooldownMs >= 0 || facts.CategoryCooldownMs >= 0) {
 		r.Category = facts.Category
 		r.CooldownMs = uint32(max(facts.CooldownMs, 0))
 		r.CategoryCooldownMs = uint32(max(facts.CategoryCooldownMs, 0))
 	}
-	return r, true
+	return r, ok
 }
 
 // Public spell_linked_spell rows attach only these mechanical cooldown
