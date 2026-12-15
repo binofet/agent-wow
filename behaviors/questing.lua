@@ -53,6 +53,15 @@ local function journal_entries(observations, questId)
     return {}
 end
 
+-- The journal knows this quest's template (its objectives), whether or not
+-- they name creatures: an item objective names only the item.
+local function journal_known(observations, questId)
+    for _,entry in ipairs((observations.journal or {}).entries or {}) do
+        if number(entry.questId) == questId and entry.templateKnown == true then return true end
+    end
+    return false
+end
+
 local function valid_objective(row)
     if type(row) ~= "table" or number(row.questId) <= 0 or row.questId % 1 ~= 0 then return false end
     for _,axis in ipairs({"x","y","z"}) do
@@ -356,24 +365,55 @@ function M.party_needs(state)
     local obs = state.observations or {}
     local members = {}
     for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
-    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
-    local seen, needs, turnins = {}, {}, {}
-    for i = #msgs, 1, -1 do
-        local m = msgs[i]
+    -- The client keeps a received message for a minute only, and a member busy
+    -- at givers resends later than that: remember each member's latest word
+    -- per quest here, for NEED_TTL_MS from when it was received.
+    local memory = state.memory or {}
+    state.memory = memory
+    local heard = memory.partyHeard or {}
+    memory.partyHeard = heard
+    local now = number(state.now)
+    for _,m in ipairs((((obs.encounter or {}).party or {}).messages) or {}) do
         local f = m.fields or {}
         local sender = tostring(m.senderGuid or "")
-        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and number(m.ageMs) < NEED_TTL_MS
-           and (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
+        if (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
             local key = sender .. ":" .. tostring(number(f[2]))
-            if not seen[key] then
-                seen[key] = true
-                if f[1] == "NEED" and #f >= 9 then
+            local at = now - number(m.ageMs) / 1000
+            local old = heard[key]
+            if not old or (old.sequence ~= tostring(m.sequence) and at > number(old.at)) then
+                heard[key] = {sender=sender, at=at, sequence=tostring(m.sequence), fields=f}
+            end
+        end
+    end
+    -- Newest first (ties between needs keep this order); no table library.
+    local rows = {}
+    for key,row in pairs(heard) do
+        if not members[row.sender] or (now - number(row.at)) * 1000 >= NEED_TTL_MS then
+            heard[key] = nil
+        elseif not equal(row.sender, (state.body or {}).selfGuid) then
+            local i = #rows + 1
+            while i > 1 and (number(rows[i-1].at) < number(row.at)
+                or (number(rows[i-1].at) == number(row.at) and tostring(rows[i-1].sender) > tostring(row.sender))) do
+                rows[i] = rows[i-1]; i = i - 1
+            end
+            rows[i] = row
+        end
+    end
+    local needs, turnins = {}, {}
+    for _,row in ipairs(rows) do
+        local f, sender = row.fields or {}, row.sender
+        do
+            do
+                if f[1] == "NEED" and #f >= 8 then
+                    -- An item objective names no creature: the need carries
+                    -- only its area, and the leader finds the creatures there.
                     local entries = {}
                     for j = 9, math.min(#f, 16) do if number(f[j]) > 0 then entries[#entries+1] = number(f[j]) end end
                     local r = number(f[8])
-                    if #entries > 0 and r >= 10 and r <= 100 then
+                    if r >= 10 and r <= 100 then
                         needs[#needs+1] = {questId=number(f[2]), objectiveIndex=number(f[3]), mapId=number(f[4]),
-                            x=number(f[5]), y=number(f[6]), z=number(f[7]), radiusYards=r, entries=entries, member=sender}
+                            x=number(f[5]), y=number(f[6]), z=number(f[7]), radiusYards=r,
+                            entries=#entries > 0 and entries or nil, member=sender}
                     end
                 elseif f[1] == "TURNIN" and #f >= 6 then
                     turnins[#turnins+1] = {questId=number(f[2]), mapId=number(f[3]), x=number(f[4]), y=number(f[5]), z=number(f[6]), member=sender}
@@ -453,7 +493,7 @@ function M.member_message(state)
             elseif not own.complete and located.objective then
                 local o = located.objective
                 local entries = journal_entries(state.observations or {}, id)
-                if #entries > 0 then
+                if journal_known(state.observations or {}, id) then
                     local body = "NEED|" .. key .. "|" .. tostring(number(o.objectiveIndex)) .. "|" .. tostring(number(o.mapId)) .. "|" ..
                         fmt(o.x) .. "|" .. fmt(o.y) .. "|" .. fmt(o.z) .. "|" .. tostring(math.floor(number(o.radiusYards)))
                     for _,e in ipairs(entries) do body = body .. "|" .. tostring(e) end
