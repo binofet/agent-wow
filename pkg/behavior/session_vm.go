@@ -217,7 +217,14 @@ func (v *sessionVM) object(ctx context.Context, name string, args ...map[string]
 func (v *sessionVM) call(parent context.Context, name string, check func(context.Context, lua.LValue) error, args ...map[string]any) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if err := parent.Err(); err != nil {
+	// A caller deadline that expires before the callback even starts, or while
+	// its input is converted, is the same starvation as one during the
+	// callback (K15). Returned bare, it faulted the VM with no recovery path:
+	// Joel's tank stopped deciding at event 391 on 15 Dec until a restart.
+	if err := callerErr(parent, v.executionLimit); err != nil {
+		if errors.Is(err, ErrExecutionBudget) {
+			return fmt.Errorf("%s: %w", name, err)
+		}
 		return err
 	}
 	state := v.state
@@ -236,6 +243,9 @@ func (v *sessionVM) call(parent context.Context, name string, check func(context
 	for _, arg := range args {
 		value, err := toLua(state, arg, &budget{nodeLimit: nodeLimit, byteLimit: byteLimit, ctx: parent})
 		if err != nil {
+			if perr := callerErr(parent, v.executionLimit); perr != nil {
+				err = perr
+			}
 			return fmt.Errorf("%s input: %w", name, err)
 		}
 		if err := boundedJSONSize(arg, byteLimit); err != nil {
