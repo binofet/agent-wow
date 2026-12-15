@@ -560,7 +560,10 @@ function M.on_event(e)
  -- A live owner choice: {warlockPet="succubus"} or {warlockPet="auto"}.
  if e.kind=="command" and type(e.value)=="table" and type(e.value.warlockPet)=="string" then
   local name=e.value.warlockPet
-  if name=="auto" then state.petOverride=nil elseif M.demons[name] then state.petOverride=name end
+  -- An explicit choice is a fresh start for that demon: earlier refusals in
+  -- this visit no longer block it.
+  if name=="auto" then state.petOverride=nil
+  elseif M.demons[name] then state.petOverride=name;if state.summonFailures then state.summonFailures[name]=nil end end
  end
  local s,receipt=state.summon,e.receipt
  if s and receipt then

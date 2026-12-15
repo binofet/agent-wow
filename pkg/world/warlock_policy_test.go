@@ -349,4 +349,9 @@ func TestWarlockRetriesTheImpAfterAMovingRefusal(t *testing.T) {
 	refuse(12) // ... and the second gives it up for this visit.
 	w.now += 20000
 	expectCast(t, w.step(obs, 0), 691, fallbackGUID(fallbackSelf))
+	// An explicit owner choice is a fresh start for that demon.
+	if _, err := w.host.Enqueue(behavior.Event{Kind: "command", Value: map[string]any{"warlockPet": "imp"}}); err != nil {
+		t.Fatal(err)
+	}
+	expectCast(t, w.step(obs, 20000), 688, fallbackGUID(fallbackSelf))
 }
