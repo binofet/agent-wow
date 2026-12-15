@@ -447,12 +447,118 @@ local function party_signal(o)
     end
 end
 
+-- Observed patrols. A living hostile creature observed out of combat at
+-- positions at least patrol_move_yards apart (or with an observed moving
+-- trajectory) is a patrol. The positions it was actually observed at, kept
+-- patrol_sample_yards apart (at most patrol_samples per creature and
+-- patrol_creatures creatures, oldest dropped first), are its observed path.
+-- While it lives, that path plus its aggro range and patrol_margin_yards is a
+-- danger zone in the shared spatial plan: a plan never rests, anchors or
+-- advances inside it. Nothing here predicts positions it was not seen at.
+-- Combat chase and the evade walk home are not patrol evidence: after combat a
+-- creature is sampled again only once it is observed standing still.
+local function patrol_in_combat(o,g,npc)
+    if npc.engaged==true or (o.engagement or {})[g] then return true end
+    local a=npc.attackObservation
+    if type(a)=="table" and (a.victimKnown==true and guid(a.victimGuid) or a.targetKnown==true and guid(a.targetGuid)) then return true end
+    local f=npc.unitFlags
+    return npc.unitFlagsKnown==true and number(f) and math.floor(f/524288)%2==1
+end
+local function patrol_book(o)
+    local b=state.patrols
+    if type(b)~="table" or b.visitId~=o.visitId or b.mapId~=o.mapId or b.selfGuid~=o.selfGuid or
+       type(b.creatures)~="table" or type(b.seen)~="table" then
+        b={visitId=o.visitId,mapId=o.mapId,selfGuid=o.selfGuid,creatures={},seen={}};state.patrols=b
+    end
+    return b
+end
+local function patrol_sample(row,p,T)
+    local spacing=T.patrol_sample_yards or 4
+    for _,s in ipairs(row.samples) do if near(s,p,spacing) then return end end
+    local cap=T.patrol_samples or 48
+    if #row.samples>=cap then
+        local kept={}
+        for i=#row.samples-cap+2,#row.samples do kept[#kept+1]=row.samples[i] end
+        row.samples=kept
+    end
+    row.samples[#row.samples+1]={x=p.x,y=p.y,z=p.z}
+end
+local function patrol_observe(o)
+    if not guid(o.visitId) or not number(o.mapId) or type(o.targets)~="table" then return end
+    local T=M.plan_tuning or {}
+    local b=patrol_book(o);local seen,count={},0
+    for _ in pairs(b.creatures) do count=count+1 end
+    for g,npc in pairs(o.targets) do
+        local row=b.creatures[g]
+        if row~=nil and (type(row)~="table" or type(row.samples)~="table") then row=nil;b.creatures[g]=nil end
+        if type(npc)~="table" then
+        elseif npc.present==true and npc.aliveKnown==true and npc.alive==false then
+            -- Observed dead: its zone is released.
+            if row then b.creatures[g]=nil;count=count-1 end
+        elseif alive(npc) and npc.factionTemplateHostileToSelf==true and npc.positionInferred~=true and
+               npc.positionEstimated~=true and position(npc,o.mapId) then
+            local p=position(npc,o.mapId);local old=b.seen[g]
+            if patrol_in_combat(o,g,npc) then
+                seen[g]={x=p.x,y=p.y,z=p.z,settle=true}
+            elseif old and old.settle then
+                -- Still walking home after combat, or now standing still.
+                seen[g]={x=p.x,y=p.y,z=p.z,settle=not near(old,p,.1) or nil}
+            else
+                local ref=old or {x=p.x,y=p.y,z=p.z}
+                local t=npc.trajectory
+                local moving=not near(ref,p,T.patrol_move_yards or 2) or type(t)=="table" and t.known==true and t.stopped==false
+                if moving and not row and count<(T.patrol_creatures or 16) then
+                    row={samples={}};b.creatures[g]=row;count=count+1
+                    patrol_sample(row,ref,T)
+                end
+                if row then
+                    row.entry=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or row.entry
+                    if npc.levelKnown==true and number(npc.level) then row.level=npc.level end
+                    patrol_sample(row,p,T)
+                end
+                seen[g]={x=ref.x,y=ref.y,z=ref.z}
+            end
+        end
+    end
+    b.seen=seen
+end
+-- The observed patrol whose danger zone covers q, if any: guid, row, sample.
+-- level is the observer's level (aggro range is level relative).
+local function patrol_hit(obs,q,level)
+    local b=state.patrols
+    if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
+    local T=M.plan_tuning
+    for g,row in pairs(b.creatures) do
+        local npc=(obs.targets or {})[g]
+        local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        if not dead and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
+            local l=number(row.level) and row.level or level
+            local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
+            for _,s in ipairs(row.samples) do
+                local dz=math.abs(s.z-q.z)
+                if dz<r and (s.x-q.x)^2+(s.y-q.y)^2<r*r-dz*dz then return g,row,s end
+            end
+        end
+    end
+end
+-- Patrol zones for status: creature, entry and observed sample count.
+local function patrol_summary(obs)
+    local b=state.patrols;local out={}
+    if type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
+    for g,row in pairs(b.creatures) do
+        local n=type(row)=="table" and type(row.samples)=="table" and #row.samples or 0
+        if n>=(M.plan_tuning.patrol_min_samples or 3) then out[#out+1]={guid=g,entry=row.entry,samples=n} end
+    end
+    if #out>0 then return out end
+end
+
 function M.on_event(event)
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
+        patrol_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
     end
@@ -1650,7 +1756,19 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per plan.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true}}
+    boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true},
+    -- Observed patrols (see patrol_observe): a creature observed
+    -- patrol_move_yards from where it was first seen out of combat is a
+    -- patrol once it has been observed at patrol_min_samples distinct
+    -- positions (one jump is a correction, not a walk); its path is kept as
+    -- samples patrol_sample_yards apart, at most
+    -- patrol_samples per creature and patrol_creatures creatures. No anchor,
+    -- rest spot or advance point lies within its aggro range plus
+    -- patrol_margin_yards of any sample. A patrol registered as a boss step
+    -- whose observed path comes within patrol_boss_yards of the anchor (nil:
+    -- the plan's areaYards) is started before anything else is cleared.
+    patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
+    max_known_anchors=8}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -1710,6 +1828,8 @@ function plan_request(v)
         sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,anchor={x=a.x,y=a.y,z=a.z},
         icon=v.markIcon==nil and T.mark_icon or v.markIcon,responseYards=v.responseYards or T.response_yards,exclude={},
         settleMs=v.settleMs==nil and T.settle_ms or v.settleMs,dryRun=v.dryRun==true or nil}
+    -- Anchors the party actually reached (the cleared area), oldest first.
+    p.anchors={{x=a.x,y=a.y,z=a.z}}
     if p.icon~=0 and not (uint32(p.icon) and p.icon<=8) or not number(p.responseYards) or p.responseYards<=0 or p.responseYards>40 or
        not number(p.settleMs) or p.settleMs<0 or p.settleMs>10000 then return end
     if v.excludeEntries~=nil then
@@ -1839,6 +1959,37 @@ end
 -- straight lane toward it whose every sample stays outside each observed
 -- creature's aggro range plus advance_clear_yards. Candidates along that lane,
 -- farthest first, go to a floor survey; nothing here moves the body.
+local function remember_anchor(plan,q)
+    local list=type(plan.anchors)=="table" and plan.anchors or {}
+    list[#list+1]={x=q.x,y=q.y,z=q.z}
+    local cap=M.plan_tuning.max_known_anchors
+    if #list>cap then
+        -- The plan's own start stays: it is where the owner began.
+        local kept={list[1]}
+        for i=#list-cap+2,#list do kept[#kept+1]=list[i] end
+        list=kept
+    end
+    plan.anchors=list
+end
+-- The nearest anchor this plan's party already reached (or its start) that is
+-- outside every observed patrol zone and not a blocked anchor.
+local function patrol_safe_anchor(plan,obs,level)
+    local T=M.plan_tuning
+    local known={}
+    for _,q in ipairs(type(plan.anchors)=="table" and plan.anchors or {}) do known[#known+1]=q end
+    if plan.prevAnchor then known[#known+1]=plan.prevAnchor end
+    for _,h in ipairs(plan.history or {}) do if h.event=="anchor_advanced" and type(h.from)=="table" then known[#known+1]=h.from end end
+    local best,bestd
+    for _,q in ipairs(known) do
+        local blocked=flat(q,plan.anchor)<T.home_yards
+        for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
+        if not blocked and number(q.x) and number(q.y) and number(q.z) and not patrol_hit(obs,q,level) then
+            local d=dist3(q,plan.anchor)
+            if not bestd or d<bestd then best,bestd=q,d end
+        end
+    end
+    return best and {x=best.x,y=best.y,z=best.z} or nil
+end
 local function plan_frontier(plan,obs)
     local T=M.plan_tuning;local best,bestd,bp
     for g,npc in pairs(obs.targets or {}) do
@@ -1885,6 +2036,8 @@ local function advance_along_route(plan,obs,points)
         if walked>T.advance_yards then stop="advance_yards";break end
         -- The start is where the tank already stands.
         if i>1 and not advance_clear(obs,level,q) then stop="aggro_range";break end
+        -- Never across, or into, an observed patrol's path.
+        if i>1 and patrol_hit(obs,q,level) then stop="patrol_path";break end
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
@@ -2068,6 +2221,24 @@ local function boss_step_for(plan,obs,g,why)
         return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards}
     end
 end
+-- The boss step of an observed, living patrol whose observed path comes within
+-- patrol_boss_yards (default: the plan's areaYards) of the anchor.
+local function patrol_boss_near(plan,obs)
+    local b=state.patrols
+    if plan.kind~="clear_area" or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
+    local reach=M.plan_tuning.patrol_boss_yards or plan.areaYards
+    for g,row in pairs(b.creatures) do
+        local close=false
+        local samples=type(row)=="table" and type(row.samples)=="table" and row.samples or {}
+        if #samples<(M.plan_tuning.patrol_min_samples or 3) then samples={} end
+        for _,s in ipairs(samples) do if number(reach) and dist3(s,plan.anchor)<=reach then close=true end end
+        local npc=(obs.targets or {})[g]
+        if close and alive(npc) and position(npc,obs.mapId) then
+            local bstep=boss_step_for(plan,obs,g,"patrol_path")
+            if bstep then return bstep end
+        end
+    end
+end
 local function plan_signal(plan,obs,capability,fields)
     local group=(obs.party or {}).group or {}
     local a={capability=capability,sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,expectedGroupGuid=group.groupGuid}
@@ -2081,6 +2252,7 @@ function plan_status(plan)
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
         unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,entry=plan.entry,script=plan.script,parentId=plan.parentId,
+        patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
 end
 local function next_signal(plan,stage,capability,fields,extra)
@@ -2148,6 +2320,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward})
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped={};plan.frontierSkipped={};plan.attempts={}
+                remember_anchor(plan,to)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
                 if plan.advanceToward then plan.frontierSkipped[plan.advanceToward]=true end
@@ -2393,6 +2566,28 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         return wait("waiting_for_combat_to_end")
     end
     if state.current or state.next then return wait("waiting_for_owner_task") end
+    -- Never rest at an anchor inside an observed patrol's path: go back to the
+    -- nearest safe anchor the party already reached. A patrol registered as a
+    -- boss step is started instead when there is none.
+    if plan.stage=="gather" then
+        local self_=self or {}
+        local level=self_.levelKnown==true and number(self_.level) and self_.level or 1
+        local pg,prow,ps=patrol_hit(obs,plan.anchor,level)
+        if pg then
+            local back=patrol_safe_anchor(plan,obs,level)
+            if back then
+                plan_note(plan,{event="patrol_anchor_retreat",patrolGuid=pg,entry=prow.entry,from=plan.anchor,to=back,
+                    sample={x=ps.x,y=ps.y,z=ps.z}})
+                if plan.advancedToward then plan.frontierSkipped[plan.advancedToward]=true end
+                plan.anchor=back;plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
+            else
+                local bstep=boss_step_for(plan,obs,pg,"patrol_path")
+                if bstep and not in_combat then return push_boss_step(plan,obs,bstep,"patrol_path",frame,sequence,in_combat,can_act) end
+                plan_note(plan,{event="anchor_in_patrol_path",patrolGuid=pg,entry=prow.entry,sample={x=ps.x,y=ps.y,z=ps.z}})
+                plan_end(plan,"anchor_in_patrol_path");return
+            end
+        end
+    end
     -- Back to the anchor before anything else.
     local p=position(self,obs.mapId)
     if not p then return wait("waiting_for_body_observation") end
@@ -2466,6 +2661,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         elseif not who then plan.stragglerSince=nil end
         if who and not plan.dryRun then return wait("waiting_for_party_ready") end
+        -- A boss that patrols near this area is started before clearing near its path.
+        local pboss=patrol_boss_near(plan,obs)
+        if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
         local target,reason=choose_target(plan,obs)
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp,other=plan_frontier(plan,obs)
