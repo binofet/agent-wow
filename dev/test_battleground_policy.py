@@ -289,6 +289,32 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.rpc.did('travel_to')[0]['token'], self.rpc.did('release_interaction')[0]['token'])
         self.assertEqual(self.rpc.did('use_game_object')[0]['objectGuid'], FLAG)
 
+    def test_a_feared_body_reports_feared_not_own_position_unobserved(self):
+        # Grommash 14 Dec: the server holds a feared body (self unit flag 0x800000,
+        # fleeing) and moves it along a spline, so World and Actions report no own
+        # position until the fear ends. The phase must say "feared", never
+        # "own_position_unobserved".
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
+        self.rpc.spells['7744'] = dict(known=True, ready=True, maxRange=30.)
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'feared')
+
+    def test_a_feared_body_presses_a_learned_ready_fear_break(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
+        self.rpc.spells['7744'] = dict(known=True, ready=True, maxRange=30.)
+        runner = self.runner()
+        self.tick(runner)
+        self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 7744)
+
+    def test_a_feared_body_without_a_fear_break_awaits_feared_and_presses_nothing(self):
+        self.rpc.objects[179831] = [dict(guid=FLAG, present=True, positionKnown=True, x=70., y=0., z=0.)]
+        self.rpc.players['97'].update(unitFlags=0x800000, unitFlagsKnown=True, positionKnown=False)
+        runner = self.runner()
+        self.assertEqual(self.tick(runner)['phase'], 'feared')
+        self.assertEqual(self.rpc.did('cast_spell'), [])
+
     def test_a_route_step_the_body_already_stands_on_is_skipped(self):
         # Live 13 Dec: in the flag room the last two route points are 2.7 yards apart.
         # The carrier's next step was the point it stood on; the walk "arrived" at once
