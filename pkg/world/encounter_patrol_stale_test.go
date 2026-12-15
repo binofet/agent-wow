@@ -68,7 +68,20 @@ func TestPatrolLiveTraceStaleMoverDoesNotVetoNewPull(t *testing.T) {
 		if mon["holdNewPull"] != false || e["predictionUnknown"] == true || out["plan"].(map[string]any)["phase"] != "no_observed_patrol_conflict" {
 			t.Fatal("cached stale moving hint vetoed current pull", mode, out)
 		}
-		row := out["memory"].(map[string]any)["tracks"].(map[string]any)[guid].(map[string]any)
+		memory := out["memory"].(map[string]any)
+		row, tracked := memory["tracks"].(map[string]any)[guid].(map[string]any)
+		if mode == "missing" {
+			// Unseen past the retention window: the full track is retired
+			// and only its compact revision floor is kept.
+			floors, _ := memory["floors"].(map[string]any)
+			row, _ = floors[guid].(map[string]any)
+			if tracked || row == nil || len(row) != 6 {
+				t.Fatal("long-unseen track not reduced to its revision floor", memory)
+			}
+			row["continuous"] = false
+		} else if !tracked {
+			t.Fatal("observed stale target lost its track", mode, memory)
+		}
 		if row["revision"] != "14" || row["atMs"] != float64(327529) || row["continuous"] != false {
 			t.Fatal("retired risk erased the revision floor or repaired its gap", row)
 		}

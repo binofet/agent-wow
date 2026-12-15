@@ -189,6 +189,9 @@ class MatchEndpoint(Endpoint):
             return out
         if method == 'buddy-battleground.state': return super().call(method, params, timeout)
         self.calls.append((method, copy.deepcopy(params)))
+        if method == 'buddy-actions.melee' and method != self.fail and self.melee_unanswered:
+            self.melee_op = dict(phase='sent', enabled=not params.get('stop', False), targetGuid=params.get('targetGuid'))
+            return dict(operation=dict(self.melee_op))
         if method == 'buddy-actions.melee' and method != self.fail:
             self.swinging, self.victim = not params.get('stop', False), params.get('targetGuid', '0')
             self.melee_op = dict(phase='confirmed_attack_start', enabled=not params.get('stop', False), targetGuid=params.get('targetGuid'))
@@ -208,6 +211,7 @@ class MatchEndpoint(Endpoint):
     swinging = False
     victim = '0'
     melee_op = None
+    melee_unanswered = False  # the realm never confirms a melee start (target turned, moved, line of sight)
     flag_lies = False  # live: status autoAttacking reads false while the realm swing lands
 
     def did(self, method):
@@ -576,6 +580,30 @@ class BattlegroundMatchTests(unittest.TestCase):
         phases = [self.tick(runner)['phase'] for _ in range(6)]
         self.assertEqual(len(self.rpc.did('melee')), 1)
         self.assertIn('attacking_enemy', phases)  # abilities are pressed while the confirmed swing runs
+
+    # --- melee stall (Grommash 15 Dec: 34-52 min per melee body in starting_melee) ---
+    def test_a_melee_body_beside_an_enemy_uses_its_ability_before_the_swing_is_confirmed(self):
+        self.rpc.hostile = {'201': body(201, x=2.)}
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.melee_unanswered = True
+        self.rpc.spells = {'133': dict(known=True, ready=True, maxRange=5.)}
+        runner = self.runner(melee=True, meleeYards=4)
+        phases = [self.tick(runner)['phase'] for _ in range(4)]
+        self.assertEqual(len(self.rpc.did('melee')), 1)        # the swing is still pressed first
+        self.assertIn('attacking_enemy', phases)                # then the ability, unconfirmed swing or not
+        self.assertEqual(self.rpc.did('cast_spell')[0]['spellId'], 133)
+
+    def test_an_unconfirmed_melee_start_is_pressed_again_within_two_seconds(self):
+        self.rpc.hostile = {'201': body(201, x=2.)}
+        self.rpc.players['97']['inCombat'] = True
+        self.rpc.melee_unanswered = True
+        self.rpc.spells = {}
+        runner = self.runner(melee=True, meleeYards=4)
+        for _ in range(3): self.tick(runner)
+        first = len(self.rpc.did('melee'))
+        self.assertGreaterEqual(first, 1)
+        for _ in range(3): self.tick(runner)                 # 3 s later, still unconfirmed
+        self.assertGreater(len(self.rpc.did('melee')), first)
 
     def test_a_melee_body_swinging_at_a_far_body_switches_to_the_near_one(self):
         self.rpc.hostile = {'201': body(201, x=2.), '202': body(202, x=90.)}

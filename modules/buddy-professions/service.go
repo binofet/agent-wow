@@ -322,9 +322,6 @@ func (s *Service) readinessForApproachLocked(recipe recipeSpec, own *operation, 
 	if s.active != nil && s.active != own {
 		return "another_profession_attempt_active"
 	}
-	if s.last != nil && (s.last.receipt.CleanupUnconfirmed || s.last.receipt.Status == professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED) {
-		return "previous_attempt_requires_reconciliation"
-	}
 	if !s.ordinaryLootIdleLocked(recipe.skill) {
 		return "loot_controller_or_window_active"
 	}
@@ -648,6 +645,7 @@ func (s *Service) Attempt(ctx context.Context, r *professionsv1.AttemptRequest) 
 		op.receipt.TargetEntry = selectedItem.Entry
 	}
 	s.requests[r.RequestId] = op
+	s.supersedeUncertainLocked()
 	s.active = op
 	s.last = op
 	s.state.Revision++
@@ -655,6 +653,22 @@ func (s *Service) Attempt(ctx context.Context, r *professionsv1.AttemptRequest) 
 	s.mu.Unlock()
 	go s.run(op)
 	return out, nil
+}
+
+// supersedeUncertainLocked retires an earlier attempt whose outcome or
+// cleanup was never observed when Lua presses a new attempt. Its receipt stays
+// under its own request ID and is never replayed; the server resolves the old
+// cast or loot window (a new loot opening releases the previous one).
+func (s *Service) supersedeUncertainLocked() {
+	old := s.last
+	if old == nil || !old.receipt.CleanupUnconfirmed && old.receipt.Status != professionsv1.AttemptStatus_OUTCOME_UNCONFIRMED {
+		return
+	}
+	if s.pendingDisenchant == old {
+		s.reconcileDisenchantLocked(old)
+		s.pendingDisenchant = nil
+	}
+	old.receipt.Superseded = true
 }
 
 func (s *Service) Cancel(_ context.Context, r *professionsv1.CancelRequest) (*professionsv1.State, error) {
