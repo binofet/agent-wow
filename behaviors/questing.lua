@@ -15,6 +15,16 @@
 -- `entries` names the creatures to fight. When absent, the quest's own
 -- CREATURE targets from the journal observation are used. Item drops need
 -- explicit entries because the journal names the item, not its source.
+--
+-- With params.autoQuests=true the leader also plays like a person reading the
+-- quest map: for its own log quests it queries the server's quest points of
+-- interest (buddy-quests.query_quest_poi / quest_poi), takes an objective
+-- area (a block with objectiveIndex >= 0 on its map) and a turn-in area
+-- (objectiveIndex -1), and resolves a walkable floor height there with
+-- buddy-actions.ground_layers. An unfinished quest then becomes an objective
+-- like a configured one (entries from the journal); a complete quest gets one
+-- trip to its turn-in area, where expedition's nearby-giver reading hands it
+-- in. An empty answer means "no map hint", never "done", and is retried later.
 local M = {}
 local function number(v) return tonumber(v) or 0 end
 local function equal(a,b) return tostring(a or "") == tostring(b or "") end
@@ -68,6 +78,19 @@ function M.next_objective(state)
         local cooling = deferred["quest_objective:" .. tostring(row.questId)]
         if own and not own.complete and not own.failed
            and not (cooling and number(state.now) < number(cooling.retryAfter)) then return row end
+    end
+    if (state.goal.params or {}).autoQuests ~= true then return nil end
+    local configured = {}
+    for _,row in ipairs(rows) do configured[tostring(row.questId)] = true end
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local own, key = log[tostring(id)], tostring(id)
+        local area = (((state.memory or {}).poi or {})[key] or {}).objective
+        local cooling = deferred["quest_objective:" .. key]
+        if not configured[key] and own and not own.complete and not own.failed and area
+           and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+            return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map",
+                    objectiveIndex=area.objectiveIndex}
+        end
     end
 end
 
@@ -133,12 +156,185 @@ end
 M.ENDED = {canceled=true, superseded=true, scope_changed=true, not_current_group_leader=true, leader_died=true,
            roster_changed=true, leader_observation_unavailable=true, observed_guardians_defeated_pylon_unverified=true}
 
+-- Own log quest ids in log order.
+function M.log_ids(observations)
+    local q, out = observations.quests or {}, {}
+    if q.questLogKnown ~= true or type(q.questLog) ~= "table" then return out end
+    for _,row in ipairs(q.questLog) do
+        if number(row.questId) > 0 and #out < 25 then out[#out+1] = number(row.questId) end
+    end
+    return out
+end
+
+local POI_QUERY, POI_READ, GROUND = "buddy-quests.query_quest_poi", "buddy-quests.quest_poi", "buddy-actions.ground_layers"
+local POI_RETRY_SECONDS, POI_WAIT_SECONDS = 600, 10
+
+local function self_position(observations)
+    local p = (observations.actions or {}).position or {}
+    if p.known and p.mapKnown then return p end
+end
+
+-- Objective indices the journal observes finished (current >= required).
+function M.finished_objectives(observations, questId)
+    local finished = {}
+    for _,entry in ipairs((observations.journal or {}).entries or {}) do
+        if number(entry.questId) == questId then
+            for _,t in ipairs(entry.targets or {}) do
+                if t.currentKnown and number(t.requiredCount) > 0 and number(t.currentCount) >= number(t.requiredCount) then
+                    finished[tostring(number(t.index))] = true
+                end
+            end
+        end
+    end
+    return finished
+end
+
+-- Quests whose map area is not yet known for this session, at most five. A
+-- located objective area goes stale once the journal shows that objective
+-- finished, so a quest with several areas moves on to the next one.
+function M.unlocated(state)
+    local memory, out = state.memory or {}, {}
+    local sid = (state.body or {}).sessionId
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local row = (memory.poi or {})[tostring(id)]
+        local fresh = type(row) == "table" and equal(row.sessionId, sid)
+            and (row.state == "located" or number(state.now) - number(row.at) < POI_RETRY_SECONDS)
+        local area = fresh and row.objective
+        if area and M.finished_objectives(state.observations or {}, id)[tostring(number(area.objectiveIndex))] then
+            fresh = false
+        end
+        if not fresh and #out < 5 then out[#out+1] = id end
+    end
+    return out
+end
+
+-- The objective block to hunt: the lowest objective index on this map whose
+-- journal objective is not yet observed finished; the turn-in block is -1.
+local function choose_blocks(observations, questId, blocks, mapId)
+    local finished = M.finished_objectives(observations, questId)
+    local objective, turnin
+    for _,block in ipairs(blocks or {}) do
+        local index = number(block.objectiveIndex)
+        if equal(block.mapId, mapId) and #(block.points or {}) > 0 then
+            if index == -1 then turnin = turnin or block
+            elseif index >= 0 and not finished[tostring(index)]
+                   and (not objective or index < number(objective.objectiveIndex)) then objective = block end
+        end
+    end
+    return objective, turnin
+end
+
+-- Candidate points: the polygon's centroid, then up to seven of its vertices.
+local function candidates(block, z)
+    local pts, sx, sy = block.points, 0, 0
+    for _,p in ipairs(pts) do sx = sx + number(p.x); sy = sy + number(p.y) end
+    local cx, cy, radius = sx / #pts, sy / #pts, 0
+    for _,p in ipairs(pts) do
+        local d = math.sqrt((number(p.x) - cx)^2 + (number(p.y) - cy)^2)
+        if d > radius then radius = d end
+    end
+    local out = {{x=cx, y=cy, z=z}}
+    for i,p in ipairs(pts) do if i <= 7 then out[#out+1] = {x=number(p.x), y=number(p.y), z=z} end end
+    return out, math.max(20, math.min(100, radius))
+end
+
+function M.locate_quests(context, frame)
+    local state, memory = context.state, context.memory
+    local sid = state.body.sessionId
+    memory.poi = memory.poi or {}
+    local function record(id, row)
+        row.sessionId, row.at = sid, state.now
+        memory.poi[tostring(id)] = row
+    end
+    local p = self_position(context.observations)
+    if not p then return tasks.await(context, "quest_map_waiting_for_position") end
+    if frame.stage == "start" then
+        frame.pressAt = state.now
+        frame.stage = "query"
+        local _, wait = tasks.call(context, frame, POI_QUERY, {sessionId=sid,
+            requestId="poi-" .. tostring(math.floor(number(state.now) * 1000)), questIds=frame.data.questIds}, "querying_quest_map")
+        return wait
+    end
+    if frame.stage == "query" then
+        local _, wait = tasks.call(context, frame, POI_QUERY, {}, "querying_quest_map")
+        if wait then return wait end
+        frame.stage = "read"
+    end
+    if frame.stage == "read" then
+        local reply, wait = tasks.call(context, frame, POI_READ, {questIds=frame.data.questIds}, "reading_quest_map")
+        if wait then return wait end
+        if reply.readError then
+            for _,id in ipairs(frame.data.questIds) do record(id, {state="read_error", reason=reply.readError}) end
+            tasks.pop(context, {status="quest_map_read_error"})
+            return tasks.await(context, "quest_map_read_error")
+        end
+        local unknown = false
+        for _,q in ipairs(reply.quests or {}) do if q.known ~= true then unknown = true end end
+        if unknown and number(state.now) - number(frame.pressAt) < POI_WAIT_SECONDS then
+            return tasks.await(context, "waiting_for_quest_map")  -- read again next tick
+        end
+        frame.areas = {}
+        for _,q in ipairs(reply.quests or {}) do
+            local id = number(q.questId)
+            if q.known ~= true then record(id, {state="no_reply"})
+            else
+                local objective, turnin = choose_blocks(context.observations, id, q.blocks, p.mapId)
+                if not objective and not turnin then record(id, {state="no_map_hint"})
+                else
+                    record(id, {state="locating"})
+                    if objective then frame.areas[#frame.areas+1] = {questId=id, kind="objective", block=objective} end
+                    if turnin then frame.areas[#frame.areas+1] = {questId=id, kind="turnin", block=turnin} end
+                end
+            end
+        end
+        frame.stage = "ground"
+    end
+    if frame.stage == "ground" then
+        local area = frame.areas[1]
+        if not area then
+            tasks.pop(context, {status="quest_map_read"})
+            return tasks.await(context, "quest_map_read")
+        end
+        local points, radius = candidates(area.block, number(p.z))
+        local reply, wait = tasks.call(context, frame, GROUND, {sessionId=sid, selfGuid=state.body.selfGuid,
+            mapId=number(p.mapId), points=points}, "resolving_quest_area_floor")
+        if wait then return wait end
+        local spot
+        for _,column in ipairs(reply.columns or {}) do
+            if not spot and (column.error or "") == "" and #(column.heights or {}) > 0 then
+                local best
+                for _,h in ipairs(column.heights) do
+                    if not best or math.abs(h - number(p.z)) < math.abs(best - number(p.z)) then best = h end
+                end
+                spot = {x=number((column.point or {}).x), y=number((column.point or {}).y), z=best}
+            end
+        end
+        local row = memory.poi[tostring(area.questId)] or {}
+        if spot then
+            row[area.kind] = {mapId=number(p.mapId), x=spot.x, y=spot.y, z=spot.z, radiusYards=radius,
+                objectiveIndex=number(area.block.objectiveIndex)}
+            row.state = "located"
+        elseif row.state ~= "located" then row.state = "no_floor" end
+        -- Shift without the table library.
+        local rest = {}
+        for i = 2, #frame.areas do rest[#rest+1] = frame.areas[i] end
+        frame.areas = rest
+        return tasks.await(context, "quest_area_resolved")
+    end
+    return tasks.await(context, "quest_map_stage_unknown")
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
     if not log then return tasks.await(context, "own_quest_log_unknown") end
     local own = log[tostring(data.questId)]
     local done = not own or own.complete or own.failed
+    -- A quest-map area is done once its own objective is observed finished.
+    if not done and data.source == "quest_map" and data.objectiveIndex ~= nil
+       and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
+        done = true
+    end
     local child = frame.child; frame.child = nil
     if frame.waiting then
         local reply, wait = tasks.call(context, frame, frame.waiting.method)
@@ -230,7 +426,7 @@ function M.quest_objective(context, frame)
     return wait
 end
 
-expedition.attach({handlers={quest_objective=M.quest_objective}})
+expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests}})
 
 local policy = {questing=M}
 function policy.decide(state)
@@ -242,8 +438,32 @@ function policy.decide(state)
     if root and root.kind == state.goal.kind and not root.waiting and not root.child and not root.token
        and #(state.pending or {}) == 0 then
         local log = quest_log(state.observations or {})
-        local row = log and not expedition_has_work(state, log) and M.next_objective(state)
-        if row then stack[2] = {kind="quest_objective", data=row, stage="start"} end
+        local auto = (state.goal.params or {}).autoQuests == true
+        local idle = log and not expedition_has_work(state, log)
+        local unlocated = idle and auto and M.unlocated(state) or {}
+        local row = idle and #unlocated == 0 and M.next_objective(state)
+        if #unlocated > 0 then
+            stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
+        elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
+        elseif idle and auto then
+            -- One trip to each complete quest's turn-in area per five minutes;
+            -- expedition reads the giver there and hands the quest in.
+            memory.turninTrips = memory.turninTrips or {}
+            for _,id in ipairs(M.log_ids(state.observations)) do
+                local own, key = log[tostring(id)], tostring(id)
+                local area = ((memory.poi or {})[key] or {}).turnin
+                if own.complete and not own.failed and area and not stack[2]
+                   and number(state.now) - number(memory.turninTrips[key]) >= 300 then
+                    memory.turninTrips[key] = state.now
+                    stack[2] = {kind="travel", data={mapId=area.mapId, x=area.x, y=area.y, z=area.z}, stage="start"}
+                end
+            end
+        end
+        -- Forget map areas for quests that left the log.
+        local present = {}
+        for _,id in ipairs(M.log_ids(state.observations or {})) do present[tostring(id)] = true end
+        for key in pairs(memory.poi or {}) do if not present[key] then memory.poi[key] = nil end end
+        for key in pairs(memory.turninTrips or {}) do if not present[key] then memory.turninTrips[key] = nil end end
     end
     return expedition.decide(state)
 end
