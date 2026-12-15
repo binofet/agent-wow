@@ -15,6 +15,16 @@
 -- `entries` names the creatures to fight. When absent, the quest's own
 -- CREATURE targets from the journal observation are used. Item drops need
 -- explicit entries because the journal names the item, not its source.
+--
+-- With params.autoQuests=true the leader also plays like a person reading the
+-- quest map: for its own log quests it queries the server's quest points of
+-- interest (buddy-quests.query_quest_poi / quest_poi), takes an objective
+-- area (a block with objectiveIndex >= 0 on its map) and a turn-in area
+-- (objectiveIndex -1), and resolves a walkable floor height there with
+-- buddy-actions.ground_layers. An unfinished quest then becomes an objective
+-- like a configured one (entries from the journal); a complete quest gets one
+-- trip to its turn-in area, where expedition's nearby-giver reading hands it
+-- in. An empty answer means "no map hint", never "done", and is retried later.
 local M = {}
 local function number(v) return tonumber(v) or 0 end
 local function equal(a,b) return tostring(a or "") == tostring(b or "") end
@@ -68,6 +78,19 @@ function M.next_objective(state)
         local cooling = deferred["quest_objective:" .. tostring(row.questId)]
         if own and not own.complete and not own.failed
            and not (cooling and number(state.now) < number(cooling.retryAfter)) then return row end
+    end
+    if (state.goal.params or {}).autoQuests ~= true then return nil end
+    local configured = {}
+    for _,row in ipairs(rows) do configured[tostring(row.questId)] = true end
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local own, key = log[tostring(id)], tostring(id)
+        local area = (((state.memory or {}).poi or {})[key] or {}).objective
+        local cooling = deferred["quest_objective:" .. key]
+        if not configured[key] and own and not own.complete and not own.failed and area
+           and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+            return {questId=id, mapId=area.mapId, x=area.x, y=area.y, z=area.z, radiusYards=area.radiusYards, source="quest_map",
+                    objectiveIndex=area.objectiveIndex}
+        end
     end
 end
 
@@ -133,12 +156,333 @@ end
 M.ENDED = {canceled=true, superseded=true, scope_changed=true, not_current_group_leader=true, leader_died=true,
            roster_changed=true, leader_observation_unavailable=true, observed_guardians_defeated_pylon_unverified=true}
 
+-- Own log quest ids in log order.
+function M.log_ids(observations)
+    local q, out = observations.quests or {}, {}
+    if q.questLogKnown ~= true or type(q.questLog) ~= "table" then return out end
+    for _,row in ipairs(q.questLog) do
+        if number(row.questId) > 0 and #out < 25 then out[#out+1] = number(row.questId) end
+    end
+    return out
+end
+
+local POI_QUERY, POI_READ, GROUND = "buddy-quests.query_quest_poi", "buddy-quests.quest_poi", "buddy-actions.ground_layers"
+local POI_RETRY_SECONDS, POI_WAIT_SECONDS = 600, 10
+
+local function self_position(observations)
+    local p = (observations.actions or {}).position or {}
+    if p.known and p.mapKnown then return p end
+end
+
+-- Objective indices the journal observes finished (current >= required).
+function M.finished_objectives(observations, questId)
+    local finished = {}
+    for _,entry in ipairs((observations.journal or {}).entries or {}) do
+        if number(entry.questId) == questId then
+            for _,t in ipairs(entry.targets or {}) do
+                if t.currentKnown and number(t.requiredCount) > 0 and number(t.currentCount) >= number(t.requiredCount) then
+                    finished[tostring(number(t.index))] = true
+                end
+            end
+        end
+    end
+    return finished
+end
+
+-- Quests whose map area is not yet known for this session, at most five. A
+-- located objective area goes stale once the journal shows that objective
+-- finished, so a quest with several areas moves on to the next one.
+function M.unlocated(state)
+    local memory, out = state.memory or {}, {}
+    local sid = (state.body or {}).sessionId
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local row = (memory.poi or {})[tostring(id)]
+        local fresh = type(row) == "table" and equal(row.sessionId, sid)
+            and (row.state == "located" or number(state.now) - number(row.at) < POI_RETRY_SECONDS)
+        local area = fresh and row.objective
+        if area and M.finished_objectives(state.observations or {}, id)[tostring(number(area.objectiveIndex))] then
+            fresh = false
+        end
+        if not fresh and #out < 5 then out[#out+1] = id end
+    end
+    return out
+end
+
+-- The objective block to hunt: the lowest objective index on this map whose
+-- journal objective is not yet observed finished; the turn-in block is -1.
+local function choose_blocks(observations, questId, blocks, mapId)
+    local finished = M.finished_objectives(observations, questId)
+    local objective, turnin
+    for _,block in ipairs(blocks or {}) do
+        local index = number(block.objectiveIndex)
+        if equal(block.mapId, mapId) and #(block.points or {}) > 0 then
+            if index == -1 then turnin = turnin or block
+            elseif index >= 0 and not finished[tostring(index)]
+                   and (not objective or index < number(objective.objectiveIndex)) then objective = block end
+        end
+    end
+    return objective, turnin
+end
+
+-- Candidate points: the polygon's centroid, then up to seven of its vertices.
+local function candidates(block, z)
+    local pts, sx, sy = block.points, 0, 0
+    for _,p in ipairs(pts) do sx = sx + number(p.x); sy = sy + number(p.y) end
+    local cx, cy, radius = sx / #pts, sy / #pts, 0
+    for _,p in ipairs(pts) do
+        local d = math.sqrt((number(p.x) - cx)^2 + (number(p.y) - cy)^2)
+        if d > radius then radius = d end
+    end
+    local out = {{x=cx, y=cy, z=z}}
+    for i,p in ipairs(pts) do if i <= 7 then out[#out+1] = {x=number(p.x), y=number(p.y), z=z} end end
+    return out, math.max(20, math.min(100, radius))
+end
+
+function M.locate_quests(context, frame)
+    local state, memory = context.state, context.memory
+    local sid = state.body.sessionId
+    memory.poi = memory.poi or {}
+    local function record(id, row)
+        row.sessionId, row.at = sid, state.now
+        memory.poi[tostring(id)] = row
+    end
+    local p = self_position(context.observations)
+    if not p then return tasks.await(context, "quest_map_waiting_for_position") end
+    if frame.stage == "start" then
+        frame.pressAt = state.now
+        frame.stage = "query"
+        local _, wait = tasks.call(context, frame, POI_QUERY, {sessionId=sid,
+            requestId="poi-" .. tostring(math.floor(number(state.now) * 1000)), questIds=frame.data.questIds}, "querying_quest_map")
+        return wait
+    end
+    if frame.stage == "query" then
+        local _, wait = tasks.call(context, frame, POI_QUERY, {}, "querying_quest_map")
+        if wait then return wait end
+        frame.stage = "read"
+    end
+    if frame.stage == "read" then
+        local reply, wait = tasks.call(context, frame, POI_READ, {questIds=frame.data.questIds}, "reading_quest_map")
+        if wait then return wait end
+        if reply.readError then
+            for _,id in ipairs(frame.data.questIds) do record(id, {state="read_error", reason=reply.readError}) end
+            tasks.pop(context, {status="quest_map_read_error"})
+            return tasks.await(context, "quest_map_read_error")
+        end
+        local unknown = false
+        for _,q in ipairs(reply.quests or {}) do if q.known ~= true then unknown = true end end
+        if unknown and number(state.now) - number(frame.pressAt) < POI_WAIT_SECONDS then
+            return tasks.await(context, "waiting_for_quest_map")  -- read again next tick
+        end
+        frame.areas = {}
+        for _,q in ipairs(reply.quests or {}) do
+            local id = number(q.questId)
+            if q.known ~= true then record(id, {state="no_reply"})
+            else
+                local objective, turnin = choose_blocks(context.observations, id, q.blocks, p.mapId)
+                if not objective and not turnin then record(id, {state="no_map_hint"})
+                else
+                    record(id, {state="locating"})
+                    if objective then frame.areas[#frame.areas+1] = {questId=id, kind="objective", block=objective} end
+                    if turnin then frame.areas[#frame.areas+1] = {questId=id, kind="turnin", block=turnin} end
+                end
+            end
+        end
+        frame.stage = "ground"
+    end
+    if frame.stage == "ground" then
+        local area = frame.areas[1]
+        if not area then
+            tasks.pop(context, {status="quest_map_read"})
+            return tasks.await(context, "quest_map_read")
+        end
+        local points, radius = candidates(area.block, number(p.z))
+        local reply, wait = tasks.call(context, frame, GROUND, {sessionId=sid, selfGuid=state.body.selfGuid,
+            mapId=number(p.mapId), points=points}, "resolving_quest_area_floor")
+        if wait then return wait end
+        local spot
+        for _,column in ipairs(reply.columns or {}) do
+            if not spot and (column.error or "") == "" and #(column.heights or {}) > 0 then
+                local best
+                for _,h in ipairs(column.heights) do
+                    if not best or math.abs(h - number(p.z)) < math.abs(best - number(p.z)) then best = h end
+                end
+                spot = {x=number((column.point or {}).x), y=number((column.point or {}).y), z=best}
+            end
+        end
+        local row = memory.poi[tostring(area.questId)] or {}
+        if spot then
+            row[area.kind] = {mapId=number(p.mapId), x=spot.x, y=spot.y, z=spot.z, radiusYards=radius,
+                objectiveIndex=number(area.block.objectiveIndex)}
+            row.state = "located"
+        elseif row.state ~= "located" then row.state = "no_floor" end
+        -- Shift without the table library.
+        local rest = {}
+        for i = 2, #frame.areas do rest[#rest+1] = frame.areas[i] end
+        frame.areas = rest
+        return tasks.await(context, "quest_area_resolved")
+    end
+    return tasks.await(context, "quest_map_stage_unknown")
+end
+
+-- Party needs (known problem K17). Objectives are led by the party leader,
+-- so a member that falls behind tells the party what it still needs, the way
+-- a person says "I still need wolf meat": a WBPARTY1 PARTY addon message
+--   NEED|quest|objectiveIndex|map|x|y|z|radius|entry1..entry8
+--   DONE|quest|objectiveIndex          TURNIN|quest|map|x|y|z
+-- The area comes from the member's own quest map (the server answers POI only
+-- for the asker's log). The leader reads current members' newest message per
+-- quest, at most NEED_TTL_MS old, and leads those needs after its own log. A
+-- human leader simply ignores the messages; nothing assumes an AI leader.
+-- A member busy at givers resends only when idle again, so a need stays
+-- fresh for five minutes (five resend periods).
+local NEED_TTL_MS, NEED_RESEND_SECONDS = 300000, 60
+local function party_group(observations) return ((observations.party or {}).group) or {} end
+function M.role(state)
+    local g = party_group(state.observations or {})
+    if g.inGroup ~= true then return "solo" end
+    return equal(g.leaderGuid, (state.body or {}).selfGuid) and "leader" or "member"
+end
+
+-- Newest message per (sender, quest) from current members, fresh only.
+function M.party_needs(state)
+    local obs = state.observations or {}
+    local members = {}
+    for _,m in ipairs(party_group(obs).members or {}) do members[tostring(m.guid)] = true end
+    local msgs = (((obs.encounter or {}).party or {}).messages) or {}
+    local seen, needs, turnins = {}, {}, {}
+    for i = #msgs, 1, -1 do
+        local m = msgs[i]
+        local f = m.fields or {}
+        local sender = tostring(m.senderGuid or "")
+        if members[sender] and not equal(sender, (state.body or {}).selfGuid) and number(m.ageMs) < NEED_TTL_MS
+           and (f[1] == "NEED" or f[1] == "DONE" or f[1] == "TURNIN") and number(f[2]) > 0 then
+            local key = sender .. ":" .. tostring(number(f[2]))
+            if not seen[key] then
+                seen[key] = true
+                if f[1] == "NEED" and #f >= 9 then
+                    local entries = {}
+                    for j = 9, math.min(#f, 16) do if number(f[j]) > 0 then entries[#entries+1] = number(f[j]) end end
+                    local r = number(f[8])
+                    if #entries > 0 and r >= 10 and r <= 100 then
+                        needs[#needs+1] = {questId=number(f[2]), objectiveIndex=number(f[3]), mapId=number(f[4]),
+                            x=number(f[5]), y=number(f[6]), z=number(f[7]), radiusYards=r, entries=entries, member=sender}
+                    end
+                elseif f[1] == "TURNIN" and #f >= 6 then
+                    turnins[#turnins+1] = {questId=number(f[2]), mapId=number(f[3]), x=number(f[4]), y=number(f[5]), z=number(f[6]), member=sender}
+                end
+            end
+        end
+    end
+    return needs, turnins
+end
+
+-- The party need most members share; ties keep message order.
+function M.next_party_need(state)
+    local needs = M.party_needs(state)
+    local deferred = (state.memory or {}).deferredQuests or {}
+    local best, bestCount, counts = nil, 0, {}
+    for _,n in ipairs(needs) do
+        local key = tostring(n.questId) .. ":" .. tostring(n.objectiveIndex)
+        counts[key] = (counts[key] or 0) + 1
+    end
+    for _,n in ipairs(needs) do
+        local key = tostring(n.questId) .. ":" .. tostring(n.objectiveIndex)
+        local cooling = deferred["quest_objective:" .. tostring(n.questId)]
+        if counts[key] > bestCount and not (cooling and number(state.now) < number(cooling.retryAfter)) then
+            best, bestCount = n, counts[key]
+        end
+    end
+    if best then
+        return {questId=best.questId, objectiveIndex=best.objectiveIndex, mapId=best.mapId, x=best.x, y=best.y, z=best.z,
+                radiusYards=best.radiusYards, entries=best.entries, source="party_need"}
+    end
+end
+
+local function need_fresh(state, data)
+    for _,n in ipairs((M.party_needs(state))) do
+        if n.questId == number(data.questId) and n.objectiveIndex == number(data.objectiveIndex) then return true end
+    end
+    return false
+end
+
+local function fmt(v) return tostring(math.floor(number(v) * 10 + 0.5) / 10) end
+
+-- What this member should tell the party now, if anything: one message.
+function M.member_message(state)
+    local memory = state.memory or {}
+    local log = quest_log(state.observations or {})
+    if not log then return nil end
+    local told = memory.toldParty or {}
+    -- First retract announcements that no longer hold.
+    for key,row in pairs(told) do
+        local own = log[key]
+        local area = (((memory.poi or {})[key] or {}).objective)
+        local still = own and not own.complete and not own.failed and area and row.kind == "NEED"
+            and number(area.objectiveIndex) == number(row.objectiveIndex)
+        local turnin = own and own.complete and row.kind == "TURNIN"
+        if not still and not turnin and row.kind ~= "DONE" then
+            return {key=key, kind="DONE", objectiveIndex=row.objectiveIndex,
+                    body="DONE|" .. key .. "|" .. tostring(number(row.objectiveIndex))}
+        end
+    end
+    for _,id in ipairs(M.log_ids(state.observations or {})) do
+        local key, own = tostring(id), log[tostring(id)]
+        local row = told[key]
+        local due = not row or row.kind == "DONE" or number(state.now) - number(row.at) >= NEED_RESEND_SECONDS
+        local located = (memory.poi or {})[key] or {}
+        if due and own and not own.failed then
+            if own.complete and located.turnin then
+                local t = located.turnin
+                return {key=key, kind="TURNIN", body="TURNIN|" .. key .. "|" .. tostring(number(t.mapId)) .. "|" ..
+                        fmt(t.x) .. "|" .. fmt(t.y) .. "|" .. fmt(t.z)}
+            elseif not own.complete and located.objective then
+                local o = located.objective
+                local entries = journal_entries(state.observations or {}, id)
+                if #entries > 0 then
+                    local body = "NEED|" .. key .. "|" .. tostring(number(o.objectiveIndex)) .. "|" .. tostring(number(o.mapId)) .. "|" ..
+                        fmt(o.x) .. "|" .. fmt(o.y) .. "|" .. fmt(o.z) .. "|" .. tostring(math.floor(number(o.radiusYards)))
+                    for _,e in ipairs(entries) do body = body .. "|" .. tostring(e) end
+                    return {key=key, kind="NEED", objectiveIndex=o.objectiveIndex, body=body}
+                end
+            end
+        end
+    end
+end
+
+function M.tell_party(context, frame)
+    local state = context.state
+    local enc = context.observations.encounter or {}
+    local group = party_group(context.observations)
+    if not frame.waiting then
+        if not equal(enc.sessionId, state.body.sessionId) or type(enc.visitId) ~= "string" or group.inGroup ~= true then
+            tasks.pop(context, {status="party_message_not_possible"})
+            return tasks.await(context, "party_message_not_possible")
+        end
+    end
+    local _, wait = tasks.call(context, frame, "buddy-actions.send_party_message", {sessionId=state.body.sessionId,
+        selfGuid=state.body.selfGuid, visitId=enc.visitId, expectedGroupGuid=group.groupGuid, body=frame.data.body},
+        "telling_party_quest_need")
+    if wait then return wait end
+    context.memory.toldParty = context.memory.toldParty or {}
+    context.memory.toldParty[frame.data.key] = {kind=frame.data.kind, objectiveIndex=frame.data.objectiveIndex, at=state.now}
+    tasks.pop(context, {status="party_told"})
+    return tasks.await(context, "party_told")
+end
+
 function M.quest_objective(context, frame)
     local state, data = context.state, frame.data
     local log = quest_log(context.observations)
     if not log then return tasks.await(context, "own_quest_log_unknown") end
     local own = log[tostring(data.questId)]
     local done = not own or own.complete or own.failed
+    if data.source == "party_need" then
+        own = true; done = not need_fresh(state, data)
+    end
+    -- A quest-map area is done once its own objective is observed finished.
+    if not done and data.source == "quest_map" and data.objectiveIndex ~= nil
+       and M.finished_objectives(context.observations, number(data.questId))[tostring(number(data.objectiveIndex))] then
+        done = true
+    end
     local child = frame.child; frame.child = nil
     if frame.waiting then
         local reply, wait = tasks.call(context, frame, frame.waiting.method)
@@ -159,6 +503,10 @@ function M.quest_objective(context, frame)
         tasks.pop(context, {status="complete", data=data})
         return tasks.await(context, own and "objective_complete" or "objective_quest_left_log")
     end
+    -- A lead this runner canceled because the work looked done (a party need
+    -- that lapsed) is over; if the work is back, start a new lead rather than
+    -- wait for a report on the canceled one.
+    if frame.leadId and frame.canceled and not frame.regroupTo then frame.leadId, frame.canceled = nil, nil end
     local p = ((context.observations.actions or {}).position) or {}
     if frame.regroupTo then  -- Its lead is already canceled: walk back to where everyone was seen.
         local back = frame.regroupTo
@@ -230,7 +578,7 @@ function M.quest_objective(context, frame)
     return wait
 end
 
-expedition.attach({handlers={quest_objective=M.quest_objective}})
+expedition.attach({handlers={quest_objective=M.quest_objective, locate_quests=M.locate_quests, tell_party=M.tell_party}})
 
 local policy = {questing=M}
 function policy.decide(state)
@@ -242,8 +590,52 @@ function policy.decide(state)
     if root and root.kind == state.goal.kind and not root.waiting and not root.child and not root.token
        and #(state.pending or {}) == 0 then
         local log = quest_log(state.observations or {})
-        local row = log and not expedition_has_work(state, log) and M.next_objective(state)
-        if row then stack[2] = {kind="quest_objective", data=row, stage="start"} end
+        local auto = (state.goal.params or {}).autoQuests == true
+        local idle = log and not expedition_has_work(state, log)
+        local unlocated = idle and auto and M.unlocated(state) or {}
+        local role = M.role(state)
+        local row = idle and #unlocated == 0 and role ~= "member" and M.next_objective(state)
+        if not row and idle and auto and #unlocated == 0 and role == "leader" then row = M.next_party_need(state) end
+        local message = idle and auto and #unlocated == 0 and role == "member" and M.member_message(state)
+        if #unlocated > 0 then
+            stack[2] = {kind="locate_quests", data={questIds=unlocated}, stage="start"}
+        elseif message then stack[2] = {kind="tell_party", data=message, stage="start"}
+        elseif row then stack[2] = {kind="quest_objective", data=row, stage="start"}
+        elseif idle and auto and role ~= "member" then
+            -- One trip to each complete quest's turn-in area per five minutes;
+            -- expedition reads the giver there and hands the quest in.
+            memory.turninTrips = memory.turninTrips or {}
+            for _,id in ipairs(M.log_ids(state.observations)) do
+                local own, key = log[tostring(id)], tostring(id)
+                local area = ((memory.poi or {})[key] or {}).turnin
+                if own.complete and not own.failed and area and not stack[2]
+                   and number(state.now) - number(memory.turninTrips[key]) >= 300 then
+                    memory.turninTrips[key] = state.now
+                    stack[2] = {kind="travel", data={mapId=area.mapId, x=area.x, y=area.y, z=area.z}, stage="start"}
+                end
+            end
+            -- Then a member's complete quest: take the party to its turn-in area.
+            local _, turnins = M.party_needs(state)
+            for _,t in ipairs(turnins) do
+                local key = tostring(t.member) .. ":" .. tostring(t.questId)
+                memory.partyTurninTrips = memory.partyTurninTrips or {}
+                if not stack[2] and number(state.now) - number(memory.partyTurninTrips[key]) >= 300 then
+                    memory.partyTurninTrips[key] = state.now
+                    stack[2] = {kind="travel", data={mapId=t.mapId, x=t.x, y=t.y, z=t.z}, stage="start"}
+                end
+            end
+        end
+        -- Forget map areas for quests that left the log.
+        local present = {}
+        for _,id in ipairs(M.log_ids(state.observations or {})) do present[tostring(id)] = true end
+        for key in pairs(memory.poi or {}) do if not present[key] then memory.poi[key] = nil end end
+        for key in pairs(memory.turninTrips or {}) do if not present[key] then memory.turninTrips[key] = nil end end
+        for key,at in pairs(memory.partyTurninTrips or {}) do
+            if number(state.now) - number(at) >= 600 then memory.partyTurninTrips[key] = nil end
+        end
+        for key in pairs(memory.toldParty or {}) do
+            if not present[key] and memory.toldParty[key].kind == "DONE" then memory.toldParty[key] = nil end
+        end
     end
     return expedition.decide(state)
 end

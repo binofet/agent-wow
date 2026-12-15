@@ -26,6 +26,13 @@ function tasks.call(context, frame, method, params, phase)
             return nil, tasks.await(context, "waiting_for_call_result")
         end
         assert(last.method == frame.waiting.method, "call reply mismatch")
+        if last.error and last.outcome == "rejected_before_write" then
+            -- The host proved the module refused the call before any write.
+            local reason = type(last.error) == "string" and last.error or ""
+            if #reason == 0 or #reason > 256 then reason = "rejected_before_write" end
+            frame.waiting = nil
+            return {callRejected=reason}, nil
+        end
         if last.error then
             -- Only the host's descriptor-derived read effect proves that a
             -- failed call cannot have issued an uncertain gameplay mutation.

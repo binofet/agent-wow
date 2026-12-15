@@ -124,7 +124,10 @@ func (p *SessionPolicy) runObservation(parent context.Context, sid string, feeds
 				// are separate and do not hold this slot after admission.
 			}
 		}
-		if inFlight == nil {
+		// A policy that asked to decide less often skips the cycle until its
+		// interval has passed or something wakes it (policy_wake.go).
+		if inFlight == nil && !p.idleSkip(phase, time.Now()) {
+			p.wakeSeen.Store(p.manager.policyWakes.Load())
 			inFlight = make(chan error, 1)
 			result := inFlight
 			go func() {
@@ -260,7 +263,10 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 			}
 			var event behavior.Event
 			if err == nil {
-				event, err = p.vm.CaptureEvent(behavior.Event{Kind: feed.phase + "_observation", Value: observed})
+				// Lua gets only what the policy declared it reads, before the
+				// observation is detached and converted; the host keeps it whole.
+				delivered := p.feedRates.fieldsFor(feed.phase).filtered(observed)
+				event, err = p.vm.CaptureEvent(behavior.Event{Kind: feed.phase + "_observation", Value: delivered})
 			}
 			results <- readResult{index: i, observed: observed, event: event, err: err}
 		}(i, feed)
@@ -322,9 +328,7 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 		}
 		sequences[feed.phase] = strconv.FormatUint(sequence, 10)
 		read[feed.phase] = true
-		if i < len(feeds)-1 {
-			p.feedRates.delivered(feed.phase, sequences[feed.phase].(string), now)
-		}
+		p.feedRates.delivered(feed.phase, sequences[feed.phase].(string), now)
 	}
 	rates := p.feedRates.view(feeds, read, now)
 	finished.FeedRates = rates
@@ -336,7 +340,7 @@ func (p *SessionPolicy) observeAndStep(ctx context.Context, sid string, feeds []
 			observation: observations[len(observations)-1], sequences: sequences, carried: carried})
 	}
 	input := map[string]any{"kind": phase, "observationSequence": sequences[phase], "observationSequences": sequences}
-	if len(feeds) > 1 {
+	if len(feeds) > 1 || len(rates) > 0 {
 		// Each context feed's interval, whether it was read for this frame and
 		// its age, plus anything about the last declaration that was adjusted.
 		input["observationFeeds"] = rates
