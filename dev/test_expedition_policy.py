@@ -1579,6 +1579,7 @@ return mission
             runner = self.runner(store)
             self.until(runner, lambda: sold, limit=40)
             self.assertEqual(sold[0]['vendorGuid'], vendor)
+            self.assertRegex(sold[0]['requestId'], r'^[A-Za-z0-9_-]{1,64}$')  # buddy-inventory's request id bound.
             self.assertEqual(sold[0]['source']['itemGuid'], junk['itemGuid'])
             self.assertEqual((sold[0]['expectedInventoryRevision'], sold[0]['expectedUnitSellPriceCopper']), ('7', 1))
             for _ in range(10): runner.tick()

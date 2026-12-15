@@ -558,7 +558,8 @@ handlers.sell=function(context,frame)
         context.memory.saleSerial=number(context.memory.saleSerial)+1
         frame.stage="sell"
         local _,out=tasks.call(context,frame,"buddy-inventory.sell",{sessionId=context.state.body.sessionId,
-            requestId=context.state.goal.id..":sale:"..tostring(context.memory.saleSerial),
+            -- buddy-inventory takes [A-Za-z0-9_-]{1,64}; the clock keeps it unique across runners.
+            requestId="sale-"..tostring(math.floor(number(context.state.now)*1000)).."-"..tostring(context.memory.saleSerial),
             expectedRevision=facts.revision,expectedInventoryRevision=facts.inventoryRevision,
             source={bag=pick.bag,slot=pick.slot,itemGuid=pick.itemGuid,entry=pick.entry,stackCount=pick.stackCount},
             vendorGuid=vendor.guid,expectedUnitSellPriceCopper=pick.unit,expectedCopperRevision=facts.copperRevision},
