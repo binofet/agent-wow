@@ -43,6 +43,11 @@ type Config struct {
 
 	Slate *Slate // sent in place of a view that may not be shown; nil sends nothing
 
+	// Rotations names, for a source that cycles through bodies, every character
+	// its recorder may show (source name, lower case, to character names). The
+	// recorder must still be one of them and in the world.
+	Rotations map[string][]string
+
 	Client *http.Client
 	Now    func() time.Time
 	Log    func(format string, args ...any)
@@ -151,7 +156,7 @@ func (p *Publisher) inWorld(row sourceRow, now time.Time) (since, confirmed time
 		Phase     string  `json:"phase"`
 		Started   float64 `json:"recordingStartedAt"`
 	}
-	if err != nil || json.Unmarshal(encoded, &status) != nil || !strings.EqualFold(status.Character, row.Name) {
+	if err != nil || json.Unmarshal(encoded, &status) != nil || !p.showsSource(row.Name, status.Character) {
 		return since, confirmed, "world_signal_missing"
 	}
 	if status.Phase != "recording" || status.Started <= 0 {
@@ -163,6 +168,23 @@ func (p *Publisher) inWorld(row sourceRow, now time.Time) (since, confirmed time
 		return since, confirmed, "world_signal_stale"
 	}
 	return since, confirmed, ""
+}
+
+// showsSource reports whether a recorder showing character may stand for the
+// named source: the source itself, or one of its configured rotation.
+func (p *Publisher) showsSource(source, character string) bool {
+	if character == "" {
+		return false
+	}
+	if strings.EqualFold(character, source) {
+		return true
+	}
+	for _, member := range p.cfg.Rotations[strings.ToLower(source)] {
+		if strings.EqualFold(character, member) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
