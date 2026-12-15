@@ -48,7 +48,7 @@ class Endpoint(expedition_test.Endpoint):
         if method == 'buddy-actions.encounter_observation':
             self.calls.append((method, copy.deepcopy(params)))
             return dict(sessionId=self.sid, selfGuid=self.guid, visitId='5', mapId=0,
-                        party=dict(messages=copy.deepcopy(self.party_messages)))
+                        party=dict(messages=copy.deepcopy(self.party_messages)), targets=copy.deepcopy(getattr(self, 'targets', {})))
         if method == 'buddy-actions.send_party_message':
             self.calls.append((method, copy.deepcopy(params)))
             assert (params['visitId'], params['expectedGroupGuid']) == ('5', '900') and len(params['body']) <= 200
@@ -204,6 +204,17 @@ class QuestingTests(unittest.TestCase):
             self.assertEqual(self.rpc.sent_messages[1], 'DONE|7|0')
             self.assertEqual(self.rpc.sent_messages[2].split('|')[:3], ['TURNIN', '7', '0'])
 
+    def test_auto_member_says_its_needs_again_to_a_new_leader(self):
+        self.auto_goal(); self.rpc.leader = '88'
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: self.rpc.sent_messages, limit=40)
+            for _ in range(3): runner.tick()
+            self.assertEqual(len(self.rpc.sent_messages), 1)
+            self.rpc.leader = '89'  # Leadership passed on: the new leader has not heard it.
+            self.until(runner, lambda: len(self.rpc.sent_messages) == 2, limit=10)
+            self.assertEqual(self.rpc.sent_messages[1], self.rpc.sent_messages[0])
+
     def test_auto_leader_leads_a_members_need_until_it_is_done(self):
         self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]  # Nothing of its own left.
         need = dict(senderGuid='88', sequence='1', ageMs=1000, fields=['NEED', '33', '0', '0', '150.0', '0.0', '5.0', '40', '299', '69'])
@@ -278,6 +289,27 @@ class QuestingTests(unittest.TestCase):
             # Then the next, 1200 yards on: beyond one native plan bound, so in hops.
             self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (900, 0), limit=80)
             self.assertEqual(self.count_calls('buddy-actions.flightpath_reference'), 4)  # Read once.
+
+    def test_auto_leader_passes_a_nearer_town_whose_creatures_are_too_high(self):
+        self.auto_goal(); self.rpc.quest['questLog'] = [{} for _ in range(25)]
+        self.goal['params']['townScanMax'] = 2
+        self.rpc.discover = lambda: self.rpc.quest.update(nearby=[])
+        self.rpc.quest['nearby'] = []
+        self.rpc.town_nodes = {1: dict(nodeId=1, mapId=0, x=-200, y=0, z=5, name='Too High', mapReferenceKnown=True),
+                               2: dict(nodeId=2, mapId=0, x=350, y=0, z=5, name='Right Level', mapReferenceKnown=True)}
+        # Seen from here: level-20 creatures around the nearer town.
+        self.rpc.targets = {str(i): dict(guid=str(i), attackable=True, levelKnown=True, level=20, positionKnown=True, npcFlags=0,
+                                         mapId=0, x=-200 + i, y=10, z=5) for i in range(4)}
+        call = self.rpc.call
+        def fake(method, params, timeout=5):
+            value = call(method, params, timeout)
+            if method == 'buddy-world.snapshot': value['self'].update(levelKnown=True, level=3)
+            return value
+        self.rpc.call = fake
+        with host.Store(self.folder / 'state') as store:
+            runner = self.runner(store)
+            self.until(runner, lambda: (self.rpc.pose['x'], self.rpc.pose['y']) == (350, 0), limit=60)
+            self.assertTrue(all(p['x'] >= 10 for m, p in self.rpc.calls if m == 'buddy-actions.travel_to'))  # Never toward it.
 
     def count_calls(self, method):
         return len([m for m, _ in self.rpc.calls if m == method])

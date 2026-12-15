@@ -410,6 +410,13 @@ function M.member_message(state)
     local memory = state.memory or {}
     local log = quest_log(state.observations or {})
     if not log then return nil end
+    -- A new leader, roster or visit has not heard earlier announcements:
+    -- say everything again. (A restarted leader runner still hears the
+    -- periodic resend within NEED_TTL_MS.)
+    local group = party_group(state.observations or {})
+    local key = tostring(group.leaderGuid) .. "|" .. tostring((((state.observations or {}).encounter) or {}).visitId)
+    for _,m in ipairs(group.members or {}) do key = key .. "|" .. tostring(m.guid) end
+    if memory.toldKey ~= key then memory.toldParty, memory.toldKey = {}, key end
     local told = memory.toldParty or {}
     -- First retract announcements that no longer hold.
     for key,row in pairs(told) do
@@ -530,6 +537,28 @@ function M.next_giver(state)
     end
 end
 
+-- A town's level, as a person judges it: the median level of the attackable
+-- creatures seen within 150 yards of it (at least three).
+function M.rate_towns(state)
+    local towns = (state.memory or {}).towns
+    local targets = ((((state.observations or {}).encounter) or {}).targets) or {}
+    if not towns or not towns.nodes then return end
+    towns.ratings = towns.ratings or {}
+    for id,n in pairs(towns.nodes) do
+        local levels = {}
+        for _,t in pairs(targets) do
+            if type(t) == "table" and t.attackable == true and t.levelKnown == true and t.positionKnown == true
+               and number(t.npcFlags) == 0 and number(t.mapId) == n.mapId and yards(t, n) <= 150 then
+                -- Insertion keeps the list sorted (no table library in the sandbox).
+                local v, i = number(t.level), #levels + 1
+                while i > 1 and levels[i-1] > v do levels[i] = levels[i-1]; i = i - 1 end
+                levels[i] = v
+            end
+        end
+        if #levels >= 3 then towns.ratings[id] = {level=levels[math.floor((#levels + 1) / 2)], at=state.now} end
+    end
+end
+
 function M.next_town(state)
     local memory, p = state.memory, own_pose(state)
     local towns = memory.towns
@@ -538,15 +567,26 @@ function M.next_town(state)
     for id,n in pairs(towns.nodes or {}) do
         if n.mapId == number(p.mapId) and yards(p, n) <= 80 then towns.visited[id] = true end
     end
-    local best, bestYards
+    -- Rated within reach first (at most three levels above), then unrated,
+    -- nearest first; a town rated too high waits until this body levels up.
+    local level = own_level(state)
+    local best, bestYards, bestRank
     for id,n in pairs(towns.nodes or {}) do
         local d = yards(p, n)
-        if n.mapId == number(p.mapId) and not towns.visited[id] and number(state.now) - number(n.tripAt) >= 1800
-           and (not best or d < bestYards) then best, bestYards = id, d end
+        local rating = (towns.ratings or {})[id]
+        local rank = rating and 0 or 1
+        if rating and level > 0 and rating.level > level + 3 then rank = nil end
+        if rank and n.mapId == number(p.mapId) and not towns.visited[id] and number(state.now) - number(n.tripAt) >= 1800
+           and (not best or rank < bestRank or rank == bestRank and d < bestYards) then
+            best, bestYards, bestRank = id, d, rank
+        end
     end
     if not best then return nil end
     local n = towns.nodes[best]
-    if bestYards < 1000 then
+    -- An unrated town is approached in shorter hops, so it can be seen and
+    -- turned away from before the party walks in.
+    local step = bestRank == 0 and 1000 or 400
+    if bestYards < step then
         n.tripAt, n.hops = state.now, 0
         return {mapId=n.mapId, x=n.x, y=n.y, z=n.z, townNode=number(best)}
     end
@@ -557,7 +597,7 @@ function M.next_town(state)
     if n.hops > 12 then n.tripAt, n.hops = state.now, 0; return nil end
     local hop, hopLeft
     local function consider(q)
-        if number(q.mapId) == number(p.mapId) and yards(p, q) <= 1000 and yards(p, q) >= 80 then
+        if number(q.mapId) == number(p.mapId) and yards(p, q) <= step and yards(p, q) >= 80 then
             local left = yards(q, n)
             if bestYards - left >= 100 and (not hop or left < hopLeft) then hop, hopLeft = q, left end
         end
@@ -565,7 +605,7 @@ function M.next_town(state)
     for _,q in pairs(towns.nodes or {}) do consider(q) end
     for _,q in pairs(memory.givers or {}) do consider(q) end
     if hop then return {mapId=hop.mapId, x=hop.x, y=hop.y, z=hop.z, townNode=number(best), hop=true} end
-    local f = 900 / bestYards
+    local f = (step - 100) / bestYards
     return {mapId=n.mapId, x=number(p.x) + (n.x - number(p.x)) * f, y=number(p.y) + (n.y - number(p.y)) * f,
             z=number(p.z) + (n.z - number(p.z)) * f, townNode=number(best), hop=true}
 end
@@ -709,7 +749,9 @@ function policy.decide(state)
     local memory = state.memory or {}
     state.memory = memory
     note_regroup(state)
-    if (state.goal.params or {}).autoQuests == true then M.remember_givers(state) end  -- Also while travelling.
+    if (state.goal.params or {}).autoQuests == true then  -- Also while travelling.
+        M.remember_givers(state); M.rate_towns(state)
+    end
     local stack = memory.stack
     local root = stack and #stack == 1 and stack[1]
     if root and root.kind == state.goal.kind and not root.waiting and not root.child and not root.token

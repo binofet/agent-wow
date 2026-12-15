@@ -49,7 +49,7 @@ def goal(goal_id, params):
                 select=['sessionId', 'summary', 'questIds']),
             journal=dict(method='buddy-quests.journal', params={}, select=['sessionId', 'questLogRevision', 'entries']),
             party=dict(method='buddy-party.state', params={}, select=['sessionId', 'group']),
-            encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party']),
+            encounter=dict(method='buddy-actions.encounter_observation', params={}, select=['sessionId', 'selfGuid', 'visitId', 'mapId', 'party', 'targets']),
             policy=dict(method='session.policy_state', params={}, select=['generation', 'fault', 'latestDecision'])))
     if not targets: del value['observations']['completed']
     return value
