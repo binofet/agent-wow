@@ -601,6 +601,28 @@ local function self_level(context)
     local w=(context.observations.world or {}).self or {}
     return w.levelKnown==true and number(w.level) or 0
 end
+-- A party member reads givers only while its leader is in sight nearby, as a
+-- person does on the way past; when the leader moves on, it follows instead
+-- of staying behind to re-read givers. Solo bodies and the leader are free.
+-- params.leaderNearYards tunes the distance (default 45, bounded 10..200).
+local function leader_near(context)
+    local yards=number(context.state.goal.params.leaderNearYards)
+    if yards<=0 then yards=45 end
+    yards=math.max(10,math.min(200,yards))
+    local group=((context.observations.party or {}).group) or {}
+    if group.inGroup~=true or equal(group.leaderGuid,context.state.body.selfGuid) then return true end
+    local p=position(context)
+    local world=context.observations.world or {}
+    -- A follower's follow owner is world.owner, not one of world.nearbyPlayers.
+    local rows={world.owner}
+    for _,player in ipairs(world.nearbyPlayers or {}) do rows[#rows+1]=player end
+    for _,player in ipairs(rows) do
+        if equal(player.guid,group.leaderGuid) and player.present==true and player.positionKnown==true and p then
+            return distance(p,player)<=yards
+        end
+    end
+    return false
+end
 handlers.browse=function(context,frame)
     local q,log=journal(context)
     if not q then return tasks.await(context,"own_quest_log_unknown") end
@@ -789,7 +811,7 @@ handlers.journal_sync=function(context,frame)
             return tasks.await(context,"nearby_givers_discovered")
         end
     end
-    if auto_mode(context) then
+    if auto_mode(context) and leader_near(context) then
         local queue=context.memory.autoTodo or {}
         while #queue>0 do
             local entry=queue[1]

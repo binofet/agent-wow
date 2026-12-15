@@ -37,7 +37,7 @@ def goal(goal_id, params):
                'buddy-quests.query_quest_poi', 'buddy-quests.quest_poi', 'buddy-actions.ground_layers',
                'buddy-trade.lookup_items', 'buddy-actions.acquire_movement', 'buddy-actions.release_movement'],
         observations=dict(
-            world=dict(method='buddy-world.snapshot', params={}, select=['self', 'nearbyPlayers']),
+            world=dict(method='buddy-world.snapshot', params={}, select=['self', 'owner', 'nearbyPlayers']),
             actions=dict(method='buddy-actions.status', params={}, select=['sessionId', 'selfGuid', 'position',
                 'interactionOwner', 'interactionLeaseRemainingMs', 'moving', 'traveling', 'motionUnconfirmed', 'reason',
                 'movementOwner']),
