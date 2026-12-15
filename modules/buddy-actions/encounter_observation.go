@@ -469,7 +469,7 @@ func (s *Service) encounterSpells(w *worldv1.SnapshotResponse, online map[uint64
 	// rogues whose non-mana healing view does not enter learnedContractsLocked.
 	contracts := s.learnedContractsLocked()
 	self := w.Self
-	currentCaster := safeSelfCombat(w, s.selfGUID) == ""
+	currentCaster := safeSelfCast(w, s.selfGUID) == ""
 	controlCaster := currentCaster && s.crowdControlIdleLocked() &&
 		self.ClassKnown && self.MovementFlags&0xff == 0 && channelstate.Idle(self)
 	polyCaster := controlCaster && self.ClassId == 8

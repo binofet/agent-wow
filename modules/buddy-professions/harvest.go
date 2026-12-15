@@ -80,7 +80,14 @@ func (s *Service) ordinaryLootIdleLocked(skill uint32) bool {
 		return false
 	}
 	if l.Enabled {
-		return (skill == 393 || skill == 182) && l.SessionId == s.state.SessionId && l.Phase == "idle"
+		return (skill == 393 || skill == 182) && l.SessionId == s.state.SessionId && (l.Phase == "idle" || lootUncertainRecordPhase(l.Phase))
 	}
-	return l.Phase == "" || l.Phase == "idle" || l.Phase == "disabled"
+	return l.Phase == "" || l.Phase == "idle" || l.Phase == "disabled" || lootUncertainRecordPhase(l.Phase)
+}
+
+// These phases are a finished loot source's uncertain record with no open
+// window or pending source. They do not hold a new press: opening new loot
+// releases the old loot on the server first.
+func lootUncertainRecordPhase(phase string) bool {
+	return phase == "loot_cleanup_unconfirmed" || phase == "loot_mutation_unconfirmed"
 }
