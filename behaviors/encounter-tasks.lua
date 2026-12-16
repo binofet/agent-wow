@@ -1793,7 +1793,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per plan.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true},
+    boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
     body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
@@ -3092,6 +3092,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
         end
         if not point then
+            -- DMW 15 Dec iteration 3b: every firing point's shot drew no GO
+            -- and the plan ended with the target alive 74 yd out. A target no
+            -- shot reaches gets the body pull (patrol-timed, brought home).
+            local bstep=boss_step_for(plan,obs,cur.targetGuid,"no_firing_point_worked")
+            if bstep then
+                next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+                plan.current=nil;return push_boss_step(plan,obs,bstep,"no_firing_point_worked",frame,sequence,in_combat,can_act)
+            end
             plan.skipped[cur.targetGuid]="no_firing_point_worked"
             plan_note(plan,{event="target_skipped",targetGuid=cur.targetGuid,reason="no_firing_point_worked"})
             if plan.targetGuid then plan.endReason="no_firing_point_worked" end

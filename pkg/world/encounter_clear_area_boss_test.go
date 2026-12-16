@@ -213,3 +213,60 @@ func TestClearAreaBodyPullBringsThePullHome(t *testing.T) {
 		t.Fatalf("want the tank sent back to the anchor with the pull: task=%+v step=%+v", task, step)
 	}
 }
+
+// DMW entrance 15 Dec (iteration 3b): every firing point's shot drew no GO,
+// the target was skipped and the plan ended with it alive. A target no shot
+// reaches is body pulled instead (patrol-timed, brought home).
+func TestClearAreaBodyPullsATargetNoFiringPointReached(t *testing.T) {
+	p, o := startLeaderPlan(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0})
+	o.Players["3"].X = 12
+	o.Targets[fallbackGUID(fallbackNPC)].Entry = 4242
+	var out map[string]any
+	var d behavior.Decision
+	for i := 0; i < 12; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		out = d.Output
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			continue
+		}
+		if task, _ := out["task"].(map[string]any); task != nil && task["kind"] == "ranged_pull" {
+			break
+		}
+	}
+	task, _ := out["task"].(map[string]any)
+	if task == nil || task["kind"] != "ranged_pull" {
+		t.Fatalf("want the pull child: %+v", out)
+	}
+	// The shot is refused: the child ends without a GO.
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "movement_owner" {
+		d = pullAction(t, p, o, "movement_owner")
+	}
+	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "spell:ranged:clear1-1-1", "shot-token")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:ranged:clear1-1-1", RemainingMs: 3000}
+	rangedShotReceipt(t, p, pullAction(t, p, o, "cast_spell"), behavior.ActionNotDispatched, false)
+	d = pullAction(t, p, o, "movement_owner")
+	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "release", "spell:ranged:clear1-1-1", "")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+	var plan map[string]any
+	for i := 0; i < 12; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+		if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") {
+			break
+		}
+	}
+	if !planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") || planHistoryHas(plan, "target_skipped", "no_firing_point_worked") {
+		t.Fatalf("want a body pull, not a skip: %+v", plan["history"])
+	}
+	step, _ := plan["boss"].(map[string]any)
+	if step == nil || step["kind"] != "boss_pull" {
+		t.Fatalf("want the body pull step: %+v", plan)
+	}
+}
