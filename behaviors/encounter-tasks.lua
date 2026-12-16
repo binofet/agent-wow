@@ -1925,7 +1925,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2739,9 +2739,17 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 -- cannot. Forgetting it made DMW 15 Dec 12:00-14:20 walk
                 -- between two ground-floor anchors with 0 pulls.
                 local same=plan.advanceOtherFloor and math.abs(to.z-plan.anchor.z)<=T.advance_floor_yards
-                plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward,floorNotReached=same or nil})
+                -- Chained: cut short by the leg, but closer to the target by
+                -- at least min_advance_yards. The target stays in the
+                -- frontier; maxAdvances bounds the chain.
+                local tq=same and plan.advanceCut and plan.advanceToward and position((obs.targets or {})[plan.advanceToward],obs.mapId)
+                local chained=tq and flat(to,tq)<=flat(plan.anchor,tq)-T.min_advance_yards or nil
+                plan_note(plan,{event="anchor_advanced",from=plan.anchor,to=to,towards=plan.advanceToward,floorNotReached=same and not chained or nil,chained=chained})
+                plan.lastAdvanceYards=plan.advanceWalked;plan.advanceWalked=nil;plan.advanceCut=nil
                 local skipped,frontier={},{}
-                if same then
+                if same and chained then
+                    skipped,frontier=plan.skipped or {},plan.frontierSkipped or {}
+                elseif same then
                     local function elsewhere(g)
                         local q=position((obs.targets or {})[g],obs.mapId)
                         return q and math.abs(q.z-to.z)>T.advance_floor_yards
@@ -3167,7 +3175,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if back and number(now) then
             if not plan.stragglerSince or plan.stragglerSince.guid~=who then plan.stragglerSince={guid=who,at=now} end
-            if now-plan.stragglerSince.at>=T.straggler_ms then
+            -- Khadgar, review of 901: an advance toward another floor leads
+            -- by up to a route leg (180 yd), past advance_yards (which
+            -- straggler_ms was sized for). The party is given the walk time
+            -- for the yards beyond it (gather_walk_yps yd/s) on top.
+            local extra=number(plan.lastAdvanceYards) and math.max(0,plan.lastAdvanceYards-T.advance_yards) or 0
+            local limit=T.straggler_ms+extra/(T.gather_walk_yps or 5)*1000
+            if now-plan.stragglerSince.at>=limit then
                 plan_note(plan,{event="straggler_revert",guid=who,from=plan.anchor,to=back,towards=plan.advancedToward})
                 plan.blockedAnchors=plan.blockedAnchors or {}
                 plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
@@ -3285,6 +3299,12 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             return wait("waiting_for_blocking_patrol")
         end
         if not to then return advance_skipped("no_clear_route") end
+        -- Khadgar, review of 901: the walk is one route leg (at most 180 yd).
+        -- Toward another floor, an advance cut short by the leg or by the
+        -- yard cap is chained: the next advance goes on toward the same
+        -- target from the new anchor (plan_advance arrival below).
+        plan.advanceCut=cur.otherFloor and (stop=="advance_yards" or leg.goalReached~=true) or nil
+        plan.advanceWalked=to.walked
         to.walked=nil
         -- The route walked, kept for the mid-walk check (plan_advance_watch).
         local route={}
