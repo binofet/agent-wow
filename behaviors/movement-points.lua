@@ -48,14 +48,28 @@ end
 -- A deliberate (forced) body pull walks the tank to its target. The target's
 -- own pack comes with it whatever the route does, so their clearance regions
 -- would only make the approach impossible; every other pack keeps its region.
-M.pull_pack_yards=15
+-- DMW 16 Dec 00:38: Go's navmesh replay showed the target's packmates 12-20
+-- yd from it, each with a 21-22 yd clearance, so every melee point lay inside
+-- one and the forced approach was refused. The pack is measured on the
+-- target's own floor (pull_pack_floor_yards of height), so creatures above or
+-- below keep their regions.
+-- Grommash, 896: proximity alone does not prove a pack (AGENTS.md). A
+-- creature is released only when its own clearance region covers the
+-- target's melee ring (flat distance < its radius + pull_melee_yards), i.e.
+-- it actually blocks the approach, and it stands on the target's floor; any
+-- other creature keeps its region, so the route still goes around it.
+M.pull_melee_yards=5
+M.pull_pack_yards=22 -- upper bound on the flat distance, whatever the radius
+M.pull_pack_floor_yards=5
 function M.release_pull_pack(clearances,obs,target)
     local boss=(obs.targets or {})[target]
     if type(clearances)~="table" or not boss or not number(boss.x) or not number(boss.y) or not number(boss.z) then return clearances end
-    for id in pairs(clearances) do
+    for id,radius in pairs(clearances) do
         local unit=(obs.targets or {})[id]
-        if id==target or unit and number(unit.x) and number(unit.y) and number(unit.z) and
-           (unit.x-boss.x)^2+(unit.y-boss.y)^2+(unit.z-boss.z)^2<=M.pull_pack_yards^2 then clearances[id]=nil end
+        local d2=unit and number(unit.x) and number(unit.y) and (unit.x-boss.x)^2+(unit.y-boss.y)^2
+        if id==target or d2 and number(unit.z) and number(radius) and
+           math.abs(unit.z-boss.z)<=M.pull_pack_floor_yards and d2<=M.pull_pack_yards^2 and
+           d2<(radius+M.pull_melee_yards)^2 then clearances[id]=nil end
     end
     return clearances
 end
