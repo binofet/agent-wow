@@ -392,7 +392,13 @@ function on_event(task,event)
         task.lastLease={token=task.token,visitId=task.leaseVisit};task.token=nil;task.leaseVisit=nil
     elseif op.capability=="plan_route_leg" then
         local route,reason=M.route_leg(task,op,r,false)
-        if not route then task.error=reason;task.blocked=true;return end
+        if not route then
+            task.error=reason;task.blocked=true
+            -- The planner stopped at a step where the body stands: the same
+            -- refusal as a planner error, so go_to's floor retry applies.
+            if reason=="route_leg_starts_at_unwalked_edge" then task.blockedBy="plan_route_leg" end
+            return
+        end
         task.route=route;task.stage="travel"
     elseif op.capability=="travel_to" then
         if not result_bound(task,r) or r.motionUnconfirmed==true or task.kind=="go_to" and (r.moving==true or r.traveling==true) then
