@@ -1481,6 +1481,15 @@ message TargetMovementState {
   float min_range_yards = 8;
   repeated uint64 clearance_target_guids = 9;
   float clearance_yards = 10;
+  // Set only with phase creature_clearance_route_unavailable or
+  // rear_route_blocked_by_creature_clearance: goal_inside_clearance when every
+  // goal tried lies in sight inside a creature clearance, otherwise
+  // route_through_clearance (each planned route enters one in sight and no
+  // corridor around it was found).
+  string clearance_block = 11;
+  // The creatures (from movement points' creature clearances) whose regions
+  // refused those routes, in the order Go evaluated them.
+  repeated uint64 clearance_blocking_guids = 12;
 }
 message EncounterSupport {
   bool caster_in_combat = 1;
