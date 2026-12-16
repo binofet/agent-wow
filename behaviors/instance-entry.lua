@@ -140,6 +140,12 @@ function M.route_leg(task,op,r,waypoints)
     local guidance=r.guidanceStatus
     if guidance~=nil and guidance~="" and guidance~="complete_corridor" and guidance~="partial_corridor" or
        guidance=="partial_corridor" and r.goalReached==true then return nil,"route_guidance_inconsistent" end
+    -- Go stops a leg at a step a walking body cannot take (unwalkedEdge).
+    -- When that step is where the body stands, the leg is the start alone:
+    -- nothing to walk, and walking to it would replan the same leg forever.
+    if type(r.unwalkedEdge)=="table" and ((r.pointCount or 0)<2 or (r.pathLength or 0)<=0) then
+        return nil,"route_leg_starts_at_unwalked_edge"
+    end
     if not waypoints then return r end
     if r.visitId~=task.visitId or r.start.known~=true or r.start.mapKnown~=true or r.start.mapId~=task.mapId or
        r.endpoint.known~=true or r.endpoint.mapKnown~=true or r.endpoint.mapId~=task.mapId or
