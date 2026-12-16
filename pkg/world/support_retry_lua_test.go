@@ -124,7 +124,10 @@ func TestLuaSupportUncertainResurrectionKeepsSameDeathCustodyAcrossReload(t *tes
 			if _, err = host.Reload(context.Background(), source+"\n-- preserve death custody", host.Status().Revision); err != nil {
 				t.Fatal(err)
 			}
-			input["clock"].(map[string]any)["monotonicMs"] = float64(1000000)
+			// Custody holds across the reload until offer_wait_ms after the
+			// hold was first read (clock 0 here).
+			clock := input["clock"].(map[string]any)
+			clock["monotonicMs"] = float64(29999)
 			supportRetryAction(t, supportRetryDecide(t, host, input), "")
 			patient := input["obs"].(map[string]any)["players"].(map[string]any)["3"].(map[string]any)
 			patient["alive"] = true
@@ -151,5 +154,38 @@ func TestLuaSupportRetryTuningAndOtherPatientRemainIndependent(t *testing.T) {
 	action := supportRetryAction(t, supportRetryDecide(t, host, input), "resurrect")
 	if action["targetGuid"] != "9" {
 		t.Fatal("one rejected patient blocked other resurrection", action)
+	}
+}
+
+// DMW 16 Dec 16:20: a transport-accepted resurrect never reached the tank as
+// an offer, and the healer held it for good while the tank lay dead. A
+// patient still dead offer_wait_ms after the hold began gets a new press,
+// after a reposition, as for a rejected press.
+func TestLuaSupportUncertainResurrectionPressesAgainAfterTheOfferWait(t *testing.T) {
+	source := supportRetrySource(t)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	input := supportRetryInput()
+	first := supportRetryDecide(t, host, input)
+	supportRetryAction(t, first, "resurrect")
+	id := supportRetryReceipt(t, host, first, behavior.ActionTransportAccepted, "resurrect", "3")
+	if _, err = host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+		Payload: map[string]any{"capability": "resurrect", "target_guid": "3", "spell_id": float64(2006)}}}); err != nil {
+		t.Fatal(err)
+	}
+	clock := input["clock"].(map[string]any)
+	clock["monotonicMs"] = float64(1000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(30999)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(31000)
+	supportRetryAction(t, supportRetryDecide(t, host, input), "")
+	clock["monotonicMs"] = float64(31500)
+	action := supportRetryAction(t, supportRetryDecide(t, host, input), "approach_target")
+	if action["targetGuid"] != "17366161638117294133" {
+		t.Fatal("want a reposition to the same corpse before the new press", action)
 	}
 }

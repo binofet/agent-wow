@@ -7,7 +7,7 @@ local state={blocked={},resurrections={},rezRoutes={}}
 -- names the hazards and holds (healing and defense keep running) until the
 -- hazards change or blocked_retry_ms passes. Live DMW 2026-12-16 04:22-04:30:
 -- 1,841 identical refused approaches in 8 minutes.
-local resurrection_tuning={enabled=true,retry_ms=500,route_refusals_per_rung=3,blocked_retry_ms=15000,blocked_retry_steps=60}
+local resurrection_tuning={enabled=true,retry_ms=500,offer_wait_ms=30000,route_refusals_per_rung=3,blocked_retry_ms=15000,blocked_retry_steps=60}
 -- Every route refusal the host reports before writing an approach
 -- (policy_movement.go approachRefusedBeforeWrite). Each rung changes the band
 -- or clearance, so its refusal can carry any of these phases.
@@ -61,9 +61,18 @@ end
 local function resurrection_ready(option,frame)
   local prior=state.resurrections[option.patientGuid]
   if not prior then return true end
-  if prior.blocked then return false end
+  local now=frame and frame.clock and frame.clock.monotonicMs
+  if prior.blocked then
+    -- DMW 16 Dec 16:20: a resurrect the transport accepted never reached the
+    -- tank as an offer (it waited at waiting_for_resurrection_offer), and the
+    -- healer held "blocked" for good. A patient still dead offer_wait_ms after
+    -- the press gets a fresh press, with a reposition first.
+    if type(now)~="number" then return false end
+    prior.blockedAt=prior.blockedAt or now
+    if now-prior.blockedAt<resurrection_tuning.offer_wait_ms then return false end
+    prior.blocked=nil;prior.blockedAt=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
+  end
   if prior.retry then
-    local now=frame and frame.clock and frame.clock.monotonicMs
     if type(now)~="number" then return false end
     if not prior.at then prior.at=now+resurrection_tuning.retry_ms end
     if now<prior.at then return false end
@@ -428,7 +437,7 @@ local function on_event(event)
         prior.blocked=nil;prior.retry=true;prior.at=nil;prior.reposition=true;prior.checked=nil
       elseif r.outcome=="transport_accepted" or r.outcome=="unknown" or
              r.outcome=="settled_unverified" or r.outcome=="confirmed" then
-        prior.blocked=true
+        prior.blocked=true;prior.blockedAt=nil
       end
     end
   elseif p.capability=="approach_target" and guid(p.target_guid) then
