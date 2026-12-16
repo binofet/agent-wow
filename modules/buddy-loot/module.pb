@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-Ô°
+·±
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2536,7 +2536,7 @@ requireLos
 min_range_yards	 (RminRangeYards4
 clearance_target_guids
  (RclearanceTargetGuids'
-clearance_yards (RclearanceYards"Þ
+clearance_yards (RclearanceYards"Á
 TargetMovementState
 target_guid (R
 targetGuid
@@ -2551,7 +2551,9 @@ requireLos
 min_range_yards (RminRangeYards4
 clearance_target_guids	 (RclearanceTargetGuids'
 clearance_yards
- (RclearanceYards"¥
+ (RclearanceYards'
+clearance_block (	RclearanceBlock8
+clearance_blocking_guids (RclearanceBlockingGuids"¥
 EncounterSupport(
 caster_in_combat (RcasterInCombatR
 resurrections (2,.warcraftbuddy.actions.v1.ResurrectionOptionRresurrectionsI

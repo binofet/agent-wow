@@ -363,6 +363,21 @@ func (s *Session) outstandingLocked() []ActionReceipt {
 	return out
 }
 
+// activePendingLocked counts the actions whose result is still coming:
+// reserved or accepted, and unretired rejection records. A retained UNKNOWN
+// stays in the ledger for later correlation but holds no live dispatch, so a
+// long-running session's quiet-ledger rules read this count, not
+// pending_total, which never returns to zero once an UNKNOWN exists.
+func (s *Session) activePendingLocked() int {
+	active := 0
+	for _, operation := range s.pending {
+		if operation.applied != ActionUnknown {
+			active++
+		}
+	}
+	return active
+}
+
 // pendingFrameLocked uses decimal strings so Lua never rounds uint64 IDs.
 func (s *Session) pendingFrameLocked() []any {
 	rows := s.outstandingLocked()
@@ -423,6 +438,7 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	frame["cursor"] = strconv.FormatUint(s.cursor, 10)
 	frame["pending"] = s.pendingFrameLocked()
 	frame["pending_total"] = strconv.Itoa(len(s.pending))
+	frame["pending_active"] = strconv.Itoa(s.activePendingLocked())
 	frame["pending_truncated"] = len(s.pending) > len(frame["pending"].([]any))
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {

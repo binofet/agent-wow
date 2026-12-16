@@ -1,6 +1,7 @@
 package buddyactions
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -38,7 +39,12 @@ func (s *Service) monotonicMsLocked() uint64 {
 // State.last_movement_refusal. Observation only: nothing is admitted,
 // retried or refused because of it. Context cancellation is the caller's,
 // not a refusal.
-func (s *Service) noteMovementCall(method string, err error) {
+func (s *Service) noteMovementCall(ctx context.Context, method string, err error) {
+	if err != nil && ctx.Err() != nil {
+		// A cancel can surface as another code (a failed snapshot read
+		// reports FailedPrecondition); the caller left, nothing refused it.
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.monotonicMsLocked()

@@ -14,8 +14,11 @@ local state={seen={},paused={},sequence=0}
 local BODY_REFUSALS={}
 for _,m in ipairs({"current connected body required","current observed visit and its Lua writer required",
  "current authenticated body, map and visit required"}) do BODY_REFUSALS[m]=true end
+-- A root or a knockback (movementflags UnsupportedReason("self", ...)) and an
+-- unsafe unit state (stun, taxi, mount, external control) are body-level too.
 for _,r in ipairs({"client_control_lost","client_control_restoring","own_position_changed_while_moving",
- "earlier_motion_unconfirmed","unsupported_movement_state","self_defense_character_unknown_or_dead","player_identity_mismatch"}) do
+ "earlier_motion_unconfirmed","unsupported_movement_state","self_defense_character_unknown_or_dead","player_identity_mismatch",
+ "unsafe_unit_state","self_rooted","self_airborne"}) do
  BODY_REFUSALS["current controllable own ground position required: "..r]=true
 end
 local observed
