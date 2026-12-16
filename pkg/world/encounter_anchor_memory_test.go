@@ -8,6 +8,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
+	"google.golang.org/protobuf/proto"
 )
 
 func anchorMemoryPolicy(t *testing.T, tuning ...string) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
@@ -102,4 +103,46 @@ func TestNewPlanAtADeadAnchorAdvancesFirst(t *testing.T) {
 	if !advanced || !planHistoryHas(plan, "dead_anchor_advance", "") {
 		t.Fatalf("want the plan at a dead anchor to advance first: %+v", plan)
 	}
+}
+
+func wantPullNotDeadAdvance(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, why string) {
+	t.Helper()
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "two", "spellId": 3018, "settleMs": 0, "markIcon": 0, "maxAdvances": 1})
+	plan := runPlan(t, p, o, 20, func(pl, a map[string]any) bool {
+		return pl != nil && pl["id"] == "two" && (planHistoryHas(pl, "pull_planned", "") || planHistoryHas(pl, "dead_anchor_advance", ""))
+	})
+	if planHistoryHas(plan, "dead_anchor_advance", "") || !planHistoryHas(plan, "pull_planned", "") {
+		t.Fatalf("%s: want the pull, not a dead-anchor advance: %+v", why, plan)
+	}
+}
+
+// Grommash, review of 945: a fresh copy of the instance has the same
+// creature guids. Entering the map from another map forgets what was
+// learned in the old copy.
+func TestEnteringTheMapAgainForgetsItsAnchorMemory(t *testing.T) {
+	p, o := anchorMemoryPolicy(t, "dead_anchor_ms=120000", "dead_anchor_ms=0")
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "one", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	runPlan(t, p, o, 6, func(pl, _ map[string]any) bool { return pl != nil && pl["result"] != nil })
+	// Out to another map and back in: a new copy.
+	o.MapId = proto.Uint32(1)
+	p.decide(observeSparseEncounter(t, p, o))
+	o.MapId = proto.Uint32(0)
+	p.decide(observeSparseEncounter(t, p, o))
+	o.Targets[fallbackGUID(fallbackNPC)] = npc
+	wantPullNotDeadAdvance(t, p, o, "fresh copy")
+}
+
+// Grommash, review of 945: time spent gathering (waiting for the party)
+// is not "nothing to pull here".
+func TestAPlanThatOnlyWaitedLeavesNoDeadAnchor(t *testing.T) {
+	p, o := anchorMemoryPolicy(t, "dead_anchor_ms=120000", "dead_anchor_ms=0")
+	o.Players["3"].X = 60 // the party is not here yet
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "one", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	runPlan(t, p, o, 6, func(pl, _ map[string]any) bool { return false })
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "one"})
+	runPlan(t, p, o, 20, func(pl, _ map[string]any) bool { return pl != nil && pl["stage"] == "ended" })
+	o.Players["3"].X = 12
+	wantPullNotDeadAdvance(t, p, o, "waited only")
 }

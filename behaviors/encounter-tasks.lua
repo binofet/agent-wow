@@ -59,6 +59,26 @@ local function frozen_moving(self)
     local age=type(self)=="table" and self.moving==true and tonumber(self.positionAgeMs)
     return age and age>=(M.tuning.frozen_moving_ms or 5000) or false
 end
+-- Grommash, review of 945: a new copy of an instance gets the same creature
+-- guids on AzerothCore (each InstanceMap's guid generator starts at 1 and
+-- loads the same spawns), so what was learned in the old copy must not carry
+-- into a fresh one. Entering a map from a different known map forgets that
+-- map's remembered skips, dead anchors, blocked spots and fight anchors. A
+-- relog inside the instance only passes through an unknown map: it keeps them.
+local function forget_map_memory(mapId)
+    local function keep(list)
+        if type(list)~="table" then return list end
+        local kept={}
+        for _,e in ipairs(list) do if type(e)=="table" and e.mapId~=mapId then kept[#kept+1]=e end end
+        return kept
+    end
+    if type(state.unreachable)=="table" then
+        local kept={}
+        for g,e in pairs(state.unreachable) do if type(e)=="table" and e.mapId~=mapId then kept[g]=e end end
+        state.unreachable=kept
+    end
+    state.deadAnchors=keep(state.deadAnchors);state.blockedAnchors=keep(state.blockedAnchors);state.fightAnchors=keep(state.fightAnchors)
+end
 -- Grommash, review of 922 (the 04:21 lesson): a relog only with the self
 -- and every observed member alive and out of combat, and no recovery.
 local function relog_party_safe(o)
@@ -924,6 +944,10 @@ function M.on_event(event)
     end
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
+        if number(o.mapId) then
+            if number(state.lastMapId) and state.lastMapId~=o.mapId then forget_map_memory(o.mapId) end
+            state.lastMapId=o.mapId
+        end
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
@@ -2620,7 +2644,8 @@ end
 --   with it skipped. An entry lapses once an advance has been tried after
 --   it (state.lastAdvanceTriedAt) or after unreachable_memory_ms.
 -- * state.deadAnchors: an anchor where a plan ran dead_anchor_ms with no
---   pull, no advance and no way back. A later plan starting there advances
+--   pull, no advance and no way back, with nothing left to pull there
+--   (no target, every one skipped) for that long. A later plan starting there advances
 --   first; the way back never picks it.
 local function memory_live(e,now)
     if type(e)~="table" or not number(e.at) then return false end
@@ -2640,8 +2665,8 @@ local function remember_unreachable(plan)
         end
     end
     state.unreachable=kept
-    if (plan.pulls or 0)==0 and (plan.advances or 0)==0 and not plan.anchorBack and number(plan.firstStepAt) and
-       now-plan.firstStepAt>=(M.plan_tuning.dead_anchor_ms or 120000) then
+    if (plan.pulls or 0)==0 and (plan.advances or 0)==0 and not plan.anchorBack and number(plan.noTargetSince) and
+       now-plan.noTargetSince>=(M.plan_tuning.dead_anchor_ms or 120000) then
         local list={}
         for _,e in ipairs(type(state.deadAnchors)=="table" and state.deadAnchors or {}) do
             if memory_live(e,now) and not near(e,plan.anchor,M.plan_tuning.gather_yards) then list[#list+1]=e end
@@ -3503,7 +3528,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
-    if number(now) then plan.firstStepAt=plan.firstStepAt or now;plan.lastNow=now end
+    if number(now) then plan.lastNow=now end
     if in_combat or party_fighting(obs) then
         -- Remember where the party fights (an anchor with pulls that worked),
         -- across plans: an area whose targets all prove unreachable sends the
@@ -4357,6 +4382,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.deadStart=nil;target=nil;reason="no_observed_target_in_area"
             plan_note(plan,{event="dead_anchor_advance"})
         end
+        -- Grommash, review of 945: "dead" counts only time with nothing left
+        -- to pull here, never time spent gathering, resting or waiting.
+        if target then plan.noTargetSince=nil elseif number(now) then plan.noTargetSince=plan.noTargetSince or now end
         -- Khadgar, DMW 16 Dec 13:33: after a regroup the party stood beside a
         -- ledge step; every pack near it proved unreachable (shot routes
         -- 150 yd around, walks off the ground mesh) and was skipped, and no
