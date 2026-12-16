@@ -508,6 +508,9 @@ local function patrol_sample(row,p,T)
         row.samples=kept
     end
     row.samples[#row.samples+1]={x=p.x,y=p.y,z=p.z}
+    -- Counts every sample ever added (the list itself is capped), so caches
+    -- keyed on it change whenever the samples do.
+    row.serial=(number(row.serial) and row.serial or 0)+1
 end
 local function patrol_observe(o)
     if not guid(o.visitId) or not number(o.mapId) or type(o.targets)~="table" then return end
@@ -577,12 +580,17 @@ end
 -- The observed patrol whose danger zone covers q, if any: guid, row, sample.
 -- level is the observer's level (aggro range is level relative).
 -- The widest distance between two of a patrol row's samples, squared.
+-- O(n^2) over the samples, so cached per row until a sample is added
+-- (Grommash, 880: every patrol_hit recomputed it, within the 50 ms decide).
 local function patrol_span2(row)
+    local key=(number(row.serial) and row.serial or 0)..":"..#row.samples
+    if row.spanKey==key and number(row.span2) then return row.span2 end
     local span=0
     for i=1,#row.samples do for j=i+1,#row.samples do
         local a,c=row.samples[i],row.samples[j];local d=(a.x-c.x)^2+(a.y-c.y)^2
         if d>span then span=d end
     end end
+    row.spanKey=key;row.span2=span
     return span
 end
 local function patrol_hit(obs,q,level)
