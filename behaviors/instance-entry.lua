@@ -625,6 +625,18 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     -- ordinary arrival, the client's own position estimate counts (the tank's
     -- was estimated, 5 min old, while every party member saw him at the goal);
     -- an inferred pose does not. A cancelled walk closes the same way.
+    -- Grommash's review of 867: a travel receipt whose own result reported the
+    -- body moving or traveling is a walk still under way, not a settled one.
+    local function reported_motion(task,u)
+        for i=#(task.history or {}),1,-1 do
+            local h=task.history[i]
+            if type(h)=="table" and h.operation==u then
+                local r=type(h.receipt)=="table" and type(h.receipt.payload)=="table" and h.receipt.payload.result
+                return type(r)=="table" and (r.moving==true or r.traveling==true)
+            end
+        end
+        return false
+    end
     local u=task.uncertain
     if task.kind=="go_to" and u and not task.operation and u.capability=="travel_to" and
        task.token and u.token==task.token and u.sessionId==task.sessionId and u.selfGuid==task.selfGuid and
@@ -632,7 +644,7 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
        self and self.present==true and self.aliveKnown==true and self.alive==true and self.mapKnown==true and
        self.mapId==task.mapId and self.positionKnown==true and self.positionInferred~=true and
        self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true and
-       at_goal(task,self) and type(frame.pending)=="table" and next(frame.pending)==nil then
+       at_goal(task,self) and type(frame.pending)=="table" and next(frame.pending)==nil and not reported_motion(task,u) then
         task.history[#task.history+1]={reconciled="settled_at_goal_after_uncertain_travel",operation=u,
             position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
         task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status"

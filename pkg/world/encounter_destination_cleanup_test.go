@@ -141,7 +141,9 @@ func TestOwnerGoalUncertainDestinationUsesDistinctStopAndRetainsOriginal(t *test
 // reconcile_travel_to forever. A body observed settled at the goal closes the
 // uncertain walk without replaying it; away from the goal it still waits.
 func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
-	for _, tc := range []struct{ atGoal, cancel bool }{{true, false}, {false, false}, {true, true}} {
+	// moving: the receipt's own result said the body was still walking
+	// (Grommash's review): at the goal, the walk stays uncertain.
+	for _, tc := range []struct{ atGoal, cancel, moving bool }{{true, false, false}, {false, false, false}, {true, true, false}, {true, false, true}} {
 		atGoal := tc.atGoal
 		p, o, _ := ownerGoalPolicy(t)
 		g := registerOwnerGoal(t, p, o)
@@ -169,7 +171,7 @@ func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
 		}
 		_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
 			Payload: map[string]any{"capability": "travel_to", "phase": "travel_to_returned", "transport_written": true, "reconciliationRequired": true, "effect_observed": false,
-				"result": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "motionUnconfirmed": true, "moving": false, "traveling": false, "reason": "movement_not_dispatched"}}}})
+				"result": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "motionUnconfirmed": true, "moving": tc.moving, "traveling": false, "reason": "movement_not_dispatched"}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -214,7 +216,11 @@ func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
 		d = p.decide(observeSparseEncounter(t, p, o))
 		a, _ := d.Output["action"].(map[string]any)
 		task := d.Output["task"].(map[string]any)
-		if atGoal {
+		if tc.moving {
+			if a != nil || task["uncertain"] != true {
+				t.Fatal("closed a walk whose receipt reported motion", d.Output)
+			}
+		} else if atGoal {
 			if a["capability"] != "instance_entry_status" || task["uncertain"] == true {
 				t.Fatal("settled at goal but still reconciling the walk", d.Output)
 			}
