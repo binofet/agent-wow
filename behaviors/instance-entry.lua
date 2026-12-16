@@ -333,6 +333,18 @@ function on_event(task,event)
         else task.uncertain=op;task.error="operation_reply_unknown" end
         return
     end
+    -- Grommash, review of 904: a travel_to fenced at reservation (new ingress
+    -- between this decision and the writer) was never sent. That is a
+    -- scheduling race, not a refusal: propose the same leg again, at most
+    -- reservation_fence_retries times, then block as before.
+    if outcome=="not_dispatched" and op.capability=="travel_to" and task.kind=="go_to" and
+       p.admissionPhase=="reservation" and p.transport_written==false and task.route and
+       (tonumber(task.fenceRetries) or 0)<M.reservation_fence_retries then
+        task.operation=nil;task.fenceRetries=(tonumber(task.fenceRetries) or 0)+1
+        task.history[#task.history+1]={operation=op,receipt=receipt,fenceRetry=task.fenceRetries}
+        task.stage="travel"
+        return
+    end
     if outcome=="not_dispatched" or outcome=="failed" then
         task.operation=nil;task.error=p.error or p.grpc_message or outcome
         if op.capability=="release_interaction" then
@@ -432,6 +444,7 @@ function on_event(task,event)
         task.stage="refresh";task.afterRefresh="prepare"
     end
 end
+M.reservation_fence_retries=3
 function M.on_event(task,event)
     local a,b,c=on_event(task,event);slim_task(task);return a,b,c
 end
