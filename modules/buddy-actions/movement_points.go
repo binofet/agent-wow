@@ -28,7 +28,7 @@ type movementPointInput struct {
 
 func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPointsRequest) (*actionsv1.State, error) {
 	out, err := s.setMovementPoints(ctx, r)
-	s.noteMovementCall("set_movement_points", err)
+	s.noteMovementCall(ctx, "set_movement_points", err)
 	return out, err
 }
 
