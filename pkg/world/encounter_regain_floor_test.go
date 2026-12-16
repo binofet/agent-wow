@@ -1,6 +1,8 @@
 package world
 
 import (
+	"math"
+	"strings"
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
@@ -310,23 +312,9 @@ func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
 	if a == nil || a["capability"] != "move_body" {
 		t.Fatalf("want one step to clear the stale moving flags: task=%+v action=%+v", d.Output["task"], d.Output["action"])
 	}
-	// Grommash, review of 861: bounded by construction. The step lands but
-	// the flags and the position age stay frozen (the Go fault persists): no
-	// second step; the replayed order ends with its own reason, and the
-	// unstick is counted.
-	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
-	self.X += 1
-	for tick := 0; tick < 12; tick++ {
-		d = p.decide(observeSparseEncounter(t, p, o))
-		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
-			t.Fatalf("a second unstick step for one order: %+v", d.Output)
-		} else if a != nil && a["capability"] == "movement_owner" {
-			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
-		}
-	}
-	task, _ := d.Output["task"].(map[string]any)
-	if task["phase"] != "anchor_not_witnessed_after_unstick" || task["frozenUnsticks"] != float64(1) {
-		t.Fatalf("want the replayed order ended and the unstick counted: %+v", task)
+	// Grommash, review of 921: later rungs are TestUnwitnessedPoseClimbsTheNeverStopLadder.
+	if b, _ := a["bearingRadians"].(float64); math.Abs(b) > 1e-3 {
+		t.Fatalf("first unstick step must go along the facing: %+v", a)
 	}
 }
 
@@ -366,7 +354,7 @@ func TestStartOnlyLipLegRegainsFloorLikeAPlannerRefusal(t *testing.T) {
 // restart. One straight step writes a pose bound to the current revision,
 // which witnesses the anchor; the order is then replayed once.
 func TestClearAreaRewitnessesAnInferredStandingPose(t *testing.T) {
-	for _, tc := range []string{"step re-witnesses", "still inferred after the step"} {
+	for _, tc := range []string{"step re-witnesses"} {
 		t.Run(tc, func(t *testing.T) {
 			p, o := regainFloorPolicy(t)
 			self := o.Players["4"]
@@ -414,6 +402,89 @@ func TestClearAreaRewitnessesAnInferredStandingPose(t *testing.T) {
 					t.Fatalf("want the replayed order ended and the step counted: %+v", task)
 				}
 			}
+		})
+	}
+}
+
+// Grommash, review of 921: an own pose that stays unwitnessed must never end
+// in a stop. Each failure of the same body and visit escalates: a step along
+// the facing, then +90, +180 and +270 degrees, then a random walkable point,
+// then a fault report and a self relog; the relog's completion resumes the
+// order on the restored policy.
+func TestUnwitnessedPoseClimbsTheNeverStopLadder(t *testing.T) {
+	for _, frozen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "inferred", true: "frozen moving"}[frozen], func(t *testing.T) {
+			p, o := regainFloorPolicy(t)
+			self := o.Players["4"]
+			if frozen {
+				self.MovementKnown, self.Moving, self.PositionAgeMs = true, true, 9000
+			} else {
+				self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+			}
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "lad", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+			var bearings []float64
+			walkable, relog := false, ""
+			for tick := 0; tick < 400 && relog == ""; tick++ {
+				d := p.decide(observeSparseEncounter(t, p, o))
+				a, _ := d.Output["action"].(map[string]any)
+				switch {
+				case a == nil:
+				case a["capability"] == "movement_owner":
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				case a["capability"] == "move_body":
+					// The step lands but the pose stays unwitnessed.
+					b := a["bearingRadians"].(float64)
+					bearings = append(bearings, b)
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+					self.X += float32(math.Cos(float64(self.Orientation) + b))
+					self.Y += float32(math.Sin(float64(self.Orientation) + b))
+				case a["capability"] == "walkable_points":
+					if len(bearings) != 4 {
+						t.Fatalf("walkable point before the four rotated steps: %v", bearings)
+					}
+					walkable = true
+					settleFlightpointDecision(t, p, d, behavior.ActionConfirmed, map[string]any{"points": []any{
+						map[string]any{"x": float64(self.X) + 4, "y": float64(self.Y), "z": float64(self.Z)}}})
+				case a["capability"] == "self_relog":
+					relog, _ = a["reason"].(string)
+					settleFlightpointDecision(t, p, d, behavior.ActionSettledUnverified, map[string]any{})
+				default:
+					t.Fatalf("unexpected action %+v", a)
+				}
+			}
+			want := []float64{0, math.Pi / 2, math.Pi, -math.Pi / 2}
+			if len(bearings) < 4 {
+				t.Fatalf("want four rotated steps: %v", bearings)
+			}
+			for i, w := range want {
+				if d := math.Remainder(bearings[i]-w, 2*math.Pi); math.Abs(d) > 1e-3 {
+					t.Fatalf("step %d bearing %v, want %v (all %v)", i+1, bearings[i], w, bearings)
+				}
+			}
+			kind := map[bool]string{false: "inferred", true: "frozen moving"}[frozen]
+			if !walkable || !strings.Contains(relog, kind) {
+				t.Fatalf("want the walkable rung then a relog reporting %q: walkable=%v relog=%q", kind, walkable, relog)
+			}
+			// The restored policy resumes the order: it climbs a fresh ladder
+			// from the first rung, not a stop.
+			if _, err := p.host.Enqueue(behavior.Event{Kind: "self_relog", Value: map[string]any{"outcome": "completed", "phase": "policy_restored"}}); err != nil {
+				t.Fatal(err)
+			}
+			for tick := 0; tick < 12; tick++ {
+				d := p.decide(observeSparseEncounter(t, p, o))
+				a, _ := d.Output["action"].(map[string]any)
+				if a != nil && a["capability"] == "movement_owner" {
+					settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+				}
+				if a != nil && a["capability"] == "move_body" {
+					if b := a["bearingRadians"].(float64); math.Abs(b) > 1e-3 {
+						t.Fatalf("resumed order should restart at the first rung: %+v", a)
+					}
+					return
+				}
+			}
+			t.Fatal("the order was not resumed after the relog")
 		})
 	}
 }

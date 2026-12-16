@@ -70,6 +70,7 @@ local function witness_anchor(o,sequence)
     if ranged_anchor(p) then return p end
 end
 local function finish(task,reason) task.finishing=task.finishing or reason end
+local pose_escalate -- never-stop ladder for an unwitnessed own pose, defined before on_event
 local plan_request,plan_receipt -- leader pull plan, defined with the plan below
 -- The authored slot stays fixed across the exploration release and the fresh
 -- movement lease. Accept a current own written pose and reject inferred splines.
@@ -181,6 +182,15 @@ local function request(v)
             if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
             return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z},unstick=v.unstick==true or nil}
         end
+        if v.walkable~=nil then
+            local r=type(v.walkable)=="table" and v.walkable.radius
+            if not number(r) or r<1 or r>60 then return end
+            return {id=v.id,kind=v.task,floorStage="walkable",floorSteps=0,walkRadius=r,unstick=v.unstick==true or nil}
+        end
+        if v.relog~=nil then
+            if type(v.relog)~="string" or #v.relog==0 or #v.relog>200 then return end
+            return {id=v.id,kind=v.task,floorStage="relog",floorSteps=0,relogReason=v.relog,unstick=v.unstick==true or nil}
+        end
         return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0,unstick=v.unstick==true or nil}
     end
     if v.task=="use_owned_key" then
@@ -251,6 +261,7 @@ end
 M.tuning.max_floor_steps=3
 M.tuning.max_straight_steps=60
 M.tuning.straight_arrival_yards=2
+M.tuning.unstick_evidence_waits=20
 M.tuning.straight_progress_yards=.3
 local floor_rings={1,2,3}
 local function floor_event(task,event)
@@ -262,6 +273,18 @@ local function floor_event(task,event)
     if r.outcome=="unknown" or p.reconciliationRequired==true then task.floorUnknown=true;return end
     task.floorPending=nil
     if r.outcome=="not_dispatched" or r.outcome=="failed" then finish(task,"floor_"..op.capability.."_refused");return end
+    if op.capability=="self_relog" then finish(task,"relog_requested");return end
+    if op.capability=="walkable_points" then
+        local pts=r.outcome=="confirmed" and type(p.result)=="table" and p.result.points
+        local from=op.from;local best
+        for _,q in ipairs(type(pts)=="table" and pts or {}) do
+            if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and
+               math.sqrt((q.x-from.x)^2+(q.y-from.y)^2)>=1.5 and math.abs(q.z-from.z)<=3 then best={x=q.x,y=q.y,z=q.z};break end
+        end
+        if not best then finish(task,"no_walkable_point");return end
+        task.toward,task.floorTarget,task.floorStage=best,{x=best.x,y=best.y,z=best.z},"step"
+        return
+    end
     if op.capability=="ground_layers" then
         local cols=r.outcome=="confirmed" and type(p.result)=="table" and p.result.columns
         if type(cols)~="table" or #cols~=op.points then finish(task,"floor_survey_unreadable");return end
@@ -641,7 +664,75 @@ local function patrol_summary(obs)
     if #out>0 then return out end
 end
 
+-- Never-stop ladder for an own pose that cannot be witnessed: stale
+-- "moving" flags (known-problems row 14) or an inferred pose left by a
+-- settled realm self spline (row 15, DMW 16 Dec 05:36). Grommash, review of
+-- 921: each failure of the same body and visit escalates, never repeating
+-- one step. Rungs: a one-yard step along the facing, then +90, +180 and
+-- +270 degrees; a random walkable point inside the cleared area; a fault
+-- report and a self relog, after which the restored policy resumes the
+-- order. Past half the 60 s budget it goes straight to the report and relog.
+M.pose_ladder_tuning={budget_ms=60000,walkable_radius=8}
+local pose_rungs={"step","step","step","step","walkable","relog"}
+pose_escalate=function(v)
+    local ob=state.observed;local stuck=ob and ob.stuckPose
+    if not stuck or state.current or state.next or not key_task_id(v.id) or #v.id>26 then
+        if v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick" end
+        return
+    end
+    local L=state.poseLadder
+    if type(L)~="table" or L.sessionId~=ob.sessionId or L.selfGuid~=ob.selfGuid or L.visitId~=ob.visitId then
+        L={sessionId=ob.sessionId,selfGuid=ob.selfGuid,visitId=ob.visitId,rung=0,startMs=state.clockMs,startSequence=ob.sequence}
+        state.poseLadder=L
+    end
+    local now,budget=state.clockMs,M.pose_ladder_tuning.budget_ms
+    local elapsed=number(now) and number(L.startMs) and now-L.startMs or nil
+    local rung=L.rung+1
+    if rung>#pose_rungs then rung=1 end
+    if elapsed and elapsed>=budget/2 and L.rung<#pose_rungs then rung=#pose_rungs end
+    local kind=pose_rungs[rung]
+    state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
+    local cmd={task="regain_floor",id=v.id..".u"..state.poseSerial,unstick=true}
+    if kind=="step" then
+        local a=stuck.face+(rung-1)*1.5707963267948966
+        cmd.toward={x=stuck.x+math.cos(a),y=stuck.y+math.sin(a),z=stuck.z}
+    elseif kind=="walkable" then
+        local r=number(v.areaYards) and math.min(v.areaYards,M.pose_ladder_tuning.walkable_radius) or M.pose_ladder_tuning.walkable_radius
+        cmd.walkable={radius=math.max(r,3)}
+    else
+        local f=type(state.poseFault)=="table" and state.poseFault or {count=0}
+        f.count=(number(f.count) and f.count or 0)+1
+        f.last={orderId=v.id,sequence=ob.sequence,positionRevision=stuck.positionRevision,positionAgeMs=stuck.positionAgeMs,
+            inferred=stuck.inferred,moving=stuck.moving,rungsTried=L.rung,elapsedMs=elapsed}
+        state.poseFault=f
+        cmd.relog="own pose never witnessed: "..(stuck.inferred and "inferred" or "frozen moving").." revision "..tostring(stuck.positionRevision)
+    end
+    M.on_event({kind="command",value=cmd})
+    if not (state.next and state.next.id==cmd.id) then
+        if v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick" end
+        return
+    end
+    local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
+    state.next.after=again;L.rung,L.orderId=rung,v.id
+    if kind=="relog" then L.order=again end
+    state.inputError=kind=="relog" and "relogging_unwitnessed_pose" or stuck.moving and "unsticking_frozen_moving" or "rewitnessing_inferred_pose"
+    local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
+    u.count=(number(u.count) and u.count or 0)+1
+    u.last={orderId=v.id,sequence=ob.sequence,positionAgeMs=stuck.positionAgeMs,moving=stuck.moving,inferred=stuck.inferred,rung=rung,kind=kind}
+    state.frozenUnsticks=u
+end
 function M.on_event(event)
+    if event.kind=="self_relog" and type(event.value)=="table" then
+        -- The relog's own receipt settled in the old VM; the restored task
+        -- would wait on it forever.
+        local c=state.current
+        if c and c.kind=="regain_floor" and c.floorStage=="relog" then c.floorPending=nil;finish(c,"relog_requested") end
+        local L=state.poseLadder
+        if event.value.outcome=="completed" and type(L)=="table" and type(L.order)=="table" then
+            local again={};for k,x in pairs(L.order) do again[k]=x end;again.unstuck=nil
+            state.poseResume,state.poseLadder=again,nil
+        end
+    end
     if event.kind=="encounter_observation" and type(event.value)=="table" then
         local o=event.value
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
@@ -661,6 +752,18 @@ function M.on_event(event)
         -- binds to the current revision. Not in combat.
         local ip=alive(me) and me.positionInferred==true and me.moving~=true and me.inCombat~=true and position(me,o.mapId)
         state.observed.inferredStill=ip and {x=ip.x+math.cos(face),y=ip.y+math.sin(face),z=ip.z} or nil
+        local sp=mp or ip
+        state.observed.stuckPose=sp and {x=sp.x,y=sp.y,z=sp.z,face=face,moving=mp and true or nil,inferred=not mp and true or nil,
+            positionRevision=me.positionRevision,positionAgeMs=tonumber(me.positionAgeMs)} or nil
+        -- A witnessed pose ends the never-stop ladder for this body.
+        if state.observed.anchor and type(state.poseLadder)=="table" then
+            state.poseRecovered={rung=state.poseLadder.rung,orderId=state.poseLadder.orderId,sequence=event.sequence};state.poseLadder=nil
+        end
+        -- After a self relog the restored policy resumes the order once.
+        if type(state.poseResume)=="table" and o.sessionId and not state.current and not state.next and not state.plan then
+            local again=state.poseResume;state.poseResume=nil
+            M.on_event({kind="command",value=again})
+        end
         patrol_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
@@ -780,30 +883,11 @@ function M.on_event(event)
         else
             local plan,err=plan_request(v)
             if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
-            -- WORKAROUND pending Gazlowe's Go fix (known-problems row 14):
-            -- after an unanswered force speed change the client keeps the
-            -- body's own movement state "moving" with a frozen position and
-            -- no run speed, so it can never be witnessed. Take one straight
-            -- one-yard step (the survey is refused for such a body), then
-            -- replay this order once. At most one unstick per order: the
-            -- replayed order carries unstuck=true and, if still unwitnessed,
-            -- ends with its own reason. Every unstick is counted in
-            -- state.frozenUnsticks so the Go fault stays visible.
-            if err=="anchor_not_witnessed" and v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick"
-            elseif err=="anchor_not_witnessed" and state.observed and (state.observed.frozenMoving or state.observed.inferredStill) and
-               not state.current and not state.next and key_task_id(v.id) and #v.id<=26 then
-                local frozen=state.observed.frozenMoving
-                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=frozen or state.observed.inferredStill}})
-                if state.next and state.next.id==v.id..".unstk" then
-                    local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
-                    state.next.after=again;state.inputError=frozen and "unsticking_frozen_moving" or "rewitnessing_inferred_pose"
-                    local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
-                    u.count=(number(u.count) and u.count or 0)+1
-                    u.last={orderId=v.id,sequence=state.observed.sequence,positionAgeMs=state.observed.frozenAgeMs,moving=frozen and true or nil,
-                        inferred=not frozen or nil}
-                    state.frozenUnsticks=u
-                end
-            end
+            -- WORKAROUND pending the Go fixes (known-problems rows 14 and
+            -- 15): an own pose that can never be witnessed (stale "moving"
+            -- flags, or an inferred settled spline) climbs pose_escalate's
+            -- never-stop ladder; each rung replays this order once.
+            if err=="anchor_not_witnessed" then pose_escalate(v) end
         end
     elseif v.task=="cancel_plan" then
         local named=state.plan
@@ -1405,7 +1489,9 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
         local after=task.after
-        if type(after)=="table" and (task.finishing=="on_floor" or task.unstick and task.finishing=="arrived") and (task.floorSteps or 0)>0 and not state.next then
+        local why=task.finishing
+        local climb=task.unstick and why~="body_or_visit_changed" and why~="dead" and why~="canceled" and why~="relog_requested" and why~="floor_outcome_unknown"
+        if type(after)=="table" and (why=="on_floor" and (task.floorSteps or 0)>0 or climb) and not state.next then
             M.on_event({kind="command",value=after})
             if state.next and state.next.id==after.id then state.next.floorRetry=true end
         end
@@ -1433,7 +1519,16 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local t=task.floorTarget
         local landed=rp.policy_request_id==op.id and rp.transport_written==true and type(t)=="table" and
             math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
-        if sequence==op.sequence or not written and not received and not landed then view.status=status(task,"waiting_for_floor_step_evidence");return view end
+        if sequence==op.sequence or not written and not received and not landed then
+            -- An unstick never waits forever on a step that left no evidence:
+            -- the ladder climbs instead.
+            if task.unstick and sequence~=op.sequence then
+                task.evidenceWaits=(task.evidenceWaits or 0)+1
+                if task.evidenceWaits>=M.tuning.unstick_evidence_waits then task.floorStepFrom=nil;finish(task,"floor_step_evidence_missing");return view end
+            end
+            view.status=status(task,"waiting_for_floor_step_evidence");return view
+        end
+        task.evidenceWaits=nil
         task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
         if task.toward then
             local w=task.toward
@@ -1453,7 +1548,14 @@ local function floor_step(task,obs,sequence,frame,can_act)
     end
     if not can_act or type(frame.pending)~="table" or #frame.pending~=0 then return view end
     local a
-    if task.floorStage=="survey" then
+    if task.floorStage=="relog" then
+        a={capability="self_relog",sessionId=obs.sessionId,selfGuid=obs.selfGuid,reason=task.relogReason}
+        view.floorOp={capability="self_relog"}
+    elseif task.floorStage=="walkable" then
+        a={capability="walkable_points",sessionId=obs.sessionId,selfGuid=obs.selfGuid,mapId=obs.mapId,
+           minRadius=2,maxRadius=task.walkRadius,count=8,seed=tostring(math.floor(number(state.poseSerial) and state.poseSerial or 0))}
+        view.floorOp={capability="walkable_points",from=p}
+    elseif task.floorStage=="survey" then
         local pts={{x=p.x,y=p.y,z=p.z}}
         for _,r in ipairs(floor_rings) do
             for k=0,7 do local ang=k*3.141592653589793/4;pts[#pts+1]={x=p.x+r*math.cos(ang),y=p.y+r*math.sin(ang),z=p.z} end
@@ -1526,13 +1628,17 @@ local function ranged_unsettled_stop(task,obs,frame,sequence,can_act)
         observationSequence=sequence,targetGuid=task.targetGuid,rangeYards=0}
 end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
+    local clock=frame and frame.clock and tonumber(frame.clock.monotonicMs)
+    if clock then state.clockMs=clock end
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
     if not task then
         local st=state.inputError and {phase=state.inputError} or state.last
         -- The frozen-moving unstick count rides on the idle status too.
         if type(st)=="table" and type(state.frozenUnsticks)=="table" then
-            local c={};for k,x in pairs(st) do c[k]=x end;c.frozenUnsticks=state.frozenUnsticks.count;st=c
+            local c={};for k,x in pairs(st) do c[k]=x end;c.frozenUnsticks=state.frozenUnsticks.count
+            if type(state.poseFault)=="table" then c.poseFault=state.poseFault.last;c.poseFaults=state.poseFault.count end
+            st=c
         end
         return {status=st}
     end
@@ -4035,7 +4141,8 @@ function M.import_state(checkpoint)
         local key=type(task)=="table" and task.kind=="use_owned_key" and key_task_id(task.id) and guid(task.keyGuid) and guid(task.objectGuid) and uint32(task.keyEntry) and uint32(task.objectEntry) and uint32(task.spellId)
         local summon=summoning and summoning.validate(task)
         local floor=type(task)=="table" and task.kind=="regain_floor" and id(task.id) and
-            (task.floorStage=="survey" or task.floorStage=="step" or task.floorStage=="observe") and number(task.floorSteps)
+            (task.floorStage=="survey" or task.floorStage=="step" or task.floorStage=="observe" or
+             task.floorStage=="walkable" and number(task.walkRadius) or task.floorStage=="relog" and type(task.relogReason)=="string") and number(task.floorSteps)
         if type(task)~="table" or not id(task.id) or (task.kind~="wait_here" and task.kind~="wait_for_pull" and not rally and not pull and not ranged and not summon and not key and not floor and (not instance_entry or not instance_entry.validate(task))) or
            task.pausedForEncounter~=nil and type(task.pausedForEncounter)~="boolean" or
            task.assist~=nil and (task.kind~="wait_here" or type(task.assist)~="boolean") or
