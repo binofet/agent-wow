@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -171,12 +172,24 @@ func TestIdleInteractionRejectsUnsettledActionsWithoutRetiringThem(t *testing.T)
 			s, f, _, r := idleInteractionRig(t)
 			mutate(s, f)
 			before := idleRawSnapshot(t, s)
-			if _, err := s.AcquireIdleInteraction(context.Background(), r); err == nil {
+			_, err := s.AcquireIdleInteraction(context.Background(), r)
+			if err == nil {
 				t.Fatal("unsettled custody admitted")
+			}
+			// A body-busy refusal names its holder so Lua can act on it.
+			if want, named := idleBusyHolder[name]; named && !strings.Contains(err.Error(), "must already be idle: "+want) {
+				t.Fatalf("refusal does not name %s: %v", want, err)
 			}
 			idleNoEffects(t, s, f, before)
 		})
 	}
+}
+
+var idleBusyHolder = map[string]string{
+	"cast_pending": "cast_pending", "pending_spell": "pending_spell", "pending_target": "pending_target",
+	"moving": "moving", "unknown_motion": "motion_unconfirmed", "body_moving": "body_moving",
+	"autoattack": "auto_attack_requested", "melee_pending": "pending_melee", "foreign_movement": "movement_owner:task",
+	"target_movement_stale_host": "target_movement_active", "recovery": "recovery_token", "control_lost": "client_control_lost",
 }
 
 func TestIdleInteractionRequiresCurrentKnownLivingStationaryWorld(t *testing.T) {
