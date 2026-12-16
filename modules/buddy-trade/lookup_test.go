@@ -136,10 +136,68 @@ func TestItemLookupQueriesNormalWireThenReturnsOnlyObservedFacts(t *testing.T) {
 	if f.count(opcode.CMSGItemQuerySingle) != 7 {
 		t.Fatal("rate limit never recovered")
 	}
-	now = now.Add(6 * time.Second)
+	now = now.Add(4 * time.Second)
 	expired, _ := s.LookupItems(context.Background(), &tradev1.LookupItemsRequest{ItemIds: []uint32{3333}})
-	if expired.Items[0].Available || expired.Items[0].Pending || expired.Items[0].Reason != "server_item_query_unconfirmed" || f.count(opcode.CMSGItemQuerySingle) != 7 {
-		t.Fatal(expired)
+	if expired.Items[0].Available || !expired.Items[0].Pending || expired.Items[0].Reason != "waiting_for_complete_server_item_query" || f.count(opcode.CMSGItemQuerySingle) != 8 {
+		t.Fatal("unanswered template was not asked again", expired)
+	}
+	now = now.Add(6 * time.Second)
+	waiting, _ := s.LookupItems(context.Background(), &tradev1.LookupItemsRequest{ItemIds: []uint32{3333}})
+	if waiting.Items[0].Pending || waiting.Items[0].Reason != "server_item_query_unconfirmed" || f.count(opcode.CMSGItemQuerySingle) != 8 {
+		t.Fatal("second retry ignored its backoff", waiting)
+	}
+}
+
+// Live DMW 2026-12-15: an item template the realm never answered was never
+// asked for again on that client, so a caller blocked on it until a restart.
+func TestItemLookupAsksAgainForAnUnansweredTemplateWithBackoff(t *testing.T) {
+	s, f := fixture()
+	now := time.Unix(1000, 0)
+	s.now = func() time.Time { return now }
+	water := &tradev1.LookupItemsRequest{ItemIds: []uint32{8079}}
+	ask := func(after time.Duration) *tradev1.ItemDetails {
+		t.Helper()
+		now = now.Add(after)
+		got, err := s.LookupItems(context.Background(), water)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.Items[0]
+	}
+	ask(0)
+	for i, step := range []struct {
+		after time.Duration
+		sent  int
+	}{{4 * time.Second, 1}, {time.Second, 2}, {9 * time.Second, 2}, {time.Second, 3}, {19 * time.Second, 3}, {time.Second, 4}} {
+		if item := ask(step.after); f.count(opcode.CMSGItemQuerySingle) != step.sent || item.Available {
+			t.Fatal("step", i, "queries", f.count(opcode.CMSGItemQuerySingle), item)
+		}
+	}
+	for range 10 {
+		ask(itemRequeryMax)
+	}
+	if n := f.count(opcode.CMSGItemQuerySingle); n != 14 || itemRequeryAfter(s.lookup.attempts[8079]) != itemRequeryMax {
+		t.Fatal("backoff not capped at its bound", n)
+	}
+	packet(s, opcode.SMSGItemQuerySingleResponse, lookupTemplate(8079))
+	if item := ask(itemRequeryMax); !item.Available || f.count(opcode.CMSGItemQuerySingle) != 14 {
+		t.Fatal("answered template queried again", item)
+	}
+	// A definite "no such item" is an answer too, and is not asked again.
+	packet(s, opcode.SMSGItemQuerySingleResponse, u32(8079|0x80000000))
+	if ask(itemRequeryMax); f.count(opcode.CMSGItemQuerySingle) != 14 {
+		t.Fatal("server_item_unavailable re-queried")
+	}
+
+	s, f = fixture()
+	s.now = func() time.Time { return now }
+	f.fail = opcode.CMSGItemQuerySingle
+	if item := ask(0); item.Reason != "item_query_transport_unconfirmed" {
+		t.Fatal(item)
+	}
+	f.fail = 0
+	if item := ask(itemRequeryFirst); f.count(opcode.CMSGItemQuerySingle) != 2 || !item.Pending || item.Reason != "waiting_for_complete_server_item_query" {
+		t.Fatal("unconfirmed write never asked again", item)
 	}
 }
 
