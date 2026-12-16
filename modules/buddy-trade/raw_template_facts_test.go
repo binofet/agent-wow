@@ -176,6 +176,10 @@ func TestRawTemplateFactsUnknownStatesDoNotPromoteOmittedZeros(t *testing.T) {
 				packet(s, opcode.SMSGItemQuerySingleResponse, u32(id|0x80000000))
 				result, err = s.LookupItems(context.Background(), request)
 			case "server_unconfirmed":
+				// The first retry is asked; inside its longer backoff the
+				// still unanswered template reads as unconfirmed.
+				now = now.Add(6 * time.Second)
+				_, _ = s.LookupItems(context.Background(), request)
 				now = now.Add(6 * time.Second)
 				result, err = s.LookupItems(context.Background(), request)
 			}

@@ -424,6 +424,37 @@ local function signal_task(t)
     local i=t and t.id
     return type(i)=="string" and #i>4 and byte_at(i,1)==115 and byte_at(i,2)==105 and byte_at(i,3)==103 and byte_at(i,4)==58 -- "sig:"
 end
+-- A healer whose corpse approach is refused on every rung publishes
+-- "rezblock|<patient>|<blocker guid or route>" (support.lua). Any party
+-- member may send it, not only the leader. The latest per patient is kept
+-- until the patient is observed alive or the message ages out; the leader's
+-- plan pulls the named blocker first (plan_step, gather stage).
+local function rez_signal(o)
+    local party=o.party or {};local group=party.group or {}
+    if type(party.messages)~="table" then return end
+    local member={}
+    for _,m in ipairs(group.members or {}) do if guid(m.guid) then member[m.guid]=true end end
+    local seen=state.rezSeen or {};state.rezSeen=seen
+    local blocks=state.rezBlocks or {};state.rezBlocks=blocks
+    for _,m in ipairs(party.messages) do
+        local sequence=tonumber(m.sequence)
+        local f=m.fields
+        if sequence and guid(m.senderGuid) and m.senderGuid~=o.selfGuid and member[m.senderGuid] and
+           type(f)=="table" and f[1]=="rezblock" and #f==3 and guid(f[2]) and (guid(f[3]) or f[3]=="route") then
+            if sequence<(seen[m.senderGuid] or 0) then seen[m.senderGuid]=0 end -- module epoch restarted
+            if sequence>(seen[m.senderGuid] or 0) then
+                seen[m.senderGuid]=sequence
+                if (tonumber(m.ageMs) or 0)<=M.signal_tuning.max_age_ms then
+                    blocks[f[2]]={patient=f[2],blocker=f[3]~="route" and f[3] or nil,from=m.senderGuid,sequence=sequence}
+                end
+            end
+        end
+    end
+    for patient in pairs(blocks) do
+        local q=(o.players or {})[patient]
+        if q and q.present==true and q.aliveKnown==true and q.alive==true then blocks[patient]=nil end
+    end
+end
 local function party_signal(o)
     local party=o.party or {};local group=party.group or {};local leader=group.leaderGuid
     if not guid(leader) or leader==o.selfGuid or type(party.messages)~="table" then return end
@@ -662,6 +693,7 @@ function M.on_event(event)
         local ip=alive(me) and me.positionInferred==true and me.moving~=true and me.inCombat~=true and position(me,o.mapId)
         state.observed.inferredStill=ip and {x=ip.x+math.cos(face),y=ip.y+math.sin(face),z=ip.z} or nil
         patrol_observe(o)
+        rez_signal(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
     end
@@ -2173,7 +2205,11 @@ local function plan_unready(plan,obs)
         local q=m.online~=false and (obs.players or {})[m.guid]
         if m.online~=false and (not q or q.present~=true) then return m.guid,"unobserved" end
         local p=q and position(q,obs.mapId)
-        if q and q.present==true then
+        -- A body observed dead cannot walk to the anchor: its corpse lies
+        -- where it fell. It still holds the pull (ambush_unready names it
+        -- not_rested), where a healer's rezblock can be acted on.
+        local dead=q and q.aliveKnown==true and q.alive~=true
+        if q and q.present==true and not dead then
             if not p or not near(p,plan.anchor,M.plan_tuning.gather_yards) then return m.guid,"away_from_anchor" end
         end
     end
@@ -2703,7 +2739,7 @@ local plan_status
 function plan_status(plan)
     return {id=plan.id,kind=plan.kind,stage=plan.stage,phase=plan.phase,targetGuid=plan.current and plan.current.targetGuid,
         pullId=plan.current and plan.current.pullId,firingPoint=plan.current and plan.current.points and plan.current.points[plan.current.index],
-        unready=plan.unready,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
+        unready=plan.unready,rezBlocked=plan.rezBlocked,pulls=plan.pulls,signal=plan.signal,result=plan.result,history=plan.history,anchor=plan.anchor,
         advances=plan.advances,advanceTo=plan.advanceTo,frontierPull=plan.frontierPull,entry=plan.entry,script=plan.script,parentId=plan.parentId,
         patrols=state.observed and plan.kind=="clear_area" and patrol_summary(state.observed) or nil,
         boss=plan.sub and plan_status(plan.sub) or nil}
@@ -3219,6 +3255,35 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
+        -- A dead member whose healer cannot reach the corpse: every pull
+        -- waits for that member, so the named blocker is pulled first. Only
+        -- when nobody else is dead, fighting or away; the blocker must be
+        -- observed and pullable. Otherwise the plan keeps waiting and says why.
+        plan.rezBlocked=nil
+        if who and why=="not_rested" and not plan.pullFirst then
+            local rb
+            for patient,b in pairs(state.rezBlocks or {}) do
+                local q=(obs.players or {})[patient]
+                if q and q.present==true and q.aliveKnown==true and q.alive~=true then rb=rb or b end
+            end
+            if rb then
+                local other
+                for _,m in ipairs(((obs.party or {}).group or {}).members or {}) do
+                    local q=m.guid~=rb.patient and (obs.players or {})[m.guid]
+                    if q and q.present==true and (q.aliveKnown==true and q.alive~=true or q.combatKnown==true and q.inCombat==true) then other=m.guid end
+                end
+                local g=rb.blocker;local npc=g and (obs.targets or {})[g]
+                local pullable=npc and alive(npc) and npc.attackable==true and npc.protected~=true and
+                    npc.factionTemplateHostileToSelf==true and npc.engaged~=true and not excluded(plan,npc) and position(npc,obs.mapId)
+                if not other and pullable then
+                    plan_note(plan,{event="rezblock_pull",targetGuid=g,patientGuid=rb.patient,from=rb.from})
+                    plan.pullFirst=g;plan.skipped[g]=nil;who,why=nil,nil
+                else
+                    plan.rezBlocked={patientGuid=rb.patient,blockerGuid=g,from=rb.from,
+                        reason=other and "other_member_down" or not g and "route" or not npc and "blocker_not_observed" or "blocker_not_pullable"}
+                end
+            end
+        end
         plan.unready=who and {guid=who,reason=why} or nil
         -- A member who cannot reach an advanced anchor (a ledge the route
         -- planner refuses, say) is not waited for forever: after
