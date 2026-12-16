@@ -466,12 +466,13 @@ func (e *engine) publishTransportScope() {
 	e.s.bodyUpdates.ratePending = len(e.rates.pending) != 0 && !e.latches.rate.released
 	e.s.bodyUpdates.canFlyPending = len(e.canFly.pending) != 0 && !e.latches.canFly.released
 	e.s.bodyUpdates.waterWalkPending = len(e.waterWalk.pending) != 0 && !e.latches.waterWalk.released
-	if e.s.ownMovementReportSnapshot != e.ownMovementReport {
+	report := e.publishedOwnMovementReport()
+	if e.s.ownMovementReportSnapshot != report {
 		e.s.bodyUpdates.ownHarmless, e.s.bodyUpdates.lastObject, e.s.bodyUpdates.settledChannel = 0, 0, 0
 		e.s.bodyUpdates.settledStun, e.s.bodyUpdates.rootPosition, e.s.bodyUpdates.rootPositionRevision, e.s.bodyUpdates.settledPosture = 0, 0, 0, 0
 		e.s.bodyUpdates.settledWaterWalk = 0
 	}
-	e.s.ownMovementReportSnapshot = e.ownMovementReport
+	e.s.ownMovementReportSnapshot = report
 	e.s.ownMovementAttemptSnapshot = e.ownMovementAttempt
 	e.s.mu.Unlock()
 }
