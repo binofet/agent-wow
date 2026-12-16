@@ -181,6 +181,15 @@ function M.on_event(event)
     if tostring(observed.inventoryRevision or "0")~=tostring(revision or "0") then state.seen[g]=nil;state.paused[g]=nil end
    end
   end
+ elseif event.receipt and event.receipt.payload and event.receipt.payload.capability=="approach_target" then
+  -- DMW 16 Dec 00:34: after a realm control effect every corpse approach came
+  -- back not sent (client_control_lost, then "current authenticated body, map
+  -- and visit required") and was pressed again forever. A refused approach to
+  -- the corpse being approached is a failed attempt: give that corpse up.
+  local p,outcome=event.receipt.payload,event.receipt.outcome
+  if (outcome=="not_dispatched" or outcome=="failed") and state.approach and id(p.target_guid) and p.target_guid==state.approach.guid then
+   state.seen[p.target_guid]=true;state.approach=nil
+  end
  elseif event.receipt and event.receipt.payload and event.receipt.payload.capability=="loot_open" then
   local p=event.receipt.payload
   if p.opening_transport_attempted and id(p.corpse_guid) then state.seen[p.corpse_guid]=true end
