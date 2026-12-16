@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -72,19 +74,8 @@ func encounterPlayersDecide(t *testing.T, vm *behavior.Session, s *Service) map[
 // player (an orc) attacking this human priest is admitted as an encounter
 // target, and the shared session and spell scorer choose the press at it.
 func TestEncounterSessionFightsAnEnemyPlayerThroughTheSharedClassLibrary(t *testing.T) {
-	s, f := outsidePartyOwnerFixture(t)
-	f.world.Owner.Health = f.world.Owner.MaxHealth // nobody needs a heal
-	for _, p := range f.world.NearbyPlayers {
-		p.Health = p.MaxHealth
-	}
-	f.world.Self.ClassKnown, f.world.Self.ClassId = true, 5
-	f.world.Self.UnitFlagsKnown, f.world.Self.UnitFlags = true, f.world.Self.UnitFlags|0x80000
-	enemy := f.world.NearbyPlayers[1]
-	enemy.RaceKnown, enemy.RaceId = true, 2 // orc: the other team
-	enemy.ClassKnown, enemy.ClassId = true, 1
-	enemy.TargetKnown, enemy.TargetGuid = true, 87
-	enemy.UnitFlagsKnown, enemy.UnitFlags = true, enemy.UnitFlags|0x80000
-	s.applySpellbookLocked(map[uint32]bool{2050: true, 585: true}) // Lesser Heal, Smite
+	s, f := encounterPlayersFixture(t, 489) // Warsong Gulch
+	encounterPlayersAttacker(s, f)
 	out := encounterPlayersDecide(t, encounterPlayersSession(t, s.sessionID, true), s)
 	action, _ := out["action"].(map[string]any)
 	if action["capability"] != "offense" || action["targetGuid"] != "5" || action["spellId"] != float64(585) {
@@ -113,16 +104,11 @@ func TestEncounterPlayersLeavesAnObservationWithoutEnemyPlayersUnchanged(t *test
 // The battleground's hand-off: an `engage` command names an enemy player that
 // has not attacked anyone yet, and the shared session fights it.
 func TestEngageCommandHandsAnEnemyPlayerToTheSharedSession(t *testing.T) {
-	s, f := outsidePartyOwnerFixture(t)
-	f.world.Owner.Health = f.world.Owner.MaxHealth
-	for _, p := range f.world.NearbyPlayers {
-		p.Health = p.MaxHealth
-	}
-	f.world.Self.ClassKnown, f.world.Self.ClassId = true, 5
+	s, f := encounterPlayersFixture(t, 489)
+	encounterPlayersAttacker(s, f)
 	enemy := f.world.NearbyPlayers[1]
-	enemy.RaceKnown, enemy.RaceId = true, 2
-	enemy.ClassKnown, enemy.ClassId = true, 1
-	s.applySpellbookLocked(map[uint32]bool{2050: true, 585: true})
+	enemy.TargetKnown, enemy.TargetGuid = false, 0 // has not attacked anyone
+	enemy.UnitFlags &^= 0x80000
 	vm := encounterPlayersSession(t, s.sessionID, true, struct{ name, file string }{"encounter_commands", "encounter-commands.lua"})
 	if out := encounterPlayersDecide(t, vm, s); out["action"] != nil {
 		if a, _ := out["action"].(map[string]any); a["targetGuid"] == "5" {
@@ -136,5 +122,66 @@ func TestEngageCommandHandsAnEnemyPlayerToTheSharedSession(t *testing.T) {
 	action, _ := out["action"].(map[string]any)
 	if action["capability"] != "offense" || action["targetGuid"] != "5" || action["spellId"] != float64(585) {
 		t.Fatal("the engaged enemy player was not fought by the shared session", out)
+	}
+}
+
+// The outside-party fixture with its body, owner and nearby players on a map
+// from the start (the encounter visit is bound to the map it begins on).
+func encounterPlayersFixture(t *testing.T, mapID uint32) (*Service, *fakeSession) {
+	t.Helper()
+	_, f, _ := rig(t)
+	f.world.Self.Guid = 87
+	f.world.Self.RaceKnown, f.world.Self.RaceId = true, 1
+	f.world.Owner.RaceKnown, f.world.Owner.RaceId = true, 1
+	f.world.Owner.Health = 20
+	f.world.ObservedPackets = 13
+	f.world.NearbyPlayers = []*worldv1.PlayerState{triagePlayer(f, 4, 65), triagePlayer(f, 5, 75)}
+	f.world.Self.MapId, f.world.Owner.MapId = mapID, mapID
+	for _, p := range f.world.NearbyPlayers {
+		p.MapId = mapID
+	}
+	f.party = &partyv1.StateResponse{SessionId: "gm-outside-party", Group: &partyv1.Group{}}
+	s := NewService(f, 87)
+	s.sessionID = f.party.SessionId
+	s.applySpellbookLocked(map[uint32]bool{2050: true})
+	s.UseHostStandingHealing()
+	activateEncounterWriter(t, s, f)
+	return s, f
+}
+
+// An enemy player (an orc) in combat with this human priest, and the priest's Smite.
+func encounterPlayersAttacker(s *Service, f *fakeSession) {
+	f.world.Owner.Health = f.world.Owner.MaxHealth
+	for _, p := range f.world.NearbyPlayers {
+		p.Health = p.MaxHealth
+	}
+	f.world.Self.ClassKnown, f.world.Self.ClassId = true, 5
+	f.world.Self.UnitFlagsKnown, f.world.Self.UnitFlags = true, f.world.Self.UnitFlags|0x80000
+	enemy := f.world.NearbyPlayers[1]
+	enemy.RaceKnown, enemy.RaceId = true, 2
+	enemy.ClassKnown, enemy.ClassId = true, 1
+	enemy.TargetKnown, enemy.TargetGuid = true, 87
+	enemy.UnitFlagsKnown, enemy.UnitFlags = true, enemy.UnitFlags|0x80000
+	s.applySpellbookLocked(map[uint32]bool{2050: true, 585: true})
+}
+
+// Questing and the open world: an enemy-faction player attacking us is not a
+// target. No body starts or answers world PvP (Khadgar, review of 947).
+func TestEncounterPlayersAdmitsNoEnemyPlayerOffABattlegroundMap(t *testing.T) {
+	s, f := encounterPlayersFixture(t, 0) // Eastern Kingdoms
+	encounterPlayersAttacker(s, f)
+	view, e := s.EncounterObservation(context.Background(), &emptypb.Empty{})
+	if e != nil || view.HostilePlayers["5"] == nil {
+		t.Fatal("fixture: the enemy is not observed", e, view.GetHostilePlayers())
+	}
+	with := encounterPlayersDecide(t, encounterPlayersSession(t, s.sessionID, true), s)
+	without := encounterPlayersDecide(t, encounterPlayersSession(t, s.sessionID, false), s)
+	a, _ := json.Marshal(with)
+	b, _ := json.Marshal(without)
+	if string(a) != string(b) {
+		t.Fatalf("an open-world enemy player changed the decision:\nwith    %s\nwithout %s", a, b)
+	}
+	if action, _ := with["action"].(map[string]any); action != nil && action["targetGuid"] == "5" {
+		t.Fatal("an open-world enemy player was fought", with)
 	}
 }

@@ -3,9 +3,13 @@
 -- a dungeon party; this module only makes the observed hostile players visible
 -- to them as targets. Composed as encounter_players before encounter-session.lua,
 -- which admits every encounter_observation through it before any module reads
--- it. An observation with no hostile players is returned unchanged (the same
--- table), so dungeons and questing see exactly what the harness sent.
+-- it. Only on a battleground map: anywhere else (dungeons, questing, the open
+-- world) the observation is returned unchanged -- the same table -- so no body
+-- starts or answers a world PvP fight Joel never asked for (Khadgar, 947).
 local M = {}
+-- Alterac Valley, Warsong Gulch, Arathi Basin, Eye of the Storm, Strand of the
+-- Ancients, Isle of Conquest: the set death-recovery.lua stands down on.
+M.battleground_maps = {[30]=true,[489]=true,[529]=true,[566]=true,[607]=true,[628]=true}
 
 local function guid(v)
     return type(v) == "string" and v ~= "" and v ~= "0" and v or nil
@@ -31,7 +35,9 @@ end
 -- absent: no entry (no boss script or template matches a player), no
 -- protection (the queue would never attack it). The attack observation is the
 -- enemy's own observed selection of one of us while it is in combat: what the
--- client sees of a player's attack, labelled as a selection.
+-- client sees of a player's attack. It is labelled source="player_selection",
+-- but nothing in the encounter session reads that label, so on a battleground
+-- map such a selection counts as an attack. It sets no damage or threat field.
 local function row(key, player, side)
     local out = {}
     for k, v in pairs(player) do out[k] = v end
@@ -53,7 +59,8 @@ local function row(key, player, side)
 end
 
 function M.admit(obs)
-    if type(obs) ~= "table" or type(obs.hostilePlayers) ~= "table" or next(obs.hostilePlayers) == nil then return obs end
+    if type(obs) ~= "table" or not M.battleground_maps[obs.mapId] or type(obs.hostilePlayers) ~= "table" or
+       next(obs.hostilePlayers) == nil then return obs end
     local out = {}
     for k, v in pairs(obs) do out[k] = v end
     out.targets = {}
