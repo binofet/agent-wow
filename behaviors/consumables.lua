@@ -41,8 +41,12 @@ local function nearby_followed_owner(obs,self,owner,policy)
   return dx*dx+dy*dy+dz*dz<=policy.drink_follow_yards^2
 end
 
+-- Set each tick by the encounter session: an unengaged enemy or patrol path reaches this body.
+local unsafe_here=false
+function M.set_unsafe(v) unsafe_here=v==true end
 local function quiet(obs,keep_drinking,drink,follow_owner)
   local self=(obs.players or {})[obs.selfGuid]
+  if unsafe_here then return false end
   if not alive(self) or self.inCombat==true then return false end
   for _,npc in pairs(obs.targets or {}) do if alive(npc) and npc.engaged==true then return false end end
   local nav=obs.navigation or {}
@@ -403,6 +407,8 @@ function M.decide(frame,obs,available,wait_owner)
     return {phase=state.phase,hold=state.token~=nil and not state.restAbandoned}
   end
   if interrupted then return release(frame,obs,available,"rest_interrupted",true) end
+  -- Review 853: make a refused drink visible (a body holding a task is not moved by the proximity guard).
+  if not attempt and unsafe_here then return {phase="unsafe_to_drink"} end
   if not available then return {phase=state.phase} end
   if not attempt then
     if owner.active==true and not held_wait then return {phase="other_movement_owner"} end
