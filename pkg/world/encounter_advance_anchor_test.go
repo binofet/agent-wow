@@ -514,13 +514,14 @@ func TestLeaderPlanRefusedExploreIsNotASkippedCreature(t *testing.T) {
 // Grommash, review of 915: from the entry anchor all twelve explore
 // directions tie, and the first (+x) could walk the party into the entrance's
 // area trigger. The arrival point faces into the instance; the entrance is
-// behind it. Here the party arrives facing -x: the explore goes -x.
+// behind it. Here the party arrives facing +x; among the tied directions the
+// old pick (by float noise) was -x, toward the entrance.
 func TestLeaderPlanExploresAwayFromTheEntrance(t *testing.T) {
 	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
 	delete(o.Targets, fallbackGUID(fallbackNPC))
 	o.Players["3"].X = 12
 	self := o.Players["4"]
-	self.Orientation = math.Pi
+	self.Orientation = 0
 	inside := o.GetMapId()
 	o.MapId = proto.Uint32(inside + 1) // outside: another map
 	o.VisitId++
@@ -540,8 +541,8 @@ func TestLeaderPlanExploresAwayFromTheEntrance(t *testing.T) {
 			goal, _ = e["goal"].(map[string]any)
 		}
 	}
-	if goal == nil || goal["x"].(float64) >= float64(self.X) {
-		t.Fatalf("want the explore ahead of the arrival facing (-x), away from the entrance: %+v", plan["history"])
+	if goal == nil || goal["x"].(float64) <= float64(self.X) {
+		t.Fatalf("want the explore ahead of the arrival facing (+x), away from the entrance: %+v", plan["history"])
 	}
 }
 
