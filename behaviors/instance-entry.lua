@@ -178,11 +178,15 @@ function M.route_leg(task,op,r,waypoints)
     for i,row in ipairs(rows) do
         if type(row)~="table" then return nil,"route_waypoints_malformed" end
         local q={x=row.x==nil and 0 or row.x,y=row.y==nil and 0 or row.y,z=row.z==nil and 0 or row.z}
-        -- A rise up to 1 yd between waypoints, or up to 1.6 yd on a slope no
-        -- steeper than 50 degrees (rise <= 1.19 x run), so a vertical lip is
-        -- still refused (Grommash, 886). Drops up to 1.6 yd as before.
+        -- A rise up to 1.2 yd between waypoints at any slope, or up to 1.6 yd
+        -- on a slope no steeper than 50 degrees (rise <= 1.19 x run), so a
+        -- 1.5 yd vertical lip is still refused (Grommash, 886). The DMW
+        -- hollow's rim is a 1.11 yd step over 0.06 yd that the tank's body
+        -- walked (16 Dec 04:5x, (-1.45,783.46,-33.06) to (-1.39,783.44,-31.95));
+        -- a 1 yd limit ended every plan there route_waypoints_malformed.
+        -- Drops up to 1.6 yd as before.
         if not bounded_point(q) or i>1 and (distance2(q,points[i-1])>4.00001 or points[i-1].z-q.z>1.60001 or
-           q.z-points[i-1].z>1.00001 and (q.z-points[i-1].z>1.60001 or
+           q.z-points[i-1].z>1.20001 and (q.z-points[i-1].z>1.60001 or
             q.z-points[i-1].z>1.19*math.sqrt((q.x-points[i-1].x)^2+(q.y-points[i-1].y)^2)+.00001)) then
             return nil,"route_waypoints_malformed"
         end
