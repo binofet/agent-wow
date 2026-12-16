@@ -103,16 +103,22 @@ var (
 // SessionStatus identifies the current revision and the state of the Go-owned
 // queue and action ledger. Fault fences action reservation until a valid reload.
 type SessionStatus struct {
-	SessionID          string
-	Revision           string
-	Epoch              uint64
-	Cursor             uint64
-	Buffered           int
-	Pending            int
-	Swapping           bool
-	Closed             bool
-	Fault              string
-	LastExecutionFault *SessionExecutionFault
+	SessionID string
+	Revision  string
+	Epoch     uint64
+	Cursor    uint64
+	Buffered  int
+	Pending   int
+	// PendingActive counts reserved and accepted operations; UNKNOWN rows are
+	// retained history and do not count. Ordinary actions may use
+	// PendingCapacity-PendingRecoveryReserve of them; recovery rungs the rest.
+	PendingActive          int
+	PendingCapacity        int
+	PendingRecoveryReserve int
+	Swapping               bool
+	Closed                 bool
+	Fault                  string
+	LastExecutionFault     *SessionExecutionFault
 }
 
 // SessionExecutionFault retains the latest callback/validation error after recovery.
@@ -306,6 +312,7 @@ func (s *Session) statusLocked() SessionStatus {
 	out := SessionStatus{
 		SessionID: s.id, Revision: s.rev, Epoch: s.epoch, Cursor: s.cursor, Buffered: len(s.queue),
 		Pending: len(s.pending), Swapping: s.swapping, Closed: s.closed,
+		PendingActive: s.activePendingLocked(), PendingCapacity: maxPendingActions, PendingRecoveryReserve: recoveryReservedActions,
 	}
 	if s.fault != nil {
 		out.Fault = s.fault.Error()
@@ -439,6 +446,8 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	frame["pending"] = s.pendingFrameLocked()
 	frame["pending_total"] = strconv.Itoa(len(s.pending))
 	frame["pending_active"] = strconv.Itoa(s.activePendingLocked())
+	frame["pending_capacity"] = strconv.Itoa(maxPendingActions)
+	frame["pending_recovery_reserve"] = strconv.Itoa(recoveryReservedActions)
 	frame["pending_truncated"] = len(s.pending) > len(frame["pending"].([]any))
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -528,19 +537,20 @@ func (s *Session) reserveAction(decision Decision, press bool) (uint64, error) {
 		decision.serial == 0 || decision.serial != s.admissible {
 		return 0, ErrFenced
 	}
+	action, _ := decision.Output["action"].(map[string]any)
 	if !press {
 		// A returned UNKNOWN retains result identity, not a live dispatch slot.
 		// Keep every such receipt for later correlation without letting history
 		// fence a distinct current action. Reserved and accepted operations still
 		// consume the unchanged in-flight bound until their result is applied.
-		active := 0
-		for _, operation := range s.pending {
-			if operation.applied != ActionUnknown {
-				active++
-				if active >= maxPendingActions {
-					return 0, ErrActionCapacity
-				}
-			}
+		// Ordinary actions leave the last recoveryReservedActions slots to the
+		// recovery rungs, so a full ledger cannot stop the never-stop ladder.
+		limit := maxPendingActions - recoveryReservedActions
+		if ledgerRecoveryAction(action) {
+			limit = maxPendingActions
+		}
+		if s.activePendingLocked() >= limit {
+			return 0, ErrActionCapacity
 		}
 	}
 	if s.nextAction == ^uint64(0) {
@@ -549,7 +559,6 @@ func (s *Session) reserveAction(decision Decision, press bool) (uint64, error) {
 	s.nextAction++
 	s.admissible = 0
 	s.consumedSerial = decision.serial
-	action, _ := decision.Output["action"].(map[string]any)
 	s.pending[s.nextAction] = pendingAction{applied: ActionReserved, queued: ActionReserved, action: pendingActionIdentity(action)}
 	return s.nextAction, nil
 }
@@ -701,4 +710,19 @@ func (s *Session) Close() {
 	s.admissible = 0
 	s.mu.Unlock()
 	s.vm.close()
+}
+
+// ledgerRecoveryAction names the never-stop recovery rungs that may use the
+// ledger's reserved slots: a self relog, a stop, and the zero-distance
+// witness press. It grants no gameplay permission; the host still resolves,
+// admits and reports each one like any other action.
+func ledgerRecoveryAction(action map[string]any) bool {
+	switch action["capability"] {
+	case "self_relog", "stop_movement":
+		return true
+	case "move_body":
+		witness, _ := action["witnessPose"].(bool)
+		return witness
+	}
+	return false
 }
