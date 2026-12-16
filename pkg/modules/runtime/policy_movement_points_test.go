@@ -521,8 +521,16 @@ func TestMovementPointsMissingOrFailedSetNeverEntersEscapeButAllowsUrgentHeal(t 
 				if err != nil || receipt == nil || r.castCalls != 1 {
 					t.Fatal("optional data failure starved urgent heal", receipt, err, r.castCalls)
 				}
-			} else if err == nil || receipt != nil || r.host.vm.Status().Pending != 0 || len(r.stepRequests) != 0 {
-				t.Fatal("escape consumed stale input or reserved an action", receipt, err, r.stepRequests, r.host.vm.Status())
+			} else {
+				// The escape is never entered: Lua gets its factual not_dispatched
+				// receipt, and once that is applied nothing stays reserved.
+				if err == nil || receipt == nil || receipt.Outcome != behavior.ActionNotDispatched ||
+					receipt.Payload["admissionPhase"] != "encounter_admission" || receipt.Payload["transport_written"] != false || len(r.stepRequests) != 0 {
+					t.Fatal("escape consumed stale input or reserved an action", receipt, err, r.stepRequests, r.host.vm.Status())
+				}
+				if err := r.host.vm.Drain(context.Background()); err != nil || r.host.vm.Status().Pending != 0 {
+					t.Fatal("rejected escape stayed reserved", err, r.host.vm.Status())
+				}
 			}
 		})
 	}

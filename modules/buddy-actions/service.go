@@ -48,6 +48,10 @@ type sessionAPI interface {
 }
 
 type Service struct {
+	lastMovementRefusal       *actionsv1.MovementRefusal
+	lastMovementAccepted      uint64
+	monotonicAnchor           time.Time
+	monotonicAnchorMs         uint64
 	castPresses               []*supportAttempt
 	castPressTokens           map[string]*supportAttempt
 	castPressRevision         uint64
@@ -265,6 +269,7 @@ func (s *Service) stateLocked() *actionsv1.State {
 	s.buffTimeoutLocked()
 	out := proto.Clone(&s.state).(*actionsv1.State)
 	out.SessionId, out.SelfGuid = s.sessionID, s.selfGUID
+	s.movementRefusalStateLocked(out)
 	if s.formation.lastFailure != nil {
 		out.LastFollowPolicyFailure = proto.Clone(s.formation.lastFailure).(*actionsv1.PolicyDecisionFailure)
 	}

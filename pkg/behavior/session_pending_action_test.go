@@ -157,3 +157,52 @@ func TestDistinctButtonPressesKeepUnknownsPastOrdinaryLedgerCapacity(t *testing.
 		t.Fatal("explicit stop ignored", err)
 	}
 }
+
+// Retained UNKNOWNs stay in pending_total for good; pending_active counts only
+// the actions whose result is still coming, so quiet-ledger rules can fire in
+// a long-running session.
+func TestPendingActiveExcludesRetainedUnknowns(t *testing.T) {
+	ctx := context.Background()
+	source := `return {on_event=function()return true end,
+ decide=function(f)return {total=f.pending_total,active=f.pending_active,
+ action={capability="travel_to",sessionId=f.session_id,selfGuid="4",token="lease-1"}}end,
+ export_state=function()return {version=1,data={}}end,import_state=function()return true end}`
+	s, err := NewSession(ctx, "active", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var ids []uint64
+	for i := 0; i < 3; i++ {
+		d, err := s.Decide(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := s.ReserveButtonPress(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	for _, id := range ids[:2] {
+		if _, err := s.Enqueue(Event{Kind: "action_result", Receipt: &ActionReceipt{SessionID: "active", ActionID: id, Outcome: ActionUnknown}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, err := s.Decide(ctx, nil)
+	if err != nil || d.Output["total"] != "3" || d.Output["active"] != "1" {
+		t.Fatal("two UNKNOWNs and one reserved", d.Output, err)
+	}
+	if _, err := s.Enqueue(Event{Kind: "action_result", Receipt: &ActionReceipt{SessionID: "active", ActionID: ids[2], Outcome: ActionConfirmed}}); err != nil {
+		t.Fatal(err)
+	}
+	if d, err = s.Decide(ctx, nil); err != nil || d.Output["total"] != "2" || d.Output["active"] != "0" {
+		t.Fatal("only retained UNKNOWNs remain", d.Output, err)
+	}
+	if _, err = s.Reload(ctx, strings.Replace(source, "active=f.pending_active", "active=f.pending_active,reloaded=true", 1), s.Status().Revision); err != nil {
+		t.Fatal(err)
+	}
+	if d, err = s.Decide(ctx, nil); err != nil || d.Output["active"] != "0" || d.Output["reloaded"] != true {
+		t.Fatal("after reload", d.Output, err)
+	}
+}

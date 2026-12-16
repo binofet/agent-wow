@@ -77,12 +77,27 @@ type SessionOptions struct {
 	ExecutionLimit time.Duration
 	ValueBytes     int // observation, checkpoint and decision JSON budget; zero uses the default
 	SourceBytes    int // Lua source bytes; zero uses DefaultSourceBytes
+	// Restore, when set, is a checkpoint exported by an earlier session of the
+	// same body (a self relog). It is imported once, when the session is
+	// built, and is never carried into later reloads.
+	Restore *SessionRestore
+}
+
+// SessionRestore carries a committed checkpoint envelope ({version, data})
+// from a session that has ended into a new session for the same body. The
+// new session has no reservations: the earlier session's pending actions
+// belonged to a world connection that no longer exists.
+type SessionRestore struct {
+	Checkpoint    map[string]any
+	FromSessionID string
 }
 
 var (
 	ErrSessionClosed = errors.New("behavior session closed")
 	ErrSessionFault  = errors.New("behavior session policy faulted")
 	ErrFenced        = errors.New("behavior writer fenced")
+	// ErrRestoreRefused: the policy's import_state rejected a restored checkpoint.
+	ErrRestoreRefused = errors.New("policy refused restored checkpoint")
 )
 
 // SessionStatus identifies the current revision and the state of the Go-owned
@@ -216,6 +231,23 @@ func NewSessionWithOptions(ctx context.Context, sessionID, source string, option
 	if err != nil {
 		return nil, err
 	}
+	if restore := options.Restore; restore != nil {
+		options.Restore = nil // imported once; reloads use their own checkpoint
+		input := map[string]any{
+			"session_id":        sessionID,
+			"cursor":            "0",
+			"version":           restore.Checkpoint["version"],
+			"data":              restore.Checkpoint["data"],
+			"pending":           []any{},
+			"pending_total":     "0",
+			"pending_truncated": false,
+			"restored_from":     restore.FromSessionID,
+		}
+		if err := vm.importState(ctx, input); err != nil {
+			vm.close()
+			return nil, fmt.Errorf("%w: %w", ErrRestoreRefused, err)
+		}
+	}
 	state, err := vm.exportState(ctx)
 	if err != nil {
 		vm.close()
@@ -331,6 +363,21 @@ func (s *Session) outstandingLocked() []ActionReceipt {
 	return out
 }
 
+// activePendingLocked counts the actions whose result is still coming:
+// reserved or accepted, and unretired rejection records. A retained UNKNOWN
+// stays in the ledger for later correlation but holds no live dispatch, so a
+// long-running session's quiet-ledger rules read this count, not
+// pending_total, which never returns to zero once an UNKNOWN exists.
+func (s *Session) activePendingLocked() int {
+	active := 0
+	for _, operation := range s.pending {
+		if operation.applied != ActionUnknown {
+			active++
+		}
+	}
+	return active
+}
+
 // pendingFrameLocked uses decimal strings so Lua never rounds uint64 IDs.
 func (s *Session) pendingFrameLocked() []any {
 	rows := s.outstandingLocked()
@@ -391,6 +438,7 @@ func (s *Session) Decide(ctx context.Context, input map[string]any) (Decision, e
 	frame["cursor"] = strconv.FormatUint(s.cursor, 10)
 	frame["pending"] = s.pendingFrameLocked()
 	frame["pending_total"] = strconv.Itoa(len(s.pending))
+	frame["pending_active"] = strconv.Itoa(s.activePendingLocked())
 	frame["pending_truncated"] = len(s.pending) > len(frame["pending"].([]any))
 	s.mu.Unlock()
 	if err := ctx.Err(); err != nil {

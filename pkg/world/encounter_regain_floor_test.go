@@ -329,3 +329,32 @@ func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
 		t.Fatalf("want the replayed order ended and the unstick counted: %+v", task)
 	}
 }
+
+// PR 894: a go_to standing at a lip gets a start-only leg with unwalkedEdge.
+// Entry refuses it (no endless walk to its own position) and the go_to
+// hands over to the same floor survey as a planner refusal, not a stop.
+func TestStartOnlyLipLegRegainsFloorLikeAPlannerRefusal(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Players["4"].GroundRunSpeed = proto.Float32(7)
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "go_to", "id": "walk", "mapId": float64(o.GetMapId()), "x": 60, "y": 10, "z": 10})
+	d := pullAction(t, p, o, "instance_entry_status")
+	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	d = pullAction(t, p, o, "acquire_idle_interaction")
+	state := rangedStatusReply(o)
+	state["interactionOwner"], state["interactionLeaseRemainingMs"] = "exploration", "30000"
+	rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+	d = pullAction(t, p, o, "plan_route_leg")
+	self := o.Players["4"]
+	leg := rangedLegReply(o, [][3]float32{{self.X, self.Y, self.Z}})
+	leg["goalReached"], leg["guidanceStatus"], leg["pathLength"] = false, "partial_corridor", float64(0)
+	leg["unwalkedEdge"] = map[string]any{"from": map[string]any{"x": float64(self.X), "y": float64(self.Y), "z": float64(self.Z)},
+		"to": map[string]any{"x": float64(self.X) + .1, "y": float64(self.Y), "z": float64(self.Z) + 1.5}, "rise": 1.5, "run": .1}
+	rangedReadReceipt(t, p, d, leg, behavior.ActionConfirmed)
+	d = pullAction(t, p, o, "instance_entry_status") // the go_to reconciles its own lease
+	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	d = p.decide(observeSparseEncounter(t, p, o))
+	if task := taskStatus(t, d.Output); task == nil || task["id"] != "walk.floor" {
+		t.Fatalf("want the floor survey after the start-only lip leg: %+v", d.Output)
+	}
+}
