@@ -351,3 +351,41 @@ func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
 		t.Fatalf("want the patrol skipped, not body pulled: %+v", plan["history"])
 	}
 }
+
+// DMW 16 Dec 00:42 and 00:58: the body pull's walk to 11472 ended blocked
+// 40-50 yd short (no route the creature clearances allow), and the step then
+// waited boss_engage_wait_ms (45 s) for an engagement that could not come,
+// over and over. A walk that ends far from its target with no fight ends the
+// body pull at once.
+func TestClearAreaBodyPullEndsWhenItsWalkFallsShort(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	step, _ := plan["boss"].(map[string]any)
+	id, _ := step["id"].(string)
+	if step == nil || step["phase"] != "walking_to_boss" {
+		t.Fatalf("want the body pull walking out: %+v", plan)
+	}
+	// The walk ends with the tank still at the anchor, 45 yd short; no fight.
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": id + "-w1"})
+	ended := false
+	for i := 0; i < 6 && !ended; i++ {
+		plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		ended = planHistoryHas(plan, "boss_step_ended", "boss_unreachable")
+		if s, _ := plan["boss"].(map[string]any); s != nil && s["phase"] == "waiting_for_boss_engagement" && i > 3 {
+			break
+		}
+	}
+	if !ended {
+		t.Fatalf("want the body pull ended at once as boss_unreachable: %+v", plan)
+	}
+}
