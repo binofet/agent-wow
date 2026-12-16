@@ -33,16 +33,8 @@ func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvance(t *testing.T) {
 		p.decide(observeSparseEncounter(t, p, o))
 	}
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
-	d := p.decide(observeSparseEncounter(t, p, o))
-	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
-	if plan["advanceTo"] != nil {
-		t.Fatalf("advanced across the observed patrol path: %+v", plan)
-	}
-	if plan["frontierPull"] != fallbackGUID(patrol) || plan["phase"] != "pulling_frontier_blocker" {
-		t.Fatalf("want the patrol whose path blocks the advance chosen for a pull: %+v", plan)
-	}
-	// Its path passes within range of the anchor: ambush it there, with no
-	// firing points planned against where it happens to stand.
+	// Joel, DMW 15 Dec: patrols first. The patrol whose loop comes into shot
+	// range is ambushed before any advance is planned across its path.
 	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
 }
 
@@ -72,8 +64,11 @@ func expectPatrolAmbush(t *testing.T, p *fallbackPolicyTest, o *actionsv1.Encoun
 	if child == nil || child["targetGuid"] != patrol {
 		t.Fatalf("want a ranged pull of the patrol: %+v", d.Output["task"])
 	}
-	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(40) {
-		t.Fatalf("want the patrol ambushed from the anchor: %+v", child)
+	// Joel, DMW 15 Dec: fire when the patrol walks into shot range toward
+	// you. The 30 yd Shoot (minus a 3 yd margin) bounds the trigger, and only
+	// a closing patroller is shot (the old 40 yd trigger was beyond range).
+	if ambush, _ := child["ambush"].(map[string]any); ambush == nil || ambush["triggerYards"] != float64(27) || ambush["closing"] != true {
+		t.Fatalf("want the patrol ambushed from the anchor inside shot range as it closes: %+v", child)
 	}
 	return child
 }

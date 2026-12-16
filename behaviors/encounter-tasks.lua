@@ -755,6 +755,26 @@ local function fresh_position(npc,map,max_age)
     if not age or age>max_age then return end
     return position(npc,map)
 end
+-- Where an observed creature will be lead_ms from now, from its server path
+-- (trajectory: linearPath walked over durationMs, ageMs already elapsed).
+-- Nil without a known, moving path. Past the path's end: its destination.
+local function predict_position(npc,lead_ms)
+    local t=type(npc)=="table" and npc.trajectory
+    if type(t)~="table" or t.known~=true or t.stopped==true or t.linearPathKnown~=true or type(t.linearPath)~="table" or
+       #t.linearPath<2 or not number(t.durationMs) or t.durationMs<=0 then return end
+    local age=tonumber(t.ageMs or "0") or 0
+    local pts,total=t.linearPath,0
+    for i=2,#pts do total=total+math.sqrt((pts[i].x-pts[i-1].x)^2+(pts[i].y-pts[i-1].y)^2+(pts[i].z-pts[i-1].z)^2) end
+    local want=total*math.min(1,math.max(0,(age+lead_ms)/t.durationMs))
+    for i=2,#pts do
+        local a,b=pts[i-1],pts[i]
+        local seg=math.sqrt((b.x-a.x)^2+(b.y-a.y)^2+(b.z-a.z)^2)
+        if want<=seg and seg>0 then local f=want/seg;return {x=a.x+(b.x-a.x)*f,y=a.y+(b.y-a.y)*f,z=a.z+(b.z-a.z)*f},total/t.durationMs*1000 end
+        want=want-seg
+    end
+    local e=pts[#pts];return {x=e.x,y=e.y,z=e.z},total/t.durationMs*1000
+end
+M.predict_position=predict_position
 -- The ambush fires only for a rested party: every observed, present member
 -- alive, out of combat and topped up. Unobserved members stay unknown.
 local function ambush_unready(obs)
@@ -798,8 +818,30 @@ local function ambush_wait(task,obs,in_combat)
     a.distance=math.floor(d+.5)
     a.unready=ambush_unready(obs)
     if a.unready then return waiting("waiting_for_party_ready") end
-    if d>a.triggerYards then return waiting("waiting_for_patrol_in_range") end
-    if a.closing==true and a.approaching~=true then return waiting("waiting_for_patrol_closing") end
+    -- Joel, DMW 15 Dec: time the shot. With the patroller's server path known,
+    -- judge where it will be when the shot lands (cast time + lead), not where
+    -- it stands now: press the cast so it goes off with the patroller inside
+    -- range and walking in. Joel's 12 Shoots (captures, 15 Dec): the server
+    -- cast took 1.4-1.5 s against an observed 1.0 s castTimeMs, hence the
+    -- 500 ms lead; Ironbarks walk 2.78 yd/s.
+    local sp=(obs.spells or {})[tostring(task.spellId)]
+    local lead=(type(sp)=="table" and number(sp.castTimeMs) and sp.castTimeMs or 0)+(M.tuning.ambush_lead_ms or 500)
+    -- Plus the walk from where the tank waits to where it shoots.
+    local me=(obs.players or {})[obs.selfGuid]
+    local mp=me and position(me,obs.mapId)
+    local run=me and number(me.groundRunSpeed) and me.groundRunSpeed>0 and me.groundRunSpeed or 7
+    if mp and task.firingPoint then lead=lead+math.sqrt((mp.x-from.x)^2+(mp.y-from.y)^2)/run*1000 end
+    local hit,speed=predict_position(npc,lead)
+    if hit then
+        local dh=math.sqrt((hit.x-from.x)^2+(hit.y-from.y)^2+(hit.z-from.z)^2)
+        a.predicted=math.floor(dh+.5);a.speed=speed and math.floor(speed*10+.5)/10 or nil
+        if dh>a.triggerYards then return waiting("waiting_for_patrol_in_range") end
+        if a.closing==true and dh>=d-.05 then return waiting("waiting_for_patrol_closing") end
+    else
+        a.predicted,a.speed=nil,nil
+        if d>a.triggerYards then return waiting("waiting_for_patrol_in_range") end
+        if a.closing==true and a.approaching~=true then return waiting("waiting_for_patrol_closing") end
+    end
     for _,g in ipairs(a.avoidGuids) do
         local other=(obs.targets or {})[g]
         if alive(other) then
@@ -1998,6 +2040,7 @@ local function plan_unready(plan,obs)
     local who=ambush_unready(obs)
     if who then return who,"not_rested" end
 end
+local patrol_ambush
 local function choose_target(plan,obs)
     local T=M.plan_tuning
     if plan.targetGuid then
@@ -2007,6 +2050,22 @@ local function choose_target(plan,obs)
         return plan.targetGuid
     end
     local best,bestd
+    -- Joel, DMW 15 Dec: patrols first. A live patroller whose observed loop
+    -- comes into shot range of this anchor is ambushed before anything else:
+    -- with the patrols dead the standing packs are pulled at leisure, and no
+    -- standing pull is cut off by a patrol walking into it. Its own walk
+    -- decides when it is in range, wherever it is on the loop now.
+    if T.patrols_first~=false then
+        for g,npc in pairs(obs.targets or {}) do
+            local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+                npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
+            if p and patrol_ambush(plan,obs,g) then
+                local d=dist3(p,plan.anchor)
+                if not bestd or d<bestd then best,bestd=g,d end
+            end
+        end
+        if best then return best end
+    end
     for g,npc in pairs(obs.targets or {}) do
         local p=alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
             npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
@@ -2088,7 +2147,7 @@ end
 -- patrol_ambush_yards. The ranged pull holds until the patrol is that close
 -- and every other observed patroller is patrol_ambush_avoid_yards away, then
 -- steps into shot range, shoots and returns.
-local function patrol_ambush(plan,obs,target)
+function patrol_ambush(plan,obs,target)
     local T=M.plan_tuning;local b=state.patrols
     local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures
     local row=book and book[target]
@@ -2107,7 +2166,38 @@ local function patrol_ambush(plan,obs,target)
         if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
            #other.samples>=(T.patrol_min_samples or 3) then avoid[#avoid+1]=g end
     end
-    return {triggerYards=T.patrol_ambush_yards,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil}
+    -- Joel, DMW 15 Dec 19:45: wait where the patrol's loop comes into shot
+    -- range and fire as it walks toward you. The trigger was 40 yd with a
+    -- 30 yd Shoot, and fired on a patroller walking away: the server refused
+    -- the shot (code 47) and the pull never happened. Trigger inside the
+    -- learned shot's observed max range, and only while it closes.
+    local trigger=T.patrol_ambush_yards
+    local sp=(obs.spells or {})[tostring(plan.spellId)]
+    local maxr=type(sp)=="table" and number(sp.maxRange) and sp.maxRange
+    if maxr and maxr>(T.ambush_range_margin or 3)+1 then trigger=math.min(trigger,maxr-(T.ambush_range_margin or 3)) end
+    return {triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil}
+end
+-- Joel, DMW 15 Dec: "STOP MAKING RIGID ANCHORS ... I move dynamically."
+-- Where to shoot an ambushed patroller from: step from the anchor toward the
+-- nearest same-floor point of its observed loop until that point is
+-- ambush_stand_yards away, then the anchor itself as the fallback point. The
+-- walk out and back is the ranged pull's own navmesh-checked route.
+local function ambush_points(plan,obs,target,ambush)
+    local T=M.plan_tuning;local b=state.patrols
+    local row=type(b)=="table" and type(b.creatures)=="table" and b.creatures[target]
+    local stand=math.max(5,(ambush and ambush.triggerYards or 27)-(T.ambush_stand_margin or 5))
+    local best,bestd
+    for _,q in ipairs(type(row)=="table" and type(row.samples)=="table" and row.samples or {}) do
+        if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
+            local d=flat(q,plan.anchor)
+            if not bestd or d<bestd then best,bestd=q,d end
+        end
+    end
+    if not best or bestd<=stand+1 then return {{anchor=true}} end
+    local f=(bestd-stand)/bestd
+    local pt={x=plan.anchor.x+(best.x-plan.anchor.x)*f,y=plan.anchor.y+(best.y-plan.anchor.y)*f,z=plan.anchor.z}
+    if flat(pt,plan.anchor)>lane_yards()-1 then return {{anchor=true}} end
+    return {pt,{anchor=true}}
 end
 local function plan_frontier(plan,obs)
     local T=M.plan_tuning;local best,bestr,bestd,bp
@@ -2785,7 +2875,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 if ambush then
                     plan.pullSerial=(plan.pullSerial or 0)+1
                     plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards})
-                    plan.current={targetGuid=pg,pullId=plan.id.."-"..plan.pullSerial,points={{anchor=true}},zones={},ambush=ambush,index=1}
+                    plan.current={targetGuid=pg,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,pg,ambush),zones={},ambush=ambush,index=1}
                     plan.stage="planned"
                     return plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 end
@@ -2901,7 +2991,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if ambush then
             plan.pullSerial=(plan.pullSerial or 0)+1
             plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards})
-            cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points={{anchor=true}},zones={},ambush=ambush,index=1}
+            cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,target,ambush),zones={},ambush=ambush,index=1}
             plan.current=cur;plan.stage="planned"
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
@@ -3041,7 +3131,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             local ambush=patrol_ambush(plan,obs,target)
             if ambush then
                 plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards})
-                cur.ambush=ambush;cur.points={{anchor=true}};cur.zones={};cur.why=nil
+                cur.ambush=ambush;cur.points=ambush_points(plan,obs,target,ambush);cur.zones={};cur.why=nil
                 points,why2,zones=cur.points,nil,cur.zones
             end
         end
