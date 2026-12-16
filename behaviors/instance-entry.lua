@@ -163,6 +163,12 @@ function M.route_leg(task,op,r,waypoints)
     local guidance=r.guidanceStatus
     if guidance~=nil and guidance~="" and guidance~="complete_corridor" and guidance~="partial_corridor" or
        guidance=="partial_corridor" and r.goalReached==true then return nil,"route_guidance_inconsistent" end
+    -- Go stops a leg at a step a walking body cannot take (unwalkedEdge).
+    -- When that step is where the body stands, the leg is the start alone:
+    -- nothing to walk, and walking to it would replan the same leg forever.
+    if type(r.unwalkedEdge)=="table" and ((r.pointCount or 0)<2 or (r.pathLength or 0)<=0) then
+        return nil,"route_leg_starts_at_unwalked_edge"
+    end
     if not waypoints then return r end
     if r.visitId~=task.visitId or r.start.known~=true or r.start.mapKnown~=true or r.start.mapId~=task.mapId or
        r.endpoint.known~=true or r.endpoint.mapKnown~=true or r.endpoint.mapId~=task.mapId or
@@ -418,7 +424,13 @@ function on_event(task,event)
         task.lastLease={token=task.token,visitId=task.leaseVisit};task.token=nil;task.leaseVisit=nil
     elseif op.capability=="plan_route_leg" then
         local route,reason=M.route_leg(task,op,r,false)
-        if not route then task.error=reason;task.blocked=true;return end
+        if not route then
+            task.error=reason;task.blocked=true
+            -- The planner stopped at a step where the body stands: the same
+            -- refusal as a planner error, so go_to's floor retry applies.
+            if reason=="route_leg_starts_at_unwalked_edge" then task.blockedBy="plan_route_leg" end
+            return
+        end
         task.route=route;task.stage="travel"
     elseif op.capability=="travel_to" then
         if not result_bound(task,r) or r.motionUnconfirmed==true or task.kind=="go_to" and (r.moving==true or r.traveling==true) then
