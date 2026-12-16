@@ -319,7 +319,7 @@ func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
 	boss.LevelKnown, boss.Level = true, proto.Uint32(60)
 	// Observed walking a path 45-60 yd from the anchor at (10,10), samples
 	// patrol_sample_yards (4) apart.
-	for _, x := range []float32{55, 60, 65, 70, 65, 60, 55} {
+	for _, x := range []float32{55, 62, 70, 78, 86, 92, 86, 78, 70, 62, 55} {
 		boss.X, boss.Y = x, 10
 		p.decide(observeSparseEncounter(t, p, o))
 	}

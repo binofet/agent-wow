@@ -215,7 +215,55 @@ local RPC API for gameplay actions.`,
 				return errors.Join(err, runtime.Close())
 			}
 			cancelPlay() // Startup cancellation cannot affect the transferred connection.
-			defer func() { result = errors.Join(result, session.Close()) }()
+			// A self relog re-enters as this exact GUID, in this process, behind
+			// the same RPC listener. Spectator captures belong to the first visit.
+			guid := session.Snapshot().Character.GUID
+			enter := func(ctx context.Context, reauth bool) (relogBody, error) {
+				target, signed := realm, saved
+				if reauth {
+					lookup, cancel := context.WithTimeout(ctx, *timeout)
+					var err error
+					target, signed, err = characterTarget(lookup)
+					cancel()
+					if err != nil {
+						return relogBody{}, err
+					}
+				}
+				entry, cancel := context.WithCancel(ctx)
+				defer cancel()
+				next := modrt.New(registry, nil, logger)
+				entered, err := deps.play(entry, target, signed, strconv.FormatUint(guid, 10), logger, world.Options{
+					Modules: next, ModuleTimeout: moduleTimeout, EntryTimeout: *timeout,
+				})
+				if err != nil {
+					return relogBody{}, errors.Join(err, next.Close())
+				}
+				if got := entered.Snapshot().Character.GUID; got != guid {
+					return relogBody{}, errors.Join(fmt.Errorf("re-entered as GUID %d, not %d", got, guid), entered.Close())
+				}
+				realm, saved = target, signed
+				return relogBody{session: entered, runtime: next}, nil
+			}
+			attach := func(_ context.Context, next relogRuntime, capture modrt.PolicyCapture, restore bool) error {
+				manager, ok := next.(*modrt.Manager)
+				if !ok {
+					return errors.New("unexpected module runtime")
+				}
+				if record != nil {
+					manager.SetPolicyRecord(*record)
+				}
+				if act != nil {
+					manager.SetPolicyAct(*act)
+				}
+				options := capture.Options
+				if restore {
+					options.Restore = &behavior.SessionRestore{Checkpoint: capture.Checkpoint, FromSessionID: capture.SessionID}
+				}
+				// The policy lives as long as the command, as at startup.
+				return manager.StartObservedPolicyWithOptions(ctx, capture.Source, policy.Observation, options, policy.Context...)
+			}
+			served := newRelogSession(relogBody{session: session, runtime: runtime}, relogHooks{enter: enter, attach: attach}, logger)
+			defer func() { result = errors.Join(result, served.Close()) }()
 			if policy.File != "" {
 				if record != nil {
 					runtime.SetPolicyRecord(*record)
@@ -227,7 +275,7 @@ local RPC API for gameplay actions.`,
 					return err
 				}
 			}
-			return servePlay(ctx, listener, session, logger, policy.SourceBytes)
+			return servePlay(ctx, listener, served, logger, policy.SourceBytes)
 		},
 	}
 	command.Flags().DurationVar(&moduleTimeout, "module-timeout", 2*time.Minute, "Timeout for starting all enabled modules")
