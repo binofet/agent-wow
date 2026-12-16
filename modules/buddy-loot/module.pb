@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-±­
+«¯
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1330,7 +1330,7 @@ session_id (	R	sessionId
 map_id (RmapId
 x (Rx
 y (Ry
-z (Rz"–
+z (Rz"ã
 RouteLeg
 
 session_id (	R	sessionId
@@ -1347,7 +1347,13 @@ pointCount!
 planned_points
  (2'.warcraftbuddy.actions.v1.RouteLegPointRplannedPoints
 visit_id (RvisitId'
-guidance_status (	RguidanceStatus"©
+guidance_status (	RguidanceStatusK
+unwalked_edge (2&.warcraftbuddy.actions.v1.RouteLegEdgeRunwalkedEdge"ª
+RouteLegEdge;
+from (2'.warcraftbuddy.actions.v1.RouteLegPointRfrom7
+to (2'.warcraftbuddy.actions.v1.RouteLegPointRto
+rise (Rrise
+run (Rrun"©
 GroundLayersRequest
 
 session_id (	R	sessionId

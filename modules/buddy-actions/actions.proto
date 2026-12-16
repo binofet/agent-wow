@@ -330,6 +330,23 @@ message RouteLeg {
   // Geometry evidence: complete_corridor or partial_corridor; omitted is unknown.
   // Partial guidance never establishes GoalReached or physical arrival.
   string guidance_status = 12;
+  // Present when the planned route continues over a step a walking body
+  // cannot take (a near-vertical rise or drop the planner verified as a lip,
+  // for example one it expects a hop over). The leg then ends at the step's
+  // base, guidance_status is partial_corridor and goal_reached is false. Every
+  // returned segment is walkable: at most 2 yd, and any rise over 1 yd is a
+  // slope of at most 50 degrees. Geometry only: whether and how to cross the
+  // step stays the caller's decision.
+  RouteLegEdge unwalked_edge = 13;
+}
+
+// One planned segment a walking body cannot take. rise is to.z - from.z
+// (negative for a drop); run is the horizontal distance.
+message RouteLegEdge {
+  RouteLegPoint from = 1;
+  RouteLegPoint to = 2;
+  float rise = 3;
+  float run = 4;
 }
 // Read-only navmesh floor heights at caller-chosen points on the current map.
 // Geometry only: a floor here never proves a route, line of sight, safety or
