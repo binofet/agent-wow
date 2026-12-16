@@ -104,7 +104,7 @@ func TestClearAreaWithoutAPatrolIsUnchanged(t *testing.T) {
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
 	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
 	to, _ := plan["advanceTo"].(map[string]any)
-	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) < 48 || to["x"].(float64) > 50.01 || plan["patrols"] != nil {
+	if to == nil || plan["phase"] != "advancing_anchor" || to["x"].(float64) < 77 || to["x"].(float64) > 80 || plan["patrols"] != nil {
 		t.Fatalf("want the ordinary advance without a patrol: %+v", plan)
 	}
 }

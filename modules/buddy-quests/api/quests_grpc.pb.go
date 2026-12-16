@@ -36,6 +36,7 @@ const (
 	BuddyQuests_CompletedQuests_FullMethodName      = "/warcraftbuddy.quests.v1.BuddyQuests/CompletedQuests"
 	BuddyQuests_QueryQuestPoi_FullMethodName        = "/warcraftbuddy.quests.v1.BuddyQuests/QueryQuestPoi"
 	BuddyQuests_QuestPoi_FullMethodName             = "/warcraftbuddy.quests.v1.BuddyQuests/QuestPoi"
+	BuddyQuests_QueryGiverStatuses_FullMethodName   = "/warcraftbuddy.quests.v1.BuddyQuests/QueryGiverStatuses"
 	BuddyQuests_OnPacket_FullMethodName             = "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket"
 )
 
@@ -58,6 +59,7 @@ type BuddyQuestsClient interface {
 	CompletedQuests(ctx context.Context, in *CompletedQuestsRequest, opts ...grpc.CallOption) (*CompletedQuestsResponse, error)
 	QueryQuestPoi(ctx context.Context, in *QueryQuestPoiRequest, opts ...grpc.CallOption) (*QueryQuestPoiResult, error)
 	QuestPoi(ctx context.Context, in *QuestPoiRequest, opts ...grpc.CallOption) (*QuestPoiResponse, error)
+	QueryGiverStatuses(ctx context.Context, in *QueryGiverStatusesRequest, opts ...grpc.CallOption) (*QueryGiverStatusesResult, error)
 	OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
@@ -219,6 +221,16 @@ func (c *buddyQuestsClient) QuestPoi(ctx context.Context, in *QuestPoiRequest, o
 	return out, nil
 }
 
+func (c *buddyQuestsClient) QueryGiverStatuses(ctx context.Context, in *QueryGiverStatusesRequest, opts ...grpc.CallOption) (*QueryGiverStatusesResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(QueryGiverStatusesResult)
+	err := c.cc.Invoke(ctx, BuddyQuests_QueryGiverStatuses_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *buddyQuestsClient) OnPacket(ctx context.Context, in *v1.WorldPacket, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -248,6 +260,7 @@ type BuddyQuestsServer interface {
 	CompletedQuests(context.Context, *CompletedQuestsRequest) (*CompletedQuestsResponse, error)
 	QueryQuestPoi(context.Context, *QueryQuestPoiRequest) (*QueryQuestPoiResult, error)
 	QuestPoi(context.Context, *QuestPoiRequest) (*QuestPoiResponse, error)
+	QueryGiverStatuses(context.Context, *QueryGiverStatusesRequest) (*QueryGiverStatusesResult, error)
 	OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error)
 	mustEmbedUnimplementedBuddyQuestsServer()
 }
@@ -303,6 +316,9 @@ func (UnimplementedBuddyQuestsServer) QueryQuestPoi(context.Context, *QueryQuest
 }
 func (UnimplementedBuddyQuestsServer) QuestPoi(context.Context, *QuestPoiRequest) (*QuestPoiResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method QuestPoi not implemented")
+}
+func (UnimplementedBuddyQuestsServer) QueryGiverStatuses(context.Context, *QueryGiverStatusesRequest) (*QueryGiverStatusesResult, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method QueryGiverStatuses not implemented")
 }
 func (UnimplementedBuddyQuestsServer) OnPacket(context.Context, *v1.WorldPacket) (*emptypb.Empty, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method OnPacket not implemented")
@@ -598,6 +614,24 @@ func _BuddyQuests_QuestPoi_Handler(srv interface{}, ctx context.Context, dec fun
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BuddyQuests_QueryGiverStatuses_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QueryGiverStatusesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BuddyQuestsServer).QueryGiverStatuses(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BuddyQuests_QueryGiverStatuses_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BuddyQuestsServer).QueryGiverStatuses(ctx, req.(*QueryGiverStatusesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BuddyQuests_OnPacket_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(v1.WorldPacket)
 	if err := dec(in); err != nil {
@@ -682,6 +716,10 @@ var BuddyQuests_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "QuestPoi",
 			Handler:    _BuddyQuests_QuestPoi_Handler,
+		},
+		{
+			MethodName: "QueryGiverStatuses",
+			Handler:    _BuddyQuests_QueryGiverStatuses_Handler,
 		},
 		{
 			MethodName: "OnPacket",

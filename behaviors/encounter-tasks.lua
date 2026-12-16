@@ -577,7 +577,7 @@ end
 -- The observed patrol whose danger zone covers q, if any: guid, row, sample.
 -- level is the observer's level (aggro range is level relative).
 -- Recorded patrols an advance may route past after its hold expired
--- (plan.unseenPassed); set only while that advance is planned.
+-- (plan.patrolPassed); set only while that advance is planned.
 local patrol_skip
 local function patrol_hit(obs,q,level)
     local b=state.patrols
@@ -1928,7 +1928,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2691,7 +2691,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         plan.child=nil
         if plan.childKind=="advance" then
             local p=position(self,obs.mapId);local to=plan.advanceTo
-            plan.advanceTo=nil
+            local blocked=plan.advanceBlocked
+            plan.advanceTo=nil;plan.advanceRoute=nil;plan.advanceBlocked=nil
+            -- Stopped mid-walk by a newly observed creature or patrol zone on
+            -- the remaining route: the point reached was clear on a validated
+            -- route, so it is the new anchor, and an observed pullable
+            -- blocker is pulled from there next.
+            if blocked and p and flat(p,plan.anchor)>=T.min_advance_yards then
+                to={x=p.x,y=p.y,z=p.z}
+                plan_note(plan,{event="advance_stopped_mid_walk",stop=blocked.stop,blocker=blocked.blocker,at=to})
+                if blocked.stop=="aggro_range" and guid(blocked.blocker) and frontier_blocker(plan,obs,blocked.blocker) then
+                    plan.frontierPull=blocked.blocker
+                end
+            end
             if p and to and near(p,to,T.home_yards) then
                 -- An advance toward another floor that ends on this floor
                 -- (the route reaches no ramp) has not gained that floor: what
@@ -2712,7 +2724,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     for _,g in ipairs(plan.advanceGroup or {}) do frontier[g]=true end
                 end
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
-                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=nil
+                local fp=blocked and plan.frontierPull or nil
+                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=fp
                 remember_anchor(plan,to)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
@@ -3215,10 +3228,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- end the plan). The patrol is still out of sight, so the walk
             -- goes on past its recorded path; the mid-walk check stops it
             -- where the patrol shows up, and the frontier pull takes it.
-            plan.unseenPassed=plan.unseenPassed or {};plan.unseenPassed[blocker]=true
+            plan.patrolPassed=plan.patrolPassed or {};plan.patrolPassed[blocker]=true
             plan_note(plan,{event="patrol_hold_expired",towards=cur.targetGuid,blocker=blocker})
             plan.patrolWait=nil
-            patrol_skip=plan.unseenPassed
+            patrol_skip=plan.patrolPassed
             to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints)
             patrol_skip=nil
             plan_note(plan,{event="advance_route",towards=cur.targetGuid,pathLength=leg.pathLength,points=#leg.plannedPoints,
@@ -3226,6 +3239,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
+        -- The route walked, kept for the mid-walk check (plan_advance_watch).
+        local route={}
+        for _,q in ipairs(leg.plannedPoints) do
+            if #route<128 then route[#route+1]={x=q.x,y=q.y,z=q.z} end
+            if near(q,to,.05) then break end
+        end
+        plan.advanceRoute=route;plan.advanceBlocked=nil
         plan.current=nil
         plan.stage="gather";plan.advanceTo=to
         plan.serial=plan.serial+1;plan.child=plan.id.."-a"..plan.serial;plan.childKind="advance"
@@ -3589,9 +3609,50 @@ local function patrol_evade(obs,frame,in_combat,can_act)
     M.on_event({kind="command",value={task="go_to",id=id,mapId=obs.mapId,x=best.x,y=best.y,z=best.z,arrivalDistance=3}})
     state.evaded={id=id,patrolGuid=g,to={x=best.x,y=best.y,z=best.z}}
 end
+-- Grommash's review of 868: a 100 yd advance runs ~14 s. Each observation
+-- re-checks the route still ahead of the body against observed creatures'
+-- aggro and patrol zones; a newly blocked point cancels the walk where it is.
+local function plan_advance_watch(plan,obs)
+    if not plan or plan.childKind~="advance" or not plan.child or plan.advanceBlocked or type(plan.advanceRoute)~="table" then return end
+    if not (state.current and state.current.id==plan.child) then return end
+    local self=(obs.players or {})[obs.selfGuid]
+    local p=position(self,obs.mapId)
+    if not p then return end
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local route=plan.advanceRoute
+    local at,best=1,nil
+    for i,q in ipairs(route) do
+        local d=dist3(q,p)
+        if not best or d<best then at,best=i,d end
+    end
+    for i=at+1,#route do
+        local q=route[i]
+        local clear,g=advance_clear(obs,level,q)
+        local stop=not clear and "aggro_range" or nil
+        if clear then
+            -- A patrol this advance is walking past unseen (870) stays passed
+            -- while it is not observed; otherwise this check cancels the walk.
+            local skip
+            for pg in pairs(plan.patrolPassed or {}) do
+                if not (obs.targets or {})[pg] then skip=skip or {};skip[pg]=true end
+            end
+            patrol_skip=skip
+            local pg=patrol_hit(obs,q,level)
+            patrol_skip=nil
+            if pg then stop,g="patrol_path",pg end
+        end
+        if stop then
+            plan.advanceBlocked={stop=stop,blocker=g,index=i}
+            plan_note(plan,{event="advance_blocked_mid_walk",stop=stop,blocker=g,at={x=p.x,y=p.y,z=p.z}})
+            M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+            return
+        end
+    end
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_idle_clock(obs,frame,in_combat)
     plan_child_watchdog(plan_top(state.plan),frame)
+    plan_advance_watch(plan_top(state.plan),obs)
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
