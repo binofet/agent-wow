@@ -53,6 +53,11 @@ local function same_anchor(a,b)
 end
 -- Input must name the current stopped own pose, not arbitrary return XYZ.
 -- Preserve received versus client-written provenance without inventing a route.
+-- Moving flags set while the position has not changed for frozen_moving_ms.
+local function frozen_moving(self)
+    local age=type(self)=="table" and self.moving==true and tonumber(self.positionAgeMs)
+    return age and age>=(M.tuning.frozen_moving_ms or 5000) or false
+end
 local function witness_anchor(o,sequence)
     local self=(o.players or {})[o.selfGuid];local nav=o.navigation or {}
     local p=position(self,o.mapId)
@@ -174,9 +179,9 @@ local function request(v)
             -- short hop the route verifier refuses (a step it calls a ledge).
             local w=v.toward
             if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
-            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z}}
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z},unstick=v.unstick==true or nil}
         end
-        return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0}
+        return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0,unstick=v.unstick==true or nil}
     end
     if v.task=="use_owned_key" then
         if not state.observed or not key_task_id(v.id) or not guid(v.keyGuid) or not guid(v.objectGuid) or
@@ -264,7 +269,10 @@ local function floor_event(task,event)
         for i,col in ipairs(cols) do
             local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table" and type(col.point)=="table"
             for _,h in ipairs(ok and col.heights or {}) do
-                if number(h) and math.abs(h-from.z)<=1 then
+                -- Unsticking stale moving flags needs one real step, even
+                -- from floor: the column under the body is passed over.
+                local skip=i==1 and task.unstick and (task.floorSteps or 0)==0
+                if number(h) and math.abs(h-from.z)<=1 and not skip then
                     if i==1 then finish(task,"on_floor");return end
                     local d=math.sqrt((col.point.x-from.x)^2+(col.point.y-from.y)^2)
                     if not bestd or d<bestd then best,bestd={x=col.point.x,y=col.point.y,z=h},d end
@@ -578,6 +586,12 @@ function M.on_event(event)
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
+        local me=(o.players or {})[o.selfGuid]
+        local mp=frozen_moving(me) and position(me,o.mapId)
+        -- One yard ahead of a body stuck "moving" on stale flags: its unstick step.
+        state.observed.frozenAgeMs=mp and tonumber(me.positionAgeMs) or nil
+        local face=number(me and me.orientation) and me.orientation or 0
+        state.observed.frozenMoving=mp and {x=mp.x+math.cos(face),y=mp.y+math.sin(face),z=mp.z} or nil
         patrol_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
@@ -697,6 +711,28 @@ function M.on_event(event)
         else
             local plan,err=plan_request(v)
             if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
+            -- WORKAROUND pending Gazlowe's Go fix (known-problems row 14):
+            -- after an unanswered force speed change the client keeps the
+            -- body's own movement state "moving" with a frozen position and
+            -- no run speed, so it can never be witnessed. Take one straight
+            -- one-yard step (the survey is refused for such a body), then
+            -- replay this order once. At most one unstick per order: the
+            -- replayed order carries unstuck=true and, if still unwitnessed,
+            -- ends with its own reason. Every unstick is counted in
+            -- state.frozenUnsticks so the Go fault stays visible.
+            if err=="anchor_not_witnessed" and v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick"
+            elseif err=="anchor_not_witnessed" and state.observed and state.observed.frozenMoving and not state.current and not state.next and
+               key_task_id(v.id) and #v.id<=26 then
+                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=state.observed.frozenMoving}})
+                if state.next and state.next.id==v.id..".unstk" then
+                    local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
+                    state.next.after=again;state.inputError="unsticking_frozen_moving"
+                    local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
+                    u.count=(number(u.count) and u.count or 0)+1
+                    u.last={orderId=v.id,sequence=state.observed.sequence,positionAgeMs=state.observed.frozenAgeMs,moving=true}
+                    state.frozenUnsticks=u
+                end
+            end
         end
     elseif v.task=="cancel_plan" then
         local named=state.plan
@@ -1298,14 +1334,20 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
         local after=task.after
-        if type(after)=="table" and task.finishing=="on_floor" and (task.floorSteps or 0)>0 and not state.next then
+        if type(after)=="table" and (task.finishing=="on_floor" or task.unstick and task.finishing=="arrived") and (task.floorSteps or 0)>0 and not state.next then
             M.on_event({kind="command",value=after})
             if state.next and state.next.id==after.id then state.next.floorRetry=true end
         end
         return {status=state.last}
     end
     local p=position(self,obs.mapId)
-    if not p or self.positionInferred==true or self.moving==true then view.status=status(task,"waiting_for_stopped_body");return view end
+    -- DMW 15 Dec 20:30: the server sent the tank's own movement flags as
+    -- forward+falling (0x1001) after a jump; standing still, nothing ever
+    -- clears them, so "moving" with a frozen position is a stale flag, not
+    -- motion. A step is the only thing that ends it.
+    if not p or self.positionInferred==true or self.moving==true and not frozen_moving(self) then
+        view.status=status(task,"waiting_for_stopped_body");return view
+    end
     if task.floorStage=="observe" then
         local op=task.floorStepFrom
         local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
@@ -1351,7 +1393,8 @@ local function floor_step(task,obs,sequence,frame,can_act)
         -- short rise is the server's to resolve, so the goal height is the
         -- body's own, nudged toward the point by at most a yard.
         if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
-        a=encounter_movement.anchor_step(obs,sequence,goal,nil)
+        -- A body stuck "moving" on stale flags may step: that step clears them.
+        a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000})
         if not a then finish(task,"floor_step_unavailable");return view end
         view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
     end
@@ -1412,7 +1455,14 @@ end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
-    if not task then return {status=state.inputError and {phase=state.inputError} or state.last} end
+    if not task then
+        local st=state.inputError and {phase=state.inputError} or state.last
+        -- The frozen-moving unstick count rides on the idle status too.
+        if type(st)=="table" and type(state.frozenUnsticks)=="table" then
+            local c={};for k,x in pairs(st) do c[k]=x end;c.frozenUnsticks=state.frozenUnsticks.count;st=c
+        end
+        return {status=st}
+    end
     if destination_task(task.kind) then
         if task.kind=="go_to" then task.pausedForEncounter=pause_rally==true or nil end
         if task.holdId and task.deadline then
