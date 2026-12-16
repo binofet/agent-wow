@@ -362,23 +362,33 @@ func TestPatrolFirstKeepsOriginalReceivedPathEpochAndIdentity(t *testing.T) {
 	}
 }
 
+// A short received leg that the next decision must see as current, then as
+// expired. Lua measures a leg against its own clock from the observation's
+// capture, so the leg must outlast a slow first decision: 50 ms failed at
+// random under -race on shared CI runners (16 Dec). The speed is unchanged.
+const (
+	shortPatrolLegMs    = 1500
+	shortPatrolLegYards = .6
+	expiredPatrolLegMs  = shortPatrolLegMs + 100
+)
+
 func TestPatrolFirstRetainsKnownLocalRoamerAcrossWaypointPause(t *testing.T) {
 	p, o := patrolPullFixture(t)
 	patrol := fallbackGUID(fallbackNPC + 1)
 	n := o.Targets[patrol]
 	ordinaryPatrol(n)
-	n.Trajectory.DurationMs = 50
-	n.Trajectory.LinearPath[1].X = n.X - .02
-	n.Trajectory.DestinationX = n.X - .02
+	n.Trajectory.DurationMs = shortPatrolLegMs
+	n.Trajectory.LinearPath[1].X = n.X - shortPatrolLegYards
+	n.Trajectory.DestinationX = n.X - shortPatrolLegYards
 	first := p.decide(observeRanged(t, p, o, true))
 	if first.Output["nextPullGuid"] != patrol {
 		t.Fatal("fixture lacks observed local patrol priority", first.Output)
 	}
 	// A received 2.958s leg in the live run expired before the next 7–20s
 	// waypoint update. Scale time only: identity stays known, prediction expires.
-	time.Sleep(100 * time.Millisecond)
-	n.PositionAgeMs = proto.Uint64(100)
-	n.Trajectory.AgeMs = 100
+	time.Sleep(expiredPatrolLegMs * time.Millisecond)
+	n.PositionAgeMs = proto.Uint64(expiredPatrolLegMs)
+	n.Trajectory.AgeMs = expiredPatrolLegMs
 	d := p.decide(observeRanged(t, p, o, true))
 	plan, _ := d.Output["patrolPlan"].(map[string]any)
 	evidence, _ := plan["evidence"].(map[string]any)
@@ -388,7 +398,7 @@ func TestPatrolFirstRetainsKnownLocalRoamerAcrossWaypointPause(t *testing.T) {
 	if d.Output["action"] != nil || d.Output["actionRequestId"] != nil {
 		t.Fatal("historical roaming was treated as a current executable pose", d.Output)
 	}
-	if n.GetPositionAgeMs() != 100 || n.Trajectory.GetAgeMs() != 100 {
+	if n.GetPositionAgeMs() != expiredPatrolLegMs || n.Trajectory.GetAgeMs() != expiredPatrolLegMs {
 		t.Fatal("retaining patrol identity refreshed received facts")
 	}
 	// A newly received leg reacquires geometry without replaying a prior shot.
@@ -465,14 +475,14 @@ func TestPatrolFirstHistoricalRoamerCannotStartMeleeObjective(t *testing.T) {
 	patrol := fallbackGUID(fallbackNPC + 1)
 	n := o.Targets[patrol]
 	ordinaryPatrol(n)
-	n.Trajectory.DurationMs = 50
-	n.Trajectory.LinearPath[1].X, n.Trajectory.DestinationX = n.X-.02, n.X-.02
+	n.Trajectory.DurationMs = shortPatrolLegMs
+	n.Trajectory.LinearPath[1].X, n.Trajectory.DestinationX = n.X-shortPatrolLegYards, n.X-shortPatrolLegYards
 	first := p.decide(observeRanged(t, p, o, true))
 	if first.Output["nextPullGuid"] != patrol {
 		t.Fatal("fixture lacks observed roamer priority", first.Output)
 	}
-	time.Sleep(100 * time.Millisecond)
-	n.PositionAgeMs, n.Trajectory.AgeMs = proto.Uint64(100), 100
+	time.Sleep(expiredPatrolLegMs * time.Millisecond)
+	n.PositionAgeMs, n.Trajectory.AgeMs = proto.Uint64(expiredPatrolLegMs), expiredPatrolLegMs
 	d := p.decide(observeRanged(t, p, o, true))
 	plan := d.Output["patrolPlan"].(map[string]any)
 	if plan["evidence"].(map[string]any)["requiresCurrentObservation"] != true || d.Output["nextPullGuid"] != patrol {
