@@ -293,19 +293,16 @@ func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
 	self.MovementKnown, self.Moving, self.PositionAgeMs = true, true, 9000
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "frozen", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
-	everywhere := func(float64, float64) []any { return []any{float64(self.Z)} }
+	// The floor survey is refused for such a body (route_leg: moving position
+	// stale), so the step is straight ahead, with no survey.
 	var d behavior.Decision
-	for tick := 0; tick < 4; tick++ {
-		d = p.decide(observeSparseEncounter(t, p, o))
-		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "ground_layers" {
-			settleSurvey(t, p, d, everywhere)
-			break
-		}
-	}
 	var a map[string]any
 	for tick := 0; tick < 6 && (a == nil || a["capability"] != "move_body"); tick++ {
 		d = p.decide(observeSparseEncounter(t, p, o))
 		a, _ = d.Output["action"].(map[string]any)
+		if a != nil && a["capability"] == "ground_layers" {
+			t.Fatalf("surveyed a body whose survey is refused: %+v", d.Output)
+		}
 		if a != nil && a["capability"] == "movement_owner" {
 			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
 		}

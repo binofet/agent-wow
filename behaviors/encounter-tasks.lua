@@ -179,7 +179,7 @@ local function request(v)
             -- short hop the route verifier refuses (a step it calls a ledge).
             local w=v.toward
             if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
-            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z}}
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z},unstick=v.unstick==true or nil}
         end
         return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0,unstick=v.unstick==true or nil}
     end
@@ -586,7 +586,11 @@ function M.on_event(event)
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
-        state.observed.frozenMoving=frozen_moving((o.players or {})[o.selfGuid]) or nil
+        local me=(o.players or {})[o.selfGuid]
+        local mp=frozen_moving(me) and position(me,o.mapId)
+        -- One yard ahead of a body stuck "moving" on stale flags: its unstick step.
+        local face=number(me and me.orientation) and me.orientation or 0
+        state.observed.frozenMoving=mp and {x=mp.x+math.cos(face),y=mp.y+math.sin(face),z=mp.z} or nil
         patrol_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
@@ -710,7 +714,9 @@ function M.on_event(event)
             -- take the floor step that clears them, then replay this order.
             if err=="anchor_not_witnessed" and state.observed and state.observed.frozenMoving and not state.current and not state.next and
                key_task_id(v.id) and #v.id<=26 then
-                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true}})
+                -- The survey is refused for such a body (its position is
+                -- stale while "moving"): a straight one-yard step instead.
+                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=state.observed.frozenMoving}})
                 if state.next and state.next.id==v.id..".unstk" then state.next.after=v;state.inputError="unsticking_frozen_moving" end
             end
         end
@@ -1257,7 +1263,7 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
         local after=task.after
-        if type(after)=="table" and task.finishing=="on_floor" and (task.floorSteps or 0)>0 and not state.next then
+        if type(after)=="table" and (task.finishing=="on_floor" or task.unstick and task.finishing=="arrived") and (task.floorSteps or 0)>0 and not state.next then
             M.on_event({kind="command",value=after})
             if state.next and state.next.id==after.id then state.next.floorRetry=true end
         end
