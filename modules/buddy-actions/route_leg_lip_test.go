@@ -148,3 +148,24 @@ func TestRouteLegWalksTheHollowRimTheTankWalked(t *testing.T) {
 		t.Fatal("relaxed leg check refused the rim")
 	}
 }
+
+// One walking rule: the strict leg check and the walkable prefix agree on
+// every segment within the 2 yd length (Grommash, follow-up to 916).
+func TestStrictLegAndWalkablePrefixShareOneRule(t *testing.T) {
+	start := position{x: 0, y: 0, z: 0}
+	for _, run := range []float32{0.05, 0.1, 0.5, 1, 1.25, 1.5, 1.9} {
+		for _, rise := range []float32{-1.7, -1.6, -1.2, -0.5, 0, 0.5, 1, 1.116, 1.2, 1.25, 1.5, 1.6} {
+			b := position{x: run, z: rise}
+			if distance(start, b) > routeWalkStep {
+				continue
+			}
+			_, edge, _ := walkableRoutePrefix([]position{start, b})
+			// A second flat point keeps the leg's end away from its start.
+			goal := position{x: run + 1.5, z: rise}
+			_, strict := validRouteLeg([]position{start, b, goal}, start, goal)
+			if strict != (edge == nil) {
+				t.Fatalf("run %.2f rise %.3f: strict %v, prefix edge %v", run, rise, strict, edge != nil)
+			}
+		}
+	}
+}

@@ -125,7 +125,7 @@ func TestFollowLegRejectsUnprovenPlannerResultsAndOtherFailures(t *testing.T) {
 				case "gap":
 					path[5].x += 5
 				case "height":
-					path[5].z += 1.1
+					path[5].z += 1.5 // a steep lip over routeWalkLip
 				case "length":
 					end.y += 81
 					path = denseRouteLeg(from, end)
