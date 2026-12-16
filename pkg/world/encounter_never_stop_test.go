@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"fmt"
+	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	"regexp"
 	"strings"
@@ -320,5 +321,141 @@ func TestNeverStopInterceptLeavesAPatrolItCouldNotMeet(t *testing.T) {
 	}
 	if !strings.Contains(all, "intercept_timed_out") || len(subs) != 1 {
 		t.Fatalf("want one intercept of the patrol, timed out and not repeated: %v", subs)
+	}
+}
+
+// interceptRun starts a clear_area whose ladder intercepts the patrol paused
+// at (10,160), 150 yd from the tank at (10,10); setup may add creatures and
+// edit the source. It returns every decision's output, joined.
+func interceptRun(t *testing.T, edit func(string) string, setup func(p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse), decisions int, holdWalk bool) string {
+	t.Helper()
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	src = strings.Replace(src, "patrol_evade_yards=20,", "patrol_evade_yards=false,", 1)
+	if edit != nil {
+		src = edit(src)
+	}
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	if setup != nil {
+		setup(p, o)
+	}
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	var all string
+	type held struct {
+		id  uint64
+		cap any
+		req any
+	}
+	var pending []held
+	refuse := func(id uint64, capability, req any) {
+		if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+			Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": capability, "policy_request_id": req, "error": "test_refused"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < decisions; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		all += fmt.Sprint(d.Output)
+		cancelled := strings.Contains(all, "intercept_walk_cancelled")
+		if cancelled {
+			for _, h := range pending {
+				refuse(h.id, h.cap, h.req)
+			}
+			pending = nil
+		}
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark":
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		case !holdWalk:
+		case a["capability"] == "movement_owner" && cancelled:
+			mode, _ := a["mode"].(string)
+			owner, _ := a["owner"].(string)
+			tok := ""
+			if mode == "acquire" {
+				tok = "tok"
+			}
+			settleWaitOwnership(t, p, d, behavior.ActionConfirmed, mode, owner, tok)
+			o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+		default:
+			// The walk's reads are held (the walk runs) until its cancel,
+			// then refused so the cancelled walk can finish.
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cancelled {
+				refuse(id, a["capability"], d.Output["actionRequestId"])
+			} else {
+				pending = append(pending, held{id, a["capability"], d.Output["actionRequestId"]})
+			}
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+	return all
+}
+
+// Grommash, review of 928 (A): the walk out to the meet point is checked,
+// not only its end. A pack standing beside the straight way from the tank
+// to the patrol, within its danger radius, refuses that aim: no walk.
+func TestNeverStopInterceptWalkAvoidsAPackBesideTheWayOut(t *testing.T) {
+	if all := interceptRun(t, nil, nil, 12, false); !strings.Contains(all, "intercept_walk") {
+		t.Fatalf("control: want the walk out with nothing beside the way: %.600s", all)
+	}
+	pack := func(_ *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse) {
+		addFallbackTarget(o, 0xf130002cca000777, 0, 1000)
+		b := o.Targets[fallbackGUID(0xf130002cca000777)]
+		b.FactionTemplateHostileToSelf = proto.Bool(true)
+		b.LevelKnown, b.Level = true, proto.Uint32(60)
+		b.X, b.Y, b.Z = 22, 70, 10 // 12 yd beside the line x=10, far from both ends
+	}
+	// The straight way to the paused patrol passes the pack: refused. The
+	// patrol path's nearest point (30,10) is clear, and so is the way to it.
+	all := interceptRun(t, nil, pack, 12, false)
+	if strings.Contains(all, "to:map[x:10 y:138") || !strings.Contains(all, "to:map[x:30 y:10") {
+		t.Fatalf("want the walk to the clear meet point, not past the pack: %s", all[max(0, len(all)-1500):])
+	}
+}
+
+// Grommash, review of 928 (A): other patrols count, at their current
+// positions; the old avoid list left every observed patrol out. Here patrol B
+// is held by crowd control (not a target) but stands beside the way out.
+func TestNeverStopInterceptWalkAvoidsAnotherPatrolOnTheWay(t *testing.T) {
+	other := func(p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse) {
+		const b = 0xf130002cca000888
+		addFallbackTarget(o, b, 0, 1000)
+		q := o.Targets[fallbackGUID(b)]
+		q.FactionTemplateHostileToSelf = proto.Bool(true)
+		q.LevelKnown, q.Level = true, proto.Uint32(60)
+		q.Z = 10
+		walkPatrol(t, p, o, q, 60, patrolLoop()...) // a patrol in the book
+		q.X, q.Y = 18, 100                          // now 8 yd beside the way out
+		q.PositionRevision++
+		q.Protected = true
+	}
+	all := interceptRun(t, nil, other, 12, false)
+	if strings.Contains(all, "to:map[x:10 y:138") || !strings.Contains(all, "to:map[x:30 y:10") {
+		t.Fatalf("want the walk to the clear meet point, not past the other patrol: %s", all[max(0, len(all)-1500):])
+	}
+}
+
+// Grommash, review of 928 (B): the go-get bound holds while a meet walk is
+// still running: at ladder_go_get_ms the walk is cancelled and the step ends.
+func TestNeverStopInterceptBoundCancelsARunningWalk(t *testing.T) {
+	all := interceptRun(t, func(s string) string { return strings.Replace(s, "ladder_go_get_ms=45000,", "ladder_go_get_ms=60,", 1) }, nil, 80, true)
+	if !strings.Contains(all, "intercept_walk_cancelled") || !strings.Contains(all, "intercept_timed_out") {
+		t.Fatalf("want the running walk cancelled at the bound and the step timed out: cancelled=%v timedout=%v walks=%d %s", strings.Contains(all, "intercept_walk_cancelled"), strings.Contains(all, "intercept_timed_out"), strings.Count(all, "event:intercept_walk "), all[max(0, len(all)-600):])
 	}
 }
