@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"strings"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
@@ -418,6 +419,13 @@ func (s *Service) closeCastPressObservationsLocked(code uint32, p []byte) {
 			// not erase that positive fact or reopen a completed generic action.
 			if !op.view.ServerCastGo || s.supportOp == op && s.state.CastPending {
 				s.finishCastPressEffectLocked(op, "outcome_unconfirmed_no_retry")
+			} else if strings.HasPrefix(op.view.Phase, "waiting_") {
+				// A newer press already replaced this one, which is still
+				// waiting for its effect evidence (an overheal leaves no heal
+				// log). Its GO stays a positive fact; publish the end of the
+				// window as a final phase, or Lua's ledger keeps the press
+				// in flight for good (DMW 16 Dec: 256 such heals filled it).
+				s.finishCastPressEffectLocked(op, "server_cast_go_effect_unverified")
 			}
 		}
 	}
