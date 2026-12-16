@@ -351,3 +351,47 @@ func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
 		t.Fatalf("want the patrol skipped, not body pulled: %+v", plan["history"])
 	}
 }
+
+// DMW 16 Dec 00:02-00:07: the driver started plan after plan and each one
+// restarted dmw_illyanna, which ended boss_not_engaged every time; nothing
+// was pulled. Boss step attempts count per visit, so a later plan in the
+// same visit does not start the script again once its attempts are spent.
+func TestClearAreaBossScriptAttemptsSpanPlans(t *testing.T) {
+	p, o, _ := illyannaClear(t) // attempt 1, plan "clear"
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "clear"})
+	p.decide(observeSparseEncounter(t, p, o))
+	started := func(id string) bool {
+		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": id, "spellId": 3018, "settleMs": 0})
+		plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		step, _ := plan["boss"].(map[string]any)
+		ok := step != nil && step["kind"] == "boss_script"
+		waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": id})
+		p.decide(observeSparseEncounter(t, p, o))
+		return ok
+	}
+	if !started("clear2") {
+		t.Fatal("want the second attempt in a second plan")
+	}
+	if started("clear3") {
+		t.Fatal("want no third start of the boss script in the same visit")
+	}
+}
+
+// excludeEntries also leaves out a registered boss script.
+func TestClearAreaExcludedBossScriptIsNotStarted(t *testing.T) {
+	p, o := newFallbackPolicyTest(t, ""), leaderPlanObservation()
+	o.MapId = proto.Uint32(429)
+	for _, pl := range o.Players {
+		pl.MapId = proto.Uint32(429)
+		pl.X, pl.Y, pl.Z = 90, 500, 28.6
+	}
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.MapId, boss.Entry = proto.Uint32(429), 11488
+	boss.X, boss.Y, boss.Z = 80, 530, 28.6
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "excludeEntries": []any{11488}})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if step, _ := plan["boss"].(map[string]any); step != nil {
+		t.Fatalf("want no boss step for an excluded entry: %+v", plan)
+	}
+}
