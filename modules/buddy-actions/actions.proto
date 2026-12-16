@@ -829,8 +829,8 @@ message State {
   uint64 last_movement_accepted_monotonic_ms = 136;
 }
 
-// One refusal, repeated: count and last_seen advance while the method, code
-// and reason stay the same; a different refusal starts a new record.
+// One refusal, repeated: count and last_seen advance while the method, code,
+// reason and binding stay the same; a different refusal starts a new record.
 message MovementRefusal {
   string method = 1;
   string code = 2;

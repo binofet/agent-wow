@@ -7167,8 +7167,8 @@ func (x *State) GetLastMovementAcceptedMonotonicMs() uint64 {
 	return 0
 }
 
-// One refusal, repeated: count and last_seen advance while the method, code
-// and reason stay the same; a different refusal starts a new record.
+// One refusal, repeated: count and last_seen advance while the method, code,
+// reason and binding stay the same; a different refusal starts a new record.
 type MovementRefusal struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	Method string                 `protobuf:"bytes,1,opt,name=method,proto3" json:"method,omitempty"`

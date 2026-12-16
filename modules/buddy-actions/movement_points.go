@@ -62,9 +62,10 @@ func (s *Service) setMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 	}
 	// Clearing data grants no movement; source reload may occur after its lease expires.
 	if s.closed || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || r.MapId != s.encounterVisit.mapID {
-		// Name the failed binding: the same text alone hid a 9-minute wedge
-		// (DMW 2026-12-16 02:13:54, tank guid 91).
-		return nil, status.Error(codes.FailedPrecondition, movementPointsBindingRefusal+": "+s.movementPointsRefusalLocked(ctx, r, hasInput))
+		// The wire text is unchanged (Lua matches it exactly); the failed
+		// binding goes to State.last_movement_refusal only. The same text
+		// alone hid a 15-minute wedge (DMW 2026-12-16 02:13:54, tank guid 91).
+		return nil, bindingRefusal{status.New(codes.FailedPrecondition, movementPointsBindingRefusal), s.movementPointsRefusalLocked(ctx, r, hasInput)}
 	}
 	w, err := s.readWorldSnapshot(ctx)
 	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.GetSelf().GetMapId() != r.MapId || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) {
