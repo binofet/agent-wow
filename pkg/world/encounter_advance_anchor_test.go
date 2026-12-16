@@ -483,3 +483,30 @@ func noExplorePolicy(t *testing.T) *fallbackPolicyTest {
 	t.Cleanup(host.Close)
 	return &fallbackPolicyTest{t: t, host: host}
 }
+
+// DMW 16 Dec 05:04-05:07: a refused explore goal went into frontierSkipped,
+// which reads as a creature skipped for now. An explore goal stays out of it.
+func TestLeaderPlanRefusedExploreIsNotASkippedCreature(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+	d = p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "plan_route_leg" {
+		t.Fatalf("fixture: want the explore route read: %+v", d.Output)
+	}
+	rangedReadReceipt(t, p, d, nil, behavior.ActionFailed)
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if !planHistoryHas(plan, "advance_skipped", "") {
+		t.Fatalf("fixture: want the refused explore skipped: %+v", plan)
+	}
+	// advance_skipped marks frontierSkipped[towards]; an explore goal has none.
+	for _, h := range plan["history"].([]any) {
+		if e := h.(map[string]any); e["event"] == "advance_skipped" && e["towards"] != nil {
+			t.Fatalf("a refused explore goal was skipped as a creature: %+v", e)
+		}
+	}
+}

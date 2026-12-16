@@ -3260,6 +3260,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}
             plan.advanceToward=toward;plan.advanceGroup=group;plan.advanceOtherFloor=other
+            -- An explore goal is not a creature: a refused one is in
+            -- exploreTried, never in frontierSkipped (that turned on the
+            -- walk back to a known anchor, and the plan ping-ponged between
+            -- two anchors, DMW 16 Dec 05:04-05:07).
+            if plan.explores and toward=="explore:"..plan.explores then plan.advanceToward=nil end
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
