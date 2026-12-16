@@ -5,10 +5,19 @@ local M={tuning={searchRange=12,maxHeight=1.5,openRange=3.75,responseTimeoutMs=2
  reserveQuestSlots=1,resumeMinFreeSlots=1,gatherSearchRange=12,gatherOpenRange=4.5,gatherPreferNearest=true,
  approachGiveUpMs=10000,approachProgressYards=1,bodyRefusalPauseMs=5000}}
 local state={seen={},paused={},sequence=0}
--- Refusals about the body itself (buddy-actions target_movement.go and
--- movement_points.go): every corpse would be refused alike.
-local BODY_REFUSALS={client_control_lost=true,client_control_restoring=true,
- ["current authenticated body, map and visit required"]=true}
+-- Refusals about the body itself, exactly as buddy-actions writes them
+-- (target_movement.go ApproachTarget admission, movement_points.go). The
+-- runtime reports them as phase admission_rejected with grpc_message set to
+-- the status message (policy_spell.go policyDispatchError). Every corpse
+-- would be refused alike; the policy sandbox has no string library, so the
+-- whole message is matched.
+local BODY_REFUSALS={}
+for _,m in ipairs({"current connected body required","current observed visit and its Lua writer required",
+ "current authenticated body, map and visit required"}) do BODY_REFUSALS[m]=true end
+for _,r in ipairs({"client_control_lost","client_control_restoring","own_position_changed_while_moving",
+ "earlier_motion_unconfirmed","unsupported_movement_state","self_defense_character_unknown_or_dead","player_identity_mismatch"}) do
+ BODY_REFUSALS["current controllable own ground position required: "..r]=true
+end
 local observed
 local function id(value)return type(value)=="string" and value~="" and value~="0" end
 local function finite(value)local n=tonumber(value);return n and n==n and n-n==0 and n end
@@ -195,10 +204,10 @@ function M.on_event(event)
   -- instead of giving each corpse up in turn.
   local p,outcome=event.receipt.payload,event.receipt.outcome
   if outcome=="not_dispatched" or outcome=="failed" then
-   for _,k in ipairs({"phase","reason","detail","grpc_message","error"}) do
-    if BODY_REFUSALS[p[k]] then state.pauseRequested=true end
-   end
-   if state.approach and id(p.target_guid) and p.target_guid==state.approach.guid then
+   if p.phase=="admission_rejected" and BODY_REFUSALS[p.grpc_message] then
+    -- Not the corpse's fault: pause, and keep the corpse for afterwards.
+    state.pauseRequested=true;state.approach=nil
+   elseif state.approach and id(p.target_guid) and p.target_guid==state.approach.guid then
     state.seen[p.target_guid]=true;state.approach=nil
    end
   end

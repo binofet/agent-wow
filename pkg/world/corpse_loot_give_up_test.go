@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -62,23 +63,36 @@ return {on_event=function() end,export_state=function() return {version=1,data={
   loot=(function()`+"\n"+string(raw)+"\n"+`end)()
   seq,now=0,1000
   o=tick(0,1000)
-  loot.on_event({receipt={outcome="not_dispatched",payload={capability="approach_target",target_guid="c1",
-    phase="admission_rejected",reason="client_control_lost"}}})
+  -- Go's real payload shape (policy_spell.go policyDispatchError).
+  loot.on_event({receipt={outcome="not_dispatched",payload={capability="approach_target",target_guid="c1",self_guid="6",
+    visit_id="1",transport_written=false,effect_observed=false,detail="",phase="admission_rejected",grpc_status="FailedPrecondition",
+    grpc_message="current controllable own ground position required: client_control_lost"}}})
   o=tick(0,500)
   if o.phase~="loot_paused_body_refused" or o.corpseGuid~=nil or o.action~=nil then return {ok=false,why="body refusal: "..tostring(o.phase)} end
   o=tick(0,2000)
   if o.phase~="loot_paused_body_refused" then return {ok=false,why="pause too short: "..tostring(o.phase)} end
-  -- c1 itself was given up; a second corpse is approached once the pause ends.
-  loot.on_event({kind="corpse_loot_observation",sequence=seq+1,value={sessionId="s",selfGuid="6",
-    self={present=true,aliveKnown=true,alive=true,unitFlagsKnown=true,unitFlags=0,mapKnown=true,mapId=429},
-    actions={position={known=true,mapKnown=true,mapId=429,x=0,y=0,z=0,revision="9"}},
-    inventoryKnown=true,generalFreeSlots=10,inventoryRevision="1",
-    corpses={{guid="c2",present=true,mapKnown=true,mapId=429,aliveKnown=true,alive=false,healthKnown=true,health=0,
-      dynamicFlags=1,positionKnown=true,x=8,y=0,z=0,positionRevision="1"}}}})
-  seq=seq+1;now=now+3000
-  o=step(seq,now)
-  return {ok=o.phase=="approach_corpse" and o.corpseGuid=="c2",why="after pause: "..tostring(o.phase)}
+  -- The body refusal kept c1: it is approached again once the pause ends.
+  o=tick(0,3000)
+  return {ok=o.phase=="approach_corpse" and o.corpseGuid=="c1",why="after pause: "..tostring(o.phase).." "..tostring(o.corpseGuid)}
 end}`
+	// The body refusals are matched by their whole message (no string library
+	// in the sandbox): they must still be the module's exact messages.
+	goSource := ""
+	for _, f := range []string{"target_movement.go", "assist.go", "movement_points.go"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", "modules", "buddy-actions", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		goSource += string(b)
+	}
+	for _, m := range []string{`"current controllable own ground position required: "`, `"current connected body required"`,
+		`"current observed visit and its Lua writer required"`, `"current authenticated body, map and visit required"`,
+		`"client_control_lost"`, `"client_control_restoring"`, `"own_position_changed_while_moving"`, `"earlier_motion_unconfirmed"`,
+		`"unsupported_movement_state"`, `"self_defense_character_unknown_or_dead"`, `"player_identity_mismatch"`} {
+		if !strings.Contains(goSource, m) || !strings.Contains(string(raw), strings.Trim(strings.TrimSuffix(m, `: "`), `"`)) {
+			t.Fatalf("body refusal %s is not in both buddy-actions and corpse-loot.lua", m)
+		}
+	}
 	host, err := behavior.NewSession(context.Background(), "corpse-loot-test", source)
 	if err != nil {
 		t.Fatal(err)
