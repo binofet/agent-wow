@@ -192,3 +192,34 @@ func TestDrinkIdentityComesFromCurrentPositiveSelfAura(t *testing.T) {
 		})
 	}
 }
+
+// DMW 15 Dec 21:15: Arlen's last consumable receipt was a Greater Intellect
+// elixir (the elixir route reports kind "drink"); its hour-long aura read as
+// an active drink and she never drank. A long aura is not a drink.
+func TestElixirReceiptDoesNotPassForAnActiveDrink(t *testing.T) {
+	view, obs := consumablePolicyFixture()
+	set := view["consumableContext"].(map[string]any)["selfAuras"].(map[string]any)
+	host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	set["targetGuid"] = "6"
+	view["lastConsumableUse"] = map[string]any{"requestId": "consume_6_guardian_1", "kind": "drink", "spellId": 11396, "inventoryConfirmed": true, "auraObserved": true}
+	for _, tc := range []struct {
+		name      string
+		remaining int
+		drink     bool
+	}{
+		{"hour-long elixir aura", 1865433, true},
+		{"drink-length aura", 12000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set["auras"] = []any{map[string]any{"spellId": 11396, "casterGuid": "6", "positive": true, "durationKnown": true, "remainingMs": tc.remaining}}
+			out, err := host.Decide(context.Background(), map[string]any{"inventory": view, "encounter": obs, "requested": "drink"})
+			if err != nil || (out.Output["choice"] != nil) != tc.drink {
+				t.Fatal("wrong drink choice", out.Output, err)
+			}
+		})
+	}
+}
