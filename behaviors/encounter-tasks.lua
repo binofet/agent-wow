@@ -432,6 +432,20 @@ local function ranged_read_event(task,event)
            not alive(p) or not position(p,o.mapId) or p.positionInferred==true or p.movementKnown~=true or
            (o.navigation or {}).motionUnconfirmed==true then clear_ranged_route(task) end
     end
+    local so,sr=task.sightRead,event.receipt
+    if so and sr and (sr.payload or {}).policy_request_id==so.id and (sr.payload or {}).capability=="line_of_sight" then
+        if sr.outcome=="confirmed" or sr.outcome=="failed" or sr.outcome=="not_dispatched" or sr.outcome=="unknown" or sr.outcome=="settled_unverified" then
+            task.sightRead=nil
+            local res=sr.outcome=="confirmed" and type((sr.payload or {}).result)=="table" and sr.payload.result.results
+            local row=type(res)=="table" and res[1]
+            local clear=type(row)=="table" and row.clear
+            if task.ambush then
+                -- An unreadable sight counts as clear: the server decides.
+                task.ambush.sight={to=so.to,at=so.at,clear=clear~=false}
+            end
+        end
+        return
+    end
     local op,r=task.routeRead,event.receipt
     if not op or not r or (r.payload or {}).policy_request_id~=op.id or (r.payload or {}).capability~=op.capability then return end
     op.receipt=r
@@ -1129,7 +1143,7 @@ local function party_down_or_fighting(obs)
         end
     end
 end
-local function ambush_wait(task,obs,in_combat)
+local function ambush_wait(task,obs,in_combat,frame,can_act)
     local a=task.ambush
     if in_combat then finish(task,"combat_before_ambush");return end
     local npc=(obs.targets or {})[task.targetGuid]
@@ -1204,7 +1218,31 @@ local function ambush_wait(task,obs,in_combat)
             end
         end
     end
-    a.blockedBy=nil;a.fired=true
+    a.blockedBy=nil
+    -- Grommash, review of 925: firing on distance and closing alone still
+    -- met cover (SPELL_FAILED_LINE_OF_SIGHT, 47). Before the press, read
+    -- line of sight from the firing point (eye height) to where the shot
+    -- lands; fire only on a clear reading for this hit point, re-read at
+    -- most every ambush_sight_ms. A read that cannot run keeps the old
+    -- behaviour: the server still decides the shot.
+    local PT=M.plan_tuning or {}
+    local aim=hit or p
+    local now=frame and frame.clock and tonumber(frame.clock.monotonicMs)
+    if M.tuning.ambush_sight~=false and now then
+        local sight=a.sight
+        local fresh=type(sight)=="table" and number(sight.at) and now-sight.at<=(M.tuning.ambush_sight_ms or 1500) and
+            type(sight.to)=="table" and (sight.to.x-aim.x)^2+(sight.to.y-aim.y)^2<=(M.tuning.ambush_sight_yards or 3)^2
+        if not (fresh and sight.clear~=false) then
+            if task.sightRead then return waiting("checking_patrol_sight") end
+            if fresh and sight.clear==false then return waiting("waiting_for_patrol_in_sight") end
+            local pair={from={x=from.x,y=from.y,z=from.z+(PT.eye_yards or 1.7)},to={x=aim.x,y=aim.y,z=aim.z+(PT.target_sight_yards or 1.5)}}
+            local view=waiting("checking_patrol_sight")
+            view.sightQuery={to={x=aim.x,y=aim.y,z=aim.z},at=now}
+            view.action=can_act and {capability="line_of_sight",sessionId=task.sessionId,selfGuid=task.selfGuid,visitId=task.visitId,mapId=task.mapId,pairs={pair}} or nil
+            return view
+        end
+    end
+    a.fired=true
 end
 
 -- Generic learned shot, once. GO starts withdrawal; contact/effect are separate
@@ -1964,7 +2002,7 @@ local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
         if view then return view end
     end
     if task.kind=="ranged_pull" and task.ambush and task.ambush.fired~=true and not task.finishing then
-        local view=ambush_wait(task,obs,in_combat)
+        local view=ambush_wait(task,obs,in_combat,frame,can_act)
         if view then return view end
     end
     if task.kind=="ranged_pull" and not task.finishing then
@@ -4295,6 +4333,12 @@ function M.commit(view,chosen)
             columns=ps.fields.points and #ps.fields.points or nil,pairs=ps.fields.pairs and #ps.fields.pairs or nil}
         plan.pendingSignal=nil
         return plan.signal.requestId
+    end
+    if view and view.task and view.task.kind=="ranged_pull" and view.sightQuery and chosen and chosen==view.action then
+        local task=view.task;task.sightSerial=(task.sightSerial or 0)+1
+        local op=view.sightQuery;op.id="sight:"..task.id..":"..task.sightSerial
+        task.sightRead=op
+        return op.id
     end
     if view and view.task and view.task.kind=="ranged_pull" and view.routeQuery and chosen and chosen==view.action then
         local task=view.task;task.routeSerial=(task.routeSerial or 0)+1
