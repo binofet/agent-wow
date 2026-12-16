@@ -165,23 +165,14 @@ func encounterPlayersAttacker(s *Service, f *fakeSession) {
 	s.applySpellbookLocked(map[uint32]bool{2050: true, 585: true})
 }
 
-// Questing and the open world: an enemy-faction player attacking us is not a
-// target. No body starts or answers world PvP (Khadgar, review of 947).
-func TestEncounterPlayersAdmitsNoEnemyPlayerOffABattlegroundMap(t *testing.T) {
+// The open world too: an enemy-faction player attacking us is fought by the
+// same session (Joel, 16 Dec: "This is a PvP server. They are the enemy.").
+func TestEncounterPlayersFightsAnEnemyPlayerInTheOpenWorld(t *testing.T) {
 	s, f := encounterPlayersFixture(t, 0) // Eastern Kingdoms
 	encounterPlayersAttacker(s, f)
-	view, e := s.EncounterObservation(context.Background(), &emptypb.Empty{})
-	if e != nil || view.HostilePlayers["5"] == nil {
-		t.Fatal("fixture: the enemy is not observed", e, view.GetHostilePlayers())
-	}
-	with := encounterPlayersDecide(t, encounterPlayersSession(t, s.sessionID, true), s)
-	without := encounterPlayersDecide(t, encounterPlayersSession(t, s.sessionID, false), s)
-	a, _ := json.Marshal(with)
-	b, _ := json.Marshal(without)
-	if string(a) != string(b) {
-		t.Fatalf("an open-world enemy player changed the decision:\nwith    %s\nwithout %s", a, b)
-	}
-	if action, _ := with["action"].(map[string]any); action != nil && action["targetGuid"] == "5" {
-		t.Fatal("an open-world enemy player was fought", with)
+	out := encounterPlayersDecide(t, encounterPlayersSession(t, s.sessionID, true), s)
+	action, _ := out["action"].(map[string]any)
+	if action["capability"] != "offense" || action["targetGuid"] != "5" || action["spellId"] != float64(585) {
+		t.Fatal("the open-world enemy player was not fought", out)
 	}
 }
