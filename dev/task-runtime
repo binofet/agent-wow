@@ -636,11 +636,6 @@ class Runner:
         if reward_policy is None and self.source.resolve() == (ROOT / 'behaviors/expedition.lua').resolve():
             reward_policy = ROOT / 'behaviors/quest-rewards.lua'
         self.reward_policy = Path(reward_policy) if reward_policy is not None else None
-        # The battleground policy shares the encounter healing chooser: compose
-        # healing.lua as encounter_healing exactly as the encounter bundle does,
-        # so behaviors/battleground.lua reads the same shared library.
-        if healing_policy is None and self.source.resolve() == (ROOT / 'behaviors/battleground.lua').resolve():
-            healing_policy = ROOT / 'behaviors/healing.lua'
         self.healing_policy = Path(healing_policy) if healing_policy is not None else None
         require(type(rpc_timeout) in (int, float) and math.isfinite(rpc_timeout) and .1 <= rpc_timeout <= 40,
                 'rpc_timeout_bounds_required')
@@ -894,10 +889,7 @@ class Runner:
 
     def evaluate(self, value):
         error = ''
-        # The class bundle needs the session budget to load (expedition and the
-        # battleground both compose it).
-        battleground = self.source.resolve() == (ROOT / 'behaviors/battleground.lua').resolve()
-        options = {"default_execution_profile": "session"} if self.reward_policy is not None or battleground else {}
+        options = {"default_execution_profile": "session"} if self.reward_policy is not None else {}
         try:
             code = ('local tasks=(function()\n' + read_file(self.library, self.source_bytes).decode() + '\nend)()\n'
                     + read_file(self.source, self.source_bytes).decode())
@@ -907,14 +899,6 @@ class Runner:
             if self.healing_policy is not None:
                 healing_src = read_file(self.healing_policy, self.source_bytes).decode()
                 code = 'local encounter_healing=(function()\n' + healing_src + '\nend)()\n' + code
-            if battleground:
-                # The battleground fights with the dungeon party's own class
-                # combat: the class modules and registry, the shared spell
-                # scorer and the shared buff chooser, composed under the names
-                # the encounter bundle gives them.
-                shared = ''.join('local %s=(function()\n%s\nend)()\n' % (name, read_file(ROOT / 'behaviors' / path, self.source_bytes).decode())
-                                 for name, path in (('encounter_spells', 'encounter-spells.lua'), ('encounter_buffs', 'buffs.lua')))
-                code = class_bundle_source(ROOT/'behaviors') + shared + code
             require(0 < len(code.encode()) <= self.source_bytes, 'combined_source_size_bound')
             revision = hashlib.sha256(code.encode()).hexdigest()
             # Input-dependent failure does not revoke a source that already
