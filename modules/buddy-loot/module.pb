@@ -1057,7 +1057,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-Ô³
+Þ¹
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1390,12 +1390,13 @@ session_id (	R	sessionId
 points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints
 radius (Rradius
 
-floor_band (R	floorBand"Ë
+floor_band (R	floorBand"é
 NearestWalkableColumn=
 point (2'.warcraftbuddy.actions.v1.RouteLegPointRpointA
 nearest (2'.warcraftbuddy.actions.v1.RouteLegPointRnearest
 distance (Rdistance
-error (	Rerror"Ò
+error (	Rerror
+	truncated (R	truncated"Ò
 NearestWalkableResponse
 
 session_id (	R	sessionId
@@ -2028,7 +2029,7 @@ session_id (	R	sessionId
 threat (2(.warcraftbuddy.actions.v1.SelfManaThreatRthreat?
 spells (2'.warcraftbuddy.actions.v1.SelfManaSpellRspells
 
-host_owned (R	hostOwned"ó
+host_owned (R	hostOwned"Ó
 EncounterObservationResponse
 
 session_id (	R	sessionId
@@ -2077,7 +2078,8 @@ flightpath# (27.warcraftbuddy.actions.v1.FlightpathObservationResponseR
 flightpath|
 creature_templates$ (2M.warcraftbuddy.actions.v1.EncounterObservationResponse.CreatureTemplatesEntryRcreatureTemplatess
 hostile_players% (2J.warcraftbuddy.actions.v1.EncounterObservationResponse.HostilePlayersEntryRhostilePlayers:
-pet& (2(.warcraftbuddy.actions.v1.PetObservationRpete
+pet& (2(.warcraftbuddy.actions.v1.PetObservationRpet^
+self_movement_health' (2,.warcraftbuddy.actions.v1.SelfMovementHealthRselfMovementHealthe
 PlayersEntry
 key (	Rkey?
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8g
@@ -2098,7 +2100,31 @@ flightpath|
 value (2).warcraftbuddy.actions.v1.EncounterPlayerRvalue:8B	
 _map_idB
 _host_ownedB
-_host_requested"Ñ
+_host_requested"‘
+SelfMovementHealth
+known (RknownL
+held_orders (2+.warcraftbuddy.actions.v1.HeldMovementOrderR
+heldOrders
+
+ack_source (	R	ackSource
+ack_resyncs (R
+ackResyncs!
+ack_releases (RackReleases&
+own_flags_known (RownFlagsKnown
+	own_flags (RownFlags(
+own_frame_source (	RownFrameSource
+own_falling	 (R
+ownFalling$
+own_falling_ms
+ (RownFallingMs-
+knockback_unlanded (RknockbackUnlanded,
+server_flags_known (RserverFlagsKnown!
+server_flags (RserverFlags"v
+HeldMovementOrder
+kind (	Rkind
+pending (Rpending
+held_ms (RheldMs
+released (Rreleased"Ñ
 PetObservation
 known (Rknown
 pet_guid (RpetGuid
