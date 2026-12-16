@@ -1388,7 +1388,7 @@ local function ranged_pull_step(task,obs,frame,can_act)
         end
         if not r or r.serverCastGo~=true then
             if not task.firingPoint then finish(task,"pull_cast_without_observed_go");return end
-            task.shotRefused=task.shotRefused or {outcome=r and r.outcome,phase=r and r.phase,error=r and r.error}
+            task.shotRefused=task.shotRefused or {outcome=r and r.outcome,phase=r and r.phase,error=r and r.error,serverFailure=r and r.serverFailure}
         end
         if not task.returning then clear_ranged_route(task);task.routeRequired=nil;task.returning=true end
         return
@@ -2302,7 +2302,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- A target skipped for a body_pull_reasons reason is body pulled; each
     -- boss step is tried at most boss_step_attempts times per visit.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
-    boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
+    boss_stop_yards=5,boss_step_attempts=2,refused_shot_limit=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
     body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,boss_unseen_ms=20000,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
@@ -3347,6 +3347,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 if type(state.idle)=="table" then state.idle.since=now end
             else
                 cur.index=cur.index+1;plan.stage="pull"
+                -- Khadgar, DMW 16 Dec 11:20: a treant's shot was refused from
+                -- five firing points in turn, each walk out and back costing
+                -- the time between pulls. After refused_shot_limit refused
+                -- shots at one target the plan stops trying firing points: the
+                -- target gets the body pull (or the skip) at once.
+                if report.shotRefused and cur.points and not cur.ambush then
+                    cur.refusedShots=(cur.refusedShots or 0)+1
+                    if cur.refusedShots>=(T.refused_shot_limit or 2) and cur.index<=#cur.points then
+                        plan_note(plan,{event="firing_points_abandoned",targetGuid=cur.targetGuid,refused=cur.refusedShots,
+                            serverFailure=report.shotRefused.serverFailure})
+                        cur.index=#cur.points+1
+                    end
+                end
             end
         end
     end
