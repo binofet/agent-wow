@@ -559,7 +559,14 @@ local function is_patrol(row)
     local T=M.plan_tuning
     if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return false end
     local need=T.patrol_min_span_yards or 35
-    local s=row.samples
+    -- Walked samples, plus the server's route ahead once two or more distinct
+    -- move packets named it (patrol_observe, where recorded).
+    local s={}
+    for _,q in ipairs(row.samples) do s[#s+1]=q end
+    local r=type(row.route)=="table" and row.route
+    if r and type(r.samples)=="table" and (tonumber(r.packets) or 0)>=(T.patrol_route_min_packets or 2) then
+        for _,q in ipairs(r.samples) do s[#s+1]=q end
+    end
     for i=1,#s do for j=i+1,#s do
         if (s[i].x-s[j].x)^2+(s[i].y-s[j].y)^2>=need*need then return true end
     end end
