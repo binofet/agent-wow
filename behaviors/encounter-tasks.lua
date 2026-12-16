@@ -53,6 +53,11 @@ local function same_anchor(a,b)
 end
 -- Input must name the current stopped own pose, not arbitrary return XYZ.
 -- Preserve received versus client-written provenance without inventing a route.
+-- Moving flags set while the position has not changed for frozen_moving_ms.
+local function frozen_moving(self)
+    local age=type(self)=="table" and self.moving==true and tonumber(self.positionAgeMs)
+    return age and age>=(M.tuning.frozen_moving_ms or 5000) or false
+end
 local function witness_anchor(o,sequence)
     local self=(o.players or {})[o.selfGuid];local nav=o.navigation or {}
     local p=position(self,o.mapId)
@@ -174,9 +179,9 @@ local function request(v)
             -- short hop the route verifier refuses (a step it calls a ledge).
             local w=v.toward
             if type(w)~="table" or not number(w.x) or not number(w.y) or not number(w.z) then return end
-            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z}}
+            return {id=v.id,kind=v.task,floorStage="step",floorSteps=0,toward={x=w.x,y=w.y,z=w.z},floorTarget={x=w.x,y=w.y,z=w.z},unstick=v.unstick==true or nil}
         end
-        return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0}
+        return {id=v.id,kind=v.task,floorStage="survey",floorSteps=0,unstick=v.unstick==true or nil}
     end
     if v.task=="use_owned_key" then
         if not state.observed or not key_task_id(v.id) or not guid(v.keyGuid) or not guid(v.objectGuid) or
@@ -264,7 +269,10 @@ local function floor_event(task,event)
         for i,col in ipairs(cols) do
             local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table" and type(col.point)=="table"
             for _,h in ipairs(ok and col.heights or {}) do
-                if number(h) and math.abs(h-from.z)<=1 then
+                -- Unsticking stale moving flags needs one real step, even
+                -- from floor: the column under the body is passed over.
+                local skip=i==1 and task.unstick and (task.floorSteps or 0)==0
+                if number(h) and math.abs(h-from.z)<=1 and not skip then
                     if i==1 then finish(task,"on_floor");return end
                     local d=math.sqrt((col.point.x-from.x)^2+(col.point.y-from.y)^2)
                     if not bestd or d<bestd then best,bestd={x=col.point.x,y=col.point.y,z=h},d end
@@ -533,6 +541,32 @@ local function patrol_observe(o)
                     row.entry=uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or row.entry
                     if npc.levelKnown==true and number(npc.level) then row.level=npc.level end
                     patrol_sample(row,p,T)
+                    -- DMW 15 Dec 20:55: the server's own move packet names the
+                    -- waypoints the patroller is walking: its route ahead. A patrol seen
+                    -- only on the far side of its loop otherwise looks like
+                    -- it never comes near (Ironbark 2408: 1 of 14 samples
+                    -- within 40 yd, so no ambush and a failed standing pull).
+                    if type(t)=="table" and t.known==true and t.cyclic~=true and t.linearPathKnown==true and type(t.linearPath)=="table" then
+                        -- Distinct move packets seen: one random-move spline
+                        -- must not qualify a wanderer (patrol_ambush).
+                        local last=t.linearPath[#t.linearPath]
+                        local key=type(last)=="table" and number(last.x) and number(last.y) and
+                            (math.floor(last.x*10)..":"..math.floor(last.y*10)..":"..tostring(t.durationMs)) or nil
+                        if key then
+                            if type(row.route)~="table" then row.route={samples={}} end
+                            if row.route.lastKey~=key then row.route.lastKey=key;row.route.packets=(tonumber(row.route.packets) or 0)+1 end
+                        end
+                        for _,q in ipairs(t.linearPath) do
+                            -- On the creature's own floor only.
+                            -- Kept apart from its walked samples: they plan
+                            -- its ambush, not its danger zone.
+                            if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and
+                               math.abs(q.z-p.z)<=(T.advance_floor_yards or 6) then
+                                if type(row.route)~="table" then row.route={samples={}} end
+                                patrol_sample(row.route,{x=q.x,y=q.y,z=q.z},{patrol_sample_yards=T.patrol_sample_yards,patrol_samples=T.patrol_route_samples or 160})
+                            end
+                        end
+                    end
                 end
                 seen[g]={x=ref.x,y=ref.y,z=ref.z}
             end
@@ -578,6 +612,12 @@ function M.on_event(event)
         state.observed={sessionId=o.sessionId,selfGuid=o.selfGuid,visitId=o.visitId,mapId=o.mapId,
                         followRevision=(o.navigation or {}).followRevision,sequence=event.sequence}
         state.observed.anchor=witness_anchor(o,event.sequence)
+        local me=(o.players or {})[o.selfGuid]
+        local mp=frozen_moving(me) and position(me,o.mapId)
+        -- One yard ahead of a body stuck "moving" on stale flags: its unstick step.
+        state.observed.frozenAgeMs=mp and tonumber(me.positionAgeMs) or nil
+        local face=number(me and me.orientation) and me.orientation or 0
+        state.observed.frozenMoving=mp and {x=mp.x+math.cos(face),y=mp.y+math.sin(face),z=mp.z} or nil
         patrol_observe(o)
         local signal=party_signal(o)
         if signal then M.on_event({kind="command",value=signal}) end
@@ -697,6 +737,28 @@ function M.on_event(event)
         else
             local plan,err=plan_request(v)
             if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
+            -- WORKAROUND pending Gazlowe's Go fix (known-problems row 14):
+            -- after an unanswered force speed change the client keeps the
+            -- body's own movement state "moving" with a frozen position and
+            -- no run speed, so it can never be witnessed. Take one straight
+            -- one-yard step (the survey is refused for such a body), then
+            -- replay this order once. At most one unstick per order: the
+            -- replayed order carries unstuck=true and, if still unwitnessed,
+            -- ends with its own reason. Every unstick is counted in
+            -- state.frozenUnsticks so the Go fault stays visible.
+            if err=="anchor_not_witnessed" and v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick"
+            elseif err=="anchor_not_witnessed" and state.observed and state.observed.frozenMoving and not state.current and not state.next and
+               key_task_id(v.id) and #v.id<=26 then
+                M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=state.observed.frozenMoving}})
+                if state.next and state.next.id==v.id..".unstk" then
+                    local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
+                    state.next.after=again;state.inputError="unsticking_frozen_moving"
+                    local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
+                    u.count=(number(u.count) and u.count or 0)+1
+                    u.last={orderId=v.id,sequence=state.observed.sequence,positionAgeMs=state.observed.frozenAgeMs,moving=true}
+                    state.frozenUnsticks=u
+                end
+            end
         end
     elseif v.task=="cancel_plan" then
         local named=state.plan
@@ -1298,14 +1360,20 @@ local function floor_step(task,obs,sequence,frame,can_act)
     if task.finishing then
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
         local after=task.after
-        if type(after)=="table" and task.finishing=="on_floor" and (task.floorSteps or 0)>0 and not state.next then
+        if type(after)=="table" and (task.finishing=="on_floor" or task.unstick and task.finishing=="arrived") and (task.floorSteps or 0)>0 and not state.next then
             M.on_event({kind="command",value=after})
             if state.next and state.next.id==after.id then state.next.floorRetry=true end
         end
         return {status=state.last}
     end
     local p=position(self,obs.mapId)
-    if not p or self.positionInferred==true or self.moving==true then view.status=status(task,"waiting_for_stopped_body");return view end
+    -- DMW 15 Dec 20:30: the server sent the tank's own movement flags as
+    -- forward+falling (0x1001) after a jump; standing still, nothing ever
+    -- clears them, so "moving" with a frozen position is a stale flag, not
+    -- motion. A step is the only thing that ends it.
+    if not p or self.positionInferred==true or self.moving==true and not frozen_moving(self) then
+        view.status=status(task,"waiting_for_stopped_body");return view
+    end
     if task.floorStage=="observe" then
         local op=task.floorStepFrom
         local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
@@ -1351,7 +1419,8 @@ local function floor_step(task,obs,sequence,frame,can_act)
         -- short rise is the server's to resolve, so the goal height is the
         -- body's own, nudged toward the point by at most a yard.
         if task.toward then goal={x=goal.x,y=goal.y,z=p.z+math.max(-.9,math.min(.9,goal.z-p.z))} end
-        a=encounter_movement.anchor_step(obs,sequence,goal,nil)
+        -- A body stuck "moving" on stale flags may step: that step clears them.
+        a=encounter_movement.anchor_step(obs,sequence,goal,nil,{frozenMovingMs=M.tuning.frozen_moving_ms or 5000})
         if not a then finish(task,"floor_step_unavailable");return view end
         view.floorOp={capability="move_body",from=p,sequence=sequence,clientRevision=self.writtenPositionRevision,positionRevision=self.positionRevision}
     end
@@ -1412,7 +1481,14 @@ end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
-    if not task then return {status=state.inputError and {phase=state.inputError} or state.last} end
+    if not task then
+        local st=state.inputError and {phase=state.inputError} or state.last
+        -- The frozen-moving unstick count rides on the idle status too.
+        if type(st)=="table" and type(state.frozenUnsticks)=="table" then
+            local c={};for k,x in pairs(st) do c[k]=x end;c.frozenUnsticks=state.frozenUnsticks.count;st=c
+        end
+        return {status=st}
+    end
     if destination_task(task.kind) then
         if task.kind=="go_to" then task.pausedForEncounter=pause_rally==true or nil end
         if task.holdId and task.deadline then
@@ -1849,7 +1925,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=40,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -1869,7 +1945,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_route_samples=160,patrol_creatures=16,patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2173,11 +2249,22 @@ function patrol_ambush(plan,obs,target)
     -- can be the creature chasing someone, not its route. DMW 15 Dec 07:14:
     -- a wanderer 60-71 yd out with one 35 yd sample held four plans in an
     -- ambush that never triggered.
-    local passes=0
-    for _,s in ipairs(row.samples) do
-        if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=passes+1 end
+    -- Walked samples and the server's route ahead (patrol_observe) both
+    -- count, each reported apart. The route counts only from two or more
+    -- distinct move packets.
+    local function near(list)
+        local n=0
+        for _,s in ipairs(list) do
+            if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then n=n+1 end
+        end
+        return n
     end
+    local walked=near(row.samples)
+    local r=type(row.route)=="table" and row.route
+    local routed=(r and type(r.samples)=="table" and (tonumber(r.packets) or 0)>=(T.patrol_route_min_packets or 2)) and near(r.samples) or 0
+    local passes=walked+routed
     if passes<(T.patrol_ambush_min_passes or 1) then return end
+    local by=walked>0 and routed>0 and "both" or walked>0 and "walked" or "server_route"
     local avoid={}
     for g,other in pairs(book) do
         if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
@@ -2192,7 +2279,8 @@ function patrol_ambush(plan,obs,target)
     local sp=(obs.spells or {})[tostring(plan.spellId)]
     local maxr=type(sp)=="table" and number(sp.maxRange) and sp.maxRange
     if maxr and maxr>(T.ambush_range_margin or 3)+1 then trigger=math.min(trigger,maxr-(T.ambush_range_margin or 3)) end
-    return {triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil}
+    return {triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil,
+            passesWalked=walked,passesRoute=routed,qualifiedBy=by}
 end
 -- Joel, DMW 15 Dec: "STOP MAKING RIGID ANCHORS ... I move dynamically."
 -- Where to shoot an ambushed patroller from: step from the anchor toward the
@@ -2204,16 +2292,23 @@ local function ambush_points(plan,obs,target,ambush)
     local row=type(b)=="table" and type(b.creatures)=="table" and b.creatures[target]
     local stand=math.max(5,(ambush and ambush.triggerYards or 27)-(T.ambush_stand_margin or 5))
     local best,bestd
-    for _,q in ipairs(type(row)=="table" and type(row.samples)=="table" and row.samples or {}) do
-        if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
-            local d=flat(q,plan.anchor)
-            if not bestd or d<bestd then best,bestd=q,d end
+    local route=type(row)=="table" and type(row.route)=="table" and type(row.route.samples)=="table" and
+        (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+    local src
+    for i,list in ipairs({type(row)=="table" and type(row.samples)=="table" and row.samples or {},route}) do
+        for _,q in ipairs(list) do
+            if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
+                local d=flat(q,plan.anchor)
+                if not bestd or d<bestd then best,bestd,src=q,d,i==1 and "walked" or "server_route" end
+            end
         end
     end
+    if type(ambush)=="table" then ambush.standSource="anchor" end
     if not best or bestd<=stand+1 then return {{anchor=true}} end
     local f=(bestd-stand)/bestd
     local pt={x=plan.anchor.x+(best.x-plan.anchor.x)*f,y=plan.anchor.y+(best.y-plan.anchor.y)*f,z=plan.anchor.z}
     if flat(pt,plan.anchor)>lane_yards()-1 then return {{anchor=true}} end
+    if type(ambush)=="table" then ambush.standSource=src end
     return {pt,{anchor=true}}
 end
 local function plan_frontier(plan,obs)
@@ -2575,7 +2670,19 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         plan.child=nil
         if plan.childKind=="advance" then
             local p=position(self,obs.mapId);local to=plan.advanceTo
-            plan.advanceTo=nil
+            local blocked=plan.advanceBlocked
+            plan.advanceTo=nil;plan.advanceRoute=nil;plan.advanceBlocked=nil
+            -- Stopped mid-walk by a newly observed creature or patrol zone on
+            -- the remaining route: the point reached was clear on a validated
+            -- route, so it is the new anchor, and an observed pullable
+            -- blocker is pulled from there next.
+            if blocked and p and flat(p,plan.anchor)>=T.min_advance_yards then
+                to={x=p.x,y=p.y,z=p.z}
+                plan_note(plan,{event="advance_stopped_mid_walk",stop=blocked.stop,blocker=blocked.blocker,at=to})
+                if blocked.stop=="aggro_range" and guid(blocked.blocker) and frontier_blocker(plan,obs,blocked.blocker) then
+                    plan.frontierPull=blocked.blocker
+                end
+            end
             if p and to and near(p,to,T.home_yards) then
                 -- An advance toward another floor that ends on this floor
                 -- (the route reaches no ramp) has not gained that floor: what
@@ -2596,7 +2703,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     for _,g in ipairs(plan.advanceGroup or {}) do frontier[g]=true end
                 end
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
-                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=nil
+                local fp=blocked and plan.frontierPull or nil
+                plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=fp
                 remember_anchor(plan,to)
             else
                 plan_note(plan,{event="advance_failed",reason=report.reason,towards=plan.advanceToward})
@@ -2905,7 +3013,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local ambush=not in_combat and T_.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,pg)
                 if ambush then
                     plan.pullSerial=(plan.pullSerial or 0)+1
-                    plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards})
+                    plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards,passesWalked=ambush.passesWalked,passesRoute=ambush.passesRoute,qualifiedBy=ambush.qualifiedBy})
                     plan.current={targetGuid=pg,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,pg,ambush),zones={},ambush=ambush,index=1}
                     plan.stage="planned"
                     return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -3021,7 +3129,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local ambush=T.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,target)
         if ambush then
             plan.pullSerial=(plan.pullSerial or 0)+1
-            plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards})
+            plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards,passesWalked=ambush.passesWalked,passesRoute=ambush.passesRoute,qualifiedBy=ambush.qualifiedBy})
             cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,target,ambush),zones={},ambush=ambush,index=1}
             plan.current=cur;plan.stage="planned"
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -3096,6 +3204,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if not to then return advance_skipped("no_clear_route") end
         to.walked=nil
+        -- The route walked, kept for the mid-walk check (plan_advance_watch).
+        local route={}
+        for _,q in ipairs(leg.plannedPoints) do
+            if #route<128 then route[#route+1]={x=q.x,y=q.y,z=q.z} end
+            if near(q,to,.05) then break end
+        end
+        plan.advanceRoute=route;plan.advanceBlocked=nil
         plan.current=nil
         plan.stage="gather";plan.advanceTo=to
         plan.serial=plan.serial+1;plan.child=plan.id.."-a"..plan.serial;plan.childKind="advance"
@@ -3161,7 +3276,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not points then
             local ambush=patrol_ambush(plan,obs,target)
             if ambush then
-                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards})
+                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards,passesWalked=ambush.passesWalked,passesRoute=ambush.passesRoute,qualifiedBy=ambush.qualifiedBy})
                 cur.ambush=ambush;cur.points=ambush_points(plan,obs,target,ambush);cur.zones={};cur.why=nil
                 points,why2,zones=cur.points,nil,cur.zones
             end
@@ -3454,8 +3569,41 @@ local function patrol_evade(obs,frame,in_combat,can_act)
     M.on_event({kind="command",value={task="go_to",id=id,mapId=obs.mapId,x=best.x,y=best.y,z=best.z,arrivalDistance=3}})
     state.evaded={id=id,patrolGuid=g,to={x=best.x,y=best.y,z=best.z}}
 end
+-- Grommash's review of 868: a 100 yd advance runs ~14 s. Each observation
+-- re-checks the route still ahead of the body against observed creatures'
+-- aggro and patrol zones; a newly blocked point cancels the walk where it is.
+local function plan_advance_watch(plan,obs)
+    if not plan or plan.childKind~="advance" or not plan.child or plan.advanceBlocked or type(plan.advanceRoute)~="table" then return end
+    if not (state.current and state.current.id==plan.child) then return end
+    local self=(obs.players or {})[obs.selfGuid]
+    local p=position(self,obs.mapId)
+    if not p then return end
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local route=plan.advanceRoute
+    local at,best=1,nil
+    for i,q in ipairs(route) do
+        local d=dist3(q,p)
+        if not best or d<best then at,best=i,d end
+    end
+    for i=at+1,#route do
+        local q=route[i]
+        local clear,g=advance_clear(obs,level,q)
+        local stop=not clear and "aggro_range" or nil
+        if clear then
+            local pg=patrol_hit(obs,q,level)
+            if pg then stop,g="patrol_path",pg end
+        end
+        if stop then
+            plan.advanceBlocked={stop=stop,blocker=g,index=i}
+            plan_note(plan,{event="advance_blocked_mid_walk",stop=stop,blocker=g,at={x=p.x,y=p.y,z=p.z}})
+            M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+            return
+        end
+    end
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_child_watchdog(plan_top(state.plan),frame)
+    plan_advance_watch(plan_top(state.plan),obs)
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)

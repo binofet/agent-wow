@@ -232,3 +232,54 @@ func TestRangedPullAmbushTimesTheShotFromThePatrolsPath(t *testing.T) {
 		t.Fatalf("shot a patroller walking away: task=%+v action=%+v", out["task"], out["action"])
 	}
 }
+
+// DMW 15 Dec 20:55: Ironbark 2408 was seen only on the far side of its loop
+// (1 of 14 samples within 40 yd), so it was never ambushed and its standing
+// pull failed. The server's move packet names the waypoints it is walking:
+// they join its observed path, and its approach is ambushed.
+func TestLeaderPlanAmbushesAPatrolWhoseServerPathComesNear(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	// Seen only 58-70 yd out, walking south toward the anchor at (10,10).
+	path := []*worldv1.CreatureTrajectoryPoint{}
+	for y := float32(68); y >= 28; y -= 4 {
+		path = append(path, &worldv1.CreatureTrajectoryPoint{X: 10, Y: y, Z: 10})
+	}
+	observe := func(packets int) {
+		for i, y := range []float32{80, 74, 68} {
+			walker.X, walker.Y, walker.Z = 10, y, 10
+			walker.PositionRevision++
+			// Each packet names its own leg: distinct durations.
+			walker.Trajectory = &worldv1.CreatureTrajectory{Known: true, DurationMs: uint32(14000 + 1000*(i%packets)), DestinationKnown: true,
+				DestinationX: 10, DestinationY: 28, DestinationZ: 10, LinearPathKnown: true, LinearPath: path}
+			p.decide(observeSparseEncounter(t, p, o))
+		}
+	}
+	// One move packet alone is a random-move spline, not a route.
+	observe(1)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv0", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	for i := 0; i < 4; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if strings.Contains(fmt.Sprint(d.Output), "patrol_ambush_planned") {
+			t.Fatal("one packet qualified the ambush", d.Output)
+		}
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "adv0"})
+	p.decide(observeSparseEncounter(t, p, o))
+	observe(2)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 45, "maxAdvances": 0})
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+	d := p.decide(observeSparseEncounter(t, p, o))
+	out := fmt.Sprint(d.Output)
+	for _, want := range []string{"passesWalked:0", "qualifiedBy:server_route"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in %s", want, out)
+		}
+	}
+}
