@@ -74,6 +74,7 @@ type Manager struct {
 	policySpells                          policySpellRegistry
 	selfRelog                             SelfRelogHandler // guarded by mu
 	policyStartEvents                     []behavior.Event // guarded by mu; queued once to the next attached policy
+	unsettledSerial                       uint64           // guarded by policySpells.mu
 }
 
 // New constructs a manager. Nil arguments select no modules, the Compose runner, and discarded logs.

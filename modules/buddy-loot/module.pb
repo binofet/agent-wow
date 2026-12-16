@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-¾¢
+±­
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1353,7 +1353,49 @@ pointCount!
 session_id (	R	sessionId
 	self_guid (RselfGuid
 map_id (RmapId?
-points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"‚
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"ñ
+WalkablePointsRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+
+min_radius (R	minRadius
+
+max_radius (R	maxRadius
+
+floor_band (R	floorBand
+count (Rcount
+seed (Rseed"†
+WalkablePointsResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+visit_id (RvisitId=
+start (2'.warcraftbuddy.actions.v1.RouteLegPointRstart?
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints"ã
+NearestWalkableRequest
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId?
+points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints
+radius (Rradius
+
+floor_band (R	floorBand"Ë
+NearestWalkableColumn=
+point (2'.warcraftbuddy.actions.v1.RouteLegPointRpointA
+nearest (2'.warcraftbuddy.actions.v1.RouteLegPointRnearest
+distance (Rdistance
+error (	Rerror"Ò
+NearestWalkableResponse
+
+session_id (	R	sessionId
+	self_guid (RselfGuid
+map_id (RmapId
+visit_id (RvisitIdI
+columns (2/.warcraftbuddy.actions.v1.NearestWalkableColumnRcolumns"‚
 GroundLayerColumn=
 point (2'.warcraftbuddy.actions.v1.RouteLegPointRpoint
 heights (Rheights
@@ -3062,7 +3104,7 @@ last_phase (	R	lastPhase9
 RouteLegPoint
 x (Rx
 y (Ry
-z (Rz2¤?
+z (Rz2‘A
 BuddyActionsy
 PressAreaTrigger1.warcraftbuddy.actions.v1.PressAreaTriggerRequest2.warcraftbuddy.actions.v1.PressAreaTriggerResponsep
 UseGameObject..warcraftbuddy.actions.v1.UseGameObjectRequest/.warcraftbuddy.actions.v1.UseGameObjectResponse~
@@ -3113,7 +3155,9 @@ last_phase (	R	lastPhase9
 TravelVendor..warcraftbuddy.actions.v1.ApproachQuestRequest.warcraftbuddy.actions.v1.StateV
 TravelTo).warcraftbuddy.actions.v1.TravelToRequest.warcraftbuddy.actions.v1.Statea
 PlanRouteLeg-.warcraftbuddy.actions.v1.PlanRouteLegRequest".warcraftbuddy.actions.v1.RouteLegm
-GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponsej
+GroundLayers-.warcraftbuddy.actions.v1.GroundLayersRequest..warcraftbuddy.actions.v1.GroundLayersResponses
+WalkablePoints/.warcraftbuddy.actions.v1.WalkablePointsRequest0.warcraftbuddy.actions.v1.WalkablePointsResponsev
+NearestWalkable0.warcraftbuddy.actions.v1.NearestWalkableRequest1.warcraftbuddy.actions.v1.NearestWalkableResponsej
 LineOfSight,.warcraftbuddy.actions.v1.LineOfSightRequest-.warcraftbuddy.actions.v1.LineOfSightResponseX
 	ExitCrypt*.warcraftbuddy.actions.v1.ExitCryptRequest.warcraftbuddy.actions.v1.StateT
 Practice'.warcraftbuddy.actions.v1.ToggleRequest.warcraftbuddy.actions.v1.Statej
