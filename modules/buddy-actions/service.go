@@ -2034,7 +2034,14 @@ func (s *Service) OnPacket(ctx context.Context, packet *modv1.WorldPacket) (*emp
 		if err != nil {
 			malformed = true
 		} else {
-			s.applySpellbookLocked(known)
+			// A login spellbook always lists spells. A zero-spell packet is
+			// AzerothCore's cooldown-only notice (spell_pvp_trinket_wotf_shared_cd,
+			// sent to Horde on Will of the Forsaken / PvP trinket), not a
+			// spellbook: applying it erased the tank's whole spellbook mid-pull
+			// (DMW 2026-12-16 02:13:54) and left it unable to move until relog.
+			if len(known) > 0 {
+				s.applySpellbookLocked(known)
+			}
 			s.observeInitialCooldownsLocked(p)
 		}
 	case opcode.SMSGLearnedSpell, opcode.SMSGRemovedSpell, opcode.SMSGSupercededSpell:
