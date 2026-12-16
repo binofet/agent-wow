@@ -1960,7 +1960,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2398,14 +2398,24 @@ end
 -- walk from the anchor stays outside every observed creature's aggro range plus
 -- advance_clear_yards, within advance_yards of path, at least min_advance_yards
 -- along it and off every blocked anchor. Route points are navmesh floor.
-local function advance_along_route(plan,obs,points)
+-- Toward another floor (otherFloor), advance_yards counts only once the
+-- route has left the anchor's floor, up to advance_floor_max_yards in all:
+-- DMW 16 Dec 02:03-02:10 and 02:56-03:05, the ramp lay ~150 yd along the
+-- route, every 100 yd advance ended on the same floor (floorNotReached), and
+-- the plan cycled between same-floor anchors with no pull.
+local function advance_along_route(plan,obs,points,otherFloor)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
     local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
+    local z0=points[1] and points[1].z
+    local leftAt
     for i,q in ipairs(points) do
         if prev then walked=walked+dist3(prev,q) end
-        if walked>T.advance_yards then stop="advance_yards";break end
+        if otherFloor and not leftAt and number(z0) and math.abs(q.z-z0)>T.advance_floor_yards then leftAt=walked end
+        local cap=T.advance_yards
+        if otherFloor then cap=leftAt and math.min(leftAt+T.advance_yards,T.advance_floor_max_yards or 300) or (T.advance_floor_max_yards or 300) end
+        if walked>cap then stop="advance_yards";break end
         -- The start is where the tank already stands.
         if i>1 then
             local clear,g=advance_clear(obs,level,q)
@@ -3279,7 +3289,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         if not leg then return advance_skipped(why or "route_unavailable") end
         if flat(leg.plannedPoints[1],plan.anchor)>T.home_yards then return advance_skipped("route_start_off_anchor") end
-        local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints)
+        local to,stop,blocker=advance_along_route(plan,obs,leg.plannedPoints,cur.otherFloor)
         plan_note(plan,{event="advance_route",towards=cur.targetGuid,otherFloor=cur.otherFloor,pathLength=leg.pathLength,points=#leg.plannedPoints,
             walked=to and to.walked,stop=stop,blocker=blocker,to=to and {x=to.x,y=to.y,z=to.z}})
         if not to and (stop=="aggro_range" or stop=="patrol_path") and T.frontier_pull_blockers~=false and frontier_blocker(plan,obs,blocker) then
