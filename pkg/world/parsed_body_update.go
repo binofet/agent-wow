@@ -284,7 +284,7 @@ func (s *Session) bodyProofLocked(ctx context.Context, before, current *modv1.Tr
 	if s.bodyUpdates.canFlyPending {
 		return "own_can_fly_ack_pending", false
 	}
-	if s.bodyUpdates.ratePending {
+	if s.bodyUpdates.ratePending && !isOwnJumpTail(ctx) {
 		return "own_movement_rate_ack_pending", false
 	}
 	reason, pending = s.poseProofLocked(ctx, before, current)

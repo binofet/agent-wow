@@ -287,6 +287,10 @@ func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 			}
 			return movementflags.GroundCompatible(flags, extra)
 		}
+		// A new realm rate governs later input. Once this body's own fall is
+		// launched, its written velocity and gravity fix the remaining samples
+		// and the landing; abandoning them in the air leaves a frame the realm
+		// rate order cannot be answered from (live DMW 2026-12-15 20:23).
 		owner := s.hostEncounterKey == "" || s.trustedEncounterHostLocked(ctx) && s.hostEncounterVisit == r.VisitId && s.hostEncounterEpoch == ownerEpoch
 		leaseCurrent := true
 		if r.IdleToken != "" {
@@ -296,7 +300,7 @@ func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		if e != nil || s.closed || !owner || !leaseCurrent || !allowsInput(fresh.GetSelf()) || r.Landing == "follow_water" && !followWaterCurrent(fresh, landingStarted) || r.Landing != "" && fresh.GetSelf().GetMovementFlags()&movementflags.PassiveModifiers != 0 ||
 			!s.matchesCurrentEncounterVisitLocked(fresh) || fresh.VisitRevision != r.VisitId ||
 			fresh.Self.PositionRevision != revision || fresh.Self.MapId != mapID ||
-			s.bodyInputPaceLocked(fresh.Self) != pace || safeSelfMovementFlags(fresh, s.selfGUID, compatible, pace.unitFlags(fresh.Self)) != "" || s.clientControlLost || s.clientControlRestoring {
+			!ownFalling && s.bodyInputPaceLocked(fresh.Self) != pace || safeSelfMovementFlags(fresh, s.selfGUID, compatible, pace.unitFlags(fresh.Self)) != "" || s.clientControlLost || s.clientControlRestoring {
 			if s.state.Moving && (e != nil || fresh.GetSelf().GetPositionRevision() == revision) {
 				s.state.MotionUnconfirmed = true
 			}

@@ -86,7 +86,7 @@ func TestMountedBodyInputRechecksPaceBeforeGroundWrite(t *testing.T) {
 }
 
 func TestBodyMovementUsesIndependentProbeAndNormalJumpFrames(t *testing.T) {
-	for _, mode := range []string{"step", "jump", "slow_plan_hop", "revoke", "correction", "foreign_body", "foreign_visit"} {
+	for _, mode := range []string{"step", "jump", "slowed_in_air", "slow_plan_hop", "revoke", "correction", "foreign_body", "foreign_visit"} {
 		t.Run(mode, func(t *testing.T) {
 			s, f, target, ctx, advance := targetMovementFixture(t)
 			s.planPath = func(context.Context, string, position, position) ([]position, error) {
@@ -104,6 +104,11 @@ func TestBodyMovementUsesIndependentProbeAndNormalJumpFrames(t *testing.T) {
 			}
 			s.bodyMotionWait = func(_ context.Context, d time.Duration) error {
 				advance(d)
+				if mode == "slowed_in_air" {
+					// A realm run-speed order after the launch (live Ironbark
+					// Daze) changes later input, not this jump's landing.
+					f.world.Self.RunSpeed /= 2
+				}
 				if mode == "correction" {
 					f.world.Self.PositionRevision++
 					f.world.Self.X = 50
@@ -172,7 +177,7 @@ func TestBodyMovementUsesIndependentProbeAndNormalJumpFrames(t *testing.T) {
 					}
 				}
 			}
-			if mode == "jump" {
+			if mode == "jump" || mode == "slowed_in_air" {
 				if countPackets(f, opcode.MSGMoveJump) != 1 || countPackets(f, opcode.MSGMoveFallLand) != 1 {
 					t.Fatal("hop framing missing", f.packets)
 				}
