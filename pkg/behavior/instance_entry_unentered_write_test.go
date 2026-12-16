@@ -33,6 +33,27 @@ func TestGoToEndsAWriteTheHostNeverEntered(t *testing.T) {
         for _=1,40 do now=now+500;v=tasks.step(obs,{pending={},pending_total="2",pending_truncated=true,clock={monotonicMs=now}},"13",{},false,true) end
         return {ok=v.status.phase=="waiting_for_travel_to" and task.operation~=nil and not task.blocked and abandoned()==nil}
     end
+    local function framed(f) now=now+500;f.clock={monotonicMs=now};return tasks.step(obs,f,"13",{},false,true) end
+    local history={action_id="2",outcome="unknown",action={capability="travel_to",sessionId="s",selfGuid="1",visitId="9",token="t"}}
+    if input.case=="unknown history" then
+        -- A long-running session keeps retained UNKNOWNs in pending_total for
+        -- good; pending_active says nothing is in flight, and an UNKNOWN row
+        -- is an earlier operation, not this one.
+        repeat v=framed({pending={history},pending_total="5",pending_active="0",pending_truncated=true})
+        until v.status.phase~="waiting_for_travel_to" or now>20000
+        return {ok=abandoned()=="write_never_entered_with_nothing_pending" and task.blockedBy=="travel_to"}
+    end
+    if input.case=="active trimmed" then
+        for _=1,40 do v=framed({pending={},pending_total="3",pending_active="1",pending_truncated=true}) end
+        return {ok=v.status.phase=="waiting_for_travel_to" and abandoned()==nil}
+    end
+    if input.case=="other token" then
+        -- Another lease's travel_to in flight is not this write.
+        local other={action_id="6",outcome="transport_accepted",action={capability="travel_to",sessionId="s",selfGuid="1",visitId="9",token="other"}}
+        for _=1,3 do framed({pending={other},pending_total="1",pending_active="1"}) end
+        repeat v=framed({pending={},pending_total="0",pending_active="0"}) until v.status.phase~="waiting_for_travel_to" or now>30000
+        return {ok=abandoned()=="write_never_entered_with_nothing_pending"}
+    end
     if input.case=="slow write" then
         -- Entered and in flight for 10 s, then its own receipt arrives.
         for _=1,20 do v=step({row}) end
@@ -73,7 +94,7 @@ func TestGoToEndsAWriteTheHostNeverEntered(t *testing.T) {
         task.error=="operation_never_entered" and last.abandoned=="write_never_entered_with_nothing_pending" and
         last.operation.capability=="travel_to", phase=v.status.phase}
 `
-	for _, scenario := range []string{"never entered", "host busy", "late receipt", "trimmed frame", "slow write", "seen then unmatched"} {
+	for _, scenario := range []string{"never entered", "host busy", "late receipt", "trimmed frame", "slow write", "seen then unmatched", "unknown history", "active trimmed", "other token"} {
 		t.Run(scenario, func(t *testing.T) {
 			decision, err := entryTaskSession(t, body).Decide(context.Background(), map[string]any{"case": scenario})
 			if err != nil || decision.Output["ok"] != true {
