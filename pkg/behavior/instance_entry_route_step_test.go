@@ -27,9 +27,9 @@ func TestRouteLegAcceptsGoValidatedRises(t *testing.T) {
 	}{
 		{1.0, 1.0, true}, {0.1, 1.0, true}, // up to 1 yd, any slope
 		{1.3, 1.5, true}, {1.25, 1.48, true}, // 50 degrees or less, within the 2 yd waypoint spacing (3D)
-		{2.0, 1.5, false},                      // over the 2 yd spacing, as before
+		{2.0, 1.5, false},                    // over the 2 yd spacing, as before
 		{0.2, 1.5, false}, {0.1, 1.5, false}, // a vertical lip, e.g. (124.1,363.2) to (124.2,363.2)
-		{1.1, 1.65, false},                     // over 1.6 yd
+		{1.1, 1.65, false}, // over 1.6 yd
 	} {
 		decision, err := entryTaskSession(t, body).Decide(context.Background(), map[string]any{"run": c.run, "rise": c.rise})
 		if err != nil || decision.Output["ok"] != c.ok {
