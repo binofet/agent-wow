@@ -18,7 +18,34 @@ import (
 type itemLookupRuntime struct {
 	items     map[uint32]*tradev1.ItemDetails
 	requested map[uint32]time.Time
+	attempts  map[uint32]int
 	next      time.Time
+}
+
+// An item query the realm never answered (or whose write was unconfirmed) is
+// asked again, read-only, after a doubling backoff. Marking it queried forever
+// left one lost template unknown until a restart, and a caller that needs it
+// (mage water ranks) blocked on it.
+const (
+	itemRequeryFirst = 5 * time.Second
+	itemRequeryMax   = 5 * time.Minute
+)
+
+func itemRequeryAfter(attempts int) time.Duration {
+	d := itemRequeryFirst
+	for i := 1; i < attempts && d < itemRequeryMax; i++ {
+		d *= 2
+	}
+	return min(d, itemRequeryMax)
+}
+
+// Called under Service.mu. Only an entry with no complete server answer is due.
+func (s *Service) itemRequeryDueLocked(id uint32, now time.Time) bool {
+	if item := s.lookup.items[id]; item != nil && item.Reason != "item_query_transport_unconfirmed" {
+		return false
+	}
+	at, asked := s.lookup.requested[id]
+	return asked && now.Sub(at) >= itemRequeryAfter(s.lookup.attempts[id])
 }
 
 // LookupItems requests static template facts, never ownership, proficiency or
@@ -45,24 +72,27 @@ func (s *Service) LookupItems(ctx context.Context, r *tradev1.LookupItemsRequest
 		s.lookup.items = map[uint32]*tradev1.ItemDetails{}
 		s.lookup.requested = map[uint32]time.Time{}
 	}
+	if s.lookup.attempts == nil {
+		s.lookup.attempts = map[uint32]int{}
+	}
 	now := s.now()
 	query := make([]uint32, 0, 6)
 	for _, id := range r.ItemIds {
-		if s.lookup.items[id] != nil {
-			continue
-		}
 		if s.queried[id] {
-			if _, exists := s.lookup.requested[id]; !exists {
+			if _, exists := s.lookup.requested[id]; !exists && s.lookup.items[id] == nil {
+				// Queried elsewhere (a trade window): start its clock here.
 				s.lookup.requested[id] = now
 			}
-			continue
-		}
-		if len(s.queried) >= 128 || now.Before(s.lookup.next) {
+			if !s.itemRequeryDueLocked(id, now) || now.Before(s.lookup.next) {
+				continue
+			}
+		} else if s.lookup.items[id] != nil || len(s.queried) >= 128 || now.Before(s.lookup.next) {
 			continue
 		}
 		// Reserve before the write, including synchronous response callbacks.
 		s.queried[id] = true
 		s.lookup.requested[id] = now
+		s.lookup.attempts[id]++
 		query = append(query, id)
 	}
 	if len(query) != 0 {
@@ -79,6 +109,9 @@ func (s *Service) LookupItems(ctx context.Context, r *tradev1.LookupItemsRequest
 		s.mu.Lock()
 		if err == nil {
 			s.state.TransportWrites++
+			if item := s.lookup.items[id]; item != nil && item.Reason == "item_query_transport_unconfirmed" {
+				delete(s.lookup.items, id) // This new query is now outstanding.
+			}
 		} else if s.lookup.items[id] == nil {
 			// A late complete response can still establish the actual facts.
 			s.lookup.items[id] = &tradev1.ItemDetails{ItemId: id, Reason: "item_query_transport_unconfirmed"}
@@ -96,7 +129,7 @@ func (s *Service) LookupItems(ctx context.Context, r *tradev1.LookupItemsRequest
 		}
 		item = &tradev1.ItemDetails{ItemId: id}
 		if s.queried[id] {
-			item.Pending = s.now().Sub(s.lookup.requested[id]) < 5*time.Second
+			item.Pending = s.now().Sub(s.lookup.requested[id]) < itemRequeryFirst
 			item.Reason = "waiting_for_complete_server_item_query"
 			if !item.Pending {
 				item.Reason = "server_item_query_unconfirmed"
