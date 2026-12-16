@@ -663,7 +663,7 @@ function explore_observe(o)
         -- An instance's entry point faces into it (the teleport's target
         -- orientation): the entrance trigger is behind.
         -- A zero orientation arrives omitted (as for frozenMoving above).
-        local face=number(me.orientation) and me.orientation or 0
+        local face=me and number(me.orientation) and me.orientation or 0
         if p then m.arrival={x=p.x,y=p.y,z=p.z,fx=math.cos(face),fy=math.sin(face)} end
     end
 end

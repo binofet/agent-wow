@@ -588,3 +588,32 @@ func TestLeaderPlanExploreMemorySurvivesANewVisit(t *testing.T) {
 		t.Fatalf("a new visit reset the explore memory: %q -> %q", before, after)
 	}
 }
+
+// Grommash, review of 915: right after a map change the observation often
+// has no self yet, exactly while the arrival point is unset. Decide must not
+// fault on it, and the arrival is taken once self appears.
+func TestLeaderPlanArrivalWaitsForSelfAfterAMapChange(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	inside := o.GetMapId()
+	o.MapId = proto.Uint32(inside + 1)
+	o.VisitId++
+	p.decide(observeSparseEncounter(t, p, o))
+	o.MapId = proto.Uint32(inside)
+	o.VisitId++
+	self := o.Players["4"]
+	delete(o.Players, "4")
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.Players["4"] = self
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	st, err := p.host.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := fmt.Sprint(st.Checkpoint); !strings.Contains(s, "arrival:") {
+		t.Fatalf("want the arrival taken once self appears: %.300s", s)
+	}
+}
