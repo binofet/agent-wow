@@ -10,12 +10,13 @@ import (
 
 // Khadgar, DMW 16 Dec 09:46-10:01 (c1127-c1129): fifteen minutes with no
 // pull. Every plan kept trying: shots refused for line of sight, advances
-// refused at the Ironbark paths, plans ended at anchor_in_patrol_path. Past
-// the idle budget the plan climbs the never-stop ladder; its first rung
-// ambushes the nearest observed patrol wherever it walks, even one too far
-// for an ordinary ambush, and the plan reports the rung.
+// refused at the Ironbark paths, plans ended at anchor_in_patrol_path. From
+// ladder_start_ms the plan climbs the never-stop ladder. With nothing skipped
+// the retry rung cannot act and falls through at once (Grommash, review of
+// 926) to the intercept: an ambush of the nearest observed patrol wherever it
+// walks, even one too far for an ordinary ambush. The plan reports the rung.
 func TestClearAreaPastTheIdleBudgetInterceptsAPatrol(t *testing.T) {
-	src := strings.Replace(rangedRouteSource(t, ""), "idle_budget_ms=60000", "idle_budget_ms=0", 1)
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
 	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
 	if err != nil {
 		t.Fatal(err)
@@ -56,5 +57,32 @@ func TestClearAreaPastTheIdleBudgetInterceptsAPatrol(t *testing.T) {
 	}
 	if l, _ := plan["ladder"].(map[string]any); l == nil || l["rung"] != "intercept" {
 		t.Fatalf("want plan.ladder to name the intercept rung: %+v", plan["ladder"])
+	}
+}
+
+// Grommash, review of 926: the first attack attempt must come inside Joel's
+// 60 s. The ladder starts at ladder_start_ms; its first acting rung (a retry,
+// pulled by choose_target at once, or an intercept) is bounded by
+// ladder_intercept_ms before the next rung. Both lie inside the budget.
+func TestNeverStopLadderActsInsideTheIdleBudget(t *testing.T) {
+	src := rangedRouteSource(t, "")
+	tuning := func(name string) int {
+		t.Helper()
+		i := strings.Index(src, name+"=")
+		if i < 0 {
+			t.Fatalf("no %s in plan_tuning", name)
+		}
+		var v int
+		for _, c := range src[i+len(name)+1:] {
+			if c < '0' || c > '9' {
+				break
+			}
+			v = v*10 + int(c-'0')
+		}
+		return v
+	}
+	budget, start, rung, intercept := tuning("idle_budget_ms"), tuning("ladder_start_ms"), tuning("ladder_rung_ms"), tuning("ladder_intercept_ms")
+	if start >= budget || start+rung >= budget || intercept > rung+5000 {
+		t.Fatalf("the ladder's first attempts must fall inside the %d ms budget: start %d, rung %d, intercept %d", budget, start, rung, intercept)
 	}
 }
