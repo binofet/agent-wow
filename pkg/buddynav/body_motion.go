@@ -198,6 +198,11 @@ func PlanSurfaceGravityContext(ctx context.Context, dataDir string, mapID uint32
 // It matches the binding's maxBodyInputMs so a press Lua may ask for can run.
 const bodyInputMax = 2500 * time.Millisecond
 
+// BodyInputSampleLimit bounds the trajectory one ordinary press or hop can
+// return: its start, one sample per 50 ms of the longer of bodyInputMax and
+// BodyMotionHorizon, and the clipped final sample.
+const BodyInputSampleLimit = 2 + int(max(bodyInputMax, BodyMotionHorizon)/(50*time.Millisecond))
+
 func planBodyWithSurfaceContext(ctx context.Context, dataDir string, mapID uint32, start Point, bearing, speed float64, duration time.Duration, jump, allowDrop bool, gravity *bodyFallSource, surface *MovingSurface) ([]BodyMotionSample, error) {
 	if !worldPoint(start) || math.IsNaN(bearing) || math.IsInf(bearing, 0) || gravity == nil && (speed < .1 || speed > 14 || math.IsNaN(speed) ||
 		!jump && (duration < time.Millisecond || duration > bodyInputMax)) {
