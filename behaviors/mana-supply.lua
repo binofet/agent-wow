@@ -656,25 +656,25 @@ function M.plan(frame,disposal,gear)
     else
         m.metadataWaitSinceMs=nil
     end
-    local raw_stock=stock;stock=best_count(mage,guid,all,own_entry)
+    stock=best_count(mage,guid,all,own_entry)
     local peers={}
     for _,binding in ipairs(b.recipients or {}) do
         local v=views[id(binding.port)];local recipient=id(binding.guid)
         if v and free(v,recipient) and group(v,recipient,b.ownerGuid)==group_id and body(v.world.self,recipient)
             and near(position(mage),nearby(mage,recipient)) and near(position(v),nearby(v,guid)) then
             local player=v.world.self;local entry=best_entry(compatible(all,player))
-            local raw=count(v,recipient);local amount=best_count(v,recipient,all,entry)
+            local amount=best_count(v,recipient,all,entry)
             local wanted=m.request and m.request.remaining[recipient]
             if amount~=nil and (wanted or not m.request and amount<M.peer_reorder_threshold) and player.levelKnown and player.powerKnown
                 and n(player.powerType)==0 and n(player.maxPower)>0 then
-                peers[#peers+1]={view=v,port=id(binding.port),guid=recipient,count=amount,raw=raw,entry=entry,
+                peers[#peers+1]={view=v,port=id(binding.port),guid=recipient,count=amount,entry=entry,
                     priority=n(M.recipient_priority[recipient])}
             end
         end
     end
     if #peers==0 and m.request then return result(m,'awaiting_requested_water_recipient') end
     if #peers==0 and stock>=M.stock_minimum then return result(m,'water_stock_sufficient') end
-    local usable={};local wider={};local needs_space=false
+    local usable={};local needs_space=false
     local chosen={}
     for _=1,#peers do
         local peer,index
@@ -683,17 +683,17 @@ function M.plan(frame,disposal,gear)
                 (row.count<peer.count or row.count==peer.count and row.port<peer.port)) then peer,index=row,i end
         end
         chosen[index]=true
-        -- Give and conjure the peer's best water. A caster with no water at
-        -- all takes any compatible stack the mage can spare meanwhile.
+        -- Give and conjure only the peer's best water (Joel, 15 Dec: never
+        -- hand over lower water). A lower stack the mage still carries stays
+        -- with her; she drinks her best water first.
         local available={};if peer.entry then available[peer.entry]=all[peer.entry] end
-        local giftable=peer.raw==0 and compatible(all,peer.view.world.self) or available
         local receiving=slots(peer.view)
-        local spare=peer.raw==0 and raw_stock or stock-M.stock_minimum
+        local spare=peer.count==0 and stock or stock-M.stock_minimum
         local excluded={}
         for _,unresolved in ipairs(m.unresolvedGifts or {}) do
             local original=unresolved.pending or {};excluded[original.itemGuid or '']=true
         end
-        local stack=carried(mage,giftable,spare,receiving,excluded)
+        local stack=carried(mage,available,spare,receiving,excluded)
         if stack then
             if not advertised(frame,b.magePort,'buddy-trade.water_gift') or not advertised(frame,peer.port,'buddy-trade.water_gift') then
                 return result(m,'water_gift_capability_unavailable')
@@ -707,10 +707,10 @@ function M.plan(frame,disposal,gear)
         end
         local empty=false
         for _,slot in ipairs(receiving or {}) do if n(slot.itemGuid)==0 then empty=true end end
-        if empty and next(available) then usable=available;wider=compatible(all,peer.view.world.self);break end
+        if empty and next(available) then usable=available;break end
         if next(available) and not needs_space then needs_space=peer.port end
     end
-    if not next(usable) and stock<M.stock_minimum and own_entry then usable={[own_entry]=own_best};wider=compatible(all,world.self or {}) end
+    if not next(usable) and stock<M.stock_minimum and own_entry then usable={[own_entry]=own_best} end
     if not next(usable) then
         if needs_space then return cleanup(frame,m,needs_space,disposal,gear) end
         local out=result(m,needs_space and 'recipient_needs_bag_space' or 'no_compatible_conjure_water_rank')
@@ -721,20 +721,15 @@ function M.plan(frame,disposal,gear)
         if op.phase=='transport_unconfirmed_no_retry' or op.phase=='outcome_unconfirmed_no_retry' then return result(m,'conjure_outcome_unconfirmed') end
         if op.phase=='waiting_server' or op.phase=='waiting_created_item' then return result(m,'conjure_pending') end
     end
+    -- Only the best rank: wait for its mana, and make room for it with the
+    -- existing cleanup, rather than conjure a lower water.
     local best;local own_slots=slots(mage);local room=false
-    local function choose(set)
-        for entry,rank in pairs(set) do
-            if capacity(own_slots,entry,rank.meta,1)>0 then
-                room=true
-                if affordable(rank,world.self) and (not best or rank.rank>best.rank or rank.rank==best.rank and rank.spellId>best.spellId) then best=rank end
-            end
+    for entry,rank in pairs(usable) do
+        if capacity(own_slots,entry,rank.meta,1)>0 then
+            room=true
+            if affordable(rank,world.self) and (not best or rank.rank>best.rank or rank.rank==best.rank and rank.spellId>best.spellId) then best=rank end
         end
     end
-    -- Only the best rank, waiting for its mana rather than conjuring less.
-    -- A lower rank only tops up a stack already carried when the mage's bags
-    -- have no room for the best water, so supply never stops on full bags.
-    choose(usable)
-    if not room then choose(wider);usable=wider end
     if not best then
         if not room then return cleanup(frame,m,b.magePort,disposal,gear) end
         local out=result(m,room and 'waiting_for_mana_to_conjure' or 'mage_needs_bag_space')

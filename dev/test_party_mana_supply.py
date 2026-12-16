@@ -296,6 +296,13 @@ class SupplyTest(unittest.TestCase):
         self.arlen['inventory']['manaDrinkCount']=18;self.lower_water(self.mira,2288,18)
         self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
 
+    def test_caster_with_no_water_is_never_handed_lower_water(self):
+        # Joel, 15 Dec: Mira hands over only the top water. Arlen has none;
+        # Mira carries only lower water, so she conjures the best instead.
+        carried(self.mira,2288,8)
+        self.assertEqual(self.turn(),'conjure_requested')
+        self.assertEqual(self.calls,[(8087,'buddy-actions.create_item',dict(sessionId='aw-4',selfGuid='4',spellId=5506))])
+
     def test_actual_action_position_is_used_instead_of_stale_world_self_pose(self):
         carried(self.mira,2136,8);self.mira['world']['self']['x']=500
         self.mira['actions']['position']=dict(known=True,mapKnown=True,mapId=34,x=0)
@@ -306,8 +313,11 @@ class SupplyTest(unittest.TestCase):
         self.mira['inventory']['manaDrinkCount']=0
         self.mira['inventory']['inventoryBags'][0]['slots'][0].update(entry=117,stackCount=3,metadataKnown=True,itemGuid='11')
         state={};self.assertEqual(self.turn(state),'cleanup_facts_unknown_or_items_retained')
+        # A partial lower stack is no reason to conjure that lower water.
         self.mira['inventory']['inventoryBags'][0]['slots'][0].update(entry=2288,stackCount=5)
-        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5505)
+        self.assertEqual(self.turn(),'cleanup_facts_unknown_or_items_retained');self.assertEqual(self.calls,[])
+        self.mira['inventory']['inventoryBags'][0]['slots'][0].update(entry=2136,stackCount=5)
+        self.assertEqual(self.turn(),'conjure_requested');self.assertEqual(self.calls[-1][2]['spellId'],5506)
         self.calls.clear();self.mira['actions']['lastSpellOperation']=dict(capability='create_item',phase='waiting_created_item')
         self.assertEqual(self.turn(),'conjure_pending');self.assertEqual(self.calls,[])
 
