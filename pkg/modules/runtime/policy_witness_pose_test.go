@@ -20,7 +20,9 @@ func TestPolicyWitnessPosePressMapsAndReportsItsRealOutcome(t *testing.T) {
 			x := newInstanceEntryFixture(t)
 			x.handle = func(ctx context.Context, method string, request, result proto.Message) error {
 				r := request.ProtoReflect()
-				get := func(name string) protoreflect.Value { return r.Get(r.Descriptor().Fields().ByName(protoreflect.Name(name))) }
+				get := func(name string) protoreflect.Value {
+					return r.Get(r.Descriptor().Fields().ByName(protoreflect.Name(name)))
+				}
 				if method != actionsv1.BuddyActions_MoveBody_FullMethodName || !get("witness_pose").Bool() || get("duration_ms").Uint() != 0 ||
 					get("bearing_radians").Float() != 0 || get("jump").Bool() {
 					t.Fatalf("not a zero-distance witness press: %s %v", method, r)
