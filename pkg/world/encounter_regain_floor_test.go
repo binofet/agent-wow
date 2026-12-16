@@ -196,3 +196,88 @@ func TestPlannerRefusedGoToRegainsFloorAndRetriesOnce(t *testing.T) {
 		t.Fatalf("want the same destination sent again after regaining floor: %+v", task)
 	}
 }
+
+// DMW run 4, 15 Dec 15:58: the tank kept walking home to the anchor while a
+// second pack killed the party behind him. A walk home yields to the fight:
+// the plan cancels it, and it does not count as a failed return.
+func TestLeaderPlanWalkHomeYieldsWhenThePartyIsAttacked(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "party_pull", "id": "away", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 3018, "settleMs": 10000, "markIcon": 0})
+	o.Players["3"].X = 12
+	d := p.decide(observeSparseEncounter(t, p, o))
+	settleSignal(t, p, d, behavior.ActionSettledUnverified)
+	p.decide(observeSparseEncounter(t, p, o))
+	o.Players["4"].X = 30
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if plan["phase"] != "returning_to_anchor" {
+		t.Fatalf("want a walk back to the anchor: %+v", plan)
+	}
+	var walk map[string]any
+	for tick := 0; tick < 6 && (walk == nil || walk["kind"] != "go_to"); tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		walk = taskStatus(t, d.Output)
+	}
+	if walk == nil || walk["kind"] != "go_to" {
+		t.Fatalf("want the walk home running: %+v", walk)
+	}
+	o.Targets[fallbackGUID(fallbackNPC)].Engaged = true
+	o.Players["3"].InCombat, o.Players["3"].CombatKnown = true, true
+	// The walk settles its own outstanding read, then ends canceled.
+	var out map[string]any
+	for tick := 0; tick < 8; tick++ {
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		}
+		d = p.decide(observeSparseEncounter(t, p, o))
+		out = d.Output
+	}
+	plan = planOf(t, out)
+	if !planHistoryHas(plan, "walk_yields_to_defense", "") {
+		t.Fatalf("want the walk home canceled for the fight: %+v", plan)
+	}
+	if planHistoryHas(plan, "return_home_failed", "") {
+		t.Fatalf("a walk canceled for defense is not a failed return: %+v", plan)
+	}
+	if task := taskStatus(t, out); task != nil && task["kind"] == "go_to" {
+		t.Fatalf("the walk home still runs during the fight: %+v", task)
+	}
+}
+
+// DMW 15 Dec 18:49: the step settled with the body on its target but the body
+// stood still, so its position revision never advanced; the task waited on
+// waiting_for_floor_step_evidence forever. The landed step is the evidence.
+func TestRegainFloorAcceptsALandedStepWithoutANewPositionRevision(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "floor4"})
+	self := o.Players["4"]
+	gap := func(x, y float64) []any {
+		if x > float64(self.X)+.5 && x < float64(self.X)+1.5 && y > float64(self.Y)-.1 && y < float64(self.Y)+.1 {
+			return []any{float64(self.Z)}
+		}
+		return []any{}
+	}
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), gap)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "move_body" {
+		t.Fatalf("want one step onto the floor: %+v", d.Output)
+	}
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	self.X += 1 // on the target; PositionRevision unchanged
+	onFloor := func(float64, float64) []any { return []any{float64(self.Z)} }
+	surveyed := false
+	for tick := 0; tick < 4 && !surveyed; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "ground_layers" {
+			settleSurvey(t, p, d, onFloor)
+			surveyed = true
+		}
+	}
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if !surveyed {
+		t.Fatalf("want the landed step accepted and the floor surveyed again: %+v", out)
+	}
+	if last := lastTask(t, out); last["reason"] != "on_floor" || last["steps"] != float64(1) {
+		t.Fatalf("want on_floor after one step: %+v", out)
+	}
+}

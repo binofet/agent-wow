@@ -136,6 +136,13 @@ end
 -- far its floor may differ in height. Tuning, not a Go permission.
 local function lane_yards() return number(M.tuning.ranged_pull_lane_yards) and M.tuning.ranged_pull_lane_yards or 30 end
 local function floor_yards() return number(M.tuning.ranged_pull_floor_yards) and M.tuning.ranged_pull_floor_yards or 1 end
+-- A line-of-sight pull (nothing in the normal lane can see the target: walk
+-- out until it can, shoot, run back around the corner) may ask for a longer
+-- lane and more height difference, bounded by these.
+local function max_lane_yards() return number(M.tuning.los_pull_max_lane_yards) and M.tuning.los_pull_max_lane_yards or 45 end
+local function max_floor_yards() return number(M.tuning.los_pull_max_floor_yards) and M.tuning.los_pull_max_floor_yards or 3 end
+local function task_lane(task) return number(task.laneYards) and task.laneYards or lane_yards() end
+local function task_floor(task) return number(task.floorYards) and task.floorYards or floor_yards() end
 local function avoid_zones(list)
     if type(list)~="table" or #list>32 then return end
     local out={}
@@ -194,13 +201,16 @@ local function request(v)
         if not same_anchor(a,v.anchor) then return end
         local ambush=v.ambush~=nil and ambush_request(v.ambush,v.targetGuid)
         if v.ambush~=nil and not ambush then return end
+        if v.laneYards~=nil and (not number(v.laneYards) or v.laneYards<lane_yards() or v.laneYards>max_lane_yards()) then return end
+        if v.floorYards~=nil and (not number(v.floorYards) or v.floorYards<floor_yards() or v.floorYards>max_floor_yards()) then return end
+        local lane,flr=v.laneYards or lane_yards(),v.floorYards or floor_yards()
         local f=v.firingPoint
         if f~=nil and (type(f)~="table" or not number(f.x) or not number(f.y) or not number(f.z) or
-           not near(a,f,lane_yards()) or math.abs(a.z-f.z)>floor_yards()) then return end
+           not near(a,f,lane) or math.abs(a.z-f.z)>flr) then return end
         -- Optional explicit return point (the safe spot) when firing from a post the tank already holds.
         local r=v.returnPoint
         if r~=nil and (type(r)~="table" or not number(r.x) or not number(r.y) or not number(r.z) or
-           not near(a,r,lane_yards()) or math.abs(a.z-r.z)>floor_yards()) then return end
+           not near(a,r,lane) or math.abs(a.z-r.z)>flr) then return end
         local back=a
         if r then back={};for k,val in pairs(a) do back[k]=val end;back.x,back.y,back.z=r.x,r.y,r.z end
         local avoid=v.avoid~=nil and avoid_zones(v.avoid)
@@ -212,7 +222,7 @@ local function request(v)
             -- Patrol pulls: wait at the firing point until the target walks into this range.
             awaitRange=number(v.awaitRangeYards) and v.awaitRangeYards>=5 and v.awaitRangeYards<=35 and v.awaitRangeYards or nil,
             awaitMs=number(v.awaitMs) and v.awaitMs>0 and v.awaitMs or 120000,
-            backpedal=v.backpedal==true or nil}
+            backpedal=v.backpedal==true or nil,laneYards=v.laneYards,floorYards=v.floorYards}
     end
     if v.task=="rally_to" then
         if not guid(v.guideGuid) or not v.deadlineMonotonicMs or
@@ -384,7 +394,7 @@ local function ranged_read_event(task,event)
         end
         local previous=op.from
         for _,point in ipairs(leg.plannedPoints) do
-            if not near(point,task.returnAnchor,lane_yards()) or math.abs(point.z-task.returnAnchor.z)>floor_yards() then
+            if not near(point,task.returnAnchor,task_lane(task)) or math.abs(point.z-task.returnAnchor.z)>task_floor(task) then
                 turn_back(task,op.from,"route_leaves_local_pull_lane");return
             end
             if task.outbound and task.avoid and avoid_hit(previous,point,task.avoid) then
@@ -549,6 +559,8 @@ local function patrol_hit(obs,q,level)
         end
     end
 end
+-- For the session's proximity guard: the patrol whose path reaches q.
+function M.patrol_path_at(obs,q,level) return patrol_hit(obs,q,level) end
 -- Patrol zones for status: creature, entry and observed sample count.
 local function patrol_summary(obs)
     local b=state.patrols;local out={}
@@ -963,7 +975,7 @@ local function ranged_pull_step(task,obs,frame,can_act)
     if not alive(npc) or npc.attackable~=true or npc.protected==true then finish(task,"pull_target_unavailable");return end
     if not alive(self) or not position(self,obs.mapId) or self.positionInferred==true or
        self.movementKnown~=true or nav.motionUnconfirmed==true then return waiting("waiting_for_pull_body_witness") end
-    if not near(position(self,obs.mapId),task.returnAnchor,lane_yards()) then finish(task,"return_anchor_outside_local_lane");return end
+    if not near(position(self,obs.mapId),task.returnAnchor,task_lane(task)) then finish(task,"return_anchor_outside_local_lane");return end
     if not rank or rank.known~=true or rank.metadataKnown~=true or rank.ready~=true or rank.available~=true then
         return waiting("waiting_for_learned_pull_spell")
     end
@@ -1242,7 +1254,14 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
             newer_revision(self.writtenPositionRevision,op.clientRevision)
         local received=self.positionEstimated~=true and guid(op.positionRevision) and newer_revision(self.positionRevision,op.positionRevision)
-        if sequence==op.sequence or not written and not received then view.status=status(task,"waiting_for_floor_step_evidence");return view end
+        -- DMW 15 Dec 18:49: a stopped body never advances its position
+        -- revision, so a step that settled with the body observed on its
+        -- target is the evidence (it waited forever otherwise).
+        local rp=task.floorReceipt and task.floorReceipt.payload or {}
+        local t=task.floorTarget
+        local landed=rp.policy_request_id==op.id and rp.transport_written==true and type(t)=="table" and
+            math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
+        if sequence==op.sequence or not written and not received and not landed then view.status=status(task,"waiting_for_floor_step_evidence");return view end
         task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
         if task.toward then
             local w=task.toward
@@ -1782,6 +1801,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- boss step is tried at most boss_step_attempts times per plan.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
     boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true},
+    body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
     -- patrol once it has been observed at patrol_min_samples distinct
@@ -1792,7 +1812,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- patrol_margin_yards of any sample. A patrol registered as a boss step
     -- whose observed path comes within patrol_boss_yards of the anchor (nil:
     -- the plan's areaYards) is started before anything else is cleared.
-    patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
+    patrol_evade_yards=20,patrol_evade_retry_ms=4000,patrol_evade_regroup_yards=8,patrol_move_yards=2,patrol_min_samples=3,patrol_sample_yards=4,patrol_samples=48,patrol_creatures=16,patrol_margin_yards=10,
     max_known_anchors=8,
     -- clear_area frontier (maxAdvances > 0, nothing pullable in areaYards):
     -- every observed live hostile is a candidate, however far. Entries listed
@@ -2164,7 +2184,7 @@ end
 -- against the same circles. Candidates are XY columns: the anchor's floor
 -- plane is only a guess, so floor_points keeps a column only where the navmesh
 -- has walkable floor within the lane's floor tolerance of the anchor.
-local function firing_points(plan,obs,target)
+local function firing_points(plan,obs,target,laneYards)
     local T=M.plan_tuning
     local self=(obs.players or {})[obs.selfGuid] or {}
     local level=self.levelKnown==true and number(self.level) and self.level or 1
@@ -2172,7 +2192,7 @@ local function firing_points(plan,obs,target)
     local rank=(obs.spells or {})[tostring(plan.spellId)] or {}
     local reach=(number(self.combatReach) and self.combatReach or 1.5)+(number(npc.combatReach) and npc.combatReach or 1.5)
     local shot=(number(rank.maxRange) and rank.maxRange>0 and rank.maxRange or 30)+reach-T.shot_margin
-    local lane=lane_yards()-1
+    local lane=(laneYards or lane_yards())-1
     local rt=plan_aggro(npc,level)
     -- The target's pack: creatures within pack_yards of it (3D, so another
     -- floor is not counted). A pack of at most max_pack comes with the pull
@@ -2232,7 +2252,7 @@ local function firing_points(plan,obs,target)
         out[#out+1]={x=q.x,y=q.y,z=q.z,column=true}
     end
     if #out==0 then return nil,"no_safe_firing_point" end
-    return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1}
+    return out,nil,all,{shot=shot,aggro=rt,target=tp,pack=pack,packSize=mates+1,lane=laneYards}
 end
 -- Keep the anchor and each surveyed column with real floor near the anchor's
 -- height, rechecked in 3D at that floor, nearest first, at most
@@ -2253,7 +2273,7 @@ local function floor_points(plan,obs,target,points,columns,limits)
             -- The typed receipt carries every field: no error is "".
             local ok=type(col)=="table" and (col.error==nil or col.error=="") and type(col.heights)=="table"
             for _,h in ipairs(ok and col.heights or {}) do
-                if number(h) and math.abs(h-plan.anchor.z)<=floor_yards() and
+                if number(h) and math.abs(h-plan.anchor.z)<=(limits.lane and max_floor_yards() or floor_yards()) and
                    (not best or math.abs(h-plan.anchor.z)<math.abs(best-plan.anchor.z)) then best=h end
             end
             local f=best and {x=q.x,y=q.y,z=best}
@@ -2298,6 +2318,28 @@ end
 local function npc_entry(npc)
     return uint32(npc.entry) and npc.entry or uint32(npc.templateEntry) and npc.templateEntry or nil
 end
+-- A body pull walks the tank out to its target. Joel, DMW 15 Dec: the Ironbark
+-- patrol walked into two such fights. An observed patrol whose path passes
+-- within its reach (+ body_pull_patrol_path_yards) of the target, and which is
+-- now nearer the target than body_pull_patrol_clear_yards, holds the walk.
+local function patrol_due_at(obs,q,level)
+    local b=state.patrols
+    local T=M.plan_tuning
+    if not q or type(b)~="table" or b.visitId~=obs.visitId or b.mapId~=obs.mapId or type(b.creatures)~="table" then return end
+    for g,row in pairs(b.creatures) do
+        local npc=(obs.targets or {})[g]
+        local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        local engaged=type(npc)=="table" and npc.engaged==true
+        if not dead and not engaged and type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then
+            local l=number(row.level) and row.level or level
+            local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
+            local crosses
+            for _,smp in ipairs(row.samples) do if flat(smp,q)<=reach then crosses=true;break end end
+            local now=position(npc,obs.mapId) or row.samples[#row.samples]
+            if crosses and now and flat(now,q)<(T.body_pull_patrol_clear_yards or 80) then return g end
+        end
+    end
+end
 -- The boss step for a clear_area's chosen target, if it is one: the registered
 -- boss script for its entry (while that script's boss is observed alive), else
 -- a registered body pull, else a body pull of a target that would be skipped
@@ -2323,7 +2365,7 @@ local function boss_step_for(plan,obs,g,why)
             stopYards=reg.stopYards==nil and T.boss_stop_yards or reg.stopYards}
     end
     if why and (T.body_pull_reasons or {})[why] then
-        return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards}
+        return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards,returnHome=true}
     end
 end
 -- The boss step of an observed, living patrol whose observed path comes within
@@ -2376,7 +2418,7 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
         attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
         mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}}
     if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
-    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait" end
+    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome end
     plan_note(plan,{event="boss_step_started",kind=sub.kind,id=sub.id,targetGuid=bstep.targetGuid,entry=bstep.entry,
         script=sub.script,stopYards=sub.stopYards,reason=why})
     plan.current=nil;plan.stage="gather"
@@ -2451,12 +2493,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
-        elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" then
+        elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
         elseif plan.childKind=="go_to" then
             local p=position(self,obs.mapId)
-            if not p or not near(p,plan.anchor,T.home_yards) then
+            if plan.childDefended==child then
+                plan_note(plan,{event="return_home_paused_for_defense"})
+            elseif not p or not near(p,plan.anchor,T.home_yards) then
                 plan_note(plan,{event="return_home_failed",reason=report.reason,phase=report.phase})
                 plan.homeFailed=(plan.homeFailed or 0)+1
             end
@@ -2595,6 +2639,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 return plan_step(plan,obs,frame,sequence,in_combat,can_act)
             end
             if plan.near and (npc.x-plan.near.x)^2+(npc.y-plan.near.y)^2>plan.near.yards^2 then return wait("waiting_for_patrol_point") end
+            if plan.returnHome and not in_combat then
+                local due=patrol_due_at(obs,position(npc,obs.mapId),number(self and self.level) and self.level or 60)
+                if due then plan.patrolDue=due;return wait("waiting_for_patrol_to_pass") end
+                plan.patrolDue=nil
+            end
             local who,why
             if in_combat then who,why=obs.selfGuid,"in_combat"
             elseif plan.parentId then who,why=boss_unready(obs)
@@ -2653,6 +2702,25 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan_note(plan,{event="boss_dead",targetGuid=cur.targetGuid})
                 return finish_with("boss_dead","done")
             end
+            -- A body pull (no firing point could see the target) brings its
+            -- pull home: once engaged, the tank runs back to the anchor so the
+            -- enemies follow into the party's chosen ground (around the corner).
+            if plan.returnHome and not cur.returnIssued and (in_combat or row and row.engaged==true) and plan.anchor then
+                local p=position(self,obs.mapId)
+                if p and not near(p,plan.anchor,T.home_yards) then
+                    cur.returnIssued=true
+                    plan.serial=plan.serial+1;plan.child=plan.id.."-r"..plan.serial;plan.childKind="boss_return"
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,
+                        x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
+                    if not state.next or state.next.id~=plan.child then
+                        plan_note(plan,{event="boss_return_not_admitted",error=state.inputError});plan.child=nil
+                    else
+                        plan_note(plan,{event="boss_return_home",targetGuid=cur.targetGuid})
+                        cur.fought=true;cur.quietSince=nil
+                        return wait("returning_with_pull")
+                    end
+                end
+            end
             if in_combat or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
             cur.quietSince=cur.quietSince or now
             if now-cur.quietSince<(cur.fought and T.boss_quiet_ms or T.boss_engage_wait_ms) then
@@ -2707,10 +2775,27 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local bstep=boss_step_for(plan,obs,pg,"patrol_path")
                 if bstep and not in_combat then return push_boss_step(plan,obs,bstep,"patrol_path",frame,sequence,in_combat,can_act) end
                 plan_note(plan,{event="anchor_in_patrol_path",patrolGuid=pg,entry=prow.entry,sample={x=ps.x,y=ps.y,z=ps.z}})
+                -- The patrol comes to us: ambush it at the anchor instead of
+                -- ending (DMW 15 Dec 16:28, the Ironbark Protectors' path
+                -- reaches the entrance cubby; the ended plans left the party
+                -- standing in the open with nothing watching them).
+                local T_=M.plan_tuning
+                local failed=type(plan.ambushFailures)=="table" and (plan.ambushFailures[pg] or 0)>0
+                local ambush=not in_combat and T_.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,pg)
+                if ambush then
+                    plan.pullSerial=(plan.pullSerial or 0)+1
+                    plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards})
+                    plan.current={targetGuid=pg,pullId=plan.id.."-"..plan.pullSerial,points={{anchor=true}},zones={},ambush=ambush,index=1}
+                    plan.stage="planned"
+                    return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+                end
                 plan_end(plan,"anchor_in_patrol_path");return
             end
         end
     end
+    -- Back to the anchor before anything else, but never while the party
+    -- fights: the tank stays on the attackers (see plan_child_defend).
+    if party_fighting(obs) then return wait("defending_party") end
     -- Back to the anchor before anything else.
     local p=position(self,obs.mapId)
     if not p then return wait("waiting_for_body_observation") end
@@ -2930,8 +3015,25 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
         plan_note(plan,{event="sight_check",targetGuid=cur.targetGuid,points=#kept,blocked=blocked,error=cur.sightError})
         cur.points=#kept>0 and kept or nil
-        if not cur.points then cur.why="no_sight_firing_point" end
         cur.sight,cur.sightError=nil,nil;plan.stage="planned"
+        -- Nothing in the normal lane sees it (around a corner): search again
+        -- farther out, once. The tank walks out until it sees the target,
+        -- shoots, and runs back so the pull comes around the corner to us.
+        if not cur.points and not cur.widened and max_lane_yards()>lane_yards() then
+            cur.widened=true
+            local points,_,zones,limits=firing_points(plan,obs,cur.targetGuid,max_lane_yards())
+            local cols,keep={},{}
+            for _,q in ipairs(points or {}) do
+                if q.column and flat(q,plan.anchor)>lane_yards()-1 then cols[#cols+1]={x=q.x,y=q.y,z=q.z};keep[#keep+1]=q end
+            end
+            plan_note(plan,{event="sight_search_widened",targetGuid=cur.targetGuid,laneYards=max_lane_yards(),columns=#cols})
+            if #cols>0 and limits then
+                cur.points,cur.zones,cur.limits=keep,zones,limits
+                next_signal(plan,"survey","ground_layers",{mapId=plan.mapId,points=cols})
+                return plan_step(plan,obs,frame,sequence,in_combat,can_act)
+            end
+        end
+        if not cur.points then cur.why="no_sight_firing_point" end
     end
     if plan.stage=="planned" then
         local target,points,why2,zones=cur.targetGuid,cur.points,cur.why,cur.zones
@@ -3010,6 +3112,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local v={task="ranged_pull",id=plan.child,targetGuid=cur.targetGuid,spellId=plan.spellId,anchor=a,backpedal=true,ambush=cur.ambush}
         if not point.anchor then
             v.firingPoint={x=point.x,y=point.y,z=point.z}
+            if cur.widened and cur.limits and cur.limits.lane then v.laneYards,v.floorYards=max_lane_yards(),max_floor_yards() end
             if #cur.zones>0 then v.avoid=cur.zones end
         end
         M.on_event({kind="command",value=v})
@@ -3147,8 +3250,85 @@ end
 function M.stale_motion_stop(obs,frame,sequence)
     return stale_motion_stop(obs,frame,sequence,true)
 end
+-- The tank's place is between the enemy and the party. A plan walk that is
+-- not itself a pull (the walk home, regaining floor, a scripted wait walk)
+-- yields the moment anyone in the party fights: cancel it so the encounter
+-- policy can put the tank on the attackers. DMW run 4, 15 Dec 15:58: Joel
+-- kept walking home to the entrance anchor while a second pack killed the
+-- four others 40 yd behind him.
+local defend_yields={go_to=true,regain_floor=true,script_walk=true}
+local function plan_child_defend(plan,obs)
+    if not plan or not plan.child or plan.childDefended==plan.child then return end
+    -- A body pull's walk out ends as soon as the pull is engaged: it returns home with it.
+    if not (defend_yields[plan.childKind] or plan.childKind=="boss_walk" and plan.returnHome) then return end
+    if not party_fighting(obs) then return end
+    plan.childDefended=plan.child
+    plan_note(plan,{event="walk_yields_to_defense",child=plan.child,kind=plan.childKind})
+    M.on_event({kind="command",value={task="cancel_task",id=plan.child}})
+end
+-- Every body, every decision out of combat (Joel, 15 Dec: "every person
+-- should be thinking that"): standing inside an observed patrol's path with
+-- the patrol within its aggro range plus patrol_evade_yards, move now: a
+-- follower regroups on the party leader (the tank takes the hits; at the
+-- cubby the plan ambushes the patrol), a leader without a plan steps to the
+-- nearest point outside every observed patrol path that is not closer to
+-- the patrol. A leader running a plan is left to the plan's ambush. patrol_evade_yards=false turns it off.
+-- Review 853: an escape point must also stay out of every unengaged hostile's
+-- aggro reach (the session guard's check), not only out of patrol paths.
+local function standing_reach(obs,c,level)
+    for g,npc in pairs(obs.targets or {}) do
+        if alive(npc) and npc.factionTemplateHostileToSelf==true and npc.engaged~=true then
+            local q=position(npc,obs.mapId)
+            if q and dist3(q,c)<plan_aggro(npc,level) then return g end
+        end
+    end
+end
+local function patrol_evade(obs,frame,in_combat,can_act)
+    local T=M.plan_tuning
+    if not number(T.patrol_evade_yards) or in_combat or not can_act or state.current or state.next or state.plan then return end
+    local now=frame and frame.clock and frame.clock.monotonicMs
+    if number(now) and number(state.evadeAt) and now-state.evadeAt<(T.patrol_evade_retry_ms or 4000) then return end
+    local self=(obs.players or {})[obs.selfGuid]
+    local p=alive(self) and position(self,obs.mapId)
+    if not p then return end
+    local level=self.levelKnown==true and number(self.level) and self.level or 1
+    local g,row=patrol_hit(obs,p,level)
+    if not g then return end
+    local npc=(obs.targets or {})[g]
+    local q=alive(npc) and npc.engaged~=true and position(npc,obs.mapId)
+    if not q then return end
+    local l=number(row.level) and row.level or level
+    local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_evade_yards
+    if (q.x-p.x)^2+(q.y-p.y)^2>r*r then return end
+    local best
+    local group=(obs.party or {}).group or {}
+    local lead=group.inGroup==true and group.leaderGuid~=obs.selfGuid and (obs.players or {})[group.leaderGuid]
+    local lp=alive(lead) and position(lead,obs.mapId)
+    if lp then
+        -- With the tank already: he takes the hits there.
+        if flat(p,lp)<=(T.patrol_evade_regroup_yards or 8) then return end
+        best=lp
+    end
+    if not best then
+        local far=flat(p,q)
+        for _,rad in ipairs({12,20,28}) do
+            for i=0,7 do
+                local a=i*0.7853981633974483
+                local c={x=p.x+rad*math.cos(a),y=p.y+rad*math.sin(a),z=p.z}
+                if not best and not patrol_hit(obs,c,level) and not standing_reach(obs,c,level) and flat(c,q)>=far then best=c end
+            end
+        end
+    end
+    if not best then return end
+    state.evadeSerial=(state.evadeSerial or 0)+1;state.evadeAt=now
+    local id="evade-"..tostring(obs.selfGuid).."-"..state.evadeSerial
+    M.on_event({kind="command",value={task="go_to",id=id,mapId=obs.mapId,x=best.x,y=best.y,z=best.z,arrivalDistance=3}})
+    state.evaded={id=id,patrolGuid=g,to={x=best.x,y=best.y,z=best.z}}
+end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     plan_child_watchdog(plan_top(state.plan),frame)
+    plan_child_defend(plan_top(state.plan),obs)
+    patrol_evade(obs,frame,in_combat,can_act)
     local recovery=stale_motion_stop(obs,frame,sequence,can_act)
     if recovery then
         recovery.active=state.current~=nil or state.next~=nil or state.plan~=nil
@@ -3418,7 +3598,9 @@ function M.import_state(checkpoint)
             (task.outbound==nil or type(task.outbound)=="boolean") and
             (task.ambush==nil or ambush_valid(task.ambush,task.targetGuid)) and
             (task.firingPoint==nil or type(task.firingPoint)=="table" and number(task.firingPoint.x) and number(task.firingPoint.y) and
-                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,lane_yards()) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=floor_yards()) and
+                number(task.firingPoint.z) and near(task.returnAnchor,task.firingPoint,task_lane(task)) and math.abs(task.returnAnchor.z-task.firingPoint.z)<=task_floor(task)) and
+            (task.laneYards==nil or number(task.laneYards) and task.laneYards>=lane_yards() and task.laneYards<=max_lane_yards()) and
+            (task.floorYards==nil or number(task.floorYards) and task.floorYards>=floor_yards() and task.floorYards<=max_floor_yards()) and
             (task.returnPending==nil or type(task.returnPending)=="table" and id(task.returnPending.id) and
                 guid(task.returnPending.sequence) and guid(task.returnPending.positionRevision) and
                 (task.returnPending.clientRevision==nil or guid(task.returnPending.clientRevision)) and

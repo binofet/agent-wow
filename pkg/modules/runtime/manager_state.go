@@ -30,6 +30,7 @@ type instance struct {
 // Manager implements Runtime for one session's fixed module registry. Construct it
 // with New and call Close after Start returns, including when startup fails.
 type Manager struct {
+	worldShare   worldSnapshotShare
 	registry     *moddisc.Registry
 	order        []string
 	runner       modrunner.Runner
