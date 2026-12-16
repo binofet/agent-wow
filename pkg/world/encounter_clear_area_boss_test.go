@@ -2,6 +2,7 @@ package world
 
 import (
 	"testing"
+	"time"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	"github.com/agent-wow/agent-wow/pkg/behavior"
@@ -211,5 +212,142 @@ func TestClearAreaBodyPullBringsThePullHome(t *testing.T) {
 	d, _ := task["destination"].(map[string]any)
 	if task == nil || d["x"] != float64(10) || d["y"] != float64(10) || !planHistoryHas(step, "boss_return_home", "") {
 		t.Fatalf("want the tank sent back to the anchor with the pull: task=%+v step=%+v", task, step)
+	}
+}
+
+// DMW entrance 15 Dec (iteration 3b): every firing point's shot drew no GO,
+// the target was skipped and the plan ended with it alive. A target no shot
+// reaches is body pulled instead (patrol-timed, brought home).
+func failEveryFiringPoint(t *testing.T, request map[string]any, before func(*fallbackPolicyTest, *actionsv1.EncounterObservationResponse)) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, map[string]any) {
+	t.Helper()
+	p, o := startLeaderPlan(t, request)
+	o.Targets[fallbackGUID(fallbackNPC)].Entry = 4242
+	if before != nil {
+		before(p, o) // the party is not gathered yet: no signal is pressed
+	}
+	o.Players["3"].X = 12
+	var out map[string]any
+	var d behavior.Decision
+	for i := 0; i < 12; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		out = d.Output
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+			continue
+		}
+		if task, _ := out["task"].(map[string]any); task != nil && task["kind"] == "ranged_pull" {
+			break
+		}
+	}
+	task, _ := out["task"].(map[string]any)
+	if task == nil || task["kind"] != "ranged_pull" {
+		t.Fatalf("want the pull child: %+v", out)
+	}
+	// The shot is refused: the child ends without a GO.
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "movement_owner" {
+		d = pullAction(t, p, o, "movement_owner")
+	}
+	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "acquire", "spell:ranged:clear1-1-1", "shot-token")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{Active: true, Owner: "spell:ranged:clear1-1-1", RemainingMs: 3000}
+	rangedShotReceipt(t, p, pullAction(t, p, o, "cast_spell"), behavior.ActionNotDispatched, false)
+	d = pullAction(t, p, o, "movement_owner")
+	settleWaitOwnership(t, p, d, behavior.ActionConfirmed, "release", "spell:ranged:clear1-1-1", "")
+	o.Navigation.MovementOwner = &actionsv1.MovementOwnerState{}
+	var plan map[string]any
+	for i := 0; i < 12; i++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+		if planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") || planHistoryHas(plan, "target_skipped", "no_firing_point_worked") {
+			break
+		}
+	}
+	return p, o, plan
+}
+
+func TestClearAreaBodyPullsATargetNoFiringPointReached(t *testing.T) {
+	_, _, plan := failEveryFiringPoint(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0}, nil)
+	if !planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") || planHistoryHas(plan, "target_skipped", "no_firing_point_worked") {
+		t.Fatalf("want a body pull, not a skip: %+v", plan["history"])
+	}
+	step, _ := plan["boss"].(map[string]any)
+	if step == nil || step["kind"] != "boss_pull" {
+		t.Fatalf("want the body pull step: %+v", plan)
+	}
+}
+
+// DMW 15 Dec 19:02: the body pull step waited on an unseen patrol for 5
+// minutes. A child step whose target stays unseen ends after bossUnseenMs.
+func TestClearAreaBodyPullEndsWhenItsTargetStaysUnseen(t *testing.T) {
+	p, o, plan := failEveryFiringPoint(t, map[string]any{"task": "clear_area", "id": "clear1", "markIcon": 0, "bossUnseenMs": 1}, nil)
+	if !planHistoryHas(plan, "boss_step_started", "no_firing_point_worked") {
+		t.Fatalf("want the body pull step: %+v", plan["history"])
+	}
+	o.Targets[fallbackGUID(fallbackNPC)].Present = false
+	for i := 0; i < 20 && !planHistoryHas(plan, "boss_step_ended", "boss_not_observed"); i++ {
+		time.Sleep(2 * time.Millisecond)
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+	}
+	if !planHistoryHas(plan, "boss_step_ended", "boss_not_observed") {
+		t.Fatalf("want the unseen body pull ended: %+v", plan["history"])
+	}
+}
+
+// Grommash on 857 (and DMW 15 Dec 19:02): walking out after a moving patrol
+// is what a patrol catches. A target with an observed patrol track is not
+// body pulled for a body_pull_reasons reason; it is skipped. Its path stays
+// beyond patrol_ambush_yards of the anchor, so no ambush is planned either.
+func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.FactionTemplateHostileToSelf = proto.Bool(true)
+	boss.LevelKnown, boss.Level = true, proto.Uint32(60)
+	// Observed walking a path 45-60 yd from the anchor at (10,10), samples
+	// patrol_sample_yards (4) apart.
+	for _, x := range []float32{55, 60, 65, 70, 65, 60, 55} {
+		boss.X, boss.Y = x, 10
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	boss.X, boss.Y = 55, 10
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	var plan map[string]any
+	for i := 0; i < 8; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a != nil && a["capability"] == "ground_layers":
+			settleSurvey(t, p, d, anchorFloor)
+		case a != nil && a["capability"] == "line_of_sight":
+			settleSight(t, p, d, func(int) bool { return true })
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if pl, _ := task["plan"].(map[string]any); pl != nil {
+			plan = pl
+		} else if pl, _ := d.Output["plan"].(map[string]any); pl != nil {
+			plan = pl
+		}
+		if planHistoryHas(plan, "target_skipped", "") || planHistoryHas(plan, "boss_step_started", "") {
+			break
+		}
+	}
+	if planHistoryHas(plan, "patrol_ambush_planned", "") {
+		t.Fatalf("fixture error: the patrol path reached the anchor: %+v", plan["history"])
+	}
+	if planHistoryHas(plan, "boss_step_started", "") || !planHistoryHas(plan, "target_skipped", "no_sight_firing_point") {
+		t.Fatalf("want the patrol skipped, not body pulled: %+v", plan["history"])
 	}
 }
