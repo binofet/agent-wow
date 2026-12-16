@@ -62,6 +62,13 @@ func TestEncounterUsesWaterOnlyOnceWhileObservedDrinkIsEffective(t *testing.T) {
 				a, _ := d.Output["action"].(map[string]any)
 				return a
 			}
+			if mode == "last_bottle" {
+				// The bottle was seen in the bag while its drink ran: the
+				// catalog's drink spell is remembered after it leaves.
+				view["items"], set["auras"] = items[:1], []any{row}
+				step()
+				view["items"], set["auras"] = items[1:], nil
+			}
 			if mode == "wait_here" {
 				self.PositionKnown, self.MovementKnown = true, true
 				waitTaskCommand(t, p, map[string]any{"task": "wait_here", "id": "rest-here"})
@@ -195,30 +202,53 @@ func TestDrinkIdentityComesFromCurrentPositiveSelfAura(t *testing.T) {
 
 // DMW 15 Dec 21:15: Arlen's last consumable receipt was a Greater Intellect
 // elixir (the elixir route reports kind "drink"); its hour-long aura read as
-// an active drink and she never drank. A long aura is not a drink.
+// an active drink and she never drank. A receipt is a drink only if its spell
+// is one the item catalog marked drinkSupported, remembered after its last
+// bottle has left the bag.
 func TestElixirReceiptDoesNotPassForAnActiveDrink(t *testing.T) {
 	view, obs := consumablePolicyFixture()
 	set := view["consumableContext"].(map[string]any)["selfAuras"].(map[string]any)
-	host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, true)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer host.Close()
 	set["targetGuid"] = "6"
-	view["lastConsumableUse"] = map[string]any{"requestId": "consume_6_guardian_1", "kind": "drink", "spellId": 11396, "inventoryConfirmed": true, "auraObserved": true}
+	items := view["items"].([]any)
+	water := items[0].(map[string]any)["consumable"].(map[string]any)["spells"].([]any)[0].(map[string]any)
+	drink := water["spellId"]
 	for _, tc := range []struct {
 		name      string
+		spell     any
 		remaining int
+		seenBag   bool
 		drink     bool
 	}{
-		{"hour-long elixir aura", 1865433, true},
-		{"drink-length aura", 12000, false},
+		{"elixir with an hour left", 11396, 1865433, true, true},
+		{"elixir in its last 30 s", 11396, 30000, true, true},
+		{"15 s potion aura", 17531, 15000, true, true},
+		{"drink whose last bottle left the bag, 90 s left", drink, 90000, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			set["auras"] = []any{map[string]any{"spellId": 11396, "casterGuid": "6", "positive": true, "durationKnown": true, "remainingMs": tc.remaining}}
-			out, err := host.Decide(context.Background(), map[string]any{"inventory": view, "encounter": obs, "requested": "drink"})
-			if err != nil || (out.Output["choice"] != nil) != tc.drink {
-				t.Fatal("wrong drink choice", out.Output, err)
+			host, err := behavior.NewSession(context.Background(), "consumable-body", withClassModules(consumablePolicySource(t, true)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer host.Close()
+			decide := func() behavior.Decision {
+				t.Helper()
+				out, err := host.Decide(context.Background(), map[string]any{"inventory": view, "encounter": obs, "requested": "drink"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			view["items"], view["lastConsumableUse"], set["auras"] = items, nil, []any{}
+			if tc.seenBag {
+				decide() // The catalog's drink spells are remembered from the bag.
+			}
+			if tc.spell == drink {
+				view["items"] = items[1:] // The last bottle left the bag.
+			}
+			view["lastConsumableUse"] = map[string]any{"requestId": "consume_6_x_1", "kind": "drink", "spellId": tc.spell, "inventoryConfirmed": true, "auraObserved": true}
+			set["auras"] = []any{map[string]any{"spellId": tc.spell, "casterGuid": "6", "positive": true, "durationKnown": true, "remainingMs": tc.remaining}}
+			if out := decide(); (out.Output["choice"] != nil) != tc.drink {
+				t.Fatal("wrong drink choice", out.Output)
 			}
 		})
 	}
