@@ -3331,44 +3331,95 @@ local function ladder_rung(plan,obs,rung,now)
         -- path (its server route ahead first, then where it walked) comes
         -- nearest the anchor on this floor and clear of other packs, engages
         -- it there and brings it home. The party holds at the anchor.
-        local b=state.patrols;local best,bestd
+        -- DMW 16 Dec 16:18 wipe: with the plan's own pull on one patrol
+        -- unresolved, the intercept went for a second patrol, and both came.
+        -- A meet point is refused while another observed patrol's path, or
+        -- an unresolved pull, comes within that creature's reach as way_clear
+        -- measures it (level-adjusted clearance plus a body edge); the next
+        -- nearest patrol is tried instead.
+        local b=state.patrols
         local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures or {}
+        local function path_of(row)
+            local out={}
+            local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+            for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
+                for _,q in ipairs(list) do if number(q.x) and number(q.y) and number(q.z) then out[#out+1]=q end end
+            end
+            return out
+        end
+        local cands={}
         for g,row in pairs(book) do
             local npc=(obs.targets or {})[g];local q=npc and position(npc,obs.mapId)
             local miss=type(state.interceptMiss)=="table" and state.interceptMiss[g]
             if number(miss) and number(now) and now>=miss and now-miss<(T.intercept_miss_ms or 180000) then q=nil end
             if is_patrol(row) and q and alive(npc) and npc.attackable==true and npc.protected~=true and npc.engaged~=true and
                npc.factionTemplateHostileToSelf==true and not excluded(plan,npc) then
-                local d=dist3(q,plan.anchor)
-                if not bestd or d<bestd then best,bestd=g,d end
+                local d=dist3(q,plan.anchor);local k=#cands+1
+                while k>1 and cands[k-1].d>d do cands[k]=cands[k-1];k=k-1 end
+                cands[k]={g=g,d=d}
             end
         end
-        if not best then return end
-        local row=book[best];local npc=obs.targets[best]
+        if #cands==0 then return end
+        local unresolved={}
+        for g in pairs(type(plan.ambushFailures)=="table" and plan.ambushFailures or {}) do unresolved[g]=true end
+        if plan.targetGuid and (plan.pulls or 0)==0 then unresolved[plan.targetGuid]=true end
+        if type(plan.patrolWait)=="table" and plan.patrolWait.guid then unresolved[plan.patrolWait.guid]=true end
         local danger=(T.aggro_base or 20)+(T.aggro_margin or 3)
-        local function safe(q)
+        -- way_clear's reach: the level-adjusted creature clearance plus a
+        -- body edge, else the default danger radius.
+        local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+            encounter_movement_points.creature_clearances(obs,{}) or {}
+        local function reach_of(g) return number(cl[g]) and cl[g]+(T.way_edge_yards or 1.5) or danger end
+        for _,c in ipairs(cands) do
+            local best=c.g
+            local row=book[best];local npc=obs.targets[best]
+            -- Other creatures whose reach a meet point must keep clear of.
+            local others={}
             for g,o in pairs(obs.targets or {}) do
-                local op=g~=best and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
-                if op and (op.x-q.x)^2+(op.y-q.y)^2<danger^2 and math.abs(op.z-q.z)<=(T.patrol_floor_yards or 10) then return false end
-            end
-            return true
-        end
-        local meet,meetd
-        local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
-        for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
-            for _,q in ipairs(list) do
-                if number(q.x) and number(q.y) and number(q.z) and math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards and safe(q) then
-                    local d=flat(q,plan.anchor)
-                    if not meetd or d<meetd then meet,meetd={x=q.x,y=q.y,z=q.z},d end
+                if g~=best and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true then
+                    local reach=reach_of(g)
+                    local pts={}
+                    local op=position(o,obs.mapId)
+                    if op then pts[1]=op end
+                    if book[g] and is_patrol(book[g]) or unresolved[g] then
+                        for _,q in ipairs(book[g] and path_of(book[g]) or {}) do pts[#pts+1]=q end
+                        others[#others+1]={g=g,reach=reach,pts=pts,path=true}
+                    elseif op then
+                        others[#others+1]={g=g,reach=reach,pts=pts}
+                    end
                 end
             end
-            if meet then break end
+            local function safe(q)
+                for _,o in ipairs(others) do
+                    for _,op in ipairs(o.pts) do
+                        if (op.x-q.x)^2+(op.y-q.y)^2<o.reach^2 and math.abs(op.z-q.z)<=(T.patrol_floor_yards or 10) then return false,o.g end
+                    end
+                end
+                return true
+            end
+            local meet,meetd,blocker
+            local route=type(row.route)=="table" and type(row.route.samples)=="table" and (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+            for _,list in ipairs({route,type(row.samples)=="table" and row.samples or {}}) do
+                for _,q in ipairs(list) do
+                    if number(q.x) and number(q.y) and number(q.z) and math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
+                        local ok,why=safe(q)
+                        if ok then
+                            local d=flat(q,plan.anchor)
+                            if not meetd or d<meetd then meet,meetd={x=q.x,y=q.y,z=q.z},d end
+                        else blocker=blocker or why end
+                    end
+                end
+                if meet then break end
+            end
+            if meet then
+                plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
+                return "push",{kind="boss_pull",entry=npc_entry(npc),targetGuid=best,key="intercept:"..best,stopYards=T.boss_stop_yards,
+                    returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000,
+                    avoidYards=danger,floorYards=T.advance_floor_yards}
+            end
+            plan_note(plan,{event="intercept_skipped",targetGuid=best,blocker=blocker})
         end
-        if not meet then return end
-        plan.skipped[best]=nil;plan.frontierSkipped[best]=nil
-        return "push",{kind="boss_pull",entry=npc_entry(npc),targetGuid=best,key="intercept:"..best,stopYards=T.boss_stop_yards,
-            returnHome=true,meet=meet,meetYards=T.intercept_meet_yards or 27,goGetMs=T.ladder_go_get_ms or 45000,
-            avoidYards=danger,floorYards=T.advance_floor_yards}
+        return
     end
     local cmd={task="regain_floor",id=plan.id.."-n"..(plan.serial+1)}
     if rung=="step" then cmd.walkable={radius=T.never_stop_step_yards or 8}
@@ -4034,7 +4085,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     end
                 end
             end
-            if in_combat or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
+            -- DMW 16 Dec 16:18 wipe: the party was already fighting while the
+            -- tank's walk ended short, and the step ended boss_unreachable 3 s
+            -- into the fight, sending the plan back to gather. A fight the
+            -- party is in is this step's fight.
+            if in_combat or party_fighting(obs) or row and row.engaged==true then cur.fought=true;cur.quietSince=nil;return wait("fighting_boss") end
             -- DMW 16 Dec 00:42 and 00:58: the walk to the target ended blocked
             -- (no route the creature clearances allow) 40-50 yd short, and the
             -- step then waited boss_engage_wait_ms for an engagement that could
