@@ -151,15 +151,10 @@ func (s *Service) idleInteractionGuardLocked(ctx context.Context, r *actionsv1.I
 	} else if r.Token != "" || s.interactionToken != "" {
 		return "idle interaction token expired or no longer owns the lease"
 	}
-	if s.bodyMoving || s.state.Moving || s.state.MotionUnconfirmed || s.clientControlLost || s.clientControlRestoring ||
-		s.state.CastPending || s.pendingSpell != 0 || s.pendingTarget != 0 || s.pendingCrowdControlLocked() != nil || s.itemCreationPendingLocked() != nil ||
-		s.pendingMeleeOperationLocked() != nil || s.state.AutoAttackRequested || s.state.AutoAttacking || s.state.AutoAttackUnconfirmed ||
-		s.autoTarget != 0 || s.autoStopping || s.encounterSwing.target != 0 || s.state.Traveling || s.questApproaching ||
-		s.state.Practicing || s.fargodeep.active || s.recovery.state.Active || s.recovery.token != "" ||
-		s.targetMovementExecuting || s.targetMovement.view.TargetGuid != 0 && s.targetMovement.view.VisitId == r.VisitId && now.Before(s.targetMovement.until) && !s.idleTargetIntentWriterLocked(ctx, r) || s.followGoalExecuting != nil ||
-		s.movementOwner.owner != "" && now.Before(s.movementOwner.until) ||
-		s.flightpath.operation.GetPending() || s.flightpathActivation.operation.GetPending() && !s.acceptedFlightpathIdleCandidateLocked(r) {
-		return "body action or foreign custody must already be idle"
+	if busy := s.idleInteractionBusyLocked(ctx, r, now); busy != "" {
+		// Name the holder: a refusal Lua can act on (DMW 15 Dec, Arlen wedged
+		// for 200 s behind an unnamed holder).
+		return "body action or foreign custody must already be idle: " + busy
 	}
 	if op := s.supportOp; op != nil {
 		switch op.view.Phase {
@@ -223,4 +218,71 @@ func (s *Service) idleInteractionLeaseLocked(w *worldv1.SnapshotResponse, now ti
 		}
 	}
 	return &actionsv1.InteractionLease{Token: s.interactionToken, State: out}
+}
+
+// idleInteractionBusyLocked names the first body action or foreign custody
+// that holds the body, or returns "" when it is idle. Order and conditions
+// are exactly the previous single guard's.
+func (s *Service) idleInteractionBusyLocked(ctx context.Context, r *actionsv1.IdleInteractionRequest, now time.Time) string {
+	switch {
+	case s.bodyMoving:
+		return "body_moving"
+	case s.state.Moving:
+		return "moving"
+	case s.state.MotionUnconfirmed:
+		return "motion_unconfirmed"
+	case s.clientControlLost:
+		return "client_control_lost"
+	case s.clientControlRestoring:
+		return "client_control_restoring"
+	case s.state.CastPending:
+		return "cast_pending"
+	case s.pendingSpell != 0:
+		return "pending_spell"
+	case s.pendingTarget != 0:
+		return "pending_target"
+	case s.pendingCrowdControlLocked() != nil:
+		return "pending_crowd_control"
+	case s.itemCreationPendingLocked() != nil:
+		return "item_creation_pending"
+	case s.pendingMeleeOperationLocked() != nil:
+		return "pending_melee"
+	case s.state.AutoAttackRequested:
+		return "auto_attack_requested"
+	case s.state.AutoAttacking:
+		return "auto_attacking"
+	case s.state.AutoAttackUnconfirmed:
+		return "auto_attack_unconfirmed"
+	case s.autoTarget != 0:
+		return "auto_target"
+	case s.autoStopping:
+		return "auto_stopping"
+	case s.encounterSwing.target != 0:
+		return "encounter_swing"
+	case s.state.Traveling:
+		return "traveling"
+	case s.questApproaching:
+		return "quest_approaching"
+	case s.state.Practicing:
+		return "practicing"
+	case s.fargodeep.active:
+		return "fargodeep"
+	case s.recovery.state.Active:
+		return "recovery_active"
+	case s.recovery.token != "":
+		return "recovery_token"
+	case s.targetMovementExecuting:
+		return "target_movement_executing"
+	case s.targetMovement.view.TargetGuid != 0 && s.targetMovement.view.VisitId == r.VisitId && now.Before(s.targetMovement.until) && !s.idleTargetIntentWriterLocked(ctx, r):
+		return "target_movement_active"
+	case s.followGoalExecuting != nil:
+		return "follow_goal_executing"
+	case s.movementOwner.owner != "" && now.Before(s.movementOwner.until):
+		return "movement_owner:" + s.movementOwner.owner
+	case s.flightpath.operation.GetPending():
+		return "flightpath_pending"
+	case s.flightpathActivation.operation.GetPending() && !s.acceptedFlightpathIdleCandidateLocked(r):
+		return "flightpath_activation_pending"
+	}
+	return ""
 }
