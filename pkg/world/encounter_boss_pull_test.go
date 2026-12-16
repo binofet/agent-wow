@@ -105,9 +105,13 @@ func TestForcedPullReleasesOnlyTheTargetsOwnPackFromClearance(t *testing.T) {
 end)()
 return {on_event=function()return true end,
 decide=function()
+    -- Boundaries (Grommash, 896): 22.5 yd flat and 5.5 yd of height are kept;
+    -- a near creature whose small region does not reach the melee ring is kept.
     local obs={targets={boss={x=0,y=0,z=0},mate={x=10,y=5,z=0},mate18={x=18,y=0,z=1},mate20={x=0,y=-20,z=-2},
-      other={x=40,y=0,z=0},above={x=0,y=0,z=20},aboveNear={x=12,y=0,z=30}}}
-    return {kept=points.release_pull_pack({boss=19,mate=19,mate18=22,mate20=21,other=19,above=19,aboveNear=22},obs,"boss")}
+      other={x=40,y=0,z=0},above={x=0,y=0,z=20},aboveNear={x=12,y=0,z=30},
+      flat225={x=22.5,y=0,z=0},up55={x=10,y=0,z=5.5},up45={x=10,y=0,z=4.5},small={x=15,y=0,z=0}}}
+    return {kept=points.release_pull_pack({boss=19,mate=19,mate18=22,mate20=21,other=19,above=19,aboveNear=22,
+      flat225=22,up55=22,up45=22,small=8},obs,"boss")}
 end,
 export_state=function()return {version=1,data={}} end,import_state=function()return true end}`
 	h, err := behavior.NewSession(context.Background(), fallbackSession, source)
@@ -117,7 +121,8 @@ export_state=function()return {version=1,data={}} end,import_state=function()ret
 	t.Cleanup(h.Close)
 	p := &fallbackPolicyTest{t: t, host: h}
 	kept, _ := p.decide(observeSparseEncounter(t, p, leaderPlanObservation())).Output["kept"].(map[string]any)
-	if len(kept) != 3 || kept["other"] != float64(19) || kept["above"] != float64(19) || kept["aboveNear"] != float64(22) {
+	if len(kept) != 6 || kept["other"] != float64(19) || kept["above"] != float64(19) || kept["aboveNear"] != float64(22) ||
+		kept["flat225"] != float64(22) || kept["up55"] != float64(22) || kept["small"] != float64(8) {
 		t.Fatalf("want the boss and its mate released and the others kept: %+v", kept)
 	}
 }
