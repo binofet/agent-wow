@@ -2256,7 +2256,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3102,6 +3102,8 @@ local function ladder_rung(plan,obs,rung,now)
         local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures or {}
         for g,row in pairs(book) do
             local npc=(obs.targets or {})[g];local q=npc and position(npc,obs.mapId)
+            local miss=type(state.interceptMiss)=="table" and state.interceptMiss[g]
+            if number(miss) and number(now) and now>=miss and now-miss<(T.intercept_miss_ms or 180000) then q=nil end
             if is_patrol(row) and q and alive(npc) and npc.attackable==true and npc.protected~=true and npc.engaged~=true and
                npc.factionTemplateHostileToSelf==true and not excluded(plan,npc) then
                 local d=dist3(q,plan.anchor)
@@ -3463,7 +3465,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 -- patrol's path, then engage it as it comes within meetYards
                 -- of the body. Bounded by goGetMs from the start.
                 plan.meetSince=plan.meetSince or now
-                if number(now) and number(plan.goGetMs) and now-plan.meetSince>=plan.goGetMs then plan_end(plan,"intercept_timed_out");return end
+                if number(now) and number(plan.goGetMs) and now-plan.meetSince>=plan.goGetMs then
+                    -- Not this patrol again for intercept_miss_ms: it walks
+                    -- where the tank cannot meet it (DMW 16 Dec 11:02-11:05).
+                    state.interceptMiss=type(state.interceptMiss)=="table" and state.interceptMiss or {}
+                    state.interceptMiss[boss]=now
+                    plan_end(plan,"intercept_timed_out");return
+                end
                 local p=position(self,obs.mapId);local q=position(npc,obs.mapId)
                 local inRange=p and q and (p.x-q.x)^2+(p.y-q.y)^2<=(plan.meetYards or 27)^2
                 -- Already within reach of the body: engage now, no walk.

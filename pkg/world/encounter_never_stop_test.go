@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/agent-wow/agent-wow/pkg/behavior"
 	"google.golang.org/protobuf/proto"
@@ -264,5 +266,59 @@ func TestNeverStopInterceptWalksAtAPausedPatrol(t *testing.T) {
 	// 22 yd short of (30,90) on the line from (10,10).
 	if d := (x-30)*(x-30) + (y-90)*(y-90); d < 18*18 || d > 26*26 || y < 50 {
 		t.Fatalf("want the walk to stop just inside reach of the paused patrol: %v", walk)
+	}
+}
+
+// DMW 16 Dec 11:02-11:05 (live): four intercepts in a row went after one
+// patrol that walked where the tank could not meet it, each timing out.
+// After a timed-out intercept the ladder leaves that patrol for
+// intercept_miss_ms.
+func TestNeverStopInterceptLeavesAPatrolItCouldNotMeet(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "ladder_start_ms=30000", "ladder_start_ms=0", 1)
+	src = strings.Replace(src, "patrol_evade_yards=20,", "patrol_evade_yards=false,", 1)
+	src = strings.Replace(src, "ladder_go_get_ms=45000,", "ladder_go_get_ms=1,", 1)
+	src = strings.Replace(src, "ladder_rung_ms=15000,", "ladder_rung_ms=0,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	c := addPatrol(o, 30, 70)
+	walkPatrol(t, p, o, c, 30, patrolLoop()...)
+	c.X, c.Y = 10, 160
+	c.PositionRevision++
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "ns", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 0})
+	subs := map[string]bool{}
+	var all string
+	for i := 0; i < 40; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		out := fmt.Sprint(d.Output)
+		all += out
+		for _, m := range regexp.MustCompile(`id:(ns-b[0-9]+) kind:boss_pull`).FindAllStringSubmatch(out, -1) {
+			subs[m[1]] = true
+		}
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark":
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		default:
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+				Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "error": "test_refused"}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(all, "intercept_timed_out") || len(subs) != 1 {
+		t.Fatalf("want one intercept of the patrol, timed out and not repeated: %v", subs)
 	}
 }
