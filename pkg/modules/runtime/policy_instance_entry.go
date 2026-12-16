@@ -140,6 +140,53 @@ func (p *SessionPolicy) resolveInstanceEntry(action map[string]any, capability s
 				}
 			}
 		}
+	case "walkable_points":
+		method, path = capability, actionsv1.BuddyActions_WalkablePoints_FullMethodName
+		request, response = &actionsv1.WalkablePointsRequest{}, &actionsv1.WalkablePointsResponse{}
+		add("sessionId", "selfGuid", "mapId", "minRadius", "maxRadius", "floorBand", "count", "seed")
+		for _, key := range []string{"minRadius", "maxRadius", "floorBand"} {
+			if value, supplied := action[key]; supplied || key == "maxRadius" {
+				if n, ok := instanceEntryNumber(value, 60); !ok || n < 0 {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "walkable point radius and floor band must be finite yards in 0..60")
+				}
+			}
+		}
+		if value, supplied := action["count"]; supplied {
+			if n, ok := instanceEntryNumber(value, 16); !ok || n < 0 || n != math.Trunc(n) {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "walkable point count must be an integer 0..16")
+			}
+		}
+		if value, supplied := action["seed"]; supplied {
+			if _, ok := instanceEntryUint64(value, true); !ok {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "walkable point seed must be an exact uint64")
+			}
+		}
+	case "nearest_walkable":
+		method, path = capability, actionsv1.BuddyActions_NearestWalkable_FullMethodName
+		request, response = &actionsv1.NearestWalkableRequest{}, &actionsv1.NearestWalkableResponse{}
+		add("sessionId", "selfGuid", "mapId", "points", "radius", "floorBand")
+		points, ok := action["points"].([]any)
+		if !ok || len(points) == 0 || len(points) > 32 {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "1..32 explicit nearest walkable points required")
+		}
+		for _, raw := range points {
+			point, ok := raw.(map[string]any)
+			if !ok || len(point) != 3 {
+				return PolicyDispatch{}, status.Error(codes.InvalidArgument, "nearest walkable point must be exactly x, y and z")
+			}
+			for _, key := range []string{"x", "y", "z"} {
+				if _, ok := instanceEntryNumber(point[key], math.MaxFloat32); !ok {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "explicit finite nearest walkable coordinate required")
+				}
+			}
+		}
+		for _, key := range []string{"radius", "floorBand"} {
+			if value, supplied := action[key]; supplied {
+				if n, ok := instanceEntryNumber(value, 60); !ok || n < 0 {
+					return PolicyDispatch{}, status.Error(codes.InvalidArgument, "nearest walkable radius and floor band must be finite yards in 0..60")
+				}
+			}
+		}
 	case "line_of_sight":
 		method, path = capability, actionsv1.BuddyActions_LineOfSight_FullMethodName
 		request, response = &actionsv1.LineOfSightRequest{}, &actionsv1.LineOfSightResponse{}
