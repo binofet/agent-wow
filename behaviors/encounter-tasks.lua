@@ -2330,7 +2330,8 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
         {entry=11483,mapId=429}, -- Dire Maul West pylon guard: Mana Remnant
     },
     frontier_prefer_objectives=true,frontier_pull_blockers=true,patrol_pass_wait_ms=30000,
-    boss_wait_idle_ms=45000,boss_wait_min_ms=10000,boss_idle_cut_ms=120000}
+    boss_wait_idle_ms=45000,boss_wait_min_ms=10000,boss_idle_cut_ms=120000,
+    boss_wait_progress_yards=2,boss_wait_cap_ms=30000,way_blocker_depth=3}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -3273,14 +3274,37 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     -- run. A step still waiting to engage once the plan has been idle
     -- boss_wait_idle_ms (and the step boss_wait_min_ms) ends; its target is
     -- not stepped again for boss_idle_cut_ms, and the ladder acts.
+    -- Grommash, review of 933: a step whose patrol is walking in is not
+    -- cut. Every boss_wait_progress_yards the creature it waits on (the
+    -- passing patrol, else its own target) closes on the pull point
+    -- (plan.near, else the anchor) restarts
+    -- the step's clock (931's progress rule); boss_wait_cap_ms past the
+    -- idle bound ends it anyway, so a looping patrol cannot hold it. The
+    -- clock restarts whenever the plan is not idle.
     local sb=plan.sub
-    if sb and sb.stage=="boss_wait" and not sb.meet and not in_combat and not party_down_or_fighting(obs) and
-       number(now) and number(plan.idleSince) and now-plan.idleSince>=(T.boss_wait_idle_ms or 45000) then
+    local idleNow=sb and sb.stage=="boss_wait" and not sb.meet and not in_combat and not party_down_or_fighting(obs) and
+        number(now) and number(plan.idleSince)
+    if sb and not idleNow then sb.waitSince=nil;sb.waitBest=nil end
+    if idleNow and now-plan.idleSince>=(T.boss_wait_idle_ms or 45000) then
         sb.waitSince=sb.waitSince or now
-        if now-sb.waitSince>=(T.boss_wait_min_ms or 10000) then
+        -- The creature it waits on: the passing patrol, else its own target
+        -- (a patrol target walking in toward the anchor).
+        local pg=sb.phase=="waiting_for_patrol_to_pass" and sb.patrolDue or sb.bossGuid
+        local ref=type(sb.near)=="table" and sb.near or sb.anchor
+        local pp=guid(pg) and position((obs.targets or {})[pg],obs.mapId)
+        if pp and type(ref)=="table" and number(ref.x) and number(ref.y) then
+            local dd=math.sqrt((pp.x-ref.x)^2+(pp.y-ref.y)^2)
+            if not number(sb.waitBest) or sb.waitBest-dd>=(T.boss_wait_progress_yards or 2) then
+                if number(sb.waitBest) then sb.waitSince=now end
+                sb.waitBest=dd
+            end
+        end
+        local capped=now-plan.idleSince>=(T.boss_wait_idle_ms or 45000)+(T.boss_wait_cap_ms or 30000)
+        if capped or now-sb.waitSince>=(T.boss_wait_min_ms or 10000) then
             state.bossIdleCut=type(state.bossIdleCut)=="table" and state.bossIdleCut or {}
             if sb.bossGuid then state.bossIdleCut[sb.bossGuid]=now end
-            plan_note(plan,{event="boss_wait_cut",id=sb.id,targetGuid=sb.bossGuid,phase=sb.phase,unready=sb.unready,idleMs=now-plan.idleSince})
+            plan_note(plan,{event="boss_wait_cut",id=sb.id,targetGuid=sb.bossGuid,phase=sb.phase,unready=sb.unready,
+                idleMs=now-plan.idleSince,capped=capped or nil})
             boss_step_release(sb,obs)
             plan_end(sb,"boss_wait_idle")
         end
@@ -3310,8 +3334,26 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if guid(res.patrolDue) then plan.pullFirst=res.patrolDue end
         end
         if guid(res.wayBlocker) then
-            plan.wayBlocker=res.wayBlocker
-            plan_note(plan,{event="way_blocker_first",targetGuid=res.wayBlocker,blockedTarget=res.targetGuid,reason=res.reason})
+            -- Grommash, review of 933: a blocker's own way can be blocked in
+            -- turn. The chain is counted per original target; past
+            -- way_blocker_depth links the original is skipped for
+            -- timeout_skip_ms and the chain ends.
+            plan.wayChain=type(plan.wayChain)=="table" and plan.wayChain or {}
+            local link=res.targetGuid and plan.wayChain[res.targetGuid]
+            local origin=link and link.origin or res.targetGuid
+            local depth=(link and link.depth or 0)+1
+            if origin and depth>(T.way_blocker_depth or 3) then
+                plan.skipped[origin]="way_blocker_chain"
+                plan.timeoutSkips=type(plan.timeoutSkips)=="table" and plan.timeoutSkips or {}
+                plan.timeoutSkips[origin]=now
+                plan.wayBlocker=nil
+                plan_note(plan,{event="way_blocker_chain_ended",targetGuid=origin,depth=depth,lastBlocker=res.wayBlocker})
+            else
+                plan.wayChain[res.wayBlocker]={origin=origin,depth=depth}
+                plan.wayBlocker=res.wayBlocker
+                plan_note(plan,{event="way_blocker_first",targetGuid=res.wayBlocker,blockedTarget=res.targetGuid,
+                    origin=origin,depth=depth,reason=res.reason})
+            end
         end
         local npc=res.targetGuid and (obs.targets or {})[res.targetGuid]
         local dead=npc and npc.present==true and npc.aliveKnown==true and npc.alive==false
@@ -3909,7 +3951,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         for g,at in pairs(plan.timeoutSkips) do
             if not number(at) or now-at>=(T.timeout_skip_ms or 120000) then
                 plan.timeoutSkips[g]=nil
-                if plan.skipped[g]=="pull_child_timed_out" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
+                if plan.skipped[g]=="pull_child_timed_out" or plan.skipped[g]=="way_blocker_chain" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
             end
         end
     end
