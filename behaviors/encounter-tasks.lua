@@ -555,9 +555,21 @@ end
 -- real patrol's ambush for minutes. A row is a patrol only once its walked
 -- samples span patrol_min_span_yards; a wanderer keeps its ordinary aggro
 -- range as a standing creature.
+-- A row observed moving: enough for safety zones (patrol_hit, patrol_due_at).
+-- A slow real patrol early in observation is still a danger (Grommash's
+-- review of 869): its observed points and route ahead stay zones.
+local function patrol_moving(row)
+    return type(row)=="table" and type(row.samples)=="table" and #row.samples>=(M.plan_tuning.patrol_min_samples or 3)
+end
+-- A recorded patroller (classification: ambush target, avoid list, summary,
+-- boss handling). Cached per row until its samples or route change.
 local function is_patrol(row)
     local T=M.plan_tuning
-    if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return false end
+    if not patrol_moving(row) then return false end
+    local r=type(row.route)=="table" and row.route
+    local key=#row.samples..":"..(r and type(r.samples)=="table" and #r.samples or 0)..":"..tostring(r and r.packets or 0)..":"..tostring(T.patrol_min_span_yards)
+    if row.isPatrolKey==key then return row.isPatrol==true end
+    row.isPatrolKey=key;row.isPatrol=false
     local need=T.patrol_min_span_yards or 35
     -- Walked samples, plus the server's route ahead once two or more distinct
     -- move packets named it (patrol_observe, where recorded).
@@ -568,7 +580,7 @@ local function is_patrol(row)
         for _,q in ipairs(r.samples) do s[#s+1]=q end
     end
     for i=1,#s do for j=i+1,#s do
-        if (s[i].x-s[j].x)^2+(s[i].y-s[j].y)^2>=need*need then return true end
+        if (s[i].x-s[j].x)^2+(s[i].y-s[j].y)^2>=need*need then row.isPatrol=true;return true end
     end end
     return false
 end
@@ -580,7 +592,7 @@ local function patrol_hit(obs,q,level)
     for g,row in pairs(b.creatures) do
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
-        if not dead and is_patrol(row) then
+        if not dead and patrol_moving(row) then
             local l=number(row.level) and row.level or level
             local r=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+T.patrol_margin_yards
             for _,s in ipairs(row.samples) do
@@ -2509,7 +2521,7 @@ local function patrol_due_at(obs,q,level)
         local npc=(obs.targets or {})[g]
         local dead=type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false
         local engaged=type(npc)=="table" and npc.engaged==true
-        if not dead and not engaged and is_patrol(row) then
+        if not dead and not engaged and patrol_moving(row) then
             local l=number(row.level) and row.level or level
             local reach=math.min(45,math.max(5,T.aggro_base+(l-level)))+T.aggro_margin+(T.body_pull_patrol_path_yards or 20)
             local crosses

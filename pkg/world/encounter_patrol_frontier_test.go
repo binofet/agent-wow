@@ -346,3 +346,34 @@ func TestLeaderPlanDoesNotTreatAWandererAsAPatrol(t *testing.T) {
 		}
 	}
 }
+
+// Grommash, review of 869: a slow real patrol seen for only a few samples
+// (15 yd so far, under the 35 yd patrol span) is still a danger zone. An
+// advance across the route it is walking is not planned, though it is not
+// yet a patrol for the ambush or the avoid list.
+func TestLeaderPlanKeepsAShortObservedPatrolAsADangerZone(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, y := range []float32{70, 65, 60, 55} {
+		walker.X, walker.Y, walker.Z = 10, y, 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	delete(o.Targets, fallbackGUID(patrol))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
+	// Its zone (aggro 20 + 3 + patrol margin 10) reaches y 22 from y 55.
+	if to, _ := plan["advanceTo"].(map[string]any); to != nil && to["y"].(float64) > 22.5 {
+		t.Fatalf("an advance was planned into a short-observed patrol's path: %v", to)
+	}
+	if out := fmt.Sprint(plan); strings.Contains(out, "patrol_ambush_planned") {
+		t.Fatalf("a 15 yd patrol was ambushed: %+v", plan)
+	}
+}
