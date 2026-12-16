@@ -4,20 +4,25 @@ local pi=3.141592653589793
 local M={tuning={canceled_walk_still_ms=3000,lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
     unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2,
     unentered_write_ms=3000,unentered_write_steps=60}}
--- The host ledger is known empty only when the frame says so in full.
--- fitPendingFrame can trim frame.pending to zero rows (pending_truncated)
--- while pending_total still counts entered actions; an empty row list alone
--- is no proof that nothing is in flight.
+-- The host has nothing in flight only when its frame says so. pending_active
+-- counts reserved and accepted actions; retained UNKNOWN history stays in
+-- pending_total for good, so a long-running session never reaches total "0".
+-- An older host without pending_active is read conservatively: every row
+-- listed, nothing trimmed (fitPendingFrame can trim to zero rows) and
+-- pending_total "0".
 local function host_ledger_empty(frame)
-    return type(frame)=="table" and type(frame.pending)=="table" and next(frame.pending)==nil and
+    if type(frame)~="table" then return false end
+    if frame.pending_active~=nil then return tostring(frame.pending_active)=="0" end
+    return type(frame.pending)=="table" and next(frame.pending)==nil and
         tostring(frame.pending_total)=="0" and frame.pending_truncated~=true
 end
--- Whether a pending row shows this operation entered at the host.
+-- Whether a live pending row shows this operation entered at the host. A
+-- retained UNKNOWN row is an earlier operation's history, not this one.
 local function pending_shows(frame,op)
     for _,row in ipairs(type(frame)=="table" and type(frame.pending)=="table" and frame.pending or {}) do
-        local a=type(row)=="table" and row.action
+        local a=type(row)=="table" and row.outcome~="unknown" and row.action
         if type(a)=="table" and a.capability==op.capability and (a.selfGuid==nil or a.selfGuid==op.selfGuid) and
-           (a.visitId==nil or a.visitId==op.visitId) then return true end
+           (a.visitId==nil or a.visitId==op.visitId) and (a.token==nil or op.token==nil or a.token==op.token) then return true end
     end
     return false
 end
