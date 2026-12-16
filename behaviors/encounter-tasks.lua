@@ -1254,7 +1254,14 @@ local function floor_step(task,obs,sequence,frame,can_act)
         local written=self.positionEstimated==true and guid(self.writtenPositionRevision) and guid(op.clientRevision) and
             newer_revision(self.writtenPositionRevision,op.clientRevision)
         local received=self.positionEstimated~=true and guid(op.positionRevision) and newer_revision(self.positionRevision,op.positionRevision)
-        if sequence==op.sequence or not written and not received then view.status=status(task,"waiting_for_floor_step_evidence");return view end
+        -- DMW 15 Dec 18:49: a stopped body never advances its position
+        -- revision, so a step that settled with the body observed on its
+        -- target is the evidence (it waited forever otherwise).
+        local rp=task.floorReceipt and task.floorReceipt.payload or {}
+        local t=task.floorTarget
+        local landed=rp.policy_request_id==op.id and rp.transport_written==true and type(t)=="table" and
+            math.sqrt((p.x-t.x)^2+(p.y-t.y)^2)<=.5
+        if sequence==op.sequence or not written and not received and not landed then view.status=status(task,"waiting_for_floor_step_evidence");return view end
         task.floorSteps=task.floorSteps+1;task.floorStepFrom=nil
         if task.toward then
             local w=task.toward

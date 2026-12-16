@@ -243,3 +243,41 @@ func TestLeaderPlanWalkHomeYieldsWhenThePartyIsAttacked(t *testing.T) {
 		t.Fatalf("the walk home still runs during the fight: %+v", task)
 	}
 }
+
+// DMW 15 Dec 18:49: the step settled with the body on its target but the body
+// stood still, so its position revision never advanced; the task waited on
+// waiting_for_floor_step_evidence forever. The landed step is the evidence.
+func TestRegainFloorAcceptsALandedStepWithoutANewPositionRevision(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "floor4"})
+	self := o.Players["4"]
+	gap := func(x, y float64) []any {
+		if x > float64(self.X)+.5 && x < float64(self.X)+1.5 && y > float64(self.Y)-.1 && y < float64(self.Y)+.1 {
+			return []any{float64(self.Z)}
+		}
+		return []any{}
+	}
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), gap)
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "move_body" {
+		t.Fatalf("want one step onto the floor: %+v", d.Output)
+	}
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	self.X += 1 // on the target; PositionRevision unchanged
+	onFloor := func(float64, float64) []any { return []any{float64(self.Z)} }
+	surveyed := false
+	for tick := 0; tick < 4 && !surveyed; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "ground_layers" {
+			settleSurvey(t, p, d, onFloor)
+			surveyed = true
+		}
+	}
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if !surveyed {
+		t.Fatalf("want the landed step accepted and the floor surveyed again: %+v", out)
+	}
+	if last := lastTask(t, out); last["reason"] != "on_floor" || last["steps"] != float64(1) {
+		t.Fatalf("want on_floor after one step: %+v", out)
+	}
+}
