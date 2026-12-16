@@ -7,7 +7,14 @@ local state={blocked={},resurrections={},rezRoutes={}}
 -- names the hazards and holds (healing and defense keep running) until the
 -- hazards change or blocked_retry_ms passes. Live DMW 2026-12-16 04:22-04:30:
 -- 1,841 identical refused approaches in 8 minutes.
-local resurrection_tuning={enabled=true,retry_ms=500,route_refusals_per_rung=3,blocked_retry_ms=15000}
+local resurrection_tuning={enabled=true,retry_ms=500,route_refusals_per_rung=3,blocked_retry_ms=15000,blocked_retry_steps=60}
+-- Every route refusal the host reports before writing an approach
+-- (policy_movement.go approachRefusedBeforeWrite). Each rung changes the band
+-- or clearance, so its refusal can carry any of these phases.
+local route_refusal={range_band_route_unavailable=true,creature_clearance_route_unavailable=true,
+  positioning_route_unavailable=true,rear_route_blocked_by_creature_clearance=true,
+  follow_navigation_unavailable=true,follow_navigation_timeout=true,transit_route_changed=true,
+  follow_navigation_invalid_target=true,follow_navigation_invalid_step=true,follow_speed_unknown=true}
 local landing_check
 local cleanse_tuning={aura_weights={[3]=2,[5]=5,[6]=5,[7]=5,[12]=4,[26]=3,[27]=4},spell_weights={}}
 local function guid(value)
@@ -220,24 +227,31 @@ local function resurrection_position(obs,option,movement,aggro)
     route={target=target,refused=0,hazards=key};state.rezRoutes[option.patientGuid]=route
   elseif route.hazards~=key then
     -- The hazards changed (a blocker died, moved or was pulled): start again.
-    route.refused,route.hazards,route.blockedAt,route.published=0,key,nil,nil
+    route.refused,route.hazards,route.blockedAt,route.blockedSteps=0,key,nil,nil
   end
   local per=resurrection_tuning.route_refusals_per_rung
   -- Rung 3 exists only when some hazard is an idle NON_ATTACKABLE unit.
   local rungs=#relaxed<#hazards and 3 or 2
   if route.refused>=rungs*per then
+    -- Hold for blocked_retry_ms, or blocked_retry_steps decisions where the
+    -- frame has no clock, then try the ladder again from rung 1.
     local now=frame_clock()
     if not route.blockedAt then route.blockedAt=now end
-    if now and route.blockedAt and now-route.blockedAt>=resurrection_tuning.blocked_retry_ms then
-      route.refused,route.blockedAt,route.published=0,nil,nil
+    route.blockedSteps=(route.blockedSteps or 0)+1
+    local expired=now and route.blockedAt and now-route.blockedAt>=resurrection_tuning.blocked_retry_ms or
+      not (now and route.blockedAt) and route.blockedSteps>resurrection_tuning.blocked_retry_steps
+    if expired then
+      route.refused,route.blockedAt,route.blockedSteps=0,nil,nil
     else
       landing_check=nil
       route.blockedBy=blockers
-      if not route.published then
-        route.published=true
+      -- Name a blocker once; publish again only when the named one changes.
+      local named=blockers[1] or "route"
+      if route.published~=named then
+        route.published=named
         local group=(obs.party or {}).group or {}
         local message={capability="send_party_message",sessionId=obs.sessionId,selfGuid=obs.selfGuid,visitId=obs.visitId,
-          expectedGroupGuid=group.groupGuid,body="rezblock|"..option.patientGuid.."|"..(blockers[1] or "route")}
+          expectedGroupGuid=group.groupGuid,body="rezblock|"..option.patientGuid.."|"..named}
         return message,false,"resurrection_blocked_by_hazard"
       end
       return nil,false,"resurrection_blocked_by_hazard"
@@ -421,8 +435,8 @@ local function on_event(event)
     -- resets it.
     for _,route in pairs(state.rezRoutes) do
       if route.target==p.target_guid then
-        if r.outcome=="not_dispatched" and p.phase=="range_band_route_unavailable" then route.refused=route.refused+1
-        elseif p.transport_written==true then route.refused,route.blockedAt,route.published=0,nil,nil end
+        if r.outcome=="not_dispatched" and route_refusal[p.phase] and p.transport_written~=true then route.refused=route.refused+1
+        elseif p.transport_written==true then route.refused,route.blockedAt,route.blockedSteps,route.published=0,nil,nil,nil end
       end
     end
     for _,prior in pairs(state.resurrections) do
