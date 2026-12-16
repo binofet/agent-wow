@@ -41,7 +41,7 @@ type Service struct {
 	pendingBegin, pendingCancel bool
 	cancelWritten               bool
 	// cancelWrittenAt bounds the wait for the realm to answer an own cancel.
-	cancelWrittenAt time.Time
+	cancelWrittenAt             time.Time
 	tradeWindows                uint64
 	windowScope                 *modv1.TransportScope // retained for the original ordinary trade
 	opening                     bool
