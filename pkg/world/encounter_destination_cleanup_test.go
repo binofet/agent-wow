@@ -173,6 +173,36 @@ func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if tc.cancel {
+			// Live 21:31: the plan was cancelled while the walk was uncertain
+			// and the body not yet seen at its goal; the cleanup STOP was
+			// written but no stopped targetMovement ever proved it.
+			self.X += 5
+			self.PositionRevision++
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "walk"})
+			d = pullAction(t, p, o, "stop_movement")
+			stopID, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: stopID, Outcome: behavior.ActionSettledUnverified,
+				Payload: map[string]any{"capability": "stop_movement", "phase": "transport_written", "transport_written": true, "effect_observed": false,
+					"policy_request_id": d.Output["actionRequestId"], "self_guid": "4", "target_guid": "4", "visit_id": fallbackGUID(o.VisitId), "sequence_id": "0"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := p.decide(observeSparseEncounter(t, p, o)).Output["task"].(map[string]any); s["phase"] != "destination_cleanup_needs_reconciliation" {
+				t.Fatal("fixture did not reach the live cleanup wait", s)
+			}
+			self.X, self.PositionEstimated = goalX, true
+			self.PositionRevision++
+			d = p.decide(observeSparseEncounter(t, p, o))
+			if s, _ := d.Output["task"].(map[string]any); s != nil && (s["phase"] == "destination_cleanup_needs_reconciliation" || s["uncertain"] == true) {
+				t.Fatal("cancelled walk settled at its goal still waits to reconcile", d.Output)
+			}
+			continue
+		}
 		if atGoal {
 			self.X = goalX
 			self.PositionEstimated = true // The client's own estimate, as live.
@@ -181,16 +211,6 @@ func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
 		}
 		self.PositionRevision++
 		self.Moving = false
-		if tc.cancel {
-			// Live 21:31: the plan was cancelled while the walk was uncertain.
-			p.decide(observeSparseEncounter(t, p, o))
-			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "walk"})
-			d = p.decide(observeSparseEncounter(t, p, o))
-			if s, _ := d.Output["task"].(map[string]any); s["phase"] == "destination_cleanup_needs_reconciliation" || s["phase"] == "stopping_canceled_uncertain_destination" {
-				t.Fatal("cancelled walk settled at its goal still waits to reconcile", d.Output)
-			}
-			continue
-		}
 		d = p.decide(observeSparseEncounter(t, p, o))
 		a, _ := d.Output["action"].(map[string]any)
 		task := d.Output["task"].(map[string]any)
