@@ -2164,7 +2164,7 @@ local function choose_target(plan,obs)
     if plan.pullFirst then
         local g=plan.pullFirst;local npc=(obs.targets or {})[g]
         if alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
-           npc.engaged~=true and not excluded(plan,npc) and position(npc,obs.mapId) then return g end
+           npc.engaged~=true and not excluded(plan,npc) and position(npc,obs.mapId) and not plan.skipped[g] then return g end
         plan_note(plan,{event="pull_first_dropped",targetGuid=g,present=npc and npc.present,alive=npc and alive(npc) or nil,
             engaged=npc and npc.engaged,excluded=npc and excluded(plan,npc) or nil})
         plan.pullFirst=nil

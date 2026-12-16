@@ -1,6 +1,8 @@
 package world
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -349,5 +351,59 @@ func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
 	}
 	if planHistoryHas(plan, "boss_step_started", "") || !planHistoryHas(plan, "target_skipped", "no_sight_firing_point") {
 		t.Fatalf("want the patrol skipped, not body pulled: %+v", plan["history"])
+	}
+}
+
+// Joel, 15 Dec: never stop. DMW 22:28-22:40: a body pull waited for an
+// Ironbark whose loop never leaves 80 yd of the target, until the plan ran
+// out. After patrol_pass_wait_ms the body pull ends patrol_never_passes and
+// the clear takes that patrol first.
+func TestClearAreaPullsAPatrolThatNeverPassesFirst(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "patrol_pass_wait_ms=30000", "patrol_pass_wait_ms=0", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	// A patrol walking 15 yd east of the target, 40 yd north to 20 yd south.
+	c := addPatrol(o, 70, 40)
+	c.Z = 10
+	var ys []float32
+	for y := float32(40); y >= -20; y -= 3 {
+		ys = append(ys, y)
+	}
+	walkPatrol(t, p, o, c, 70, ys...)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	var plan map[string]any
+	for i := 0; i < 30 && !planHistoryHas(plan, "pull_patrol_first", ""); i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, anchorFloor)
+				continue
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return true })
+				continue
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil {
+			if pl, _ := task["plan"].(map[string]any); pl != nil {
+				plan = pl
+			}
+		}
+	}
+	if !planHistoryHas(plan, "boss_step_ended", "patrol_never_passes") || !planHistoryHas(plan, "pull_patrol_first", "") {
+		t.Fatalf("want the body pull ended for a patrol that never passes and the patrol taken first: %+v", plan)
+	}
+	for _, raw := range plan["history"].([]any) {
+		if h := raw.(map[string]any); h["event"] == "pull_patrol_first" && h["targetGuid"] != fallbackGUID(clearPatrolNPC) {
+			t.Fatalf("want the patrol itself pulled first: %+v", h)
+		}
 	}
 }
