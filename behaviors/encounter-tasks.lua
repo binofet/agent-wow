@@ -3963,6 +3963,28 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 points,why2,zones=cur.points,nil,cur.zones
             end
         end
+        -- DMW 16 Dec 09:47-09:53 (c1127): four Ironbark patrols were shot
+        -- from firing points sighted against where each stood at planning;
+        -- by the shot it had walked on, and the realm refused every shot
+        -- (SPELL_FAILED_LINE_OF_SIGHT, 47). A patrol is shot from those
+        -- points as a closing ambush: hold at the point and fire when it walks
+        -- toward the body inside the shot's range.
+        if points and not cur.ambush and T.patrol_static_ambush~=false then
+            local b=state.patrols
+            local row=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures[target]
+            if is_patrol(row) then
+                local trigger=T.patrol_ambush_yards
+                local sp=(obs.spells or {})[tostring(plan.spellId)]
+                local maxr=type(sp)=="table" and number(sp.maxRange) and sp.maxRange
+                if maxr and maxr>(T.ambush_range_margin or 3)+1 then trigger=math.min(trigger,maxr-(T.ambush_range_margin or 3)) end
+                local avoid={}
+                for g,other in pairs(b.creatures) do
+                    if g~=target and #avoid<8 and is_patrol(other) then avoid[#avoid+1]=g end
+                end
+                cur.ambush={triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil,qualifiedBy="firing_points"}
+                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="patrol_target",triggerYards=trigger,qualifiedBy="firing_points"})
+            end
+        end
         if not points then
             why2=why2 or "no_safe_firing_point"
             local bstep=boss_step_for(plan,obs,target,why2)
