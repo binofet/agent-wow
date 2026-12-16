@@ -360,6 +360,9 @@ class BattlegroundGoalsTests(unittest.TestCase):
                 # An ally at 30% health in range; the healer's own spell must be pressed.
                 rpc.players.update({'98': body(98, x=8., health=300)})
                 rpc.spells = {str(s): dict(known=True, ready=True, maxRange=40.) for s in heal_spells}
+                # The healing fake builds heal ranks from heal_spell_ids; point it at
+                # this goal's own heal spells (the default 2050 is not in every class).
+                rpc.heal_spell_ids = list(heal_spells)
                 runner = self.runner_for(goal, rpc)
                 phase = self.tick(runner)['phase']
                 self.assertIn(phase, ('healing_ally', 'healing_focused_ally'),
