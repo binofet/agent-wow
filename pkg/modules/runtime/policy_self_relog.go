@@ -49,6 +49,12 @@ type SelfRelogAdmission struct {
 // relog ends this manager, including the policy dispatch that is calling it.
 type SelfRelogHandler func(SelfRelogRequest) SelfRelogAdmission
 
+// SelfRelogRPCRequest is the input of the local session.relog method, which
+// the relog-capable char play host serves beside the Lua capability.
+type SelfRelogRPCRequest struct {
+	Reason string `json:"reason"`
+}
+
 // SetSelfRelogHandler makes the self_relog capability available to the
 // policy of this session. Without a handler the capability is refused.
 func (m *Manager) SetSelfRelogHandler(handler SelfRelogHandler) {
@@ -65,6 +71,8 @@ func ValidSelfRelogReason(reason string) bool {
 // resolveSelfRelog admits {capability="self_relog", sessionId, selfGuid,
 // reason}. The receipt is the admission only: relog_requested settles this
 // reservation, and the relog's real outcome arrives as a self_relog event.
+// That receipt is queued in the old VM just before it is torn down, so a
+// restored policy sees this press only as requestActionId in the event.
 func (p *SessionPolicy) resolveSelfRelog(action map[string]any) (PolicyDispatch, error) {
 	sid, _ := action["sessionId"].(string)
 	self, _ := action["selfGuid"].(string)
@@ -102,6 +110,11 @@ type PolicyCapture struct {
 	Options    behavior.SessionOptions
 	Checkpoint map[string]any
 	Clock      behavior.ClockReading
+	// Outstanding is the action ledger read under the same lock as
+	// Checkpoint: every unretired reservation with its committed outcome,
+	// including UNKNOWNs. A relog reports these; it never reserves or sends
+	// them again.
+	Outstanding []behavior.ActionReceipt
 }
 
 // CapturePolicy reads the attached policy's current source (including any
@@ -123,7 +136,8 @@ func (m *Manager) CapturePolicy(ctx context.Context) (capture PolicyCapture, ok 
 	}
 	options := host.vm.Options()
 	options.Restore = nil
-	return PolicyCapture{SessionID: state.Status.SessionID, Source: source, Options: options, Checkpoint: state.Checkpoint, Clock: state.Clock}, true, nil
+	return PolicyCapture{SessionID: state.Status.SessionID, Source: source, Options: options, Checkpoint: state.Checkpoint, Clock: state.Clock,
+		Outstanding: state.Pending}, true, nil
 }
 
 // SetPolicyStartEvent holds one event for the next policy this manager

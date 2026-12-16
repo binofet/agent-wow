@@ -67,7 +67,7 @@ func (m *Manager) observedSession() (SessionCatalog, PolicyObserver, error) {
 	if err := m.observedSessionStateLocked(); err != nil {
 		return SessionCatalog{}, nil, err
 	}
-	return SessionCatalog{SessionID: filepath.Base(m.dir), CharacterGUID: strconv.FormatUint(m.session.Identity.CharacterGUID, 10), Catalog: m.registry.Catalog(), HostMethods: hostMethods(), SelectedCommandScopeSupported: m.session.SelectedCommandScopeSupported && m.session.SendScopedPacket != nil, SelfRelogSupported: m.selfRelog != nil}, m.policyObserver, nil
+	return SessionCatalog{SessionID: filepath.Base(m.dir), CharacterGUID: strconv.FormatUint(m.session.Identity.CharacterGUID, 10), Catalog: m.registry.Catalog(), HostMethods: hostMethods(m.selfRelog != nil), SelectedCommandScopeSupported: m.session.SelectedCommandScopeSupported && m.session.SendScopedPacket != nil, SelfRelogSupported: m.selfRelog != nil}, m.policyObserver, nil
 }
 
 // observedSessionIdentity runs exactly the same live-session checks as

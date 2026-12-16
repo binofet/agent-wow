@@ -49,8 +49,9 @@ func TestSelfRelogCapabilityAdmitsThroughTheHostHandler(t *testing.T) {
 	if _, err := ask("stuck"); err == nil || !strings.Contains(err.Error(), "self relog is not available") {
 		t.Fatal("self relog without a handler was not refused:", err)
 	}
-	if body, _ := m.InvokeJSON(ctx, "session.describe", json.RawMessage(`{}`)); strings.Contains(string(body), "selfRelogSupported") {
-		t.Fatal("describe advertised self relog without a handler")
+	if body, _ := m.InvokeJSON(ctx, "session.describe", json.RawMessage(`{}`)); strings.Contains(string(body), "selfRelogSupported") ||
+		strings.Contains(string(body), `"session.relog"`) || strings.Contains(string(body), `"session.relog_status"`) {
+		t.Fatal("describe advertised self relog without a relog-capable host")
 	}
 
 	var mu sync.Mutex
@@ -66,8 +67,17 @@ func TestSelfRelogCapabilityAdmitsThroughTheHostHandler(t *testing.T) {
 		inFlight = true
 		return SelfRelogAdmission{RelogID: "relog-1", Status: SelfRelogRequested}
 	})
-	if body, _ := m.InvokeJSON(ctx, "session.describe", json.RawMessage(`{}`)); !strings.Contains(string(body), `"selfRelogSupported":true`) {
-		t.Fatal("describe does not reflect self relog", string(body))
+	body, _ := m.InvokeJSON(ctx, "session.describe", json.RawMessage(`{}`))
+	var described SessionCatalog
+	if err := json.Unmarshal(body, &described); err != nil || !described.SelfRelogSupported {
+		t.Fatal("describe does not reflect self relog", string(body), err)
+	}
+	effects := map[string]string{}
+	for _, method := range described.HostMethods {
+		effects[method.Name] = method.Effect
+	}
+	if effects["session.relog"] != "mutation" || effects["session.relog_status"] != "read" {
+		t.Fatal("relog host methods not described", effects)
 	}
 	receipt, err := ask("route refused three times")
 	if err != nil || receipt == nil {
@@ -119,6 +129,9 @@ func TestCapturedPolicyRestoresIntoANewSessionWithItsStartEvent(t *testing.T) {
 	capture, ok, err := old.CapturePolicy(ctx)
 	if err != nil || !ok {
 		t.Fatal(ok, err)
+	}
+	if len(capture.Outstanding) != 0 {
+		t.Fatal("unexpected ledger", capture.Outstanding)
 	}
 	if capture.Source != selfRelogTestPolicy || capture.SessionID != "aw-old" || capture.Options.ValueBytes != 1<<20 || capture.Options.Restore != nil {
 		t.Fatalf("capture: %+v", capture)

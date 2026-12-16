@@ -18,8 +18,13 @@ import (
 )
 
 // relogExitCode is the process status when a self relog logged the body out
-// but could not bring it back in this process. A supervisor (for example
-// dev/buddy) can restart the same profile on this code; nothing else uses it.
+// but could not bring it back in this process. No supervisor in this
+// repository restarts a client on exit: dev/buddy starts and stops one
+// profile, dev/companions and dev/autonomy/thrall/roster.py launch or guard
+// without respawning, and dev/spectator/live/keep-view.sh restarts only a
+// spectator view. A supervisor that restarts on this code must back off and
+// cap its restarts, since a body that cannot re-enter here would otherwise
+// loop through logins.
 const relogExitCode = 75
 
 // exitCodeError asks Execute for a specific process exit status.
@@ -37,6 +42,46 @@ type relogRuntime interface {
 	CapturePolicy(context.Context) (modrt.PolicyCapture, bool, error)
 	SetPolicyStartEvent(kind string, value map[string]any)
 	EnqueuePolicyEvent(kind string, value map[string]any) error
+}
+
+// maxAbandonedActions bounds the abandoned rows reported in one event.
+const maxAbandonedActions = 256
+
+// abandonedActions lists the old session's reservations whose game effect a
+// relog leaves uncertain: UNKNOWN, transport accepted, or still awaiting a
+// result. They are reported to Lua and the log; they are never reserved or
+// sent again. A proposal the host rejected before any write is not one.
+func abandonedActions(rows []behavior.ActionReceipt) (out []any, total int, truncated bool) {
+	out = []any{}
+	for _, row := range rows {
+		if row.NeverDispatched {
+			continue
+		}
+		total++
+		if len(out) == maxAbandonedActions {
+			truncated = true
+			continue
+		}
+		written := any(false)
+		switch row.Outcome {
+		case behavior.ActionTransportAccepted:
+			written = true
+		case behavior.ActionUnknown:
+			written = "unknown"
+		}
+		entry := map[string]any{"actionId": strconv.FormatUint(row.ActionID, 10), "outcome": string(row.Outcome), "transport_written": written}
+		if capability, ok := row.Action["capability"].(string); ok {
+			entry["capability"] = capability
+		}
+		for _, key := range []string{"targetGuid", "target"} {
+			if target, ok := row.Action[key]; ok && target != nil {
+				entry["target"] = target
+				break
+			}
+		}
+		out = append(out, entry)
+	}
+	return out, total, truncated
 }
 
 // relogBody is one world session and the module runtime that serves it.
@@ -72,7 +117,13 @@ type relogRecord struct {
 	FinishedUnixMs    int64    `json:"finishedUnixMs,omitempty"`
 
 	previousClock map[string]any
-	owned         bool // the relog, not the watcher, decides what a session end means
+	// The old session's uncertain actions, read with the checkpoint.
+	abandoned          []any
+	abandonedTotal     int
+	abandonedTruncated bool
+	actionsRetained    bool // the relog failed in place: the same session keeps its ledger
+	relogCount         uint64
+	owned              bool // the relog, not the watcher, decides what a session end means
 }
 
 // relogSession is the playSession served by char play. It owns the current
@@ -99,6 +150,7 @@ type relogSession struct {
 	stopped   bool          // explicit logout or Close
 	closing   bool          // Close, rather than a logout
 	sequence  uint64
+	completed uint64 // relogs this process has completed
 	done      chan struct{}
 	finished  bool
 	err       error
@@ -138,8 +190,10 @@ func (c *relogSession) request(runtime relogRuntime, request modrt.SelfRelogRequ
 	}
 	c.sequence++
 	now := time.Now()
+	// relogCount in this record's events: completed relogs, this one included once it completes.
 	record := &relogRecord{ID: fmt.Sprintf("relog-%d-%d", now.UnixMilli(), c.sequence), Reason: request.Reason, RequestedBy: by,
 		RequestActionID: request.ActionID, PreviousSessionID: request.SessionID, RequestedUnixMs: now.UnixMilli()}
+	record.relogCount = c.completed
 	c.inFlight, c.relogDone = record, make(chan struct{})
 	c.phaseLocked(record, "requested", nil)
 	go c.run(record, c.body, c.relogDone)
@@ -149,7 +203,12 @@ func (c *relogSession) request(runtime relogRuntime, request modrt.SelfRelogRequ
 func (c *relogSession) phaseLocked(record *relogRecord, phase string, err error) {
 	record.Phase = phase
 	record.Phases = append(record.Phases, phase)
-	attrs := []any{"event", "self_relog", "relog_id", record.ID, "phase", phase, "reason", record.Reason, "requested_by", record.RequestedBy}
+	attrs := []any{"event", "self_relog", "relog_id", record.ID, "phase", phase, "reason", record.Reason, "requested_by", record.RequestedBy, "relog_count", record.relogCount}
+	if record.abandoned != nil && !record.actionsRetained {
+		// The journal keeps every uncertain action the relog leaves behind.
+		abandoned, _ := json.Marshal(record.abandoned)
+		attrs = append(attrs, "abandoned", string(abandoned), "abandoned_total", record.abandonedTotal, "abandoned_truncated", record.abandonedTruncated)
+	}
 	if err != nil {
 		record.Error = err.Error()
 		c.logger.Error("self relog", append(attrs, "error", err.Error())...)
@@ -184,6 +243,12 @@ func (record *relogRecord) event() map[string]any {
 	if record.previousClock != nil {
 		value["previousClock"] = record.previousClock
 	}
+	value["relogCount"] = record.relogCount
+	if record.actionsRetained {
+		value["actionsRetained"] = true
+	} else if record.abandoned != nil {
+		value["abandonedActions"], value["abandonedActionsTotal"], value["abandonedActionsTruncated"] = record.abandoned, record.abandonedTotal, record.abandonedTruncated
+	}
 	return value
 }
 
@@ -215,6 +280,7 @@ func (c *relogSession) run(record *relogRecord, old relogBody, finished chan str
 		if record.PreviousSessionID == "" {
 			record.PreviousSessionID = capture.SessionID
 		}
+		record.abandoned, record.abandonedTotal, record.abandonedTruncated = abandonedActions(capture.Outstanding)
 	}
 	if c.stopped {
 		c.phaseLocked(record, "failed:logout:explicit stop", errors.New("an explicit logout or shutdown arrived first"))
@@ -287,6 +353,8 @@ func (c *relogSession) run(record *relogRecord, old relogBody, finished chan str
 		}
 	}
 	c.mu.Lock()
+	c.completed++
+	record.relogCount = c.completed
 	if hasPolicy {
 		c.phaseLocked(record, "policy_restored", nil)
 	}
@@ -309,6 +377,7 @@ func (c *relogSession) failInPlace(record *relogRecord, body relogBody, phase st
 	c.mu.Lock()
 	c.phaseLocked(record, "failed:"+phase+":"+cause.Error(), cause)
 	c.endLocked(record, "failed")
+	record.actionsRetained = true // the same session and ledger continue
 	event := record.event()
 	session := c.body.session
 	c.mu.Unlock()
@@ -402,6 +471,7 @@ func (c *relogSession) restore(record *relogRecord, next relogBody, capture modr
 		event := record.event()
 		c.mu.Unlock()
 		event["outcome"], event["phase"], event["stateRestored"] = "completed", "policy_restored", restore
+		event["relogCount"] = record.relogCount + 1
 		event["phases"] = append(event["phases"].([]any), "policy_restored")
 		// Queued before the first decision of the restored policy.
 		next.runtime.SetPolicyStartEvent(modrt.SelfRelogEventKind, event)
@@ -531,16 +601,12 @@ func (c *relogSession) Close() error {
 	return err
 }
 
-type relogRPCRequest struct {
-	Reason string `json:"reason"`
-}
-
 // InvokeJSON serves session.relog and session.relog_status here and passes
 // every other method to the current world session.
 func (c *relogSession) InvokeJSON(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
 	switch method {
 	case "session.relog":
-		var request relogRPCRequest
+		var request modrt.SelfRelogRPCRequest
 		decoder := json.NewDecoder(bytes.NewReader(params))
 		decoder.DisallowUnknownFields()
 		if len(bytes.TrimSpace(params)) == 0 || decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF {

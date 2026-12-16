@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,17 +28,19 @@ const relogGUID = 9007199254740993
 
 // relogTestPolicy counts its decisions in its checkpoint, proposes a self
 // relog when told to, and reports the last self_relog event it received.
-const relogTestPolicy = `local count, relog, want = 0, nil, nil
+const relogTestPolicy = `local count, relog, want, probe = 0, nil, nil, false
 return {
  on_event=function(e)
   if e.kind=="self_relog" then relog=e.value end
   if e.kind=="want_relog" then want=e.value.reason end
+  if e.kind=="want_probe" then probe=true end
   return true end,
  decide=function(frame)
   count = count + 1
+  if probe then probe = false return {count=count, action={capability="probe", sessionId=frame.session_id}} end
   if want then local reason = want; want = nil
    return {count=count, action={capability="self_relog", sessionId=frame.session_id, selfGuid=frame.input.selfGuid, reason=reason}} end
-  return {count=count, relog=relog}
+  return {count=count, relog=relog, pending=frame.pending_total}
  end,
  export_state=function() return {version=1, data={count=count}} end,
  import_state=function(s) if s.version ~= 1 or type(s.data) ~= "table" then return false end count = s.data.count return true end}`
@@ -53,6 +56,24 @@ type relogWorld struct {
 	release chan struct{}
 	hosts   chan *modrt.SessionPolicy
 	logger  *slog.Logger
+	journal lockedBuffer
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newRelogWorld(t *testing.T, modes ...string) *relogWorld {
@@ -177,7 +198,8 @@ func startRelogPlay(t *testing.T, w *relogWorld) (*relogSession, *modrt.SessionP
 	if err != nil {
 		t.Fatal(err)
 	}
-	served := newRelogSession(first, relogHooks{enter: func(ctx context.Context, _ bool) (relogBody, error) { return w.enter(ctx) }, attach: w.attach}, w.logger)
+	served := newRelogSession(first, relogHooks{enter: func(ctx context.Context, _ bool) (relogBody, error) { return w.enter(ctx) }, attach: w.attach},
+		slog.New(slog.NewTextHandler(&w.journal, nil)))
 	t.Cleanup(func() { _ = served.Close() })
 	host, err := first.runtime.(*modrt.Manager).StartPolicy(context.Background(), relogTestPolicy)
 	if err != nil {
@@ -212,11 +234,31 @@ func waitHost(t *testing.T, w *relogWorld) *modrt.SessionPolicy {
 func TestSelfRelogLogsOutReentersAndRestoresThePolicy(t *testing.T) {
 	w := newRelogWorld(t, "hold")
 	served, host, url, exited := startRelogPlay(t, w)
-	for range 2 {
-		if _, _, err := host.Step(context.Background(), map[string]any{"selfGuid": "9007199254740993"}, nil); err != nil {
-			t.Fatal(err)
-		}
+	if _, _, err := host.Step(context.Background(), map[string]any{"selfGuid": "9007199254740993"}, nil); err != nil {
+		t.Fatal(err)
 	}
+	// An action whose write outcome is UNKNOWN, reserved before the relog.
+	var probeSends sync.Mutex
+	sends := 0
+	probe := func(action map[string]any) (modrt.PolicyDispatch, error) {
+		if action["capability"] != "probe" {
+			return modrt.PolicyDispatch{}, errors.New("unexpected action")
+		}
+		return modrt.PolicyDispatch{Module: "probe", Send: func(context.Context) (behavior.ActionOutcome, map[string]any) {
+			probeSends.Lock()
+			sends++
+			probeSends.Unlock()
+			return behavior.ActionUnknown, map[string]any{"capability": "probe"}
+		}}, nil
+	}
+	if _, err := host.Enqueue(behavior.Event{Kind: "want_probe"}); err != nil {
+		t.Fatal(err)
+	}
+	_, unknown, err := host.Step(context.Background(), map[string]any{"selfGuid": "9007199254740993"}, probe)
+	if err != nil || unknown == nil || unknown.Outcome != behavior.ActionUnknown {
+		t.Fatal(unknown, err)
+	}
+	unknownID := strconv.FormatUint(unknown.ActionID, 10)
 	receipt := decideRelog(t, host, "no route after three candidates")
 	if receipt.Outcome != behavior.ActionSettledUnverified || receipt.Payload["phase"] != modrt.SelfRelogRequested {
 		t.Fatalf("admission: %+v", receipt)
@@ -258,6 +300,32 @@ func TestSelfRelogLogsOutReentersAndRestoresThePolicy(t *testing.T) {
 		relog["logoutConfirmed"] != true || relog["stateRestored"] != true || relog["reason"] != "no route after three candidates" {
 		t.Fatalf("relog event: %v", relog)
 	}
+	abandoned, _ := relog["abandonedActions"].([]any)
+	var row map[string]any
+	for _, entry := range abandoned {
+		if entry.(map[string]any)["actionId"] == unknownID {
+			row = entry.(map[string]any)
+		}
+	}
+	if row == nil || relog["abandonedActionsTruncated"] != false || relog["abandonedActionsTotal"] != float64(len(abandoned)) || relog["relogCount"] != float64(1) {
+		t.Fatalf("abandoned UNKNOWN not reported: %v", relog)
+	}
+	if row["outcome"] != "unknown" || row["capability"] != "probe" || row["transport_written"] != "unknown" {
+		t.Fatalf("abandoned UNKNOWN action: %v", row)
+	}
+	if journal := w.journal.String(); !strings.Contains(journal, "phase=logout_confirmed") ||
+		!strings.Contains(journal, `\"actionId\":\"`+unknownID+`\"`) {
+		t.Fatal("the journal does not list the abandoned UNKNOWN", journal)
+	}
+	// History only: the new session holds no reservation and sent nothing for it.
+	if out["pending"] != "0" {
+		t.Fatal("the old reservation was re-reserved", out["pending"])
+	}
+	probeSends.Lock()
+	if sends != 1 {
+		t.Fatal("the UNKNOWN action was dispatched again", sends)
+	}
+	probeSends.Unlock()
 	phases := relog["phases"].([]any)
 	if len(phases) != 4 || phases[0] != "requested" || phases[1] != "logout_confirmed" || phases[2] != "reentered" || phases[3] != "policy_restored" {
 		t.Fatal("phases", phases)
@@ -309,7 +377,8 @@ func TestSelfRelogRefusedLogoutKeepsTheSessionAndReportsFailure(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if relog["outcome"] != "failed" || !strings.HasPrefix(relog["phase"].(string), "failed:logout:") || relog["logoutConfirmed"] != false {
+	if relog["outcome"] != "failed" || !strings.HasPrefix(relog["phase"].(string), "failed:logout:") || relog["logoutConfirmed"] != false ||
+		relog["actionsRetained"] != true || relog["abandonedActions"] != nil || relog["relogCount"] != float64(0) {
 		t.Fatalf("failure event: %v", relog)
 	}
 	select {
@@ -349,6 +418,7 @@ func (r *fakeRelogRuntime) CapturePolicy(context.Context) (modrt.PolicyCapture, 
 	return modrt.PolicyCapture{SessionID: "aw-1", Source: "src", Checkpoint: map[string]any{"version": 1}}, true, nil
 }
 func (r *fakeRelogRuntime) SetPolicyStartEvent(string, map[string]any) {}
+
 func (r *fakeRelogRuntime) EnqueuePolicyEvent(kind string, value map[string]any) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
