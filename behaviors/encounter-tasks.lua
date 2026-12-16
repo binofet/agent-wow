@@ -1960,7 +1960,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
         {entry=11480,mapId=429}, -- Dire Maul West pylon guard: Arcane Aberration
         {entry=11483,mapId=429}, -- Dire Maul West pylon guard: Mana Remnant
     },
-    frontier_prefer_objectives=true,frontier_pull_blockers=true}
+    frontier_prefer_objectives=true,frontier_pull_blockers=true,frontier_retry_ms=10000}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -2689,6 +2689,9 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     for g in pairs(plan.frontierSkipped or {}) do if elsewhere(g) then frontier[g]=true end end
                     if plan.advanceToward then frontier[plan.advanceToward]=true end
                     for _,g in ipairs(plan.advanceGroup or {}) do frontier[g]=true end
+                    -- Not reached by walking: frontier_retry keeps these.
+                    plan.floorSkipped=type(plan.floorSkipped)=="table" and plan.floorSkipped or {}
+                    for g in pairs(frontier) do plan.floorSkipped[g]=true end
                 end
                 plan.prevAnchor=plan.anchor;plan.advancedToward=plan.advanceToward;plan.stragglerSince=nil
                 plan.anchor=to;plan.advances=plan.advances+1;plan.skipped=skipped;plan.frontierSkipped=frontier;plan.attempts={};plan.frontierPull=nil
@@ -3094,7 +3097,48 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp,other,group=plan_frontier(plan,obs)
-            if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
+            if not toward then
+                -- Joel, 15 Dec: companions never stop. Skipped frontier
+                -- candidates were skipped for what was observed then (a
+                -- refused route, a patrol in the lane): after
+                -- frontier_retry_ms try them all again. Before that, explore:
+                -- walk to the farthest anchor this party already reached and
+                -- look again from there. The plan ends here only when nothing
+                -- was skipped and no other anchor is known.
+                local skippedAny=false
+                for g in pairs(plan.frontierSkipped or {}) do if not (plan.floorSkipped or {})[g] then skippedAny=true end end
+                local retryMs=T.frontier_retry_ms or 10000
+                if skippedAny and number(now) and (not plan.frontierRetryAt or now-plan.frontierRetryAt>=retryMs) then
+                    plan.frontierRetryAt=now;plan.frontierRounds=(plan.frontierRounds or 0)+1
+                    plan_note(plan,{event="frontier_retry",round=plan.frontierRounds})
+                    local keep={}
+                    for g in pairs(plan.floorSkipped or {}) do if plan.frontierSkipped[g] then keep[g]=true end end
+                    plan.frontierSkipped=keep
+                    return wait("frontier_retry")
+                end
+                local self_=self or {}
+                local lvl=self_.levelKnown==true and number(self_.level) and self_.level or 1
+                local here=position(self,obs.mapId)
+                local pick,pd
+                for _,q in ipairs(type(plan.anchors)=="table" and plan.anchors or {}) do
+                    local d=here and flat(q,here)
+                    if d and d>T.home_yards*3 and q~=plan.exploredFrom and not patrol_hit(obs,q,lvl) and (not pd or d>pd) then pick,pd=q,d end
+                end
+                -- Only while a retryable skip waits: an advance that stayed
+                -- on this floor (floorSkipped) must not ping-pong between two
+                -- anchors (DMW 15 Dec 12:00-14:20).
+                if pick and can_act and skippedAny then
+                    plan_note(plan,{event="explore_known_anchor",to={x=pick.x,y=pick.y,z=pick.z}})
+                    plan.exploredFrom=pick
+                    plan.serial=plan.serial+1;plan.child=plan.id.."-x"..plan.serial;plan.childKind="advance"
+                    plan.advanceTo={x=pick.x,y=pick.y,z=pick.z};plan.advanceRoute=nil
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=pick.x,y=pick.y,z=pick.z,arrivalDistance=2}})
+                    if state.next and state.next.id==plan.child then return wait("exploring_known_anchor") end
+                    plan.child=nil;plan.advanceTo=nil
+                end
+                if skippedAny then return wait("frontier_retry_pending") end
+                plan_end(plan,"nothing_left_to_advance_toward");return
+            end
             -- Read the body's current position first: a route leg binds to
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}

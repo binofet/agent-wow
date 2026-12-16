@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 
@@ -148,8 +149,9 @@ func TestLeaderPlanPullsTheFrontierWhoseRangeBlocksTheRoute(t *testing.T) {
 }
 
 // No route point clears an observed creature that cannot be pulled: skip the
-// frontier, and end when nothing is left.
-func TestLeaderPlanEndsWhenNoRouteIsClear(t *testing.T) {
+// frontier. Joel, 15 Dec: companions never stop; the skipped frontier is
+// retried (frontier_retry) instead of ending the plan.
+func TestLeaderPlanRetriesTheFrontierWhenNoRouteIsClear(t *testing.T) {
 	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
 	o.Targets[fallbackGUID(fallbackNPC)].X = 110
 	o.Players["3"].X = 12
@@ -166,8 +168,8 @@ func TestLeaderPlanEndsWhenNoRouteIsClear(t *testing.T) {
 		t.Fatalf("want no advance and no pull past an unpullable creature: %+v", plan)
 	}
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
-	if plan := planOf(t, out); plan["result"] != "nothing_left_to_advance_toward" {
-		t.Fatalf("want nothing_left_to_advance_toward: %+v", plan)
+	if plan := planOf(t, out); plan["result"] != nil || !strings.Contains(fmt.Sprint(plan["history"]), "frontier_retry") {
+		t.Fatalf("want the frontier retried, not the plan ended: %+v", plan)
 	}
 }
 
