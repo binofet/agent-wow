@@ -282,3 +282,38 @@ func TestLeaderPlanDoesNotAmbushOnOneCloseSample(t *testing.T) {
 	}
 	t.Fatal("no firing-point pull planned for the wanderer")
 }
+
+// The frontier path still guards a plan with patrols_first=false (Grommash,
+// review of 859): the advance is not planned across the observed patrol path,
+// and the patrol whose path blocks it is chosen as the frontier pull.
+func TestLeaderPlanPullsThePatrolWhosePathBlocksTheAdvanceWithoutPatrolsFirst(t *testing.T) {
+	source := strings.Replace(rangedRouteSource(t, ""), "patrol_ambush_first=true,", "patrol_ambush_first=true,patrols_first=false,", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	patrol := uint64(0xf130002c37000003)
+	addFallbackTarget(o, patrol, 0, 1000)
+	walker := o.Targets[fallbackGUID(patrol)]
+	walker.FactionTemplateHostileToSelf = proto.Bool(true)
+	walker.LevelKnown, walker.Level = true, proto.Uint32(60)
+	for _, q := range [][2]float32{{10, 60}, {10, 53}, {10, 47}, {16, 46}, {10, 53}, {10, 60}, {10, 53}} {
+		walker.X, walker.Y, walker.Z = q[0], q[1], 10
+		walker.PositionRevision++
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{10, 80, 10}, [3]float64{110, 80, 10})
+	if plan["advanceTo"] != nil {
+		t.Fatalf("advanced across the observed patrol path: %+v", plan)
+	}
+	if plan["frontierPull"] != fallbackGUID(patrol) || plan["phase"] != "pulling_frontier_blocker" {
+		t.Fatalf("want the patrol whose path blocks the advance chosen for a pull: %+v", plan)
+	}
+	expectPatrolAmbush(t, p, o, fallbackGUID(patrol))
+}

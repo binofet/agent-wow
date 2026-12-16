@@ -195,7 +195,7 @@ func TestRangedPullAmbushTimesTheShotFromThePatrolsPath(t *testing.T) {
 	a := d.Output["task"].(map[string]any)["ambush"].(map[string]any)
 	// Predicted for the walk to the firing point plus the cast: inside the
 	// 25 yd trigger, though it reads 27 yd now.
-	if pr, _ := a["predicted"].(float64); a["fired"] != true || a["distance"] != float64(27) || pr > 25 {
+	if pr, _ := a["predicted"].(float64); a["fired"] != true || a["distance"] != float64(27) || pr > 25 || a["positionSource"] != "observed" {
 		t.Fatalf("want the shot timed to land inside range: %+v", a)
 	}
 	// DMW 15 Dec 20:19: the observed reading is 9 s old (patrol positions
@@ -204,12 +204,30 @@ func TestRangedPullAmbushTimesTheShotFromThePatrolsPath(t *testing.T) {
 	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(9000)
 	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.AgeMs = 0
 	d = pullAction(t, p, o, "movement_owner")
-	if a := d.Output["task"].(map[string]any)["ambush"].(map[string]any); a["fired"] != true {
-		t.Fatalf("a stale reading on a known path did not fire: %+v", a)
+	if a := d.Output["task"].(map[string]any)["ambush"].(map[string]any); a["fired"] != true ||
+		a["positionSource"] != "path_estimate" || a["positionAgeMs"] != float64(0) {
+		t.Fatalf("a stale reading on a known path did not fire as a marked path estimate: %+v", a)
+	}
+	// Bounded: a path whose end is long past (a missed move packet) is not an
+	// estimate; the ambush waits for a position.
+	p, o = setup(41, 11)
+	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(20000)
+	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.AgeMs = 13000
+	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	if task, _ := out["task"].(map[string]any); task["phase"] != "waiting_for_patrol_position" || out["action"] != nil {
+		t.Fatalf("estimated far past the path's end: %+v", out["task"])
+	}
+	// A cyclic spline is not estimated either.
+	p, o = setup(41, 11)
+	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(9000)
+	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.Cyclic = true
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
+	if task, _ := out["task"].(map[string]any); task["phase"] != "waiting_for_patrol_position" || out["action"] != nil {
+		t.Fatalf("estimated along a cyclic spline: %+v", out["task"])
 	}
 	// 20 yd out (inside 25) but walking away: never shot.
 	p, o = setup(34, 64)
-	out := p.decide(observeSparseEncounter(t, p, o)).Output
+	out = p.decide(observeSparseEncounter(t, p, o)).Output
 	if task, _ := out["task"].(map[string]any); !strings.HasPrefix(fmt.Sprint(task["phase"]), "waiting_for_patrol_") || out["action"] != nil {
 		t.Fatalf("shot a patroller walking away: task=%+v action=%+v", out["task"], out["action"])
 	}

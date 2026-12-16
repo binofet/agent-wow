@@ -760,7 +760,8 @@ end
 -- Nil without a known, moving path. Past the path's end: its destination.
 local function predict_position(npc,lead_ms)
     local t=type(npc)=="table" and npc.trajectory
-    if type(t)~="table" or t.known~=true or t.stopped==true or t.linearPathKnown~=true or type(t.linearPath)~="table" or
+    -- A cyclic spline would wrap; it is not estimated here (Grommash, 859).
+    if type(t)~="table" or t.known~=true or t.stopped==true or t.cyclic==true or t.linearPathKnown~=true or type(t.linearPath)~="table" or
        #t.linearPath<2 or not number(t.durationMs) or t.durationMs<=0 then return end
     local age=tonumber(t.ageMs or "0") or 0
     local pts,total=t.linearPath,0
@@ -807,8 +808,18 @@ local function ambush_wait(task,obs,in_combat)
     -- segment, every ~6 s, so the reading is usually older than
     -- maxPositionAgeMs. Its known path says where it is now.
     local p=fresh_position(npc,obs.mapId,a.maxPositionAgeMs)
-    if not p and position(npc,obs.mapId) then p=predict_position(npc,0) end
-    if not p then a.distance=nil;return waiting("waiting_for_patrol_position") end
+    a.positionSource,a.positionAgeMs="observed",tonumber(npc and npc.positionAgeMs)
+    if not p and position(npc,obs.mapId) then
+        -- Bounded: past the path's end by more than maxPositionAgeMs, a
+        -- missed move packet could keep a stale point alive; wait instead.
+        local t=npc.trajectory
+        local age=type(t)=="table" and tonumber(t.ageMs or 0)
+        if age and number(t.durationMs) and age<=t.durationMs+a.maxPositionAgeMs then
+            p=predict_position(npc,0)
+            if p then a.positionSource,a.positionAgeMs="path_estimate",age end
+        end
+    end
+    if not p then a.distance,a.positionSource,a.positionAgeMs=nil,nil,nil;return waiting("waiting_for_patrol_position") end
     local d=math.sqrt((p.x-from.x)^2+(p.y-from.y)^2+(p.z-from.z)^2)
     -- A patroller already walking away leaves range while the tank walks out:
     -- with closing=true only a patroller whose last changed reading was nearer
