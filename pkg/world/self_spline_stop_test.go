@@ -92,3 +92,40 @@ func TestRealmStopHeaderSupersededByOwnWrite(t *testing.T) {
 		t.Fatal("recovery wrote after an own write superseded it", err, conn.opcodes[count:])
 	}
 }
+
+// A self spline the realm cuts short while control was never withdrawn (a
+// Charge or jump): a real client with control and nothing pending writes
+// nothing after the STOP header.
+func controlledSplineStopped(t *testing.T) (*bodyContinuitySession, *rateTestConn) {
+	t.Helper()
+	c, conn, pos := rateTestSession(t, false)
+	knockbackToWorld(t, c, opcode.SMSGMonsterMove, selfMonsterMove(99, [3]float32{pos.X, pos.Y, pos.Z}, 7, 0, 0, 60000, fearEnd))
+	knockbackToWorld(t, c, opcode.SMSGMonsterMove, stopHeader())
+	return c, conn
+}
+
+func TestRealmStopHeaderWithControlAndNothingPendingWritesNothing(t *testing.T) {
+	c, conn := controlledSplineStopped(t)
+	count := len(conn.frames)
+	r := c.e.selfSpline
+	if r != nil && (r.controlLost || r.recoverAt != nil) {
+		t.Fatal("STOP header with control never lost armed a recovery")
+	}
+	if err := c.e.recoverStalledSelfSpline(); err != nil || len(conn.frames) != count {
+		t.Fatal("wrote after a STOP header with control never lost", err, conn.opcodes[count:])
+	}
+}
+
+func TestRealmStopHeaderWithControlAnswersAWaitingRootOrder(t *testing.T) {
+	c, conn := controlledSplineStopped(t)
+	count := len(conn.frames)
+	op, body := rootOrder(opcode.SMSGForceMoveRoot, 42)
+	knockbackToWorld(t, c, op, body)
+	if c.e.selfSpline == nil || len(c.e.selfSpline.held) != 1 || c.e.selfSpline.recoverAt == nil {
+		t.Fatal("ROOT after the STOP header not held for an own source")
+	}
+	if err := c.e.recoverStalledSelfSpline(); err != nil {
+		t.Fatal(err)
+	}
+	recoveryWrites(t, conn, count, opcode.MSGMoveStop, opcode.CMSGForceMoveRootAck)
+}

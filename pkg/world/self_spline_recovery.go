@@ -219,7 +219,8 @@ func (e *engine) observeSelfSpline(op uint16, body []byte, received time.Time) {
 		scope.SplineSourceOpcode == uint32(opcode.SMSGMonsterMove) && scope.SplineSourceRevision == scope.MotionRevision && scope.SplineIdKnown {
 		if point, ok := parseSelfSplineStop(body); ok {
 			r := &selfSplineRecovery{visit: scope.VisitRevision, splineRevision: scope.SplineRevision, sourceRevision: scope.SplineSourceRevision,
-				splineID: scope.SplineId, at: received, point: point, measured: true, controlLost: true, stopped: true}
+				splineID: scope.SplineId, at: received, point: point, measured: true, stopped: true,
+				controlLost: e.selfControlDisabled || old != nil && old.visit == scope.VisitRevision && old.controlLost}
 			if old != nil && old.visit == scope.VisitRevision {
 				// Orders held under the spline this header ended.
 				r.held = old.held
@@ -281,7 +282,7 @@ func (e *engine) selfSplineCurrent(r *selfSplineRecovery) bool {
 
 func (e *engine) armSelfSplineRecovery() {
 	r := e.selfSpline
-	if r == nil || !r.controlLost || e.selfControlDisabled {
+	if r == nil || !e.selfSplineRecoveryWanted(r) || e.selfControlDisabled {
 		if r != nil {
 			r.recoverAt = nil
 		}
@@ -290,13 +291,21 @@ func (e *engine) armSelfSplineRecovery() {
 	r.recoverAt = time.After(max(0, time.Until(r.at.Add(r.due))))
 }
 
+// A realm STOP header with control never lost needs no write of its own (a
+// real client with control and nothing pending writes nothing). Only orders
+// waiting for an own source in the new scope make it a recovery.
+func (e *engine) selfSplineRecoveryWanted(r *selfSplineRecovery) bool {
+	return r.controlLost || r.stopped &&
+		(len(r.held) != 0 || len(e.rates.pending) != 0 || len(e.canFly.pending) != 0 || len(e.waterWalk.pending) != 0)
+}
+
 func (e *engine) selfSplineRecoveryRefusal(r *selfSplineRecovery) string {
 	switch {
 	case !e.selfSplineCurrent(r):
 		return "spline_superseded"
 	case !e.scopedWriteAvailable(context.Background()):
 		return "scoped_write_unavailable"
-	case !r.controlLost:
+	case !e.selfSplineRecoveryWanted(r):
 		return "control_never_lost"
 	case e.selfControlDisabled:
 		return "client_control_disabled"
@@ -435,6 +444,10 @@ func (e *engine) holdSelfSplineRoot(op uint16, body []byte, incoming *modv1.Tran
 		return false
 	}
 	r.held = append(r.held, heldRootOrder{op: op, body: append([]byte(nil), body...), scope: cloneTransportScope(incoming)})
+	if r.stopped && r.recoverAt == nil {
+		// The order now waits for an own source after the realm's STOP.
+		e.armSelfSplineRecovery()
+	}
 	return true
 }
 
