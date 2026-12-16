@@ -1928,7 +1928,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2185,7 +2185,15 @@ local function choose_target(plan,obs)
             npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId)
         if p then
             local d=dist3(p,plan.anchor)
-            if d<=plan.areaYards and (not bestd or d<bestd) then best,bestd=g,d end
+            local inArea=d<=plan.areaYards
+            -- Short of rest: fewer pack mates first, then the nearest.
+            if inArea and plan.restShort then
+                for o,other in pairs(obs.targets or {}) do
+                    local q=o~=g and alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
+                    if q and dist3(q,p)<=T.pack_yards then d=d+1000 end
+                end
+            end
+            if inArea and (not bestd or d<bestd) then best,bestd=g,d end
         end
     end
     -- An observed creature blocking the walk toward the frontier is pulled
@@ -3092,6 +3100,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
+        -- Joel's rule: the next pull within 60 s of combat end. DMW 16 Dec
+        -- 02:50-02:52: the plan held 109 s for Arlen's mana alone. Resting
+        -- holds the pull only for rest_cap_ms after combat ends; then the
+        -- plan pulls anyway, preferring the target with the fewest pack
+        -- mates (plan.restShort, see choose_target).
+        if who and why=="not_rested" and number(now) and number(plan.idleSince) and now-plan.idleSince>=(T.rest_cap_ms or 30000) then
+            if not plan.restShort then plan_note(plan,{event="rest_cap_pull",guid=who}) end
+            plan.restShort=true;who=nil;why=nil
+        elseif not who then plan.restShort=nil end
         plan.unready=who and {guid=who,reason=why} or nil
         -- A member who cannot reach an advanced anchor (a ledge the route
         -- planner refuses, say) is not waited for forever: after
