@@ -59,6 +59,7 @@ type engine struct {
 	// The recovery's terminal STOP: a computed point, never published as an own report.
 	selfSplineReport   *selfSplineReport
 	spectatorCreatures spectatorCreatureQueries
+	health             movementHealthState
 }
 
 func (e *engine) write(op uint32, body []byte) error {

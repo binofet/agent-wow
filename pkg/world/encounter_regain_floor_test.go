@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -715,5 +716,22 @@ func TestWitnessPressWaitOnTheHostIsBounded(t *testing.T) {
 	}
 	if !ended {
 		t.Fatal("the witness task never ended witness_waiting_on_pending")
+	}
+}
+
+// DMW 16 Dec 11:00-12:22: the never-stop ladder's step rung ended
+// floor_walkable_points_refused every time. The host admits a walkable
+// points read only for the current body and its observed visit
+// (policy_instance_entry.go), and the read carried no visitId.
+func TestWalkableFloorReadCarriesTheObservedVisit(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	waitTaskCommand(t, p, map[string]any{"task": "regain_floor", "id": "walk-visit", "walkable": map[string]any{"radius": 8}})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	a, _ := d.Output["action"].(map[string]any)
+	if a == nil || a["capability"] != "walkable_points" {
+		t.Fatalf("want a walkable points read: %+v", d.Output)
+	}
+	if fmt.Sprint(a["visitId"]) != fmt.Sprint(o.VisitId) {
+		t.Fatalf("want the read bound to the observed visit %v: %+v", o.VisitId, a)
 	}
 }
