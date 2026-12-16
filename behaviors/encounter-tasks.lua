@@ -1925,7 +1925,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2260,6 +2260,13 @@ function patrol_ambush(plan,obs,target)
     local book=type(b)=="table" and b.visitId==obs.visitId and b.mapId==obs.mapId and type(b.creatures)=="table" and b.creatures
     local row=book and book[target]
     if type(row)~="table" or type(row.samples)~="table" or #row.samples<(T.patrol_min_samples or 3) then return end
+    -- Khadgar, DMW 16 Dec 03:24: three ambushes on an Ironbark 153 yd out
+    -- each timed out (it never came round within the child's bound). A
+    -- patrol observed farther than patrol_ambush_max_yards from the anchor
+    -- is not ambushed: it is pulled where it stands, or another target goes.
+    local seen=(obs.targets or {})[target]
+    local at=seen and seen.present==true and position(seen,obs.mapId)
+    if at and flat(at,plan.anchor)>(T.patrol_ambush_max_yards or 100) then return end
     -- The path must pass within range more than once: a single close sample
     -- can be the creature chasing someone, not its route. DMW 15 Dec 07:14:
     -- a wanderer 60-71 yd out with one 35 yd sample held four plans in an
@@ -2777,6 +2784,17 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 contact=report.contact and true or nil,go=report.cast and report.cast.receipt and report.cast.receipt.serverCastGo})
             local go=report.contact or report.cast and report.cast.receipt and report.cast.receipt.serverCastGo==true
             if plan.ownerEnded then plan.stage="end"
+            elseif reason=="pull_child_timed_out" and not go and not in_combat and cur and not plan.targetGuid and
+                   (not cur.ambush or type(plan.ambushFailures)=="table" and (plan.ambushFailures[cur.targetGuid] or 0)>=1) then
+                -- Khadgar, DMW 16 Dec 03:24: one timed-out pull child on a
+                -- target is enough; the plan goes to its next target rather
+                -- than retrying this one (each retry cost 50 s). A first
+                -- timed-out ambush still gets its one pull where the patrol
+                -- stands (c419).
+                plan.skipped[cur.targetGuid]="pull_child_timed_out"
+                plan_note(plan,{event="target_skipped_after_timeout",targetGuid=cur.targetGuid})
+                next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
+                plan.current=nil
             elseif reason=="dead" or reason=="body_changed" or reason=="visit_changed" or reason=="canceled" or reason=="superseded" then
                 plan.abortReason="pull_"..tostring(reason)
                 if reason=="dead" or reason=="body_changed" or reason=="visit_changed" then plan_end(plan,plan.abortReason);return end
@@ -3124,7 +3142,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 else return wait("walking_straight_to_anchor") end
             end
         end
-        plan.serial=plan.serial+1;plan.child=plan.id.."-h"..plan.serial;plan.childKind="go_to"
+        plan.serial=plan.serial+1;plan.child=plan.id.."-h"..plan.serial;plan.childKind="go_to";plan.homeChild=plan.child
         M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})
         if not state.next or state.next.id~=plan.child then plan.child=nil;plan_end(plan,"return_home_not_admitted");return end
         return wait("returning_to_anchor")
@@ -3512,6 +3530,23 @@ end
 -- plan then fights what came or tries its next firing point.
 local function plan_child_watchdog(plan,frame)
     local now=frame.clock and frame.clock.monotonicMs
+    -- DMW 16 Dec 03:21-03:32: an ended plan's walk home whose body input was
+    -- refused every time never finished, and the plan sat at stage "end" for
+    -- 11 minutes (the driver waits for no plan). A walk home is bounded by
+    -- end_home_ms: the plan cancels it and stops waiting on it. An ended plan
+    -- then retires where the body stands; otherwise it counts a failed return.
+    if plan and plan.child and plan.childKind=="go_to" and plan.homeChild==plan.child and number(now) then
+        plan.homeSince=plan.homeSince and plan.homeSince.id==plan.child and plan.homeSince or {id=plan.child,at=now}
+        if now-plan.homeSince.at>=(M.plan_tuning.end_home_ms or 30000) then
+            local child=plan.child
+            plan_note(plan,{event="end_home_timed_out",child=child,stage=plan.stage})
+            plan.child=nil;plan.childKind=nil;plan.homeChild=nil
+            M.on_event({kind="command",value={task="cancel_task",id=child}})
+            if plan.stage=="end" then plan_end(plan,plan.abortReason or plan.endReason or "complete")
+            else plan.homeFailed=(plan.homeFailed or 0)+1 end
+        end
+        return
+    end
     if not plan or not plan.child or plan.childKind~="ranged_pull" or not number(now) then return end
     plan.childSince=plan.childSince and plan.childSince.id==plan.child and plan.childSince or {id=plan.child,at=now}
     -- An ambush child waits for its patrol to come round: a longer bound.
