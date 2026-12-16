@@ -34,7 +34,7 @@ func (m *Manager) Start(ctx context.Context, session modsession.Session) error {
 		return errors.New("module runtime already started")
 	}
 	m.started = true
-	m.session = session
+	m.session = m.worldChangingWrites(session)
 	m.mu.Unlock()
 	if session.SendPacket == nil || session.Clock == nil {
 		return errors.New("session callbacks are required")
