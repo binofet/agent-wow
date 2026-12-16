@@ -144,3 +144,18 @@ func TestEmptyBaselineAndUnrelatedPacketsCannotInventRecipes(t *testing.T) {
 		}
 	}
 }
+
+// AzerothCore spell_pvp_trinket_wotf_shared_cd sends Horde players a
+// cooldown-only SMSG_INITIAL_SPELLS (zero spells, one cooldown).
+func TestSpellBookKeepsRecipesAcrossTheWotfCooldownNotice(t *testing.T) {
+	b := spellBook{}
+	if err := b.onPacket(opcode.SMSGInitialSpells, initialBookFixture(3275, 2538)); err != nil || !b.has(3275) {
+		t.Fatal(b, err)
+	}
+	notice := []byte{0, 0, 0, 1, 0}
+	notice = binary.LittleEndian.AppendUint32(notice, 42292)
+	notice = append(notice, 0, 0, 0x9e, 0x04, 0, 0, 0, 0, 0xc0, 0xd4, 0x01, 0)
+	if err := b.onPacket(opcode.SMSGInitialSpells, notice); err != nil || !b.known || !b.has(3275) || !b.has(2538) {
+		t.Fatal("cooldown notice dropped recipes", b, err)
+	}
+}

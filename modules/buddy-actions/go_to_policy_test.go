@@ -899,3 +899,71 @@ func TestGoToNavigationRefusalReportsTheRoutePlannersReason(t *testing.T) {
 		t.Fatal("the route planner's reason was not reported", task)
 	}
 }
+
+// Joel, 15 Dec: companions never stop. DMW 23:10: a boss script's canceled
+// walk had an unknown travel_to reply and waited in
+// destination_cleanup_needs_reconciliation for good, holding the clear plan.
+// Once the cleanup STOP is entered and the body is observed standing for
+// canceled_walk_still_ms, the canceled walk closes. The unknown travel stays
+// in its history, the host keeps its reservation, and nothing is resent.
+func TestGoToCanceledUnknownTravelClosesOnceTheBodyIsStill(t *testing.T) {
+	p := prepareGoTo(t, 15)
+	// No wait in the test: the policy's frame clock is real time.
+	if source := strings.Replace(p.source, "canceled_walk_still_ms=3000", "canceled_walk_still_ms=0", 1); source != p.source {
+		if _, err := p.vm.Reload(t.Context(), source, p.vm.Status().Revision); err != nil {
+			t.Fatal(err)
+		}
+		p.source = source
+	}
+	p.dispatch("plan_route_leg")
+	action := p.action("travel_to")
+	originalID := p.reserve()
+	p.receipt(originalID, action, nil, true)
+	p.step()
+	uncertain := p.currentTask()["uncertain"]
+	p.command(map[string]any{"task": "cancel_task", "id": "trip-1"})
+	stop := p.action("stop_movement")
+	requestID := p.decision.Output["actionRequestId"]
+	stopID := p.reserve()
+	payload := map[string]any{"capability": "stop_movement", "policy_request_id": requestID,
+		"self_guid": stop["selfGuid"], "target_guid": stop["targetGuid"], "visit_id": stop["visitId"],
+		"sequence_id": "0", "phase": "transport_unconfirmed_no_retry", "transport_written": false, "effect_observed": false}
+	if _, err := p.vm.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{
+		SessionID: p.s.sessionID, ActionID: stopID, Outcome: behavior.ActionUnknown, Payload: payload}}); err != nil {
+		t.Fatal(err)
+	}
+	packets := len(p.f.packets)
+	closed := false
+	var last map[string]any
+	for range 6 {
+		out := p.step()
+		last = out
+		if out["action"] != nil {
+			t.Fatal("the closing walk sent an action", out)
+		}
+		task := p.currentTask()
+		if task == nil || task["id"] != "trip-1" {
+			closed = true
+			break
+		}
+		if status, _ := out["task"].(map[string]any); status["phase"] == "canceled_walk_closed_body_still" {
+			kept := false
+			for _, h := range task["history"].([]any) {
+				if m, _ := h.(map[string]any); m["reconciled"] == "canceled_walk_closed_body_still" && reflect.DeepEqual(m["operation"], uncertain) {
+					kept = true
+				}
+			}
+			if !kept || task["uncertain"] != nil {
+				t.Fatal("closed without keeping the unknown travel in its history", task)
+			}
+			closed = true
+			break
+		}
+	}
+	if !closed {
+		t.Fatal("the canceled walk still waits on its unknown travel", last)
+	}
+	if len(p.f.packets) != packets {
+		t.Fatal("closing the walk wrote packets")
+	}
+}

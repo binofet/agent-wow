@@ -1012,6 +1012,28 @@ class SupplyTest(unittest.TestCase):
         self.arlen['world']['self']['channelSpellId']=0;self.arlen['inventory']['active']=True
         self.assertEqual(self.turn(),'water_stock_sufficient');self.assertEqual(self.calls,[])
 
+    def test_stuck_mage_trade_does_not_stop_the_supply(self):
+        # DMW 15 Dec 23:47: Mira's trade stayed CANCEL_SENT until a relog, the
+        # supply reported mage_busy throughout and Arlen ran dry. A trade busy
+        # past the wait leaves conjuring running and names the stuck trade.
+        self.mira['trade'].update(phase='CANCEL_SENT',reason='server_closed_or_rejected_trade')
+        state={}
+        self.assertEqual(self.turn(state,now=1000),'mage_busy');self.assertEqual(self.calls,[])
+        self.assertEqual(self.turn(state,now=56000),'mage_busy');self.assertEqual(self.calls,[])
+        self.assertEqual(self.turn(state,now=62000),'conjure_requested')
+        self.assertEqual([c[1] for c in self.calls],['buddy-actions.create_item'])
+        # With no room to conjure, the phase names the trade instead of
+        # starting a bag cleanup through the busy trade service.
+        self.calls.clear();self.mira['actions'].pop('lastSpellOperation',None)
+        state['memory'].pop('pending',None)
+        for bag in self.mira['world']['inventoryBags']:bag['slotCount']=0;bag['slots']=[]
+        out=self.turn(state,now=70000)
+        self.assertEqual(out,'mage_trade_stuck');self.assertEqual(self.calls,[])
+        # A settled trade gives again at once.
+        self.mira['trade'].update(phase='IDLE',reason='party_gift_server_canceled',revision='9')
+        self.setUp();carried(self.mira,2136,8);self.mira['trade'].update(reason='party_gift_server_canceled');state={}
+        self.assertEqual(self.turn(state,now=80000),'recipient_water_reservation_requested')
+
     def test_existing_native_uncertain_disposal_is_not_overwritten_by_fresh_supply_memory(self):
         self.cleanup_fixture()
         self.arlen['trade']['lastJunkDisposal']=dict(status='TRANSPORT_UNCONFIRMED_NO_RETRY')

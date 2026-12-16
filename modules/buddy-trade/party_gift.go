@@ -29,7 +29,18 @@ type partyGift struct {
 	waitWorld, waitWindow                                   uint64
 	unknown                                                 bool
 	writing, openObserved, completeObserved, cancelObserved bool
+	// serverClosed: the realm reported the trade closed or refused before any
+	// own cancel. Its trade is already gone, so the cleanup cancel written
+	// afterwards gets no answer; the realm's status is the observed outcome.
+	serverClosed bool
+	// cancelWrittenAt bounds the wait for the realm to answer an own cancel.
+	cancelWrittenAt time.Time
 }
+
+// A written cancel the realm never answers (the trade already closed, the
+// partner left or logged out, a lost status) settles after this wait. It is
+// never a permanent CANCEL_SENT.
+const giftCancelSettleWait = 30 * time.Second
 
 type giftObservation struct {
 	world *worldv1.SnapshotResponse
@@ -291,6 +302,7 @@ func (s *Service) sendGift(ctx context.Context, g *partyGift, facts *giftObserva
 			s.state.AcceptTransportWritten = true
 		case opcode.CMSGCancelTrade:
 			s.cancelWritten = true
+			g.cancelWrittenAt = s.now()
 		}
 		s.finishGiftLocked(g)
 		return
