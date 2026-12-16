@@ -648,6 +648,22 @@ func TestManifestDescriptorAndDependencies(t *testing.T) {
 		module.Manifest().Packets["SMSG_QUESTGIVER_STATUS_MULTIPLE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
 		t.Fatal("query_giver_statuses manifest or descriptor is stale")
 	}
+	// The descriptor is not the server: every manifest RPC must also be in the
+	// generated gRPC registration, or the image advertises a method it cannot
+	// route (PR 821 shipped query_giver_statuses that way; the 16 Dec release
+	// route check caught it).
+	served := map[string]bool{}
+	for _, m := range questsv1.BuddyQuests_ServiceDesc.Methods {
+		served["/"+questsv1.BuddyQuests_ServiceDesc.ServiceName+"/"+m.MethodName] = true
+	}
+	for _, m := range questsv1.BuddyQuests_ServiceDesc.Streams {
+		served["/"+questsv1.BuddyQuests_ServiceDesc.ServiceName+"/"+m.StreamName] = true
+	}
+	for alias, path := range module.Manifest().RPC {
+		if !served[path] {
+			t.Errorf("manifest rpc %s (%s) is not in the generated gRPC service", alias, path)
+		}
+	}
 	if module.Manifest().Packets["SMSG_QUERY_QUESTS_COMPLETED_RESPONSE"] != "/warcraftbuddy.quests.v1.BuddyQuests/OnPacket" {
 		t.Fatal("completed quest response is not routed")
 	}
