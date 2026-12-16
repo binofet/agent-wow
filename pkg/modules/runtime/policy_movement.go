@@ -61,10 +61,16 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 	bearing, _ := action["bearingRadians"].(float64)
 	duration, _ := action["durationMs"].(float64)
 	jump, _ := action["jump"].(bool)
+	witness, _ := action["witnessPose"].(bool)
+	if raw, supplied := action["witnessPose"]; supplied {
+		if _, ok := raw.(bool); !ok || witness && (jump || duration != 0 || bearing != 0 || action["landing"] != nil || action["idleToken"] != nil) {
+			return PolicyDispatch{}, status.Error(codes.InvalidArgument, "a witness_pose press is zero-distance: no bearing, duration, jump, landing or idle token")
+		}
+	}
 	if sessionID != p.vm.Status().SessionID || self != p.body || selfID == 0 || visitErr != nil || visitID == 0 ||
 		sequenceErr != nil || sequenceID == 0 || visit != strconv.FormatUint(visitID, 10) || sequence != strconv.FormatUint(sequenceID, 10) ||
 		math.IsNaN(bearing) || math.IsInf(bearing, 0) || math.Abs(bearing) > math.Pi+.001 ||
-		math.IsNaN(duration) || math.IsInf(duration, 0) || duration != math.Trunc(duration) || duration < 0 || duration > 2500 || !jump && duration < 1 {
+		math.IsNaN(duration) || math.IsInf(duration, 0) || duration != math.Trunc(duration) || duration < 0 || duration > 2500 || !jump && !witness && duration < 1 {
 		return PolicyDispatch{}, status.Error(codes.InvalidArgument, "current body, visit, sequence and bounded relative input required")
 	}
 	values := map[protoreflect.Name]protoreflect.Value{
@@ -73,6 +79,19 @@ func (p *SessionPolicy) resolveBodyMovement(action map[string]any) (PolicyDispat
 		"bearing_radians": protoreflect.ValueOfFloat32(float32(bearing)), "duration_ms": protoreflect.ValueOfUint32(uint32(duration)), "jump": protoreflect.ValueOfBool(jump),
 	}
 	landing, backpedalStep := false, false
+	if witness {
+		_, method, err := p.manager.lookup(actionsModule, "move_body", true)
+		if err != nil {
+			return PolicyDispatch{}, err
+		}
+		// An older native server would ignore the field and refuse a zero
+		// duration as an ordinary input; say so exactly instead.
+		field := method.Descriptor().Input().Fields().ByName("witness_pose")
+		if field == nil || field.Number() != 11 || field.Kind() != protoreflect.BoolKind || field.IsList() || field.IsMap() {
+			return PolicyDispatch{}, status.Error(codes.FailedPrecondition, "installed body input lacks witness_pose")
+		}
+		values["witness_pose"] = protoreflect.ValueOfBool(true)
+	}
 	if raw, supplied := action["respectCreatureClearances"]; supplied {
 		enabled, ok := raw.(bool)
 		if !ok {

@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-±³
+Ô³
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -2151,7 +2151,7 @@ targetGuid
 transport_written	 (RtransportWritten
 phase
  (	Rphase
-sequence (Rsequence"ä
+sequence (Rsequence"‡
 BodyMovementRequest
 
 session_id (	R	sessionId
@@ -2167,7 +2167,8 @@ durationMs
 idle_token (	R	idleToken
 landing	 (	Rlanding>
 respect_creature_clearances
- (RrespectCreatureClearances"ƒ
+ (RrespectCreatureClearances!
+witness_pose (RwitnessPose"ƒ
 BodyMovementState
 sequence_id (R
 sequenceId

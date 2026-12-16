@@ -1138,6 +1138,12 @@ message BodyMovementRequest {
   string landing = 9;
   // An ordinary Lua route-recovery input can constrain its physical trajectory.
   bool respect_creature_clearances = 10;
+  // A zero-distance press: one MSG_MOVE_HEARTBEAT at the body's current pose,
+  // recorded as the written pose for its position revision. It re-witnesses
+  // an own pose the realm never echoes (e.g. an inferred settled self spline)
+  // without moving. Requires bearing 0, duration 0, no jump, landing or idle
+  // token. Phase witness_pose_written, or witness_pose_refused with detail.
+  bool witness_pose = 11;
 }
 message BodyMovementState {
   uint64 sequence_id = 1;
