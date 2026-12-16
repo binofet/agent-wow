@@ -677,6 +677,24 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
         end
     elseif read then read.quietSteps,read.quietSinceMs=nil,nil end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
+    -- DMW 15 Dec 21:23 and 21:27: a go_to's travel_to reply came back
+    -- movement_not_dispatched with motionUnconfirmed, and the tank, observed
+    -- stopped exactly at the goal, waited in reconcile_travel_to until the plan
+    -- was cancelled. The uncertain write is never replayed: a body observed
+    -- settled at this go_to's own goal, with nothing pending, closes it. The
+    -- receipt stays in history; the status read then confirms arrival.
+    local u=task.uncertain
+    if task.kind=="go_to" and u and not task.operation and not task.finishing and u.capability=="travel_to" and
+       task.token and u.token==task.token and u.sessionId==task.sessionId and u.selfGuid==task.selfGuid and
+       u.visitId==task.visitId and u.mapId==task.mapId and obs.visitId==task.visitId and
+       self and self.present==true and self.aliveKnown==true and self.alive==true and self.mapKnown==true and
+       self.mapId==task.mapId and self.positionKnown==true and self.positionEstimated~=true and self.positionInferred~=true and
+       self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true and
+       at_goal(task,self) and type(frame.pending)=="table" and next(frame.pending)==nil then
+        task.history[#task.history+1]={reconciled="settled_at_goal_after_uncertain_travel",operation=u,
+            position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
+        task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status"
+    end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
     if task.kind=="go_to" then return coordinate_step(task,obs,self,sequence,in_combat,can_act) end
     if task.notifyId and not task.destinationVisit and not (task.native and task.native.notDispatched==true) then
