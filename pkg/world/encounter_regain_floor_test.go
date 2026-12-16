@@ -281,3 +281,51 @@ func TestRegainFloorAcceptsALandedStepWithoutANewPositionRevision(t *testing.T) 
 		t.Fatalf("want on_floor after one step: %+v", out)
 	}
 }
+
+// DMW 15 Dec 20:30: the server left the tank's own movement flags at
+// forward+falling with the body standing on the floor. Every plan ended
+// anchor_not_witnessed (witness rejects a moving body) and regain_floor waited
+// for a stopped body. A clear_area order now takes one real step to clear the
+// stale flags, from floor too, then replays the order.
+func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	self := o.Players["4"]
+	self.MovementKnown, self.Moving, self.PositionAgeMs = true, true, 9000
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "frozen", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20})
+	// The floor survey is refused for such a body (route_leg: moving position
+	// stale), so the step is straight ahead, with no survey.
+	var d behavior.Decision
+	var a map[string]any
+	for tick := 0; tick < 6 && (a == nil || a["capability"] != "move_body"); tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		a, _ = d.Output["action"].(map[string]any)
+		if a != nil && a["capability"] == "ground_layers" {
+			t.Fatalf("surveyed a body whose survey is refused: %+v", d.Output)
+		}
+		if a != nil && a["capability"] == "movement_owner" {
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	if a == nil || a["capability"] != "move_body" {
+		t.Fatalf("want one step to clear the stale moving flags: task=%+v action=%+v", d.Output["task"], d.Output["action"])
+	}
+	// Grommash, review of 861: bounded by construction. The step lands but
+	// the flags and the position age stay frozen (the Go fault persists): no
+	// second step; the replayed order ends with its own reason, and the
+	// unstick is counted.
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	self.X += 1
+	for tick := 0; tick < 12; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
+			t.Fatalf("a second unstick step for one order: %+v", d.Output)
+		} else if a != nil && a["capability"] == "movement_owner" {
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	task, _ := d.Output["task"].(map[string]any)
+	if task["phase"] != "anchor_not_witnessed_after_unstick" || task["frozenUnsticks"] != float64(1) {
+		t.Fatalf("want the replayed order ended and the unstick counted: %+v", task)
+	}
+}
