@@ -1,6 +1,6 @@
 -- Public party-mana policy. The existing worker supplies observations and
 -- invokes the selected installed primitive; it does not choose water or peers.
-local M={stock_minimum=5,peer_reorder_threshold=12,poll_ms=4000,trade_yards=10,
+local M={stock_minimum=5,peer_reorder_threshold=12,poll_ms=4000,trade_stuck_ms=60000,trade_yards=10,
     water_family=5504,conjure_stale_ms=30000,metadata_wait_ms=60000,recipient_priority={},loot_yards=12,cleanup_cooldown_ms=30000,cleanup_recheck_ms=5000}
 local function n(v) return tonumber(v) or 0 end
 local function id(v)
@@ -29,19 +29,28 @@ local function current(v,guid)
     return sid and id(a.selfGuid)==id(guid) and (v.trade or {}).sessionId==sid
         and (v.inventory or {}).sessionId==sid and (v.party or {}).sessionId==sid
 end
-local function free(v,guid)
-    if not current(v,guid) then return false end
-    local a,t=v.actions,v.trade
+-- The trade service is free for a gift or a junk cleanup.
+local function trade_free(v)
+    local t=v.trade
     local function unresolved(receipt)
         local phase=(receipt or {}).status
         return phase=='AWAITING_SERVER_SLOT_UPDATE' or phase=='TRANSPORT_UNCONFIRMED_NO_RETRY' or phase=='UNCONFIRMED_NO_RETRY'
     end
     if unresolved(t.lastJunkDisposal) then return false end
     for _,receipt in ipairs(t.junkOperations or {}) do if unresolved(receipt) then return false end end
-    return (t.phase=='IDLE' or t.phase=='COMPLETE') and not t.waterGiftArmed and not v.mana_rest_active
+    return (t.phase=='IDLE' or t.phase=='COMPLETE') and not t.waterGiftArmed
+end
+-- The body is free to act (conjure) apart from its trade service.
+local function body_free(v,guid)
+    if not current(v,guid) then return false end
+    local a=v.actions
+    return not v.mana_rest_active
         and not (v.inventory.active or v.inventory.closing) and n(((v.world or {}).self or {}).channelSpellId)==0
         and not(a.moving or a.motionUnconfirmed or a.traveling or a.castPending or (a.interactionOwner and a.interactionOwner~='')
             or a.autoAttacking or a.autoAttackRequested or a.autoAttackUnconfirmed)
+end
+local function free(v,guid)
+    return body_free(v,guid) and trade_free(v)
 end
 local function group(v,guid,owner)
     if not current(v,guid) then return nil end
@@ -641,7 +650,21 @@ function M.plan(frame,disposal,gear)
     end
     if now<n(m.nextAtMs) then return result(m,m.phase or 'waiting_for_supply_tick') end
     m.nextAtMs=now+M.poll_ms
-    if not free(mage,guid) then return result(m,'mage_busy') end
+    if not body_free(mage,guid) then return result(m,'mage_busy') end
+    -- A trade normally settles in seconds. One that stays busy (DMW 15 Dec
+    -- 23:47: CANCEL_SENT until a relog) must not stop the supply: past the
+    -- wait the mage keeps conjuring, and only gifts and bag cleanup wait,
+    -- under a phase that names the stuck trade.
+    local trade_ok=trade_free(mage);local stuck
+    if trade_ok then m.tradeBusySinceMs=nil else
+        m.tradeBusySinceMs=m.tradeBusySinceMs or now
+        if now-n(m.tradeBusySinceMs)<M.trade_stuck_ms then return result(m,'mage_busy') end
+        stuck={phase=mage.trade.phase,reason=mage.trade.reason,sinceMs=m.tradeBusySinceMs}
+    end
+    local function trade_stuck()
+        local out=result(m,'mage_trade_stuck');out.tradePhase=stuck.phase;out.tradeReason=stuck.reason;out.tradeBusySinceMs=stuck.sinceMs
+        return out
+    end
     local group_id=group(mage,guid,b.ownerGuid);local world=mage.world or {}
     if not group_id or not body(world.self,guid) then return result(m,'waiting_for_live_mage_and_party') end
     if (world.owner or {}).present and not body(world.owner,b.ownerGuid) then return result(m,'waiting_for_party_combat_to_end') end
@@ -702,6 +725,10 @@ function M.plan(frame,disposal,gear)
             local original=unresolved.pending or {};excluded[original.itemGuid or '']=true
         end
         local stack=carried(mage,available,spare,receiving,excluded)
+        if stack and not trade_ok then
+            -- The gift waits for the trade service; the conjure below still runs.
+            stack=nil
+        end
         if stack then
             if not advertised(frame,b.magePort,'buddy-trade.water_gift') or not advertised(frame,peer.port,'buddy-trade.water_gift') then
                 return result(m,'water_gift_capability_unavailable')
@@ -720,6 +747,7 @@ function M.plan(frame,disposal,gear)
     end
     if not next(usable) and stock<M.stock_minimum and own_entry then usable={[own_entry]=own_best} end
     if not next(usable) then
+        if stuck then return trade_stuck() end
         if needs_space then return cleanup(frame,m,needs_space,disposal,gear) end
         local out=result(m,needs_space and 'recipient_needs_bag_space' or 'no_compatible_conjure_water_rank')
         out.spacePort=needs_space or nil;return out
@@ -739,6 +767,7 @@ function M.plan(frame,disposal,gear)
         end
     end
     if not best then
+        if not room and stuck then return trade_stuck() end
         if not room then return cleanup(frame,m,b.magePort,disposal,gear) end
         local out=result(m,room and 'waiting_for_mana_to_conjure' or 'mage_needs_bag_space')
         if not room then out.spacePort=id(b.magePort) end

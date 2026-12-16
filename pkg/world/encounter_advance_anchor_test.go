@@ -257,6 +257,25 @@ func TestLeaderPlanAdvancesTowardAnotherFloorWhenThisOneIsClear(t *testing.T) {
 	}
 }
 
+// DMW 16 Dec 02:03-02:10 and 02:56-03:05: the ramp to the other floor lay
+// ~150 yd along the route. Each 100 yd advance ended on this floor
+// (floorNotReached) and the plan cycled between same-floor anchors with no
+// pull. Toward another floor the advance runs past the ramp.
+func TestLeaderPlanAdvanceTowardAnotherFloorRunsPastAFarRamp(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Z = 170, -15 // 25 yd below, the ramp 102-141 yd along the route
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	d := p.decide(observeSparseEncounter(t, p, o))
+	plan := settleAdvanceRoute(t, p, o, d, [3]float64{10, 10, 10}, [3]float64{112, 10, 10}, [3]float64{142, 10, -15}, [3]float64{170, 10, -15})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if plan["phase"] != "advancing_anchor" || to == nil || to["z"].(float64) > 4 {
+		t.Fatalf("want an advance past the far ramp onto the other floor: %+v", plan)
+	}
+}
+
 // DMW 15 Dec 12:00-14:20: every live hostile was on the floor 32 yd above, no
 // route reached it, and each advance toward it ended on this floor. Each
 // arrival forgot the skipped targets, so the plan walked between two anchors
