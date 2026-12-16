@@ -83,7 +83,7 @@ func (s *Service) approachBodyUnavailableLocked(w *worldv1.SnapshotResponse, sto
 // deliberately preserved: closing on a runner must not cancel its attack.
 func (s *Service) ApproachTarget(ctx context.Context, r *actionsv1.ApproachTargetRequest) (*actionsv1.State, error) {
 	out, err := s.approachTarget(ctx, r)
-	s.noteMovementCall("approach_target", err)
+	s.noteMovementCall(ctx, "approach_target", err)
 	return out, err
 }
 
