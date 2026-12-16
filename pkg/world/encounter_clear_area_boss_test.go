@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -630,5 +631,40 @@ func TestClearAreaExcludedBossScriptIsNotStarted(t *testing.T) {
 	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
 	if step, _ := plan["boss"].(map[string]any); step != nil {
 		t.Fatalf("want no boss step for an excluded entry: %+v", plan)
+	}
+}
+
+// Grommash, review of 929: the body pull's walk to stopYards had no pack
+// check. A pack 12 yd beside the way to the target refuses that body pull
+// before it is engaged, through the same way_clear helper as the intercept.
+func TestClearAreaBodyPullRefusesAWalkPastAnotherPack(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	settleSurvey(t, p, p.decide(observeSparseEncounter(t, p, o)), anchorFloor)
+	// A pack beside the way, 19 yd from the target (not with it), 32 yd from the tank.
+	const pack = 0xf130002cca000777
+	addFallbackTarget(o, pack, 0, 1000)
+	q := o.Targets[fallbackGUID(pack)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.X, q.Y, q.Z = 40, 22, boss.Z
+	q.Protected = true
+	settleSight(t, p, p.decide(observeSparseEncounter(t, p, o)), func(int) bool { return true })
+	var all string
+	var last string
+	for i := 0; i < 12; i++ {
+		last = fmt.Sprint(planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output))
+		all += last
+	}
+	t.Logf("starts %d blocked %d skipped %v", strings.Count(last, "event:boss_step_started"), strings.Count(last, "reason:boss_way_blocked"), strings.Contains(last, "target_skipped"))
+	if !strings.Contains(all, "reason:boss_way_blocked") || strings.Contains(all, "event:boss_engaged") {
+		t.Fatalf("want the body pull refused before its engage, the walk passes a pack: %s", all[max(0, len(all)-1500):])
 	}
 }

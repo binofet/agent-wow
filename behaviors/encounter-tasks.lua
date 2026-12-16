@@ -2256,7 +2256,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,intercept_path_step=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2299,6 +2299,30 @@ M.boss_steps={
     [11489]={mapId=429,stopYards=29}, -- Dire Maul West: Tendris Warpwood
 }
 local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
+-- Grommash, reviews of 928/929/930: one danger check for every walk the
+-- plan sends a body on. The straight way from..to, sampled every
+-- way_step_yards, stays outside radius (aggro_base+aggro_margin by default)
+-- of every unengaged hostile at its current position, other patrols
+-- included, except those in skip. Returns true, or false and the blocker.
+local function way_clear(obs,from,to,skip,radius)
+    local T=M.plan_tuning
+    local r=radius or (T.aggro_base or 20)+(T.aggro_margin or 3)
+    local danger={}
+    for g,o in pairs(obs.targets or {}) do
+        local op=not (skip and skip[g]) and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
+        if op then danger[#danger+1]={g=g,p=op} end
+    end
+    local d=flat(from,to);local step=T.way_step_yards or 3
+    local n=math.max(1,math.ceil(d/step))
+    for k=0,n do
+        local f=k/n
+        local q={x=from.x+(to.x-from.x)*f,y=from.y+(to.y-from.y)*f,z=from.z+(to.z-from.z)*f}
+        for _,a in ipairs(danger) do
+            if (a.p.x-q.x)^2+(a.p.y-q.y)^2<r*r and math.abs(a.p.z-q.z)<=10 then return false,a.g end
+        end
+    end
+    return true
+end
 local function dist3(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2) end
 -- A sphere of radius r around p cut by the horizontal plane at height z.
 local function floor_radius(p,r,z)
@@ -3483,30 +3507,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     -- the anchor's floor. Else the nearest observed path point.
                     -- Grommash, review of 928: every other unengaged hostile,
                     -- other patrols included, at its position now; the aim
-                    -- and the way out to it (sampled every intercept_path_step
-                    -- yards from the body) stay outside its danger radius.
-                    local danger={}
-                    for g,o in pairs(obs.targets or {}) do
-                        local op=g~=boss and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
-                        if op then danger[#danger+1]=op end
-                    end
-                    local r2=(plan.meetAvoidYards or 23)^2
-                    local function clear(m)
-                        for _,a in ipairs(danger) do
-                            if (a.x-m.x)^2+(a.y-m.y)^2<r2 and math.abs(a.z-m.z)<=10 then return false end
-                        end
-                        return true
-                    end
+                    -- and the way out to it stay outside its danger radius.
                     local function ok(m)
-                        if math.abs(m.z-plan.anchor.z)>(plan.meetFloor or 6) or not clear(m) then return false end
-                        if p then
-                            local d=flat(p,m);local step=T.intercept_path_step or 3
-                            for k=1,math.floor(d/step) do
-                                local f=k*step/d
-                                if not clear({x=p.x+(m.x-p.x)*f,y=p.y+(m.y-p.y)*f,z=p.z+(m.z-p.z)*f}) then return false end
-                            end
-                        end
-                        return true
+                        if math.abs(m.z-plan.anchor.z)>(plan.meetFloor or 6) then return false end
+                        return (way_clear(obs,p or m,m,{[boss]=true},plan.meetAvoidYards))
                     end
                     local speed=number(self and self.groundRunSpeed) and self.groundRunSpeed>0 and self.groundRunSpeed or 7
                     local aim
@@ -3604,6 +3608,24 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             if not can_act and not in_combat then return wait("starting_boss_pull") end
             local p=position(self,obs.mapId)
             if not p then return wait("waiting_for_own_position") end
+            -- Grommash, review of 929: the body pull's walk to stopYards is
+            -- checked like any other way out. Creatures within pack_yards of
+            -- the target come with the pull; any other pack beside the way
+            -- refuses the pull before it is engaged.
+            local bp0=number(plan.stopYards) and position(npc,obs.mapId)
+            if bp0 and flat(p,bp0)>plan.stopYards+T.home_yards then
+                local skip={[boss]=true}
+                for g,o in pairs(obs.targets or {}) do
+                    local op=position(o,obs.mapId)
+                    if op and flat(op,bp0)<=(T.pack_yards or 15) then skip[g]=true end
+                end
+                local f=(flat(p,bp0)-plan.stopYards)/flat(p,bp0)
+                local ok,blocker=way_clear(obs,p,{x=p.x+(bp0.x-p.x)*f,y=p.y+(bp0.y-p.y)*f,z=bp0.z},skip)
+                if not ok then
+                    plan_note(plan,{event="boss_way_blocked",targetGuid=boss,blockerGuid=blocker})
+                    return finish_with("boss_way_blocked","abort")
+                end
+            end
             cur.targetGuid=boss;plan.pulls=plan.pulls+1
             if encounter_commands then
                 encounter_commands.on_event({kind="command",sequence=state.observed and state.observed.sequence,
@@ -4272,7 +4294,7 @@ local function plan_child_watchdog(plan,frame,obs)
     -- walk runs. At goGetMs the walk is cancelled; the next tick ends the step
     -- intercept_timed_out.
     -- The meet walk is this step's own go_to child, named <id>-w<serial>.
-    local walk=plan and plan.meet and number(plan.serial) and plan.child==plan.id.."-w"..plan.serial and plan.child
+    local walk=plan and plan.meet and plan.stage=="boss_wait" and number(plan.serial) and plan.child==plan.id.."-w"..plan.serial and plan.child
     if walk and plan.meetCancel~=walk and (state.current and state.current.id==walk or state.next and state.next.id==walk) and number(now) and
        number(plan.meetSince) and number(plan.goGetMs) and now-plan.meetSince>=plan.goGetMs then
         plan_note(plan,{event="intercept_walk_cancelled",child=walk,elapsedMs=now-plan.meetSince})
