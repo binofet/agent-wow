@@ -206,9 +206,51 @@ func TestFullOrdinaryLedgerStillAdmitsRecoveryRungs(t *testing.T) {
 	}
 	// The reserve itself is bounded too.
 	for s.Status().PendingActive < maxPendingActions {
-		sessionReserve(t, s, decide("stop"))
+		sessionReserve(t, s, decide("relog"))
 	}
 	if _, err := s.ReserveAction(decide("relog")); !errors.Is(err, ErrActionCapacity) {
 		t.Fatalf("the reserve is unbounded: %v", err)
+	}
+}
+
+// Grommash, review of 943: stop_movement is an everyday press. 240 ordinary
+// rows plus 16 attempted stops must still leave self_relog its own slots:
+// stops (and the witness press) stop at 252, the relog alone reaches 256.
+func TestEverydayStopsNeverTakeTheRelogSlots(t *testing.T) {
+	s := newTestSessionWithPolicy(t, capacityRecoveryPolicy)
+	decide := func(kind string) Decision {
+		t.Helper()
+		d, err := s.Decide(context.Background(), map[string]any{"kind": kind})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	for i := 0; i < ordinaryActionLimit; i++ {
+		sessionReserve(t, s, decide("ordinary"))
+	}
+	admitted := 0
+	for i := 0; i < recoveryReservedActions; i++ {
+		_, err := s.ReserveAction(decide("stop"))
+		switch {
+		case err == nil:
+			admitted++
+		case !errors.Is(err, ErrActionCapacity):
+			t.Fatal(err)
+		}
+	}
+	if admitted != recoveryReservedActions-relogReservedActions {
+		t.Fatalf("stops admitted from the reserve: %d", admitted)
+	}
+	if _, err := s.ReserveAction(decide("witness")); !errors.Is(err, ErrActionCapacity) {
+		t.Fatalf("the witness press took a relog slot: %v", err)
+	}
+	for i := 0; i < relogReservedActions; i++ {
+		if _, err := s.ReserveAction(decide("relog")); err != nil {
+			t.Fatalf("self_relog %d refused after 240 ordinary rows and 16 stops: %v", i, err)
+		}
+	}
+	if st := s.Status(); st.PendingActive != maxPendingActions {
+		t.Fatalf("occupancy: %+v", st)
 	}
 }

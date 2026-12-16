@@ -546,8 +546,10 @@ func (s *Session) reserveAction(decision Decision, press bool) (uint64, error) {
 		// Ordinary actions leave the last recoveryReservedActions slots to the
 		// recovery rungs, so a full ledger cannot stop the never-stop ladder.
 		limit := maxPendingActions - recoveryReservedActions
-		if ledgerRecoveryAction(action) {
+		if action["capability"] == "self_relog" {
 			limit = maxPendingActions
+		} else if ledgerRecoveryAction(action) {
+			limit = maxPendingActions - relogReservedActions
 		}
 		if s.activePendingLocked() >= limit {
 			return 0, ErrActionCapacity
