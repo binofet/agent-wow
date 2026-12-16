@@ -2425,7 +2425,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,fight_anchor_reuse_ms=600000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2990,7 +2990,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
-            if b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards then blocked=true end
+            if b.mapId==plan.mapId and (b.visitId==nil or b.visitId==plan.visitId) and flat(b,q)<T.blocked_anchor_yards then blocked=true end
         end
         if i>1 and walked>=T.min_advance_yards and not blocked then to={x=q.x,y=q.y,z=q.z,walked=walked} end
         prev=q
@@ -3407,14 +3407,19 @@ end
 -- A known-safe anchor to go back to (see anchor_back_to_fight), other than the
 -- current one and not blocked: the latest fight anchor, the nearest reached
 -- anchor (explore memory), or the arrival point.
-function fallback_anchor(plan,obs)
+-- Grommash, review of 938: a spot used as a way back in the last
+-- fight_anchor_reuse_ms (backUsedAt) is skipped, so a new plan does not
+-- return to the same spot and try the same targets again.
+function fallback_anchor(plan,obs,now)
     local T=M.plan_tuning
     local function ok(q)
         if type(q)~="table" or not number(q.x) or not number(q.y) or not number(q.z) then return false end
         if plan.anchor and near(q,plan.anchor,T.gather_yards) then return false end
+        if number(q.backUsedAt) and number(now) and now>=q.backUsedAt and now-q.backUsedAt<(T.fight_anchor_reuse_ms or 600000) then return false end
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
         for _,b in ipairs(state.blockedAnchors or {}) do
-            if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then return false end
+            if b.mapId==plan.mapId and (b.visitId==nil or b.visitId==plan.visitId) and number(b.x) and number(b.y) and
+               flat(b,q)<T.blocked_anchor_yards then return false end
         end
         return true
     end
@@ -3441,25 +3446,43 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
+    -- Remember where the party fought and won (an anchor with pulls that
+    -- worked), across plans: an area whose targets all prove unreachable
+    -- sends the plan back to one of these (anchor_back_to_fight). Keyed to
+    -- the map, like explore memory: a relog starts a new visitId in the same
+    -- instance, and the task state (this list with it) is exported.
+    -- Grommash, review of 938: only after a kill there; never a wipe (a
+    -- party member dead when the fight ends) or a patrol ambush.
     if in_combat or party_fighting(obs) then
-        -- Remember where the party fights (an anchor with pulls that worked),
-        -- across plans: an area whose targets all prove unreachable sends the
-        -- plan back to one of these (anchor_back_to_fight). Keyed to the map,
-        -- like explore memory: a relog starts a new visitId in the same
-        -- instance, and the task state (this list with it) is exported.
-        if plan.anchor and plan.mapId then
+        plan.fightSeen=type(plan.fightSeen)=="table" and plan.fightSeen or {}
+        for g,npc in pairs(obs.targets or {}) do if type(npc)=="table" and npc.engaged==true then plan.fightSeen[g]=true end end
+        if plan.anchor and not plan.fightAt then plan.fightAt={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z} end
+        if type(plan.current)=="table" and plan.current.ambush then plan.fightAmbush=true end
+    elseif type(plan.fightSeen)=="table" then
+        local killed,wiped=false,false
+        for g in pairs(plan.fightSeen) do
+            local npc=(obs.targets or {})[g]
+            if type(npc)=="table" and npc.present==true and npc.aliveKnown==true and npc.alive==false then killed=true end
+        end
+        for _,q in pairs(obs.players or {}) do
+            if type(q)=="table" and q.present==true and q.aliveKnown==true and q.alive==false then wiped=true end
+        end
+        local at=plan.fightAt
+        if killed and not wiped and not plan.fightAmbush and at and plan.mapId then
             local list=type(state.fightAnchors)=="table" and state.fightAnchors or {}
             local kept={}
             for _,q in ipairs(list) do
                 if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and q.mapId==plan.mapId and
-                   not near(q,plan.anchor,T.home_yards*2) then kept[#kept+1]=q end
+                   not near(q,at,T.home_yards*2) then kept[#kept+1]=q end
             end
-            kept[#kept+1]={mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+            kept[#kept+1]={mapId=plan.mapId,visitId=plan.visitId,x=at.x,y=at.y,z=at.z,at=number(now) and now or nil}
             while #kept>(T.fight_anchor_memory or 6) do
                 local k2={};for i=2,#kept do k2[#k2+1]=kept[i] end;kept=k2
             end
             state.fightAnchors=kept
+            plan_note(plan,{event="fight_anchor_recorded",at=at})
         end
+        plan.fightSeen=nil;plan.fightAt=nil;plan.fightAmbush=nil
     end
     -- A boss step runs as this plan's child (push/await/pop): step it while it
     -- lasts, then read its own result and resume clearing.
@@ -4285,11 +4308,18 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- party already reached on this map (explore memory), then the
             -- instance arrival point.
             local back,source
-            if skippedAlive>0 then back,source=fallback_anchor(plan,obs) end
+            if skippedAlive>0 then back,source=fallback_anchor(plan,obs,now) end
             if back then
+                back.backUsedAt=number(now) and now or nil
                 plan_note(plan,{event="anchor_back_to_fight",source=source,from=plan.anchor,to={x=back.x,y=back.y,z=back.z},skipped=skippedAlive})
                 plan.blockedAnchors=plan.blockedAnchors or {}
                 plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                -- The spot it leaves stays blocked for later plans on this
+                -- map and visit too.
+                state.blockedAnchors=type(state.blockedAnchors)=="table" and state.blockedAnchors or {}
+                local list=state.blockedAnchors
+                list[#list+1]={mapId=plan.mapId,visitId=plan.visitId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,atMs=number(now) and now or nil,reason="anchor_back"}
+                if #list>16 then local kept={};for i=#list-15,#list do kept[#kept+1]=list[i] end;state.blockedAnchors=kept end
                 plan.anchorBack=true
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.advancedToward=nil
                 plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={}

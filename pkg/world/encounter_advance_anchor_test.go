@@ -447,7 +447,39 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 // as unreachable goes back to a known-safe anchor, once per plan: the latest
 // other anchor where the party fought, else the nearest anchor it reached
 // on this map (explore memory), else the instance arrival point.
+// firstFightKills: the creature dies (true) or gets away (false).
+var firstFightKills = true
+
+// A creature engaged with the party at the anchor, then observed dead.
+func killFirstFight(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	add := uint64(0xf130002c37000009)
+	addFallbackTarget(o, add, fallbackSelf, 1000)
+	mob := o.Targets[fallbackGUID(add)]
+	mob.X, mob.Y, mob.Z = 12, 10, 10
+	// The other creature is far off for now, so this plan has no next pull.
+	o.Targets[fallbackGUID(fallbackNPC)].X = 900
+	me := o.Players[fallbackGUID(fallbackSelf)]
+	me.CombatKnown, me.InCombat = true, true
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	me.InCombat = false
+	mob.Alive, mob.Engaged = proto.Bool(!firstFightKills), false
+	if !firstFightKills {
+		mob.Present = false // it got away (evade, despawn): no kill
+	}
+	delete(o.Engagement, fallbackGUID(add))
+	// The fight's end is observed.
+	p.decide(observeSparseEncounter(t, p, o))
+}
+
 func anchorBackRun(t *testing.T, edit func(string) string, fight bool) map[string]any {
+	pl, _, _ := anchorBackRunP(t, edit, fight)
+	return pl
+}
+
+func anchorBackRunP(t *testing.T, edit func(string) string, fight bool) (map[string]any, *fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
 	t.Helper()
 	host, err := behavior.NewSession(context.Background(), fallbackSession, edit(rangedRouteSource(t, "")))
 	if err != nil {
@@ -459,13 +491,8 @@ func anchorBackRun(t *testing.T, edit func(string) string, fight bool) map[strin
 	o.Players["3"].X = 12
 	if fight {
 		waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "first", "spellId": 3018, "settleMs": 0, "markIcon": 0})
-		// The party fights at the first anchor (10,10,10).
-		me := o.Players[fallbackGUID(fallbackSelf)]
-		me.CombatKnown, me.InCombat = true, true
-		for i := 0; i < 3; i++ {
-			p.decide(observeSparseEncounter(t, p, o))
-		}
-		me.InCombat = false
+		// The party fights at the first anchor (10,10,10) and kills.
+		killFirstFight(t, p, o)
 		waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "first"})
 		p.decide(observeSparseEncounter(t, p, o))
 	}
@@ -480,8 +507,14 @@ func anchorBackRun(t *testing.T, edit func(string) string, fight bool) map[strin
 	npc.PositionRevision++
 	p.decide(observeSparseEncounter(t, p, o)) // witness the new stopped spot
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "second", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	pl := anchorBackLoop(t, p, o, 30)
+	return pl, p, o
+}
+
+func anchorBackLoop(t *testing.T, p *fallbackPolicyTest, o *actionsv1.EncounterObservationResponse, n int) map[string]any {
+	t.Helper()
 	var pl map[string]any
-	for i := 0; i < 30 && !planHistoryHas(pl, "anchor_back_to_fight", ""); i++ {
+	for i := 0; i < n && !planHistoryHas(pl, "anchor_back_to_fight", ""); i++ {
 		d := p.decide(observeSparseEncounter(t, p, o))
 		a, _ := d.Output["action"].(map[string]any)
 		switch {
@@ -501,6 +534,35 @@ func anchorBackRun(t *testing.T, edit func(string) string, fight bool) map[strin
 	return pl
 }
 
+// Grommash, review of 938: a fight without a kill (a wipe, or nothing died)
+// leaves no fight anchor; a spot used as a way back is not used again by a
+// new plan within fight_anchor_reuse_ms, and the spot left is blocked for
+// later plans on this map and visit.
+func TestClearAreaRecordsAFightAnchorOnlyAfterAKill(t *testing.T) {
+	firstFightKills = false
+	defer func() { firstFightKills = true }()
+	pl := anchorBackRun(t, func(s string) string { return s }, true)
+	if planHistoryHas(pl, "anchor_back_to_fight", "") && strings.Contains(fmt.Sprint(pl["history"]), "source:fight") {
+		t.Fatalf("went back to a fight anchor with no kill recorded: %+v", pl)
+	}
+}
+
+func TestClearAreaNewPlanDoesNotReuseARecentWayBack(t *testing.T) {
+	pl, p, o := anchorBackRunP(t, func(s string) string { return s }, true)
+	wantAnchorBack(t, pl, "fight", 10)
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "second"})
+	p.decide(observeSparseEncounter(t, p, o))
+	// A new plan in the same spot, minutes later: the same way back is not
+	// taken again.
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "third", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	pl = anchorBackLoop(t, p, o, 30)
+	if planHistoryHas(pl, "anchor_back_to_fight", "") {
+		if a, _ := pl["anchor"].(map[string]any); a != nil && math.Abs(a["x"].(float64)-10) < 2 {
+			t.Fatalf("a new plan went back to the spot used minutes ago: %+v", pl)
+		}
+	}
+}
+
 func wantAnchorBack(t *testing.T, pl map[string]any, source string, x float64) {
 	t.Helper()
 	a, _ := pl["anchor"].(map[string]any)
@@ -518,8 +580,8 @@ func TestClearAreaGoesBackToAFightAnchorWhenEveryTargetIsUnreachable(t *testing.
 // point) is seeded here as the running client would hold it.
 func seedExplored(points, arrival string) func(string) string {
 	return func(s string) string {
-		return strings.Replace(s, "function fallback_anchor(plan,obs)\n",
-			"function fallback_anchor(plan,obs)\n    state.explored={mapId=plan.mapId,points={"+points+"},arrival="+arrival+"}\n", 1)
+		return strings.Replace(s, "function fallback_anchor(plan,obs,now)\n",
+			"function fallback_anchor(plan,obs,now)\n    state.explored={mapId=plan.mapId,points={"+points+"},arrival="+arrival+"}\n", 1)
 	}
 }
 
