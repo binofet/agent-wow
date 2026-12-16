@@ -38,10 +38,17 @@ func (e *engine) retainOwnMovementReport(ctx context.Context, op uint32, body []
 	if _, recovered := ctx.Value(knockbackRecoveryKey{}).(*knockbackMotion); recovered {
 		forced = true
 	}
+	if _, recovered := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); recovered {
+		// The terminal STOP may carry the realm's held ROOT mode.
+		forced = true
+	}
 	if !forced && !(modsession.IsRouteBodyInput(ctx) && buddynav.RouteBodyFrame(op, body, scope.SelfGuid)) && !legacyGround && !waterStop && !normalBodyMovementImage(op, body, scope.SelfGuid, modsession.IsBodyInput(ctx)) {
 		return
 	}
 	e.ownMovementReport = &modv1.WorldPacket{Opcode: op, Payload: append([]byte(nil), body...), TransportScope: cloneTransportScope(scope)}
+	if r, recovered := ctx.Value(selfSplineKey{}).(*selfSplineRecovery); recovered {
+		e.selfSplineReport = &selfSplineReport{packet: e.ownMovementReport, measured: r.measured}
+	}
 }
 
 // OwnMovementReport is an exact known written client packet, not an observed
