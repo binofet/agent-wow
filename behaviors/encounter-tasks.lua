@@ -2256,7 +2256,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -3081,7 +3081,7 @@ end
 -- clock) resets it. Grommash, review of 926: starting at 60 s guaranteed the
 -- breach, and a 120 s intercept put the first attack near 195 s.
 local ladder_rungs={"retry","intercept","step","relog"}
-local function ladder_rung(plan,obs,rung)
+local function ladder_rung(plan,obs,rung,now)
     local T=M.plan_tuning
     if rung=="retry" then
         local any=next(plan.skipped or {})~=nil or next(plan.frontierSkipped or {})~=nil or
@@ -3118,7 +3118,16 @@ local function ladder_rung(plan,obs,rung)
     local cmd={task="regain_floor",id=plan.id.."-n"..(plan.serial+1)}
     if rung=="step" then cmd.walkable={radius=T.never_stop_step_yards or 8}
     else
+        -- DMW 16 Dec 10:12 and 10:16: the relog came at 102-219 s idle,
+        -- twice in four minutes, while targets were in reach and only the
+        -- pulls missed; each relog cost about 30 s. A relog is the last
+        -- resort: after ladder_relog_ms idle, at most once per
+        -- ladder_relog_gap_ms.
+        local idle=number(now) and number(plan.idleSince) and now-plan.idleSince or 0
+        if idle<(T.ladder_relog_ms or 300000) then return end
+        if number(state.ladderRelogAt) and number(now) and now>=state.ladderRelogAt and now-state.ladderRelogAt<(T.ladder_relog_gap_ms or 600000) then return end
         if not relog_party_safe(obs) then return end
+        state.ladderRelogAt=now
         cmd.relog="never_stop_ladder"
     end
     plan.serial=plan.serial+1;plan.child=cmd.id;plan.childKind="regain_floor"
@@ -3141,7 +3150,7 @@ local function never_stop(plan,obs,now,can_act)
     for _=1,#ladder_rungs do
         L.n=L.n+1
         local rung=ladder_rungs[(L.n-1)%#ladder_rungs+1]
-        local acted=ladder_rung(plan,obs,rung)
+        local acted=ladder_rung(plan,obs,rung,now)
         if acted then
             L.at=now
             plan.ladder={rung=rung,n=L.n,idleMs=now-plan.idleSince}
