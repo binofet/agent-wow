@@ -2185,7 +2185,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,release_order_ms=60000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,release_order_ms=60000,release_unseen_ms=120000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2990,9 +2990,13 @@ local function release_due(plan,obs,now)
         for g,t in pairs(ro) do if number(t) then ro[g]=now-math.max(0,state.releaseClock-t) end end
     end
     state.releaseClock=now
+    -- Where each resurrector was last observed, and since when it is unseen.
+    local seenAt=type(state.rezzerSeenAt)=="table" and state.rezzerSeenAt or {};state.rezzerSeenAt=seenAt
+    local unseen=type(state.rezUnseen)=="table" and state.rezUnseen or {};state.rezUnseen=unseen
+    local checked=type(state.rezChecked)=="table" and state.rezChecked or {};state.rezChecked=checked
     local online={[obs.selfGuid]=true}
     for _,m in ipairs(group.members or {}) do if guid(m.guid) and m.guid~=obs.selfGuid then online[m.guid]=m.online==true end end
-    local rescuer=false;local candidates={}
+    local rescuer=false;local candidates={};local check
     for g,on in pairs(online) do
         local q=players[g]
         -- A resurrector is remembered once its class is observed. A druid's
@@ -3003,9 +3007,19 @@ local function release_due(plan,obs,now)
         local seen=type(q)=="table" and q.present==true and q.aliveKnown==true
         local dead=seen and q.alive~=true
         if seen and q.alive==true then ds[g]=nil;ro[g]=nil end
+        local qp=seen and position(q,obs.mapId)
+        if qp then seenAt[g]={x=qp.x,y=qp.y,z=qp.z,at=now};unseen[g]=nil;checked[g]=nil
+        elseif rz[g] and on then unseen[g]=unseen[g] or now end
         -- Grommash, review of 924: an online resurrector the leader does not
         -- observe dead blocks the order; unobserved is not dead.
-        if rz[g] and on and not dead then rescuer=true end
+        -- Khadgar, 16 Dec: but not forever. One unseen release_unseen_ms is
+        -- checked once: the leader walks to where it was last observed
+        -- (rez_check). Still unseen after that walk, it no longer blocks.
+        if rz[g] and on and not dead then
+            if not seen and number(unseen[g]) and now-unseen[g]>=(T.release_unseen_ms or 120000) then
+                if not checked[g] then rescuer=rescuer or "check";check=check or g end
+            else rescuer=true end
+        end
         if dead then
             ds[g]=ds[g] or now
             -- Re-sent while still dead and unrescued, at most once per
@@ -3015,9 +3029,16 @@ local function release_due(plan,obs,now)
             end
         end
     end
-    if rescuer then return end
+    if rescuer==true then return end
     local best
     for _,g in ipairs(candidates) do if not best or g<best then best=g end end
+    -- A dead member waits on an unseen resurrector: go and look first.
+    if best and rescuer=="check" then
+        local at=seenAt[check]
+        if at then return nil,{guid=check,x=at.x,y=at.y,z=at.z} end
+        checked[check]=now
+    end
+    if rescuer=="check" and seenAt[check] then return end
     return best
 end
 local function next_signal(plan,stage,capability,fields,extra)
@@ -3147,6 +3168,8 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             plan.advanceToward=nil;plan.advanceGroup=nil;plan.advanceOtherFloor=nil
         elseif plan.childKind=="regain_floor" then
             plan_note(plan,{event="regain_floor",reason=report.reason,steps=report.steps})
+        elseif plan.childKind=="rez_check" then
+            plan_note(plan,{event="rezzer_check_ended",reason=report.reason})
         elseif plan.childKind=="boss_walk" or plan.childKind=="script_walk" or plan.childKind=="boss_return" then
             -- The boss step reads where the body is; the walk's report is history.
             plan_note(plan,{event=plan.childKind.."_ended",reason=report.reason,phase=report.phase})
@@ -3563,7 +3586,17 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
         if who=="party_unknown" then return wait("party_unknown") end
-        local rel=release_due(plan,obs,now)
+        local rel,look=release_due(plan,obs,now)
+        if look and can_act and not plan.child then
+            state.rezChecked[look.guid]=now
+            plan.serial=plan.serial+1;plan.child=plan.id.."-k"..plan.serial;plan.childKind="rez_check"
+            M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=look.x,y=look.y,z=look.z,arrivalDistance=2}})
+            if state.next and state.next.id==plan.child then
+                plan_note(plan,{event="rezzer_check_walk",rezzerGuid=look.guid,to={x=look.x,y=look.y,z=look.z}})
+                return wait("checking_unseen_resurrector")
+            end
+            plan_note(plan,{event="rezzer_check_not_admitted",rezzerGuid=look.guid,error=state.inputError});plan.child=nil
+        end
         if rel and can_act then
             state.releaseOrdered[rel]=now
             plan_note(plan,{event="release_ordered",patientGuid=rel})

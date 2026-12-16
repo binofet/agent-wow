@@ -185,3 +185,78 @@ func TestReleaseOrderFromTheLeaderReachesTheDeathPolicy(t *testing.T) {
 		t.Fatalf("want the leader's release order heard: %.200s", s[max(i, 0):])
 	}
 }
+
+// Khadgar, follow-up to 924: an online resurrector the leader cannot see
+// blocks the release, but not forever. After release_unseen_ms unseen the
+// leader walks to where it last observed it; still unseen after that walk,
+// it no longer blocks and the dead member's release is ordered.
+func TestLeaderChecksAnUnseenResurrectorBeforeTheRelease(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "release_order_ms=60000,release_unseen_ms=120000", "release_order_ms=0,release_unseen_ms=0", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Players["3"].X = 12
+	dead := o.Players["3"]
+	dead.AliveKnown, dead.Alive = true, proto.Bool(false)
+	dead.ClassKnown, dead.ClassId = true, 5
+	o.Party.Group.Members = append(o.Party.Group.Members, &partyv1.Member{Guid: 5, Online: true})
+	q := proto.Clone(o.Players["4"]).(*actionsv1.EncounterPlayer)
+	q.Guid, q.X, q.Y = 5, 14, 30
+	q.AliveKnown, q.Alive = true, proto.Bool(true)
+	q.ClassKnown, q.ClassId = true, 5 // a second priest, seen at (14,30)
+	o.Players["5"] = q
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rel", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 50, "maxAdvances": 0})
+	for i := 0; i < 3; i++ { // the plan sees the priest first
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	o.Players["5"].Present = false // walks out of the leader's sight
+	var plan map[string]any
+	var bodies []string
+	var walk map[string]any
+	for i := 0; i < 30; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		if task["kind"] == "clear_area" {
+			plan, _ = task["plan"].(map[string]any)
+		}
+		if walk == nil {
+			for _, raw := range plan["history"].([]any) {
+				if h, _ := raw.(map[string]any); h["event"] == "rezzer_check_walk" {
+					walk = h
+					if releaseOrders(bodies, "3") != 0 {
+						t.Fatalf("want the check walk before any release order: %v", bodies)
+					}
+				}
+			}
+		}
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark":
+			if b, _ := a["body"].(string); b != "" {
+				bodies = append(bodies, b)
+			}
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		default: // the walk's own steps end it here
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id,
+				Outcome: behavior.ActionFailed, Payload: map[string]any{"capability": a["capability"], "policy_request_id": d.Output["actionRequestId"], "error": "test_refused"}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	dest, _ := walk["to"].(map[string]any)
+	if walk == nil || dest["x"] != float64(14) || dest["y"] != float64(30) {
+		t.Fatalf("want the leader to walk to the priest's last observed spot (14,30): %v", walk)
+	}
+	if releaseOrders(bodies, "3") == 0 {
+		t.Fatalf("want the release ordered once the check walk ends with the priest unseen: %v %v", bodies, plan["history"])
+	}
+}
