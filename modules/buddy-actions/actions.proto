@@ -820,6 +820,29 @@ message State {
   repeated MeleeOperation melee_presses = 132;
   bool melee_presses_truncated = 133;
   uint64 melee_press_ambiguous_results = 134;
+  // The latest refused movement call (set_movement_points, move_body or
+  // approach_target), so a watcher outside the encounter host can see a body
+  // that stays refused. Unset until a refusal. Times are milliseconds on this
+  // process's monotonic clock.
+  MovementRefusal last_movement_refusal = 135;
+  // The latest accepted movement call on the same clock; 0 before any.
+  uint64 last_movement_accepted_monotonic_ms = 136;
+}
+
+// One refusal, repeated: count and last_seen advance while the method, code
+// and reason stay the same; a different refusal starts a new record.
+message MovementRefusal {
+  string method = 1;
+  string code = 2;
+  string reason = 3;
+  // For set_movement_points, the binding that failed (body_mismatch,
+  // visit_unbound, visit_mismatch ..., no_encounter_claim,
+  // encounter_lease_inactive ..., encounter_claim_visit_mismatch or
+  // encounter_host_untrusted); empty otherwise.
+  string binding = 4;
+  uint64 first_seen_monotonic_ms = 5;
+  uint64 last_seen_monotonic_ms = 6;
+  uint64 count = 7;
 }
 // A failed attempted packet write is uncertainty, not a behavior cancellation.
 // Sequence identifies the attempted write; it does not confirm server receipt.

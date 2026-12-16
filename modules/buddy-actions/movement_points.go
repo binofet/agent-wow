@@ -27,6 +27,12 @@ type movementPointInput struct {
 }
 
 func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPointsRequest) (*actionsv1.State, error) {
+	out, err := s.setMovementPoints(ctx, r)
+	s.noteMovementCall("set_movement_points", err)
+	return out, err
+}
+
+func (s *Service) setMovementPoints(ctx context.Context, r *actionsv1.MovementPointsRequest) (*actionsv1.State, error) {
 	if r.GetSessionId() == "" || r.GetSelfGuid() == 0 || r.GetVisitId() == 0 {
 		return nil, status.Error(codes.InvalidArgument, "current body and visit required")
 	}
@@ -58,7 +64,7 @@ func (s *Service) SetMovementPoints(ctx context.Context, r *actionsv1.MovementPo
 	if s.closed || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || r.MapId != s.encounterVisit.mapID {
 		// Name the failed binding: the same text alone hid a 9-minute wedge
 		// (DMW 2026-12-16 02:13:54, tank guid 91).
-		return nil, status.Error(codes.FailedPrecondition, "current authenticated body, map and visit required: "+s.movementPointsRefusalLocked(ctx, r, hasInput))
+		return nil, status.Error(codes.FailedPrecondition, movementPointsBindingRefusal+": "+s.movementPointsRefusalLocked(ctx, r, hasInput))
 	}
 	w, err := s.readWorldSnapshot(ctx)
 	if err != nil || !s.matchesCurrentEncounterVisitLocked(w) || w.GetSelf().GetMapId() != r.MapId || r.SessionId != s.sessionID || r.SelfGuid != s.selfGUID || r.VisitId != s.encounterVisit.revision || hasInput && !s.hasPolicyEncounterAccessLocked(ctx) {

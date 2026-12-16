@@ -684,3 +684,35 @@ func TestMovementPointsRefusalNamesTheFailedBinding(t *testing.T) {
 	advance(2 * time.Second) // past the 1 s encounter lease, with no renewal
 	refusal("encounter_lease_inactive")
 }
+
+// A watcher outside the encounter host reads the latest movement refusal
+// from status: reason, binding, first/last seen and a count.
+func TestStatusReportsTheLastMovementRefusal(t *testing.T) {
+	s, _, _, ctx, advance := targetMovementFixture(t)
+	r := &actionsv1.MovementPointsRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, MapId: s.encounterVisit.mapID, VisitId: 2, Points: []*actionsv1.MovementPoint{{X: 2, RadiusYards: 5, ExpiresAtUnixMs: uint64(s.now().Add(time.Minute).UnixMilli())}}}
+	st, _ := s.Status(ctx, nil)
+	if st.LastMovementRefusal != nil || st.LastMovementAcceptedMonotonicMs != 0 {
+		t.Fatal("refusal reported before any call", st.LastMovementRefusal)
+	}
+	s.SetMovementPoints(ctx, r)
+	first := s.lastMovementRefusal.GetFirstSeenMonotonicMs()
+	advance(300 * time.Millisecond)
+	s.SetMovementPoints(ctx, r)
+	st, _ = s.Status(ctx, nil)
+	got := st.GetLastMovementRefusal()
+	if got.GetMethod() != "set_movement_points" || got.GetCode() != "FailedPrecondition" || got.GetCount() != 2 ||
+		!strings.HasPrefix(got.GetBinding(), "visit_mismatch request=2/") || got.GetFirstSeenMonotonicMs() != first ||
+		got.GetLastSeenMonotonicMs() != first+300 {
+		t.Fatal("repeated refusal not reported", got)
+	}
+	r.VisitId = 1
+	if _, err := s.SetMovementPoints(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r.SelfGuid++
+	s.SetMovementPoints(ctx, r)
+	st, _ = s.Status(ctx, nil)
+	if got := st.GetLastMovementRefusal(); got.GetCount() != 1 || got.GetBinding() != "body_mismatch" || st.LastMovementAcceptedMonotonicMs != first+300 {
+		t.Fatal("a different refusal or the accepted call was not reported", got, st.LastMovementAcceptedMonotonicMs)
+	}
+}
