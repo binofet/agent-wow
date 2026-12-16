@@ -2854,12 +2854,24 @@ end
 -- pack's radius across a wall and unaggroed; every route's first step was
 -- refused, so no advance could leave. A creature whose radius the start
 -- already lies in only refuses the points closer to it than the start.
-local function advance_clear(obs,level,q,start)
+-- Grommash, review of 939: the start was unaggroed because a wall broke line
+-- of sight, not by distance alone. A route that lingers inside the radius
+-- can step past the wall's end and pull. So an exempted point must be
+-- leaving: never closer than the last exempted point of the same walk
+-- (leaving[g], kept by the caller across the walk's points), and no farther
+-- from the start than the radius itself. Any straight walk that keeps
+-- leaving exits within that (at most sqrt(r^2-d0^2) <= r); a route that
+-- slides along the inside of the radius does not, and is refused there.
+local function advance_clear(obs,level,q,start,leaving)
     for g,other in pairs(obs.targets or {}) do
         local p=alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
         local r=p and floor_radius(p,plan_aggro(other,level)+M.plan_tuning.advance_clear_yards,q.z)
-        local already=r and start and flat(p,start)<r and flat(p,q)>=flat(p,start)-.5
-        if r and flat(p,q)<r and not already then return false,g end
+        if r and flat(p,q)<r then
+            local d0=start and flat(p,start)
+            local last=leaving and leaving[g] or d0
+            if not (d0 and d0<r and flat(p,q)>=last and flat(q,start)<=r) then return false,g end
+            if leaving then leaving[g]=flat(p,q) end
+        end
     end
     return true
 end
@@ -2879,6 +2891,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
     local to,walked,prev,stop,blocker=nil,0,nil,nil,nil
     local z0=points[1] and points[1].z
     local leftAt
+    local leaving={}
     for i,q in ipairs(points) do
         if prev then walked=walked+dist3(prev,q) end
         if otherFloor and not leftAt and number(z0) and math.abs(q.z-z0)>T.advance_floor_yards then leftAt=walked end
@@ -2887,7 +2900,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
         if walked>cap then stop="advance_yards";break end
         -- The start is where the tank already stands.
         if i>1 then
-            local clear,g=advance_clear(obs,level,q,points[1])
+            local clear,g=advance_clear(obs,level,q,points[1],leaving)
             if not clear then stop="aggro_range";blocker=g;break end
         end
         -- Never across, or into, an observed patrol's path.
@@ -4678,9 +4691,11 @@ local function plan_advance_watch(plan,obs)
         local d=dist3(q,p)
         if not best or d<best then at,best=i,d end
     end
+    local leaving={}
+    for i=2,at do advance_clear(obs,level,route[i],route[1],leaving) end
     for i=at+1,#route do
         local q=route[i]
-        local clear,g=advance_clear(obs,level,q,route[1])
+        local clear,g=advance_clear(obs,level,q,route[1],leaving)
         local stop=not clear and "aggro_range" or nil
         if clear then
             -- A patrol this advance is walking past unseen (870) stays passed
