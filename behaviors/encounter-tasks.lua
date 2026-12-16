@@ -4480,6 +4480,13 @@ end
 -- Whether any task is running or queued; the session keeps deciding every
 -- tick while one is.
 function M.busy() return state.current~=nil or state.next~=nil end
+-- The body's current and next task and its own plan, for callers that must
+-- not supersede them (a new command finishes the current task).
+function M.active()
+    local c,n,pl=state.current,state.next,state.plan
+    if not c and not n and not pl then return nil end
+    return {current=c and {id=c.id,kind=c.kind} or nil,next=n and {id=n.id,kind=n.kind} or nil,plan=pl and pl.id or nil}
+end
 
 function M.withholds_assistance()
     local current,queued=state.current,state.next

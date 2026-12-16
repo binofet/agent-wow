@@ -273,6 +273,23 @@ local function heal_clearance_fallback(obs, frame, support)
     local d=math.sqrt((me.x-pat.x)^2+(me.y-pat.y)^2+(me.z-pat.z)^2)
     if d<=reach then return {reason="heal_from_here",yards=math.floor(d+.5)} end
     if not (transient_tasks and transient_tasks.outcome) then return {reason="heal_reach_unavailable"} end
+    -- Grommash, review of 932: a command finishes the body's current task
+    -- (and a go_to can end a plan the body owns). Under a hold (wait_for_pull,
+    -- wait_here) the fallback sends nothing: heal from here or hold. Otherwise
+    -- it acts only when no other task runs or waits; its own read or walk may.
+    local A=transient_tasks.active and transient_tasks.active()
+    if A then
+        local h=type(state.healReach)=="table" and state.healReach or {}
+        for _,t in ipairs({A.current or false,A.next or false}) do
+            if t and (t.kind=="wait_for_pull" or t.kind=="wait_here") then
+                return {reason="hold_out_of_reach",task=t.id,yards=math.floor(d+.5)}
+            end
+        end
+        for _,t in ipairs({A.current or false,A.next or false}) do
+            if t and t.id~=h.readId and t.id~=h.walkId then return {reason="task_busy",task=t.id} end
+        end
+        if A.plan then return {reason="task_busy",task=A.plan} end
+    end
     local H=state.healReach
     if type(H)~="table" or H.patient~=support.targetGuid or H.visitId~=obs.visitId or
        (H.origin.x-pat.x)^2+(H.origin.y-pat.y)^2>tuning.moved_yards^2 then
@@ -918,6 +935,8 @@ local function decide_encounter(frame)
                 out.healFallback = fallback
                 if fallback.reason=="heal_from_here" then
                     out.action = proposal(obs, "heal", support.targetGuid, support.spellId)
+                elseif fallback.reason=="hold_out_of_reach" then
+                    out.healHold = {targetGuid=support.targetGuid, reason="hold_out_of_reach", task=fallback.task}
                 elseif task_view and task_view.action then
                     out.action = task_view.action -- the walk to the clear spot
                 end

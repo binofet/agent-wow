@@ -17,6 +17,12 @@ import (
 // clear spot, holds and reports it.
 func healClearanceRun(t *testing.T, packLevel uint32) (map[string]any, *fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
 	t.Helper()
+	p, obs := healClearanceSetup(t, packLevel)
+	return p.decide(observeSparseEncounter(t, p, obs)).Output, p, obs
+}
+
+func healClearanceSetup(t *testing.T, packLevel uint32) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
 	module, err := os.ReadFile("../../behaviors/movement-points.lua")
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +51,7 @@ func healClearanceRun(t *testing.T, packLevel uint32) (map[string]any, *fallback
 	q.Protected = true
 	obs.TargetMovement = &actionsv1.TargetMovementState{TargetGuid: fallbackLeader, VisitId: 1, RangeYards: 40, RequireLos: true,
 		Phase: "creature_clearance_route_unavailable", ClearanceBlock: "goal_inside_clearance", ClearanceBlockingGuids: []uint64{pack}}
-	return p.decide(observeSparseEncounter(t, p, obs)).Output, p, obs
+	return p, obs
 }
 
 // healReadStep settles the heal_reach read the decision carries: per-point
@@ -163,5 +169,35 @@ func TestRefusedHealApproachHoldsWhenEveryPointIsInAClearance(t *testing.T) {
 	out, _, _ := healClearanceRun(t, 80) // a 40 yd clearance covers the ring
 	if f, _ := out["healFallback"].(map[string]any); f == nil || f["reason"] != "no_clear_reach_hold" {
 		t.Fatalf("want the hold reported with no clear spot: %+v", out["healFallback"])
+	}
+}
+
+// Grommash, review of 932: a fallback command would finish the body's
+// current task as superseded. Under a wait_for_pull hold, a clearance
+// refusal for a patient just beyond reach sends nothing: the healer holds,
+// and the hold stays current.
+func TestRefusedHealApproachUnderAHoldSendsNothing(t *testing.T) {
+	p, obs := healClearanceSetup(t, 60)
+	tank := obs.Players[fallbackGUID(fallbackLeader)]
+	tank.X = 55 // 45 yd: out of the 40 yd heal, inside reach + the hold's heal step
+	obs.Healing.Patients[0].Distance = proto.Float64(45)
+	obs.Targets[fallbackGUID(0xf130002cca000777)].X = 57
+	waitTaskCommand(t, p, map[string]any{"task": "wait_for_pull", "id": "pull-1"})
+	held := false
+	for i := 0; i < 4; i++ {
+		d := p.decide(observeSparseEncounter(t, p, obs))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "ground_layers" || a["capability"] == "line_of_sight" || a["capability"] == "body_movement" || a["capability"] == "move_to") {
+			t.Fatalf("want no fallback read or walk under the hold: %+v", d.Output)
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if task == nil || task["id"] != "pull-1" {
+			t.Fatalf("want the hold still current: %+v", d.Output["task"])
+		}
+		if f, _ := d.Output["healFallback"].(map[string]any); f != nil && f["reason"] == "hold_out_of_reach" {
+			held = true
+		}
+	}
+	if !held {
+		t.Fatalf("want the fallback to report the hold")
 	}
 }
