@@ -2,7 +2,8 @@
 -- This frame belongs to encounter-tasks' existing checkpoint/action ledger.
 local pi=3.141592653589793
 local M={tuning={canceled_walk_still_ms=3000,lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
-    unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2}}
+    unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2,
+    unentered_write_ms=3000,unentered_write_steps=60}}
 local function finite(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function uint(n) return finite(n) and n>=0 and n<=4294967295 and n==math.floor(n) end
 local function ident(s,zero)
@@ -729,6 +730,28 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
             task.operation=nil
         end
     elseif read then read.quietSteps,read.quietSinceMs=nil,nil end
+    -- A committed write the host never entered has no reservation and gets no
+    -- receipt: a swap, fault or epoch fence refuses the rejection record too.
+    -- Any write the host did enter stays in frame.pending until its receipt is
+    -- applied, so a bounded quiet ledger proves it was never sent. End it as
+    -- not_dispatched would, visibly, instead of waiting forever (live DMW
+    -- 2026-12-16 03:23-03:32, go_to in waiting_for_travel_to).
+    local write=task.operation
+    if write and not (write.capability=="area_trigger_observation" or write.capability=="instance_entry_status" or
+       write.capability=="area_trigger_reference") then
+        if type(frame.pending)=="table" and next(frame.pending)==nil then
+            local now=type(frame.clock)=="table" and tonumber(frame.clock.monotonicMs)
+            write.unenteredSteps=(write.unenteredSteps or 0)+1
+            if now and not write.unenteredSinceMs then write.unenteredSinceMs=now end
+            if now and write.unenteredSinceMs and now-write.unenteredSinceMs>=M.tuning.unentered_write_ms or
+               not now and write.unenteredSteps>=M.tuning.unentered_write_steps then
+                task.history[#task.history+1]={operation=write,abandoned="write_never_entered_with_nothing_pending",observedVisit=obs.visitId}
+                task.operation=nil;task.error="operation_never_entered"
+                if write.capability=="release_interaction" then task.releaseRefused=true;task.cleanupStatus=nil
+                elseif not write.cleanupStop then task.blocked=true;task.blockedBy=write.capability end
+            end
+        else write.unenteredSteps,write.unenteredSinceMs=nil,nil end
+    end
     if task.operation then return view(task,"waiting_for_"..task.operation.capability) end
     if task.uncertain then return view(task,"reconcile_"..task.uncertain.capability) end
     if task.kind=="go_to" then return coordinate_step(task,obs,self,sequence,in_combat,can_act) end
