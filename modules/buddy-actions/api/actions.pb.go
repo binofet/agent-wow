@@ -12706,8 +12706,17 @@ type TargetMovementState struct {
 	MinRangeYards        float32                `protobuf:"fixed32,8,opt,name=min_range_yards,json=minRangeYards,proto3" json:"min_range_yards,omitempty"`
 	ClearanceTargetGuids []uint64               `protobuf:"varint,9,rep,packed,name=clearance_target_guids,json=clearanceTargetGuids,proto3" json:"clearance_target_guids,omitempty"`
 	ClearanceYards       float32                `protobuf:"fixed32,10,opt,name=clearance_yards,json=clearanceYards,proto3" json:"clearance_yards,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Set only with phase creature_clearance_route_unavailable or
+	// rear_route_blocked_by_creature_clearance: goal_inside_clearance when every
+	// goal tried lies in sight inside a creature clearance, otherwise
+	// route_through_clearance (each planned route enters one in sight and no
+	// corridor around it was found).
+	ClearanceBlock string `protobuf:"bytes,11,opt,name=clearance_block,json=clearanceBlock,proto3" json:"clearance_block,omitempty"`
+	// The creatures (from movement points' creature clearances) whose regions
+	// refused those routes, in the order Go evaluated them.
+	ClearanceBlockingGuids []uint64 `protobuf:"varint,12,rep,packed,name=clearance_blocking_guids,json=clearanceBlockingGuids,proto3" json:"clearance_blocking_guids,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *TargetMovementState) Reset() {
@@ -12808,6 +12817,20 @@ func (x *TargetMovementState) GetClearanceYards() float32 {
 		return x.ClearanceYards
 	}
 	return 0
+}
+
+func (x *TargetMovementState) GetClearanceBlock() string {
+	if x != nil {
+		return x.ClearanceBlock
+	}
+	return ""
+}
+
+func (x *TargetMovementState) GetClearanceBlockingGuids() []uint64 {
+	if x != nil {
+		return x.ClearanceBlockingGuids
+	}
+	return nil
 }
 
 type EncounterSupport struct {
@@ -19609,7 +19632,7 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x0fmin_range_yards\x18\t \x01(\x02R\rminRangeYards\x124\n" +
 	"\x16clearance_target_guids\x18\n" +
 	" \x03(\x04R\x14clearanceTargetGuids\x12'\n" +
-	"\x0fclearance_yards\x18\v \x01(\x02R\x0eclearanceYards\"\xde\x02\n" +
+	"\x0fclearance_yards\x18\v \x01(\x02R\x0eclearanceYards\"\xc1\x03\n" +
 	"\x13TargetMovementState\x12\x1f\n" +
 	"\vtarget_guid\x18\x01 \x01(\x04R\n" +
 	"targetGuid\x12\x19\n" +
@@ -19624,7 +19647,9 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x0fmin_range_yards\x18\b \x01(\x02R\rminRangeYards\x124\n" +
 	"\x16clearance_target_guids\x18\t \x03(\x04R\x14clearanceTargetGuids\x12'\n" +
 	"\x0fclearance_yards\x18\n" +
-	" \x01(\x02R\x0eclearanceYards\"\xa5\x05\n" +
+	" \x01(\x02R\x0eclearanceYards\x12'\n" +
+	"\x0fclearance_block\x18\v \x01(\tR\x0eclearanceBlock\x128\n" +
+	"\x18clearance_blocking_guids\x18\f \x03(\x04R\x16clearanceBlockingGuids\"\xa5\x05\n" +
 	"\x10EncounterSupport\x12(\n" +
 	"\x10caster_in_combat\x18\x01 \x01(\bR\x0ecasterInCombat\x12R\n" +
 	"\rresurrections\x18\x02 \x03(\v2,.warcraftbuddy.actions.v1.ResurrectionOptionR\rresurrections\x12I\n" +
