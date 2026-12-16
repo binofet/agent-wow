@@ -135,3 +135,97 @@ func TestOwnerGoalUncertainDestinationUsesDistinctStopAndRetainsOriginal(t *test
 		})
 	}
 }
+
+// DMW 15 Dec 21:23 and 21:27: the travel_to reply was movement_not_dispatched
+// with motionUnconfirmed while the tank reached the goal; the go_to waited in
+// reconcile_travel_to forever. A body observed settled at the goal closes the
+// uncertain walk without replaying it; away from the goal it still waits.
+func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
+	// moving: the receipt's own result said the body was still walking
+	// (Grommash's review): at the goal, the walk stays uncertain.
+	for _, tc := range []struct{ atGoal, cancel, moving bool }{{true, false, false}, {false, false, false}, {true, true, false}, {true, false, true}} {
+		atGoal := tc.atGoal
+		p, o, _ := ownerGoalPolicy(t)
+		g := registerOwnerGoal(t, p, o)
+		plan := ownerGoalCommand("goal_plan")
+		plan["plannerRequestId"] = g["plannerRequest"].(map[string]any)["id"]
+		self := o.Players["4"]
+		self.PositionRevision = 12
+		self.MovementKnown = true
+		goalX := self.X + 20
+		plan["command"] = map[string]any{"task": "go_to", "id": "walk", "mapId": float64(o.GetMapId()), "x": float64(goalX), "y": float64(self.Y), "z": float64(self.Z)}
+		waitTaskCommand(t, p, plan)
+		d := pullAction(t, p, o, "instance_entry_status")
+		rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "acquire_idle_interaction")
+		state := rangedStatusReply(o)
+		state["interactionOwner"] = "exploration"
+		state["interactionLeaseRemainingMs"] = "30000"
+		rangedReadReceipt(t, p, d, map[string]any{"token": "walk-token", "state": state}, behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "plan_route_leg")
+		rangedReadReceipt(t, p, d, rangedLegReply(o, [][3]float32{{self.X, self.Y, self.Z}, {goalX, self.Y, self.Z}}), behavior.ActionConfirmed)
+		d = pullAction(t, p, o, "travel_to")
+		id, err := p.host.ReserveAction(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionSettledUnverified,
+			Payload: map[string]any{"capability": "travel_to", "phase": "travel_to_returned", "transport_written": true, "reconciliationRequired": true, "effect_observed": false,
+				"result": map[string]any{"sessionId": fallbackSession, "selfGuid": "4", "motionUnconfirmed": true, "moving": tc.moving, "traveling": false, "reason": "movement_not_dispatched"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.cancel {
+			// Live 21:31: the plan was cancelled while the walk was uncertain
+			// and the body not yet seen at its goal; the cleanup STOP was
+			// written but no stopped targetMovement ever proved it.
+			self.X += 5
+			self.PositionRevision++
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "walk"})
+			d = pullAction(t, p, o, "stop_movement")
+			stopID, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: stopID, Outcome: behavior.ActionSettledUnverified,
+				Payload: map[string]any{"capability": "stop_movement", "phase": "transport_written", "transport_written": true, "effect_observed": false,
+					"policy_request_id": d.Output["actionRequestId"], "self_guid": "4", "target_guid": "4", "visit_id": fallbackGUID(o.VisitId), "sequence_id": "0"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s := p.decide(observeSparseEncounter(t, p, o)).Output["task"].(map[string]any); s["phase"] != "destination_cleanup_needs_reconciliation" {
+				t.Fatal("fixture did not reach the live cleanup wait", s)
+			}
+			self.X, self.PositionEstimated = goalX, true
+			self.PositionRevision++
+			d = p.decide(observeSparseEncounter(t, p, o))
+			if s, _ := d.Output["task"].(map[string]any); s != nil && (s["phase"] == "destination_cleanup_needs_reconciliation" || s["uncertain"] == true) {
+				t.Fatal("cancelled walk settled at its goal still waits to reconcile", d.Output)
+			}
+			continue
+		}
+		if atGoal {
+			self.X = goalX
+			self.PositionEstimated = true // The client's own estimate, as live.
+		} else {
+			self.X += 5
+		}
+		self.PositionRevision++
+		self.Moving = false
+		d = p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		task := d.Output["task"].(map[string]any)
+		if tc.moving {
+			if a != nil || task["uncertain"] != true {
+				t.Fatal("closed a walk whose receipt reported motion", d.Output)
+			}
+		} else if atGoal {
+			if a["capability"] != "instance_entry_status" || task["uncertain"] == true {
+				t.Fatal("settled at goal but still reconciling the walk", d.Output)
+			}
+		} else if a != nil || task["uncertain"] != true {
+			t.Fatal("uncertain walk away from its goal was closed or replayed", d.Output)
+		}
+	}
+}

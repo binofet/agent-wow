@@ -95,7 +95,11 @@ func (m *Manager) settleUnknownMovement(sid string, answer proto.Message, readSt
 			continue
 		}
 		r.pending = append(r.pending, &behavior.ActionReceipt{SessionID: op.origin.SessionID, ActionID: action, Outcome: behavior.ActionSettledUnverified,
-			Payload: map[string]any{"capability": op.capability, "targetGuid": strconv.FormatUint(op.target, 10), "settledBy": settledBy,
+			// targetGuid is spelled as Lua's approach_target action spells it, so
+			// a policy can match the receipt to its own press; the snake_case
+			// keys keep the meaning of the original UNKNOWN receipt's keys.
+			Payload: map[string]any{"capability": op.capability, "phase": "unknown_motion_settled_by_observation",
+				"targetGuid": strconv.FormatUint(op.target, 10), "settledBy": settledBy, "transport_outcome_unknown": true,
 				"observedVisitId": strconv.FormatUint(out.GetVisitId(), 10), "replayed": false}})
 		if err := r.flush(op.vm); err != nil && !errors.Is(err, behavior.ErrEventBackpressure) {
 			m.logger.Warn("could not enqueue settled movement receipt", "error", err)
