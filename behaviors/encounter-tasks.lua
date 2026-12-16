@@ -3880,8 +3880,23 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- drew no fight ends at once, so the clear takes another target.
             if cur.walkEnded and not cur.fought then
                 local p,bp=position(self,obs.mapId),row and position(row,obs.mapId)
+                -- DMW 16 Dec 13:22: the walk's goal, stopYards short of the
+                -- target on the straight line at its height, lay off the
+                -- ground mesh at a ledge ("sample is outside ground polygon").
+                -- The target stands on walkable ground: one more walk goes to
+                -- the target itself (arrivalDistance 3) before giving up.
+                if p and bp and not cur.walkRetargeted and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
+                    cur.walkRetargeted=true;cur.walkEnded=nil
+                    plan.serial=plan.serial+1;plan.child=plan.id.."-w"..plan.serial;plan.childKind="boss_walk"
+                    M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,x=bp.x,y=bp.y,z=bp.z,arrivalDistance=3}})
+                    if state.next and state.next.id==plan.child then
+                        plan_note(plan,{event="boss_walk_retarget",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5)})
+                        return wait("walking_to_boss")
+                    end
+                    plan.child=nil
+                end
                 if p and bp and flat(p,bp)>(number(plan.stopYards) and plan.stopYards or 5)+T.home_yards+3 then
-                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5)})
+                    plan_note(plan,{event="boss_walk_fell_short",targetGuid=cur.targetGuid,yards=math.floor(flat(p,bp)+.5),retargeted=cur.walkRetargeted or nil})
                     return finish_with("boss_unreachable","abort")
                 end
             end
