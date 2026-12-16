@@ -33,6 +33,9 @@ ap.add_argument("--height", type=int, default=1000)
 ap.add_argument("--views", default="oblique,top,detail")
 ap.add_argument("--focus", default="", help="x,y,z WoW focus of the detail view (default: first overlay self point, else centre)")
 ap.add_argument("--detail", type=float, default=10.0, help="detail view half-width in yards")
+ap.add_argument("--no-floor-cells", action="store_true", help="hide the physical-floor ledge/gap markers")
+ap.add_argument("--danger-radius", type=float, default=0.0, help="patrol danger sphere radius drawn on the navmesh (0 = off)")
+ap.add_argument("--danger-entries", default="", help="comma list of creature entries for danger spheres (default all patrols)")
 args = ap.parse_args(argv)
 
 with open(args.export) as f:
@@ -344,7 +347,7 @@ LEDGE, GAP = 0.6, 0.6
 LEDGE_COLOR, BELOW_COLOR, ABOVE_COLOR = (1.0, 0.25, 0.0), (0.95, 0.05, 0.35), (0.2, 0.4, 1.0)
 n_ledges = n_gap = 0
 grid = EX.get("floorGrid") or []
-if grid:
+if grid and not args.no_floor_cells:
     step = EX.get("floorGridStep") or 0.5
     cells = {}
     for g in grid:
@@ -399,12 +402,14 @@ PALETTE = [
     (0.20, 0.85, 1.00), (0.45, 0.45, 1.00), (0.85, 0.40, 1.00), (1.00, 0.55, 0.75),
     (0.70, 0.55, 0.35), (0.95, 0.95, 0.95),
 ]
-reasons = []
+PALETTE += [(0.55, 1.0, 0.85), (0.6, 0.3, 0.1), (0.4, 0.75, 0.25), (1.0, 0.85, 0.55)]
+reason_count = {}
 for e in OV.get("points", []):
     r = e.get("reason") or "unknown"
-    if r not in reasons:
-        reasons.append(r)
+    reason_count[r] = reason_count.get(r, 0) + 1
+reasons = sorted(reason_count, key=lambda r: -reason_count[r])
 reason_color = {r: PALETTE[i % len(PALETTE)] for i, r in enumerate(reasons)}
+MANY = len(OV.get("points", [])) > 12
 label_mat = mat_flat("label", (1, 1, 1))
 label_size = max(0.5, R / 22.0)
 labels = []
@@ -416,7 +421,13 @@ for i, e in enumerate(OV.get("points", [])):
         sp = TP(s)
         sphere(f"self{i}", (sp[0], sp[1], sp[2] + 0.45), 0.45, m)
         tubes(f"selfpost{i}", [[sp, (sp[0], sp[1], sp[2] + 0.45)]], 0.05, m)
-        labels.append((s.get("label") or "self", (sp[0], sp[1], sp[2] + 1.1)))
+        if e.get("labelAlways"):
+            # A marked point (e.g. the cubby anchor): tall white pillar.
+            tubes(f"pillar{i}", [[sp, (sp[0], sp[1], sp[2] + 5)]], 0.18, mat_basic("pillar", (1, 1, 1), emission=1.5), res=1)
+            sphere(f"pillartop{i}", (sp[0], sp[1], sp[2] + 5), 0.5, mat_basic("pillar", (1, 1, 1), emission=1.5))
+            labels.append((s.get("label") or "self", (sp[0], sp[1], sp[2] + 5.8)))
+        elif not MANY:
+            labels.append((s.get("label") or "self", (sp[0], sp[1], sp[2] + 1.1)))
     for j, q in enumerate(e.get("requested") or []):
         if q.get("x") is None:
             continue
@@ -425,8 +436,8 @@ for i, e in enumerate(OV.get("points", [])):
         ring = mat_basic("ring", (1, 1, 1), emission=0.8)
         tubes(f"reqring{i}_{j}", [[(qp[0] + 0.38 * math.cos(t * math.pi / 8), qp[1] + 0.38 * math.sin(t * math.pi / 8), qp[2]) for t in range(17)]], 0.035, ring, res=0)
         if s and s.get("x") is not None:
-            tubes(f"reqline{i}_{j}", dashed(TP(s), qp, 0.35, 0.25), 0.03, m, res=0)
-        if q.get("label"):
+            tubes(f"reqline{i}_{j}", dashed(TP(s), qp, 0.35, 0.25), 0.015 if MANY else 0.03, m, res=0)
+        if q.get("label") and (not MANY or e.get("labelAlways")):
             labels.append((q["label"], (qp[0], qp[1], qp[2] + 0.55)))
     t = e.get("target")
     if t and t.get("x") is not None:
@@ -439,9 +450,14 @@ for i, c in enumerate(OV.get("creatures", [])):
     if c.get("aggroRadius"):
         disc(f"aggro{i}", (cp[0], cp[1], cp[2] + 0.08), float(c["aggroRadius"]), mat_basic("aggro", (1.0, 0.1, 0.1), alpha=0.18, rough=1.0))
     patrol = [TP(p) for p in c.get("patrol") or []]
-    if len(patrol) > 1:
+    if c.get("patrolOrdered") and len(patrol) > 1:
         tubes(f"patrol{i}", [[(x, y, z + 0.3) for x, y, z in patrol]], 0.09, mat_basic("patrol", (1.0, 0.35, 0.1), emission=0.5))
-    labels.append((f"{c.get('entry', '')}", (cp[0], cp[1], cp[2] + 1.5)))
+    else:
+        # Observed samples are an unordered set: draw them as dots.
+        for k, q in enumerate(patrol):
+            sphere(f"psample{i}_{k}", (q[0], q[1], q[2] + 0.3), 0.28, mat_basic("patrol", (1.0, 0.35, 0.1), emission=0.8), subdiv=1)
+    if patrol or len(OV.get("creatures", [])) <= 12:
+        labels.append((f"{c.get('entry', '')} ..{str(c.get('guid', ''))[-4:]}", (cp[0], cp[1], cp[2] + 1.5)))
 
 # ---------------------------------------------------------------- routes
 ROUTE_COLORS = {
@@ -509,6 +525,50 @@ detail_only = [
     text3d("dnorthtext", "N", (dx0, dy0 + 2.15, dz0), 0.3, label_mat),
     text3d("duptext", "+1 yd", (dx0 + 0.15, dy0, dz0 + 1.05), 0.25, label_mat),
 ]
+# ---------------------------------------------------------------- patrol danger spheres
+# encounter-tasks.lua patrol_hit: a point is unsafe when it lies inside a
+# sphere of radius r around ANY observed sample of a patrol (>= 3 samples).
+# The spheres are drawn where they cut the navmesh (floor grid samples).
+DANGER_COLOR = (0.55, 0.0, 0.9)
+n_danger = 0
+danger_note = ""
+if args.danger_radius > 0:
+    wanted = {e.strip() for e in args.danger_entries.split(",") if e.strip()}
+    dr = args.danger_radius
+    samples = []
+    for c in OV.get("creatures", []):
+        if len(c.get("patrol") or []) < 3 or (wanted and str(c.get("entry")) not in wanted):
+            continue
+        samples += [(q["x"], q["y"], q["z"]) for q in c["patrol"]]
+    if samples and grid:
+        step = EX.get("floorGridStep") or 0.5
+        hs = step * 0.5
+        dv, df = [], []
+        for g in grid:
+            x, y, z = g["x"], g["y"], g["mesh"]
+            if any((sx - x) ** 2 + (sy - y) ** 2 + (sz - z) ** 2 < dr * dr for sx, sy, sz in samples):
+                c = T(x, y, z)
+                base = len(dv)
+                dv += [(c[0] - hs, c[1] - hs, c[2] + 0.1), (c[0] + hs, c[1] - hs, c[2] + 0.1), (c[0] + hs, c[1] + hs, c[2] + 0.1), (c[0] - hs, c[1] + hs, c[2] + 0.1)]
+                df.append((base, base + 1, base + 2, base + 3))
+        n_danger = len(df)
+        if df:
+            mesh_obj("danger", dv, df, mat_basic("danger", DANGER_COLOR, alpha=0.40, emission=0.3))
+    if samples:
+        # The sample nearest the focus (anchor): its sphere's floor circle and distance.
+        f = FOCUS
+        fw = (f[1] + CX, -f[0] + CY, f[2] + CZ)
+        near = min(samples, key=lambda q: (q[0] - fw[0]) ** 2 + (q[1] - fw[1]) ** 2 + (q[2] - fw[2]) ** 2)
+        dist = math.dist(near, fw)
+        npnt = T(*near)
+        ring = [(npnt[0] + dr * math.cos(t * math.pi / 64), npnt[1] + dr * math.sin(t * math.pi / 64), npnt[2] + 0.2) for t in range(129)]
+        tubes("danger-ring", [ring], 0.12, mat_basic("dangerring", DANGER_COLOR, emission=1.2), res=0)
+        tubes("danger-dist", dashed((f[0], f[1], f[2] + 0.3), (npnt[0], npnt[1], npnt[2] + 0.3), 0.8, 0.5), 0.1, mat_basic("dangerring", DANGER_COLOR, emission=1.2), res=0)
+        mid = ((f[0] + npnt[0]) / 2, (f[1] + npnt[1]) / 2, (f[2] + npnt[2]) / 2 + 1.0)
+        labels.append((f"{dist:.1f} yd to nearest patrol sample", mid))
+        danger_note = f"nearest patrol sample {dist:.1f} yd from focus ({near[0]:.1f},{near[1]:.1f},{near[2]:.1f}); {len(samples)} samples, r={dr:g}"
+        print("danger:", danger_note, "cells", n_danger)
+
 overview_only = [o for o in scene.objects if o.name.startswith(("scalebar", "tick", "north", "up", "scaletext", "uptext"))]
 
 label_objs = [text3d(f"label{i}", txt, loc, label_size, label_mat) for i, (txt, loc) in enumerate(labels)]
@@ -566,14 +626,16 @@ def hud_build(cam, view_name):
     # title (top-left)
     title = args.title or EX.get("name", "")
     sub = f"map {EX['mapId']}  centre ({CX:.1f}, {CY:.1f}, {CZ:.2f})  radius {R:.0f} yd  -  {view_name}"
-    if EX.get("floorGrid"):
+    if EX.get("floorGrid") and not args.no_floor_cells:
         sub += f"  -  {n_ledges} ledge edges, {n_gap} mesh/floor gaps (grid {EX.get('floorGridStep', 0):g} yd)"
-    rect(-1, 1, 1, 0.84, (0, 0, 0), 0.65)
+    rect(-1, 1, 1, 0.83, (0, 0, 0), 0.65)
     text(title, -0.98, 0.985, 0.040)
     text(sub, -0.98, 0.91, 0.022, (0.8, 0.85, 0.9))
+    if danger_note:
+        text(danger_note, -0.98, 0.865, 0.018, (0.85, 0.7, 1.0))
 
     # legend (right column)
-    lu, lv = 0.52, 0.80
+    lu, lv = 0.52, 0.79
     rows = []
     rows.append(("Navmesh height (z, abs)", None))
     for z, c in RAMP[::-1]:
@@ -583,7 +645,10 @@ def hud_build(cam, view_name):
     rows.append(("dark bands = 0.5 yd contours", None))
     rows.append(("magenta = navmesh boundary edge", (1.0, 0.15, 0.75)))
     rows.append(("grey glass = VMAP walls", (0.75, 0.8, 0.9)))
-    if EX.get("floorGrid"):
+    if args.danger_radius > 0:
+        rows.append((f"patrol danger: <{args.danger_radius:g} yd of any sample", DANGER_COLOR))
+        rows.append(("patrol samples (observed)", (1.0, 0.35, 0.1)))
+    if EX.get("floorGrid") and not args.no_floor_cells:
         rows.append((f"physical ledge >{LEDGE:.1f} yd (sampler)", LEDGE_COLOR))
         rows.append((f"physical floor >{GAP:.1f} yd below mesh (cell)", BELOW_COLOR))
         rows.append((f"physical floor >{GAP:.1f} yd above mesh", ABOVE_COLOR))
@@ -593,19 +658,19 @@ def hud_build(cam, view_name):
     rows.append(("Detour funnel", ROUTE_COLORS["funnel"]))
     if reasons:
         rows.append(("Points: big=self, ringed=requested", None))
-        for r_ in reasons[:9]:
-            rows.append((r_[:46], reason_color[r_]))
+        for r_ in reasons[:14]:
+            rows.append((f"{r_[:40]} ({reason_count[r_]})", reason_color[r_]))
     if OV.get("creatures"):
         rows.append(("creature / aggro disc / patrol", (0.9, 0.05, 0.05)))
-    step = 0.047
+    step = min(0.047, 1.52 / max(len(rows), 1)); fs = step * 0.38
     rect(lu - 0.02, lv + 0.02, 1.0, lv - step * len(rows) - 0.01, (0, 0, 0), 0.6)
     for k, (label, col) in enumerate(rows):
         v = lv - k * step
         if col is not None:
-            rect(lu, v - 0.006, lu + 0.03, v - 0.032, col, 1.0, 0.0005)
-            text(label, lu + 0.045, v, 0.018)
+            rect(lu, v - step * 0.13, lu + 0.03, v - step * 0.68, col, 1.0, 0.0005)
+            text(label, lu + 0.045, v, fs)
         else:
-            text(label, lu, v, 0.018, (0.85, 0.85, 0.6))
+            text(label, lu, v, fs, (0.85, 0.85, 0.6))
 
     # routes footer (bottom)
     if route_lines:

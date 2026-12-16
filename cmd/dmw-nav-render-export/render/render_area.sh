@@ -16,13 +16,20 @@
 #   VIEWS     comma list of oblique,top,detail (default all three)
 #   FOCUS     x,y,z of the detail view (default: first overlay self point in the area)
 #   DETAIL    detail view half-width in yards (default 10)
+#   MAX_ROUTES  planned routes per area (default 40; 0 for none)
+#   NO_EMBEDDED_CREATURES=1  ignore creatures/patrolSamples embedded in point
+#             entries (use a creatures file, e.g. from patrol_track.py, instead)
+#   NO_FLOOR_CELLS=1  hide the physical-floor ledge/gap markers
+#   DANGER    draw patrol danger spheres of this radius on the navmesh (0 = off)
+#   DANGER_ENTRIES  comma list of creature entries for DANGER (default: every
+#             creature with at least 3 observed patrol samples)
 #   EXPORTER  dmw-nav-render-export binary (default $RENDERS/bin/dmw-nav-render-export)
 #   BLENDER   blender binary (default ~/dev/meme_machine_exploration/toolkit/blender/blender)
 #
 # Everything runs at nice 19 with 8 threads, CPU Cycles (no GPU use).
 set -euo pipefail
 if [ $# -lt 5 ]; then
-	sed -n '2,24p' "$0"
+	sed -n '2,31p' "$0"
 	exit 2
 fi
 name=$1 x=$2 y=$3 z=$4 radius=$5
@@ -41,7 +48,7 @@ corpus_args=()
 if [ "$CORPUS" != none ] && [ -f "$CORPUS" ]; then
 	corpus_args=(--corpus "$CORPUS")
 fi
-nice -n 19 python3 -I "$here/prep_overlay.py" "$data/$name" "$x" "$y" "$z" "$radius" "${corpus_args[@]}" "$@"
+nice -n 19 python3 -I "$here/prep_overlay.py" "$data/$name" "$x" "$y" "$z" "$radius" "${corpus_args[@]}" --max-routes "${MAX_ROUTES:-40}" ${NO_EMBEDDED_CREATURES:+--no-embedded-creatures} "$@"
 
 GOMAXPROCS=4 nice -n 19 "$EXPORTER" --data-dir "$NAV_DATA" --map "$MAP_ID" \
 	--center="$x,$y,$z" --radius "$radius" --routes "$data/$name-routes.json" \
@@ -53,6 +60,7 @@ OMP_NUM_THREADS=8 nice -n 19 "$BLENDER" -b --factory-startup -t 8 \
 	--out-prefix "$RENDERS/$name" --title "${TITLE:-$name}" \
 	--samples "${SAMPLES:-48}" --azimuth "${AZIMUTH:-135}" --elevation "${ELEVATION:-50}" \
 	--ceiling "${CEILING:-10}" --views "${VIEWS:-oblique,top,detail}" \
-	--focus "${FOCUS:-}" --detail "${DETAIL:-10}" 2>&1 |
+	--focus="${FOCUS:-}" --detail "${DETAIL:-10}" \
+	--danger-radius "${DANGER:-0}" ${NO_FLOOR_CELLS:+--no-floor-cells} --danger-entries "${DANGER_ENTRIES:-}" 2>&1 |
 	grep -E "^(wrote|Error|Traceback|  File|[A-Za-z]*Error)" || true
 ls -l "$RENDERS/$name"-*.png

@@ -5,13 +5,16 @@ Writes <out>-overlay.json (points + creatures inside the area) and
 <out>-routes.json (one self -> requested route per point, deduplicated) for
 dmw-nav-render-export. Standard library only.
 
-usage: prep_overlay.py OUT_PREFIX X Y Z RADIUS [--corpus FILE] [OVERLAY.json ...]
+usage: prep_overlay.py OUT_PREFIX X Y Z RADIUS [--corpus FILE] [--max-routes N] [OVERLAY.json ...]
 """
 import json
 import math
 import sys
 
 MAX_ROUTES = 40
+
+
+EMBEDDED_CREATURES = True
 
 
 def load_overlay(path):
@@ -27,6 +30,27 @@ def load_overlay(path):
                 creatures.append(item)
             else:
                 points.append(item)
+    # Live occurrences (points.json) carry the creatures seen at each failure
+    # and their observed patrol samples keyed by guid: merge them per guid.
+    merged = {}
+    for e in (points if EMBEDDED_CREATURES else []):
+        for c in e.get("creatures") or []:
+            g = str(c.get("guid"))
+            row = merged.setdefault(g, {"guid": g, "patrol": [], "_seen": set()})
+            row.update({k: c[k] for k in ("entry", "x", "y", "z", "level") if k in c})
+        for g, samples in (e.get("patrolSamples") or {}).items():
+            row = merged.setdefault(str(g), {"guid": str(g), "patrol": [], "_seen": set()})
+            for q in samples:
+                key = (round(q["x"] * 2), round(q["y"] * 2), round(q["z"] * 2))
+                if key not in row["_seen"]:
+                    row["_seen"].add(key)
+                    row["patrol"].append({"x": q["x"], "y": q["y"], "z": q["z"]})
+    for row in merged.values():
+        row.pop("_seen")
+        if "x" not in row and row["patrol"]:
+            row.update(row["patrol"][0])
+        if "x" in row:
+            creatures.append(row)
     return points, creatures
 
 
@@ -65,6 +89,16 @@ def main(argv):
     overlays = []
     i = 0
     while i < len(rest):
+        if rest[i] == "--no-embedded-creatures":
+            global EMBEDDED_CREATURES
+            EMBEDDED_CREATURES = False
+            i += 1
+            continue
+        if rest[i] == "--max-routes":
+            global MAX_ROUTES
+            MAX_ROUTES = int(rest[i + 1])
+            i += 2
+            continue
         if rest[i] == "--corpus":
             corpus = rest[i + 1]
             i += 2
@@ -85,12 +119,22 @@ def main(argv):
     if corpus:
         points += corpus_points(corpus)
 
-    kept = []
+    kept, seen_pts = [], set()
     for e in points:
         pts = [e.get("self")] + list(e.get("requested") or []) + [e.get("target")]
-        if any(inside(p) for p in pts if p):
-            kept.append(e)
-    kept_creatures = [c for c in creatures if inside(c, 1.3)]
+        if not any(inside(p) for p in pts if p):
+            continue
+        # Repeated plan notes at the same spots draw once; count them.
+        key = (e.get("reason"),) + tuple(round(v * 2) for p in pts if p and p.get("x") is not None for v in (p["x"], p["y"], p.get("z") or 0))
+        if key in seen_pts:
+            continue
+        seen_pts.add(key)
+        slim = {k: e.get(k) for k in ("reason", "time", "body", "self", "requested", "target", "labelAlways") if k in e}
+        kept.append(slim)
+    # Creatures whose position or any patrol sample is near the area (danger
+    # spheres reach ~34 yd beyond a sample).
+    reach = 1.0 + 40.0 / max(radius, 1.0)
+    kept_creatures = [c for c in creatures if inside(c, 1.3) or any(inside(q, reach) for q in c.get("patrol") or [])]
 
     routes, seen = [], set()
     for e in kept:
