@@ -10,8 +10,9 @@ local M = {tuning = {
     pressAgainSeconds = 8,      -- no observed effect yet: press again as a new operation
     meleeAgainSeconds = 2,      -- a melee start the realm has not confirmed is pressed again this soon
     refusalBackoffSeconds = 20, -- the realm refused the queue (for example Deserter)
-    healBelow = 0.6,            -- heal an ally under this health fraction
-    healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
+    -- Healing thresholds (Grommash review 800-B): per-patient healBelow values in
+    -- healing_view -- carrier, enemy-focused ally, ordinary ally -- exactly as
+    -- before the shared chooser; offense_hold_percent is tuned in healing_choose.
     directYards = 25,           -- walk straight to a target this near; farther ones go along goal.route
     onRouteYards = 8,           -- this near a route point counts as standing on it
     walkAgainSeconds = 4,       -- pause before asking the planner again for a destination it just refused
@@ -24,6 +25,8 @@ local M = {tuning = {
     chaseYards = 15,            -- close on an enemy this far when nothing can reach it
     chaseAgainSeconds = 10,     -- do not re-press a chase spell on the same target
     buffAgainSeconds = 30,      -- do not re-press a buff on the same target and spell
+    healBelow = 0.6,            -- heal an ally under this health fraction
+    healFocusedBelow = 0.85,    -- ... or under this one while enemies have selected that ally
     healCarrierBelow = 0.9,     -- keep our flag carrier healed under this health fraction
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
@@ -60,6 +63,10 @@ local match_methods = {
     unlease = "buddy-actions.release_interaction", melee = "buddy-actions.melee",
 }
 local FLAG_AURAS = {[23333] = true, [23335] = true}
+-- The shared healing chooser, composed by the host (task-runtime) exactly as
+-- the encounter session composes it. Nil when a host does not provide it; the
+-- battleground then keeps no shared-healing path rather than guessing.
+local healing = encounter_healing
 
 local function num(v, fallback)
     local n = tonumber(v)
@@ -169,29 +176,6 @@ local function pick_offense_spell(enc, p, targetGuid, distance)
     return pick_spell(enc, p.offenseSpells, distance)
 end
 
--- Lowest health first; an ally that enemies have selected is healed earlier.
-local function choose_heal(enc, me, p, t)
-    local focus = {}
-    for _, guid in ipairs(sorted_keys(enc.hostilePlayers)) do
-        local target = enc.hostilePlayers[guid].selectedTargetGuid
-        if target ~= nil then focus[tostring(target)] = (focus[tostring(target)] or 0) + 1 end
-    end
-    local best
-    for _, guid in ipairs(sorted_keys(enc.players)) do
-        local ally = enc.players[guid]
-        local health, distance = living(ally) and fraction(ally), living(ally) and range(me, ally)
-        if health and distance then
-            local focused = focus[guid] or 0
-            local limit = focused > 0 and num(p.healFocusedBelow, t.healFocusedBelow) or num(p.healBelow, t.healBelow)
-            local spell = health < limit and pick_spell(enc, p.healSpells, distance)
-            if spell and (not best or health < best.health) then
-                best = {guid = guid, spell = spell, health = health, focused = focused}
-            end
-        end
-    end
-    return best
-end
-
 -- Target ranking (Grommash's peel brief, 14 Dec): an enemy whose target is our
 -- flag carrier and that stands within peelYards of it peels first -- protect the
 -- run home before chasing theirs (Maiev). Peel is local: only a body itself
@@ -276,12 +260,115 @@ local function chase_spell(enc, me, p, t, d, now)
     end
 end
 
+-- Shared healing (Grommash's brief, 15 Dec): battleground healing routes through
+-- the same healing.lua chooser the encounter session uses, composed by the host.
+-- The host publishes a coherent healing view (caster mana/ready, injured allies,
+-- learned heal ranks); these helpers decorate it with the battleground's own
+-- facts -- which allies enemies have selected, and our flag carrier's patient
+-- weight and heal threshold -- feed healing.lua, and press what it chooses. No
+-- patient ranking and no game name lives inside healing.lua.
+local function focused_by_enemies(enc, guid)
+    for _, eguid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
+        local enemy = enc.hostilePlayers[eguid]
+        if type(enemy) == "table" and enemy.selectedTargetGuid ~= nil
+                and tostring(enemy.selectedTargetGuid) == tostring(guid) then
+            return true
+        end
+    end
+    return false
+end
+
+local function healing_view(enc, p, t, carriers)
+    local src = type(enc.healing) == "table" and enc.healing or nil
+    if not src then return nil end
+    local view = {}
+    for key, value in pairs(src) do view[key] = value end
+    view.visitId = enc.visitId
+    -- Per-patient heal thresholds, exactly as before the shared chooser (Grommash
+    -- review 800-B): our flag carrier under healCarrierBelow, an ally enemies have
+    -- selected under healFocusedBelow, everyone else under healBelow.
+    local carrierBelow = (num(p.healCarrierBelow, t.healCarrierBelow) or 0.9) * 100
+    local focusedBelow = (num(p.healFocusedBelow, t.healFocusedBelow) or 0.85) * 100
+    local ordinaryBelow = (num(p.healBelow, t.healBelow) or 0.6) * 100
+    -- The body's heal reach: the widest rank it can cast now. A patient farther
+    -- than this cannot be healed from here, so they are not a hold patient
+    -- (Grommash review 800-A) -- holding damage for an unreachable ally buys
+    -- nothing, and a battleground healing view spans the whole team.
+    local maxRange = 0
+    for _, spell in ipairs(type(src.spells) == "table" and src.spells or {}) do
+        if type(spell) == "table" and type(spell.maxRange) == "number" and spell.maxRange > maxRange then
+            maxRange = spell.maxRange
+        end
+    end
+    local selfGuid = enc.selfGuid ~= nil and tostring(enc.selfGuid) or nil
+    local patients = {}
+    for _, patient in ipairs(type(src.patients) == "table" and src.patients or {}) do
+        if type(patient) == "table" and patient.guid ~= nil then
+            -- Only patients this body can heal now: itself, or an observed
+            -- distance within its heal reach. An unobserved distance is not a
+            -- reach; the patient stays out of the view (and out of the hold).
+            local inRange = selfGuid ~= nil and tostring(patient.guid) == selfGuid or
+                (type(patient.distance) == "number" and patient.distance <= maxRange)
+            if inRange then
+                local copy = {}
+                for key, value in pairs(patient) do copy[key] = value end
+                -- Under attack: a witnessed enemy selection here or the host's own
+                -- observation. Either is evidence for triage, never a cast veto.
+                copy.underAttack = patient.underAttack == true or focused_by_enemies(enc, copy.guid)
+                -- Our flag carrier outranks other patients at equal need (weight)
+                -- and heals under the highest threshold; an enemy-focused ally
+                -- under a higher one; everyone else under the ordinary one.
+                if carriers[tostring(copy.guid)] == true then
+                    copy.weight = 1
+                    copy.healBelow = carrierBelow
+                elseif copy.underAttack then
+                    copy.healBelow = focusedBelow
+                else
+                    copy.healBelow = ordinaryBelow
+                end
+                patients[#patients + 1] = copy
+            end
+        end
+    end
+    view.patients = patients
+    return view
+end
+
+local function healing_choose(enc, p, t, carriers, d, now)
+    if not healing or type(p.healSpells) ~= "table" or #p.healSpells == 0 then return nil end
+    -- PvP tuning as goal params with defaults: this match's offense-hold
+    -- threshold decides when a healer holds new damage presses; dungeons keep
+    -- the module default by never tuning it.
+    healing.tune({offense_hold_percent = num(p.healingOffenseHold, 60)})
+    local view = healing_view(enc, p, t, carriers)
+    if not view then return nil end
+    -- The bridge is a fresh Lua state every tick, so the chooser's incoming-
+    -- damage history rides in frame data like the other per-target windows.
+    if d.healingState and healing.import_state(d.healingState) == false then d.healingState = nil end
+    d.healingSeq = (d.healingSeq or 0) + 1
+    local seq = tostring(d.healingSeq)
+    healing.on_event({kind = "healing_observation", sequence = seq, value = view})
+    local result = healing.decide({session_id = enc.sessionId,
+        clock = {monotonicMs = num(now, 0) * 1000},
+        input = {kind = "healing", observationSequence = seq, stationary = true}})
+    d.healingState = healing.export_state()
+    local action = type(result) == "table" and result.action or nil
+    if type(action) ~= "table" or action.capability ~= "heal" then return nil end
+    local phase = "healing_ally"
+    if carriers[tostring(action.targetGuid)] == true then
+        phase = "healing_flag_carrier"
+    elseif focused_by_enemies(enc, action.targetGuid) then
+        phase = "healing_focused_ally"
+    end
+    return {spell = action.spellId, guid = action.targetGuid, phase = phase}
+end
+
 -- Class combat priorities from the goal parameters alone, in Grommash's order:
--- emergency self-defense, our flag carrier's heal, close-range panic,
--- flag-carrier control, carrier and focused-ally shields, mobility chase,
--- then out-of-combat buffs. A carrier presses only its own non-stopping
--- instants -- emergency and chase -- and keeps walking home. Returns
--- {spell, guid, phase} or nil, so the ordinary heal/attack flow continues
+-- emergency self-defense, shared healing (our flag carrier first at equal
+-- need), close-range panic, flag-carrier control, carrier and focused-ally
+-- shields, mobility chase, then out-of-combat buffs. A carrier presses only its
+-- own non-stopping instants -- emergency and chase -- and keeps walking home.
+-- Returns {spell, guid, phase} or nil, so the ordinary attack flow continues
 -- when nothing applies.
 -- `d` and `now` carry the frame's own bookkeeping: the bridge is a fresh Lua
 -- state every tick, so the per-target control memory has to live in frame data
@@ -305,22 +392,15 @@ local function choose_class_action(enc, me, p, t, carriers, d, now, carrying)
     local spell = emergency_spell(enc, me, p, t)
     if spell then return {spell = spell, guid = enc.selfGuid, phase = "emergency_defense"} end
 
-    -- Carrier heal, ahead of the close and chase rules (reviews/724.txt point
-    -- 1): a body that can heal keeps our flag carrier up. Whenever the carrier
-    -- is in healing range and below healCarrierBelow (90%), the heal goes there
-    -- first -- keeping the scorer alive beats a panic spell or a chase.
-    if type(p.healSpells) == "table" and #p.healSpells > 0 then
-        for _, guid in ipairs(sorted_keys(enc.players)) do
-            local ally = enc.players[guid]
-            if guid ~= selfGuid and living(ally) and carriers[guid] == true then
-                local health, distance = fraction(ally), range(me, ally)
-                if health and distance and health < num(p.healCarrierBelow, t.healCarrierBelow) then
-                    local heal = pick_spell(enc, p.healSpells, distance)
-                    if heal then return {spell = heal, guid = guid, phase = "healing_flag_carrier"} end
-                end
-            end
-        end
-    end
+    -- Shared healing (Grommash's brief, 15 Dec): the heal decision -- our flag
+    -- carrier and every other patient -- comes from healing.lua's chooser, which
+    -- ranks patients by need, projected health and the carrier's patient weight.
+    -- This sits where the old carrier-heal rule sat: right after emergency
+    -- self-defense, ahead of the close/control/shield/chase/buff rules. A flag
+    -- carrier body never reaches here (the carrying path above returns first),
+    -- so carriers keep walking home without stopping to heal.
+    local heal = healing_choose(enc, p, t, carriers, d, now)
+    if heal then return heal end
 
     -- 2. Close: the nearest enemy inside close range. A spell marked "self" in
     -- closeSpellTarget goes on this body; every other listed spell goes on that
@@ -668,18 +748,23 @@ local function match(context, frame, d, enc, bg, now, p, t)
     -- combat or not (live 13 Dec: carriers stood still in every brawl).
     local nearest
     if not carrying then
-        local heal = choose_class_action(enc, me, p, t, carriers, d, now) or choose_heal(enc, me, p, t)
-        if heal then return cast(heal.spell, heal.guid, heal.phase or (heal.focused and heal.focused > 0 and "healing_focused_ally" or "healing_ally")) end
+        local heal = choose_class_action(enc, me, p, t, carriers, d, now)
+        if heal then return cast(heal.spell, heal.guid, heal.phase) end
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers, t)
         -- A melee body starts its auto-attack before spending abilities.
         local swinging = melee_state(context, d, now, p)
+        -- A healer holds new damage presses while a patient is under this
+        -- match's offense-hold threshold or losing health fast -- healing.lua's
+        -- triage over the observation healing_choose just consumed.
+        local hold = healing and type(p.healSpells) == "table" and #p.healSpells > 0
+            and healing.offense_hold(num(now, 0) * 1000) or nil
         -- A melee body starts its swing first. Once it has pressed the start
         -- and the realm has not confirmed it, it uses its abilities on an enemy
         -- in melee reach anyway: the ability itself starts the swing, and waiting
         -- for the confirmation left it idle beside the enemy (live 14 Dec).
         local pressedStart = d.meleeAt ~= nil and enemy ~= nil and enemy.distance <= num(p.meleeYards, 4)
-        if enemy and not flagNear and (p.melee ~= true or swinging or pressedStart) then
+        if enemy and not flagNear and not hold and (p.melee ~= true or swinging or pressedStart) then
             return cast(enemy.spell, enemy.guid, enemy.carrier and "attacking_flag_carrier" or "attacking_enemy")
         end
     end
