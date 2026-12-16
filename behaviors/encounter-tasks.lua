@@ -2341,14 +2341,16 @@ local function flat(a,b) return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2) end
 -- plan sends a body on. The straight way from..to, sampled every
 -- way_step_yards, stays outside radius (aggro_base+aggro_margin by default)
 -- of every unengaged hostile at its current position, other patrols
--- included, except those in skip. Returns true, or false and the blocker.
+-- included, except those in skip. A body already standing inside a radius
+-- may walk on, but never closer to that creature than where it starts.
+-- Returns true, or false and the blocker.
 local function way_clear(obs,from,to,skip,radius)
     local T=M.plan_tuning
     local r=radius or (T.aggro_base or 20)+(T.aggro_margin or 3)
     local danger={}
     for g,o in pairs(obs.targets or {}) do
         local op=not (skip and skip[g]) and alive(o) and o.engaged~=true and o.factionTemplateHostileToSelf==true and position(o,obs.mapId)
-        if op then danger[#danger+1]={g=g,p=op} end
+        if op then danger[#danger+1]={g=g,p=op,r2=math.min(r*r,(op.x-from.x)^2+(op.y-from.y)^2-1)} end
     end
     local d=flat(from,to);local step=T.way_step_yards or 3
     local n=math.max(1,math.ceil(d/step))
@@ -2356,7 +2358,7 @@ local function way_clear(obs,from,to,skip,radius)
         local f=k/n
         local q={x=from.x+(to.x-from.x)*f,y=from.y+(to.y-from.y)*f,z=from.z+(to.z-from.z)*f}
         for _,a in ipairs(danger) do
-            if (a.p.x-q.x)^2+(a.p.y-q.y)^2<r*r and math.abs(a.p.z-q.z)<=10 then return false,a.g end
+            if (a.p.x-q.x)^2+(a.p.y-q.y)^2<a.r2 and math.abs(a.p.z-q.z)<=10 then return false,a.g end
         end
     end
     return true
