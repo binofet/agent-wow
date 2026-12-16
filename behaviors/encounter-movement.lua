@@ -388,7 +388,10 @@ function M.anchor_step(obs,sequence,anchor,ownHold,opts)
         ownHold.sessionId==obs.sessionId and ownHold.selfGuid==obs.selfGuid and ownHold.visitId==obs.visitId and ownHold.mapId==obs.mapId and
         not ownHold.operation and not ownHold.uncertain and not ownHold.released and type(nav.movementOwner)=="table" and
         nav.movementOwner.active==true and nav.movementOwner.owner==ownHold.owner
-    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or self.positionInferred==true or
+    -- opts.inferredPose: a re-witnessing step may start from an inferred own
+    -- pose (a settled realm spline); its written pose is the new witness.
+    if not self or self.present~=true or self.aliveKnown~=true or self.alive~=true or self.positionKnown~=true or
+       self.positionInferred==true and opts.inferredPose~=true or
        self.mapKnown~=true or (self.mapId or 0)~=(obs.mapId or 0) or self.movementKnown~=true or
        self.moving==true and not (opts.frozenMovingMs and (tonumber(self.positionAgeMs) or 0)>=opts.frozenMovingMs) or
        nav.bodyMovementSupported~=true or nav.creatureClearancesSupported~=true or nav.motionUnconfirmed==true or
