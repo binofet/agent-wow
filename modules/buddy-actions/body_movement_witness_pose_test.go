@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
 	modcb "github.com/agent-wow/agent-wow/pkg/modules/callback"
 	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/movementinfo"
@@ -21,10 +22,10 @@ import (
 // one zero-distance heartbeat at that pose; the encounter observation then
 // reports the written pose, and the press reports its real outcome.
 func TestWitnessPoseWritesOneHeartbeatAtTheInferredPose(t *testing.T) {
-	for _, tc := range []string{"written", "moving", "not_dispatched", "invalid"} {
+	for _, tc := range []string{"written", "moving", "not_dispatched", "invalid", "knockback_ack", "unknown_source", "spline_active", "passenger"} {
 		t.Run(tc, func(t *testing.T) {
 			s, f, _, ctx, _ := targetMovementFixture(t)
-			f.world.Self.PositionInferred = true
+			f.world.Self.PositionInferred, f.world.Self.PositionInference = true, "realm_spline_destination"
 			at := playerPosition(f.world.Self)
 			r := &actionsv1.BodyMovementRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, VisitId: 1, SequenceId: 9, WitnessPose: true}
 			switch tc {
@@ -36,6 +37,14 @@ func TestWitnessPoseWritesOneHeartbeatAtTheInferredPose(t *testing.T) {
 				}
 			case "invalid":
 				r.DurationMs = 100
+			case "knockback_ack":
+				f.world.Self.PositionInference = "knockback_ack"
+			case "unknown_source":
+				f.world.Self.PositionInference = ""
+			case "spline_active":
+				f.world.SelfMotionAuthority = &worldv1.OwnMotionAuthority{TransportScope: &modv1.TransportScope{SplineActive: true}}
+			case "passenger":
+				f.world.Self.MovementFlags = 0x200
 			}
 			before := len(f.packets)
 			out, err := s.MoveBody(ctx, r)
@@ -45,7 +54,7 @@ func TestWitnessPoseWritesOneHeartbeatAtTheInferredPose(t *testing.T) {
 				}
 				return
 			}
-			if tc == "moving" && status.Code(err) == codes.FailedPrecondition {
+			if (tc == "moving" || tc == "passenger" || tc == "spline_active") && status.Code(err) == codes.FailedPrecondition {
 				// The ordinary admission refuses a body with incompatible flags.
 				if len(f.packets) != before {
 					t.Fatal("refused press wrote a packet")
@@ -77,6 +86,12 @@ func TestWitnessPoseWritesOneHeartbeatAtTheInferredPose(t *testing.T) {
 			case "moving":
 				if v.GetPhase() != "witness_pose_refused" || v.GetDetail() != "body_moving" || len(f.packets) != before {
 					t.Fatalf("want a refused press for a moving body: %+v", v)
+				}
+			case "knockback_ack", "unknown_source", "spline_active", "passenger":
+				want := map[string]string{"knockback_ack": "pose_not_realm_supplied:knockback_ack", "unknown_source": "pose_not_realm_supplied",
+					"spline_active": "realm_spline_active", "passenger": "body_on_transport"}[tc]
+				if v.GetPhase() != "witness_pose_refused" || v.GetDetail() != want || len(f.packets) != before || v.GetTransportWritten() {
+					t.Fatalf("want refused %q with no packet: %+v packets=%d", want, v, len(f.packets)-before)
 				}
 			case "not_dispatched":
 				if v.GetPhase() != "witness_pose_refused" || v.GetDetail() == "" || v.GetTransportWritten() {

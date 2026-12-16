@@ -623,3 +623,97 @@ func TestPoseLadderStopsRelogAfterThreeAndAWitnessResets(t *testing.T) {
 		t.Fatalf("want the relog count reset and the fault history kept: %+v", idle)
 	}
 }
+
+// Grommash, review of 923: an UNKNOWN witness press is never followed by an
+// automatic second press for the same position revision, and its retained
+// UNKNOWN row does not hold the body: no witness task waits behind it. A new
+// revision may be pressed (a new operation), and a press known to be refused
+// is pressed again after 20 observations.
+func TestWitnessPressNeverRepeatsAnUnknownAndNeverHolds(t *testing.T) {
+	for _, outcome := range []behavior.ActionOutcome{behavior.ActionUnknown, behavior.ActionNotDispatched} {
+		t.Run(string(outcome), func(t *testing.T) {
+			p, o := regainFloorPolicy(t)
+			self := o.Players["4"]
+			self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+			d := p.decide(observeSparseEncounter(t, p, o))
+			if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+				t.Fatalf("want the proactive press: %+v", d.Output)
+			}
+			id, err := p.host.ReserveAction(d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: outcome,
+				Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "phase": "witness_pose_refused", "transport_written": false}}}); err != nil {
+				t.Fatal(err)
+			}
+			presses := 0
+			for tick := 0; tick < 25; tick++ {
+				d = p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a != nil && a["witnessPose"] == true {
+					presses++
+					settleRangedBody(t, p, d, behavior.ActionNotDispatched)
+				}
+				if tick == 24 && outcome == behavior.ActionUnknown {
+					if task, _ := d.Output["task"].(map[string]any); task != nil && task["kind"] == "regain_floor" && task["phase"] != "complete" {
+						t.Fatalf("a witness task holds the body behind an UNKNOWN: %+v", task)
+					}
+				}
+			}
+			switch outcome {
+			case behavior.ActionUnknown:
+				if presses != 0 {
+					t.Fatalf("an UNKNOWN press was pressed again %d times for the same revision", presses)
+				}
+				// A new revision is a new operation, not a replay; the
+				// retained UNKNOWN row does not block it.
+				self.PositionRevision++
+				d = p.decide(observeSparseEncounter(t, p, o))
+				if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+					t.Fatalf("a new revision was not pressed behind the retained UNKNOWN: %+v", d.Output)
+				}
+			default:
+				if presses != 1 {
+					t.Fatalf("a refused press should be pressed again once after 20 observations: %d", presses)
+				}
+			}
+		})
+	}
+}
+
+// Grommash, review of 923: the witness stage waits for the host's active
+// ledger (pending_active), not the retained rows, and that wait is bounded:
+// with another operation still in flight the task ends
+// witness_waiting_on_pending after 20 observations instead of holding.
+func TestWitnessPressWaitOnTheHostIsBounded(t *testing.T) {
+	p, o := regainFloorPolicy(t)
+	self := o.Players["4"]
+	self.PositionInferred, self.MovementKnown, self.Moving = true, true, false
+	d := p.decide(observeSparseEncounter(t, p, o))
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["witnessPose"] != true {
+		t.Fatalf("want the proactive press: %+v", d.Output)
+	}
+	id, err := p.host.ReserveAction(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Transport accepted, still in flight at the host.
+	if _, err := p.host.Enqueue(behavior.Event{Kind: "action_result", Receipt: &behavior.ActionReceipt{SessionID: fallbackSession, ActionID: id, Outcome: behavior.ActionTransportAccepted,
+		Payload: map[string]any{"capability": "move_body", "policy_request_id": d.Output["actionRequestId"], "phase": "witness_pose_written", "transport_written": true}}}); err != nil {
+		t.Fatal(err)
+	}
+	self.PositionRevision++
+	ended := false
+	for tick := 0; tick < 30; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			t.Fatalf("pressed while the host still has an operation in flight: %+v", a)
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil && task["phase"] == "complete" && task["reason"] == "witness_waiting_on_pending" {
+			ended = true
+		}
+	}
+	if !ended {
+		t.Fatal("the witness task never ended witness_waiting_on_pending")
+	}
+}

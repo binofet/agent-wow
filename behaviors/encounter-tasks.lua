@@ -80,6 +80,16 @@ local function witness_anchor(o,sequence)
     if ranged_anchor(p) then return p end
 end
 local function finish(task,reason) task.finishing=task.finishing or reason end
+-- Nothing in flight at the host. pending_active counts reserved and accepted
+-- actions; retained UNKNOWN history stays listed in frame.pending for good
+-- (907), so counting frame.pending would wait forever behind it. An older
+-- host without pending_active is read conservatively.
+local function host_ledger_idle(frame)
+    if type(frame)~="table" then return false end
+    if frame.pending_active~=nil then return tostring(frame.pending_active)=="0" end
+    return type(frame.pending)=="table" and next(frame.pending)==nil and
+        tostring(frame.pending_total or "0")=="0" and frame.pending_truncated~=true
+end
 local pose_escalate -- never-stop ladder for an unwitnessed own pose, defined before on_event
 local plan_request,plan_receipt -- leader pull plan, defined with the plan below
 -- The authored slot stays fixed across the exploration release and the fresh
@@ -281,8 +291,15 @@ local function floor_event(task,event)
     local p=r.payload or {}
     if p.policy_request_id~=op.id or p.capability~=op.capability then return end
     task.floorReceipt=r
-    if r.outcome=="unknown" or p.reconciliationRequired==true then task.floorUnknown=true;return end
+    if op.witness and type(state.witnessTry)=="table" and state.witnessTry.taskId==task.id then
+        state.witnessTry.outcome=(r.outcome=="unknown" or p.reconciliationRequired==true) and "unknown" or
+            (r.outcome~="not_dispatched" and r.outcome~="failed" and p.transport_written==true) and "written" or "refused"
+    end
+    -- An UNKNOWN stays in the host's retained ledger (custody, never
+    -- replayed); the task itself ends floor_outcome_unknown instead of
+    -- holding the body on a receipt that will never settle.
     task.floorPending=nil
+    if r.outcome=="unknown" or p.reconciliationRequired==true then task.floorUnknown=true;return end
     if op.witness then
         -- An older native client lacks the press; stop proposing it there.
         if p.grpc_message=="installed body input lacks witness_pose" then state.witnessUnsupported=true end
@@ -824,11 +841,16 @@ function M.on_event(event)
             nav.bodyMovementSupported==true and not state.witnessUnsupported and me.positionRevision
         local seq=tonumber(event.sequence) or 0
         local last=state.witnessTry
+        -- Grommash, review of 923: never an automatic second press after an
+        -- UNKNOWN (or a written press) for the same revision; only a press
+        -- known to be refused, or one that never reached the host, is
+        -- pressed again, after 20 observations.
+        local again=type(last)=="table" and (last.outcome=="refused" or last.outcome==nil and last.ended) and seq-(tonumber(last.sequence) or 0)>=20
         if wr and not state.current and not state.next and
-           (type(last)~="table" or last.revision~=wr or last.sessionId~=o.sessionId or seq-(tonumber(last.sequence) or 0)>=20) then
+           (type(last)~="table" or last.revision~=wr or last.sessionId~=o.sessionId or again) then
             state.poseSerial=(number(state.poseSerial) and state.poseSerial or 0)+1
             local wid="witness"..state.poseSerial
-            state.witnessTry={revision=wr,sessionId=o.sessionId,sequence=seq}
+            state.witnessTry={revision=wr,sessionId=o.sessionId,sequence=seq,taskId=wid}
             M.on_event({kind="command",value={task="regain_floor",id=wid,witness=true}})
         end
         state.observed.partySafe=relog_party_safe(o) or nil
@@ -1571,6 +1593,8 @@ local function floor_step(task,obs,sequence,frame,can_act)
         pop(task,{id=task.id,kind=task.kind,phase="complete",reason=task.finishing,steps=task.floorSteps,target=task.floorTarget})
         local after=task.after
         local why=task.finishing
+        local wt=state.witnessTry
+        if type(wt)=="table" and wt.taskId==task.id then wt.ended=true end
         local climb=task.unstick and why~="body_or_visit_changed" and why~="dead" and why~="canceled" and why~="relog_requested" and why~="floor_outcome_unknown"
         if type(after)=="table" and (why=="on_floor" and (task.floorSteps or 0)>0 or climb) and not state.next then
             M.on_event({kind="command",value=after})
@@ -1627,7 +1651,19 @@ local function floor_step(task,obs,sequence,frame,can_act)
         task.floorStage="survey"
         end
     end
-    if not can_act or type(frame.pending)~="table" or #frame.pending~=0 then return view end
+    if not can_act or not host_ledger_idle(frame) then
+        -- Grommash, review of 923: a held unstick or witness task never waits
+        -- forever on the host; after 20 observations it ends and the ladder
+        -- climbs.
+        if (task.unstick or task.floorStage=="witness") and sequence~=task.ledgerWaitSequence then
+            task.ledgerWaitSequence=sequence;task.ledgerWaits=(task.ledgerWaits or 0)+1
+            if task.ledgerWaits>=M.tuning.unstick_evidence_waits then
+                finish(task,task.floorStage=="witness" and "witness_waiting_on_pending" or "floor_waiting_on_pending")
+            end
+        end
+        return view
+    end
+    task.ledgerWaits=nil
     local a
     if task.floorStage=="witness" then
         a=encounter_movement.witness_press(obs,sequence)

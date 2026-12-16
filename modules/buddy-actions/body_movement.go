@@ -101,7 +101,7 @@ func (s *Service) moveBody(ctx context.Context, r *actionsv1.BodyMovementRequest
 		return s.stateLocked(), nil
 	}
 	if r.WitnessPose {
-		return s.witnessPoseLocked(ctx, r, w), nil
+		return s.witnessPoseLocked(ctx, r, w, passenger), nil
 	}
 	speed := pace.run
 	if backpedal {
@@ -627,11 +627,33 @@ func bodyMovementPacket(guid uint64, clock uint32, p position, passive uint32, e
 // (a settled self spline) is witnessed only by a pose this client wrote
 // against the same position revision. Lua presses it; the outcome is factual:
 // witness_pose_written, or witness_pose_refused with the reason.
-func (s *Service) witnessPoseLocked(ctx context.Context, r *actionsv1.BodyMovementRequest, w *worldv1.SnapshotResponse) *actionsv1.State {
+//
+// AzerothCore adopts a plain heartbeat's position with no correction
+// (HandleMoverRelocation -> UpdatePosition) and silently drops client
+// movement while the player's own move spline is not finalized. So the press
+// writes only a pose the realm itself supplied: a received or already written
+// pose, or an inferred one that is a finished realm spline's own end point.
+// A dead-reckoned or acknowledged estimate (knockback_ack), an active realm
+// spline, and a transport passenger are refused.
+func (s *Service) witnessPoseLocked(ctx context.Context, r *actionsv1.BodyMovementRequest, w *worldv1.SnapshotResponse, passenger bool) *actionsv1.State {
 	view := &actionsv1.BodyMovementState{SequenceId: r.SequenceId, VisitId: r.VisitId, Phase: "witness_pose_refused"}
 	s.state.BodyMovement = view
-	if w.GetSelf().GetMovementFlags()&0xff != 0 || s.state.Moving {
+	self := w.GetSelf()
+	source := self.GetPositionInference()
+	switch {
+	case passenger || self.GetMovementFlags()&0x200 != 0:
+		view.Detail = "body_on_transport"
+	case self.GetMovementFlags()&0xff != 0 || s.state.Moving:
 		view.Detail = "body_moving"
+	case w.GetSelfMotionAuthority().GetTransportScope().GetSplineActive():
+		view.Detail = "realm_spline_active"
+	case self.GetPositionInferred() && source != "realm_spline_destination" && source != "realm_taxi_destination":
+		view.Detail = "pose_not_realm_supplied"
+		if source != "" {
+			view.Detail += ":" + source
+		}
+	}
+	if view.Detail != "" {
 		return s.stateLocked()
 	}
 	s.state.Reason = ""
