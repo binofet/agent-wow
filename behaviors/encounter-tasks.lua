@@ -1925,7 +1925,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,home_progress_yards=2,timeout_skip_ms=120000,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,home_progress_yards=2,explore_when_empty=true,explore_yards=60,explore_directions=12,explore_max=12,timeout_skip_ms=120000,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2208,6 +2208,38 @@ local function remember_anchor(plan,q)
         list=kept
     end
     plan.anchors=list
+    -- Every anchor reached on this visit, across plans: where the party has
+    -- already been, for exploring when nothing is observed.
+    local seen=type(state.explored)=="table" and state.explored.visitId==plan.visitId and state.explored.mapId==plan.mapId and state.explored or
+        {visitId=plan.visitId,mapId=plan.mapId,points={}}
+    seen.points[#seen.points+1]={x=q.x,y=q.y,z=q.z}
+    if #seen.points>64 then local kept={};for i=#seen.points-63,#seen.points do kept[#kept+1]=seen.points[i] end;seen.points=kept end
+    state.explored=seen
+end
+-- Joel, 15 Dec: companions never stop. With nothing observed to pull or
+-- advance toward, the clear explores: a point explore_yards away on the
+-- anchor's floor, in the direction farthest from everywhere the party has
+-- been on this visit. A goal the route planner refuses is not tried again.
+local function explore_goal(plan,obs)
+    local T=M.plan_tuning;local a=plan.anchor
+    if not a or (plan.explores or 0)>=(T.explore_max or 12) then return end
+    local been={{x=a.x,y=a.y}}
+    local seen=type(state.explored)=="table" and state.explored.visitId==plan.visitId and state.explored.mapId==plan.mapId and state.explored.points or {}
+    for _,q in ipairs(seen) do been[#been+1]=q end
+    for _,q in ipairs(plan.anchors or {}) do been[#been+1]=q end
+    local best,score
+    for k=0,(T.explore_directions or 12)-1 do
+        local ang=6.283185307179586*k/(T.explore_directions or 12)
+        local q={x=a.x+math.cos(ang)*(T.explore_yards or 60),y=a.y+math.sin(ang)*(T.explore_yards or 60),z=a.z}
+        local tried=false
+        for _,t in ipairs(plan.exploreTried or {}) do if flat(t,q)<10 then tried=true;break end end
+        if not tried then
+            local d
+            for _,b in ipairs(been) do local e=flat(b,q);if not d or e<d then d=e end end
+            if not score or d>score then best,score=q,d end
+        end
+    end
+    return best
 end
 -- The nearest anchor this plan's party already reached (or its start) that is
 -- outside every observed patrol zone and not a blocked anchor.
@@ -3215,7 +3247,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp,other,group=plan_frontier(plan,obs)
-            if not toward then plan_end(plan,"nothing_left_to_advance_toward");return end
+            if not toward then
+                local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
+                if not goal then plan_end(plan,"nothing_left_to_advance_toward");return end
+                plan.explores=(plan.explores or 0)+1
+                plan.exploreTried=plan.exploreTried or {}
+                plan.exploreTried[#plan.exploreTried+1]=goal
+                toward="explore:"..plan.explores;tp=goal;other=false;group=nil
+                plan_note(plan,{event="explore",towards=toward,goal=goal})
+            end
             -- Read the body's current position first: a route leg binds to
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}

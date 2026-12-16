@@ -167,7 +167,7 @@ func TestLeaderPlanPullsTheFrontierWhoseRangeBlocksTheRoute(t *testing.T) {
 // No route point clears an observed creature that cannot be pulled: skip the
 // frontier, and end when nothing is left.
 func TestLeaderPlanEndsWhenNoRouteIsClear(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p, o := noExplorePolicy(t), leaderPlanObservation()
 	o.Targets[fallbackGUID(fallbackNPC)].X = 110
 	o.Players["3"].X = 12
 	wall := uint64(0xf130002c37000002)
@@ -294,7 +294,7 @@ func TestLeaderPlanAdvanceTowardAnotherFloorRunsPastAFarRamp(t *testing.T) {
 // for two hours without a pull. An advance toward another floor that ends on
 // this one keeps that target out of the frontier.
 func TestLeaderPlanAdvanceThatStaysOnThisFloorKeepsTheOtherFloorSkipped(t *testing.T) {
-	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p, o := noExplorePolicy(t), leaderPlanObservation()
 	npc := o.Targets[fallbackGUID(fallbackNPC)]
 	npc.X, npc.Z = 110, 42 // 32 yd above the anchor's floor
 	o.Players["3"].X = 12
@@ -441,4 +441,45 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 	if plan["phase"] != "advancing_anchor" || to == nil || to["z"].(float64) > -2.6 {
 		t.Fatalf("want an advance down to the middle floor or below: %+v", plan)
 	}
+}
+
+// Joel, 15 Dec: companions never stop. DMW 16 Dec 04:00, 04:50-04:58: with no
+// hostile in view every plan ended nothing_left_to_advance_toward and the
+// party stood still. A clear with nothing observed explores: it advances
+// toward a point away from where it has been.
+func TestLeaderPlanExploresWhenNothingIsObserved(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	delete(o.Targets, fallbackGUID(fallbackNPC))
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	got, err := p.host.Decide(context.Background(), map[string]any{"kind": "encounter", "observationSequence": observeSparseEncounter(t, p, o)})
+	if err != nil {
+		st := p.host.Status()
+		t.Fatalf("%v %q %+v", err, st.Fault, st.LastExecutionFault)
+	}
+	d := got
+	plan := planOf(t, d.Output)
+	if plan["stage"] == "end" || plan["result"] != nil || !planHistoryHas(plan, "explore", "") {
+		t.Fatalf("want an explore advance, not the end: %+v", plan)
+	}
+	if a, _ := d.Output["action"].(map[string]any); a == nil || a["capability"] != "instance_entry_status" {
+		t.Fatalf("want the explore advance to read its start: %+v", d.Output)
+	}
+}
+
+// noExplorePolicy is the ranged route policy with explore_when_empty off: the
+// plan ends when nothing is left to pull or advance toward, as before.
+func noExplorePolicy(t *testing.T) *fallbackPolicyTest {
+	t.Helper()
+	src := rangedRouteSource(t, "")
+	if !strings.Contains(src, "explore_when_empty=true") {
+		t.Fatal("explore_when_empty tuning missing")
+	}
+	host, err := behavior.NewSession(context.Background(), fallbackSession, strings.Replace(src, "explore_when_empty=true", "explore_when_empty=false", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	return &fallbackPolicyTest{t: t, host: host}
 }
