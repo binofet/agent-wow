@@ -2329,7 +2329,8 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
         {entry=11480,mapId=429}, -- Dire Maul West pylon guard: Arcane Aberration
         {entry=11483,mapId=429}, -- Dire Maul West pylon guard: Mana Remnant
     },
-    frontier_prefer_objectives=true,frontier_pull_blockers=true,patrol_pass_wait_ms=30000}
+    frontier_prefer_objectives=true,frontier_pull_blockers=true,patrol_pass_wait_ms=30000,
+    boss_wait_idle_ms=45000,boss_wait_min_ms=10000,boss_idle_cut_ms=120000}
 -- Boss entries a clear_area body pulls instead of shooting from a firing
 -- point, with the yards short of the boss the tank walks to after its forced
 -- engage order. Registered boss_scripts (encounter-commands) come first.
@@ -2470,7 +2471,8 @@ local function plan_end(plan,reason)
     if parent and parent~=plan and parent.sub==plan then
         parent.sub=nil
         parent.subResult={id=plan.id,kind=plan.kind,reason=reason,entry=plan.entry,script=plan.script,
-            targetGuid=plan.bossGuid or plan.targetGuid or plan.current and plan.current.targetGuid,patrolDue=plan.patrolDue}
+            targetGuid=plan.bossGuid or plan.targetGuid or plan.current and plan.current.targetGuid,patrolDue=plan.patrolDue,
+            wayBlocker=plan.wayBlocker}
         return
     end
     -- A parent that ends first never leaves its step's orders behind.
@@ -2569,6 +2571,15 @@ local function choose_target(plan,obs)
         if npc and npc.present==true and npc.aliveKnown==true and npc.alive==false then return nil,"target_dead" end
         if not alive(npc) or not position(npc,obs.mapId) then return nil,"target_not_observed" end
         return plan.targetGuid
+    end
+    -- Khadgar, 16 Dec: an unsafe way is a different action, not a wait. A
+    -- pack a refused walk named (boss_way_blocked, intercept_no_safe_way) is
+    -- pulled from this anchor first; then the way is open.
+    if plan.wayBlocker then
+        local g=plan.wayBlocker;local npc=(obs.targets or {})[g]
+        if alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
+           npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) then return g end
+        plan.wayBlocker=nil
     end
     local best,bestd
     -- Joel, DMW 15 Dec: patrols first. A live patroller whose observed loop
@@ -3053,6 +3064,9 @@ local function boss_step_for(plan,obs,g,why)
         end
     end
     if (tries[g] or 0)>=T.boss_step_attempts then return end
+    local cut=type(state.bossIdleCut)=="table" and state.bossIdleCut[g]
+    local cnow=state.clockMs
+    if number(cut) and number(cnow) and cnow-cut<(T.boss_idle_cut_ms or 120000) then return end
     local reg=M.boss_steps[entry]
     if type(reg)=="table" and (reg.mapId==nil or reg.mapId==obs.mapId) then
         return {kind="boss_pull",entry=entry,targetGuid=g,key=g,
@@ -3253,11 +3267,31 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
     -- A boss step runs as this plan's child (push/await/pop): step it while it
     -- lasts, then read its own result and resume clearing.
-    if plan.sub then
-        local r=plan_step(plan.sub,obs,frame,sequence,in_combat,can_act)
+    -- Khadgar, DMW 16 Dec 11:55-12:04 and 12:07-12:16: a body pull's step
+    -- waited out of combat for minutes (its own waits: party ready, patrol
+    -- point, patrol to pass) while the parent's never-stop ladder could not
+    -- run. A step still waiting to engage once the plan has been idle
+    -- boss_wait_idle_ms (and the step boss_wait_min_ms) ends; its target is
+    -- not stepped again for boss_idle_cut_ms, and the ladder acts.
+    local sb=plan.sub
+    if sb and sb.stage=="boss_wait" and not sb.meet and not in_combat and not party_down_or_fighting(obs) and
+       number(now) and number(plan.idleSince) and now-plan.idleSince>=(T.boss_wait_idle_ms or 45000) then
+        sb.waitSince=sb.waitSince or now
+        if now-sb.waitSince>=(T.boss_wait_min_ms or 10000) then
+            state.bossIdleCut=type(state.bossIdleCut)=="table" and state.bossIdleCut or {}
+            if sb.bossGuid then state.bossIdleCut[sb.bossGuid]=now end
+            plan_note(plan,{event="boss_wait_cut",id=sb.id,targetGuid=sb.bossGuid,phase=sb.phase,unready=sb.unready,idleMs=now-plan.idleSince})
+            boss_step_release(sb,obs)
+            plan_end(sb,"boss_wait_idle")
+        end
+    end
+    if plan.sub or plan.subResult then
         if plan.sub then
-            if r and r.status then r.status.plan=plan_status(plan) end
-            return r
+            local r=plan_step(plan.sub,obs,frame,sequence,in_combat,can_act)
+            if plan.sub then
+                if r and r.status then r.status.plan=plan_status(plan) end
+                return r
+            end
         end
         local res=plan.subResult or {};plan.subResult=nil
         if res.targetGuid and res.targetGuid==plan.pullFirst and res.reason~="patrol_never_passes" then
@@ -3274,6 +3308,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if res.reason=="patrol_never_passes" then
             plan_note(plan,{event="pull_patrol_first",targetGuid=res.patrolDue,blockedTarget=res.targetGuid})
             if guid(res.patrolDue) then plan.pullFirst=res.patrolDue end
+        end
+        if guid(res.wayBlocker) then
+            plan.wayBlocker=res.wayBlocker
+            plan_note(plan,{event="way_blocker_first",targetGuid=res.wayBlocker,blockedTarget=res.targetGuid,reason=res.reason})
         end
         local npc=res.targetGuid and (obs.targets or {})[res.targetGuid]
         local dead=npc and npc.present==true and npc.aliveKnown==true and npc.alive==false
@@ -3588,6 +3626,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                     if not aim then
                         state.interceptMiss=type(state.interceptMiss)=="table" and state.interceptMiss or {}
                         state.interceptMiss[boss]=now
+                        if p and q then
+                            local _,b=way_clear(obs,p,q,{[boss]=true},plan.meetAvoidYards)
+                            plan.wayBlocker=b
+                        end
                         plan_note(plan,{event="intercept_no_safe_way",targetGuid=boss});plan_end(plan,"intercept_no_safe_way");return
                     end
                     -- Already standing there: wait for the patrol, no walk.
@@ -3676,6 +3718,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local ok,blocker=way_clear(obs,p,{x=p.x+(bp0.x-p.x)*f,y=p.y+(bp0.y-p.y)*f,z=bp0.z},skip)
                 if not ok then
                     plan_note(plan,{event="boss_way_blocked",targetGuid=boss,blockerGuid=blocker})
+                    plan.wayBlocker=blocker
                     return finish_with("boss_way_blocked","abort")
                 end
             end
