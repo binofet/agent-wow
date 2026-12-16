@@ -442,3 +442,107 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 		t.Fatalf("want an advance down to the middle floor or below: %+v", plan)
 	}
 }
+
+// DMW 16 Dec 12:49-12:58: after a relog the new plan's anchor was the tank's
+// spot, a floor below the party, which could not route to it. With no
+// earlier anchor to go back to, the plan waited for them until a relog, and
+// then again. After straggler_ms the anchor moves to the straggler and the
+// tank walks there.
+func TestLeaderPlanRegroupsOnAStragglerWithNoEarlierAnchor(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "straggler_ms=45000", "straggler_ms=1", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Players["3"].X, o.Players["3"].Y = 120, 10 // the healer 110 yd away, out of the anchor's reach
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rg", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	var pl map[string]any
+	moved := false
+	for i := 0; i < 8 && !moved; i++ {
+		time.Sleep(2 * time.Millisecond)
+		pl = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		a, _ := pl["anchor"].(map[string]any)
+		moved = planHistoryHas(pl, "straggler_regroup", "") && a != nil && a["x"].(float64) > 100
+	}
+	if !moved {
+		t.Fatalf("want the anchor moved to the straggler: %+v", pl)
+	}
+	// The ordinary walk home then takes the tank there.
+	walked := false
+	for i := 0; i < 4 && !walked; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		task, _ := d.Output["task"].(map[string]any)
+		walked = fmt.Sprint(task["phase"]) == "returning_to_anchor" || strings.Contains(fmt.Sprint(d.Output["action"]), "120")
+	}
+	if !walked {
+		t.Fatalf("want the tank walking to the regrouped anchor")
+	}
+}
+
+// Khadgar, DMW 16 Dec 12:42-12:48: one target cycled for six minutes (no
+// shot, body pull ended without a fight). bossTries decays whenever any
+// creature is seen dying, so its two-try limit never held. The second failed
+// body pull step on a target in this plan skips it.
+func TestClearAreaSkipsATargetAfterTwoFailedCycles(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "cyc", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	// A protected (crowd-controlled) pack beside the way: every body pull is
+	// refused at it, and it cannot be pulled first.
+	const pack = 0xf130002cca000777
+	addFallbackTarget(o, pack, 0, 1000)
+	q := o.Targets[fallbackGUID(pack)]
+	q.FactionTemplateHostileToSelf = proto.Bool(true)
+	q.LevelKnown, q.Level = true, proto.Uint32(60)
+	q.X, q.Y, q.Z = 40, 22, boss.Z
+	q.Protected = true
+	// A creature far off that dies between cycles (progress elsewhere).
+	const critter = 0xf130002cca000999
+	addFallbackTarget(o, critter, 0, 1000)
+	c := o.Targets[fallbackGUID(critter)]
+	c.X, c.Y = 200, 200
+	starts, all := 0, ""
+	for i := 0; i < 80 && !strings.Contains(all, "event:target_cycle_skipped"); i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark":
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "ground_layers":
+			settleSurvey(t, p, d, anchorFloor)
+		case a["capability"] == "line_of_sight":
+			settleSight(t, p, d, func(int) bool { return true })
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		pl, _ := task["plan"].(map[string]any)
+		if pl == nil {
+			break
+		}
+		hist, _ := pl["history"].([]any)
+		for _, h := range hist {
+			e, _ := h.(map[string]any)
+			s := fmt.Sprint(e)
+			if strings.Contains(all, s) {
+				continue
+			}
+			all += s
+			if e["event"] == "boss_step_started" && e["targetGuid"] == fallbackGUID(fallbackNPC) {
+				starts++
+			}
+			if e["event"] == "boss_step_ended" {
+				c.Alive = proto.Bool(c.Alive != nil && !*c.Alive) // seen alive, then seen dead: bossTries decays
+			}
+		}
+	}
+	if !strings.Contains(all, "event:target_cycle_skipped") || starts > 2 {
+		t.Fatalf("want the target skipped after its second failed cycle, got %d body pull steps: %s", starts, all[max(0, len(all)-2000):])
+	}
+}
