@@ -442,3 +442,57 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 		t.Fatalf("want an advance down to the middle floor or below: %+v", plan)
 	}
 }
+
+// Khadgar, DMW 16 Dec 13:33: a plan whose observed targets are all skipped
+// as unreachable goes back to the latest other anchor where the party
+// fought, once per plan.
+func TestClearAreaGoesBackToAFightAnchorWhenEveryTargetIsUnreachable(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "first", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	// The party fights at the first anchor (10,10,10).
+	me := o.Players[fallbackGUID(fallbackSelf)]
+	me.CombatKnown, me.InCombat = true, true
+	for i := 0; i < 3; i++ {
+		p.decide(observeSparseEncounter(t, p, o))
+	}
+	me.InCombat = false
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "first"})
+	p.decide(observeSparseEncounter(t, p, o))
+	// Later, 110 yd away beside a ledge: the only target has no firing point
+	// and cannot be body pulled.
+	for _, q := range o.Players {
+		q.X += 110
+		q.PositionRevision++
+	}
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.X, npc.Y = 165, 10 // 45 yd out: no shot from the anchor itself
+	npc.PositionRevision++
+	p.decide(observeSparseEncounter(t, p, o)) // witness the new stopped spot
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "second", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	var pl map[string]any
+	back := false
+	for i := 0; i < 30 && !back; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		switch {
+		case a == nil:
+		case a["capability"] == "send_party_message" || a["capability"] == "set_raid_mark":
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		case a["capability"] == "ground_layers":
+			settleSurvey(t, p, d, anchorFloor)
+		case a["capability"] == "line_of_sight":
+			settleSight(t, p, d, func(int) bool { return true }) // every column blocked
+		}
+		task, _ := d.Output["task"].(map[string]any)
+		if x, _ := task["plan"].(map[string]any); x != nil {
+			pl = x
+		}
+		back = planHistoryHas(pl, "anchor_back_to_fight", "")
+	}
+	a, _ := pl["anchor"].(map[string]any)
+	if !back || a == nil || a["x"].(float64) > 20 {
+		t.Fatalf("want the plan back at the anchor where the party fought: %+v", pl)
+	}
+}

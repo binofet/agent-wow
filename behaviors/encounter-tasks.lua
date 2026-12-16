@@ -3310,6 +3310,24 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     local self=(obs.players or {})[obs.selfGuid]
     local now=frame.clock and frame.clock.monotonicMs
     local function wait(phase) plan.phase=phase;return {status={id=plan.id,kind=plan.kind,phase=phase,plan=plan_status(plan)}} end
+    if in_combat or party_fighting(obs) then
+        -- Remember where the party fights (an anchor with pulls that worked),
+        -- across plans: an area whose targets all prove unreachable sends the
+        -- plan back to one of these (anchor_back_to_fight).
+        if plan.anchor and plan.mapId then
+            local list=type(state.fightAnchors)=="table" and state.fightAnchors or {}
+            local kept={}
+            for _,q in ipairs(list) do
+                if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and q.mapId==plan.mapId and q.visitId==obs.visitId and
+                   not near(q,plan.anchor,T.home_yards*2) then kept[#kept+1]=q end
+            end
+            kept[#kept+1]={mapId=plan.mapId,visitId=obs.visitId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+            while #kept>(T.fight_anchor_memory or 6) do
+                local k2={};for i=2,#kept do k2[#k2+1]=kept[i] end;kept=k2
+            end
+            state.fightAnchors=kept
+        end
+    end
     -- A boss step runs as this plan's child (push/await/pop): step it while it
     -- lasts, then read its own result and resume clearing.
     -- Khadgar, DMW 16 Dec 11:55-12:04 and 12:07-12:16: a body pull's step
@@ -4100,6 +4118,34 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local pboss=patrol_boss_near(plan,obs)
         if pboss then return push_boss_step(plan,obs,pboss,"patrol_path",frame,sequence,in_combat,can_act) end
         local target,reason=choose_target(plan,obs)
+        -- Khadgar, DMW 16 Dec 13:33: after a regroup the party stood beside a
+        -- ledge step; every pack near it proved unreachable (shot routes
+        -- 150 yd around, walks off the ground mesh) and was skipped, and no
+        -- fight came for 50 minutes. With hostiles still observed but every
+        -- one skipped, the plan goes back to the latest other anchor where
+        -- the party fought, once per plan, and judges its targets afresh.
+        if not target and reason=="no_observed_target_in_area" and not plan.anchorBack then
+            local skippedAlive=0
+            for g in pairs(plan.skipped or {}) do
+                if alive((obs.targets or {})[g]) then skippedAlive=skippedAlive+1 end
+            end
+            local list=type(state.fightAnchors)=="table" and state.fightAnchors or {}
+            local back
+            for i=#list,1,-1 do
+                local q=list[i]
+                if type(q)=="table" and number(q.x) and number(q.y) and number(q.z) and q.mapId==plan.mapId and q.visitId==obs.visitId and
+                   not near(q,plan.anchor,T.gather_yards) then back=q;break end
+            end
+            if skippedAlive>0 and back then
+                plan_note(plan,{event="anchor_back_to_fight",from=plan.anchor,to={x=back.x,y=back.y,z=back.z},skipped=skippedAlive})
+                plan.blockedAnchors=plan.blockedAnchors or {}
+                plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                plan.anchorBack=true
+                plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.advancedToward=nil
+                plan.skipped={};plan.timeoutSkips=nil;plan.cycleFails=nil;plan.attempts={}
+                return wait("returning_to_fight_anchor")
+            end
+        end
         local pw=plan.patrolWait
         if not target and pw and number(now) and now-pw.at<T.patrol_wait_retry_ms then return wait("waiting_for_blocking_patrol") end
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
