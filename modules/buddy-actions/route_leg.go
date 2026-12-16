@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -107,9 +108,27 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	if incomplete != nil {
 		guidance = "partial_corridor"
 	}
-	length, valid := validRouteLeg(path, from, goal, facts.adjusted())
-	if !valid {
-		return nil, status.Error(codes.FailedPrecondition, "route planner returned invalid physical leg")
+	relaxed := facts.adjusted()
+	var edge *routeEdge
+	var cut bool
+	if relaxed {
+		// A fallback leg is not held to the one-step rule; present only
+		// its walkable part, as segments Lua's route_leg check accepts.
+		path, edge, cut = walkableRoutePrefix(path)
+	}
+	if edge != nil || cut {
+		guidance = "partial_corridor"
+	}
+	var length float64
+	if edge != nil && (len(path) < 2 || distance(path[len(path)-1], from) <= 1) {
+		// The step is where the body stands: no walk to offer. Return the
+		// start alone with the step, so Lua can read its geometry.
+		path, length = []position{from}, 0
+	} else {
+		var valid bool
+		if length, valid = validRouteLeg(path, from, goal, relaxed); !valid {
+			return nil, status.Error(codes.FailedPrecondition, "route planner returned invalid physical leg")
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -125,14 +144,22 @@ func (s *Service) PlanRouteLeg(ctx context.Context, req *actionsv1.PlanRouteLegR
 	for n, p := range path {
 		planned[n] = &actionsv1.RouteLegPoint{X: p.x, Y: p.y, Z: p.z}
 	}
+	var unwalked *actionsv1.RouteLegEdge
+	if edge != nil {
+		unwalked = &actionsv1.RouteLegEdge{
+			From: &actionsv1.RouteLegPoint{X: edge.from.x, Y: edge.from.y, Z: edge.from.z},
+			To:   &actionsv1.RouteLegPoint{X: edge.to.x, Y: edge.to.y, Z: edge.to.z},
+			Rise: edge.rise, Run: edge.run,
+		}
+	}
 	return &actionsv1.RouteLeg{
 		SessionId: sid, SelfGuid: guid, MapId: mapID, Start: current,
 		// No revision/age is assigned to a planned geometry point.
 		Endpoint:   &actionsv1.ClientPosition{Known: true, MapKnown: true, MapId: mapID, X: end.x, Y: end.y, Z: end.z},
 		PathLength: float32(length), PointCount: uint32(len(path)),
-		GoalReached: incomplete == nil && distance(end, goal) <= 2, ServerPositionRevision: rawRevision,
+		GoalReached: incomplete == nil && edge == nil && !cut && distance(end, goal) <= 2, ServerPositionRevision: rawRevision,
 		GuidanceStatus: guidance,
-		PlannedPoints:  planned, VisitId: visit,
+		PlannedPoints:  planned, VisitId: visit, UnwalkedEdge: unwalked,
 	}, nil
 }
 
@@ -183,4 +210,53 @@ func validRouteLeg(path []position, start, goal position, adjusted ...bool) (flo
 	}
 	end := path[len(path)-1]
 	return length, length <= buddynav.LegMaxLength && !(distance(end, start) <= 1 && distance(goal, start) > 3)
+}
+
+// The walking contract a returned leg keeps (and Lua's route_leg check
+// enforces on every pair of points): segments of at most 2 yd, a rise of up
+// to a yard at any slope and more only along a slope of at most 50 degrees,
+// and a drop a body can walk off (MaxWalkOffDrop) or a slope as steep. A planner fallback may still verify a steeper lip (one it
+// expects a hop over); a leg never presents that as a walk.
+const (
+	routeWalkStep       = 2.0
+	routeWalkLip        = 1.0
+	routeWalkMaxGrade   = 1.19 // tan(50 degrees), as route_leg's slope rule
+	routeWalkMaxSegment = 256
+)
+
+type routeEdge struct {
+	from, to  position
+	rise, run float32
+}
+
+// walkableRoutePrefix returns the path up to its first unwalkable segment,
+// splitting longer walkable segments into equal pieces of at most 2 yd, and
+// that segment when there is one. Splitting adds points on the segment
+// itself: no new geometry is claimed. cut reports a walkable path that was
+// shortened to fit the point budget.
+func walkableRoutePrefix(path []position) (out []position, edge *routeEdge, cut bool) {
+	if len(path) == 0 {
+		return path, nil, false
+	}
+	out = []position{path[0]}
+	for i := 1; i < len(path); i++ {
+		a, b := path[i-1], path[i]
+		rise := b.z - a.z
+		run := float32(math.Hypot(float64(b.x-a.x), float64(b.y-a.y)))
+		steep := math.Abs(float64(rise)) > routeWalkMaxGrade*float64(run)
+		if steep && (rise > routeWalkLip || -rise > buddynav.MaxWalkOffDrop) {
+			return out, &routeEdge{from: a, to: b, rise: rise, run: run}, false
+		}
+		pieces := int(math.Ceil(distance(a, b) / routeWalkStep))
+		if len(out)+pieces > routeWalkMaxSegment {
+			// Too many points to present: keep the walkable prefix.
+			return out, nil, true
+		}
+		for n := 1; n < pieces; n++ {
+			f := float32(n) / float32(pieces)
+			out = append(out, position{x: a.x + (b.x-a.x)*f, y: a.y + (b.y-a.y)*f, z: a.z + (b.z-a.z)*f})
+		}
+		out = append(out, b)
+	}
+	return out, nil, false
 }
