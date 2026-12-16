@@ -251,6 +251,59 @@ func TestLeaderPlanRevertsAnAdvanceAMemberCannotReach(t *testing.T) {
 	}
 }
 
+// Khadgar, DMW 16 Dec 14:37: the map-wide block a straggler_revert leaves
+// expires after straggler_block_ms, so a spot blamed for one member's
+// stall is open to a later plan again.
+func TestLeaderPlanRevertBlockExpires(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "straggler_ms=45000", "straggler_ms=0", 1)
+	src = strings.Replace(src, "straggler_block_ms=1200000", "straggler_block_ms=1", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	o.Targets[fallbackGUID(fallbackNPC)].X = 110
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 2})
+	plan := settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	to, _ := plan["advanceTo"].(map[string]any)
+	if to == nil {
+		t.Fatalf("want an advance: %+v", plan)
+	}
+	// The tank arrives; the walk ends. Member 3 stays behind.
+	o.Players["4"].X, o.Players["4"].PositionRevision = float32(to["x"].(float64)), 12
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "adv-a3"})
+	var out map[string]any
+	for i := 0; i < 4; i++ {
+		out = p.decide(observeSparseEncounter(t, p, o)).Output
+		if t2, _ := out["task"].(map[string]any); t2 != nil && t2["phase"] == "returning_for_straggler" {
+			break
+		}
+	}
+	plan = planOf(t, out)
+	anchor, _ := plan["anchor"].(map[string]any)
+	if plan["phase"] != "returning_for_straggler" || anchor["x"].(float64) != 10 {
+		t.Fatalf("want the anchor back at the start for the straggler: %+v", plan)
+	}
+	// A later plan, after the block expired, advances onto that spot again.
+	time.Sleep(5 * time.Millisecond)
+	o.Players["4"].X, o.Players["4"].PositionRevision = 10, 13
+	waitTaskCommand(t, p, map[string]any{"task": "cancel_plan", "id": "adv"})
+	for i := 0; i < 6; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "send_party_message" {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv9", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 1})
+	plan = settleAdvanceRoute(t, p, o, p.decide(observeSparseEncounter(t, p, o)), [3]float64{10, 10, 10}, [3]float64{110, 10, 10})
+	if again, _ := plan["advanceTo"].(map[string]any); again == nil || math.Abs(again["x"].(float64)-to["x"].(float64)) >= 5 {
+		t.Fatalf("want the expired block open to the advance again: %+v", plan)
+	}
+}
+
 // Dire Maul West has four floors joined by ramps. When this floor is clear,
 // the plan advances down the navmesh route toward the nearest hostile on
 // another floor instead of ending.

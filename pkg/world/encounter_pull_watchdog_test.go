@@ -203,3 +203,45 @@ func TestLeaderPlanTimeoutSkipDecays(t *testing.T) {
 		t.Fatalf("want the timed-out skip to expire: %+v", plan)
 	}
 }
+
+// Khadgar, DMW 16 Dec 14:30-14:37: every timed skip expired before the last
+// target was skipped, so the area never ran empty and the plan never
+// advanced out of a pocket where no pull worked. A timed skip now lasts
+// until an advance has been tried after it.
+func TestLeaderPlanTimeoutSkipWaitsForAnAdvance(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "pull_child_ms=45000", "pull_child_ms=0", 1)
+	src = strings.Replace(src, "timeout_skip_ms=120000", "timeout_skip_ms=1", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear1", "spellId": 3018, "settleMs": 0, "maxAdvances": 1})
+	o.Players["3"].X = 12
+	settleSignal(t, p, p.decide(observeSparseEncounter(t, p, o)), behavior.ActionSettledUnverified) // mark
+	settleSignal(t, p, p.decide(observeSparseEncounter(t, p, o)), behavior.ActionSettledUnverified) // pull announcement
+	p.decide(observeSparseEncounter(t, p, o))
+	advanced, expiredFirst := false, false
+	var plan map[string]any
+	for i := 0; i < 80 && !advanced; i++ {
+		time.Sleep(3 * time.Millisecond)
+		d := p.decide(observeSparseEncounter(t, p, o))
+		a, _ := d.Output["action"].(map[string]any)
+		if a != nil && (a["capability"] == "send_party_message" || a["capability"] == "movement_owner") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		plan = planOf(t, d.Output)
+		if a != nil && a["capability"] == "instance_entry_status" {
+			advanced = true
+		}
+		if !advanced && planHistoryHas(plan, "timeout_skip_expired", "") {
+			expiredFirst = true
+			break
+		}
+	}
+	if !planHistoryHas(plan, "target_skipped_after_timeout", "") || expiredFirst || !advanced {
+		t.Fatalf("want the advance tried before the timed skip expires (expired first %v): %+v", expiredFirst, plan)
+	}
+}

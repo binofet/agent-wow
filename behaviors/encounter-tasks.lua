@@ -2425,7 +2425,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=50000,patrol_wait_ms=50000,idle_budget_ms=60000,idle_reserve_ms=15000,rest_cap_ms=30000,ladder_start_ms=30000,ladder_rung_ms=15000,ladder_intercept_ms=20000,ladder_go_get_ms=45000,intercept_meet_yards=27,intercept_walks=4,intercept_miss_ms=180000,way_step_yards=3,ladder_relog_ms=300000,ladder_relog_gap_ms=600000,never_stop_step_yards=8,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,gather_walk_yps=5,home_progress_yards=2,timeout_skip_ms=120000,straggler_block_ms=1200000,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2949,6 +2949,17 @@ local function frontier_blocker(plan,obs,g)
     return npc and alive(npc) and npc.attackable==true and npc.protected~=true and npc.factionTemplateHostileToSelf==true and
         npc.engaged~=true and not plan.skipped[g] and not excluded(plan,npc) and position(npc,obs.mapId) and true or false
 end
+-- A spot a straggler_revert blocked for later plans on this map is blocked
+-- for straggler_block_ms (Khadgar, DMW 16 Dec 14:37: the 14:18 revert for a
+-- healer whose own pose was stale blocked the one advance that left a dead
+-- pocket, for every later plan). An entry is timed from when it is first
+-- read if it carries no time; a clock that went back restarts it.
+local function map_block_live(b)
+    local now=number(state.clockMs) and state.clockMs
+    if not now then return true end
+    if not number(b.atMs) or b.atMs>now then b.atMs=now end
+    return now-b.atMs<(M.plan_tuning.straggler_block_ms or 1200000)
+end
 local function advance_clear(obs,level,q)
     for g,other in pairs(obs.targets or {}) do
         local p=alive(other) and other.factionTemplateHostileToSelf~=false and position(other,obs.mapId)
@@ -2990,7 +3001,7 @@ local function advance_along_route(plan,obs,points,otherFloor)
         local blocked=false
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then blocked=true end end
         for _,b in ipairs(state.blockedAnchors or {}) do
-            if b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards then blocked=true end
+            if b.mapId==plan.mapId and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then blocked=true end
         end
         if i>1 and walked>=T.min_advance_yards and not blocked then to={x=q.x,y=q.y,z=q.z,walked=walked} end
         prev=q
@@ -3414,7 +3425,7 @@ function fallback_anchor(plan,obs)
         if plan.anchor and near(q,plan.anchor,T.gather_yards) then return false end
         for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then return false end end
         for _,b in ipairs(state.blockedAnchors or {}) do
-            if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then return false end
+            if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards and map_block_live(b) then return false end
         end
         return true
     end
@@ -4177,7 +4188,13 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     if plan.stage=="end" then plan_end(plan,ended);return end
     if plan.stage=="gather" and type(plan.timeoutSkips)=="table" and number(now) then
         for g,at in pairs(plan.timeoutSkips) do
-            if not number(at) or now-at>=(T.timeout_skip_ms or 120000) then
+            -- Khadgar, DMW 16 Dec 14:30-14:37: each skip expired before the
+            -- last target was skipped, so the area never ran empty and the
+            -- plan never advanced out of a pocket no pull worked from. A
+            -- timed skip lasts until an advance has been tried after it
+            -- (or none is left).
+            local advanceTried=(plan.advances or 0)>=(plan.maxAdvances or 0) or number(plan.advanceTriedAt) and number(at) and plan.advanceTriedAt>=at
+            if (not number(at) or now-at>=(T.timeout_skip_ms or 120000)) and advanceTried then
                 plan.timeoutSkips[g]=nil
                 if plan.skipped[g]=="pull_child_timed_out" or plan.skipped[g]=="way_blocker_chain" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
             end
@@ -4257,7 +4274,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
                 -- Later plans on this map avoid it too.
                 state.blockedAnchors=state.blockedAnchors or {}
-                local list=state.blockedAnchors;list[#list+1]={mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
+                local list=state.blockedAnchors;list[#list+1]={mapId=plan.mapId,x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,atMs=number(now) and now or nil}
                 if #list>16 then local kept={};for i=#list-15,#list do kept[#kept+1]=list[i] end;state.blockedAnchors=kept end
                 if plan.advancedToward then plan.frontierSkipped[plan.advancedToward]=true end
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
@@ -4305,6 +4322,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- its exact revision.
             plan.current={advance=true,targetGuid=toward,goal={x=tp.x,y=tp.y,z=tp.z},otherFloor=other}
             plan.advanceToward=toward;plan.advanceGroup=group;plan.advanceOtherFloor=other
+            plan.advanceTriedAt=number(now) and now or nil
             next_signal(plan,"advance_status","instance_entry_status",{})
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
