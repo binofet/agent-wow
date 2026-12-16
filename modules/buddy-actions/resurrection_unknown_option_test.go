@@ -2,6 +2,7 @@ package buddyactions
 
 import (
 	"context"
+	"encoding/binary"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
 	worldv1 "github.com/agent-wow/agent-wow/modules/buddy-world/api"
+	modv1 "github.com/agent-wow/agent-wow/pkg/modules/v1"
 	"github.com/agent-wow/agent-wow/pkg/opcode"
 )
 
@@ -64,5 +66,60 @@ func TestUnresolvedResurrectionKeepsThePatientsOptionPublished(t *testing.T) {
 	}
 	if countPackets(f, opcode.CMSGCastSpell) != 2 {
 		t.Fatal("second press not written", f.packets)
+	}
+}
+
+// Grommash, review of 950: one press's confirmed offer must not retire the
+// death binding while an earlier press on the same death is still open, the
+// same rule the rejection path already keeps. A second open press inside its
+// own window makes the offer log ambiguous (nothing is confirmed); the case
+// that reaches the delete is an earlier press whose effect window closed
+// without any result.
+func TestConfirmedOfferKeepsTheBindingForAnotherOpenPressOnTheDeath(t *testing.T) {
+	s, f, advance := rig(t)
+	s.sessionID = f.party.SessionId
+	learnSpells(s, 2006)
+	press := func(token string) *supportAttempt {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, err := s.castPressLocked(context.Background(), &actionsv1.CastSpellRequest{SessionId: s.sessionID, SelfGuid: s.selfGUID, SpellId: 2006, Targets: &actionsv1.SpellCastTargets{Mask: 2, ObjectGuid: ownerGUID}}, "resurrect", func(op *supportAttempt) { op.owner = ownerGUID; op.resurrectionEffect = 18 }); err != nil {
+			t.Fatal(err)
+		}
+		return s.supportOp
+	}
+	goFor := func() {
+		p := smiteEvent(true, s.castCount, ownerGUID)
+		_, _, _, off, _ := castEvent(p)
+		binary.LittleEndian.PutUint32(p[off-4:], 2006)
+		s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellGo, Payload: p})
+	}
+	first := press("a")
+	advance(15 * time.Second) // no GO, no rejection: its window (3 s + 10 s cast) closes unresolved
+	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpellStart, Payload: healReceiptCast(false, s.castCount+7, 9)})
+	if !first.effectDeadlineClosed {
+		t.Fatalf("first press's window still open: %+v", &first.view)
+	}
+	second := press("b")
+	goFor()
+	if second == first || !s.resurrectionBindings[ownerGUID] || first.view.ServerFailureKnown || first.view.EffectObserved {
+		t.Fatalf("setup: first %+v", &first.view)
+	}
+	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpelllogexecute, Payload: resurrectionExecute(s.selfGUID, 2006, 18, ownerGUID)})
+	if !second.view.EffectObserved || second.view.Phase != "confirmed_resurrection_offer_effect" {
+		t.Fatalf("second press's offer not confirmed: %+v", &second.view)
+	}
+	if !s.resurrectionBindings[ownerGUID] {
+		t.Fatal("the second press's offer retired the binding while the first press is unresolved")
+	}
+	// With no other open press, the confirmed offer retires it as before.
+	s2, f2, _ := rig(t)
+	s2.sessionID = f2.party.SessionId
+	learnSpells(s2, 2006)
+	s = s2
+	press("c")
+	goFor()
+	s.OnPacket(context.Background(), &modv1.WorldPacket{Opcode: opcode.SMSGSpelllogexecute, Payload: resurrectionExecute(s.selfGUID, 2006, 18, ownerGUID)})
+	if s.resurrectionBindings[ownerGUID] {
+		t.Fatal("a lone confirmed offer kept the binding")
 	}
 }
