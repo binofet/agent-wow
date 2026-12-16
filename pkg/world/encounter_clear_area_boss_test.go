@@ -1,6 +1,8 @@
 package world
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -349,5 +351,177 @@ func TestClearAreaDoesNotBodyPullAnObservedPatrol(t *testing.T) {
 	}
 	if planHistoryHas(plan, "boss_step_started", "") || !planHistoryHas(plan, "target_skipped", "no_sight_firing_point") {
 		t.Fatalf("want the patrol skipped, not body pulled: %+v", plan["history"])
+	}
+}
+
+// Joel, 15 Dec: never stop. DMW 22:28-22:40: a body pull waited for an
+// Ironbark whose loop never leaves 80 yd of the target, until the plan ran
+// out. After patrol_pass_wait_ms the body pull ends patrol_never_passes and
+// the clear takes that patrol first.
+func TestClearAreaPullsAPatrolThatNeverPassesFirst(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "patrol_pass_wait_ms=30000", "patrol_pass_wait_ms=0", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	// A patrol walking 15 yd east of the target, 40 yd north to 20 yd south.
+	c := addPatrol(o, 70, 40)
+	c.Z = 10
+	var ys []float32
+	for y := float32(40); y >= -20; y -= 3 {
+		ys = append(ys, y)
+	}
+	walkPatrol(t, p, o, c, 70, ys...)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	var plan map[string]any
+	for i := 0; i < 30 && !planHistoryHas(plan, "pull_patrol_first", ""); i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, anchorFloor)
+				continue
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return true })
+				continue
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil {
+			if pl, _ := task["plan"].(map[string]any); pl != nil {
+				plan = pl
+			}
+		}
+	}
+	if !planHistoryHas(plan, "boss_step_ended", "patrol_never_passes") || !planHistoryHas(plan, "pull_patrol_first", "") {
+		t.Fatalf("want the body pull ended for a patrol that never passes and the patrol taken first: %+v", plan)
+	}
+	for _, raw := range plan["history"].([]any) {
+		if h := raw.(map[string]any); h["event"] == "pull_patrol_first" && h["targetGuid"] != fallbackGUID(clearPatrolNPC) {
+			t.Fatalf("want the patrol itself pulled first: %+v", h)
+		}
+	}
+	// DMW 16 Dec 00:26-00:29: the patrol walked out of sight, its pull ended
+	// boss_not_observed, and the blocked pull waited on it again, looping.
+	// While unseen it no longer holds that pull.
+	delete(o.Targets, fallbackGUID(clearPatrolNPC))
+	firsts := func() int {
+		n := 0
+		for _, raw := range plan["history"].([]any) {
+			if raw.(map[string]any)["event"] == "pull_patrol_first" {
+				n++
+			}
+		}
+		return n
+	}
+	before := firsts()
+	for i := 0; i < 40; i++ {
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, anchorFloor)
+				continue
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return true })
+				continue
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil {
+			if pl, _ := task["plan"].(map[string]any); pl != nil {
+				plan = pl
+			}
+		}
+		if planHistoryHas(plan, "pull_first_unseen_passed", "") {
+			step, _ := plan["boss"].(map[string]any)
+			if step != nil && step["phase"] == "walking_to_boss" {
+				break
+			}
+		}
+	}
+	if !planHistoryHas(plan, "pull_first_unseen_passed", "") {
+		t.Fatalf("want the unseen patrol marked passed: %+v", plan["history"])
+	}
+	if firsts() != before {
+		t.Fatalf("want no second patrol-first loop while it is unseen: %+v", plan["history"])
+	}
+}
+
+// DMW 16 Dec 01:33-01:37: five patrols were due near a body pull, and which
+// one patrol_due_at named first changed between ticks. The 30 s cap restarted
+// on every change and the pull waited for minutes. The wait is timed from its
+// start, whichever patrol is due.
+func TestClearAreaPatrolWaitCapSurvivesAlternatingPatrols(t *testing.T) {
+	host, err := behavior.NewSession(context.Background(), fallbackSession,
+		strings.Replace(rangedRouteSource(t, ""), "patrol_pass_wait_ms=30000", "patrol_pass_wait_ms=60", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	c := addPatrol(o, 70, 40)
+	c.Z = 10
+	var ys []float32
+	for y := float32(40); y >= -20; y -= 3 {
+		ys = append(ys, y)
+	}
+	walkPatrol(t, p, o, c, 70, ys...)
+	// A second patrol on the same lane, 5 yd east.
+	const second = uint64(0xf130002c3700000a)
+	addFallbackTarget(o, second, 0, 1000)
+	c2 := o.Targets[fallbackGUID(second)]
+	c2.FactionTemplateHostileToSelf = proto.Bool(true)
+	c2.LevelKnown, c2.Level = true, proto.Uint32(60)
+	c2.Z = 10
+	walkPatrol(t, p, o, c2, 75, ys...)
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear", "spellId": 3018, "settleMs": 0, "markIcon": 0})
+	o.Players["3"].X = 12
+	boss := o.Targets[fallbackGUID(fallbackNPC)]
+	boss.Entry = 4242
+	boss.X, boss.Y = 55, 10
+	var plan map[string]any
+	waited := 0
+	for i := 0; i < 60 && !planHistoryHas(plan, "boss_step_ended", "patrol_never_passes"); i++ {
+		// Both patrols stay observed; each tick only one stands near the
+		// target (the other is 200 yd off), so which one is due alternates.
+		near, far := c, c2
+		if i%2 == 1 {
+			near, far = c2, c
+		}
+		near.Y = 10
+		far.Y = 210
+		near.PositionRevision++
+		far.PositionRevision++
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil {
+			switch a["capability"] {
+			case "ground_layers":
+				settleSurvey(t, p, d, anchorFloor)
+				continue
+			case "line_of_sight":
+				settleSight(t, p, d, func(int) bool { return true })
+				continue
+			}
+		}
+		if task, _ := d.Output["task"].(map[string]any); task != nil {
+			if pl, _ := task["plan"].(map[string]any); pl != nil {
+				plan = pl
+			}
+			if task["phase"] == "waiting_for_patrol_to_pass" {
+				waited++
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if waited == 0 {
+		t.Fatalf("the test never reached the patrol wait: %+v", plan)
+	}
+	if !planHistoryHas(plan, "boss_step_ended", "patrol_never_passes") {
+		t.Fatalf("want the wait capped although the due patrol alternates (waited %d ticks): %+v", waited, plan["history"])
 	}
 }

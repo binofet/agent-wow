@@ -1,7 +1,7 @@
 -- An explicit owner destination is intent, never an owner-location witness.
 -- This frame belongs to encounter-tasks' existing checkpoint/action ledger.
 local pi=3.141592653589793
-local M={tuning={lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
+local M={tuning={canceled_walk_still_ms=3000,lease_ms=30000,renew_below_ms=28000,regroup_yards=20,inward_margin=.25,
     unanswered_read_ms=3000,unanswered_read_steps=60,unanswered_cleanup_reads=2}}
 local function finite(n) return type(n)=="number" and n==n and n>-math.huge and n<math.huge end
 local function uint(n) return finite(n) and n>=0 and n<=4294967295 and n==math.floor(n) end
@@ -621,6 +621,39 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
     end
     local self=(obs.players or {})[obs.selfGuid]
     if self and self.aliveKnown==true and self.alive==false then task.finishing=task.finishing or "dead" end
+    -- DMW 15 Dec 21:23 and 21:27: a go_to's travel_to reply came back
+    -- movement_not_dispatched with motionUnconfirmed, and the tank, observed
+    -- stopped exactly at the goal, waited in reconcile_travel_to until the plan
+    -- was cancelled. The uncertain write is never replayed: a body observed
+    -- settled at this go_to's own goal, with nothing pending, closes it. The
+    -- receipt stays in history; the status read then confirms arrival. Like
+    -- ordinary arrival, the client's own position estimate counts (the tank's
+    -- was estimated, 5 min old, while every party member saw him at the goal);
+    -- an inferred pose does not. A cancelled walk closes the same way.
+    -- Grommash's review of 867: a travel receipt whose own result reported the
+    -- body moving or traveling is a walk still under way, not a settled one.
+    local function reported_motion(task,u)
+        for i=#(task.history or {}),1,-1 do
+            local h=task.history[i]
+            if type(h)=="table" and h.operation==u then
+                local r=type(h.receipt)=="table" and type(h.receipt.payload)=="table" and h.receipt.payload.result
+                return type(r)=="table" and (r.moving==true or r.traveling==true)
+            end
+        end
+        return false
+    end
+    local u=task.uncertain
+    if task.kind=="go_to" and u and not task.operation and u.capability=="travel_to" and
+       task.token and u.token==task.token and u.sessionId==task.sessionId and u.selfGuid==task.selfGuid and
+       u.visitId==task.visitId and u.mapId==task.mapId and obs.visitId==task.visitId and
+       self and self.present==true and self.aliveKnown==true and self.alive==true and self.mapKnown==true and
+       self.mapId==task.mapId and self.positionKnown==true and self.positionInferred~=true and
+       self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true and
+       at_goal(task,self) and type(frame.pending)=="table" and next(frame.pending)==nil and not reported_motion(task,u) then
+        task.history[#task.history+1]={reconciled="settled_at_goal_after_uncertain_travel",operation=u,
+            position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
+        task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.stage="status"
+    end
     local old=task.uncertain
     if task.kind=="go_to" and old and not task.operation and
        (task.finishing=="canceled" or task.finishing=="superseded") and destination_self(task,obs) and
@@ -637,6 +670,21 @@ function M.step(task,obs,frame,sequence,in_combat,can_act)
             local a=base(task,obs,"stop_movement");a.targetGuid=task.selfGuid;a.rangeYards=0
             return propose("stopping_canceled_uncertain_destination",a)
         end
+        -- Joel 15 Dec, no stop states: the stop is sent and the body is seen
+        -- standing still. The canceled walk closes; its unknown operation
+        -- stays in the history and is never sent again (DMW 23:10: a boss
+        -- script's canceled walk waited here for good and held the plan).
+        local now=frame.clock and tonumber(frame.clock.monotonicMs)
+        local still=c.entered and self.movementKnown==true and self.moving~=true and (obs.navigation or {}).motionUnconfirmed~=true
+        if still and now then
+            c.stillSince=c.stillSince or now
+            if now-c.stillSince>=M.tuning.canceled_walk_still_ms then
+                task.history[#task.history+1]={reconciled="canceled_walk_closed_body_still",operation=old,
+                    position={x=self.x,y=self.y,z=self.z,revision=self.positionRevision}}
+                task.uncertain=nil;task.error=nil;task.route=nil;task.actions=nil;task.travelCleanup=nil
+                return view(task,"canceled_walk_closed_body_still")
+            end
+        elseif c then c.stillSince=nil end
         local waiting=view(task,"destination_cleanup_needs_reconciliation")
         waiting.status.goalStatus="blocked"
         return waiting
