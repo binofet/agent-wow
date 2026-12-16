@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	actionsv1 "github.com/agent-wow/agent-wow/modules/buddy-actions/api"
+	partyv1 "github.com/agent-wow/agent-wow/modules/buddy-party/api"
 )
 
 func advancePlan(t *testing.T, npcX float32, extra map[string]any) (*fallbackPolicyTest, *actionsv1.EncounterObservationResponse, behavior.Decision) {
@@ -447,27 +449,45 @@ func TestLeaderPlanAdvancesDownTheDireMaulFloors(t *testing.T) {
 // spot, a floor below the party, which could not route to it. With no
 // earlier anchor to go back to, the plan waited for them until a relog, and
 // then again. After straggler_ms the anchor moves to the straggler and the
-// tank walks there.
-func TestLeaderPlanRegroupsOnAStragglerWithNoEarlierAnchor(t *testing.T) {
-	host, err := behavior.NewSession(context.Background(), fallbackSession,
-		strings.Replace(rangedRouteSource(t, ""), "straggler_ms=45000", "straggler_ms=1", 1))
+// tank walks there. Grommash, review of 935: never onto the owner, only onto
+// a spot outside every creature clearance, and once per plan.
+func regroupRun(t *testing.T, setup func(o *actionsv1.EncounterObservationResponse), decisions int) (map[string]any, *fallbackPolicyTest, *actionsv1.EncounterObservationResponse) {
+	t.Helper()
+	points, err := os.ReadFile("../../behaviors/movement-points.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := rangedRouteSource(t, "local encounter_movement_points=(function()\n"+string(points)+"\nend)()\n")
+	host, err := behavior.NewSession(context.Background(), fallbackSession, strings.Replace(src, "straggler_ms=45000", "straggler_ms=1", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(host.Close)
 	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
-	o.Players["3"].X, o.Players["3"].Y = 120, 10 // the healer 110 yd away, out of the anchor's reach
+	o.Players["3"].X = 12 // the owner, at the anchor
+	o.Party.Group.Members = append(o.Party.Group.Members, &partyv1.Member{Guid: 8, Online: true, Roles: 2})
+	o.Players["8"] = fallbackPlayer(8)
+	m := o.Players["8"]
+	m.PositionKnown, m.MovementKnown, m.MapKnown, m.MapId = true, true, true, o.MapId
+	m.X, m.Y, m.Z = 120, 10, 10 // 110 yd away, out of the anchor's reach
+	setup(o)
 	p.decide(observeSparseEncounter(t, p, o))
 	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "rg", "spellId": 3018, "settleMs": 0, "markIcon": 0})
 	var pl map[string]any
-	moved := false
-	for i := 0; i < 8 && !moved; i++ {
+	for i := 0; i < decisions; i++ {
 		time.Sleep(2 * time.Millisecond)
 		pl = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
-		a, _ := pl["anchor"].(map[string]any)
-		moved = planHistoryHas(pl, "straggler_regroup", "") && a != nil && a["x"].(float64) > 100
+		if planHistoryHas(pl, "straggler_regroup", "") || planHistoryHas(pl, "straggler_spot_unsafe", "") {
+			break
+		}
 	}
-	if !moved {
+	return pl, p, o
+}
+
+func TestLeaderPlanRegroupsOnAStragglerWithNoEarlierAnchor(t *testing.T) {
+	pl, p, o := regroupRun(t, func(*actionsv1.EncounterObservationResponse) {}, 8)
+	a, _ := pl["anchor"].(map[string]any)
+	if !planHistoryHas(pl, "straggler_regroup", "") || a == nil || a["x"].(float64) < 100 {
 		t.Fatalf("want the anchor moved to the straggler: %+v", pl)
 	}
 	// The ordinary walk home then takes the tank there.
@@ -479,6 +499,35 @@ func TestLeaderPlanRegroupsOnAStragglerWithNoEarlierAnchor(t *testing.T) {
 	}
 	if !walked {
 		t.Fatalf("want the tank walking to the regrouped anchor")
+	}
+}
+
+func TestLeaderPlanNeverRegroupsOntoTheOwner(t *testing.T) {
+	pl, _, _ := regroupRun(t, func(o *actionsv1.EncounterObservationResponse) {
+		o.Players["8"].X = 12  // the companion is home
+		o.Players["3"].X = 120 // the owner walked off
+		o.Players["3"].PositionRevision++
+	}, 8)
+	if planHistoryHas(pl, "straggler_regroup", "") {
+		t.Fatalf("want no regroup onto the owner: %+v", pl)
+	}
+}
+
+func TestLeaderPlanRefusesAStragglerSpotInsideAClearance(t *testing.T) {
+	pl, _, _ := regroupRun(t, func(o *actionsv1.EncounterObservationResponse) {
+		const pack = 0xf130002cca000777
+		addFallbackTarget(o, pack, 0, 1000)
+		q := o.Targets[fallbackGUID(pack)]
+		q.FactionTemplateHostileToSelf = proto.Bool(true)
+		q.LevelKnown, q.Level = true, proto.Uint32(60)
+		q.MapKnown, q.MapId, q.PositionKnown, q.Attackable = true, o.MapId, true, true
+		q.X, q.Y, q.Z = 128, 10, 10 // the straggler stands at its edge
+		self := o.Players[fallbackGUID(fallbackSelf)]
+		self.MapKnown, self.MapId = true, o.MapId // clearances are read for a known body
+	}, 8)
+	a, _ := pl["anchor"].(map[string]any)
+	if planHistoryHas(pl, "straggler_regroup", "") || !planHistoryHas(pl, "straggler_spot_unsafe", "") || a["x"].(float64) > 20 {
+		t.Fatalf("want straggler_spot_unsafe and the anchor kept: %+v", pl)
 	}
 }
 

@@ -3938,6 +3938,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         for g,at in pairs(plan.timeoutSkips) do
             if not number(at) or now-at>=(T.timeout_skip_ms or 120000) then
                 plan.timeoutSkips[g]=nil
+                if type(plan.cycleFails)=="table" then plan.cycleFails[g]=nil end
                 if plan.skipped[g]=="pull_child_timed_out" or plan.skipped[g]=="repeat_cycle_failed" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
             end
         end
@@ -4022,16 +4023,40 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 plan.anchor={x=back.x,y=back.y,z=back.z};plan.prevAnchor=nil;plan.stragglerSince=nil;plan.advancedToward=nil
                 return wait("returning_for_straggler")
             end
-        elseif who and why=="away_from_anchor" and number(now) then
+        elseif who and why=="away_from_anchor" and number(now) and not plan.regrouped and
+               who~=guid((obs.navigation or {}).ownerGuid) then
             -- DMW 16 Dec 12:49-12:58: after a relog the new plan's anchor was
             -- the tank's spot, a floor below the party, whose routes to it
             -- exceeded 240 yd. With no anchor to go back to it waited for
             -- them for good (4 min, then a relog, then again). The tank
             -- regroups instead: after straggler_ms the anchor moves to the
             -- straggler, and the ordinary walk home takes the tank there.
+            -- Grommash, review of 935: once per plan (then the never-stop
+            -- ladder), never onto the owner (Joel moves on purpose), and only
+            -- onto a spot outside every creature clearance (plus its edge)
+            -- and not a blocked anchor.
             if not plan.stragglerSince or plan.stragglerSince.guid~=who then plan.stragglerSince={guid=who,at=now} end
             local q=position((obs.players or {})[who],obs.mapId)
-            if q and now-plan.stragglerSince.at>=T.straggler_ms then
+            local unsafe
+            if q then
+                local cl=encounter_movement_points and encounter_movement_points.creature_clearances and
+                    encounter_movement_points.creature_clearances(obs,{}) or {}
+                for g,r in pairs(cl) do
+                    local u=position((obs.targets or {})[g],obs.mapId)
+                    if u and number(r) and math.abs(u.z-q.z)<=10 and flat(u,q)<r+(T.way_edge_yards or 1.5) then unsafe="inside_clearance";break end
+                end
+                for _,b in ipairs(plan.blockedAnchors or {}) do if flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end end
+                for _,b in ipairs(state.blockedAnchors or {}) do
+                    if b.mapId==plan.mapId and number(b.x) and number(b.y) and flat(b,q)<T.blocked_anchor_yards then unsafe="blocked_anchor" end
+                end
+            end
+            if q and unsafe and now-plan.stragglerSince.at>=T.straggler_ms then
+                if plan.stragglerUnsafe~=who then
+                    plan.stragglerUnsafe=who
+                    plan_note(plan,{event="straggler_spot_unsafe",guid=who,reason=unsafe,at={x=q.x,y=q.y,z=q.z}})
+                end
+            elseif q and now-plan.stragglerSince.at>=T.straggler_ms then
+                plan.regrouped=true
                 plan_note(plan,{event="straggler_regroup",guid=who,from=plan.anchor,to={x=q.x,y=q.y,z=q.z}})
                 plan.blockedAnchors=plan.blockedAnchors or {}
                 plan.blockedAnchors[#plan.blockedAnchors+1]={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}
