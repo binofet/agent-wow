@@ -212,3 +212,48 @@ func TestPolicyApproachRefusalRequiresExactTypedCurrentEcho(t *testing.T) {
 		})
 	}
 }
+
+// Lua reads which creature clearances refused the route from the outcome,
+// not from text: DMW West, 16 Dec, the target's own pack blocked melee.
+func TestPolicyApproachClearanceRefusalNamesItsBlockers(t *testing.T) {
+	for _, c := range []struct {
+		block  string
+		guids  []uint64
+		phase  string
+		expect []any
+	}{
+		{"goal_inside_clearance", []uint64{17379391154440634570, 17379391154457411791}, "creature_clearance_route_unavailable", []any{"17379391154440634570", "17379391154457411791"}},
+		{"route_through_clearance", []uint64{17379391154474189078}, "creature_clearance_route_unavailable", []any{"17379391154474189078"}},
+		{"", nil, "follow_navigation_unavailable", nil},
+	} {
+		t.Run(c.phase+"/"+c.block, func(t *testing.T) {
+			x := newInstanceEntryFixture(t)
+			x.handle = func(_ context.Context, _ string, request, result proto.Message) error {
+				r := &actionsv1.ApproachTargetRequest{}
+				wire, _ := proto.Marshal(request)
+				if err := proto.Unmarshal(wire, r); err != nil {
+					t.Fatal(err)
+				}
+				proto.Merge(result, &actionsv1.State{SessionId: r.SessionId, SelfGuid: r.SelfGuid,
+					TargetMovement: &actionsv1.TargetMovementState{TargetGuid: r.TargetGuid, VisitId: r.VisitId,
+						RangeYards: r.RangeYards, RequireLos: r.RequireLos, Phase: c.phase, ClearanceBlock: c.block, ClearanceBlockingGuids: c.guids}})
+				return nil
+			}
+			a := instanceEntryAction("approach_target")
+			a["targetGuid"], a["rangeYards"], a["requireLos"] = "123", float64(3.5), true
+			r := x.step(t, a)
+			if r.Outcome != behavior.ActionNotDispatched || r.Payload["phase"] != c.phase {
+				t.Fatal("refusal not reported", r)
+			}
+			if c.block == "" {
+				if _, ok := r.Payload["clearance_block"]; ok {
+					t.Fatal("clearance facts on a non-clearance refusal", r.Payload)
+				}
+				return
+			}
+			if r.Payload["clearance_block"] != c.block || !reflect.DeepEqual(r.Payload["clearance_blocking_guids"], c.expect) {
+				t.Fatalf("blockers not reported: %v %v", r.Payload["clearance_block"], r.Payload["clearance_blocking_guids"])
+			}
+		})
+	}
+}
