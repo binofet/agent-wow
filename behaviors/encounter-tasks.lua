@@ -539,6 +539,15 @@ local function patrol_observe(o)
                     -- it never comes near (Ironbark 2408: 1 of 14 samples
                     -- within 40 yd, so no ambush and a failed standing pull).
                     if type(t)=="table" and t.known==true and t.cyclic~=true and t.linearPathKnown==true and type(t.linearPath)=="table" then
+                        -- Distinct move packets seen: one random-move spline
+                        -- must not qualify a wanderer (patrol_ambush).
+                        local last=t.linearPath[#t.linearPath]
+                        local key=type(last)=="table" and number(last.x) and number(last.y) and
+                            (math.floor(last.x*10)..":"..math.floor(last.y*10)..":"..tostring(t.durationMs)) or nil
+                        if key then
+                            if type(row.route)~="table" then row.route={samples={}} end
+                            if row.route.lastKey~=key then row.route.lastKey=key;row.route.packets=(tonumber(row.route.packets) or 0)+1 end
+                        end
                         for _,q in ipairs(t.linearPath) do
                             -- On the creature's own floor only.
                             -- Kept apart from its walked samples: they plan
@@ -2188,14 +2197,22 @@ function patrol_ambush(plan,obs,target)
     -- can be the creature chasing someone, not its route. DMW 15 Dec 07:14:
     -- a wanderer 60-71 yd out with one 35 yd sample held four plans in an
     -- ambush that never triggered.
-    -- Walked samples and the server's route ahead (patrol_observe) both count.
-    local passes=0
-    for _,list in ipairs({row.samples,type(row.route)=="table" and type(row.route.samples)=="table" and row.route.samples or {}}) do
+    -- Walked samples and the server's route ahead (patrol_observe) both
+    -- count, each reported apart. The route counts only from two or more
+    -- distinct move packets.
+    local function near(list)
+        local n=0
         for _,s in ipairs(list) do
-            if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then passes=passes+1 end
+            if math.abs(s.z-plan.anchor.z)<=T.advance_floor_yards and flat(s,plan.anchor)<=T.patrol_ambush_yards then n=n+1 end
         end
+        return n
     end
+    local walked=near(row.samples)
+    local r=type(row.route)=="table" and row.route
+    local routed=(r and type(r.samples)=="table" and (tonumber(r.packets) or 0)>=(T.patrol_route_min_packets or 2)) and near(r.samples) or 0
+    local passes=walked+routed
     if passes<(T.patrol_ambush_min_passes or 1) then return end
+    local by=walked>0 and routed>0 and "both" or walked>0 and "walked" or "server_route"
     local avoid={}
     for g,other in pairs(book) do
         if g~=target and #avoid<8 and type(other)=="table" and type(other.samples)=="table" and
@@ -2210,7 +2227,8 @@ function patrol_ambush(plan,obs,target)
     local sp=(obs.spells or {})[tostring(plan.spellId)]
     local maxr=type(sp)=="table" and number(sp.maxRange) and sp.maxRange
     if maxr and maxr>(T.ambush_range_margin or 3)+1 then trigger=math.min(trigger,maxr-(T.ambush_range_margin or 3)) end
-    return {triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil}
+    return {triggerYards=trigger,closing=true,avoidGuids=avoid,avoidYards=#avoid>0 and T.patrol_ambush_avoid_yards or nil,
+            passesWalked=walked,passesRoute=routed,qualifiedBy=by}
 end
 -- Joel, DMW 15 Dec: "STOP MAKING RIGID ANCHORS ... I move dynamically."
 -- Where to shoot an ambushed patroller from: step from the anchor toward the
@@ -2222,19 +2240,23 @@ local function ambush_points(plan,obs,target,ambush)
     local row=type(b)=="table" and type(b.creatures)=="table" and b.creatures[target]
     local stand=math.max(5,(ambush and ambush.triggerYards or 27)-(T.ambush_stand_margin or 5))
     local best,bestd
-    local route=type(row)=="table" and type(row.route)=="table" and type(row.route.samples)=="table" and row.route.samples or {}
-    for _,list in ipairs({type(row)=="table" and type(row.samples)=="table" and row.samples or {},route}) do
+    local route=type(row)=="table" and type(row.route)=="table" and type(row.route.samples)=="table" and
+        (tonumber(row.route.packets) or 0)>=(T.patrol_route_min_packets or 2) and row.route.samples or {}
+    local src
+    for i,list in ipairs({type(row)=="table" and type(row.samples)=="table" and row.samples or {},route}) do
         for _,q in ipairs(list) do
             if math.abs(q.z-plan.anchor.z)<=T.advance_floor_yards then
                 local d=flat(q,plan.anchor)
-                if not bestd or d<bestd then best,bestd=q,d end
+                if not bestd or d<bestd then best,bestd,src=q,d,i==1 and "walked" or "server_route" end
             end
         end
     end
+    if type(ambush)=="table" then ambush.standSource="anchor" end
     if not best or bestd<=stand+1 then return {{anchor=true}} end
     local f=(bestd-stand)/bestd
     local pt={x=plan.anchor.x+(best.x-plan.anchor.x)*f,y=plan.anchor.y+(best.y-plan.anchor.y)*f,z=plan.anchor.z}
     if flat(pt,plan.anchor)>lane_yards()-1 then return {{anchor=true}} end
+    if type(ambush)=="table" then ambush.standSource=src end
     return {pt,{anchor=true}}
 end
 local function plan_frontier(plan,obs)
@@ -2912,7 +2934,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 local ambush=not in_combat and T_.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,pg)
                 if ambush then
                     plan.pullSerial=(plan.pullSerial or 0)+1
-                    plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards})
+                    plan_note(plan,{event="patrol_ambush_planned",targetGuid=pg,reason="anchor_in_patrol_path",triggerYards=ambush.triggerYards,passesWalked=ambush.passesWalked,passesRoute=ambush.passesRoute,qualifiedBy=ambush.qualifiedBy})
                     plan.current={targetGuid=pg,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,pg,ambush),zones={},ambush=ambush,index=1}
                     plan.stage="planned"
                     return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -3028,7 +3050,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         local ambush=T.patrol_ambush_first~=false and not failed and patrol_ambush(plan,obs,target)
         if ambush then
             plan.pullSerial=(plan.pullSerial or 0)+1
-            plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards})
+            plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason="recorded_patrol",triggerYards=ambush.triggerYards,passesWalked=ambush.passesWalked,passesRoute=ambush.passesRoute,qualifiedBy=ambush.qualifiedBy})
             cur={targetGuid=target,pullId=plan.id.."-"..plan.pullSerial,points=ambush_points(plan,obs,target,ambush),zones={},ambush=ambush,index=1}
             plan.current=cur;plan.stage="planned"
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
@@ -3168,7 +3190,7 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not points then
             local ambush=patrol_ambush(plan,obs,target)
             if ambush then
-                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards})
+                plan_note(plan,{event="patrol_ambush_planned",targetGuid=target,reason=why2 or "no_safe_firing_point",triggerYards=ambush.triggerYards,passesWalked=ambush.passesWalked,passesRoute=ambush.passesRoute,qualifiedBy=ambush.qualifiedBy})
                 cur.ambush=ambush;cur.points=ambush_points(plan,obs,target,ambush);cur.zones={};cur.why=nil
                 points,why2,zones=cur.points,nil,cur.zones
             end
