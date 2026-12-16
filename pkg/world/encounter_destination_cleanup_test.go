@@ -141,7 +141,8 @@ func TestOwnerGoalUncertainDestinationUsesDistinctStopAndRetainsOriginal(t *test
 // reconcile_travel_to forever. A body observed settled at the goal closes the
 // uncertain walk without replaying it; away from the goal it still waits.
 func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
-	for _, atGoal := range []bool{true, false} {
+	for _, tc := range []struct{ atGoal, cancel bool }{{true, false}, {false, false}, {true, true}} {
+		atGoal := tc.atGoal
 		p, o, _ := ownerGoalPolicy(t)
 		g := registerOwnerGoal(t, p, o)
 		plan := ownerGoalCommand("goal_plan")
@@ -180,6 +181,16 @@ func TestGoToUncertainTravelSettlesWhenObservedAtGoal(t *testing.T) {
 		}
 		self.PositionRevision++
 		self.Moving = false
+		if tc.cancel {
+			// Live 21:31: the plan was cancelled while the walk was uncertain.
+			p.decide(observeSparseEncounter(t, p, o))
+			waitTaskCommand(t, p, map[string]any{"task": "cancel_task", "id": "walk"})
+			d = p.decide(observeSparseEncounter(t, p, o))
+			if s, _ := d.Output["task"].(map[string]any); s["phase"] == "destination_cleanup_needs_reconciliation" || s["phase"] == "stopping_canceled_uncertain_destination" {
+				t.Fatal("cancelled walk settled at its goal still waits to reconcile", d.Output)
+			}
+			continue
+		}
 		d = p.decide(observeSparseEncounter(t, p, o))
 		a, _ := d.Output["action"].(map[string]any)
 		task := d.Output["task"].(map[string]any)
