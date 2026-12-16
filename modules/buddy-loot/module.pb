@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-±­
+Ô°
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"ò
 SpellCastTargets
 mask (Rmask
@@ -1703,7 +1703,7 @@ targetGuid
 
 session_id (	R	sessionId
 	self_guid (RselfGuidF
-targeted_resurrection_supported (RtargetedResurrectionSupported"’+
+targeted_resurrection_supported (RtargetedResurrectionSupported"Á,
 State
 	following (R	following
 moving (Rmoving*
@@ -1819,7 +1819,17 @@ followPlan=
 follow_plan_failed_attemptsƒ (RfollowPlanFailedAttemptsN
 melee_presses„ (2(.warcraftbuddy.actions.v1.MeleeOperationRmeleePresses7
 melee_presses_truncated… (RmeleePressesTruncatedB
-melee_press_ambiguous_results† (RmeleePressAmbiguousResultsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"…
+melee_press_ambiguous_results† (RmeleePressAmbiguousResults^
+last_movement_refusal‡ (2).warcraftbuddy.actions.v1.MovementRefusalRlastMovementRefusalM
+#last_movement_accepted_monotonic_msˆ (RlastMovementAcceptedMonotonicMsJJJFGJIdJqrRhealingRhealing_lease_remaining_ms"ñ
+MovementRefusal
+method (	Rmethod
+code (	Rcode
+reason (	Rreason
+binding (	Rbinding5
+first_seen_monotonic_ms (RfirstSeenMonotonicMs3
+last_seen_monotonic_ms (RlastSeenMonotonicMs
+count (Rcount"…
 TransportFailure
 sequence (Rsequence
 opcode (Ropcode
