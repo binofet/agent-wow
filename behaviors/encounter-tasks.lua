@@ -3645,6 +3645,16 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 cur.controlGuid=add;cur.announced=true
                 plan_note(plan,{event="control_ordered",targetGuid=add,technique=plan.control.technique})
                 next_signal(plan,"boss_control","send_party_message",{body="cc|"..plan.id.."|"..add.."|"..plan.control.technique})
+            elseif plan.returnHome and guid(group.groupGuid) then
+                -- DMW 16 Dec 11:33: a body pull sent no hold, so the healer
+                -- followed the tank out into the packs and stood 40 yd off,
+                -- out of reach, as the tank died coming home. The pull-back
+                -- rule: the party holds at the anchor (the same pull signal
+                -- as a shot pull), the tank brings the pull back to it.
+                cur.announced=true
+                plan_note(plan,{event="party_hold_announced",targetGuid=boss})
+                next_signal(plan,"boss_engage","send_party_message",
+                    {body="pull|"..plan.id.."|"..boss.."|"..math.floor(T.response_yards or 30)},{announce=true,pullId=plan.id})
             else plan.stage="boss_engage" end
             return plan_step(plan,obs,frame,sequence,in_combat,can_act)
         end
@@ -3709,10 +3719,15 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             -- A body pull (no firing point could see the target) brings its
             -- pull home: once engaged, the tank runs back to the anchor so the
             -- enemies follow into the party's chosen ground (around the corner).
-            if plan.returnHome and not cur.returnIssued and (in_combat or row and row.engaged==true) and plan.anchor then
+            -- Khadgar, 16 Dec (pull-back rule): every body pull comes back,
+            -- into the healer's reach at the anchor. A walk home that ended
+            -- short (blocked, cancelled, knocked back) is sent again, up to
+            -- boss_return_tries walks per pull.
+            if plan.returnHome and (cur.returns or 0)<(T.boss_return_tries or 3) and (in_combat or row and row.engaged==true) and plan.anchor then
                 local p=position(self,obs.mapId)
                 if p and not near(p,plan.anchor,T.home_yards) then
-                    cur.returnIssued=true
+                    cur.returnIssued=true;cur.returns=(cur.returns or 0)+1
+                    if cur.returns>1 then plan_note(plan,{event="boss_return_again",n=cur.returns,yards=math.floor(flat(p,plan.anchor)+.5)}) end
                     plan.serial=plan.serial+1;plan.child=plan.id.."-r"..plan.serial;plan.childKind="boss_return"
                     M.on_event({kind="command",value={task="go_to",id=plan.child,mapId=plan.mapId,
                         x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z,arrivalDistance=2}})

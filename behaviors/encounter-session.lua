@@ -800,6 +800,24 @@ local function decide_encounter(frame)
             local needs_position = support.targetGuid ~= obs.selfGuid and
                 (support.needsApproach or not support.rangeUnknown and movement and movement.needs_position(support.targetGuid))
             local ready = true
+            -- Khadgar, 16 Dec (pull-back rule): a body holding for the
+            -- leader's pull steps toward an out-of-reach patient only inside
+            -- the cleared area, at most hold_heal_step_yards from its hold
+            -- anchor. Farther, it holds: the tank brings the pull back to it
+            -- (DMW 16 Dec 11:33, the healer walked into the packs).
+            -- The hold's anchor once captured; until then, where the body holds.
+            local held = task_view and type(task_view.status)=="table" and task_view.status
+            local hold = held and held.kind=="wait_for_pull" and
+                (type(held.anchor)=="table" and held.anchor or players[obs.selfGuid])
+            local patient = hold and needs_position and players[support.targetGuid]
+            local rank = patient and (obs.spells or {})[tostring(support.spellId)]
+            local function num(v) return type(v)=="number" and v==v and v>-math.huge and v<math.huge end
+            local reach = rank and num(rank.maxRange) and rank.maxRange or 40
+            if patient and num(patient.x) and num(patient.y) and num(hold.x) and num(hold.y) and
+               math.sqrt((patient.x-hold.x)^2+(patient.y-hold.y)^2)>reach+(intent.holdHealStepYards or 10) then
+                out.healHold = {targetGuid=support.targetGuid, reason="patient_beyond_cleared_area"}
+                needs_position, ready = false, false
+            end
             if needs_position then out.action, ready = position_for(support.targetGuid, support.spellId) end
             if (ready or out.rangedSpellPosition) and not support.needsApproach then out.action = proposal(obs, "heal", support.targetGuid, support.spellId) end
         end
