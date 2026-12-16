@@ -408,4 +408,25 @@ func TestLeaderPlanWalksPastAnUnseenPatrolWhenTheHoldRunsOut(t *testing.T) {
 	if to == nil || plan["phase"] != "advancing_anchor" {
 		t.Fatalf("want an advance past the unseen patrol's path: %+v", plan)
 	}
+	// DMW 16 Dec 00:3x: the mid-walk check then cancelled that walk at the
+	// same unseen patrol's recorded path. While the patrol stays unseen it is
+	// passed (plan.patrolPassed, shared with the pull-first patrols of 884).
+	for i := 0; i < 4; i++ {
+		plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		if planHistoryHas(plan, "advance_blocked_mid_walk", "") {
+			t.Fatalf("want the walk past the unseen patrol kept: %+v", plan["history"])
+		}
+	}
+	// Seen again, the patrol stops the walk where it shows up.
+	walker.X, walker.Y, walker.Z = 10, 53, 10
+	walker.PositionRevision++
+	o.Targets[fallbackGUID(patrol)] = walker
+	blocked := false
+	for i := 0; i < 4 && !blocked; i++ {
+		plan = planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+		blocked = planHistoryHas(plan, "advance_blocked_mid_walk", "")
+	}
+	if !blocked {
+		t.Fatalf("want the walk stopped once the patrol is seen again: %+v", plan["history"])
+	}
 }
