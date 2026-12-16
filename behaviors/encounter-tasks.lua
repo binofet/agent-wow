@@ -1801,7 +1801,7 @@ M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,s
     -- boss step is tried at most boss_step_attempts times per plan.
     boss_ready_health=90,boss_ready_mana=90,boss_mana_classes={[2]=true,[5]=true,[7]=true,[11]=true},
     boss_stop_yards=5,boss_step_attempts=2,body_pull_reasons={no_sight_firing_point=true,no_firing_point_worked=true},
-    body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,
+    body_pull_patrol_path_yards=20,body_pull_patrol_clear_yards=80,boss_unseen_ms=20000,
     -- Observed patrols (see patrol_observe): a creature observed
     -- patrol_move_yards from where it was first seen out of combat is a
     -- patrol once it has been observed at patrol_min_samples distinct
@@ -1886,7 +1886,9 @@ function plan_request(v)
     local p={id=v.id,kind=v.task,spellId=v.spellId,stage="gather",serial=0,pulls=0,attempts={},skipped={},history={},
         sessionId=a.sessionId,selfGuid=a.selfGuid,visitId=a.visitId,mapId=a.mapId,anchor={x=a.x,y=a.y,z=a.z},
         icon=v.markIcon==nil and T.mark_icon or v.markIcon,responseYards=v.responseYards or T.response_yards,exclude={},
-        settleMs=v.settleMs==nil and T.settle_ms or v.settleMs,dryRun=v.dryRun==true or nil}
+        settleMs=v.settleMs==nil and T.settle_ms or v.settleMs,dryRun=v.dryRun==true or nil,
+        bossUnseenMs=v.bossUnseenMs==nil and T.boss_unseen_ms or v.bossUnseenMs}
+    if not number(p.bossUnseenMs) or p.bossUnseenMs<1 or p.bossUnseenMs>120000 then return end
     -- Anchors the party actually reached (the cleared area), oldest first.
     p.anchors={{x=a.x,y=a.y,z=a.z}}
     if p.icon~=0 and not (uint32(p.icon) and p.icon<=8) or not number(p.responseYards) or p.responseYards<=0 or p.responseYards>40 or
@@ -2365,6 +2367,12 @@ local function boss_step_for(plan,obs,g,why)
             stopYards=reg.stopYards==nil and T.boss_stop_yards or reg.stopYards}
     end
     if why and (T.body_pull_reasons or {})[why] then
+        -- DMW 15 Dec 19:02: the target no shot reached was the Ironbark
+        -- patrol; walking out to a moving patrol is what a patrol catches.
+        -- An observed patrol keeps its own handling (ambush, path checks).
+        local b=state.patrols
+        local row=type(b)=="table" and b.visitId==obs.visitId and type(b.creatures)=="table" and b.creatures[g]
+        if type(row)=="table" and type(row.samples)=="table" and #row.samples>=(T.patrol_min_samples or 3) then return end
         return {kind="boss_pull",entry=entry,targetGuid=g,key=g,stopYards=T.boss_stop_yards,returnHome=true}
     end
 end
@@ -2418,7 +2426,7 @@ local function push_boss_step(plan,obs,bstep,why,frame,sequence,in_combat,can_ac
         attempts={},skipped={},history={},exclude={},sessionId=plan.sessionId,selfGuid=plan.selfGuid,visitId=plan.visitId,
         mapId=plan.mapId,anchor={x=plan.anchor.x,y=plan.anchor.y,z=plan.anchor.z}}
     if bstep.kind=="boss_script" then sub.script=bstep.script;sub.targetGuid=bstep.targetGuid;sub.stage="script_walk"
-    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome end
+    else sub.bossGuid=bstep.targetGuid;sub.stopYards=bstep.stopYards;sub.stage="boss_wait";sub.returnHome=bstep.returnHome;sub.unseenMs=plan.bossUnseenMs end
     plan_note(plan,{event="boss_step_started",kind=sub.kind,id=sub.id,targetGuid=bstep.targetGuid,entry=bstep.entry,
         script=sub.script,stopYards=sub.stopYards,reason=why})
     plan.current=nil;plan.stage="gather"
@@ -2627,6 +2635,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
             npc=(obs.targets or {})[plan.bossGuid]
             boss=npc and (npc.entry==plan.entry or npc.templateEntry==plan.entry) and alive(npc) and position(npc,obs.mapId) and plan.bossGuid or nil
         end
+        -- A clear's body pull step does not wait forever on a target out of
+        -- sight and out of combat (DMW 15 Dec 19:02: it held the clear for
+        -- 5 minutes on an unseen patrol). An observed death is handled below.
+        local seenDead=npc and npc.present==true and npc.aliveKnown==true and npc.alive==false
+        if plan.parentId and plan.kind=="boss_pull" and not boss and not seenDead and not in_combat and number(now) then
+            plan.unseenSince=plan.unseenSince or now
+            if now-plan.unseenSince>=(plan.unseenMs or T.boss_unseen_ms or 20000) then plan_end(plan,"boss_not_observed");return end
+        else plan.unseenSince=nil end
         if plan.stage=="boss_wait" then
             if group.known==true and group.inGroup==true and group.leaderGuid~=obs.selfGuid then plan_end(plan,"not_party_leader");return end
             -- A clear_area's boss step whose boss is already observed dead is over.
