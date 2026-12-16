@@ -34,6 +34,9 @@ type policySpellRegistry struct {
 	mu      sync.Mutex
 	active  map[string]*policySpell
 	pending []*behavior.ActionReceipt
+	// Movement dispatches that returned UNKNOWN, awaiting observed evidence
+	// that the body's motion settled (movement_settlement.go).
+	unsettled map[string]*unsettledMovement
 }
 
 type policySpell struct {
