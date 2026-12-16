@@ -40,8 +40,10 @@ func (b *spellBook) onPacket(op uint32, payload []byte) error {
 	if op == opcode.SMSGInitialSpells {
 		// A complete zero-spell packet is AzerothCore's cooldown-only notice
 		// (spell_pvp_trinket_wotf_shared_cd), not a spellbook: keep recipes.
-		if len(payload) == 5+16 && payload[0] == 0 && binary.LittleEndian.Uint16(payload[1:]) == 0 &&
-			binary.LittleEndian.Uint16(payload[3:]) == 1 {
+		// Any complete zero-spell packet, as buddy-actions treats it. Before
+		// any baseline it still establishes the (empty) baseline.
+		if b.known && len(payload) >= 5 && payload[0] == 0 && binary.LittleEndian.Uint16(payload[1:]) == 0 &&
+			len(payload) == 5+int(binary.LittleEndian.Uint16(payload[3:]))*16 {
 			return nil
 		}
 		b.invalidate()
