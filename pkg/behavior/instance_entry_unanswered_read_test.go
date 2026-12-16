@@ -19,7 +19,7 @@ func TestCanceledGoToDoesNotWaitForeverOnUnansweredStatusRead(t *testing.T) {
     task.token="original";task.leaseVisit="9"
     assert(tasks.import_state({version=1,data={current=task,retired={}}}))
     local now=1000
-    local function step(pending) now=now+500;return tasks.step(obs,{pending=pending or {},clock={monotonicMs=now}},"13",{},false,true) end
+    local function step(pending) now=now+500;return tasks.step(obs,{pending=pending or {},pending_total=tostring(#(pending or {})),clock={monotonicMs=now}},"13",{},false,true) end
     if input.case=="active" then
         -- An ordinary route-start read: unanswered, it is read again.
         local v=step();assert(v.action and v.action.capability=="instance_entry_status")

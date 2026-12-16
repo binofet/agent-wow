@@ -73,13 +73,22 @@ return {on_event=function() end,export_state=function() return {version=1,data={
   if o.phase~="loot_paused_body_refused" then return {ok=false,why="pause too short: "..tostring(o.phase)} end
   -- The body refusal kept c1: it is approached again once the pause ends.
   o=tick(0,3000)
-  return {ok=o.phase=="approach_corpse" and o.corpseGuid=="c1",why="after pause: "..tostring(o.phase).." "..tostring(o.corpseGuid)}
+  if not (o.phase=="approach_corpse" and o.corpseGuid=="c1") then return {ok=false,why="after pause: "..tostring(o.phase).." "..tostring(o.corpseGuid)} end
+  -- A root (or knockback) pauses too, rather than dropping the corpse.
+  loot.on_event({receipt={outcome="not_dispatched",payload={capability="approach_target",target_guid="c1",self_guid="6",
+    visit_id="1",transport_written=false,effect_observed=false,detail="",phase="admission_rejected",grpc_status="FailedPrecondition",
+    grpc_message="current controllable own ground position required: self_rooted"}}})
+  o=tick(0,500)
+  if o.phase~="loot_paused_body_refused" then return {ok=false,why="root: "..tostring(o.phase)} end
+  o=tick(0,6000)
+  return {ok=o.phase=="approach_corpse" and o.corpseGuid=="c1",why="after root pause: "..tostring(o.phase).." "..tostring(o.corpseGuid)}
 end}`
 	// The body refusals are matched by their whole message (no string library
 	// in the sandbox): they must still be the module's exact messages.
 	goSource := ""
-	for _, f := range []string{"target_movement.go", "assist.go", "movement_points.go"} {
-		b, err := os.ReadFile(filepath.Join("..", "..", "modules", "buddy-actions", f))
+	for _, f := range []string{"modules/buddy-actions/target_movement.go", "modules/buddy-actions/assist.go",
+		"modules/buddy-actions/movement_points.go", "pkg/movementflags/ground.go"} {
+		b, err := os.ReadFile(filepath.Join("..", "..", f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,10 +97,17 @@ end}`
 	for _, m := range []string{`"current controllable own ground position required: "`, `"current connected body required"`,
 		`"current observed visit and its Lua writer required"`, `"current authenticated body, map and visit required"`,
 		`"client_control_lost"`, `"client_control_restoring"`, `"own_position_changed_while_moving"`, `"earlier_motion_unconfirmed"`,
-		`"unsupported_movement_state"`, `"self_defense_character_unknown_or_dead"`, `"player_identity_mismatch"`} {
+		`"unsupported_movement_state"`, `"self_defense_character_unknown_or_dead"`, `"player_identity_mismatch"`,
+		`"unsafe_unit_state"`} {
 		if !strings.Contains(goSource, m) || !strings.Contains(string(raw), strings.Trim(strings.TrimSuffix(m, `: "`), `"`)) {
 			t.Fatalf("body refusal %s is not in both buddy-actions and corpse-loot.lua", m)
 		}
+	}
+	// Root and knockback reasons are composed in Go as subject + "_rooted" /
+	// "_airborne", and assist.go passes subject "self".
+	if !strings.Contains(goSource, `UnsupportedReason("self"`) || !strings.Contains(goSource, `subject + "_airborne"`) ||
+		!strings.Contains(goSource, `subject + "_rooted"`) || !strings.Contains(string(raw), `"self_rooted"`) || !strings.Contains(string(raw), `"self_airborne"`) {
+		t.Fatal("self_rooted / self_airborne are not composed in Go and listed in corpse-loot.lua")
 	}
 	host, err := behavior.NewSession(context.Background(), "corpse-loot-test", source)
 	if err != nil {
