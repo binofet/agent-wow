@@ -20,6 +20,7 @@ local M = {tuning = {
     aggressionYards = 40,       -- in combat, close on a visible enemy this near instead of waiting
     engageYards = 30,           -- an enemy this near is handed to the encounter session to fight
     engageAgainSeconds = 10,    -- re-send the same engage this often (a restarted body keeps fighting)
+    carrierFightYards = 8,      -- a carrier fights an enemy attacking it this near (it cannot outrun it)
     flagFirstYards = 40,        -- ...unless the enemy flag is seen this near: then the flag comes first
     peelYards = 40,             -- an enemy focused on our flag carrier this near the carrier is the peel target
     leadMaxSeconds = 3,         -- a chase aims this far ahead of a moving enemy at most
@@ -379,13 +380,29 @@ local function match(context, frame, d, enc, bg, now, p, t)
             if distance and distance <= num(p.flagFirstYards, t.flagFirstYards) then flagNear = true end
         end
     end
-    -- A flag carrier does not stop to fight: it keeps walking home, in combat
-    -- or not (live 13 Dec: carriers stood still in every brawl). Everyone else
-    -- hands the chosen enemy within engageYards to the encounter session --
-    -- unless the enemy flag is near (the flag comes first), or this is a
-    -- defender and the enemy is outside its guard area.
+    -- A flag carrier fights or runs, whatever wins (Joel, 16 Dec: "Fight to
+    -- the death. Or run."). It leans home: it runs from anything it can
+    -- outrun, and fights an enemy attacking it within carrierFightYards, which
+    -- it cannot (live 13 Dec: carriers that stood in every brawl lost the flag).
+    -- Holding still -- in a standoff or at home waiting for our flag -- it
+    -- holds no movement lease, so the session answers its attackers there.
+    -- Everyone else hands the chosen enemy within engageYards to the encounter
+    -- session -- unless the enemy flag is near (the flag comes first), or this
+    -- is a defender and the enemy is outside its guard area.
     local nearest
-    if not carrying then
+    if carrying then
+        local onMe
+        for _, guid in ipairs(sorted_keys(type(enc.hostilePlayers) == "table" and enc.hostilePlayers or {})) do
+            local enemy = enc.hostilePlayers[guid]
+            local distance = living(enemy) and range(me, enemy)
+            if distance and distance <= num(p.carrierFightYards, t.carrierFightYards) and
+               enemy.selectedTargetGuid ~= nil and tostring(enemy.selectedTargetGuid) == selfGuid and
+               (not onMe or distance < onMe.distance) then
+                onMe = {guid = guid, unit = enemy, distance = distance}
+            end
+        end
+        if onMe then return engage(onMe, "carrier_fighting") end
+    else
         local enemy
         enemy, nearest = choose_enemy(enc, me, p, carriers, t)
         local guardAt = p.role == "defender" and type(p.guardPoint) == "table" and

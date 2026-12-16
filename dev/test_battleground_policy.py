@@ -331,6 +331,27 @@ class BattlegroundMatchTests(unittest.TestCase):
         self.assertEqual(self.tick(runner)['phase'], 'fighting_enemy')
         self.assertEqual(self.engaged(), ['201'])
 
+    def test_a_carrier_runs_from_what_it_can_outrun_and_fights_what_it_cannot(self):
+        # Joel, 16 Dec: fight or run, whatever wins. Carrying the enemy flag:
+        # an attacker 20 yd off is outrun, an enemy beside it that is not on it
+        # is ignored, and one attacking it within carrierFightYards is fought.
+        self.rpc.auras = [dict(targetGuid='97', auras=[dict(slot=1, spellId=23333)])]
+        self.rpc.hostile = {'201': body(201, x=-20., selectedTargetGuid='97'), '202': body(202, x=-4.)}
+        runner = self.runner(capturePoint=dict(x=300., y=0., z=0.), captureTrigger=3647)
+        phases = [self.tick(runner)['phase'] for _ in range(2)]
+        self.assertIn('carrying_flag_home', phases)
+        self.assertEqual(self.engaged(), [])
+        self.rpc.players['97']['x'] = 0.  # the fake walk moved it; put it back beside them
+        self.rpc.hostile['202']['selectedTargetGuid'] = '97'
+        phases = [self.tick(runner)['phase'] for _ in range(2)]
+        self.assertIn('carrier_fighting', phases)
+        self.assertEqual(self.engaged(), ['202'])
+        # The attacker gone, the carrier ends the hand-off and runs home again.
+        del self.rpc.hostile['202']
+        phases = [self.tick(runner)['phase'] for _ in range(3)]
+        self.assertIn('ending_engagement', phases)
+        self.assertIn('carrying_flag_home', phases)
+
     def test_death_releases_once_then_asks_the_spirit_guide(self):
         self.rpc.players['97'].update(alive=False, health=0); self.rpc.recovery = dict(deathEpoch='3')
         runner = self.runner(pressAgainSeconds=5, guideAgainSeconds=10)
