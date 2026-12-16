@@ -648,6 +648,12 @@ end
 -- after being elsewhere is the arrival point: the entrance's area trigger is
 -- behind it, and exploring must not walk the party back out (Grommash's
 -- review of 915).
+-- Boss-script facts: the last boss of each dungeon wing. Wings can share a
+-- map (Dire Maul's three are all map 429, joined through the library), so the
+-- arrival point alone does not keep explore in one wing (DMW 16 Dec 05:37-
+-- 07:00: after the Prince the clear explored into Gordok Commons). Once a
+-- final boss is seen dead on this map, the clear is complete: no explore.
+M.final_bosses={[429]={[11486]="Prince Tortheldrin",[11492]="Alzzin the Wildshaper",[11501]="King Gordok"}}
 function explore_observe(o)
     if not number(o.mapId) then return end
     local m=state.explored
@@ -656,6 +662,12 @@ function explore_observe(o)
         m={mapId=o.mapId,points={}}
         m.fromOtherMap=cameFrom~=nil
         state.explored=m
+    end
+    local finals=M.final_bosses[o.mapId]
+    if finals and not m.finalBossDead then
+        for _,n in pairs(o.targets or {}) do
+            if type(n)=="table" and finals[n.entry] and n.aliveKnown==true and n.alive~=true then m.finalBossDead=n.entry end
+        end
     end
     if m.fromOtherMap and not m.arrival then
         local me=(o.players or {})[o.selfGuid]
@@ -3371,6 +3383,11 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
         if not target and reason=="no_observed_target_in_area" and (plan.advances or 0)<(plan.maxAdvances or 0) then
             local toward,tp,other,group=plan_frontier(plan,obs)
             if not toward then
+                local mem=type(state.explored)=="table" and state.explored.mapId==plan.mapId and state.explored
+                if mem and mem.finalBossDead then
+                    plan_note(plan,{event="final_boss_dead",entry=mem.finalBossDead})
+                    plan_end(plan,"instance_complete");return
+                end
                 local goal=T.explore_when_empty~=false and explore_goal(plan,obs)
                 if not goal then plan_end(plan,"nothing_left_to_advance_toward");return end
                 plan.explores=(plan.explores or 0)+1

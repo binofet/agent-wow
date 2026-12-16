@@ -617,3 +617,25 @@ func TestLeaderPlanArrivalWaitsForSelfAfterAMapChange(t *testing.T) {
 		t.Fatalf("want the arrival taken once self appears: %.300s", s)
 	}
 }
+
+// DMW 16 Dec 05:37-07:00: after Prince Tortheldrin (the West wing's last
+// boss) died, the clear explored through the library into Dire Maul North,
+// on the same map. A dead wing-final boss completes the clear: no explore.
+func TestLeaderPlanEndsWhenTheWingsFinalBossIsDead(t *testing.T) {
+	p, o := newRangedRoutePolicy(t, ""), leaderPlanObservation()
+	o.MapId = proto.Uint32(429)
+	for _, pl := range o.Players {
+		pl.MapId = proto.Uint32(429)
+	}
+	npc := o.Targets[fallbackGUID(fallbackNPC)]
+	npc.MapId = proto.Uint32(429)
+	npc.Entry = 11486
+	npc.Alive = proto.Bool(false)
+	o.Players["3"].X = 12
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "adv", "spellId": 3018, "settleMs": 0, "markIcon": 0, "areaYards": 20, "maxAdvances": 3})
+	plan := planOf(t, p.decide(observeSparseEncounter(t, p, o)).Output)
+	if plan["result"] != "instance_complete" || planHistoryHas(plan, "explore", "") {
+		t.Fatalf("want the clear complete after the final boss, not an explore: %+v", plan)
+	}
+}
