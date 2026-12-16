@@ -3456,7 +3456,9 @@ type NearestWalkableColumn struct {
 	// Horizontal distance from point to nearest.
 	Distance float32 `protobuf:"fixed32,3,opt,name=distance,proto3" json:"distance,omitempty"`
 	// Set when this column could not be searched; nearest is then unknown.
-	Error         string `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	Error string `protobuf:"bytes,4,opt,name=error,proto3" json:"error,omitempty"`
+	// The bounded polygon search filled up: a nearer floor may exist unread.
+	Truncated     bool `protobuf:"varint,5,opt,name=truncated,proto3" json:"truncated,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3517,6 +3519,13 @@ func (x *NearestWalkableColumn) GetError() string {
 		return x.Error
 	}
 	return ""
+}
+
+func (x *NearestWalkableColumn) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
 }
 
 type NearestWalkableResponse struct {
@@ -18698,12 +18707,13 @@ const file_modules_buddy_actions_actions_proto_rawDesc = "" +
 	"\x06points\x18\x04 \x03(\v2'.warcraftbuddy.actions.v1.RouteLegPointR\x06points\x12\x16\n" +
 	"\x06radius\x18\x05 \x01(\x02R\x06radius\x12\x1d\n" +
 	"\n" +
-	"floor_band\x18\x06 \x01(\x02R\tfloorBand\"\xcb\x01\n" +
+	"floor_band\x18\x06 \x01(\x02R\tfloorBand\"\xe9\x01\n" +
 	"\x15NearestWalkableColumn\x12=\n" +
 	"\x05point\x18\x01 \x01(\v2'.warcraftbuddy.actions.v1.RouteLegPointR\x05point\x12A\n" +
 	"\anearest\x18\x02 \x01(\v2'.warcraftbuddy.actions.v1.RouteLegPointR\anearest\x12\x1a\n" +
 	"\bdistance\x18\x03 \x01(\x02R\bdistance\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"\xd2\x01\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\x12\x1c\n" +
+	"\ttruncated\x18\x05 \x01(\bR\ttruncated\"\xd2\x01\n" +
 	"\x17NearestWalkableResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +

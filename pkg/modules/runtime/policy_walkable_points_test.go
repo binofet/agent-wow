@@ -87,6 +87,7 @@ func TestPolicyWalkableRefusesMalformedBounds(t *testing.T) {
 	for name, a := range map[string]map[string]any{
 		"no max":         noMax,
 		"far":            walk("maxRadius", float64(61)),
+		"wide band":      walk("floorBand", float64(11)),
 		"count fraction": walk("count", float64(1.5)),
 		"count many":     walk("count", float64(17)),
 		"numeric seed":   walk("seed", float64(3)),

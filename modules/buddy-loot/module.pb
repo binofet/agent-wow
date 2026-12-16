@@ -1056,7 +1056,7 @@ BuddyPartyF
 StartReadyCheck..warcraftbuddy.party.v1.StartReadyCheckRequest/.warcraftbuddy.party.v1.StartReadyCheckResponseu
 AnswerReadyCheck/.warcraftbuddy.party.v1.AnswerReadyCheckRequest0.warcraftbuddy.party.v1.AnswerReadyCheckResponseC
 OnPacket.agentwow.module.v1.WorldPacket.google.protobuf.EmptyB@Z>github.com/agent-wow/agent-wow/modules/buddy-party/api;partyv1bproto3
-ù≥
+ª≥
 #modules/buddy-actions/actions.protowarcraftbuddy.actions.v1api/module/v1/session.protomodules/buddy-party/party.protomodules/buddy-world/world.protogoogle/protobuf/empty.proto"Ú
 SpellCastTargets
 mask (Rmask
@@ -1383,12 +1383,13 @@ session_id (	R	sessionId
 points (2'.warcraftbuddy.actions.v1.RouteLegPointRpoints
 radius (Rradius
 
-floor_band (R	floorBand"À
+floor_band (R	floorBand"È
 NearestWalkableColumn=
 point (2'.warcraftbuddy.actions.v1.RouteLegPointRpointA
 nearest (2'.warcraftbuddy.actions.v1.RouteLegPointRnearest
 distance (Rdistance
-error (	Rerror"“
+error (	Rerror
+	truncated (R	truncated"“
 NearestWalkableResponse
 
 session_id (	R	sessionId

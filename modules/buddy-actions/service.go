@@ -175,7 +175,7 @@ type Service struct {
 	planLegPath                          func(context.Context, string, uint32, position, position) ([]position, error)
 	groundLayersAt                       func(context.Context, string, uint32, position, position) ([]float32, error)
 	walkablePointsAt                     func(context.Context, string, uint32, position, buddynav.WalkableOptions) ([]position, error)
-	nearestWalkableAt                    func(context.Context, string, uint32, position, position, float32, float32) (position, bool, error)
+	nearestWalkableAt                    func(context.Context, string, uint32, position, position, float32, float32) (position, bool, bool, error)
 	sightBetween                         func(context.Context, string, uint32, position, position) (bool, error)
 	planColdridgePath                    func(context.Context, string, position, position) ([]position, error)
 	planColdridge182Path                 func(context.Context, string, position, position) ([]position, error)

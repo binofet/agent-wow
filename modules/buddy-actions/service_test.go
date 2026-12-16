@@ -30,7 +30,7 @@ import (
 )
 
 type fakeSession struct {
-	movementHealth *modcb.MovementHealth
+	movementHealth                    *modcb.MovementHealth
 	mu                                sync.Mutex
 	world                             *worldv1.SnapshotResponse
 	party                             *partyv1.StateResponse

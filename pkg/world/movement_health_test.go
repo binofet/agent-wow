@@ -49,6 +49,11 @@ func TestMovementHealthReportsTheHeldOrderAndTheStuckFall(t *testing.T) {
 	if h.VisitRevision != scope.VisitRevision || h.KnockbackUnlanded {
 		t.Fatalf("scope facts: %+v", h)
 	}
+	// Between owner-loop publications the ages keep running on read.
+	*now = now.Add(700 * time.Millisecond)
+	if later := c.e.s.MovementHealth(); later.Orders[0].HeldMs != h.Orders[0].HeldMs+700 || later.OwnFallingMs != h.OwnFallingMs+700 {
+		t.Fatalf("ages froze between publications: %+v", later)
+	}
 	// Observation only: nothing was answered, released early or written.
 	if len(conn.frames) != count || len(c.e.rates.pending) != 1 {
 		t.Fatal("publishing health changed the order", c.e.rateAckDiagnostic())

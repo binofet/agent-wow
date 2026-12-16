@@ -58,6 +58,8 @@ type Session struct {
 	knockbackReady             chan struct{}
 	parsedOwnPose              *modv1.WorldPacket
 	movementHealth             modsession.MovementHealth
+	movementHealthAt           time.Time
+	movementHealthClock        func() time.Time
 	taxiBodyOrigin             *modv1.WorldPacket
 	capture                    *observercapture.Recorder
 	liveCapture                *observercapture.Recorder // staged before startupDone and startLogin close

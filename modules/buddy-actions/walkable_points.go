@@ -26,9 +26,9 @@ func walkablePointsNavigation(ctx context.Context, root string, mapID uint32, fr
 	return out, err
 }
 
-func nearestWalkableNavigation(ctx context.Context, root string, mapID uint32, from, at position, radius, band float32) (position, bool, error) {
-	p, ok, err := buddynav.NearestWalkableContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: at.x, Y: at.y, Z: at.z}, radius, band)
-	return position{x: p.X, y: p.Y, z: p.Z}, ok, err
+func nearestWalkableNavigation(ctx context.Context, root string, mapID uint32, from, at position, radius, band float32) (position, bool, bool, error) {
+	p, ok, truncated, err := buddynav.NearestWalkableContext(ctx, root, mapID, buddynav.Point{X: from.x, Y: from.y, Z: from.z}, buddynav.Point{X: at.x, Y: at.y, Z: at.z}, radius, band)
+	return position{x: p.X, y: p.Y, z: p.Z}, ok, truncated, err
 }
 
 // WalkablePoints is observational only, like GroundLayers: no lease,
@@ -133,7 +133,8 @@ func (s *Service) NearestWalkable(ctx context.Context, req *actionsv1.NearestWal
 	out := &actionsv1.NearestWalkableResponse{SessionId: sid, SelfGuid: guid, MapId: mapID, VisitId: visit}
 	for _, at := range points {
 		column := &actionsv1.NearestWalkableColumn{Point: &actionsv1.RouteLegPoint{X: at.x, Y: at.y, Z: at.z}}
-		q, ok, err := nearest(ctx, root, mapID, from, at, radius, band)
+		q, ok, truncated, err := nearest(ctx, root, mapID, from, at, radius, band)
+		column.Truncated = truncated
 		if ctx.Err() != nil {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		}

@@ -76,7 +76,7 @@ func (e *engine) publishMovementHealth(now time.Time) {
 		}
 		h.OwnFallingMs = uint64(now.Sub(e.health.fallingSince) / time.Millisecond)
 	}
-	e.s.movementHealth = h
+	e.s.movementHealth, e.s.movementHealthAt, e.s.movementHealthClock = h, now, e.latches.now
 }
 
 // The newer of the last frame this visit wrote and the last own frame the
@@ -109,5 +109,18 @@ func (s *Session) MovementHealth() modsession.MovementHealth {
 	defer s.mu.RUnlock()
 	h := s.movementHealth
 	h.Orders = append([]modsession.HeldOrder(nil), h.Orders...)
+	// The owner loop publishes on each latch observation; between two
+	// publications the held and falling ages keep running.
+	if !s.movementHealthAt.IsZero() && s.movementHealthClock != nil {
+		if since := s.movementHealthClock().Sub(s.movementHealthAt); since > 0 {
+			elapsed := uint64(since / time.Millisecond)
+			for i := range h.Orders {
+				h.Orders[i].HeldMs += elapsed
+			}
+			if h.OwnFalling {
+				h.OwnFallingMs += elapsed
+			}
+		}
+	}
 	return h
 }

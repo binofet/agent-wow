@@ -395,6 +395,8 @@ message NearestWalkableColumn {
   float distance = 3;
   // Set when this column could not be searched; nearest is then unknown.
   string error = 4;
+  // The bounded polygon search filled up: a nearer floor may exist unread.
+  bool truncated = 5;
 }
 message NearestWalkableResponse {
   string session_id = 1;
