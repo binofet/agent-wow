@@ -1925,7 +1925,7 @@ end
 M.plan_tuning={gather_yards=10,home_yards=3,settle_ms=1500,engage_wait_ms=8000,shot_margin=.5,lane_yards=29,
     aggro_base=20,aggro_margin=3,pack_yards=15,max_pack=3,max_firing_points=5,survey_columns=32,overhead_yards=3,max_attempts=2,
     mark_icon=8,response_yards=30,area_yards=50,eye_yards=1.6,target_sight_yards=1.5,max_pulls=40,history=12,
-    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,advance_sample_yards=1,advance_other_floors=true,
+    advance_yards=100,min_advance_yards=5,pull_child_ms=45000,ambush_child_ms=300000,patrol_wait_ms=300000,patrol_ambush_first=true,patrol_ambush_min_passes=2,ambush_retries=3,patrol_wait_retry_ms=5000,patrol_ambush_yards=40,patrol_ambush_max_yards=100,patrol_ambush_avoid_yards=30,straggler_ms=45000,gather_walk_yps=5,blocked_anchor_yards=5,advance_clear_yards=8,advance_floor_yards=6,advance_floor_max_yards=300,end_home_ms=30000,home_progress_yards=2,timeout_skip_ms=120000,advance_sample_yards=1,advance_other_floors=true,
     boss_control_wait_ms=12000,boss_quiet_ms=15000,boss_engage_wait_ms=45000,
     -- clear_area boss handoff: a body pull waits until every observed member is
     -- alive, out of combat and at boss_ready_health, and every observed member
@@ -2800,6 +2800,10 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
                 -- timed-out ambush still gets its one pull where the patrol
                 -- stands (c419).
                 plan.skipped[cur.targetGuid]="pull_child_timed_out"
+                -- Khadgar, review of 903: the skip decays (timeout_skip_ms),
+                -- like bossTries, so the target is tried again later.
+                plan.timeoutSkips=type(plan.timeoutSkips)=="table" and plan.timeoutSkips or {}
+                plan.timeoutSkips[cur.targetGuid]=now
                 plan_note(plan,{event="target_skipped_after_timeout",targetGuid=cur.targetGuid})
                 next_signal(plan,"gather","send_party_message",{body="abort|"..cur.pullId})
                 plan.current=nil
@@ -3157,6 +3161,14 @@ function plan_step(plan,obs,frame,sequence,in_combat,can_act)
     end
     plan.homeFailed=nil;plan.floorTried=nil;plan.straightTried=nil
     if plan.stage=="end" then plan_end(plan,ended);return end
+    if plan.stage=="gather" and type(plan.timeoutSkips)=="table" and number(now) then
+        for g,at in pairs(plan.timeoutSkips) do
+            if not number(at) or now-at>=(T.timeout_skip_ms or 120000) then
+                plan.timeoutSkips[g]=nil
+                if plan.skipped[g]=="pull_child_timed_out" then plan.skipped[g]=nil;plan_note(plan,{event="timeout_skip_expired",targetGuid=g}) end
+            end
+        end
+    end
     if plan.stage=="gather" then
         local who,why=plan_unready(plan,obs)
         if who=="not_party_leader" then plan_end(plan,"not_party_leader");return end
@@ -3548,7 +3560,7 @@ end
 -- A plan's pull child that never finishes (a confirmed shot whose target never
 -- comes, a return that never settles) is canceled after pull_child_ms; the
 -- plan then fights what came or tries its next firing point.
-local function plan_child_watchdog(plan,frame)
+local function plan_child_watchdog(plan,frame,obs)
     local now=frame.clock and frame.clock.monotonicMs
     -- DMW 16 Dec 03:21-03:32: an ended plan's walk home whose body input was
     -- refused every time never finished, and the plan sat at stage "end" for
@@ -3557,6 +3569,15 @@ local function plan_child_watchdog(plan,frame)
     -- then retires where the body stands; otherwise it counts a failed return.
     if plan and plan.child and plan.childKind=="go_to" and plan.homeChild==plan.child and number(now) then
         plan.homeSince=plan.homeSince and plan.homeSince.id==plan.child and plan.homeSince or {id=plan.child,at=now}
+        -- Khadgar, review of 903: a walk home still closing on the anchor is
+        -- not stalled (901 allows ~180 yd). The clock restarts whenever the
+        -- distance to the anchor has shrunk by home_progress_yards.
+        local self=obs and (obs.players or {})[obs.selfGuid]
+        local p=self and plan.anchor and position(self,obs.mapId)
+        local d=p and flat(p,plan.anchor)
+        if d and (not number(plan.homeSince.best) or d<=plan.homeSince.best-(M.plan_tuning.home_progress_yards or 2)) then
+            plan.homeSince.best=d;plan.homeSince.at=now
+        end
         if now-plan.homeSince.at>=(M.plan_tuning.end_home_ms or 30000) then
             local child=plan.child
             plan_note(plan,{event="end_home_timed_out",child=child,stage=plan.stage})
@@ -3721,7 +3742,7 @@ local function plan_advance_watch(plan,obs)
     end
 end
 function M.step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
-    plan_child_watchdog(plan_top(state.plan),frame)
+    plan_child_watchdog(plan_top(state.plan),frame,obs)
     plan_advance_watch(plan_top(state.plan),obs)
     plan_child_defend(plan_top(state.plan),obs)
     patrol_evade(obs,frame,in_combat,can_act)

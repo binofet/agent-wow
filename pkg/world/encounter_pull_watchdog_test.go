@@ -128,3 +128,78 @@ func TestLeaderPlanBoundsAStalledWalkHome(t *testing.T) {
 		t.Fatalf("want the stalled walk home canceled and the plan moving on: sawHome %v %+v", sawHome, plan)
 	}
 }
+
+// Khadgar, review of 903: the walk-home bound is wall time, and 901 lets the
+// tank lead by ~180 yd. A walk home still closing on the anchor restarts the
+// clock; only a stalled one is canceled.
+func TestLeaderPlanKeepsAWalkHomeThatCloses(t *testing.T) {
+	source := strings.Replace(rangedRouteSource(t, ""), "end_home_ms=30000", "end_home_ms=1", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "party_pull", "id": "away", "targetGuid": fallbackGUID(fallbackNPC), "spellId": 3018, "settleMs": 10000, "markIcon": 0})
+	o.Players["3"].X = 12
+	settleSignal(t, p, p.decide(observeSparseEncounter(t, p, o)), behavior.ActionSettledUnverified)
+	p.decide(observeSparseEncounter(t, p, o))
+	o.Players["4"].X = 160
+	walking := 0
+	var plan map[string]any
+	for i := 0; i < 60 && o.Players["4"].X > 20; i++ {
+		time.Sleep(2 * time.Millisecond)
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "instance_entry_status" {
+			rangedReadReceipt(t, p, d, rangedStatusReply(o), behavior.ActionConfirmed)
+		}
+		if task := taskStatus(t, d.Output); task != nil && task["kind"] == "go_to" {
+			walking++
+			// The walk closes 3 yd on the anchor each tick.
+			o.Players["4"].X -= 3
+			o.Players["4"].PositionRevision++
+		}
+		plan = planOf(t, d.Output)
+		if planHistoryHas(plan, "end_home_timed_out", "") {
+			break
+		}
+	}
+	if walking < 5 || planHistoryHas(plan, "end_home_timed_out", "") {
+		t.Fatalf("a walk home still closing on the anchor was canceled (walked %d ticks): %+v", walking, plan)
+	}
+}
+
+// Khadgar, review of 903: a target skipped after a timed-out pull is tried
+// again after timeout_skip_ms, like bossTries.
+func TestLeaderPlanTimeoutSkipDecays(t *testing.T) {
+	src := strings.Replace(rangedRouteSource(t, ""), "pull_child_ms=45000", "pull_child_ms=0", 1)
+	src = strings.Replace(src, "timeout_skip_ms=120000", "timeout_skip_ms=1", 1)
+	host, err := behavior.NewSession(context.Background(), fallbackSession, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(host.Close)
+	p, o := &fallbackPolicyTest{t: t, host: host}, leaderPlanObservation()
+	p.decide(observeSparseEncounter(t, p, o))
+	waitTaskCommand(t, p, map[string]any{"task": "clear_area", "id": "clear1", "spellId": 3018, "settleMs": 0})
+	o.Players["3"].X = 12
+	settleSignal(t, p, p.decide(observeSparseEncounter(t, p, o)), behavior.ActionSettledUnverified) // mark
+	settleSignal(t, p, p.decide(observeSparseEncounter(t, p, o)), behavior.ActionSettledUnverified) // pull announcement
+	p.decide(observeSparseEncounter(t, p, o))
+	var plan map[string]any
+	for i := 0; i < 80; i++ {
+		time.Sleep(3 * time.Millisecond)
+		d := p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && (a["capability"] == "send_party_message" || a["capability"] == "movement_owner") {
+			settleSignal(t, p, d, behavior.ActionSettledUnverified)
+		}
+		plan = planOf(t, d.Output)
+		if planHistoryHas(plan, "timeout_skip_expired", "") {
+			break
+		}
+	}
+	if !planHistoryHas(plan, "target_skipped_after_timeout", "") || !planHistoryHas(plan, "timeout_skip_expired", "") {
+		t.Fatalf("want the timed-out skip to expire: %+v", plan)
+	}
+}
