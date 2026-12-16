@@ -231,7 +231,9 @@ func TestFearSplineUnrootedAnswersSpeedOrderFromTerminalStop(t *testing.T) {
 }
 
 func TestFearSplineRecoveryRefusals(t *testing.T) {
-	for _, tc := range []string{"control_lost", "within_duration", "stop_header", "newer_spline", "new_world", "logout"} {
+	// A realm STOP header is not a refusal: it hands over to the stop-point
+	// recovery (TestRealmStopHeaderReleasesTheBodyAtItsStopPoint).
+	for _, tc := range []string{"control_lost", "within_duration", "newer_spline", "new_world", "logout"} {
 		t.Run(tc, func(t *testing.T) {
 			c, conn, now := fearedSession(t, 60000, true)
 			switch tc {
@@ -243,12 +245,6 @@ func TestFearSplineRecoveryRefusals(t *testing.T) {
 				}
 			case "within_duration":
 				// The 60 s spline is still running; its deadline holds.
-			case "stop_header":
-				expireSelfSpline(c, now)
-				knockbackToWorld(t, c, opcode.SMSGMonsterMove, selfMonsterMove(99, fearEnd, 8, 1, 0, 0))
-				if c.e.selfSpline != nil || c.e.transport.scope.GetSplineActive() {
-					t.Fatal("STOP header did not end the tracked spline")
-				}
 			case "newer_spline":
 				expireSelfSpline(c, now)
 				knockbackToWorld(t, c, opcode.SMSGMonsterMove, selfMonsterMove(99, fearEnd, 9, 0, 0, 60000, [3]float32{1, 2, 3}))

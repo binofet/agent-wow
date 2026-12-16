@@ -75,7 +75,7 @@ type pendingAction struct {
 // the ordinary action ledger reaches its capacity.
 func pendingActionIdentity(action map[string]any) map[string]any {
 	identity := make(map[string]any)
-	for _, key := range []string{"capability", "sessionId", "selfGuid", "visitId", "requestId", "targetGuid", "spellId"} {
+	for _, key := range []string{"capability", "sessionId", "selfGuid", "visitId", "requestId", "targetGuid", "spellId", "token"} {
 		switch value := action[key].(type) {
 		case string:
 			if len(value) > 0 && len(value) <= 128 {
