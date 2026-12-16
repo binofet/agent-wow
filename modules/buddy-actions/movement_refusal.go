@@ -10,8 +10,6 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const movementPointsBindingRefusal = "current authenticated body, map and visit required"
-
 // bindingRefusal is a gRPC refusal whose wire status stays exactly the
 // refusal text (policies match it); the failed binding travels in process
 // to State.last_movement_refusal only.
