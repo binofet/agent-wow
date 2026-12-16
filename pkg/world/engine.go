@@ -54,6 +54,7 @@ type engine struct {
 	impulse            *knockbackMotion
 	pendingPlacement   *knockbackMotion
 	spectatorCreatures spectatorCreatureQueries
+	health             movementHealthState
 }
 
 func (e *engine) write(op uint32, body []byte) error {

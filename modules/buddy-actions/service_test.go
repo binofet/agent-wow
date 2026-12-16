@@ -30,6 +30,7 @@ import (
 )
 
 type fakeSession struct {
+	movementHealth *modcb.MovementHealth
 	mu                                sync.Mutex
 	world                             *worldv1.SnapshotResponse
 	party                             *partyv1.StateResponse
@@ -89,6 +90,13 @@ func (f *fakeSession) GetClock(ctx context.Context, _ *emptypb.Empty, _ ...grpc.
 func (f *fakeSession) InvokeModule(ctx context.Context, r *modv1.InvokeModuleRequest, _ ...grpc.CallOption) (*modv1.InvokeModuleResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.Module == "session" && r.Method == modcb.MovementHealthMethod {
+		if f.movementHealth == nil {
+			return nil, errors.New("movement health unavailable")
+		}
+		value, err := modcb.EncodeMovementHealth(*f.movementHealth)
+		return &modv1.InvokeModuleResponse{Result: value}, err
+	}
 	if r.Module == "session" && (r.Method == modcb.OwnMovementReportMethod || r.Method == modcb.BodyInputReportMethod || r.Method == modcb.SelfBodyInputReportMethod || r.Method == modcb.SettledBodyInputReportMethod) {
 		return f.readSyntheticOwnMovementReport(ctx, r)
 	}

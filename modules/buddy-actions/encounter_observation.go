@@ -91,10 +91,12 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 	var w *worldv1.SnapshotResponse
 	var state *partyv1.StateResponse
 	var readErr error
+	var health *actionsv1.SelfMovementHealth
 	if !closed {
 		call, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
 		w, readErr = s.readWorldSnapshot(call)
 		cancel()
+		health = s.readMovementHealth(ctx)
 		if readErr == nil {
 			state = s.readPartyStateLocked(ctx)
 		}
@@ -160,6 +162,13 @@ func (s *Service) EncounterObservation(ctx context.Context, _ *emptypb.Empty) (*
 		Spells:     make(map[string]*actionsv1.EncounterSpell),
 	}
 	out.Recovery.MotionPending = s.state.Moving || s.state.MotionUnconfirmed
+	out.SelfMovementHealth = health
+	if out.SelfMovementHealth == nil {
+		out.SelfMovementHealth = &actionsv1.SelfMovementHealth{}
+	}
+	if w.Self != nil && w.Self.MovementFlagsKnown {
+		out.SelfMovementHealth.ServerFlagsKnown, out.SelfMovementHealth.ServerFlags = true, w.Self.MovementFlags
+	}
 	if s.state.LastTransportFailure != nil {
 		out.LastTransportFailure = proto.Clone(s.state.LastTransportFailure).(*actionsv1.TransportFailure)
 	}

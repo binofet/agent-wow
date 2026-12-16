@@ -1002,6 +1002,44 @@ message EncounterObservationResponse {
   map<string, EncounterPlayer> hostile_players = 37;
   // The owner's controlled pet as the realm's pet bar reports it.
   PetObservation pet = 38;
+  // Own movement state, so the policy can notice and repair a stuck body.
+  SelfMovementHealth self_movement_health = 39;
+}
+// Facts about this body's own movement state (DMW rows 13 and 14, 15 Dec
+// 2026). Observation only: nothing here answers, releases or changes a realm
+// order or a frame, and nothing judges what the policy should do. The self
+// row in `players` keeps position_inferred / position_age_ms / moving.
+message SelfMovementHealth {
+  // False when the session could not supply the snapshot.
+  bool known = 1;
+  // Realm movement orders (force speed change, can-fly, water-walk) still
+  // waiting for this client's ACK.
+  repeated HeldMovementOrder held_orders = 2;
+  // Why the latest own frame cannot answer a held order, e.g. jump_present.
+  string ack_source = 3;
+  uint64 ack_resyncs = 4;
+  uint64 ack_releases = 5;
+  // Flags of the newest own frame this visit wrote or received.
+  bool own_flags_known = 6;
+  uint32 own_flags = 7;
+  // written or received
+  string own_frame_source = 8;
+  // The newest own frame says falling (0x1000), and for how long it has.
+  bool own_falling = 9;
+  uint64 own_falling_ms = 10;
+  // A knockback launch has not landed yet.
+  bool knockback_unlanded = 11;
+  // The realm's last movement flags for this body (World self).
+  bool server_flags_known = 12;
+  uint32 server_flags = 13;
+}
+message HeldMovementOrder {
+  // movement_rate, can_fly or water_walk
+  string kind = 1;
+  uint32 pending = 2;
+  uint64 held_ms = 3;
+  // No longer fencing gameplay movement; still queued for the next frame.
+  bool released = 4;
 }
 // The owner's current controlled pet from SMSG_PET_SPELLS. A removed or dead
 // pet arrives as an empty bar (known with pet_guid 0). Lua decides every pet
