@@ -803,7 +803,11 @@ local function ambush_wait(task,obs,in_combat)
     if not alive(npc) then a.distance,a.lastDistance,a.approaching=nil,nil,nil;return waiting("waiting_for_patrol_position") end
     if npc.engaged==true then finish(task,"ambush_target_already_engaged");return end
     local from=task.firingPoint or task.returnAnchor
+    -- DMW 15 Dec 20:19: patrollers' positions arrive with each server path
+    -- segment, every ~6 s, so the reading is usually older than
+    -- maxPositionAgeMs. Its known path says where it is now.
     local p=fresh_position(npc,obs.mapId,a.maxPositionAgeMs)
+    if not p and position(npc,obs.mapId) then p=predict_position(npc,0) end
     if not p then a.distance=nil;return waiting("waiting_for_patrol_position") end
     local d=math.sqrt((p.x-from.x)^2+(p.y-from.y)^2+(p.z-from.z)^2)
     -- A patroller already walking away leaves range while the tank walks out:

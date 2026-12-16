@@ -198,6 +198,15 @@ func TestRangedPullAmbushTimesTheShotFromThePatrolsPath(t *testing.T) {
 	if pr, _ := a["predicted"].(float64); a["fired"] != true || a["distance"] != float64(27) || pr > 25 {
 		t.Fatalf("want the shot timed to land inside range: %+v", a)
 	}
+	// DMW 15 Dec 20:19: the observed reading is 9 s old (patrol positions
+	// arrive per path segment), but the path says where it is: still shot.
+	p, o = setup(41, 11)
+	o.Targets[fallbackGUID(fallbackNPC)].PositionAgeMs = proto.Uint64(9000)
+	o.Targets[fallbackGUID(fallbackNPC)].Trajectory.AgeMs = 0
+	d = pullAction(t, p, o, "movement_owner")
+	if a := d.Output["task"].(map[string]any)["ambush"].(map[string]any); a["fired"] != true {
+		t.Fatalf("a stale reading on a known path did not fire: %+v", a)
+	}
 	// 20 yd out (inside 25) but walking away: never shot.
 	p, o = setup(34, 64)
 	out := p.decide(observeSparseEncounter(t, p, o)).Output
