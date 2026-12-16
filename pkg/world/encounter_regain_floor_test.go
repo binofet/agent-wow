@@ -310,4 +310,22 @@ func TestClearAreaUnsticksAFrozenMovingBody(t *testing.T) {
 	if a == nil || a["capability"] != "move_body" {
 		t.Fatalf("want one step to clear the stale moving flags: task=%+v action=%+v", d.Output["task"], d.Output["action"])
 	}
+	// Grommash, review of 861: bounded by construction. The step lands but
+	// the flags and the position age stay frozen (the Go fault persists): no
+	// second step; the replayed order ends with its own reason, and the
+	// unstick is counted.
+	settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+	self.X += 1
+	for tick := 0; tick < 12; tick++ {
+		d = p.decide(observeSparseEncounter(t, p, o))
+		if a, _ := d.Output["action"].(map[string]any); a != nil && a["capability"] == "move_body" {
+			t.Fatalf("a second unstick step for one order: %+v", d.Output)
+		} else if a != nil && a["capability"] == "movement_owner" {
+			settleRangedBody(t, p, d, behavior.ActionSettledUnverified)
+		}
+	}
+	task, _ := d.Output["task"].(map[string]any)
+	if task["phase"] != "anchor_not_witnessed_after_unstick" || task["frozenUnsticks"] != float64(1) {
+		t.Fatalf("want the replayed order ended and the unstick counted: %+v", task)
+	}
 }

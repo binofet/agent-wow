@@ -589,6 +589,7 @@ function M.on_event(event)
         local me=(o.players or {})[o.selfGuid]
         local mp=frozen_moving(me) and position(me,o.mapId)
         -- One yard ahead of a body stuck "moving" on stale flags: its unstick step.
+        state.observed.frozenAgeMs=mp and tonumber(me.positionAgeMs) or nil
         local face=number(me and me.orientation) and me.orientation or 0
         state.observed.frozenMoving=mp and {x=mp.x+math.cos(face),y=mp.y+math.sin(face),z=mp.z} or nil
         patrol_observe(o)
@@ -710,14 +711,27 @@ function M.on_event(event)
         else
             local plan,err=plan_request(v)
             if plan then state.plan,state.inputError=plan,nil else state.inputError=err or "invalid_"..v.task.."_intent" end
-            -- A body stuck "moving" on stale flags can never be witnessed:
-            -- take the floor step that clears them, then replay this order.
-            if err=="anchor_not_witnessed" and state.observed and state.observed.frozenMoving and not state.current and not state.next and
+            -- WORKAROUND pending Gazlowe's Go fix (known-problems row 14):
+            -- after an unanswered force speed change the client keeps the
+            -- body's own movement state "moving" with a frozen position and
+            -- no run speed, so it can never be witnessed. Take one straight
+            -- one-yard step (the survey is refused for such a body), then
+            -- replay this order once. At most one unstick per order: the
+            -- replayed order carries unstuck=true and, if still unwitnessed,
+            -- ends with its own reason. Every unstick is counted in
+            -- state.frozenUnsticks so the Go fault stays visible.
+            if err=="anchor_not_witnessed" and v.unstuck==true then state.inputError="anchor_not_witnessed_after_unstick"
+            elseif err=="anchor_not_witnessed" and state.observed and state.observed.frozenMoving and not state.current and not state.next and
                key_task_id(v.id) and #v.id<=26 then
-                -- The survey is refused for such a body (its position is
-                -- stale while "moving"): a straight one-yard step instead.
                 M.on_event({kind="command",value={task="regain_floor",id=v.id..".unstk",unstick=true,toward=state.observed.frozenMoving}})
-                if state.next and state.next.id==v.id..".unstk" then state.next.after=v;state.inputError="unsticking_frozen_moving" end
+                if state.next and state.next.id==v.id..".unstk" then
+                    local again={};for k,x in pairs(v) do again[k]=x end;again.unstuck=true
+                    state.next.after=again;state.inputError="unsticking_frozen_moving"
+                    local u=type(state.frozenUnsticks)=="table" and state.frozenUnsticks or {count=0}
+                    u.count=(number(u.count) and u.count or 0)+1
+                    u.last={orderId=v.id,sequence=state.observed.sequence,positionAgeMs=state.observed.frozenAgeMs,moving=true}
+                    state.frozenUnsticks=u
+                end
             end
         end
     elseif v.task=="cancel_plan" then
@@ -1384,7 +1398,14 @@ end
 local function step(obs,frame,sequence,targets,in_combat,can_act,pause_rally)
     if not state.current and state.next then state.current,state.next=state.next,nil end
     local task=state.current
-    if not task then return {status=state.inputError and {phase=state.inputError} or state.last} end
+    if not task then
+        local st=state.inputError and {phase=state.inputError} or state.last
+        -- The frozen-moving unstick count rides on the idle status too.
+        if type(st)=="table" and type(state.frozenUnsticks)=="table" then
+            local c={};for k,x in pairs(st) do c[k]=x end;c.frozenUnsticks=state.frozenUnsticks.count;st=c
+        end
+        return {status=st}
+    end
     if destination_task(task.kind) then
         if task.kind=="go_to" then task.pausedForEncounter=pause_rally==true or nil end
         if task.holdId and task.deadline then
